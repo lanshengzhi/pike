@@ -1,11 +1,13 @@
 #include "pike/cli/PrintMode.hpp"
 
+#include "HeadlessRuntime.hpp"
+#include "JsonEventStream.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
-#include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
@@ -29,17 +31,6 @@
 
 namespace pike::cli {
 namespace {
-
-void WriteStderr(std::string_view text) {
-  std::fwrite(text.data(), 1, text.size(), stderr);
-  std::fputc('\n', stderr);
-}
-
-void WriteStdoutLine(std::string_view line) {
-  std::fwrite(line.data(), 1, line.size(), stdout);
-  std::fputc('\n', stdout);
-  std::fflush(stdout);
-}
 
 bool HasNonWhitespace(std::string_view text) {
   return text.find_first_not_of(" \t\r\n\v\f") != std::string_view::npos;
@@ -240,6 +231,7 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
+            std::is_same_v<T, pike::session::UserBashFinished> ||
             std::is_same_v<T, pike::session::BranchSwitched> ||
             std::is_same_v<T, pike::session::InterruptRequested> ||
             std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
@@ -253,7 +245,7 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::ResourcesReloaded> ||
             std::is_same_v<T, pike::session::McpStateUpdated> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
-          // Projected directly in NDJSON stream when json_mode is active.
+          // Handled by JsonEventEmitter when json_mode is active.
         } else {
           static_assert(false, "unhandled read model patch");
         }
@@ -261,29 +253,26 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
       patch.payload);
 }
 
-bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
+bool ReportPrintRunOutcome(const PrintRunView& current,
                            const pike::frontend::SessionChannel& channel) {
   if (!current.finished) {
-    WriteStderr("Error[Internal]: prompt run finished without RunFinished");
+    detail::WriteStderrLine(
+        "Error[Internal]: prompt run finished without RunFinished");
     return false;
   }
   if (current.outcome == pike::session::RunOutcome::kAborted) {
-    if (!json_mode) {
-      WriteStderr(current.outcome_detail.empty()
-                      ? std::string{"Request aborted"}
-                      : current.outcome_detail);
-    }
+    detail::WriteStderrLine(current.outcome_detail.empty()
+                                ? std::string{"Request aborted"}
+                                : current.outcome_detail);
     return false;
   }
   if (current.outcome == pike::session::RunOutcome::kError) {
-    if (!json_mode) {
-      if (const auto err = channel.LastRunError(); err.has_value()) {
-        WriteStderr(pike::FormatError(*err));
-        return false;
-      }
-      WriteStderr("Error[" + current.error_code +
-                  "]: " + current.outcome_detail);
+    if (const auto err = channel.LastRunError(); err.has_value()) {
+      detail::WriteStderrLine(pike::FormatError(*err));
+      return false;
     }
+    detail::WriteStderrLine("Error[" + current.error_code +
+                            "]: " + current.outcome_detail);
     return false;
   }
   return true;
@@ -291,33 +280,73 @@ bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
 
 int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
                         const PrintOptions& options) {
+  detail::IgnoreSigpipe();
   for (const std::string& diag : channel.StartupDiagnostics()) {
-    WriteStderr("Warning: " + diag);
+    detail::WriteStderrLine("Warning: " + diag);
   }
   for (const pike::session::ReadResourceDiagnostic& diag :
        channel.Snapshot().resources.diagnostics) {
     if (diag.scope == "compaction" && !diag.message.empty()) {
-      WriteStderr("Warning: " + diag.message);
+      detail::WriteStderrLine("Warning: " + diag.message);
     }
   }
 
   const bool json_mode = options.output_mode == PrintOutputMode::kJson;
+  detail::JsonEventEmitter json_emitter;
+  bool write_failed = false;
+  pike::OpId drain_op{0};
+  std::unique_ptr<detail::ReactorLineWriter> json_writer;
   if (json_mode) {
-    WriteStdoutLine(pike::frontend::SerializeReadModelEventJson(
-        pike::session::ReadModelEvent{channel.Snapshot()}));
+    json_writer = std::make_unique<detail::ReactorLineWriter>(
+        channel.Loop(), STDOUT_FILENO,
+        [&channel, &drain_op]() {
+          if (drain_op != 0) {
+            channel.Loop().Complete(drain_op);
+          }
+        },
+        [&channel, &write_failed, &drain_op](std::string_view err_msg) {
+          write_failed = true;
+          detail::WriteStderrLine("Error: failed to write stdout: " +
+                                  std::string{err_msg});
+          if (drain_op != 0) {
+            channel.Loop().Complete(drain_op);
+          }
+        });
+    if (json_writer->Failed()) {
+      detail::WriteStderrLine("Error: failed to initialize stdout: " +
+                              json_writer->InitError());
+      return 1;
+    }
+    const pike::session::ReadModelBase& snap = channel.Snapshot();
+    if (snap.persisted) {
+      json_writer->WriteLine(pike::session::EncodeSessionHeaderJson(
+          snap.session_id, snap.session_timestamp, snap.cwd,
+          snap.parent_session));
+      if (write_failed) {
+        return 1;
+      }
+    }
   }
 
   PrintRunView current;
   pike::OpId run_done_op{0};
   [[maybe_unused]] auto stream = channel.Subscribe(
-      [&current, &run_done_op, &loop = channel.Loop(),
-       json_mode](const pike::session::ReadModelEvent& event) {
-        if (json_mode) {
-          WriteStdoutLine(pike::frontend::SerializeReadModelEventJson(event));
+      [&current, &run_done_op, &channel, &json_emitter, &json_writer,
+       &write_failed, json_mode](const pike::session::ReadModelEvent& event) {
+        if (json_mode && !write_failed) {
+          std::vector<std::string> lines;
+          json_emitter.OnEvent(event, channel.Snapshot(), lines,
+                               channel.ProviderStatuses());
+          for (const std::string& line : lines) {
+            json_writer->WriteLine(line);
+            if (write_failed) {
+              break;
+            }
+          }
         }
         if (const auto* patch =
                 std::get_if<pike::session::ReadModelPatch>(&event)) {
-          ApplyPrintPatch(*patch, current, run_done_op, loop);
+          ApplyPrintPatch(*patch, current, run_done_op, channel.Loop());
         }
       });
 
@@ -334,25 +363,41 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
     if (!admitted.has_value()) {
       channel.Loop().Complete(run_done_op);
       run_done_op = 0;
-      WriteStderr(pike::FormatError(admitted.error()));
+      detail::WriteStderrLine(pike::FormatError(admitted.error()));
       return 1;
     }
     if (!current.finished) {
       const pike::Status pumped = channel.Loop().RunUntil(
           run_done_op, pike::EventLoop::Now() + std::chrono::hours{24});
       if (!pumped.has_value()) {
-        WriteStderr(pike::FormatError(pumped.error()));
+        detail::WriteStderrLine(pike::FormatError(pumped.error()));
         return 1;
       }
     }
     run_done_op = 0;
-    if (!ReportPrintRunOutcome(current, json_mode, channel)) {
+    if (!ReportPrintRunOutcome(current, channel)) {
+      return 1;
+    }
+    if (write_failed) {
       return 1;
     }
     final_view = current;
   }
 
   if (json_mode) {
+    if (json_writer->HasPending() && !write_failed) {
+      drain_op = channel.Loop().CreateOp();
+      const pike::Status drained = channel.Loop().RunUntil(
+          drain_op, pike::EventLoop::Now() + std::chrono::seconds{30});
+      drain_op = 0;
+      if (!drained.has_value()) {
+        detail::WriteStderrLine(pike::FormatError(drained.error()));
+        return 1;
+      }
+    }
+    if (write_failed) {
+      return 1;
+    }
     return final_view.finish_reason == pike::ai::FinishReason::kLength ? 1 : 0;
   }
 
@@ -363,7 +408,7 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
     std::fflush(stdout);
   }
   if (final_view.finish_reason == pike::ai::FinishReason::kLength) {
-    WriteStderr(
+    detail::WriteStderrLine(
         "Warning: response truncated: the model reached its output token "
         "limit (finish reason: length)");
     return 1;
@@ -374,25 +419,14 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
 }  // namespace
 
 int RunPrintMode(const PrintOptions& options) {
-  ::setenv("AI_AGENT", "pike", 1);
-  ::setenv("PIKE_CODING_AGENT", "true", 1);
-
   if (options.prompts.empty()) {
-    WriteStderr("Error: no prompt provided");
+    detail::WriteStderrLine("Error: no prompt provided");
     return 2;
   }
 
-  pike::frontend::FrontendRuntime::Options rt_opts = options.runtime;
-  rt_opts.prepare_exec_catalog = true;
-  auto runtime = pike::frontend::FrontendRuntime::Open(
-      std::move(rt_opts),
-      [](std::string_view server_name, std::string_view url) {
-        WriteStderr("MCP server '" + std::string{server_name} +
-                    "' requires OAuth authorization; open:\n" +
-                    std::string{url});
-      });
+  auto runtime = detail::OpenHeadlessRuntime(options.runtime);
   if (!runtime.has_value()) {
-    WriteStderr(pike::FormatError(runtime.error()));
+    detail::WriteStderrLine(pike::FormatError(runtime.error()));
     return 2;
   }
 

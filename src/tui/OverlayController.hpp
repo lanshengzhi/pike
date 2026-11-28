@@ -541,7 +541,8 @@ class OverlayController {
   void OpenProviderOverlay(std::vector<ProviderOverlayEntry> entries,
                            std::string status_banner = {},
                            bool status_is_error = false,
-                           bool status_is_success = false);
+                           bool status_is_success = false,
+                           std::string initial_login_provider = {});
   void RefreshProviderOverlay(std::vector<ProviderOverlayEntry> entries,
                               std::string status_banner = {},
                               bool status_is_error = false,

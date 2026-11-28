@@ -48,12 +48,12 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 
 // ---- XDG Base Directory Resolution (ADR-0001) ----
 //
-//   config_dir : override -> $PIKE_CONFIG_DIR  -> $XDG_CONFIG_HOME/pike  ->
-//   ~/.config/pike
-//   data_dir   : override -> $PIKE_DATA_DIR    -> $XDG_DATA_HOME/pike    ->
-//   ~/.local/share/pike
-//   state_dir  : override -> $PIKE_STATE_DIR   -> $XDG_STATE_HOME/pike   ->
-//   ~/.local/state/pike
+//   config_dir : override -> $PIKE_CONFIG_DIR -> $PIKE_AGENT_DIR ->
+//                $XDG_CONFIG_HOME/pike -> ~/.config/pike
+//   data_dir   : override -> $PIKE_DATA_DIR   -> $PIKE_AGENT_DIR ->
+//                $XDG_DATA_HOME/pike   -> ~/.local/share/pike
+//   state_dir  : override -> $PIKE_STATE_DIR  -> $PIKE_AGENT_DIR ->
+//                $XDG_STATE_HOME/pike  -> ~/.local/state/pike
 
 [[nodiscard]] pike::Result<std::string> ResolveConfigDir(
     std::string_view override_dir = {});

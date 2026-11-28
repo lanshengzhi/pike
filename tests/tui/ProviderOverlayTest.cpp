@@ -309,20 +309,30 @@ class CapturingProviderOverlayHost final
 }  // namespace
 
 TEST_CASE(
-    "ProviderOverlay: canonical /provider slash command exists with zero "
-    "/login alias") {
+    "ProviderOverlay: /provider, /login, and /logout slash commands are "
+    "registered") {
   CHECK(FindBuiltinSlashCommand("/provider") != nullptr);
-  CHECK(FindBuiltinSlashCommand("/login") == nullptr);
+  CHECK(FindBuiltinSlashCommand("/login") != nullptr);
+  CHECK(FindBuiltinSlashCommand("/logout") != nullptr);
 
   bool saw_provider = false;
+  bool saw_login = false;
+  bool saw_logout = false;
   for (const auto& spec : BuiltinSlashCommands()) {
-    CHECK(spec.name != "/login");
     if (spec.name == "/provider") {
       saw_provider = true;
+      CHECK_FALSE(spec.allow_while_running);
+    } else if (spec.name == "/login") {
+      saw_login = true;
+      CHECK_FALSE(spec.allow_while_running);
+    } else if (spec.name == "/logout") {
+      saw_logout = true;
       CHECK_FALSE(spec.allow_while_running);
     }
   }
   CHECK(saw_provider);
+  CHECK(saw_login);
+  CHECK(saw_logout);
 }
 
 TEST_CASE(
@@ -372,12 +382,21 @@ TEST_CASE(
   CHECK(ctrl.Overlays().ScopedModelsState().all_models.empty());
   PressKey(ctrl, Key::kEscape);
 
-  // Unknown /login is rejected as unknown command (zero synonym aliases).
+  // /login opens the provider overlay, and /login <provider> jumps straight
+  // into the API key input step for that provider.
   TypeText(ctrl, "/login");
   PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.StatusMessage().find("unknown command /login") !=
-        std::string::npos);
-  CHECK_FALSE(ctrl.Overlays().IsOpen());
+  CHECK(ctrl.Overlays().Kind() == OverlayKind::kProvider);
+  CHECK(ctrl.Overlays().ProviderMode() ==
+        pike::tui::detail::ProviderOverlayMode::kList);
+  PressKey(ctrl, Key::kEscape);
+
+  TypeText(ctrl, "/login openai");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.Overlays().Kind() == OverlayKind::kProvider);
+  CHECK(ctrl.Overlays().ProviderMode() ==
+        pike::tui::detail::ProviderOverlayMode::kApiKeyInput);
+  PressKey(ctrl, Key::kEscape);
 
   ctrl.Stop();
 }

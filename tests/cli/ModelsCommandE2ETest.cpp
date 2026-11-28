@@ -107,8 +107,8 @@ pike::test::RunResult RunPikeOnLoop(pike::EventLoop& loop,
 }  // namespace
 
 TEST_CASE(
-    "pike models with zero ready providers prints actionable onboarding hint "
-    "and --all lists inactive Provider Presets") {
+    "pike --list-models with zero ready providers prints actionable onboarding "
+    "hint and --all lists inactive Provider Presets") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
   const std::vector<std::string> env = {
@@ -119,7 +119,7 @@ TEST_CASE(
       "PIKE_WORKSPACE=" + dir.Path(),
   };
 
-  const auto empty = pike::test::RunPike({"models"}, env, dir.Path());
+  const auto empty = pike::test::RunPike({"--list-models"}, env, dir.Path());
   CHECK(empty.exit_code == 0);
   CHECK(empty.stderr_text.empty());
   CHECK(empty.stdout_text.find("pike provider add") != std::string::npos);
@@ -129,7 +129,7 @@ TEST_CASE(
   CHECK(empty.stdout_text.find("gemini-2.5-pro") == std::string::npos);
 
   const auto with_all =
-      pike::test::RunPike({"models", "--all"}, env, dir.Path());
+      pike::test::RunPike({"--list-models", "--all"}, env, dir.Path());
   CHECK(with_all.exit_code == 0);
   CHECK(with_all.stdout_text.find("Inactive providers") != std::string::npos);
   CHECK(with_all.stdout_text.find("anthropic") != std::string::npos);
@@ -141,9 +141,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "pike models discovers live loopback /models with provenance, caches for "
-    "--offline, revalidates with --refresh ETag 304, and degrades with stderr "
-    "notice when unreachable") {
+    "pike --list-models discovers live loopback /models with provenance, "
+    "caches for --offline, revalidates with --refresh ETag 304, and degrades "
+    "with stderr notice when unreachable") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
   const std::string cfg_dir = dir.Path() + "/config";
@@ -222,10 +222,10 @@ TEST_CASE(
       "PIKE_WORKSPACE=" + dir.Path(),
   };
 
-  // 1. Live online `pike models`: discovers remote models + declared models,
-  // displays `source` column (`discovered`, `declared`) and `—` for unknown
-  // limits on `opaque-local`.
-  const auto online = RunPikeOnLoop(loop, {"models"}, env, dir.Path());
+  // 1. Live online `pike --list-models`: discovers remote models + declared
+  // models, displays `source` column (`discovered`, `declared`) and `—` for
+  // unknown limits on `opaque-local`.
+  const auto online = RunPikeOnLoop(loop, {"--list-models"}, env, dir.Path());
   CHECK(online.exit_code == 0);
   CHECK(online.stderr_text.empty());
   CHECK(models_hits == 1);
@@ -238,9 +238,10 @@ TEST_CASE(
   CHECK(online.stdout_text.find("opaque-local") != std::string::npos);
   CHECK(online.stdout_text.find("—") != std::string::npos);
 
-  // 2. `pike models --offline`: zero network I/O, reads disk cache (`cached`).
+  // 2. `pike --list-models --offline`: zero network I/O, reads disk cache
+  // (`cached`).
   const auto offline =
-      RunPikeOnLoop(loop, {"models", "--offline"}, env, dir.Path());
+      RunPikeOnLoop(loop, {"--list-models", "--offline"}, env, dir.Path());
   CHECK(offline.exit_code == 0);
   CHECK(offline.stderr_text.empty());
   CHECK(models_hits == 1);
@@ -248,8 +249,8 @@ TEST_CASE(
   CHECK(offline.stdout_text.find("cached") != std::string::npos);
 
   // 3. Fuzzy search filter works against cached models.
-  const auto filtered =
-      RunPikeOnLoop(loop, {"models", "--offline", "alpha"}, env, dir.Path());
+  const auto filtered = RunPikeOnLoop(
+      loop, {"--list-models", "alpha", "--offline"}, env, dir.Path());
   CHECK(filtered.exit_code == 0);
   CHECK(filtered.stdout_text.find("alpha-coder") != std::string::npos);
   CHECK(filtered.stdout_text.find("opaque-local") == std::string::npos);
@@ -258,7 +259,7 @@ TEST_CASE(
   // 304 Not Modified cleanly.
   return_304 = true;
   const auto refreshed =
-      RunPikeOnLoop(loop, {"models", "--refresh"}, env, dir.Path());
+      RunPikeOnLoop(loop, {"--list-models", "--refresh"}, env, dir.Path());
   CHECK(refreshed.exit_code == 0);
   CHECK(refreshed.stderr_text.empty());
   CHECK(models_hits == 2);
@@ -270,7 +271,7 @@ TEST_CASE(
   return_304 = false;
   return_503 = true;
   const auto fallback =
-      RunPikeOnLoop(loop, {"models", "--refresh"}, env, dir.Path());
+      RunPikeOnLoop(loop, {"--list-models", "--refresh"}, env, dir.Path());
   CHECK(fallback.exit_code == 0);
   CHECK(models_hits == 3);
   CHECK(fallback.stderr_text.find("Warning:") != std::string::npos);
@@ -296,7 +297,7 @@ TEST_CASE(
     auto env = base_env;
     env.push_back("PIKE_PROVIDER=nonexistent-provider");
     const auto unknown =
-        pike::test::RunPike({"exec", "--no-session", "hi"}, env, dir.Path());
+        pike::test::RunPike({"-p", "--no-session", "hi"}, env, dir.Path());
     CHECK(unknown.exit_code == 2);
     CHECK(unknown.stderr_text.find("nonexistent-provider") !=
           std::string::npos);
@@ -307,20 +308,20 @@ TEST_CASE(
     env.push_back("PIKE_PROVIDER=openai");
     env.push_back("OPENAI_API_KEY=");
     const auto missing_key =
-        pike::test::RunPike({"exec", "--no-session", "hi"}, env, dir.Path());
+        pike::test::RunPike({"-p", "--no-session", "hi"}, env, dir.Path());
     CHECK(missing_key.exit_code != 0);
     CHECK(missing_key.stderr_text.find("OPENAI_API_KEY") != std::string::npos);
   }
 
   {
-    const auto no_providers = pike::test::RunPike(
-        {"exec", "--no-session", "hi"}, base_env, dir.Path());
+    const auto no_providers =
+        pike::test::RunPike({"-p", "--no-session", "hi"}, base_env, dir.Path());
     CHECK(no_providers.exit_code != 0);
     CHECK(no_providers.stderr_text.find("pike provider add") !=
           std::string::npos);
   }
 
-  // Headless `pike exec` against a loopback gateway serving an opaque model
+  // Headless `pike -p` against a loopback gateway serving an opaque model
   // (unknown context_window): cold probe runs, assistant replies, and stderr
   // surfaces the actionable compaction context_window warning.
   pike::EventLoop loop;
@@ -349,9 +350,8 @@ TEST_CASE(
       "\"base_url\":\"" +
           server.BaseUrl() + "/v1\"}}}"));
 
-  const auto exec_res =
-      RunPikeOnLoop(loop, {"exec", "--no-session", "--no-mcp", "say hi"},
-                    base_env, dir.Path());
+  const auto exec_res = RunPikeOnLoop(
+      loop, {"-p", "--no-session", "--no-mcp", "say hi"}, base_env, dir.Path());
   CHECK(exec_res.exit_code == 0);
   CHECK(exec_res.stdout_text.find("exec-ok") != std::string::npos);
   CHECK(exec_res.stderr_text.find("context_window") != std::string::npos);
@@ -359,8 +359,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Cold pike exec probes /models before selecting bare CLI --model, "
-    "config.json default_model, and enabled_models") {
+    "Cold pike -p probes /models before selecting bare CLI --model, "
+    "config.json default_model, enabled_models, and --provider/--api-key") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
   const std::string cfg_dir = dir.Path() + "/config";
@@ -375,10 +375,24 @@ TEST_CASE(
   };
 
   std::string last_post_body;
+  std::string last_auth_header;
   int models_hits = 0;
   pike::EventLoop loop;
   pike::testing::LoopbackHttpServer server{
       loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        {
+          std::string req_lower{req};
+          std::transform(req_lower.begin(), req_lower.end(), req_lower.begin(),
+                         [](unsigned char c) {
+                           return static_cast<char>(std::tolower(c));
+                         });
+          if (const auto pos = req_lower.find("authorization: ");
+              pos != std::string::npos) {
+            const auto end = req.find("\r\n", pos);
+            last_auth_header =
+                std::string{req.substr(pos + 15, end - (pos + 15))};
+          }
+        }
         if (req.starts_with("GET ")) {
           ++models_hits;
           return pike::testing::HttpResponseScript{
@@ -409,7 +423,8 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  // 1. Cold start (no cache) with bare discovered model via CLI --model.
+  // 1. Cold start (no cache) with bare discovered model via CLI --model +
+  //    --provider + --api-key.
   REQUIRE(WriteText(
       cfg_dir + "/config.json",
       "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
@@ -419,12 +434,14 @@ TEST_CASE(
 
   const auto cli_bare = RunPikeOnLoop(
       loop,
-      {"exec", "--no-session", "--no-mcp", "--model", "bare-cli-model", "hi"},
+      {"-p", "--no-session", "--no-mcp", "--provider", "local_gw", "--api-key",
+       "sk-cli-override-key", "--model", "bare-cli-model", "hi"},
       base_env, dir.Path());
   CHECK(cli_bare.exit_code == 0);
   CHECK(cli_bare.stdout_text.find("cold-ok") != std::string::npos);
   CHECK(models_hits == 1);
   CHECK(last_post_body.find("\"bare-cli-model\"") != std::string::npos);
+  CHECK(last_auth_header == "Bearer sk-cli-override-key");
 
   // 2. Cold start (no cache) with bare discovered model via config.json
   //    default_model.
@@ -437,7 +454,7 @@ TEST_CASE(
   last_post_body.clear();
 
   const auto cfg_default = RunPikeOnLoop(
-      loop, {"exec", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
+      loop, {"-p", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
   CHECK(cfg_default.exit_code == 0);
   CHECK(cfg_default.stdout_text.find("cold-ok") != std::string::npos);
   CHECK(models_hits == 2);
@@ -453,7 +470,7 @@ TEST_CASE(
   last_post_body.clear();
 
   const auto cfg_scoped = RunPikeOnLoop(
-      loop, {"exec", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
+      loop, {"-p", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
   CHECK(cfg_scoped.exit_code == 0);
   CHECK(cfg_scoped.stdout_text.find("cold-ok") != std::string::npos);
   CHECK(models_hits == 3);

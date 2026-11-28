@@ -145,7 +145,7 @@ int RunListModels(const ListModelsOptions& options, std::string* out,
 
   if (models.empty()) {
     EmitOut(out,
-            "No cached or declared models available. Run 'pike models "
+            "No cached or declared models available. Run 'pike --list-models "
             "--refresh' online or declare models in config.json.\n");
     if (options.all) {
       PrintInactiveProviders(discovered->provider_statuses, dim_ansi, out);

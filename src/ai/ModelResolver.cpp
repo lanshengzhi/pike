@@ -445,7 +445,8 @@ CliModelResolution ResolveCliModel(
   }
 
   out.error = std::format(
-      "Model \"{}\" not found. Use 'pike models' to see available models.",
+      "Model \"{}\" not found. Use 'pike --list-models' to see available "
+      "models.",
       trimmed);
   return out;
 }

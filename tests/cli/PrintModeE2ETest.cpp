@@ -26,10 +26,9 @@ std::string HelloFixturePath() {
 
 }  // namespace
 
-TEST_CASE(
-    "Print mode E2E: PIKE_PROVIDER=mock pike exec writes the final reply") {
+TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike -p writes the final reply") {
   const RunResult result =
-      RunPike({"exec", "say hello"},
+      RunPike({"-p", "say hello"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
 
   CHECK(result.exit_code == 0);
@@ -41,7 +40,7 @@ TEST_CASE(
     "Print mode E2E: scripted structured error fails non-zero with a "
     "diagnostic trace") {
   const RunResult result = RunPike(
-      {"exec", "trigger failure"},
+      {"-p", "trigger failure"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit",
        "PIKE_RECOVERY_MAX_RETRIES=0"});
 
@@ -53,7 +52,7 @@ TEST_CASE(
 
 TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
   const RunResult result = RunPike(
-      {"exec", "hi"}, {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"});
+      {"-p", "hi"}, {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"});
   CHECK(result.exit_code == 2);
   CHECK(result.stdout_text.empty());
   CHECK(result.stderr_text.starts_with(
@@ -64,7 +63,7 @@ TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
 TEST_CASE(
     "Print mode E2E: terminal error after partial text keeps stdout clean") {
   const RunResult result =
-      RunPike({"exec", "partial failure"},
+      RunPike({"-p", "partial failure"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
                "PIKE_MOCK_ERROR=UpstreamServerError:mock upstream 500"});
 
@@ -77,14 +76,14 @@ TEST_CASE(
 
 TEST_CASE("Print mode E2E: provider selection is explicit") {
   SUBCASE("unsupported provider is rejected") {
-    const RunResult result = RunPike({"exec", "hi"}, {"PIKE_PROVIDER=bogus"});
+    const RunResult result = RunPike({"-p", "hi"}, {"PIKE_PROVIDER=bogus"});
     CHECK(result.exit_code != 0);
     CHECK(result.stderr_text.find("bogus") != std::string::npos);
     CHECK(result.stderr_text.find("PIKE_PROVIDER") != std::string::npos);
   }
 
   SUBCASE("explicit exec without a prompt is a usage error") {
-    const RunResult result = RunPike({"exec"}, {"PIKE_PROVIDER=mock"});
+    const RunResult result = RunPike({"-p"}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
@@ -100,7 +99,7 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
   }
 
   SUBCASE("mock provider without a fixture streams the canned greeting") {
-    const RunResult result = RunPike({"exec", "hi"}, {"PIKE_PROVIDER=mock"});
+    const RunResult result = RunPike({"-p", "hi"}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 0);
     CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
   }
@@ -272,7 +271,7 @@ TEST_CASE(
             MakeTurnSse("Note fixed.", {}, "stop"));
 
   const RunResult result =
-      RunPike({"exec", "please fix note.txt"},
+      RunPike({"-p", "please fix note.txt"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
               workspace.Path());
@@ -407,7 +406,7 @@ TEST_CASE(
     RunStreamOptions options;
     options.stdin_tty = true;
     const RunResult result =
-        RunPikeWithStreams({"exec", "say hello"}, env, options);
+        RunPikeWithStreams({"-p", "say hello"}, env, options);
     CHECK(result.exit_code == 0);
     CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
     CHECK(result.stderr_text.empty());
@@ -456,7 +455,7 @@ TEST_CASE(
   SUBCASE("explicit exec without input is a usage error on a TTY stdin") {
     RunStreamOptions options;
     options.stdin_tty = true;
-    const RunResult result = RunPikeWithStreams({"exec"}, env, options);
+    const RunResult result = RunPikeWithStreams({"-p"}, env, options);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
@@ -474,21 +473,21 @@ TEST_CASE(
       "--help\n";
 
   SUBCASE("whitespace-only positional with empty stdin") {
-    const RunResult result = RunPike({"exec", " \n\t "}, env);
+    const RunResult result = RunPike({"-p", " \n\t "}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == expected_error);
   }
 
   SUBCASE("empty positional with whitespace-only stdin") {
-    const RunResult result = RunPike({"exec", ""}, env, {}, " \n\t ");
+    const RunResult result = RunPike({"-p", ""}, env, {}, " \n\t ");
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == expected_error);
   }
 
   SUBCASE("whitespace-only positional and whitespace-only stdin") {
-    const RunResult result = RunPike({"exec", " \t"}, env, {}, "\n\t ");
+    const RunResult result = RunPike({"-p", " \t"}, env, {}, "\n\t ");
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == expected_error);
@@ -499,7 +498,7 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string empty_file = dir.Path() + "/empty.txt";
     WriteFile(empty_file, "");
-    const RunResult result = RunPike({"exec", "@" + empty_file}, env);
+    const RunResult result = RunPike({"-p", "@" + empty_file}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == expected_error);
@@ -545,7 +544,7 @@ TEST_CASE(
             MakeTurnSse("second answer", {}, "stop"));
 
   const RunResult result = RunPike(
-      {"exec", "@one.txt", "@two.txt", "first prompt", "--", "second prompt"},
+      {"-p", "@one.txt", "@two.txt", "first prompt", "--", "second prompt"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
        "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
       workspace.Path(), "piped context line\n");
@@ -590,7 +589,7 @@ TEST_CASE(
             MakeTurnSse("second answer", {}, "stop"));
 
   const RunResult result =
-      RunPike({"exec", "first prompt", "second prompt"},
+      RunPike({"-p", "first prompt", "second prompt"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
               {}, "");
@@ -623,7 +622,7 @@ TEST_CASE(
             MakeTurnSse("partial answer", {}, "length"));
 
   const RunResult result =
-      RunPike({"exec", "truncate the answer"},
+      RunPike({"-p", "truncate the answer"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
               workspace.Path());
 
@@ -635,9 +634,8 @@ TEST_CASE(
 }
 
 TEST_CASE("Print mode E2E: @file read failures are usage errors on stderr") {
-  const RunResult result =
-      RunPike({"exec", "@/nonexistent/pike-e2e-file", "explain"},
-              {"PIKE_PROVIDER=mock"});
+  const RunResult result = RunPike(
+      {"-p", "@/nonexistent/pike-e2e-file", "explain"}, {"PIKE_PROVIDER=mock"});
 
   CHECK(result.exit_code == 2);
   CHECK(result.stdout_text.empty());
@@ -650,7 +648,7 @@ TEST_CASE(
   // A run that ends aborted exits non-zero, and the stderr line is the
   // outcome detail rather than an Error[..] failure report (ADR-0003).
   const RunResult result = RunPike(
-      {"exec", "abort this"},
+      {"-p", "abort this"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=Cancelled:mock stream aborted",
        "PIKE_RECOVERY_MAX_RETRIES=0"});
 
@@ -660,7 +658,7 @@ TEST_CASE(
 
   // A real provider failure keeps the structured failure report.
   const RunResult failed = RunPike(
-      {"exec", "fail this"},
+      {"-p", "fail this"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit",
        "PIKE_RECOVERY_MAX_RETRIES=0"});
   CHECK(failed.exit_code == 1);
@@ -677,10 +675,9 @@ TEST_CASE(
       "--help\n";
 
   SUBCASE("conflicting --fork and --session wins over an unreadable @file") {
-    const RunResult result =
-        RunPike({"exec", "--fork", "s-a", "--session", "s-b",
-                 "@/nonexistent/pike-priority", "prompt"},
-                env);
+    const RunResult result = RunPike({"-p", "--fork", "s-a", "--session", "s-b",
+                                      "@/nonexistent/pike-priority", "prompt"},
+                                     env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
@@ -689,7 +686,7 @@ TEST_CASE(
 
   SUBCASE("--resume in non-TTY exec mode fails before reading @files") {
     const RunResult result = RunPike(
-        {"exec", "--resume", "@/nonexistent/pike-priority", "prompt"}, env);
+        {"-p", "--resume", "@/nonexistent/pike-priority", "prompt"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(
@@ -698,7 +695,7 @@ TEST_CASE(
   }
 
   SUBCASE("missing input is reported before opening the target session") {
-    const RunResult result = RunPike({"exec", "--session", "s-missing"}, env);
+    const RunResult result = RunPike({"-p", "--session", "s-missing"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == no_prompt);
@@ -707,7 +704,7 @@ TEST_CASE(
 
   SUBCASE("whitespace-only input is reported before opening the session") {
     const RunResult result =
-        RunPike({"exec", "--session", "s-missing", " \n\t "}, env);
+        RunPike({"-p", "--session", "s-missing", " \n\t "}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == no_prompt);
@@ -715,7 +712,7 @@ TEST_CASE(
   }
 
   SUBCASE("an unreadable @file is reported before opening the session") {
-    const RunResult result = RunPike({"exec", "--session", "s-missing",
+    const RunResult result = RunPike({"-p", "--session", "s-missing",
                                       "@/nonexistent/pike-priority", "prompt"},
                                      env);
     CHECK(result.exit_code == 2);
@@ -726,21 +723,20 @@ TEST_CASE(
     CHECK(result.stderr_text.find("pike-priority") != std::string::npos);
   }
 
-  SUBCASE("implicit non-TTY --session without a prompt asks for 'pike exec'") {
+  SUBCASE("implicit non-TTY --session without a prompt asks for '-p'") {
     const RunResult result = RunPike({"--session", "s-missing", " \n\t "}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text.find("requires 'pike exec' or a prompt") !=
+    CHECK(result.stderr_text.find("requires '-p' or a prompt") !=
           std::string::npos);
   }
 
-  SUBCASE(
-      "a prompt selects auto exec so --session need not repeat 'pike exec'") {
+  SUBCASE("a prompt selects auto print so --session need not repeat '-p'") {
     const RunResult result = RunPike({"--session", "s-missing", "hello"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text.find("Error[NotFound]") != std::string::npos);
-    CHECK(result.stderr_text.find("requires 'pike exec'") == std::string::npos);
+    CHECK(result.stderr_text.find("requires '-p'") == std::string::npos);
   }
 }
 
@@ -776,7 +772,7 @@ TEST_CASE(
             MakeTurnSse("MCP replied.", {}, "stop"));
 
   const RunResult result =
-      RunPike({"exec", "use the mcp tool"},
+      RunPike({"-p", "use the mcp tool"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
                "PIKE_MCP_CONFIG=" + config_path},
@@ -839,10 +835,9 @@ TEST_CASE(
       config_path,
       R"({"mcp_servers":{"broken":{"command":"/nonexistent/pike-mcp-server"}}})");
 
-  const RunResult result =
-      RunPike({"exec", "hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + config_path},
-              workspace.Path());
+  const RunResult result = RunPike(
+      {"-p", "hello"}, {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + config_path},
+      workspace.Path());
 
   CHECK(result.exit_code == 2);
   CHECK(result.stdout_text.empty());
@@ -938,7 +933,7 @@ TEST_CASE(
             MakeTurnSse("HTTP MCP replied.", {}, "stop"));
 
   const RunResult result =
-      RunPike({"exec", "use the http mcp tool"},
+      RunPike({"-p", "use the http mcp tool"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
                "PIKE_MCP_CONFIG=" + config_path},
@@ -1007,7 +1002,7 @@ TEST_CASE(
             MakeTurnSse("Refreshed and called.", {}, "stop"));
 
   const RunResult result =
-      RunPike({"exec", "use the refreshed http mcp tool"},
+      RunPike({"-p", "use the refreshed http mcp tool"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
                "PIKE_MCP_CONFIG=" + config_path,
@@ -1062,7 +1057,7 @@ TEST_CASE(
   //    skill, and project prompt template are gated off.
   {
     const RunResult res = RunPike(
-        {"exec", "/hello world"},
+        {"-p", "/hello world"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "PIKE_MOCK_CAPTURE_DIR=" + capture_untrusted,
          "PIKE_CONFIG_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
@@ -1085,7 +1080,7 @@ TEST_CASE(
   //    project prompt template expansion.
   {
     const RunResult res = RunPike(
-        {"exec", "-a", "/hello world"},
+        {"-p", "-a", "/hello world"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "PIKE_MOCK_CAPTURE_DIR=" + capture_trusted,
          "PIKE_CONFIG_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
@@ -1108,7 +1103,7 @@ TEST_CASE(
   WriteFile(extra_tmpl, "EXTRA_TMPL:$1");
   {
     const RunResult res = RunPike(
-        {"exec", "-a", "-nc", "-ns", "-np", "--system-prompt",
+        {"-p", "-a", "-nc", "-ns", "-np", "--system-prompt",
          "CUSTOM_SYS_MARKER", "--append-system-prompt", "CLI_APPEND_1",
          "--append-system-prompt", "CLI_APPEND_2", "--prompt-template",
          extra_tmpl, "/extra value"},
@@ -1154,7 +1149,7 @@ TEST_CASE(
             MakeTurnSse("Env checked.", {}, "stop"));
 
   const RunResult res =
-      RunPike({"exec", "--no-mcp", "--tools", "+grep,-write", "check env"},
+      RunPike({"-p", "--no-mcp", "--tools", "+grep,-write", "check env"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
               workspace.Path());
@@ -1175,15 +1170,98 @@ TEST_CASE(
             "pike|true") != std::string::npos);
 }
 
-TEST_CASE("Print mode E2E: 'pike exec --json' emits NDJSON ReadModelEvents") {
-  const RunResult res =
-      RunPike({"exec", "--no-session", "--json", "say hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
-  CHECK(res.exit_code == 0);
-  CHECK(res.stderr_text.empty());
-  CHECK(res.stdout_text.find("\"type\":\"read_model_base\"") !=
-        std::string::npos);
-  CHECK(res.stdout_text.find("\"patch_kind\":\"run_finished\"") !=
-        std::string::npos);
-  CHECK(res.stdout_text.find("Hello, world") != std::string::npos);
+TEST_CASE(
+    "Print mode E2E: 'pike --mode json' emits session header and JSONL agent "
+    "events") {
+  auto parse_lines = [](const std::string& text) {
+    std::vector<glz::generic> docs;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+      const std::size_t nl = text.find('\n', pos);
+      const std::string line = nl == std::string::npos
+                                   ? text.substr(pos)
+                                   : text.substr(pos, nl - pos);
+      pos = nl == std::string::npos ? text.size() : nl + 1;
+      if (line.empty()) {
+        continue;
+      }
+      glz::generic doc{};
+      INFO("line=" << line);
+      REQUIRE(!glz::read_json(doc, line));
+      docs.push_back(std::move(doc));
+    }
+    return docs;
+  };
+
+  SUBCASE(
+      "--no-session omits session header and emits full agent event stream") {
+    const RunResult res =
+        RunPike({"--no-session", "--mode", "json", "say hello"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
+    CHECK(res.exit_code == 0);
+    CHECK(res.stderr_text.empty());
+    const auto docs = parse_lines(res.stdout_text);
+    REQUIRE(docs.size() >= 6);
+    CHECK(docs[0]["type"].get_string() != "session");
+
+    bool saw_agent_start = false;
+    bool saw_turn_start = false;
+    bool saw_pending_start = false;
+    bool saw_entry_appended = false;
+    std::string accumulated_delta;
+    bool saw_turn_end = false;
+    bool saw_agent_end = false;
+    bool saw_agent_settled = false;
+    for (const glz::generic& doc : docs) {
+      const std::string& type = doc["type"].get_string();
+      if (type == "agent_start") {
+        saw_agent_start = true;
+      } else if (type == "turn_start") {
+        saw_turn_start = true;
+      } else if (type == "entry_appended") {
+        saw_entry_appended = true;
+      } else if (type == "message_start") {
+        const auto& msg = doc["message"].get_object();
+        if (msg.at("role").get_string() == "assistant" &&
+            msg.at("stopReason").get_string() == "pending") {
+          saw_pending_start = true;
+        }
+      } else if (type == "message_update") {
+        const auto& obj = doc.get_object();
+        const auto it = obj.find("assistantMessageEvent");
+        if (it != obj.end() && it->second.is_object() &&
+            it->second["type"].get_string() == "text_delta") {
+          accumulated_delta += it->second["delta"].get_string();
+        }
+      } else if (type == "turn_end") {
+        saw_turn_end = true;
+      } else if (type == "agent_end") {
+        saw_agent_end = true;
+      } else if (type == "agent_settled") {
+        saw_agent_settled = true;
+      }
+    }
+    CHECK(saw_agent_start);
+    CHECK(saw_turn_start);
+    CHECK(saw_pending_start);
+    CHECK(saw_entry_appended);
+    CHECK(accumulated_delta.find("Hello, world") != std::string::npos);
+    CHECK(saw_turn_end);
+    CHECK(saw_agent_end);
+    CHECK(saw_agent_settled);
+  }
+
+  SUBCASE("persisted session emits v3 session header as line 1") {
+    const RunResult res =
+        RunPike({"--mode", "json", "say hello"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
+    CHECK(res.exit_code == 0);
+    CHECK(res.stderr_text.empty());
+    const auto docs = parse_lines(res.stdout_text);
+    REQUIRE(docs.size() >= 7);
+    CHECK(docs[0]["type"].get_string() == "session");
+    CHECK(docs[0]["version"].get_number() == 3.0);
+    CHECK_FALSE(docs[0]["id"].get_string().empty());
+    CHECK_FALSE(docs[0]["cwd"].get_string().empty());
+  }
 }

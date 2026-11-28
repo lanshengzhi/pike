@@ -163,7 +163,8 @@ class SessionTransport {
 };
 
 // In-process client channel between interactive/headless frontends
-// (`pike_tui`, `pike exec`) and `FrontendRuntime` (ADR-0001, ADR-0002).
+// (`pike_tui`, `-p`, `--mode json`, `--mode rpc`) and `FrontendRuntime`
+// (ADR-0001, ADR-0002).
 class SessionChannel {
  public:
   using EventCallback =

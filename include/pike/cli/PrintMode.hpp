@@ -25,9 +25,9 @@ struct BuiltPrompts {
 
 struct PrintOptions {
   // Output format: `kText` (default, final assistant text only) or `kJson`
-  // (`--json`, compact NDJSON ReadModelEvent stream).
+  // (`--mode json`, JSONL session header and agent event stream).
   PrintOutputMode output_mode{PrintOutputMode::kText};
-  // Ordered prompts for one exec invocation.
+  // Ordered prompts for one print invocation.
   std::vector<std::string> prompts{};
   // Image attachments from `@image` arguments attached to `prompts[0]`.
   std::vector<pike::ai::ImageBlock> initial_images{};
@@ -47,9 +47,9 @@ struct PrintOptions {
 [[nodiscard]] Result<std::vector<std::string>> BuildPrintPrompts(
     std::span<const std::string> positionals, std::string_view stdin_content);
 
-// Headless `pike exec` runner (text and `--json` output): runs prompts in order
-// over an in-process `SessionChannel` and projects output strictly from the
-// ReadModel stream. Returns 0 on completion; non-zero on failure, abort, or
+// Headless `-p` / `--mode text|json` runner: runs prompts in order over an
+// in-process `SessionChannel` and projects output strictly from the ReadModel
+// stream. Returns 0 on completion; non-zero on failure, abort, or
 // length-truncated answer.
 int RunPrintMode(const PrintOptions& options);
 

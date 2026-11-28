@@ -282,9 +282,10 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.active_cursor = value.record_id;
           AppendRecord(next, value.record_id, value.parent_id, value.record,
                        value.timestamp);
-        } else if constexpr (std::is_same_v<T, UserBashOutputDelta>) {
-          // Transient output chunk streamed to live observers; no durable
-          // state change in ReadModelBase.
+        } else if constexpr (std::is_same_v<T, UserBashOutputDelta> ||
+                             std::is_same_v<T, UserBashFinished>) {
+          // Transient output/completion signal streamed to live observers;
+          // durable history updates arrive via RecordAppended.
         } else if constexpr (std::is_same_v<T, BranchSwitched>) {
           next.active_cursor = value.active_cursor;
           next.lineage = value.lineage;

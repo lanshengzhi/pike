@@ -466,6 +466,9 @@ struct FrontendRuntime::Impl {
   std::string workspace_root{};
   std::string config_dir{};
   std::string provider{};
+  std::string provider_override{};
+  std::string api_key_override{};
+  std::string api_key_override_target{};
   detail::ModelControls models{};
   std::vector<std::string> cli_model_scope_patterns{};
   std::vector<std::string> startup_diagnostics{};
@@ -527,9 +530,97 @@ struct FrontendRuntime::Impl {
     }
   }
 
-  pike::Status InitProviderAdapter(const pike::config::Settings& merged) {
+  static void ApplyApiKeyToRouterConfig(
+      pike::ai::ModelRouter::Config& router_cfg, const std::string& target,
+      const std::string& api_key) {
+    if (target.empty() || api_key.empty()) {
+      return;
+    }
+    auto it = router_cfg.providers.find(target);
+    if (it == router_cfg.providers.end()) {
+      if (const auto* preset = pike::ai::FindProviderPreset(target);
+          preset != nullptr) {
+        pike::ai::ProviderRouteConfig route{};
+        route.protocol = preset->protocol;
+        route.base_url = std::string{preset->default_base_url};
+        route.api_key = api_key;
+        router_cfg.providers.emplace(target, std::move(route));
+      }
+      return;
+    }
+    it->second.api_key = api_key;
+  }
+
+  static std::string ExtractKnownProviderPrefix(
+      const pike::ai::ModelRouter::Config& router_cfg,
+      std::string_view pattern) {
+    while (!pattern.empty() &&
+           std::isspace(static_cast<unsigned char>(pattern.front())) != 0) {
+      pattern.remove_prefix(1);
+    }
+    if (const std::size_t slash = pattern.find('/');
+        slash != std::string_view::npos && slash > 0) {
+      const std::string candidate{pattern.substr(0, slash)};
+      if (pike::ai::FindProviderPreset(candidate) != nullptr ||
+          router_cfg.providers.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return {};
+  }
+
+  static pike::Result<std::string> ResolveApiKeyOverrideTarget(
+      const pike::ai::ModelRouter::Config& router_cfg,
+      const std::string& effective_provider, std::string_view model_pattern,
+      const std::vector<std::string>& model_scope_patterns) {
+    if (!effective_provider.empty()) {
+      return effective_provider;
+    }
+    if (std::string from_model =
+            ExtractKnownProviderPrefix(router_cfg, model_pattern);
+        !from_model.empty()) {
+      return from_model;
+    }
+    for (const std::string& raw : model_scope_patterns) {
+      std::size_t start = 0;
+      while (start <= raw.size()) {
+        const std::size_t comma = raw.find(',', start);
+        const std::string_view item =
+            comma == std::string::npos
+                ? std::string_view{raw}.substr(start)
+                : std::string_view{raw}.substr(start, comma - start);
+        if (std::string from_scope =
+                ExtractKnownProviderPrefix(router_cfg, item);
+            !from_scope.empty()) {
+          return from_scope;
+        }
+        if (comma == std::string::npos) {
+          break;
+        }
+        start = comma + 1;
+      }
+    }
+    if (!router_cfg.default_provider.empty()) {
+      return router_cfg.default_provider;
+    }
+    if (router_cfg.providers.size() == 1) {
+      return router_cfg.providers.begin()->first;
+    }
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "--api-key could not determine target provider; specify --provider "
+        "<name> or qualify --model/--models as <provider>/<model>");
+  }
+
+  pike::Status InitProviderAdapter(const pike::config::Settings& merged,
+                                   const Options& options) {
     const char* provider_env = std::getenv("PIKE_PROVIDER");
-    if (provider_env != nullptr && std::string_view{provider_env} == "mock") {
+    const std::string effective_provider =
+        !options.provider_override.empty()
+            ? options.provider_override
+            : (provider_env != nullptr ? std::string{provider_env}
+                                       : std::string{});
+    if (effective_provider == "mock") {
       PIKE_ASSIGN_OR_RETURN(pike::ai::MockScript script,
                             pike::ai::MockScriptFromEnv());
       adapter = std::make_unique<pike::ai::MockAdapter>(std::move(script));
@@ -566,20 +657,32 @@ struct FrontendRuntime::Impl {
     pike::ai::ModelRouter::Config router_cfg =
         BuildRouterConfig(merged, std::move(stored_keys), cache_path,
                           catalog_cache_ttl, startup_diagnostics);
-    if (provider_env != nullptr && *provider_env != '\0') {
-      const std::string_view penv{provider_env};
+    if (!effective_provider.empty()) {
+      const std::string_view penv{effective_provider};
       if (pike::ai::FindProviderPreset(penv) == nullptr &&
-          !router_cfg.providers.contains(std::string{penv})) {
+          !router_cfg.providers.contains(effective_provider)) {
+        const std::string_view source =
+            !options.provider_override.empty() ? "--provider" : "PIKE_PROVIDER";
         return pike::Fail(
             pike::ErrorCode::kInvalidArgument,
-            "Unknown PIKE_PROVIDER '" + std::string{penv} +
+            "Unknown " + std::string{source} + " '" + effective_provider +
                 "': expected mock, anthropic, openai, gemini, openrouter, or "
                 "a provider configured in config.json");
       }
-      router_cfg.default_provider = std::string{penv};
+      router_cfg.default_provider = effective_provider;
       if (!merged.default_model.has_value() || merged.default_model->empty()) {
         router_cfg.default_model.clear();
       }
+    }
+
+    if (!options.api_key_override.empty()) {
+      PIKE_ASSIGN_OR_RETURN(
+          api_key_override_target,
+          ResolveApiKeyOverrideTarget(router_cfg, effective_provider,
+                                      options.model_pattern,
+                                      options.model_scope_patterns));
+      ApplyApiKeyToRouterConfig(router_cfg, api_key_override_target,
+                                options.api_key_override);
     }
 
     bool used_config_proxy = false;
@@ -629,10 +732,15 @@ struct FrontendRuntime::Impl {
     if (options.model_pattern.empty()) {
       return pike::Ok();
     }
+    const std::string effective_pattern =
+        (!options.provider_override.empty() &&
+         options.model_pattern.find('/') == std::string::npos)
+            ? (options.provider_override + "/" + options.model_pattern)
+            : options.model_pattern;
     const auto& available = models.AvailableModels();
     if (!available.empty()) {
       const pike::ai::CliModelResolution res = pike::ai::ResolveCliModel(
-          options.model_pattern, available, options.thinking_level);
+          effective_pattern, available, options.thinking_level);
       if (!res.warning.empty()) {
         startup_diagnostics.push_back(res.warning);
       }
@@ -653,8 +761,8 @@ struct FrontendRuntime::Impl {
         return pike::Ok();
       }
       if (!using_mock_adapter &&
-          options.model_pattern.find('/') != std::string::npos) {
-        std::string base_model = options.model_pattern;
+          effective_pattern.find('/') != std::string::npos) {
+        std::string base_model = effective_pattern;
         std::optional<pike::ai::ThinkingLevel> suffix_lvl;
         if (const std::size_t colon = base_model.rfind(':');
             colon != std::string::npos) {
@@ -1004,6 +1112,10 @@ struct FrontendRuntime::Impl {
         return from_cli;
       }
     }
+    if (!options.provider_override.empty() &&
+        options.provider_override != "mock") {
+      return options.provider_override;
+    }
     if (const char* penv = std::getenv("PIKE_PROVIDER");
         penv != nullptr && *penv != '\0' && std::string_view{penv} != "mock") {
       return std::string{penv};
@@ -1207,8 +1319,11 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   // Resolve data_dir and state_dir BEFORE InitProviderAdapter so
   // ProviderCredentialStore and ModelCatalog disk cache load synchronously in
   // 0ms during startup (ADR-0008).
+  impl->provider_override = options.provider_override;
+  impl->api_key_override = options.api_key_override;
   impl->ResolveDataAndStateDirs();
-  PIKE_TRY(impl->InitProviderAdapter(initial_resources.settings.merged));
+  PIKE_TRY(
+      impl->InitProviderAdapter(initial_resources.settings.merged, options));
 
   if (!max_retries.has_value()) {
     impl->session_config.recovery.max_retries =
@@ -1669,14 +1784,27 @@ pike::Status FrontendRuntime::ReloadProviders() {
   pike::ai::ModelRouter::Config router_cfg = BuildRouterConfig(
       reloaded.settings.merged, std::move(stored_keys), cache_path,
       impl_->catalog_cache_ttl, impl_->startup_diagnostics);
-  if (const char* provider_env = std::getenv("PIKE_PROVIDER");
-      provider_env != nullptr && *provider_env != '\0' &&
-      std::string_view{provider_env} != "mock") {
+  if (!impl_->provider_override.empty() && impl_->provider_override != "mock") {
+    router_cfg.default_provider = impl_->provider_override;
+    if (!reloaded.settings.merged.default_model.has_value() ||
+        reloaded.settings.merged.default_model->empty()) {
+      router_cfg.default_model.clear();
+    }
+  } else if (const char* provider_env = std::getenv("PIKE_PROVIDER");
+             provider_env != nullptr && *provider_env != '\0' &&
+             std::string_view{provider_env} != "mock") {
     router_cfg.default_provider = std::string{provider_env};
     if (!reloaded.settings.merged.default_model.has_value() ||
         reloaded.settings.merged.default_model->empty()) {
       router_cfg.default_model.clear();
     }
+  }
+  if (!impl_->api_key_override.empty()) {
+    const std::string& target = !impl_->api_key_override_target.empty()
+                                    ? impl_->api_key_override_target
+                                    : router_cfg.default_provider;
+    Impl::ApplyApiKeyToRouterConfig(router_cfg, target,
+                                    impl_->api_key_override);
   }
 
   pike::ai::ModelRouter& router = impl_->router_adapter->Router();

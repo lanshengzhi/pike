@@ -8,7 +8,8 @@
 
 namespace pike::frontend {
 
-// Compact single-line NDJSON codec for `ReadModelEvent` (`pike exec --json`).
+// Compact single-line NDJSON codec for `ReadModelEvent` (`--mode json` and
+// `--mode rpc`).
 
 [[nodiscard]] std::string SerializeReadModelEventJson(
     const pike::session::ReadModelEvent& event);

@@ -58,6 +58,10 @@ class FrontendRuntime {
     pike::session::SessionOpenSpec session{};
     pike::config::ResourceLoaderOptions resources{};
     ToolFlags tools{};
+    // `--provider <name>` explicit provider override (and model search scope).
+    std::string provider_override{};
+    // `--api-key <key>` in-memory runtime API key override (never persisted).
+    std::string api_key_override{};
     // `--model <pattern>[:<thinking>]`.
     std::string model_pattern{};
     // `--models <patterns>` (comma-separated patterns, repeatable).
@@ -72,12 +76,13 @@ class FrontendRuntime {
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};
-    // When true (`pike exec`), runs catalog readiness before opening the
-    // session: 0ms warm cache (with async background ETag refresh if stale),
-    // bounded cold `/models` probe when uncached and online, zero network I/O
-    // under `--offline`, and clean error when zero providers are ready.
+    // When true (headless print/RPC mode), runs catalog readiness before
+    // opening the session: 0ms warm cache (with async background ETag refresh
+    // if stale), bounded cold `/models` probe when uncached and online, zero
+    // network I/O under `--offline`, and clean error when zero providers are
+    // ready.
     bool prepare_exec_catalog{false};
-    // Timeout for a cold `/models` probe in `pike exec`.
+    // Timeout for a cold `/models` probe in headless print/RPC mode.
     std::chrono::milliseconds exec_cold_probe_timeout{
         std::chrono::milliseconds{1500}};
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
@@ -177,7 +182,7 @@ class FrontendRuntime {
   // `ProviderAdapter&` references held by the active session.
   [[nodiscard]] pike::Status ReloadProviders();
 
-  // Executes headless `pike exec` catalog readiness for the active provider:
+  // Executes headless print/RPC catalog readiness for the active provider:
   // warm cache starts in 0ms (launching non-blocking ETag refresh if stale and
   // online), uncached online provider runs one bounded cold `/models` probe,
   // offline mode performs zero network I/O, and zero ready providers returns

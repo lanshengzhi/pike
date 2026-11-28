@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
@@ -131,5 +132,21 @@ struct ResolvedSessionPath {
 [[nodiscard]] Result<std::string> ImportSessionFromJsonl(
     std::string_view input_path, std::string_view cwd = {},
     std::string_view session_dir = {});
+
+// Encodes a version-3 session header JSON object (without trailing newline).
+[[nodiscard]] std::string EncodeSessionHeaderJson(
+    std::string_view session_id, std::string_view timestamp,
+    std::string_view cwd, std::string_view parent_session = {});
+
+// Encodes one session entry JSON object (without trailing newline).
+[[nodiscard]] std::string EncodeSessionEntryJson(
+    std::string_view id, std::string_view parent_id, std::string_view timestamp,
+    const ConversationRecord& record);
+
+// Encodes a message-bearing ConversationRecord (`system`, `user`, `assistant`,
+// `toolResult`, `bashExecution`) as its wire message JSON object, or nullopt
+// for non-message bookkeeping records.
+[[nodiscard]] std::optional<std::string> EncodeSessionMessageJson(
+    const ConversationRecord& record, std::int64_t fallback_ts_ms = 0);
 
 }  // namespace pike::session

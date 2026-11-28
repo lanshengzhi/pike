@@ -292,7 +292,7 @@ TEST_CASE(
   CHECK(process->WaitForCount("shell-output", 2, 5000));
   CHECK(process->output().find("shell> ") == std::string::npos);
 
-  CHECK(process->Write("/exit\r"));
+  CHECK(process->Write("/quit\r"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }
@@ -407,7 +407,7 @@ TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
   std::vector<std::string> base_env = TuiEnv(config);
   base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
 
-  const RunResult printed = RunPike({"exec", "remember this"}, base_env);
+  const RunResult printed = RunPike({"-p", "remember this"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
   const auto listed = pike::session::ListPersistedSessions(session_dir);
@@ -436,7 +436,7 @@ TEST_CASE("TUI E2E: -r / --resume opens the interactive session picker") {
   std::vector<std::string> base_env = TuiEnv(config);
   base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
 
-  const RunResult printed = RunPike({"exec", "picker target"}, base_env);
+  const RunResult printed = RunPike({"-p", "picker target"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
   auto process = PtyProcess::Spawn({"-r"}, base_env);
@@ -807,10 +807,10 @@ TEST_CASE("TUI E2E: /resume Tab toggles all directories and Ctrl+D deletes") {
   TempDir dir_b{"/tmp/pike-tui-dirb-XXXXXX"};
 
   const RunResult r1 =
-      RunPike({"exec", "alpha-session-msg"}, TuiEnv(config, dir_a.Path()));
+      RunPike({"-p", "alpha-session-msg"}, TuiEnv(config, dir_a.Path()));
   REQUIRE(r1.exit_code == 0);
   const RunResult r2 =
-      RunPike({"exec", "beta-session-msg"}, TuiEnv(config, dir_b.Path()));
+      RunPike({"-p", "beta-session-msg"}, TuiEnv(config, dir_b.Path()));
   REQUIRE(r2.exit_code == 0);
 
   auto process =

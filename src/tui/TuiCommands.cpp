@@ -643,7 +643,7 @@ void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
 bool TuiController::HandleImmediateSlash(const std::string& command,
                                          const std::string& argument) {
   (void)argument;
-  if (command == "/exit" || command == "/quit") {
+  if (command == "/quit") {
     RequestExit(0);
     return true;
   }
@@ -850,6 +850,20 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   if (command == "/provider") {
     ClearEditor();
     OpenProviderOverlay();
+    return true;
+  }
+  if (command == "/login") {
+    ClearEditor();
+    OpenProviderOverlay(argument);
+    return true;
+  }
+  if (command == "/logout") {
+    ClearEditor();
+    if (argument.empty()) {
+      OpenProviderOverlay();
+    } else {
+      OnProviderLogout(argument);
+    }
     return true;
   }
   return false;

@@ -53,7 +53,7 @@ struct ModelScopeResolution {
     std::span<const std::string> patterns, std::span<const ModelInfo> models);
 
 // Case-insensitive fuzzy subsequence / substring filter for
-// `pike models [search]` over `"<provider> <id>"`.
+// `pike --list-models [search]` over `"<provider> <id>"`.
 [[nodiscard]] std::vector<ModelInfo> FuzzyFilterModels(
     std::span<const ModelInfo> models, std::string_view search_query);
 
@@ -62,8 +62,8 @@ struct ModelScopeResolution {
 [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
     const std::optional<ModelInfo>& model);
 
-// Formats a token count concisely for `pike models` (`200000` -> `"200K"`,
-// `1000000` -> `"1M"`).
+// Formats a token count concisely for `pike --list-models` (`200000` ->
+// `"200K"`, `1000000` -> `"1M"`).
 [[nodiscard]] std::string FormatTokenCount(std::int64_t count);
 
 }  // namespace pike::ai

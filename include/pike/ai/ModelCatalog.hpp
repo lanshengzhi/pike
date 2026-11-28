@@ -83,8 +83,8 @@ struct FamilyHeuristics {
 [[nodiscard]] FamilyHeuristics InferFamilyHeuristics(std::string_view model_id);
 
 // Authoritative readiness and metadata status for a configured provider or
-// built-in Provider Preset (shared by `pike models --all`, `pike provider
-// list`, and TUI `/provider`).
+// built-in Provider Preset (shared by `pike --list-models --all`, `pike
+// provider list`, and TUI `/provider`).
 struct ProviderStatus {
   std::string name{};
   ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
@@ -256,7 +256,8 @@ class ModelCatalog {
       RefreshCallback on_complete, CatalogRefreshOptions options = {});
 
   // Asynchronously refreshes a single provider (useful for targeted cold
-  // probes such as `pike exec` with a short timeout or `pike provider test`).
+  // probes such as headless print/RPC runs with a short timeout or `pike
+  // provider test`).
   [[nodiscard]] pike::AsyncOp StartRefreshProvider(
       std::string_view provider_name, RefreshCallback on_complete,
       CatalogRefreshOptions options = {});

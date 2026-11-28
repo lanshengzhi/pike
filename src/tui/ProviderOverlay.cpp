@@ -788,7 +788,8 @@ void OverlayController::ResetProviderState() {
 
 void OverlayController::OpenProviderOverlay(
     std::vector<ProviderOverlayEntry> entries, std::string status_banner,
-    bool status_is_error, bool status_is_success) {
+    bool status_is_error, bool status_is_success,
+    std::string initial_login_provider) {
   ResetSessionState();
   ResetSelectorOverlayStates();
   kind_ = OverlayKind::kProvider;
@@ -799,6 +800,23 @@ void OverlayController::OpenProviderOverlay(
   provider_.status_banner = std::move(status_banner);
   provider_.status_is_error = status_is_error;
   provider_.status_is_success = status_is_success;
+  if (!initial_login_provider.empty()) {
+    bool found = false;
+    for (std::size_t i = 0; i < provider_.entries.size(); ++i) {
+      if (!provider_.entries[i].is_add_custom &&
+          provider_.entries[i].status.name == initial_login_provider) {
+        selector_index_ = i;
+        provider_.mode = ProviderOverlayMode::kApiKeyInput;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      provider_.status_banner = "Unknown provider: " + initial_login_provider;
+      provider_.status_is_error = true;
+      provider_.status_is_success = false;
+    }
+  }
 }
 
 void OverlayController::RefreshProviderOverlay(

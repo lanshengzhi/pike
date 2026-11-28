@@ -307,6 +307,16 @@ struct UserBashOutputDelta {
   bool operator==(const UserBashOutputDelta&) const = default;
 };
 
+// Terminal completion signal for RunUserBash, emitted even if durable record
+// persistence fails so RPC/frontend callers never hang awaiting completion.
+struct UserBashFinished {
+  static constexpr std::string_view kKind = "user_bash_finished";
+  std::optional<std::string> request_id{};
+  UserBashRecord record{};
+  std::string persist_error{};
+  bool operator==(const UserBashFinished&) const = default;
+};
+
 struct BranchSwitched {
   static constexpr std::string_view kKind = "branch_switched";
   std::string active_cursor{};
@@ -451,11 +461,11 @@ struct SessionClosed {
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolPhaseChanged, ToolCompleted, UserBashOutputDelta, BranchSwitched,
-    InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
-    RecoveryRetryStarted, CompactionStarted, CompactionFinished,
-    SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, SessionClosed>;
+    ToolPhaseChanged, ToolCompleted, UserBashOutputDelta, UserBashFinished,
+    BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
+    RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
+    CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
+    SessionExported, ResourcesReloaded, McpStateUpdated, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

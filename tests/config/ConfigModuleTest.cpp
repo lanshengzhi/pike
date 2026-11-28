@@ -103,6 +103,7 @@ TEST_CASE(
   ScopedEnv cfg_env{"PIKE_CONFIG_DIR"};
   ScopedEnv data_env{"PIKE_DATA_DIR"};
   ScopedEnv state_env{"PIKE_STATE_DIR"};
+  ScopedEnv agent_env{"PIKE_AGENT_DIR"};
   ScopedEnv xdg_cfg{"XDG_CONFIG_HOME"};
   ScopedEnv xdg_data{"XDG_DATA_HOME"};
   ScopedEnv xdg_state{"XDG_STATE_HOME"};
@@ -130,6 +131,27 @@ TEST_CASE(
           tmp.Path() + "/.local/state/pike/artifacts");
     CHECK(pike::config::ModelCatalogCachePath(*state) ==
           tmp.Path() + "/.local/state/pike/model-catalog-cache.json");
+  }
+
+  SUBCASE(
+      "PIKE_AGENT_DIR unifies config, data, and state dirs below explicit "
+      "PIKE_*_DIR") {
+    agent_env.Set(tmp.Path() + "/unified-agent");
+    xdg_cfg.Set(tmp.Path() + "/xdg-config");
+    auto cfg = pike::config::DefaultConfigDir();
+    auto data = pike::config::DefaultDataDir();
+    auto state = pike::config::DefaultStateDir();
+    REQUIRE(cfg.has_value());
+    REQUIRE(data.has_value());
+    REQUIRE(state.has_value());
+    CHECK(*cfg == tmp.Path() + "/unified-agent");
+    CHECK(*data == tmp.Path() + "/unified-agent");
+    CHECK(*state == tmp.Path() + "/unified-agent");
+
+    cfg_env.Set(tmp.Path() + "/explicit-cfg");
+    auto cfg_override = pike::config::DefaultConfigDir();
+    REQUIRE(cfg_override.has_value());
+    CHECK(*cfg_override == tmp.Path() + "/explicit-cfg");
   }
 
   SUBCASE("XDG_*_HOME overrides HOME defaults and PIKE_*_DIR overrides XDG") {

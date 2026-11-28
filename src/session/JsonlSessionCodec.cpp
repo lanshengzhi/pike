@@ -758,38 +758,60 @@ glz::generic::object_t EncodeCompactionEntry(
   return entry;
 }
 
+std::optional<glz::generic::object_t> TryEncodeMessageObject(
+    const ConversationRecord& record, std::int64_t fallback_ts_ms) {
+  return std::visit(
+      [fallback_ts_ms](
+          const auto& rec) -> std::optional<glz::generic::object_t> {
+        using T = std::decay_t<decltype(rec)>;
+        if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
+          return EncodeGenesisMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
+          return EncodeDeltaMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
+          return EncodeUserMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
+          return EncodeAssistantMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+          return EncodeToolResultMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
+          return EncodeUserBashMessage(rec, fallback_ts_ms);
+        } else if constexpr (std::is_same_v<T, ModelChangeRecord> ||
+                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                             std::is_same_v<T, UsageRecord> ||
+                             std::is_same_v<T, BranchSummaryRecord> ||
+                             std::is_same_v<T, CompactionBoundaryRecord> ||
+                             std::is_same_v<T, LabelRecord> ||
+                             std::is_same_v<T, SessionInfoRecord>) {
+          return std::nullopt;
+        } else {
+          static_assert(false, "unhandled conversation record");
+        }
+      },
+      record);
+}
+
 glz::generic::object_t EncodeRecordEntry(std::string_view id,
                                          std::string_view parent_id,
                                          std::string_view timestamp,
                                          std::int64_t fallback_ts_ms,
                                          const ConversationRecord& record) {
+  if (auto msg = TryEncodeMessageObject(record, fallback_ts_ms);
+      msg.has_value()) {
+    auto entry = MakeEntryBase("message", id, parent_id, timestamp);
+    entry["message"].data = std::move(*msg);
+    return entry;
+  }
   return std::visit(
       [&](const auto& rec) -> glz::generic::object_t {
         using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeGenesisMessage(rec, fallback_ts_ms);
-          return entry;
-        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeDeltaMessage(rec, fallback_ts_ms);
-          return entry;
-        } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeUserMessage(rec, fallback_ts_ms);
-          return entry;
-        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeAssistantMessage(rec, fallback_ts_ms);
-          return entry;
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeToolResultMessage(rec, fallback_ts_ms);
-          return entry;
-        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          auto entry = MakeEntryBase("message", id, parent_id, timestamp);
-          entry["message"].data = EncodeUserBashMessage(rec, fallback_ts_ms);
-          return entry;
+        if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
+                      std::is_same_v<T, RuntimeContextDeltaRecord> ||
+                      std::is_same_v<T, UserPromptRecord> ||
+                      std::is_same_v<T, AssistantTurnRecord> ||
+                      std::is_same_v<T, ToolExecutionRecord> ||
+                      std::is_same_v<T, UserBashRecord>) {
+          return MakeEntryBase("message", id, parent_id, timestamp);
         } else if constexpr (std::is_same_v<T, ModelChangeRecord>) {
           auto entry = MakeEntryBase("model_change", id, parent_id, timestamp);
           entry["provider"] = rec.provider;
@@ -1287,6 +1309,15 @@ std::string EncodeSessionEntryLine(std::string_view id,
       EncodeRecordEntry(id, parent_id, timestamp, fallback_ts_ms, record));
 }
 
+std::optional<std::string> EncodeMessageObjectJson(
+    const ConversationRecord& record, std::int64_t fallback_ts_ms) {
+  const std::int64_t ts = fallback_ts_ms != 0 ? fallback_ts_ms : NowMs();
+  if (auto msg = TryEncodeMessageObject(record, ts); msg.has_value()) {
+    return WriteGenericJson(*msg);
+  }
+  return std::nullopt;
+}
+
 Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
   const std::string path{file_path};
   pike::UniqueFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
@@ -1560,3 +1591,32 @@ bool IsCountedMessageRecord(const ConversationRecord& record) noexcept {
 }
 
 }  // namespace pike::session::detail
+
+namespace pike::session {
+
+std::string EncodeSessionHeaderJson(std::string_view session_id,
+                                    std::string_view timestamp,
+                                    std::string_view cwd,
+                                    std::string_view parent_session) {
+  return detail::EncodeSessionHeaderLine(SessionHeader{
+      .version = kCurrentSessionVersion,
+      .id = std::string{session_id},
+      .timestamp = std::string{timestamp},
+      .cwd = std::string{cwd},
+      .parent_session = std::string{parent_session},
+  });
+}
+
+std::string EncodeSessionEntryJson(std::string_view id,
+                                   std::string_view parent_id,
+                                   std::string_view timestamp,
+                                   const ConversationRecord& record) {
+  return detail::EncodeSessionEntryLine(id, parent_id, timestamp, record);
+}
+
+std::optional<std::string> EncodeSessionMessageJson(
+    const ConversationRecord& record, std::int64_t fallback_ts_ms) {
+  return detail::EncodeMessageObjectJson(record, fallback_ts_ms);
+}
+
+}  // namespace pike::session

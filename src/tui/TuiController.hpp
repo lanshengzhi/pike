@@ -321,7 +321,7 @@ class TuiController final : public OverlayHost {
   void OpenForkSelector();
   void OpenTrustSelector();
   void OpenMcpOverlay();
-  void OpenProviderOverlay();
+  void OpenProviderOverlay(std::string initial_login_provider = {});
   void OpenHotkeysOverlay();
 
   // ---- Provider management & hot-reload (TuiProviders.cpp) --------------

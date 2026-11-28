@@ -18,11 +18,12 @@ cmake --preset dev
 cmake --build build/dev
 
 # Offline sanity check (no network required)
-PIKE_PROVIDER=mock ./build/dev/pike exec "hello"
-PIKE_PROVIDER=mock ./build/dev/pike exec --json "hello"
+PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
+PIKE_PROVIDER=mock ./build/dev/pike --mode json "hello"
+printf '{"id":"1","type":"get_state"}\n' | PIKE_PROVIDER=mock ./build/dev/pike --mode rpc --no-session
 
 # Model catalog & session management
-./build/dev/pike models
+./build/dev/pike --list-models
 ./build/dev/pike session list --all
 ./build/dev/pike --model anthropic/claude-sonnet-4-5
 ```
@@ -37,9 +38,9 @@ cmake --install build/release --prefix ~/.local
 
 ### XDG Configuration & State Paths
 
-- **Config (`$PIKE_CONFIG_DIR` or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json`, `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources). All Pike-owned JSON contracts use `snake_case`.
-- **Data (`$PIKE_DATA_DIR` or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `sessions/--<encoded-cwd>--/`, `mcp-credentials.json`, `provider-credentials.json`.
-- **State (`$PIKE_STATE_DIR` or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `model-catalog-cache.json`.
+- **Config (`$PIKE_CONFIG_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json`, `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources). Passing `--agent-dir <dir>` unifies config, data, and state under one directory. All Pike-owned JSON contracts use `snake_case`.
+- **Data (`$PIKE_DATA_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `sessions/--<encoded-cwd>--/`, `mcp-credentials.json`, `provider-credentials.json`.
+- **State (`$PIKE_STATE_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `model-catalog-cache.json`.
 
 Run `./build/dev/pike --help` for the complete CLI reference, or `/hotkeys` inside the TUI for active keybindings.
 
@@ -61,8 +62,8 @@ PIKE_BUILD_DIR=build/sanitize PIKE_SKIP_LINT=1 ./scripts/check.sh
 Record a live stream as an offline fixture (credential headers are redacted automatically):
 
 ```bash
-PIKE_TRACE=/tmp/session.sse ./build/dev/pike exec "diagnose this"
-PIKE_PROVIDER=mock PIKE_MOCK_SSE=/tmp/session.sse ./build/dev/pike exec "replay"
+PIKE_TRACE=/tmp/session.sse ./build/dev/pike -p "diagnose this"
+PIKE_PROVIDER=mock PIKE_MOCK_SSE=/tmp/session.sse ./build/dev/pike -p "replay"
 ```
 
 ## Documentation

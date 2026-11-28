@@ -40,15 +40,25 @@ struct OptionDef {
   std::string_view description{};
   std::optional<std::string>* target{nullptr};
   std::vector<std::string>* multi_target{nullptr};
+  bool optional_value{false};
+  bool* seen_flag{nullptr};
 };
 
 struct RawCliOptions {
-  bool json_flag{false};
+  std::optional<std::string> agent_dir{};
+  bool print_flag{false};
+  std::optional<std::string> mode_arg{};
+  std::optional<std::string> provider_arg{};
   std::optional<std::string> model_arg{};
+  std::optional<std::string> api_key_arg{};
   std::vector<std::string> models_args{};
   std::optional<std::string> thinking_arg{};
   std::optional<std::string> tui_mode_arg{};
   std::optional<std::string> use_theme_arg{};
+  bool list_models_flag{false};
+  std::optional<std::string> list_models_search{};
+  bool list_models_refresh{false};
+  bool list_models_all{false};
   bool offline_flag{false};
   bool verbose_flag{false};
   bool continue_session{false};
@@ -109,6 +119,23 @@ struct CliGrammar {
     return *this;
   }
 
+  CliGrammar& AddOptionalOption(std::string_view long_name,
+                                std::string_view short_name,
+                                std::string_view value_name,
+                                std::string_view description, bool* seen_flag,
+                                std::optional<std::string>* target) {
+    options.push_back(OptionDef{
+        .long_name = long_name,
+        .short_name = short_name,
+        .value_name = value_name,
+        .description = description,
+        .target = target,
+        .optional_value = true,
+        .seen_flag = seen_flag,
+    });
+    return *this;
+  }
+
   CliGrammar& AddMultiOption(std::string_view long_name,
                              std::string_view short_name,
                              std::string_view value_name,
@@ -126,13 +153,37 @@ struct CliGrammar {
   }
 };
 
+OptionDef MakeAgentDirOptionDef(std::optional<std::string>* target) {
+  return OptionDef{
+      .long_name = "--agent-dir",
+      .short_name = "",
+      .value_name = "DIR",
+      .description =
+          "Unified profile directory for config, credentials, sessions, and "
+          "cache",
+      .target = target,
+  };
+}
+
 CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
   CliGrammar g;
   g.positional_name = "prompt";
 
-  g.AddOption("--model", "", "PATTERN",
-              "Model pattern or ID (supports provider/id and :thinking)",
-              opts != nullptr ? &opts->model_arg : nullptr)
+  g.options.push_back(
+      MakeAgentDirOptionDef(opts != nullptr ? &opts->agent_dir : nullptr));
+  g.AddOptionalOption("--list-models", "", "SEARCH",
+                      "List available models with optional fuzzy search",
+                      opts != nullptr ? &opts->list_models_flag : nullptr,
+                      opts != nullptr ? &opts->list_models_search : nullptr)
+      .AddOption("--provider", "", "NAME",
+                 "Provider to use or search for --model",
+                 opts != nullptr ? &opts->provider_arg : nullptr)
+      .AddOption("--model", "", "PATTERN",
+                 "Model pattern or ID (supports provider/id and :thinking)",
+                 opts != nullptr ? &opts->model_arg : nullptr)
+      .AddOption("--api-key", "", "KEY",
+                 "API key override for this run (defaults to env/store)",
+                 opts != nullptr ? &opts->api_key_arg : nullptr)
       .AddMultiOption("--models", "", "PATTERNS",
                       "Comma-separated model patterns for cycling (supports "
                       "globs and :thinking)",
@@ -141,9 +192,11 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
                  "Set thinking level: off, minimal, low, medium, high, xhigh, "
                  "max",
                  opts != nullptr ? &opts->thinking_arg : nullptr)
-      .AddFlag("--json", "",
-               "Emit compact NDJSON ReadModelEvent stream in exec mode",
-               opts != nullptr ? &opts->json_flag : nullptr)
+      .AddOption("--mode", "", "MODE",
+                 "Output/interaction mode: text (default), json, or rpc",
+                 opts != nullptr ? &opts->mode_arg : nullptr)
+      .AddFlag("--print", "-p", "Non-interactive mode: process prompt and exit",
+               opts != nullptr ? &opts->print_flag : nullptr)
       .AddOption("--tui-mode", "", "MODE",
                  "Interactive TUI mode: fullscreen (default) or regular",
                  opts != nullptr ? &opts->tui_mode_arg : nullptr)
@@ -176,6 +229,12 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
                  opts != nullptr ? &opts->fork_arg : nullptr)
       .AddOption("--name", "-n", "NAME", "Set session display name",
                  opts != nullptr ? &opts->session_name : nullptr)
+      .AddFlag("--refresh", "",
+               "Force remote model catalog refresh (with --list-models)",
+               opts != nullptr ? &opts->list_models_refresh : nullptr)
+      .AddFlag("--all", "",
+               "Include inactive provider presets (with --list-models)",
+               opts != nullptr ? &opts->list_models_all : nullptr)
       .AddMultiOption("--tools", "-t", "LIST",
                       "Select active tools (comma-separated allowlist or "
                       "+name/-name modifiers)",
@@ -277,6 +336,19 @@ Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
   for (const OptionDef& opt : options) {
     if ((!opt.long_name.empty() && arg == opt.long_name) ||
         (!opt.short_name.empty() && arg == opt.short_name)) {
+      if (opt.seen_flag != nullptr) {
+        *opt.seen_flag = true;
+      }
+      if (opt.optional_value) {
+        if (index + 1 < args.size() && !args[index + 1].starts_with('-') &&
+            !args[index + 1].starts_with('@')) {
+          if (opt.target != nullptr) {
+            *opt.target = std::string(args[index + 1]);
+          }
+          ++index;
+        }
+        return true;
+      }
       if (index + 1 >= args.size()) {
         return Fail(ErrorCode::kInvalidArgument,
                     std::format("Error: Option '{}' requires a value", arg));
@@ -293,6 +365,15 @@ Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
     if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
         arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
       const std::string_view val = arg.substr(opt.long_name.size() + 1);
+      if (opt.seen_flag != nullptr) {
+        *opt.seen_flag = true;
+      }
+      if (opt.optional_value) {
+        if (!val.empty() && opt.target != nullptr) {
+          *opt.target = std::string(val);
+        }
+        return true;
+      }
       if (opt.target != nullptr) {
         *opt.target = std::string(val);
       }
@@ -353,6 +434,39 @@ Result<std::uint64_t> ParseNonNegativeUint64(std::string_view raw,
   return val;
 }
 
+struct LeadingSubcommand {
+  std::size_t subcommand_index{0};
+  std::optional<std::string> agent_dir{};
+};
+
+Result<std::optional<LeadingSubcommand>> ExtractLeadingSubcommand(
+    std::span<const std::string_view> args) {
+  std::optional<std::string> agent_dir;
+  const std::vector<OptionDef> agent_dir_only{
+      MakeAgentDirOptionDef(&agent_dir)};
+  std::size_t i = 1;
+  while (i < args.size()) {
+    PIKE_ASSIGN_OR_RETURN(const bool matched,
+                          TryApplyOption(agent_dir_only, args, i));
+    if (!matched) {
+      break;
+    }
+    if (!agent_dir.has_value() || agent_dir->empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "Error: Option '--agent-dir' requires a directory");
+    }
+    ++i;
+  }
+  if (i < args.size() &&
+      (args[i] == "mcp" || args[i] == "provider" || args[i] == "session")) {
+    return std::optional<LeadingSubcommand>{LeadingSubcommand{
+        .subcommand_index = i,
+        .agent_dir = std::move(agent_dir),
+    }};
+  }
+  return std::optional<LeadingSubcommand>{};
+}
+
 std::string FormatFlagConflicts(
     std::string_view flag, const std::vector<std::string_view>& conflicts) {
   std::string out = "Error: " + std::string{flag} + " cannot be combined with ";
@@ -390,9 +504,43 @@ std::unexpected<Error> FailResumeNonInteractive(std::string_view mode_label) {
                           mode_label));
 }
 
-Status ValidateTuiModeAndThinking(
+Status ValidateModeAndOptions(
     const RawCliOptions& opts,
     std::optional<pike::ai::ThinkingLevel>& thinking_level) {
+  if (opts.agent_dir.has_value() && opts.agent_dir->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: Option '--agent-dir' requires a directory");
+  }
+  if (opts.mode_arg.has_value() && *opts.mode_arg != "text" &&
+      *opts.mode_arg != "json" && *opts.mode_arg != "rpc") {
+    return Fail(ErrorCode::kInvalidArgument,
+                std::format("Error: Invalid --mode \"{}\". Valid values: "
+                            "text, json, rpc",
+                            *opts.mode_arg));
+  }
+  if (opts.print_flag && opts.mode_arg.has_value() && *opts.mode_arg == "rpc") {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: --print cannot be combined with --mode rpc");
+  }
+  if (opts.provider_arg.has_value() && opts.provider_arg->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: Option '--provider' requires a value");
+  }
+  if (opts.provider_arg.has_value() && !opts.model_arg.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: --provider requires --model (for example: --provider "
+                "<name> --model <pattern>)");
+  }
+  if (opts.api_key_arg.has_value() && opts.api_key_arg->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: Option '--api-key' requires a value");
+  }
+  if (opts.api_key_arg.has_value() && !opts.model_arg.has_value() &&
+      opts.models_args.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: --api-key requires a model to be specified via "
+                "--model, --provider/--model, or --models");
+  }
   if (opts.tui_mode_arg.has_value() && *opts.tui_mode_arg != "fullscreen" &&
       *opts.tui_mode_arg != "regular") {
     return Fail(ErrorCode::kInvalidArgument,
@@ -400,7 +548,6 @@ Status ValidateTuiModeAndThinking(
                             "fullscreen, regular",
                             *opts.tui_mode_arg));
   }
-
   if (opts.thinking_arg.has_value()) {
     thinking_level = pike::ai::ParseThinkingLevel(*opts.thinking_arg);
     if (!thinking_level.has_value()) {
@@ -410,6 +557,15 @@ Status ValidateTuiModeAndThinking(
                               "max",
                               *opts.thinking_arg));
     }
+  }
+  if ((opts.list_models_refresh || opts.list_models_all) &&
+      !opts.list_models_flag) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: --refresh and --all require --list-models");
+  }
+  if (opts.list_models_flag && opts.api_key_arg.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Error: --api-key cannot be combined with --list-models");
   }
   return Ok();
 }
@@ -497,6 +653,8 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
       .session = std::move(session_spec),
       .resources = std::move(opts.resources),
       .tools = std::move(opts.tool_flags),
+      .provider_override = opts.provider_arg.value_or(""),
+      .api_key_override = opts.api_key_arg.value_or(""),
       .model_pattern = opts.model_arg.value_or(""),
       .model_scope_patterns = std::move(opts.models_args),
       .thinking_level = thinking_level,
@@ -505,65 +663,14 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
   };
 }
 
-Result<CliPlan> ParseModelsSubcommand(std::span<const std::string_view> tail,
-                                      const CliEnvironment& env) {
-  bool offline = IsTruthyEnvFlag(env.env_offline);
-  bool refresh = false;
-  bool all = false;
-  std::vector<std::string> query_parts;
-  for (std::size_t i = 0; i < tail.size(); ++i) {
-    const std::string_view arg = tail[i];
-    if (arg == "-h" || arg == "--help") {
-      return CliPlan{
-          .action = CliAction::kHelp,
-          .output =
-              "Usage:\n  pike models [SEARCH] [--offline] [--refresh] "
-              "[--all]\n",
-      };
-    }
-    if (arg == "--offline") {
-      offline = true;
-      continue;
-    }
-    if (arg == "--refresh") {
-      refresh = true;
-      continue;
-    }
-    if (arg == "--all") {
-      all = true;
-      continue;
-    }
-    if (arg.starts_with('-')) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  std::format("Error: Unknown option: '{}'", arg));
-    }
-    query_parts.emplace_back(arg);
-  }
-
-  CliPlan plan;
-  plan.action = CliAction::kModels;
-  plan.offline = offline;
-  plan.list_models_refresh = refresh;
-  plan.list_models_all = all;
-  if (!query_parts.empty()) {
-    std::string joined;
-    for (std::size_t i = 0; i < query_parts.size(); ++i) {
-      if (i > 0) {
-        joined += ' ';
-      }
-      joined += query_parts[i];
-    }
-    plan.list_models_search = std::move(joined);
-  }
-  return plan;
-}
-
 Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
-                                       const CliEnvironment& env) {
+                                       const CliEnvironment& env,
+                                       std::optional<std::string> agent_dir) {
   if (tail.empty() || tail[0] == "-h" || tail[0] == "--help") {
     return CliPlan{
         .action = CliAction::kHelp,
         .output = FormatSessionCliHelp(),
+        .agent_dir = std::move(agent_dir),
     };
   }
 
@@ -594,6 +701,7 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
       return CliPlan{
           .action = CliAction::kHelp,
           .output = FormatSessionCliHelp(),
+          .agent_dir = std::move(agent_dir),
       };
     }
     if (arg == "--all" || arg == "-a") {
@@ -684,6 +792,7 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
 
   CliPlan plan;
   plan.action = CliAction::kSession;
+  plan.agent_dir = std::move(agent_dir);
   plan.session_cli = std::move(splan);
   plan.offline = IsTruthyEnvFlag(env.env_offline);
   return plan;
@@ -703,10 +812,11 @@ std::string FormatPikeHelp() {
 
   out +=
       "Usage:\n"
-      "  pike [OPTIONS] [prompt...]\n"
-      "  pike exec [OPTIONS] <prompt...>\n"
+      "  pike [OPTIONS] [--] [@files...] [prompt...]\n"
+      "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
+      "  pike --mode <text|json|rpc> [OPTIONS] [prompt...]\n"
+      "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
-      "  pike models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
       "Options:\n";
@@ -721,21 +831,16 @@ std::string FormatPikeHelp() {
 
   for (const OptionDef& opt : grammar.options) {
     std::string names = FormatOptionNames(opt.short_name, opt.long_name);
-    names += " <";
+    names += opt.optional_value ? " [" : " <";
     names += opt.value_name;
-    names += ">";
+    names += opt.optional_value ? "]" : ">";
     out += std::format("  {:<26} {}\n", names, opt.description);
   }
 
   out += "\nSubcommands:\n";
-  out += std::format("  {:<26} {}\n", "exec",
-                     "Run non-interactively (final reply or --json NDJSON "
-                     "ReadModelEvents)");
   out += std::format("  {:<26} {}\n", "session",
                      "Manage persisted sessions (list|search|export|import|"
                      "delete)");
-  out += std::format("  {:<26} {}\n", "models",
-                     "List available models with optional fuzzy search");
   out += std::format("  {:<26} {}\n", "provider",
                      "Manage LLM providers and credentials "
                      "(list|add|remove|login|logout|test)");
@@ -756,68 +861,37 @@ Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
   return ParsePikeCli(std::span<const std::string_view>(args), env);
 }
 
-Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
-                             const CliEnvironment& env) {
-  enum class Submode : std::uint8_t {
-    kDefault = 0,
-    kExec,
-  };
+namespace {
 
-  Submode submode = Submode::kDefault;
-  std::size_t start_index = 1;
-
-  if (args.size() >= 2) {
-    const std::string_view first = args[1];
-    if (first == "mcp") {
-      CliPlan plan;
-      plan.action = CliAction::kMcp;
-      plan.mcp_args.assign(args.begin() + 2, args.end());
-      return plan;
-    }
-    if (first == "provider") {
-      CliPlan plan;
-      plan.action = CliAction::kProvider;
-      plan.provider_args.assign(args.begin() + 2, args.end());
-      return plan;
-    }
-    if (first == "models") {
-      return ParseModelsSubcommand(args.subspan(2), env);
-    }
-    if (first == "session") {
-      return ParseSessionSubcommand(args.subspan(2), env);
-    }
-    if (first == "exec") {
-      submode = Submode::kExec;
-      start_index = 2;
-    } else if (first == "acp" || first == "daemon") {
-      return Fail(ErrorCode::kInvalidArgument,
-                  std::format("Error: Unknown subcommand: '{}' (use 'pike exec "
-                              "-- {}' to pass it as prompt text)",
-                              first, first));
-    }
-  }
-
-  RawCliOptions opts;
+Result<std::optional<CliPlan>> ParseTopLevelOptions(
+    std::span<const std::string_view> args, RawCliOptions& opts) {
   const CliGrammar grammar = BuildPikeGrammar(&opts);
-
   bool end_of_flags = false;
-  for (std::size_t i = start_index; i < args.size(); ++i) {
+  for (std::size_t i = 1; i < args.size(); ++i) {
     const std::string_view arg = args[i];
-    if (!end_of_flags && arg == "--") {
+    if (end_of_flags) {
+      opts.prompt_parts.emplace_back(arg);
+      continue;
+    }
+    if (arg == "--") {
       end_of_flags = true;
       continue;
     }
-    if (!end_of_flags && (arg == "-h" || arg == "--help")) {
-      return CliPlan{
+    if (arg == "-h" || arg == "--help") {
+      return std::optional<CliPlan>{CliPlan{
           .action = CliAction::kHelp,
           .output = FormatPikeHelp(),
-      };
+          .agent_dir = std::move(opts.agent_dir),
+      }};
     }
-    if (!end_of_flags && (arg == "-v" || arg == "--version")) {
-      return CliPlan{.action = CliAction::kVersion,
-                     .output = FormatPikeVersion()};
+    if (arg == "-v" || arg == "--version") {
+      return std::optional<CliPlan>{CliPlan{
+          .action = CliAction::kVersion,
+          .output = FormatPikeVersion(),
+          .agent_dir = std::move(opts.agent_dir),
+      }};
     }
-    if (!end_of_flags && arg.starts_with('-')) {
+    if (arg.starts_with('-')) {
       if (TryApplyFlag(grammar.flags, arg)) {
         continue;
       }
@@ -831,25 +905,109 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     }
     opts.prompt_parts.emplace_back(arg);
   }
+  return std::optional<CliPlan>{};
+}
+
+CliPlan BuildListModelsPlan(RawCliOptions& opts, bool offline) {
+  CliPlan plan;
+  plan.action = CliAction::kModels;
+  plan.agent_dir = std::move(opts.agent_dir);
+  plan.offline = offline;
+  plan.list_models_refresh = opts.list_models_refresh;
+  plan.list_models_all = opts.list_models_all;
+  if (opts.list_models_search.has_value()) {
+    plan.list_models_search = std::move(opts.list_models_search);
+  } else if (!opts.prompt_parts.empty()) {
+    std::string joined;
+    for (std::size_t i = 0; i < opts.prompt_parts.size(); ++i) {
+      if (i > 0) {
+        joined += ' ';
+      }
+      joined += opts.prompt_parts[i];
+    }
+    plan.list_models_search = std::move(joined);
+  }
+  return plan;
+}
+
+}  // namespace
+
+Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
+                             const CliEnvironment& env) {
+  PIKE_ASSIGN_OR_RETURN(std::optional<LeadingSubcommand> leading,
+                        ExtractLeadingSubcommand(args));
+  if (leading.has_value()) {
+    const std::string_view sub = args[leading->subcommand_index];
+    const auto tail = args.subspan(leading->subcommand_index + 1);
+    if (sub == "mcp") {
+      CliPlan plan;
+      plan.action = CliAction::kMcp;
+      plan.agent_dir = std::move(leading->agent_dir);
+      plan.mcp_args.assign(tail.begin(), tail.end());
+      return plan;
+    }
+    if (sub == "provider") {
+      CliPlan plan;
+      plan.action = CliAction::kProvider;
+      plan.agent_dir = std::move(leading->agent_dir);
+      plan.provider_args.assign(tail.begin(), tail.end());
+      return plan;
+    }
+    return ParseSessionSubcommand(tail, env, std::move(leading->agent_dir));
+  }
+
+  RawCliOptions opts;
+  PIKE_ASSIGN_OR_RETURN(std::optional<CliPlan> immediate,
+                        ParseTopLevelOptions(args, opts));
+  if (immediate.has_value()) {
+    return std::move(*immediate);
+  }
 
   const bool offline = opts.offline_flag || IsTruthyEnvFlag(env.env_offline);
   std::optional<pike::ai::ThinkingLevel> thinking_level;
-  PIKE_TRY(ValidateTuiModeAndThinking(opts, thinking_level));
-
+  PIKE_TRY(ValidateModeAndOptions(opts, thinking_level));
   PIKE_TRY(ValidateSessionFlags(opts));
+
+  if (opts.list_models_flag) {
+    return BuildListModelsPlan(opts, offline);
+  }
 
   const bool has_session_selection_flag =
       opts.session_arg.has_value() || opts.fork_arg.has_value() ||
       opts.continue_session || opts.session_id.has_value();
   pike::session::SessionOpenSpec session_spec = BuildSessionOpenSpec(opts);
 
-  const bool json_mode = opts.json_flag;
+  if (opts.mode_arg.has_value() && *opts.mode_arg == "rpc") {
+    if (opts.resume_picker) {
+      return FailResumeNonInteractive("rpc");
+    }
+    if (!opts.prompt_parts.empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "Error: --mode rpc reads commands from stdin and does not "
+                  "accept positional prompts");
+    }
+    CliPlan plan;
+    plan.action = CliAction::kRpc;
+    plan.agent_dir = std::move(opts.agent_dir);
+    plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
+                                      thinking_level, offline,
+                                      /*async_mcp_startup=*/false);
+    plan.runtime.prepare_exec_catalog = true;
+    plan.explicit_non_interactive = true;
+    plan.has_session_selection_flag = has_session_selection_flag;
+    plan.offline = offline;
+    plan.verbose = opts.verbose_flag;
+    return plan;
+  }
+
+  const bool json_mode = opts.mode_arg.has_value() && *opts.mode_arg == "json";
   const bool explicit_non_interactive =
-      (submode == Submode::kExec) || json_mode;
+      opts.print_flag || opts.mode_arg.has_value();
 
   if (!explicit_non_interactive && env.stdin_tty && env.stdout_tty) {
     CliPlan plan;
     plan.action = CliAction::kTui;
+    plan.agent_dir = std::move(opts.agent_dir);
     plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
                                       thinking_level, offline,
                                       /*async_mcp_startup=*/true);
@@ -864,11 +1022,12 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
 
   if (opts.resume_picker) {
     return FailResumeNonInteractive(
-        submode == Submode::kExec ? "exec" : "non-interactive");
+        explicit_non_interactive ? "print" : "non-interactive");
   }
 
   CliPlan plan;
-  plan.action = CliAction::kExec;
+  plan.action = CliAction::kPrint;
+  plan.agent_dir = std::move(opts.agent_dir);
   plan.runtime =
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
                          /*async_mcp_startup=*/false);

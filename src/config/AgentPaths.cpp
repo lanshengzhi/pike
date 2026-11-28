@@ -99,6 +99,10 @@ pike::Result<std::string> ResolveXdgDir(std::string_view override_dir,
       env != nullptr && env[0] != '\0') {
     return ResolvePath(env);
   }
+  if (const char* agent_dir = std::getenv("PIKE_AGENT_DIR");
+      agent_dir != nullptr && agent_dir[0] != '\0') {
+    return ResolvePath(agent_dir);
+  }
   if (const char* xdg = std::getenv(xdg_env_var);
       xdg != nullptr && xdg[0] != '\0') {
     return ResolvePath(std::string{xdg} + "/pike");
@@ -109,7 +113,7 @@ pike::Result<std::string> ResolveXdgDir(std::string_view override_dir,
   }
   return pike::Fail(pike::ErrorCode::kNotFound,
                     "cannot resolve " + std::string{label} + ": set " +
-                        std::string{pike_env_var} + ", " +
+                        std::string{pike_env_var} + ", PIKE_AGENT_DIR, " +
                         std::string{xdg_env_var} + ", or HOME");
 }
 

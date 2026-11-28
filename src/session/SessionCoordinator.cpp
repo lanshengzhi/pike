@@ -716,7 +716,8 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             .text = std::string{data},
         });
       },
-      [weak, done, cmd = cmd_copy, exclude_from_context](
+      [weak, done, cmd = cmd_copy, exclude_from_context,
+       request_id = command.request_id](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
         Impl* self = weak.Get();
         if (self == nullptr || *done) {
@@ -751,7 +752,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             .exclude_from_context = exclude_from_context,
             .timestamp_ms = detail::NowMs(),
         };
-        (void)self->CommitRecord(ConversationRecord{std::move(record)});
+        const auto committed = self->CommitRecord(ConversationRecord{record});
+        self = weak.Get();
+        if (self == nullptr) {
+          return;
+        }
+        self->Publish(UserBashFinished{
+            .request_id = request_id,
+            .record = std::move(record),
+            .persist_error = committed.has_value() ? std::string{}
+                                                   : committed.error().message,
+        });
       });
   if (!spawned.has_value()) {
     return std::unexpected(spawned.error());
@@ -759,7 +770,8 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   const pike::OpId op = *spawned;
   active_user_bash_op = op;
   active_user_bash_cancel = [weak, done, op, cmd = std::move(cmd_copy),
-                             exclude_from_context]() {
+                             exclude_from_context,
+                             request_id = command.request_id]() {
     Impl* self = weak.Get();
     if (self == nullptr || *done) {
       return;
@@ -779,7 +791,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
         .exclude_from_context = exclude_from_context,
         .timestamp_ms = detail::NowMs(),
     };
-    (void)self->CommitRecord(ConversationRecord{std::move(record)});
+    const auto committed = self->CommitRecord(ConversationRecord{record});
+    self = weak.Get();
+    if (self == nullptr) {
+      return;
+    }
+    self->Publish(UserBashFinished{
+        .request_id = request_id,
+        .record = std::move(record),
+        .persist_error =
+            committed.has_value() ? std::string{} : committed.error().message,
+    });
   };
   return Ok();
 }

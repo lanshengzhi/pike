@@ -99,9 +99,18 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
   bool has_session_dir = false;
   for (const std::string& entry : env) {
     if (entry.starts_with("PIKE_SESSION_DIR=") ||
-        entry.starts_with("PIKE_DATA_DIR=")) {
+        entry.starts_with("PIKE_DATA_DIR=") ||
+        entry.starts_with("PIKE_AGENT_DIR=")) {
       has_session_dir = true;
       break;
+    }
+  }
+  if (!has_session_dir) {
+    for (const std::string& arg : args) {
+      if (arg == "--agent-dir" || arg.starts_with("--agent-dir=")) {
+        has_session_dir = true;
+        break;
+      }
     }
   }
   std::vector<std::string> child_env = env;

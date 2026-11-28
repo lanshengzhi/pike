@@ -15,9 +15,9 @@ struct ListModelsOptions {
   bool all{false};
 };
 
-// Implements `pike models [search] [--offline] [--refresh] [--all]` table
-// output (`provider`, `model`, `context`, `max-out`, `thinking`, `images`,
-// `source`) through the discovered `ModelCatalog` engine.
+// Implements `pike --list-models [search] [--offline] [--refresh] [--all]`
+// table output (`provider`, `model`, `context`, `max-out`, `thinking`,
+// `images`, `source`) through the discovered `ModelCatalog` engine.
 [[nodiscard]] int RunListModels(const ListModelsOptions& options,
                                 std::string* out = nullptr,
                                 std::string* err = nullptr,

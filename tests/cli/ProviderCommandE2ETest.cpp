@@ -233,7 +233,7 @@ TEST_CASE(
   CHECK(ReadText(creds_path).find(secret) != std::string::npos);
 
   // 5. `pike provider list` shows `local_gw` ready with `stored` auth, and
-  //    `pike models --offline` sees the newly probed models immediately!
+  //    `pike --list-models --offline` sees the newly probed models immediately!
   const auto list_ready =
       RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
   CHECK(list_ready.exit_code == 0);
@@ -242,7 +242,7 @@ TEST_CASE(
   CHECK(list_ready.stdout_text.find("stored") != std::string::npos);
 
   const auto offline_models =
-      RunPikeOnLoop(loop, {"models", "--offline"}, env, dir.Path());
+      RunPikeOnLoop(loop, {"--list-models", "--offline"}, env, dir.Path());
   CHECK(offline_models.exit_code == 0);
   CHECK(offline_models.stdout_text.find("gw-alpha") != std::string::npos);
   CHECK(offline_models.stdout_text.find("gw-beta") != std::string::npos);

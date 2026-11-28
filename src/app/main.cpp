@@ -3,7 +3,9 @@
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/ProviderCommand.hpp"
+#include "pike/cli/RpcMode.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <cstdio>
@@ -17,7 +19,7 @@
 
 namespace {
 
-int DispatchExec(pike::cli::CliPlan& plan, bool stdin_tty) {
+int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
   std::string stdin_content;
   if (!stdin_tty) {
     auto piped = pike::cli::ReadPipedStdin();
@@ -43,7 +45,7 @@ int DispatchExec(pike::cli::CliPlan& plan, bool stdin_tty) {
     }
     if (plan.has_session_selection_flag) {
       std::fprintf(stderr,
-                   "Error: session flag requires 'pike exec' or a prompt in "
+                   "Error: session flag requires '-p' or a prompt in "
                    "non-interactive mode\n");
       return 2;
     }
@@ -99,6 +101,13 @@ int main(int argc, char** argv) {
   }
 
   pike::cli::CliPlan& plan = *parsed;
+  if (plan.agent_dir.has_value()) {
+    const std::string resolved = pike::config::ResolvePath(*plan.agent_dir);
+    ::setenv("PIKE_AGENT_DIR", resolved.c_str(), 1);
+    ::setenv("PIKE_CONFIG_DIR", resolved.c_str(), 1);
+    ::setenv("PIKE_DATA_DIR", resolved.c_str(), 1);
+    ::setenv("PIKE_STATE_DIR", resolved.c_str(), 1);
+  }
   if (plan.offline) {
     ::setenv("PIKE_OFFLINE", "1", 1);
   }
@@ -142,8 +151,12 @@ int main(int argc, char** argv) {
     }
     case pike::cli::CliAction::kTui:
       return DispatchTui(plan);
-    case pike::cli::CliAction::kExec:
-      return DispatchExec(plan, env.stdin_tty);
+    case pike::cli::CliAction::kPrint:
+      return DispatchPrint(plan, env.stdin_tty);
+    case pike::cli::CliAction::kRpc:
+      return pike::cli::RunRpcMode(pike::cli::RpcOptions{
+          .runtime = std::move(plan.runtime),
+      });
   }
   return 0;
 }

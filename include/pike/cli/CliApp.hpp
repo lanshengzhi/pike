@@ -21,7 +21,8 @@ enum class CliAction : std::uint8_t {
   kSession,
   kModels,
   kTui,
-  kExec,
+  kPrint,
+  kRpc,
 };
 
 // Host environment facts supplied by main() (or faked in unit tests) so CLI
@@ -34,10 +35,13 @@ struct CliEnvironment {
 
 // Parsed and validated execution plan for one `pike` invocation.
 struct CliPlan {
-  CliAction action{CliAction::kExec};
+  CliAction action{CliAction::kPrint};
 
   // kHelp / kVersion: formatted text to print on stdout.
   std::string output{};
+
+  // Optional `--agent-dir <dir>` unified profile directory override.
+  std::optional<std::string> agent_dir{};
 
   // kMcp: arguments following the leading `mcp` subcommand, forwarded verbatim
   // to RunMcpCommand.
@@ -50,16 +54,16 @@ struct CliPlan {
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
 
-  // kModels: optional fuzzy search query and flags (`pike models [query]
-  // [--offline] [--refresh] [--all]`).
+  // kModels: optional fuzzy search query and flags (`pike --list-models
+  // [SEARCH] [--offline] [--refresh] [--all]`).
   std::optional<std::string> list_models_search{};
   bool list_models_refresh{false};
   bool list_models_all{false};
 
-  // kTui / kExec: validated runtime and session configuration.
+  // kTui / kPrint / kRpc: validated runtime and session configuration.
   pike::frontend::FrontendRuntime::Options runtime{};
 
-  // kTui / kExec: positional prompt tokens (including `@path` arguments).
+  // kTui / kPrint: positional prompt tokens (including `@path` arguments).
   std::vector<std::string> prompt_parts{};
 
   // kTui: interactive TUI options.
@@ -67,7 +71,8 @@ struct CliPlan {
   std::string use_theme{};
   bool open_resume_picker{false};
 
-  // kExec: headless output format (`--json`) and explicitness.
+  // kPrint: headless output format (`--mode json`) and explicitness (`-p` /
+  // `--mode`).
   bool json_mode{false};
   bool explicit_non_interactive{false};
   bool has_session_selection_flag{false};

@@ -116,14 +116,15 @@ std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries(
   return out;
 }
 
-void TuiController::OpenProviderOverlay() {
+void TuiController::OpenProviderOverlay(std::string initial_login_provider) {
   std::string warning;
   std::vector<ProviderOverlayEntry> entries =
       BuildProviderOverlayEntries(&warning);
   const bool has_warning = !warning.empty();
   overlays_.OpenProviderOverlay(std::move(entries), std::move(warning),
                                 /*status_is_error=*/has_warning,
-                                /*status_is_success=*/false);
+                                /*status_is_success=*/false,
+                                std::move(initial_login_provider));
   Render();
 }
 

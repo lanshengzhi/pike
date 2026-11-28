@@ -205,7 +205,9 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
 
     TypeText(ctrl, "/help");
     PressKey(ctrl, Key::kEnter);
-    CHECK(ctrl.StatusMessage().find("/exit") != std::string_view::npos);
+    CHECK(ctrl.StatusMessage().find("/quit") != std::string_view::npos);
+    CHECK(ctrl.StatusMessage().find("/login") != std::string_view::npos);
+    CHECK(ctrl.StatusMessage().find("/logout") != std::string_view::npos);
     CHECK(ctrl.StatusMessage().find("/name") != std::string_view::npos);
 
     TypeText(ctrl, "/ses");

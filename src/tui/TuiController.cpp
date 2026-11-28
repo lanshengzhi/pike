@@ -768,6 +768,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
+            std::is_same_v<T, pike::session::UserBashFinished> ||
             std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
             std::is_same_v<T, pike::session::AssistantTextDelta> ||
             std::is_same_v<T, pike::session::AssistantReasoningDelta> ||

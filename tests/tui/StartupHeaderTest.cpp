@@ -168,11 +168,11 @@ TEST_CASE("StartupHeader: CLI --verbose propagates into CliPlan") {
     CHECK(plan->verbose);
   }
   {
-    const std::array<std::string_view, 4> args{"pike", "exec", "--verbose",
+    const std::array<std::string_view, 4> args{"pike", "-p", "--verbose",
                                                "hello"};
     const auto plan = ParsePikeCli(args, tty_env);
     REQUIRE(plan.has_value());
-    CHECK(plan->action == CliAction::kExec);
+    CHECK(plan->action == CliAction::kPrint);
     CHECK(plan->verbose);
   }
 }
