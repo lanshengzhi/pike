@@ -962,3 +962,57 @@ TEST_CASE(
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }
+
+TEST_CASE(
+    "TUI E2E: widening terminal repaints to full width with threaded "
+    "OffloadPool") {
+  TempDir config{"/tmp/pike-tui-resize-threaded-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-resize-ws-XXXXXX"};
+  REQUIRE(!config.Path().empty());
+  REQUIRE(!workspace.Path().empty());
+
+  // Omit PIKE_PROVIDER=mock and PIKE_OFFLINE so FrontendRuntime::Open()
+  // creates the threaded OffloadPool(2) before TerminalSignalWatcher starts,
+  // while empty credentials keep startup completely offline.
+  const std::vector<std::string> env = {
+      "TERM=xterm-256color",
+      "HOME=" + config.Path(),
+      "PIKE_AGENT_DIR=" + config.Path(),
+      "PIKE_CONFIG_DIR=" + config.Path(),
+      "PIKE_DATA_DIR=" + config.Path(),
+      "PIKE_STATE_DIR=" + config.Path(),
+      "PIKE_WORKSPACE=" + workspace.Path(),
+  };
+
+  auto process = PtyProcess::Spawn({}, env, workspace.Path(), 80, 24);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("\x1b[?2026l", 5000));
+
+  std::size_t frames = 0;
+  for (std::size_t at = process->output().find("\x1b[?2026h");
+       at != std::string::npos;
+       at = process->output().find("\x1b[?2026h", at + 1)) {
+    ++frames;
+  }
+  const std::size_t before_resize = process->output().size();
+
+  // Widen from half-screen (80 cols) to full-screen (160 cols).
+  REQUIRE(process->Resize(160, 24));
+  REQUIRE(process->WaitForCount("\x1b[?2026h", frames + 1, 3000));
+  REQUIRE(process->WaitForCount("\x1b[?2026l", frames + 1, 3000));
+
+  const std::string fresh_plain =
+      pike::tui::StripAnsi(process->output().substr(before_resize));
+  // Bottom composer rule is drawn at full terminal width (160 horizontal box
+  // drawing chars), proving the frame expanded past the original 80 columns.
+  std::string wide_rule;
+  wide_rule.reserve(140 * 3);
+  for (int i = 0; i < 140; ++i) {
+    wide_rule += "\xe2\x94\x80";  // U+2500 '─'
+  }
+  CHECK(fresh_plain.find(wide_rule) != std::string::npos);
+
+  CHECK(process->Write("\x03\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}

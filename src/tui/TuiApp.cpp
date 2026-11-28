@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -179,6 +180,43 @@ std::vector<std::string> SplitShellArgs(std::string_view cmd) {
   return out;
 }
 
+sigset_t MakeTerminalSignalMask() noexcept {
+  sigset_t mask{};
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGWINCH);
+  sigaddset(&mask, SIGTSTP);
+  return mask;
+}
+
+// Blocks SIGWINCH and SIGTSTP on the calling thread for its lifetime so any
+// helper threads spawned afterwards inherit the blocked mask and never steal
+// process-directed signals from signalfd.
+class ScopedTerminalSignalMask {
+ public:
+  ScopedTerminalSignalMask() noexcept : mask_(MakeTerminalSignalMask()) {
+    blocked_ = (::pthread_sigmask(SIG_BLOCK, &mask_, &previous_) == 0);
+  }
+
+  ~ScopedTerminalSignalMask() {
+    if (blocked_) {
+      (void)::pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
+    }
+  }
+
+  [[nodiscard]] bool blocked() const noexcept { return blocked_; }
+  [[nodiscard]] const sigset_t& mask() const noexcept { return mask_; }
+
+  ScopedTerminalSignalMask(const ScopedTerminalSignalMask&) = delete;
+  ScopedTerminalSignalMask& operator=(const ScopedTerminalSignalMask&) = delete;
+  ScopedTerminalSignalMask(ScopedTerminalSignalMask&&) = delete;
+  ScopedTerminalSignalMask& operator=(ScopedTerminalSignalMask&&) = delete;
+
+ private:
+  sigset_t mask_{};
+  sigset_t previous_{};
+  bool blocked_{false};
+};
+
 // SIGWINCH and SIGTSTP via signalfd keep resize and background-suspend
 // handling on the single-threaded epoll EventLoop (ADR-0001).
 class TerminalSignalWatcher {
@@ -187,14 +225,10 @@ class TerminalSignalWatcher {
                         std::move_only_function<void()> on_resize,
                         std::move_only_function<void()> on_suspend)
       : loop_(loop) {
-    sigemptyset(&mask_);
-    sigaddset(&mask_, SIGWINCH);
-    sigaddset(&mask_, SIGTSTP);
-    if (::sigprocmask(SIG_BLOCK, &mask_, &previous_) != 0) {
+    if (!signal_mask_.blocked()) {
       return;
     }
-    blocked_ = true;
-    fd_.Reset(::signalfd(-1, &mask_, SFD_NONBLOCK | SFD_CLOEXEC));
+    fd_.Reset(::signalfd(-1, &signal_mask_.mask(), SFD_NONBLOCK | SFD_CLOEXEC));
     if (!fd_) {
       return;
     }
@@ -230,9 +264,6 @@ class TerminalSignalWatcher {
       (void)loop_.RemoveFd(fd_.Get());
       (void)fd_.Close();
     }
-    if (blocked_) {
-      (void)::sigprocmask(SIG_SETMASK, &previous_, nullptr);
-    }
   }
 
   void DrainPending() const noexcept {
@@ -252,10 +283,8 @@ class TerminalSignalWatcher {
 
  private:
   pike::EventLoop& loop_;
+  ScopedTerminalSignalMask signal_mask_{};
   pike::UniqueFd fd_{};
-  bool blocked_{false};
-  sigset_t mask_{};
-  sigset_t previous_{};
 };
 
 // Concrete POSIX TTY adapter implementing TerminalHost for RunTui.
@@ -400,6 +429,10 @@ class PosixTerminalHost final : public detail::TerminalHost {
 
     (void)raw_terminal_.Resume();
     renderer_.Resume();
+    if (on_resize_ && (TerminalColumns(STDOUT_FILENO) != renderer_.columns() ||
+                       TerminalRows(STDOUT_FILENO) != renderer_.rows())) {
+      on_resize_();
+    }
 
     std::string updated;
     bool loaded = false;
@@ -448,6 +481,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
   void SetDrainSignals(std::function<void()> fn) {
     drain_signals_ = std::move(fn);
   }
+  void SetOnResize(std::function<void()> fn) { on_resize_ = std::move(fn); }
   void SetOnResume(std::function<void()> fn) { on_resume_ = std::move(fn); }
 
   void SuspendProcess() override {
@@ -479,12 +513,12 @@ class PosixTerminalHost final : public detail::TerminalHost {
     sigaddset(&tstp_set, SIGTSTP);
     sigset_t prev_mask{};
     const bool changed_mask =
-        (::sigprocmask(SIG_UNBLOCK, &tstp_set, &prev_mask) == 0);
+        (::pthread_sigmask(SIG_UNBLOCK, &tstp_set, &prev_mask) == 0);
 
     (void)::kill(0, SIGTSTP);
 
     if (changed_mask) {
-      (void)::sigprocmask(SIG_SETMASK, &prev_mask, nullptr);
+      (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
     }
     if (saved_tstp) {
       (void)::sigaction(SIGTSTP, &prev_tstp, nullptr);
@@ -789,6 +823,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
   std::uint64_t clipboard_generation_{0};
   pike::OpId lifetime_op_{0};
   std::function<void()> drain_signals_{};
+  std::function<void()> on_resize_{};
   std::function<void()> on_resume_{};
   bool suspending_{false};
 };
@@ -1024,21 +1059,28 @@ int RunTuiChannelLoop(
 
   pike::Status pumped;
   {
-    TerminalSignalWatcher signal_watcher{
-        loop,
-        [&controller]() {
-          controller.HandleResize(TerminalColumns(STDOUT_FILENO),
-                                  TerminalRows(STDOUT_FILENO));
-        },
-        [&controller]() { controller.HandleSuspendSignal(); }};
+    auto sync_resize = [&controller]() {
+      controller.HandleResize(TerminalColumns(STDOUT_FILENO),
+                              TerminalRows(STDOUT_FILENO));
+    };
+    TerminalSignalWatcher signal_watcher{loop, sync_resize, [&controller]() {
+                                           controller.HandleSuspendSignal();
+                                         }};
     host.SetDrainSignals(
         [&signal_watcher]() { signal_watcher.DrainPending(); });
+    host.SetOnResize(sync_resize);
     host.SetOnResume([&controller]() {
       controller.HandleResumeAfterSuspend(TerminalColumns(STDOUT_FILENO),
                                           TerminalRows(STDOUT_FILENO));
     });
+    if (const int cols = TerminalColumns(STDOUT_FILENO),
+        rows = TerminalRows(STDOUT_FILENO);
+        cols != renderer.columns() || rows != renderer.rows()) {
+      controller.HandleResize(cols, rows);
+    }
     pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
     host.SetDrainSignals({});
+    host.SetOnResize({});
     host.SetOnResume({});
   }
   (void)loop.RemoveFd(STDIN_FILENO);
@@ -1056,6 +1098,9 @@ int RunTuiChannelLoop(
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
+  // Block SIGWINCH/SIGTSTP before FrontendRuntime::Open() spawns OffloadPool
+  // or library helper threads so every thread inherits the blocked mask.
+  const ScopedTerminalSignalMask early_signal_mask;
   auto needs_trust_prompt = std::make_shared<bool>(false);
   auto startup_trust_check = std::make_shared<bool>(true);
   pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;

@@ -5,6 +5,7 @@
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -13,8 +14,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
+#include <signal.h>
 #include <string>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -216,4 +222,62 @@ TEST_CASE(
   pool.reset();
   CHECK(loop.DescribePending().starts_with(
       "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+}
+
+TEST_CASE(
+    "OffloadPool: worker threads block asynchronous signals so reactor "
+    "signalfd receives process-directed SIGWINCH") {
+  EventLoop loop;
+  // Spawn worker threads BEFORE blocking SIGWINCH on the reactor thread,
+  // matching FrontendRuntime::Open() followed by TerminalSignalWatcher.
+  auto pool_res = OffloadPool::Create(loop, 2);
+  REQUIRE(pool_res.has_value());
+  std::unique_ptr<OffloadPool> pool = std::move(*pool_res);
+
+  // Confirm workers themselves observe SIGWINCH as blocked.
+  const bool worker_blocked_winch = RunTaskSync(loop, pool->Run([]() {
+    sigset_t current{};
+    if (::pthread_sigmask(SIG_SETMASK, nullptr, &current) != 0) {
+      return false;
+    }
+    return sigismember(&current, SIGWINCH) == 1 &&
+           sigismember(&current, SIGTSTP) == 1;
+  }));
+  CHECK(worker_blocked_winch);
+
+  sigset_t winch_mask{};
+  sigemptyset(&winch_mask);
+  sigaddset(&winch_mask, SIGWINCH);
+  sigset_t saved_mask{};
+  REQUIRE(::pthread_sigmask(SIG_BLOCK, &winch_mask, &saved_mask) == 0);
+  struct MaskRestorer {
+    sigset_t mask;
+    ~MaskRestorer() { (void)::pthread_sigmask(SIG_SETMASK, &mask, nullptr); }
+  } restore{saved_mask};
+
+  pike::UniqueFd sfd{::signalfd(-1, &winch_mask, SFD_NONBLOCK | SFD_CLOEXEC)};
+  REQUIRE(sfd.Valid());
+
+  const pike::OpId winch_op = loop.CreateOp();
+  bool received_winch = false;
+  const int raw_sfd = sfd.Get();
+  REQUIRE(loop.RegisterFd(
+                  raw_sfd, EPOLLIN,
+                  [raw_sfd, winch_op, &loop, &received_winch](std::uint32_t) {
+                    signalfd_siginfo info{};
+                    while (::read(raw_sfd, &info, sizeof(info)) ==
+                           static_cast<ssize_t>(sizeof(info))) {
+                      if (info.ssi_signo == SIGWINCH) {
+                        received_winch = true;
+                        loop.Complete(winch_op);
+                      }
+                    }
+                  })
+              .has_value());
+
+  REQUIRE(::kill(::getpid(), SIGWINCH) == 0);
+  const Status pumped = loop.RunUntil(winch_op, EventLoop::Now() + 2s);
+  (void)loop.RemoveFd(raw_sfd);
+  CHECK(pumped.has_value());
+  CHECK(received_winch);
 }

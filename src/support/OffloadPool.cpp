@@ -8,6 +8,8 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <thread>
@@ -16,6 +18,23 @@
 #include <vector>
 
 namespace pike {
+namespace {
+
+sigset_t BuildWorkerSignalMask() noexcept {
+  sigset_t mask{};
+  sigfillset(&mask);
+  // Keep synchronous fault signals unblocked so fatal crashes surface cleanly.
+  sigdelset(&mask, SIGSEGV);
+  sigdelset(&mask, SIGBUS);
+  sigdelset(&mask, SIGFPE);
+  sigdelset(&mask, SIGILL);
+  sigdelset(&mask, SIGABRT);
+  sigdelset(&mask, SIGTRAP);
+  sigdelset(&mask, SIGSYS);
+  return mask;
+}
+
+}  // namespace
 
 struct OffloadPool::Impl {
   struct PendingJob {
@@ -195,9 +214,19 @@ Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
   }
 
   if (!is_inline) {
+    // Block asynchronous signals (e.g. SIGWINCH, SIGTSTP) while spawning
+    // worker threads so they inherit the blocked mask atomically and never
+    // steal process-directed signals from the EventLoop thread's signalfd.
+    const sigset_t worker_mask = BuildWorkerSignalMask();
+    sigset_t prev_mask{};
+    const bool mask_swapped =
+        (::pthread_sigmask(SIG_SETMASK, &worker_mask, &prev_mask) == 0);
     impl->workers.reserve(num_threads);
     for (std::size_t i = 0; i < num_threads; ++i) {
       impl->workers.emplace_back([raw_impl]() { raw_impl->WorkerLoop(); });
+    }
+    if (mask_swapped) {
+      (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
     }
   }
 
