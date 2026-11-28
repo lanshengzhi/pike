@@ -5,6 +5,7 @@
 #include "pike/config/Frontmatter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <set>
@@ -20,9 +21,13 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kContextFileCandidates[] = {
-    "AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD",
-};
+constexpr auto kContextFileCandidates = std::to_array<std::string_view>({
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+});
 
 using detail::TrimAscii;
 

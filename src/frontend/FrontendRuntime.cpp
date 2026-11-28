@@ -16,11 +16,13 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -45,13 +47,13 @@ pike::Result<std::string> ResolveWorkspaceRoot() {
       env != nullptr && env[0] != '\0') {
     return std::string{env};
   }
-  char cwd[PATH_MAX];
-  if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
+  std::array<char, PATH_MAX> cwd{};
+  if (::getcwd(cwd.data(), cwd.size()) == nullptr) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       std::string{"cannot resolve the working directory: "} +
                           std::strerror(errno));
   }
-  return std::string{cwd};
+  return std::string{cwd.data()};
 }
 
 pike::Result<std::optional<std::uint32_t>> ParseRecoveryMaxRetriesFromEnv() {
@@ -202,7 +204,7 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
         idle_timeout_ms_(idle_timeout_ms) {}
 
   ~ConfiguredRouterAdapter() override {
-    *alive_ = false;
+    lifetime_.Invalidate();
     for (const auto& [_, st] : streams_) {
       if (st->timer_id != 0) {
         (void)loop_.CancelTimer(st->timer_id);
@@ -229,30 +231,30 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
     state->timeout =
         std::chrono::milliseconds{static_cast<std::int64_t>(*idle_timeout_ms_)};
     state->user_on_complete = std::move(on_complete);
-    const std::shared_ptr<bool> is_alive = alive_;
-    ConfiguredRouterAdapter* self = this;
+    const auto weak = lifetime_.Weak();
 
     auto started = router_.StartStream(
         req,
-        [self, is_alive, state,
+        [weak, state,
          cb = std::move(on_event)](const pike::ai::StreamEvent& ev) {
           if (state->finished) {
             return;
           }
           state->emitted_any = true;
-          if (*is_alive && state->op != 0) {
+          if (ConfiguredRouterAdapter* self = weak.Get();
+              self != nullptr && state->op != 0) {
             self->RearmIdleTimer(state);
           }
           if (cb) {
             cb(ev);
           }
         },
-        [self, is_alive, state](pike::Result<void> res) {
+        [weak, state](pike::Result<void> res) {
           if (state->finished) {
             return;
           }
           state->finished = true;
-          if (*is_alive) {
+          if (ConfiguredRouterAdapter* self = weak.Get()) {
             if (state->timer_id != 0) {
               (void)self->loop_.CancelTimer(state->timer_id);
               state->timer_id = 0;
@@ -340,23 +342,22 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
       (void)loop_.CancelTimer(state->timer_id);
       state->timer_id = 0;
     }
-    const std::shared_ptr<bool> is_alive = alive_;
-    ConfiguredRouterAdapter* self = this;
-    state->timer_id =
-        loop_.ScheduleTimerAfter(state->timeout, [self, is_alive, state]() {
-          if (!*is_alive || state->finished) {
-            return;
-          }
-          state->timer_id = 0;
-          state->timed_out = true;
-          (void)self->router_.Cancel(state->op);
-        });
+    const auto weak = lifetime_.Weak();
+    state->timer_id = loop_.ScheduleTimerAfter(state->timeout, [weak, state]() {
+      ConfiguredRouterAdapter* self = weak.Get();
+      if (self == nullptr || state->finished) {
+        return;
+      }
+      state->timer_id = 0;
+      state->timed_out = true;
+      (void)self->router_.Cancel(state->op);
+    });
   }
 
   pike::EventLoop& loop_;
   pike::ai::ModelRouter router_;
   std::optional<std::uint64_t> idle_timeout_ms_{};
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<ConfiguredRouterAdapter> lifetime_{this};
   std::unordered_map<pike::OpId, std::shared_ptr<StreamWatch>> streams_{};
 };
 
@@ -454,7 +455,7 @@ struct FrontendRuntime::Impl {
   pike::tools::ToolPipeline* pipeline{nullptr};
   pike::session::SessionCoordinator* coordinator{nullptr};
 
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
   pike::session::SessionCoordinator::Config session_config{};
   pike::tools::ToolPipeline::Config tool_config{};
   pike::config::ResourceLoaderOptions resource_options{};
@@ -539,7 +540,7 @@ struct FrontendRuntime::Impl {
   }
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     CancelPendingModelRefresh();
     coordinator = nullptr;
     pipeline = nullptr;
@@ -1147,21 +1148,21 @@ struct FrontendRuntime::Impl {
         auto finished = std::make_shared<bool>(false);
         model_refresh.finished = finished;
         model_refresh.outer_op = op;
-        const std::shared_ptr<bool> alive_ref = alive;
-        Impl* raw_impl = this;
+        const auto weak = lifetime.Weak();
         pike::AsyncOp bg_op = router.StartRefreshProvider(
             active_prov,
-            [raw_impl, alive_ref, finished,
+            [weak, finished,
              op](pike::Result<pike::ai::CatalogRefreshReport> report) {
-              if (!*alive_ref || *finished) {
+              Impl* self = weak.Get();
+              if (self == nullptr || *finished) {
                 return;
               }
               *finished = true;
-              raw_impl->model_refresh.Clear();
+              self->model_refresh.Clear();
               if (report.has_value()) {
-                raw_impl->ApplyRefreshedCatalog(report->models);
+                self->ApplyRefreshedCatalog(report->models);
               }
-              raw_impl->loop.Complete(op);
+              self->loop.Complete(op);
             },
             pike::ai::CatalogRefreshOptions{
                 .force_refresh = false,
@@ -1229,7 +1230,7 @@ struct FrontendRuntime::Impl {
   }
 };
 
-FrontendRuntime::FrontendRuntime(std::unique_ptr<Impl> impl) noexcept
+FrontendRuntime::FrontendRuntime(PassKey, std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 FrontendRuntime::~FrontendRuntime() = default;
@@ -1304,8 +1305,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   }
   impl->session_dir = options.session.session_dir;
 
-  Impl* raw_impl = impl.get();
-  const std::shared_ptr<bool> alive_ref = impl->alive;
+  const auto weak = impl->lifetime.Weak();
   pike::session::WorkspaceEngine::Config engine_cfg{
       .default_workspace_root = impl->workspace_root,
       .session_dir = impl->session_dir,
@@ -1324,9 +1324,9 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
               .on_oauth = impl->on_oauth,
               .default_config_dir = impl->config_dir,
               .on_diagnostic =
-                  [raw_impl, alive_ref](std::string msg) {
-                    if (*alive_ref) {
-                      raw_impl->startup_diagnostics.push_back(std::move(msg));
+                  [weak](std::string msg) {
+                    if (Impl* self = weak.Get()) {
+                      self->startup_diagnostics.push_back(std::move(msg));
                     }
                   },
           },
@@ -1346,7 +1346,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
     impl->pipeline = impl->engine->GetSessionPipeline(impl->coordinator);
   }
 
-  return std::unique_ptr<FrontendRuntime>{new FrontendRuntime{std::move(impl)}};
+  return std::make_unique<FrontendRuntime>(PassKey{}, std::move(impl));
 }
 
 namespace {
@@ -1677,30 +1677,30 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
   auto finished = std::make_shared<bool>(false);
   impl_->model_refresh.finished = finished;
   impl_->model_refresh.outer_op = op;
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
-  Impl* raw_impl = impl_.get();
+  const auto weak = impl_->lifetime.Weak();
 
   pike::AsyncOp adapter_op = impl_->adapter->StartRefreshCatalog(
-      [raw_impl, alive_ref, finished, op, cb = std::move(on_complete)](
+      [weak, finished, op, cb = std::move(on_complete)](
           pike::Result<std::vector<pike::ai::ModelInfo>> res) mutable {
-        if (!*alive_ref || *finished) {
+        Impl* self = weak.Get();
+        if (self == nullptr || *finished) {
           return;
         }
         *finished = true;
-        raw_impl->model_refresh.Clear();
+        self->model_refresh.Clear();
 
         if (!res.has_value()) {
           if (cb) {
             cb(std::unexpected(std::move(res.error())));
           }
-          raw_impl->loop.Complete(op);
+          self->loop.Complete(op);
           return;
         }
-        raw_impl->ApplyRefreshedCatalog(*res);
+        self->ApplyRefreshedCatalog(*res);
         if (cb) {
-          cb(raw_impl->models.AvailableModels().size());
+          cb(self->models.AvailableModels().size());
         }
-        raw_impl->loop.Complete(op);
+        self->loop.Complete(op);
       });
 
   if (*finished) {
@@ -1712,11 +1712,12 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
   return pike::AsyncOp{
       .op = op,
       .cancel =
-          [raw_impl, alive_ref, finished]() {
-            if (!*alive_ref || *finished) {
+          [weak, finished]() {
+            Impl* self = weak.Get();
+            if (self == nullptr || *finished) {
               return;
             }
-            raw_impl->CancelPendingModelRefresh();
+            self->CancelPendingModelRefresh();
           },
   };
 }

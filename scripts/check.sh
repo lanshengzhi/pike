@@ -19,6 +19,12 @@ run_quiet_on_pass() {
   fi
 }
 
+progress_log() {
+  if [[ "${PIKE_PROGRESS:-0}" == "1" ]]; then
+    printf '[check] %s\n' "$1" >&2
+  fi
+}
+
 has_changed_paths() {
   local pathspec="$1"
   if ! command -v git >/dev/null 2>&1 || ! git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -44,11 +50,15 @@ fi
 
 if [[ "${run_lint}" == "1" ]]; then
   if has_changed_paths "scripts"; then
+    progress_log "script self-tests"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_sh.py"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_tidy.py"
   fi
+  progress_log "architecture rules"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
   if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
+    progress_log "clang-format"
     if [[ -n "${CI:-}" ]]; then
       run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
     else
@@ -323,6 +333,7 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # 3. Incremental build (relay warnings on success, noise-stripped errors on failure).
+progress_log "build (${BUILD_DIR##*/})"
 if [[ $# -eq 0 ]]; then
   # Full finish gate / CI: build all targets (pike, pike_tests, fixture servers) in parallel.
   run_cmake_build
@@ -383,6 +394,7 @@ if [[ -f "${BUILD_DIR}/compile_commands.json" ]]; then
 fi
 
 # 4. Run single doctest executable (repeated PIKE_TEST_REPEAT times when set).
+progress_log "tests"
 repeat_count=1
 if [[ "${TEST_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
   repeat_count="${TEST_REPEAT}"
@@ -420,6 +432,7 @@ build_dir_uses_clang() {
 notes=()
 if [[ "${run_lint}" == "1" ]]; then
   if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" != "1" ]]; then
+    progress_log "headers --changed"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_headers.py" -p "${BUILD_DIR}" --changed
   fi
   if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" != "1" ]] && (has_changed_paths "src" || has_changed_paths "include"); then
@@ -438,7 +451,15 @@ if [[ "${run_lint}" == "1" ]]; then
       tidy_build_dir="${REPO_ROOT}/build/clang"
     fi
     if [[ "${has_tidy_bin}" == "1" && -n "${tidy_build_dir}" ]]; then
-      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed
+      progress_log "clang-tidy --changed"
+      if [[ "${PIKE_PROGRESS:-0}" == "1" ]]; then
+        if ! python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed --progress >"${tmp_log}"; then
+          cat "${tmp_log}" >&2
+          exit 1
+        fi
+      else
+        run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed
+      fi
     elif [[ "${has_tidy_bin}" == "0" ]]; then
       notes+=("NOTE: skipped clang-tidy --changed (clang-tidy not found)")
     else

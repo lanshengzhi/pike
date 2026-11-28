@@ -1,5 +1,7 @@
 #include "pike/support/OffloadPool.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <cerrno>
 #include <condition_variable>
 #include <cstdint>
@@ -23,7 +25,7 @@ struct OffloadPool::Impl {
   };
 
   EventLoop& loop;
-  int event_fd{-1};
+  UniqueFd event_fd{};
   bool inline_mode{false};
 
   std::mutex mutex{};
@@ -36,8 +38,8 @@ struct OffloadPool::Impl {
   // Accessed exclusively on the EventLoop thread when `inline_mode` is true.
   std::deque<PendingJob> inline_pending{};
 
-  explicit Impl(EventLoop& loop_ref, int efd, bool is_inline) noexcept
-      : loop(loop_ref), event_fd(efd), inline_mode(is_inline) {}
+  explicit Impl(EventLoop& loop_ref, UniqueFd efd, bool is_inline) noexcept
+      : loop(loop_ref), event_fd(std::move(efd)), inline_mode(is_inline) {}
 
   ~Impl() { Shutdown(); }
 
@@ -47,11 +49,11 @@ struct OffloadPool::Impl {
   Impl& operator=(Impl&&) = delete;
 
   void SignalEventFd() const noexcept {
-    if (event_fd < 0) {
+    if (!event_fd) {
       return;
     }
     const std::uint64_t one = 1;
-    while (::write(event_fd, &one, sizeof(one)) < 0) {
+    while (::write(event_fd.Get(), &one, sizeof(one)) < 0) {
       if (errno == EINTR) {
         continue;
       }
@@ -60,11 +62,11 @@ struct OffloadPool::Impl {
   }
 
   void DrainEventFd() const noexcept {
-    if (event_fd < 0) {
+    if (!event_fd) {
       return;
     }
     std::uint64_t counter = 0;
-    while (::read(event_fd, &counter, sizeof(counter)) ==
+    while (::read(event_fd.Get(), &counter, sizeof(counter)) ==
            static_cast<ssize_t>(sizeof(counter))) {
     }
   }
@@ -141,8 +143,8 @@ struct OffloadPool::Impl {
   }
 
   void Shutdown() noexcept {
-    if (event_fd >= 0) {
-      (void)loop.RemoveFd(event_fd);
+    if (event_fd.Valid()) {
+      (void)loop.RemoveFd(event_fd.Get());
     }
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -161,36 +163,34 @@ struct OffloadPool::Impl {
       completed.clear();
     }
     inline_pending.clear();
-    if (event_fd >= 0) {
-      (void)::close(event_fd);
-      event_fd = -1;
-    }
+    (void)event_fd.Close();
   }
 };
 
-OffloadPool::OffloadPool(std::unique_ptr<Impl> impl) noexcept
+OffloadPool::OffloadPool(PassKey, std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 OffloadPool::~OffloadPool() = default;
 
 Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
     EventLoop& loop, std::size_t num_threads) {
-  const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (efd < 0) {
+  UniqueFd efd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+  if (!efd) {
     return Fail(ErrorCode::kIoError,
                 std::string{"eventfd failed: "} + std::strerror(errno))
         .WithSysOrHttpCode(errno);
   }
 
+  const int raw_efd = efd.Get();
   const bool is_inline = (num_threads == 0);
-  auto impl = std::make_unique<Impl>(loop, efd, is_inline);
+  auto impl = std::make_unique<Impl>(loop, std::move(efd), is_inline);
   Impl* raw_impl = impl.get();
 
   const Status reg = loop.RegisterFd(
-      efd, EPOLLIN, [raw_impl](std::uint32_t) { raw_impl->OnEventFdReady(); });
+      raw_efd, EPOLLIN,
+      [raw_impl](std::uint32_t) { raw_impl->OnEventFdReady(); });
   if (!reg.has_value()) {
-    (void)::close(efd);
-    impl->event_fd = -1;
+    (void)impl->event_fd.Close();
     return std::unexpected(reg.error());
   }
 
@@ -201,7 +201,7 @@ Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
     }
   }
 
-  return std::unique_ptr<OffloadPool>{new OffloadPool{std::move(impl)}};
+  return std::make_unique<OffloadPool>(PassKey{}, std::move(impl));
 }
 
 Result<std::unique_ptr<OffloadPool>> OffloadPool::CreateInline(

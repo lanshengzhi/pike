@@ -5,6 +5,7 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <chrono>
 #include <map>
@@ -61,8 +62,10 @@ class ModelRouter final : public ProviderAdapter {
   // Provider Presets and uncredentialed routes).
   [[nodiscard]] std::vector<ModelInfo> AvailableModels() const;
 
-  [[nodiscard]] std::string_view ActiveProvider() const noexcept;
-  [[nodiscard]] std::string_view ActiveModel() const noexcept;
+  [[nodiscard]] std::string_view ActiveProvider() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view ActiveModel() const noexcept
+      PIKE_LIFETIMEBOUND;
 
   [[nodiscard]] pike::Result<pike::OpId> StartStream(
       const InferenceRequest& request, EventCallback on_event,

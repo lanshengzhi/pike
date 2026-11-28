@@ -328,7 +328,7 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
 
   // Ensure the caller's EventCallback tracks emitted_any.
   (void)on_event;
-  const std::shared_ptr<bool> is_alive = alive_;
+  const auto self = lifetime_.Weak();
   auto started = http_.Start(
       std::move(request),
       pike::HttpClient::Handlers{
@@ -353,10 +353,9 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
                 }
               },
           .on_complete =
-              [this, is_alive, ctx](pike::OpId op,
-                                    const pike::HttpTransferResult& res) {
-                if (*is_alive) {
-                  active_ops_.erase(op);
+              [self, ctx](pike::OpId op, const pike::HttpTransferResult& res) {
+                if (auto* owner = self.Get(); owner != nullptr) {
+                  owner->active_ops_.erase(op);
                 }
                 if (!ctx->on_complete) {
                   return;

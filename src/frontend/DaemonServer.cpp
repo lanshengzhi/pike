@@ -3,7 +3,10 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/UniqueFd.hpp"
 
+#include <array>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/epoll.h>
@@ -63,34 +66,33 @@ ProbeResult ProbeExistingSocket(const std::string& socket_path) {
   addr.sun_family = AF_UNIX;
   std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
 
-  const int probe_fd =
-      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (probe_fd < 0) {
+  pike::UniqueFd probe_fd{
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+  if (!probe_fd) {
     return ProbeResult::kAbsentOrStale;
   }
-  const int rc = ::connect(probe_fd, reinterpret_cast<const sockaddr*>(&addr),
-                           sizeof(addr));
+  const int rc = ::connect(
+      probe_fd.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
   const int saved = errno;
-  (void)::close(probe_fd);
+  (void)probe_fd.Close();
   if (rc == 0 || saved == EAGAIN || saved == EINPROGRESS) {
     return ProbeResult::kLiveDaemon;
   }
   return ProbeResult::kAbsentOrStale;
 }
 
-pike::Result<int> AcquireExclusiveLockFile(const std::string& lock_path,
-                                           std::string_view socket_path) {
+pike::Result<pike::UniqueFd> AcquireExclusiveLockFile(
+    const std::string& lock_path, std::string_view socket_path) {
   for (int attempt = 0; attempt < 3; ++attempt) {
-    const int fd =
-        ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) {
+    pike::UniqueFd fd{
+        ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600)};
+    if (!fd) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         "cannot open daemon lockfile '" + lock_path +
                             "': " + std::strerror(errno));
     }
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (::flock(fd.Get(), LOCK_EX | LOCK_NB) != 0) {
       const int saved = errno;
-      (void)::close(fd);
       if (saved == EWOULDBLOCK || saved == EAGAIN) {
         return pike::Fail(pike::ErrorCode::kAlreadyExists,
                           "pike daemon is already listening on '" +
@@ -102,12 +104,12 @@ pike::Result<int> AcquireExclusiveLockFile(const std::string& lock_path,
     }
     struct stat st_fd{};
     struct stat st_path{};
-    if (::fstat(fd, &st_fd) == 0 && ::stat(lock_path.c_str(), &st_path) == 0 &&
+    if (::fstat(fd.Get(), &st_fd) == 0 &&
+        ::stat(lock_path.c_str(), &st_path) == 0 &&
         st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
       return fd;
     }
-    (void)::flock(fd, LOCK_UN);
-    (void)::close(fd);
+    (void)::flock(fd.Get(), LOCK_UN);
   }
   return pike::Fail(pike::ErrorCode::kIoError,
                     "contested daemon lockfile '" + lock_path + "'");
@@ -200,7 +202,7 @@ struct DaemonServer::Impl {
   };
 
   struct ClientConn {
-    int fd{-1};
+    pike::UniqueFd fd{};
     bool write_armed{false};
     bool pumping_sub{false};
     // Set once the connection is doomed. `ClientConn` is never destroyed on
@@ -224,25 +226,25 @@ struct DaemonServer::Impl {
   Config config;
   std::string socket_path{};
   std::string lock_path{};
-  int lock_fd{-1};
-  int listen_fd{-1};
+  pike::UniqueFd lock_fd{};
+  pike::UniqueFd listen_fd{};
   std::unordered_map<int, std::unique_ptr<ClientConn>> clients{};
   std::vector<pike::AsyncOp> active_refresh_ops{};
   pike::OpId idle_timer_id{0};
   bool stopped{false};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 
   Impl(pike::session::WorkspaceEngine& eng,
        std::vector<pike::ai::ModelInfo> models, Config cfg,
        std::string resolved_socket, std::string resolved_lock,
-       int acquired_lock_fd)
+       pike::UniqueFd acquired_lock_fd)
       : engine(eng),
         available_models(std::move(models)),
         provider_statuses(cfg.initial_provider_statuses),
         config(std::move(cfg)),
         socket_path(std::move(resolved_socket)),
         lock_path(std::move(resolved_lock)),
-        lock_fd(acquired_lock_fd) {}
+        lock_fd(std::move(acquired_lock_fd)) {}
 
   ~Impl() { Stop(); }
 
@@ -303,26 +305,26 @@ struct DaemonServer::Impl {
       return;
     }
     const auto delay = *config.idle_timeout;
-    const std::shared_ptr<bool> alive_ref = alive;
-    idle_timer_id =
-        engine.Loop().ScheduleTimerAfter(delay, [this, alive_ref]() {
-          if (!*alive_ref || stopped) {
-            return;
-          }
-          idle_timer_id = 0;
-          if (!clients.empty()) {
-            return;
-          }
-          if (engine.HasActiveRuns()) {
-            ArmIdleTimerIfEligible();
-            return;
-          }
-          auto cb = config.on_idle_shutdown;
-          Stop();
-          if (cb) {
-            cb();
-          }
-        });
+    const auto weak = lifetime.Weak();
+    idle_timer_id = engine.Loop().ScheduleTimerAfter(delay, [weak]() {
+      Impl* self = weak.Get();
+      if (self == nullptr || self->stopped) {
+        return;
+      }
+      self->idle_timer_id = 0;
+      if (!self->clients.empty()) {
+        return;
+      }
+      if (self->engine.HasActiveRuns()) {
+        self->ArmIdleTimerIfEligible();
+        return;
+      }
+      auto cb = self->config.on_idle_shutdown;
+      self->Stop();
+      if (cb) {
+        cb();
+      }
+    });
   }
 
   void Stop() {
@@ -330,7 +332,7 @@ struct DaemonServer::Impl {
       return;
     }
     stopped = true;
-    *alive = false;
+    lifetime.Invalidate();
     CancelIdleTimer();
 
     for (pike::AsyncOp& op : active_refresh_ops) {
@@ -348,26 +350,24 @@ struct DaemonServer::Impl {
     }
     clients.clear();
 
-    if (listen_fd >= 0) {
-      (void)engine.Loop().RemoveFd(listen_fd);
-      (void)::close(listen_fd);
-      listen_fd = -1;
+    if (listen_fd.Valid()) {
+      (void)engine.Loop().RemoveFd(listen_fd.Get());
+      (void)listen_fd.Close();
     }
     if (!socket_path.empty()) {
       (void)::unlink(socket_path.c_str());
     }
-    if (lock_fd >= 0) {
+    if (lock_fd.Valid()) {
       if (!lock_path.empty()) {
         (void)::unlink(lock_path.c_str());
       }
-      (void)::flock(lock_fd, LOCK_UN);
-      (void)::close(lock_fd);
-      lock_fd = -1;
+      (void)::flock(lock_fd.Get(), LOCK_UN);
+      (void)lock_fd.Close();
     }
   }
 
   void UpdateClientInterest(ClientConn& conn) {
-    if (conn.fd < 0 || conn.closing) {
+    if (!conn.fd || conn.closing) {
       return;
     }
     const bool want_write = !conn.write_buf.empty();
@@ -377,7 +377,7 @@ struct DaemonServer::Impl {
     conn.write_armed = want_write;
     const std::uint32_t ev =
         EPOLLIN | (want_write ? static_cast<std::uint32_t>(EPOLLOUT) : 0U);
-    (void)engine.Loop().ModifyFd(conn.fd, ev);
+    (void)engine.Loop().ModifyFd(conn.fd.Get(), ev);
   }
 
   void FlushClient(int fd) {
@@ -391,7 +391,7 @@ struct DaemonServer::Impl {
     }
     while (!conn.write_buf.empty()) {
       const ssize_t n =
-          ::send(conn.fd, conn.write_buf.data(), conn.write_buf.size(),
+          ::send(conn.fd.Get(), conn.write_buf.data(), conn.write_buf.size(),
                  MSG_NOSIGNAL | MSG_DONTWAIT);
       if (n > 0) {
         conn.write_buf.erase(0, static_cast<std::size_t>(n));
@@ -480,15 +480,17 @@ struct DaemonServer::Impl {
         conn.write_buf.size() >= kNativeWriteHighWaterBytes) {
       return;
     }
-    const std::shared_ptr<bool> alive_ref = alive;
-    conn.pump_timer_id = engine.Loop().ScheduleTimer(
-        pike::EventLoop::Now(), [this, alive_ref, fd]() {
-          if (!*alive_ref || stopped) {
+    const auto weak = lifetime.Weak();
+    conn.pump_timer_id =
+        engine.Loop().ScheduleTimer(pike::EventLoop::Now(), [weak, fd]() {
+          Impl* self = weak.Get();
+          if (self == nullptr || self->stopped) {
             return;
           }
-          if (const auto cur = clients.find(fd); cur != clients.end()) {
+          if (const auto cur = self->clients.find(fd);
+              cur != self->clients.end()) {
             cur->second->pump_timer_id = 0;
-            PumpNativeSubscription(fd);
+            self->PumpNativeSubscription(fd);
           }
         });
   }
@@ -508,10 +510,11 @@ struct DaemonServer::Impl {
     if (coord == nullptr) {
       return;
     }
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     conn.sub = coord->Subscribe(
-        256, [this, alive_ref, fd](const pike::session::ReadModelEvent& ev) {
-          if (!*alive_ref) {
+        256, [weak, fd](const pike::session::ReadModelEvent& ev) {
+          Impl* self = weak.Get();
+          if (self == nullptr) {
             return;
           }
           const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev);
@@ -519,11 +522,11 @@ struct DaemonServer::Impl {
             return;
           }
           if (std::holds_alternative<pike::session::RunFinished>(p->payload)) {
-            ArmIdleTimerIfEligible();
+            self->ArmIdleTimerIfEligible();
           }
           // `ReadModelBroker::Notify` invokes `live` before appending `patch`
           // to `pending_patches`, so coalesce a 0ms reactor drain wakeup.
-          ScheduleNativePump(fd);
+          self->ScheduleNativePump(fd);
         });
     // Discard the duplicate initial Base snapshot placed in the subscription
     // queue at registration time.
@@ -548,16 +551,18 @@ struct DaemonServer::Impl {
       conn.pump_timer_id = 0;
     }
     (void)engine.Loop().RemoveFd(fd);
-    const std::shared_ptr<bool> alive_ref = alive;
-    conn.close_timer_id = engine.Loop().ScheduleTimer(
-        pike::EventLoop::Now(), [this, alive_ref, fd]() {
-          if (!*alive_ref) {
+    const auto weak = lifetime.Weak();
+    conn.close_timer_id =
+        engine.Loop().ScheduleTimer(pike::EventLoop::Now(), [weak, fd]() {
+          Impl* self = weak.Get();
+          if (self == nullptr) {
             return;
           }
-          if (const auto cur = clients.find(fd); cur != clients.end()) {
+          if (const auto cur = self->clients.find(fd);
+              cur != self->clients.end()) {
             cur->second->close_timer_id = 0;
           }
-          CloseClient(fd);
+          self->CloseClient(fd);
         });
   }
 
@@ -583,7 +588,7 @@ struct DaemonServer::Impl {
     }
     owned->sub.Reset();
     (void)engine.Loop().RemoveFd(fd);
-    (void)::close(fd);
+    (void)owned->fd.Close();
     owned->acp.reset();
     owned.reset();
     ArmIdleTimerIfEligible();
@@ -816,16 +821,16 @@ struct DaemonServer::Impl {
       return;
     }
 
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     const std::uint64_t req_id = frame.req_id;
     pike::AsyncOp op = config.refresh_models(
-        [this, alive_ref, fd,
-         req_id](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
-          if (!*alive_ref || stopped) {
+        [weak, fd, req_id](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+          Impl* self = weak.Get();
+          if (self == nullptr || self->stopped) {
             return;
           }
           if (!res.has_value()) {
-            SendToClient(
+            self->SendToClient(
                 fd,
                 SerializeDaemonServerFrame(
                     DaemonServerFrame{DaemonServerModelsRefreshed{
@@ -837,14 +842,15 @@ struct DaemonServer::Impl {
                     }}));
             return;
           }
-          available_models = std::move(*res);
-          SendToClient(fd, SerializeDaemonServerFrame(
-                               DaemonServerFrame{DaemonServerModelsRefreshed{
-                                   .req_id = req_id,
-                                   .ok = true,
-                                   .available_models = available_models,
-                               }}));
-          BroadcastModelsToOtherNativeClients(fd);
+          self->available_models = std::move(*res);
+          self->SendToClient(fd,
+                             SerializeDaemonServerFrame(
+                                 DaemonServerFrame{DaemonServerModelsRefreshed{
+                                     .req_id = req_id,
+                                     .ok = true,
+                                     .available_models = self->available_models,
+                                 }}));
+          self->BroadcastModelsToOtherNativeClients(fd);
         });
     if (op.cancel) {
       active_refresh_ops.push_back(std::move(op));
@@ -872,16 +878,17 @@ struct DaemonServer::Impl {
       return;
     }
 
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     const std::uint64_t req_id = frame.req_id;
     pike::AsyncOp op = config.reload_providers(
         frame.refresh_catalog,
-        [this, alive_ref, fd, req_id](pike::Result<ProviderReloadResult> res) {
-          if (!*alive_ref || stopped) {
+        [weak, fd, req_id](pike::Result<ProviderReloadResult> res) {
+          Impl* self = weak.Get();
+          if (self == nullptr || self->stopped) {
             return;
           }
           if (!res.has_value()) {
-            SendToClient(
+            self->SendToClient(
                 fd,
                 SerializeDaemonServerFrame(
                     DaemonServerFrame{DaemonServerProvidersReloaded{
@@ -893,16 +900,17 @@ struct DaemonServer::Impl {
                     }}));
             return;
           }
-          available_models = std::move(res->available_models);
-          provider_statuses = std::move(res->provider_statuses);
-          SendToClient(fd, SerializeDaemonServerFrame(
-                               DaemonServerFrame{DaemonServerProvidersReloaded{
-                                   .req_id = req_id,
-                                   .ok = true,
-                                   .available_models = available_models,
-                                   .provider_statuses = provider_statuses,
-                               }}));
-          BroadcastProvidersReloadedToOtherNativeClients(fd);
+          self->available_models = std::move(res->available_models);
+          self->provider_statuses = std::move(res->provider_statuses);
+          self->SendToClient(
+              fd, SerializeDaemonServerFrame(
+                      DaemonServerFrame{DaemonServerProvidersReloaded{
+                          .req_id = req_id,
+                          .ok = true,
+                          .available_models = self->available_models,
+                          .provider_statuses = self->provider_statuses,
+                      }}));
+          self->BroadcastProvidersReloadedToOtherNativeClients(fd);
         });
     if (op.cancel) {
       active_refresh_ops.push_back(std::move(op));
@@ -979,12 +987,11 @@ struct DaemonServer::Impl {
         conn.protocol = ClientProtocol::kNativeChannel;
       } else {
         conn.protocol = ClientProtocol::kAcp;
-        const std::shared_ptr<bool> alive_ref = alive;
+        const auto weak = lifetime.Weak();
         conn.acp = std::make_unique<AcpServer>(
-            engine, available_models,
-            [this, alive_ref, fd](std::string_view out_line) {
-              if (*alive_ref) {
-                SendToClient(fd, out_line);
+            engine, available_models, [weak, fd](std::string_view out_line) {
+              if (Impl* self = weak.Get()) {
+                self->SendToClient(fd, out_line);
               }
             });
       }
@@ -1005,15 +1012,15 @@ struct DaemonServer::Impl {
       FlushClient(fd);
     }
     if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0U) {
-      char buf[16384];
+      std::array<char, 16384> buf{};
       while (clients.contains(fd)) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
         if (n > 0) {
           ClientConn& conn = *clients[fd];
           if (conn.closing) {
             return;
           }
-          conn.read_buf.append(buf, static_cast<std::size_t>(n));
+          conn.read_buf.append(buf.data(), static_cast<std::size_t>(n));
           while (clients.contains(fd)) {
             ClientConn& cur = *clients[fd];
             if (cur.closing) {
@@ -1059,37 +1066,37 @@ struct DaemonServer::Impl {
   }
 
   void AcceptPendingClients() {
-    while (listen_fd >= 0) {
-      const int client_fd =
-          ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      if (client_fd < 0) {
+    while (listen_fd.Valid()) {
+      pike::UniqueFd client_fd{::accept4(listen_fd.Get(), nullptr, nullptr,
+                                         SOCK_NONBLOCK | SOCK_CLOEXEC)};
+      if (!client_fd) {
         if (errno == EINTR) {
           continue;
         }
         break;
       }
       CancelIdleTimer();
+      const int raw_client_fd = client_fd.Get();
       auto conn = std::make_unique<ClientConn>();
-      conn->fd = client_fd;
-      clients.emplace(client_fd, std::move(conn));
+      conn->fd = std::move(client_fd);
+      clients.emplace(raw_client_fd, std::move(conn));
 
-      const std::shared_ptr<bool> alive_ref = alive;
+      const auto weak = lifetime.Weak();
       if (!engine.Loop()
-               .RegisterFd(client_fd, EPOLLIN,
-                           [this, alive_ref, client_fd](std::uint32_t ev) {
-                             if (*alive_ref) {
-                               OnClientEvents(client_fd, ev);
+               .RegisterFd(raw_client_fd, EPOLLIN,
+                           [weak, raw_client_fd](std::uint32_t ev) {
+                             if (Impl* self = weak.Get()) {
+                               self->OnClientEvents(raw_client_fd, ev);
                              }
                            })
                .has_value()) {
-        clients.erase(client_fd);
-        (void)::close(client_fd);
+        clients.erase(raw_client_fd);
       }
     }
   }
 };
 
-DaemonServer::DaemonServer(std::unique_ptr<Impl> impl) noexcept
+DaemonServer::DaemonServer(PassKey, std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 DaemonServer::~DaemonServer() = default;
@@ -1116,24 +1123,30 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
   std::error_code ec;
   const fs::path parent = fs::path{resolved_sock}.parent_path();
   if (!parent.empty()) {
-    fs::create_directories(parent, ec);
+    const bool created_parent = fs::create_directories(parent, ec);
     if (ec) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         "cannot create daemon runtime directory '" +
                             parent.string() + "': " + ec.message());
     }
-    (void)::chmod(parent.c_str(), 0700);
+    if (created_parent && ::chmod(parent.c_str(), 0700) != 0) {
+      const int saved = errno;
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "cannot set 0700 permissions on daemon runtime "
+                        "directory '" +
+                            parent.string() + "': " + std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
   }
 
   const std::string lock_path = resolved_sock + ".lock";
-  PIKE_ASSIGN_OR_RETURN(int lock_fd,
+  PIKE_ASSIGN_OR_RETURN(pike::UniqueFd lock_fd,
                         AcquireExclusiveLockFile(lock_path, resolved_sock));
   auto release_lock = [&]() {
-    if (lock_fd >= 0) {
+    if (lock_fd.Valid()) {
       (void)::unlink(lock_path.c_str());
-      (void)::flock(lock_fd, LOCK_UN);
-      (void)::close(lock_fd);
-      lock_fd = -1;
+      (void)::flock(lock_fd.Get(), LOCK_UN);
+      (void)lock_fd.Close();
     }
   };
 
@@ -1145,9 +1158,9 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
   }
   (void)::unlink(resolved_sock.c_str());
 
-  const int fd =
-      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
+  pike::UniqueFd fd{
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+  if (!fd) {
     const int saved = errno;
     release_lock();
     return pike::Fail(
@@ -1160,22 +1173,31 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
 
   const mode_t old_umask = ::umask(0077);
   const int bind_rc =
-      ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+      ::bind(fd.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
   const int bind_err = errno;
   (void)::umask(old_umask);
 
   if (bind_rc != 0) {
-    (void)::close(fd);
+    (void)fd.Close();
     release_lock();
     return pike::Fail(pike::ErrorCode::kIoError,
                       "failed to bind daemon socket '" + resolved_sock +
                           "': " + std::strerror(bind_err));
   }
-  (void)::chmod(resolved_sock.c_str(), 0600);
-
-  if (::listen(fd, 32) != 0) {
+  if (::chmod(resolved_sock.c_str(), 0600) != 0) {
     const int saved = errno;
-    (void)::close(fd);
+    (void)fd.Close();
+    (void)::unlink(resolved_sock.c_str());
+    release_lock();
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot enforce 0600 permissions on daemon socket '" +
+                          resolved_sock + "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+
+  if (::listen(fd.Get(), 32) != 0) {
+    const int saved = errno;
+    (void)fd.Close();
     (void)::unlink(resolved_sock.c_str());
     release_lock();
     return pike::Fail(pike::ErrorCode::kIoError,
@@ -1183,19 +1205,17 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
                           std::strerror(saved));
   }
 
-  const int owned_lock_fd = lock_fd;
-  lock_fd = -1;
   auto impl = std::make_unique<Impl>(
       engine, std::move(available_models), std::move(config),
-      std::move(resolved_sock), lock_path, owned_lock_fd);
-  impl->listen_fd = fd;
-  Impl* raw = impl.get();
-  const std::shared_ptr<bool> alive_ref = impl->alive;
+      std::move(resolved_sock), lock_path, std::move(lock_fd));
+  const int raw_listen_fd = fd.Get();
+  impl->listen_fd = std::move(fd);
+  const auto weak = impl->lifetime.Weak();
 
   const pike::Status reg =
-      engine.Loop().RegisterFd(fd, EPOLLIN, [raw, alive_ref](std::uint32_t) {
-        if (*alive_ref) {
-          raw->AcceptPendingClients();
+      engine.Loop().RegisterFd(raw_listen_fd, EPOLLIN, [weak](std::uint32_t) {
+        if (Impl* self = weak.Get()) {
+          self->AcceptPendingClients();
         }
       });
   if (!reg.has_value()) {
@@ -1204,7 +1224,7 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
   }
 
   impl->ArmIdleTimerIfEligible();
-  return std::unique_ptr<DaemonServer>{new DaemonServer(std::move(impl))};
+  return std::make_unique<DaemonServer>(PassKey{}, std::move(impl));
 }
 
 pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
@@ -1301,17 +1321,19 @@ int RunDaemonForeground(FrontendRuntime& runtime, DaemonServer::Config config) {
   sigemptyset(&mask);
   sigaddset(&mask, SIGINT);
   sigaddset(&mask, SIGTERM);
-  int sig_fd = -1;
+  pike::UniqueFd sig_fd{};
   const bool mask_set = (::sigprocmask(SIG_BLOCK, &mask, &prev_mask) == 0);
   if (mask_set) {
-    sig_fd = ::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (sig_fd >= 0) {
-      (void)loop.RegisterFd(sig_fd, EPOLLIN, [sig_fd, &finish](std::uint32_t) {
-        signalfd_siginfo info{};
-        while (::read(sig_fd, &info, sizeof(info)) > 0) {
-        }
-        finish();
-      });
+    sig_fd.Reset(::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (sig_fd.Valid()) {
+      const int raw_sig_fd = sig_fd.Get();
+      (void)loop.RegisterFd(
+          raw_sig_fd, EPOLLIN, [raw_sig_fd, &finish](std::uint32_t) {
+            signalfd_siginfo info{};
+            while (::read(raw_sig_fd, &info, sizeof(info)) > 0) {
+            }
+            finish();
+          });
     }
   }
 
@@ -1321,9 +1343,9 @@ int RunDaemonForeground(FrontendRuntime& runtime, DaemonServer::Config config) {
   }
 
   (*server)->Stop();
-  if (sig_fd >= 0) {
-    (void)loop.RemoveFd(sig_fd);
-    (void)::close(sig_fd);
+  if (sig_fd.Valid()) {
+    (void)loop.RemoveFd(sig_fd.Get());
+    (void)sig_fd.Close();
   }
   if (mask_set) {
     (void)::sigprocmask(SIG_SETMASK, &prev_mask, nullptr);

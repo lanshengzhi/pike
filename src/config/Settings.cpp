@@ -2,6 +2,7 @@
 
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -141,9 +142,9 @@ namespace fs = std::filesystem;
 
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
 
-constexpr std::string_view kGlobalOnlyKeys[] = {
+constexpr auto kGlobalOnlyKeys = std::to_array<std::string_view>({
     "default_project_trust",
-};
+});
 
 void EmitWarning(std::vector<ResourceDiagnostic>& diagnostics,
                  const std::string& path, std::string message) {
@@ -1195,13 +1196,14 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
 
   const std::string tmp_path =
       config_path + ".tmp." + std::to_string(::getpid());
-  std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+  pike::UniqueFile f = pike::OpenFile(tmp_path.c_str(), "wb");
   if (f == nullptr) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "failed to open config.json for writing");
   }
-  const std::size_t n = std::fwrite(serialized.data(), 1, serialized.size(), f);
-  const int close_rc = std::fclose(f);
+  const std::size_t n =
+      std::fwrite(serialized.data(), 1, serialized.size(), f.get());
+  const int close_rc = pike::CloseFile(f);
   if (n != serialized.size() || close_rc != 0) {
     fs::remove(fs::path{tmp_path}, ec);
     return pike::Fail(pike::ErrorCode::kIoError, "failed to write config.json");

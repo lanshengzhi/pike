@@ -9,7 +9,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 - **Session history, `ContextCompiler`, `SessionCommand`, or `ReadModel`:** Read [ADR-0002](./docs/adr/0002-three-stage-message-model-and-single-read-model.md).
 - **Interrupts, `Aborted` outcomes, or `stop_reason`:** Read [ADR-0003](./docs/adr/0003-aborted-first-class-terminal-outcome.md).
 - **TUI rendering, screen modes, or overlays:** Read [ADR-0004](./docs/adr/0004-line-buffered-differential-terminal-renderer.md).
-- **Designing contracts, diagnostics, or reviewing PRs:** Apply [ADR-0005](./docs/adr/0005-agentic-ergonomics.md).
+- **Designing contracts, diagnostics, or reviewing PRs:** Apply [ADR-0005](./docs/adr/0005-agentic-ergonomics.md) and [review-checklist.md](./docs/agents/review-checklist.md).
 - **Linux sandboxing, `PolicyGate`, or workspace checkpoints:** Read [ADR-0006](./docs/adr/0006-linux-sandboxing-policy-gate-and-workspace-checkpoints.md).
 - **Provider streaming, SQLite store, `WorkspaceEngine`, subagents, ACP, or daemon:** Read [ADR-0007](./docs/adr/0007-native-runtime-boundaries-and-multi-session-hosting.md).
 - **Model catalog discovery, metadata provenance, or `Provider Credential Store`:** Read [ADR-0008](./docs/adr/0008-discovered-model-catalog-and-provider-credentials.md).
@@ -18,13 +18,13 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 
 ## Verification Loop
 
-1. **Inner loop:** Iterate with `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]` (targeted build + filtered doctest) or `./build/dev/pike_tests -tc="*Result*"`.
-2. **Clang-tidy & sanitizers ([CMakePresets.json](./CMakePresets.json)):** Default `dev` builds with Clang so `check.sh` runs `clang-tidy --changed` directly on `build/dev`; use `cmake --preset gcc` for GCC or `cmake --preset sanitize && PIKE_BUILD_DIR=build/sanitize PIKE_SKIP_LINT=1 ./scripts/check.sh` for ASan/UBSan.
+1. **Inner loop:** Iterate on new/modified tests first with `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]` (targeted build + filtered doctest) or `./build/dev/pike_tests -tc="*Result*"` before running the full finish gate.
+2. **Clang-tidy & sanitizers ([CMakePresets.json](./CMakePresets.json)):** Default `dev` builds with Clang so `check.sh` runs cached `clang-tidy --changed` directly on `build/dev` (set `PIKE_PROGRESS=1` for phase markers); use `cmake --preset gcc` for GCC or `cmake --preset sanitize && PIKE_BUILD_DIR=build/sanitize PIKE_SKIP_LINT=1 ./scripts/check.sh` for ASan/UBSan.
 3. **Finish gate:** For any code, build, or doc change, finish with `./scripts/check.sh` (no args) until it exits 0 with `PASS:` (local runs auto-format changed C++ files). Report any required check that could not run or any `NOTE:` line printed by `check.sh`.
 
 ## Engineering Rules
 
-1. **No Exceptions / No RTTI:** Targets compile with `-fno-exceptions -fno-rtti`. Return `pike::Result<T>` / `pike::Status` (`PIKE_TRY` / `PIKE_ASSIGN_OR_RETURN` / `pike::Fail`), use `std::from_chars` and `std::error_code` `std::filesystem` overloads, and use standard C++23 `std::visit` (`pike::Overloaded{...}` or `if constexpr` with `static_assert(false, ...)`).
+1. **No Exceptions / No RTTI / Modern RAII:** Targets compile with `-fno-exceptions -fno-rtti`. Return `pike::Result<T>` / `pike::Status` (`PIKE_TRY` / `PIKE_ASSIGN_OR_RETURN` / `pike::Fail`), use `std::from_chars`, `std::error_code` `std::filesystem` overloads, and C++23 `std::visit` (`pike::Overloaded{...}` or `if constexpr` with `static_assert(false, ...)`). Manage POSIX handles, whole-file reads, lockfiles, and async owner lifetimes with `pike::UniqueFd`, `pike::ReadFileToString`, `pike::AdvisoryFileLock`, `pike::LifetimeOwner`/`pike::WeakHandle`, and `PIKE_LIFETIMEBOUND`.
 2. **Header Hygiene:** Keep third-party headers in `.cpp` files; public headers under `include/` may include only C++/POSIX standard headers, `pike/` headers, and the allowlist in `scripts/check_architecture_rules.py`.
 3. **Single-Threaded Determinism & Controlled Offload:** Run all I/O and state machines on the single-threaded `epoll` `EventLoop`, composing async work with `co_await pike::Task<T>` and captureless coroutine lambdas (confine `EventLoop::RunUntil` to outer CLI/test entry points). Confine `<thread>`, `<mutex>`, and `<condition_variable>` to `src/support/OffloadPool.cpp` for pure-value offload, and child process spawning to `ProcDriver` (plus `TuiApp` external editor).
 4. **Strict Layering:** Follow the acyclic target DAG in `CMakeLists.txt`. Keep `Headless Core` (`pike_session` and below) free of terminal escapes and UI state; frontends talk to sessions exclusively through `WorkspaceEngine`, `SessionChannel`, `SessionCommand`, and `ReadModel`.

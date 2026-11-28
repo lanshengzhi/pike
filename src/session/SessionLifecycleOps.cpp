@@ -495,8 +495,7 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
                                      std::move(config));
-  return std::unique_ptr<SessionCoordinator>{
-      new SessionCoordinator(std::move(impl))};
+  return std::make_unique<SessionCoordinator>(PassKey{}, std::move(impl));
 }
 
 Result<std::unique_ptr<SessionCoordinator>>
@@ -525,8 +524,7 @@ SessionCoordinator::OpenWithSharedStore(pike::EventLoop& loop,
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
                                      std::move(config));
-  return std::unique_ptr<SessionCoordinator>{
-      new SessionCoordinator(std::move(impl))};
+  return std::make_unique<SessionCoordinator>(PassKey{}, std::move(impl));
 }
 
 void SessionCoordinator::PublishSubagentState(ActiveSubagent subagent) {

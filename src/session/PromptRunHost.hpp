@@ -10,6 +10,7 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -40,7 +41,8 @@ class PromptRunHost {
   [[nodiscard]] virtual const ConversationHistory& History() const noexcept = 0;
   [[nodiscard]] virtual const SessionCoordinator::Config& Config()
       const noexcept = 0;
-  [[nodiscard]] virtual std::shared_ptr<bool> AliveToken() const noexcept = 0;
+  [[nodiscard]] virtual pike::WeakHandle<PromptRunHost> WeakHost()
+      const noexcept = 0;
 
   [[nodiscard]] virtual bool IsInterruptRequested() const noexcept = 0;
   virtual void Publish(ReadModelPatchPayload payload) = 0;

@@ -1,6 +1,7 @@
 #include "pike/code_intel/SymbolIndex.hpp"
 
 #include "SymbolScanners.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <tree_sitter/api.h>
 
@@ -9,6 +10,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -102,40 +104,30 @@ SymbolCache& DefaultThreadCache() noexcept {
 }
 
 std::optional<SymbolCacheKey> BuildFileCacheKey(const std::string& file_path) {
-  char resolved[PATH_MAX];
-  if (::realpath(file_path.c_str(), resolved) == nullptr) {
+  std::array<char, PATH_MAX> resolved{};
+  if (::realpath(file_path.c_str(), resolved.data()) == nullptr) {
     return std::nullopt;
   }
   struct stat st{};
-  if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
+  if (::stat(resolved.data(), &st) != 0 || !S_ISREG(st.st_mode)) {
     return std::nullopt;
   }
   const std::int64_t mtime_ns =
       static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
       static_cast<std::int64_t>(st.st_mtim.tv_nsec);
   return SymbolCacheKey{
-      .canonical_path = std::string{resolved},
+      .canonical_path = std::string{resolved.data()},
       .mtime_ns = mtime_ns,
       .file_size = static_cast<std::uint64_t>(st.st_size),
   };
 }
 
 Result<std::string> ReadFileBytes(const std::string& path) {
-  std::FILE* fp = std::fopen(path.c_str(), "rb");
-  if (fp == nullptr) {
-    return Fail(ErrorCode::kNotFound, "Unable to open file '" + path + "'");
-  }
-  std::string out;
-  char buf[8192];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-    out.append(buf, n);
-    if (n < sizeof(buf)) {
-      break;
+  auto out = pike::ReadFileToString(path);
+  if (!out.has_value()) {
+    if (out.error().code == ErrorCode::kNotFound) {
+      return Fail(ErrorCode::kNotFound, "Unable to open file '" + path + "'");
     }
-  }
-  const bool bad = std::ferror(fp) != 0;
-  std::fclose(fp);
-  if (bad) {
     return Fail(ErrorCode::kIoError, "Error reading file '" + path + "'");
   }
   return out;

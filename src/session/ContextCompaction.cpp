@@ -8,6 +8,7 @@
 #include "pike/ai/StreamEvent.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <limits>
@@ -153,12 +154,12 @@ bool StartsWithAsciiIgnoreCase(std::string_view text, std::size_t pos,
 // conversation text so user or tool output cannot prematurely close the
 // summarization envelope.
 std::string EscapeBoundaryTags(std::string_view text) {
-  constexpr std::string_view kTags[] = {
+  constexpr auto kTags = std::to_array<std::string_view>({
       "<conversation>",
       "</conversation>",
       "<previous-summary>",
       "</previous-summary>",
-  };
+  });
   std::string out;
   out.reserve(text.size());
   for (std::size_t i = 0; i < text.size(); ++i) {

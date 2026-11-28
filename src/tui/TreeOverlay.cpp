@@ -8,6 +8,7 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -461,11 +462,11 @@ std::string FormatEpochMsUtc(std::int64_t epoch_ms) {
   if (::gmtime_r(&sec, &utc) == nullptr) {
     return {};
   }
-  char buf[80];
-  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
+  std::array<char, 80> buf{};
+  std::snprintf(buf.data(), buf.size(), "%04d-%02d-%02d %02d:%02d",
                 utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
                 utc.tm_min);
-  return std::string{buf};
+  return std::string{buf.data()};
 }
 
 std::string FormatTreeTimestamp(const TreeNode& node) {
@@ -590,7 +591,7 @@ struct TreeFilterDescriptor {
   std::string_view badge{};
 };
 
-constexpr TreeFilterDescriptor kTreeFilterDescriptors[] = {
+constexpr auto kTreeFilterDescriptors = std::to_array<TreeFilterDescriptor>({
     {.mode = TreeFilterMode::kDefault, .name = "default", .badge = "[default]"},
     {.mode = TreeFilterMode::kNoTools,
      .name = "no_tools",
@@ -600,9 +601,8 @@ constexpr TreeFilterDescriptor kTreeFilterDescriptors[] = {
      .name = "labeled_only",
      .badge = "[labeled]"},
     {.mode = TreeFilterMode::kAll, .name = "all", .badge = "[all]"},
-};
-constexpr std::size_t kTreeFilterCount =
-    sizeof(kTreeFilterDescriptors) / sizeof(kTreeFilterDescriptors[0]);
+});
+constexpr std::size_t kTreeFilterCount = kTreeFilterDescriptors.size();
 
 const TreeFilterDescriptor& DescriptorFor(TreeFilterMode mode) noexcept {
   for (const TreeFilterDescriptor& desc : kTreeFilterDescriptors) {
@@ -631,13 +631,12 @@ std::string TreeFilterBadge(TreeFilterMode mode) {
   return std::string{DescriptorFor(mode).badge};
 }
 
-constexpr const char* kSummaryChoices[] = {
+constexpr std::array<const char*, 3> kSummaryChoices = {
     "No summary",
     "Summarize branch",
     "Summarize with custom instructions...",
 };
-constexpr std::size_t kSummaryChoiceCount =
-    sizeof(kSummaryChoices) / sizeof(kSummaryChoices[0]);
+constexpr std::size_t kSummaryChoiceCount = kSummaryChoices.size();
 
 std::vector<std::size_t> BuildActiveFirstFlatOrder(
     const std::vector<TreeNode>& nodes,
@@ -1439,15 +1438,16 @@ bool OverlayController::HandleTreeFilterKey(
     ApplyTreeFilterMode(TreeFilterMode::kDefault, host);
     return true;
   }
-  constexpr struct {
+  struct ToggleFilter {
     std::string_view action;
     TreeFilterMode mode;
-  } kToggleFilters[] = {
+  };
+  constexpr std::array<ToggleFilter, 4> kToggleFilters = {{
       {"app.tree.filter.no_tools", TreeFilterMode::kNoTools},
       {"app.tree.filter.user_only", TreeFilterMode::kUserOnly},
       {"app.tree.filter.labeled_only", TreeFilterMode::kLabeledOnly},
       {"app.tree.filter.all", TreeFilterMode::kAll},
-  };
+  }};
   for (const auto& entry : kToggleFilters) {
     if (keybindings.Matches(event, entry.action)) {
       const TreeFilterMode next = tree_.filter_mode == entry.mode

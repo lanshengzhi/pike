@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -99,7 +100,7 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
 // (empty when `max_level == kOff`).
 [[nodiscard]] inline std::vector<ThinkingLevel> ThinkingLevelsUpTo(
     ThinkingLevel max_level) {
-  static constexpr ThinkingLevel kOrdered[] = {
+  static constexpr std::array<ThinkingLevel, 6> kOrdered = {
       ThinkingLevel::kMinimal, ThinkingLevel::kLow,   ThinkingLevel::kMedium,
       ThinkingLevel::kHigh,    ThinkingLevel::kXHigh, ThinkingLevel::kMax,
   };

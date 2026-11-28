@@ -2,6 +2,7 @@
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -38,14 +39,20 @@ class LoopbackListener {
   void CancelWait();
 
  private:
+  struct PassKey {
+    explicit PassKey() = default;
+  };
+
+ public:
+  LoopbackListener(PassKey, pike::EventLoop& loop);
+
+ private:
   struct Connection {
-    int fd{-1};
+    pike::UniqueFd fd{};
     std::string received{};
     std::string pending_write{};
     bool responded{false};
   };
-
-  explicit LoopbackListener(pike::EventLoop& loop);
 
   void CloseListener() noexcept;
   void CloseConnection(int fd) noexcept;
@@ -61,7 +68,7 @@ class LoopbackListener {
   void AcceptReady();
 
   pike::EventLoop& loop_;
-  int listen_fd_{-1};
+  pike::UniqueFd listen_fd_{};
   std::uint16_t port_{0};
   pike::OpId deadline_timer_{0};
   bool waiting_{false};

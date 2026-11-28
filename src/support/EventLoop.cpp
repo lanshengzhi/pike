@@ -25,16 +25,23 @@ std::string DescribeEpollEvents(std::uint32_t events) {
     std::uint32_t bit;
     std::string_view name;
   };
-  static constexpr NamedBit kNamedBits[]{
-      {EPOLLIN, "EPOLLIN"},         {EPOLLPRI, "EPOLLPRI"},
-      {EPOLLOUT, "EPOLLOUT"},       {EPOLLERR, "EPOLLERR"},
-      {EPOLLHUP, "EPOLLHUP"},       {EPOLLRDNORM, "EPOLLRDNORM"},
-      {EPOLLRDBAND, "EPOLLRDBAND"}, {EPOLLWRNORM, "EPOLLWRNORM"},
-      {EPOLLWRBAND, "EPOLLWRBAND"}, {EPOLLMSG, "EPOLLMSG"},
-      {EPOLLRDHUP, "EPOLLRDHUP"},   {EPOLLEXCLUSIVE, "EPOLLEXCLUSIVE"},
-      {EPOLLWAKEUP, "EPOLLWAKEUP"}, {EPOLLONESHOT, "EPOLLONESHOT"},
+  static constexpr auto kNamedBits = std::to_array<NamedBit>({
+      {EPOLLIN, "EPOLLIN"},
+      {EPOLLPRI, "EPOLLPRI"},
+      {EPOLLOUT, "EPOLLOUT"},
+      {EPOLLERR, "EPOLLERR"},
+      {EPOLLHUP, "EPOLLHUP"},
+      {EPOLLRDNORM, "EPOLLRDNORM"},
+      {EPOLLRDBAND, "EPOLLRDBAND"},
+      {EPOLLWRNORM, "EPOLLWRNORM"},
+      {EPOLLWRBAND, "EPOLLWRBAND"},
+      {EPOLLMSG, "EPOLLMSG"},
+      {EPOLLRDHUP, "EPOLLRDHUP"},
+      {EPOLLEXCLUSIVE, "EPOLLEXCLUSIVE"},
+      {EPOLLWAKEUP, "EPOLLWAKEUP"},
+      {EPOLLONESHOT, "EPOLLONESHOT"},
       {EPOLLET, "EPOLLET"},
-  };
+  });
 
   std::string mask;
   std::uint32_t named = 0;
@@ -75,23 +82,16 @@ std::string DescribeDeadlineDistance(EventLoop::Deadline at,
 
 }  // namespace
 
-EventLoop::EventLoop() {
-  epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
-  timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-  if (epoll_fd_ >= 0 && timer_fd_ >= 0) {
-    epoll_event ev{.events = EPOLLIN, .data = {.fd = timer_fd_}};
-    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, timer_fd_, &ev);
+EventLoop::EventLoop()
+    : epoll_fd_(epoll_create1(EPOLL_CLOEXEC)),
+      timer_fd_(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) {
+  if (epoll_fd_.Valid() && timer_fd_.Valid()) {
+    epoll_event ev{.events = EPOLLIN, .data = {.fd = timer_fd_.Get()}};
+    epoll_ctl(epoll_fd_.Get(), EPOLL_CTL_ADD, timer_fd_.Get(), &ev);
   }
 }
 
-EventLoop::~EventLoop() {
-  if (timer_fd_ >= 0) {
-    close(timer_fd_);
-  }
-  if (epoll_fd_ >= 0) {
-    close(epoll_fd_);
-  }
-}
+EventLoop::~EventLoop() = default;
 
 OpId EventLoop::CreateOp() {
   const OpId id = next_op_id_++;
@@ -185,7 +185,7 @@ Status EventLoop::RegisterFd(int fd, std::uint32_t epoll_events,
                 "EventLoop::RegisterFd: fd already registered");
   }
   epoll_event ev{.events = epoll_events, .data = {.fd = fd}};
-  if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
+  if (epoll_ctl(epoll_fd_.Get(), EPOLL_CTL_ADD, fd, &ev) != 0) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
@@ -201,7 +201,7 @@ Status EventLoop::ModifyFd(int fd, std::uint32_t epoll_events) noexcept {
     return Fail(ErrorCode::kNotFound, "EventLoop::ModifyFd: fd not registered");
   }
   epoll_event ev{.events = epoll_events, .data = {.fd = fd}};
-  if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) != 0) {
+  if (epoll_ctl(epoll_fd_.Get(), EPOLL_CTL_MOD, fd, &ev) != 0) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
@@ -215,7 +215,7 @@ Status EventLoop::RemoveFd(int fd) noexcept {
     return Fail(ErrorCode::kNotFound, "EventLoop::RemoveFd: fd not registered");
   }
   fds_.erase(it);
-  if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) != 0 &&
+  if (epoll_ctl(epoll_fd_.Get(), EPOLL_CTL_DEL, fd, nullptr) != 0 &&
       errno != ENOENT) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
@@ -224,7 +224,7 @@ Status EventLoop::RemoveFd(int fd) noexcept {
 }
 
 void EventLoop::ArmTimerFd() {
-  if (timer_fd_ < 0) {
+  if (!timer_fd_) {
     return;
   }
   itimerspec its{};
@@ -242,13 +242,13 @@ void EventLoop::ArmTimerFd() {
       its.it_value.tv_nsec = 1;
     }
   }
-  timerfd_settime(timer_fd_, /*flags=*/0, &its, /*old_value=*/nullptr);
+  timerfd_settime(timer_fd_.Get(), /*flags=*/0, &its, /*old_value=*/nullptr);
 }
 
 void EventLoop::DrainTimerFd() {
   std::uint64_t expirations = 0;
   while (true) {
-    const ssize_t n = read(timer_fd_, &expirations, sizeof(expirations));
+    const ssize_t n = read(timer_fd_.Get(), &expirations, sizeof(expirations));
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -335,8 +335,10 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
                               "operation completed\n{}",
                               DescribePending()));
     }
-    epoll_event events[64];
-    const int n = epoll_wait(epoll_fd_, events, 64, ComputeWaitMs(deadline));
+    std::array<epoll_event, 64> events{};
+    const int n =
+        epoll_wait(epoll_fd_.Get(), events.data(),
+                   static_cast<int>(events.size()), ComputeWaitMs(deadline));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -346,8 +348,9 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
           .WithSysOrHttpCode(err);
     }
     for (int i = 0; i < n; ++i) {
-      const int fd = events[i].data.fd;
-      if (fd == timer_fd_ && (events[i].events & EPOLLIN) != 0) {
+      const auto idx = static_cast<std::size_t>(i);
+      const int fd = events[idx].data.fd;
+      if (fd == timer_fd_.Get() && (events[idx].events & EPOLLIN) != 0) {
         DrainTimerFd();
         FireExpiredTimers();
         continue;
@@ -356,7 +359,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
       if (it != fds_.end()) {
         // A callback may remove its own registration while it is running.
         auto callback = it->second.callback;
-        (*callback)(events[i].events);
+        (*callback)(events[idx].events);
       }
     }
   }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/ReadModel.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -75,7 +76,7 @@ class ReadModelBroker {
   bool notifying_{false};
   std::vector<std::unique_ptr<Subscriber>> subscribers_{};
   std::uint64_t next_subscription_id_{1};
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<ReadModelBroker> lifetime_{this};
 };
 
 }  // namespace pike::session

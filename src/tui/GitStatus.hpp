@@ -1,7 +1,9 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -88,7 +90,7 @@ class GitStatusWatcher {
   std::optional<GitPaths> git_paths_{};
   std::optional<std::string> branch_{};
   ChangeCallback on_change_{};
-  int inotify_fd_{-1};
+  pike::UniqueFd inotify_fd_{};
   int head_wd_{-1};
   int reftable_wd_{-1};
   std::optional<pike::OpId> debounce_timer_{};
@@ -96,7 +98,7 @@ class GitStatusWatcher {
   std::uint64_t epoch_{0};
   bool started_{false};
   bool refresh_pending_{false};
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<GitStatusWatcher> lifetime_{this};
 };
 
 }  // namespace pike::tui

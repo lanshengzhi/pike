@@ -2,6 +2,7 @@
 
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -198,7 +199,7 @@ struct SessionMcpAttachment::Impl {
   pike::AsyncOp active_reload_op{};
   pike::AsyncOp active_reconnect_op{};
   ReadModelSubscription lifecycle_sub{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
   bool stopped{false};
   PortImpl port{*this};
 
@@ -246,7 +247,7 @@ struct SessionMcpAttachment::Impl {
       return;
     }
     stopped = true;
-    *alive = false;
+    lifetime.Invalidate();
     lifecycle_sub.Reset();
     startup.Cancel();
     active_reload_op.Cancel();
@@ -313,33 +314,35 @@ struct SessionMcpAttachment::Impl {
     auto in_sync_call = std::make_shared<bool>(true);
     auto sync_error = std::make_shared<std::optional<pike::Error>>();
     startup.finished = finished;
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     startup.op = pike::tools::McpHost::Start(
         loop, *pipeline, *cfg,
-        [this, alive_ref, finished, in_sync_call, sync_error,
+        [weak, finished, in_sync_call, sync_error,
          fail_fast](Result<pike::tools::McpHost> res) mutable {
-          if (!*alive_ref || *finished || stopped) {
+          Impl* self = weak.Get();
+          if (self == nullptr || *finished || self->stopped) {
             if (res.has_value()) {
               res->Stop();
             }
             return;
           }
           *finished = true;
-          startup.Clear();
+          self->startup.Clear();
 
-          if (coordinator == nullptr) {
+          if (self->coordinator == nullptr) {
             if (res.has_value()) {
               res->Stop();
             }
-            FinishStartup(Fail(ErrorCode::kCancelled, "session detached"));
+            self->FinishStartup(
+                Fail(ErrorCode::kCancelled, "session detached"));
             return;
           }
-          const auto& snap = coordinator->Snapshot();
+          const auto& snap = self->coordinator->Snapshot();
           if (snap.status == SessionStatus::kClosed) {
             if (res.has_value()) {
               res->Stop();
             }
-            FinishStartup(Fail(ErrorCode::kCancelled, "session closed"));
+            self->FinishStartup(Fail(ErrorCode::kCancelled, "session closed"));
             return;
           }
 
@@ -348,35 +351,35 @@ struct SessionMcpAttachment::Impl {
               if (*in_sync_call) {
                 *sync_error = res.error();
               }
-              FinishStartup(std::unexpected(std::move(res.error())));
+              self->FinishStartup(std::unexpected(std::move(res.error())));
               return;
             }
-            if (options.on_diagnostic) {
-              options.on_diagnostic(res.error().message);
+            if (self->options.on_diagnostic) {
+              self->options.on_diagnostic(res.error().message);
             }
-            (void)coordinator->Submit(SessionCommand{ManageMcp{
+            (void)self->coordinator->Submit(SessionCommand{ManageMcp{
                 .action = McpAction::kSync,
                 .status_message = "MCP startup failed: " + res.error().message,
             }});
-            FinishStartup(Ok());
+            self->FinishStartup(Ok());
             return;
           }
 
-          mcp_host = std::move(*res);
-          const auto snapshots = mcp_host.ServerSnapshots();
+          self->mcp_host = std::move(*res);
+          const auto snapshots = self->mcp_host.ServerSnapshots();
           if (fail_fast) {
-            if (mcp_host.ToolCount() > 0 || !snapshots.empty()) {
-              (void)coordinator->Submit(SessionCommand{ManageMcp{
+            if (self->mcp_host.ToolCount() > 0 || !snapshots.empty()) {
+              (void)self->coordinator->Submit(SessionCommand{ManageMcp{
                   .action = McpAction::kSync,
               }});
             }
           } else if (!snapshots.empty() || !*in_sync_call) {
-            (void)coordinator->Submit(SessionCommand{ManageMcp{
+            (void)self->coordinator->Submit(SessionCommand{ManageMcp{
                 .action = McpAction::kSync,
                 .status_message = FormatMcpStartupStatus(snapshots),
             }});
           }
-          FinishStartup(Ok());
+          self->FinishStartup(Ok());
         },
         pike::tools::McpHost::StartOptions{
             .shared_http = options.shared_http,
@@ -412,20 +415,20 @@ struct SessionMcpAttachment::Impl {
     waiter->op = op;
     waiter->callback = std::move(on_complete);
     startup_waiters.push_back(waiter);
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, waiter]() {
+            [weak, waiter]() {
               if (waiter->cancelled) {
                 return;
               }
               waiter->cancelled = true;
               waiter->callback = {};
-              if (*alive_ref) {
-                std::erase(startup_waiters, waiter);
+              if (Impl* self = weak.Get()) {
+                std::erase(self->startup_waiters, waiter);
                 if (waiter->op != 0) {
-                  loop.Complete(waiter->op);
+                  self->loop.Complete(waiter->op);
                 }
               }
             },
@@ -456,25 +459,26 @@ struct SessionMcpAttachment::Impl {
     }
     active_reload_op.Cancel();
     auto finished = std::make_shared<bool>(false);
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     active_reload_op = pike::tools::McpHost::Start(
         loop, *pipeline, *cfg,
-        [this, alive_ref, finished,
+        [weak, finished,
          done = std::move(done)](Result<pike::tools::McpHost> res) mutable {
-          if (!*alive_ref || *finished || stopped) {
+          Impl* self = weak.Get();
+          if (self == nullptr || *finished || self->stopped) {
             if (res.has_value()) {
               res->Stop();
             }
             return;
           }
           *finished = true;
-          active_reload_op = {};
+          self->active_reload_op = {};
           if (!res.has_value()) {
             done(std::unexpected(std::move(res.error())));
             return;
           }
-          mcp_host = std::move(*res);
-          done(mcp_host.ToolCount());
+          self->mcp_host = std::move(*res);
+          done(self->mcp_host.ToolCount());
         },
         pike::tools::McpHost::StartOptions{
             .shared_http = options.shared_http,
@@ -483,12 +487,13 @@ struct SessionMcpAttachment::Impl {
     if (*finished || !active_reload_op.cancel) {
       return {};
     }
-    return [this, alive_ref, finished]() {
-      if (!*alive_ref || *finished) {
+    return [weak, finished]() {
+      Impl* self = weak.Get();
+      if (self == nullptr || *finished) {
         return;
       }
       *finished = true;
-      active_reload_op.Cancel();
+      self->active_reload_op.Cancel();
     };
   }
 
@@ -575,16 +580,17 @@ struct SessionMcpAttachment::Impl {
         const bool enable = cmd.action == McpAction::kEnable;
         active_reconnect_op.Cancel();
         auto finished = std::make_shared<bool>(false);
-        const std::shared_ptr<bool> alive_ref = alive;
+        const auto weak = lifetime.Weak();
         active_reconnect_op = mcp_host.StartReconnect(
             loop, cmd.server,
-            [this, alive_ref, finished, server = cmd.server, enable,
+            [weak, finished, server = cmd.server, enable,
              done = std::move(done)](Status st) mutable {
-              if (!*alive_ref || *finished || stopped) {
+              Impl* self = weak.Get();
+              if (self == nullptr || *finished || self->stopped) {
                 return;
               }
               *finished = true;
-              active_reconnect_op = {};
+              self->active_reconnect_op = {};
               if (!st.has_value()) {
                 done(std::unexpected(st.error()));
                 return;
@@ -601,12 +607,13 @@ struct SessionMcpAttachment::Impl {
         if (*finished || !active_reconnect_op.cancel) {
           return {};
         }
-        return [this, alive_ref, finished]() {
-          if (!*alive_ref || *finished) {
+        return [weak, finished]() {
+          Impl* self = weak.Get();
+          if (self == nullptr || *finished) {
             return;
           }
           *finished = true;
-          active_reconnect_op.Cancel();
+          self->active_reconnect_op.Cancel();
         };
       }
     }
@@ -640,11 +647,11 @@ void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
                           ? snap.resources.config_dir
                           : impl_->options.default_config_dir;
 
-  Impl* raw_impl = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
+  const auto weak = impl_->lifetime.Weak();
   impl_->lifecycle_sub =
-      coordinator.Subscribe(8, [raw_impl, alive_ref](const ReadModelEvent& ev) {
-        if (!*alive_ref || raw_impl->stopped) {
+      coordinator.Subscribe(8, [weak](const ReadModelEvent& ev) {
+        Impl* self = weak.Get();
+        if (self == nullptr || self->stopped) {
           return;
         }
         const auto* patch = std::get_if<ReadModelPatch>(&ev);
@@ -652,11 +659,11 @@ void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
           return;
         }
         if (std::holds_alternative<SessionClosed>(patch->payload)) {
-          raw_impl->ShutdownHost();
+          self->ShutdownHost();
         } else if (const auto* rep =
                        std::get_if<SessionReplaced>(&patch->payload)) {
           if (!rep->cwd.empty()) {
-            raw_impl->workspace_root = rep->cwd;
+            self->workspace_root = rep->cwd;
           }
         }
       });

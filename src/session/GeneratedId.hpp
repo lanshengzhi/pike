@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -51,11 +52,11 @@ inline std::string FormatIsoTimestampMs(std::int64_t epoch_ms) {
   if (::gmtime_r(&sec_time, &utc) == nullptr) {
     return "1970-01-01T00:00:00.000Z";
   }
-  char buf[80];
-  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+  std::array<char, 80> buf{};
+  std::snprintf(buf.data(), buf.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
                 utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
                 utc.tm_min, utc.tm_sec, static_cast<int>(millis));
-  return std::string{buf};
+  return std::string{buf.data()};
 }
 
 // Parses ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) to epoch ms.
@@ -141,19 +142,19 @@ inline std::string GenerateSessionId() {
       static_cast<std::uint16_t>(0x8000U | ((r1 >> 16U) & 0x3FFFU));
   const std::uint64_t rand_b_lo = r2 & 0xFFFFFFFFFFFFULL;
 
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "%08x-%04x-%04x-%04x-%012llx", time_hi,
+  std::array<char, 64> buf{};
+  std::snprintf(buf.data(), buf.size(), "%08x-%04x-%04x-%04x-%012llx", time_hi,
                 time_lo, ver_rand_a, var_rand_b_hi,
                 static_cast<unsigned long long>(rand_b_lo));
-  return std::string{buf};
+  return std::string{buf.data()};
 }
 
 // Short 8-hex entry id.
 inline std::string GenerateShortHexId() {
   const std::uint32_t value = static_cast<std::uint32_t>(NextEntropy64());
-  char hex[9];
-  std::snprintf(hex, sizeof(hex), "%08x", value);
-  return std::string{hex};
+  std::array<char, 9> hex{};
+  std::snprintf(hex.data(), hex.size(), "%08x", value);
+  return std::string{hex.data()};
 }
 
 }  // namespace pike::session::detail

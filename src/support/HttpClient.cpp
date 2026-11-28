@@ -1,6 +1,7 @@
 #include "pike/support/HttpClient.hpp"
 
 #include "CurlDriver.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -41,12 +42,13 @@ constexpr std::string_view kRedacted = "<redacted>";
          lower == "set-cookie" || lower == "set-cookie2";
 }
 
-// Process-wide registry of trace paths held by live recorders. Leaked so
-// recorders destroyed during static teardown never touch a dead container.
-// Unsynchronized by design: all pike I/O runs on the single-threaded reactor.
+// Process-wide registry of trace paths held by live recorders. Constructed
+// before any TraceFile instance claims a path, so C++ LIFO teardown destroys
+// live recorders first. Unsynchronized by design: all pike I/O runs on the
+// single-threaded reactor.
 [[nodiscard]] std::set<std::string>& OpenTracePaths() {
-  static auto* paths = new std::set<std::string>{};
-  return *paths;
+  static std::set<std::string> paths{};
+  return paths;
 }
 
 [[nodiscard]] bool ClaimTracePath(const std::string& path) {
@@ -68,7 +70,7 @@ class TraceFile {
   TraceFile(const TraceFile&) = delete;
   TraceFile& operator=(const TraceFile&) = delete;
   TraceFile(TraceFile&& other) noexcept
-      : file_(std::exchange(other.file_, nullptr)),
+      : file_(std::move(other.file_)),
         path_(std::move(other.path_)),
         error_(std::move(other.error_)) {
     other.path_.clear();
@@ -77,7 +79,7 @@ class TraceFile {
   TraceFile& operator=(TraceFile&& other) noexcept {
     if (this != &other) {
       Close();
-      file_ = std::exchange(other.file_, nullptr);
+      file_ = std::move(other.file_);
       path_ = std::move(other.path_);
       error_ = std::move(other.error_);
       other.path_.clear();
@@ -95,7 +97,7 @@ class TraceFile {
                   std::string{"TraceRecorder: trace path '"} + p +
                       "' is already held by a live recorder in this process");
     }
-    std::FILE* file = std::fopen(p.c_str(), "wb");
+    UniqueFile file = OpenFile(p.c_str(), "wb");
     if (file == nullptr) {
       ReleaseTracePath(p);
       const int err = errno;
@@ -104,7 +106,7 @@ class TraceFile {
                       "': " + std::strerror(err))
           .WithSysOrHttpCode(err);
     }
-    TraceFile recorder{file, p};
+    TraceFile recorder{std::move(file), p};
     recorder.WriteComment("PIKE_TRACE v1");
     return recorder;
   }
@@ -160,7 +162,7 @@ class TraceFile {
     if (error_.has_value()) {
       return std::unexpected(*error_);
     }
-    if (std::fflush(file_) != 0) {
+    if (std::fflush(file_.get()) != 0) {
       CaptureIoError("flush");
       return status();
     }
@@ -175,14 +177,11 @@ class TraceFile {
   }
 
  private:
-  TraceFile(std::FILE* file, std::string path)
-      : file_(file), path_(std::move(path)) {}
+  TraceFile(UniqueFile file, std::string path)
+      : file_(std::move(file)), path_(std::move(path)) {}
 
   void Close() noexcept {
-    if (file_ != nullptr) {
-      std::fclose(file_);
-      file_ = nullptr;
-    }
+    file_.reset();
     if (!path_.empty()) {
       ReleaseTracePath(path_);
       path_.clear();
@@ -209,7 +208,8 @@ class TraceFile {
     if (file_ == nullptr || bytes.empty() || error_.has_value()) {
       return;
     }
-    if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) {
+    if (std::fwrite(bytes.data(), 1, bytes.size(), file_.get()) !=
+        bytes.size()) {
       CaptureIoError("write");
     }
   }
@@ -227,7 +227,7 @@ class TraceFile {
     error_ = std::move(error);
   }
 
-  std::FILE* file_{nullptr};
+  UniqueFile file_{};
   std::string path_{};
   std::optional<Error> error_{};
 };

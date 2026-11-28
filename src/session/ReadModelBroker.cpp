@@ -14,7 +14,7 @@ ReadModelBroker::ReadModelBroker(ReadModelBase initial_state,
     : state_(std::move(initial_state)),
       default_capacity_(default_capacity == 0 ? 1 : default_capacity) {}
 
-ReadModelBroker::~ReadModelBroker() { *alive_ = false; }
+ReadModelBroker::~ReadModelBroker() { lifetime_.Invalidate(); }
 
 void ReadModelBroker::CaptureLazyInitialBasesBeforeMutate() {
   std::shared_ptr<const ReadModelBase> shared_base;
@@ -39,13 +39,13 @@ void ReadModelBroker::Publish(ReadModelPatchPayload payload) {
   if (notifying_) {
     return;
   }
-  const std::shared_ptr<bool> alive_ref = alive_;
+  const auto self = lifetime_.Weak();
   notifying_ = true;
   while (!outbox_.empty()) {
     ReadModelPatch next = std::move(outbox_.front());
     outbox_.pop_front();
     Notify(next);
-    if (!*alive_ref) {
+    if (!self.Alive()) {
       return;
     }
   }
@@ -56,7 +56,7 @@ void ReadModelBroker::Publish(ReadModelPatchPayload payload) {
 }
 
 void ReadModelBroker::Notify(const ReadModelPatch& patch) {
-  const std::shared_ptr<bool> alive_ref = alive_;
+  const auto self = lifetime_.Weak();
   for (std::size_t i = 0; i < subscribers_.size(); ++i) {
     Subscriber* subscriber = subscribers_[i].get();
     if (subscriber->unsubscribed ||
@@ -67,7 +67,7 @@ void ReadModelBroker::Notify(const ReadModelPatch& patch) {
     if (subscriber->live) {
       auto live_cb = subscriber->live;
       live_cb(ReadModelEvent{patch});
-      if (!*alive_ref) {
+      if (!self.Alive()) {
         return;
       }
       if (subscriber->unsubscribed) {
@@ -112,13 +112,13 @@ std::uint64_t ReadModelBroker::Subscribe(
   subscribers_.push_back(std::move(subscriber));
   Subscriber& registered = *subscribers_.back();
   if (registered.live) {
-    const std::shared_ptr<bool> alive_ref = alive_;
+    const auto self = lifetime_.Weak();
     auto live_cb = registered.live;
     const bool was_notifying = notifying_;
     notifying_ = true;
     const ReadModelEvent initial{state_};
     live_cb(initial);
-    if (!*alive_ref) {
+    if (!self.Alive()) {
       return id;
     }
     notifying_ = was_notifying;
@@ -127,7 +127,7 @@ std::uint64_t ReadModelBroker::Subscribe(
         ReadModelPatch next = std::move(outbox_.front());
         outbox_.pop_front();
         Notify(next);
-        if (!*alive_ref) {
+        if (!self.Alive()) {
           return id;
         }
       }

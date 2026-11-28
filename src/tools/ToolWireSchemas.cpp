@@ -533,9 +533,9 @@ constexpr void AppendJsonString(auto& out, std::string_view text) {
         if (code >= 0x20) {
           out.Append(std::string_view{&c, 1});
         } else {
-          const char escape[6] = {
+          const std::array<char, 6> escape = {
               '\\', 'u', '0', '0', HexDigit(code >> 4), HexDigit(code & 0xF)};
-          out.Append(std::string_view{escape, 6});
+          out.Append(std::string_view{escape.data(), escape.size()});
         }
       }
     }
@@ -544,7 +544,7 @@ constexpr void AppendJsonString(auto& out, std::string_view text) {
 }
 
 constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
-  char reversed[20];
+  std::array<char, 20> reversed{};
   std::size_t count = 0;
   do {
     const unsigned digit = static_cast<unsigned>(value % 10);
@@ -785,7 +785,7 @@ constexpr const auto& kWaitAgentsSchemaText =
 constexpr std::string_view kWaitAgentsSchema{kWaitAgentsSchemaText.chars.data(),
                                              kWaitAgentsSchemaText.length};
 
-constexpr ToolSpec kToolSpecs[] = {
+constexpr auto kToolSpecs = std::to_array<ToolSpec>({
     ToolSpec{
         .name = "read",
         .kind = ToolKind::kRead,
@@ -1003,7 +1003,7 @@ constexpr ToolSpec kToolSpecs[] = {
             "discovery, always use `tool_search`.",
         .parameters_schema = kToolSearchSchema,
     },
-};
+});
 
 consteval bool AllToolSpecsWellFormed() noexcept {
   for (const ToolSpec& spec : kToolSpecs) {

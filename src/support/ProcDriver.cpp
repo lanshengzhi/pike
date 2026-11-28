@@ -87,8 +87,8 @@ struct OwnedPipe {
 };
 
 Result<OwnedPipe> MakePipe(int flags) {
-  int fds[2] = {-1, -1};
-  if (pipe2(fds, flags) != 0) {
+  std::array<int, 2> fds{-1, -1};
+  if (pipe2(fds.data(), flags) != 0) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
@@ -192,11 +192,14 @@ void ResetCaughtSignalsToDefault(const CaughtSignals& caught) noexcept {
 
 // Timer retries need no new descriptor and never block the reactor.
 class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
+  struct PassKey {};
+
  public:
   static void Start(EventLoop& loop, pid_t pid) {
-    auto entry = std::shared_ptr<TimedReaper>(new TimedReaper(loop, pid));
+    auto entry = std::make_shared<TimedReaper>(PassKey{}, loop, pid);
     entry->Schedule();
   }
+  TimedReaper(PassKey, EventLoop& loop, pid_t pid) : loop_(loop), pid_(pid) {}
   ~TimedReaper() { (void)Reap(); }
   TimedReaper(const TimedReaper&) = delete;
   TimedReaper& operator=(const TimedReaper&) = delete;
@@ -204,7 +207,6 @@ class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
   TimedReaper& operator=(TimedReaper&&) = delete;
 
  private:
-  TimedReaper(EventLoop& loop, pid_t pid) : loop_(loop), pid_(pid) {}
   bool Reap() noexcept {
     if (done_) return true;
     int status = 0;
@@ -241,6 +243,8 @@ class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
 // fire-and-forget (failed-spawn cleanup); one with a hook notifies the
 // owning driver so the operation can finalize.
 class ReapEntry {
+  struct PassKey {};
+
  public:
   using Hook = std::move_only_function<void()>;
 
@@ -248,7 +252,7 @@ class ReapEntry {
   // the descriptor is closed and the caller retains the unreaped child.
   [[nodiscard]] static Result<std::shared_ptr<ReapEntry>> Start(
       EventLoop& loop, int pidfd, pid_t pid, Hook hook = {}) {
-    auto entry = std::shared_ptr<ReapEntry>(new ReapEntry(loop, pidfd, pid));
+    auto entry = std::make_shared<ReapEntry>(PassKey{}, loop, pidfd, pid);
     if (const Status reg = loop.RegisterFd(
             pidfd, EPOLLIN, [entry](std::uint32_t) { entry->OnReady(); });
         !reg.has_value()) {
@@ -261,6 +265,9 @@ class ReapEntry {
     entry->hook_ = std::move(hook);
     return entry;
   }
+
+  ReapEntry(PassKey, EventLoop& loop, int pidfd, pid_t pid)
+      : loop_(loop), pid_(pid), pidfd_(pidfd) {}
 
   ~ReapEntry() {
     // Runs either after self-deregistration (nothing left) or while the
@@ -286,9 +293,6 @@ class ReapEntry {
   void ClearHook() noexcept { hook_ = nullptr; }
 
  private:
-  ReapEntry(EventLoop& loop, int pidfd, pid_t pid)
-      : loop_(loop), pid_(pid), pidfd_(pidfd) {}
-
   void OnReady() {
     int status = 0;
     const pid_t reaped = waitpid(pid_, &status, WNOHANG);
@@ -1340,9 +1344,9 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         stream == Stream::kStdout ? child.out_truncated : child.err_truncated;
     const std::size_t cap = child.config.max_output_bytes;
 
-    char chunk[kReadChunkBytes];
-    const std::size_t want = budget < sizeof(chunk) ? budget : sizeof(chunk);
-    const ssize_t n = read(fd, chunk, want);
+    std::array<char, kReadChunkBytes> chunk{};
+    const std::size_t want = budget < chunk.size() ? budget : chunk.size();
+    const ssize_t n = read(fd, chunk.data(), want);
     if (n > 0) {
       budget -= static_cast<std::size_t>(n);
       const std::size_t avail = static_cast<std::size_t>(n);
@@ -1350,7 +1354,7 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         // Streaming-only mode: no cap and no retention, so a long-lived
         // coprocess can never exhaust memory or lose frames.
         if (child.on_output) {
-          child.on_output(stream, std::string_view(chunk, avail));
+          child.on_output(stream, std::string_view(chunk.data(), avail));
         }
         continue;
       }
@@ -1362,9 +1366,9 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         keep = cap - buffer.size();
         truncated = true;
       }
-      buffer.append(chunk, keep);
+      buffer.append(chunk.data(), keep);
       if (keep > 0 && child.on_output) {
-        child.on_output(stream, std::string_view(chunk, keep));
+        child.on_output(stream, std::string_view(chunk.data(), keep));
       }
       continue;
     }

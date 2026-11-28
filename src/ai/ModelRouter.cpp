@@ -1,5 +1,7 @@
 #include "pike/ai/ModelRouter.hpp"
 
+#include "pike/support/LifetimeGuard.hpp"
+
 #include "AdapterCommon.hpp"
 #include "CatalogParser.hpp"
 #include "pike/ai/AnthropicAdapter.hpp"
@@ -590,7 +592,7 @@ struct ModelRouter::Impl {
   std::string default_provider{};
   std::string active_provider{};
   std::string active_model{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
   std::unordered_map<pike::OpId, std::shared_ptr<ProviderAdapter>> in_flight{};
 
   Impl(const Impl&) = delete;
@@ -599,7 +601,7 @@ struct ModelRouter::Impl {
   Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     auto copy = std::move(in_flight);
     in_flight.clear();
     for (auto& [op, adapter] : copy) {
@@ -679,23 +681,22 @@ pike::Result<pike::OpId> ModelRouter::StartStream(
                                          resolved.model_info->reasoning_levels);
   }
 
-  const std::shared_ptr<bool> is_alive = impl_->alive;
-  Impl* raw_impl = impl_.get();
+  const auto weak_impl = impl_->lifetime.Weak();
   auto done_flag = std::make_shared<bool>(false);
   auto op_holder = std::make_shared<pike::OpId>(0);
 
-  auto started =
-      sub->StartStream(routed, std::move(on_event),
-                       [raw_impl, is_alive, sub, done_flag, op_holder,
-                        cb = std::move(on_complete)](pike::Status st) mutable {
-                         *done_flag = true;
-                         if (*is_alive && *op_holder != 0) {
-                           raw_impl->in_flight.erase(*op_holder);
-                         }
-                         if (cb) {
-                           cb(std::move(st));
-                         }
-                       });
+  auto started = sub->StartStream(
+      routed, std::move(on_event),
+      [weak_impl, sub, done_flag, op_holder,
+       cb = std::move(on_complete)](pike::Status st) mutable {
+        *done_flag = true;
+        if (auto* self = weak_impl.Get(); self != nullptr && *op_holder != 0) {
+          self->in_flight.erase(*op_holder);
+        }
+        if (cb) {
+          cb(std::move(st));
+        }
+      });
 
   if (!started.has_value()) {
     return std::unexpected(std::move(started.error()));

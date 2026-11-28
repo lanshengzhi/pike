@@ -357,12 +357,11 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
 }
 
 void SessionCoordinator::Impl::AttachPipelineObservers() {
-  gate = std::make_shared<ObserverGate>(ObserverGate{this});
-  const std::shared_ptr<ObserverGate> gate_ref = gate;
+  const auto weak = lifetime.Weak();
   pipeline.SetExecutionObserver(
-      [gate_ref](const pike::tools::ToolCallRequest& call,
-                 pike::tools::ToolPipeline::ExecutionPhase phase) {
-        Impl* self = gate_ref->owner;
+      [weak](const pike::tools::ToolCallRequest& call,
+             pike::tools::ToolPipeline::ExecutionPhase phase) {
+        Impl* self = weak.Get();
         if (self == nullptr) {
           return;
         }
@@ -377,23 +376,22 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
               ToolPhaseChanged{.tool_call_id = call.id, .running = false});
         }
       });
-  pipeline.SetOutputObserver(
-      [gate_ref](const pike::tools::ToolOutputChunk& chunk) {
-        Impl* self = gate_ref->owner;
-        if (self == nullptr) {
-          return;
-        }
-        self->Publish(ToolOutputDelta{
-            .tool_call_id = chunk.tool_call_id,
-            .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
-                          ? ReadToolStream::kStdout
-                          : ReadToolStream::kStderr,
-            .text = chunk.text,
-        });
-      });
+  pipeline.SetOutputObserver([weak](const pike::tools::ToolOutputChunk& chunk) {
+    Impl* self = weak.Get();
+    if (self == nullptr) {
+      return;
+    }
+    self->Publish(ToolOutputDelta{
+        .tool_call_id = chunk.tool_call_id,
+        .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
+                      ? ReadToolStream::kStdout
+                      : ReadToolStream::kStderr,
+        .text = chunk.text,
+    });
+  });
   pipeline.SetToolsActivatedObserver(
-      [gate_ref](const std::vector<pike::ai::ToolSchema>& added) {
-        Impl* self = gate_ref->owner;
+      [weak](const std::vector<pike::ai::ToolSchema>& added) {
+        Impl* self = weak.Get();
         if (self == nullptr || added.empty()) {
           return;
         }
@@ -401,10 +399,10 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
           self->pending_tools_added.push_back(schema);
         }
       });
-  pipeline.SetSessionSearchHandler([gate_ref](
+  pipeline.SetSessionSearchHandler([weak](
                                        const pike::tools::SessionSearchQuery& q)
                                        -> pike::Result<std::string> {
-    Impl* self = gate_ref->owner;
+    Impl* self = weak.Get();
     if (self == nullptr || self->owned == nullptr ||
         self->owned->store == nullptr) {
       return std::string{"No persisted session store attached."};
@@ -688,13 +686,13 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
 
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   Publish(CompactionStarted{
       .reason = "manual",
       .error_code = {},
       .compaction_attempt = 1,
   });
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
 
@@ -715,7 +713,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
               "keep-recent budget",
           .summarizer = config.summarizer,
       },
-      [alive_ref]() { return *alive_ref; },
+      [weak]() { return weak.Alive(); },
       [this](const ConversationRecord& rec) -> pike::Status {
         PIKE_TRY(CommitRecord(rec));
         return pike::Ok();
@@ -724,19 +722,19 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
       active_compact.cancel.Token());
 
   pike::AsyncOp op = pike::StartTask(
-      loop, std::move(task),
-      [this, alive_ref, sync_result, gen](Result<bool> outcome) {
-        if (!*alive_ref) {
+      loop, std::move(task), [weak, sync_result, gen](Result<bool> outcome) {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
-        active_compact.Clear(gen);
+        self->active_compact.Clear(gen);
         if (!outcome.has_value()) {
           *sync_result = std::unexpected(std::move(outcome.error()));
         } else {
           *sync_result = Ok();
         }
       });
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   if (auto& res = *sync_result; res.has_value()) {
@@ -788,19 +786,20 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
     }
     spawn.working_directory = config.user_bash_working_directory;
   }
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   auto done = std::make_shared<bool>(false);
   std::string cmd_copy = command.command;
   const bool exclude_from_context = command.exclude_from_context;
   std::optional<std::string> req_id = command.request_id;
   auto spawned = user_bash_procs.Spawn(
       {"/bin/sh", "-c", command.command}, std::move(spawn),
-      [this, alive_ref, done, req_id = std::move(req_id)](
-          pike::ProcDriver::Stream stream, std::string_view data) {
-        if (!*alive_ref || *done || data.empty()) {
+      [weak, done, req_id = std::move(req_id)](pike::ProcDriver::Stream stream,
+                                               std::string_view data) {
+        Impl* self = weak.Get();
+        if (self == nullptr || *done || data.empty()) {
           return;
         }
-        Publish(UserBashOutputDelta{
+        self->Publish(UserBashOutputDelta{
             .request_id = req_id,
             .stream = stream == pike::ProcDriver::Stream::kStderr
                           ? ReadToolStream::kStderr
@@ -808,15 +807,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             .text = std::string{data},
         });
       },
-      [this, alive_ref, done, cmd = cmd_copy, exclude_from_context](
+      [weak, done, cmd = cmd_copy, exclude_from_context](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
-        if (!*alive_ref || *done) {
+        Impl* self = weak.Get();
+        if (self == nullptr || *done) {
           return;
         }
         *done = true;
-        if (active_user_bash_op.has_value() && *active_user_bash_op == op) {
-          active_user_bash_op.reset();
-          active_user_bash_cancel = {};
+        if (self->active_user_bash_op.has_value() &&
+            *self->active_user_bash_op == op) {
+          self->active_user_bash_op.reset();
+          self->active_user_bash_cancel = {};
         }
         std::string output = UserBashOutput(outcome);
         const bool cancelled =
@@ -841,24 +842,25 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             .exclude_from_context = exclude_from_context,
             .timestamp_ms = detail::NowMs(),
         };
-        (void)CommitRecord(ConversationRecord{std::move(record)});
+        (void)self->CommitRecord(ConversationRecord{std::move(record)});
       });
   if (!spawned.has_value()) {
     return std::unexpected(spawned.error());
   }
   const pike::OpId op = *spawned;
   active_user_bash_op = op;
-  active_user_bash_cancel = [this, alive_ref, done, op,
-                             cmd = std::move(cmd_copy),
+  active_user_bash_cancel = [weak, done, op, cmd = std::move(cmd_copy),
                              exclude_from_context]() {
-    if (!*alive_ref || *done) {
+    Impl* self = weak.Get();
+    if (self == nullptr || *done) {
       return;
     }
     *done = true;
-    if (active_user_bash_op.has_value() && *active_user_bash_op == op) {
-      active_user_bash_op.reset();
+    if (self->active_user_bash_op.has_value() &&
+        *self->active_user_bash_op == op) {
+      self->active_user_bash_op.reset();
     }
-    (void)user_bash_procs.Cancel(op);
+    (void)self->user_bash_procs.Cancel(op);
     UserBashRecord record{
         .command = cmd,
         .output = "Operation aborted",
@@ -868,7 +870,7 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
         .exclude_from_context = exclude_from_context,
         .timestamp_ms = detail::NowMs(),
     };
-    (void)CommitRecord(ConversationRecord{std::move(record)});
+    (void)self->CommitRecord(ConversationRecord{std::move(record)});
   };
   return Ok();
 }
@@ -881,12 +883,12 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
 }
 
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   if (active_user_bash_cancel) {
     auto cancel_fn = std::move(active_user_bash_cancel);
     active_user_bash_cancel = {};
     cancel_fn();
-    if (!*alive_ref) {
+    if (!weak.Alive()) {
       return Ok();
     }
   } else if (active_user_bash_op.has_value()) {
@@ -895,25 +897,25 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
     (void)user_bash_procs.Cancel(op);
   }
   active_compact.Cancel();
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   active_branch_summary.Cancel();
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   CancelActiveWorkspaceRestore();
   CancelInFlightMcpWork();
   CancelAllApprovals(/*include_local=*/false);
-  if (!*alive_ref || broker.State().status != SessionStatus::kRunning) {
+  if (!weak.Alive() || broker.State().status != SessionStatus::kRunning) {
     return Ok();
   }
   Publish(InterruptRequested{});
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   CancelActiveRun();
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   (void)pipeline.CancelActive();
@@ -970,7 +972,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   }
 
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   const std::uint64_t gen = active_branch_summary.Begin();
 
   auto task = ContextCompaction{config.compaction}.SummarizeBranch(
@@ -989,16 +991,16 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
 
   pike::AsyncOp op = pike::StartTask(
       loop, std::move(task),
-      [this, alive_ref, sync_result, gen,
-       complete_switch = std::move(complete_switch)](
+      [weak, sync_result, gen, complete_switch = std::move(complete_switch)](
           Result<std::optional<BranchSummaryResult>> outcome) mutable {
-        if (!*alive_ref) {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
-        active_branch_summary.Clear(gen);
+        self->active_branch_summary.Clear(gen);
         if (!outcome.has_value()) {
           if (outcome.error().code != ErrorCode::kCancelled) {
-            last_run_error = outcome.error();
+            self->last_run_error = outcome.error();
           }
           *sync_result = std::unexpected(std::move(outcome.error()));
           return;
@@ -1007,15 +1009,16 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
                             ? complete_switch(std::move((*outcome)->summary),
                                               std::move((*outcome)->usage))
                             : complete_switch({}, std::nullopt);
-        if (!*alive_ref) {
+        self = weak.Get();
+        if (self == nullptr) {
           return;
         }
         if (!done_res.has_value()) {
-          last_run_error = done_res.error();
+          self->last_run_error = done_res.error();
         }
         *sync_result = std::move(done_res);
       });
-  if (!*alive_ref) {
+  if (!weak.Alive()) {
     return Ok();
   }
   if (auto& res = *sync_result; res.has_value()) {
@@ -1150,7 +1153,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
 ReadModelSubscription SessionCoordinator::Impl::Subscribe(
     std::size_t capacity, std::function<void(const ReadModelEvent&)> live) {
   const std::uint64_t id = broker.Subscribe(capacity, std::move(live));
-  return ReadModelSubscription{this_owner, alive, id};
+  return ReadModelSubscription{coordinator_lifetime.Weak(), id};
 }
 
 SessionCoordinator::SessionCoordinator(pike::EventLoop& loop,
@@ -1160,16 +1163,18 @@ SessionCoordinator::SessionCoordinator(pike::EventLoop& loop,
                                        Config config)
     : impl_(std::make_unique<Impl>(loop, adapter, pipeline, history,
                                    std::move(config))) {
-  impl_->this_owner = this;
+  impl_->coordinator_lifetime.Reset(this);
 }
 
-SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
+SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {
-  impl_->this_owner = this;
+  impl_->coordinator_lifetime.Reset(this);
 }
 
 SessionCoordinator::~SessionCoordinator() {
-  *impl_->alive = false;
+  impl_->coordinator_lifetime.Invalidate();
+  impl_->host_lifetime.Invalidate();
+  impl_->lifetime.Invalidate();
   impl_->ShutdownActiveRun();
   impl_->CancelAllApprovals(/*include_local=*/true);
   impl_->active_compact.Cancel();
@@ -1178,7 +1183,6 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->CancelInFlightMcpWork();
   (void)impl_->user_bash_procs.CancelAll();
   (void)impl_->snapshot_procs.CancelAll();
-  impl_->gate->owner = nullptr;
 }
 
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
@@ -1239,54 +1243,45 @@ ReadModelSubscription::~ReadModelSubscription() { Reset(); }
 
 ReadModelSubscription::ReadModelSubscription(
     ReadModelSubscription&& other) noexcept
-    : owner_(std::exchange(other.owner_, nullptr)),
-      alive_(std::move(other.alive_)),
-      id_(std::exchange(other.id_, 0)) {}
+    : owner_(std::move(other.owner_)), id_(std::exchange(other.id_, 0)) {
+  other.owner_ = {};
+}
 
 ReadModelSubscription& ReadModelSubscription::operator=(
     ReadModelSubscription&& other) noexcept {
   if (this != &other) {
     Reset();
-    owner_ = std::exchange(other.owner_, nullptr);
-    alive_ = std::move(other.alive_);
+    owner_ = std::move(other.owner_);
+    other.owner_ = {};
     id_ = std::exchange(other.id_, 0);
   }
   return *this;
 }
 
 void ReadModelSubscription::Reset() noexcept {
-  if (owner_ != nullptr) {
-    if (const auto live_flag = alive_.lock(); live_flag && *live_flag) {
-      owner_->impl_->broker.Unsubscribe(id_);
-    }
+  if (SessionCoordinator* owner = owner_.Get()) {
+    owner->impl_->broker.Unsubscribe(id_);
   }
-  owner_ = nullptr;
-  alive_.reset();
+  owner_ = {};
   id_ = 0;
 }
 
 std::vector<ReadModelEvent> ReadModelSubscription::Drain() {
-  if (owner_ == nullptr) {
-    return {};
-  }
-  const auto live_flag = alive_.lock();
-  if (!live_flag || !*live_flag) {
-    owner_ = nullptr;
+  SessionCoordinator* owner = owner_.Get();
+  if (owner == nullptr) {
+    owner_ = {};
     id_ = 0;
     return {};
   }
-  return owner_->impl_->broker.Drain(id_);
+  return owner->impl_->broker.Drain(id_);
 }
 
 bool ReadModelSubscription::overflowed() const {
-  if (owner_ == nullptr) {
+  SessionCoordinator* owner = owner_.Get();
+  if (owner == nullptr) {
     return false;
   }
-  const auto live_flag = alive_.lock();
-  if (!live_flag || !*live_flag) {
-    return false;
-  }
-  return owner_->impl_->broker.Overflowed(id_);
+  return owner->impl_->broker.Overflowed(id_);
 }
 
 }  // namespace pike::session

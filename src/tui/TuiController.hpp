@@ -24,6 +24,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -398,13 +399,14 @@ class TuiController final : public OverlayHost {
   bool expand_tools_{false};
   bool hide_thinking_{false};
   bool esc_timer_pending_{false};
+  pike::OpId esc_timer_id_{0};
   bool open_resume_picker_{false};
   bool verbose_startup_{false};
   bool prompt_project_trust_on_startup_{false};
   bool has_cli_trust_override_{false};
   bool exit_requested_{false};
   bool pending_model_refresh_after_reload_{false};
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<TuiController> lifetime_{this};
   pike::AsyncOp active_model_refresh_op_{};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
 

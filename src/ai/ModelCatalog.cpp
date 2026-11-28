@@ -1,6 +1,8 @@
 #include "pike/ai/ModelCatalog.hpp"
 
 #include "CatalogParser.hpp"
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -96,30 +98,6 @@ constexpr std::array<ProviderPreset, 4> kProviderPresets = {{
     },
 }};
 
-class ScopedFd {
- public:
-  explicit ScopedFd(int fd = -1) noexcept : fd_(fd) {}
-  ~ScopedFd() { Close(); }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-  ScopedFd(ScopedFd&&) = delete;
-  ScopedFd& operator=(ScopedFd&&) = delete;
-
-  [[nodiscard]] int get() const noexcept { return fd_; }
-
-  int Close() noexcept {
-    if (fd_ < 0) {
-      return 0;
-    }
-    const int rc = ::close(fd_);
-    fd_ = -1;
-    return rc;
-  }
-
- private:
-  int fd_{-1};
-};
-
 pike::Status WriteAll(int fd, std::string_view bytes) {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
@@ -156,20 +134,20 @@ pike::Status WriteFileAtomically(const std::string& path,
   static std::uint64_t tmp_counter = 0;
   const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) +
                                "." + std::to_string(++tmp_counter);
-  ScopedFd fd(
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
-  if (fd.get() < 0) {
+  pike::UniqueFd fd{
+      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)};
+  if (!fd) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot create temp cache file '" + tmp_path +
                           "': " + std::strerror(errno));
   }
 
-  if (auto st = WriteAll(fd.get(), bytes); !st.has_value()) {
+  if (auto st = WriteAll(fd.Get(), bytes); !st.has_value()) {
     (void)fd.Close();
     (void)::unlink(tmp_path.c_str());
     return st;
   }
-  if (::fsync(fd.get()) != 0) {
+  if (::fsync(fd.Get()) != 0) {
     const int err = errno;
     (void)fd.Close();
     (void)::unlink(tmp_path.c_str());
@@ -548,7 +526,7 @@ struct ModelCatalog::Impl {
   Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     auto ops = std::move(active_refresh_ops);
     active_refresh_ops.clear();
     for (const pike::OpId op : ops) {
@@ -951,26 +929,24 @@ struct ModelCatalog::Impl {
     state->remaining = fetches.size();
     state->save_cache = options.save_cache;
 
-    const std::shared_ptr<bool> is_alive = alive;
-    Impl* raw_impl = this;
+    const auto self = lifetime.Weak();
     pike::EventLoop* loop = &http.Loop();
     const pike::OpId outer_op = loop->CreateOp();
 
-    auto maybe_finish = [raw_impl, is_alive, state, loop, outer_op]() {
+    auto maybe_finish = [self, state, loop, outer_op]() {
       if (state->starting || state->completed || state->cancelled ||
           state->remaining != 0) {
         return;
       }
       state->completed = true;
       CatalogRefreshReport report{};
-      if (*is_alive) {
+      if (auto* owner = self.Get(); owner != nullptr) {
         if (state->any_cache_changed && state->save_cache) {
-          if (auto save_st = raw_impl->SaveCacheToDisk();
-              !save_st.has_value()) {
+          if (auto save_st = owner->SaveCacheToDisk(); !save_st.has_value()) {
             report.cache_save_error = save_st.error().message;
           }
         }
-        report.models = raw_impl->CollectReadyModels();
+        report.models = owner->CollectReadyModels();
       }
       report.providers = std::move(state->results);
       if (state->on_complete) {
@@ -988,20 +964,21 @@ struct ModelCatalog::Impl {
       auto op_holder = std::make_shared<pike::OpId>(0);
       auto started = http.StartBuffered(
           std::move(spec.request), detail::kMaxCatalogResponseBytes,
-          [raw_impl, is_alive, state, res_idx, prov_name, route, endpoint_url,
-           op_holder, maybe_finish](pike::Result<pike::HttpResponse> resp) {
+          [self, state, res_idx, prov_name, route, endpoint_url, op_holder,
+           maybe_finish](pike::Result<pike::HttpResponse> resp) {
+            auto* owner = self.Get();
             if (*op_holder != 0) {
               state->in_flight_ops.erase(*op_holder);
-              if (*is_alive) {
-                raw_impl->active_refresh_ops.erase(*op_holder);
+              if (owner != nullptr) {
+                owner->active_refresh_ops.erase(*op_holder);
               }
             }
-            if (!*is_alive || state->completed || state->cancelled) {
+            if (owner == nullptr || state->completed || state->cancelled) {
               return;
             }
-            if (raw_impl->ApplyProviderRefreshResponse(
-                    prov_name, route, endpoint_url, resp,
-                    state->results[res_idx])) {
+            if (owner->ApplyProviderRefreshResponse(prov_name, route,
+                                                    endpoint_url, resp,
+                                                    state->results[res_idx])) {
               state->any_cache_changed = true;
             }
             if (state->remaining > 0) {
@@ -1033,17 +1010,17 @@ struct ModelCatalog::Impl {
     return pike::AsyncOp{
         .op = outer_op,
         .cancel =
-            [raw_impl, is_alive, state, loop, outer_op]() {
+            [self, state, loop, outer_op]() {
               if (state->completed || state->cancelled) {
                 return;
               }
               state->cancelled = true;
               const auto ops = std::move(state->in_flight_ops);
               state->in_flight_ops.clear();
-              if (*is_alive) {
+              if (auto* owner = self.Get(); owner != nullptr) {
                 for (const pike::OpId sub_op : ops) {
-                  raw_impl->active_refresh_ops.erase(sub_op);
-                  (void)raw_impl->http.Cancel(sub_op);
+                  owner->active_refresh_ops.erase(sub_op);
+                  (void)owner->http.Cancel(sub_op);
                 }
               }
               state->completed = true;
@@ -1052,7 +1029,7 @@ struct ModelCatalog::Impl {
                 cb(pike::Fail(pike::ErrorCode::kCancelled,
                               "model catalog refresh cancelled"));
               }
-              if (*is_alive) {
+              if (self.Alive()) {
                 loop->Complete(outer_op);
               }
             },
@@ -1062,7 +1039,7 @@ struct ModelCatalog::Impl {
   pike::HttpClient& http;
   Config config;
   std::map<std::string, ProviderRemoteState> remote_by_provider{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
   std::unordered_set<pike::OpId> active_refresh_ops{};
 };
 
@@ -1086,8 +1063,9 @@ CacheLoadReport ModelCatalog::LoadCache() {
     return CacheLoadReport{.missing = true};
   }
 
-  ScopedFd fd(::open(impl_->config.cache_path.c_str(), O_RDONLY | O_CLOEXEC));
-  if (fd.get() < 0) {
+  pike::UniqueFd fd{
+      ::open(impl_->config.cache_path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
     if (errno == ENOENT) {
       return CacheLoadReport{.missing = true};
     }
@@ -1099,9 +1077,9 @@ CacheLoadReport ModelCatalog::LoadCache() {
   }
 
   std::string raw;
-  char buf[8192];
+  std::array<char, 8192> buf{};
   while (true) {
-    const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
     if (n > 0) {
       if (raw.size() + static_cast<std::size_t>(n) > kMaxCacheFileBytes) {
         return CacheLoadReport{
@@ -1110,7 +1088,7 @@ CacheLoadReport ModelCatalog::LoadCache() {
                        "' exceeds maximum allowed size; ignoring",
         };
       }
-      raw.append(buf, static_cast<std::size_t>(n));
+      raw.append(buf.data(), static_cast<std::size_t>(n));
       continue;
     }
     if (n < 0 && errno == EINTR) {

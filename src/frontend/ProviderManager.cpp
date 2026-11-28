@@ -7,6 +7,7 @@
 #include "pike/config/Settings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
@@ -61,9 +62,9 @@ pike::Result<ResolvedDirs> ResolveManagerDirs(
   ResolvedDirs out{};
   out.cwd = paths.cwd;
   if (out.cwd.empty()) {
-    char buf[PATH_MAX];
-    if (::getcwd(buf, sizeof(buf)) != nullptr) {
-      out.cwd = buf;
+    std::array<char, PATH_MAX> buf{};
+    if (::getcwd(buf.data(), buf.size()) != nullptr) {
+      out.cwd = buf.data();
     } else {
       out.cwd = ".";
     }

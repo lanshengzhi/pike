@@ -301,39 +301,40 @@ struct SqliteSessionStore::Impl {
       return static_cast<sqlite3*>(nullptr);
     }
 
-    sqlite3* temp = nullptr;
-    if (sqlite3_open_v2(db_path.c_str(), &temp, SQLITE_OPEN_READONLY,
-                        nullptr) == SQLITE_OK) {
-      sqlite3_busy_timeout(temp, 1000);
-      sqlite3_stmt* probe = nullptr;
-      if (sqlite3_prepare_v2(temp, "SELECT 1 FROM sqlite_master LIMIT 1;", -1,
-                             &probe, nullptr) == SQLITE_OK) {
-        sqlite3_finalize(probe);
-        owns_temp_handle = true;
-        return temp;
+    {
+      sqlite3* temp = nullptr;
+      const int open_rc = sqlite3_open_v2(db_path.c_str(), &temp,
+                                          SQLITE_OPEN_READONLY, nullptr);
+      TempDbGuard guard{temp, temp != nullptr};
+      if (open_rc == SQLITE_OK) {
+        sqlite3_busy_timeout(guard.handle, 1000);
+        StmtGuard probe;
+        if (sqlite3_prepare_v2(guard.handle,
+                               "SELECT 1 FROM sqlite_master LIMIT 1;", -1,
+                               &probe.stmt, nullptr) == SQLITE_OK) {
+          guard.owns = false;
+          owns_temp_handle = true;
+          return guard.handle;
+        }
       }
-      sqlite3_close(temp);
-      temp = nullptr;
-    } else if (temp != nullptr) {
-      sqlite3_close(temp);
-      temp = nullptr;
     }
 
     const std::string uri = MakeFileUriImmutable(db_path);
-    if (sqlite3_open_v2(uri.c_str(), &temp,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-                        nullptr) != SQLITE_OK) {
-      const std::string err =
-          temp != nullptr ? sqlite3_errmsg(temp) : "readonly open failed";
-      if (temp != nullptr) {
-        sqlite3_close(temp);
-      }
+    sqlite3* temp = nullptr;
+    const int uri_rc = sqlite3_open_v2(
+        uri.c_str(), &temp, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
+    TempDbGuard guard{temp, temp != nullptr};
+    if (uri_rc != SQLITE_OK) {
+      const std::string err = guard.handle != nullptr
+                                  ? sqlite3_errmsg(guard.handle)
+                                  : "readonly open failed";
       return Fail(
           ErrorCode::kIoError,
           "Failed to open SQLite store read-only '" + db_path + "': " + err);
     }
+    guard.owns = false;
     owns_temp_handle = true;
-    return temp;
+    return guard.handle;
   }
 
   Result<std::int64_t> NextSeqForSession(std::string_view session_id) {

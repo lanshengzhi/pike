@@ -8,6 +8,7 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
@@ -163,12 +164,11 @@ class ReadModelSubscription {
 
  private:
   friend class SessionCoordinator;
-  ReadModelSubscription(SessionCoordinator* owner, std::weak_ptr<bool> alive,
+  ReadModelSubscription(pike::WeakHandle<SessionCoordinator> owner,
                         std::uint64_t id) noexcept
-      : owner_(owner), alive_(std::move(alive)), id_(id) {}
+      : owner_(std::move(owner)), id_(id) {}
 
-  SessionCoordinator* owner_{nullptr};
-  std::weak_ptr<bool> alive_{};
+  pike::WeakHandle<SessionCoordinator> owner_{};
   std::uint64_t id_{0};
 };
 
@@ -375,8 +375,14 @@ class SessionCoordinator {
   [[nodiscard]] const Config& CurrentConfig() const noexcept;
 
   struct Impl;
-  explicit SessionCoordinator(std::unique_ptr<Impl> impl);
+  struct PassKey {
+    explicit PassKey() = default;
+  };
 
+ public:
+  SessionCoordinator(PassKey, std::unique_ptr<Impl> impl);
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

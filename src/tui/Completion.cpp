@@ -1,6 +1,7 @@
 #include "Completion.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -15,7 +16,7 @@ namespace {
 
 // Single source of truth for built-in slash commands: drives completion,
 // `/help`, and running-vs-idle command admission.
-constexpr SlashCommandSpec kSlashCommands[] = {
+constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/approve", "approve pending tool call (optional: session)", true},
     {"/clone", "clone the current session into a new session", false},
     {"/compact", "record a compaction boundary", false},
@@ -45,7 +46,7 @@ constexpr SlashCommandSpec kSlashCommands[] = {
     {"/tree", "navigate the session branch tree", false},
     {"/trust", "manage project trust for this workspace", false},
     {"/undo", "undo last turn and restore workspace snapshot", false},
-};
+});
 
 bool IsSkippedDirectory(std::string_view name) {
   return name == ".git" || name == "node_modules" || name == "build" ||
@@ -486,8 +487,8 @@ constexpr auto kWorkspaceScanCacheTtl = std::chrono::seconds{2};
 constexpr std::size_t kMaxWorkspaceCacheEntries = 4;
 
 std::vector<WorkspaceScanCacheEntry>& WorkspaceScanCache() {
-  static auto* cache = new std::vector<WorkspaceScanCacheEntry>{};
-  return *cache;
+  static std::vector<WorkspaceScanCacheEntry> cache{};
+  return cache;
 }
 
 std::uint64_t& WorkspaceWalkCounter() noexcept {

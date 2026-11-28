@@ -577,4 +577,47 @@ TEST_CASE(
     REQUIRE(s_home.has_value());
     CHECK((*s_home)->CurrentBearerHeader() == "Bearer from-home");
   }
+
+  SUBCASE(
+      "destroying session during refresh reports explicit kCancelled error") {
+    EventLoop loop;
+    FakeOAuthTokenServer token_server(loop);
+    TempDir dir;
+    const std::string store_path = dir.Path() + "/mcp-credentials.json";
+    // Seed just outside the 30s skew window so Open() does not refresh yet,
+    // then advance past the boundary so StartPrepareBearerHeader triggers an
+    // async refresh.
+    REQUIRE(WriteSeededCredentialStore(
+        store_path, "https://mcp.example.test/mcp", "almost-expired-access",
+        "refresh-tok-1", NowUnixMillis() + 30'040));
+
+    auto session = pike::test::OpenMcpOAuthSync(
+        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
+        store_path);
+    REQUIRE(session.has_value());
+    REQUIRE(token_server.requests().empty());
+
+    const pike::OpId wait_op = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(
+        80ms, [&loop, wait_op]() { loop.Complete(wait_op); });
+    REQUIRE(loop.RunUntil(wait_op, EventLoop::Now() + 2000ms).has_value());
+
+    std::optional<pike::tools::McpResult<std::string>> observed;
+    const pike::OpId done_op = loop.CreateOp();
+    auto op = (*session)->StartPrepareBearerHeader(
+        [&loop, done_op, &observed](pike::tools::McpResult<std::string> res) {
+          observed = std::move(res);
+          loop.Complete(done_op);
+        });
+    REQUIRE(op.op != 0);
+    REQUIRE(!observed.has_value());
+
+    // Destroy owner while the HTTP token refresh is still in flight.
+    session->reset();
+    REQUIRE(loop.RunUntil(done_op, EventLoop::Now() + 2000ms).has_value());
+
+    REQUIRE(observed.has_value());
+    REQUIRE(!observed->has_value());
+    CHECK(observed->error().kind == McpErrorKind::kCancelled);
+  }
 }

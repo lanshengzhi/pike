@@ -4,6 +4,7 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -43,24 +44,24 @@ std::string TrimAsciiCopy(std::string_view text) {
 std::optional<std::string> ReadSmallFileTrimmed(
     const std::filesystem::path& path, std::size_t max_bytes) {
   const std::string path_str = path.string();
-  std::FILE* file = std::fopen(path_str.c_str(), "rb");
+  pike::UniqueFile file = pike::OpenFile(path_str.c_str(), "rb");
   if (file == nullptr) {
     return std::nullopt;
   }
   std::string content;
-  char buf[1024];
+  std::array<char, 1024> buf{};
   while (content.size() < max_bytes) {
-    const std::size_t want = std::min(sizeof(buf), max_bytes - content.size());
-    const std::size_t n = std::fread(buf, 1, want, file);
+    const std::size_t want = std::min(buf.size(), max_bytes - content.size());
+    const std::size_t n = std::fread(buf.data(), 1, want, file.get());
     if (n > 0) {
-      content.append(buf, n);
+      content.append(buf.data(), n);
     }
     if (n < want) {
       break;
     }
   }
-  const bool err = std::ferror(file) != 0;
-  std::fclose(file);
+  const bool err = std::ferror(file.get()) != 0;
+  (void)pike::CloseFile(file);
   if (err) {
     return std::nullopt;
   }
@@ -211,7 +212,7 @@ GitStatusWatcher::~GitStatusWatcher() noexcept { Stop(); }
 
 void GitStatusWatcher::Start(std::string_view cwd, ChangeCallback on_change) {
   Stop();
-  alive_ = std::make_shared<bool>(true);
+  lifetime_.Reset(this);
   on_change_ = std::move(on_change);
   started_ = true;
   ApplyCwd(cwd);
@@ -244,9 +245,7 @@ void GitStatusWatcher::SetCwd(std::string_view cwd) {
 }
 
 void GitStatusWatcher::Stop() noexcept {
-  if (alive_) {
-    *alive_ = false;
-  }
+  lifetime_.Invalidate();
   started_ = false;
   ResetWatchAndPendingWork();
   on_change_ = {};
@@ -264,18 +263,17 @@ void GitStatusWatcher::ApplyCwd(std::string_view cwd) {
 }
 
 void GitStatusWatcher::ClearWatches() noexcept {
-  if (inotify_fd_ >= 0) {
+  if (inotify_fd_.Valid()) {
     if (head_wd_ >= 0) {
-      (void)::inotify_rm_watch(inotify_fd_, head_wd_);
+      (void)::inotify_rm_watch(inotify_fd_.Get(), head_wd_);
       head_wd_ = -1;
     }
     if (reftable_wd_ >= 0) {
-      (void)::inotify_rm_watch(inotify_fd_, reftable_wd_);
+      (void)::inotify_rm_watch(inotify_fd_.Get(), reftable_wd_);
       reftable_wd_ = -1;
     }
-    (void)loop_.RemoveFd(inotify_fd_);
-    (void)::close(inotify_fd_);
-    inotify_fd_ = -1;
+    (void)loop_.RemoveFd(inotify_fd_.Get());
+    (void)inotify_fd_.Close();
   }
 }
 
@@ -285,8 +283,8 @@ void GitStatusWatcher::SetupWatches() {
     return;
   }
 
-  inotify_fd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (inotify_fd_ < 0) {
+  inotify_fd_.Reset(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  if (!inotify_fd_) {
     return;
   }
 
@@ -296,7 +294,8 @@ void GitStatusWatcher::SetupWatches() {
   const std::string head_dir =
       std::filesystem::path{git_paths_->head_path}.parent_path().string();
   if (!head_dir.empty()) {
-    head_wd_ = ::inotify_add_watch(inotify_fd_, head_dir.c_str(), kWatchMask);
+    head_wd_ =
+        ::inotify_add_watch(inotify_fd_.Get(), head_dir.c_str(), kWatchMask);
   }
 
   const std::filesystem::path reftable_dir =
@@ -306,39 +305,37 @@ void GitStatusWatcher::SetupWatches() {
       std::filesystem::status(reftable_dir, ec);
   if (!ec && st.type() == std::filesystem::file_type::directory) {
     const std::string reftable_str = reftable_dir.string();
-    reftable_wd_ =
-        ::inotify_add_watch(inotify_fd_, reftable_str.c_str(), kWatchMask);
+    reftable_wd_ = ::inotify_add_watch(inotify_fd_.Get(), reftable_str.c_str(),
+                                       kWatchMask);
   }
 
   if (head_wd_ < 0 && reftable_wd_ < 0) {
-    (void)::close(inotify_fd_);
-    inotify_fd_ = -1;
+    (void)inotify_fd_.Close();
     return;
   }
 
-  const Status reg = loop_.RegisterFd(
-      inotify_fd_, EPOLLIN, [this, alive = alive_](std::uint32_t /*events*/) {
-        if (!*alive) {
-          return;
-        }
-        OnInotifyReadable();
-      });
+  const Status reg =
+      loop_.RegisterFd(inotify_fd_.Get(), EPOLLIN,
+                       [self = lifetime_.Weak()](std::uint32_t /*events*/) {
+                         if (auto* watcher = self.Get(); watcher != nullptr) {
+                           watcher->OnInotifyReadable();
+                         }
+                       });
   if (!reg.has_value()) {
-    (void)::close(inotify_fd_);
-    inotify_fd_ = -1;
+    (void)inotify_fd_.Close();
     head_wd_ = -1;
     reftable_wd_ = -1;
   }
 }
 
 void GitStatusWatcher::OnInotifyReadable() {
-  if (inotify_fd_ < 0 || !started_) {
+  if (!inotify_fd_ || !started_) {
     return;
   }
   bool should_refresh = false;
-  alignas(struct inotify_event) char buf[4096];
+  alignas(struct inotify_event) std::array<char, 4096> buf{};
   while (true) {
-    const ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
+    const ssize_t n = ::read(inotify_fd_.Get(), buf.data(), buf.size());
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -351,11 +348,11 @@ void GitStatusWatcher::OnInotifyReadable() {
     ssize_t offset = 0;
     while (offset + static_cast<ssize_t>(sizeof(struct inotify_event)) <= n) {
       struct inotify_event ev{};
-      std::memcpy(&ev, buf + offset, sizeof(ev));
+      std::memcpy(&ev, buf.data() + offset, sizeof(ev));
       std::string_view name;
       if (ev.len > 0 &&
           offset + static_cast<ssize_t>(sizeof(ev) + ev.len) <= n) {
-        const char* raw_name = buf + offset + sizeof(ev);
+        const char* raw_name = buf.data() + offset + sizeof(ev);
         const std::size_t max_len = static_cast<std::size_t>(ev.len);
         const char* nul =
             static_cast<const char*>(std::memchr(raw_name, '\0', max_len));
@@ -391,12 +388,15 @@ void GitStatusWatcher::ScheduleRefresh() {
     debounce_timer_.reset();
   }
   debounce_timer_ = loop_.ScheduleTimerAfter(
-      kWatchDebounceDelay, [this, alive = alive_, expected_epoch = epoch_]() {
-        if (!*alive || !started_ || expected_epoch != epoch_) {
+      kWatchDebounceDelay,
+      [self = lifetime_.Weak(), expected_epoch = epoch_]() {
+        auto* watcher = self.Get();
+        if (watcher == nullptr || !watcher->started_ ||
+            expected_epoch != watcher->epoch_) {
           return;
         }
-        debounce_timer_.reset();
-        RefreshNow(/*notify_on_change=*/true);
+        watcher->debounce_timer_.reset();
+        watcher->RefreshNow(/*notify_on_change=*/true);
       });
 }
 
@@ -436,13 +436,16 @@ void GitStatusWatcher::SpawnGitFallback() {
       {"git", "--no-optional-locks", "symbolic-ref", "--quiet", "--short",
        "HEAD"},
       std::move(cfg), [](pike::ProcDriver::Stream, std::string_view) {},
-      [this, alive = alive_, expected_epoch](
+      [self = lifetime_.Weak(), expected_epoch](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
-        if (!*alive || !started_ || expected_epoch != epoch_) {
+        auto* watcher = self.Get();
+        if (watcher == nullptr || !watcher->started_ ||
+            expected_epoch != watcher->epoch_) {
           return;
         }
-        if (fallback_proc_op_.has_value() && *fallback_proc_op_ == op) {
-          fallback_proc_op_.reset();
+        if (watcher->fallback_proc_op_.has_value() &&
+            *watcher->fallback_proc_op_ == op) {
+          watcher->fallback_proc_op_.reset();
         }
         std::optional<std::string> resolved;
         if (outcome.reason == pike::ProcDriver::ExitReason::kExited) {
@@ -454,10 +457,10 @@ void GitStatusWatcher::SpawnGitFallback() {
             resolved = std::string{kDetachedBranch};
           }
         }
-        UpdateBranch(std::move(resolved), /*notify_on_change=*/true);
-        if (refresh_pending_ && started_) {
-          refresh_pending_ = false;
-          ScheduleRefresh();
+        watcher->UpdateBranch(std::move(resolved), /*notify_on_change=*/true);
+        if (watcher->refresh_pending_ && watcher->started_) {
+          watcher->refresh_pending_ = false;
+          watcher->ScheduleRefresh();
         }
       });
   if (spawned.has_value()) {

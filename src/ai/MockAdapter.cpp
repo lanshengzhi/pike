@@ -2,9 +2,11 @@
 
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -78,24 +80,11 @@ namespace {
 using namespace mock_capture;
 
 Result<std::string> ReadFile(const char* path) {
-  std::FILE* f = std::fopen(path, "rb");
-  if (f == nullptr) {
+  auto content = pike::ReadFileToString(path);
+  if (!content.has_value()) {
     return Fail(ErrorCode::kIoError,
-                std::string{"Failed to open mock SSE fixture: "} + path);
-  }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    content.append(buf, n);
-    if (n < sizeof(buf)) {
-      break;
-    }
-  }
-  const bool read_error = std::ferror(f) != 0;
-  std::fclose(f);
-  if (read_error) {
-    return Fail(ErrorCode::kIoError,
-                std::string{"Failed to read mock SSE fixture: "} + path);
+                std::string{"Failed to read mock SSE fixture: "} + path + ": " +
+                    content.error().message);
   }
   return content;
 }
@@ -246,13 +235,14 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
                     glz::format_error(ec, text));
   }
   const std::string path = dir + "/request-" + std::to_string(index) + ".json";
-  std::FILE* f = std::fopen(path.c_str(), "wb");
+  pike::UniqueFile f = pike::OpenFile(path.c_str(), "wb");
   if (f == nullptr) {
     return Fail(ErrorCode::kIoError,
                 std::string{"Failed to open mock request capture: "} + path);
   }
-  const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-  const bool close_ok = std::fclose(f) == 0;
+  const bool ok =
+      std::fwrite(text.data(), 1, text.size(), f.get()) == text.size();
+  const bool close_ok = pike::CloseFile(f) == 0;
   if (!ok || !close_ok) {
     return Fail(ErrorCode::kIoError,
                 std::string{"Failed to write mock request capture: "} + path);

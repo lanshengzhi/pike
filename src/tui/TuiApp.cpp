@@ -1,5 +1,8 @@
 #include "pike/tui/TuiApp.hpp"
 
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/UniqueFd.hpp"
+
 #include "DifferentialRenderer.hpp"
 #include "KeepAwake.hpp"
 #include "TerminalCapabilities.hpp"
@@ -190,13 +193,14 @@ class TerminalSignalWatcher {
       return;
     }
     blocked_ = true;
-    fd_ = ::signalfd(-1, &mask_, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (fd_ < 0) {
+    fd_.Reset(::signalfd(-1, &mask_, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (!fd_) {
       return;
     }
+    const int raw_fd = fd_.Get();
     const pike::Status registered = loop.RegisterFd(
-        fd_, EPOLLIN,
-        [fd = fd_, on_resize = std::move(on_resize),
+        raw_fd, EPOLLIN,
+        [fd = raw_fd, on_resize = std::move(on_resize),
          on_suspend = std::move(on_suspend)](std::uint32_t) mutable {
           bool saw_winch = false;
           bool saw_tstp = false;
@@ -216,16 +220,14 @@ class TerminalSignalWatcher {
           }
         });
     if (!registered.has_value()) {
-      (void)::close(fd_);
-      fd_ = -1;
+      (void)fd_.Close();
     }
   }
 
   ~TerminalSignalWatcher() {
-    if (fd_ >= 0) {
-      (void)loop_.RemoveFd(fd_);
-      (void)::close(fd_);
-      fd_ = -1;
+    if (fd_.Valid()) {
+      (void)loop_.RemoveFd(fd_.Get());
+      (void)fd_.Close();
     }
     if (blocked_) {
       (void)::sigprocmask(SIG_SETMASK, &previous_, nullptr);
@@ -233,11 +235,11 @@ class TerminalSignalWatcher {
   }
 
   void DrainPending() const noexcept {
-    if (fd_ < 0) {
+    if (!fd_) {
       return;
     }
     signalfd_siginfo info{};
-    while (::read(fd_, &info, sizeof(info)) ==
+    while (::read(fd_.Get(), &info, sizeof(info)) ==
            static_cast<ssize_t>(sizeof(info))) {
     }
   }
@@ -249,7 +251,7 @@ class TerminalSignalWatcher {
 
  private:
   pike::EventLoop& loop_;
-  int fd_{-1};
+  pike::UniqueFd fd_{};
   bool blocked_{false};
   sigset_t mask_{};
   sigset_t previous_{};
@@ -273,9 +275,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
   PosixTerminalHost& operator=(PosixTerminalHost&&) = delete;
 
   ~PosixTerminalHost() override {
-    if (alive_) {
-      *alive_ = false;
-    }
+    lifetime_.Invalidate();
     ++clipboard_generation_;
     if (clipboard_op_.has_value()) {
       (void)clipboard_procs_.Cancel(*clipboard_op_);
@@ -321,15 +321,15 @@ class PosixTerminalHost final : public detail::TerminalHost {
                         "invalid external editor command");
     }
 
-    char dir_tmpl[] = "/tmp/pike-editor-XXXXXX";
-    if (::mkdtemp(dir_tmpl) == nullptr) {
+    std::string dir_tmpl = "/tmp/pike-editor-XXXXXX";
+    if (::mkdtemp(dir_tmpl.data()) == nullptr) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         "failed to create temp dir for external editor");
     }
-    const std::string tmp_dir{dir_tmpl};
+    const std::string tmp_dir = dir_tmpl;
     const std::string tmp_file = tmp_dir + "/prompt.md";
     {
-      std::FILE* f = std::fopen(tmp_file.c_str(), "wb");
+      pike::UniqueFile f = pike::OpenFile(tmp_file.c_str(), "wb");
       if (f == nullptr) {
         std::error_code ec;
         std::filesystem::remove_all(tmp_dir, ec);
@@ -337,8 +337,8 @@ class PosixTerminalHost final : public detail::TerminalHost {
                           "failed to create temp file for external editor");
       }
       [[maybe_unused]] const std::size_t written =
-          std::fwrite(initial_text.data(), 1, initial_text.size(), f);
-      std::fclose(f);
+          std::fwrite(initial_text.data(), 1, initial_text.size(), f.get());
+      (void)pike::CloseFile(f);
     }
 
     renderer_.Suspend();
@@ -403,13 +403,9 @@ class PosixTerminalHost final : public detail::TerminalHost {
     std::string updated;
     bool loaded = false;
     if (exit_status == 0) {
-      if (std::FILE* f = std::fopen(tmp_file.c_str(), "rb"); f != nullptr) {
-        char buf[4096];
-        while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-          updated.append(buf, n);
-          if (n < sizeof(buf)) break;
-        }
-        std::fclose(f);
+      if (auto content = pike::ReadFileToString(tmp_file);
+          content.has_value()) {
+        updated = std::move(*content);
         if (updated.ends_with('\n')) {
           updated.pop_back();
         }
@@ -578,16 +574,17 @@ class PosixTerminalHost final : public detail::TerminalHost {
     auto spawned = clipboard_procs_.Spawn(
         std::move(argv), MakeClipboardSpawnConfig(timeout, max_bytes),
         [](pike::ProcDriver::Stream, std::string_view) {},
-        [this, alive = alive_, backend, context = std::string{context}, gen, cb,
-         on_spawn_failed = std::move(on_spawn_failed),
+        [self = lifetime_.Weak(), backend, context = std::string{context}, gen,
+         cb, on_spawn_failed = std::move(on_spawn_failed),
          on_stdout = std::move(on_stdout),
          on_nonzero_exit = std::move(on_nonzero_exit)](
             pike::OpId op, const pike::ProcDriver::Outcome& outcome) mutable {
-          if (!*alive || gen != clipboard_generation_) {
+          auto* host = self.Get();
+          if (host == nullptr || gen != host->clipboard_generation_) {
             return;
           }
-          if (clipboard_op_.has_value() && *clipboard_op_ == op) {
-            clipboard_op_.reset();
+          if (host->clipboard_op_.has_value() && *host->clipboard_op_ == op) {
+            host->clipboard_op_.reset();
           }
           if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
             return;
@@ -599,7 +596,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
             return;
           }
           if (outcome.reason != pike::ProcDriver::ExitReason::kExited) {
-            DeliverClipboardOutcomeError(outcome, context, cb);
+            host->DeliverClipboardOutcomeError(outcome, context, cb);
             return;
           }
           if (outcome.exit_code != 0) {
@@ -612,7 +609,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
               cb(detail::ClipboardReadResult{
                   .kind = detail::ClipboardReadResult::Kind::kEmpty});
             } else {
-              DeliverClipboardOutcomeError(outcome, context, cb);
+              host->DeliverClipboardOutcomeError(outcome, context, cb);
             }
             return;
           }
@@ -786,7 +783,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
   DifferentialRenderer& renderer_;
   KeepAwake keep_awake_;
   pike::ProcDriver clipboard_procs_;
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<PosixTerminalHost> lifetime_{this};
   std::optional<pike::OpId> clipboard_op_{};
   std::uint64_t clipboard_generation_{0};
   pike::OpId lifetime_op_{0};
@@ -1001,11 +998,12 @@ int RunTuiChannelLoop(
 
   const pike::Status registered = loop.RegisterFd(
       STDIN_FILENO, EPOLLIN, [&controller](std::uint32_t /*events*/) {
-        char buffer[4096];
-        const ssize_t bytes = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+        std::array<char, 4096> buffer{};
+        const ssize_t bytes =
+            ::read(STDIN_FILENO, buffer.data(), buffer.size());
         if (bytes > 0) {
           controller.HandleInputBytes(
-              std::string_view(buffer, static_cast<std::size_t>(bytes)));
+              std::string_view(buffer.data(), static_cast<std::size_t>(bytes)));
         } else if (bytes == 0) {
           controller.HandleEof(0);
         } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {

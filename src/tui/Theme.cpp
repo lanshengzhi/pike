@@ -1,5 +1,7 @@
 #include "Theme.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -186,9 +188,9 @@ Vec3 LmsSlopes(double a, double b) {
 double MaxSaturation(double a, double b) {
   struct Fit {
     double x, y;
-    double k[5];
+    std::array<double, 5> k;
   };
-  static constexpr Fit kFits[3] = {
+  static constexpr std::array<Fit, 3> kFits = {{
       {-1.8817031,
        -0.80936501,
        {1.19086277, 1.76576728, 0.59662641, 0.75515197, 0.56771245}},
@@ -198,8 +200,8 @@ double MaxSaturation(double a, double b) {
       {0.13110758,
        1.81333971,
        {1.35733652, -0.00915799, -1.1513021, -0.50559606, 0.00692167}},
-  };
-  int ch = 2;
+  }};
+  std::size_t ch = 2;
   if (kFits[0].x * a + kFits[0].y * b > 1.0) {
     ch = 0;
   } else if (kFits[1].x * a + kFits[1].y * b > 1.0) {
@@ -1094,11 +1096,12 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
 }
 
 std::uint8_t RgbToAnsi256(RgbColor rgb) {
-  static constexpr std::uint8_t kCube[6] = {0, 95, 135, 175, 215, 255};
-  auto nearest_cube = [](std::uint8_t v) -> int {
-    int best = 0;
+  static constexpr std::array<std::uint8_t, 6> kCube = {0,   95,  135,
+                                                        175, 215, 255};
+  auto nearest_cube = [](std::uint8_t v) -> std::size_t {
+    std::size_t best = 0;
     int best_d = 999;
-    for (int i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < kCube.size(); ++i) {
       const int d = std::abs(static_cast<int>(v) - static_cast<int>(kCube[i]));
       if (d < best_d) {
         best_d = d;
@@ -1107,10 +1110,11 @@ std::uint8_t RgbToAnsi256(RgbColor rgb) {
     }
     return best;
   };
-  const int ri = nearest_cube(rgb.r);
-  const int gi = nearest_cube(rgb.g);
-  const int bi = nearest_cube(rgb.b);
-  const int cube_idx = 16 + 36 * ri + 6 * gi + bi;
+  const std::size_t ri = nearest_cube(rgb.r);
+  const std::size_t gi = nearest_cube(rgb.g);
+  const std::size_t bi = nearest_cube(rgb.b);
+  const int cube_idx = 16 + 36 * static_cast<int>(ri) +
+                       6 * static_cast<int>(gi) + static_cast<int>(bi);
   const int dr = static_cast<int>(rgb.r) - static_cast<int>(kCube[ri]);
   const int dg = static_cast<int>(rgb.g) - static_cast<int>(kCube[gi]);
   const int db = static_cast<int>(rgb.b) - static_cast<int>(kCube[bi]);
@@ -1457,27 +1461,19 @@ pike::Result<Theme> Theme::LoadFromFile(
     std::string_view path, bool true_color,
     std::vector<std::string>* warnings_out) {
   const std::string owned{path};
-  std::FILE* file = std::fopen(owned.c_str(), "rb");
-  if (file == nullptr) {
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open theme file: " + owned);
-  }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), file)) {
-    content.append(buf, n);
-    if (n < sizeof(buf)) break;
-  }
-  const bool err = std::ferror(file) != 0;
-  std::fclose(file);
-  if (err) {
+  auto content = pike::ReadFileToString(owned);
+  if (!content.has_value()) {
+    if (content.error().code == pike::ErrorCode::kNotFound) {
+      return pike::Fail(pike::ErrorCode::kNotFound,
+                        "cannot open theme file: " + owned);
+    }
     return pike::Fail(pike::ErrorCode::kIoError,
                       "failed reading theme file: " + owned);
   }
-  if (content.starts_with("\xEF\xBB\xBF")) {
-    content.erase(0, 3);
+  if (content->starts_with("\xEF\xBB\xBF")) {
+    content->erase(0, 3);
   }
-  return LoadFromJsonString(content, path, true_color, warnings_out);
+  return LoadFromJsonString(*content, path, true_color, warnings_out);
 }
 
 Theme Theme::Resolve(

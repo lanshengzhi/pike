@@ -10,7 +10,9 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -68,25 +70,10 @@ std::string ExpandTilde(const std::string& path) {
 
 Result<std::string> ReadBinaryFile(const std::string& display_path,
                                    const std::string& open_path) {
-  std::FILE* file = std::fopen(open_path.c_str(), "rb");
-  if (file == nullptr) {
+  auto content = pike::ReadFileToString(open_path);
+  if (!content.has_value()) {
     return Fail(ErrorCode::kIoError, "cannot read @file '" + display_path +
-                                         "': " + std::strerror(errno));
-  }
-  std::string content;
-  char buffer[8192];
-  while (const std::size_t read = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, read);
-    if (read < sizeof(buffer)) {
-      break;
-    }
-  }
-  const bool read_failed = std::ferror(file) != 0;
-  const int read_errno = errno;
-  std::fclose(file);
-  if (read_failed) {
-    return Fail(ErrorCode::kIoError, "cannot read @file '" + display_path +
-                                         "': " + std::strerror(read_errno));
+                                         "': " + content.error().message);
   }
   return content;
 }
@@ -109,11 +96,11 @@ void AppendLineBreak(std::string& text) {
 
 Result<std::string> ReadPipedStdin() {
   std::string content;
-  char buffer[8192];
+  std::array<char, 8192> buffer{};
   while (true) {
-    const ssize_t read = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+    const ssize_t read = ::read(STDIN_FILENO, buffer.data(), buffer.size());
     if (read > 0) {
-      content.append(buffer, static_cast<std::size_t>(read));
+      content.append(buffer.data(), static_cast<std::size_t>(read));
       continue;
     }
     if (read == 0) {

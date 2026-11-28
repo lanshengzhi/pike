@@ -2,6 +2,8 @@
 
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -9,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -54,7 +57,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
       : loop_(loop_ref) {}
 
   ~UnixSocketSessionTransport() override {
-    *alive_ = false;
+    lifetime_.Invalidate();
     CloseSocket(/*send_detach=*/false, /*unexpected_error=*/std::nullopt);
   }
 
@@ -84,39 +87,37 @@ class UnixSocketSessionTransport final : public SessionTransport {
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, resolved_sock.c_str(), resolved_sock.size() + 1);
 
-    const int raw_fd =
-        ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (raw_fd < 0) {
+    pike::UniqueFd raw_fd{
+        ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+    if (!raw_fd) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         std::string{"failed to create AF_UNIX socket: "} +
                             std::strerror(errno));
     }
 
-    if (::connect(raw_fd, reinterpret_cast<const sockaddr*>(&addr),
+    if (::connect(raw_fd.Get(), reinterpret_cast<const sockaddr*>(&addr),
                   sizeof(addr)) != 0 &&
         errno != EINPROGRESS) {
       const int saved = errno;
-      (void)::close(raw_fd);
       return pike::Fail(pike::ErrorCode::kIoError,
                         "cannot connect to pike daemon at '" + resolved_sock +
                             "': " + std::strerror(saved));
     }
 
-    fd_ = raw_fd;
+    fd_ = std::move(raw_fd);
     connected_ = true;
     attach_op_ = loop_.CreateOp();
 
-    const std::shared_ptr<bool> alive_ref = alive_;
+    const auto self = lifetime_.Weak();
     const pike::Status reg =
-        loop_.RegisterFd(fd_, EPOLLIN, [this, alive_ref](std::uint32_t ev) {
-          if (*alive_ref) {
-            OnSocketEvents(ev);
+        loop_.RegisterFd(fd_.Get(), EPOLLIN, [self](std::uint32_t ev) {
+          if (auto* transport = self.Get(); transport != nullptr) {
+            transport->OnSocketEvents(ev);
           }
         });
     if (!reg.has_value()) {
-      fd_ = -1;
+      (void)fd_.Close();
       connected_ = false;
-      (void)::close(raw_fd);
       return reg;
     }
 
@@ -159,7 +160,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
 
   pike::Result<std::uint64_t> Submit(
       const pike::session::SessionCommand& command) override {
-    if (!connected_ || fd_ < 0) {
+    if (!connected_ || !fd_) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         "disconnected from pike daemon");
     }
@@ -171,7 +172,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
 
   pike::AsyncOp RefreshModels(ModelRefreshCallback on_complete) override {
     const pike::OpId op = loop_.CreateOp();
-    if (!connected_ || fd_ < 0) {
+    if (!connected_ || !fd_) {
       if (on_complete) {
         on_complete(pike::Fail(pike::ErrorCode::kIoError,
                                "disconnected from pike daemon"));
@@ -192,29 +193,30 @@ class UnixSocketSessionTransport final : public SessionTransport {
     SendLine(SerializeDaemonClientFrame(
         DaemonClientFrame{DaemonClientRefreshModels{.req_id = req_id}}));
 
-    const std::shared_ptr<bool> alive_ref = alive_;
+    const auto self = lifetime_.Weak();
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, req_id, op, finished]() {
-              if (!*alive_ref || *finished) {
+            [self, req_id, op, finished]() {
+              auto* transport = self.Get();
+              if (transport == nullptr || *finished) {
                 return;
               }
               *finished = true;
-              auto it = std::find_if(pending_refreshes_.begin(),
-                                     pending_refreshes_.end(),
+              auto it = std::find_if(transport->pending_refreshes_.begin(),
+                                     transport->pending_refreshes_.end(),
                                      [req_id](const PendingRefresh& pr) {
                                        return pr.req_id == req_id;
                                      });
-              if (it != pending_refreshes_.end()) {
+              if (it != transport->pending_refreshes_.end()) {
                 auto cb = std::move(it->cb);
-                pending_refreshes_.erase(it);
+                transport->pending_refreshes_.erase(it);
                 if (cb) {
                   cb(pike::Fail(pike::ErrorCode::kCancelled,
                                 "model refresh cancelled"));
                 }
               }
-              loop_.Complete(op);
+              transport->loop_.Complete(op);
             },
     };
   }
@@ -222,7 +224,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
   pike::AsyncOp ReloadProviders(bool refresh_catalog,
                                 ProviderReloadCallback on_complete) override {
     const pike::OpId op = loop_.CreateOp();
-    if (!connected_ || fd_ < 0) {
+    if (!connected_ || !fd_) {
       if (on_complete) {
         on_complete(pike::Fail(pike::ErrorCode::kIoError,
                                "disconnected from pike daemon"));
@@ -246,29 +248,31 @@ class UnixSocketSessionTransport final : public SessionTransport {
             .refresh_catalog = refresh_catalog,
         }}));
 
-    const std::shared_ptr<bool> alive_ref = alive_;
+    const auto self = lifetime_.Weak();
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, req_id, op, finished]() {
-              if (!*alive_ref || *finished) {
+            [self, req_id, op, finished]() {
+              auto* transport = self.Get();
+              if (transport == nullptr || *finished) {
                 return;
               }
               *finished = true;
-              auto it = std::find_if(pending_provider_reloads_.begin(),
-                                     pending_provider_reloads_.end(),
-                                     [req_id](const PendingProviderReload& pr) {
-                                       return pr.req_id == req_id;
-                                     });
-              if (it != pending_provider_reloads_.end()) {
+              auto it =
+                  std::find_if(transport->pending_provider_reloads_.begin(),
+                               transport->pending_provider_reloads_.end(),
+                               [req_id](const PendingProviderReload& pr) {
+                                 return pr.req_id == req_id;
+                               });
+              if (it != transport->pending_provider_reloads_.end()) {
                 auto cb = std::move(it->cb);
-                pending_provider_reloads_.erase(it);
+                transport->pending_provider_reloads_.erase(it);
                 if (cb) {
                   cb(pike::Fail(pike::ErrorCode::kCancelled,
                                 "provider reload cancelled"));
                 }
               }
-              loop_.Complete(op);
+              transport->loop_.Complete(op);
             },
     };
   }
@@ -283,7 +287,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
 
  private:
   void UpdateEpollInterest() {
-    if (fd_ < 0) {
+    if (!fd_) {
       return;
     }
     const bool want_write = !write_buf_.empty();
@@ -293,12 +297,12 @@ class UnixSocketSessionTransport final : public SessionTransport {
     write_armed_ = want_write;
     const std::uint32_t events =
         EPOLLIN | (want_write ? static_cast<std::uint32_t>(EPOLLOUT) : 0U);
-    (void)loop_.ModifyFd(fd_, events);
+    (void)loop_.ModifyFd(fd_.Get(), events);
   }
 
   void FlushWrites() {
-    while (fd_ >= 0 && !write_buf_.empty()) {
-      const ssize_t n = ::send(fd_, write_buf_.data(), write_buf_.size(),
+    while (fd_.Valid() && !write_buf_.empty()) {
+      const ssize_t n = ::send(fd_.Get(), write_buf_.data(), write_buf_.size(),
                                MSG_NOSIGNAL | MSG_DONTWAIT);
       if (n > 0) {
         write_buf_.erase(0, static_cast<std::size_t>(n));
@@ -322,7 +326,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
   }
 
   void SendLine(std::string line) {
-    if (fd_ < 0) {
+    if (!fd_) {
       return;
     }
     line.push_back('\n');
@@ -363,21 +367,21 @@ class UnixSocketSessionTransport final : public SessionTransport {
   void CloseSocket(bool send_detach,
                    std::optional<pike::Error> unexpected_error) {
     const bool was_attached = connected_ && attach_completed_;
-    if (fd_ >= 0) {
+    if (fd_.Valid()) {
       if (send_detach) {
         std::string msg =
             SerializeDaemonClientFrame(DaemonClientFrame{DaemonClientDetach{}});
         msg.push_back('\n');
-        (void)::send(fd_, msg.data(), msg.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        (void)::send(fd_.Get(), msg.data(), msg.size(),
+                     MSG_NOSIGNAL | MSG_DONTWAIT);
       }
-      const int closing = fd_;
-      fd_ = -1;
+      pike::UniqueFd closing = std::move(fd_);
       connected_ = false;
       write_armed_ = false;
       write_buf_.clear();
       read_buf_.clear();
-      (void)loop_.RemoveFd(closing);
-      (void)::close(closing);
+      (void)loop_.RemoveFd(closing.Get());
+      (void)closing.Close();
     } else {
       connected_ = false;
     }
@@ -394,7 +398,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
     FailPendingRefreshes(unexpected_error.value_or(pike::MakeError(
         pike::ErrorCode::kIoError, "disconnected from pike daemon")));
 
-    if (was_attached && unexpected_error.has_value() && *alive_ &&
+    if (was_attached && unexpected_error.has_value() && lifetime_.Alive() &&
         sink_.on_error) {
       sink_.on_error(*unexpected_error, /*disconnected=*/true);
     }
@@ -581,13 +585,15 @@ class UnixSocketSessionTransport final : public SessionTransport {
       FlushWrites();
     }
     if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0U) {
-      char buf[16384];
-      while (fd_ >= 0) {
-        const ssize_t n = ::recv(fd_, buf, sizeof(buf), MSG_DONTWAIT);
+      std::array<char, 16384> buf{};
+      while (fd_.Valid()) {
+        const ssize_t n =
+            ::recv(fd_.Get(), buf.data(), buf.size(), MSG_DONTWAIT);
         if (n > 0) {
-          read_buf_.append(buf, static_cast<std::size_t>(n));
+          read_buf_.append(buf.data(), static_cast<std::size_t>(n));
           std::size_t nl = 0;
-          while (fd_ >= 0 && (nl = read_buf_.find('\n')) != std::string::npos) {
+          while (fd_.Valid() &&
+                 (nl = read_buf_.find('\n')) != std::string::npos) {
             if (nl > kMaxDaemonFrameBytes) {
               CloseSocket(
                   /*send_detach=*/false,
@@ -605,7 +611,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
               return;
             }
           }
-          if (fd_ >= 0 && read_buf_.size() > kMaxDaemonFrameBytes) {
+          if (fd_.Valid() && read_buf_.size() > kMaxDaemonFrameBytes) {
             CloseSocket(
                 /*send_detach=*/false,
                 pike::MakeError(pike::ErrorCode::kProtocolError,
@@ -638,7 +644,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
   }
 
   pike::EventLoop& loop_;
-  int fd_{-1};
+  pike::UniqueFd fd_{};
   bool connected_{false};
   bool write_armed_{false};
   std::string read_buf_{};
@@ -657,7 +663,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
   pike::OpId attach_op_{0};
   std::optional<pike::Error> attach_error_{};
   EventSink sink_{};
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<UnixSocketSessionTransport> lifetime_{this};
 };
 
 }  // namespace

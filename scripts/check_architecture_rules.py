@@ -10,14 +10,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 _CPP_NON_CODE = re.compile(
     r'//[^\n]*'
     r'|/\*[\s\S]*?\*/'
-    r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
-    r'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'
-    r'|\'[^\'\\]*(?:\\[\s\S][^\'\\]*)*\''
     r'|(?:u8|[uUL])(?:'
-    r'R"([^\s()\\]{0,16})\([\s\S]*?\)\2"'
+    r'R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
     r'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'
-    r'|\'[^\'\\]*(?:\\[\s\S][^\'\\]*)*\''
+    r'|\'(?:\\.|[^\'\\\n])*\''
     r')'
+    r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\2"'
+    r'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'
+    r'|(?<![0-9A-Za-z_])\'(?:\\.|[^\'\\\n])*\''
 )
 _CPP_COMMENT = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -440,6 +440,32 @@ FORBIDDEN_CAPTURING_CORO_LAMBDA_RE = re.compile(
     r'\[\s*[^\s\]]+[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s+)?(?:noexcept\s+)?->\s*(?:pike\s*::\s*)?Task\b'
 )
 
+FORBIDDEN_RAW_NEW_RE = re.compile(r'\bnew\b')
+FORBIDDEN_RAW_DELETE_RE = re.compile(r'\bdelete\b')
+FORBIDDEN_C_ALLOC_RE = re.compile(
+    r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:malloc|calloc|realloc|free)(?:\s*\))?\s*\('
+)
+FORBIDDEN_RAW_CLOSE_RE = re.compile(
+    r'(?<![.\w>])(?:\(\s*)?(?:::\s*)?close(?:\s*\))?\s*\('
+)
+FORBIDDEN_RAW_FOPEN_RE = re.compile(
+    r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:fopen|fclose)(?:\s*\))?\s*\('
+)
+FORBIDDEN_IGNORED_CHMOD_RE = re.compile(
+    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('
+)
+FORBIDDEN_SHARED_BOOL_ALIVE_RE = re.compile(
+    r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'
+)
+
+RAW_FD_EXEMPT_PATHS = frozenset({
+    'include/pike/support/UniqueFd.hpp',
+    'src/support/ProcDriver.cpp',
+})
+RAW_FILE_EXEMPT_PATHS = frozenset({
+    'include/pike/support/UniqueFd.hpp',
+})
+
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
 )
@@ -613,6 +639,82 @@ def check_no_capturing_coroutine_lambdas(rel_path, source, *, _code_only=None):
     return errors
 
 
+def check_no_raw_heap_management(rel_path, source, *, _code_only=None):
+    """Ban raw new/delete and C heap allocators (malloc/calloc/realloc/free) in src/ and include/."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_RAW_NEW_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden raw "new" expression '
+            f'(use std::make_unique / std::make_shared / value semantics instead)'
+        )
+    for m in FORBIDDEN_RAW_DELETE_RE.finditer(code_only):
+        if code_only[:m.start()].rstrip().endswith('='):
+            continue
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden raw "delete" expression '
+            f'(use RAII smart pointers instead of manual delete)'
+        )
+    for m in FORBIDDEN_C_ALLOC_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        sym = m.group(0).rstrip('(').strip()
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden C heap allocator "{sym}()" '
+            f'(use std::vector / std::string / std::unique_ptr instead)'
+        )
+    return errors
+
+
+def check_no_raw_fd_or_file_handles(rel_path, source, *, _code_only=None):
+    """Ban direct ::close() and fopen()/fclose() outside RAII wrapper primitives."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    if rel_path not in RAW_FD_EXEMPT_PATHS:
+        for m in FORBIDDEN_RAW_CLOSE_RE.finditer(code_only):
+            line_no = code_only.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden raw close() call outside UniqueFd / ProcDriver '
+                f'(manage POSIX file descriptors with pike::UniqueFd)'
+            )
+    if rel_path not in RAW_FILE_EXEMPT_PATHS:
+        for m in FORBIDDEN_RAW_FOPEN_RE.finditer(code_only):
+            line_no = code_only.count('\n', 0, m.start()) + 1
+            sym = m.group(0).rstrip('(').strip()
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden raw "{sym}()" call outside UniqueFd.hpp '
+                f'(manage FILE* streams with pike::OpenFile / pike::UniqueFile / pike::CloseFile)'
+            )
+    return errors
+
+
+def check_no_ignored_permission_syscalls(rel_path, source, *, _code_only=None):
+    """Ban silently discarding chmod()/fchmod() errors (ADR-0005 Decision 5)."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_IGNORED_CHMOD_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: ignored chmod()/fchmod() return value '
+            f'(ADR-0005: check the return code and fail closed with errno)'
+        )
+    return errors
+
+
+def check_no_shared_bool_liveness_guard(rel_path, source, *, _code_only=None):
+    """Ban hand-rolled shared_ptr<bool> owner-liveness tokens in favor of LifetimeOwner/WeakHandle."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_SHARED_BOOL_ALIVE_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden shared_ptr<bool> liveness token "{m.group(0)}" '
+            f'(use pike::LifetimeOwner<T> and pike::WeakHandle<T> from pike/support/LifetimeGuard.hpp)'
+        )
+    return errors
+
+
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -650,6 +752,10 @@ def check_source_file(rel_path, source):
     errors.extend(check_no_throwing_stdlib(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_c_assert(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_capturing_coroutine_lambdas(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_raw_heap_management(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_raw_fd_or_file_handles(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_ignored_permission_syscalls(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_shared_bool_liveness_guard(rel_path, source, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
     errors.extend(check_version_macro_ssot(rel_path, source, _code_only=code_only))

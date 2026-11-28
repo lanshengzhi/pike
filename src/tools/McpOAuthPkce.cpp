@@ -1,5 +1,7 @@
 #include "McpOAuthPkce.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -172,14 +174,15 @@ Result<void> FillRandom(std::span<std::uint8_t> out) {
     return Ok();
   }
 
-  const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open("/dev/urandom", O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
     return Fail(ErrorCode::kIoError,
                 "cannot read randomness for the OAuth flow: " +
                     std::string{std::strerror(errno)});
   }
   while (filled < out.size()) {
-    const ssize_t n = ::read(fd, out.data() + filled, out.size() - filled);
+    const ssize_t n =
+        ::read(fd.Get(), out.data() + filled, out.size() - filled);
     if (n > 0) {
       filled += static_cast<std::size_t>(n);
       continue;
@@ -188,12 +191,10 @@ Result<void> FillRandom(std::span<std::uint8_t> out) {
       continue;
     }
     const int saved = errno;
-    ::close(fd);
     return Fail(ErrorCode::kIoError,
                 "cannot read randomness for the OAuth flow: " +
                     std::string{std::strerror(saved)});
   }
-  ::close(fd);
   return Ok();
 }
 

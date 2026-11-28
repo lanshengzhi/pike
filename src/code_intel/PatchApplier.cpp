@@ -1,11 +1,14 @@
 #include "pike/code_intel/PatchApplier.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -404,25 +407,24 @@ Result<std::pair<std::string, FileInode>> ReadRegularFileSafe(
                 "Refusing to patch non-regular file or symlink '" +
                     path.string() + "'");
   }
-  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+  if (!fd) {
     const int err = errno;
     return Fail(ErrorCode::kIoError,
                 "Cannot open '" + path.string() + "': " + std::strerror(err));
   }
   struct stat fst{};
-  if (::fstat(fd, &fst) != 0 || fst.st_dev != lst.st_dev ||
+  if (::fstat(fd.Get(), &fst) != 0 || fst.st_dev != lst.st_dev ||
       fst.st_ino != lst.st_ino || !S_ISREG(fst.st_mode)) {
-    ::close(fd);
     return Fail(ErrorCode::kIoError,
                 "File changed inode while opening '" + path.string() + "'");
   }
   std::string content;
-  char buf[8192];
+  std::array<char, 8192> buf{};
   for (;;) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
     if (n > 0) {
-      content.append(buf, static_cast<std::size_t>(n));
+      content.append(buf.data(), static_cast<std::size_t>(n));
       continue;
     }
     if (n == 0) {
@@ -432,11 +434,10 @@ Result<std::pair<std::string, FileInode>> ReadRegularFileSafe(
       continue;
     }
     const int err = errno;
-    ::close(fd);
     return Fail(ErrorCode::kIoError, "Read failed on '" + path.string() +
                                          "': " + std::strerror(err));
   }
-  ::close(fd);
+  (void)fd.Close();
   return std::make_pair(
       std::move(content),
       FileInode{.dev = fst.st_dev, .ino = fst.st_ino, .mode = fst.st_mode});
@@ -458,17 +459,17 @@ Status WriteFileAtomic(const fs::path& dest, std::string_view content,
 
   std::string tmp_template =
       (parent / (".pike-tmp-" + dest.filename().string() + ".XXXXXX")).string();
-  const int fd = ::mkostemp(tmp_template.data(), O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::mkostemp(tmp_template.data(), O_CLOEXEC)};
+  if (!fd) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, "Failed to create temp file '" +
                                          tmp_template +
                                          "': " + std::strerror(err));
   }
   const fs::path tmp{tmp_template};
-  if (::fchmod(fd, mode & 07777) != 0) {
+  if (::fchmod(fd.Get(), mode & 07777) != 0) {
     const int err = errno;
-    ::close(fd);
+    (void)fd.Close();
     (void)fs::remove(tmp, ec);
     return Fail(ErrorCode::kIoError, "Failed to set mode on '" + tmp.string() +
                                          "': " + std::strerror(err));
@@ -477,7 +478,7 @@ Status WriteFileAtomic(const fs::path& dest, std::string_view content,
   std::size_t written = 0;
   while (written < content.size()) {
     const ssize_t n =
-        ::write(fd, content.data() + written, content.size() - written);
+        ::write(fd.Get(), content.data() + written, content.size() - written);
     if (n > 0) {
       written += static_cast<std::size_t>(n);
       continue;
@@ -486,20 +487,20 @@ Status WriteFileAtomic(const fs::path& dest, std::string_view content,
       continue;
     }
     const int err = errno;
-    ::close(fd);
+    (void)fd.Close();
     (void)fs::remove(tmp, ec);
     return Fail(ErrorCode::kIoError, "Write failed on '" + tmp.string() +
                                          "': " + std::strerror(err));
   }
 
-  if (::fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+  if (::fsync(fd.Get()) != 0 && errno != EINVAL && errno != EROFS) {
     const int err = errno;
-    ::close(fd);
+    (void)fd.Close();
     (void)fs::remove(tmp, ec);
     return Fail(ErrorCode::kIoError, "fsync failed on '" + tmp.string() +
                                          "': " + std::strerror(err));
   }
-  if (::close(fd) != 0) {
+  if (fd.Close() != 0) {
     const int err = errno;
     (void)fs::remove(tmp, ec);
     return Fail(ErrorCode::kIoError, "close failed on '" + tmp.string() +

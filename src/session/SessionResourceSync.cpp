@@ -391,7 +391,7 @@ void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
 
 void SessionCoordinator::Impl::FinishReloadWithSnapshot(
     pike::config::ResourceSnapshot next, std::shared_ptr<bool> cancelled) {
-  if (!*alive || (cancelled != nullptr && *cancelled)) {
+  if (!lifetime.Alive() || (cancelled != nullptr && *cancelled)) {
     return;
   }
   if (config.mcp_runtime == nullptr) {
@@ -407,19 +407,19 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
     cancelled = std::make_shared<bool>(false);
   }
   active_reload_cancelled = cancelled;
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   auto next_ptr =
       std::make_shared<pike::config::ResourceSnapshot>(std::move(next));
   const bool trusted = next_ptr->trust.trusted;
   auto cancel = config.mcp_runtime->StartReload(
-      trusted, [this, alive_ref, cancelled,
-                next_ptr](pike::Result<std::size_t> mcp_res) {
-        if (!*alive_ref || *cancelled) {
+      trusted, [weak, cancelled, next_ptr](pike::Result<std::size_t> mcp_res) {
+        Impl* self = weak.Get();
+        if (self == nullptr || *cancelled) {
           return;
         }
-        active_reload_in_flight = false;
-        active_reload_cancel = {};
-        active_reload_cancelled.reset();
+        self->active_reload_in_flight = false;
+        self->active_reload_cancel = {};
+        self->active_reload_cancelled.reset();
         if (!mcp_res.has_value()) {
           next_ptr->diagnostics.push_back(pike::config::ResourceDiagnostic{
               .severity = pike::config::DiagnosticSeverity::kError,
@@ -428,10 +428,10 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
               .message = mcp_res.error().message,
           });
         }
-        ApplyResourceSnapshot(std::move(*next_ptr));
-        if (config.mcp_runtime != nullptr) {
-          Publish(McpStateUpdated{
-              .servers = config.mcp_runtime->SnapshotServers(),
+        self->ApplyResourceSnapshot(std::move(*next_ptr));
+        if (self->config.mcp_runtime != nullptr) {
+          self->Publish(McpStateUpdated{
+              .servers = self->config.mcp_runtime->SnapshotServers(),
               .status_message = {},
           });
         }
@@ -514,30 +514,30 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
     auto cancelled = std::make_shared<bool>(false);
     active_reload_cancelled = cancelled;
     active_reload_cancel_src = pike::CancelSource{};
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     pike::config::ResourceLoaderOptions opts = resource_loader->options();
     pike::AsyncOp op = pike::StartTask(
         loop,
         RunOffloadedResourceReload(*config.offload_pool, std::move(opts),
                                    session_trust_override,
                                    active_reload_cancel_src.Token()),
-        [this, alive_ref,
-         cancelled](pike::Result<pike::config::ResourceSnapshot> loaded) {
-          if (!*alive_ref || *cancelled) {
+        [weak, cancelled](pike::Result<pike::config::ResourceSnapshot> loaded) {
+          Impl* self = weak.Get();
+          if (self == nullptr || *cancelled) {
             return;
           }
-          active_reload_task_op = {};
+          self->active_reload_task_op = {};
           if (!loaded.has_value()) {
-            active_reload_in_flight = false;
-            active_reload_cancelled.reset();
+            self->active_reload_in_flight = false;
+            self->active_reload_cancelled.reset();
             if (loaded.error().code != ErrorCode::kCancelled) {
-              last_run_error = loaded.error();
+              self->last_run_error = loaded.error();
             }
             return;
           }
-          FinishReloadWithSnapshot(std::move(*loaded), cancelled);
+          self->FinishReloadWithSnapshot(std::move(*loaded), cancelled);
         });
-    if (*alive_ref && active_reload_in_flight && !*cancelled &&
+    if (weak.Alive() && active_reload_in_flight && !*cancelled &&
         (op.op != 0 || op.cancel)) {
       active_reload_task_op = std::move(op);
     }
@@ -593,23 +593,24 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
   active_mcp_in_flight = true;
   auto cancelled = std::make_shared<bool>(false);
   active_mcp_cancelled = cancelled;
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   auto cancel = config.mcp_runtime->StartManage(
-      command, [this, alive_ref, cancelled](pike::Result<std::string> res) {
-        if (!*alive_ref || *cancelled) {
+      command, [weak, cancelled](pike::Result<std::string> res) {
+        Impl* self = weak.Get();
+        if (self == nullptr || *cancelled) {
           return;
         }
-        active_mcp_in_flight = false;
-        active_mcp_cancel = {};
-        active_mcp_cancelled.reset();
-        RebuildSystemPromptSections();
+        self->active_mcp_in_flight = false;
+        self->active_mcp_cancel = {};
+        self->active_mcp_cancelled.reset();
+        self->RebuildSystemPromptSections();
         std::vector<ReadMcpServer> servers =
-            config.mcp_runtime != nullptr
-                ? config.mcp_runtime->SnapshotServers()
+            self->config.mcp_runtime != nullptr
+                ? self->config.mcp_runtime->SnapshotServers()
                 : std::vector<ReadMcpServer>{};
         std::string msg =
             res.has_value() ? *res : pike::FormatError(res.error());
-        Publish(McpStateUpdated{
+        self->Publish(McpStateUpdated{
             .servers = std::move(servers),
             .status_message = std::move(msg),
         });

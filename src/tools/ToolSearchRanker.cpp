@@ -3,6 +3,7 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <string>
@@ -16,11 +17,11 @@ namespace pike::tools::detail {
 namespace {
 
 bool IsStopWord(std::string_view w) noexcept {
-  static constexpr std::string_view kStopWords[] = {
+  static constexpr auto kStopWords = std::to_array<std::string_view>({
       "a",  "an",  "and",  "are", "as",   "at", "be",
       "by", "for", "from", "in",  "is",   "it", "of",
       "on", "or",  "that", "the", "this", "to", "with",
-  };
+  });
   for (const std::string_view s : kStopWords) {
     if (w == s) {
       return true;

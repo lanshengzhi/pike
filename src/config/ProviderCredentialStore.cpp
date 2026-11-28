@@ -3,9 +3,12 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
+#include "pike/support/FileLock.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -17,7 +20,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -38,41 +40,6 @@ struct StoreWire {
 
 namespace {
 
-class ScopedFd {
- public:
-  explicit ScopedFd(int fd = -1) noexcept : fd_(fd) {}
-  ~ScopedFd() { Close(); }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-  ScopedFd(ScopedFd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
-  ScopedFd& operator=(ScopedFd&& other) noexcept {
-    if (this != &other) {
-      Close();
-      fd_ = other.fd_;
-      other.fd_ = -1;
-    }
-    return *this;
-  }
-
-  [[nodiscard]] int get() const noexcept { return fd_; }
-  int release() noexcept {
-    const int fd = fd_;
-    fd_ = -1;
-    return fd;
-  }
-  int Close() noexcept {
-    if (fd_ < 0) {
-      return 0;
-    }
-    const int rc = ::close(fd_);
-    fd_ = -1;
-    return rc;
-  }
-
- private:
-  int fd_{-1};
-};
-
 std::string DirectoryOf(const std::string& path) {
   const std::size_t slash = path.find_last_of('/');
   if (slash == std::string::npos) {
@@ -85,9 +52,10 @@ std::string DirectoryOf(const std::string& path) {
 }
 
 std::string FormatOctalMode(mode_t mode) {
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "%04o", static_cast<unsigned>(mode & 0777));
-  return std::string{buf};
+  std::array<char, 16> buf{};
+  std::snprintf(buf.data(), buf.size(), "%04o",
+                static_cast<unsigned>(mode & 0777));
+  return std::string{buf.data()};
 }
 
 std::int64_t NowUnixSeconds() noexcept {
@@ -182,68 +150,14 @@ pike::Status CheckStatSecurity(const std::string& path, const struct stat& st) {
   return pike::Ok();
 }
 
-// Non-blocking advisory flock guard on `<credentials_path>.lock`: never blocks
-// the single-threaded reactor thread; returns kBusy on contention.
-class CredentialFileLock {
- public:
-  CredentialFileLock() = default;
-  ~CredentialFileLock() { Release(); }
-  CredentialFileLock(const CredentialFileLock&) = delete;
-  CredentialFileLock& operator=(const CredentialFileLock&) = delete;
-  CredentialFileLock(CredentialFileLock&& other) noexcept : fd_(other.fd_) {
-    other.fd_ = -1;
-  }
-  CredentialFileLock& operator=(CredentialFileLock&& other) noexcept {
-    if (this != &other) {
-      Release();
-      fd_ = other.fd_;
-      other.fd_ = -1;
-    }
-    return *this;
-  }
-
-  static pike::Result<CredentialFileLock> Acquire(const std::string& store_path,
-                                                  bool exclusive) {
-    const std::string lock_path = store_path + ".lock";
-    const int fd = ::open(lock_path.c_str(),
-                          O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-      const int err = errno;
-      const auto code = (err == ELOOP) ? pike::ErrorCode::kPermissionDenied
-                                       : pike::ErrorCode::kIoError;
-      return pike::Fail(code, "cannot open provider credential store lock '" +
-                                  lock_path + "': " + std::strerror(err));
-    }
-    (void)::fchmod(fd, 0600);
-    const int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
-    if (::flock(fd, op) != 0) {
-      const int err = errno;
-      (void)::close(fd);
-      if (err == EWOULDBLOCK || err == EAGAIN) {
-        return pike::Fail(
-            pike::ErrorCode::kBusy,
-            "provider credential store lock '" + lock_path + "' is busy");
-      }
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "cannot acquire provider credential store lock '" +
-                            lock_path + "': " + std::strerror(err));
-    }
-    CredentialFileLock lock;
-    lock.fd_ = fd;
-    return lock;
-  }
-
- private:
-  void Release() noexcept {
-    if (fd_ >= 0) {
-      (void)::flock(fd_, LOCK_UN);
-      (void)::close(fd_);
-      fd_ = -1;
-    }
-  }
-
-  int fd_{-1};
-};
+pike::Result<pike::AdvisoryFileLock> AcquireCredentialLock(
+    const std::string& store_path, bool exclusive) {
+  return pike::AdvisoryFileLock::Acquire(
+      store_path + ".lock", {.exclusive = exclusive,
+                             .no_follow = true,
+                             .enforce_mode_0600 = true,
+                             .label = "provider credential store lock"});
+}
 
 pike::Result<std::map<std::string, ProviderCredential>> ReadStoreUnlocked(
     const std::string& path) {
@@ -274,10 +188,10 @@ pike::Result<std::map<std::string, ProviderCredential>> ReadStoreUnlocked(
                       "cannot open provider credential store '" + path +
                           "': " + std::strerror(errno));
   }
-  ScopedFd fd{raw_fd};
+  pike::UniqueFd fd{raw_fd};
 
   struct stat fst{};
-  if (::fstat(fd.get(), &fst) != 0) {
+  if (::fstat(fd.Get(), &fst) != 0) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot fstat provider credential store '" + path +
                           "': " + std::strerror(errno));
@@ -285,11 +199,11 @@ pike::Result<std::map<std::string, ProviderCredential>> ReadStoreUnlocked(
   PIKE_TRY(CheckStatSecurity(path, fst));
 
   std::string content;
-  char buffer[4096];
+  std::array<char, 4096> buffer{};
   while (true) {
-    const ssize_t n = ::read(fd.get(), buffer, sizeof(buffer));
+    const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
     if (n > 0) {
-      content.append(buffer, static_cast<std::size_t>(n));
+      content.append(buffer.data(), static_cast<std::size_t>(n));
       continue;
     }
     if (n == 0) {
@@ -359,8 +273,8 @@ pike::Status WriteStoreAtomicUnlocked(
                           path + "': " + std::strerror(last_err));
   }
 
-  ScopedFd fd{raw_fd};
-  if (::fchmod(fd.get(), 0600) != 0) {
+  pike::UniqueFd fd{raw_fd};
+  if (::fchmod(fd.Get(), 0600) != 0) {
     const int saved = errno;
     (void)fd.Close();
     (void)::unlink(temp_path.c_str());
@@ -369,14 +283,14 @@ pike::Status WriteStoreAtomicUnlocked(
                           std::string{std::strerror(saved)});
   }
 
-  if (const pike::Status written = WriteAll(fd.get(), json);
+  if (const pike::Status written = WriteAll(fd.Get(), json);
       !written.has_value()) {
     (void)fd.Close();
     (void)::unlink(temp_path.c_str());
     return written;
   }
 
-  if (::fsync(fd.get()) != 0) {
+  if (::fsync(fd.Get()) != 0) {
     const int saved = errno;
     (void)fd.Close();
     (void)::unlink(temp_path.c_str());
@@ -430,8 +344,7 @@ ProviderCredentialStore::LoadAll() const {
   }
   PIKE_TRY(CheckStatSecurity(credentials_path_, lst));
 
-  auto lock =
-      CredentialFileLock::Acquire(credentials_path_, /*exclusive=*/false);
+  auto lock = AcquireCredentialLock(credentials_path_, /*exclusive=*/false);
   if (!lock.has_value()) {
     // Propagate contention (`kBusy`) and security errors; tolerate read-only
     // directories where `.lock` cannot be created only if the store itself is
@@ -482,7 +395,7 @@ pike::Status ProviderCredentialStore::Set(std::string_view provider_name,
   PIKE_TRY(MakeDirectories0700(DirectoryOf(credentials_path_)));
   PIKE_ASSIGN_OR_RETURN(
       const auto lock,
-      CredentialFileLock::Acquire(credentials_path_, /*exclusive=*/true));
+      AcquireCredentialLock(credentials_path_, /*exclusive=*/true));
   (void)lock;
 
   PIKE_ASSIGN_OR_RETURN(auto providers, ReadStoreUnlocked(credentials_path_));
@@ -516,7 +429,7 @@ pike::Result<bool> ProviderCredentialStore::Remove(
 
   PIKE_ASSIGN_OR_RETURN(
       const auto lock,
-      CredentialFileLock::Acquire(credentials_path_, /*exclusive=*/true));
+      AcquireCredentialLock(credentials_path_, /*exclusive=*/true));
   (void)lock;
 
   PIKE_ASSIGN_OR_RETURN(auto providers, ReadStoreUnlocked(credentials_path_));

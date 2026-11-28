@@ -85,8 +85,14 @@ class McpOAuthSession {
 
  private:
   struct Impl;
-  explicit McpOAuthSession(std::unique_ptr<Impl> impl);
+  struct PassKey {
+    explicit PassKey() = default;
+  };
 
+ public:
+  McpOAuthSession(PassKey, std::unique_ptr<Impl> impl);
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

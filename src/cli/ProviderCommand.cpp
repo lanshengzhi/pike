@@ -208,11 +208,12 @@ class InputReader {
     }
 
     std::string line;
-    char buf[512];
+    std::array<char, 512> buf{};
     bool read_any = false;
-    while (std::fgets(buf, sizeof(buf), stdin) != nullptr) {
+    while (std::fgets(buf.data(), static_cast<int>(buf.size()), stdin) !=
+           nullptr) {
       read_any = true;
-      line.append(buf);
+      line.append(buf.data());
       if (!line.empty() && line.back() == '\n') {
         line.pop_back();
         break;
@@ -238,13 +239,13 @@ class InputReader {
       return rest;
     }
     std::string content;
-    char buf[4096];
+    std::array<char, 4096> buf{};
     while (true) {
-      const std::size_t n = std::fread(buf, 1, sizeof(buf), stdin);
+      const std::size_t n = std::fread(buf.data(), 1, buf.size(), stdin);
       if (n > 0) {
-        content.append(buf, n);
+        content.append(buf.data(), n);
       }
-      if (n < sizeof(buf)) {
+      if (n < buf.size()) {
         break;
       }
     }

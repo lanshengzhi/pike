@@ -1,5 +1,7 @@
 #include "OutputSpillover.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -70,14 +72,15 @@ std::string SanitizePathComponent(std::string_view raw,
 }
 
 bool WriteAllFile(const fs::path& path, std::string_view data) noexcept {
-  const int fd =
-      ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) {
+  pike::UniqueFd fd{
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
+  if (!fd) {
     return false;
   }
   std::size_t offset = 0;
   while (offset < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
+    const ssize_t n =
+        ::write(fd.Get(), data.data() + offset, data.size() - offset);
     if (n > 0) {
       offset += static_cast<std::size_t>(n);
       continue;
@@ -85,10 +88,9 @@ bool WriteAllFile(const fs::path& path, std::string_view data) noexcept {
     if (n < 0 && errno == EINTR) {
       continue;
     }
-    ::close(fd);
     return false;
   }
-  return ::close(fd) == 0;
+  return fd.Close() == 0;
 }
 
 }  // namespace

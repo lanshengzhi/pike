@@ -8,6 +8,7 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -201,8 +202,10 @@ class FrontendRuntime {
       std::chrono::milliseconds cold_probe_timeout = std::chrono::milliseconds{
           1500});
 
-  [[nodiscard]] std::string_view ActiveModel() const noexcept;
-  [[nodiscard]] std::string_view ProviderName() const noexcept;
+  [[nodiscard]] std::string_view ActiveModel() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view ProviderName() const noexcept
+      PIKE_LIFETIMEBOUND;
   [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
   [[nodiscard]] const std::vector<pike::ai::ModelInfo>& AvailableModels()
       const noexcept;
@@ -211,8 +214,9 @@ class FrontendRuntime {
   void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped);
   [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
       const noexcept;
-  [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
-  [[nodiscard]] std::string_view SessionDir() const noexcept;
+  [[nodiscard]] std::string_view WorkspaceRoot() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view SessionDir() const noexcept PIKE_LIFETIMEBOUND;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;
   [[nodiscard]] bool McpStartupPending() const noexcept;
   [[nodiscard]] std::uint32_t RecoveryMaxRetries() const noexcept;
@@ -221,8 +225,14 @@ class FrontendRuntime {
 
  private:
   struct Impl;
-  explicit FrontendRuntime(std::unique_ptr<Impl> impl) noexcept;
+  struct PassKey {
+    explicit PassKey() = default;
+  };
 
+ public:
+  FrontendRuntime(PassKey, std::unique_ptr<Impl> impl) noexcept;
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

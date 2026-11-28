@@ -1,7 +1,8 @@
 #include "McpStdioClient.hpp"
 
-#include <pike/support/ProcDriver.hpp>
 #include "McpPeer.hpp"
+#include "pike/support/LifetimeGuard.hpp"
+#include <pike/support/ProcDriver.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <algorithm>
@@ -73,7 +74,7 @@ struct McpStdioClient::Impl {
   Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     if (stop_timer != 0) {
       (void)loop.CancelTimer(stop_timer);
       stop_timer = 0;
@@ -121,18 +122,19 @@ struct McpStdioClient::Impl {
     req->op = op;
     req->on_complete = std::move(on_complete);
 
-    const std::shared_ptr<bool> alive_ref = alive;
-    req->timer = loop.ScheduleTimerAfter(timeout, [this, alive_ref, req,
-                                                   timeout]() {
-      if (!*alive_ref || req->done) {
+    const auto weak = lifetime.Weak();
+    req->timer = loop.ScheduleTimerAfter(timeout, [weak, req, timeout]() {
+      Impl* self = weak.Get();
+      if (self == nullptr || req->done) {
         return;
       }
       req->timer = 0;
-      abandoned_ids.insert(req->id);
-      ResolvePending(req, std::unexpected(peer.Error(
-                              McpErrorKind::kTimeout,
-                              std::format("request '{}' timed out after {}ms",
-                                          req->method, timeout.count()))));
+      self->abandoned_ids.insert(req->id);
+      self->ResolvePending(
+          req, std::unexpected(self->peer.Error(
+                   McpErrorKind::kTimeout,
+                   std::format("request '{}' timed out after {}ms", req->method,
+                               timeout.count()))));
     });
 
     pending_requests.emplace(id, req);
@@ -143,14 +145,15 @@ struct McpStdioClient::Impl {
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, req]() {
-              if (!*alive_ref || req->done) {
+            [weak, req]() {
+              Impl* self = weak.Get();
+              if (self == nullptr || req->done) {
                 return;
               }
-              abandoned_ids.insert(req->id);
-              ResolvePending(
-                  req, std::unexpected(peer.Error(McpErrorKind::kCancelled,
-                                                  "Operation aborted")));
+              self->abandoned_ids.insert(req->id);
+              self->ResolvePending(
+                  req, std::unexpected(self->peer.Error(
+                           McpErrorKind::kCancelled, "Operation aborted")));
             },
     };
   }
@@ -238,10 +241,10 @@ struct McpStdioClient::Impl {
   }
 
   void FailClient(McpProtocolError error) {
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     peer.Fail(std::move(error));
     FailAllPending(TerminalErrorOrFallback());
-    if (!*alive_ref) {
+    if (!weak.Alive()) {
       return;
     }
     if (server_op != 0 && !server_exited) {
@@ -414,14 +417,13 @@ struct McpStdioClient::Impl {
     if (peer.Ended()) {
       return;
     }
-    const std::shared_ptr<bool> alive_ref = alive;
-    auto status = decoder.Feed(data, [this, alive_ref](McpIncoming&& frame) {
-      if (!*alive_ref) {
-        return;
+    const auto weak = lifetime.Weak();
+    auto status = decoder.Feed(data, [weak](McpIncoming&& frame) {
+      if (Impl* self = weak.Get()) {
+        self->OnFrame(std::move(frame));
       }
-      OnFrame(std::move(frame));
     });
-    if (!*alive_ref) {
+    if (!weak.Alive()) {
       return;
     }
     if (!status.has_value()) {
@@ -517,8 +519,7 @@ struct McpStdioClient::Impl {
     }
 
     struct StartState {
-      Impl* impl{nullptr};
-      std::shared_ptr<bool> alive{};
+      pike::WeakHandle<Impl> owner{};
       pike::OpId op{0};
       StartCallback on_complete{};
       pike::AsyncOp active{};
@@ -530,19 +531,23 @@ struct McpStdioClient::Impl {
         }
         done = true;
         active = {};
-        pike::EventLoop& loop_ref = impl->loop;
+        pike::EventLoop* loop_ptr = nullptr;
+        if (Impl* impl = owner.Get()) {
+          loop_ptr = &impl->loop;
+        }
         const pike::OpId op_id = op;
         auto cb = std::move(on_complete);
         if (cb) {
           cb(std::move(result));
         }
-        loop_ref.Complete(op_id);
+        if (loop_ptr != nullptr) {
+          loop_ptr->Complete(op_id);
+        }
       }
     };
 
     auto state = std::make_shared<StartState>();
-    state->impl = this;
-    state->alive = alive;
+    state->owner = lifetime.Weak();
     state->op = op;
     state->on_complete = std::move(on_complete);
     return StartHandshakeAndDiscover(op, std::move(state));
@@ -553,24 +558,27 @@ struct McpStdioClient::Impl {
   pike::AsyncOp StartHandshakeAndDiscover(pike::OpId op, StartStatePtr state) {
     state->active = peer.StartInitializeHandshake(
         loop, MakeExchange(), MakeNotify(), config.initialize_timeout,
-        [this, state](McpResult<void> handshake) {
-          if (!*state->alive || state->done) {
+        [state](McpResult<void> handshake) {
+          Impl* self = state->owner.Get();
+          if (self == nullptr || state->done) {
             return;
           }
           if (!handshake.has_value()) {
-            FailClient(std::move(handshake.error()));
-            state->Finish(std::unexpected(TerminalErrorOrFallback()));
+            self->FailClient(std::move(handshake.error()));
+            state->Finish(std::unexpected(self->TerminalErrorOrFallback()));
             return;
           }
-          state->active = peer.StartDiscoverTools(
-              loop, MakeExchange(), config.request_timeout,
-              [this, state](McpResult<void> discovered) {
-                if (!*state->alive || state->done) {
+          state->active = self->peer.StartDiscoverTools(
+              self->loop, self->MakeExchange(), self->config.request_timeout,
+              [state](McpResult<void> discovered) {
+                Impl* cur = state->owner.Get();
+                if (cur == nullptr || state->done) {
                   return;
                 }
                 if (!discovered.has_value()) {
-                  FailClient(std::move(discovered.error()));
-                  state->Finish(std::unexpected(TerminalErrorOrFallback()));
+                  cur->FailClient(std::move(discovered.error()));
+                  state->Finish(
+                      std::unexpected(cur->TerminalErrorOrFallback()));
                   return;
                 }
                 state->Finish({});
@@ -581,7 +589,8 @@ struct McpStdioClient::Impl {
         .op = op,
         .cancel =
             [state]() {
-              if (!*state->alive || state->done) {
+              Impl* self = state->owner.Get();
+              if (self == nullptr || state->done) {
                 return;
               }
               auto cancel = std::move(state->active.cancel);
@@ -589,16 +598,17 @@ struct McpStdioClient::Impl {
               if (cancel) {
                 cancel();
               }
-              if (!*state->alive || state->done) {
+              self = state->owner.Get();
+              if (self == nullptr || state->done) {
                 return;
               }
-              state->impl->FailClient(state->impl->peer.Error(
-                  McpErrorKind::kCancelled, "Operation aborted"));
-              if (!*state->alive || state->done) {
+              self->FailClient(self->peer.Error(McpErrorKind::kCancelled,
+                                                "Operation aborted"));
+              self = state->owner.Get();
+              if (self == nullptr || state->done) {
                 return;
               }
-              state->Finish(
-                  std::unexpected(state->impl->TerminalErrorOrFallback()));
+              state->Finish(std::unexpected(self->TerminalErrorOrFallback()));
             },
     };
   }
@@ -623,15 +633,16 @@ struct McpStdioClient::Impl {
       return;
     }
     if (stop_timer == 0) {
-      const std::shared_ptr<bool> alive_ref = alive;
-      stop_timer = loop.ScheduleTimerAfter(grace, [this, alive_ref, op]() {
-        if (!*alive_ref) {
+      const auto weak = lifetime.Weak();
+      stop_timer = loop.ScheduleTimerAfter(grace, [weak, op]() {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
-        stop_timer = 0;
-        if (!server_exited && server_op == op) {
-          (void)procs.Cancel(op);
-          server_op = 0;
+        self->stop_timer = 0;
+        if (!self->server_exited && self->server_op == op) {
+          (void)self->procs.Cancel(op);
+          self->server_op = 0;
         }
       });
     }
@@ -653,7 +664,7 @@ struct McpStdioClient::Impl {
   std::unordered_map<std::int64_t, std::shared_ptr<PendingRequest>>
       pending_requests{};
   std::unordered_set<std::int64_t> abandoned_ids{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 };
 
 McpStdioClient::McpStdioClient(pike::EventLoop& loop)

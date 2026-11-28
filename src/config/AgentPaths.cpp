@@ -1,5 +1,6 @@
 #include "pike/config/AgentPaths.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
@@ -14,9 +15,9 @@ namespace {
 namespace fs = std::filesystem;
 
 std::string CurrentProcessCwd() {
-  char buf[PATH_MAX];
-  if (::getcwd(buf, sizeof(buf)) != nullptr) {
-    return std::string{buf};
+  std::array<char, PATH_MAX> buf{};
+  if (::getcwd(buf.data(), buf.size()) != nullptr) {
+    return std::string{buf.data()};
   }
   return ".";
 }

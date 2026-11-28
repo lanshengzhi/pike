@@ -1,10 +1,12 @@
 #include "McpCredentialStore.hpp"
 
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -90,28 +92,14 @@ Status MakeDirectories0700(const std::string& path) {
 }
 
 Result<std::string> ReadWholeFile(const std::string& path) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    if (errno == ENOENT) {
+  auto content = pike::ReadFileToString(path);
+  if (!content.has_value()) {
+    if (content.error().code == ErrorCode::kNotFound) {
       return std::string{};
     }
-    return Fail(ErrorCode::kIoError,
-                "cannot open MCP credential store '" + path +
-                    "': " + std::string{std::strerror(errno)});
-  }
-  std::string content;
-  char buffer[8192];
-  while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, n);
-    if (n < sizeof(buffer)) {
-      break;
-    }
-  }
-  const bool read_error = std::ferror(file) != 0;
-  std::fclose(file);
-  if (read_error) {
-    return Fail(ErrorCode::kIoError,
-                "cannot read MCP credential store '" + path + "'");
+    return Fail(ErrorCode::kIoError, "cannot read MCP credential store '" +
+                                         path +
+                                         "': " + content.error().message);
   }
   return content;
 }
@@ -211,34 +199,34 @@ Status WriteCredentialStore(const std::string& path,
   PIKE_TRY(MakeDirectories0700(DirectoryOf(path)));
 
   const std::string temp_path = path + ".tmp";
-  const int fd =
-      ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open(temp_path.c_str(),
+                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
+  if (!fd) {
     return Fail(ErrorCode::kIoError,
                 "cannot open MCP credential store '" + temp_path +
                     "': " + std::string{std::strerror(errno)});
   }
-  if (::fchmod(fd, 0600) != 0) {
+  if (::fchmod(fd.Get(), 0600) != 0) {
     const int saved = errno;
-    ::close(fd);
+    (void)fd.Close();
     ::unlink(temp_path.c_str());
     return Fail(ErrorCode::kIoError, "cannot set MCP credential store mode: " +
                                          std::string{std::strerror(saved)});
   }
-  const Status written = WriteAll(fd, json);
+  const Status written = WriteAll(fd.Get(), json);
   if (!written.has_value()) {
-    ::close(fd);
+    (void)fd.Close();
     ::unlink(temp_path.c_str());
     return written;
   }
-  if (::fsync(fd) != 0) {
+  if (::fsync(fd.Get()) != 0) {
     const int saved = errno;
-    ::close(fd);
+    (void)fd.Close();
     ::unlink(temp_path.c_str());
     return Fail(ErrorCode::kIoError, "cannot flush MCP credential store: " +
                                          std::string{std::strerror(saved)});
   }
-  ::close(fd);
+  (void)fd.Close();
   if (::rename(temp_path.c_str(), path.c_str()) != 0) {
     const int saved = errno;
     ::unlink(temp_path.c_str());

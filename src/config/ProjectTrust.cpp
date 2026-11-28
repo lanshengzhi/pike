@@ -3,19 +3,20 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
+#include "pike/support/FileLock.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/file.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -26,10 +27,16 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kTrustRequiringProjectConfigResources[] = {
-    "config.json", "mcp.json",  "skills",           "prompts",
-    "themes",      "SYSTEM.md", "APPEND_SYSTEM.md",
-};
+constexpr auto kTrustRequiringProjectConfigResources =
+    std::to_array<std::string_view>({
+        "config.json",
+        "mcp.json",
+        "skills",
+        "prompts",
+        "themes",
+        "SYSTEM.md",
+        "APPEND_SYSTEM.md",
+    });
 
 std::string NormalizeCwd(std::string_view cwd) {
   return CanonicalizePath(ResolvePath(cwd));
@@ -44,71 +51,25 @@ std::string ParentDir(const std::string& path) {
   return parent.string();
 }
 
-// Non-blocking advisory flock guard on `<trust_path>.lock`: never blocks the
-// single-threaded reactor thread; returns an error if the lock cannot be
-// opened or is contended.
-class TrustFileLock {
- public:
-  TrustFileLock() = default;
-  ~TrustFileLock() { Release(); }
-  TrustFileLock(const TrustFileLock&) = delete;
-  TrustFileLock& operator=(const TrustFileLock&) = delete;
-  TrustFileLock(TrustFileLock&& other) noexcept : fd_(other.fd_) {
-    other.fd_ = -1;
-  }
-  TrustFileLock& operator=(TrustFileLock&& other) noexcept {
-    if (this != &other) {
-      Release();
-      fd_ = other.fd_;
-      other.fd_ = -1;
-    }
-    return *this;
-  }
-
-  static pike::Result<TrustFileLock> Acquire(const std::string& trust_path,
-                                             bool exclusive) {
-    std::error_code ec;
-    const fs::path dir = fs::path{trust_path}.parent_path();
-    if (!dir.empty()) {
-      fs::create_directories(dir, ec);
-      if (ec) {
-        return pike::Fail(
-            pike::ErrorCode::kIoError,
-            "failed to create trust store directory: " + ec.message());
-      }
-    }
-    const std::string lock_path = trust_path + ".lock";
-    const int fd =
-        ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) {
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to open trust lock " + lock_path + ": " +
-                            std::strerror(errno));
-    }
-    const int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
-    if (::flock(fd, op) != 0) {
-      const int err = errno;
-      (void)::close(fd);
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to acquire trust lock " + lock_path + ": " +
-                            std::strerror(err));
-    }
-    TrustFileLock lock;
-    lock.fd_ = fd;
-    return lock;
-  }
-
- private:
-  void Release() noexcept {
-    if (fd_ >= 0) {
-      (void)::flock(fd_, LOCK_UN);
-      (void)::close(fd_);
-      fd_ = -1;
+pike::Result<pike::AdvisoryFileLock> AcquireTrustLock(
+    const std::string& trust_path, bool exclusive) {
+  std::error_code ec;
+  const fs::path dir = fs::path{trust_path}.parent_path();
+  if (!dir.empty()) {
+    fs::create_directories(dir, ec);
+    if (ec) {
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          "failed to create trust store directory: " + ec.message());
     }
   }
-
-  int fd_{-1};
-};
+  auto lock = pike::AdvisoryFileLock::Acquire(
+      trust_path + ".lock", {.exclusive = exclusive, .label = "trust lock"});
+  if (!lock.has_value() && lock.error().code == pike::ErrorCode::kBusy) {
+    return pike::Fail(pike::ErrorCode::kIoError, lock.error().message);
+  }
+  return lock;
+}
 
 pike::Result<std::map<std::string, std::optional<bool>>> ReadTrustMap(
     const std::string& trust_path) {
@@ -194,14 +155,15 @@ pike::Status WriteTrustMap(
 
   const std::string tmp_path =
       trust_path + ".tmp." + std::to_string(::getpid());
-  std::FILE* file = std::fopen(tmp_path.c_str(), "wb");
+  pike::UniqueFile file = pike::OpenFile(tmp_path.c_str(), "wb");
   if (file == nullptr) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "failed to write trust store " + trust_path + ": " +
                           std::strerror(errno));
   }
-  const std::size_t written = std::fwrite(json.data(), 1, json.size(), file);
-  const int close_rc = std::fclose(file);
+  const std::size_t written =
+      std::fwrite(json.data(), 1, json.size(), file.get());
+  const int close_rc = pike::CloseFile(file);
   if (written != json.size() || close_rc != 0) {
     (void)::unlink(tmp_path.c_str());
     return pike::Fail(pike::ErrorCode::kIoError,
@@ -343,8 +305,8 @@ pike::Result<std::optional<ProjectTrustEntry>> ProjectTrustStore::GetEntry(
   if (!fs::exists(fs::path{trust_path_}, ec)) {
     return std::optional<ProjectTrustEntry>{std::nullopt};
   }
-  PIKE_ASSIGN_OR_RETURN(const auto lock, TrustFileLock::Acquire(
-                                             trust_path_, /*exclusive=*/false));
+  PIKE_ASSIGN_OR_RETURN(const auto lock,
+                        AcquireTrustLock(trust_path_, /*exclusive=*/false));
   (void)lock;
   PIKE_ASSIGN_OR_RETURN(const auto data, ReadTrustMap(trust_path_));
   return FindNearestEntry(data, cwd);
@@ -374,8 +336,8 @@ pike::Status ProjectTrustStore::SetMany(
         "cannot write trust.json: set PIKE_CONFIG_DIR, XDG_CONFIG_HOME, or "
         "HOME");
   }
-  PIKE_ASSIGN_OR_RETURN(
-      const auto lock, TrustFileLock::Acquire(trust_path_, /*exclusive=*/true));
+  PIKE_ASSIGN_OR_RETURN(const auto lock,
+                        AcquireTrustLock(trust_path_, /*exclusive=*/true));
   (void)lock;
   PIKE_ASSIGN_OR_RETURN(auto data, ReadTrustMap(trust_path_));
   for (const ProjectTrustUpdate& update : updates) {

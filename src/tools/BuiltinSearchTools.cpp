@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -921,9 +922,9 @@ pike::LinuxSandboxSpec MakeReadOnlySubprocessSandbox(
     }
   }
   sb.writable_paths.clear();
-  char canon_bin[PATH_MAX];
-  if (::realpath(tool_bin.c_str(), canon_bin) != nullptr) {
-    sb.readable_paths.emplace_back(canon_bin);
+  std::array<char, PATH_MAX> canon_bin{};
+  if (::realpath(tool_bin.c_str(), canon_bin.data()) != nullptr) {
+    sb.readable_paths.emplace_back(canon_bin.data());
   } else {
     sb.readable_paths.push_back(tool_bin);
   }

@@ -9,6 +9,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
@@ -244,10 +245,13 @@ class SessionChannel {
   [[nodiscard]] pike::AsyncOp ReloadProviders(
       ProviderReloadCallback on_complete = {}, bool refresh_catalog = false);
 
-  [[nodiscard]] std::string_view ActiveModel() const noexcept;
-  [[nodiscard]] std::string_view ProviderName() const noexcept;
-  [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
-  [[nodiscard]] std::string_view SessionDir() const noexcept;
+  [[nodiscard]] std::string_view ActiveModel() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view ProviderName() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view WorkspaceRoot() const noexcept
+      PIKE_LIFETIMEBOUND;
+  [[nodiscard]] std::string_view SessionDir() const noexcept PIKE_LIFETIMEBOUND;
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
   [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
       const noexcept;
@@ -258,7 +262,14 @@ class SessionChannel {
 
  private:
   struct Impl;
-  explicit SessionChannel(std::unique_ptr<Impl> impl) noexcept;
+  struct PassKey {
+    explicit PassKey() = default;
+  };
+
+ public:
+  SessionChannel(PassKey, std::unique_ptr<Impl> impl) noexcept;
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

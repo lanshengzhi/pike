@@ -1,6 +1,7 @@
 #include "SqliteRecordCodec.hpp"
 
 #include "GeneratedId.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -342,13 +343,13 @@ Result<std::string> ExportSnapshotToJsonlFile(
     body.push_back('\n');
   }
 
-  std::FILE* f = std::fopen(target_path.c_str(), "wb");
+  pike::UniqueFile f = pike::OpenFile(target_path.c_str(), "wb");
   if (f == nullptr) {
     return Fail(ErrorCode::kIoError,
                 "Failed to open export file '" + target_path + "' for writing");
   }
-  const std::size_t written = std::fwrite(body.data(), 1, body.size(), f);
-  const int closed = std::fclose(f);
+  const std::size_t written = std::fwrite(body.data(), 1, body.size(), f.get());
+  const int closed = pike::CloseFile(f);
   if (written != body.size() || closed != 0) {
     return Fail(ErrorCode::kIoError,
                 "Failed to write export file '" + target_path + "'");
@@ -359,18 +360,18 @@ Result<std::string> ExportSnapshotToJsonlFile(
 Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
     std::string_view input_path, std::string_view fallback_cwd) {
   const std::string resolved = NormalizePath(input_path, fallback_cwd);
-  const int fd = ::open(resolved.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open(resolved.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
     return Fail(ErrorCode::kNotFound,
                 "Session JSONL file '" + resolved + "' does not exist");
   }
   std::string content;
-  char buf[4096];
+  std::array<char, 4096> buf{};
   bool rd_err = false;
   for (;;) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
     if (n > 0) {
-      content.append(buf, static_cast<std::size_t>(n));
+      content.append(buf.data(), static_cast<std::size_t>(n));
       continue;
     }
     if (n == 0) {
@@ -382,7 +383,7 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
     rd_err = true;
     break;
   }
-  (void)::close(fd);
+  (void)fd.Close();
   if (rd_err) {
     return Fail(ErrorCode::kIoError,
                 "Failed to read session JSONL file '" + resolved + "'");

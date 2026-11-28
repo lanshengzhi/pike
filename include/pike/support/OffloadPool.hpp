@@ -81,8 +81,14 @@ class OffloadPool {
 
  private:
   struct Impl;
-  explicit OffloadPool(std::unique_ptr<Impl> impl) noexcept;
+  struct PassKey {
+    explicit PassKey() = default;
+  };
 
+ public:
+  OffloadPool(PassKey, std::unique_ptr<Impl> impl) noexcept;
+
+ private:
   [[nodiscard]] EventLoop& Loop() const noexcept;
   void SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
                  std::move_only_function<void()> compute,

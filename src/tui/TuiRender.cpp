@@ -115,27 +115,27 @@ std::string FormatFooterTokens(std::int64_t count) {
   if (count < 1000) {
     return std::to_string(count);
   }
-  char buf[32];
+  std::array<char, 32> buf{};
   if (count < 10000) {
-    std::snprintf(buf, sizeof(buf), "%.1fk",
+    std::snprintf(buf.data(), buf.size(), "%.1fk",
                   static_cast<double>(count) / 1000.0);
-    return buf;
+    return buf.data();
   }
   if (count < 1000000) {
-    std::snprintf(buf, sizeof(buf), "%lldk",
+    std::snprintf(buf.data(), buf.size(), "%lldk",
                   static_cast<long long>(
                       std::llround(static_cast<double>(count) / 1000.0)));
-    return buf;
+    return buf.data();
   }
   if (count < 10000000) {
-    std::snprintf(buf, sizeof(buf), "%.1fM",
+    std::snprintf(buf.data(), buf.size(), "%.1fM",
                   static_cast<double>(count) / 1000000.0);
-    return buf;
+    return buf.data();
   }
-  std::snprintf(buf, sizeof(buf), "%lldM",
+  std::snprintf(buf.data(), buf.size(), "%lldM",
                 static_cast<long long>(
                     std::llround(static_cast<double>(count) / 1000000.0)));
-  return buf;
+  return buf.data();
 }
 
 std::optional<double> ComputeLatestCacheHitRate(
@@ -344,14 +344,15 @@ std::string BuildFooterPreContextStats(
   }
   if ((usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0) &&
       latest_cache_hit.has_value()) {
-    char ch_buf[32];
-    std::snprintf(ch_buf, sizeof(ch_buf), "CH%.1f%%", *latest_cache_hit);
-    parts.emplace_back(ch_buf);
+    std::array<char, 32> ch_buf{};
+    std::snprintf(ch_buf.data(), ch_buf.size(), "CH%.1f%%", *latest_cache_hit);
+    parts.emplace_back(ch_buf.data());
   }
   if (usage.has_known_cost && usage.total_cost_usd > 0.0) {
-    char cost_buf[32];
-    std::snprintf(cost_buf, sizeof(cost_buf), "$%.3f", usage.total_cost_usd);
-    parts.emplace_back(cost_buf);
+    std::array<char, 32> cost_buf{};
+    std::snprintf(cost_buf.data(), cost_buf.size(), "$%.3f",
+                  usage.total_cost_usd);
+    parts.emplace_back(cost_buf.data());
   }
 
   std::string joined;
@@ -376,9 +377,9 @@ std::string BuildFooterLeftStats(const pike::session::ReadModelBase& base,
     if (usage.context_tokens.has_value()) {
       const double pct = (static_cast<double>(*usage.context_tokens) * 100.0) /
                          static_cast<double>(usage.context_window);
-      char pct_buf[32];
-      std::snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", pct);
-      ctx_display = std::string{pct_buf} + "/" +
+      std::array<char, 32> pct_buf{};
+      std::snprintf(pct_buf.data(), pct_buf.size(), "%.1f%%", pct);
+      ctx_display = std::string{pct_buf.data()} + "/" +
                     FormatFooterTokens(usage.context_window) + auto_suffix;
       if (pct > 90.0) {
         ctx_token = ThemeToken::kError;
@@ -517,19 +518,19 @@ std::string ShortImageFormatLabel(std::string_view mime_type) {
 }
 
 std::string FormatByteSizeCompact(std::size_t bytes) {
-  char buf[32];
+  std::array<char, 32> buf{};
   if (bytes < 1024) {
-    std::snprintf(buf, sizeof(buf), "%zuB", bytes);
-    return buf;
+    std::snprintf(buf.data(), buf.size(), "%zuB", bytes);
+    return buf.data();
   }
   if (bytes < 1024ULL * 1024ULL) {
-    std::snprintf(buf, sizeof(buf), "%.1fKB",
+    std::snprintf(buf.data(), buf.size(), "%.1fKB",
                   static_cast<double>(bytes) / 1024.0);
-    return buf;
+    return buf.data();
   }
-  std::snprintf(buf, sizeof(buf), "%.1fMB",
+  std::snprintf(buf.data(), buf.size(), "%.1fMB",
                 static_cast<double>(bytes) / (1024.0 * 1024.0));
-  return buf;
+  return buf.data();
 }
 
 }  // namespace
@@ -567,9 +568,11 @@ std::string TuiController::FormatPendingImageChips() const {
 
 void TuiController::OnLiveStateStart() {
   git_watcher_.emplace(channel_.Loop());
-  git_watcher_->Start(base_.cwd, [this, alive = alive_]() {
-    if (*alive && !exit_requested_) {
-      Render();
+  const auto weak = lifetime_.Weak();
+  git_watcher_->Start(base_.cwd, [weak]() {
+    if (TuiController* self = weak.Get();
+        self != nullptr && !self->exit_requested_) {
+      self->Render();
     }
   });
   SyncSpinnerTimer();
@@ -653,7 +656,7 @@ bool TuiController::HasActiveSpinnerWork() const noexcept {
 }
 
 void TuiController::SyncSpinnerTimer() {
-  if (!HasActiveSpinnerWork() || exit_requested_ || !*alive_) {
+  if (!HasActiveSpinnerWork() || exit_requested_ || !lifetime_.Alive()) {
     if (spinner_timer_.has_value()) {
       (void)channel_.Loop().CancelTimer(*spinner_timer_);
       spinner_timer_.reset();
@@ -667,22 +670,24 @@ void TuiController::SyncSpinnerTimer() {
 }
 
 void TuiController::ScheduleNextSpinnerTick() {
-  spinner_timer_ = channel_.Loop().ScheduleTimerAfter(
-      kSpinnerInterval, [this, alive = alive_]() {
-        if (!*alive) {
+  const auto weak = lifetime_.Weak();
+  spinner_timer_ =
+      channel_.Loop().ScheduleTimerAfter(kSpinnerInterval, [weak]() {
+        TuiController* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
-        spinner_timer_.reset();
-        if (!HasActiveSpinnerWork() || exit_requested_) {
-          spinner_frame_index_ = 0;
+        self->spinner_timer_.reset();
+        if (!self->HasActiveSpinnerWork() || self->exit_requested_) {
+          self->spinner_frame_index_ = 0;
           return;
         }
-        spinner_frame_index_ =
-            (spinner_frame_index_ + 1) % kSpinnerFrames.size();
-        Render();
-        if (HasActiveSpinnerWork() && !exit_requested_ &&
-            !spinner_timer_.has_value()) {
-          ScheduleNextSpinnerTick();
+        self->spinner_frame_index_ =
+            (self->spinner_frame_index_ + 1) % kSpinnerFrames.size();
+        self->Render();
+        if (self->HasActiveSpinnerWork() && !self->exit_requested_ &&
+            !self->spinner_timer_.has_value()) {
+          self->ScheduleNextSpinnerTick();
         }
       });
 }

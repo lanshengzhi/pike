@@ -9,6 +9,7 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -76,9 +77,9 @@ std::string ResolveCwd(std::string_view cwd) {
   if (!cwd.empty()) {
     return std::string{cwd};
   }
-  char buf[PATH_MAX];
-  if (::getcwd(buf, sizeof(buf)) != nullptr) {
-    return std::string{buf};
+  std::array<char, PATH_MAX> buf{};
+  if (::getcwd(buf.data(), buf.size()) != nullptr) {
+    return std::string{buf.data()};
   }
   return ".";
 }

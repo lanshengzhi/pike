@@ -4,6 +4,7 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/WorkspaceEngine.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -67,13 +68,20 @@ class DaemonServer {
   [[nodiscard]] static pike::Result<std::unique_ptr<DaemonServer>> Start(
       FrontendRuntime& runtime, Config config);
 
-  [[nodiscard]] std::string_view SocketPath() const noexcept;
+  [[nodiscard]] std::string_view SocketPath() const noexcept PIKE_LIFETIMEBOUND;
   [[nodiscard]] std::size_t ConnectedClientCount() const noexcept;
   void Stop();
 
  private:
   struct Impl;
-  explicit DaemonServer(std::unique_ptr<Impl> impl) noexcept;
+  struct PassKey {
+    explicit PassKey() = default;
+  };
+
+ public:
+  DaemonServer(PassKey, std::unique_ptr<Impl> impl) noexcept;
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

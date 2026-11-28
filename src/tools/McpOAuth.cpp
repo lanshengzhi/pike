@@ -4,6 +4,7 @@
 #include "McpOAuthLoopback.hpp"
 #include "McpOAuthPkce.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -195,13 +196,13 @@ struct McpOAuthSession::Impl {
       return {};
     }
     const pike::OpId op = *started;
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, op]() {
-              if (*alive_ref) {
-                (void)http.Cancel(op);
+            [weak, op]() {
+              if (Impl* self = weak.Get()) {
+                (void)self->http.Cancel(op);
               }
             },
     };
@@ -318,43 +319,46 @@ struct McpOAuthSession::Impl {
       detail::AppendFormField(form, "resource", resource, false);
     }
 
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     return StartPostForm(
         std::move(form),
-        [this, alive_ref, previous_refresh,
+        [weak, server = server_name, previous_refresh,
          cb = std::move(on_complete)](Result<FormResponse> response) mutable {
           if (!cb) {
             return;
           }
-          if (!*alive_ref) {
-            cb(std::unexpected(
-                MakeError(McpErrorKind::kCancelled, "Operation aborted")));
+          Impl* self = weak.Get();
+          if (self == nullptr) {
+            cb(std::unexpected(McpProtocolError{
+                .kind = McpErrorKind::kCancelled,
+                .message = "Operation aborted",
+                .server = server,
+            }));
             return;
           }
           if (!response.has_value()) {
-            cb(std::unexpected(MapTokenError(response.error())));
+            cb(std::unexpected(self->MapTokenError(response.error())));
             return;
           }
-          auto parsed = ParseTokenResponse(*response, previous_refresh);
+          auto parsed = self->ParseTokenResponse(*response, previous_refresh);
           if (!parsed.has_value()) {
             const pike::Error& error = parsed.error();
             if (error.code == ErrorCode::kAuthError ||
                 error.code == ErrorCode::kUpstreamBadRequest) {
-              cb(std::unexpected(AuthRequired(
+              cb(std::unexpected(self->AuthRequired(
                   "automatic MCP token refresh failed: " + error.message,
                   static_cast<long>(error.sys_or_http_code))));
               return;
             }
-            cb(std::unexpected(MapTokenError(error)));
+            cb(std::unexpected(self->MapTokenError(error)));
             return;
           }
-          cb(PersistCredential(std::move(*parsed)));
+          cb(self->PersistCredential(std::move(*parsed)));
         });
   }
 
   struct AuthState : std::enable_shared_from_this<AuthState> {
-    Impl* impl{nullptr};
-    std::shared_ptr<bool> alive{};
+    pike::WeakHandle<Impl> owner{};
     pike::OpId outer_op{0};
     std::unique_ptr<detail::LoopbackListener> listener{};
     std::string redirect_uri{};
@@ -371,7 +375,10 @@ struct McpOAuthSession::Impl {
       done = true;
       listener.reset();
       token_op = {};
-      pike::EventLoop* loop_ptr = *alive ? &impl->loop : nullptr;
+      pike::EventLoop* loop_ptr = nullptr;
+      if (Impl* self = owner.Get()) {
+        loop_ptr = &self->loop;
+      }
       const pike::OpId op_id = outer_op;
       RecoverCallback cb = std::move(on_complete);
       if (cb) {
@@ -383,7 +390,8 @@ struct McpOAuthSession::Impl {
     }
 
     void HandleTokenResponse(Result<FormResponse> response) {
-      if (!*alive || done) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
         return;
       }
       if (!response.has_value()) {
@@ -408,7 +416,8 @@ struct McpOAuthSession::Impl {
     }
 
     void HandleAuthCode(Result<std::string> code) {
-      if (!*alive || done) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
         return;
       }
       listener.reset();
@@ -471,8 +480,7 @@ struct McpOAuthSession::Impl {
     }
 
     auto auth = std::make_shared<AuthState>();
-    auth->impl = this;
-    auth->alive = alive;
+    auth->owner = lifetime.Weak();
     auth->outer_op = outer_op;
     auth->listener = std::move(*listener);
     auth->redirect_uri = auth->listener->RedirectUri();
@@ -497,7 +505,8 @@ struct McpOAuthSession::Impl {
         .op = outer_op,
         .cancel =
             [auth]() {
-              if (!*auth->alive || auth->done) {
+              Impl* impl = auth->owner.Get();
+              if (impl == nullptr || auth->done) {
                 return;
               }
               if (auth->listener != nullptr) {
@@ -509,7 +518,7 @@ struct McpOAuthSession::Impl {
               if (cancel) {
                 cancel();
               }
-              auth->Finish(std::unexpected(auth->impl->MakeError(
+              auth->Finish(std::unexpected(impl->MakeError(
                   McpErrorKind::kCancelled, "Operation aborted")));
             },
     };
@@ -527,19 +536,25 @@ struct McpOAuthSession::Impl {
     const pike::OpId op = loop.CreateOp();
     if (credential.has_value() && !credential->access_token.empty() &&
         detail::IsCredentialExpired(*credential, detail::NowUnixMillis())) {
-      const std::shared_ptr<bool> alive_ref = alive;
+      const auto weak = lifetime.Weak();
       pike::AsyncOp refresh_op = StartRefreshCredential(
-          [this, alive_ref, op,
+          [weak, op, server = server_name,
            cb = std::move(on_complete)](McpResult<void> refreshed) mutable {
             if (cb) {
               if (!refreshed.has_value()) {
                 cb(std::unexpected(std::move(refreshed.error())));
+              } else if (Impl* self = weak.Get()) {
+                cb(self->FormatBearerHeader());
               } else {
-                cb(FormatBearerHeader());
+                cb(std::unexpected(McpProtocolError{
+                    .kind = McpErrorKind::kCancelled,
+                    .message = "Operation aborted",
+                    .server = server,
+                }));
               }
             }
-            if (*alive_ref) {
-              loop.Complete(op);
+            if (Impl* self = weak.Get()) {
+              self->loop.Complete(op);
             }
           });
       return pike::AsyncOp{.op = op, .cancel = std::move(refresh_op.cancel)};
@@ -554,14 +569,14 @@ struct McpOAuthSession::Impl {
   [[nodiscard]] pike::AsyncOp StartRecoverFromUnauthorized(
       RecoverCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
-    const std::shared_ptr<bool> alive_ref = alive;
-    auto wrapped = [this, alive_ref, op,
+    const auto weak = lifetime.Weak();
+    auto wrapped = [weak, op,
                     cb = std::move(on_complete)](McpResult<void> res) mutable {
       if (cb) {
         cb(std::move(res));
       }
-      if (*alive_ref) {
-        loop.Complete(op);
+      if (Impl* self = weak.Get()) {
+        self->loop.Complete(op);
       }
     };
     if (credential.has_value() && !credential->refresh_token.empty()) {
@@ -578,7 +593,7 @@ struct McpOAuthSession::Impl {
     return pike::AsyncOp{.op = op, .cancel = std::move(inner.cancel)};
   }
 
-  ~Impl() { *alive = false; }
+  ~Impl() { lifetime.Invalidate(); }
 
   pike::EventLoop& loop;
   std::string server_name{};
@@ -589,7 +604,7 @@ struct McpOAuthSession::Impl {
   pike::HttpClient http;
   std::optional<detail::CredentialRecord> credential{};
   bool authorized_once{false};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 };
 
 pike::AsyncOp McpOAuthSession::StartOpen(
@@ -644,8 +659,8 @@ pike::AsyncOp McpOAuthSession::StartOpen(
       // Keep the session alive while the proactive refresh is in flight;
       // defer completion onto a 0 ms timer so HttpClient unwinds before
       // destroying or transferring the session.
-      auto session = std::unique_ptr<McpOAuthSession>(
-          new McpOAuthSession(std::move(impl)));
+      auto session =
+          std::make_unique<McpOAuthSession>(PassKey{}, std::move(impl));
       Impl* raw_impl = session->impl_.get();
       pike::AsyncOp refresh = raw_impl->StartRefreshCredential(
           [&loop, op, session = std::move(session),
@@ -670,10 +685,10 @@ pike::AsyncOp McpOAuthSession::StartOpen(
   }
 
   return finish_now(
-      std::unique_ptr<McpOAuthSession>{new McpOAuthSession(std::move(impl))});
+      std::make_unique<McpOAuthSession>(PassKey{}, std::move(impl)));
 }
 
-McpOAuthSession::McpOAuthSession(std::unique_ptr<Impl> impl)
+McpOAuthSession::McpOAuthSession(PassKey, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
 McpOAuthSession::~McpOAuthSession() = default;

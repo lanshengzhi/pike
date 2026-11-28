@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -121,7 +122,7 @@ class BashOutputAccumulator {
   bool stderr_has_partial_line_{false};
 
   bool spilled_{false};
-  int spill_fd_{-1};
+  pike::UniqueFd spill_fd_{};
   std::string spill_path_{};
   bool spill_write_failed_{false};
   std::size_t spill_written_bytes_{0};

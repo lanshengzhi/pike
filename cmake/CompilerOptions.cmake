@@ -48,6 +48,9 @@ target_compile_options(pike_compile_options
   INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
+    -fstack-protector-strong
+    $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
+    $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>
     -Wall
     -Wextra
     -Wconversion
@@ -62,4 +65,5 @@ target_compile_options(pike_compile_options
 target_compile_definitions(pike_compile_options
   INTERFACE
     PIKE_VERSION_STRING="${PROJECT_VERSION}"
+    _GLIBCXX_ASSERTIONS
 )

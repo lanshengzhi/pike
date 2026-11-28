@@ -1,5 +1,7 @@
 #include "pike/tools/McpHost.hpp"
 
+#include "pike/support/LifetimeGuard.hpp"
+
 #include "McpHttpClient.hpp"
 #include "McpOAuth.hpp"
 #include "McpStdioClient.hpp"
@@ -73,7 +75,7 @@ struct McpHost::Impl {
   ToolPipeline* pipeline{nullptr};
   pike::EventLoop* event_loop{nullptr};
   std::vector<std::string> resource_tools{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
   std::vector<std::pair<std::uint64_t, std::move_only_function<void()>>>
       active_reconnects{};
   std::uint64_t next_reconnect_id{1};
@@ -220,7 +222,7 @@ struct McpHost::Impl {
   }
 
   void Stop() noexcept {
-    *alive = false;
+    lifetime.Invalidate();
     auto cancels = std::move(active_reconnects);
     active_reconnects.clear();
     for (auto& [id, cancel] : cancels) {
@@ -366,8 +368,7 @@ struct McpHost::Impl {
 
   struct ReconnectState : std::enable_shared_from_this<ReconnectState> {
     pike::EventLoop& loop;
-    Impl* impl{nullptr};
-    std::shared_ptr<bool> alive{};
+    pike::WeakHandle<Impl> owner{};
     std::uint64_t reconnect_id{0};
     std::vector<std::size_t> targets{};
     std::size_t pos{0};
@@ -377,13 +378,11 @@ struct McpHost::Impl {
     bool cancelling{false};
     bool done{false};
 
-    ReconnectState(pike::EventLoop& loop_ref, Impl* impl_ptr,
-                   std::shared_ptr<bool> alive_flag, std::uint64_t id,
-                   std::vector<std::size_t> t, pike::OpId op_id,
-                   std::move_only_function<void(Status)> cb)
+    ReconnectState(pike::EventLoop& loop_ref, pike::WeakHandle<Impl> owner_ref,
+                   std::uint64_t id, std::vector<std::size_t> t,
+                   pike::OpId op_id, std::move_only_function<void(Status)> cb)
         : loop(loop_ref),
-          impl(impl_ptr),
-          alive(std::move(alive_flag)),
+          owner(std::move(owner_ref)),
           reconnect_id(id),
           targets(std::move(t)),
           op(op_id),
@@ -395,7 +394,7 @@ struct McpHost::Impl {
       }
       done = true;
       active = {};
-      if (*alive) {
+      if (Impl* impl = owner.Get(); impl != nullptr) {
         impl->active_reconnects.erase(
             std::remove_if(impl->active_reconnects.begin(),
                            impl->active_reconnects.end(),
@@ -416,7 +415,8 @@ struct McpHost::Impl {
       if (done || cancelling) {
         return;
       }
-      if (!*alive || idx >= impl->entries.size()) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || idx >= impl->entries.size()) {
         Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
         return;
       }
@@ -435,7 +435,8 @@ struct McpHost::Impl {
       if (done) {
         return;
       }
-      if (!*alive) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr) {
         Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
         return;
       }
@@ -795,7 +796,7 @@ pike::AsyncOp McpHost::StartReconnect(
 
   const std::uint64_t reconnect_id = impl_->next_reconnect_id++;
   auto state = std::make_shared<Impl::ReconnectState>(
-      loop, impl_.get(), impl_->alive, reconnect_id, std::move(targets), op,
+      loop, impl_->lifetime.Weak(), reconnect_id, std::move(targets), op,
       std::move(on_complete));
   auto cancel_fn = [state]() {
     if (state->done || state->cancelling) {

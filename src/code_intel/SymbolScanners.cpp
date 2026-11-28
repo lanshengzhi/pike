@@ -1,6 +1,7 @@
 #include "SymbolScanners.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -632,12 +633,24 @@ std::uint32_t FindExpressionEndLine(
 }
 
 std::string_view StripModifiers(std::string_view s) {
-  constexpr std::string_view kPrefixes[] = {
-      "pub(crate) ", "pub(super) ", "pub ",       "export ",
-      "default ",    "async ",      "unsafe ",    "const ",
-      "static ",     "abstract ",   "declare ",   "override ",
-      "public ",     "private ",    "protected ", "readonly ",
-  };
+  constexpr auto kPrefixes = std::to_array<std::string_view>({
+      "pub(crate) ",
+      "pub(super) ",
+      "pub ",
+      "export ",
+      "default ",
+      "async ",
+      "unsafe ",
+      "const ",
+      "static ",
+      "abstract ",
+      "declare ",
+      "override ",
+      "public ",
+      "private ",
+      "protected ",
+      "readonly ",
+  });
   bool changed = true;
   while (changed) {
     changed = false;

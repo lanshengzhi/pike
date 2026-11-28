@@ -381,15 +381,17 @@ void TuiController::ShowFlash(std::string message) {
   CancelFlashTimer();
   renderer_.SetFlashMessage(std::move(message));
   const std::uint64_t generation = flash_generation_;
-  flash_timer_id_ = channel_.Loop().ScheduleTimerAfter(
-      flash_duration_, [this, alive = alive_, generation]() {
-        if (!*alive || generation != flash_generation_) {
+  const auto weak = lifetime_.Weak();
+  flash_timer_id_ =
+      channel_.Loop().ScheduleTimerAfter(flash_duration_, [weak, generation]() {
+        TuiController* self = weak.Get();
+        if (self == nullptr || generation != self->flash_generation_) {
           return;
         }
-        flash_timer_id_ = 0;
-        renderer_.ClearFlashMessage();
-        if (!exit_requested_) {
-          Render();
+        self->flash_timer_id_ = 0;
+        self->renderer_.ClearFlashMessage();
+        if (!self->exit_requested_) {
+          self->Render();
         }
       });
 }

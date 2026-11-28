@@ -2,6 +2,7 @@
 
 #include "McpOAuthPkce.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -86,49 +87,50 @@ std::string ResponsePage(int status, std::string_view status_text,
 
 Result<std::unique_ptr<LoopbackListener>> LoopbackListener::Bind(
     pike::EventLoop& loop) {
-  auto listener = std::unique_ptr<LoopbackListener>(new LoopbackListener(loop));
-  const int fd =
-      ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
+  auto listener = std::make_unique<LoopbackListener>(PassKey{}, loop);
+  pike::UniqueFd fd{
+      ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+  if (!fd) {
     return Fail(ErrorCode::kIoError,
                 "cannot create the OAuth loopback socket: " +
                     std::string{std::strerror(errno)});
   }
   int one = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  (void)::setsockopt(fd.Get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   address.sin_port = 0;
-  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-      ::listen(fd, 8) != 0) {
+  if (::bind(fd.Get(), reinterpret_cast<sockaddr*>(&address),
+             sizeof(address)) != 0 ||
+      ::listen(fd.Get(), 8) != 0) {
     const int saved = errno;
-    ::close(fd);
     return Fail(ErrorCode::kIoError,
                 "cannot bind the OAuth loopback listener to 127.0.0.1: " +
                     std::string{std::strerror(saved)});
   }
   socklen_t length = sizeof(address);
-  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+  if (::getsockname(fd.Get(), reinterpret_cast<sockaddr*>(&address), &length) !=
+      0) {
     const int saved = errno;
-    ::close(fd);
     return Fail(ErrorCode::kIoError, "cannot read the OAuth loopback port: " +
                                          std::string{std::strerror(saved)});
   }
-  listener->listen_fd_ = fd;
+  const int raw_fd = fd.Get();
+  listener->listen_fd_ = std::move(fd);
   listener->port_ = ntohs(address.sin_port);
   const Status registered = loop.RegisterFd(
-      fd, EPOLLIN,
+      raw_fd, EPOLLIN,
       [raw = listener.get()](std::uint32_t) { raw->AcceptReady(); });
   if (!registered.has_value()) {
-    ::close(fd);
-    listener->listen_fd_ = -1;
+    (void)listener->listen_fd_.Close();
     return std::unexpected(registered.error());
   }
   return listener;
 }
 
-LoopbackListener::LoopbackListener(pike::EventLoop& loop) : loop_(loop) {}
+LoopbackListener::LoopbackListener(PassKey, pike::EventLoop& loop)
+    : loop_(loop) {}
 
 LoopbackListener::~LoopbackListener() { CloseSockets(); }
 
@@ -161,10 +163,9 @@ void LoopbackListener::CancelWait() {
 }
 
 void LoopbackListener::CloseListener() noexcept {
-  if (listen_fd_ >= 0) {
-    (void)loop_.RemoveFd(listen_fd_);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+  if (listen_fd_.Valid()) {
+    (void)loop_.RemoveFd(listen_fd_.Get());
+    (void)listen_fd_.Close();
   }
 }
 
@@ -174,7 +175,6 @@ void LoopbackListener::CloseConnection(int fd) noexcept {
     return;
   }
   (void)loop_.RemoveFd(fd);
-  ::close(fd);
   connections_.erase(it);
 }
 
@@ -249,14 +249,14 @@ void LoopbackListener::Flush(int fd) {
   }
   Connection& conn = it->second;
   while (!conn.pending_write.empty()) {
-    const ssize_t n = ::send(conn.fd, conn.pending_write.data(),
+    const ssize_t n = ::send(conn.fd.Get(), conn.pending_write.data(),
                              conn.pending_write.size(), MSG_NOSIGNAL);
     if (n > 0) {
       conn.pending_write.erase(0, static_cast<std::size_t>(n));
       continue;
     }
     if (n < 0 && errno == EAGAIN) {
-      (void)loop_.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
+      (void)loop_.ModifyFd(conn.fd.Get(), EPOLLIN | EPOLLOUT);
       return;
     }
     CloseConnection(fd);
@@ -335,9 +335,9 @@ void LoopbackListener::ConnectionReady(int fd, std::uint32_t events) {
   if ((events & EPOLLIN) != 0) {
     bool peer_closed = false;
     bool request_too_large = false;
-    char buffer[4096];
+    std::array<char, 4096> buffer{};
     while (true) {
-      const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+      const ssize_t n = ::recv(fd, buffer.data(), buffer.size(), 0);
       if (n > 0) {
         const auto take = static_cast<std::size_t>(n);
         if (it->second.received.size() + take > kMaxLoopbackRequestBytes) {
@@ -345,11 +345,11 @@ void LoopbackListener::ConnectionReady(int fd, std::uint32_t events) {
               kMaxLoopbackRequestBytes > it->second.received.size()
                   ? (kMaxLoopbackRequestBytes - it->second.received.size())
                   : std::size_t{0};
-          it->second.received.append(buffer, room);
+          it->second.received.append(buffer.data(), room);
           request_too_large = true;
           break;
         }
-        it->second.received.append(buffer, take);
+        it->second.received.append(buffer.data(), take);
         continue;
       }
       if (n == 0) {
@@ -395,22 +395,23 @@ void LoopbackListener::ConnectionReady(int fd, std::uint32_t events) {
 }
 
 void LoopbackListener::AcceptReady() {
-  while (listen_fd_ >= 0) {
-    const int fd =
-        ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (fd < 0) {
+  while (listen_fd_.Valid()) {
+    pike::UniqueFd fd{::accept4(listen_fd_.Get(), nullptr, nullptr,
+                                SOCK_NONBLOCK | SOCK_CLOEXEC)};
+    if (!fd) {
       return;
     }
     if (connections_.size() >= kMaxLoopbackConnections) {
-      ::close(fd);
       continue;
     }
-    connections_.emplace(fd, Connection{.fd = fd});
-    const Status registered = loop_.RegisterFd(
-        fd, EPOLLIN,
-        [this, fd](std::uint32_t events) { ConnectionReady(fd, events); });
+    const int raw_fd = fd.Get();
+    connections_.emplace(raw_fd, Connection{.fd = std::move(fd)});
+    const Status registered =
+        loop_.RegisterFd(raw_fd, EPOLLIN, [this, raw_fd](std::uint32_t events) {
+          ConnectionReady(raw_fd, events);
+        });
     if (!registered.has_value()) {
-      CloseConnection(fd);
+      CloseConnection(raw_fd);
     }
   }
 }

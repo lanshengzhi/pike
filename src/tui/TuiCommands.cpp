@@ -931,9 +931,9 @@ void TuiController::ShowSessionStats() {
       pike::session::ComputeSessionStats(base_, model_info);
   std::string cost_display = "—";
   if (u.has_known_cost) {
-    char cost_buf[32];
-    std::snprintf(cost_buf, sizeof(cost_buf), "$%.4f", u.total_cost_usd);
-    cost_display = cost_buf;
+    std::array<char, 32> cost_buf{};
+    std::snprintf(cost_buf.data(), cost_buf.size(), "$%.4f", u.total_cost_usd);
+    cost_display = cost_buf.data();
   }
 
   std::string body = "ID: " + base_.session_id;
@@ -1071,11 +1071,13 @@ void TuiController::InterruptRun() {
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {
     ++interrupt_retries_;
+    const auto weak = lifetime_.Weak();
     (void)channel_.Loop().ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{10}, [this, alive = alive_]() {
-          if (*alive && !exit_requested_ &&
-              base_.status == pike::session::SessionStatus::kRunning) {
-            InterruptRun();
+        pike::EventLoop::Milliseconds{10}, [weak]() {
+          if (TuiController* self = weak.Get();
+              self != nullptr && !self->exit_requested_ &&
+              self->base_.status == pike::session::SessionStatus::kRunning) {
+            self->InterruptRun();
           }
         });
   }
@@ -1131,51 +1133,56 @@ void TuiController::RefreshModelsAsync() {
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   auto in_sync = std::make_shared<bool>(true);
-  active_model_refresh_op_ = channel_.RefreshModels(
-      [this, alive = alive_, in_sync](pike::Result<std::size_t> res) {
-        if (!*alive) {
+  const auto weak = lifetime_.Weak();
+  active_model_refresh_op_ =
+      channel_.RefreshModels([weak, in_sync](pike::Result<std::size_t> res) {
+        TuiController* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
         if (!*in_sync) {
-          active_model_refresh_op_ = {};
+          self->active_model_refresh_op_ = {};
         }
         if (!res.has_value()) {
-          status_message_ = "model refresh failed: " + res.error().message;
+          self->status_message_ =
+              "model refresh failed: " + res.error().message;
           if (!*in_sync) {
-            std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
-            if (overlays_.Kind() == OverlayKind::kModel) {
+            std::vector<pike::ai::ModelInfo> avail =
+                self->BuildAvailableModelsList();
+            if (self->overlays_.Kind() == OverlayKind::kModel) {
               std::vector<pike::ai::ModelInfo> scoped;
-              for (const auto& sm : channel_.ScopedModels()) {
+              for (const auto& sm : self->channel_.ScopedModels()) {
                 scoped.push_back(sm.model);
               }
-              overlays_.RefreshModelOverlay(
+              self->overlays_.RefreshModelOverlay(
                   std::move(avail), std::move(scoped), "", false,
                   "Could not refresh model catalogs: " + res.error().message);
-            } else if (overlays_.Kind() == OverlayKind::kScopedModels) {
-              overlays_.RefreshScopedModelsOverlay(
+            } else if (self->overlays_.Kind() == OverlayKind::kScopedModels) {
+              self->overlays_.RefreshScopedModelsOverlay(
                   std::move(avail),
                   "Model refresh failed; showing cached models.", false, true);
             }
-            Render();
+            self->Render();
           }
           return;
         }
         if (*in_sync) {
           return;
         }
-        std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
-        if (overlays_.Kind() == OverlayKind::kModel) {
+        std::vector<pike::ai::ModelInfo> avail =
+            self->BuildAvailableModelsList();
+        if (self->overlays_.Kind() == OverlayKind::kModel) {
           std::vector<pike::ai::ModelInfo> scoped;
-          for (const auto& sm : channel_.ScopedModels()) {
+          for (const auto& sm : self->channel_.ScopedModels()) {
             scoped.push_back(sm.model);
           }
-          overlays_.RefreshModelOverlay(std::move(avail), std::move(scoped), "",
-                                        true, "");
-          Render();
-        } else if (overlays_.Kind() == OverlayKind::kScopedModels) {
-          overlays_.RefreshScopedModelsOverlay(std::move(avail), "", true,
-                                               false);
-          Render();
+          self->overlays_.RefreshModelOverlay(std::move(avail),
+                                              std::move(scoped), "", true, "");
+          self->Render();
+        } else if (self->overlays_.Kind() == OverlayKind::kScopedModels) {
+          self->overlays_.RefreshScopedModelsOverlay(std::move(avail), "", true,
+                                                     false);
+          self->Render();
         }
       });
   *in_sync = false;

@@ -1,5 +1,7 @@
 #include "pike/support/LinuxSandbox.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <fcntl.h>
 #include <linux/landlock.h>
 #include <pwd.h>
@@ -80,20 +82,19 @@ int ProbeLandlockAbiVersion() noexcept {
 
 bool ReadProcSysPositiveInt(const char* path,
                             bool default_when_absent) noexcept {
-  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open(path, O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
     return default_when_absent;
   }
-  char buf[32]{};
-  const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
-  ::close(fd);
+  std::array<char, 32> buf{};
+  const ssize_t n = ::read(fd.Get(), buf.data(), buf.size() - 1);
   if (n <= 0) {
     return default_when_absent;
   }
   long long val = 0;
-  const char* end = buf + n;
-  const auto [ptr, ec] = std::from_chars(buf, end, val);
-  if (ec != std::errc{} || ptr == buf) {
+  const char* end = buf.data() + n;
+  const auto [ptr, ec] = std::from_chars(buf.data(), end, val);
+  if (ec != std::errc{} || ptr == buf.data()) {
     return default_when_absent;
   }
   return val > 0;
@@ -119,7 +120,7 @@ bool ProbeUserNetnsSupported() noexcept {
 }
 
 std::size_t FormatUintToBuf(std::uint64_t v, char* out) noexcept {
-  char tmp[24]{};
+  std::array<char, 24> tmp{};
   std::size_t len = 0;
   do {
     tmp[len++] = static_cast<char>('0' + (v % 10));
@@ -133,35 +134,37 @@ std::size_t FormatUintToBuf(std::uint64_t v, char* out) noexcept {
 
 void WriteProcFileBestEffort(const char* path, const char* data,
                              std::size_t len) noexcept {
-  const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0) {
+  pike::UniqueFd fd{::open(path, O_WRONLY | O_CLOEXEC)};
+  if (!fd) {
     return;
   }
-  const ssize_t ignored = ::write(fd, data, len);
+  const ssize_t ignored = ::write(fd.Get(), data, len);
   (void)ignored;
-  ::close(fd);
 }
 
 void MapCurrentUidGidInUserNs(uid_t uid, gid_t gid) noexcept {
   WriteProcFileBestEffort("/proc/self/setgroups", "deny", 4);
 
-  char uid_line[64]{};
-  std::size_t pos = FormatUintToBuf(static_cast<std::uint64_t>(uid), uid_line);
+  std::array<char, 64> uid_line{};
+  std::size_t pos =
+      FormatUintToBuf(static_cast<std::uint64_t>(uid), uid_line.data());
   uid_line[pos++] = ' ';
-  pos += FormatUintToBuf(static_cast<std::uint64_t>(uid), uid_line + pos);
+  pos +=
+      FormatUintToBuf(static_cast<std::uint64_t>(uid), uid_line.data() + pos);
   uid_line[pos++] = ' ';
   uid_line[pos++] = '1';
   uid_line[pos++] = '\n';
-  WriteProcFileBestEffort("/proc/self/uid_map", uid_line, pos);
+  WriteProcFileBestEffort("/proc/self/uid_map", uid_line.data(), pos);
 
-  char gid_line[64]{};
-  pos = FormatUintToBuf(static_cast<std::uint64_t>(gid), gid_line);
+  std::array<char, 64> gid_line{};
+  pos = FormatUintToBuf(static_cast<std::uint64_t>(gid), gid_line.data());
   gid_line[pos++] = ' ';
-  pos += FormatUintToBuf(static_cast<std::uint64_t>(gid), gid_line + pos);
+  pos +=
+      FormatUintToBuf(static_cast<std::uint64_t>(gid), gid_line.data() + pos);
   gid_line[pos++] = ' ';
   gid_line[pos++] = '1';
   gid_line[pos++] = '\n';
-  WriteProcFileBestEffort("/proc/self/gid_map", gid_line, pos);
+  WriteProcFileBestEffort("/proc/self/gid_map", gid_line.data(), pos);
 }
 
 void ApplyResourceLimitsPreExec(const LinuxSandboxSpec& spec) noexcept {
@@ -199,23 +202,22 @@ void AddLandlockPathRule(int ruleset_fd, const char* path,
   if (path == nullptr || path[0] == '\0') {
     return;
   }
-  const int path_fd = ::open(path, O_PATH | O_CLOEXEC);
-  if (path_fd < 0) {
+  pike::UniqueFd path_fd{::open(path, O_PATH | O_CLOEXEC)};
+  if (!path_fd) {
     return;
   }
   struct stat st{};
-  if (::fstat(path_fd, &st) == 0) {
+  if (::fstat(path_fd.Get(), &st) == 0) {
     const std::uint64_t allowed =
         S_ISDIR(st.st_mode) ? dir_access : (dir_access & file_access_mask);
     if (allowed != 0) {
       struct landlock_path_beneath_attr path_beneath{};
       path_beneath.allowed_access = allowed;
-      path_beneath.parent_fd = path_fd;
+      path_beneath.parent_fd = path_fd.Get();
       (void)::syscall(__NR_landlock_add_rule, ruleset_fd,
                       LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0);
     }
   }
-  ::close(path_fd);
 }
 
 int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
@@ -256,7 +258,7 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
     file_access_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
   }
 
-  int ruleset_fd = -1;
+  pike::UniqueFd ruleset_fd{};
   if (abi >= 4) {
     LandlockRulesetAttrV4 attr_v4{.handled_access_fs = write_access};
     if (!spec.allow_network) {
@@ -266,14 +268,14 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
       attr_v4.handled_access_net =
           LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
     }
-    ruleset_fd = static_cast<int>(
-        ::syscall(__NR_landlock_create_ruleset, &attr_v4, sizeof(attr_v4), 0));
+    ruleset_fd.Reset(static_cast<int>(
+        ::syscall(__NR_landlock_create_ruleset, &attr_v4, sizeof(attr_v4), 0)));
   } else {
     LandlockRulesetAttrV1 attr_v1{.handled_access_fs = write_access};
-    ruleset_fd = static_cast<int>(
-        ::syscall(__NR_landlock_create_ruleset, &attr_v1, sizeof(attr_v1), 0));
+    ruleset_fd.Reset(static_cast<int>(
+        ::syscall(__NR_landlock_create_ruleset, &attr_v1, sizeof(attr_v1), 0)));
   }
-  if (ruleset_fd < 0) {
+  if (!ruleset_fd) {
     const int err = errno;
     if (err == ENOSYS || err == EOPNOTSUPP) {
       // Landlock compiled in but disabled at runtime: same as ABI 0.
@@ -289,10 +291,11 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
       "/etc", "/proc", "/dev",  "/run",
   };
   for (const char* root : kSystemReadRoots) {
-    AddLandlockPathRule(ruleset_fd, root, read_access, file_access_mask);
+    AddLandlockPathRule(ruleset_fd.Get(), root, read_access, file_access_mask);
   }
   for (const std::string& p : spec.readable_paths) {
-    AddLandlockPathRule(ruleset_fd, p.c_str(), read_access, file_access_mask);
+    AddLandlockPathRule(ruleset_fd.Get(), p.c_str(), read_access,
+                        file_access_mask);
   }
 
   constexpr std::array<const char*, 8> kDevWritePaths = {
@@ -300,23 +303,22 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
       "/dev/urandom", "/dev/tty",  "/dev/pts",  "/dev/ptmx",
   };
   for (const char* dev : kDevWritePaths) {
-    AddLandlockPathRule(ruleset_fd, dev, write_access, file_access_mask);
+    AddLandlockPathRule(ruleset_fd.Get(), dev, write_access, file_access_mask);
   }
 
   if (!spec.workspace_root.empty()) {
-    AddLandlockPathRule(ruleset_fd, spec.workspace_root.c_str(), write_access,
-                        file_access_mask);
+    AddLandlockPathRule(ruleset_fd.Get(), spec.workspace_root.c_str(),
+                        write_access, file_access_mask);
   }
   for (const std::string& p : spec.writable_paths) {
-    AddLandlockPathRule(ruleset_fd, p.c_str(), write_access, file_access_mask);
+    AddLandlockPathRule(ruleset_fd.Get(), p.c_str(), write_access,
+                        file_access_mask);
   }
 
-  if (::syscall(__NR_landlock_restrict_self, ruleset_fd, 0) != 0) {
+  if (::syscall(__NR_landlock_restrict_self, ruleset_fd.Get(), 0) != 0) {
     const int err = errno > 0 ? errno : EPERM;
-    ::close(ruleset_fd);
     return err;
   }
-  ::close(ruleset_fd);
   return 0;
 }
 

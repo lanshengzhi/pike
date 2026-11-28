@@ -96,7 +96,7 @@ std::string SessionCoordinator::Impl::EnqueueApprovalWait(
       .record_local_policy_decision = record_local_policy_decision,
       .complete = std::move(on_decision),
   });
-  if (approval_queue.size() == 1 && *alive) {
+  if (approval_queue.size() == 1 && lifetime.Alive()) {
     Publish(ApprovalRequested{.approval = approval_queue.front().approval});
   }
   return assigned_id;
@@ -115,7 +115,7 @@ void SessionCoordinator::Impl::CancelApprovalWait(
     const std::string removed_id = approval_queue[i].approval.approval_id;
     approval_queue.erase(approval_queue.begin() +
                          static_cast<std::ptrdiff_t>(i));
-    if (was_head && *alive) {
+    if (was_head && lifetime.Alive()) {
       Publish(ApprovalResolved{
           .approval_id = removed_id,
           .decision = ApprovalDecision::kReject,
@@ -152,7 +152,7 @@ void SessionCoordinator::Impl::CancelAllApprovals(bool include_local) {
     it = approval_queue.erase(it);
   }
 
-  if (cancelled_head && *alive) {
+  if (cancelled_head && lifetime.Alive()) {
     Publish(ApprovalResolved{
         .approval_id = head_id,
         .decision = ApprovalDecision::kReject,
@@ -170,7 +170,7 @@ void SessionCoordinator::Impl::CancelAllApprovals(bool include_local) {
 }
 
 void SessionCoordinator::Impl::RepublishPendingApprovalIfNeeded() {
-  if (*alive && !approval_queue.empty() &&
+  if (lifetime.Alive() && !approval_queue.empty() &&
       !broker.State().pending_approval.has_value()) {
     broker.Publish(
         ApprovalRequested{.approval = approval_queue.front().approval});
@@ -206,14 +206,13 @@ std::string SessionCoordinator::Impl::ResolveWorkspaceRootForSnapshots() const {
 }
 
 void SessionCoordinator::Impl::AttachBackgroundProcessObserver() {
-  const std::shared_ptr<ObserverGate> gate_ref = gate;
+  const auto weak = lifetime.Weak();
   pipeline.SetBackgroundProcessObserver(
-      [gate_ref](
-          const std::vector<pike::tools::BackgroundProcessInfo>& active_list,
-          const std::optional<pike::tools::BackgroundProcessCompletion>&
-              completed) {
-        Impl* self = gate_ref->owner;
-        if (self == nullptr || !*self->alive) {
+      [weak](const std::vector<pike::tools::BackgroundProcessInfo>& active_list,
+             const std::optional<pike::tools::BackgroundProcessCompletion>&
+                 completed) {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
         self->Publish(BackgroundProcessesUpdated{
@@ -294,29 +293,30 @@ void SessionCoordinator::Impl::StartWorkspaceRestore(std::string tree_sha) {
     return;
   }
   active_workspace_restore_in_flight = true;
-  const std::shared_ptr<bool> alive_ref = alive;
+  const auto weak = lifetime.Weak();
   std::string sha_copy = tree_sha;
   pike::AsyncOp op = pike::StartTask(
       loop,
       RunWorkspaceRestoreTask(loop, snapshot_procs, ws, config.snapshots_dir,
                               config.offload_pool, std::move(tree_sha)),
-      [this, alive_ref, sha = std::move(sha_copy)](pike::Status st) {
-        if (!*alive_ref) {
+      [weak, sha = std::move(sha_copy)](pike::Status st) {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
           return;
         }
-        active_workspace_restore_in_flight = false;
-        active_workspace_restore_op = {};
+        self->active_workspace_restore_in_flight = false;
+        self->active_workspace_restore_op = {};
         if (!st.has_value()) {
-          last_run_error = st.error();
+          self->last_run_error = st.error();
         }
-        Publish(WorkspaceRestored{
+        self->Publish(WorkspaceRestored{
             .tree_sha = sha,
             .success = st.has_value(),
             .error_message =
                 st.has_value() ? std::string{} : st.error().message,
         });
       });
-  if (*alive_ref && active_workspace_restore_in_flight) {
+  if (weak.Alive() && active_workspace_restore_in_flight) {
     active_workspace_restore_op = std::move(op);
   }
 }

@@ -2,6 +2,7 @@
 
 #include "ModelControls.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -101,13 +102,13 @@ struct SessionChannel::Impl {
   std::vector<Subscriber> subscribers{};
   std::vector<ErrorSubscriber> error_subscribers{};
   std::vector<CatalogSubscriber> catalog_subscribers{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 
   explicit Impl(std::unique_ptr<SessionTransport> t)
       : transport(std::move(t)) {}
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     subscribers.clear();
     error_subscribers.clear();
     catalog_subscribers.clear();
@@ -178,7 +179,7 @@ struct SessionChannel::Impl {
   }
 
   void OnEvent(const pike::session::ReadModelEvent& ev) {
-    if (!*alive) {
+    if (!lifetime.Alive()) {
       return;
     }
     std::visit(
@@ -234,7 +235,7 @@ struct SessionChannel::Impl {
 
   void OnCommandAck(std::uint64_t req_id, bool ok,
                     const std::optional<pike::Error>& error) {
-    if (!*alive) {
+    if (!lifetime.Alive()) {
       return;
     }
     bool had_optimistic = false;
@@ -272,7 +273,7 @@ struct SessionChannel::Impl {
   }
 
   void OnTransportError(const pike::Error& err, bool disconnected) {
-    if (!*alive) {
+    if (!lifetime.Alive()) {
       return;
     }
     if (disconnected) {
@@ -296,9 +297,9 @@ struct SessionChannel::Impl {
     }
   }
 
-  void OnModelsUpdated(std::vector<pike::ai::ModelInfo> updated) {
-    if (!*alive) {
-      return;
+  std::size_t OnModelsUpdated(std::vector<pike::ai::ModelInfo> updated) {
+    if (!lifetime.Alive()) {
+      return 0;
     }
     if (auto synced = transport->SyncedScopedModels(); synced.has_value()) {
       models.ApplyCatalog(std::move(updated), std::span<const std::string>{},
@@ -309,13 +310,15 @@ struct SessionChannel::Impl {
                           base.resources.settings.enabled_models,
                           /*filter_chat_only=*/false);
     }
+    const std::size_t count = models.AvailableModels().size();
     BroadcastCatalogUpdated();
+    return count;
   }
 
   void OnProvidersReloaded(
       std::vector<pike::ai::ModelInfo> updated_models,
       std::vector<pike::ai::ProviderStatus> updated_statuses) {
-    if (!*alive) {
+    if (!lifetime.Alive()) {
       return;
     }
     provider_statuses = std::move(updated_statuses);
@@ -349,7 +352,7 @@ struct SessionChannel::Impl {
   }
 };
 
-SessionChannel::SessionChannel(std::unique_ptr<Impl> impl) noexcept
+SessionChannel::SessionChannel(PassKey, std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 SessionChannel::~SessionChannel() = default;
@@ -379,44 +382,43 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
                               /*filter_chat_only=*/false);
   }
 
-  Impl* raw = impl.get();
-  const std::shared_ptr<bool> alive_ref = impl->alive;
+  const auto weak = impl->lifetime.Weak();
   impl->transport->Start(SessionTransport::EventSink{
       .on_event =
-          [raw, alive_ref](const pike::session::ReadModelEvent& ev) {
-            if (*alive_ref) {
-              raw->OnEvent(ev);
+          [weak](const pike::session::ReadModelEvent& ev) {
+            if (Impl* self = weak.Get()) {
+              self->OnEvent(ev);
             }
           },
       .on_command_ack =
-          [raw, alive_ref](std::uint64_t req_id, bool ok,
-                           const std::optional<pike::Error>& error) {
-            if (*alive_ref) {
-              raw->OnCommandAck(req_id, ok, error);
+          [weak](std::uint64_t req_id, bool ok,
+                 const std::optional<pike::Error>& error) {
+            if (Impl* self = weak.Get()) {
+              self->OnCommandAck(req_id, ok, error);
             }
           },
       .on_error =
-          [raw, alive_ref](const pike::Error& err, bool disconnected) {
-            if (*alive_ref) {
-              raw->OnTransportError(err, disconnected);
+          [weak](const pike::Error& err, bool disconnected) {
+            if (Impl* self = weak.Get()) {
+              self->OnTransportError(err, disconnected);
             }
           },
       .on_models_updated =
-          [raw, alive_ref](std::vector<pike::ai::ModelInfo> models) {
-            if (*alive_ref) {
-              raw->OnModelsUpdated(std::move(models));
+          [weak](std::vector<pike::ai::ModelInfo> models) {
+            if (Impl* self = weak.Get()) {
+              self->OnModelsUpdated(std::move(models));
             }
           },
       .on_providers_reloaded =
-          [raw, alive_ref](std::vector<pike::ai::ModelInfo> models,
-                           std::vector<pike::ai::ProviderStatus> statuses) {
-            if (*alive_ref) {
-              raw->OnProvidersReloaded(std::move(models), std::move(statuses));
+          [weak](std::vector<pike::ai::ModelInfo> models,
+                 std::vector<pike::ai::ProviderStatus> statuses) {
+            if (Impl* self = weak.Get()) {
+              self->OnProvidersReloaded(std::move(models), std::move(statuses));
             }
           },
   });
 
-  return std::unique_ptr<SessionChannel>{new SessionChannel(std::move(impl))};
+  return std::make_unique<SessionChannel>(PassKey{}, std::move(impl));
 }
 
 pike::EventLoop& SessionChannel::Loop() noexcept {
@@ -444,16 +446,16 @@ ChannelSubscription SessionChannel::Subscribe(EventCallback callback) {
   const std::uint64_t id = impl_->next_sub_id++;
   impl_->subscribers.push_back(
       Impl::Subscriber{.id = id, .cb = std::move(callback)});
-  Impl* raw = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
-  return ChannelSubscription{[raw, alive_ref, id]() {
-    if (!*alive_ref) {
+  const auto weak = impl_->lifetime.Weak();
+  return ChannelSubscription{[weak, id]() {
+    Impl* self = weak.Get();
+    if (self == nullptr) {
       return;
     }
-    raw->subscribers.erase(
-        std::remove_if(raw->subscribers.begin(), raw->subscribers.end(),
+    self->subscribers.erase(
+        std::remove_if(self->subscribers.begin(), self->subscribers.end(),
                        [id](const Impl::Subscriber& s) { return s.id == id; }),
-        raw->subscribers.end());
+        self->subscribers.end());
   }};
 }
 
@@ -461,17 +463,17 @@ ChannelSubscription SessionChannel::SubscribeErrors(ErrorCallback callback) {
   const std::uint64_t id = impl_->next_sub_id++;
   impl_->error_subscribers.push_back(
       Impl::ErrorSubscriber{.id = id, .cb = std::move(callback)});
-  Impl* raw = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
-  return ChannelSubscription{[raw, alive_ref, id]() {
-    if (!*alive_ref) {
+  const auto weak = impl_->lifetime.Weak();
+  return ChannelSubscription{[weak, id]() {
+    Impl* self = weak.Get();
+    if (self == nullptr) {
       return;
     }
-    raw->error_subscribers.erase(
+    self->error_subscribers.erase(
         std::remove_if(
-            raw->error_subscribers.begin(), raw->error_subscribers.end(),
+            self->error_subscribers.begin(), self->error_subscribers.end(),
             [id](const Impl::ErrorSubscriber& s) { return s.id == id; }),
-        raw->error_subscribers.end());
+        self->error_subscribers.end());
   }};
 }
 
@@ -480,17 +482,17 @@ ChannelSubscription SessionChannel::SubscribeCatalogUpdated(
   const std::uint64_t id = impl_->next_sub_id++;
   impl_->catalog_subscribers.push_back(
       Impl::CatalogSubscriber{.id = id, .cb = std::move(callback)});
-  Impl* raw = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
-  return ChannelSubscription{[raw, alive_ref, id]() {
-    if (!*alive_ref) {
+  const auto weak = impl_->lifetime.Weak();
+  return ChannelSubscription{[weak, id]() {
+    Impl* self = weak.Get();
+    if (self == nullptr) {
       return;
     }
-    raw->catalog_subscribers.erase(
+    self->catalog_subscribers.erase(
         std::remove_if(
-            raw->catalog_subscribers.begin(), raw->catalog_subscribers.end(),
+            self->catalog_subscribers.begin(), self->catalog_subscribers.end(),
             [id](const Impl::CatalogSubscriber& s) { return s.id == id; }),
-        raw->catalog_subscribers.end());
+        self->catalog_subscribers.end());
   }};
 }
 
@@ -574,10 +576,9 @@ SessionChannel::CycleThinkingLevel() {
 }
 
 pike::AsyncOp SessionChannel::RefreshModels(ModelRefreshCallback on_complete) {
-  Impl* raw = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
+  const auto weak = impl_->lifetime.Weak();
   return impl_->transport->RefreshModels(
-      [raw, alive_ref, cb = std::move(on_complete)](
+      [weak, cb = std::move(on_complete)](
           pike::Result<std::vector<pike::ai::ModelInfo>> res) mutable {
         if (!res.has_value()) {
           if (cb) {
@@ -586,9 +587,8 @@ pike::AsyncOp SessionChannel::RefreshModels(ModelRefreshCallback on_complete) {
           return;
         }
         std::size_t count = res->size();
-        if (*alive_ref) {
-          raw->OnModelsUpdated(std::move(*res));
-          count = raw->models.AvailableModels().size();
+        if (Impl* self = weak.Get()) {
+          count = self->OnModelsUpdated(std::move(*res));
         }
         if (cb) {
           cb(count);
@@ -598,10 +598,9 @@ pike::AsyncOp SessionChannel::RefreshModels(ModelRefreshCallback on_complete) {
 
 pike::AsyncOp SessionChannel::ReloadProviders(
     ProviderReloadCallback on_complete, bool refresh_catalog) {
-  Impl* raw = impl_.get();
-  const std::shared_ptr<bool> alive_ref = impl_->alive;
+  const auto weak = impl_->lifetime.Weak();
   return impl_->transport->ReloadProviders(
-      refresh_catalog, [raw, alive_ref, cb = std::move(on_complete)](
+      refresh_catalog, [weak, cb = std::move(on_complete)](
                            pike::Result<ProviderReloadResult> res) mutable {
         if (!res.has_value()) {
           if (cb) {
@@ -609,9 +608,9 @@ pike::AsyncOp SessionChannel::ReloadProviders(
           }
           return;
         }
-        if (*alive_ref) {
-          raw->OnProvidersReloaded(res->available_models,
-                                   res->provider_statuses);
+        if (Impl* self = weak.Get()) {
+          self->OnProvidersReloaded(res->available_models,
+                                    res->provider_statuses);
         }
         if (cb) {
           cb(std::move(*res));

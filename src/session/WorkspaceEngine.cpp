@@ -7,6 +7,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/WorkspaceSnapshotter.hpp"
 
@@ -413,7 +414,7 @@ struct WorkspaceEngine::Impl {
   std::vector<std::unique_ptr<ManagedSession>> sessions{};
   std::unordered_map<std::string, std::shared_ptr<SubagentTrack>> subagents{};
   std::vector<ManagedWorktree> managed_worktrees{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
        pike::OffloadPool& pool_ref, Config cfg, SqliteSessionStore store_in,
@@ -427,7 +428,7 @@ struct WorkspaceEngine::Impl {
         state_dir(std::move(resolved_state_dir)) {}
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     for (auto& [_, track] : subagents) {
       track->cancel_src.Cancel();
       track->driver_op.Cancel();
@@ -548,33 +549,36 @@ struct WorkspaceEngine::Impl {
 
   void WireSubagentHandlers(ManagedSession& entry) {
     ManagedSession* session_ptr = &entry;
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
 
     entry.pipeline->SetSubagentHandlers(
-        [this, is_alive, session_ptr](
+        [weak, session_ptr](
             const pike::tools::SubagentDelegateRequest& req,
             pike::tools::ToolPipeline::SubagentDelegateCallback on_done)
             -> pike::AsyncOp {
-          if (!*is_alive) {
+          Impl* self = weak.Get();
+          if (self == nullptr) {
             if (on_done) {
               on_done(Fail(ErrorCode::kCancelled, "engine shutting down"));
             }
             return {};
           }
-          return StartSubagentDelegation(*session_ptr, req, std::move(on_done));
+          return self->StartSubagentDelegation(*session_ptr, req,
+                                               std::move(on_done));
         },
-        [this, is_alive, session_ptr](
+        [weak, session_ptr](
             const std::vector<std::string>& agent_ids,
             pike::tools::ToolPipeline::SubagentWaitCallback on_done)
             -> pike::AsyncOp {
-          if (!*is_alive) {
+          Impl* self = weak.Get();
+          if (self == nullptr) {
             if (on_done) {
               on_done(Fail(ErrorCode::kCancelled, "engine shutting down"));
             }
             return {};
           }
-          return StartWaitSubagents(*session_ptr, agent_ids,
-                                    std::move(on_done));
+          return self->StartWaitSubagents(*session_ptr, agent_ids,
+                                          std::move(on_done));
         });
   }
 
@@ -718,14 +722,14 @@ struct WorkspaceEngine::Impl {
         std::make_shared<pike::tools::ToolPipeline::SubagentDelegateCallback>(
             std::move(on_done));
     const pike::OpId outer_op = loop.CreateOp();
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
 
     if (req.mode == pike::tools::SubagentRunMode::kWait) {
       track->waiters.push_back(
-          [this, is_alive, call_done,
+          [weak, call_done,
            outer_op](pike::Result<pike::tools::SubagentRunResult> res) {
-            if (*is_alive) {
-              loop.Complete(outer_op);
+            if (Impl* self = weak.Get()) {
+              self->loop.Complete(outer_op);
             }
             if (auto cb = std::move(*call_done)) {
               cb(std::move(res));
@@ -749,10 +753,10 @@ struct WorkspaceEngine::Impl {
     return pike::AsyncOp{
         .op = outer_op,
         .cancel =
-            [this, is_alive, track]() {
+            [weak, track]() {
               track->cancel_src.Cancel();
-              if (*is_alive) {
-                if (ManagedSession* child = FindManaged(track->agent_id);
+              if (Impl* self = weak.Get()) {
+                if (ManagedSession* child = self->FindManaged(track->agent_id);
                     child != nullptr && child->coordinator != nullptr) {
                   (void)child->coordinator->Submit(
                       SessionCommand{InterruptRun{}});
@@ -798,11 +802,11 @@ struct WorkspaceEngine::Impl {
 
   pike::Task<std::optional<ProvisionedWorktree>> ProvisionWorkerWorktree(
       std::string parent_ws, std::string agent_id, pike::CancelToken token) {
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
     const GitExecResult check_head = co_await RunGit(
         git_procs, {"git", "-C", parent_ws, "rev-parse", "--verify", "HEAD"},
         parent_ws, token);
-    if (!*is_alive || token.IsCancelled()) {
+    if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (!check_head.ok) {
@@ -823,7 +827,7 @@ struct WorkspaceEngine::Impl {
       pike::WorkspaceSnapshotter parent_snap{loop, git_procs, parent_ws,
                                              snapshots_dir, &offload_pool};
       auto cap = co_await parent_snap.CaptureTree(token);
-      if (!*is_alive || token.IsCancelled()) {
+      if (!weak.Alive() || token.IsCancelled()) {
         co_return std::nullopt;
       }
       if (cap.has_value() && cap->has_value() && !(*cap)->empty()) {
@@ -838,7 +842,7 @@ struct WorkspaceEngine::Impl {
                         {"git", "-C", parent_ws, "worktree", "add", "--detach",
                          candidate, "HEAD"},
                         parent_ws, token);
-    if (!*is_alive || token.IsCancelled()) {
+    if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (!add_wt.ok) {
@@ -851,7 +855,7 @@ struct WorkspaceEngine::Impl {
                                             snapshots_dir, &offload_pool};
       const Status restored =
           co_await child_snap.RestoreTree(base_tree_sha, token);
-      if (!*is_alive || token.IsCancelled()) {
+      if (!weak.Alive() || token.IsCancelled()) {
         (void)co_await RunGit(git_procs,
                               {"git", "-C", parent_ws, "worktree", "remove",
                                "--force", normalized},
@@ -959,14 +963,14 @@ struct WorkspaceEngine::Impl {
   pike::Task<std::optional<WorktreeGitSummary>> CollectWorktreeGitSummary(
       std::string worktree_path, std::string base_tree_sha,
       std::string base_head_sha, pike::CancelToken token) {
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
     WorktreeGitSummary out;
 
     const GitExecResult head_res = co_await RunGit(
         git_procs,
         {"git", "-C", worktree_path, "rev-parse", "--verify", "HEAD"},
         worktree_path, token);
-    if (!*is_alive || token.IsCancelled()) {
+    if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
     const std::string cur_head =
@@ -979,7 +983,7 @@ struct WorkspaceEngine::Impl {
                                          SnapshotsDirForWorktrees(),
                                          &offload_pool};
       auto cur_tree = co_await wt_snap.CaptureTree(token);
-      if (!*is_alive || token.IsCancelled()) {
+      if (!weak.Alive() || token.IsCancelled()) {
         co_return std::nullopt;
       }
       if (cur_tree.has_value() && cur_tree->has_value() &&
@@ -995,7 +999,7 @@ struct WorkspaceEngine::Impl {
                             {"git", "-C", worktree_path, "diff",
                              "--name-status", base_tree_sha, now_sha},
                             worktree_path, token);
-        if (!*is_alive || token.IsCancelled()) {
+        if (!weak.Alive() || token.IsCancelled()) {
           co_return std::nullopt;
         }
         if (st_res.ok) {
@@ -1006,7 +1010,7 @@ struct WorkspaceEngine::Impl {
                             {"git", "-C", worktree_path, "diff", "--stat",
                              base_tree_sha, now_sha},
                             worktree_path, token);
-        if (!*is_alive || token.IsCancelled()) {
+        if (!weak.Alive() || token.IsCancelled()) {
           co_return std::nullopt;
         }
         if (diff_res.ok) {
@@ -1019,7 +1023,7 @@ struct WorkspaceEngine::Impl {
     const GitExecResult st_res = co_await RunGit(
         git_procs, {"git", "-C", worktree_path, "status", "--short"},
         worktree_path, token);
-    if (!*is_alive || token.IsCancelled()) {
+    if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (st_res.ok) {
@@ -1028,7 +1032,7 @@ struct WorkspaceEngine::Impl {
     const GitExecResult diff_res = co_await RunGit(
         git_procs, {"git", "-C", worktree_path, "diff", "--stat", "HEAD"},
         worktree_path, token);
-    if (!*is_alive || token.IsCancelled()) {
+    if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (diff_res.ok) {
@@ -1079,22 +1083,21 @@ struct WorkspaceEngine::Impl {
   }
 
   struct DelegatedApprovalRelay {
-    Impl* engine{nullptr};
-    std::shared_ptr<bool> engine_alive{};
+    pike::WeakHandle<Impl> engine{};
     std::string parent_sid{};
     std::string child_sid{};
     std::string summary_prefix{};
     std::unordered_map<std::string, std::string> parent_id_by_child_id{};
 
     void CancelAllOnParent() {
-      if (engine == nullptr || !engine_alive || !*engine_alive ||
-          parent_id_by_child_id.empty()) {
+      Impl* eng = engine.Get();
+      if (eng == nullptr || parent_id_by_child_id.empty()) {
         parent_id_by_child_id.clear();
         return;
       }
       auto pending = std::move(parent_id_by_child_id);
       parent_id_by_child_id.clear();
-      if (ManagedSession* parent = engine->FindManaged(parent_sid);
+      if (ManagedSession* parent = eng->FindManaged(parent_sid);
           parent != nullptr && parent->coordinator != nullptr) {
         for (const auto& [_, parent_appr_id] : pending) {
           parent->coordinator->CancelDelegatedApproval(parent_appr_id);
@@ -1109,8 +1112,7 @@ struct WorkspaceEngine::Impl {
       std::shared_ptr<DelegatedApprovalRelay>& out_relay) {
     auto relay =
         std::make_shared<DelegatedApprovalRelay>(DelegatedApprovalRelay{
-            .engine = this,
-            .engine_alive = alive,
+            .engine = lifetime.Weak(),
             .parent_sid = caller_sid,
             .child_sid = child_sid,
             .summary_prefix =
@@ -1120,8 +1122,8 @@ struct WorkspaceEngine::Impl {
 
     return child_coord.Subscribe(
         kLiveOnlySubscription, [relay](const ReadModelEvent& ev) {
-          if (!relay->engine_alive || !*relay->engine_alive ||
-              relay->engine == nullptr) {
+          Impl* eng = relay->engine.Get();
+          if (eng == nullptr) {
             return;
           }
           const auto* patch = std::get_if<ReadModelPatch>(&ev);
@@ -1131,16 +1133,16 @@ struct WorkspaceEngine::Impl {
           if (const auto* req_patch =
                   std::get_if<ApprovalRequested>(&patch->payload)) {
             const std::string child_appr_id = req_patch->approval.approval_id;
-            ManagedSession* parent =
-                relay->engine->FindManaged(relay->parent_sid);
+            ManagedSession* parent = eng->FindManaged(relay->parent_sid);
             if (parent == nullptr || parent->coordinator == nullptr) {
-              (void)relay->engine->loop.ScheduleTimerAfter(
+              (void)eng->loop.ScheduleTimerAfter(
                   pike::EventLoop::Milliseconds{0}, [relay, child_appr_id]() {
-                    if (!relay->engine_alive || !*relay->engine_alive) {
+                    Impl* cur = relay->engine.Get();
+                    if (cur == nullptr) {
                       return;
                     }
                     if (ManagedSession* child =
-                            relay->engine->FindManaged(relay->child_sid);
+                            cur->FindManaged(relay->child_sid);
                         child != nullptr && child->coordinator != nullptr) {
                       (void)child->coordinator->Submit(
                           SessionCommand{ResolveApproval{
@@ -1161,14 +1163,14 @@ struct WorkspaceEngine::Impl {
                     std::move(forwarded),
                     [relay, child_appr_id](pike::Result<ApprovalDecision> dec) {
                       relay->parent_id_by_child_id.erase(child_appr_id);
-                      if (!relay->engine_alive || !*relay->engine_alive ||
-                          relay->engine == nullptr) {
+                      Impl* cur = relay->engine.Get();
+                      if (cur == nullptr) {
                         return;
                       }
                       const ApprovalDecision effective =
                           dec.has_value() ? *dec : ApprovalDecision::kReject;
                       if (ManagedSession* child =
-                              relay->engine->FindManaged(relay->child_sid);
+                              cur->FindManaged(relay->child_sid);
                           child != nullptr && child->coordinator != nullptr) {
                         (void)child->coordinator->Submit(
                             SessionCommand{ResolveApproval{
@@ -1187,8 +1189,7 @@ struct WorkspaceEngine::Impl {
             }
             const std::string parent_appr_id = std::move(it->second);
             relay->parent_id_by_child_id.erase(it);
-            if (ManagedSession* parent =
-                    relay->engine->FindManaged(relay->parent_sid);
+            if (ManagedSession* parent = eng->FindManaged(relay->parent_sid);
                 parent != nullptr && parent->coordinator != nullptr) {
               parent->coordinator->CancelDelegatedApproval(parent_appr_id);
             }
@@ -1326,7 +1327,7 @@ struct WorkspaceEngine::Impl {
       std::shared_ptr<pike::tools::ToolPipeline::SubagentDelegateCallback>
           async_start_cb,
       pike::OpId outer_op) {
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
     pike::CancelToken token = track->cancel_src.Token();
     const std::string role_name{pike::tools::SubagentRoleName(req.role)};
 
@@ -1335,7 +1336,7 @@ struct WorkspaceEngine::Impl {
     if (req.role == pike::tools::SubagentRole::kWorker && !parent_ws.empty()) {
       const auto provisioned =
           co_await ProvisionWorkerWorktree(parent_ws, track->agent_id, token);
-      if (!*is_alive) {
+      if (!weak.Alive()) {
         co_return;
       }
       if (!provisioned.has_value()) {
@@ -1371,7 +1372,7 @@ struct WorkspaceEngine::Impl {
     if (!created.has_value()) {
       if (!worktree_path.empty()) {
         (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
-        if (!*is_alive) {
+        if (!weak.Alive()) {
           co_return;
         }
         track->worktree_path.clear();
@@ -1433,7 +1434,7 @@ struct WorkspaceEngine::Impl {
       (void)CloseManagedSession(track->agent_id);
       if (!worktree_path.empty()) {
         (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
-        if (!*is_alive) {
+        if (!weak.Alive()) {
           co_return;
         }
         track->worktree_path.clear();
@@ -1458,7 +1459,7 @@ struct WorkspaceEngine::Impl {
 
     const RunFinished fin =
         co_await RunCompletionAwaiter{loop, *child->coordinator, token};
-    if (!*is_alive) {
+    if (!weak.Alive()) {
       co_return;
     }
 
@@ -1483,7 +1484,7 @@ struct WorkspaceEngine::Impl {
       git_info = *collected;
       if (git_info.clean) {
         (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
-        if (!*is_alive) {
+        if (!weak.Alive()) {
           co_return;
         }
         worktree_path.clear();
@@ -1543,8 +1544,8 @@ struct WorkspaceEngine::Impl {
     return out;
   }
 
-  void HandleWaitJoinSlotResult(
-      const std::shared_ptr<bool>& is_alive,
+  static void HandleWaitJoinSlotResult(
+      const pike::WeakHandle<Impl>& owner,
       const std::shared_ptr<WaitJoinState>& join, std::size_t index,
       pike::Result<pike::tools::SubagentRunResult> res) {
     if (join->completed) {
@@ -1552,8 +1553,8 @@ struct WorkspaceEngine::Impl {
     }
     if (!res.has_value()) {
       join->completed = true;
-      if (*is_alive) {
-        loop.Complete(join->op);
+      if (Impl* self = owner.Get()) {
+        self->loop.Complete(join->op);
       }
       if (auto cb = std::move(join->callback)) {
         cb(std::unexpected(res.error()));
@@ -1567,16 +1568,16 @@ struct WorkspaceEngine::Impl {
     }
     join->completed = true;
     auto out = CollectWaitJoinResults(join->results);
-    if (*is_alive) {
-      loop.Complete(join->op);
+    if (Impl* self = owner.Get()) {
+      self->loop.Complete(join->op);
     }
     if (auto cb = std::move(join->callback)) {
       cb(std::move(out));
     }
   }
 
-  void CancelWaitJoin(
-      const std::shared_ptr<bool>& is_alive,
+  static void CancelWaitJoin(
+      const pike::WeakHandle<Impl>& owner,
       const std::shared_ptr<WaitJoinState>& join,
       const std::vector<std::shared_ptr<SubagentTrack>>& targets) {
     if (join->completed) {
@@ -1588,15 +1589,15 @@ struct WorkspaceEngine::Impl {
         continue;
       }
       t->cancel_src.Cancel();
-      if (*is_alive) {
-        if (ManagedSession* child = FindManaged(t->agent_id);
+      if (Impl* self = owner.Get()) {
+        if (ManagedSession* child = self->FindManaged(t->agent_id);
             child != nullptr && child->coordinator != nullptr) {
           (void)child->coordinator->Submit(SessionCommand{InterruptRun{}});
         }
       }
     }
-    if (*is_alive) {
-      loop.Complete(join->op);
+    if (Impl* self = owner.Get()) {
+      self->loop.Complete(join->op);
     }
     if (auto cb = std::move(join->callback)) {
       cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
@@ -1642,28 +1643,27 @@ struct WorkspaceEngine::Impl {
 
     const pike::OpId wait_op = loop.CreateOp();
     join->op = wait_op;
-    const std::shared_ptr<bool> is_alive = alive;
+    const auto weak = lifetime.Weak();
 
     for (std::size_t i = 0; i < targets.size(); ++i) {
       if (targets[i]->finished) {
         continue;
       }
       targets[i]->waiters.push_back(
-          [this, is_alive, join,
-           i](pike::Result<pike::tools::SubagentRunResult> res) {
-            HandleWaitJoinSlotResult(is_alive, join, i, std::move(res));
+          [weak, join, i](pike::Result<pike::tools::SubagentRunResult> res) {
+            HandleWaitJoinSlotResult(weak, join, i, std::move(res));
           });
     }
 
     return pike::AsyncOp{
         .op = wait_op,
-        .cancel = [this, is_alive, join,
-                   targets]() { CancelWaitJoin(is_alive, join, targets); },
+        .cancel = [weak, join,
+                   targets]() { CancelWaitJoin(weak, join, targets); },
     };
   }
 };
 
-WorkspaceEngine::WorkspaceEngine(std::unique_ptr<Impl> impl)
+WorkspaceEngine::WorkspaceEngine(PassKey, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
 WorkspaceEngine::~WorkspaceEngine() = default;
@@ -1698,7 +1698,7 @@ Result<std::unique_ptr<WorkspaceEngine>> WorkspaceEngine::Create(
   auto impl = std::make_unique<Impl>(
       loop, adapter, offload_pool, std::move(config), std::move(*created_store),
       std::move(resolved_state));
-  return std::unique_ptr<WorkspaceEngine>{new WorkspaceEngine(std::move(impl))};
+  return std::make_unique<WorkspaceEngine>(PassKey{}, std::move(impl));
 }
 
 Result<SessionCoordinator*> WorkspaceEngine::OpenSession(

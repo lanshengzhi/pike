@@ -6,6 +6,7 @@
 #include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -69,16 +70,16 @@ std::vector<std::string> RenderContentImages(
 }  // namespace
 
 std::string FormatCompactCount(std::int64_t value) {
-  char buf[32];
+  std::array<char, 32> buf{};
   if (value >= 1'000'000) {
-    std::snprintf(buf, sizeof(buf), "%.1fM",
+    std::snprintf(buf.data(), buf.size(), "%.1fM",
                   static_cast<double>(value) / 1'000'000.0);
-    return buf;
+    return buf.data();
   }
   if (value >= 1'000) {
-    std::snprintf(buf, sizeof(buf), "%.1fk",
+    std::snprintf(buf.data(), buf.size(), "%.1fk",
                   static_cast<double>(value) / 1'000.0);
-    return buf;
+    return buf.data();
   }
   return std::to_string(value);
 }

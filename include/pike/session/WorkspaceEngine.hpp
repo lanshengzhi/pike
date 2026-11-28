@@ -177,7 +177,14 @@ class WorkspaceEngine {
 
  private:
   struct Impl;
-  explicit WorkspaceEngine(std::unique_ptr<Impl> impl);
+  struct PassKey {
+    explicit PassKey() = default;
+  };
+
+ public:
+  WorkspaceEngine(PassKey, std::unique_ptr<Impl> impl);
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

@@ -1,6 +1,7 @@
 #include "McpHttpClient.hpp"
 
 #include "McpPeer.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -56,7 +57,7 @@ struct McpHttpClient::Impl {
         transport(transport_ref),
         presenter(std::move(authorization_presenter)) {}
 
-  ~Impl() { *alive = false; }
+  ~Impl() { lifetime.Invalidate(); }
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -65,8 +66,7 @@ struct McpHttpClient::Impl {
   // ---- transport seam (what the peer cannot know) ----
 
   struct AuthPostState : std::enable_shared_from_this<AuthPostState> {
-    Impl* impl{nullptr};
-    std::shared_ptr<bool> alive{};
+    pike::WeakHandle<Impl> owner{};
     // Spans every auth/post attempt; completed after on_complete runs.
     pike::EventLoop* loop{nullptr};
     pike::OpId outer_op{0};
@@ -93,14 +93,15 @@ struct McpHttpClient::Impl {
     }
 
     void RunAttempt() {
-      if (!*alive || done) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
         return;
       }
       auto self = shared_from_this();
       if (impl->oauth_session != nullptr) {
         active = impl->oauth_session->StartPrepareBearerHeader(
             [self](McpResult<std::string> header) {
-              if (!*self->alive || self->done) {
+              if (!self->owner.Alive() || self->done) {
                 return;
               }
               if (!header.has_value()) {
@@ -115,6 +116,10 @@ struct McpHttpClient::Impl {
     }
 
     void HandleUnauthorized() {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
+        return;
+      }
       if (impl->oauth_session == nullptr) {
         Finish(std::unexpected(
             impl->peer.Error(McpErrorKind::kAuthRequired,
@@ -131,7 +136,7 @@ struct McpHttpClient::Impl {
       auto self = shared_from_this();
       active = impl->oauth_session->StartRecoverFromUnauthorized(
           [self](McpResult<void> recovered) {
-            if (!*self->alive || self->done) {
+            if (!self->owner.Alive() || self->done) {
               return;
             }
             if (!recovered.has_value()) {
@@ -143,19 +148,21 @@ struct McpHttpClient::Impl {
     }
 
     void SendPost(std::string_view authorization_header) {
-      if (!*alive || done) {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
         return;
       }
       auto self = shared_from_this();
       active = impl->StartPost(
           body, timeout, with_session, with_protocol_version,
           authorization_header, [self](Result<pike::HttpResponse> response) {
-            if (!*self->alive || self->done) {
+            Impl* cur = self->owner.Get();
+            if (cur == nullptr || self->done) {
               return;
             }
             if (!response.has_value()) {
-              self->Finish(std::unexpected(
-                  self->impl->MapTransportError(response.error())));
+              self->Finish(
+                  std::unexpected(cur->MapTransportError(response.error())));
               return;
             }
             if (response->http_status == 401 || response->http_status == 403) {
@@ -171,8 +178,7 @@ struct McpHttpClient::Impl {
       std::string body, std::chrono::milliseconds timeout, bool with_session,
       bool with_protocol_version, PostCallback on_complete) {
     auto state = std::make_shared<AuthPostState>();
-    state->impl = this;
-    state->alive = alive;
+    state->owner = lifetime.Weak();
     state->body = std::move(body);
     state->timeout = timeout;
     state->with_session = with_session;
@@ -186,7 +192,8 @@ struct McpHttpClient::Impl {
         .op = state->outer_op,
         .cancel =
             [state]() {
-              if (!*state->alive || state->done) {
+              Impl* impl = state->owner.Get();
+              if (impl == nullptr || state->done) {
                 return;
               }
               auto cancel = std::move(state->active.cancel);
@@ -194,7 +201,7 @@ struct McpHttpClient::Impl {
               if (cancel) {
                 cancel();
               }
-              state->Finish(std::unexpected(state->impl->peer.Error(
+              state->Finish(std::unexpected(impl->peer.Error(
                   McpErrorKind::kCancelled, "Operation aborted")));
             },
     };
@@ -207,8 +214,7 @@ struct McpHttpClient::Impl {
                                             std::chrono::milliseconds timeout,
                                             McpExchangeCallback on_complete) {
     struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
-      Impl* impl{nullptr};
-      std::shared_ptr<bool> alive{};
+      pike::WeakHandle<Impl> owner{};
       std::int64_t id{0};
       bool is_initialize{false};
       std::string method{};
@@ -237,32 +243,32 @@ struct McpHttpClient::Impl {
       }
 
       void RunAttempt() {
-        if (!*alive || done) {
+        Impl* impl = owner.Get();
+        if (impl == nullptr || done) {
           return;
         }
         auto self = shared_from_this();
         active = impl->StartPostWithAuthRetry(
             frame, timeout, !is_initialize, impl->initialized,
             [self](McpResult<pike::HttpResponse> response) {
-              if (!*self->alive || self->done) {
+              Impl* cur = self->owner.Get();
+              if (cur == nullptr || self->done) {
                 return;
               }
               if (!response.has_value()) {
                 self->Finish(std::unexpected(std::move(response.error())));
                 return;
               }
-              if (response->http_status == 404 &&
-                  !self->impl->session_id.empty() && !self->is_initialize &&
-                  !self->session_retried) {
+              if (response->http_status == 404 && !cur->session_id.empty() &&
+                  !self->is_initialize && !self->session_retried) {
                 self->session_retried = true;
-                self->impl->session_id.clear();
-                self->impl->initialized = false;
-                self->active = self->impl->peer.StartInitializeHandshake(
-                    self->impl->loop, self->impl->MakeExchange(),
-                    self->impl->MakeNotify(),
-                    self->impl->config.initialize_timeout,
+                cur->session_id.clear();
+                cur->initialized = false;
+                self->active = cur->peer.StartInitializeHandshake(
+                    cur->loop, cur->MakeExchange(), cur->MakeNotify(),
+                    cur->config.initialize_timeout,
                     [self](McpResult<void> reinitialized) {
-                      if (!*self->alive || self->done) {
+                      if (!self->owner.Alive() || self->done) {
                         return;
                       }
                       if (!reinitialized.has_value()) {
@@ -275,15 +281,15 @@ struct McpHttpClient::Impl {
                 return;
               }
               auto decoded =
-                  self->impl->DecodeReply(*response, self->id, self->method);
+                  cur->DecodeReply(*response, self->id, self->method);
               if (!decoded.has_value()) {
                 self->Finish(std::unexpected(std::move(decoded.error())));
                 return;
               }
               if (self->is_initialize) {
-                self->impl->session_id =
+                cur->session_id =
                     HeaderValue(response->headers, kSessionHeader);
-                self->impl->initialized = true;
+                cur->initialized = true;
               }
               self->Finish(std::move(*decoded));
             });
@@ -291,8 +297,7 @@ struct McpHttpClient::Impl {
     };
 
     auto state = std::make_shared<ExchangeState>();
-    state->impl = this;
-    state->alive = alive;
+    state->owner = lifetime.Weak();
     state->id = id;
     state->is_initialize = kind == McpRequestKind::kInitialize;
     state->method = std::string{method};
@@ -307,7 +312,8 @@ struct McpHttpClient::Impl {
         .op = state->outer_op,
         .cancel =
             [state]() {
-              if (!*state->alive || state->done) {
+              Impl* impl = state->owner.Get();
+              if (impl == nullptr || state->done) {
                 return;
               }
               auto cancel = std::move(state->active.cancel);
@@ -315,7 +321,7 @@ struct McpHttpClient::Impl {
               if (cancel) {
                 cancel();
               }
-              state->Finish(std::unexpected(state->impl->peer.Error(
+              state->Finish(std::unexpected(impl->peer.Error(
                   McpErrorKind::kCancelled, "Operation aborted")));
             },
     };
@@ -464,13 +470,13 @@ struct McpHttpClient::Impl {
       return {};
     }
     const pike::OpId op = *started;
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto weak = lifetime.Weak();
     return pike::AsyncOp{
         .op = op,
         .cancel =
-            [this, alive_ref, op]() {
-              if (*alive_ref) {
-                (void)transport.Cancel(op);
+            [weak, op]() {
+              if (Impl* self = weak.Get()) {
+                (void)self->transport.Cancel(op);
               }
             },
     };
@@ -677,8 +683,7 @@ struct McpHttpClient::Impl {
   }
 
   struct StartState : std::enable_shared_from_this<StartState> {
-    Impl* impl{nullptr};
-    std::shared_ptr<bool> alive{};
+    pike::WeakHandle<Impl> owner{};
     pike::OpId op{0};
     StartCallback on_complete{};
     pike::AsyncOp active{};
@@ -690,7 +695,10 @@ struct McpHttpClient::Impl {
       }
       done = true;
       active = {};
-      pike::EventLoop* loop_ptr = *alive ? &impl->loop : nullptr;
+      pike::EventLoop* loop_ptr = nullptr;
+      if (Impl* impl = owner.Get()) {
+        loop_ptr = &impl->loop;
+      }
       StartCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
@@ -701,30 +709,35 @@ struct McpHttpClient::Impl {
     }
 
     void RunHandshake() {
+      Impl* impl = owner.Get();
+      if (impl == nullptr || done) {
+        return;
+      }
       auto self = shared_from_this();
       active = impl->peer.StartInitializeHandshake(
           impl->loop, impl->MakeExchange(), impl->MakeNotify(),
           impl->config.initialize_timeout, [self](McpResult<void> handshake) {
-            if (!*self->alive || self->done) {
+            Impl* cur = self->owner.Get();
+            if (cur == nullptr || self->done) {
               return;
             }
             if (!handshake.has_value()) {
               McpProtocolError error = std::move(handshake.error());
-              self->impl->FailClient(error);
+              cur->FailClient(error);
               self->Finish(std::unexpected(std::move(error)));
               return;
             }
-            self->impl->peer.MarkRunning();
-            self->active = self->impl->peer.StartDiscoverTools(
-                self->impl->loop, self->impl->MakeExchange(),
-                self->impl->config.request_timeout,
+            cur->peer.MarkRunning();
+            self->active = cur->peer.StartDiscoverTools(
+                cur->loop, cur->MakeExchange(), cur->config.request_timeout,
                 [self](McpResult<void> discovered) {
-                  if (!*self->alive || self->done) {
+                  Impl* now = self->owner.Get();
+                  if (now == nullptr || self->done) {
                     return;
                   }
                   if (!discovered.has_value()) {
                     McpProtocolError error = std::move(discovered.error());
-                    self->impl->FailClient(error);
+                    now->FailClient(error);
                     self->Finish(std::unexpected(std::move(error)));
                     return;
                   }
@@ -790,8 +803,7 @@ struct McpHttpClient::Impl {
     initialized = false;
 
     auto state = std::make_shared<StartState>();
-    state->impl = this;
-    state->alive = alive;
+    state->owner = lifetime.Weak();
     state->op = op;
     state->on_complete = std::move(on_complete);
 
@@ -799,14 +811,15 @@ struct McpHttpClient::Impl {
       state->active = McpOAuthSession::StartOpen(
           loop, config.name, config.url, *config.oauth,
           [state](McpResult<std::unique_ptr<McpOAuthSession>> opened) {
-            if (!*state->alive || state->done) {
+            Impl* impl = state->owner.Get();
+            if (impl == nullptr || state->done) {
               return;
             }
             if (!opened.has_value()) {
               state->Finish(std::unexpected(std::move(opened.error())));
               return;
             }
-            state->impl->oauth_session = std::move(*opened);
+            impl->oauth_session = std::move(*opened);
             state->RunHandshake();
           },
           config.credential_store_path, presenter);
@@ -818,7 +831,8 @@ struct McpHttpClient::Impl {
         .op = op,
         .cancel =
             [state]() {
-              if (!*state->alive || state->done) {
+              Impl* impl = state->owner.Get();
+              if (impl == nullptr || state->done) {
                 return;
               }
               auto cancel = std::move(state->active.cancel);
@@ -826,9 +840,9 @@ struct McpHttpClient::Impl {
               if (cancel) {
                 cancel();
               }
-              McpProtocolError err = state->impl->peer.Error(
-                  McpErrorKind::kCancelled, "Operation aborted");
-              state->impl->FailClient(err);
+              McpProtocolError err = impl->peer.Error(McpErrorKind::kCancelled,
+                                                      "Operation aborted");
+              impl->FailClient(err);
               state->Finish(std::unexpected(std::move(err)));
             },
     };
@@ -851,7 +865,7 @@ struct McpHttpClient::Impl {
   std::unique_ptr<McpOAuthSession> oauth_session{};
   std::string session_id{};
   bool initialized{false};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 };
 
 McpHttpClient::McpHttpClient(

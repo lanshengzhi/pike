@@ -7,6 +7,7 @@
 #include "pike/session/PolicyGate.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/CancelToken.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/support/WorkspaceSnapshotter.hpp"
@@ -67,9 +68,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
         const SessionOpenSpec& spec);
   };
 
-  struct ObserverGate {
-    Impl* owner;
-  };
   struct QueuedApprovalWait {
     PendingApproval approval{};
     bool record_local_policy_decision{true};
@@ -139,7 +137,9 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   const SessionCoordinator::Config& Config() const noexcept override {
     return config;
   }
-  std::shared_ptr<bool> AliveToken() const noexcept override { return alive; }
+  pike::WeakHandle<PromptRunHost> WeakHost() const noexcept override {
+    return host_lifetime.Weak();
+  }
   bool IsInterruptRequested() const noexcept override {
     return broker.State().interrupt_requested;
   }
@@ -272,8 +272,9 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   pike::ProcDriver snapshot_procs;
   std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
-  std::shared_ptr<ObserverGate> gate{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
+  pike::LifetimeOwner<PromptRunHost> host_lifetime{this};
+  pike::LifetimeOwner<SessionCoordinator> coordinator_lifetime{nullptr};
   SessionCoordinator::Config config;
   // Host-provided sandbox writable_paths before any settings are merged; each
   // settings application resets to this base so revoked project paths (for
@@ -310,7 +311,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
-  SessionCoordinator* this_owner{nullptr};
 };
 
 }  // namespace pike::session

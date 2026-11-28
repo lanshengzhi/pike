@@ -1,8 +1,10 @@
 #pragma once
 
 #include "pike/config/Frontmatter.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -27,29 +29,15 @@ inline std::string_view TrimAscii(std::string_view text) {
 inline std::optional<std::string> ReadTextFile(const std::string& path,
                                                std::string& error_out,
                                                bool strip_bom = false) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    error_out = std::strerror(errno);
-    return std::nullopt;
-  }
-  std::string content;
-  char buffer[4096];
-  while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, n);
-    if (n < sizeof(buffer)) {
-      break;
-    }
-  }
-  const bool err = std::ferror(file) != 0;
-  std::fclose(file);
-  if (err) {
-    error_out = "failed to read file";
+  auto content = pike::ReadFileToString(path);
+  if (!content.has_value()) {
+    error_out = content.error().message;
     return std::nullopt;
   }
   if (strip_bom) {
-    return StripUtf8Bom(content);
+    return StripUtf8Bom(*content);
   }
-  return content;
+  return std::move(*content);
 }
 
 inline std::vector<std::filesystem::directory_entry> ReadSortedDirEntries(

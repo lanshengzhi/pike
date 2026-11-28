@@ -8,6 +8,7 @@
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
+#include "pike/support/FileLock.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1206,4 +1207,22 @@ TEST_CASE(
   }
   CHECK(has_user_prompt);
   CHECK(has_proj_prompt);
+}
+
+TEST_CASE("Config ProjectTrust: lock contention preserves kIoError") {
+  TempDir tmp;
+  const std::string config_dir = tmp.Path() + "/config";
+  std::error_code ec;
+  std::filesystem::create_directories(config_dir, ec);
+  REQUIRE(!ec);
+
+  auto held = pike::AdvisoryFileLock::Acquire(config_dir + "/trust.json.lock",
+                                              {.exclusive = true});
+  REQUIRE(held.has_value());
+
+  pike::config::ProjectTrustStore store{config_dir};
+  const auto res =
+      store.Set(tmp.Path() + "/repo", pike::config::TrustDecision::kTrusted);
+  REQUIRE(!res.has_value());
+  CHECK(res.error().code == pike::ErrorCode::kIoError);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -73,7 +74,7 @@ class McpStdioRecorder {
  private:
   void CaptureIoError(const char* operation, int err);
 
-  std::FILE* file_{nullptr};
+  pike::UniqueFile file_{};
   std::string path_{};
   std::chrono::steady_clock::time_point start_{};
   std::optional<pike::Error> error_{};

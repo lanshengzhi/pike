@@ -202,10 +202,15 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
 
 TuiController::~TuiController() {
   OnLiveStateStop();
-  *alive_ = false;
+  lifetime_.Invalidate();
   CancelPendingSessionDeletes();
   CancelPendingProviderOps();
   CancelFlashTimer();
+  if (esc_timer_id_ != 0) {
+    (void)channel_.Loop().CancelTimer(esc_timer_id_);
+    esc_timer_id_ = 0;
+  }
+  esc_timer_pending_ = false;
   StopTerminalProgressKeepalive();
   active_model_refresh_op_.Cancel();
 }
@@ -246,7 +251,7 @@ void TuiController::RefreshStartupHeader() {
 }
 
 void TuiController::Start() {
-  *alive_ = true;
+  lifetime_.Reset(this);
   StopTerminalProgressKeepalive();
   resting_program_status_ = ProgramStatus{.state = ProgramStatusState::kIdle};
   last_program_status_report_.reset();
@@ -254,6 +259,8 @@ void TuiController::Start() {
   oauth_blocked_message_.reset();
   last_ctrl_c_at_.reset();
   last_escape_at_.reset();
+  esc_timer_pending_ = false;
+  esc_timer_id_ = 0;
 
   status_message_.clear();
   ClearPendingImages();
@@ -317,11 +324,16 @@ void TuiController::Start() {
 }
 
 void TuiController::Stop() {
-  *alive_ = false;
+  lifetime_.Invalidate();
   OnLiveStateStop();
   CancelPendingSessionDeletes();
   CancelPendingProviderOps();
   CancelFlashTimer();
+  if (esc_timer_id_ != 0) {
+    (void)channel_.Loop().CancelTimer(esc_timer_id_);
+    esc_timer_id_ = 0;
+  }
+  esc_timer_pending_ = false;
   StopTerminalProgressKeepalive();
   pending_model_refresh_after_reload_ = false;
   clipboard_read_in_flight_ = false;
@@ -851,19 +863,22 @@ void TuiController::HandleInputBytes(std::string_view bytes) {
   }
   if (input_parser_.HasPendingEscape() && !esc_timer_pending_) {
     esc_timer_pending_ = true;
-    (void)channel_.Loop().ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{caps_.escape_timeout_ms},
-        [this, alive = alive_]() {
-          if (!*alive) {
+    const auto weak = lifetime_.Weak();
+    esc_timer_id_ = channel_.Loop().ScheduleTimerAfter(
+        pike::EventLoop::Milliseconds{caps_.escape_timeout_ms}, [weak]() {
+          TuiController* self = weak.Get();
+          if (self == nullptr) {
             return;
           }
-          esc_timer_pending_ = false;
-          if (exit_requested_) {
+          self->esc_timer_pending_ = false;
+          self->esc_timer_id_ = 0;
+          if (self->exit_requested_) {
             return;
           }
-          for (const InputEvent& ev : input_parser_.FlushPendingEscape()) {
-            HandleInputEvent(ev);
-            if (exit_requested_ || !*alive) {
+          for (const InputEvent& ev :
+               self->input_parser_.FlushPendingEscape()) {
+            self->HandleInputEvent(ev);
+            if (!weak.Alive() || self->exit_requested_) {
               return;
             }
           }
@@ -1327,15 +1342,16 @@ void TuiController::StartClipboardPaste() {
 
   clipboard_read_in_flight_ = true;
   const std::uint64_t generation = clipboard_paste_generation_;
-  host_.ReadClipboardAsync(
-      [this, alive = alive_, generation](ClipboardReadResult result) {
-        if (!*alive || exit_requested_ ||
-            generation != clipboard_paste_generation_) {
-          return;
-        }
-        clipboard_read_in_flight_ = false;
-        HandleClipboardReadResult(std::move(result));
-      });
+  const auto weak = lifetime_.Weak();
+  host_.ReadClipboardAsync([weak, generation](ClipboardReadResult result) {
+    TuiController* self = weak.Get();
+    if (self == nullptr || self->exit_requested_ ||
+        generation != self->clipboard_paste_generation_) {
+      return;
+    }
+    self->clipboard_read_in_flight_ = false;
+    self->HandleClipboardReadResult(std::move(result));
+  });
   if (closed_completion && clipboard_read_in_flight_) {
     Render();
   }
@@ -1546,25 +1562,28 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
   StopTerminalProgressKeepalive();
   terminal_progress_timer_active_ = true;
   const std::uint64_t generation = terminal_progress_generation_;
+  const auto weak = lifetime_.Weak();
   terminal_progress_timer_id_ = channel_.Loop().ScheduleTimerAfter(
-      progress_keepalive_interval_, [this, alive = alive_, generation]() {
-        if (!*alive || generation != terminal_progress_generation_) {
+      progress_keepalive_interval_, [weak, generation]() {
+        TuiController* self = weak.Get();
+        if (self == nullptr ||
+            generation != self->terminal_progress_generation_) {
           return;
         }
-        terminal_progress_timer_active_ = false;
-        terminal_progress_timer_id_ = 0;
-        if (exit_requested_ ||
-            !EffectiveSettings().tui.terminal.show_terminal_progress ||
-            (base_.status != pike::session::SessionStatus::kRunning &&
-             base_.recovery.phase !=
+        self->terminal_progress_timer_active_ = false;
+        self->terminal_progress_timer_id_ = 0;
+        if (self->exit_requested_ ||
+            !self->EffectiveSettings().tui.terminal.show_terminal_progress ||
+            (self->base_.status != pike::session::SessionStatus::kRunning &&
+             self->base_.recovery.phase !=
                  pike::session::RecoveryPhase::kCompacting)) {
-          if (renderer_.terminal_progress_active()) {
-            renderer_.SetTerminalProgress(false);
+          if (self->renderer_.terminal_progress_active()) {
+            self->renderer_.SetTerminalProgress(false);
           }
           return;
         }
-        renderer_.SetTerminalProgress(true);
-        ScheduleTerminalProgressKeepalive();
+        self->renderer_.SetTerminalProgress(true);
+        self->ScheduleTerminalProgressKeepalive();
       });
 }
 
@@ -1910,15 +1929,18 @@ void TuiController::OnDeleteSession(const std::string& path,
 
   in_flight_delete_paths_.insert(path);
   const std::uint64_t expected_gen = session_delete_generation_;
+  const auto weak = lifetime_.Weak();
   auto spawned = session_trash_procs_.Spawn(
       std::move(argv), std::move(cfg),
       [](pike::ProcDriver::Stream, std::string_view) {},
-      [this, alive = alive_, expected_gen, path](
-          pike::OpId /*op*/, const pike::ProcDriver::Outcome& outcome) {
-        if (!*alive || expected_gen != session_delete_generation_) {
+      [weak, expected_gen, path](pike::OpId /*op*/,
+                                 const pike::ProcDriver::Outcome& outcome) {
+        TuiController* self = weak.Get();
+        if (self == nullptr ||
+            expected_gen != self->session_delete_generation_) {
           return;
         }
-        in_flight_delete_paths_.erase(path);
+        self->in_flight_delete_paths_.erase(path);
         if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
           return;
         }
@@ -1928,11 +1950,12 @@ void TuiController::OnDeleteSession(const std::string& path,
              outcome.exit_code == 0) ||
             (!std::filesystem::exists(std::filesystem::path{path}, ec) && !ec);
         if (removed_by_trash) {
-          status_message_ = "deleted session (moved to trash)";
-          RefreshSessionOverlayOrRender();
+          self->status_message_ = "deleted session (moved to trash)";
+          self->RefreshSessionOverlayOrRender();
           return;
         }
-        FinishDeleteSessionFallback(path, FormatTrashOutcomeHint(outcome));
+        self->FinishDeleteSessionFallback(path,
+                                          FormatTrashOutcomeHint(outcome));
       });
   if (!spawned.has_value()) {
     in_flight_delete_paths_.erase(path);

@@ -4,6 +4,7 @@
 #include "UnifiedDiff.hpp"
 #include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -34,30 +36,6 @@ namespace {
 
 constexpr std::size_t kStreamChunkBytes = std::size_t{64} * 1024;
 
-struct UniqueFd {
-  int fd{-1};
-  UniqueFd() = default;
-  explicit UniqueFd(int f) noexcept : fd(f) {}
-  ~UniqueFd() {
-    if (fd >= 0) {
-      ::close(fd);
-    }
-  }
-  UniqueFd(const UniqueFd&) = delete;
-  UniqueFd& operator=(const UniqueFd&) = delete;
-  UniqueFd(UniqueFd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
-  UniqueFd& operator=(UniqueFd&& other) noexcept {
-    if (this != &other) {
-      if (fd >= 0) {
-        ::close(fd);
-      }
-      fd = std::exchange(other.fd, -1);
-    }
-    return *this;
-  }
-  int Release() noexcept { return std::exchange(fd, -1); }
-};
-
 FileIdentity IdentityOf(const struct stat& st) noexcept {
   return FileIdentity{.device = st.st_dev, .inode = st.st_ino};
 }
@@ -75,7 +53,7 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
 }
 
 struct OpenedRegularFile {
-  UniqueFd fd{};
+  pike::UniqueFd fd{};
   std::uint64_t stat_size{0};
   FileIdentity identity{};
 };
@@ -111,9 +89,9 @@ pike::Result<OpenedRegularFile> OpenRegularFile(
                       "cannot open '" + std::string{display_path} +
                           "': " + std::strerror(errno));
   }
-  UniqueFd fd{raw_fd};
+  pike::UniqueFd fd{raw_fd};
   struct stat opened{};
-  if (::fstat(fd.fd, &opened) != 0) {
+  if (::fstat(fd.Get(), &opened) != 0) {
     const int saved = errno;
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot stat '" + std::string{display_path} +
@@ -131,9 +109,9 @@ pike::Result<OpenedRegularFile> OpenRegularFile(
       !MatchesIdentity(opened, *expected_identity)) {
     return std::unexpected(TargetChanged("open", display_path));
   }
-  const int flags = ::fcntl(fd.fd, F_GETFL);
+  const int flags = ::fcntl(fd.Get(), F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
-    (void)::fcntl(fd.fd, F_SETFL, flags & ~O_NONBLOCK);
+    (void)::fcntl(fd.Get(), F_SETFL, flags & ~O_NONBLOCK);
   }
   return OpenedRegularFile{
       .fd = std::move(fd),
@@ -171,18 +149,18 @@ pike::Result<FileSnapshot> ReadWholeFile(
   PIKE_ASSIGN_OR_RETURN(OpenedRegularFile opened,
                         OpenRegularFile(path, path, expected_identity));
   std::string data;
-  char buffer[16384];
+  std::array<char, 16384> buffer{};
   bool truncated = false;
   for (;;) {
-    PIKE_ASSIGN_OR_RETURN(
-        const ssize_t n,
-        ReadChunkRetryIntr(opened.fd.fd, buffer, sizeof(buffer), path));
+    PIKE_ASSIGN_OR_RETURN(const ssize_t n,
+                          ReadChunkRetryIntr(opened.fd.Get(), buffer.data(),
+                                             buffer.size(), path));
     if (n == 0) {
       break;
     }
     const std::size_t room = max_bytes - std::min(max_bytes, data.size());
     const std::size_t take = std::min(room, static_cast<std::size_t>(n));
-    data.append(buffer, take);
+    data.append(buffer.data(), take);
     if (take < static_cast<std::size_t>(n)) {
       truncated = true;
       break;
@@ -376,7 +354,7 @@ pike::Result<std::string> StreamSelectTextLines(OpenedRegularFile& opened,
   while (!st.stop_scanning) {
     PIKE_ASSIGN_OR_RETURN(
         const ssize_t n,
-        ReadChunkRetryIntr(opened.fd.fd, buf.data(), buf.size(), args.path));
+        ReadChunkRetryIntr(opened.fd.Get(), buf.data(), buf.size(), args.path));
     if (n == 0) {
       break;
     }
@@ -458,8 +436,8 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
   std::string tmp_template =
       (parent_dir == "/" ? std::string{"/"} : (parent_dir + "/")) +
       ".pike-tmp-" + base_name + ".XXXXXX";
-  const int tmp_fd = ::mkostemp(tmp_template.data(), O_CLOEXEC);
-  if (tmp_fd < 0) {
+  pike::UniqueFd tmp_fd{::mkostemp(tmp_template.data(), O_CLOEXEC)};
+  if (!tmp_fd) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot create temporary file for '" + path +
                           "': " + std::strerror(errno));
@@ -467,24 +445,32 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
 
   auto cleanup_tmp = [&]() noexcept { (void)::unlink(tmp_template.c_str()); };
 
-  if (found_regular) {
-    (void)::fchmod(tmp_fd, effective_mode);
-  } else {
+  mode_t target_mode = effective_mode;
+  if (!found_regular) {
     const mode_t cur_umask = ::umask(0);
     ::umask(cur_umask);
-    (void)::fchmod(tmp_fd, default_mode & ~cur_umask);
+    target_mode = default_mode & ~cur_umask;
+  }
+  if (::fchmod(tmp_fd.Get(), target_mode) != 0) {
+    const int saved = errno;
+    (void)tmp_fd.Close();
+    cleanup_tmp();
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot set permissions on temporary file for '" + path +
+                          "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
   }
 
   std::size_t written = 0;
   while (written < content.size()) {
-    const ssize_t n =
-        ::write(tmp_fd, content.data() + written, content.size() - written);
+    const ssize_t n = ::write(tmp_fd.Get(), content.data() + written,
+                              content.size() - written);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
       const int saved = errno;
-      ::close(tmp_fd);
+      (void)tmp_fd.Close();
       cleanup_tmp();
       return pike::Fail(pike::ErrorCode::kIoError,
                         "cannot write '" + path + "': " + std::strerror(saved));
@@ -492,14 +478,14 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
     written += static_cast<std::size_t>(n);
   }
 
-  if (::fsync(tmp_fd) != 0 && errno != EINVAL && errno != EROFS) {
+  if (::fsync(tmp_fd.Get()) != 0 && errno != EINVAL && errno != EROFS) {
     const int saved = errno;
-    ::close(tmp_fd);
+    (void)tmp_fd.Close();
     cleanup_tmp();
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot fsync '" + path + "': " + std::strerror(saved));
   }
-  if (::close(tmp_fd) != 0) {
+  if (tmp_fd.Close() != 0) {
     const int saved = errno;
     cleanup_tmp();
     return pike::Fail(pike::ErrorCode::kIoError,
@@ -599,7 +585,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   }
 
   std::vector<char> first_buf(kStreamChunkBytes);
-  auto first_n = ReadChunkRetryIntr(opened->fd.fd, first_buf.data(),
+  auto first_n = ReadChunkRetryIntr(opened->fd.Get(), first_buf.data(),
                                     first_buf.size(), args.path);
   if (!first_n.has_value()) {
     return FailOutcome(request, std::move(first_n.error()));
@@ -621,7 +607,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
     }
     std::string image_data{initial_chunk};
     for (;;) {
-      auto next_n = ReadChunkRetryIntr(opened->fd.fd, first_buf.data(),
+      auto next_n = ReadChunkRetryIntr(opened->fd.Get(), first_buf.data(),
                                        first_buf.size(), args.path);
       if (!next_n.has_value()) {
         return FailOutcome(request, std::move(next_n.error()));

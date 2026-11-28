@@ -1,5 +1,7 @@
 #include "Keybindings.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -671,22 +673,15 @@ void KeybindingsManager::LoadFromJsonString(std::string_view json_text,
 void KeybindingsManager::LoadFromFile(std::string_view path,
                                       std::string* error_out) {
   const std::string owned{path};
-  std::FILE* file = std::fopen(owned.c_str(), "rb");
-  if (file == nullptr) {
+  auto content = pike::ReadFileToString(owned);
+  if (!content.has_value()) {
     ResetDefaults();
     return;
   }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), file)) {
-    content.append(buf, n);
-    if (n < sizeof(buf)) break;
+  if (content->starts_with("\xEF\xBB\xBF")) {
+    content->erase(0, 3);
   }
-  std::fclose(file);
-  if (content.starts_with("\xEF\xBB\xBF")) {
-    content.erase(0, 3);
-  }
-  LoadFromJsonString(content, error_out);
+  LoadFromJsonString(*content, error_out);
 }
 
 void KeybindingsManager::Rebuild() {

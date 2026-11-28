@@ -4,6 +4,7 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/SseParser.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -66,7 +67,10 @@ void ApplyPricingFallback(TokenUsage& usage,
 class ActiveHttpStreams {
  public:
   explicit ActiveHttpStreams(pike::HttpClient& http) noexcept : http_(http) {}
-  ~ActiveHttpStreams() { (void)CancelAll(); }
+  ~ActiveHttpStreams() {
+    lifetime_.Invalidate();
+    (void)CancelAll();
+  }
 
   ActiveHttpStreams(const ActiveHttpStreams&) = delete;
   ActiveHttpStreams& operator=(const ActiveHttpStreams&) = delete;
@@ -88,7 +92,7 @@ class ActiveHttpStreams {
 
  private:
   pike::HttpClient& http_;
-  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<ActiveHttpStreams> lifetime_{this};
   std::unordered_set<pike::OpId> active_ops_{};
 };
 

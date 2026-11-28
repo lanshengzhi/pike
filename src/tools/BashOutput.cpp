@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -70,7 +71,8 @@ bool IsValidUtf8Sequence(const unsigned char* bytes,
     codepoint =
         (codepoint << 6u) | static_cast<std::uint32_t>(bytes[i] & 0x3Fu);
   }
-  constexpr std::uint32_t kMinimumCodepoint[] = {0, 0, 0x80u, 0x800u, 0x10000u};
+  constexpr std::array<std::uint32_t, 5> kMinimumCodepoint = {0, 0, 0x80u,
+                                                              0x800u, 0x10000u};
   if (codepoint < kMinimumCodepoint[length]) {
     return false;
   }
@@ -107,11 +109,11 @@ std::size_t FindUtf8SafeCut(std::string_view line, std::size_t max_bytes) {
   const std::size_t seq_len = Utf8SequenceLength(lead_byte);
   if (seq_len > 1 && lead + seq_len > max_bytes &&
       lead + seq_len <= line.size()) {
-    unsigned char seq[4] = {};
+    std::array<unsigned char, 4> seq{};
     for (std::size_t i = 0; i < seq_len; ++i) {
       seq[i] = static_cast<unsigned char>(line[lead + i]);
     }
-    if (IsValidUtf8Sequence(seq, seq_len)) {
+    if (IsValidUtf8Sequence(seq.data(), seq_len)) {
       return lead;
     }
   }
@@ -132,29 +134,33 @@ std::size_t LineCountOf(std::size_t newlines, bool has_partial_line) noexcept {
   return newlines + (has_partial_line ? 1u : 0u);
 }
 
-// Single-threaded process-exit registry for spill files so they stay readable
-// for `read` during the session without leaking indefinitely on exit.
-std::vector<std::string>& TrackedSpillFiles() {
-  static auto* files = new std::vector<std::string>();
-  return *files;
-}
+// Single-threaded RAII process-exit registry for spill files so they stay
+// readable for `read` during the session and are unlinked on normal exit.
+struct SpillFileRegistry {
+  std::vector<std::string> files{};
 
-void CleanupTrackedSpillFiles() noexcept {
-  std::vector<std::string>& files = TrackedSpillFiles();
-  for (const std::string& path : files) {
-    if (!path.empty()) {
-      (void)::unlink(path.c_str());
+  SpillFileRegistry() = default;
+  SpillFileRegistry(const SpillFileRegistry&) = delete;
+  SpillFileRegistry& operator=(const SpillFileRegistry&) = delete;
+  SpillFileRegistry(SpillFileRegistry&&) = delete;
+  SpillFileRegistry& operator=(SpillFileRegistry&&) = delete;
+
+  ~SpillFileRegistry() noexcept {
+    for (const std::string& path : files) {
+      if (!path.empty()) {
+        (void)::unlink(path.c_str());
+      }
     }
+    files.clear();
   }
-  files.clear();
+};
+
+std::vector<std::string>& TrackedSpillFiles() {
+  static SpillFileRegistry registry{};
+  return registry.files;
 }
 
 void RegisterSpillFile(const std::string& path) {
-  static bool registered = false;
-  if (!registered) {
-    (void)std::atexit(CleanupTrackedSpillFiles);
-    registered = true;
-  }
   TrackedSpillFiles().push_back(path);
 }
 
@@ -211,12 +217,12 @@ bool PreadRange(int fd, off_t start, std::size_t bytes_to_read,
                 std::string& out) {
   out.clear();
   out.reserve(bytes_to_read);
-  char chunk[kReadChunkSize];
+  std::array<char, kReadChunkSize> chunk{};
   while (out.size() < bytes_to_read) {
     const std::size_t remaining = bytes_to_read - out.size();
-    const std::size_t want = std::min(remaining, sizeof(chunk));
+    const std::size_t want = std::min(remaining, chunk.size());
     const ssize_t n =
-        ::pread(fd, chunk, want, start + static_cast<off_t>(out.size()));
+        ::pread(fd, chunk.data(), want, start + static_cast<off_t>(out.size()));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -226,7 +232,7 @@ bool PreadRange(int fd, off_t start, std::size_t bytes_to_read,
     if (n == 0) {
       break;
     }
-    out.append(chunk, static_cast<std::size_t>(n));
+    out.append(chunk.data(), static_cast<std::size_t>(n));
   }
   return true;
 }
@@ -345,7 +351,7 @@ std::optional<SliceResult> ReadTailSlice(int fd, std::size_t total_file_bytes,
 std::string SanitizeUtf8(std::string_view input) {
   std::string out;
   out.reserve(input.size());
-  unsigned char pending[4] = {};
+  std::array<unsigned char, 4> pending{};
   std::size_t pending_len = 0;
 
   for (const char ch : input) {
@@ -357,8 +363,8 @@ std::string SanitizeUtf8(std::string_view input) {
         if (pending_len < seq_len) {
           continue;
         }
-        if (IsValidUtf8Sequence(pending, seq_len)) {
-          out.append(reinterpret_cast<const char*>(pending), seq_len);
+        if (IsValidUtf8Sequence(pending.data(), seq_len)) {
+          out.append(reinterpret_cast<const char*>(pending.data()), seq_len);
         } else {
           AppendReplacements(out, pending_len);
         }
@@ -479,12 +485,7 @@ BashOutputAccumulator::~BashOutputAccumulator() noexcept {
   }
 }
 
-void BashOutputAccumulator::CloseSpillFd() noexcept {
-  if (spill_fd_ >= 0) {
-    ::close(spill_fd_);
-    spill_fd_ = -1;
-  }
-}
+void BashOutputAccumulator::CloseSpillFd() noexcept { (void)spill_fd_.Close(); }
 
 void BashOutputAccumulator::UnlinkAndCloseSpill() noexcept {
   if (!spill_path_.empty()) {
@@ -496,10 +497,10 @@ void BashOutputAccumulator::UnlinkAndCloseSpill() noexcept {
 }
 
 void BashOutputAccumulator::WriteAllToSpill(std::string_view data) {
-  if (data.empty() || spill_write_failed_ || spill_fd_ < 0) {
+  if (data.empty() || spill_write_failed_ || !spill_fd_) {
     return;
   }
-  if (!WriteAllFd(spill_fd_, data)) {
+  if (!WriteAllFd(spill_fd_.Get(), data)) {
     spill_write_failed_ = true;
     return;
   }
@@ -516,8 +517,8 @@ std::size_t BashOutputAccumulator::MemoryLineCount() const noexcept {
 void BashOutputAccumulator::SpillToDisk() {
   // Mark the attempt before opening so a failure is not retried on every chunk.
   spilled_ = true;
-  spill_fd_ = CreateTrackedTempFile("pike-bash", ".log", spill_path_);
-  if (spill_fd_ < 0) {
+  spill_fd_.Reset(CreateTrackedTempFile("pike-bash", ".log", spill_path_));
+  if (!spill_fd_) {
     spill_write_failed_ = true;
     return;
   }
@@ -621,11 +622,11 @@ std::string BashOutputAccumulator::BuildSpilledBody(
     std::optional<std::string>& path_out) {
   std::string body;
   const std::size_t total_lines =
-      spill_fd_ >= 0 && !spill_write_failed_
+      spill_fd_.Valid() && !spill_write_failed_
           ? LineCountOf(spill_newlines_, spill_has_partial_line_)
           : MemoryLineCount();
 
-  if (spill_fd_ < 0 || spill_write_failed_) {
+  if (!spill_fd_ || spill_write_failed_) {
     std::size_t kept_bytes = 0;
     std::size_t kept_lines = 0;
     std::string prefix = stdout_memory_;
@@ -659,7 +660,7 @@ std::string BashOutputAccumulator::BuildSpilledBody(
           : 0u;
   const std::size_t tail_cap_lines = limits_.max_lines - head_cap_lines;
 
-  const auto tail = ReadTailSlice(spill_fd_, spill_written_bytes_,
+  const auto tail = ReadTailSlice(spill_fd_.Get(), spill_written_bytes_,
                                   tail_cap_bytes, tail_cap_lines);
   if (!tail.has_value()) {
     body += SanitizeUtf8(std::format(
@@ -671,8 +672,8 @@ std::string BashOutputAccumulator::BuildSpilledBody(
   }
 
   const std::size_t tail_offset = spill_written_bytes_ - tail->kept_bytes;
-  const auto head =
-      ReadHeadSlice(spill_fd_, head_cap_bytes, head_cap_lines, tail_offset);
+  const auto head = ReadHeadSlice(spill_fd_.Get(), head_cap_bytes,
+                                  head_cap_lines, tail_offset);
   const std::size_t head_bytes = head.has_value() ? head->kept_bytes : 0u;
   const std::size_t head_lines = head.has_value() ? head->kept_lines : 0u;
   const std::size_t gap_bytes = tail_offset - head_bytes;
@@ -699,7 +700,7 @@ std::string BashOutputAccumulator::BuildSpilledBody(
     path_out = spill_path_;
   } else {
     // Tail-only fallback reclaims the budget initially reserved for the head.
-    const auto full_tail = ReadTailSlice(spill_fd_, spill_written_bytes_,
+    const auto full_tail = ReadTailSlice(spill_fd_.Get(), spill_written_bytes_,
                                          total_cap, limits_.max_lines);
     if (!full_tail.has_value()) {
       body += SanitizeUtf8(std::format(

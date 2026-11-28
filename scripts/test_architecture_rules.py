@@ -835,6 +835,129 @@ for bad_snippet, expected_tok in (
         expected_tok,
     )
 
+# 17. Modern C++ RAII & memory-safety guards (no raw new/delete/malloc/close/fopen)
+expect_pass(
+    "deleted special members, smart pointers, and digit separators pass",
+    rules.check_no_raw_heap_management(
+        "src/tui/SessionOverlay.cpp",
+        'constexpr int kMs = 1\'000\'000;\n'
+        'struct S { S(const S&) = delete; S& operator=(const S&) = delete; };\n'
+        'const char* label = "+ new session";\n'
+        'const char* key = "app.session.delete";\n'
+        'auto p = std::make_unique<int>(42);\n',
+    ),
+)
+expect_fail(
+    "rejects raw new expression",
+    rules.check_no_raw_heap_management(
+        "src/support/CurlDriver.cpp",
+        'auto* ctx = new int(1);\n',
+    ),
+    'forbidden raw "new"',
+)
+expect_fail(
+    "rejects raw delete expression",
+    rules.check_no_raw_heap_management(
+        "src/support/CurlDriver.cpp",
+        'void cleanup(int* p) { delete p; }\n',
+    ),
+    'forbidden raw "delete"',
+)
+expect_fail(
+    "rejects std::malloc and free",
+    rules.check_no_raw_heap_management(
+        "src/support/CurlDriver.cpp",
+        'void* p = std::malloc(16); free(p);\n',
+    ),
+    'forbidden C heap allocator',
+)
+expect_pass(
+    "UniqueFd.hpp and ProcDriver.cpp are allowlisted for raw close/fopen",
+    rules.check_no_raw_fd_or_file_handles(
+        "include/pike/support/UniqueFd.hpp",
+        'int r = ::close(fd); FILE* f = std::fopen(p, "rb"); std::fclose(f);\n',
+    ) + rules.check_no_raw_fd_or_file_handles(
+        "src/support/ProcDriver.cpp",
+        'close(fd);\n',
+    ) + rules.check_no_raw_fd_or_file_handles(
+        "src/tools/BuiltinFileTools.cpp",
+        'fd.Close(); obj.close(); ptr->close();\n',
+    ),
+)
+expect_fail(
+    "rejects raw ::close outside allowlist",
+    rules.check_no_raw_fd_or_file_handles(
+        "src/tools/BuiltinFileTools.cpp",
+        'void f(int fd) { ::close(fd); }\n',
+    ),
+    "forbidden raw close() call",
+)
+expect_fail(
+    "rejects parenthesized (::close)(fd) outside allowlist",
+    rules.check_no_raw_fd_or_file_handles(
+        "src/tools/BuiltinFileTools.cpp",
+        'void f(int fd) { (::close)(fd); }\n',
+    ),
+    "forbidden raw close() call",
+)
+expect_fail(
+    "rejects raw std::fopen outside allowlist",
+    rules.check_no_raw_fd_or_file_handles(
+        "src/config/Settings.cpp",
+        'FILE* f = std::fopen(p, "rb");\n',
+    ),
+    "forbidden raw",
+)
+expect_fail(
+    "rejects parenthesized (std::fopen) and (free)",
+    rules.check_no_raw_fd_or_file_handles(
+        "src/config/Settings.cpp",
+        'FILE* f = (std::fopen)(p, "rb");\n',
+    ) + rules.check_no_raw_heap_management(
+        "src/config/Settings.cpp",
+        'void g(void* p) { (free)(p); }\n',
+    ),
+    "forbidden",
+)
+
+# 18. No ignored chmod/fchmod errors and no hand-rolled shared_ptr<bool> alive guards
+expect_pass(
+    "checked chmod/fchmod and operation-scoped shared_ptr<bool> flags pass",
+    rules.check_no_ignored_permission_syscalls(
+        "src/support/FileLock.cpp",
+        'if (::fchmod(fd, 0600) != 0) { return Fail(ErrorCode::kIoError, "bad"); }\n'
+        'if (::chmod(p, 0700) != 0) { return Fail(ErrorCode::kIoError, "bad"); }\n',
+    ) + rules.check_no_shared_bool_liveness_guard(
+        "src/frontend/AcpServer.cpp",
+        'std::shared_ptr<bool> done = std::make_shared<bool>(false);\n'
+        'std::shared_ptr<bool> cancelled{};\n',
+    ),
+)
+expect_fail(
+    "rejects (void)::fchmod silent permission failure",
+    rules.check_no_ignored_permission_syscalls(
+        "src/support/FileLock.cpp",
+        '(void)::fchmod(fd.Get(), 0600);\n',
+    ),
+    "ignored chmod()/fchmod()",
+)
+expect_fail(
+    "rejects static_cast<void>(::chmod(...)) silent permission failure",
+    rules.check_no_ignored_permission_syscalls(
+        "src/frontend/DaemonServer.cpp",
+        'static_cast<void>(::chmod(path.c_str(), 0600));\n',
+    ),
+    "ignored chmod()/fchmod()",
+)
+expect_fail(
+    "rejects std::shared_ptr<bool> alive_ liveness guard",
+    rules.check_no_shared_bool_liveness_guard(
+        "src/tui/TuiController.cpp",
+        'std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};\n',
+    ),
+    "LifetimeOwner",
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")

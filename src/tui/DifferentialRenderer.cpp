@@ -6,6 +6,7 @@
 #include <utf8proc.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -245,11 +246,11 @@ void AppendLowercaseUtf8(std::string_view text, std::string& out) {
       out.push_back(text[pos++]);
       continue;
     }
-    utf8proc_uint8_t buf[4];
+    std::array<utf8proc_uint8_t, 4> buf{};
     const utf8proc_ssize_t enc_len =
-        utf8proc_encode_char(utf8proc_tolower(cp), buf);
+        utf8proc_encode_char(utf8proc_tolower(cp), buf.data());
     if (enc_len > 0) {
-      out.append(reinterpret_cast<const char*>(buf),
+      out.append(reinterpret_cast<const char*>(buf.data()),
                  static_cast<std::size_t>(enc_len));
     } else {
       out.append(text.substr(pos, static_cast<std::size_t>(len)));

@@ -149,17 +149,19 @@ void TuiController::ReloadProvidersAsync(bool refresh_catalog,
   active_provider_reload_op_ = {};
   const std::uint64_t gen = ++provider_op_generation_;
   auto in_sync = std::make_shared<bool>(true);
+  const auto weak = lifetime_.Weak();
 
   active_provider_reload_op_ = channel_.ReloadProviders(
-      [this, alive = alive_, gen, in_sync, banner = std::move(status_banner),
-       is_error, is_success](
+      [weak, gen, in_sync, banner = std::move(status_banner), is_error,
+       is_success](
           pike::Result<pike::frontend::SessionChannel::ProviderReloadResult>
               res) mutable {
-        if (!*alive || gen != provider_op_generation_) {
+        TuiController* self = weak.Get();
+        if (self == nullptr || gen != self->provider_op_generation_) {
           return;
         }
         if (!*in_sync) {
-          active_provider_reload_op_ = {};
+          self->active_provider_reload_op_ = {};
         }
         std::string final_banner = std::move(banner);
         bool final_error = is_error;
@@ -169,23 +171,23 @@ void TuiController::ReloadProvidersAsync(bool refresh_catalog,
           final_error = true;
           final_success = false;
         }
-        status_message_ = final_banner;
-        RefreshStartupHeader();
-        SwitchRemoteToFirstAvailableModelIfIdle();
-        if (overlays_.Kind() == OverlayKind::kProvider) {
-          overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
-                                           std::move(final_banner), final_error,
-                                           final_success,
-                                           /*return_to_list=*/true);
+        self->status_message_ = final_banner;
+        self->RefreshStartupHeader();
+        self->SwitchRemoteToFirstAvailableModelIfIdle();
+        if (self->overlays_.Kind() == OverlayKind::kProvider) {
+          self->overlays_.RefreshProviderOverlay(
+              self->BuildProviderOverlayEntries(), std::move(final_banner),
+              final_error, final_success,
+              /*return_to_list=*/true);
         }
-        Render();
+        self->Render();
       },
       refresh_catalog);
   *in_sync = false;
 }
 
 void TuiController::OnCatalogUpdated() {
-  if (!*alive_ || exit_requested_) {
+  if (!lifetime_.Alive() || exit_requested_) {
     return;
   }
   RefreshStartupHeader();
@@ -236,27 +238,29 @@ void TuiController::OnProviderLogin(const std::string& name,
   Render();
 
   auto in_sync = std::make_shared<bool>(true);
+  const auto weak = lifetime_.Weak();
   active_provider_probe_op_ = mgr.StartTestProvider(
       EnsureProviderHttp(), name,
-      [this, alive = alive_, gen, in_sync,
+      [weak, gen, in_sync,
        name](pike::Result<pike::frontend::ProviderProbeResult> res) {
-        if (!*alive || gen != provider_op_generation_) {
+        TuiController* self = weak.Get();
+        if (self == nullptr || gen != self->provider_op_generation_) {
           return;
         }
         if (!*in_sync) {
-          active_provider_probe_op_ = {};
+          self->active_provider_probe_op_ = {};
         }
         if (res.has_value() && res->ok) {
-          provider_unreachable_reasons_.erase(name);
-          provider_probe_notes_[name] = FormatProbeSummary(*res);
-          ReloadProvidersAsync(
+          self->provider_unreachable_reasons_.erase(name);
+          self->provider_probe_notes_[name] = FormatProbeSummary(*res);
+          self->ReloadProvidersAsync(
               /*refresh_catalog=*/true,
               "Saved key for " + name + " · " + FormatProbeSummary(*res),
               /*is_error=*/false, /*is_success=*/true);
         } else {
           const std::string err = ExtractProbeFailure(res);
-          provider_unreachable_reasons_[name] = err;
-          ReloadProvidersAsync(
+          self->provider_unreachable_reasons_[name] = err;
+          self->ReloadProvidersAsync(
               /*refresh_catalog=*/false,
               "Saved key for " + name + ", but /models probe failed: " + err,
               /*is_error=*/true, /*is_success=*/false);
@@ -311,35 +315,38 @@ void TuiController::OnProviderTest(const std::string& name) {
   Render();
 
   auto in_sync = std::make_shared<bool>(true);
+  const auto weak = lifetime_.Weak();
   active_provider_probe_op_ = mgr.StartTestProvider(
       EnsureProviderHttp(), name,
-      [this, alive = alive_, gen, in_sync,
+      [weak, gen, in_sync,
        name](pike::Result<pike::frontend::ProviderProbeResult> res) {
-        if (!*alive || gen != provider_op_generation_) {
+        TuiController* self = weak.Get();
+        if (self == nullptr || gen != self->provider_op_generation_) {
           return;
         }
         if (!*in_sync) {
-          active_provider_probe_op_ = {};
+          self->active_provider_probe_op_ = {};
         }
         if (res.has_value() && res->ok) {
-          provider_unreachable_reasons_.erase(name);
-          provider_probe_notes_[name] = FormatProbeSummary(*res);
-          ReloadProvidersAsync(
+          self->provider_unreachable_reasons_.erase(name);
+          self->provider_probe_notes_[name] = FormatProbeSummary(*res);
+          self->ReloadProvidersAsync(
               /*refresh_catalog=*/true,
               "Tested " + name + " · " + FormatProbeSummary(*res),
               /*is_error=*/false, /*is_success=*/true);
         } else {
           const std::string err = ExtractProbeFailure(res);
-          provider_unreachable_reasons_[name] = err;
-          status_message_ = name + " unreachable: " + err;
-          if (overlays_.Kind() == OverlayKind::kProvider) {
-            overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
-                                             name + " unreachable: " + err,
-                                             /*status_is_error=*/true,
-                                             /*status_is_success=*/false,
-                                             /*return_to_list=*/true);
+          self->provider_unreachable_reasons_[name] = err;
+          self->status_message_ = name + " unreachable: " + err;
+          if (self->overlays_.Kind() == OverlayKind::kProvider) {
+            self->overlays_.RefreshProviderOverlay(
+                self->BuildProviderOverlayEntries(),
+                name + " unreachable: " + err,
+                /*status_is_error=*/true,
+                /*status_is_success=*/false,
+                /*return_to_list=*/true);
           }
-          Render();
+          self->Render();
         }
       });
   *in_sync = false;
@@ -403,27 +410,29 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
   };
 
   auto in_sync = std::make_shared<bool>(true);
+  const auto weak = lifetime_.Weak();
   active_provider_probe_op_ = mgr.StartProbe(
       EnsureProviderHttp(), std::move(probe_req),
-      [this, alive = alive_, gen, in_sync,
+      [weak, gen, in_sync,
        draft](pike::Result<pike::frontend::ProviderProbeResult> res) {
-        if (!*alive || gen != provider_op_generation_) {
+        TuiController* self = weak.Get();
+        if (self == nullptr || gen != self->provider_op_generation_) {
           return;
         }
         if (!*in_sync) {
-          active_provider_probe_op_ = {};
+          self->active_provider_probe_op_ = {};
         }
         if (!res.has_value() || !res->ok) {
           const std::string err = ExtractProbeFailure(res);
-          status_message_ = "Probe failed for " + draft.name + ": " + err;
-          overlays_.SetProviderError("Probe failed: " + err,
-                                     ProviderOverlayMode::kAddUrl);
-          Render();
+          self->status_message_ = "Probe failed for " + draft.name + ": " + err;
+          self->overlays_.SetProviderError("Probe failed: " + err,
+                                           ProviderOverlayMode::kAddUrl);
+          self->Render();
           return;
         }
 
         const pike::frontend::ProviderManager save_mgr{
-            ProviderManagerPathsForSession()};
+            self->ProviderManagerPathsForSession()};
         pike::frontend::AddProviderRequest add_req{
             .name = draft.name,
             .base_url = draft.base_url,
@@ -435,15 +444,15 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
         };
         const auto saved = save_mgr.AddProvider(add_req);
         if (!saved.has_value()) {
-          status_message_ = ResultMessage(saved.error());
-          overlays_.SetProviderError(saved.error().message,
-                                     ProviderOverlayMode::kList);
-          Render();
+          self->status_message_ = ResultMessage(saved.error());
+          self->overlays_.SetProviderError(saved.error().message,
+                                           ProviderOverlayMode::kList);
+          self->Render();
           return;
         }
-        provider_unreachable_reasons_.erase(draft.name);
-        provider_probe_notes_[draft.name] = FormatProbeSummary(*res);
-        ReloadProvidersAsync(
+        self->provider_unreachable_reasons_.erase(draft.name);
+        self->provider_probe_notes_[draft.name] = FormatProbeSummary(*res);
+        self->ReloadProvidersAsync(
             /*refresh_catalog=*/true,
             "Added " + draft.name + " · " + FormatProbeSummary(*res),
             /*is_error=*/false, /*is_success=*/true);

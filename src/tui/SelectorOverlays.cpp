@@ -6,6 +6,7 @@
 #include "TranscriptView.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <optional>
@@ -381,10 +382,10 @@ std::string FormatModelPricingSummary(
   if (pricing->IsFree()) {
     return "free";
   }
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "$%.2f/$%.2f per 1M",
+  std::array<char, 64> buf{};
+  std::snprintf(buf.data(), buf.size(), "$%.2f/$%.2f per 1M",
                 pricing->input_per_million, pricing->output_per_million);
-  return buf;
+  return buf.data();
 }
 
 }  // namespace

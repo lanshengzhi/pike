@@ -6,6 +6,7 @@
 #include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -74,28 +75,25 @@ struct ToolPipeline::Impl {
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
   [[nodiscard]] static pike::AsyncOp StartBashProcess(
-      Impl* impl, const std::shared_ptr<bool>& alive,
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      const pike::WeakHandle<Impl>& owner, const detail::ValidatedCall& call,
+      const BashSessionEnv& bash_env,
       std::move_only_function<void(ToolOutcome)> on_complete);
   [[nodiscard]] static pike::Task<ToolOutcome> RunDynamicTool(
       Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunSymbolTool(
-      Impl* impl, std::shared_ptr<bool> alive,
-      const detail::ValidatedCall& call, pike::CancelToken token);
-  [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
-      Impl* impl, std::shared_ptr<bool> alive,
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
       pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
+      pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
+      const BashSessionEnv& bash_env, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunSubagentTool(
       Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
-      Impl* impl, std::shared_ptr<bool> alive,
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
-      pike::CancelToken token);
+      pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
+      const BashSessionEnv& bash_env, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> ExecuteSingleCall(
-      Impl* impl, std::shared_ptr<bool> alive,
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
-      pike::CancelToken token);
+      pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
+      const BashSessionEnv& bash_env, pike::CancelToken token);
   [[nodiscard]] static std::vector<ScheduleStep> BuildBatchSchedule(
       std::span<const std::optional<detail::ValidatedCall>> validated);
   static void AuthorizeWave(
@@ -103,11 +101,10 @@ struct ToolPipeline::Impl {
       std::vector<std::optional<detail::ValidatedCall>>& validated,
       std::vector<ToolOutcome>& outcomes);
   [[nodiscard]] static pike::Task<std::vector<ToolOutcome>> RunBatchCore(
-      Impl* impl, std::shared_ptr<bool> alive,
-      std::vector<ToolCallRequest> calls, ToolBatchContext context,
-      pike::CancelToken token);
+      pike::WeakHandle<Impl> owner, std::vector<ToolCallRequest> calls,
+      ToolBatchContext context, pike::CancelToken token);
   [[nodiscard]] static pike::Task<std::vector<ToolOutcome>>
-  ExecuteBatchCoroutine(Impl* impl, std::shared_ptr<bool> alive,
+  ExecuteBatchCoroutine(pike::WeakHandle<Impl> owner,
                         std::vector<ToolCallRequest> calls,
                         ToolBatchContext context,
                         pike::CancelToken external_token);
@@ -126,7 +123,7 @@ struct ToolPipeline::Impl {
   std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 };
 
 }  // namespace pike::tools

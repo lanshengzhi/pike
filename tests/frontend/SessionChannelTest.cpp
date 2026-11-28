@@ -635,3 +635,46 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
 TEST_CASE("SessionChannel conformance: unix-socket daemon transport") {
   RunDualTransportConformance(/*remote=*/true);
 }
+
+TEST_CASE(
+    "SessionChannel: RefreshModels survives synchronous channel destruction "
+    "from catalog subscriber") {
+  pike::EventLoop loop;
+  auto owned =
+      std::make_unique<FakeSessionTransport>(loop, MakeSampleRemoteState());
+  owned->refreshed_models = {
+      pike::ai::ModelInfo{
+          .id = "claude-sonnet-4-5",
+          .name = "Claude Sonnet 4.5",
+          .provider = "anthropic",
+      },
+      pike::ai::ModelInfo{
+          .id = "gpt-4o-mini",
+          .name = "GPT-4o mini",
+          .provider = "openai",
+      },
+      pike::ai::ModelInfo{
+          .id = "gpt-4o",
+          .name = "GPT-4o",
+          .provider = "openai",
+      },
+  };
+  auto channel = pike::frontend::SessionChannel::Create(std::move(owned));
+
+  bool subscriber_fired = false;
+  pike::frontend::ChannelSubscription sub =
+      channel->SubscribeCatalogUpdated([&]() {
+        subscriber_fired = true;
+        channel.reset();
+      });
+
+  std::optional<pike::Result<std::size_t>> observed;
+  (void)channel->RefreshModels(
+      [&](pike::Result<std::size_t> count) { observed = std::move(count); });
+
+  CHECK(subscriber_fired);
+  CHECK(channel == nullptr);
+  REQUIRE(observed.has_value());
+  REQUIRE(observed->has_value());
+  CHECK(**observed == 3U);
+}

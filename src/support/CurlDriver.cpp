@@ -1,5 +1,7 @@
 #include "CurlDriver.hpp"
 
+#include "pike/support/UniqueFd.hpp"
+
 #include <curl/curl.h>
 
 #include <sys/epoll.h>
@@ -10,11 +12,40 @@
 #include <charconv>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 
 namespace pike {
 namespace {
+
+struct CurlEasyDeleter {
+  void operator()(CURL* handle) const noexcept {
+    if (handle != nullptr) {
+      curl_easy_cleanup(handle);
+    }
+  }
+};
+
+struct CurlMultiDeleter {
+  void operator()(CURLM* handle) const noexcept {
+    if (handle != nullptr) {
+      curl_multi_cleanup(handle);
+    }
+  }
+};
+
+struct CurlSlistDeleter {
+  void operator()(curl_slist* list) const noexcept {
+    if (list != nullptr) {
+      curl_slist_free_all(list);
+    }
+  }
+};
+
+using UniqueCurlEasy = std::unique_ptr<CURL, CurlEasyDeleter>;
+using UniqueCurlMulti = std::unique_ptr<CURLM, CurlMultiDeleter>;
+using UniqueCurlSlist = std::unique_ptr<curl_slist, CurlSlistDeleter>;
 
 void EnsureCurlGlobalInit() {
   // Magic static: single-threaded runtime, initialized at most once.
@@ -100,8 +131,7 @@ struct CurlDriver::Impl {
   struct RequestCtx {
     Impl* impl{nullptr};
     OpId op{0};
-    CURL* easy{nullptr};
-    curl_slist* request_headers{nullptr};
+    UniqueCurlSlist request_headers{};
     std::string request_body{};
     Handlers handlers{};
     std::string header_block{};
@@ -112,22 +142,28 @@ struct CurlDriver::Impl {
     std::uint64_t bytes_received{0};
     OpId deadline_timer{0};
     bool finished{false};
+    // Must be declared last so curl_easy_cleanup() runs before request_headers,
+    // request_body, and callback state are destroyed.
+    UniqueCurlEasy easy{};
   };
 
   explicit Impl(EventLoop& loop_ref) : loop(loop_ref) {
     EnsureCurlGlobalInit();
-    multi = curl_multi_init();
-    timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    timer_ok = multi != nullptr && timer_fd >= 0;
+    multi.reset(curl_multi_init());
+    timer_fd.Reset(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+    timer_ok = multi != nullptr && timer_fd.Valid();
     if (multi != nullptr) {
-      curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION, &Impl::OnCurlSocket);
-      curl_multi_setopt(multi, CURLMOPT_SOCKETDATA, this);
-      curl_multi_setopt(multi, CURLMOPT_TIMERFUNCTION, &Impl::OnCurlTimer);
-      curl_multi_setopt(multi, CURLMOPT_TIMERDATA, this);
+      curl_multi_setopt(multi.get(), CURLMOPT_SOCKETFUNCTION,
+                        &Impl::OnCurlSocket);
+      curl_multi_setopt(multi.get(), CURLMOPT_SOCKETDATA, this);
+      curl_multi_setopt(multi.get(), CURLMOPT_TIMERFUNCTION,
+                        &Impl::OnCurlTimer);
+      curl_multi_setopt(multi.get(), CURLMOPT_TIMERDATA, this);
     }
-    if (timer_fd >= 0) {
-      const Status reg = loop.RegisterFd(
-          timer_fd, EPOLLIN, [this](std::uint32_t) { OnCurlTimerFdReady(); });
+    if (timer_fd.Valid()) {
+      const Status reg =
+          loop.RegisterFd(timer_fd.Get(), EPOLLIN,
+                          [this](std::uint32_t) { OnCurlTimerFdReady(); });
       timer_ok = timer_ok && reg.has_value();
     }
   }
@@ -151,15 +187,15 @@ struct CurlDriver::Impl {
       if (ctx->deadline_timer != 0) {
         (void)loop.CancelTimer(ctx->deadline_timer);
       }
-      (void)curl_multi_remove_handle(multi, ctx->easy);
-      easy_to_op.erase(ctx->easy);
+      (void)curl_multi_remove_handle(multi.get(), ctx->easy.get());
+      easy_to_op.erase(ctx->easy.get());
       pending.push_back(std::move(ctx));
     }
     requests.clear();
     for (auto& ctx : pending) {
       const OpId op = ctx->op;
-      curl_slist_free_all(ctx->request_headers);
-      curl_easy_cleanup(ctx->easy);
+      ctx->easy.reset();
+      ctx->request_headers.reset();
       HttpTransferResult result;
       result.error = MakeError(ErrorCode::kCancelled,
                                "CurlDriver destroyed with transfer in flight");
@@ -170,9 +206,7 @@ struct CurlDriver::Impl {
       }
       loop.Complete(op);
     }
-    if (multi != nullptr) {
-      curl_multi_cleanup(multi);
-    }
+    multi.reset();
     // curl_multi_cleanup does not reliably run the socket callback for
     // sockets that are still attached; reap any watches it left behind so
     // the reactor never dispatches through a dangling context.
@@ -180,15 +214,12 @@ struct CurlDriver::Impl {
       if (sock != nullptr && sock->registered_events != 0) {
         (void)loop.RemoveFd(fd);
       }
-      delete sock;
     }
     socks.clear();
-    if (timer_fd >= 0) {
-      (void)loop.RemoveFd(timer_fd);
-      close(timer_fd);
+    if (timer_fd.Valid()) {
+      (void)loop.RemoveFd(timer_fd.Get());
+      (void)timer_fd.Close();
     }
-    // SockCtx nodes are owned by curl_multi_assign; curl_multi_cleanup has
-    // released them by now (POLL_REMOVE per socket).
   }
 
   // ---- libcurl multi-socket callbacks (never call socket_action here) ----
@@ -203,7 +234,8 @@ struct CurlDriver::Impl {
       // {0, 0} would disarm the timerfd; 1 ns fires on the next wait.
       its.it_value.tv_nsec = 1;
     }  // timeout_ms < 0: zeroed spec disarms the timerfd.
-    timerfd_settime(self->timer_fd, /*flags=*/0, &its, /*old_value=*/nullptr);
+    timerfd_settime(self->timer_fd.Get(), /*flags=*/0, &its,
+                    /*old_value=*/nullptr);
     return 0;
   }
 
@@ -217,9 +249,10 @@ struct CurlDriver::Impl {
         if (sock->registered_events != 0) {
           (void)self->loop.RemoveFd(sock->fd);
         }
+        if (self->multi != nullptr) {
+          curl_multi_assign(self->multi.get(), s, nullptr);
+        }
         self->socks.erase(sock->fd);
-        curl_multi_assign(self->multi, s, nullptr);
-        delete sock;
       }
       return 0;
     }
@@ -231,9 +264,11 @@ struct CurlDriver::Impl {
     }
 
     if (sock == nullptr) {
-      sock = new SockCtx{.fd = s, .registered_events = 0};
-      curl_multi_assign(self->multi, s, sock);
-      self->socks.emplace(s, sock);
+      auto owned =
+          std::make_unique<SockCtx>(SockCtx{.fd = s, .registered_events = 0});
+      sock = owned.get();
+      curl_multi_assign(self->multi.get(), s, sock);
+      self->socks.emplace(s, std::move(owned));
     }
     if (sock->registered_events == 0) {
       const Status reg = self->loop.RegisterFd(
@@ -255,11 +290,12 @@ struct CurlDriver::Impl {
 
   void OnCurlTimerFdReady() {
     std::uint64_t expirations = 0;
-    while (read(timer_fd, &expirations, sizeof(expirations)) ==
+    while (read(timer_fd.Get(), &expirations, sizeof(expirations)) ==
            static_cast<ssize_t>(sizeof(expirations))) {
     }
     int running = 0;
-    (void)curl_multi_socket_action(multi, CURL_SOCKET_TIMEOUT, 0, &running);
+    (void)curl_multi_socket_action(multi.get(), CURL_SOCKET_TIMEOUT, 0,
+                                   &running);
     DrainCompletions();
   }
 
@@ -273,7 +309,7 @@ struct CurlDriver::Impl {
         ((epoll_events & EPOLLOUT) != 0 ? CURL_CSELECT_OUT : 0) |
         ((epoll_events & (EPOLLERR | EPOLLHUP)) != 0 ? CURL_CSELECT_ERR : 0);
     int running = 0;
-    (void)curl_multi_socket_action(multi, s, mask, &running);
+    (void)curl_multi_socket_action(multi.get(), s, mask, &running);
     DrainCompletions();
   }
 
@@ -291,7 +327,7 @@ struct CurlDriver::Impl {
 
   void DrainCompletions() {
     int msgs_left = 0;
-    while (CURLMsg* msg = curl_multi_info_read(multi, &msgs_left)) {
+    while (CURLMsg* msg = curl_multi_info_read(multi.get(), &msgs_left)) {
       if (msg->msg != CURLMSG_DONE) {
         continue;
       }
@@ -329,14 +365,12 @@ struct CurlDriver::Impl {
     result.http_status = req->status_code;
     result.bytes_received = req->bytes_received;
 
-    (void)curl_multi_remove_handle(multi, req->easy);
+    (void)curl_multi_remove_handle(multi.get(), req->easy.get());
     if (req->deadline_timer != 0) {
       (void)loop.CancelTimer(req->deadline_timer);
       req->deadline_timer = 0;
     }
-    easy_to_op.erase(req->easy);
-    curl_slist_free_all(req->request_headers);
-    curl_easy_cleanup(req->easy);
+    easy_to_op.erase(req->easy.get());
     auto on_complete = std::move(req->handlers.on_complete);
     requests.erase(op);
 
@@ -413,7 +447,7 @@ struct CurlDriver::Impl {
                   "CurlDriver reactor plumbing is unavailable");
     }
 
-    CURL* easy = curl_easy_init();
+    UniqueCurlEasy easy{curl_easy_init()};
     if (easy == nullptr) {
       return Fail(ErrorCode::kInternal, "curl_easy_init failed");
     }
@@ -423,52 +457,59 @@ struct CurlDriver::Impl {
     raw->impl = this;
     raw->op = loop.CreateOp();
     raw->handlers = std::move(handlers);
-    raw->easy = easy;
+    raw->easy = std::move(easy);
+    CURL* easy_raw = raw->easy.get();
 
-    curl_easy_setopt(easy, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(easy_raw, CURLOPT_URL, request.url.c_str());
     if (request.method == "GET") {
-      curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);
+      curl_easy_setopt(easy_raw, CURLOPT_HTTPGET, 1L);
     } else if (request.method == "POST") {
-      curl_easy_setopt(easy, CURLOPT_POST, 1L);
+      curl_easy_setopt(easy_raw, CURLOPT_POST, 1L);
     } else {
-      curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, request.method.c_str());
+      curl_easy_setopt(easy_raw, CURLOPT_CUSTOMREQUEST, request.method.c_str());
     }
     if (!request.body.empty()) {
       raw->request_body = std::move(request.body);
-      curl_easy_setopt(easy, CURLOPT_POSTFIELDS, raw->request_body.data());
-      curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE,
+      curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDS, raw->request_body.data());
+      curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDSIZE,
                        static_cast<long>(raw->request_body.size()));
     }
     for (const HttpHeader& header : request.headers) {
-      raw->request_headers = curl_slist_append(
-          raw->request_headers, (header.name + ": " + header.value).c_str());
+      curl_slist* appended =
+          curl_slist_append(raw->request_headers.get(),
+                            (header.name + ": " + header.value).c_str());
+      if (appended != nullptr) {
+        (void)raw->request_headers.release();
+        raw->request_headers.reset(appended);
+      }
     }
     if (raw->request_headers != nullptr) {
-      curl_easy_setopt(easy, CURLOPT_HTTPHEADER, raw->request_headers);
+      curl_easy_setopt(easy_raw, CURLOPT_HTTPHEADER,
+                       raw->request_headers.get());
     }
-    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
+    curl_easy_setopt(easy_raw, CURLOPT_CONNECTTIMEOUT_MS,
                      static_cast<long>(request.connect_timeout.count()));
     if (request.total_timeout > std::chrono::milliseconds::zero()) {
-      curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS,
+      curl_easy_setopt(easy_raw, CURLOPT_TIMEOUT_MS,
                        static_cast<long>(request.total_timeout.count()));
     }
     if (request.idle_timeout > std::chrono::milliseconds::zero()) {
       // SSE guard: long-lived streams stay open while bytes flow, but a
       // stalled transfer aborts cleanly.
-      curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+      curl_easy_setopt(easy_raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
       const auto idle_s =
           std::chrono::duration_cast<std::chrono::seconds>(request.idle_timeout)
               .count();
-      curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME,
+      curl_easy_setopt(easy_raw, CURLOPT_LOW_SPEED_TIME,
                        static_cast<long>(idle_s < 1 ? 1 : idle_s));
     }
-    curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_PRIVATE, raw);
-    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, &Impl::OnBody);
-    curl_easy_setopt(easy, CURLOPT_WRITEDATA, raw);
-    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, &Impl::OnHeader);
-    curl_easy_setopt(easy, CURLOPT_HEADERDATA, raw);
+    curl_easy_setopt(easy_raw, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(easy_raw, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy_raw, CURLOPT_PRIVATE, raw);
+    curl_easy_setopt(easy_raw, CURLOPT_WRITEFUNCTION, &Impl::OnBody);
+    curl_easy_setopt(easy_raw, CURLOPT_WRITEDATA, raw);
+    curl_easy_setopt(easy_raw, CURLOPT_HEADERFUNCTION, &Impl::OnHeader);
+    curl_easy_setopt(easy_raw, CURLOPT_HEADERDATA, raw);
 
     // Reactor-side hard deadline: fires promptly even if libcurl's own
     // timeout accounting lags, and guarantees watch/timer cleanup.
@@ -478,13 +519,11 @@ struct CurlDriver::Impl {
     }
 
     requests.emplace(raw->op, std::move(ctx));
-    easy_to_op.emplace(easy, raw->op);
-    const CURLMcode rc = curl_multi_add_handle(multi, easy);
+    easy_to_op.emplace(easy_raw, raw->op);
+    const CURLMcode rc = curl_multi_add_handle(multi.get(), easy_raw);
     if (rc != CURLM_OK) {
       const OpId failed_op = raw->op;
-      easy_to_op.erase(easy);
-      curl_slist_free_all(raw->request_headers);
-      curl_easy_cleanup(easy);
+      easy_to_op.erase(easy_raw);
       if (raw->deadline_timer != 0) {
         (void)loop.CancelTimer(raw->deadline_timer);
       }
@@ -511,12 +550,12 @@ struct CurlDriver::Impl {
   }
 
   EventLoop& loop;
-  CURLM* multi{nullptr};
-  int timer_fd{-1};
+  UniqueFd timer_fd{};
   bool timer_ok{false};
-  std::map<OpId, std::unique_ptr<RequestCtx>> requests{};
+  std::map<curl_socket_t, std::unique_ptr<SockCtx>> socks{};
   std::map<CURL*, OpId> easy_to_op{};
-  std::map<curl_socket_t, SockCtx*> socks{};
+  std::map<OpId, std::unique_ptr<RequestCtx>> requests{};
+  UniqueCurlMulti multi{};
 };
 
 CurlDriver::CurlDriver(EventLoop& loop) : impl_(std::make_unique<Impl>(loop)) {}

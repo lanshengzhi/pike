@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <array>
 #include <chrono>
@@ -149,8 +150,8 @@ class EventLoop {
   [[nodiscard]] static int CeilWaitMs(Deadline at) noexcept;
   [[nodiscard]] int ComputeWaitMs(Deadline deadline) const noexcept;
 
-  int epoll_fd_{-1};
-  int timer_fd_{-1};
+  UniqueFd epoll_fd_{};
+  UniqueFd timer_fd_{};
 
   std::uint64_t next_seq_{0};
   std::set<TimerEntry, TimerByDeadline> timers_;

@@ -63,7 +63,7 @@ pike::Status McpStdioRecorder::Start(const std::string& path) {
   Stop();
   path_ = path;
   error_.reset();
-  std::FILE* file = std::fopen(path.c_str(), "wb");
+  pike::UniqueFile file = pike::OpenFile(path.c_str(), "wb");
   if (file == nullptr) {
     CaptureIoError("open", errno != 0 ? errno : EIO);
     if (error_.has_value()) {
@@ -72,7 +72,7 @@ pike::Status McpStdioRecorder::Start(const std::string& path) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot open MCP stdio recording '" + path + "'");
   }
-  file_ = file;
+  file_ = std::move(file);
   start_ = std::chrono::steady_clock::now();
   return pike::Ok();
 }
@@ -91,8 +91,8 @@ void McpStdioRecorder::RecordFrame(std::string_view frame) {
   line += ",\"msg\":";
   AppendEscapedJsonString(line, frame);
   line += "}\n";
-  if (std::fwrite(line.data(), 1, line.size(), file_) != line.size() ||
-      std::fflush(file_) != 0) {
+  if (std::fwrite(line.data(), 1, line.size(), file_.get()) != line.size() ||
+      std::fflush(file_.get()) != 0) {
     CaptureIoError("write", errno != 0 ? errno : EIO);
   }
 }
@@ -108,19 +108,15 @@ void McpStdioRecorder::Stop() {
   if (file_ != nullptr) {
     // Best effort: a mid-stream failure is already sticky, and teardown
     // after a healthy session owes nothing further.
-    (void)std::fflush(file_);
-    std::fclose(file_);
-    file_ = nullptr;
+    (void)std::fflush(file_.get());
+    file_.reset();
   }
   path_.clear();
 }
 
 void McpStdioRecorder::CaptureIoError(const char* operation, int err) {
   // Degrade: stop recording entirely rather than drop lines silently.
-  if (file_ != nullptr) {
-    std::fclose(file_);
-    file_ = nullptr;
-  }
+  file_.reset();
   if (error_.has_value()) {
     return;
   }

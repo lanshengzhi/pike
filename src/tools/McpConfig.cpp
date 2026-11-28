@@ -2,11 +2,13 @@
 
 #include "McpToolSource.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/containers/ordered_map.hpp>
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -225,25 +227,15 @@ Result<std::string> ReadConfigFile(const std::string& path, LookupMode mode) {
   if (path.empty()) {
     return std::string{};
   }
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    if (mode == LookupMode::kExplicit) {
-      return Fail(ErrorCode::kNotFound,
-                  "MCP config file does not exist: " + path);
+  auto content = pike::ReadFileToString(path);
+  if (!content.has_value()) {
+    if (content.error().code == ErrorCode::kNotFound) {
+      if (mode == LookupMode::kExplicit) {
+        return Fail(ErrorCode::kNotFound,
+                    "MCP config file does not exist: " + path);
+      }
+      return std::string{};
     }
-    return std::string{};
-  }
-  std::string content;
-  char buffer[4096];
-  while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, n);
-    if (n < sizeof(buffer)) {
-      break;
-    }
-  }
-  const bool read_error = std::ferror(file) != 0;
-  std::fclose(file);
-  if (read_error) {
     return Fail(ErrorCode::kIoError, "failed to read MCP config: " + path);
   }
   return content;
@@ -262,16 +254,16 @@ Status WriteConfigFileAtomic(const std::string& path,
     }
   }
   const std::string tmp_path = path + ".tmp";
-  std::FILE* file = std::fopen(tmp_path.c_str(), "wb");
+  pike::UniqueFile file = pike::OpenFile(tmp_path.c_str(), "wb");
   if (file == nullptr) {
     return Fail(ErrorCode::kIoError,
                 "failed to open MCP config '" + tmp_path +
                     "': " + std::string{std::strerror(errno)});
   }
   const std::size_t written =
-      std::fwrite(content.data(), 1, content.size(), file);
-  const bool err = written != content.size() || std::ferror(file) != 0;
-  if (std::fclose(file) != 0 || err) {
+      std::fwrite(content.data(), 1, content.size(), file.get());
+  const bool err = written != content.size() || std::ferror(file.get()) != 0;
+  if (pike::CloseFile(file) != 0 || err) {
     std::remove(tmp_path.c_str());
     return Fail(ErrorCode::kIoError, "failed to write MCP config: " + path);
   }

@@ -1,5 +1,8 @@
 #include "pike/frontend/AcpServer.hpp"
 
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/UniqueFd.hpp"
+
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
@@ -497,7 +500,7 @@ struct AcpServer::Impl {
   std::unordered_map<std::string, PendingPermissionReq> pending_permissions{};
   std::vector<std::shared_ptr<PendingSessionOpen>> pending_session_opens{};
   std::uint64_t next_server_req_seq{1};
-  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
+  pike::LifetimeOwner<Impl> lifetime{this};
 
   Impl(pike::session::WorkspaceEngine& eng,
        std::vector<pike::ai::ModelInfo> models, OutputCallback out_cb)
@@ -506,7 +509,7 @@ struct AcpServer::Impl {
         output(std::move(out_cb)) {}
 
   ~Impl() {
-    *alive = false;
+    lifetime.Invalidate();
     auto pending_opens = std::move(pending_session_opens);
     pending_session_opens.clear();
     for (const auto& open : pending_opens) {
@@ -1014,15 +1017,16 @@ struct AcpServer::Impl {
     entry->session_id = session_id;
     entry->coordinator = coordinator;
     AttachedSession* raw = entry.get();
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto self = lifetime.Weak();
     entry->sub = coordinator->Subscribe(
-        256, [this, alive_ref, raw](const pike::session::ReadModelEvent& ev) {
-          if (!*alive_ref) {
+        256, [self, raw](const pike::session::ReadModelEvent& ev) {
+          auto* owner = self.Get();
+          if (owner == nullptr) {
             return;
           }
           if (const auto* patch =
                   std::get_if<pike::session::ReadModelPatch>(&ev)) {
-            HandleSessionPatch(*raw, *patch);
+            owner->HandleSessionPatch(*raw, *patch);
           }
         });
     (void)entry->sub.Drain();
@@ -1140,23 +1144,24 @@ struct AcpServer::Impl {
 
     auto pending = std::make_shared<PendingSessionOpen>();
     pending->coordinator = *opened;
-    const std::shared_ptr<bool> alive_ref = alive;
+    const auto self = lifetime.Weak();
     std::string req_id{id};
     pike::AsyncOp watch_op = engine.WatchSessionMcpStartup(
-        *opened, [this, alive_ref, pending, req_id = std::move(req_id),
+        *opened, [self, pending, req_id = std::move(req_id),
                   finish_session_new](pike::Status st) {
-          if (!*alive_ref || *pending->done) {
+          auto* owner = self.Get();
+          if (owner == nullptr || *pending->done) {
             return;
           }
           *pending->done = true;
           pike::session::SessionCoordinator* coord = pending->coordinator;
           pending->coordinator = nullptr;
-          std::erase(pending_session_opens, pending);
+          std::erase(owner->pending_session_opens, pending);
           if (!st.has_value()) {
             if (coord != nullptr) {
-              (void)engine.CloseSession(coord);
+              (void)owner->engine.CloseSession(coord);
             }
-            SendError(req_id, kJsonRpcInternalError, st.error().message);
+            owner->SendError(req_id, kJsonRpcInternalError, st.error().message);
             return;
           }
           finish_session_new(req_id, coord);
@@ -1561,11 +1566,11 @@ namespace {
 // Returns false when stdin reached EOF, fatal read error, or exceeded
 // `kMaxDaemonFrameBytes`.
 bool DrainAcpStdinFd(int fd, std::string& in_buf, AcpServer& server) {
-  char buf[16384];
+  std::array<char, 16384> buf{};
   while (true) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
     if (n > 0) {
-      in_buf.append(buf, static_cast<std::size_t>(n));
+      in_buf.append(buf.data(), static_cast<std::size_t>(n));
       std::size_t nl = 0;
       while ((nl = in_buf.find('\n')) != std::string::npos) {
         if (nl > kMaxDaemonFrameBytes) {
@@ -1713,17 +1718,19 @@ int RunAcpStdio(FrontendRuntime& runtime) {
   sigemptyset(&mask);
   sigaddset(&mask, SIGINT);
   sigaddset(&mask, SIGTERM);
-  int sig_fd = -1;
+  pike::UniqueFd sig_fd{};
   const bool mask_set = (::sigprocmask(SIG_BLOCK, &mask, &prev_mask) == 0);
   if (mask_set) {
-    sig_fd = ::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (sig_fd >= 0) {
-      (void)loop.RegisterFd(sig_fd, EPOLLIN, [sig_fd, &finish](std::uint32_t) {
-        signalfd_siginfo info{};
-        while (::read(sig_fd, &info, sizeof(info)) > 0) {
-        }
-        finish();
-      });
+    sig_fd.Reset(::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (sig_fd.Valid()) {
+      const int raw_sig_fd = sig_fd.Get();
+      (void)loop.RegisterFd(
+          raw_sig_fd, EPOLLIN, [raw_sig_fd, &finish](std::uint32_t) {
+            signalfd_siginfo info{};
+            while (::read(raw_sig_fd, &info, sizeof(info)) > 0) {
+            }
+            finish();
+          });
     }
   }
 
@@ -1756,9 +1763,9 @@ int RunAcpStdio(FrontendRuntime& runtime) {
   if (orig_out_flags >= 0) {
     (void)::fcntl(STDOUT_FILENO, F_SETFL, orig_out_flags);
   }
-  if (sig_fd >= 0) {
-    (void)loop.RemoveFd(sig_fd);
-    (void)::close(sig_fd);
+  if (sig_fd.Valid()) {
+    (void)loop.RemoveFd(sig_fd.Get());
+    (void)sig_fd.Close();
   }
   if (mask_set) {
     (void)::sigprocmask(SIG_SETMASK, &prev_mask, nullptr);
