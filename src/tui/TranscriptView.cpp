@@ -725,8 +725,7 @@ std::vector<std::string> TranscriptView::RenderRecord(
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||
             std::is_same_v<T, pike::session::LabelRecord> ||
-            std::is_same_v<T, pike::session::SessionInfoRecord> ||
-            std::is_same_v<T, pike::session::SubagentExecutionRecord>) {
+            std::is_same_v<T, pike::session::SessionInfoRecord>) {
           return {};
         } else {
           static_assert(false, "unhandled conversation record");

@@ -338,13 +338,6 @@ void PopulateNodeFromRecord(
           node.display_text = SanitizeUntrustedOneLine(
               BoundedUtf8Prefix(rec.content, kMaxPreviewChars));
           node.timestamp_ms = rec.timestamp_ms;
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::SubagentExecutionRecord>) {
-          node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = "subagent";
-          node.display_text = SanitizeUntrustedOneLine(
-              BoundedUtf8Prefix(rec.task_summary, kMaxPreviewChars));
-          node.timestamp_ms = rec.timestamp_ms;
         } else {
           static_assert(false, "unhandled conversation record");
         }

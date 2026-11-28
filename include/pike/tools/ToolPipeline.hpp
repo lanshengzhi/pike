@@ -126,49 +126,6 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
-enum class SubagentRole : std::uint8_t {
-  kExplore = 0,
-  kWorker,
-  kReviewer,
-};
-
-[[nodiscard]] constexpr std::string_view SubagentRoleName(
-    SubagentRole role) noexcept {
-  switch (role) {
-    case SubagentRole::kExplore:
-      return "explore";
-    case SubagentRole::kWorker:
-      return "worker";
-    case SubagentRole::kReviewer:
-      return "reviewer";
-  }
-  return "explore";
-}
-
-enum class SubagentRunMode : std::uint8_t {
-  kWait = 0,
-  kAsync,
-};
-
-struct SubagentDelegateRequest {
-  SubagentRole role{SubagentRole::kExplore};
-  std::string task{};
-  std::optional<std::string> model{};
-  SubagentRunMode mode{SubagentRunMode::kWait};
-};
-
-struct SubagentRunResult {
-  std::string agent_id{};
-  SubagentRole role{SubagentRole::kExplore};
-  // "running" | "completed" | "aborted" | "error"
-  std::string status{"completed"};
-  bool success{true};
-  std::string summary{};
-  std::string worktree_path{};
-  std::string git_status{};
-  std::string git_diff_stat{};
-};
-
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -178,14 +135,6 @@ class ToolPipeline {
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ToolsActivatedObserver =
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
-  using SubagentDelegateCallback =
-      std::move_only_function<void(pike::Result<SubagentRunResult>)>;
-  using SubagentDelegateHandler = std::function<pike::AsyncOp(
-      const SubagentDelegateRequest&, SubagentDelegateCallback)>;
-  using SubagentWaitCallback = std::move_only_function<void(
-      pike::Result<std::vector<SubagentRunResult>>)>;
-  using SubagentWaitHandler = std::function<pike::AsyncOp(
-      const std::vector<std::string>& agent_ids, SubagentWaitCallback)>;
 
   struct Config {
     std::string workspace_root{};
@@ -200,8 +149,6 @@ class ToolPipeline {
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ToolsActivatedObserver tools_activated_observer{};
-    SubagentDelegateHandler subagent_delegate_handler{};
-    SubagentWaitHandler subagent_wait_handler{};
     pike::OffloadPool* offload_pool{nullptr};
   };
 
@@ -247,8 +194,6 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
-  void SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
-                           SubagentWaitHandler wait_handler);
 
   // Re-roots the pipeline when the session's workspace changes (settings
   // reload, project trust, cross-cwd resume): re-canonicalizes

@@ -28,8 +28,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
       [](const auto& value) -> bool {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, UserPromptRecord> ||
-                      std::is_same_v<T, ToolExecutionRecord> ||
-                      std::is_same_v<T, SubagentExecutionRecord>) {
+                      std::is_same_v<T, ToolExecutionRecord>) {
           return true;
         } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
           return !value.content.empty();

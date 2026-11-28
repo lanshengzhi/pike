@@ -14,7 +14,7 @@
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/session/WorkspaceEngine.hpp"
+#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/OffloadPool.hpp"
@@ -442,17 +442,17 @@ struct FrontendRuntime::Impl {
   };
 
   // Member declaration order enforces safe RAII teardown:
-  //   engine (destroys each ManagedSession in order: coordinator -> mcp ->
-  //   pipeline) -> offload_pool -> adapter -> http_client -> loop.
+  //   coordinator -> mcp -> pipeline -> offload_pool -> adapter ->
+  //   http_client -> loop.
   pike::EventLoop loop{};
   std::unique_ptr<pike::HttpClient> http_client{};
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   ConfiguredRouterAdapter* router_adapter{nullptr};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
   PendingAsyncTask model_refresh{};
-  std::unique_ptr<pike::session::WorkspaceEngine> engine{};
-  pike::tools::ToolPipeline* pipeline{nullptr};
-  pike::session::SessionCoordinator* coordinator{nullptr};
+  std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
+  std::unique_ptr<pike::session::SessionMcpAttachment> mcp{};
+  std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::LifetimeOwner<Impl> lifetime{this};
   pike::session::SessionCoordinator::Config session_config{};
@@ -471,7 +471,6 @@ struct FrontendRuntime::Impl {
   std::vector<std::string> startup_diagnostics{};
   OAuthPromptCallback on_oauth{};
   bool no_mcp{false};
-  bool async_mcp_startup{false};
   bool offline{false};
   bool using_mock_adapter{false};
   bool set_all_proxy_env{false};
@@ -482,39 +481,20 @@ struct FrontendRuntime::Impl {
 
   void CancelPendingModelRefresh() { model_refresh.Cancel(loop); }
 
-  pike::Result<pike::session::SessionCoordinator*> OpenSessionWithMcp(
-      pike::session::SessionOpenSpec spec,
-      std::optional<pike::session::SessionCoordinator::Config>
-          session_config_override,
-      bool async_startup) {
-    // Reattaching to an already-open session must return immediately without
-    // re-waiting on or closing someone else's live session.
-    if ((spec.mode == pike::session::SessionOpenSpec::Mode::kOpen ||
-         spec.mode == pike::session::SessionOpenSpec::Mode::kSessionId) &&
-        (!spec.session_arg.empty() || !spec.session_id.empty()) &&
-        spec.fork_record_id.empty()) {
-      const std::string_view probe = !spec.session_id.empty()
-                                         ? std::string_view{spec.session_id}
-                                         : std::string_view{spec.session_arg};
-      if (auto* existing = engine->GetSession(probe); existing != nullptr) {
-        return existing;
-      }
+  pike::Status StartInitialMcp(bool async_startup) {
+    if (mcp == nullptr || coordinator == nullptr) {
+      return pike::Ok();
     }
-
-    PIKE_ASSIGN_OR_RETURN(
-        pike::session::SessionCoordinator * coord,
-        engine->OpenSession(std::move(spec), std::move(session_config_override),
-                            std::nullopt,
-                            pike::session::WorkspaceEngine::McpOpenOptions{
-                                .fail_fast = !async_startup,
-                            }));
+    const bool project_trusted =
+        coordinator->Snapshot().resources.project_trusted;
+    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!async_startup));
     if (async_startup) {
-      return coord;
+      return pike::Ok();
     }
 
     std::optional<pike::Status> startup_outcome{};
-    pike::AsyncOp wait_op = engine->WatchSessionMcpStartup(
-        coord, [&startup_outcome](pike::Status st) {
+    pike::AsyncOp wait_op =
+        mcp->WatchStartup([&startup_outcome](pike::Status st) {
           startup_outcome = std::move(st);
         });
     if (!startup_outcome.has_value() && wait_op.op != 0) {
@@ -522,28 +502,25 @@ struct FrontendRuntime::Impl {
           wait_op.op, pike::EventLoop::Now() + std::chrono::minutes{10});
       if (!pumped.has_value()) {
         wait_op.Cancel();
-        (void)engine->CloseSession(coord);
         return std::unexpected(pumped.error());
       }
     }
     if (!startup_outcome.has_value()) {
-      (void)engine->CloseSession(coord);
       return pike::Fail(pike::ErrorCode::kInternal,
                         "MCP host startup completed without a result");
     }
     if (!startup_outcome->has_value()) {
-      (void)engine->CloseSession(coord);
       return std::unexpected(std::move(startup_outcome->error()));
     }
-    return coord;
+    return pike::Ok();
   }
 
   ~Impl() {
     lifetime.Invalidate();
     CancelPendingModelRefresh();
-    coordinator = nullptr;
-    pipeline = nullptr;
-    engine.reset();
+    coordinator.reset();
+    mcp.reset();
+    pipeline.reset();
     if (set_all_proxy_env) {
       ::unsetenv("ALL_PROXY");
       set_all_proxy_env = false;
@@ -879,9 +856,6 @@ struct FrontendRuntime::Impl {
       provider = fallback_provider;
       session_config.provider = fallback_provider;
     }
-    if (engine != nullptr) {
-      engine->UpdateBaseModel(session_config.model, session_config.provider);
-    }
     if (coordinator != nullptr && !coordinator->HasActiveWork() &&
         coordinator->Snapshot().status !=
             pike::session::SessionStatus::kClosed) {
@@ -918,21 +892,17 @@ struct FrontendRuntime::Impl {
       }
       if (!active_still_exists) {
         SelectFallbackModelAfterRefresh(preferred_default);
-        if (engine != nullptr) {
-          engine->RefreshSessionModelMetadata();
+        if (coordinator != nullptr) {
+          coordinator->RefreshModelMetadata();
         }
         return;
       }
       if (!resolved_active->provider.empty()) {
         provider = resolved_active->provider;
         session_config.provider = resolved_active->provider;
-        if (engine != nullptr) {
-          engine->UpdateBaseModel(session_config.model,
-                                  session_config.provider);
-        }
       }
-      if (engine != nullptr) {
-        engine->RefreshSessionModelMetadata();
+      if (coordinator != nullptr) {
+        coordinator->RefreshModelMetadata();
       }
       return;
     }
@@ -948,12 +918,15 @@ struct FrontendRuntime::Impl {
               ? std::string{}
               : (provider.empty() ? std::string{active_mod}
                                   : (provider + "/" + std::string{active_mod}));
-      if (engine != nullptr) {
-        engine->UpdateBaseModel(session_config.model, session_config.provider);
+      if (coordinator != nullptr) {
         if (session_config.model.empty()) {
-          engine->ClearActiveModels();
+          if (!coordinator->HasActiveWork() &&
+              coordinator->Snapshot().status !=
+                  pike::session::SessionStatus::kClosed) {
+            coordinator->ClearActiveModel();
+          }
         } else {
-          engine->RefreshSessionModelMetadata();
+          coordinator->RefreshModelMetadata();
         }
       }
     }
@@ -1205,7 +1178,6 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   auto impl = std::make_unique<Impl>();
   impl->on_oauth = std::move(on_oauth);
   impl->no_mcp = options.tools.no_mcp;
-  impl->async_mcp_startup = options.async_mcp_startup;
   impl->offline = options.offline || IsOfflineEnv();
   impl->cli_model_scope_patterns = SplitCsvTokens(options.model_scope_patterns);
   impl->catalog_cache_ttl = options.catalog_cache_ttl;
@@ -1261,49 +1233,51 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
 
   impl->session_config.resources = options.resources;
   impl->session_config.provider = impl->provider;
+  impl->session_config.offload_pool = impl->offload_pool.get();
 
   if (options.session.cwd.empty()) {
     options.session.cwd = impl->workspace_root;
   }
+  impl->session_config.user_bash_working_directory = options.session.cwd;
   impl->session_dir = options.session.session_dir;
 
+  impl->tool_config.workspace_root = options.session.cwd;
+  impl->tool_config.offload_pool = impl->offload_pool.get();
+  impl->pipeline = std::make_unique<pike::tools::ToolPipeline>(
+      impl->loop, impl->tool_config);
+
   const auto weak = impl->lifetime.Weak();
-  pike::session::WorkspaceEngine::Config engine_cfg{
-      .default_workspace_root = impl->workspace_root,
-      .session_dir = impl->session_dir,
-      .in_memory_store = (options.session.mode ==
-                          pike::session::SessionOpenSpec::Mode::kInMemory),
-      .state_dir = impl->state_dir,
-      .base_session_config = impl->session_config,
-      .base_tool_config = impl->tool_config,
-      .mcp =
-          pike::session::WorkspaceEngine::McpOptions{
-              .mode = impl->no_mcp
-                          ? pike::session::WorkspaceMcpMode::kExplicitOnly
-                          : pike::session::WorkspaceMcpMode::kDiscoverConfig,
-              .shared_http = impl->http_client.get(),
-              .on_oauth = impl->on_oauth,
-              .default_config_dir = impl->config_dir,
-              .on_diagnostic =
-                  [weak](std::string msg) {
-                    if (Impl* self = weak.Get()) {
-                      self->startup_diagnostics.push_back(std::move(msg));
-                    }
-                  },
+  pike::session::SessionMcpOptions mcp_opts{
+      .mode = impl->no_mcp ? pike::session::SessionMcpMode::kExplicitOnly
+                           : pike::session::SessionMcpMode::kDiscoverConfig,
+      .shared_http = impl->http_client.get(),
+      .on_oauth = impl->on_oauth,
+      .default_config_dir = impl->config_dir,
+      .on_diagnostic =
+          [weak](std::string msg) {
+            if (Impl* self = weak.Get()) {
+              self->startup_diagnostics.push_back(std::move(msg));
+            }
           },
   };
-  PIKE_ASSIGN_OR_RETURN(impl->engine,
-                        pike::session::WorkspaceEngine::Create(
-                            impl->loop, *impl->adapter, *impl->offload_pool,
-                            std::move(engine_cfg)));
+  impl->mcp = std::make_unique<pike::session::SessionMcpAttachment>(
+      impl->loop, std::move(mcp_opts));
 
   pike::session::SessionCoordinator::Config init_cfg = impl->session_config;
-  init_cfg.initial_resources = std::move(initial_resources);
-  PIKE_ASSIGN_OR_RETURN(
-      impl->coordinator,
-      impl->OpenSessionWithMcp(options.session, std::move(init_cfg),
-                               options.async_mcp_startup));
-  impl->pipeline = impl->engine->GetSessionPipeline(impl->coordinator);
+  if (init_cfg.resources.has_value()) {
+    init_cfg.resources->cwd = options.session.cwd;
+  }
+  if (initial_resources.cwd == options.session.cwd) {
+    init_cfg.initial_resources = std::move(initial_resources);
+  }
+  init_cfg.mcp_runtime = &impl->mcp->Port();
+  PIKE_ASSIGN_OR_RETURN(impl->coordinator,
+                        pike::session::SessionCoordinator::Open(
+                            impl->loop, *impl->adapter, *impl->pipeline,
+                            std::move(init_cfg), options.session));
+  impl->mcp->BindSession(*impl->coordinator, *impl->pipeline,
+                         impl->workspace_root);
+  PIKE_TRY(impl->StartInitialMcp(options.async_mcp_startup));
 
   return std::make_unique<FrontendRuntime>(PassKey{}, std::move(impl));
 }
@@ -1516,20 +1490,8 @@ pike::Result<std::vector<pike::ai::ModelInfo>> FrontendRuntime::DiscoverModels(
 
 pike::EventLoop& FrontendRuntime::Loop() noexcept { return impl_->loop; }
 
-pike::session::WorkspaceEngine& FrontendRuntime::Engine() noexcept {
-  return *impl_->engine;
-}
-
 pike::session::SessionCoordinator& FrontendRuntime::Session() noexcept {
   return *impl_->coordinator;
-}
-
-pike::Result<pike::session::SessionCoordinator*> FrontendRuntime::OpenSession(
-    pike::session::SessionOpenSpec spec,
-    std::optional<bool> async_mcp_startup) {
-  return impl_->OpenSessionWithMcp(
-      std::move(spec), std::nullopt,
-      async_mcp_startup.value_or(impl_->async_mcp_startup));
 }
 
 pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
@@ -1547,10 +1509,6 @@ pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
       info.has_value() && !info->provider.empty()) {
     impl_->provider = info->provider;
     impl_->session_config.provider = info->provider;
-  }
-  if (impl_->engine != nullptr) {
-    impl_->engine->UpdateBaseModel(impl_->session_config.model,
-                                   impl_->session_config.provider);
   }
   return pike::Ok();
 }
@@ -1778,11 +1736,11 @@ std::string_view FrontendRuntime::SessionDir() const noexcept {
 }
 
 std::size_t FrontendRuntime::McpToolCount() const noexcept {
-  return impl_->engine ? impl_->engine->McpToolCount() : 0;
+  return impl_->mcp ? impl_->mcp->ToolCount() : 0;
 }
 
 bool FrontendRuntime::McpStartupPending() const noexcept {
-  return impl_->engine && impl_->engine->McpStartupPending();
+  return impl_->mcp && impl_->mcp->IsStartupPending();
 }
 
 std::uint32_t FrontendRuntime::RecoveryMaxRetries() const noexcept {

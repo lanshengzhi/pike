@@ -82,8 +82,6 @@ struct ToolPipeline::Impl {
   [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
       const BashSessionEnv& bash_env, pike::CancelToken token);
-  [[nodiscard]] static pike::Task<ToolOutcome> RunSubagentTool(
-      Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
       const BashSessionEnv& bash_env, pike::CancelToken token);

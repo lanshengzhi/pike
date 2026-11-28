@@ -252,8 +252,8 @@ void SessionCoordinator::Impl::FinishConstruction() {
     config.system_prompt =
         pike::config::RenderSystemPromptSections(config.system_prompt_sections);
   }
-  // A host that pins a working directory (WorkspaceEngine) but loads a
-  // session recorded in another directory follows the session's cwd.
+  // A host that pins a working directory but loads a session recorded in
+  // another directory follows the session's cwd.
   if (const std::string& cwd = broker.State().cwd;
       !config.user_bash_working_directory.empty() && !cwd.empty() &&
       cwd != config.user_bash_working_directory) {
@@ -286,14 +286,6 @@ SessionCoordinator::Impl::TakePendingToolsAdded() {
   return added;
 }
 
-std::vector<SubagentExecutionRecord>
-SessionCoordinator::Impl::TakePendingSubagentRecords() {
-  std::vector<SubagentExecutionRecord> out =
-      std::move(pending_subagent_records);
-  pending_subagent_records.clear();
-  return out;
-}
-
 void SessionCoordinator::Impl::OnPromptRunFinished(
     const void* run_ptr, std::optional<pike::Error> error) {
   if (active_run.get() == run_ptr) {
@@ -303,10 +295,6 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
     last_run_error = std::move(*error);
   } else {
     last_run_error.reset();
-  }
-  std::vector<SubagentExecutionRecord> remaining = TakePendingSubagentRecords();
-  for (const SubagentExecutionRecord& rec : remaining) {
-    (void)CommitRecord(rec);
   }
 }
 
@@ -1102,11 +1090,6 @@ std::optional<pike::Error> SessionCoordinator::LastRunError() const {
 
 const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
   return impl_->broker.State();
-}
-
-const SessionCoordinator::Config& SessionCoordinator::CurrentConfig()
-    const noexcept {
-  return impl_->config;
 }
 
 std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()

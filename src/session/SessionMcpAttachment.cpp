@@ -1,4 +1,4 @@
-#include "SessionMcpAttachment.hpp"
+#include "pike/session/SessionMcpAttachment.hpp"
 
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace pike::session::detail {
+namespace pike::session {
 namespace {
 
 std::string ScopeToString(pike::tools::McpConfigScope scope) {
@@ -185,8 +185,7 @@ struct SessionMcpAttachment::Impl {
   };
 
   pike::EventLoop& loop;
-  const WorkspaceEngine::McpOptions& options;
-  WorkspaceMcpMode effective_mode{WorkspaceMcpMode::kDisabled};
+  SessionMcpOptions options;
   SessionCoordinator* coordinator{nullptr};
   pike::tools::ToolPipeline* pipeline{nullptr};
   std::string workspace_root{};
@@ -203,12 +202,10 @@ struct SessionMcpAttachment::Impl {
   bool stopped{false};
   PortImpl port{*this};
 
-  Impl(pike::EventLoop& loop_ref, const WorkspaceEngine::McpOptions& opts,
-       WorkspaceMcpMode mode,
+  Impl(pike::EventLoop& loop_ref, SessionMcpOptions opts,
        std::vector<pike::tools::McpServerDefinition> explicit_srvs)
       : loop(loop_ref),
-        options(opts),
-        effective_mode(mode),
+        options(std::move(opts)),
         explicit_servers(std::move(explicit_srvs)) {}
 
   ~Impl() { ShutdownHost(); }
@@ -219,7 +216,7 @@ struct SessionMcpAttachment::Impl {
   Impl& operator=(Impl&&) = delete;
 
   [[nodiscard]] bool IsMcpDisabled() const noexcept {
-    return effective_mode != WorkspaceMcpMode::kDiscoverConfig &&
+    return options.mode != SessionMcpMode::kDiscoverConfig &&
            explicit_servers.empty();
   }
 
@@ -261,7 +258,7 @@ struct SessionMcpAttachment::Impl {
 
   Result<pike::tools::McpConfig> BuildMcpConfig(bool project_trusted) const {
     pike::tools::McpConfig cfg;
-    if (effective_mode == WorkspaceMcpMode::kDiscoverConfig) {
+    if (options.mode == SessionMcpMode::kDiscoverConfig) {
       const pike::tools::LoadMcpConfigOptions opts{
           .cwd = workspace_root,
           .config_dir = config_dir,
@@ -622,10 +619,9 @@ struct SessionMcpAttachment::Impl {
 };
 
 SessionMcpAttachment::SessionMcpAttachment(
-    pike::EventLoop& loop, const WorkspaceEngine::McpOptions& options,
-    WorkspaceMcpMode effective_mode,
+    pike::EventLoop& loop, SessionMcpOptions options,
     std::vector<pike::tools::McpServerDefinition> explicit_servers)
-    : impl_(std::make_unique<Impl>(loop, options, effective_mode,
+    : impl_(std::make_unique<Impl>(loop, std::move(options),
                                    std::move(explicit_servers))) {}
 
 SessionMcpAttachment::~SessionMcpAttachment() = default;
@@ -687,4 +683,4 @@ bool SessionMcpAttachment::IsStartupPending() const noexcept {
   return !impl_->stopped && impl_->startup.IsPending();
 }
 
-}  // namespace pike::session::detail
+}  // namespace pike::session

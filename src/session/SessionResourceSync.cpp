@@ -193,16 +193,21 @@ std::optional<std::string> InitializeResourcesForReadModel(
   }
 
   pike::config::ResourceLoaderOptions opts = *config.resources;
-  if (opts.cwd.empty() && !history.cwd().empty()) {
+  if (!history.cwd().empty() && opts.cwd != history.cwd()) {
     opts.cwd = std::string{history.cwd()};
+    config.resources->cwd = opts.cwd;
   }
   resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
   std::optional<pike::config::ResourceSnapshot> snapshot;
-  if (config.initial_resources.has_value()) {
+  if (config.initial_resources.has_value() &&
+      config.initial_resources->cwd == opts.cwd) {
     snapshot = std::move(*config.initial_resources);
     config.initial_resources.reset();
-  } else if (auto loaded = resource_loader->Reload(); loaded.has_value()) {
-    snapshot = std::move(*loaded);
+  } else {
+    config.initial_resources.reset();
+    if (auto loaded = resource_loader->Reload(); loaded.has_value()) {
+      snapshot = std::move(*loaded);
+    }
   }
   if (snapshot.has_value()) {
     const pike::config::Settings& merged = snapshot->settings.merged;

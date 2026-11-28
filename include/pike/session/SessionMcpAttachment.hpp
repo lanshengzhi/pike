@@ -1,7 +1,6 @@
 #pragma once
 
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpConfig.hpp"
@@ -9,18 +8,43 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace pike::session::detail {
+namespace pike {
 
-// Engine-owned per-session MCP host and `McpRuntimePort` attachment hosted
-// inside `WorkspaceEngine::Impl::ManagedSession`.
+class HttpClient;
+
+}  // namespace pike
+
+namespace pike::session {
+
+enum class SessionMcpMode : std::uint8_t {
+  // Do not attach MCP hosts unless explicit servers are supplied.
+  kDisabled = 0,
+  // Discover and load user/project `mcp.json` plus any explicit servers.
+  kDiscoverConfig,
+  // Suppress implicit `mcp.json` discovery while still hosting explicit
+  // servers.
+  kExplicitOnly,
+};
+
+struct SessionMcpOptions {
+  SessionMcpMode mode{SessionMcpMode::kDisabled};
+  pike::HttpClient* shared_http{nullptr};
+  pike::tools::McpOAuthPromptCallback on_oauth{};
+  std::string default_config_dir{};
+  std::function<void(std::string)> on_diagnostic{};
+};
+
+// Session-scoped MCP host and `McpRuntimePort` attachment owned by
+// `FrontendRuntime` alongside `ToolPipeline` and `SessionCoordinator`.
 //
-// Member order inside `ManagedSession` (`pipeline`, `mcp`, `coordinator`)
-// guarantees RAII destruction in exact reverse order:
+// Member order (`pipeline`, `mcp`, `coordinator`) guarantees RAII destruction
+// in exact reverse order:
 //   1. `SessionCoordinator` destroys first while `McpRuntimePort` and
 //      `ToolPipeline` are still alive.
 //   2. `SessionMcpAttachment` stops `McpHost` and unregisters MCP tools while
@@ -29,9 +53,8 @@ namespace pike::session::detail {
 class SessionMcpAttachment {
  public:
   SessionMcpAttachment(
-      pike::EventLoop& loop, const WorkspaceEngine::McpOptions& options,
-      WorkspaceMcpMode effective_mode,
-      std::vector<pike::tools::McpServerDefinition> explicit_servers);
+      pike::EventLoop& loop, SessionMcpOptions options,
+      std::vector<pike::tools::McpServerDefinition> explicit_servers = {});
   ~SessionMcpAttachment();
 
   SessionMcpAttachment(const SessionMcpAttachment&) = delete;
@@ -68,4 +91,4 @@ class SessionMcpAttachment {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace pike::session::detail
+}  // namespace pike::session

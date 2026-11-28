@@ -300,8 +300,14 @@ expect_pass(
         '#include "pike/session/SessionCommand.hpp"\n'
         '#include "pike/session/ReadModel.hpp"\n'
         '#include "pike/session/SessionDirectory.hpp"\n'
-        '#include "pike/session/ConversationRecord.hpp"\n'
-        '#include "pike/session/WorkspaceEngine.hpp"\n',
+        '#include "pike/session/ConversationRecord.hpp"\n',
+    ),
+)
+expect_pass(
+    "FrontendRuntime composition root may include SessionMcpAttachment",
+    rules.check_source_layering(
+        "src/frontend/FrontendRuntime.cpp",
+        '#include "pike/session/SessionMcpAttachment.hpp"\n',
     ),
 )
 expect_fail(

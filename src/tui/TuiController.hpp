@@ -345,9 +345,6 @@ class TuiController final : public OverlayHost {
   void PopPendingImage();
   void ClearPendingImages() noexcept;
 
-  // ---- Subagent dock & suspend (TuiSubagentDock.cpp) ----------------------
-  void AppendSubagentsDock(std::vector<std::string>& dock, int width);
-
   enum class JumpMode : std::uint8_t {
     kNone = 0,
     kForward,

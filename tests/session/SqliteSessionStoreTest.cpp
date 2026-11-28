@@ -23,7 +23,6 @@ using pike::session::LabelRecord;
 using pike::session::RuntimeContextDeltaRecord;
 using pike::session::SessionGenesisRecord;
 using pike::session::SqliteSessionStore;
-using pike::session::SubagentExecutionRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
@@ -115,14 +114,6 @@ TEST_CASE(
                               .name = "mcp__gh__pr", .parameters_json = "{}"}},
                       })
               .has_value());
-  REQUIRE(hist.Append(SubagentExecutionRecord{
-                          .child_session_id = "child-99",
-                          .agent_role = "verifier",
-                          .task_summary = "run sanitizers",
-                          .result_summary = "ASan + UBSan clean",
-                          .success = true,
-                      })
-              .has_value());
   REQUIRE(hist.Append(LabelRecord{.target_id = *u1, .label = "milestone"})
               .has_value());
 
@@ -178,17 +169,17 @@ TEST_CASE(
   auto forked_snap = store_a->LoadSession(*forked_loc);
   REQUIRE(forked_snap.has_value());
   // Fork copies only the active main_tip lineage (excludes alt_leaf).
-  CHECK(forked_snap->records.size() == 6);
+  CHECK(forked_snap->records.size() == 5);
 
   const auto full_snap = store_a->LoadSession(sid_a);
   REQUIRE(full_snap.has_value());
-  CHECK(full_snap->records.size() == 8);
+  CHECK(full_snap->records.size() == 7);
   auto cloned_loc = store_a->CloneSession(
       full_snap->header, full_snap->summary.path, full_snap->records, main_tip);
   REQUIRE(cloned_loc.has_value());
   auto cloned_snap = store_a->LoadSession(*cloned_loc);
   REQUIRE(cloned_snap.has_value());
-  CHECK(cloned_snap->records.size() == 8);
+  CHECK(cloned_snap->records.size() == 7);
   CHECK(cloned_snap->summary.active_record_id == main_tip);
 
   // 5. ExportToJsonlFile + ImportJsonlFile into a brand-new SQLite DB preserves

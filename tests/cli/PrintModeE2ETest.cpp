@@ -297,20 +297,17 @@ TEST_CASE(
   REQUIRE(request1.has_value());
   REQUIRE(request3.has_value());
 
-  CHECK((*request0)["tools"].get_array().size() == 6);
+  CHECK((*request0)["tools"].get_array().size() == 4);
   std::vector<std::string> advertised_tools;
   for (const auto& tool : (*request0)["tools"].get_array()) {
     advertised_tools.push_back(tool.get_string());
   }
-  CHECK(advertised_tools == std::vector<std::string>{"read", "bash", "edit",
-                                                     "write", "delegate_agent",
-                                                     "wait_agents"});
+  CHECK(advertised_tools ==
+        std::vector<std::string>{"read", "bash", "edit", "write"});
   const std::string system_prompt = (*request0)["system"].get_string();
   CHECK(system_prompt.find("- read:") != std::string::npos);
   CHECK(system_prompt.find("- write:") != std::string::npos);
   CHECK(system_prompt.find("- edit:") != std::string::npos);
-  CHECK(system_prompt.find("- delegate_agent:") != std::string::npos);
-  CHECK(system_prompt.find("- wait_agents:") != std::string::npos);
   CHECK(system_prompt.find("old_text") != std::string::npos);
   const auto& messages1 = (*request1)["messages"].get_array();
   REQUIRE(messages1.size() == 3);
@@ -1173,9 +1170,7 @@ TEST_CASE(
   for (const auto& t : (*req0)["tools"].get_array()) {
     tools.push_back(t.get_string());
   }
-  CHECK(tools == std::vector<std::string>{"read", "bash", "edit",
-                                          "delegate_agent", "wait_agents",
-                                          "grep"});
+  CHECK(tools == std::vector<std::string>{"read", "bash", "edit", "grep"});
   CHECK((*req1)["messages"].get_array()[2]["content"].get_string().find(
             "pike|true") != std::string::npos);
 }

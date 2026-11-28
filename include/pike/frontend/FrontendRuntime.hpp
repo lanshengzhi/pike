@@ -6,7 +6,6 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -27,10 +26,10 @@ namespace pike::frontend {
 // the interactive TUI).
 //
 // Owns the single-threaded EventLoop, shared HttpClient, ProviderAdapter,
-// OffloadPool, and WorkspaceEngine in one Pimpl with a fixed, acyclic
-// destruction order:
-//   engine (destroys each session in order: coordinator -> mcp -> pipeline)
-//   -> offload_pool -> adapter -> http_client -> loop.
+// OffloadPool, ToolPipeline, SessionMcpAttachment, and SessionCoordinator in
+// one Pimpl with a fixed, acyclic destruction order:
+//   coordinator -> mcp -> pipeline -> offload_pool -> adapter -> http_client
+//   -> loop.
 //
 // Frontends include only this header plus the sanctioned pike_session protocol
 // surface (SessionCommand, ReadModel, SessionDirectory, etc.) and never need
@@ -135,13 +134,7 @@ class FrontendRuntime {
   };
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
-  [[nodiscard]] pike::session::WorkspaceEngine& Engine() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
-
-  // Opens or attaches a root session on Engine() with per-session MCP hosting.
-  [[nodiscard]] pike::Result<pike::session::SessionCoordinator*> OpenSession(
-      pike::session::SessionOpenSpec spec,
-      std::optional<bool> async_mcp_startup = std::nullopt);
 
   // Submits SwitchModel to the active session and records the active model.
   [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);
@@ -181,7 +174,7 @@ class FrontendRuntime {
 
   // Re-reads `config.json`, `ProviderCredentialStore`, and the Model Catalog
   // disk cache, updating `ModelRouter` in place without invalidating live
-  // `ProviderAdapter&` references held by `WorkspaceEngine` or sessions.
+  // `ProviderAdapter&` references held by the active session.
   [[nodiscard]] pike::Status ReloadProviders();
 
   // Executes headless `pike exec` catalog readiness for the active provider:

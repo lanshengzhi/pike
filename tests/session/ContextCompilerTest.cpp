@@ -23,7 +23,6 @@ using pike::session::LabelRecord;
 using pike::session::ModelChangeRecord;
 using pike::session::RuntimeContextDeltaRecord;
 using pike::session::SessionGenesisRecord;
-using pike::session::SubagentExecutionRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserBashRecord;
@@ -315,7 +314,7 @@ TEST_CASE(
   CHECK(!req1.cache.message_breakpoints.empty());
 
   // Mid-session `/reload` + `tool_search` appends RuntimeContextDeltaRecord +
-  // SubagentExecutionRecord + Turn 2 prompt.
+  // Turn 2 prompt.
   REQUIRE(
       history
           .Append(RuntimeContextDeltaRecord{
@@ -326,15 +325,6 @@ TEST_CASE(
                                                    .parameters_json = "{}"}},
           })
           .has_value());
-  REQUIRE(history
-              .Append(SubagentExecutionRecord{
-                  .child_session_id = "sub-1",
-                  .agent_role = "researcher",
-                  .task_summary = "check schema",
-                  .result_summary = "3 tables found",
-                  .success = true,
-              })
-              .has_value());
   const auto u2 = history.Append(UserPromptRecord{.text = "turn 2 prompt"});
   REQUIRE(u2.has_value());
   REQUIRE(history
@@ -356,7 +346,7 @@ TEST_CASE(
   CHECK(req2.tools[1] == req1.tools[1]);
   CHECK(req2.tools[2].name == "mcp__db__query");
 
-  REQUIRE(req2.messages.size() == 5);
+  REQUIRE(req2.messages.size() == 4);
   CHECK(req2.messages[0] == req1.messages[0]);
   CHECK(req2.messages[1] == req1.messages[1]);
   CHECK(req2.messages[2].role == MessageRole::kUser);
@@ -364,11 +354,9 @@ TEST_CASE(
         std::string::npos);
   CHECK(req2.messages[2].content.find("Updated AGENTS.md instructions.") !=
         std::string::npos);
-  CHECK(req2.messages[3].content.find("Subagent 'researcher'") !=
-        std::string::npos);
-  CHECK(req2.messages[4].content == "turn 2 prompt");
+  CHECK(req2.messages[3].content == "turn 2 prompt");
   CHECK(req2.cache.message_breakpoints.size() >= 1);
-  CHECK(req2.cache.message_breakpoints.back() == 4);
+  CHECK(req2.cache.message_breakpoints.back() == 3);
 }
 
 TEST_CASE(

@@ -59,8 +59,6 @@ class PromptRunHost {
   [[nodiscard]] virtual pike::tools::ToolBatchContext BeginToolBatch() = 0;
   [[nodiscard]] virtual std::vector<pike::ai::ToolSchema>
   TakePendingToolsAdded() = 0;
-  [[nodiscard]] virtual std::vector<SubagentExecutionRecord>
-  TakePendingSubagentRecords() = 0;
 
   // Updates active-run and last-error bookkeeping when a PromptRun finishes.
   virtual void OnPromptRunFinished(const void* run_ptr,

@@ -1271,14 +1271,7 @@ struct SessionCoordinator::Impl::PromptRun
       ++turn;
       return true;
     }
-    std::vector<SubagentExecutionRecord> subagent_records =
-        host.TakePendingSubagentRecords();
-    std::vector<ConversationRecord> trailing;
-    trailing.reserve(subagent_records.size());
-    for (SubagentExecutionRecord& sub_rec : subagent_records) {
-      trailing.push_back(ConversationRecord{std::move(sub_rec)});
-    }
-    if (const pike::Status st = FlushPendingAndAppend(host, trailing);
+    if (const pike::Status st = FlushPendingAndAppend(host, {});
         !st.has_value()) {
       Finish(host, std::unexpected(st.error()));
       return false;
@@ -1353,10 +1346,8 @@ struct SessionCoordinator::Impl::PromptRun
       co_return false;
     }
 
-    std::vector<SubagentExecutionRecord> subagent_records =
-        host->TakePendingSubagentRecords();
     std::vector<ConversationRecord> batch_records;
-    batch_records.reserve(batch.size() + subagent_records.size());
+    batch_records.reserve(batch.size());
 
     for (std::size_t i = 0; i < batch.size(); ++i) {
       const pike::tools::ToolOutcome outcome =
@@ -1391,10 +1382,6 @@ struct SessionCoordinator::Impl::PromptRun
         record.error_message = outcome.error.message;
       }
       batch_records.push_back(ConversationRecord{std::move(record)});
-    }
-
-    for (SubagentExecutionRecord& sub_rec : subagent_records) {
-      batch_records.push_back(ConversationRecord{std::move(sub_rec)});
     }
 
     if (const pike::Status st = FlushPendingAndAppend(*host, batch_records);

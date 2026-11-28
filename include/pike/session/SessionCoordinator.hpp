@@ -44,8 +44,6 @@ namespace pike::session {
 
 class ConversationHistory;
 class SessionCoordinator;
-class SqliteSessionStore;
-class WorkspaceEngine;
 
 // Frontend-described intent for which session a coordinator should open
 // (GLOSSARY.md "Session Command" boundary, ADR-0002). Frontends pass this
@@ -77,8 +75,7 @@ struct SessionOpenSpec {
   // Optional record id to branch from after opening (used by tests /
   // programmatic hosts).
   std::string fork_record_id{};
-  // Optional parent session id & role metadata (used by WorkspaceEngine
-  // subagent orchestration).
+  // Optional parent session id & metadata recorded on session creation.
   std::string parent_session_id{};
   std::string agent_role{"root"};
   std::string worktree_path{};
@@ -284,7 +281,7 @@ class SessionCoordinator {
 
   // Opens the durable or in-memory session described by `spec` and returns a
   // coordinator that owns the session store handle and conversation history.
-  // Session lifecycle entrypoint used by WorkspaceEngine and tests (ADR-0002).
+  // Session lifecycle entrypoint used by FrontendRuntime and tests (ADR-0002).
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
       pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
@@ -333,26 +330,8 @@ class SessionCoordinator {
       std::size_t queue_capacity = 0,
       std::function<void(const ReadModelEvent&)> live = {});
 
-  // Publishes live subagent lifecycle updates into this session's ReadModel.
-  void PublishSubagentState(ActiveSubagent subagent);
-
-  // Commits a SubagentExecutionRecord to this session (deferring until after
-  // tool_result records when a PromptRun is active so tool_use -> tool_result
-  // adjacency is strictly preserved).
-  [[nodiscard]] pike::Result<void> RecordSubagentCompletion(
-      SubagentExecutionRecord record);
-
  private:
   friend class ReadModelSubscription;
-  friend class WorkspaceEngine;
-
-  [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>>
-  OpenWithSharedStore(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
-                      pike::tools::ToolPipeline& pipeline,
-                      SqliteSessionStore& shared_store, Config config,
-                      SessionOpenSpec spec);
-
-  [[nodiscard]] const Config& CurrentConfig() const noexcept;
 
   struct Impl;
   struct PassKey {

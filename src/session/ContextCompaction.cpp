@@ -292,11 +292,6 @@ std::string RenderRecord(
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           text = "Previous compaction summary: ";
           text += value.summary;
-        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
-          text = "Subagent ";
-          text += value.agent_role;
-          text += ": ";
-          text += value.result_summary;
         } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||

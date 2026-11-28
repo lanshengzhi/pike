@@ -4,7 +4,7 @@ Status: accepted
 
 ## Context
 
-A coding-agent runtime multiplexes concurrent model streams, MCP servers, shell subprocesses, multi-session subagents, and terminal/socket clients while requiring deterministic state replay and `-fno-exceptions -fno-rtti` compilation. General shared-state multi-threading introduces lock-ordering hazards and non-deterministic interleavings across session state, whereas running heavy pure-value CPU or disk work directly on the I/O reactor stalls streaming and UI responsiveness.
+A coding-agent runtime multiplexes concurrent model streams, MCP servers, shell subprocesses, and terminal I/O while requiring deterministic state replay and `-fno-exceptions -fno-rtti` compilation. General shared-state multi-threading introduces lock-ordering hazards and non-deterministic interleavings across session state, whereas running heavy pure-value CPU or disk work directly on the I/O reactor stalls streaming and UI responsiveness.
 
 ## Decision
 
@@ -19,4 +19,4 @@ A coding-agent runtime multiplexes concurrent model streams, MCP servers, shell 
 
 ## Consequences
 
-`scripts/check_architecture_rules.py` mechanically enforces single-threaded header/symbol confinement to `OffloadPool.cpp`, `ProcDriver`-only subprocess spawning, blocking-wait confinement to `EventLoop`, the core-layer `RunUntil` ban, captureless coroutine lambdas, third-party header confinement to `.cpp` files, and the acyclic module graph. Standalone runtime/multi-session hosting boundaries live in [ADR-0007](./0007-native-runtime-boundaries-and-multi-session-hosting.md).
+`scripts/check_architecture_rules.py` mechanically enforces single-threaded header/symbol confinement to `OffloadPool.cpp`, `ProcDriver`-only subprocess spawning, blocking-wait confinement to `EventLoop`, the core-layer `RunUntil` ban, captureless coroutine lambdas, third-party header confinement to `.cpp` files, and the acyclic module graph. Standalone runtime hosting boundaries live in [ADR-0007](./0007-native-runtime-boundaries-and-multi-session-hosting.md).

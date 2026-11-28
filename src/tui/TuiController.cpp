@@ -765,14 +765,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleCompactionFinished(payload);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::SubagentStateChanged>) {
-          status_message_ = "subagent [" + payload.subagent.role + "] " +
-                            ShortSessionId(payload.subagent.agent_id) +
-                            (payload.subagent.status ==
-                                     pike::session::SubagentLifecycle::kRunning
-                                 ? " running"
-                                 : " finished");
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
@@ -801,6 +793,13 @@ void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
   transcript_.InvalidateAll();
   RefreshStartupHeader();
+  Render();
+}
+
+void TuiController::HandleSuspendSignal() {
+  host_.SuspendProcess();
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
+  SyncTerminalProgress();
   Render();
 }
 

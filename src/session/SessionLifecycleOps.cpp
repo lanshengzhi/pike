@@ -494,48 +494,4 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
   return std::make_unique<SessionCoordinator>(PassKey{}, std::move(impl));
 }
 
-Result<std::unique_ptr<SessionCoordinator>>
-SessionCoordinator::OpenWithSharedStore(pike::EventLoop& loop,
-                                        pike::ai::ProviderAdapter& adapter,
-                                        pike::tools::ToolPipeline& pipeline,
-                                        SqliteSessionStore& shared_store,
-                                        Config config, SessionOpenSpec spec) {
-  if (!spec.session_id.empty() && !IsValidSessionId(spec.session_id)) {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        "Session id must be non-empty, contain only alphanumeric characters, "
-        "'-', '_', and '.', and start and end with an alphanumeric character");
-  }
-
-  auto owned = std::make_unique<Impl::Owned>();
-  owned->store = &shared_store;
-  PIKE_ASSIGN_OR_RETURN(
-      owned->history, owned->OpenHistory(spec, spec.session_dir.empty()
-                                                   ? shared_store.session_dir()
-                                                   : spec.session_dir));
-  if (!spec.parent_session_id.empty() || spec.agent_role != "root" ||
-      !spec.worktree_path.empty()) {
-    PIKE_TRY(owned->history.EnsurePersistedRow());
-  }
-
-  auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
-                                     std::move(config));
-  return std::make_unique<SessionCoordinator>(PassKey{}, std::move(impl));
-}
-
-void SessionCoordinator::PublishSubagentState(ActiveSubagent subagent) {
-  impl_->Publish(SubagentStateChanged{.subagent = std::move(subagent)});
-}
-
-Result<void> SessionCoordinator::RecordSubagentCompletion(
-    SubagentExecutionRecord record) {
-  if (impl_->active_run != nullptr) {
-    impl_->pending_subagent_records.push_back(std::move(record));
-    return Ok();
-  }
-  PIKE_ASSIGN_OR_RETURN(std::string id, impl_->CommitRecord(record));
-  (void)id;
-  return Ok();
-}
-
 }  // namespace pike::session

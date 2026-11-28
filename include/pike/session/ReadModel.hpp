@@ -136,25 +136,6 @@ struct ActiveToolExecution {
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
-enum class SubagentLifecycle : std::uint8_t {
-  kRunning = 0,
-  kCompleted,
-  kAborted,
-  kError,
-};
-
-struct ActiveSubagent {
-  std::string agent_id{};
-  std::string role{};  // "explore" | "worker" | "reviewer"
-  std::string task{};
-  std::string model{};
-  std::string worktree_path{};
-  SubagentLifecycle status{SubagentLifecycle::kRunning};
-  std::string status_detail{};
-  std::string result_summary{};
-  bool operator==(const ActiveSubagent&) const = default;
-};
-
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
   kStderr,
@@ -238,8 +219,6 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<ReadMcpServer> mcp_servers{};
   std::string last_mcp_status{};
-  // Child subagent sessions spawned from this session (ADR-0001).
-  std::vector<ActiveSubagent> active_subagents{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -464,12 +443,6 @@ struct McpStateUpdated {
   bool operator==(const McpStateUpdated&) const = default;
 };
 
-struct SubagentStateChanged {
-  static constexpr std::string_view kKind = "subagent_state_changed";
-  ActiveSubagent subagent{};
-  bool operator==(const SubagentStateChanged&) const = default;
-};
-
 struct SessionClosed {
   static constexpr std::string_view kKind = "session_closed";
   bool operator==(const SessionClosed&) const = default;
@@ -482,7 +455,7 @@ using ReadModelPatchPayload = std::variant<
     InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, SubagentStateChanged, SessionClosed>;
+    ResourcesReloaded, McpStateUpdated, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

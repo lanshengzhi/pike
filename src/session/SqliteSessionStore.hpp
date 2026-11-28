@@ -89,9 +89,7 @@ class SqliteSessionStore {
   [[nodiscard]] std::string_view cwd() const noexcept;
   [[nodiscard]] std::string LocatorFor(std::string_view session_id) const;
 
-  // Ensures a session row exists in `sessions` before any record is appended
-  // (used by subagent orchestration so parent/role/worktree metadata is
-  // immediately queryable while the child is streaming).
+  // Ensures a session row exists in `sessions` before any record is appended.
   [[nodiscard]] Status EnsureSessionRow(
       std::string_view session_id, std::string_view explicit_name = {},
       std::string_view parent_session = {},

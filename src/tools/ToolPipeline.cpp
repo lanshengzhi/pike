@@ -438,8 +438,6 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
     }
     case detail::ToolKind::kBash:
     case detail::ToolKind::kToolSearch:
-    case detail::ToolKind::kDelegateAgent:
-    case detail::ToolKind::kWaitAgents:
       return pike::Ok();
   }
   return pike::Ok();
@@ -532,19 +530,6 @@ std::vector<ToolOutcome> CancelledOutcomes(
   return out;
 }
 
-template <typename T, typename FormatFn>
-ToolOutcome AdaptSubagentResult(const ToolCallRequest& req, pike::Result<T> res,
-                                FormatFn&& format) {
-  if (res.has_value()) {
-    return std::forward<FormatFn>(format)(req, *res);
-  }
-  if (res.error().code == pike::ErrorCode::kCancelled) {
-    return CancelledOutcome(req);
-  }
-  const std::string msg = res.error().message;
-  return detail::FailOutcome(req, std::move(res.error()), msg);
-}
-
 ToolOutcome UnwrapOffloadedOutcome(const ToolCallRequest& req,
                                    pike::Result<ToolOutcome> res) {
   if (res.has_value()) {
@@ -587,9 +572,8 @@ bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
 }
 
 // Reusable coroutine awaiter bridging any `pike::AsyncOp`-returning tool
-// starter (`DynamicTool::start`, `ProcDriver::Spawn`, `StartGrep`/`StartFind`,
-// subagent handlers) with `CancelToken` propagation and RAII destructor
-// cancellation.
+// starter (`DynamicTool::start`, `ProcDriver::Spawn`, `StartGrep`/`StartFind`)
+// with `CancelToken` propagation and RAII destructor cancellation.
 template <typename StartFn>
 class AsyncToolAwaiter {
  public:
@@ -924,60 +908,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
   co_return outcome;
 }
 
-pike::Task<ToolOutcome> ToolPipeline::Impl::RunSubagentTool(
-    Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token) {
-  const ToolCallRequest req = call.request;
-  if (call.spec->kind == detail::ToolKind::kDelegateAgent) {
-    if (!impl->config.subagent_delegate_handler) {
-      co_return detail::FailOutcome(
-          req,
-          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                          "delegate_agent requires WorkspaceEngine runtime"),
-          "Subagent orchestration is not configured for this session.");
-    }
-    auto handler = impl->config.subagent_delegate_handler;
-    co_return co_await AwaitAsyncTool(
-        req,
-        [handler = std::move(handler), &call,
-         req](SingleToolCallback done) mutable -> pike::AsyncOp {
-          return handler(std::get<SubagentDelegateRequest>(call.args),
-                         [req, done = std::move(done)](
-                             pike::Result<SubagentRunResult> res) mutable {
-                           if (done) {
-                             done(AdaptSubagentResult(
-                                 req, std::move(res),
-                                 detail::FormatSubagentDelegateOutcome));
-                           }
-                         });
-        },
-        std::move(token));
-  }
-
-  if (!impl->config.subagent_wait_handler) {
-    co_return detail::FailOutcome(
-        req,
-        pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                        "wait_agents requires WorkspaceEngine runtime"),
-        "Subagent orchestration is not configured for this session.");
-  }
-  auto handler = impl->config.subagent_wait_handler;
-  co_return co_await AwaitAsyncTool(
-      req,
-      [handler = std::move(handler), &call,
-       req](SingleToolCallback done) mutable -> pike::AsyncOp {
-        return handler(
-            std::get<detail::WaitAgentsArgs>(call.args).agent_ids,
-            [req, done = std::move(done)](
-                pike::Result<std::vector<SubagentRunResult>> res) mutable {
-              if (done) {
-                done(AdaptSubagentResult(req, std::move(res),
-                                         detail::FormatSubagentWaitOutcome));
-              }
-            });
-      },
-      std::move(token));
-}
-
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env, pike::CancelToken token) {
@@ -1049,10 +979,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             return StartBashProcess(owner, call, bash_env, std::move(done));
           },
           std::move(token));
-
-    case detail::ToolKind::kDelegateAgent:
-    case detail::ToolKind::kWaitAgents:
-      co_return co_await RunSubagentTool(impl, call, std::move(token));
   }
   co_return detail::FailOutcome(
       call.request,
@@ -1161,7 +1087,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
 
   // Stage 3 (Schedule): maximal contiguous read-only waves (built-in or
   // `read_only` dynamic tools) run concurrently via `WhenAll`; mutating,
-  // shell, subagent, and non-read-only dynamic tools keep strict serial order.
+  // shell, and non-read-only dynamic tools keep strict serial order.
   const std::vector<ScheduleStep> schedule = BuildBatchSchedule(validated);
 
   // Copy session env into the coroutine frame so it stays valid across awaits.
@@ -1297,12 +1223,6 @@ void ToolPipeline::SetOutputObserver(OutputObserver observer) {
 
 void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
-}
-
-void ToolPipeline::SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
-                                       SubagentWaitHandler wait_handler) {
-  impl_->config.subagent_delegate_handler = std::move(delegate_handler);
-  impl_->config.subagent_wait_handler = std::move(wait_handler);
 }
 
 void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {

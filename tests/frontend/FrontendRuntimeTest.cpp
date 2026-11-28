@@ -6,6 +6,7 @@
 #include "pike/ai/ModelCatalog.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -861,15 +862,6 @@ TEST_CASE(
     REQUIRE(runtime.has_value());
     CHECK((*runtime)->McpStartupPending());
 
-    // Reattaching to an already-open session with async_mcp_startup=false must
-    // return it immediately without blocking on or closing the live session.
-    const std::string sid = (*runtime)->Session().Snapshot().session_id;
-    auto reattached = (*runtime)->OpenSession(
-        pike::session::SessionOpenSpec::Open(sid), /*async_mcp_startup=*/false);
-    REQUIRE(reattached.has_value());
-    CHECK(*reattached == &(*runtime)->Session());
-    CHECK((*runtime)->McpStartupPending());
-
     REQUIRE((*runtime)
                 ->Session()
                 .Submit(pike::session::SessionCommand{
@@ -1360,7 +1352,7 @@ TEST_CASE(
     CHECK_FALSE(has_compaction_warning((*runtime)->Session().Snapshot()));
 
     // Remove the last ready provider and hot-reload -> active model/provider
-    // must be cleared across FrontendRuntime, WorkspaceEngine, and ReadModel.
+    // must be cleared across FrontendRuntime and ReadModel.
     REQUIRE(WriteFile(agent_dir + "/config.json", R"({})"));
     REQUIRE((*runtime)->ReloadProviders().has_value());
     CHECK((*runtime)->AvailableModels().empty());
@@ -1368,9 +1360,48 @@ TEST_CASE(
     CHECK((*runtime)->ProviderName().empty());
     CHECK((*runtime)->Session().Snapshot().model.empty());
     CHECK((*runtime)->Session().Snapshot().provider.empty());
-    CHECK((*runtime)->Engine().BaseSessionConfig().model.empty());
-    CHECK((*runtime)->Engine().BaseSessionConfig().provider.empty());
   }
+}
+
+TEST_CASE(
+    "FrontendRuntime: Project Trust does not carry across directories when "
+    "resources.cwd differs from session.cwd") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string agent_dir = dir.Path() + "/agent";
+  const std::string trusted_ws = dir.Path() + "/trusted";
+  const std::string untrusted_ws = dir.Path() + "/untrusted";
+  REQUIRE(std::system(("mkdir -p '" + agent_dir + "' '" + trusted_ws +
+                       "/.pike' '" + untrusted_ws + "/.pike'")
+                          .c_str()) == 0);
+
+  const std::string mcp_json =
+      std::string{R"({"mcp_servers":{"demo":{"command":")"} +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["normal"],"exposure":"direct"}}})";
+  REQUIRE(WriteFile(untrusted_ws + "/.pike/mcp.json", mcp_json));
+
+  const pike::config::ProjectTrustStore trust_store{agent_dir};
+  REQUIRE(trust_store.Set(trusted_ws, pike::config::TrustDecision::kTrusted)
+              .has_value());
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", "mock"};
+  ScopedEnv env_cfg{"PIKE_CONFIG_DIR", agent_dir};
+  ScopedEnv env_data{"PIKE_DATA_DIR", dir.Path() + "/data"};
+  ScopedEnv env_state{"PIKE_STATE_DIR", dir.Path() + "/state"};
+
+  FrontendRuntime::Options opts;
+  opts.session = pike::session::SessionOpenSpec::InMemory();
+  opts.session.cwd = untrusted_ws;
+  opts.resources.cwd = trusted_ws;
+  opts.resources.config_dir = agent_dir;
+  opts.offline = true;
+
+  auto runtime = FrontendRuntime::Open(std::move(opts));
+  REQUIRE(runtime.has_value());
+  CHECK_FALSE((*runtime)->Session().Snapshot().resources.project_trusted);
+  CHECK((*runtime)->McpToolCount() == 0);
+  CHECK((*runtime)->Session().Snapshot().mcp_servers.empty());
 }
 
 TEST_CASE("McpCommand: add/list/remove/logout parity flags and JSON output") {

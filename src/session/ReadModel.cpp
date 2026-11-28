@@ -213,7 +213,6 @@ void ApplySessionReplacedPatch(ReadModelBase& next,
   next.streaming_text.clear();
   next.streaming_reasoning.clear();
   next.active_tools.clear();
-  next.active_subagents.clear();
   next.recovery = ReadRecoveryState{};
   next.queued_prompts.clear();
   next.interrupt_requested = false;
@@ -329,17 +328,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
         } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
           next.mcp_servers = value.servers;
           next.last_mcp_status = value.status_message;
-        } else if constexpr (std::is_same_v<T, SubagentStateChanged>) {
-          auto it = std::find_if(
-              next.active_subagents.begin(), next.active_subagents.end(),
-              [&](const ActiveSubagent& item) {
-                return item.agent_id == value.subagent.agent_id;
-              });
-          if (it != next.active_subagents.end()) {
-            *it = value.subagent;
-          } else {
-            next.active_subagents.push_back(value.subagent);
-          }
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();
@@ -497,8 +485,7 @@ void AccumulateRecordStats(
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, SubagentExecutionRecord>) {
+                             std::is_same_v<T, SessionInfoRecord>) {
           // Non-message bookkeeping.
         } else {
           static_assert(false, "unhandled conversation record");

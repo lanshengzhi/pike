@@ -49,8 +49,8 @@ void SyncUnknownContextWindowDiagnostic(
 }  // namespace detail
 
 struct SessionCoordinator::Impl final : public PromptRunHost {
-  // Store + history owned on behalf of a frontend or WorkspaceEngine that
-  // opened the session through Open() / OpenWithSharedStore().
+  // Store + history owned on behalf of a frontend that opened the session
+  // through Open().
   struct Owned {
     std::optional<SqliteSessionStore> owned_store{};
     std::unique_ptr<SqliteSessionStore> external_store{};
@@ -147,7 +147,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery) override;
   pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
-  std::vector<SubagentExecutionRecord> TakePendingSubagentRecords() override;
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error) override;
 
@@ -250,7 +249,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::move_only_function<void()> active_mcp_cancel{};
   std::shared_ptr<bool> active_mcp_cancelled{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
-  std::vector<SubagentExecutionRecord> pending_subagent_records{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};

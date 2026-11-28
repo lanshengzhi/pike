@@ -130,9 +130,6 @@ std::size_t EstimateVisibleRecordTokens(
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord> ||
                              std::is_same_v<T, CompactionBoundaryRecord>) {
           return EstimateTokens(estimator, rec.summary);
-        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
-          return EstimateTokens(estimator, rec.task_summary) +
-                 EstimateTokens(estimator, rec.result_summary);
         } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
@@ -229,14 +226,6 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           message.role = pike::ai::MessageRole::kUser;
           message.content = "[Compaction summary] " + rec.summary;
-        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
-          message.role = pike::ai::MessageRole::kUser;
-          message.content = "[Subagent '" + rec.agent_role + "' (" +
-                            (rec.success ? "completed" : "failed") + ")";
-          if (!rec.task_summary.empty()) {
-            message.content += " \xe2\x80\x94 " + rec.task_summary;
-          }
-          message.content += "] " + rec.result_summary;
         } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||

@@ -35,7 +35,7 @@ _Avoid_: Macro, canned message
 ### Conversation, Context, and Inference
 
 **Conversation Record**:
-A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, subagent executions, branch summaries, and compaction boundaries.
+A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, branch summaries, and compaction boundaries.
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
@@ -189,7 +189,7 @@ An explicit intent submitted by a frontend to the Session Coordinator to mutate 
 _Avoid_: Direct state mutation, shared mutable pointer
 
 **Read Model**:
-The complete, self-sufficient, frontend-independent projection of session state, including active tool and subagent execution progress, that allows any client to reconstruct current state deterministically.
+The complete, self-sufficient, frontend-independent projection of session state, including active tool execution progress, that allows any client to reconstruct current state deterministically.
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Channel**:
@@ -199,14 +199,6 @@ _Avoid_: Direct coordinator reference in UI, transport-specific TUI code
 **Session Transport**:
 The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, and model catalog refreshes between the runtime (or test doubles) and Session Channel without duplicating channel policy.
 _Avoid_: Channel subclass, duplicated client facade
-
-**Workspace Engine**:
-The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, and toolset.
-_Avoid_: Global session singleton, per-UI engine copy
-
-**Subagent**:
-A bounded-depth child session delegated by a parent session under a focused role that executes in its own context—optionally inside an isolated worktree—and returns a synthesized result to its parent.
-_Avoid_: Unbounded recursive prompt, shared-context thread
 
 ### Repository Engineering
 

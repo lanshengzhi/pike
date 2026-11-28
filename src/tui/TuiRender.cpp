@@ -639,17 +639,9 @@ void TuiController::OnLiveStateEvent(
 }
 
 bool TuiController::HasActiveSpinnerWork() const noexcept {
-  if (base_.status == pike::session::SessionStatus::kRunning ||
-      base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
-      live_user_bash_.active) {
-    return true;
-  }
-  for (const pike::session::ActiveSubagent& sub : base_.active_subagents) {
-    if (sub.status == pike::session::SubagentLifecycle::kRunning) {
-      return true;
-    }
-  }
-  return false;
+  return base_.status == pike::session::SessionStatus::kRunning ||
+         base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
+         live_user_bash_.active;
 }
 
 void TuiController::SyncSpinnerTimer() {
@@ -844,7 +836,6 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   editor_wrap_width_ = layout_width;
 
   AppendQueuedDock(dock, width);
-  AppendSubagentsDock(dock, width);
 
   const bool bash_mode =
       !editor_.text().empty() && editor_.text().front() == '!';

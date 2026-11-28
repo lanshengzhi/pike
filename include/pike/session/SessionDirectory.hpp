@@ -21,11 +21,11 @@ struct SessionSummary {
   // Workspace directory recorded for this session.
   std::string cwd{};
   // Optional parent session locator (`<db_path>#<parent_id>` or ID) when
-  // created via fork/clone or subagent delegation.
+  // created via fork/clone.
   std::string parent_session_path{};
-  // Session role: "root", "explore", "worker", or "reviewer" (ADR-0001).
+  // Session role metadata (default: "root").
   std::string agent_role{"root"};
-  // Isolated git worktree path when provisioned for a worker subagent.
+  // Optional worktree path metadata stored on the session row.
   std::string worktree_path{};
   std::int64_t created_ms{0};
   std::int64_t updated_ms{0};

@@ -147,9 +147,7 @@ TEST_CASE("ToolPipeline validation: wrong argument types are rejected") {
   CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
 }
 
-TEST_CASE(
-    "ResolveDefaultTools derives default-active tools from kToolSpecs "
-    "including subagent tools") {
+TEST_CASE("ResolveDefaultTools derives default-active tools from kToolSpecs") {
   const auto resolved =
       pike::tools::ResolveDefaultTools({"+mcp__extra__ping", "-write"});
   auto contains = [&](std::string_view name) {
@@ -163,11 +161,11 @@ TEST_CASE(
   CHECK(contains("read"));
   CHECK(contains("edit"));
   CHECK(contains("bash"));
-  CHECK(contains("delegate_agent"));
-  CHECK(contains("wait_agents"));
   CHECK(contains("mcp__extra__ping"));
   CHECK_FALSE(contains("write"));
   CHECK_FALSE(contains("tool_search"));
+  CHECK_FALSE(contains("delegate_agent"));
+  CHECK_FALSE(contains("wait_agents"));
 
   CHECK(pike::tools::ResolveDefaultTools(
             {"read", "bash", "edit", "write", "+grep", "-write"}) ==
@@ -951,20 +949,18 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline schema: default active tools include Pi coding defaults plus "
-    "subagent tools and ExecuteBatch coroutine") {
+    "ToolPipeline schema: default active tools are Pi coding defaults and "
+    "ExecuteBatch coroutine") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 6);
+  REQUIRE(schemas.size() == 4);
   CHECK(schemas[0].name == "read");
   CHECK(schemas[1].name == "bash");
   CHECK(schemas[2].name == "edit");
   CHECK(schemas[3].name == "write");
-  CHECK(schemas[4].name == "delegate_agent");
-  CHECK(schemas[5].name == "wait_agents");
 
   CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
@@ -991,6 +987,8 @@ TEST_CASE(
   CHECK(!pipeline.HasTool("apply_patch"));
   CHECK(!pipeline.HasTool("repo_outline"));
   CHECK(!pipeline.HasTool("read_symbol"));
+  CHECK(!pipeline.HasTool("delegate_agent"));
+  CHECK(!pipeline.HasTool("wait_agents"));
 
   // Activating grep/find/ls exposes their snake_case schemas.
   pipeline.SetActiveTools({"read", "grep", "find", "ls"});

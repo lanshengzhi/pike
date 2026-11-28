@@ -169,23 +169,12 @@ struct SessionInfoRecord {
   bool operator==(const SessionInfoRecord&) const = default;
 };
 
-struct SubagentExecutionRecord {
-  static constexpr std::string_view kKind = "subagent_execution";
-  std::string child_session_id{};
-  std::string agent_role{};
-  std::string task_summary{};
-  std::string result_summary{};
-  bool success{true};
-  std::int64_t timestamp_ms{0};
-  bool operator==(const SubagentExecutionRecord&) const = default;
-};
-
 using ConversationRecord =
     std::variant<SessionGenesisRecord, RuntimeContextDeltaRecord,
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, ModelChangeRecord, ThinkingLevelChangeRecord,
                  UsageRecord, BranchSummaryRecord, CompactionBoundaryRecord,
-                 LabelRecord, SessionInfoRecord, SubagentExecutionRecord>;
+                 LabelRecord, SessionInfoRecord>;
 
 namespace variant_detail {
 
