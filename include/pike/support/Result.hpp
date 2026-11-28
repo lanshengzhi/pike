@@ -31,8 +31,6 @@ enum class ErrorCode : std::uint32_t {
   kSubprocessFailed,
   kToolExecutionFailed,
   kToolValidationFailed,
-  kSandboxMemoryLimit,
-  kSandboxTimeout,
   kDatabaseError,
   kRecursionLimitExceeded,
   kBusy,

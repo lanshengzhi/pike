@@ -17,7 +17,6 @@ namespace {
 // Single source of truth for built-in slash commands: drives completion,
 // `/help`, and running-vs-idle command admission.
 constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
-    {"/approve", "approve pending tool call (optional: session)", true},
     {"/clone", "clone the current session into a new session", false},
     {"/compact", "record a compaction boundary", false},
     {"/copy", "copy the last assistant message to clipboard", true},
@@ -35,7 +34,6 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/new", "start a new session", false},
     {"/provider", "manage LLM providers and credentials", false},
     {"/quit", "leave the TUI", true},
-    {"/reject", "reject pending tool call", true},
     {"/reload", "reload settings, context files, skills, prompts, and MCP",
      false},
     {"/resume", "switch or resume a persisted session", false},
@@ -45,7 +43,6 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/thinking", "set or pick the thinking level", true},
     {"/tree", "navigate the session branch tree", false},
     {"/trust", "manage project trust for this workspace", false},
-    {"/undo", "undo last turn and restore workspace snapshot", false},
 });
 
 bool IsSkippedDirectory(std::string_view name) {

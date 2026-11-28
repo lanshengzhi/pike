@@ -4,7 +4,6 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCoordinator.hpp"
@@ -21,10 +20,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace pike {
-class ProcDriver;
-}  // namespace pike
 
 namespace pike::session {
 
@@ -66,19 +61,6 @@ class PromptRunHost {
   TakePendingToolsAdded() = 0;
   [[nodiscard]] virtual std::vector<SubagentExecutionRecord>
   TakePendingSubagentRecords() = 0;
-
-  [[nodiscard]] virtual PolicyVerdict EvaluateToolPolicy(
-      const pike::tools::ToolCallRequest& call) const = 0;
-  [[nodiscard]] virtual std::string EnqueueLocalApproval(
-      PendingApproval approval,
-      std::move_only_function<void(pike::Result<ApprovalDecision>)>
-          on_decision) = 0;
-  virtual void CancelLocalApproval(std::string_view approval_id) = 0;
-  [[nodiscard]] virtual pike::ProcDriver& SnapshotProcs() noexcept = 0;
-  [[nodiscard]] virtual std::string ResolveSnapshotWorkspaceRoot() const = 0;
-  [[nodiscard]] virtual const std::optional<std::string>&
-  BaselineWorkspaceTree() const noexcept = 0;
-  virtual void SetBaselineWorkspaceTree(std::string tree_sha) = 0;
 
   // Updates active-run and last-error bookkeeping when a PromptRun finishes.
   virtual void OnPromptRunFinished(const void* run_ptr,

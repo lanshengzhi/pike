@@ -17,7 +17,6 @@
 namespace {
 
 using pike::session::AssistantTurnRecord;
-using pike::session::CheckpointRecord;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::LabelRecord;
@@ -116,9 +115,6 @@ TEST_CASE(
                               .name = "mcp__gh__pr", .parameters_json = "{}"}},
                       })
               .has_value());
-  REQUIRE(hist.Append(CheckpointRecord{.git_tree_sha = "deadbeef42",
-                                       .label = "phase1-green"})
-              .has_value());
   REQUIRE(hist.Append(SubagentExecutionRecord{
                           .child_session_id = "child-99",
                           .agent_role = "verifier",
@@ -182,17 +178,17 @@ TEST_CASE(
   auto forked_snap = store_a->LoadSession(*forked_loc);
   REQUIRE(forked_snap.has_value());
   // Fork copies only the active main_tip lineage (excludes alt_leaf).
-  CHECK(forked_snap->records.size() == 7);
+  CHECK(forked_snap->records.size() == 6);
 
   const auto full_snap = store_a->LoadSession(sid_a);
   REQUIRE(full_snap.has_value());
-  CHECK(full_snap->records.size() == 9);
+  CHECK(full_snap->records.size() == 8);
   auto cloned_loc = store_a->CloneSession(
       full_snap->header, full_snap->summary.path, full_snap->records, main_tip);
   REQUIRE(cloned_loc.has_value());
   auto cloned_snap = store_a->LoadSession(*cloned_loc);
   REQUIRE(cloned_snap.has_value());
-  CHECK(cloned_snap->records.size() == 9);
+  CHECK(cloned_snap->records.size() == 8);
   CHECK(cloned_snap->summary.active_record_id == main_tip);
 
   // 5. ExportToJsonlFile + ImportJsonlFile into a brand-new SQLite DB preserves

@@ -125,10 +125,6 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
       return "ToolExecutionFailed";
     case ErrorCode::kToolValidationFailed:
       return "ToolValidationFailed";
-    case ErrorCode::kSandboxMemoryLimit:
-      return "SandboxMemoryLimit";
-    case ErrorCode::kSandboxTimeout:
-      return "SandboxTimeout";
     case ErrorCode::kDatabaseError:
       return "DatabaseError";
     case ErrorCode::kRecursionLimitExceeded:
@@ -199,12 +195,6 @@ ErrorCode ErrorCodeFromName(std::string_view name) noexcept {
   }
   if (name == "ToolValidationFailed") {
     return ErrorCode::kToolValidationFailed;
-  }
-  if (name == "SandboxMemoryLimit") {
-    return ErrorCode::kSandboxMemoryLimit;
-  }
-  if (name == "SandboxTimeout") {
-    return ErrorCode::kSandboxTimeout;
   }
   if (name == "DatabaseError") {
     return ErrorCode::kDatabaseError;

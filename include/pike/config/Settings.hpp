@@ -73,16 +73,6 @@ struct ProviderEndpointConfig {
   bool operator==(const ProviderEndpointConfig&) const = default;
 };
 
-struct SandboxPolicyConfig {
-  bool enabled{true};
-  bool allow_network{false};
-  std::vector<std::string> writable_paths{};
-  std::uint64_t max_memory_mb{8192};
-  std::uint32_t max_pids{512};
-
-  bool operator==(const SandboxPolicyConfig&) const = default;
-};
-
 struct CompactionSettings {
   bool enabled{true};
   std::size_t reserve_tokens{16384};
@@ -173,7 +163,6 @@ struct Settings {
   std::map<std::string, ProviderEndpointConfig> providers{};
   CompactionSettings compaction{};
   RetrySettings retry{};
-  SandboxPolicyConfig sandbox{};
   TuiSettings tui{};
   std::vector<std::string> skill_dirs{};
   std::vector<std::string> prompt_dirs{};

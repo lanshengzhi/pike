@@ -231,7 +231,6 @@ void RunDualTransportConformance(bool remote) {
   opts.session.cwd = workspace;
   opts.tools.no_mcp = true;
   opts.offline = true;
-  opts.approval_mode = pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto runtime = pike::frontend::FrontendRuntime::Open(std::move(opts));
   if (!runtime.has_value()) {

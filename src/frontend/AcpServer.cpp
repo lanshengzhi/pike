@@ -8,7 +8,6 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -134,21 +133,6 @@ struct SessionSetThinkingResultWire {
   std::string thinkingLevel{};
 };
 
-struct SessionUndoParamsWire {
-  std::optional<std::string> sessionId{};
-  std::optional<bool> restoreWorkspace{};
-};
-
-struct SessionUndoResultWire {
-  std::string activeCursor{};
-};
-
-struct ResolvePermissionParamsWire {
-  std::optional<std::string> sessionId{};
-  std::optional<std::string> approvalId{};
-  std::optional<std::string> optionId{};
-};
-
 struct TextContentWire {
   std::string type{"text"};
   std::string text{};
@@ -193,27 +177,6 @@ struct SessionUpdateParamsWire {
   glz::raw_json update{};
 };
 
-struct PermissionOptionWire {
-  std::string optionId{};
-  std::string name{};
-  std::string kind{};
-};
-
-struct PermissionToolCallWire {
-  std::string toolCallId{};
-  std::string title{};
-  std::string toolName{};
-  std::string riskCategory{};
-  std::string reason{};
-};
-
-struct RequestPermissionParamsWire {
-  std::string sessionId{};
-  std::string approvalId{};
-  PermissionToolCallWire toolCall{};
-  std::vector<PermissionOptionWire> options{};
-};
-
 struct JsonRpcErrorBodyWire {
   int code{-32603};
   std::string message{};
@@ -233,13 +196,6 @@ struct JsonRpcErrorResponseWire {
 
 struct JsonRpcNotificationWire {
   std::string jsonrpc{"2.0"};
-  std::string method{};
-  glz::raw_json params{};
-};
-
-struct JsonRpcServerRequestWire {
-  std::string jsonrpc{"2.0"};
-  std::string id{};
   std::string method{};
   glz::raw_json params{};
 };
@@ -296,17 +252,6 @@ std::string MapSubagentStatus(pike::session::SubagentLifecycle status) {
       return "failed";
   }
   return "running";
-}
-
-pike::session::ApprovalDecision MapPermissionOption(std::string_view option) {
-  if (option == "allow_once" || option == "approve_once" || option == "allow") {
-    return pike::session::ApprovalDecision::kApproveOnce;
-  }
-  if (option == "allow_always" || option == "approve_session" ||
-      option == "always") {
-    return pike::session::ApprovalDecision::kApproveForSession;
-  }
-  return pike::session::ApprovalDecision::kReject;
 }
 
 pike::Result<std::vector<std::pair<std::string, std::string>>> ParseKeyValueMap(
@@ -475,11 +420,6 @@ pike::Result<std::vector<pike::tools::McpServerDefinition>> ParseAcpMcpServers(
 }  // namespace
 
 struct AcpServer::Impl {
-  struct PendingPermissionReq {
-    std::string session_id{};
-    std::string approval_id{};
-  };
-
   struct AttachedSession {
     std::string session_id{};
     pike::session::SessionCoordinator* coordinator{nullptr};
@@ -497,9 +437,7 @@ struct AcpServer::Impl {
   std::vector<pike::ai::ModelInfo> available_models{};
   OutputCallback output{};
   std::unordered_map<std::string, std::unique_ptr<AttachedSession>> attached{};
-  std::unordered_map<std::string, PendingPermissionReq> pending_permissions{};
   std::vector<std::shared_ptr<PendingSessionOpen>> pending_session_opens{};
-  std::uint64_t next_server_req_seq{1};
   pike::LifetimeOwner<Impl> lifetime{this};
 
   Impl(pike::session::WorkspaceEngine& eng,
@@ -527,7 +465,6 @@ struct AcpServer::Impl {
       CancelActivePrompt(*sess);
     }
     attached.clear();
-    pending_permissions.clear();
   }
 
   Impl(const Impl&) = delete;
@@ -567,19 +504,6 @@ struct AcpServer::Impl {
     notif.method = "session/update";
     notif.params.str = glz::write_json(params).value_or("{}");
     EmitLine(glz::write_json(notif).value_or("{}"));
-  }
-
-  void ErasePendingPermissions(std::string_view session_id,
-                               std::string_view approval_id = {}) {
-    for (auto it = pending_permissions.begin();
-         it != pending_permissions.end();) {
-      if (it->second.session_id == session_id &&
-          (approval_id.empty() || it->second.approval_id == approval_id)) {
-        it = pending_permissions.erase(it);
-      } else {
-        ++it;
-      }
-    }
   }
 
   void CancelActivePrompt(AttachedSession& sess) {
@@ -833,8 +757,7 @@ struct AcpServer::Impl {
                                  std::is_same_v<T, BranchSummaryRecord> ||
                                  std::is_same_v<T, CompactionBoundaryRecord> ||
                                  std::is_same_v<T, LabelRecord> ||
-                                 std::is_same_v<T, SessionInfoRecord> ||
-                                 std::is_same_v<T, CheckpointRecord>) {
+                                 std::is_same_v<T, SessionInfoRecord>) {
               // Non-replay bookkeeping records.
             } else {
               static_assert(false, "unhandled record replay");
@@ -846,7 +769,6 @@ struct AcpServer::Impl {
 
   void HandleRunFinished(AttachedSession& sess,
                          const pike::session::RunFinished& p) {
-    ErasePendingPermissions(sess.session_id);
     if (!sess.active_prompt_rpc_id.has_value()) {
       return;
     }
@@ -934,54 +856,12 @@ struct AcpServer::Impl {
                                 : std::optional<
                                       std::string>{p.subagent.result_summary}})
                     .value_or("{}"));
-          } else if constexpr (std::is_same_v<T, ApprovalRequested>) {
-            const std::string bare_id =
-                "perm-" + std::to_string(next_server_req_seq++);
-            pending_permissions.insert_or_assign(
-                bare_id, PendingPermissionReq{
-                             .session_id = sid,
-                             .approval_id = p.approval.approval_id,
-                         });
-            RequestPermissionParamsWire perm_params{
-                .sessionId = sid,
-                .approvalId = p.approval.approval_id,
-                .toolCall =
-                    PermissionToolCallWire{
-                        .toolCallId = p.approval.tool_call_id,
-                        .title = p.approval.summary,
-                        .toolName = p.approval.tool_name,
-                        .riskCategory = p.approval.risk_category,
-                        .reason = p.approval.reason,
-                    },
-                .options =
-                    {
-                        {.optionId = "allow_once",
-                         .name = "Approve once",
-                         .kind = "allow_once"},
-                        {.optionId = "allow_always",
-                         .name = "Always allow in session",
-                         .kind = "allow_always"},
-                        {.optionId = "reject_once",
-                         .name = "Reject",
-                         .kind = "reject_once"},
-                    },
-            };
-            JsonRpcServerRequestWire srv_req{
-                .id = bare_id,
-                .method = "session/request_permission",
-            };
-            srv_req.params.str = glz::write_json(perm_params).value_or("{}");
-            EmitLine(glz::write_json(srv_req).value_or("{}"));
-          } else if constexpr (std::is_same_v<T, ApprovalResolved>) {
-            ErasePendingPermissions(sid, p.approval_id);
           } else if constexpr (std::is_same_v<T, RunFinished>) {
             HandleRunFinished(sess, p);
-          } else if constexpr (std::is_same_v<T, SessionReplaced>) {
-            ErasePendingPermissions(sid);
           } else if constexpr (std::is_same_v<T, SessionClosed>) {
-            ErasePendingPermissions(sid);
             CancelActivePrompt(sess);
-          } else if constexpr (std::is_same_v<T, PromptAdmitted> ||
+          } else if constexpr (std::is_same_v<T, SessionReplaced> ||
+                               std::is_same_v<T, PromptAdmitted> ||
                                std::is_same_v<T, QueuedPromptsChanged> ||
                                std::is_same_v<T, RecordAppended> ||
                                std::is_same_v<T, ToolPhaseChanged> ||
@@ -997,8 +877,7 @@ struct AcpServer::Impl {
                                std::is_same_v<T, SessionExported> ||
                                std::is_same_v<T, ResourcesReloaded> ||
                                std::is_same_v<T, McpStateUpdated> ||
-                               std::is_same_v<T, BackgroundProcessesUpdated> ||
-                               std::is_same_v<T, WorkspaceRestored>) {
+                               std::is_same_v<T, BackgroundProcessesUpdated>) {
             (void)p;
           } else {
             static_assert(false, "unhandled ACP patch");
@@ -1046,49 +925,6 @@ struct AcpServer::Impl {
       return EnsureAttached(std::string{session_id}, coord);
     }
     return nullptr;
-  }
-
-  void HandleClientResponse(const RpcEnvelopeWire& env) {
-    if (env.id.str.empty()) {
-      return;
-    }
-    std::string req_id;
-    if (glz::read_json(req_id, env.id.str)) {
-      req_id = env.id.str;
-    }
-    const auto it = pending_permissions.find(req_id);
-    if (it == pending_permissions.end()) {
-      return;
-    }
-    const PendingPermissionReq pending = it->second;
-    pending_permissions.erase(it);
-
-    std::string option_id = "reject_once";
-    if (!env.result.str.empty()) {
-      glz::generic doc{};
-      if (!glz::read<kLenient>(doc, env.result.str) && doc.is_object()) {
-        if (doc.contains("optionId") && doc["optionId"].is_string()) {
-          option_id = doc["optionId"].get<std::string>();
-        } else if (doc.contains("outcome") && doc["outcome"].is_object()) {
-          const auto& out_obj = doc["outcome"];
-          if (out_obj.contains("optionId") && out_obj["optionId"].is_string()) {
-            option_id = out_obj["optionId"].get<std::string>();
-          } else if (out_obj.contains("outcome") &&
-                     out_obj["outcome"].is_string() &&
-                     out_obj["outcome"].get<std::string>() == "cancelled") {
-            option_id = "reject_once";
-          }
-        }
-      }
-    }
-    if (AttachedSession* sess = ResolveSession(pending.session_id);
-        sess != nullptr && sess->coordinator != nullptr) {
-      (void)sess->coordinator->Submit(
-          pike::session::SessionCommand{pike::session::ResolveApproval{
-              .approval_id = pending.approval_id,
-              .decision = MapPermissionOption(option_id),
-          }});
-    }
   }
 
   void HandleSessionNew(std::string_view id, std::string_view params_json) {
@@ -1322,7 +1158,6 @@ struct AcpServer::Impl {
       }
       return;
     }
-    ErasePendingPermissions(sid);
     (void)sess->coordinator->Submit(
         pike::session::SessionCommand{pike::session::InterruptRun{}});
     if (!sess->coordinator->HasActiveWork()) {
@@ -1407,71 +1242,6 @@ struct AcpServer::Impl {
                        .value_or("{}"));
   }
 
-  void HandleSessionUndo(std::string_view id, std::string_view params_json) {
-    SessionUndoParamsWire params{};
-    if (glz::read<kLenient>(params, params_json)) {
-      SendError(id, kJsonRpcInvalidParams, "session/undo requires sessionId");
-      return;
-    }
-    const std::string sid = params.sessionId.value_or("");
-    if (sid.empty()) {
-      SendError(id, kJsonRpcInvalidParams, "session/undo requires sessionId");
-      return;
-    }
-    AttachedSession* sess = ResolveSession(sid);
-    if (sess == nullptr || sess->coordinator == nullptr) {
-      SendError(id, kJsonRpcInvalidParams, "unknown session '" + sid + "'");
-      return;
-    }
-    const auto st = sess->coordinator->Submit(
-        pike::session::SessionCommand{pike::session::UndoLastTurn{
-            .restore_workspace = params.restoreWorkspace.value_or(true)}});
-    if (!st.has_value()) {
-      SendError(id, kJsonRpcInvalidParams, st.error().message);
-      return;
-    }
-    const auto& snap = sess->coordinator->Snapshot();
-    SendResult(id, glz::write_json(SessionUndoResultWire{
-                                       .activeCursor = snap.active_cursor})
-                       .value_or("{}"));
-  }
-
-  void HandleResolvePermission(std::string_view id,
-                               std::string_view params_json) {
-    ResolvePermissionParamsWire params{};
-    if (glz::read<kLenient>(params, params_json)) {
-      SendError(id, kJsonRpcInvalidParams,
-                "session/resolve_permission requires sessionId");
-      return;
-    }
-    const std::string sid = params.sessionId.value_or("");
-    if (sid.empty()) {
-      SendError(id, kJsonRpcInvalidParams,
-                "session/resolve_permission requires sessionId");
-      return;
-    }
-    AttachedSession* sess = ResolveSession(sid);
-    if (sess == nullptr || sess->coordinator == nullptr) {
-      SendError(id, kJsonRpcInvalidParams, "unknown session '" + sid + "'");
-      return;
-    }
-    const std::string approval_id = params.approvalId.value_or("");
-    const auto st = sess->coordinator->Submit(
-        pike::session::SessionCommand{pike::session::ResolveApproval{
-            .approval_id = approval_id,
-            .decision =
-                MapPermissionOption(params.optionId.value_or("reject_once")),
-        }});
-    if (!st.has_value()) {
-      SendError(id, kJsonRpcInvalidParams, st.error().message);
-      return;
-    }
-    ErasePendingPermissions(sid, approval_id);
-    if (!id.empty()) {
-      SendResult(id, EmptyResultJson());
-    }
-  }
-
   void HandleMethod(std::string_view id, std::string_view method,
                     std::string_view params_raw) {
     const std::string_view params_json =
@@ -1511,14 +1281,6 @@ struct AcpServer::Impl {
       HandleSessionSetThinking(id, params_json);
       return;
     }
-    if (method == "session/undo") {
-      HandleSessionUndo(id, params_json);
-      return;
-    }
-    if (method == "session/resolve_permission") {
-      HandleResolvePermission(id, params_json);
-      return;
-    }
     if (!id.empty()) {
       SendError(id, kJsonRpcMethodNotFound,
                 "method not found: " + std::string{method});
@@ -1548,17 +1310,12 @@ void AcpServer::HandleLine(std::string_view line) {
   const std::string method = env.method.value_or("");
   if (method.empty()) {
     if (!env.result.str.empty() || !env.error.str.empty()) {
-      impl_->HandleClientResponse(env);
       return;
     }
     impl_->SendError(env.id.str, kJsonRpcInvalidRequest, "Invalid Request");
     return;
   }
   impl_->HandleMethod(env.id.str, method, env.params.str);
-}
-
-std::size_t AcpServer::PendingPermissionCount() const noexcept {
-  return impl_->pending_permissions.size();
 }
 
 namespace {

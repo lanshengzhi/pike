@@ -10,6 +10,7 @@
 #include "pike/code_intel/PatchApplier.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/PathUtils.hpp"
 #include "pike/support/ProcDriver.hpp"
 
 #include <array>
@@ -379,37 +380,29 @@ pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
       .request = call, .spec = spec, .args = std::move(args)};
 }
 
-// ---- Stage 2: Authorize ----
-// Canonical ancestor path resolution + tilde expansion, protected-path write
-// denial, sandbox confinement, and regular-file/inode-identity checks.
+// ---- Stage 2: Resolve ----
+// Path normalization, tilde expansion, relative-to-cwd resolution, and
+// regular-file checks.
 
-pike::Status ToolPipeline::Impl::AuthorizeCall(
+pike::Status ToolPipeline::Impl::ResolveCallTargets(
     detail::ValidatedCall& call) const {
   if (call.spec == nullptr) {
     return pike::Ok();
   }
-  const pike::LinuxSandboxSpec effective_sb =
-      detail::EffectiveToolSandbox(config);
-  auto authorize_read = [&](std::string_view raw_path) -> pike::Status {
+  auto resolve_target = [&](std::string_view raw_path) -> pike::Status {
     PIKE_ASSIGN_OR_RETURN(
         call.resolved_path,
-        pike::ResolveSandboxPath(raw_path, config.workspace_root));
-    return pike::CheckSandboxPathAccess(effective_sb, call.resolved_path,
-                                        /*write_access=*/false);
-  };
-  auto authorize_write =
-      [&](std::string_view raw_path) -> pike::Result<std::string> {
-    return pike::AuthorizeSandboxWritePath(effective_sb, raw_path,
-                                           config.workspace_root);
+        pike::ResolvePathToCwd(raw_path, config.workspace_root));
+    return pike::Ok();
   };
 
   switch (call.spec->kind) {
     case detail::ToolKind::kRead: {
       const std::string& raw_path = std::get<detail::ReadArgs>(call.args).path;
-      PIKE_TRY(authorize_read(raw_path));
+      PIKE_TRY(resolve_target(raw_path));
       PIKE_ASSIGN_OR_RETURN(
           call.authorized_identity,
-          detail::AuthorizeFileTarget(call.resolved_path, raw_path));
+          detail::InspectFileTarget(call.resolved_path, raw_path));
       return pike::Ok();
     }
     case detail::ToolKind::kWrite:
@@ -418,43 +411,34 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
           call.spec->kind == detail::ToolKind::kWrite
               ? std::get<detail::WriteArgs>(call.args).path
               : std::get<detail::EditArgs>(call.args).path;
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path, authorize_write(raw_path));
+      PIKE_TRY(resolve_target(raw_path));
       PIKE_ASSIGN_OR_RETURN(
           call.authorized_identity,
-          detail::AuthorizeFileTarget(call.resolved_path, raw_path));
+          detail::InspectFileTarget(call.resolved_path, raw_path));
       return pike::Ok();
     }
-    case detail::ToolKind::kApplyPatch: {
-      const auto& patch_args = std::get<detail::ApplyPatchArgs>(call.args);
-      auto extracted =
-          pike::code_intel::PatchApplier::ExtractTargetPaths(patch_args.patch);
-      if (extracted.has_value()) {
-        for (const std::string& raw_target : *extracted) {
-          PIKE_TRY(authorize_write(raw_target));
-        }
-      }
+    case detail::ToolKind::kApplyPatch:
       return pike::Ok();
-    }
     case detail::ToolKind::kGrep: {
       const auto& g = std::get<detail::GrepParams>(call.args);
       const std::string_view p = (g.path.has_value() && !g.path->empty())
                                      ? std::string_view{*g.path}
                                      : std::string_view{"."};
-      return authorize_read(p);
+      return resolve_target(p);
     }
     case detail::ToolKind::kFind: {
       const auto& f = std::get<detail::FindParams>(call.args);
       const std::string_view p = (f.path.has_value() && !f.path->empty())
                                      ? std::string_view{*f.path}
                                      : std::string_view{"."};
-      return authorize_read(p);
+      return resolve_target(p);
     }
     case detail::ToolKind::kLs: {
       const auto& l = std::get<detail::LsParams>(call.args);
       const std::string_view p = (l.path.has_value() && !l.path->empty())
                                      ? std::string_view{*l.path}
                                      : std::string_view{"."};
-      return authorize_read(p);
+      return resolve_target(p);
     }
     case detail::ToolKind::kExecCommand: {
       const auto& ex = std::get<detail::ExecCommandArgs>(call.args);
@@ -462,18 +446,18 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
           (ex.workdir.has_value() && !ex.workdir->empty())
               ? std::string_view{*ex.workdir}
               : std::string_view{"."};
-      return authorize_read(p);
+      return resolve_target(p);
     }
     case detail::ToolKind::kRepoOutline: {
       const auto& ro = std::get<detail::RepoOutlineArgs>(call.args);
       const std::string_view p = (ro.path.has_value() && !ro.path->empty())
                                      ? std::string_view{*ro.path}
                                      : std::string_view{"."};
-      return authorize_read(p);
+      return resolve_target(p);
     }
     case detail::ToolKind::kReadSymbol: {
       const auto& rs = std::get<detail::ReadSymbolArgs>(call.args);
-      return authorize_read(rs.path);
+      return resolve_target(rs.path);
     }
     case detail::ToolKind::kBash:
     case detail::ToolKind::kSessionSearch:
@@ -793,9 +777,6 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
       .working_directory = impl->config.workspace_root,
   };
   detail::ApplyBashSessionEnv(spawn_cfg, bash_env);
-  if (impl->config.sandbox.enabled) {
-    spawn_cfg.sandbox = detail::EffectiveToolSandbox(impl->config);
-  }
 
   struct BashCallState {
     explicit BashCallState(detail::BashOutputLimits limits, ToolCallRequest req,
@@ -1004,21 +985,15 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
             done(detail::FailOutcome(req, std::move(res.error())));
           }
         };
-        std::optional<pike::LinuxSandboxSpec> search_sb{};
-        if (impl->config.sandbox.enabled) {
-          search_sb = detail::EffectiveToolSandbox(impl->config);
-        }
-        const pike::LinuxSandboxSpec* sb_ptr =
-            search_sb.has_value() ? &(*search_sb) : nullptr;
         return is_grep
                    ? detail::StartGrep(impl->loop, impl->procs,
                                        std::get<detail::GrepParams>(call.args),
                                        call.resolved_path, std::move(finish),
-                                       impl->config.offload_pool, sb_ptr)
+                                       impl->config.offload_pool)
                    : detail::StartFind(impl->loop, impl->procs,
                                        std::get<detail::FindParams>(call.args),
                                        call.resolved_path, std::move(finish),
-                                       impl->config.offload_pool, sb_ptr);
+                                       impl->config.offload_pool);
       },
       std::move(token));
   if (Impl* cur = owner.Get(); cur != nullptr && outcome.success && is_grep) {
@@ -1141,11 +1116,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           pool, call.request, std::move(token),
           [req = call.request,
            patch = std::get<detail::ApplyPatchArgs>(call.args).patch,
-           ws_root = impl->config.workspace_root,
-           sb_spec = detail::EffectiveToolSandbox(
-               impl->config)]() -> pike::Result<ToolOutcome> {
+           ws_root =
+               impl->config.workspace_root]() -> pike::Result<ToolOutcome> {
             auto applied =
-                pike::code_intel::PatchApplier::Apply(patch, ws_root, sb_spec);
+                pike::code_intel::PatchApplier::Apply(patch, ws_root);
             return applied.has_value()
                        ? detail::OkOutcome(req, std::move(applied->summary))
                        : detail::FailOutcome(req, std::move(applied.error()));
@@ -1275,7 +1249,7 @@ ToolPipeline::Impl::BuildBatchSchedule(
   return schedule;
 }
 
-void ToolPipeline::Impl::AuthorizeWave(
+void ToolPipeline::Impl::ResolveWaveTargets(
     Impl* impl, const ScheduleStep& step,
     std::vector<std::optional<detail::ValidatedCall>>& validated,
     std::vector<ToolOutcome>& outcomes) {
@@ -1284,9 +1258,9 @@ void ToolPipeline::Impl::AuthorizeWave(
     if (!slot.has_value()) {
       continue;
     }
-    if (const pike::Status auth = impl->AuthorizeCall(*slot);
-        !auth.has_value()) {
-      outcomes[i] = detail::FailOutcome(slot->request, auth.error());
+    if (const pike::Status res = impl->ResolveCallTargets(*slot);
+        !res.has_value()) {
+      outcomes[i] = detail::FailOutcome(slot->request, res.error());
       slot.reset();
     }
   }
@@ -1345,7 +1319,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       continue;
     }
 
-    AuthorizeWave(cur, step, validated, outcomes);
+    ResolveWaveTargets(cur, step, validated, outcomes);
 
     if (step.kind == ScheduleStepKind::kReadGroup) {
       std::vector<std::pair<std::size_t, const detail::ValidatedCall*>> wave;
@@ -1484,9 +1458,7 @@ std::vector<BackgroundProcessInfo> ToolPipeline::ListBackgroundProcesses()
   return impl_->pty_sessions.ListBackgroundProcesses();
 }
 
-void ToolPipeline::UpdateWorkspaceAndSandbox(std::string workspace_root,
-                                             pike::LinuxSandboxSpec sandbox) {
-  impl_->config.sandbox = std::move(sandbox);
+void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {
   impl_->ApplyWorkspaceRoot(std::move(workspace_root));
 }
 

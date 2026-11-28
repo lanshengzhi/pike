@@ -235,8 +235,6 @@ RecordMetrics ExtractRecordMetrics(const ConversationRecord& record) {
           m.cost_usd = rec.usage.cost.has_value() ? rec.usage.cost->total : 0.0;
         } else if constexpr (std::is_same_v<T, SessionInfoRecord>) {
           m.searchable_text = rec.name.value_or("");
-        } else if constexpr (std::is_same_v<T, CheckpointRecord>) {
-          m.searchable_text = rec.label + " " + rec.git_tree_sha;
         } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
           m.searchable_text = rec.agent_role + "\n" + rec.task_summary + "\n" +
                               rec.result_summary;

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -62,7 +64,7 @@ pike::Result<OpenedRegularFile> OpenRegularFile(
     const std::string& path, std::string_view display_path,
     std::optional<FileIdentity> expected_identity = std::nullopt) {
   struct stat st{};
-  if (::lstat(path.c_str(), &st) != 0) {
+  if (::stat(path.c_str(), &st) != 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
                       "cannot open '" + std::string{display_path} +
                           "': " + std::strerror(errno));
@@ -79,12 +81,8 @@ pike::Result<OpenedRegularFile> OpenRegularFile(
       !MatchesIdentity(st, *expected_identity)) {
     return std::unexpected(TargetChanged("open", display_path));
   }
-  const int raw_fd =
-      ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (raw_fd < 0) {
-    if (errno == ELOOP) {
-      return std::unexpected(TargetChanged("open", display_path));
-    }
     return pike::Fail(pike::ErrorCode::kNotFound,
                       "cannot open '" + std::string{display_path} +
                           "': " + std::strerror(errno));
@@ -555,12 +553,48 @@ pike::Status CreateParentDirs(const std::string& path) {
   return pike::Ok();
 }
 
+pike::Result<std::string> ResolveSymlinkChainForWrite(const std::string& path) {
+  namespace fs = std::filesystem;
+  std::string current = path;
+  for (int hop = 0; hop < 40; ++hop) {
+    struct stat st{};
+    if (::lstat(current.c_str(), &st) != 0) {
+      if (errno == ENOENT) {
+        return current;
+      }
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          "cannot stat '" + current + "': " + std::strerror(errno));
+    }
+    if (!S_ISLNK(st.st_mode)) {
+      return current;
+    }
+    std::error_code ec;
+    fs::path target = fs::read_symlink(fs::path{current}, ec);
+    if (ec) {
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          "cannot read symlink '" + current + "': " + ec.message());
+    }
+    if (target.is_relative()) {
+      target = fs::path{current}.parent_path() / target;
+    }
+    current = target.lexically_normal().generic_string();
+    while (current.size() > 1 && current.back() == '/') {
+      current.pop_back();
+    }
+  }
+  return pike::Fail(
+      pike::ErrorCode::kIoError,
+      "cannot resolve '" + path + "': too many levels of symbolic links");
+}
+
 }  // namespace
 
-pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
+pike::Result<std::optional<FileIdentity>> InspectFileTarget(
     const std::string& resolved, std::string_view display_path) {
   struct stat st{};
-  if (::lstat(resolved.c_str(), &st) != 0) {
+  if (::stat(resolved.c_str(), &st) != 0) {
     if (errno == ENOENT) {
       return std::optional<FileIdentity>{};
     }
@@ -638,11 +672,16 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
                          const std::string& resolved,
                          std::optional<FileIdentity> authorized_identity) {
-  if (const pike::Status st = CreateParentDirs(resolved); !st.has_value()) {
+  auto write_target = ResolveSymlinkChainForWrite(resolved);
+  if (!write_target.has_value()) {
+    return FailOutcome(request, std::move(write_target.error()));
+  }
+  if (const pike::Status st = CreateParentDirs(*write_target);
+      !st.has_value()) {
     return FailOutcome(request, st.error());
   }
-  if (const pike::Status st =
-          WriteWholeFile(resolved, args.content, 0644, authorized_identity);
+  if (const pike::Status st = WriteWholeFile(*write_target, args.content, 0644,
+                                             authorized_identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -653,7 +692,12 @@ ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
 ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
                         std::optional<FileIdentity> authorized_identity) {
-  auto snapshot = ReadWholeFile(resolved, max_read_bytes, authorized_identity);
+  auto write_target = ResolveSymlinkChainForWrite(resolved);
+  if (!write_target.has_value()) {
+    return FailOutcome(request, std::move(write_target.error()));
+  }
+  auto snapshot =
+      ReadWholeFile(*write_target, max_read_bytes, authorized_identity);
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
@@ -727,7 +771,7 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     updated.replace(it->index, it->length, it->edit->new_text);
   }
   if (const pike::Status st =
-          WriteWholeFile(resolved, updated, 0644, snapshot->identity);
+          WriteWholeFile(*write_target, updated, 0644, snapshot->identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }

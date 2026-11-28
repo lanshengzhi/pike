@@ -4,7 +4,6 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
@@ -137,16 +136,6 @@ struct ActiveToolExecution {
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
-struct PendingApproval {
-  std::string approval_id{};
-  std::string tool_call_id{};
-  std::string tool_name{};
-  std::string summary{};
-  std::string risk_category{};
-  std::string reason{};
-  bool operator==(const PendingApproval&) const = default;
-};
-
 struct ReadBackgroundProcess {
   std::string session_id{};
   std::string command{};
@@ -259,8 +248,6 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<ReadMcpServer> mcp_servers{};
   std::string last_mcp_status{};
-  // Active PolicyGate approval prompt awaiting ResolveApproval, if any.
-  std::optional<PendingApproval> pending_approval{};
   // Background PTY/pipe sessions managed by PtySessionManager.
   std::vector<ReadBackgroundProcess> background_processes{};
   // Child subagent sessions spawned from this session (ADR-0001).
@@ -489,19 +476,6 @@ struct McpStateUpdated {
   bool operator==(const McpStateUpdated&) const = default;
 };
 
-struct ApprovalRequested {
-  static constexpr std::string_view kKind = "approval_requested";
-  PendingApproval approval{};
-  bool operator==(const ApprovalRequested&) const = default;
-};
-
-struct ApprovalResolved {
-  static constexpr std::string_view kKind = "approval_resolved";
-  std::string approval_id{};
-  ApprovalDecision decision{ApprovalDecision::kApproveOnce};
-  bool operator==(const ApprovalResolved&) const = default;
-};
-
 struct BackgroundProcessesUpdated {
   static constexpr std::string_view kKind = "background_processes_updated";
   std::vector<ReadBackgroundProcess> processes{};
@@ -512,14 +486,6 @@ struct SubagentStateChanged {
   static constexpr std::string_view kKind = "subagent_state_changed";
   ActiveSubagent subagent{};
   bool operator==(const SubagentStateChanged&) const = default;
-};
-
-struct WorkspaceRestored {
-  static constexpr std::string_view kKind = "workspace_restored";
-  std::string tree_sha{};
-  bool success{true};
-  std::string error_message{};
-  bool operator==(const WorkspaceRestored&) const = default;
 };
 
 struct SessionClosed {
@@ -534,9 +500,8 @@ using ReadModelPatchPayload = std::variant<
     InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, ApprovalRequested, ApprovalResolved,
-    BackgroundProcessesUpdated, SubagentStateChanged, WorkspaceRestored,
-    SessionClosed>;
+    ResourcesReloaded, McpStateUpdated, BackgroundProcessesUpdated,
+    SubagentStateChanged, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

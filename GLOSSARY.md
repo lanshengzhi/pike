@@ -35,7 +35,7 @@ _Avoid_: Macro, canned message
 ### Conversation, Context, and Inference
 
 **Conversation Record**:
-A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, checkpoints, subagent executions, branch summaries, and compaction boundaries.
+A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, subagent executions, branch summaries, and compaction boundaries.
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
@@ -140,23 +140,15 @@ _Avoid_: Worker queue, thread mailbox
 The session state in which no Prompt Run is active and no queued message remains, as opposed to the end of one low-level run that may leave queued messages behind.
 _Avoid_: Idle, finished flag
 
-### Tools, Checkpoints, and MCP
+### Tools and MCP
 
 **Tool Pipeline**:
-The ordered validation, authorization, scheduling, execution, and result-normalization sequence applied to every tool call batch.
+The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
-
-**Policy Gate**:
-The pre-execution authorization boundary in a session that classifies each tool invocation as allowed, requiring operator approval, or denied, suspending the active Prompt Run until an operator decision arrives or failing closed in non-interactive runs.
-_Avoid_: UI-only confirmation modal
 
 **Interactive Process Session**:
 A managed terminal or background child process that yields incremental output within bounded time budgets, retains long-running state across turns, and notifies the session when background work completes.
 _Avoid_: Orphaned background shell, blocking subprocess wrapper
-
-**Workspace Checkpoint**:
-A non-invasive snapshot of the workspace file tree captured at mutating boundaries so turns or branch switches can restore files without altering the operator's staging index or commit history.
-_Avoid_: Auto-commit stash, destructive git reset
 
 **Symbol Index**:
 The structural code-intelligence index that extracts file outlines and named symbol definitions so the agent can navigate declarations and read targeted symbol bodies without loading whole source files.
@@ -217,15 +209,15 @@ The narrow raw delivery seam beneath Session Channel that moves Session Commands
 _Avoid_: Channel subclass, duplicated client facade
 
 **Workspace Engine**:
-The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, toolset, and authorization policy.
+The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, and toolset.
 _Avoid_: Global session singleton, per-UI engine copy
 
 **Subagent**:
-A bounded-depth child session delegated by a parent session under a focused role that executes in its own context and sandbox—optionally inside an isolated worktree—and returns a synthesized result to its parent.
+A bounded-depth child session delegated by a parent session under a focused role that executes in its own context—optionally inside an isolated worktree—and returns a synthesized result to its parent.
 _Avoid_: Unbounded recursive prompt, shared-context thread
 
 **ACP Server**:
-The standard Agent Client Protocol endpoint that projects session lifecycle, streaming updates, permission requests, and history replay to external editors and orchestrators.
+The standard Agent Client Protocol endpoint that projects session lifecycle, streaming updates, and history replay to external editors and orchestrators.
 _Avoid_: Bespoke editor RPC dialect, UI-coupled adapter
 
 **Workspace Daemon**:

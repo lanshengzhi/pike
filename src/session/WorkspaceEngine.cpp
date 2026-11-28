@@ -9,7 +9,6 @@
 #include "pike/config/ContextFiles.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
-#include "pike/support/WorkspaceSnapshotter.hpp"
 
 #include <unistd.h>
 
@@ -382,7 +381,6 @@ struct WorkspaceEngine::Impl {
     std::string parent_repo{};
     std::string worktree_path{};
     std::string child_session_id{};
-    std::string base_tree_sha{};
     std::string base_head_sha{};
   };
 
@@ -393,7 +391,6 @@ struct WorkspaceEngine::Impl {
     std::string task{};
     std::string model{};
     std::string worktree_path{};
-    std::string base_tree_sha{};
     std::string base_head_sha{};
     bool finished{false};
     pike::tools::SubagentRunResult final_result{};
@@ -540,13 +537,6 @@ struct WorkspaceEngine::Impl {
     return (tmp / ("pike-worktrees-" + std::to_string(::getuid()))).string();
   }
 
-  std::string SnapshotsDirForWorktrees() const {
-    if (!state_dir.empty()) {
-      return pike::config::SnapshotsDir(state_dir);
-    }
-    return (fs::path{WorktreesBaseDir()} / ".snapshots").string();
-  }
-
   void WireSubagentHandlers(ManagedSession& entry) {
     ManagedSession* session_ptr = &entry;
     const auto weak = lifetime.Weak();
@@ -603,11 +593,6 @@ struct WorkspaceEngine::Impl {
     tool_cfg.workspace_root = ws;
     const bool read_only_role =
         spec.agent_role == "explore" || spec.agent_role == "reviewer";
-    // Read-only roles keep an empty sandbox workspace_root so their
-    // readable_paths confinement (BuildSubagentSandbox) stays authoritative.
-    if (!read_only_role) {
-      tool_cfg.sandbox.workspace_root = ws;
-    }
     if (tool_cfg.offload_pool == nullptr) {
       tool_cfg.offload_pool = &offload_pool;
     }
@@ -616,7 +601,6 @@ struct WorkspaceEngine::Impl {
       tool_cfg.artifacts_dir = pike::config::ArtifactsDir(state_dir);
     }
 
-    sess_cfg.sandbox.workspace_root = tool_cfg.sandbox.workspace_root;
     sess_cfg.user_bash_working_directory = ws;
     if (sess_cfg.offload_pool == nullptr) {
       sess_cfg.offload_pool = &offload_pool;
@@ -671,8 +655,8 @@ struct WorkspaceEngine::Impl {
     }
 
     // A loaded session that belongs to another directory moves the runtime
-    // there (the coordinator re-roots its sandbox, user bash, policy gate, and
-    // pipeline on construction); keep the engine's workspace record in step.
+    // there (the coordinator re-roots its working directory and tool pipeline
+    // on construction); keep the engine's workspace record in step.
     if (const std::string& runtime_cwd =
             coordinator->CurrentConfig().user_bash_working_directory;
         !runtime_cwd.empty() && detail::NormalizePath(runtime_cwd) != ws) {
@@ -796,7 +780,6 @@ struct WorkspaceEngine::Impl {
 
   struct ProvisionedWorktree {
     std::string path{};
-    std::string base_tree_sha{};
     std::string base_head_sha{};
   };
 
@@ -821,20 +804,6 @@ struct WorkspaceEngine::Impl {
       co_return ProvisionedWorktree{};
     }
 
-    const std::string snapshots_dir = SnapshotsDirForWorktrees();
-    std::string base_tree_sha;
-    {
-      pike::WorkspaceSnapshotter parent_snap{loop, git_procs, parent_ws,
-                                             snapshots_dir, &offload_pool};
-      auto cap = co_await parent_snap.CaptureTree(token);
-      if (!weak.Alive() || token.IsCancelled()) {
-        co_return std::nullopt;
-      }
-      if (cap.has_value() && cap->has_value() && !(*cap)->empty()) {
-        base_tree_sha = std::move(**cap);
-      }
-    }
-
     const std::string candidate = (fs::path{wt_base} / agent_id).string();
     fs::remove_all(fs::path{candidate}, ec);
     const GitExecResult add_wt =
@@ -850,34 +819,14 @@ struct WorkspaceEngine::Impl {
     }
 
     std::string normalized = detail::NormalizePath(candidate);
-    if (!base_tree_sha.empty()) {
-      pike::WorkspaceSnapshotter child_snap{loop, git_procs, normalized,
-                                            snapshots_dir, &offload_pool};
-      const Status restored =
-          co_await child_snap.RestoreTree(base_tree_sha, token);
-      if (!weak.Alive() || token.IsCancelled()) {
-        (void)co_await RunGit(git_procs,
-                              {"git", "-C", parent_ws, "worktree", "remove",
-                               "--force", normalized},
-                              parent_ws, pike::CancelToken{});
-        fs::remove_all(fs::path{normalized}, ec);
-        co_return std::nullopt;
-      }
-      if (!restored.has_value()) {
-        base_tree_sha.clear();
-      }
-    }
-
     managed_worktrees.push_back(ManagedWorktree{
         .parent_repo = parent_ws,
         .worktree_path = normalized,
         .child_session_id = agent_id,
-        .base_tree_sha = base_tree_sha,
         .base_head_sha = base_head_sha,
     });
     co_return ProvisionedWorktree{
         .path = std::move(normalized),
-        .base_tree_sha = std::move(base_tree_sha),
         .base_head_sha = std::move(base_head_sha),
     };
   }
@@ -911,49 +860,6 @@ struct WorkspaceEngine::Impl {
     co_return Ok();
   }
 
-  pike::LinuxSandboxSpec BuildSubagentSandbox(
-      pike::tools::SubagentRole role, const std::string& parent_ws,
-      const std::string& child_ws) const {
-    pike::LinuxSandboxSpec child_sb = config.base_session_config.sandbox;
-    if (role == pike::tools::SubagentRole::kExplore) {
-      child_sb.enabled = true;
-      child_sb.allow_network = false;
-      child_sb.workspace_root.clear();
-      child_sb.readable_paths = {child_ws};
-      child_sb.writable_paths = {"/dev/null"};
-      return child_sb;
-    }
-    if (role == pike::tools::SubagentRole::kReviewer) {
-      // Reviewers read the workspace and may run checks, but never mutate it:
-      // writes are confined to scratch space outside the workspace.
-      child_sb.enabled = true;
-      child_sb.allow_network = false;
-      child_sb.workspace_root.clear();
-      child_sb.readable_paths = {child_ws};
-      child_sb.writable_paths = {"/dev/null"};
-      if (!state_dir.empty()) {
-        const std::string scratch =
-            (fs::path{state_dir} / "reviewer-scratch").string();
-        std::error_code ec;
-        fs::create_directories(scratch, ec);
-        // Landlock write access on an ancestor overrides read-only access on
-        // its descendants. Grant scratch only when it and the reviewed tree
-        // are disjoint in both directions.
-        if (!ec && !pike::config::IsPathWithinCanonical(child_ws, scratch) &&
-            !pike::config::IsPathWithinCanonical(scratch, child_ws)) {
-          child_sb.writable_paths.push_back(scratch);
-        }
-      }
-      return child_sb;
-    }
-    child_sb.workspace_root = child_ws;
-    if (!parent_ws.empty() && parent_ws != child_ws) {
-      child_sb.writable_paths.push_back(
-          (fs::path{parent_ws} / ".git").string());
-    }
-    return child_sb;
-  }
-
   struct WorktreeGitSummary {
     std::string status{};
     std::string diff_stat{};
@@ -961,8 +867,8 @@ struct WorkspaceEngine::Impl {
   };
 
   pike::Task<std::optional<WorktreeGitSummary>> CollectWorktreeGitSummary(
-      std::string worktree_path, std::string base_tree_sha,
-      std::string base_head_sha, pike::CancelToken token) {
+      std::string worktree_path, std::string base_head_sha,
+      pike::CancelToken token) {
     const auto weak = lifetime.Weak();
     WorktreeGitSummary out;
 
@@ -978,51 +884,11 @@ struct WorkspaceEngine::Impl {
     const bool head_moved = !base_head_sha.empty() && !cur_head.empty() &&
                             cur_head != base_head_sha;
 
-    if (!base_tree_sha.empty()) {
-      pike::WorkspaceSnapshotter wt_snap{loop, git_procs, worktree_path,
-                                         SnapshotsDirForWorktrees(),
-                                         &offload_pool};
-      auto cur_tree = co_await wt_snap.CaptureTree(token);
-      if (!weak.Alive() || token.IsCancelled()) {
-        co_return std::nullopt;
-      }
-      if (cur_tree.has_value() && cur_tree->has_value() &&
-          !(*cur_tree)->empty()) {
-        const std::string now_sha = std::move(**cur_tree);
-        if (now_sha == base_tree_sha) {
-          out.clean = !head_moved;
-          co_return out;
-        }
-        out.clean = false;
-        const GitExecResult st_res =
-            co_await RunGit(git_procs,
-                            {"git", "-C", worktree_path, "diff",
-                             "--name-status", base_tree_sha, now_sha},
-                            worktree_path, token);
-        if (!weak.Alive() || token.IsCancelled()) {
-          co_return std::nullopt;
-        }
-        if (st_res.ok) {
-          out.status = TrimOutput(st_res.stdout_text);
-        }
-        const GitExecResult diff_res =
-            co_await RunGit(git_procs,
-                            {"git", "-C", worktree_path, "diff", "--stat",
-                             base_tree_sha, now_sha},
-                            worktree_path, token);
-        if (!weak.Alive() || token.IsCancelled()) {
-          co_return std::nullopt;
-        }
-        if (diff_res.ok) {
-          out.diff_stat = TrimOutput(diff_res.stdout_text);
-        }
-        co_return out;
-      }
-    }
-
-    const GitExecResult st_res = co_await RunGit(
-        git_procs, {"git", "-C", worktree_path, "status", "--short"},
-        worktree_path, token);
+    const GitExecResult st_res =
+        co_await RunGit(git_procs,
+                        {"git", "-C", worktree_path, "status", "--short",
+                         "--untracked-files=all"},
+                        worktree_path, token);
     if (!weak.Alive() || token.IsCancelled()) {
       co_return std::nullopt;
     }
@@ -1038,7 +904,8 @@ struct WorkspaceEngine::Impl {
     if (diff_res.ok) {
       out.diff_stat = TrimOutput(diff_res.stdout_text);
     }
-    out.clean = out.status.empty() && out.diff_stat.empty() && !head_moved;
+    out.clean = head_res.ok && st_res.ok && diff_res.ok && out.status.empty() &&
+                out.diff_stat.empty() && !head_moved;
     co_return out;
   }
 
@@ -1082,138 +949,19 @@ struct WorkspaceEngine::Impl {
     });
   }
 
-  struct DelegatedApprovalRelay {
-    pike::WeakHandle<Impl> engine{};
-    std::string parent_sid{};
-    std::string child_sid{};
-    std::string summary_prefix{};
-    std::unordered_map<std::string, std::string> parent_id_by_child_id{};
-
-    void CancelAllOnParent() {
-      Impl* eng = engine.Get();
-      if (eng == nullptr || parent_id_by_child_id.empty()) {
-        parent_id_by_child_id.clear();
-        return;
-      }
-      auto pending = std::move(parent_id_by_child_id);
-      parent_id_by_child_id.clear();
-      if (ManagedSession* parent = eng->FindManaged(parent_sid);
-          parent != nullptr && parent->coordinator != nullptr) {
-        for (const auto& [_, parent_appr_id] : pending) {
-          parent->coordinator->CancelDelegatedApproval(parent_appr_id);
-        }
-      }
-    }
-  };
-
-  ReadModelSubscription AttachSubagentApprovalRelay(
-      SessionCoordinator& child_coord, const std::string& caller_sid,
-      const std::string& child_sid, const std::string& role_name,
-      std::shared_ptr<DelegatedApprovalRelay>& out_relay) {
-    auto relay =
-        std::make_shared<DelegatedApprovalRelay>(DelegatedApprovalRelay{
-            .engine = lifetime.Weak(),
-            .parent_sid = caller_sid,
-            .child_sid = child_sid,
-            .summary_prefix =
-                "[subagent " + role_name + ":" + child_sid.substr(0, 8) + "] ",
-        });
-    out_relay = relay;
-
-    return child_coord.Subscribe(
-        kLiveOnlySubscription, [relay](const ReadModelEvent& ev) {
-          Impl* eng = relay->engine.Get();
-          if (eng == nullptr) {
-            return;
-          }
-          const auto* patch = std::get_if<ReadModelPatch>(&ev);
-          if (patch == nullptr) {
-            return;
-          }
-          if (const auto* req_patch =
-                  std::get_if<ApprovalRequested>(&patch->payload)) {
-            const std::string child_appr_id = req_patch->approval.approval_id;
-            ManagedSession* parent = eng->FindManaged(relay->parent_sid);
-            if (parent == nullptr || parent->coordinator == nullptr) {
-              (void)eng->loop.ScheduleTimerAfter(
-                  pike::EventLoop::Milliseconds{0}, [relay, child_appr_id]() {
-                    Impl* cur = relay->engine.Get();
-                    if (cur == nullptr) {
-                      return;
-                    }
-                    if (ManagedSession* child =
-                            cur->FindManaged(relay->child_sid);
-                        child != nullptr && child->coordinator != nullptr) {
-                      (void)child->coordinator->Submit(
-                          SessionCommand{ResolveApproval{
-                              .approval_id = child_appr_id,
-                              .decision = ApprovalDecision::kReject,
-                          }});
-                    }
-                  });
-              return;
-            }
-
-            PendingApproval forwarded = req_patch->approval;
-            forwarded.approval_id.clear();
-            forwarded.summary = relay->summary_prefix + forwarded.summary;
-
-            const std::string parent_appr_id =
-                parent->coordinator->EnqueueDelegatedApproval(
-                    std::move(forwarded),
-                    [relay, child_appr_id](pike::Result<ApprovalDecision> dec) {
-                      relay->parent_id_by_child_id.erase(child_appr_id);
-                      Impl* cur = relay->engine.Get();
-                      if (cur == nullptr) {
-                        return;
-                      }
-                      const ApprovalDecision effective =
-                          dec.has_value() ? *dec : ApprovalDecision::kReject;
-                      if (ManagedSession* child =
-                              cur->FindManaged(relay->child_sid);
-                          child != nullptr && child->coordinator != nullptr) {
-                        (void)child->coordinator->Submit(
-                            SessionCommand{ResolveApproval{
-                                .approval_id = child_appr_id,
-                                .decision = effective,
-                            }});
-                      }
-                    });
-            relay->parent_id_by_child_id[child_appr_id] = parent_appr_id;
-          } else if (const auto* res_patch =
-                         std::get_if<ApprovalResolved>(&patch->payload)) {
-            const auto it =
-                relay->parent_id_by_child_id.find(res_patch->approval_id);
-            if (it == relay->parent_id_by_child_id.end()) {
-              return;
-            }
-            const std::string parent_appr_id = std::move(it->second);
-            relay->parent_id_by_child_id.erase(it);
-            if (ManagedSession* parent = eng->FindManaged(relay->parent_sid);
-                parent != nullptr && parent->coordinator != nullptr) {
-              parent->coordinator->CancelDelegatedApproval(parent_appr_id);
-            }
-          }
-        });
-  }
-
   struct SubagentPreparedConfigs {
     SessionCoordinator::Config session_cfg{};
     pike::tools::ToolPipeline::Config tool_cfg{};
-    ApprovalPolicyMode approval_mode{ApprovalPolicyMode::kAutoApprove};
   };
 
   SubagentPreparedConfigs PrepareSubagentConfigs(
-      const std::string& caller_sid, const std::string& parent_ws,
-      const std::string& child_ws, std::size_t child_depth,
-      pike::tools::SubagentRole role, const std::string& model_override) {
-    ApprovalPolicyMode inherited_approval_mode =
-        config.base_session_config.approval_mode;
+      const std::string& caller_sid, const std::string& child_ws,
+      std::size_t child_depth, pike::tools::SubagentRole role,
+      const std::string& model_override) {
     std::string parent_config_dir;
     std::vector<pike::config::SystemPromptSection> inherited_ctx_sections;
     if (ManagedSession* parent_sess = FindManaged(caller_sid);
         parent_sess != nullptr && parent_sess->coordinator != nullptr) {
-      inherited_approval_mode = parent_sess->coordinator->ApprovalMode();
       const SessionCoordinator::Config& pcfg =
           parent_sess->coordinator->CurrentConfig();
       parent_config_dir =
@@ -1228,22 +976,16 @@ struct WorkspaceEngine::Impl {
       }
     }
 
-    pike::LinuxSandboxSpec child_sb =
-        BuildSubagentSandbox(role, parent_ws, child_ws);
-
     pike::tools::ToolPipeline::Config tool_cfg = config.base_tool_config;
     tool_cfg.workspace_root = child_ws;
     if (role == pike::tools::SubagentRole::kExplore ||
         role == pike::tools::SubagentRole::kReviewer) {
-      // Exec/search tools otherwise add artifacts_dir as an independent write
-      // root, which can re-open a workspace confined by child_sb.
       tool_cfg.artifacts_dir.clear();
     }
     tool_cfg.selection = {};
     tool_cfg.initial_active_tools = ActiveToolsForSubagent(
         role,
         /*allow_nested_subagents=*/child_depth < config.max_subagent_depth);
-    tool_cfg.sandbox = child_sb;
 
     SessionCoordinator::Config sess_cfg = config.base_session_config;
     std::vector<pike::config::ContextFile> ctx_files =
@@ -1271,8 +1013,6 @@ struct WorkspaceEngine::Impl {
     sess_cfg.initial_resources.reset();
     sess_cfg.mcp_runtime = nullptr;
     sess_cfg.user_bash_working_directory = child_ws;
-    sess_cfg.sandbox = std::move(child_sb);
-    sess_cfg.approval_mode = inherited_approval_mode;
     if (!model_override.empty()) {
       sess_cfg.model = model_override;
     }
@@ -1280,7 +1020,6 @@ struct WorkspaceEngine::Impl {
     return SubagentPreparedConfigs{
         .session_cfg = std::move(sess_cfg),
         .tool_cfg = std::move(tool_cfg),
-        .approval_mode = inherited_approval_mode,
     };
   }
 
@@ -1349,13 +1088,12 @@ struct WorkspaceEngine::Impl {
         worktree_path = provisioned->path;
         child_ws = worktree_path;
         track->worktree_path = worktree_path;
-        track->base_tree_sha = provisioned->base_tree_sha;
         track->base_head_sha = provisioned->base_head_sha;
       }
     }
 
     SubagentPreparedConfigs prepared = PrepareSubagentConfigs(
-        caller_sid, parent_ws, child_ws, child_depth, req.role, track->model);
+        caller_sid, child_ws, child_depth, req.role, track->model);
 
     SessionOpenSpec child_spec;
     child_spec.mode = SessionOpenSpec::Mode::kNew;
@@ -1382,35 +1120,6 @@ struct WorkspaceEngine::Impl {
     }
     ManagedSession* child = *created;
 
-    std::shared_ptr<DelegatedApprovalRelay> approval_relay;
-    ReadModelSubscription approval_sub;
-    if (prepared.approval_mode == ApprovalPolicyMode::kInteractiveAsk) {
-      approval_sub = AttachSubagentApprovalRelay(*child->coordinator,
-                                                 caller_sid, track->agent_id,
-                                                 role_name, approval_relay);
-    }
-
-    class SubagentCleanupGuard {
-     public:
-      SubagentCleanupGuard(ReadModelSubscription& sub,
-                           std::shared_ptr<DelegatedApprovalRelay>& relay)
-          : sub_(sub), relay_(relay) {}
-      ~SubagentCleanupGuard() {
-        sub_.Reset();
-        if (relay_ != nullptr) {
-          relay_->CancelAllOnParent();
-        }
-      }
-      SubagentCleanupGuard(const SubagentCleanupGuard&) = delete;
-      SubagentCleanupGuard& operator=(const SubagentCleanupGuard&) = delete;
-      SubagentCleanupGuard(SubagentCleanupGuard&&) = delete;
-      SubagentCleanupGuard& operator=(SubagentCleanupGuard&&) = delete;
-
-     private:
-      ReadModelSubscription& sub_;
-      std::shared_ptr<DelegatedApprovalRelay>& relay_;
-    } cleanup_guard{approval_sub, approval_relay};
-
     if (ManagedSession* parent = FindManaged(caller_sid);
         parent != nullptr && parent->coordinator != nullptr) {
       parent->coordinator->PublishSubagentState(ActiveSubagent{
@@ -1427,10 +1136,6 @@ struct WorkspaceEngine::Impl {
     const Result<void> submitted = child->coordinator->Submit(
         SessionCommand{SubmitPrompt{.prompt = req.task}});
     if (!submitted.has_value()) {
-      approval_sub.Reset();
-      if (approval_relay != nullptr) {
-        approval_relay->CancelAllOnParent();
-      }
       (void)CloseManagedSession(track->agent_id);
       if (!worktree_path.empty()) {
         (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
@@ -1463,11 +1168,6 @@ struct WorkspaceEngine::Impl {
       co_return;
     }
 
-    approval_sub.Reset();
-    if (approval_relay != nullptr) {
-      approval_relay->CancelAllOnParent();
-    }
-
     auto [child_model, summary] =
         ExtractFinishedSubagentOutput(track->agent_id, track->model, fin);
     (void)CloseManagedSession(track->agent_id);
@@ -1476,8 +1176,7 @@ struct WorkspaceEngine::Impl {
     if (req.role == pike::tools::SubagentRole::kWorker &&
         !worktree_path.empty()) {
       const auto collected = co_await CollectWorktreeGitSummary(
-          worktree_path, track->base_tree_sha, track->base_head_sha,
-          pike::CancelToken{});
+          worktree_path, track->base_head_sha, pike::CancelToken{});
       if (!collected.has_value()) {
         co_return;
       }
@@ -1888,7 +1587,7 @@ pike::Task<Status> WorkspaceEngine::CleanupCleanWorktrees(
       continue;
     }
     const auto summary = co_await impl_->CollectWorktreeGitSummary(
-        wt.worktree_path, wt.base_tree_sha, wt.base_head_sha, token);
+        wt.worktree_path, wt.base_head_sha, token);
     if (!summary.has_value()) {
       co_return Fail(ErrorCode::kCancelled, "Operation aborted");
     }

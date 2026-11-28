@@ -15,7 +15,6 @@ namespace {
 using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
 using pike::session::AssistantTurnRecord;
-using pike::session::CheckpointRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
@@ -316,7 +315,7 @@ TEST_CASE(
   CHECK(!req1.cache.message_breakpoints.empty());
 
   // Mid-session `/reload` + `tool_search` appends RuntimeContextDeltaRecord +
-  // CheckpointRecord + SubagentExecutionRecord + Turn 2 prompt.
+  // SubagentExecutionRecord + Turn 2 prompt.
   REQUIRE(
       history
           .Append(RuntimeContextDeltaRecord{
@@ -327,8 +326,6 @@ TEST_CASE(
                                                    .parameters_json = "{}"}},
           })
           .has_value());
-  REQUIRE(
-      history.Append(CheckpointRecord{.git_tree_sha = "deadbeef"}).has_value());
   REQUIRE(history
               .Append(SubagentExecutionRecord{
                   .child_session_id = "sub-1",

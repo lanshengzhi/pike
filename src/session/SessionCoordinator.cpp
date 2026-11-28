@@ -111,16 +111,14 @@ ReadModelBase BuildInitialReadModel(
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
     const SqliteSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources,
-    std::vector<std::string>& base_sandbox_writable_paths) {
+    std::optional<pike::config::ResourceSnapshot>& current_resources) {
   if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
     ApplyModelMetadataToConfig(config, *info);
   }
 
   const std::optional<std::string> initial_thinking_override =
       detail::InitializeResourcesForReadModel(
-          history, pipeline, config, resource_loader, current_resources,
-          base_sandbox_writable_paths);
+          history, pipeline, config, resource_loader, current_resources);
 
   const SessionContextSettings ctx = history.ContextSettings();
   ReadModelBase base;
@@ -188,7 +186,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                       std::is_same_v<T, ClearQueuedPrompts>) {
           return CommandAdmission::kAlways;
         } else if constexpr (std::is_same_v<T, SubmitPrompt> ||
-                             std::is_same_v<T, ResolveApproval> ||
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
@@ -197,7 +194,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, SetSessionName>) {
           return CommandAdmission::kOpenSession;
         } else if constexpr (std::is_same_v<T, SwitchBranch> ||
-                             std::is_same_v<T, UndoLastTurn> ||
                              std::is_same_v<T, RunUserBash> ||
                              std::is_same_v<T, SwitchModel> ||
                              std::is_same_v<T, CompactSession> ||
@@ -235,14 +231,10 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       adapter(adapter_ref),
       pipeline(pipeline_ref),
       user_bash_procs(loop_ref),
-      snapshot_procs(loop_ref),
       history(history_ref),
       config(std::move(cfg)),
-      base_sandbox_writable_paths(config.sandbox.writable_paths),
-      policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config, nullptr,
-                                   resource_loader, current_resources,
-                                   base_sandbox_writable_paths),
+                                   resource_loader, current_resources),
              config.subscription_capacity) {
   FinishConstruction();
 }
@@ -256,16 +248,12 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       adapter(adapter_ref),
       pipeline(pipeline_ref),
       user_bash_procs(loop_ref),
-      snapshot_procs(loop_ref),
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
-      base_sandbox_writable_paths(config.sandbox.writable_paths),
-      policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
-                                   owned != nullptr ? owned->store : nullptr,
-                                   resource_loader, current_resources,
-                                   base_sandbox_writable_paths),
+                                   owned->store, resource_loader,
+                                   current_resources),
              config.subscription_capacity) {
   FinishConstruction();
 }
@@ -275,47 +263,25 @@ void SessionCoordinator::Impl::FinishConstruction() {
     config.system_prompt =
         pike::config::RenderSystemPromptSections(config.system_prompt_sections);
   }
-  if (config.sandbox.workspace_root.empty() &&
-      config.sandbox.readable_paths.empty() && !broker.State().cwd.empty()) {
-    config.sandbox.workspace_root = broker.State().cwd;
-  }
   // A host that pins a working directory (WorkspaceEngine) but loads a
   // session recorded in another directory follows the session's cwd.
   if (const std::string& cwd = broker.State().cwd;
       !config.user_bash_working_directory.empty() && !cwd.empty() &&
       cwd != config.user_bash_working_directory) {
     SyncRuntimeWorkspace(cwd);
-  } else if (current_resources.has_value()) {
-    SyncPipelineSandbox();
   }
-  policy_gate.SetSandboxSpec(config.sandbox);
   AttachPipelineObservers();
   AttachBackgroundProcessObserver();
   SyncActiveToolsFromHistory();
 }
 
 void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
-  if (!config.sandbox.workspace_root.empty() ||
-      config.sandbox.readable_paths.empty()) {
-    config.sandbox.workspace_root = std::string{cwd};
-  }
   config.user_bash_working_directory = std::string{cwd};
-  policy_gate.SetSandboxSpec(config.sandbox);
-  pipeline.UpdateWorkspaceAndSandbox(std::string{cwd}, config.sandbox);
-}
-
-void SessionCoordinator::Impl::SyncPipelineSandbox() {
-  pipeline.UpdateWorkspaceAndSandbox(pipeline.WorkspaceRoot(), config.sandbox);
+  pipeline.UpdateWorkspaceRoot(std::string{cwd});
 }
 
 void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
-  const bool clears_pending_approval =
-      std::holds_alternative<PromptAdmitted>(payload) ||
-      std::holds_alternative<RunFinished>(payload);
   broker.Publish(std::move(payload));
-  if (clears_pending_approval) {
-    RepublishPendingApprovalIfNeeded();
-  }
 }
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
@@ -879,7 +845,7 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
   return broker.State().status == SessionStatus::kRunning ||
          active_user_bash_op.has_value() || active_compact.active ||
          active_branch_summary.active || active_reload_in_flight ||
-         active_mcp_in_flight || active_workspace_restore_in_flight;
+         active_mcp_in_flight;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
@@ -904,9 +870,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
   if (!weak.Alive()) {
     return Ok();
   }
-  CancelActiveWorkspaceRestore();
   CancelInFlightMcpWork();
-  CancelAllApprovals(/*include_local=*/false);
   if (!weak.Alive() || broker.State().status != SessionStatus::kRunning) {
     return Ok();
   }
@@ -933,8 +897,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   const std::string previous_leaf{history.active_cursor()};
 
   auto complete_switch =
-      [this, target_id = value.record_id, previous_leaf,
-       restore_ws = value.restore_workspace](
+      [this, target_id = value.record_id, previous_leaf](
           std::string summary,
           std::optional<pike::ai::TokenUsage> usage) -> Result<void> {
     if (target_id.empty()) {
@@ -956,13 +919,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
           .usage = std::move(usage),
       };
       PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
-    }
-    if (restore_ws && !config.snapshots_dir.empty()) {
-      if (auto target_sha =
-              ResolveTargetTreeShaForLineage(history.ActiveLineage());
-          target_sha.has_value() && !target_sha->empty()) {
-        StartWorkspaceRestore(std::move(*target_sha));
-      }
     }
     return Ok();
   };
@@ -1063,7 +1019,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetEntryLabel(
 }
 
 Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
-  CancelAllApprovals(/*include_local=*/true);
   Publish(SessionClosed{});
   return Ok();
 }
@@ -1087,10 +1042,6 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return SubmitInterruptRun();
         } else if constexpr (std::is_same_v<T, SwitchBranch>) {
           return SubmitSwitchBranch(value);
-        } else if constexpr (std::is_same_v<T, ResolveApproval>) {
-          return SubmitResolveApproval(value);
-        } else if constexpr (std::is_same_v<T, UndoLastTurn>) {
-          return SubmitUndoLastTurn(value);
         } else if constexpr (std::is_same_v<T, RunUserBash>) {
           return SubmitUserBash(value);
         } else if constexpr (std::is_same_v<T, AbortUserBash>) {
@@ -1176,13 +1127,10 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->host_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
   impl_->ShutdownActiveRun();
-  impl_->CancelAllApprovals(/*include_local=*/true);
   impl_->active_compact.Cancel();
   impl_->active_branch_summary.Cancel();
-  impl_->CancelActiveWorkspaceRestore();
   impl_->CancelInFlightMcpWork();
   (void)impl_->user_bash_procs.CancelAll();
-  (void)impl_->snapshot_procs.CancelAll();
 }
 
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
@@ -1199,22 +1147,6 @@ std::optional<pike::Error> SessionCoordinator::LastRunError() const {
 
 const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
   return impl_->broker.State();
-}
-
-ApprovalPolicyMode SessionCoordinator::ApprovalMode() const noexcept {
-  return impl_->policy_gate.Mode();
-}
-
-std::string SessionCoordinator::EnqueueDelegatedApproval(
-    PendingApproval approval,
-    std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision) {
-  return impl_->EnqueueApprovalWait(std::move(approval),
-                                    /*record_local_policy_decision=*/false,
-                                    std::move(on_decision));
-}
-
-void SessionCoordinator::CancelDelegatedApproval(std::string_view approval_id) {
-  impl_->CancelApprovalWait(approval_id);
 }
 
 const SessionCoordinator::Config& SessionCoordinator::CurrentConfig()

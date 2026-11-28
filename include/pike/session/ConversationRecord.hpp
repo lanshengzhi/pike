@@ -169,14 +169,6 @@ struct SessionInfoRecord {
   bool operator==(const SessionInfoRecord&) const = default;
 };
 
-struct CheckpointRecord {
-  static constexpr std::string_view kKind = "checkpoint";
-  std::string git_tree_sha{};
-  std::string label{};
-  std::int64_t timestamp_ms{0};
-  bool operator==(const CheckpointRecord&) const = default;
-};
-
 struct SubagentExecutionRecord {
   static constexpr std::string_view kKind = "subagent_execution";
   std::string child_session_id{};
@@ -193,8 +185,7 @@ using ConversationRecord =
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, ModelChangeRecord, ThinkingLevelChangeRecord,
                  UsageRecord, BranchSummaryRecord, CompactionBoundaryRecord,
-                 LabelRecord, SessionInfoRecord, CheckpointRecord,
-                 SubagentExecutionRecord>;
+                 LabelRecord, SessionInfoRecord, SubagentExecutionRecord>;
 
 namespace variant_detail {
 

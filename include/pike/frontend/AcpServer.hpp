@@ -34,9 +34,6 @@ class AcpServer {
   // Processes one inbound JSON-RPC 2.0 request, notification, or response line.
   void HandleLine(std::string_view line);
 
-  // Number of unresolved `session/request_permission` server requests.
-  [[nodiscard]] std::size_t PendingPermissionCount() const noexcept;
-
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

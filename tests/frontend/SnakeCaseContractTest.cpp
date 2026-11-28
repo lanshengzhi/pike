@@ -333,14 +333,6 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     base.session_id = "sess_1";
     base.provider = "mock";
     base.model = "mock/default";
-    base.pending_approval = pike::session::PendingApproval{
-        .approval_id = "apr_1",
-        .tool_call_id = "call_1",
-        .tool_name = "bash",
-        .summary = "run command",
-        .risk_category = "shell",
-        .reason = "approval required",
-    };
     base.active_tools.push_back(pike::session::ActiveToolExecution{
         .tool_call_id = "call_1",
         .tool_name = "bash",

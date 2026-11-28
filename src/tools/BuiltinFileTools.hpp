@@ -35,7 +35,7 @@ struct ValidatedCall {
   std::optional<FileIdentity> authorized_identity{};
 };
 
-[[nodiscard]] pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
+[[nodiscard]] pike::Result<std::optional<FileIdentity>> InspectFileTarget(
     const std::string& resolved, std::string_view display_path);
 
 [[nodiscard]] ToolOutcome ExecuteRead(

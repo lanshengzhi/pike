@@ -138,8 +138,7 @@ std::size_t EstimateVisibleRecordTokens(
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CheckpointRecord>) {
+                             std::is_same_v<T, SessionInfoRecord>) {
           return 0;
         } else {
           static_assert(false, "unhandled conversation record");
@@ -243,8 +242,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CheckpointRecord>) {
+                             std::is_same_v<T, SessionInfoRecord>) {
           // Non-message records.
         } else {
           static_assert(false, "unhandled conversation record");

@@ -188,10 +188,6 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
   const std::string previous_cwd = broker.State().cwd;
-  CancelActiveWorkspaceRestore();
-  CancelAllApprovals(/*include_local=*/true);
-  policy_gate.ResetSessionApprovals();
-  baseline_workspace_tree.reset();
   prompt_sections_by_record_id.clear();
   const SessionContextSettings ctx = history.ContextSettings();
   const std::string effective_provider =
@@ -225,7 +221,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .forked_editor_text = std::move(forked_editor_text),
   });
   // Resume/import/fork into a session recorded in another directory moves the
-  // sandbox, user bash, policy gate, and tool pipeline to that directory.
+  // user bash working directory and tool pipeline to that directory.
   if (const std::string_view next_cwd = history.cwd();
       next_cwd != previous_cwd) {
     SyncRuntimeWorkspace(next_cwd);

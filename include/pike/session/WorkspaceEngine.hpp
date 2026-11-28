@@ -1,14 +1,12 @@
 #pragma once
 
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
@@ -83,8 +81,8 @@ struct WorkspaceMcpOpenOptions {
 // Multi-session runtime owner on the single-threaded EventLoop managing
 // concurrent root and hierarchical subagent (`explore`, `worker`, `reviewer`)
 // `SessionCoordinator` instances sharing `ProviderAdapter`, `OffloadPool`, and
-// `SqliteSessionStore`, with per-session `ToolPipeline`, `McpHost`, and
-// `LinuxSandboxSpec` isolation (ADR-0001).
+// `SqliteSessionStore`, with per-session `ToolPipeline` and `McpHost`
+// isolation (ADR-0001).
 class WorkspaceEngine {
  public:
   using McpMode = WorkspaceMcpMode;

@@ -253,11 +253,8 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::SessionExported> ||
             std::is_same_v<T, pike::session::ResourcesReloaded> ||
             std::is_same_v<T, pike::session::McpStateUpdated> ||
-            std::is_same_v<T, pike::session::ApprovalRequested> ||
-            std::is_same_v<T, pike::session::ApprovalResolved> ||
             std::is_same_v<T, pike::session::BackgroundProcessesUpdated> ||
             std::is_same_v<T, pike::session::SubagentStateChanged> ||
-            std::is_same_v<T, pike::session::WorkspaceRestored> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
           // Projected directly in NDJSON stream when json_mode is active.
         } else {

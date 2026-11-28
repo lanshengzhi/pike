@@ -85,7 +85,7 @@ expect_fail(
 expect_fail(
     "public support header rejects linux/landlock.h",
     rules.check_header_hygiene(
-        "include/pike/support/LinuxSandbox.hpp",
+        "include/pike/support/PathUtils.hpp",
         '#pragma once\n#include <linux/landlock.h>\n',
     ),
     "linux/landlock.h",
@@ -339,7 +339,6 @@ expect_pass(
         '#include "pike/session/ReadModel.hpp"\n'
         '#include "pike/session/SessionDirectory.hpp"\n'
         '#include "pike/session/ConversationRecord.hpp"\n'
-        '#include "pike/session/PolicyGate.hpp"\n'
         '#include "pike/session/WorkspaceEngine.hpp"\n',
     ),
 )
@@ -639,7 +638,7 @@ expect_fail(
 expect_fail(
     "rejects 1-argument throwing fs::directory_iterator(p)",
     rules.check_no_throwing_stdlib(
-        "src/support/WorkspaceSnapshotter.cpp",
+        "src/support/PathUtils.cpp",
         'for (const auto& entry : fs::directory_iterator(p)) { (void)entry; }\n',
     ),
     "std::filesystem::directory_iterator",

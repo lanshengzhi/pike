@@ -770,28 +770,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleCompactionFinished(payload);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::ApprovalRequested>) {
-          status_message_ = "approval required (" +
-                            payload.approval.risk_category +
-                            "): " + payload.approval.summary +
-                            " — [y] approve  [a] session  [n] reject";
-          transcript_.AddNotice(TranscriptNotice{
-              .kind = TranscriptNotice::Kind::kInfo,
-              .title = "Approval required: " + payload.approval.tool_name,
-              .body = payload.approval.summary +
-                      (payload.approval.reason.empty()
-                           ? std::string{}
-                           : ("\nReason: " + payload.approval.reason)) +
-                      "\nPress y (approve), a (always in session), or n "
-                      "(reject)",
-          });
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::ApprovalResolved>) {
-          status_message_ =
-              payload.decision == pike::session::ApprovalDecision::kReject
-                  ? "tool call rejected"
-                  : "tool call approved";
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SubagentStateChanged>) {
           status_message_ = "subagent [" + payload.subagent.role + "] " +
@@ -800,12 +778,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                                      pike::session::SubagentLifecycle::kRunning
                                  ? " running"
                                  : " finished");
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::WorkspaceRestored>) {
-          status_message_ =
-              payload.success
-                  ? "undid turn and restored workspace"
-                  : ("workspace restore failed: " + payload.error_message);
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
@@ -1289,8 +1261,8 @@ void TuiController::OnKey(const InputEvent& event) {
   if (!keybindings_.Matches(event, "app.interrupt")) {
     last_escape_at_.reset();
   }
-  if (TryHandlePendingApprovalKey(event) || HandleFullscreenScrollKey(event) ||
-      HandleHistoryNavigationKey(event) || HandleAppShortcutKey(event)) {
+  if (HandleFullscreenScrollKey(event) || HandleHistoryNavigationKey(event) ||
+      HandleAppShortcutKey(event)) {
     return;
   }
   HandleEditorKey(event);

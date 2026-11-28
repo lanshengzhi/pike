@@ -50,9 +50,8 @@ std::string JoinAppendSystemPrompts(const std::vector<std::string>& parts) {
   return out;
 }
 
-void ApplySettingsToConfig(
-    SessionCoordinator::Config& config, const pike::config::Settings& merged,
-    const std::vector<std::string>& base_sandbox_writable_paths) {
+void ApplySettingsToConfig(SessionCoordinator::Config& config,
+                           const pike::config::Settings& merged) {
   config.compaction.enabled = merged.compaction.enabled;
   config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
   config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
@@ -69,18 +68,6 @@ void ApplySettingsToConfig(
       std::chrono::milliseconds{merged.retry.base_delay_ms};
   config.recovery.max_retry_delay =
       std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
-  config.sandbox.enabled = merged.sandbox.enabled;
-  config.sandbox.allow_network = merged.sandbox.allow_network;
-  config.sandbox.max_memory_mb = merged.sandbox.max_memory_mb;
-  config.sandbox.max_pids = merged.sandbox.max_pids;
-  config.sandbox.writable_paths = base_sandbox_writable_paths;
-  for (const std::string& wp : merged.sandbox.writable_paths) {
-    if (!wp.empty() && std::find(config.sandbox.writable_paths.begin(),
-                                 config.sandbox.writable_paths.end(),
-                                 wp) == config.sandbox.writable_paths.end()) {
-      config.sandbox.writable_paths.push_back(wp);
-    }
-  }
 }
 
 void RebuildSystemPromptForSnapshot(
@@ -199,8 +186,7 @@ std::optional<std::string> InitializeResourcesForReadModel(
     const ConversationHistory& history, pike::tools::ToolPipeline& pipeline,
     SessionCoordinator::Config& config,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources,
-    std::vector<std::string>& base_sandbox_writable_paths) {
+    std::optional<pike::config::ResourceSnapshot>& current_resources) {
   std::optional<std::string> initial_thinking_override;
   if (!config.resources.has_value()) {
     return initial_thinking_override;
@@ -220,7 +206,7 @@ std::optional<std::string> InitializeResourcesForReadModel(
   }
   if (snapshot.has_value()) {
     const pike::config::Settings& merged = snapshot->settings.merged;
-    ApplySettingsToConfig(config, merged, base_sandbox_writable_paths);
+    ApplySettingsToConfig(config, merged);
     if (config.thinking == pike::ai::ThinkingLevel::kOff &&
         merged.default_thinking.has_value()) {
       if (const auto parsed =
@@ -290,9 +276,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
 
 void SessionCoordinator::Impl::ApplySettingsToRuntime(
     const pike::config::Settings& merged) {
-  ApplySettingsToConfig(config, merged, base_sandbox_writable_paths);
-  policy_gate.SetSandboxSpec(config.sandbox);
-  SyncPipelineSandbox();
+  ApplySettingsToConfig(config, merged);
 }
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {

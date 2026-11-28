@@ -139,36 +139,6 @@ MockScript TwoTurnToolScript(std::string command) {
   return script;
 }
 
-void WriteTextFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
-                                      ec);
-  REQUIRE(!ec);
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  REQUIRE(fd >= 0);
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n =
-        ::write(fd, content.data() + written, content.size() - written);
-    REQUIRE(n > 0);
-    written += static_cast<std::size_t>(n);
-  }
-  REQUIRE(::close(fd) == 0);
-}
-
-std::string ReadTextFile(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  REQUIRE(fd >= 0);
-  std::string content;
-  char buffer[256];
-  ssize_t n = 0;
-  while ((n = ::read(fd, buffer, sizeof(buffer))) > 0) {
-    content.append(buffer, static_cast<std::size_t>(n));
-  }
-  REQUIRE(::close(fd) == 0);
-  return content;
-}
-
 pike::tools::ToolOutcome RunToolSync(pike::EventLoop& loop,
                                      pike::tools::ToolPipeline& pipeline,
                                      std::string name, std::string arguments) {
@@ -1579,7 +1549,6 @@ TEST_CASE(
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.user_bash_working_directory = workspace_b.Path();
-    cfg.sandbox.workspace_root = workspace_b.Path();
     auto opened = SessionCoordinator::Open(
         loop, adapter, pipeline, std::move(cfg),
         pike::session::SessionOpenSpec::WithSessionId("cwd-b", db.path()));
@@ -1606,7 +1575,6 @@ TEST_CASE(
   SessionCoordinator::Config reopen_cfg;
   reopen_cfg.model = "mock-model";
   reopen_cfg.user_bash_working_directory = workspace_a.Path();
-  reopen_cfg.sandbox.workspace_root = workspace_a.Path();
   auto reopened = SessionCoordinator::Open(
       loop, adapter, reopened_pipeline, std::move(reopen_cfg),
       pike::session::SessionOpenSpec::WithSessionId("cwd-b", db.path()));
@@ -1629,7 +1597,6 @@ TEST_CASE(
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
   cfg.user_bash_working_directory = workspace.Path();
-  cfg.sandbox.workspace_root = workspace.Path();
   SessionCoordinator coordinator{loop, adapter, pipeline, *history,
                                  std::move(cfg)};
   REQUIRE(coordinator.Snapshot().cwd == workspace.Path());
@@ -1646,107 +1613,6 @@ TEST_CASE(
   CHECK_FALSE(outcome.success);
   CHECK_FALSE(
       std::filesystem::exists(workspace.Path() + "/must-not-be-written.txt"));
-}
-
-TEST_CASE(
-    "SessionCoordinator: trust reload pushes and revokes project sandbox "
-    "writable paths") {
-  TempDir workspace;
-  TempDir config_dir;
-  TempDir external;
-  pike::EventLoop loop;
-  WriteTextFile(workspace.Path() + "/.pike/config.json",
-                std::string{"{\"sandbox\":{\"enabled\":true,"
-                            "\"allow_network\":false,\"writable_paths\":[\""} +
-                    external.Path() + "\"]}}");
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{}};
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  cfg.sandbox.enabled = true;
-  cfg.sandbox.allow_network = false;
-  cfg.sandbox.workspace_root = workspace.Path();
-  cfg.resources = pike::config::ResourceLoaderOptions{
-      .cwd = workspace.Path(),
-      .config_dir = config_dir.Path(),
-  };
-  auto opened = SessionCoordinator::Open(
-      loop, adapter, pipeline, std::move(cfg),
-      pike::session::SessionOpenSpec::InMemory("trust-sync"));
-  REQUIRE(opened.has_value());
-  SessionCoordinator& coordinator = **opened;
-  const std::string output_path = external.Path() + "/result.txt";
-  const auto write_args = [&output_path](std::string_view content) {
-    return std::string{"{\"path\":\""} + output_path + "\",\"content\":\"" +
-           std::string{content} + "\"}";
-  };
-
-  REQUIRE(
-      coordinator
-          .Submit(SessionCommand{pike::session::SetProjectTrust{
-              .action = pike::session::ProjectTrustAction::kTrustSessionOnly}})
-          .has_value());
-  REQUIRE(coordinator.Snapshot().resources.project_trusted);
-  const pike::tools::ToolOutcome trusted =
-      RunToolSync(loop, pipeline, "write", write_args("trusted"));
-  REQUIRE(trusted.success);
-  CHECK(ReadTextFile(output_path) == "trusted");
-
-  REQUIRE(coordinator
-              .Submit(SessionCommand{pike::session::SetProjectTrust{
-                  .action =
-                      pike::session::ProjectTrustAction::kUntrustSessionOnly}})
-              .has_value());
-  REQUIRE_FALSE(coordinator.Snapshot().resources.project_trusted);
-  const pike::tools::ToolOutcome untrusted =
-      RunToolSync(loop, pipeline, "write", write_args("untrusted"));
-  CHECK_FALSE(untrusted.success);
-  CHECK(ReadTextFile(output_path) == "trusted");
-}
-
-TEST_CASE(
-    "SessionCoordinator: untrust preserves host writable paths also named by "
-    "settings") {
-  TempDir workspace;
-  TempDir config_dir;
-  TempDir external;
-  pike::EventLoop loop;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{}};
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  cfg.sandbox.enabled = true;
-  cfg.sandbox.allow_network = false;
-  cfg.sandbox.workspace_root = workspace.Path();
-  cfg.sandbox.writable_paths = {external.Path()};
-  cfg.resources = pike::config::ResourceLoaderOptions{
-      .cwd = workspace.Path(),
-      .config_dir = config_dir.Path(),
-  };
-  pike::config::ResourceSnapshot resources;
-  resources.cwd = workspace.Path();
-  resources.settings.merged.sandbox.enabled = true;
-  resources.settings.merged.sandbox.allow_network = false;
-  resources.settings.merged.sandbox.writable_paths = {external.Path()};
-  cfg.initial_resources = std::move(resources);
-  auto opened = SessionCoordinator::Open(
-      loop, adapter, pipeline, std::move(cfg),
-      pike::session::SessionOpenSpec::InMemory("host-writable-overlap"));
-  REQUIRE(opened.has_value());
-  REQUIRE((*opened)
-              ->Submit(SessionCommand{pike::session::SetProjectTrust{
-                  .action =
-                      pike::session::ProjectTrustAction::kUntrustSessionOnly}})
-              .has_value());
-
-  const pike::tools::ToolOutcome outcome =
-      RunToolSync(loop, pipeline, "write",
-                  std::string{"{\"path\":\""} + external.Path() +
-                      "/host.txt\",\"content\":\"host\"}");
-  REQUIRE(outcome.success);
-  CHECK(ReadTextFile(external.Path() + "/host.txt") == "host");
 }
 
 namespace {
@@ -2329,168 +2195,5 @@ TEST_CASE(
     CHECK(coordinator.HasActiveWork());
     REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
     CHECK(!coordinator.HasActiveWork());
-  }
-
-  SUBCASE(
-      "external mcp tools capture CheckpointRecord while mcp__read_resource "
-      "does not") {
-    auto inline_pool = pike::OffloadPool::CreateInline(loop);
-    REQUIRE(inline_pool.has_value());
-    TempDir repo;
-    TempDir snaps;
-
-    auto run_git = [&loop, &repo](std::vector<std::string> args) {
-      pike::ProcDriver procs{loop};
-      pike::ProcDriver::SpawnConfig pcfg{};
-      pcfg.working_directory = repo.Path();
-      pcfg.deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
-      std::vector<std::string> argv{"git"};
-      for (std::string& a : args) {
-        argv.push_back(std::move(a));
-      }
-      const pike::OpId done = loop.CreateOp();
-      bool ok = false;
-      auto op = procs.Spawn(
-          std::move(argv), std::move(pcfg), {},
-          [&](pike::OpId, const pike::ProcDriver::Outcome& out) {
-            ok = (out.reason == pike::ProcDriver::ExitReason::kExited &&
-                  out.exit_code == 0);
-            loop.Complete(done);
-          });
-      REQUIRE(op.has_value());
-      REQUIRE(
-          loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
-      REQUIRE(ok);
-    };
-
-    auto write_file = [](const std::string& p, std::string_view text) {
-      const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      REQUIRE(fd >= 0);
-      REQUIRE(::write(fd, text.data(), text.size()) ==
-              static_cast<ssize_t>(text.size()));
-      ::close(fd);
-    };
-    auto read_file = [](const std::string& p) {
-      const int fd = ::open(p.c_str(), O_RDONLY);
-      REQUIRE(fd >= 0);
-      std::string out;
-      char buf[256];
-      ssize_t n = 0;
-      while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
-        out.append(buf, static_cast<std::size_t>(n));
-      }
-      ::close(fd);
-      return out;
-    };
-
-    run_git({"init"});
-    run_git({"config", "user.email", "pike@test.local"});
-    run_git({"config", "user.name", "Pike"});
-    const std::string target_file = repo.Path() + "/a.txt";
-    write_file(target_file, "initial\n");
-    run_git({"add", "a.txt"});
-    run_git({"commit", "-m", "init"});
-
-    pike::tools::ToolPipeline pipeline{
-        loop,
-        {.workspace_root = repo.Path(), .offload_pool = inline_pool->get()}};
-    REQUIRE(
-        pipeline
-            .RegisterTool(pike::tools::DynamicTool{
-                .schema = {.name = "mcp__read_resource",
-                           .description = "Read MCP resource",
-                           .parameters_json = R"({"type":"object"})"},
-                .start = [](const pike::tools::ToolCallRequest&,
-                            pike::tools::DynamicTool::CompletionCallback done)
-                    -> pike::AsyncOp {
-                  done(pike::tools::DynamicToolResult{.content = "res"});
-                  return {};
-                },
-            })
-            .has_value());
-    REQUIRE(
-        pipeline
-            .RegisterTool(pike::tools::DynamicTool{
-                .schema = {.name = "mcp__ext__mutate",
-                           .description = "External mutating MCP tool",
-                           .parameters_json = R"({"type":"object"})"},
-                .start = [target_file, write_file](
-                             const pike::tools::ToolCallRequest&,
-                             pike::tools::DynamicTool::CompletionCallback done)
-                    -> pike::AsyncOp {
-                  write_file(target_file, "mutated-by-mcp\n");
-                  done(pike::tools::DynamicToolResult{.content = "wrote"});
-                  return {};
-                },
-            })
-            .has_value());
-
-    MockScript script;
-    script.turns = {
-        MockTurn{
-            .events = {ToolCall{.id = "m_ro",
-                                .name = "mcp__read_resource",
-                                .arguments = R"({})"},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-        MockTurn{.events = {TextDelta{.text = "read-only done"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
-        MockTurn{
-            .events = {ToolCall{.id = "m_rw",
-                                .name = "mcp__ext__mutate",
-                                .arguments = R"({})"},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-        MockTurn{.events = {TextDelta{.text = "mutation done"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
-    };
-    MockAdapter adapter{std::move(script)};
-    pike::session::ConversationHistory history{"s-mcp-checkpoint"};
-    SessionCoordinator::Config cfg;
-    cfg.model = "mock-model";
-    cfg.snapshots_dir = snaps.Path();
-    cfg.offload_pool = inline_pool->get();
-    cfg.sandbox.workspace_root = repo.Path();
-
-    SessionCoordinator coordinator{loop, adapter, pipeline, history,
-                                   std::move(cfg)};
-
-    auto count_checkpoints = [&coordinator]() {
-      std::size_t n = 0;
-      for (const auto& rec : coordinator.Snapshot().records) {
-        if (std::holds_alternative<pike::session::CheckpointRecord>(
-                rec.record)) {
-          ++n;
-        }
-      }
-      return n;
-    };
-
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
-                                            SubmitPrompt{"read resource"})
-                .has_value());
-    CHECK(count_checkpoints() == 0);
-
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
-                                            SubmitPrompt{"mutate via mcp"})
-                .has_value());
-    CHECK(count_checkpoints() == 1);
-    CHECK(read_file(target_file) == "mutated-by-mcp\n");
-
-    REQUIRE(coordinator
-                .Submit(SessionCommand{
-                    pike::session::UndoLastTurn{.restore_workspace = true}})
-                .has_value());
-    {
-      const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
-      while (coordinator.HasActiveWork() && pike::EventLoop::Now() < deadline) {
-        const pike::OpId tick = loop.CreateOp();
-        (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
-                                      [&loop, tick]() { loop.Complete(tick); });
-        (void)loop.RunUntil(
-            tick, pike::EventLoop::Now() + std::chrono::milliseconds{25});
-      }
-      REQUIRE(!coordinator.HasActiveWork());
-    }
-    CHECK(read_file(target_file) == "initial\n");
   }
 }

@@ -17,7 +17,6 @@
 #include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -826,29 +825,6 @@ struct FrontendRuntime::Impl {
   void ConfigureToolPipeline(
       const Options& options,
       const pike::config::ResourceSnapshot& initial_resources) {
-    const auto& sb_cfg = initial_resources.settings.merged.sandbox;
-    pike::LinuxSandboxSpec sandbox_spec{
-        .enabled = sb_cfg.enabled,
-        .allow_network = sb_cfg.allow_network,
-        .workspace_root = workspace_root,
-        .writable_paths = sb_cfg.writable_paths,
-        .max_memory_mb = sb_cfg.max_memory_mb,
-        .max_pids = sb_cfg.max_pids,
-    };
-    if (!state_dir.empty()) {
-      sandbox_spec.writable_paths.push_back(state_dir);
-    }
-    if (!data_dir.empty()) {
-      sandbox_spec.writable_paths.push_back(data_dir);
-    }
-    std::vector<std::string> host_writable_paths;
-    if (!state_dir.empty()) {
-      host_writable_paths.push_back(state_dir);
-    }
-    if (!data_dir.empty()) {
-      host_writable_paths.push_back(data_dir);
-    }
-
     const std::string artifacts_dir =
         state_dir.empty() ? std::string{}
                           : pike::config::ArtifactsDir(state_dir);
@@ -866,22 +842,8 @@ struct FrontendRuntime::Impl {
     tool_config = pike::tools::ToolPipeline::Config{
         .workspace_root = workspace_root,
         .artifacts_dir = artifacts_dir,
-        .sandbox = sandbox_spec,
         .selection = std::move(sel),
     };
-
-    session_config.approval_mode = options.approval_mode;
-    session_config.sandbox = std::move(sandbox_spec);
-    // Resource snapshots own settings-derived paths. Keep only host-added
-    // paths in the coordinator's reset base so /untrust cannot revoke a host
-    // path merely because project settings also mention it.
-    session_config.sandbox.writable_paths = std::move(host_writable_paths);
-    if (!state_dir.empty() &&
-        (options.async_mcp_startup || !options.open_initial_session ||
-         options.session.mode !=
-             pike::session::SessionOpenSpec::Mode::kInMemory)) {
-      session_config.snapshots_dir = pike::config::SnapshotsDir(state_dir);
-    }
   }
 
   void SelectFallbackModelAfterRefresh(

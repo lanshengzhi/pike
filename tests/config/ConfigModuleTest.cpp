@@ -133,8 +133,6 @@ TEST_CASE(
           tmp.Path() + "/.local/share/pike/provider-credentials.json");
     CHECK(pike::config::ArtifactsDir(*state) ==
           tmp.Path() + "/.local/state/pike/artifacts");
-    CHECK(pike::config::SnapshotsDir(*state) ==
-          tmp.Path() + "/.local/state/pike/snapshots");
     CHECK(pike::config::ModelCatalogCachePath(*state) ==
           tmp.Path() + "/.local/state/pike/model-catalog-cache.json");
     CHECK(pike::config::DaemonSocketPath(*rt) == *rt + "/daemon.sock");
@@ -254,7 +252,7 @@ TEST_CASE(
 
 TEST_CASE(
     "Config Settings: merges user and trusted project snake_case config.json "
-    "with providers, sandbox, tui, and global-only enforcement") {
+    "with providers, tui, and global-only enforcement") {
   TempDir tmp;
   const std::string config_dir = tmp.Path() + "/config";
   const std::string project_dir = tmp.Path() + "/project";
@@ -272,13 +270,6 @@ TEST_CASE(
         "api_key_env": "ANTHROPIC_API_KEY",
         "extra_headers": {"X-Org": "core"}
       }
-    },
-    "sandbox": {
-      "enabled": true,
-      "allow_network": false,
-      "writable_paths": ["/tmp/cache"],
-      "max_memory_mb": 4096,
-      "max_pids": 256
     },
     "compaction": {
       "enabled": true,
@@ -305,9 +296,6 @@ TEST_CASE(
         "base_url": "https://api.openai.com/v1",
         "api_key_env": "OPENAI_API_KEY"
       }
-    },
-    "sandbox": {
-      "allow_network": true
     },
     "compaction": {
       "reserve_tokens": 8000
@@ -336,8 +324,6 @@ TEST_CASE(
     CHECK(loaded.merged.steering_mode == pike::config::QueueDeliveryMode::kAll);
     CHECK(loaded.merged.default_project_trust ==
           pike::config::DefaultProjectTrust::kNever);
-    CHECK_FALSE(loaded.merged.sandbox.allow_network);
-    CHECK(loaded.merged.sandbox.max_memory_mb == 4096);
     CHECK(loaded.merged.providers.size() == 1);
     CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});
     CHECK(loaded.merged.tui.output_pad == 2);
@@ -352,12 +338,10 @@ TEST_CASE(
     CHECK(loaded.project_loaded);
     CHECK(loaded.merged.default_model ==
           std::optional<std::string>{"openai/gpt-5"});
-    // Deep merge preserves untouched sibling fields across compaction, sandbox,
+    // Deep merge preserves untouched sibling fields across compaction,
     // providers, and tui.
     CHECK(loaded.merged.compaction.reserve_tokens == 8000);
     CHECK(loaded.merged.compaction.keep_recent_tokens == 15000);
-    CHECK(loaded.merged.sandbox.allow_network);
-    CHECK(loaded.merged.sandbox.max_memory_mb == 4096);
     CHECK(loaded.merged.providers.size() == 2);
     CHECK(loaded.merged.providers.at("openai").protocol == "openai_responses");
     CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});

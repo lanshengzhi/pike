@@ -86,7 +86,6 @@ using pike::ai::ModelMessage;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::session::AssistantTurnRecord;
-using pike::session::CheckpointRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionConfig;
 using pike::session::CompactionPlan;
@@ -374,7 +373,7 @@ TEST_CASE(
                                              .kept_record_count = 0});
     Append(history, AssistantTurnRecord{.stop_reason = "aborted",
                                         .error_message = "Cancelled"});
-    Append(history, CheckpointRecord{.git_tree_sha = "abc123", .label = "cp1"});
+    Append(history, pike::session::SessionInfoRecord{.name = "meta-only"});
 
     MockAdapter adapter{MockScript{}};
     const auto normal = CompactNow(compaction, history, adapter);

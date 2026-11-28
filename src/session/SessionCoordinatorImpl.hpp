@@ -4,13 +4,11 @@
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
 #include "SqliteSessionStore.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
-#include "pike/support/WorkspaceSnapshotter.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,8 +42,7 @@ namespace detail {
     const ConversationHistory& history, pike::tools::ToolPipeline& pipeline,
     SessionCoordinator::Config& config,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources,
-    std::vector<std::string>& base_sandbox_writable_paths);
+    std::optional<pike::config::ResourceSnapshot>& current_resources);
 void SyncUnknownContextWindowDiagnostic(
     ReadResources& resources, const SessionCoordinator::Config& config);
 
@@ -68,11 +65,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
         const SessionOpenSpec& spec);
   };
 
-  struct QueuedApprovalWait {
-    PendingApproval approval{};
-    bool record_local_policy_decision{true};
-    std::move_only_function<void(pike::Result<ApprovalDecision>)> complete{};
-  };
   struct CancellableTask {
     bool active{false};
     std::uint64_t generation{0};
@@ -156,24 +148,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
   std::vector<SubagentExecutionRecord> TakePendingSubagentRecords() override;
-  PolicyVerdict EvaluateToolPolicy(
-      const pike::tools::ToolCallRequest& call) const override;
-  std::string EnqueueLocalApproval(
-      PendingApproval approval,
-      std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision)
-      override;
-  void CancelLocalApproval(std::string_view approval_id) override;
-  pike::ProcDriver& SnapshotProcs() noexcept override { return snapshot_procs; }
-  std::string ResolveSnapshotWorkspaceRoot() const override {
-    return ResolveWorkspaceRootForSnapshots();
-  }
-  const std::optional<std::string>& BaselineWorkspaceTree()
-      const noexcept override {
-    return baseline_workspace_tree;
-  }
-  void SetBaselineWorkspaceTree(std::string tree_sha) override {
-    baseline_workspace_tree = std::move(tree_sha);
-  }
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error) override;
 
@@ -182,27 +156,12 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void AttachPipelineObservers();
   void AttachBackgroundProcessObserver();
   void EnqueueBackgroundNotification(std::string message);
-  [[nodiscard]] std::string EnqueueApprovalWait(
-      PendingApproval approval, bool record_local_policy_decision,
-      std::move_only_function<void(pike::Result<ApprovalDecision>)>
-          on_decision);
-  void CancelApprovalWait(std::string_view approval_id);
-  void CancelAllApprovals(bool include_local);
-  void RepublishPendingApprovalIfNeeded();
-  [[nodiscard]] std::string ResolveWorkspaceRootForSnapshots() const;
-  [[nodiscard]] std::optional<std::string> ResolveTargetTreeShaForLineage(
-      const std::vector<const HistoryEntry*>& target_lineage) const;
-  void StartWorkspaceRestore(std::string tree_sha);
-  void CancelActiveWorkspaceRestore();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncActiveToolsFromHistory();
-  // Re-roots the runtime (sandbox workspace_root unless the role is confined
-  // to readable_paths, user bash working directory, policy gate, and tool
-  // pipeline) on `cwd`; a missing directory becomes a pipeline config error
-  // instead of leaving tools rooted in the previous workspace.
+  // Re-roots the runtime (user bash working directory and tool pipeline) on
+  // `cwd`; a missing directory becomes a pipeline config error instead of
+  // leaving tools rooted in the previous workspace.
   void SyncRuntimeWorkspace(std::string_view cwd);
-  // Pushes the current sandbox spec to the tool pipeline, keeping its root.
-  void SyncPipelineSandbox();
 
   // Implemented in src/session/SessionResourceSync.cpp.
   void EnsureResourceLoader();
@@ -233,8 +192,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitInterruptRun();
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
-  Result<void> SubmitResolveApproval(const ResolveApproval& command);
-  Result<void> SubmitUndoLastTurn(const UndoLastTurn& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   void RefreshModelMetadata();
   void ClearActiveModel();
@@ -269,18 +226,12 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   pike::ai::ProviderAdapter& adapter;
   pike::tools::ToolPipeline& pipeline;
   pike::ProcDriver user_bash_procs;
-  pike::ProcDriver snapshot_procs;
   std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
   pike::LifetimeOwner<Impl> lifetime{this};
   pike::LifetimeOwner<PromptRunHost> host_lifetime{this};
   pike::LifetimeOwner<SessionCoordinator> coordinator_lifetime{nullptr};
   SessionCoordinator::Config config;
-  // Host-provided sandbox writable_paths before any settings are merged; each
-  // settings application resets to this base so revoked project paths (for
-  // example after /untrust) never stick.
-  std::vector<std::string> base_sandbox_writable_paths;
-  PolicyGate policy_gate;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::optional<bool> session_trust_override{};
@@ -302,11 +253,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::shared_ptr<bool> active_mcp_cancelled{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
   std::vector<SubagentExecutionRecord> pending_subagent_records{};
-  std::deque<QueuedApprovalWait> approval_queue{};
-  std::uint64_t next_approval_seq{0};
-  std::optional<std::string> baseline_workspace_tree{};
-  bool active_workspace_restore_in_flight{false};
-  pike::AsyncOp active_workspace_restore_op{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};

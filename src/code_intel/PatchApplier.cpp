@@ -1,5 +1,6 @@
 #include "pike/code_intel/PatchApplier.hpp"
 
+#include "pike/support/PathUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <fcntl.h>
@@ -534,12 +535,10 @@ Status WriteFileAtomic(const fs::path& dest, std::string_view content,
   return Ok();
 }
 
-Result<fs::path> AuthorizePatchWriteTarget(const LinuxSandboxSpec& effective,
-                                           std::string_view raw_path,
-                                           std::string_view workspace_root) {
-  PIKE_ASSIGN_OR_RETURN(
-      const std::string resolved,
-      AuthorizeSandboxWritePath(effective, raw_path, workspace_root));
+Result<fs::path> ResolvePatchWriteTarget(std::string_view raw_path,
+                                         std::string_view workspace_root) {
+  PIKE_ASSIGN_OR_RETURN(const std::string resolved,
+                        ResolvePathToCwd(raw_path, workspace_root));
   return fs::path{resolved};
 }
 
@@ -559,13 +558,8 @@ Result<std::vector<std::string>> PatchApplier::ExtractTargetPaths(
 }
 
 Result<PatchApplyResult> PatchApplier::Apply(
-    std::string_view patch_text, const std::string& workspace_root,
-    const LinuxSandboxSpec& sandbox_spec) {
+    std::string_view patch_text, const std::string& workspace_root) {
   PIKE_ASSIGN_OR_RETURN(const auto ops, ParsePatch(patch_text));
-
-  const LinuxSandboxSpec effective_spec = BuildEffectiveLinuxSandboxSpec(
-      sandbox_spec,
-      EffectiveSandboxOptions{.fallback_workspace_root = workspace_root});
 
   struct StagedWrite {
     fs::path dest{};
@@ -583,12 +577,10 @@ Result<PatchApplyResult> PatchApplier::Apply(
   std::vector<StagedDelete> staged_deletes;
   PatchApplyResult result{};
 
-  // Phase 1: Validate all paths, sandbox confinement, protected roots, inodes,
-  // and hunks strictly in memory.
+  // Phase 1: Validate all paths, inodes, and hunks strictly in memory.
   for (const PatchFileOp& op : ops) {
-    PIKE_ASSIGN_OR_RETURN(
-        const fs::path src_abs,
-        AuthorizePatchWriteTarget(effective_spec, op.path, workspace_root));
+    PIKE_ASSIGN_OR_RETURN(const fs::path src_abs,
+                          ResolvePatchWriteTarget(op.path, workspace_root));
     struct stat st{};
 
     if (op.kind == PatchOpKind::kAdd) {
@@ -627,9 +619,9 @@ Result<PatchApplyResult> PatchApplier::Apply(
         ApplyHunksToContent(read_pair.first, op.path, op.hunks));
 
     if (op.move_to.has_value()) {
-      PIKE_ASSIGN_OR_RETURN(const fs::path dst_abs,
-                            AuthorizePatchWriteTarget(
-                                effective_spec, *op.move_to, workspace_root));
+      PIKE_ASSIGN_OR_RETURN(
+          const fs::path dst_abs,
+          ResolvePatchWriteTarget(*op.move_to, workspace_root));
       const bool same_path = (dst_abs == src_abs);
       if (!same_path && ::lstat(dst_abs.c_str(), &st) == 0 &&
           !S_ISREG(st.st_mode)) {

@@ -3646,59 +3646,6 @@ TEST_CASE(
   CHECK(pike::tui::StripAnsi(rendered_bytes).find("Scan module headers") !=
         std::string::npos);
 
-  // 2. ApprovalRequested renders [y]/[a]/[n] prompt and single-key 'a' submits
-  //    ResolveApproval{kApproveForSession}.
-  rendered_bytes.clear();
-  transport.PushPatch(pike::session::ApprovalRequested{
-      .approval = pike::session::PendingApproval{
-          .approval_id = "ap-1",
-          .tool_call_id = "tc-1",
-          .tool_name = "bash",
-          .summary = "git reset --hard",
-          .risk_category = "destructive_git",
-      }});
-  CHECK(pike::tui::StripAnsi(rendered_bytes).find("[y] Approve") !=
-        std::string::npos);
-
-  TypeText(ctrl, "a");
-  REQUIRE(transport.submitted.size() == 1);
-  const auto* resolved =
-      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
-  REQUIRE(resolved != nullptr);
-  CHECK(resolved->approval_id == "ap-1");
-  CHECK(resolved->decision ==
-        pike::session::ApprovalDecision::kApproveForSession);
-
-  // `/approve` and `/reject` slash commands also carry explicit `approval_id`.
-  transport.submitted.clear();
-  transport.PushPatch(pike::session::ApprovalRequested{
-      .approval = pike::session::PendingApproval{
-          .approval_id = "ap-slash-2",
-          .tool_call_id = "tc-2",
-          .tool_name = "bash",
-          .summary = "rm -rf build",
-          .risk_category = "dangerous_command",
-      }});
-  TypeText(ctrl, "/approve");
-  PressKey(ctrl, Key::kEnter);
-  REQUIRE(transport.submitted.size() == 1);
-  const auto* slash_approved =
-      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
-  REQUIRE(slash_approved != nullptr);
-  CHECK(slash_approved->approval_id == "ap-slash-2");
-  CHECK(slash_approved->decision ==
-        pike::session::ApprovalDecision::kApproveOnce);
-
-  transport.submitted.clear();
-  TypeText(ctrl, "/reject");
-  PressKey(ctrl, Key::kEnter);
-  REQUIRE(transport.submitted.size() == 1);
-  const auto* slash_rejected =
-      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
-  REQUIRE(slash_rejected != nullptr);
-  CHECK(slash_rejected->approval_id == "ap-slash-2");
-  CHECK(slash_rejected->decision == pike::session::ApprovalDecision::kReject);
-
   // Remote command errors and unexpected daemon disconnects surface via
   // SubscribeErrors.
   transport.PushError(pike::MakeError(pike::ErrorCode::kInvalidArgument,

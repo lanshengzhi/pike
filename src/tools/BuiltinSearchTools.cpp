@@ -908,29 +908,6 @@ namespace {
 
 constexpr std::size_t kMaxLsScanEntries = 32768;
 
-pike::LinuxSandboxSpec MakeReadOnlySubprocessSandbox(
-    const pike::LinuxSandboxSpec& base, const std::string& tool_bin) {
-  pike::LinuxSandboxSpec sb = base;
-  sb.allow_network = false;
-  if (!sb.workspace_root.empty()) {
-    sb.readable_paths.push_back(sb.workspace_root);
-    sb.workspace_root.clear();
-  }
-  for (const std::string& wp : sb.writable_paths) {
-    if (!wp.empty()) {
-      sb.readable_paths.push_back(wp);
-    }
-  }
-  sb.writable_paths.clear();
-  std::array<char, PATH_MAX> canon_bin{};
-  if (::realpath(tool_bin.c_str(), canon_bin.data()) != nullptr) {
-    sb.readable_paths.emplace_back(canon_bin.data());
-  } else {
-    sb.readable_paths.push_back(tool_bin);
-  }
-  return sb;
-}
-
 struct FallbackAsyncState {
   pike::EventLoop* loop{nullptr};
   pike::OpId op{0};
@@ -1060,7 +1037,7 @@ pike::AsyncOp StartGrep(
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool, const pike::LinuxSandboxSpec* sandbox) {
+    pike::OffloadPool* offload_pool) {
   struct stat st{};
   if (::stat(search_path.c_str(), &st) != 0) {
     if (on_complete) {
@@ -1136,9 +1113,6 @@ pike::AsyncOp StartGrep(
   spawn_cfg.max_output_bytes = std::size_t{4} << 20;
   if (is_directory) {
     spawn_cfg.working_directory = search_path;
-  }
-  if (sandbox != nullptr && sandbox->enabled) {
-    spawn_cfg.sandbox = MakeReadOnlySubprocessSandbox(*sandbox, *rg_path);
   }
 
   auto cb_ptr = std::make_shared<
@@ -1334,7 +1308,7 @@ pike::AsyncOp StartFind(
     pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool, const pike::LinuxSandboxSpec* sandbox) {
+    pike::OffloadPool* offload_pool) {
   struct stat st{};
   if (::stat(search_path.c_str(), &st) != 0) {
     if (on_complete) {
@@ -1386,9 +1360,6 @@ pike::AsyncOp StartFind(
       BuildFdArgv(*fd_path, params, search_path, effective_limit);
   pike::ProcDriver::SpawnConfig spawn_cfg{};
   spawn_cfg.max_output_bytes = std::size_t{4} << 20;
-  if (sandbox != nullptr && sandbox->enabled) {
-    spawn_cfg.sandbox = MakeReadOnlySubprocessSandbox(*sandbox, *fd_path);
-  }
 
   auto cb_ptr = std::make_shared<
       std::move_only_function<void(pike::Result<std::string>)>>(

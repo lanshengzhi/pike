@@ -385,10 +385,6 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
   if (args.tty && std::getenv("TERM") == nullptr) {
     spawn_cfg.env_set.emplace_back("TERM", "xterm-256color");
   }
-  if (config.sandbox.enabled) {
-    spawn_cfg.sandbox =
-        detail::EffectiveToolSandbox(config, args.sandbox_allow_network);
-  }
 
   auto shared_cb = std::make_shared<std::move_only_function<void(ToolOutcome)>>(
       std::move(on_complete));

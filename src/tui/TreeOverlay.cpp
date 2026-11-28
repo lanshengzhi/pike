@@ -338,13 +338,6 @@ void PopulateNodeFromRecord(
           node.display_text = SanitizeUntrustedOneLine(
               BoundedUtf8Prefix(rec.content, kMaxPreviewChars));
           node.timestamp_ms = rec.timestamp_ms;
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::CheckpointRecord>) {
-          node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = "checkpoint";
-          node.display_text = SanitizeUntrustedOneLine(
-              rec.label.empty() ? rec.git_tree_sha : rec.label);
-          node.timestamp_ms = rec.timestamp_ms;
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SubagentExecutionRecord>) {
           node.kind = TreeNodeKind::kMetadata;

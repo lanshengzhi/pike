@@ -535,8 +535,7 @@ namespace {
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
     pid_t parent_pid, const CaughtSignals& caught_signals,
     const sigset_t* saved_sigmask,
-    const std::optional<std::string>& working_directory,
-    const LinuxSandboxSpec* sandbox_spec, char* const* argv_ptrs,
+    const std::optional<std::string>& working_directory, char* const* argv_ptrs,
     char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
   if (pty_master_close_a >= 0) {
@@ -610,14 +609,6 @@ namespace {
           write(exec_write_fd, &chdir_errno, sizeof(chdir_errno));
       (void)ignored;
       _exit(127);
-    }
-  }
-  if (sandbox_spec != nullptr && sandbox_spec->enabled) {
-    const int sb_errno = ApplyLinuxSandboxPreExec(*sandbox_spec);
-    if (sb_errno != 0) {
-      const ssize_t ignored = write(exec_write_fd, &sb_errno, sizeof(sb_errno));
-      (void)ignored;
-      _exit(126);
     }
   }
   if (envp_ptrs != nullptr) {
@@ -770,8 +761,6 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       config.env_set, config.env_unset, env_storage, envp_ptrs);
 
   const pid_t parent_pid = ::getpid();
-  const LinuxSandboxSpec* sandbox_ptr =
-      config.sandbox.has_value() ? &(*config.sandbox) : nullptr;
 
   // Block all signals across fork() so no parent signal handler can execute
   // in the child before ExecInChild resets caught handlers to SIG_DFL.
@@ -788,7 +777,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
                 in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
                 exec_pipe.write_fd, parent_pid, caught_signals,
                 sigmask_saved ? &saved_signals : nullptr,
-                config.working_directory, sandbox_ptr, argv_ptrs.data(),
+                config.working_directory, argv_ptrs.data(),
                 has_custom_env ? envp_ptrs.data() : nullptr);
   }
   const int fork_errno = errno;

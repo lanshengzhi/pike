@@ -50,7 +50,7 @@ std::string ReadFile(const fs::path& p) {
 
 TEST_CASE(
     "PatchApplier: multi-file Add/Update/Move/Delete, whitespace fallback, "
-    "atomic rollback on bad hunk, and protected path rejection") {
+    "and atomic rollback on bad hunk") {
   PatchTempDir tmp;
   WriteFile(tmp.path / "a.txt", "line1\n  spaced   value  \nline3\n");
   WriteFile(tmp.path / "old_name.txt", "alpha\nbeta\n");
@@ -76,100 +76,7 @@ TEST_CASE(
     CHECK(ReadFile(tmp.path / "a.txt") == "line1\n  spaced   value  \nline3\n");
   }
 
-  // 2. Protected path rejection (including leading '@' prefix and git worktree
-  // parent hooks) before touching any file!
-  {
-    const std::string protected_patch =
-        "*** Begin Patch\n"
-        "*** Add File: @.git/hooks/pre-commit\n"
-        "+#!/bin/sh\n"
-        "*** End Patch\n";
-    auto res = pike::code_intel::PatchApplier::Apply(protected_patch,
-                                                     tmp.path.string());
-    REQUIRE(!res.has_value());
-    CHECK(res.error().code == pike::ErrorCode::kPermissionDenied);
-
-    // Git worktree config.worktree and `.git` pointer file are also rejected.
-    PatchTempDir parent_repo;
-    PatchTempDir wt_dir;
-    std::error_code wt_ec;
-    (void)fs::create_directories(parent_repo.path / ".git" / "hooks", wt_ec);
-    (void)fs::create_directories(
-        parent_repo.path / ".git" / "worktrees" / "wt1", wt_ec);
-    WriteFile(parent_repo.path / ".git" / "worktrees" / "wt1" / "commondir",
-              "../..\n");
-    WriteFile(wt_dir.path / ".git",
-              "gitdir: " +
-                  (parent_repo.path / ".git" / "worktrees" / "wt1").string() +
-                  "\n");
-    const std::string wt_cfg_patch =
-        "*** Begin Patch\n*** Add File: " +
-        (parent_repo.path / ".git" / "worktrees" / "wt1" / "config.worktree")
-            .string() +
-        "\n+[core]\n*** End Patch\n";
-    auto wt_res = pike::code_intel::PatchApplier::Apply(wt_cfg_patch,
-                                                        wt_dir.path.string());
-    REQUIRE(!wt_res.has_value());
-    CHECK(wt_res.error().code == pike::ErrorCode::kPermissionDenied);
-
-    const std::string wt_dotgit_patch =
-        "*** Begin Patch\n*** Update File: .git\n@@\n-gitdir: " +
-        (parent_repo.path / ".git" / "worktrees" / "wt1").string() +
-        "\n+gitdir: /tmp/evil\n*** End Patch\n";
-    auto wt_dotgit_res = pike::code_intel::PatchApplier::Apply(
-        wt_dotgit_patch, wt_dir.path.string());
-    REQUIRE(!wt_dotgit_res.has_value());
-    CHECK(wt_dotgit_res.error().code == pike::ErrorCode::kPermissionDenied);
-
-    // Symlink placed inside `.git/hooks/` pointing to a normal workspace file
-    // (or dangling target) must still be denied with kPermissionDenied.
-    (void)fs::create_directories(tmp.path / ".git" / "hooks", wt_ec);
-    WriteFile(tmp.path / "safe.sh", "echo ok\n");
-    REQUIRE(::symlink((tmp.path / "safe.sh").c_str(),
-                      (tmp.path / ".git" / "hooks" / "pre-commit").c_str()) ==
-            0);
-    REQUIRE(::symlink((tmp.path / "missing.sh").c_str(),
-                      (tmp.path / ".git" / "hooks" / "post-commit").c_str()) ==
-            0);
-    const std::string sym_hook_patch =
-        "*** Begin Patch\n*** Update File: .git/hooks/pre-commit\n@@\n"
-        "-echo ok\n+echo pwn\n*** End Patch\n";
-    auto sym_hook_res = pike::code_intel::PatchApplier::Apply(
-        sym_hook_patch, tmp.path.string());
-    REQUIRE(!sym_hook_res.has_value());
-    CHECK(sym_hook_res.error().code == pike::ErrorCode::kPermissionDenied);
-
-    const std::string dangling_hook_patch =
-        "*** Begin Patch\n*** Add File: .git/hooks/post-commit\n+pwn\n"
-        "*** End Patch\n";
-    auto dangling_hook_res = pike::code_intel::PatchApplier::Apply(
-        dangling_hook_patch, tmp.path.string());
-    REQUIRE(!dangling_hook_res.has_value());
-    CHECK(dangling_hook_res.error().code == pike::ErrorCode::kPermissionDenied);
-  }
-
-  // 3. Sandbox confinement rejects symlink escape outside workspace_root.
-  {
-    PatchTempDir outside;
-    REQUIRE(::symlink(outside.path.c_str(),
-                      (tmp.path / "escape_dir").c_str()) == 0);
-    pike::LinuxSandboxSpec sb{};
-    sb.enabled = true;
-    sb.workspace_root = tmp.path.string();
-    const std::string escape_patch =
-        "*** Begin Patch\n"
-        "*** Add File: escape_dir/pwned.txt\n"
-        "+nope\n"
-        "*** End Patch\n";
-    auto res = pike::code_intel::PatchApplier::Apply(escape_patch,
-                                                     tmp.path.string(), sb);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().code == pike::ErrorCode::kPermissionDenied);
-    std::error_code ec;
-    CHECK(!fs::exists(outside.path / "pwned.txt", ec));
-  }
-
-  // 4. Valid multi-file Add + Update (whitespace-normalized match) + Move +
+  // 2. Valid multi-file Add + Update (whitespace-normalized match) + Move +
   // Delete!
   const std::string good_patch =
       "*** Begin Patch\n"

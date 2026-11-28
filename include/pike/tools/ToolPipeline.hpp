@@ -5,7 +5,6 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
@@ -85,22 +84,6 @@ struct ToolCallRequest {
   std::string arguments{};  // Raw JSON object text.
   bool operator==(const ToolCallRequest&) const = default;
 };
-
-struct ToolCallTargets {
-  std::vector<std::string> read_paths{};
-  std::vector<std::string> write_paths{};
-  std::optional<std::string> workdir{};
-  std::optional<std::string> shell_command{};
-  bool requests_network{false};
-  bool operator==(const ToolCallTargets&) const = default;
-};
-
-// Parses `arguments_json` against the canonical built-in Wire Struct for
-// `tool_name` (or validates JSON object syntax for dynamic/MCP tools) and
-// extracts filesystem, working-directory, shell-command, and network targets
-// for policy and sandbox inspection.
-[[nodiscard]] pike::Result<ToolCallTargets> InspectToolCallTargets(
-    std::string_view tool_name, std::string_view arguments_json);
 
 struct ToolOutcome {
   std::string tool_call_id{};
@@ -241,7 +224,6 @@ class ToolPipeline {
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};
     std::size_t spillover_threshold_bytes{std::size_t{16} * 1024U};
-    pike::LinuxSandboxSpec sandbox{};
     ToolSelectionOptions selection{};
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
@@ -305,15 +287,13 @@ class ToolPipeline {
   [[nodiscard]] std::vector<BackgroundProcessInfo> ListBackgroundProcesses()
       const;
 
-  // Re-roots the pipeline when the session's workspace or sandbox changes
-  // (settings reload, project trust, cross-cwd resume): re-canonicalizes
-  // `workspace_root` with realpath exactly as construction does and replaces
-  // the sandbox spec used by subsequent file, shell, and search tools. An
-  // invalid root fails later batches until a valid root is supplied.
-  void UpdateWorkspaceAndSandbox(std::string workspace_root,
-                                 pike::LinuxSandboxSpec sandbox);
+  // Re-roots the pipeline when the session's workspace changes (settings
+  // reload, project trust, cross-cwd resume): re-canonicalizes
+  // `workspace_root` with realpath exactly as construction does. An invalid
+  // root fails later batches until a valid root is supplied.
+  void UpdateWorkspaceRoot(std::string workspace_root);
   // Canonical workspace root resolved by construction or the latest
-  // UpdateWorkspaceAndSandbox (the raw value when it failed to resolve).
+  // UpdateWorkspaceRoot (the raw value when it failed to resolve).
   [[nodiscard]] const std::string& WorkspaceRoot() const noexcept;
 
   std::size_t CancelActive();

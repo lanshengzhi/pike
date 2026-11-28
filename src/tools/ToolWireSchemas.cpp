@@ -88,7 +88,6 @@ struct ExecCommandWire {
   std::optional<std::string> workdir{};
   std::optional<std::uint64_t> yield_time_ms{};
   std::optional<bool> tty{};
-  std::optional<bool> sandbox_allow_network{};
 };
 
 struct WriteStdinWire {
@@ -303,7 +302,7 @@ constexpr std::array<FieldMeta, 2> kToolSearchFields{{
      .has_minimum = true},
 }};
 
-constexpr std::array<FieldMeta, 5> kExecCommandFields{{
+constexpr std::array<FieldMeta, 4> kExecCommandFields{{
     {.key = "cmd",
      .description = "Shell command to execute in a PTY or pipe session.",
      .required = true},
@@ -317,9 +316,6 @@ constexpr std::array<FieldMeta, 5> kExecCommandFields{{
      .has_minimum = true},
     {.key = "tty",
      .description = "Allocate an interactive PTY (default: true)."},
-    {.key = "sandbox_allow_network",
-     .description =
-         "Request network access when Linux sandbox is enabled (optional)."},
 }};
 
 constexpr std::array<FieldMeta, 3> kWriteStdinFields{{
@@ -890,13 +886,12 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .read_only = false,
         .exposure = ToolExposure::kDirect,
         .prompt_snippet =
-            "Run commands in an interactive PTY/sandbox session with "
+            "Run commands in an interactive PTY or pipe session with "
             "background yield",
         .description =
-            "Execute a shell command in an interactive PTY or pipe session "
-            "under Linux Landlock sandbox policy. Waits up to yield_time_ms "
-            "and either returns the exit result or backgrounds the live "
-            "session.",
+            "Execute a shell command in an interactive PTY or pipe session. "
+            "Waits up to yield_time_ms and either returns the exit result or "
+            "backgrounds the live session.",
         .parameters_schema = kExecCommandSchema,
     },
     ToolSpec{
@@ -1289,7 +1284,6 @@ pike::Result<ExecCommandArgs> ValidateExecCommand(const ToolCallRequest& call) {
       .workdir = std::move(wire.workdir),
       .yield_time_ms = wire.yield_time_ms.value_or(10000),
       .tty = wire.tty.value_or(true),
-      .sandbox_allow_network = wire.sandbox_allow_network,
   };
 }
 
@@ -1786,182 +1780,5 @@ pike::Status ValidateDynamicParametersSchema(std::string_view tool_name,
 }
 
 }  // namespace detail
-
-namespace {
-
-constexpr glz::opts kLenientInspectJson{.error_on_unknown_keys = false};
-
-std::string_view TrimAsciiWhitespaceView(std::string_view sv) noexcept {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
-template <typename Wire>
-pike::Result<Wire> ParseWireForInspection(std::string_view tool_name,
-                                          std::string_view effective_json) {
-  Wire wire{};
-  if (const auto ec = glz::read<kLenientInspectJson>(wire, effective_json);
-      ec) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      std::string{tool_name} + ": malformed arguments: " +
-                          glz::format_error(ec, effective_json));
-  }
-  return wire;
-}
-
-template <typename Wire>
-pike::Result<ToolCallTargets> InspectOptionalReadPathTool(
-    std::string_view tool_name, std::string_view effective_json) {
-  PIKE_ASSIGN_OR_RETURN(const auto wire, (ParseWireForInspection<Wire>(
-                                             tool_name, effective_json)));
-  ToolCallTargets targets{};
-  targets.read_paths.emplace_back(
-      (wire.path.has_value() && !wire.path->empty()) ? *wire.path : ".");
-  return targets;
-}
-
-template <typename Wire>
-pike::Result<ToolCallTargets> InspectRequiredPathTool(
-    std::string_view tool_name, std::string_view effective_json,
-    bool is_write) {
-  PIKE_ASSIGN_OR_RETURN(const auto wire, (ParseWireForInspection<Wire>(
-                                             tool_name, effective_json)));
-  if (!wire.path.has_value() || wire.path->empty()) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        std::string{tool_name} + " requires a non-empty string 'path'");
-  }
-  ToolCallTargets targets{};
-  if (is_write) {
-    targets.write_paths.push_back(*wire.path);
-  } else {
-    targets.read_paths.push_back(*wire.path);
-  }
-  return targets;
-}
-
-}  // namespace
-
-pike::Result<ToolCallTargets> InspectToolCallTargets(
-    std::string_view tool_name, std::string_view arguments_json) {
-  const std::string_view trimmed = TrimAsciiWhitespaceView(arguments_json);
-  const std::string_view effective_json =
-      trimmed.empty() ? std::string_view{"{}"} : trimmed;
-  PIKE_TRY(detail::ValidateDynamicArgumentsJson(tool_name, effective_json));
-
-  const detail::ToolSpec* spec = detail::FindTool(tool_name);
-  if (spec == nullptr) {
-    return ToolCallTargets{};
-  }
-
-  switch (spec->kind) {
-    case detail::ToolKind::kRead:
-      return InspectRequiredPathTool<tool_wire::ReadWire>(
-          tool_name, effective_json, /*is_write=*/false);
-    case detail::ToolKind::kReadSymbol:
-      return InspectRequiredPathTool<tool_wire::ReadSymbolWire>(
-          tool_name, effective_json, /*is_write=*/false);
-    case detail::ToolKind::kLs:
-      return InspectOptionalReadPathTool<tool_wire::LsWire>(tool_name,
-                                                            effective_json);
-    case detail::ToolKind::kGrep:
-      return InspectOptionalReadPathTool<tool_wire::GrepWire>(tool_name,
-                                                              effective_json);
-    case detail::ToolKind::kFind:
-      return InspectOptionalReadPathTool<tool_wire::FindWire>(tool_name,
-                                                              effective_json);
-    case detail::ToolKind::kRepoOutline:
-      return InspectOptionalReadPathTool<tool_wire::RepoOutlineWire>(
-          tool_name, effective_json);
-    case detail::ToolKind::kWrite:
-      return InspectRequiredPathTool<tool_wire::WriteWire>(
-          tool_name, effective_json, /*is_write=*/true);
-    case detail::ToolKind::kEdit:
-      return InspectRequiredPathTool<tool_wire::EditWire>(
-          tool_name, effective_json, /*is_write=*/true);
-    case detail::ToolKind::kApplyPatch: {
-      PIKE_ASSIGN_OR_RETURN(const auto wire,
-                            (ParseWireForInspection<tool_wire::ApplyPatchWire>(
-                                tool_name, effective_json)));
-      if (!wire.patch.has_value() || wire.patch->empty()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "apply_patch requires a non-empty string 'patch' argument");
-      }
-      auto paths =
-          pike::code_intel::PatchApplier::ExtractTargetPaths(*wire.patch);
-      if (!paths.has_value()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "apply_patch parse error: " + paths.error().message);
-      }
-      if (paths->empty()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "apply_patch contains no file operations");
-      }
-      ToolCallTargets targets{};
-      targets.write_paths = std::move(*paths);
-      return targets;
-    }
-    case detail::ToolKind::kBash: {
-      PIKE_ASSIGN_OR_RETURN(const auto wire,
-                            (ParseWireForInspection<tool_wire::BashWire>(
-                                tool_name, effective_json)));
-      if (!wire.command.has_value() || wire.command->empty()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "bash requires a non-empty string 'command' argument");
-      }
-      ToolCallTargets targets{};
-      targets.shell_command = *wire.command;
-      return targets;
-    }
-    case detail::ToolKind::kExecCommand: {
-      PIKE_ASSIGN_OR_RETURN(const auto wire,
-                            (ParseWireForInspection<tool_wire::ExecCommandWire>(
-                                tool_name, effective_json)));
-      if (!wire.cmd.has_value() || wire.cmd->empty()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "exec_command requires a non-empty string 'cmd' argument");
-      }
-      ToolCallTargets targets{};
-      targets.shell_command = *wire.cmd;
-      targets.requests_network = wire.sandbox_allow_network.value_or(false);
-      if (wire.workdir.has_value() && !wire.workdir->empty()) {
-        targets.workdir = *wire.workdir;
-      }
-      return targets;
-    }
-    case detail::ToolKind::kWriteStdin: {
-      PIKE_ASSIGN_OR_RETURN(const auto wire,
-                            (ParseWireForInspection<tool_wire::WriteStdinWire>(
-                                tool_name, effective_json)));
-      if (!wire.session_id.has_value() || wire.session_id->empty()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "write_stdin requires a non-empty string 'session_id' argument");
-      }
-      ToolCallTargets targets{};
-      if (wire.chars.has_value() && !wire.chars->empty()) {
-        targets.shell_command = *wire.chars;
-      }
-      return targets;
-    }
-    case detail::ToolKind::kSessionSearch:
-    case detail::ToolKind::kToolSearch:
-    case detail::ToolKind::kManageProcess:
-    case detail::ToolKind::kDelegateAgent:
-    case detail::ToolKind::kWaitAgents:
-      return ToolCallTargets{};
-  }
-  return pike::Fail(pike::ErrorCode::kInternal, "unreachable tool kind");
-}
 
 }  // namespace pike::tools

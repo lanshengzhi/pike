@@ -149,8 +149,6 @@ TEST_CASE(
   eng_cfg.session_dir = session_db.path();
   eng_cfg.base_session_config.model = "mock-model";
   eng_cfg.base_session_config.provider = "mock";
-  eng_cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine =
       pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
@@ -451,8 +449,6 @@ TEST_CASE(
   eng_cfg.session_dir = session_db.path();
   eng_cfg.base_session_config.model = "mock-model";
   eng_cfg.base_session_config.provider = "mock";
-  eng_cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine =
       pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
@@ -567,8 +563,6 @@ TEST_CASE(
   eng_cfg.session_dir = session_db.path();
   eng_cfg.base_session_config.model = "claude-sonnet-4-5";
   eng_cfg.base_session_config.provider = "anthropic";
-  eng_cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine =
       pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
@@ -854,8 +848,6 @@ TEST_CASE(
   eng_cfg.session_dir = session_db.path();
   eng_cfg.base_session_config.model = "mock-model";
   eng_cfg.base_session_config.provider = "mock";
-  eng_cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
   auto engine =
       pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
   REQUIRE(engine.has_value());
@@ -945,8 +937,6 @@ TEST_CASE(
   eng_cfg.in_memory_store = true;
   eng_cfg.base_session_config.model = "mock-model";
   eng_cfg.base_session_config.provider = "mock";
-  eng_cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
   auto engine =
       pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
   REQUIRE(engine.has_value());

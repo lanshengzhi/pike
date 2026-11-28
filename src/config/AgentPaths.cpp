@@ -1,5 +1,7 @@
 #include "pike/config/AgentPaths.hpp"
 
+#include "pike/support/PathUtils.hpp"
+
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -30,60 +32,8 @@ std::string NormalizeLexical(const fs::path& p) {
   return out;
 }
 
-std::string NormalizeUnicodeSpaces(std::string_view input) {
-  std::string out;
-  out.reserve(input.size());
-  for (std::size_t i = 0; i < input.size();) {
-    const auto b0 = static_cast<unsigned char>(input[i]);
-    // U+00A0 (C2 A0) NBSP
-    if (b0 == 0xC2 && i + 1 < input.size() &&
-        static_cast<unsigned char>(input[i + 1]) == 0xA0) {
-      out.push_back(' ');
-      i += 2;
-      continue;
-    }
-    // U+2000..U+200A, U+202F, U+205F (E2 80 80..8A, E2 80 AF, E2 81 9F)
-    if (b0 == 0xE2 && i + 2 < input.size()) {
-      const auto b1 = static_cast<unsigned char>(input[i + 1]);
-      const auto b2 = static_cast<unsigned char>(input[i + 2]);
-      if ((b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF)) ||
-          (b1 == 0x81 && b2 == 0x9F)) {
-        out.push_back(' ');
-        i += 3;
-        continue;
-      }
-    }
-    // U+3000 (E3 80 80) ideographic space
-    if (b0 == 0xE3 && i + 2 < input.size() &&
-        static_cast<unsigned char>(input[i + 1]) == 0x80 &&
-        static_cast<unsigned char>(input[i + 2]) == 0x80) {
-      out.push_back(' ');
-      i += 3;
-      continue;
-    }
-    out.push_back(input[i]);
-    ++i;
-  }
-  return out;
-}
-
 std::string StripWorkspaceCandidateSyntax(std::string_view raw_path) {
-  std::string normalized = NormalizeUnicodeSpaces(raw_path);
-  std::size_t begin = 0;
-  while (begin < normalized.size() &&
-         (normalized[begin] == ' ' || normalized[begin] == '\t')) {
-    ++begin;
-  }
-  std::size_t end = normalized.size();
-  while (end > begin &&
-         (normalized[end - 1] == ' ' || normalized[end - 1] == '\t')) {
-    --end;
-  }
-  std::string trimmed = normalized.substr(begin, end - begin);
-  if (!trimmed.empty() && trimmed.front() == '@') {
-    trimmed.erase(0, 1);
-  }
-  return trimmed;
+  return pike::NormalizePathInput(raw_path);
 }
 
 std::string CanonicalizeLexicalPath(const fs::path& abs_path) {
@@ -346,10 +296,6 @@ std::string ProviderCredentialsPath(std::string_view data_dir) {
 
 std::string ArtifactsDir(std::string_view state_dir) {
   return ResolvePath("artifacts", state_dir);
-}
-
-std::string SnapshotsDir(std::string_view state_dir) {
-  return ResolvePath("snapshots", state_dir);
 }
 
 std::string ModelCatalogCachePath(std::string_view state_dir) {

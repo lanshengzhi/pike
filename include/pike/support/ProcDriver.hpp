@@ -1,7 +1,6 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
 #include <sys/types.h>
@@ -115,9 +114,6 @@ class ProcDriver {
     bool allocate_pty{false};
     std::uint16_t pty_cols{120};
     std::uint16_t pty_rows{40};
-    // Optional post-fork pre-exec Linux sandbox specification (Landlock,
-    // user/net namespaces, rlimits, PR_SET_NO_NEW_PRIVS).
-    std::optional<LinuxSandboxSpec> sandbox{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.

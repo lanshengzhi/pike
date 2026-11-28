@@ -42,14 +42,6 @@ struct ProviderEndpointWire {
   std::optional<std::vector<DeclaredModelConfig>> models{};
 };
 
-struct SandboxPolicyWire {
-  std::optional<bool> enabled{};
-  std::optional<bool> allow_network{};
-  std::optional<std::vector<std::string>> writable_paths{};
-  std::optional<double> max_memory_mb{};
-  std::optional<double> max_pids{};
-};
-
 struct CompactionWire {
   std::optional<bool> enabled{};
   std::optional<double> reserve_tokens{};
@@ -122,7 +114,6 @@ struct ConfigWire {
   std::optional<std::map<std::string, ProviderEndpointWire>> providers{};
   std::optional<CompactionWire> compaction{};
   std::optional<RetryWire> retry{};
-  std::optional<SandboxPolicyWire> sandbox{};
   std::optional<TuiWire> tui{};
   std::optional<std::vector<std::string>> skill_dirs{};
   std::optional<std::vector<std::string>> prompt_dirs{};
@@ -453,24 +444,6 @@ void ProjectRetryWire(const config_wire::ConfigWire& w, Settings& s) {
   AssignNonNeg(r.max_agent_delay_ms, s.retry.max_agent_delay_ms);
 }
 
-void ProjectSandboxWire(const config_wire::ConfigWire& w, Settings& s) {
-  if (!w.sandbox.has_value()) {
-    return;
-  }
-  const auto& sb = *w.sandbox;
-  if (sb.enabled.has_value()) {
-    s.sandbox.enabled = *sb.enabled;
-  }
-  if (sb.allow_network.has_value()) {
-    s.sandbox.allow_network = *sb.allow_network;
-  }
-  if (sb.writable_paths.has_value()) {
-    s.sandbox.writable_paths = *sb.writable_paths;
-  }
-  AssignNonNeg(sb.max_memory_mb, s.sandbox.max_memory_mb);
-  AssignNonNeg(sb.max_pids, s.sandbox.max_pids);
-}
-
 void ProjectTuiTerminalWire(const config_wire::TerminalWire& term,
                             TerminalSettings& out) {
   if (term.show_images.has_value()) {
@@ -615,7 +588,6 @@ Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w) {
   ProjectProvidersWire(w, s);
   ProjectCompactionWire(w, s);
   ProjectRetryWire(w, s);
-  ProjectSandboxWire(w, s);
   if (w.tui.has_value()) {
     ProjectTuiWire(*w.tui, s.tui);
   }

@@ -302,8 +302,7 @@ std::string RenderRecord(
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CheckpointRecord>) {
+                             std::is_same_v<T, SessionInfoRecord>) {
           // Never selected into digests or token budgets.
         } else {
           static_assert(false, "unhandled conversation record");

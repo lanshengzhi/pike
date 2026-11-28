@@ -4,12 +4,10 @@
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/CompactionConfig.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/LifetimeGuard.hpp"
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -267,18 +265,8 @@ class SessionCoordinator {
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
-    // PolicyGate mode governing kAsk tool calls (interactive ask vs
-    // auto-approve vs fail-closed deny in non-interactive print mode).
-    ApprovalPolicyMode approval_mode{ApprovalPolicyMode::kInteractiveAsk};
-    // Optional Git shadow-index snapshot directory (`<state_dir>/snapshots`).
-    // When non-empty inside a Git worktree, mutating tool batches capture a
-    // `CheckpointRecord` enabling `/undo` and
-    // `SwitchBranch::restore_workspace`.
-    std::string snapshots_dir{};
-    // Sandbox & workspace boundary spec used by PolicyGate.
-    pike::LinuxSandboxSpec sandbox{};
     // Optional worker pool used for pure-value background filesystem work
-    // (WorkspaceSnapshotter and `/reload` / `/trust` resource scanning).
+    // (`/reload` / `/trust` resource scanning).
     pike::OffloadPool* offload_pool{nullptr};
   };
 
@@ -323,9 +311,6 @@ class SessionCoordinator {
   // Current complete Base snapshot (the same value a new observer receives).
   [[nodiscard]] const ReadModelBase& Snapshot() const noexcept;
 
-  // Current PolicyGate approval mode governing kAsk verdicts on this session.
-  [[nodiscard]] ApprovalPolicyMode ApprovalMode() const noexcept;
-
   // Metadata for the active model when the adapter is a routing runtime.
   // CompactionConfig::context_window_tokens is refreshed whenever SwitchModel
   // succeeds or RefreshModelMetadata() runs after catalog hot-reload.
@@ -367,11 +352,6 @@ class SessionCoordinator {
                       SqliteSessionStore& shared_store, Config config,
                       SessionOpenSpec spec);
 
-  [[nodiscard]] std::string EnqueueDelegatedApproval(
-      PendingApproval approval,
-      std::move_only_function<void(pike::Result<ApprovalDecision>)>
-          on_decision);
-  void CancelDelegatedApproval(std::string_view approval_id);
   [[nodiscard]] const Config& CurrentConfig() const noexcept;
 
   struct Impl;

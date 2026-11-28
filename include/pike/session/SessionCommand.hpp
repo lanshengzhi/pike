@@ -4,7 +4,6 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 
 #include <cstdint>
@@ -41,18 +40,6 @@ struct SwitchBranch {
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
-  bool restore_workspace{false};
-};
-
-struct ResolveApproval {
-  static constexpr std::string_view kKind = "resolve_approval";
-  std::string approval_id{};
-  ApprovalDecision decision{ApprovalDecision::kApproveOnce};
-};
-
-struct UndoLastTurn {
-  static constexpr std::string_view kKind = "undo_last_turn";
-  bool restore_workspace{true};
 };
 
 struct RunUserBash {
@@ -200,14 +187,13 @@ struct CloseSession {
 };
 
 using SessionCommand =
-    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, ResolveApproval,
-                 UndoLastTurn, RunUserBash, AbortUserBash, SwitchModel,
-                 SetThinkingLevel, CompactSession, SetAutoCompaction,
-                 SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
-                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
-                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 UpdateUserSettings, CloseSession>;
+    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
+                 AbortUserBash, SwitchModel, SetThinkingLevel, CompactSession,
+                 SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
+                 AppendBranchSummary, ClearQueuedPrompts, NewSession,
+                 ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
+                 CloneSession, ImportSession, ExportSession, SetProjectTrust,
+                 ReloadResources, ManageMcp, UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

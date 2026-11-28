@@ -45,8 +45,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, CompactionBoundaryRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CheckpointRecord>) {
+                             std::is_same_v<T, SessionInfoRecord>) {
           return false;
         } else {
           static_assert(false, "unhandled conversation record");

@@ -220,9 +220,7 @@ ToolOutcome RunOne(pike::EventLoop& loop, ToolPipeline& pipeline,
 
 }  // namespace
 
-TEST_CASE(
-    "ToolPipeline: UpdateWorkspaceAndSandbox re-roots later calls and replaces "
-    "their write confinement") {
+TEST_CASE("ToolPipeline: UpdateWorkspaceRoot re-roots later calls") {
   pike::EventLoop loop;
   TempDir first;
   TempDir second;
@@ -235,36 +233,17 @@ TEST_CASE(
   REQUIRE(before.success);
   CHECK(before.content == "first\n");
 
-  pike::LinuxSandboxSpec writable{
-      .enabled = true,
-      .allow_network = false,
-      .workspace_root = second.Path(),
-  };
-  pipeline.UpdateWorkspaceAndSandbox(second.Path(), std::move(writable));
+  pipeline.UpdateWorkspaceRoot(second.Path());
   CHECK(pipeline.WorkspaceRoot() == second.Path());
   ToolOutcome after =
       RunOne(loop, pipeline, "after", "read", R"({"path":"where.txt"})");
   REQUIRE(after.success);
   CHECK(after.content == "second\n");
 
-  pipeline.UpdateWorkspaceAndSandbox(second.Path() + "/missing", {});
+  pipeline.UpdateWorkspaceRoot(second.Path() + "/missing");
   const ToolOutcome invalid =
       RunOne(loop, pipeline, "invalid", "read", R"({"path":"where.txt"})");
   CHECK_FALSE(invalid.success);
-
-  const pike::LinuxSandboxSpec read_only{
-      .enabled = true,
-      .allow_network = false,
-      .workspace_root = {},
-      .readable_paths = {second.Path()},
-      .writable_paths = {"/dev/null"},
-  };
-  pipeline.UpdateWorkspaceAndSandbox(second.Path(), read_only);
-  const ToolOutcome denied =
-      RunOne(loop, pipeline, "denied", "write",
-             R"({"path":"where.txt","content":"must-not-write\n"})");
-  CHECK_FALSE(denied.success);
-  CHECK(ReadFileText(second.Path(), "where.txt") == "second\n");
 }
 
 TEST_CASE(
@@ -628,8 +607,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline path resolution: symlinks follow OS permissions while "
-    "dangling symlinks fail on write") {
+    "ToolPipeline path resolution: symlinks follow OS permissions for read, "
+    "edit, and write") {
   pike::EventLoop loop;
   TempDir workspace;
   TempDir outside;
@@ -643,11 +622,21 @@ TEST_CASE(
   REQUIRE(::symlink(JoinPath(outside.Path(), "dangling_target.txt").c_str(),
                     JoinPath(workspace.Path(), "dangling.txt").c_str()) == 0);
 
-  SUBCASE("reading through a symlinked file succeeds") {
-    const ToolOutcome outcome =
+  SUBCASE("reading and editing through a symlinked file preserves the link") {
+    const ToolOutcome r =
         RunOne(loop, pipeline, "c1", "read", R"({"path":"link.txt"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content == "outside secret\n");
+    CHECK(r.success == true);
+    CHECK(r.content == "outside secret\n");
+
+    const ToolOutcome e = RunOne(
+        loop, pipeline, "c1e", "edit",
+        R"({"path":"link.txt","edits":[{"old_text":"outside","new_text":"symlinked"}]})");
+    CHECK(e.success == true);
+    CHECK(ReadFileText(outside.Path(), "secret.txt") == "symlinked secret\n");
+    struct stat link_st{};
+    REQUIRE(::lstat(JoinPath(workspace.Path(), "link.txt").c_str(), &link_st) ==
+            0);
+    CHECK(S_ISLNK(link_st.st_mode));
   }
 
   SUBCASE("reading and editing through a symlinked directory succeeds") {
@@ -663,14 +652,17 @@ TEST_CASE(
     CHECK(ReadFileText(outside.Path(), "secret.txt") == "updated secret\n");
   }
 
-  SUBCASE("writing through a dangling symlink is still rejected") {
+  SUBCASE("writing through a dangling symlink creates its target") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c4", "write",
-               R"({"path":"dangling.txt","content":"nope\n"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(::access(JoinPath(outside.Path(), "dangling_target.txt").c_str(),
-                   F_OK) != 0);
+               R"({"path":"dangling.txt","content":"created via link\n"})");
+    CHECK(outcome.success == true);
+    CHECK(ReadFileText(outside.Path(), "dangling_target.txt") ==
+          "created via link\n");
+    struct stat link_st{};
+    REQUIRE(::lstat(JoinPath(workspace.Path(), "dangling.txt").c_str(),
+                    &link_st) == 0);
+    CHECK(S_ISLNK(link_st.st_mode));
   }
 }
 
@@ -2327,303 +2319,6 @@ TEST_CASE(
       RunOne(loop, pipeline, "ls_tmp", "ls", R"({"path":"."})");
   REQUIRE(ls_out.success);
   CHECK(ls_out.content.find(".pike-tmp-") == std::string::npos);
-}
-
-TEST_CASE(
-    "ToolPipeline security: protected-path write denial, bash sandboxing, "
-    "symlink escape, and Explore readable_paths confinement") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  TempDir outside;
-  TempDir fake_home;
-
-  WriteFile(JoinPath(outside.Path(), "secret.txt"), "top_secret_needle\n");
-  WriteFile(JoinPath(outside.Path(), "mod.py"), "def secret_fn():\n    pass\n");
-  WriteFile(JoinPath(workspace.Path(), "inside.py"),
-            "def public_fn():\n    return 1\n");
-  REQUIRE(::mkdir(JoinPath(workspace.Path(), ".git").c_str(), 0755) == 0);
-  REQUIRE(::mkdir(JoinPath(workspace.Path(), ".git/hooks").c_str(), 0755) == 0);
-  WriteFile(JoinPath(workspace.Path(), ".git/config"), "[core]\n");
-  REQUIRE(::mkdir(JoinPath(fake_home.Path(), ".ssh").c_str(), 0700) == 0);
-  WriteFile(JoinPath(fake_home.Path(), ".ssh/authorized_keys"),
-            "ssh-ed25519\n");
-
-  REQUIRE(::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
-                    JoinPath(workspace.Path(), "escape_file.txt").c_str()) ==
-          0);
-  REQUIRE(::symlink(outside.Path().c_str(),
-                    JoinPath(workspace.Path(), "escape_dir").c_str()) == 0);
-
-  SUBCASE(
-      "unconditionally denies @~/.ssh, @.git/hooks, .git/config, and git "
-      "worktree parent hooks/config writes even when sandbox is disabled") {
-    const char* prev_home = std::getenv("HOME");
-    const std::string saved_home = prev_home ? prev_home : "";
-    ::setenv("HOME", fake_home.Path().c_str(), 1);
-
-    ToolPipeline unconfined = MakePipeline(loop, workspace.Path());
-
-    const ToolOutcome ssh_write =
-        RunOne(loop, unconfined, "w_ssh", "write",
-               R"({"path":"@~/.ssh/authorized_keys","content":"pwned\n"})");
-    CHECK_FALSE(ssh_write.success);
-    CHECK(ssh_write.error.code == pike::ErrorCode::kPermissionDenied);
-    CHECK(ReadFileText(fake_home.Path(), ".ssh/authorized_keys") ==
-          "ssh-ed25519\n");
-
-    const ToolOutcome hook_write =
-        RunOne(loop, unconfined, "w_hook", "write",
-               R"({"path":"@.git/hooks/pre-commit","content":"#!/bin/sh\n"})");
-    CHECK_FALSE(hook_write.success);
-    CHECK(hook_write.error.code == pike::ErrorCode::kPermissionDenied);
-
-    const ToolOutcome cfg_edit = RunOne(
-        loop, unconfined, "e_gitcfg", "edit",
-        R"({"path":".git/config","edits":[{"old_text":"[core]","new_text":"[alias]"}]})");
-    CHECK_FALSE(cfg_edit.success);
-    CHECK(cfg_edit.error.code == pike::ErrorCode::kPermissionDenied);
-
-    const ToolOutcome hook_patch = RunOne(
-        loop, unconfined, "p_hook", "apply_patch",
-        R"({"patch":"*** Begin Patch\n*** Add File: @.git/hooks/post-checkout\n+#!/bin/sh\n*** End Patch\n"})");
-    CHECK_FALSE(hook_patch.success);
-    CHECK(hook_patch.error.code == pike::ErrorCode::kPermissionDenied);
-
-    // Simulate a git worktree whose `.git` file points to a parent repo gitdir.
-    TempDir parent_repo;
-    TempDir worktree_ws;
-    REQUIRE(::mkdir(JoinPath(parent_repo.Path(), "git_common").c_str(), 0755) ==
-            0);
-    REQUIRE(::mkdir(JoinPath(parent_repo.Path(), "git_common/hooks").c_str(),
-                    0755) == 0);
-    REQUIRE(
-        ::mkdir(JoinPath(parent_repo.Path(), "git_common/worktrees").c_str(),
-                0755) == 0);
-    REQUIRE(
-        ::mkdir(
-            JoinPath(parent_repo.Path(), "git_common/worktrees/wt1").c_str(),
-            0755) == 0);
-    WriteFile(
-        JoinPath(parent_repo.Path(), "git_common/worktrees/wt1/commondir"),
-        "../..\n");
-    WriteFile(JoinPath(worktree_ws.Path(), ".git"),
-              "gitdir: " + parent_repo.Path() + "/git_common/worktrees/wt1\n");
-
-    ToolPipeline wt_pipeline = MakePipeline(loop, worktree_ws.Path());
-    const std::string parent_hook =
-        parent_repo.Path() + "/git_common/hooks/pre-commit";
-    const ToolOutcome wt_hook_write =
-        RunOne(loop, wt_pipeline, "w_wthook", "write",
-               R"({"path":")" + parent_hook + R"(","content":"#!/bin/sh\n"})");
-    CHECK_FALSE(wt_hook_write.success);
-    CHECK(wt_hook_write.error.code == pike::ErrorCode::kPermissionDenied);
-
-    const std::string wt_cfg =
-        parent_repo.Path() + "/git_common/worktrees/wt1/config.worktree";
-    const ToolOutcome wt_cfg_write =
-        RunOne(loop, wt_pipeline, "w_wtcfg", "write",
-               R"({"path":")" + wt_cfg + R"(","content":"[core]\n"})");
-    CHECK_FALSE(wt_cfg_write.success);
-    CHECK(wt_cfg_write.error.code == pike::ErrorCode::kPermissionDenied);
-
-    const ToolOutcome wt_dotgit_write =
-        RunOne(loop, wt_pipeline, "w_wtdotgit", "write",
-               R"({"path":".git","content":"gitdir: /tmp/evil\n"})");
-    CHECK_FALSE(wt_dotgit_write.success);
-    CHECK(wt_dotgit_write.error.code == pike::ErrorCode::kPermissionDenied);
-
-    // Symlink inside `.git/hooks/` pointing to an ordinary workspace file
-    // (existing or dangling) must still fail with kPermissionDenied.
-    WriteFile(JoinPath(workspace.Path(), "safe_hook_target.sh"), "echo ok\n");
-    REQUIRE(
-        ::symlink(JoinPath(workspace.Path(), "safe_hook_target.sh").c_str(),
-                  JoinPath(workspace.Path(), ".git/hooks/sym-live").c_str()) ==
-        0);
-    REQUIRE(
-        ::symlink(
-            JoinPath(workspace.Path(), "missing_hook_target.sh").c_str(),
-            JoinPath(workspace.Path(), ".git/hooks/sym-dangling").c_str()) ==
-        0);
-    const ToolOutcome sym_hook_write =
-        RunOne(loop, unconfined, "w_symhook", "write",
-               R"({"path":".git/hooks/sym-live","content":"echo pwn\n"})");
-    CHECK_FALSE(sym_hook_write.success);
-    CHECK(sym_hook_write.error.code == pike::ErrorCode::kPermissionDenied);
-    CHECK(ReadFileText(workspace.Path(), "safe_hook_target.sh") == "echo ok\n");
-
-    const ToolOutcome sym_hook_dangling =
-        RunOne(loop, unconfined, "w_symhook_dang", "write",
-               R"({"path":".git/hooks/sym-dangling","content":"echo pwn\n"})");
-    CHECK_FALSE(sym_hook_dangling.success);
-    CHECK(sym_hook_dangling.error.code == pike::ErrorCode::kPermissionDenied);
-
-    if (prev_home) {
-      ::setenv("HOME", saved_home.c_str(), 1);
-    } else {
-      ::unsetenv("HOME");
-    }
-  }
-
-  SUBCASE(
-      "sandbox rejects symlink escapes across builtin tools and sandboxes "
-      "bash") {
-    pike::LinuxSandboxSpec sb{};
-    sb.enabled = true;
-    sb.allow_network = false;
-    sb.workspace_root = workspace.Path();
-
-    ToolPipeline sandboxed{loop,
-                           {.workspace_root = workspace.Path(), .sandbox = sb}};
-
-    for (
-        const auto& [id, tool, args] :
-        std::vector<std::tuple<std::string, std::string, std::string>>{
-            {"s_read_f", "read", R"({"path":"escape_file.txt"})"},
-            {"s_read_d", "read",
-             R"({"path":"missing/../escape_dir/secret.txt"})"},
-            {"s_write", "write",
-             R"({"path":"escape_dir/pwned.txt","content":"no\n"})"},
-            {"s_edit", "edit",
-             R"({"path":"escape_file.txt","edits":[{"old_text":"top_secret_needle","new_text":"x"}]})"},
-            {"s_patch", "apply_patch",
-             R"({"patch":"*** Begin Patch\n*** Add File: escape_dir/pwned2.txt\n+no\n*** End Patch\n"})"},
-            {"s_ls", "ls", R"({"path":"escape_dir"})"},
-            {"s_grep", "grep",
-             R"({"pattern":"top_secret_needle","path":"escape_dir"})"},
-            {"s_find", "find", R"({"pattern":"*.txt","path":"escape_dir"})"},
-            {"s_outline", "repo_outline", R"({"path":"escape_dir"})"},
-            {"s_sym", "read_symbol",
-             R"({"path":"escape_dir/mod.py","symbol":"secret_fn"})"},
-        }) {
-      CAPTURE(id);
-      const ToolOutcome out = RunOne(loop, sandboxed, id, tool, args);
-      CHECK_FALSE(out.success);
-      CHECK(out.error.code == pike::ErrorCode::kPermissionDenied);
-    }
-    CHECK(::access(JoinPath(outside.Path(), "pwned.txt").c_str(), F_OK) != 0);
-    CHECK(ReadFileText(outside.Path(), "secret.txt") == "top_secret_needle\n");
-
-    // In-workspace operations succeed under sandbox.
-    const ToolOutcome in_write =
-        RunOne(loop, sandboxed, "s_ok_w", "write",
-               R"({"path":"ok_inside.txt","content":"allowed\n"})");
-    CHECK(in_write.success);
-
-    // Bash subprocess inherits Landlock sandbox policy when enabled.
-    const auto caps = pike::ProbeLinuxSandboxCapabilities();
-    if (caps.landlock_supported) {
-      const std::string bash_escape = JoinPath(outside.Path(), "bash_pwn.txt");
-      const ToolOutcome bash_deny =
-          RunOne(loop, sandboxed, "s_bash_deny", "bash",
-                 R"({"command":"echo pwn > ')" + bash_escape + R"('"})");
-      CHECK_FALSE(bash_deny.success);
-      CHECK(::access(bash_escape.c_str(), F_OK) != 0);
-
-      const ToolOutcome bash_ok = RunOne(
-          loop, sandboxed, "s_bash_ok", "bash",
-          R"({"command":"echo ok > bash_in_ws.txt && cat bash_in_ws.txt"})");
-      CHECK(bash_ok.success);
-      CHECK(bash_ok.content.find("ok") != std::string::npos);
-    }
-  }
-
-  SUBCASE(
-      "Explore-style readable_paths confines read/grep/ls/find/outline and "
-      "forbids writes") {
-    pike::LinuxSandboxSpec explore_sb{};
-    explore_sb.enabled = true;
-    explore_sb.allow_network = false;
-    explore_sb.workspace_root = "";  // Read-only Explore subagent configuration
-    explore_sb.readable_paths = {workspace.Path()};
-    explore_sb.writable_paths = {"/dev/null"};
-
-    ToolPipeline explore{
-        loop, {.workspace_root = workspace.Path(), .sandbox = explore_sb}};
-
-    // Allowed reads inside readable_paths succeed.
-    CHECK(RunOne(loop, explore, "ex_r_ok", "read", R"({"path":"inside.py"})")
-              .success);
-    CHECK(RunOne(loop, explore, "ex_ls_ok", "ls", R"({"path":"."})").success);
-    const ToolOutcome ex_grep_ok =
-        RunOne(loop, explore, "ex_g_ok", "grep",
-               R"({"pattern":"public_fn","path":"."})");
-    CHECK(ex_grep_ok.success);
-    CHECK(ex_grep_ok.content.find("public_fn") != std::string::npos);
-    CHECK(RunOne(loop, explore, "ex_o_ok", "repo_outline", R"({"path":"."})")
-              .success);
-
-    // Reads/searches outside readable_paths fail with kPermissionDenied.
-    const std::string out_secret = JoinPath(outside.Path(), "secret.txt");
-    for (const auto& [id, tool, args] :
-         std::vector<std::tuple<std::string, std::string, std::string>>{
-             {"ex_r_out", "read", R"({"path":")" + out_secret + R"("})"},
-             {"ex_g_out", "grep",
-              R"({"pattern":"needle","path":")" + outside.Path() + R"("})"},
-             {"ex_ls_out", "ls", R"({"path":")" + outside.Path() + R"("})"},
-             {"ex_f_out", "find",
-              R"({"pattern":"*","path":")" + outside.Path() + R"("})"},
-             {"ex_w_in", "write",
-              R"({"path":"inside.py","content":"mutated\n"})"},
-         }) {
-      CAPTURE(id);
-      const ToolOutcome denied = RunOne(loop, explore, id, tool, args);
-      CHECK_FALSE(denied.success);
-      CHECK(denied.error.code == pike::ErrorCode::kPermissionDenied);
-    }
-  }
-}
-
-TEST_CASE(
-    "ToolPipeline InspectToolCallTargets: derives policy inspection targets "
-    "from canonical Wire Structs") {
-  const auto read_t =
-      pike::tools::InspectToolCallTargets("read", R"({"path":"src/a.cpp"})");
-  REQUIRE(read_t.has_value());
-  CHECK(read_t->read_paths == std::vector<std::string>{"src/a.cpp"});
-  CHECK(read_t->write_paths.empty());
-
-  const auto ls_default = pike::tools::InspectToolCallTargets("ls", R"({})");
-  REQUIRE(ls_default.has_value());
-  CHECK(ls_default->read_paths == std::vector<std::string>{"."});
-
-  const auto write_t = pike::tools::InspectToolCallTargets(
-      "write", R"({"path":"out.txt","content":"hi"})");
-  REQUIRE(write_t.has_value());
-  CHECK(write_t->write_paths == std::vector<std::string>{"out.txt"});
-
-  const auto patch_t = pike::tools::InspectToolCallTargets(
-      "apply_patch",
-      R"({"patch":"*** Begin Patch\n*** Add File: a.txt\n+x\n*** Delete File: b.txt\n*** End Patch\n"})");
-  REQUIRE(patch_t.has_value());
-  CHECK(patch_t->write_paths == std::vector<std::string>{"a.txt", "b.txt"});
-
-  const auto exec_t = pike::tools::InspectToolCallTargets(
-      "exec_command",
-      R"({"cmd":"curl https://example.com","workdir":"sub","sandbox_allow_network":true})");
-  REQUIRE(exec_t.has_value());
-  CHECK(exec_t->shell_command ==
-        std::optional<std::string>{"curl https://example.com"});
-  CHECK(exec_t->workdir == std::optional<std::string>{"sub"});
-  CHECK(exec_t->requests_network == true);
-
-  const auto stdin_poll = pike::tools::InspectToolCallTargets(
-      "write_stdin", R"({"session_id":"proc_1"})");
-  REQUIRE(stdin_poll.has_value());
-  CHECK_FALSE(stdin_poll->shell_command.has_value());
-
-  const auto stdin_bad =
-      pike::tools::InspectToolCallTargets("write_stdin", R"({"session_id":1})");
-  CHECK_FALSE(stdin_bad.has_value());
-
-  const auto mcp_ok = pike::tools::InspectToolCallTargets("mcp__demo__ping",
-                                                          R"({"query":"ok"})");
-  REQUIRE(mcp_ok.has_value());
-  CHECK(mcp_ok->read_paths.empty());
-  CHECK(mcp_ok->write_paths.empty());
-  CHECK_FALSE(mcp_ok->shell_command.has_value());
-
-  CHECK_FALSE(pike::tools::InspectToolCallTargets("mcp__demo__ping", "[1,2]")
-                  .has_value());
 }
 
 TEST_CASE(

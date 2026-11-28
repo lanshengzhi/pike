@@ -75,52 +75,8 @@ void TuiController::OnChannelError(const pike::Error& error,
   Render();
 }
 
-void TuiController::SubmitApprovalDecision(
-    pike::session::ApprovalDecision decision,
-    std::optional<std::string> explicit_approval_id) {
-  std::string approval_id =
-      explicit_approval_id.has_value()
-          ? std::move(*explicit_approval_id)
-          : (base_.pending_approval ? base_.pending_approval->approval_id
-                                    : std::string{});
-  auto res = channel_.Submit(
-      pike::session::SessionCommand{pike::session::ResolveApproval{
-          .approval_id = std::move(approval_id),
-          .decision = decision,
-      }});
-  if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
-  }
-  Render();
-}
-
-bool TuiController::TryHandlePendingApprovalKey(const InputEvent& event) {
-  if (!base_.pending_approval.has_value() || overlays_.IsModalOpen() ||
-      !editor_.empty() || !pending_images_.empty()) {
-    return false;
-  }
-  if (event.key != Key::kText || event.ctrl || event.alt || event.super ||
-      event.text.size() != 1) {
-    return false;
-  }
-  const char ch = event.text[0];
-  if (ch == 'y' || ch == 'Y') {
-    SubmitApprovalDecision(pike::session::ApprovalDecision::kApproveOnce);
-    return true;
-  }
-  if (ch == 'a' || ch == 'A') {
-    SubmitApprovalDecision(pike::session::ApprovalDecision::kApproveForSession);
-    return true;
-  }
-  if (ch == 'n' || ch == 'N') {
-    SubmitApprovalDecision(pike::session::ApprovalDecision::kReject);
-    return true;
-  }
-  return false;
-}
-
-void TuiController::AppendSubagentsAndApprovalDock(
-    std::vector<std::string>& dock, int width) {
+void TuiController::AppendSubagentsDock(std::vector<std::string>& dock,
+                                        int width) {
   if (width <= 0) {
     return;
   }
@@ -154,21 +110,6 @@ void TuiController::AppendSubagentsAndApprovalDock(
         theme_.Fg(ThemeToken::kMuted,
                   TruncateToWidth(OneLine(plain), std::max(1, width - 3)));
     dock.push_back(line);
-  }
-
-  if (base_.pending_approval.has_value()) {
-    const pike::session::PendingApproval& req = *base_.pending_approval;
-    const std::string header = " ⚠ Approval required [" +
-                               SanitizeUntrustedOneLine(req.risk_category) +
-                               "] " + SanitizeUntrustedOneLine(req.tool_name) +
-                               ": " + SanitizeUntrustedOneLine(req.summary);
-    dock.push_back(theme_.Fg(ThemeToken::kWarning,
-                             TruncateToWidth(OneLine(header), width)));
-    const std::string hint =
-        "   [y] Approve  [a] Always in session  [n] Reject  (or /approve | "
-        "/reject)";
-    dock.push_back(
-        theme_.Fg(ThemeToken::kAccent, TruncateToWidth(hint, width)));
   }
 }
 

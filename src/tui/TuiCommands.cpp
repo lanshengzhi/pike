@@ -642,20 +642,7 @@ void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
 
 bool TuiController::HandleImmediateSlash(const std::string& command,
                                          const std::string& argument) {
-  if (command == "/approve" || command == "/reject") {
-    ClearEditor();
-    const auto decision =
-        command == "/reject"
-            ? pike::session::ApprovalDecision::kReject
-            : (argument == "session" || argument == "always"
-                   ? pike::session::ApprovalDecision::kApproveForSession
-                   : pike::session::ApprovalDecision::kApproveOnce);
-    const std::string approval_id = base_.pending_approval
-                                        ? base_.pending_approval->approval_id
-                                        : std::string{};
-    SubmitApprovalDecision(decision, approval_id);
-    return true;
-  }
+  (void)argument;
   if (command == "/detach") {
     ClearEditor();
     if (channel_.IsRemote()) {
@@ -877,16 +864,6 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   if (command == "/provider") {
     ClearEditor();
     OpenProviderOverlay();
-    return true;
-  }
-  if (command == "/undo") {
-    ClearEditor();
-    auto res = channel_.Submit(
-        pike::session::SessionCommand{pike::session::UndoLastTurn{
-            .restore_workspace = argument != "no-restore"}});
-    status_message_ =
-        res.has_value() ? "undid last turn" : ResultMessage(res.error());
-    Render();
     return true;
   }
   return false;

@@ -64,10 +64,11 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
 
-  // ---- Validation, authorization & unified coroutine execution ----
+  // ---- Validation, target resolution & unified coroutine execution ----
   [[nodiscard]] pike::Result<detail::ValidatedCall> Validate(
       const ToolCallRequest& call) const;
-  [[nodiscard]] pike::Status AuthorizeCall(detail::ValidatedCall& call) const;
+  [[nodiscard]] pike::Status ResolveCallTargets(
+      detail::ValidatedCall& call) const;
   [[nodiscard]] ToolOutcome ExecuteToolSearch(
       const ToolCallRequest& request, const detail::ToolSearchArgs& args);
   [[nodiscard]] const BashSessionEnv& ResolveBashSessionEnv(
@@ -96,7 +97,7 @@ struct ToolPipeline::Impl {
       const BashSessionEnv& bash_env, pike::CancelToken token);
   [[nodiscard]] static std::vector<ScheduleStep> BuildBatchSchedule(
       std::span<const std::optional<detail::ValidatedCall>> validated);
-  static void AuthorizeWave(
+  static void ResolveWaveTargets(
       Impl* impl, const ScheduleStep& step,
       std::vector<std::optional<detail::ValidatedCall>>& validated,
       std::vector<ToolOutcome>& outcomes);

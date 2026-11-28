@@ -74,11 +74,6 @@ class FrontendRuntime {
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};
-    // PolicyGate mode (`kFailClosedDeny` in `pike exec` unless `--approve` is
-    // passed; `kInteractiveAsk` in TUI/ACP/daemon unless `--approve` is
-    // passed).
-    pike::session::ApprovalPolicyMode approval_mode{
-        pike::session::ApprovalPolicyMode::kInteractiveAsk};
     // When false (used by `pike acp` and `pike daemon`), initializes
     // WorkspaceEngine without opening an initial root session upfront.
     bool open_initial_session{true};

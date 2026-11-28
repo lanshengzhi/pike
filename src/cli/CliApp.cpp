@@ -257,7 +257,8 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
       .AddFlag("--no-themes", "", "Disable theme discovery and loading",
                opts != nullptr ? &opts->resources.no_themes : nullptr)
       .AddFlagCallback("--approve", "-a",
-                       "Trust project-local files and auto-approve policy gate",
+                       "Trust project-local configuration and resources for "
+                       "this run",
                        [opts]() {
                          if (opts != nullptr) {
                            opts->resources.project_trust_override = true;
@@ -562,15 +563,7 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& opts) {
 pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
     RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
     std::optional<pike::ai::ThinkingLevel> thinking_level, bool offline,
-    bool async_mcp_startup, bool interactive_approval,
-    bool open_initial_session = true) {
-  const bool explicit_approve =
-      opts.resources.project_trust_override.value_or(false);
-  const pike::session::ApprovalPolicyMode approval_mode =
-      explicit_approve ? pike::session::ApprovalPolicyMode::kAutoApprove
-      : interactive_approval
-          ? pike::session::ApprovalPolicyMode::kInteractiveAsk
-          : pike::session::ApprovalPolicyMode::kFailClosedDeny;
+    bool async_mcp_startup, bool open_initial_session = true) {
   if (opts.system_prompt_arg.has_value()) {
     opts.resources.system_prompt = std::move(*opts.system_prompt_arg);
   }
@@ -583,7 +576,6 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
       .thinking_level = thinking_level,
       .async_mcp_startup = async_mcp_startup,
       .offline = offline,
-      .approval_mode = approval_mode,
       .open_initial_session = open_initial_session,
   };
 }
@@ -871,7 +863,6 @@ Result<CliPlan> BuildAcpCliPlan(
   plan.runtime =
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
                          /*async_mcp_startup=*/true,
-                         /*interactive_approval=*/true,
                          /*open_initial_session=*/false);
   plan.offline = offline;
   plan.verbose = opts.verbose_flag;
@@ -910,7 +901,6 @@ Result<CliPlan> BuildDaemonCliPlan(
   plan.runtime =
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
                          /*async_mcp_startup=*/true,
-                         /*interactive_approval=*/true,
                          /*open_initial_session=*/false);
   plan.offline = offline;
   plan.verbose = opts.verbose_flag;
@@ -1033,8 +1023,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     plan.action = CliAction::kTui;
     plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
                                       thinking_level, offline,
-                                      /*async_mcp_startup=*/true,
-                                      /*interactive_approval=*/true);
+                                      /*async_mcp_startup=*/true);
     plan.prompt_parts = std::move(opts.prompt_parts);
     plan.connect_socket = std::move(connect_socket);
     plan.tui_mode = opts.tui_mode_arg.value_or("");
@@ -1054,8 +1043,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.action = CliAction::kExec;
   plan.runtime =
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
-                         /*async_mcp_startup=*/false,
-                         /*interactive_approval=*/false);
+                         /*async_mcp_startup=*/false);
   plan.runtime.prepare_exec_catalog = true;
   plan.prompt_parts = std::move(opts.prompt_parts);
   plan.connect_socket = std::move(connect_socket);

@@ -90,7 +90,7 @@ void PumpUntil(pike::EventLoop& loop, const std::function<bool()>& pred,
 
 TEST_CASE(
     "AcpServer: initialize, session/new, streaming session/prompt, "
-    "set_model/thinking, undo, and session/load replay") {
+    "set_model/thinking, and session/load replay") {
   pike::EventLoop loop;
   auto pool = pike::OffloadPool::CreateInline(loop);
   REQUIRE(pool.has_value());
@@ -130,8 +130,6 @@ TEST_CASE(
   cfg.session_dir = session_db.path();
   cfg.base_session_config.model = "mock-fast";
   cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
@@ -251,108 +249,6 @@ TEST_CASE(
   CHECK(replayed_user);
   CHECK(replayed_agent);
   CHECK(got_load_result);
-
-  // 6. session/undo rewinds the turn cleanly.
-  outbound.clear();
-  acp2.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":11,"method":"session/undo","params":{"sessionId":")"} +
-      sid + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  CHECK(outbound[0].contains("result"));
-}
-
-TEST_CASE(
-    "AcpServer: bidirectional session/request_permission suspends PolicyGate "
-    "until client responds, and session/cancel aborts") {
-  pike::EventLoop loop;
-  auto pool = pike::OffloadPool::CreateInline(loop);
-  REQUIRE(pool.has_value());
-  TempDir workspace;
-
-  MockScript script;
-  script.turns = {
-      // Turn 0 triggers PolicyGate::Ask via destructive git command!
-      MockTurn{
-          .events = {ToolCall{.id = "tc_danger",
-                              .name = "bash",
-                              .arguments = R"({"command":"git reset --hard"})"},
-                     StreamFinished{.reason = FinishReason::kToolCalls}}},
-      // Turn 1 sees rejection error and replies safely.
-      MockTurn{.events = {TextDelta{.text = "Respected rejection."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-  };
-  MockAdapter adapter{std::move(script)};
-
-  WorkspaceEngine::Config cfg;
-  cfg.default_workspace_root = workspace.Path();
-  cfg.in_memory_store = true;
-  cfg.base_session_config.model = "mock-model";
-  cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kInteractiveAsk;
-
-  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
-  REQUIRE(engine.has_value());
-
-  std::vector<glz::generic> outbound;
-  AcpServer* server_ptr = nullptr;
-  AcpServer acp{
-      **engine, adapter.CatalogModels(),
-      [&outbound, &server_ptr, &loop](std::string_view line) {
-        auto doc = ParseJson(line);
-        if (!doc.has_value()) return;
-        // When server asks client for permission, respond asynchronously on
-        // next reactor tick selecting `reject_once`!
-        if (doc->contains("method") &&
-            (*doc)["method"].get_string() == "session/request_permission") {
-          const std::string perm_id = (*doc)["id"].get_string();
-          (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5}, [server_ptr,
-                                                                       perm_id]() {
-            server_ptr->HandleLine(
-                std::string{R"({"jsonrpc":"2.0","id":")"} + perm_id +
-                R"(","result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}})");
-          });
-        }
-        outbound.push_back(std::move(*doc));
-      }};
-  server_ptr = &acp;
-
-  acp.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
-      workspace.Path() + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
-  outbound.clear();
-
-  acp.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":"p-perm","method":"session/prompt","params":{"sessionId":")"} +
-      sid + R"(","prompt":[{"type":"text","text":"reset git"}]}})");
-
-  PumpUntil(loop, [&outbound]() {
-    return std::any_of(outbound.begin(), outbound.end(),
-                       [](const glz::generic& m) {
-                         return m.contains("id") && m["id"].is_string() &&
-                                m["id"].get_string() == "p-perm";
-                       });
-  });
-
-  bool saw_perm_request = false;
-  for (const auto& m : outbound) {
-    if (m.contains("method") &&
-        m["method"].get_string() == "session/request_permission") {
-      saw_perm_request = true;
-      CHECK(m["params"]["toolCall"]["riskCategory"].get_string() ==
-            "dangerous_command");
-    }
-  }
-  CHECK(saw_perm_request);
-  CHECK(acp.PendingPermissionCount() == 0);
-  REQUIRE(adapter.Requests().size() == 2);
-  CHECK(adapter.Requests()[1].messages.back().content.find("rejected") !=
-        std::string::npos);
 }
 
 namespace {
@@ -506,7 +402,6 @@ TEST_CASE(
   pike::frontend::FrontendRuntime::Options opts;
   opts.open_initial_session = false;
   opts.tools.no_mcp = true;
-  opts.approval_mode = pike::session::ApprovalPolicyMode::kAutoApprove;
   opts.session.session_dir = session_dir;
   auto runtime = pike::frontend::FrontendRuntime::Open(std::move(opts));
   REQUIRE(runtime.has_value());
@@ -584,8 +479,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "AcpServer: busy prompt rejection, Glaze escaping, permission "
-    "cleanup on external resolution, and rich session/load replay") {
+    "AcpServer: busy prompt rejection, Glaze escaping, and rich session/load "
+    "replay") {
   pike::EventLoop loop;
   auto pool = pike::OffloadPool::CreateInline(loop);
   REQUIRE(pool.has_value());
@@ -598,8 +493,6 @@ TEST_CASE(
   cfg.session_dir = session_db.path();
   cfg.base_session_config.model = "mock-model";
   cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
@@ -703,68 +596,7 @@ TEST_CASE(
     return false;
   });
 
-  // 4. `PendingPermissionCount()` is cleaned up when an approval is resolved
-  //    directly on the coordinator (`ApprovalResolved` patch).
-  {
-    MockScript perm_script;
-    perm_script.turns = {
-        MockTurn{
-            .events = {ToolCall{
-                           .id = "tc_rm",
-                           .name = "bash",
-                           .arguments = R"({"command":"git reset --hard"})"},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-        MockTurn{.events = {TextDelta{.text = "done"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
-    };
-    MockAdapter perm_adapter{std::move(perm_script)};
-    WorkspaceEngine::Config pcfg;
-    pcfg.default_workspace_root = workspace.Path();
-    pcfg.in_memory_store = true;
-    pcfg.base_session_config.model = "mock-model";
-    pcfg.base_session_config.provider = "mock";
-    pcfg.base_session_config.approval_mode =
-        pike::session::ApprovalPolicyMode::kInteractiveAsk;
-    auto pengine =
-        WorkspaceEngine::Create(loop, perm_adapter, **pool, std::move(pcfg));
-    REQUIRE(pengine.has_value());
-
-    std::vector<glz::generic> pout;
-    AcpServer pacp{**pengine, perm_adapter.CatalogModels(),
-                   [&pout](std::string_view line) {
-                     if (auto doc = ParseJson(line); doc.has_value()) {
-                       pout.push_back(std::move(*doc));
-                     }
-                   }};
-    pacp.HandleLine(
-        std::string{
-            R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
-        workspace.Path() + R"("}})");
-    const std::string psid = pout[0]["result"]["sessionId"].get_string();
-    pout.clear();
-
-    pacp.HandleLine(
-        std::string{
-            R"({"jsonrpc":"2.0","id":"p-ext","method":"session/prompt","params":{"sessionId":")"} +
-        psid + R"(","prompt":[{"type":"text","text":"reset"}]}})");
-    PumpUntil(loop, [&pacp]() { return pacp.PendingPermissionCount() == 1; });
-
-    auto* pcoord = (*pengine)->GetSession(psid);
-    REQUIRE(pcoord != nullptr);
-    const auto& psnap = pcoord->Snapshot();
-    REQUIRE(psnap.pending_approval.has_value());
-    REQUIRE(pcoord
-                ->Submit(pike::session::SessionCommand{
-                    pike::session::ResolveApproval{
-                        .approval_id = psnap.pending_approval->approval_id,
-                        .decision = pike::session::ApprovalDecision::kReject,
-                    }})
-                .has_value());
-    PumpUntil(loop, [&pacp]() { return pacp.PendingPermissionCount() == 0; });
-    CHECK(pacp.PendingPermissionCount() == 0);
-  }
-
-  // 5. `session/load` replays UserPromptRecord images, ordered
+  // 4. `session/load` replays UserPromptRecord images, ordered
   // AssistantTurnRecord
   //    blocks, and `"failed"` status on failed historical tool executions.
   {
@@ -908,8 +740,6 @@ TEST_CASE(
   cfg.in_memory_store = true;
   cfg.base_session_config.model = "mock-model";
   cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
   cfg.base_session_config.recovery.max_retries = 0;
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
@@ -1055,8 +885,6 @@ TEST_CASE(
   cfg.in_memory_store = true;
   cfg.base_session_config.model = "mock-model";
   cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());

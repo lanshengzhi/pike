@@ -1,6 +1,5 @@
 #pragma once
 
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
 #include <string>
@@ -25,11 +24,10 @@ class PatchApplier {
   [[nodiscard]] static Result<std::vector<std::string>> ExtractTargetPaths(
       std::string_view patch_text);
 
-  // Validates all hunks, protected-path constraints, and regular-file/inode
-  // invariants in memory before atomically committing changes to disk.
+  // Validates all hunks and regular-file/inode invariants in memory before
+  // atomically committing changes to disk.
   [[nodiscard]] static Result<PatchApplyResult> Apply(
-      std::string_view patch_text, const std::string& workspace_root,
-      const LinuxSandboxSpec& sandbox_spec = {});
+      std::string_view patch_text, const std::string& workspace_root);
 };
 
 }  // namespace pike::code_intel

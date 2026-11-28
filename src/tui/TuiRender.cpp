@@ -847,7 +847,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   editor_wrap_width_ = layout_width;
 
   AppendQueuedDock(dock, width);
-  AppendSubagentsAndApprovalDock(dock, width);
+  AppendSubagentsDock(dock, width);
 
   const bool bash_mode =
       !editor_.text().empty() && editor_.text().front() == '!';

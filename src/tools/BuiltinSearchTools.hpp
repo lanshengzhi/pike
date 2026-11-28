@@ -1,6 +1,5 @@
 #pragma once
 
-#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -89,8 +88,7 @@ struct LsParams {
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool = nullptr,
-    const pike::LinuxSandboxSpec* sandbox = nullptr);
+    pike::OffloadPool* offload_pool = nullptr);
 
 // Starts built-in `find` asynchronously on the reactor using `fd` (or falls
 // back cleanly to pure C++ walk when `fd` is not in PATH, offloaded onto
@@ -99,7 +97,6 @@ struct LsParams {
     pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool = nullptr,
-    const pike::LinuxSandboxSpec* sandbox = nullptr);
+    pike::OffloadPool* offload_pool = nullptr);
 
 }  // namespace pike::tools::detail

@@ -347,16 +347,10 @@ class TuiController final : public OverlayHost {
   void PopPendingImage();
   void ClearPendingImages() noexcept;
 
-  // ---- Subagent dock, interactive approval & remote detach
-  // (TuiRemoteAndApproval.cpp) ----------------------------------------------
-  bool TryHandlePendingApprovalKey(const InputEvent& event);
-  void SubmitApprovalDecision(
-      pike::session::ApprovalDecision decision,
-      std::optional<std::string> explicit_approval_id = std::nullopt);
+  // ---- Subagent dock & remote detach (TuiRemoteSession.cpp) ---------------
   void OnChannelError(const pike::Error& error, bool disconnected);
   void DetachFromRemoteSession();
-  void AppendSubagentsAndApprovalDock(std::vector<std::string>& dock,
-                                      int width);
+  void AppendSubagentsDock(std::vector<std::string>& dock, int width);
 
   enum class JumpMode : std::uint8_t {
     kNone = 0,

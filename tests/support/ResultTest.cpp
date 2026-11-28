@@ -145,8 +145,6 @@ TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
         pike::ErrorCode::kSubprocessFailed,
         pike::ErrorCode::kToolExecutionFailed,
         pike::ErrorCode::kToolValidationFailed,
-        pike::ErrorCode::kSandboxMemoryLimit,
-        pike::ErrorCode::kSandboxTimeout,
         pike::ErrorCode::kDatabaseError,
         pike::ErrorCode::kRecursionLimitExceeded,
         pike::ErrorCode::kBusy,
