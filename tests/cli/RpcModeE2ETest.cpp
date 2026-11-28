@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -728,4 +729,88 @@ TEST_CASE(
     CHECK(callback_calls == 2);
     CHECK(host == nullptr);
   }
+}
+
+TEST_CASE(
+    "RpcSessionHost unit: multiple concurrent abort commands all receive "
+    "responses") {
+  TempDir script_dir;
+  REQUIRE_FALSE(script_dir.Path().empty());
+  {
+    const std::string turn0 = script_dir.Path() + "/turn-0.sse";
+    const std::string payload =
+        "data: {\"id\":\"chatcmpl-abort\",\"choices\":[{\"index\":0,"
+        "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,"
+        "\"id\":\"tc_sleep\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 5\\\"}\""
+        "}}]},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-abort\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::ofstream ofs(turn0, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << payload;
+    ofs.close();
+    REQUIRE(ofs.good());
+  }
+
+  ScopedEnvVar prov("PIKE_PROVIDER", "mock");
+  ScopedEnvVar sse_dir("PIKE_MOCK_SSE_DIR", script_dir.Path());
+
+  pike::frontend::FrontendRuntime::Options opts;
+  opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
+  opts.tools.no_mcp = true;
+  opts.offline = true;
+
+  auto runtime_res = pike::frontend::FrontendRuntime::Open(std::move(opts));
+  REQUIRE(runtime_res.has_value());
+  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime_res);
+  REQUIRE(channel != nullptr);
+
+  std::vector<glz::generic> emitted;
+  const pike::OpId done_op = channel->Loop().CreateOp();
+  pike::cli::RpcSessionHost host(*channel, [&](std::string_view line) {
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, line));
+    emitted.push_back(std::move(doc));
+  });
+  host.SetOnIdle([&]() { channel->Loop().Complete(done_op); });
+  host.Start();
+
+  // Start the prompt; mock completes turn 0 synchronously and enters the async
+  // `bash` tool call (`sleep 5`), leaving the session running.
+  host.HandleLine(R"({"id":"p_abort","type":"prompt","message":"run sleep"})");
+  REQUIRE_FALSE(host.IsIdle());
+
+  // Send two concurrent `abort` commands before RunFinished; both must be
+  // answered without overwriting the earlier request ID.
+  host.HandleLine(R"({"id":"a1","type":"abort"})");
+  host.HandleLine(R"({"id":"a2","type":"abort"})");
+
+  if (!host.IsIdle()) {
+    const auto pumped = channel->Loop().RunUntil(
+        done_op, pike::EventLoop::Now() + std::chrono::seconds{5});
+    REQUIRE(pumped.has_value());
+  }
+
+  const glz::generic* a1 = FindResponseById(emitted, "a1");
+  const glz::generic* a2 = FindResponseById(emitted, "a2");
+  REQUIRE(a1 != nullptr);
+  REQUIRE(a2 != nullptr);
+  if (a1 != nullptr) {
+    CHECK((*a1)["success"].get_boolean());
+    CHECK((*a1)["command"].get_string() == "abort");
+  }
+  if (a2 != nullptr) {
+    CHECK((*a2)["success"].get_boolean());
+    CHECK((*a2)["command"].get_string() == "abort");
+  }
+  bool saw_aborted_settled = false;
+  for (const glz::generic& doc : emitted) {
+    if (doc["type"].get_string() == "agent_settled" &&
+        doc["aborted"].get_boolean()) {
+      saw_aborted_settled = true;
+    }
+  }
+  CHECK(saw_aborted_settled);
 }

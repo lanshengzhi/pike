@@ -214,10 +214,4 @@ static_assert(variant_detail::HasUniqueNonEmptyKinds(kConversationRecordKinds),
 [[nodiscard]] std::string_view ConversationRecordKind(
     const ConversationRecord& record) noexcept;
 
-// Canonical single-source JSON payload codec for ConversationRecord.
-[[nodiscard]] std::string SerializeConversationRecordJson(
-    const ConversationRecord& record);
-[[nodiscard]] Result<ConversationRecord> ParseConversationRecordJson(
-    std::string_view kind, std::string_view json);
-
 }  // namespace pike::session

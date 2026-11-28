@@ -47,7 +47,7 @@ expect_pass(
     "cpp file may include private third-party header",
     rules.check_header_hygiene(
         "src/support/CurlDriver.cpp",
-        '#include <curl/curl.h>\n#include <sqlite3.h>\n#include <utf8proc.h>\n',
+        '#include <curl/curl.h>\n#include <md4c.h>\n#include <utf8proc.h>\n',
     ),
 )
 expect_fail(
@@ -59,12 +59,12 @@ expect_fail(
     "curl/curl.h",
 )
 expect_fail(
-    "public header includes sqlite3.h",
+    "public header includes md4c.h",
     rules.check_header_hygiene(
-        "include/pike/session/SqliteStore.hpp",
-        '#pragma once\n#include <sqlite3.h>\n',
+        "include/pike/session/SessionDirectory.hpp",
+        '#pragma once\n#include <md4c.h>\n',
     ),
-    "sqlite3.h",
+    "md4c.h",
 )
 expect_fail(
     "public header includes any unallowlisted third-party header (future deps)",
@@ -78,9 +78,9 @@ expect_fail(
     "public header rejects third-party C headers",
     rules.check_header_hygiene(
         "include/pike/tools/ToolPipeline.hpp",
-        '#pragma once\n#include <sqlite3.h>\n',
+        '#pragma once\n#include <md4c.h>\n',
     ),
-    "sqlite3.h",
+    "md4c.h",
 )
 expect_fail(
     "public support header rejects linux/landlock.h",

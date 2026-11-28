@@ -14,7 +14,7 @@ endif()
 
 # ---- Sanitizer builds (opt-in; CI 'sanitize' job runs ASan + UBSan) ----
 # Global flags instrument every target including FetchContent dependencies so
-# cross-boundary accesses in SQLite3 / C seams are caught too.
+# cross-boundary accesses in C/third-party seams are caught too.
 option(PIKE_SANITIZE_ADDRESS "Compile and link all targets with AddressSanitizer" OFF)
 option(PIKE_SANITIZE_UNDEFINED
   "Compile all targets with UndefinedBehaviorSanitizer, aborting on findings" OFF)

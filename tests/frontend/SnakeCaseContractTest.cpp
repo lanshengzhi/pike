@@ -5,8 +5,6 @@
 #include "pike/ai/ModelCatalog.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/ReadModelWireCodec.hpp"
-#include "pike/session/ReadModel.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -120,11 +118,6 @@ void AssertJsonSnakeCase(std::string_view label, std::string_view json,
   }
   INFO("non-snake_case keys in " << label << ": " << joined);
   CHECK(violations.empty());
-}
-
-template <typename Variant, std::size_t... Is, typename Fn>
-void VisitEachVariantAlternative(std::index_sequence<Is...>, Fn&& fn) {
-  (fn(Variant{std::in_place_index<Is>}), ...);
 }
 
 }  // namespace
@@ -325,38 +318,5 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     AssertJsonSnakeCase("model-catalog-cache.json", oss.str());
 
     fs::remove_all(tmp_dir, ec);
-  }
-
-  SUBCASE("ReadModelBase, every ReadModelPatchPayload, and ReadRecord") {
-    pike::session::ReadModelBase base{};
-    base.session_id = "sess_1";
-    base.provider = "mock";
-    base.model = "mock/default";
-    base.active_tools.push_back(pike::session::ActiveToolExecution{
-        .tool_call_id = "call_1",
-        .tool_name = "bash",
-        .arguments_json = R"({"command":"echo hi"})",
-        .running = true,
-    });
-    base.mcp_servers.push_back(pike::session::ReadMcpServer{
-        .name = "demo",
-        .scope = "user",
-        .transport = "stdio",
-    });
-    AssertJsonSnakeCase("ReadModelBase",
-                        pike::frontend::SerializeReadModelEventJson(base));
-
-    VisitEachVariantAlternative<pike::session::ReadModelPatchPayload>(
-        std::make_index_sequence<
-            std::variant_size_v<pike::session::ReadModelPatchPayload>>{},
-        [](pike::session::ReadModelPatchPayload payload) {
-          pike::session::ReadModelPatch patch{
-              .revision = 1,
-              .payload = std::move(payload),
-          };
-          AssertJsonSnakeCase(
-              "ReadModelPatch",
-              pike::frontend::SerializeReadModelEventJson(patch));
-        });
   }
 }

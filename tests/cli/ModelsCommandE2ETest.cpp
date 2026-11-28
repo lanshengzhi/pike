@@ -475,4 +475,24 @@ TEST_CASE(
   CHECK(cfg_scoped.stdout_text.find("cold-ok") != std::string::npos);
   CHECK(models_hits == 3);
   CHECK(last_post_body.find("\"scoped-only-model\"") != std::string::npos);
+
+  // 4. `--api-key` paired with `--models <provider>/*` resolves target provider
+  //    from the scoped pattern without requiring `--provider` or `--model`.
+  REQUIRE(WriteText(
+      cfg_dir + "/config.json",
+      "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
+      "\"base_url\":\"" +
+          server.BaseUrl() + "/v1\"}}}"));
+  (void)std::remove(cache_file.c_str());
+  last_post_body.clear();
+  last_auth_header.clear();
+
+  const auto cli_models_key = RunPikeOnLoop(
+      loop,
+      {"-p", "--no-session", "--no-mcp", "--models",
+       "local_gw/scoped-only-model", "--api-key", "sk-scoped-cli-key", "hi"},
+      base_env, dir.Path());
+  CHECK(cli_models_key.exit_code == 0);
+  CHECK(cli_models_key.stdout_text.find("cold-ok") != std::string::npos);
+  CHECK(last_auth_header == "Bearer sk-scoped-cli-key");
 }

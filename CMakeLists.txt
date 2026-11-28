@@ -82,7 +82,6 @@ add_library(pike_frontend STATIC ${PIKE_FRONTEND_SOURCES})
 target_include_directories(pike_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend)
 target_link_libraries(pike_frontend
   PUBLIC pike_session pike_support pike_compile_options
-  PRIVATE glaze::glaze
 )
 
 file(GLOB PIKE_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/*.cpp")

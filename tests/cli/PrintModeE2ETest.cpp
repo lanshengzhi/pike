@@ -1264,4 +1264,89 @@ TEST_CASE(
     CHECK_FALSE(docs[0]["id"].get_string().empty());
     CHECK_FALSE(docs[0]["cwd"].get_string().empty());
   }
+
+  SUBCASE(
+      "tool-call turn emits toolcall_start/delta/end, tool_execution_*, and "
+      "toolResult events") {
+    TempDir workspace{"/tmp/pike-json-tool-ws-XXXXXX"};
+    TempDir script_dir{"/tmp/pike-json-tool-sse-XXXXXX"};
+    REQUIRE(!workspace.Path().empty());
+    REQUIRE(!script_dir.Path().empty());
+    WriteFile(workspace.Path() + "/hello.txt", "json-tool-payload\n");
+    WriteFile(
+        script_dir.Path() + "/turn-0.sse",
+        MakeTurnSse("Checking file.",
+                    {ScriptedToolCall{.id = "tc_read_1",
+                                      .name = "read",
+                                      .arguments = R"({"path":"hello.txt"})"}},
+                    "tool_calls"));
+    WriteFile(script_dir.Path() + "/turn-1.sse",
+              MakeTurnSse("Done reading.", {}, "stop"));
+
+    const RunResult res = RunPike(
+        {"--no-session", "--mode", "json", "read hello.txt"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+        workspace.Path());
+    CHECK(res.exit_code == 0);
+    CHECK(res.stderr_text.empty());
+    const auto docs = parse_lines(res.stdout_text);
+
+    bool saw_tc_start = false;
+    bool saw_tc_delta = false;
+    bool saw_tc_end = false;
+    bool saw_exec_start = false;
+    bool saw_exec_end = false;
+    bool saw_tool_result_msg = false;
+    bool saw_settled = false;
+    for (const glz::generic& doc : docs) {
+      const std::string& type = doc["type"].get_string();
+      if (type == "message_update") {
+        const auto& ame = doc["assistantMessageEvent"];
+        const std::string& atype = ame["type"].get_string();
+        if (atype == "toolcall_start" &&
+            ame["id"].get_string() == "tc_read_1" &&
+            ame["toolName"].get_string() == "read") {
+          saw_tc_start = true;
+        } else if (atype == "toolcall_delta" &&
+                   ame["delta"].get_string().find("hello.txt") !=
+                       std::string::npos) {
+          saw_tc_delta = true;
+        } else if (atype == "toolcall_end" &&
+                   ame["toolCall"]["id"].get_string() == "tc_read_1" &&
+                   ame["toolCall"]["name"].get_string() == "read") {
+          saw_tc_end = true;
+        }
+      } else if (type == "tool_execution_start" &&
+                 doc["toolCallId"].get_string() == "tc_read_1" &&
+                 doc["toolName"].get_string() == "read") {
+        saw_exec_start = true;
+      } else if (type == "tool_execution_end" &&
+                 doc["toolCallId"].get_string() == "tc_read_1" &&
+                 !doc["isError"].get_boolean()) {
+        saw_exec_end = true;
+      } else if (type == "message_end" &&
+                 doc["message"]["role"].get_string() == "toolResult" &&
+                 doc["message"]["toolCallId"].get_string() == "tc_read_1") {
+        saw_tool_result_msg = true;
+      } else if (type == "agent_settled") {
+        saw_settled = true;
+      }
+    }
+    CHECK(saw_tc_start);
+    CHECK(saw_tc_delta);
+    CHECK(saw_tc_end);
+    CHECK(saw_exec_start);
+    CHECK(saw_exec_end);
+    CHECK(saw_tool_result_msg);
+    CHECK(saw_settled);
+  }
+
+  SUBCASE("terminal error still reports diagnostic detail on stderr") {
+    const RunResult res = RunPike(
+        {"--no-session", "--mode", "json", "fail please"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:json mode failure",
+         "PIKE_RECOVERY_MAX_RETRIES=0"});
+    CHECK(res.exit_code == 1);
+    CHECK(res.stderr_text.find("json mode failure") != std::string::npos);
+  }
 }

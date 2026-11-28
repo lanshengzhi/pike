@@ -351,18 +351,6 @@ TEST_CASE(
       .removed_tools = {"mcp__noisy__one", "mcp__noisy__two"},
   };
 
-  // Canonical snake_case codec for ReadModelWireCodec remains snake_case.
-  const std::string asst_json =
-      pike::session::SerializeConversationRecordJson(asst_in);
-  CHECK(asst_json.find("\"thought_signature\":\"sig_thought_42\"") !=
-        std::string::npos);
-  CHECK(asst_json.find("\"type\":\"tool_use\"") != std::string::npos);
-
-  const std::string delta_json =
-      pike::session::SerializeConversationRecordJson(delta_in);
-  CHECK(delta_json.find("\"removed_tools\":[\"mcp__noisy__one\","
-                        "\"mcp__noisy__two\"]") != std::string::npos);
-
   // Persisted session JSONL uses the camelCase tree schema
   // (`stopReason: "toolUse"`, `toolCall`, `thoughtSignature`, `toolsRemoved`).
   auto r0 = store->CreateSessionWithRecord("s-codec", "", asst_in);
