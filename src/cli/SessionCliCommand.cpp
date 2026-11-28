@@ -47,16 +47,14 @@ int RunList(const SessionCliPlan& plan) {
     return 0;
   }
 
-  std::fprintf(stdout, "%-24s %-9s %-6s %-28s %s\n", "SESSION_ID", "ROLE",
-               "MSGS", "WORKSPACE", "TITLE");
+  std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
+               "WORKSPACE", "TITLE");
   for (const pike::session::SessionSummary& s : *listed) {
-    const std::string role = s.agent_role.empty() ? "root" : s.agent_role;
     const std::string workspace = OneLinePreview(s.cwd, 28);
     const std::string title =
         OneLinePreview(s.title.empty() ? "(untitled)" : s.title, 64);
-    std::fprintf(stdout, "%-24s %-9s %-6zu %-28s %s\n", s.session_id.c_str(),
-                 role.c_str(), s.message_count, workspace.c_str(),
-                 title.c_str());
+    std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
+                 s.message_count, workspace.c_str(), title.c_str());
   }
   return 0;
 }

@@ -13,7 +13,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "SessionTestHelpers.hpp"
-#include "TempSessionDb.hpp"
+#include "TempSessionDir.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -862,7 +862,7 @@ TEST_CASE(
 TEST_CASE(
     "ReadModel: work published from an initial-Base observer is not lost") {
   pike::EventLoop loop;
-  pike::test::TempSessionDb workspace;
+  pike::test::TempSessionDir workspace;
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.dir()}};
   pike::ai::MockAdapter adapter{
       pike::ai::MockScript{.turns = {TextTurn("first"), TextTurn("second")}}};
@@ -907,7 +907,7 @@ TEST_CASE(
 
 TEST_CASE("ReadModel: a RunFinished observer can start the next run in order") {
   pike::EventLoop loop;
-  pike::test::TempSessionDb workspace;
+  pike::test::TempSessionDir workspace;
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.dir()}};
   pike::ai::MockAdapter adapter{
       pike::ai::MockScript{.turns = {TextTurn("first"), TextTurn("second")}}};
@@ -972,7 +972,7 @@ TEST_CASE("ReadModel: a RunFinished observer can start the next run in order") {
 
 TEST_CASE("ReadModel: a nested subscription never replays a revision twice") {
   pike::EventLoop loop;
-  pike::test::TempSessionDb workspace;
+  pike::test::TempSessionDir workspace;
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.dir()}};
   pike::ai::MockAdapter adapter{
       pike::ai::MockScript{.turns = {ToolTurn("c1"), TextTurn("first answer"),
@@ -1047,7 +1047,7 @@ TEST_CASE("ReadModel: a nested subscription never replays a revision twice") {
 
 TEST_CASE("ReadModel: fixed-seed frontend activity keeps every stream exact") {
   pike::EventLoop loop;
-  pike::test::TempSessionDb workspace;
+  pike::test::TempSessionDir workspace;
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.dir()}};
   pike::ai::MockScript script;
   // Four serial tool calls guarantee enough revisions for every seeded op to
@@ -1582,9 +1582,7 @@ TEST_CASE(
   CHECK(prompt_only[0].name == "review");
 }
 
-TEST_CASE(
-    "ReadModel: entry timestamps, UserBashOutputDelta, and "
-    "SerializeReadRecordJson") {
+TEST_CASE("ReadModel: entry timestamps and UserBashOutputDelta") {
   ReadModelBase base;
   base.session_id = "s-ts";
 
@@ -1664,27 +1662,6 @@ TEST_CASE(
               },
       });
   CHECK(cleared.labels.empty());
-
-  const std::string encoded =
-      pike::session::SerializeReadRecordJson(applied->records[0]);
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, encoded));
-  CHECK(doc["type"].get_string() == "record");
-  CHECK(doc["kind"].get_string() == "user");
-  CHECK(doc["id"].get_string() == "r1");
-  CHECK(doc["parent_id"].get_string().empty());
-  CHECK(doc["timestamp"].get_string() == "2026-03-01T10:00:01.000Z");
-
-  const std::string fallback_encoded =
-      pike::session::SerializeReadRecordJson(pike::session::ReadRecord{
-          .id = "r-epoch",
-          .parent_id = "r1",
-          .record = pike::session::UserPromptRecord{.text = "fallback"},
-      });
-  glz::generic fallback_doc{};
-  REQUIRE(!glz::read_json(fallback_doc, fallback_encoded));
-  CHECK(fallback_doc["timestamp"].get_string() == "1970-01-01T00:00:00.000Z");
-  CHECK(fallback_doc["parent_id"].get_string() == "r1");
 }
 
 TEST_CASE(

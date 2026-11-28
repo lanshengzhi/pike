@@ -723,7 +723,7 @@ expect_fail(
     "parent path traversal in #include is rejected",
     rules.check_source_layering(
         "src/frontend/FrontendRuntime.cpp",
-        '#include "../session/SqliteSessionStore.hpp"\n',
+        '#include "../session/JsonlSessionStore.hpp"\n',
     ),
     "forbidden parent/src traversal",
 )
@@ -731,7 +731,7 @@ expect_fail(
     "cross-directory private header in #include is rejected",
     rules.check_source_layering(
         "src/frontend/FrontendRuntime.cpp",
-        '#include "SqliteSessionStore.hpp"\n',
+        '#include "JsonlSessionStore.hpp"\n',
     ),
     "private header",
 )

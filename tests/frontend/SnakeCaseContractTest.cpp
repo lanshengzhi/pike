@@ -358,12 +358,5 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
               "ReadModelPatch",
               pike::frontend::SerializeReadModelEventJson(patch));
         });
-
-    pike::session::ReadRecord rec{};
-    rec.id = "rec_1";
-    rec.parent_id = "root";
-    rec.timestamp = "2026-01-01T00:00:00Z";
-    AssertJsonSnakeCase("ReadRecord",
-                        pike::session::SerializeReadRecordJson(rec));
   }
 }

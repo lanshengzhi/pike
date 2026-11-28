@@ -120,8 +120,8 @@ TEST_CASE(
     CHECK(*state == tmp.Path() + "/.local/state/pike");
     CHECK(pike::config::UserConfigPath(*cfg) ==
           tmp.Path() + "/.config/pike/config.json");
-    CHECK(pike::config::DatabasePath(*data) ==
-          tmp.Path() + "/.local/share/pike/pike.db");
+    CHECK(pike::config::SessionsDir(*data) ==
+          tmp.Path() + "/.local/share/pike/sessions");
     CHECK(pike::config::McpCredentialsPath(*data) ==
           tmp.Path() + "/.local/share/pike/mcp-credentials.json");
     CHECK(pike::config::ProviderCredentialsPath(*data) ==

@@ -24,7 +24,7 @@
 namespace pike::session {
 
 // Narrow internal host seam between PromptRun and SessionCoordinator::Impl.
-// Keeps PromptRun decoupled from ReadModelBroker, SqliteSessionStore,
+// Keeps PromptRun decoupled from ReadModelBroker, JsonlSessionStore,
 // ResourceLoader, McpRuntimePort, and coordinator command-admission state.
 class PromptRunHost {
  public:

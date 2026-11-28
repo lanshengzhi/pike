@@ -47,7 +47,7 @@ class SessionCoordinator;
 
 // Frontend-described intent for which session a coordinator should open
 // (GLOSSARY.md "Session Command" boundary, ADR-0002). Frontends pass this
-// instead of naming SqliteSessionStore or ConversationHistory: directory
+// instead of naming JsonlSessionStore or ConversationHistory: directory
 // resolution, session opening, forking, and `--no-session` handling all live
 // inside pike_session.
 struct SessionOpenSpec {
@@ -70,15 +70,13 @@ struct SessionOpenSpec {
   // Optional working directory; empty uses process cwd.
   std::string cwd{};
   // Optional base session directory override (`--session-dir`); empty resolves
-  // `PIKE_SESSION_DIR` then `<agent-dir>/sessions/--<encoded-cwd>--`.
+  // `PIKE_SESSION_DIR` then `<data_dir>/sessions/--<encoded-cwd>--`.
   std::string session_dir{};
   // Optional record id to branch from after opening (used by tests /
   // programmatic hosts).
   std::string fork_record_id{};
-  // Optional parent session id & metadata recorded on session creation.
+  // Optional parent session path/id recorded in the session header.
   std::string parent_session_id{};
-  std::string agent_role{"root"};
-  std::string worktree_path{};
 
   [[nodiscard]] static SessionOpenSpec New(std::string name = {},
                                            std::string session_dir = {}) {

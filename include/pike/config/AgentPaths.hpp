@@ -86,7 +86,7 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 [[nodiscard]] std::string ProjectThemesDir(std::string_view cwd);
 
 // Data / State locations.
-[[nodiscard]] std::string DatabasePath(std::string_view data_dir);
+[[nodiscard]] std::string SessionsDir(std::string_view data_dir);
 [[nodiscard]] std::string McpCredentialsPath(std::string_view data_dir);
 [[nodiscard]] std::string ProviderCredentialsPath(std::string_view data_dir);
 [[nodiscard]] std::string ArtifactsDir(std::string_view state_dir);

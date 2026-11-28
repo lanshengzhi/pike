@@ -177,12 +177,12 @@ The in-memory branched tree of Conversation Records and active cursor for a sess
 _Avoid_: Database table, log file handle
 
 **Session Store**:
-The durable, transactional persistence store that commits branched Conversation Histories, active cursors, and full-text searchable session content across workspaces, with portable archive export and import.
-_Avoid_: Caller-drained async channel, scattered queries, per-session directory scan
+The append-only JSONL persistence store that commits branched Conversation Histories per workspace under `--<encoded-cwd>--` directories with session discovery, search, rename, delete, fork, clone, and portable export/import.
+_Avoid_: Caller-drained async channel, scattered queries, embedded SQL database
 
 **Session Locator**:
-The canonical address identifying a persisted session across workspaces and session stores.
-_Avoid_: Session file path, raw database filename
+The canonical `.jsonl` file path identifying a persisted session across workspaces and session directories.
+_Avoid_: Raw database filename, synthetic hash locator
 
 **Session Command**:
 An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.

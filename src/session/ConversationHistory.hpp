@@ -1,6 +1,6 @@
 #pragma once
 
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
@@ -43,7 +43,7 @@ struct SessionContextSettings {
 };
 
 // In-memory branched tree of Conversation Records plus the active cursor bound
-// to `SqliteSessionStore` (or detached for pure unit tests).
+// to `JsonlSessionStore` (or detached for pure unit tests).
 class ConversationHistory {
  public:
   ConversationHistory();
@@ -55,15 +55,14 @@ class ConversationHistory {
   ConversationHistory& operator=(const ConversationHistory&) = delete;
 
   static Result<ConversationHistory> Create(
-      SqliteSessionStore& store, std::string_view explicit_name = {},
+      JsonlSessionStore& store, std::string_view explicit_name = {},
       std::string_view session_id = {}, std::string_view parent_session = {},
-      std::string_view cwd_override = {}, std::string_view agent_role = "root",
-      std::string_view worktree_path = {});
+      std::string_view cwd_override = {});
 
-  static Result<ConversationHistory> Load(
-      SqliteSessionStore& store, std::string_view session_id_or_locator);
+  static Result<ConversationHistory> Load(JsonlSessionStore& store,
+                                          std::string_view session_id_or_path);
 
-  [[nodiscard]] Status EnsurePersistedRow();
+  [[nodiscard]] Status EnsurePersistedFile();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record);
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
       std::span<const ConversationRecord> records);
@@ -131,7 +130,7 @@ class ConversationHistory {
       index_by_id_{};
   std::unordered_map<std::string, std::pair<std::string, std::string>>
       labels_by_id_{};
-  SqliteSessionStore* store_{nullptr};
+  JsonlSessionStore* store_{nullptr};
   std::string pending_name_{};
   bool session_committed_{false};
 };

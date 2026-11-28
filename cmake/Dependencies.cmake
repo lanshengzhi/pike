@@ -315,18 +315,6 @@ FetchContent_MakeAvailable(glaze)
 # Header hygiene: <curl/curl.h> is confined to .cpp translation units.
 find_package(CURL REQUIRED)
 
-# ---- Persistence Dependencies ----
-
-# SQLite amalgamation (embedded WAL + FTS5 + JSON1 persistence foundation).
-# <sqlite3.h> is confined strictly to .cpp translation units; never in include/.
-pike_declare_dependency(
-  sqlite3_amalgamation
-  URL      https://sqlite.org/2026/sqlite-amalgamation-3540100.zip
-  URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(sqlite3_amalgamation)
-
 # ---- TUI Rendering Dependencies (ADR-0004) ----
 
 # utf8proc (grapheme/display-width measurement for the line-buffered TUI).

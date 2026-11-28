@@ -7,7 +7,7 @@
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -15,7 +15,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "SessionTestHelpers.hpp"
-#include "TempSessionDb.hpp"
+#include "TempSessionDir.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -164,7 +164,7 @@ void CheckToolPair(std::span<const ModelMessage> messages,
 TEST_CASE(
     "QueueCompactionIntegration: steering survives proactive compaction and "
     "JSONL resume") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -322,7 +322,7 @@ TEST_CASE(
 
   // The boundary and the injected steering message are durable before the
   // answering turn, with a strict parent chain and the final cursor set.
-  auto journal = pike::session::SqliteSessionStore::Open(db.path());
+  auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   REQUIRE(!session_id.empty());
   auto persisted = journal->LoadSession(session_id);

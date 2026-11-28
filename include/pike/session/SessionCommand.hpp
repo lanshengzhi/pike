@@ -105,7 +105,7 @@ struct ImportSession {
   std::string input_path{};
 };
 
-// Exports the active session to `pike_session_v1` JSONL (`/export`). Idle-only.
+// Exports the active session to a session JSONL file (`/export`). Idle-only.
 // Publishes SessionExported on the Read Model stream with the written path.
 struct ExportSession {
   static constexpr std::string_view kKind = "export_session";

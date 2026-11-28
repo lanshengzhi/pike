@@ -159,14 +159,16 @@ TEST_CASE(
                   pike::session::SubmitPrompt{.prompt = "hello"}})
               .has_value());
   const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
-  // SessionGenesisRecord + UserPromptRecord + AssistantTurnRecord (session name
-  // "rt-test" is stored directly in SQLite session metadata).
-  REQUIRE(snap.records.size() == 3);
+  // SessionInfoRecord ("rt-test") + SessionGenesisRecord + UserPromptRecord +
+  // AssistantTurnRecord.
+  REQUIRE(snap.records.size() == 4);
   CHECK(snap.session_name == "rt-test");
-  CHECK(std::holds_alternative<pike::session::SessionGenesisRecord>(
+  CHECK(std::holds_alternative<pike::session::SessionInfoRecord>(
       snap.records[0].record));
+  CHECK(std::holds_alternative<pike::session::SessionGenesisRecord>(
+      snap.records[1].record));
   const auto* assistant =
-      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[2].record);
+      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[3].record);
   REQUIRE(assistant != nullptr);
   if (assistant != nullptr) {
     CHECK(assistant->text == "Hello, world 🎉");

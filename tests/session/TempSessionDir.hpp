@@ -1,35 +1,33 @@
 #pragma once
 
 #include <cstdlib>
-#include <cstring>
+#include <filesystem>
 #include <string>
-#include <vector>
+#include <system_error>
 
 namespace pike::test {
 
-// RAII temporary directory holding one isolated SQLite session store directory
+// RAII temporary directory holding one isolated JSONL session store directory
 // per test. `path()` returns a child directory that is not created eagerly so
-// lazy creation tests can verify no directory or database file exists before
+// lazy creation tests can verify no directory or session file exists before
 // the first committed record.
-class TempSessionDb {
+class TempSessionDir {
  public:
-  TempSessionDb() {
+  TempSessionDir() {
     char tmpl[] = "/tmp/pike-session-test-XXXXXX";
     char* made = ::mkdtemp(tmpl);
     if (made != nullptr) {
       dir_ = made;
     }
   }
-  ~TempSessionDb() {
+  ~TempSessionDir() {
     if (!dir_.empty()) {
-      const std::string cmd = "rm -rf '" + dir_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
+      std::error_code ec;
+      std::filesystem::remove_all(dir_, ec);
     }
   }
-  TempSessionDb(const TempSessionDb&) = delete;
-  TempSessionDb& operator=(const TempSessionDb&) = delete;
+  TempSessionDir(const TempSessionDir&) = delete;
+  TempSessionDir& operator=(const TempSessionDir&) = delete;
 
   [[nodiscard]] const std::string& dir() const { return dir_; }
   [[nodiscard]] std::string path() const { return dir_ + "/sessions"; }

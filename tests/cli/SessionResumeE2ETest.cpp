@@ -2,10 +2,10 @@
 
 #include <glaze/glaze.hpp>
 
-#include "../session/TempSessionDb.hpp"
+#include "../session/TempSessionDir.hpp"
 #include "ConversationHistory.hpp"
+#include "JsonlSessionStore.hpp"
 #include "PikeE2ERunner.hpp"
-#include "SqliteSessionStore.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>
@@ -85,9 +85,9 @@ std::vector<std::string> MockEnv(const std::string& session_dir,
 }  // namespace
 
 TEST_CASE(
-    "Session E2E: SQLite WAL session persistence, --session, --continue, and "
-    "session export JSONL import") {
-  pike::test::TempSessionDb temp;
+    "Session E2E: JSONL session persistence, --session, --continue, and "
+    "session export/import") {
+  pike::test::TempSessionDir temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_continue{"/tmp/pike-session-capture-XXXXXX"};
@@ -104,7 +104,7 @@ TEST_CASE(
   CHECK(first.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(first.stderr_text.empty());
 
-  auto store = pike::session::SqliteSessionStore::Open(temp.path());
+  auto store = pike::session::JsonlSessionStore::Open(temp.path());
   REQUIRE(store.has_value());
   auto listed = store->ListSessions();
   REQUIRE(listed.has_value());
@@ -113,7 +113,7 @@ TEST_CASE(
   const std::string session_locator = (*listed)[0].path;
   CHECK((*listed)[0].name == "my named session");
   CHECK((*listed)[0].title == "my named session");
-  CHECK(pike::session::SplitSessionLocator(session_locator).has_value());
+  CHECK(session_locator.ends_with(".jsonl"));
   // UserPrompt + AssistantTurn counted as messages.
   CHECK((*listed)[0].message_count == 2);
 
@@ -165,8 +165,8 @@ TEST_CASE(
   REQUIRE(last_assistant != nullptr);
   CHECK(last_assistant->stop_reason == "stop");
 
-  // `pike session export` writes a portable pike_session_v1 JSONL file that
-  // --session can import into a brand-new session directory!
+  // `pike session export` writes a portable session JSONL file that
+  // --session can open directly across session directories.
   const std::string export_jsonl = temp.path() + "/exported.jsonl";
   const RunResult exported =
       RunPike({"session", "export", session_id, export_jsonl, "--session-dir",
@@ -176,7 +176,7 @@ TEST_CASE(
   std::error_code ec;
   CHECK(std::filesystem::is_regular_file(export_jsonl, ec));
 
-  pike::test::TempSessionDb imported_db;
+  pike::test::TempSessionDir imported_db;
   TempDir capture_import{"/tmp/pike-session-capture-XXXXXX"};
   const RunResult imported_run =
       RunPike({"exec", "--session", export_jsonl, "fifth prompt"},
@@ -209,7 +209,7 @@ TEST_CASE(
   CHECK(cli_export.exit_code == 0);
   CHECK(std::filesystem::is_regular_file(subcmd_jsonl, ec));
 
-  pike::test::TempSessionDb subcmd_import_db;
+  pike::test::TempSessionDir subcmd_import_db;
   const RunResult cli_import =
       RunPike({"session", "import", subcmd_jsonl, "--session-dir",
                subcmd_import_db.path()},
@@ -228,7 +228,7 @@ TEST_CASE(
 TEST_CASE(
     "Session E2E: --fork creates a new session linked via parentSession "
     "and leaves the source untouched") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_fork{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
@@ -239,7 +239,7 @@ TEST_CASE(
                                   MockEnv(temp.path(), capture_first.path()));
   REQUIRE(first.exit_code == 0);
 
-  auto store = pike::session::SqliteSessionStore::Open(temp.path());
+  auto store = pike::session::JsonlSessionStore::Open(temp.path());
   REQUIRE(store.has_value());
   auto listed = store->ListSessions();
   REQUIRE(listed.has_value());
@@ -282,7 +282,7 @@ TEST_CASE(
 TEST_CASE(
     "Session E2E: --session-id creates and reuses an explicit ID and "
     "--no-session writes nothing to disk") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
   REQUIRE(!capture.path().empty());
@@ -322,7 +322,7 @@ TEST_CASE(
 }
 
 TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
 
   const RunResult missing =
@@ -362,7 +362,7 @@ TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
 TEST_CASE(
     "Session E2E: ListPersistedSessions does not create a directory that never "
     "existed") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
   const std::string path = temp.path();
 
@@ -374,7 +374,7 @@ TEST_CASE(
 }
 
 TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
 
   const RunResult aborted =
@@ -391,12 +391,12 @@ TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
 }
 
 TEST_CASE(
-    "Session E2E: ListPersistedSessions lists SQLite sessions inside a "
+    "Session E2E: ListPersistedSessions lists JSONL sessions inside a "
     "read-only directory") {
   if (::geteuid() == 0) {
     return;
   }
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
   REQUIRE(!capture.path().empty());

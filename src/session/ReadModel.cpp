@@ -1,6 +1,4 @@
 #include "pike/session/ReadModel.hpp"
-#include "GeneratedId.hpp"
-#include "SqliteSessionStore.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -377,14 +375,6 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
     }
   }
   return out;
-}
-
-std::string SerializeReadRecordJson(const ReadRecord& record) {
-  const std::string timestamp = record.timestamp.empty()
-                                    ? detail::FormatIsoTimestampMs(0)
-                                    : record.timestamp;
-  return detail::SerializeRecordJsonObject(record.id, record.parent_id,
-                                           timestamp, record.record);
 }
 
 namespace {

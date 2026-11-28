@@ -6,7 +6,7 @@
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
@@ -17,7 +17,7 @@
 
 #include "LoopbackHttpServer.hpp"
 #include "SessionTestHelpers.hpp"
-#include "TempSessionDb.hpp"
+#include "TempSessionDir.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -548,13 +548,13 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: records are committed to the journal before the run "
     "completes") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  auto journal = pike::session::SqliteSessionStore::Open(db.path());
+  auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created =
       pike::session::ConversationHistory::Create(*journal, "incremental");
@@ -572,17 +572,18 @@ TEST_CASE(
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
               .has_value());
-  // At the second provider request: session_info + user prompt + assistant turn
-  // + tool execution were already durable; the final assistant turn was not.
-  CHECK(records_during_run == 4);
+  // At the second provider request: session_info + session_genesis + user
+  // prompt + assistant turn + tool execution were already durable; the final
+  // assistant turn was not.
+  CHECK(records_during_run == 5);
 
   auto final_snapshot = journal->LoadSession(history.session_id());
   REQUIRE(final_snapshot.has_value());
-  // session_info, prompt, assistant, tool, final answer.
-  CHECK(final_snapshot->records.size() == 5);
-  CHECK(coordinator.Snapshot().records.size() == 5);
+  // session_info, session_genesis, prompt, assistant, tool, final answer.
+  CHECK(final_snapshot->records.size() == 6);
+  CHECK(coordinator.Snapshot().records.size() == 6);
   const auto& final_assistant = std::get<pike::session::AssistantTurnRecord>(
-      final_snapshot->records[4].record);
+      final_snapshot->records[5].record);
   CHECK(final_assistant.text == "done");
   CHECK(final_assistant.stop_reason == "stop");
 }
@@ -636,7 +637,7 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: an interrupt during in-flight tool work records "
     "aborted results and persists them") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -657,7 +658,7 @@ TEST_CASE(
   };
   MockAdapter adapter{std::move(script)};
 
-  auto journal = pike::session::SqliteSessionStore::Open(db.path());
+  auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created =
       pike::session::ConversationHistory::Create(*journal, "tool abort");
@@ -693,18 +694,18 @@ TEST_CASE(
   // error_message directly on the AssistantTurnRecord (ADR-0003).
   const auto persisted = journal->LoadSession(history.session_id());
   REQUIRE(persisted.has_value());
-  // session_info ("tool abort"), user prompt, tool-calling assistant,
-  // aborted tool result, aborted empty-content assistant turn.
-  REQUIRE(persisted->records.size() == 5);
+  // session_info ("tool abort"), session_genesis, user prompt, tool-calling
+  // assistant, aborted tool result, aborted empty-content assistant turn.
+  REQUIRE(persisted->records.size() == 6);
   const auto* aborted_tool =
-      std::get_if<ToolExecutionRecord>(&persisted->records[3].record);
+      std::get_if<ToolExecutionRecord>(&persisted->records[4].record);
   REQUIRE(aborted_tool != nullptr);
   CHECK(aborted_tool->tool_call_id == "c_slow");
   CHECK(!aborted_tool->success);
   CHECK(aborted_tool->error_code == "Cancelled");
   CHECK(aborted_tool->error_message == "Operation aborted");
   const auto* aborted_turn = std::get_if<pike::session::AssistantTurnRecord>(
-      &persisted->records[4].record);
+      &persisted->records[5].record);
   REQUIRE(aborted_turn != nullptr);
   CHECK(aborted_turn->text.empty());
   CHECK(aborted_turn->stop_reason == "aborted");
@@ -714,7 +715,7 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator::Open owns the journal and history through the session "
     "lifecycle") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -747,16 +748,16 @@ TEST_CASE(
     REQUIRE(
         pike::test::SubmitPromptAndWait(loop, *coordinator, SubmitPrompt{"one"})
             .has_value());
-    // session_info ("opened fresh"), prompt, assistant.
-    CHECK(coordinator->Snapshot().records.size() == 3);
+    // session_info ("opened fresh"), session_genesis, prompt, assistant.
+    CHECK(coordinator->Snapshot().records.size() == 4);
     // The coordinator (not the caller) owns the session store: the session is
-    // listable without any external SqliteSessionStore handle.
+    // listable without any external JsonlSessionStore handle.
     listed = pike::session::ListPersistedSessions(db.path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
     CHECK((*listed)[0].session_id == session_id);
     CHECK((*listed)[0].title == "opened fresh");
-    CHECK((*listed)[0].record_count == 3);
+    CHECK((*listed)[0].record_count == 4);
   }  // <- coordinator and its owned journal/history are destroyed here.
 
   // Resume reloads the persisted tree and cursor into a coordinator-owned
@@ -770,12 +771,12 @@ TEST_CASE(
     auto coordinator = std::move(*reopened);
     const ReadModelBase snapshot = coordinator->Snapshot();
     CHECK(snapshot.session_id == session_id);
-    CHECK(snapshot.records.size() == 3);
-    CHECK(snapshot.lineage.size() == 3);
+    CHECK(snapshot.records.size() == 4);
+    CHECK(snapshot.lineage.size() == 4);
     REQUIRE(
         pike::test::SubmitPromptAndWait(loop, *coordinator, SubmitPrompt{"two"})
             .has_value());
-    return snapshot.records[1].id;
+    return snapshot.records[2].id;
   }();
 
   // Open + fork_record_id re-points the cursor before the first Base snapshot,
@@ -796,13 +797,13 @@ TEST_CASE(
     auto listed = pike::session::ListPersistedSessions(db.path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
-    // 3 ("opened fresh"+"one") + 2 ("two") + 2 ("branched") durable records.
-    CHECK((*listed)[0].record_count == 7);
+    // 4 ("opened fresh"+"one") + 2 ("two") + 2 ("branched") durable records.
+    CHECK((*listed)[0].record_count == 8);
   }
 }
 
 TEST_CASE("SessionCoordinator::Open surfaces typed resume and fork errors") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -1289,7 +1290,7 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: lifecycle commands cover /new, /resume, /name, "
     "/tree, /fork, /clone, /import, /export, and label") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -1413,7 +1414,7 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator::Open supports kInMemory, kContinue, kFork, and "
     "kSessionId modes") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -1488,7 +1489,7 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: exact session-id mode never resumes a prefix match") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -1521,14 +1522,14 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: resume and reopen re-root tools and user bash to the "
     "persisted cwd") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace_a;
   TempDir workspace_b;
   auto store_a =
-      pike::session::SqliteSessionStore::Open(db.path(), workspace_a.Path());
+      pike::session::JsonlSessionStore::Open(db.path(), workspace_a.Path());
   auto store_b =
-      pike::session::SqliteSessionStore::Open(db.path(), workspace_b.Path());
+      pike::session::JsonlSessionStore::Open(db.path(), workspace_b.Path());
   REQUIRE(store_a.has_value());
   REQUIRE(store_b.has_value());
   REQUIRE(store_a
@@ -1587,7 +1588,7 @@ TEST_CASE(
     "SessionCoordinator: replacement with missing cwd fails tools closed") {
   pike::EventLoop loop;
   TempDir workspace;
-  auto store = pike::session::SqliteSessionStore::InMemory(workspace.Path());
+  auto store = pike::session::JsonlSessionStore::InMemory(workspace.Path());
   auto history =
       pike::session::ConversationHistory::Create(store, "", "workspace-rooted");
   REQUIRE(history.has_value());
@@ -1702,7 +1703,7 @@ TEST_CASE(
     "SessionCoordinator: ReadModel replay invariant holds across lazy "
     "session_locator creation, cross-provider SwitchModel, UpdateUserSettings, "
     "and ManageMcp without restarting MCP") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   TempDir workspace;
   TempDir config_dir;
   pike::EventLoop loop;
@@ -1754,28 +1755,23 @@ TEST_CASE(
 
   CHECK(coordinator.Snapshot().provider == "anthropic");
   CHECK(!coordinator.Snapshot().session_locator.empty());
+  CHECK(coordinator.Snapshot().session_locator.ends_with(".jsonl"));
   {
     std::error_code ec;
-    const auto split = pike::session::SplitSessionLocator(
-        coordinator.Snapshot().session_locator);
-    REQUIRE(split.has_value());
-    CHECK(!std::filesystem::exists(split->first, ec));
+    CHECK(!std::filesystem::exists(coordinator.Snapshot().session_locator, ec));
   }
   CHECK(coordinator.Snapshot().mcp_servers.size() == 1);
 
   auto stream = coordinator.Subscribe(256);
 
-  // 1. First prompt lazily materializes the SQLite database on disk and keeps
-  //    `session_locator` synchronized across the Read Model stream.
+  // 1. First prompt lazily materializes the JSONL session file on disk and
+  //    keeps `session_locator` synchronized across the Read Model stream.
   REQUIRE(
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"})
           .has_value());
   {
     std::error_code ec;
-    const auto split = pike::session::SplitSessionLocator(
-        coordinator.Snapshot().session_locator);
-    REQUIRE(split.has_value());
-    CHECK(std::filesystem::exists(split->first, ec));
+    CHECK(std::filesystem::exists(coordinator.Snapshot().session_locator, ec));
   }
 
   // 2. Cross-provider SwitchModel commits ModelChangeRecord and updates both
@@ -1937,7 +1933,7 @@ TEST_CASE(
   CHECK(mcp_port.reload_cancels == 2);
 }
 
-TEST_CASE("SessionCoordinator: JSONL export persists SQLite session history") {
+TEST_CASE("SessionCoordinator: JSONL export persists session history") {
   auto read_text_file = [](const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     REQUIRE(fd >= 0);
@@ -1951,7 +1947,7 @@ TEST_CASE("SessionCoordinator: JSONL export persists SQLite session history") {
     return out;
   };
 
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -1982,7 +1978,8 @@ TEST_CASE("SessionCoordinator: JSONL export persists SQLite session history") {
                   pike::session::ExportSession{.output_path = jsonl_path}})
               .has_value());
   const std::string exported = read_text_file(jsonl_path);
-  CHECK(exported.find("\"pike_session_v1\"") != std::string::npos);
+  CHECK(exported.find("\"type\":\"session\"") != std::string::npos);
+  CHECK(exported.find("\"version\":3") != std::string::npos);
   CHECK(exported.find("Fixed FTS5 tokenizer crash") != std::string::npos);
 }
 
@@ -2167,4 +2164,73 @@ TEST_CASE(
     REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
     CHECK(!coordinator.HasActiveWork());
   }
+}
+
+TEST_CASE(
+    "SessionCoordinator: failed external resume keeps previously resumed "
+    "external store intact") {
+  pike::test::TempSessionDir base_dir;
+  pike::test::TempSessionDir ext_dir_a;
+  pike::test::TempSessionDir ext_dir_b;
+  TempDir workspace;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{
+      .turns = {
+          MockTurn{.events = {TextDelta{.text = "still alive"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+      }}};
+
+  // Seed a valid external session in ext_dir_a and a corrupt file in ext_dir_b.
+  auto ext_store_a = pike::session::JsonlSessionStore::Open(ext_dir_a.path(),
+                                                            workspace.Path());
+  REQUIRE(ext_store_a.has_value());
+  REQUIRE(ext_store_a
+              ->CreateSessionWithRecord("ext-a", "",
+                                        UserPromptRecord{.text = "origin"})
+              .has_value());
+  const auto ext_file_a = ext_store_a->FindFileForSessionId("ext-a");
+  REQUIRE(ext_file_a.has_value());
+
+  std::error_code ec;
+  std::filesystem::create_directories(ext_dir_b.path(), ec);
+  const std::string bad_file_b = ext_dir_b.path() + "/corrupt.jsonl";
+  {
+    const int fd =
+        ::open(bad_file_b.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    REQUIRE(fd >= 0);
+    const std::string junk = "{\"not\":\"a session\"}\n";
+    REQUIRE(::write(fd, junk.data(), junk.size()) ==
+            static_cast<ssize_t>(junk.size()));
+    ::close(fd);
+  }
+
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec::New("", base_dir.path()));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+
+  // 1. Resume valid external session in ext_dir_a (binds external_store).
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ResumeSession{
+                  .session_path_or_id = *ext_file_a}})
+              .has_value());
+  CHECK(coordinator.Snapshot().session_id == "ext-a");
+
+  // 2. Attempt to resume corrupt file in ext_dir_b -> must fail closed WITHOUT
+  //    destroying ext_dir_a's external_store!
+  const auto bad_resume = coordinator.Submit(SessionCommand{
+      pike::session::ResumeSession{.session_path_or_id = bad_file_b}});
+  CHECK_FALSE(bad_resume.has_value());
+  CHECK(coordinator.Snapshot().session_id == "ext-a");
+
+  // 3. Subsequent prompt still commits cleanly into ext_file_a.
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"after failed resume"})
+              .has_value());
+  auto reloaded = ext_store_a->LoadSession(*ext_file_a);
+  REQUIRE(reloaded.has_value());
+  CHECK(reloaded->records.size() >= 3);
 }

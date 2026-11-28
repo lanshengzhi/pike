@@ -1,0 +1,653 @@
+#include <doctest/doctest.h>
+
+#include <glaze/glaze.hpp>
+
+#include "ConversationHistory.hpp"
+#include "JsonlSessionCodec.hpp"
+#include "JsonlSessionStore.hpp"
+#include "TempSessionDir.hpp"
+#include "pike/session/ConversationRecord.hpp"
+#include "pike/session/SessionDirectory.hpp"
+#include "pike/support/UniqueFd.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <variant>
+#include <vector>
+
+namespace {
+
+using pike::session::AssistantTurnRecord;
+using pike::session::BranchSummaryRecord;
+using pike::session::CompactionBoundaryRecord;
+using pike::session::ConversationHistory;
+using pike::session::ConversationRecord;
+using pike::session::JsonlSessionStore;
+using pike::session::LabelRecord;
+using pike::session::ModelChangeRecord;
+using pike::session::RuntimeContextDeltaRecord;
+using pike::session::SessionGenesisRecord;
+using pike::session::SessionInfoRecord;
+using pike::session::ThinkingLevelChangeRecord;
+using pike::session::ToolCallRecord;
+using pike::session::ToolExecutionRecord;
+using pike::session::UsageRecord;
+using pike::session::UserBashRecord;
+using pike::session::UserPromptRecord;
+
+std::vector<std::string> SplitNonEmptyLines(std::string_view text) {
+  std::vector<std::string> lines;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    const std::string_view part = nl == std::string_view::npos
+                                      ? text.substr(pos)
+                                      : text.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? text.size() : nl + 1;
+    if (!part.empty()) {
+      lines.emplace_back(part);
+    }
+  }
+  return lines;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "JsonlSessionStore: lazy creation, session JSONL wire format, DAG "
+    "branching, Fork/Clone, SearchSessions, and JSONL round-trip") {
+  pike::test::TempSessionDir temp;
+  REQUIRE(!temp.path().empty());
+  const std::string ws_a = temp.path() + "/ws-alpha";
+  const std::string ws_b = temp.path() + "/ws-beta";
+  const std::string store_dir = temp.path() + "/data";
+
+  auto store_a = JsonlSessionStore::Open(store_dir, ws_a);
+  REQUIRE(store_a.has_value());
+
+  // 1. Lazy creation: opening, listing, and searching create NO directory or
+  // file on disk.
+  std::error_code ec;
+  CHECK(!std::filesystem::exists(store_dir, ec));
+  REQUIRE(store_a->ListSessions(ws_a).has_value());
+  CHECK(store_a->ListSessions(ws_a)->empty());
+  REQUIRE(store_a->SearchSessions("anything", ws_a, 10).has_value());
+  CHECK(store_a->SearchSessions("anything", ws_a, 10)->empty());
+  CHECK(!std::filesystem::exists(store_dir, ec));
+
+  // 2. First write creates `<timestamp>_<id>.jsonl` in session JSONL format
+  // and round-trips all ConversationRecord variants + DAG branches.
+  auto hist_res = ConversationHistory::Create(*store_a, "Alpha Architecture");
+  REQUIRE(hist_res.has_value());
+  ConversationHistory hist = std::move(*hist_res);
+  const std::string sid_a{hist.session_id()};
+  const std::string file_a{hist.session_locator()};
+  CHECK(file_a.ends_with("_" + sid_a + ".jsonl"));
+  CHECK(!std::filesystem::exists(file_a, ec));
+
+  REQUIRE(hist.Append(SessionGenesisRecord{
+                          .frozen_system_prompt = "You are Pike.",
+                          .frozen_tools = {pike::ai::ToolSchema{
+                              .name = "read",
+                              .description = "Read",
+                              .parameters_json = R"({"type":"object"})"}},
+                      })
+              .has_value());
+  CHECK(std::filesystem::is_regular_file(file_a, ec));
+
+  auto u1 = hist.Append(
+      UserPromptRecord{.text = "Implement native AnthropicAdapter SSE"});
+  REQUIRE(u1.has_value());
+  REQUIRE(hist
+              .Append(AssistantTurnRecord{
+                  .text = "Implemented AnthropicAdapter with cache_control.",
+                  .reasoning = "Need 1h TTL support",
+                  .reasoning_signature = "sig_wal_1",
+                  .provider = "anthropic",
+                  .model = "claude-sonnet-4-5",
+                  .thinking_level = "high",
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 100,
+                          .output = 50,
+                          .cache_read = 20,
+                          .cache_write = 10,
+                          .cache_write_1h = 5,
+                          .total_tokens = 180,
+                          .cost =
+                              pike::ai::TokenCost{
+                                  .input = 0.001,
+                                  .output = 0.002,
+                                  .cache_read = 0.0001,
+                                  .cache_write = 0.0002,
+                                  .total = 0.0033,
+                              },
+                      },
+                  .stop_reason = "stop",
+              })
+              .has_value());
+  REQUIRE(hist.Append(ToolExecutionRecord{
+                          .tool_call_id = "tc_spill",
+                          .tool_name = "bash",
+                          .success = true,
+                          .content = "build green",
+                          .details_json = R"({"exit":0})",
+                          .spilled_output_path = "/tmp/spill-123.log",
+                          .raw_byte_size = 65536,
+                      })
+              .has_value());
+  REQUIRE(hist.Append(RuntimeContextDeltaRecord{
+                          .kind = "tool_search",
+                          .added_tools = {pike::ai::ToolSchema{
+                              .name = "mcp__gh__pr",
+                              .parameters_json = R"({"type":"object"})"}},
+                      })
+              .has_value());
+  REQUIRE(hist.Append(LabelRecord{.target_id = *u1, .label = "milestone"})
+              .has_value());
+
+  // Verify raw session JSONL wire format on disk.
+  {
+    auto raw = pike::ReadFileToString(file_a);
+    REQUIRE(raw.has_value());
+    const auto lines = SplitNonEmptyLines(*raw);
+    REQUIRE(lines.size() == 8);  // header + session_info + 6 records
+
+    glz::generic hdr{};
+    REQUIRE(!glz::read_json(hdr, lines[0]));
+    CHECK(hdr["type"].get_string() == "session");
+    CHECK(static_cast<int>(hdr["version"].get_number()) == 3);
+    CHECK(hdr["id"].get_string() == sid_a);
+    CHECK(hdr["cwd"].get_string() == ws_a);
+
+    glz::generic first_entry{};
+    REQUIRE(!glz::read_json(first_entry, lines[1]));
+    CHECK(first_entry["type"].get_string() == "session_info");
+    CHECK(first_entry["parentId"].is_null());
+    CHECK(first_entry["name"].get_string() == "Alpha Architecture");
+
+    glz::generic genesis_entry{};
+    REQUIRE(!glz::read_json(genesis_entry, lines[2]));
+    CHECK(genesis_entry["type"].get_string() == "message");
+    CHECK(genesis_entry["message"]["role"].get_string() == "system");
+  }
+
+  // Branch from u1 onto an alternate exploration leaf.
+  const std::string main_tip{hist.active_cursor()};
+  REQUIRE(hist.Fork(*u1).has_value());
+  auto alt_leaf =
+      hist.Append(AssistantTurnRecord{.text = "Alternate Gemini branch"});
+  REQUIRE(alt_leaf.has_value());
+
+  // 3. Second session in a different workspace inside the same store dir.
+  auto store_b = JsonlSessionStore::Open(store_dir, ws_b);
+  REQUIRE(store_b.has_value());
+  REQUIRE(store_b
+              ->CreateSessionWithRecord(
+                  "sess-beta-1", "Beta Payments",
+                  UserPromptRecord{.text = "Fix Stripe webhook retry jitter"})
+              .has_value());
+
+  // Workspace-scoped vs global listing & SearchSessions.
+  auto list_a = store_a->ListSessions(ws_a);
+  REQUIRE(list_a.has_value());
+  REQUIRE(list_a->size() == 1);
+  CHECK((*list_a)[0].session_id == sid_a);
+  CHECK((*list_a)[0].path == file_a);
+
+  auto list_all = store_a->ListSessions({});
+  REQUIRE(list_all.has_value());
+  CHECK(list_all->size() == 2);
+
+  auto search_ws = store_a->SearchSessions("Stripe webhook", ws_a, 10);
+  REQUIRE(search_ws.has_value());
+  CHECK(search_ws->empty());
+
+  auto search_global = store_a->SearchSessions("Stripe webhook", {}, 10);
+  REQUIRE(search_global.has_value());
+  REQUIRE(search_global->size() == 1);
+  CHECK((*search_global)[0].session_id == "sess-beta-1");
+  CHECK((*search_global)[0].snippet.find("[Stripe]") != std::string::npos);
+
+  // Punctuation / operator characters never fail search tokenization.
+  auto search_punct = store_a->SearchSessions(
+      R"(AnthropicAdapter::Encode --flag "unclosed -neg OR AND *)", ws_a, 10);
+  REQUIRE(search_punct.has_value());
+  CHECK(!search_punct->empty());
+
+  // 4. ForkSession & CloneSession.
+  const auto full_snap = store_a->LoadSession(sid_a);
+  REQUIRE(full_snap.has_value());
+  CHECK(full_snap->records.size() == 8);  // session_info + 6 + alt_leaf
+  CHECK(full_snap->summary.active_record_id == *alt_leaf);
+
+  auto forked_path = store_a->ForkSession(sid_a, ws_a);
+  REQUIRE(forked_path.has_value());
+  auto forked_snap = store_a->LoadSession(*forked_path);
+  REQUIRE(forked_snap.has_value());
+  // Active lineage at alt_leaf: session_info -> genesis -> u1 -> alt_leaf.
+  CHECK(forked_snap->records.size() == 4);
+  CHECK(forked_snap->header.parent_session == file_a);
+
+  auto cloned_path = store_a->CloneSession(
+      full_snap->header, full_snap->summary.path, full_snap->records, main_tip);
+  REQUIRE(cloned_path.has_value());
+  auto cloned_snap = store_a->LoadSession(*cloned_path);
+  REQUIRE(cloned_snap.has_value());
+  CHECK(cloned_snap->records.size() == 8);
+  CHECK(cloned_snap->summary.active_record_id == main_tip);
+
+  // 5. ExportToJsonlFile + ImportJsonlFile into a brand-new session directory
+  // preserves every record, spilled_output_path, raw_byte_size, and DAG links.
+  const std::string jsonl_file = temp.path() + "/roundtrip.jsonl";
+  auto exported = JsonlSessionStore::ExportToJsonlFile(
+      full_snap->header, full_snap->records, ws_a, jsonl_file);
+  REQUIRE(exported.has_value());
+
+  auto fresh_store =
+      JsonlSessionStore::Open(temp.path() + "/imported-dir", ws_a);
+  REQUIRE(fresh_store.has_value());
+  auto imported_path = fresh_store->ImportJsonlFile(jsonl_file);
+  REQUIRE(imported_path.has_value());
+  auto imported_snap = fresh_store->LoadSession(*imported_path);
+  REQUIRE(imported_snap.has_value());
+  REQUIRE(imported_snap->records.size() == full_snap->records.size());
+  const auto* imp_tool =
+      std::get_if<ToolExecutionRecord>(&imported_snap->records[4].record);
+  REQUIRE(imp_tool != nullptr);
+  CHECK(imp_tool->spilled_output_path == "/tmp/spill-123.log");
+  CHECK(imp_tool->raw_byte_size == 65536);
+  CHECK(imp_tool->details_json == R"({"exit":0})");
+
+  // 6. DeleteSession removes the `.jsonl` file and drops it from search.
+  REQUIRE(store_b->DeleteSession("sess-beta-1").has_value());
+  auto search_after_del = store_a->SearchSessions("Stripe webhook", {}, 10);
+  REQUIRE(search_after_del.has_value());
+  CHECK(search_after_del->empty());
+}
+
+TEST_CASE(
+    "JsonlSessionStore: LoadSession treats special characters as literal "
+    "prefix characters") {
+  pike::test::TempSessionDir temp;
+  auto store = JsonlSessionStore::Open(temp.path(), temp.path() + "/workspace");
+  REQUIRE(store.has_value());
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "wildXabc", "Wildcard decoy",
+                  UserPromptRecord{.text = "must not match wild_"})
+              .has_value());
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "percentXabc", "Percent decoy",
+                  UserPromptRecord{.text = "must not match percent%"})
+              .has_value());
+
+  const auto wildcard = store->LoadSession("wild_");
+  REQUIRE_FALSE(wildcard.has_value());
+  CHECK(wildcard.error().code == pike::ErrorCode::kNotFound);
+  const auto percent = store->LoadSession("percent%");
+  REQUIRE_FALSE(percent.has_value());
+  CHECK(percent.error().code == pike::ErrorCode::kNotFound);
+
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "wild_abc", "Literal underscore",
+                  UserPromptRecord{.text = "literal prefix match"})
+              .has_value());
+  const auto literal = store->LoadSession("wild_");
+  REQUIRE(literal.has_value());
+  CHECK(literal->header.id == "wild_abc");
+}
+
+TEST_CASE(
+    "JsonlSessionStore: lossless session JSONL round-trip of interleaved "
+    "AssistantBlock, thought_signature, removed_tools, and stopReason") {
+  pike::test::TempSessionDir temp;
+  auto store = JsonlSessionStore::Open(temp.path() + "/codec-dir", temp.path());
+  REQUIRE(store.has_value());
+
+  const AssistantTurnRecord asst_in{
+      .text = "A then B",
+      .text_signature = "txs_1",
+      .reasoning = "first thought",
+      .reasoning_signature = "ts_1",
+      .tool_calls = {ToolCallRecord{
+          .id = "tc_gem",
+          .name = "read",
+          .arguments = R"({"path":"main.cpp"})",
+          .thought_signature = "sig_thought_42",
+          .tool_namespace = "builtin",
+      }},
+      .provider = "google",
+      .model = "gemini-2.5-pro",
+      .thinking_level = "high",
+      .stop_reason = "tool_calls",
+      .timestamp_ms = 1700000000123LL,
+      .blocks =
+          {
+              pike::ai::ThinkingBlock{.thinking = "first thought",
+                                      .signature = "ts_1"},
+              pike::ai::TextBlock{.text = "A ", .signature = "txs_1"},
+              pike::ai::ToolUseBlock{.id = "tc_gem",
+                                     .name = "read",
+                                     .input_json = R"({"path":"main.cpp"})"},
+              pike::ai::ThinkingBlock{.thinking = "", .signature = "redacted"},
+              pike::ai::TextBlock{.text = "then B"},
+          },
+  };
+  const RuntimeContextDeltaRecord delta_in{
+      .kind = "mcp_toggle",
+      .content = "Disabled noisy tools.",
+      .added_tools = {pike::ai::ToolSchema{
+          .name = "mcp__clean__search",
+          .description = "Search",
+          .parameters_json = R"({"type":"object"})",
+      }},
+      .timestamp_ms = 1700000000000LL,
+      .removed_tools = {"mcp__noisy__one", "mcp__noisy__two"},
+  };
+
+  // Canonical snake_case codec for ReadModelWireCodec remains snake_case.
+  const std::string asst_json =
+      pike::session::SerializeConversationRecordJson(asst_in);
+  CHECK(asst_json.find("\"thought_signature\":\"sig_thought_42\"") !=
+        std::string::npos);
+  CHECK(asst_json.find("\"type\":\"tool_use\"") != std::string::npos);
+
+  const std::string delta_json =
+      pike::session::SerializeConversationRecordJson(delta_in);
+  CHECK(delta_json.find("\"removed_tools\":[\"mcp__noisy__one\","
+                        "\"mcp__noisy__two\"]") != std::string::npos);
+
+  // Persisted session JSONL uses the camelCase tree schema
+  // (`stopReason: "toolUse"`, `toolCall`, `thoughtSignature`, `toolsRemoved`).
+  auto r0 = store->CreateSessionWithRecord("s-codec", "", asst_in);
+  REQUIRE(r0.has_value());
+  auto r1 = store->Append("s-codec", *r0, delta_in);
+  REQUIRE(r1.has_value());
+
+  const auto file_path = store->FindFileForSessionId("s-codec");
+  REQUIRE(file_path.has_value());
+  const auto raw = pike::ReadFileToString(*file_path);
+  REQUIRE(raw.has_value());
+  CHECK(raw->find("\"api\":\"google-generative-ai\"") != std::string::npos);
+  CHECK(raw->find("\"stopReason\":\"toolUse\"") != std::string::npos);
+  CHECK(raw->find("\"type\":\"toolCall\"") != std::string::npos);
+  CHECK(raw->find("\"thoughtSignature\":\"sig_thought_42\"") !=
+        std::string::npos);
+  CHECK(raw->find("\"toolsRemoved\"") != std::string::npos);
+
+  auto snap = store->LoadSession("s-codec");
+  REQUIRE(snap.has_value());
+  REQUIRE(snap->records.size() == 2);
+  CHECK(std::get<AssistantTurnRecord>(snap->records[0].record) == asst_in);
+  CHECK(std::get<RuntimeContextDeltaRecord>(snap->records[1].record) ==
+        delta_in);
+}
+
+TEST_CASE(
+    "JsonlSessionStore: parses external version-3 sessions with unknown entry "
+    "types and version-1 auto-migration without breaking parent chains") {
+  const std::string pi_v3 =
+      R"({"type":"session","version":3,"id":"pi-ext-1","timestamp":"2026-05-01T10:00:00.000Z","cwd":"/work/pi-proj"})"
+      "\n"
+      R"({"type":"message","id":"e0000001","parentId":null,"timestamp":"2026-05-01T10:00:01.000Z","message":{"role":"system","content":"","sections":{"preamble":"You are Pi.","cwd":"/work/pi-proj"},"toolsAdded":[{"name":"read","description":"Read file","parameters":{"type":"object"}}],"timestamp":1777629601000}})"
+      "\n"
+      R"({"type":"message","id":"e0000002","parentId":"e0000001","timestamp":"2026-05-01T10:00:02.000Z","message":{"role":"user","content":"Hello Pi","timestamp":1777629602000}})"
+      "\n"
+      R"({"type":"custom","id":"e0000003","parentId":"e0000002","timestamp":"2026-05-01T10:00:03.000Z","customType":"pi.virtual-model-state","data":{"provider":"anthropic"}})"
+      "\n"
+      R"({"type":"message","id":"e0000004","parentId":"e0000003","timestamp":"2026-05-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Hi from Pi!"}],"provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","timestamp":1777629604000}})"
+      "\n"
+      R"({"type":"model_change","id":"e0000005","parentId":"e0000004","timestamp":"2026-05-01T10:00:05.000Z","provider":"openai","modelId":"gpt-5"})"
+      "\n"
+      R"({"type":"thinking_level_change","id":"e0000006","parentId":"e0000005","timestamp":"2026-05-01T10:00:06.000Z","thinkingLevel":"medium"})"
+      "\n"
+      R"({"type":"session_info","id":"e0000007","parentId":"e0000006","timestamp":"2026-05-01T10:00:07.000Z","name":"Imported Pi Session"})"
+      "\n";
+
+  auto parsed = pike::session::detail::ParseJsonlContent(
+      pi_v3, "/tmp/pi-ext-1.jsonl", "/fallback");
+  REQUIRE(parsed.has_value());
+  CHECK(parsed->header.version == 3);
+  CHECK(parsed->header.id == "pi-ext-1");
+  CHECK(parsed->header.cwd == "/work/pi-proj");
+  CHECK(parsed->summary.name == "Imported Pi Session");
+  CHECK(parsed->summary.title == "Imported Pi Session");
+  CHECK(parsed->summary.first_message == "Hello Pi");
+  CHECK(parsed->summary.message_count == 2);
+
+  // Unknown `custom` entry (e0000003) is skipped and e0000004's parentId is
+  // remapped cleanly to e0000002 so the active lineage stays intact.
+  REQUIRE(parsed->records.size() == 6);
+  CHECK(parsed->records[0].id == "e0000001");
+  CHECK(
+      std::holds_alternative<SessionGenesisRecord>(parsed->records[0].record));
+  CHECK(std::get<SessionGenesisRecord>(parsed->records[0].record)
+            .frozen_system_prompt.find("You are Pi.") != std::string::npos);
+  CHECK(parsed->records[1].id == "e0000002");
+  CHECK(parsed->records[2].id == "e0000004");
+  CHECK(parsed->records[2].parent_id == "e0000002");
+  CHECK(std::get<AssistantTurnRecord>(parsed->records[2].record).text ==
+        "Hi from Pi!");
+  CHECK(std::get<ModelChangeRecord>(parsed->records[3].record).model_id ==
+        "gpt-5");
+  CHECK(std::get<ThinkingLevelChangeRecord>(parsed->records[4].record)
+            .thinking_level == "medium");
+  CHECK(std::get<SessionInfoRecord>(parsed->records[5].record).name ==
+        std::optional<std::string>{"Imported Pi Session"});
+
+  // Pi v1 linear format (no id/parentId on entries) auto-chains into a tree.
+  const std::string pi_v1 =
+      R"({"type":"session","id":"pi-v1","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/work/v1"})"
+      "\n"
+      R"({"type":"message","timestamp":"2025-01-01T00:00:01.000Z","message":{"role":"user","content":"v1 hello","timestamp":1735689601000}})"
+      "\n"
+      R"({"type":"message","timestamp":"2025-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"v1 world"}],"stopReason":"stop","timestamp":1735689602000}})"
+      "\n";
+  auto parsed_v1 = pike::session::detail::ParseJsonlContent(
+      pi_v1, "/tmp/pi-v1.jsonl", "/fallback");
+  auto parsed_v1_again = pike::session::detail::ParseJsonlContent(
+      pi_v1, "/tmp/pi-v1.jsonl", "/fallback");
+  REQUIRE(parsed_v1.has_value());
+  REQUIRE(parsed_v1_again.has_value());
+  REQUIRE(parsed_v1->records.size() == 2);
+  CHECK(!parsed_v1->records[0].id.empty());
+  CHECK(parsed_v1->records[0].parent_id.empty());
+  CHECK(parsed_v1->records[1].parent_id == parsed_v1->records[0].id);
+  // Deterministic migration: repeated loads produce identical record IDs.
+  CHECK(parsed_v1->records[0].id == parsed_v1_again->records[0].id);
+  CHECK(parsed_v1->records[1].id == parsed_v1_again->records[1].id);
+}
+
+TEST_CASE(
+    "JsonlSessionStore: fail-closed import timestamp sanitization, non-session "
+    "delete guard, export overwrite guard, compaction systemMessage, and "
+    "workspace encoding collision isolation") {
+  pike::test::TempSessionDir temp;
+  REQUIRE(!temp.path().empty());
+  std::error_code ec;
+  std::filesystem::create_directories(temp.path(), ec);
+
+  // 1. Malicious header timestamp with traversal segments must still write
+  // inside store_dir (never outside).
+  const std::string evil_jsonl = temp.path() + "/evil-import.jsonl";
+  {
+    std::ofstream ofs(evil_jsonl);
+    ofs << R"({"type":"session","version":3,"id":"safe-id","timestamp":"../../escape","cwd":"/work/demo"})"
+        << "\n"
+        << R"({"type":"compaction","id":"c0000001","parentId":null,"timestamp":"2026-05-01T10:00:01.000Z","summary":"Compacted","firstKeptEntryId":"c0000001","tokensBefore":12000,"systemMessage":{"role":"system","content":"Checkpoint prompt","toolsAdded":[{"name":"read","description":"Read","parameters":{"type":"object"}}],"timestamp":1777629601000}})"
+        << "\n";
+  }
+  const std::string import_dir = temp.path() + "/imported";
+  auto store = JsonlSessionStore::Open(import_dir, "/work/demo");
+  REQUIRE(store.has_value());
+  auto imported_path = store->ImportJsonlFile(evil_jsonl);
+  REQUIRE(imported_path.has_value());
+  CHECK(imported_path->starts_with(import_dir + "/"));
+  CHECK(imported_path->find("..") == std::string::npos);
+
+  // Compaction systemMessage checkpoint round-trips losslessly.
+  auto loaded = store->LoadSession(*imported_path);
+  REQUIRE(loaded.has_value());
+  REQUIRE(loaded->records.size() == 1);
+  const auto* comp =
+      std::get_if<CompactionBoundaryRecord>(&loaded->records[0].record);
+  REQUIRE(comp != nullptr);
+  REQUIRE(comp->system_checkpoint.has_value());
+  CHECK(comp->system_checkpoint->frozen_system_prompt == "Checkpoint prompt");
+  REQUIRE(comp->system_checkpoint->frozen_tools.size() == 1);
+  CHECK(comp->system_checkpoint->frozen_tools[0].name == "read");
+
+  // 2. Export refuses to overwrite the active/source session file.
+  auto overwrite = JsonlSessionStore::ExportToJsonlFile(
+      loaded->header, loaded->records, "/work/demo", *imported_path,
+      *imported_path);
+  REQUIRE_FALSE(overwrite.has_value());
+  CHECK(overwrite.error().code == pike::ErrorCode::kInvalidArgument);
+
+  // 3. Delete refuses arbitrary non-session `.jsonl` files.
+  const std::string non_session = temp.path() + "/not-a-session.jsonl";
+  {
+    std::ofstream ofs(non_session);
+    ofs << R"({"hello":"world"})" << "\n";
+  }
+  CHECK_FALSE(pike::session::DeletePersistedSession(non_session).has_value());
+  CHECK_FALSE(store->DeleteSession(non_session).has_value());
+  CHECK(std::filesystem::is_regular_file(non_session, ec));
+
+  // 4. Workspaces whose encoded dir names collide (`/a/b` vs `/a-b`) stay
+  // isolated in default XDG session listing and search.
+  const std::string prev_data = std::getenv("PIKE_DATA_DIR") != nullptr
+                                    ? std::getenv("PIKE_DATA_DIR")
+                                    : "";
+  const std::string prev_sdir = std::getenv("PIKE_SESSION_DIR") != nullptr
+                                    ? std::getenv("PIKE_SESSION_DIR")
+                                    : "";
+  ::setenv("PIKE_DATA_DIR", (temp.path() + "/xdg-data").c_str(), 1);
+  ::unsetenv("PIKE_SESSION_DIR");
+
+  const std::string ws_slash = temp.path() + "/a/b";
+  const std::string ws_dash = temp.path() + "/a-b";
+  CHECK(pike::session::EncodeSessionDirName(ws_slash) ==
+        pike::session::EncodeSessionDirName(ws_dash));
+
+  auto dir_slash = pike::session::ResolveSessionDir("", ws_slash);
+  auto dir_dash = pike::session::ResolveSessionDir("", ws_dash);
+  REQUIRE(dir_slash.has_value());
+  REQUIRE(dir_dash.has_value());
+  CHECK(*dir_slash == *dir_dash);
+
+  auto store_slash = JsonlSessionStore::Open(*dir_slash, ws_slash);
+  auto store_dash = JsonlSessionStore::Open(*dir_dash, ws_dash);
+  REQUIRE(store_slash.has_value());
+  REQUIRE(store_dash.has_value());
+  REQUIRE(store_slash
+              ->CreateSessionWithRecord("id-slash", "",
+                                        UserPromptRecord{.text = "sharedterm"})
+              .has_value());
+  REQUIRE(store_dash
+              ->CreateSessionWithRecord("id-dash", "",
+                                        UserPromptRecord{.text = "sharedterm"})
+              .has_value());
+
+  auto list_slash = pike::session::ListPersistedSessions("", ws_slash);
+  auto list_dash = pike::session::ListPersistedSessions("", ws_dash);
+  REQUIRE(list_slash.has_value());
+  REQUIRE(list_dash.has_value());
+  REQUIRE(list_slash->size() == 1);
+  REQUIRE(list_dash->size() == 1);
+  CHECK((*list_slash)[0].session_id == "id-slash");
+  CHECK((*list_dash)[0].session_id == "id-dash");
+
+  auto search_slash =
+      pike::session::SearchPersistedSessions("sharedterm", false, 10, ws_slash);
+  REQUIRE(search_slash.has_value());
+  REQUIRE(search_slash->size() == 1);
+  CHECK((*search_slash)[0].session_id == "id-slash");
+
+  if (!prev_data.empty()) {
+    ::setenv("PIKE_DATA_DIR", prev_data.c_str(), 1);
+  } else {
+    ::unsetenv("PIKE_DATA_DIR");
+  }
+  if (!prev_sdir.empty()) {
+    ::setenv("PIKE_SESSION_DIR", prev_sdir.c_str(), 1);
+  }
+}
+
+TEST_CASE(
+    "JsonlSessionStore: workspace search isolation, AppendBatch chaining, and "
+    "EncodeSessionDirName") {
+  CHECK(pike::session::EncodeSessionDirName("/home/user/my-repo") ==
+        "--home-user-my-repo--");
+  CHECK(pike::session::EncodeSessionDirName("/a/b:c") == "--a-b-c--");
+
+  pike::test::TempSessionDir temp;
+  const std::string store_dir = temp.path() + "/shared";
+  const std::string ws_target = temp.path() + "/ws-target";
+  const std::string ws_noisy = temp.path() + "/ws-noisy";
+
+  auto target_store = JsonlSessionStore::Open(store_dir, ws_target);
+  auto noisy_store = JsonlSessionStore::Open(store_dir, ws_noisy);
+  REQUIRE(target_store.has_value());
+  REQUIRE(noisy_store.has_value());
+
+  REQUIRE(target_store
+              ->EnsureSessionFile("s-target-1", "Target Session", "parent-1",
+                                  ws_target)
+              .has_value());
+  const std::vector<ConversationRecord> batch_records{
+      UserPromptRecord{
+          .text = "Investigate QuantumFluxTokenizer edge case in parser"},
+      AssistantTurnRecord{.text =
+                              "Checking QuantumFluxTokenizer implementation."},
+      ToolExecutionRecord{
+          .tool_call_id = "tc1",
+          .tool_name = "read",
+          .success = true,
+          .content = "QuantumFluxTokenizer::NextToken()",
+      },
+  };
+  auto batch_ids = target_store->AppendBatch("s-target-1", "", batch_records);
+  REQUIRE(batch_ids.has_value());
+  REQUIRE(batch_ids->size() == 3);
+
+  auto empty_batch = target_store->AppendBatch(
+      "s-target-1", (*batch_ids)[2], std::span<const ConversationRecord>{});
+  REQUIRE(empty_batch.has_value());
+  CHECK(empty_batch->empty());
+  CHECK(!target_store->AppendBatch("nonexistent-session", "", batch_records)
+             .has_value());
+
+  for (int i = 0; i < 10; ++i) {
+    REQUIRE(noisy_store
+                ->CreateSessionWithRecord(
+                    "s-noisy-" + std::to_string(i), "Noisy",
+                    UserPromptRecord{
+                        .text = "QuantumFluxTokenizer QuantumFluxTokenizer "
+                                "QuantumFluxTokenizer repeated match"})
+                .has_value());
+  }
+
+  auto ws_hits =
+      target_store->SearchSessions("QuantumFluxTokenizer", ws_target, 2);
+  REQUIRE(ws_hits.has_value());
+  REQUIRE(ws_hits->size() == 2);
+  for (const auto& hit : *ws_hits) {
+    CHECK(hit.session_id == "s-target-1");
+    CHECK(hit.workspace_root == ws_target);
+  }
+
+  auto ws_list = target_store->ListSessions(ws_target);
+  REQUIRE(ws_list.has_value());
+  REQUIRE(ws_list->size() == 1);
+  CHECK((*ws_list)[0].session_id == "s-target-1");
+  CHECK((*ws_list)[0].message_count == 3);
+  CHECK((*ws_list)[0].first_message.find("QuantumFluxTokenizer") !=
+        std::string::npos);
+}

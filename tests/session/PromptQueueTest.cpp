@@ -4,7 +4,7 @@
 #include <pike/ai/OpenAiCompatAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -13,7 +13,7 @@
 
 #include "LoopbackHttpServer.hpp"
 #include "SessionTestHelpers.hpp"
-#include "TempSessionDb.hpp"
+#include "TempSessionDir.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -637,7 +637,7 @@ TEST_CASE(
 
 TEST_CASE(
     "PromptQueue: an injected message is journaled and replays on resume") {
-  pike::test::TempSessionDb db;
+  pike::test::TempSessionDir db;
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -652,7 +652,7 @@ TEST_CASE(
   };
   MockAdapter adapter{std::move(script)};
 
-  auto journal = pike::session::SqliteSessionStore::Open(db.path());
+  auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created = pike::session::ConversationHistory::Create(*journal, "queued");
   REQUIRE(created.has_value());
@@ -683,17 +683,17 @@ TEST_CASE(
   // consumed it, exactly like the prompt the run was admitted with.
   auto snapshot = journal->LoadSession(history.session_id());
   REQUIRE(snapshot.has_value());
-  // session_info ("queued"), prompt ("go"), tool assistant, tool result,
-  // steered user prompt, final assistant answer.
-  REQUIRE(snapshot->records.size() == 6);
+  // session_info ("queued"), session_genesis, prompt ("go"), tool assistant,
+  // tool result, steered user prompt, final assistant answer.
+  REQUIRE(snapshot->records.size() == 7);
   const auto* injected =
-      std::get_if<UserPromptRecord>(&snapshot->records[4].record);
+      std::get_if<UserPromptRecord>(&snapshot->records[5].record);
   REQUIRE(injected != nullptr);
   CHECK(injected->text == "journaled steer");
-  CHECK(snapshot->records[4].parent_id == snapshot->records[3].id);
   CHECK(snapshot->records[5].parent_id == snapshot->records[4].id);
+  CHECK(snapshot->records[6].parent_id == snapshot->records[5].id);
   CHECK(
-      std::get<pike::session::AssistantTurnRecord>(snapshot->records[5].record)
+      std::get<pike::session::AssistantTurnRecord>(snapshot->records[6].record)
           .text == "steered answer");
 
   // A resumed history replays the same model-visible context.
@@ -702,8 +702,8 @@ TEST_CASE(
   REQUIRE(resumed.has_value());
   const std::vector<pike::session::ConversationRecord> active =
       resumed->ActiveRecords();
-  REQUIRE(active.size() == 6);
-  const auto* active_injected = std::get_if<UserPromptRecord>(&active[4]);
+  REQUIRE(active.size() == 7);
+  const auto* active_injected = std::get_if<UserPromptRecord>(&active[5]);
   REQUIRE(active_injected != nullptr);
   CHECK(active_injected->text == "journaled steer");
 

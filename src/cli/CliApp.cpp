@@ -732,7 +732,7 @@ std::string FormatPikeHelp() {
                      "Run non-interactively (final reply or --json NDJSON "
                      "ReadModelEvents)");
   out += std::format("  {:<26} {}\n", "session",
-                     "Manage SQLite sessions (list|search|export|import|"
+                     "Manage persisted sessions (list|search|export|import|"
                      "delete)");
   out += std::format("  {:<26} {}\n", "models",
                      "List available models with optional fuzzy search");

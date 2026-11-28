@@ -4,8 +4,8 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
-#include "SqliteSessionStore.hpp"
-#include "TempSessionDb.hpp"
+#include "JsonlSessionStore.hpp"
+#include "TempSessionDir.hpp"
 
 #include <absl/container/inlined_vector.h>
 
@@ -19,7 +19,7 @@ using pike::session::AssistantTurnRecord;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::SqliteSessionStore;
+using pike::session::JsonlSessionStore;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
@@ -102,16 +102,16 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ConversationHistory: persisted branch tree reloads in a fresh SQLite "
+    "ConversationHistory: persisted branch tree reloads in a fresh JSONL "
     "store") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
   std::string session_id;
   std::string root_id;
   std::string fork_id;
 
   {
-    auto store = SqliteSessionStore::Open(temp.path());
+    auto store = JsonlSessionStore::Open(temp.path());
     REQUIRE(store.has_value());
     auto created = ConversationHistory::Create(*store);
     REQUIRE(created.has_value());
@@ -137,7 +137,7 @@ TEST_CASE(
     REQUIRE(branch_answer.has_value());
   }
 
-  auto store = SqliteSessionStore::Open(temp.path());
+  auto store = JsonlSessionStore::Open(temp.path());
   REQUIRE(store.has_value());
   auto loaded = ConversationHistory::Load(*store, session_id);
   REQUIRE(loaded.has_value());
@@ -154,7 +154,7 @@ TEST_CASE(
   REQUIRE(followup.has_value());
   const std::string continued = std::string{loaded->active_cursor()};
 
-  auto reopened = SqliteSessionStore::Open(temp.path());
+  auto reopened = JsonlSessionStore::Open(temp.path());
   REQUIRE(reopened.has_value());
   auto resumed = ConversationHistory::Load(*reopened, session_id);
   REQUIRE(resumed.has_value());
@@ -168,9 +168,9 @@ TEST_CASE(
 TEST_CASE(
     "ConversationHistory: no empty session is persisted before the first "
     "record") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
-  auto store = SqliteSessionStore::Open(temp.path());
+  auto store = JsonlSessionStore::Open(temp.path());
   REQUIRE(store.has_value());
 
   auto created = ConversationHistory::Create(*store, "aborted run");
@@ -190,7 +190,8 @@ TEST_CASE(
   REQUIRE(after.has_value());
   REQUIRE(after->size() == 1);
   CHECK((*after)[0].session_id == created->session_id());
-  CHECK((*after)[0].record_count == 1);
+  CHECK((*after)[0].record_count == 2);
+  CHECK((*after)[0].message_count == 1);
   CHECK((*after)[0].active_record_id == *first);
   CHECK((*after)[0].title == "aborted run");
 }
@@ -198,9 +199,9 @@ TEST_CASE(
 TEST_CASE(
     "ConversationHistory: moving transfers the store binding and empties the "
     "source") {
-  pike::test::TempSessionDb temp;
+  pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
-  auto store = SqliteSessionStore::Open(temp.path());
+  auto store = JsonlSessionStore::Open(temp.path());
   REQUIRE(store.has_value());
   auto created = ConversationHistory::Create(*store, "moved session");
   REQUIRE(created.has_value());
@@ -218,5 +219,6 @@ TEST_CASE(
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   CHECK((*listed)[0].session_id == session_id);
-  CHECK((*listed)[0].record_count == 1);
+  CHECK((*listed)[0].record_count == 2);
+  CHECK((*listed)[0].message_count == 1);
 }

@@ -1,6 +1,8 @@
 #include "pike/session/SessionDirectory.hpp"
 
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionCodec.hpp"
+#include "JsonlSessionStore.hpp"
+#include "SessionSearch.hpp"
 #include "pike/config/AgentPaths.hpp"
 
 #include <algorithm>
@@ -16,6 +18,8 @@
 namespace pike::session {
 namespace {
 
+namespace fs = std::filesystem;
+
 bool IsAsciiAlnum(char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9');
@@ -29,13 +33,52 @@ bool HasExplicitSessionDirOverride(std::string_view explicit_session_dir) {
   return env != nullptr && env[0] != '\0';
 }
 
+bool IsDefaultEncodedSessionSubdir(std::string_view dir) {
+  if (dir.empty()) {
+    return false;
+  }
+  const auto root = DefaultSessionsRootDir();
+  if (!root.has_value()) {
+    return false;
+  }
+  const fs::path p{detail::NormalizePath(dir)};
+  const std::string fname = p.filename().string();
+  if (fname.size() < 4 || !fname.starts_with("--") || !fname.ends_with("--")) {
+    return false;
+  }
+  return detail::PathsEqual(p.parent_path().string(), *root);
+}
+
+std::vector<std::string> ListSessionSubdirs(std::string_view sessions_root) {
+  std::vector<std::string> dirs;
+  std::error_code ec;
+  if (!fs::is_directory(fs::path{sessions_root}, ec) || ec) {
+    return dirs;
+  }
+  fs::directory_iterator it(fs::path{sessions_root}, ec);
+  if (ec) {
+    return dirs;
+  }
+  for (; it != fs::directory_iterator{}; it.increment(ec)) {
+    if (ec) {
+      break;
+    }
+    std::error_code st_ec;
+    if (it->is_directory(st_ec) && !st_ec) {
+      dirs.push_back(detail::NormalizePath(it->path().string()));
+    }
+  }
+  std::sort(dirs.begin(), dirs.end());
+  return dirs;
+}
+
 }  // namespace
 
 namespace detail {
 
 std::string CurrentWorkingDirectory() {
   std::error_code ec;
-  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  const fs::path cwd = fs::current_path(ec);
   return ec ? std::string{} : cwd.string();
 }
 
@@ -43,13 +86,13 @@ std::string NormalizePath(std::string_view raw, std::string_view base_cwd) {
   if (raw.empty()) {
     return {};
   }
-  std::filesystem::path p{pike::config::ExpandTilde(raw)};
+  fs::path p{pike::config::ExpandTilde(raw)};
   if (p.is_relative()) {
     if (!base_cwd.empty()) {
-      p = std::filesystem::path{pike::config::ExpandTilde(base_cwd)} / p;
+      p = fs::path{pike::config::ExpandTilde(base_cwd)} / p;
     } else {
       std::error_code ec;
-      const auto abs = std::filesystem::absolute(p, ec);
+      const auto abs = fs::absolute(p, ec);
       if (!ec) {
         p = abs;
       }
@@ -107,8 +150,34 @@ void SortSummaries(std::vector<SessionSummary>& summaries) {
 
 Result<std::string> DefaultDataDir() { return pike::config::DefaultDataDir(); }
 
+Result<std::string> DefaultSessionsRootDir() {
+  PIKE_ASSIGN_OR_RETURN(std::string data_dir, DefaultDataDir());
+  return pike::config::SessionsDir(data_dir);
+}
+
+std::string EncodeSessionDirName(std::string_view cwd) {
+  const std::string resolved = cwd.empty() ? detail::CurrentWorkingDirectory()
+                                           : detail::NormalizePath(cwd);
+  std::string_view trimmed = resolved;
+  if (!trimmed.empty() && (trimmed.front() == '/' || trimmed.front() == '\\')) {
+    trimmed.remove_prefix(1);
+  }
+  std::string encoded;
+  encoded.reserve(trimmed.size() + 4);
+  encoded += "--";
+  for (const char ch : trimmed) {
+    if (ch == '/' || ch == '\\' || ch == ':') {
+      encoded.push_back('-');
+    } else {
+      encoded.push_back(ch);
+    }
+  }
+  encoded += "--";
+  return encoded;
+}
+
 Result<std::string> ResolveSessionDir(std::string_view explicit_session_dir,
-                                      std::string_view /*cwd*/) {
+                                      std::string_view cwd) {
   if (!explicit_session_dir.empty()) {
     return detail::NormalizePath(
         pike::config::ExpandTilde(explicit_session_dir));
@@ -117,34 +186,12 @@ Result<std::string> ResolveSessionDir(std::string_view explicit_session_dir,
       env != nullptr && env[0] != '\0') {
     return detail::NormalizePath(pike::config::ExpandTilde(env));
   }
-  return DefaultDataDir();
-}
-
-Result<std::string> ResolveSessionDatabasePath(
-    std::string_view explicit_session_dir) {
-  PIKE_ASSIGN_OR_RETURN(std::string dir,
-                        ResolveSessionDir(explicit_session_dir));
-  if (dir.ends_with(".db") || dir.ends_with(".sqlite") ||
-      dir.ends_with(".sqlite3")) {
-    return dir;
-  }
-  return pike::config::DatabasePath(dir);
-}
-
-std::optional<std::pair<std::string, std::string>> SplitSessionLocator(
-    std::string_view locator) {
-  const std::size_t hash = locator.rfind('#');
-  if (hash == std::string_view::npos || hash == 0 ||
-      hash + 1 >= locator.size()) {
-    return std::nullopt;
-  }
-  const std::string_view left = locator.substr(0, hash);
-  const std::string_view right = locator.substr(hash + 1);
-  if (left.ends_with(".db") || left.ends_with(".sqlite") ||
-      left.ends_with(".sqlite3")) {
-    return std::make_pair(std::string{left}, std::string{right});
-  }
-  return std::nullopt;
+  PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
+  const std::string effective_cwd = cwd.empty()
+                                        ? detail::CurrentWorkingDirectory()
+                                        : detail::NormalizePath(cwd);
+  return detail::NormalizePath(
+      (fs::path{root} / EncodeSessionDirName(effective_cwd)).string());
 }
 
 bool IsValidSessionId(std::string_view id) noexcept {
@@ -164,33 +211,52 @@ bool IsValidSessionId(std::string_view id) noexcept {
 
 Result<std::vector<SessionSummary>> ListPersistedSessions(
     std::string_view session_dir, std::string_view cwd) {
-  PIKE_ASSIGN_OR_RETURN(std::string db_path,
-                        ResolveSessionDatabasePath(session_dir));
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(db_path, cwd));
-  // When using the shared default XDG `<data_dir>/pike.db`, scope to `cwd`
-  // (defaulting to process cwd when omitted). When an isolated `session_dir`
-  // (or `PIKE_SESSION_DIR`) is explicitly provided, only filter by `cwd` if the
-  // caller explicitly passed a non-empty `cwd`.
+  const bool explicit_dir = HasExplicitSessionDirOverride(session_dir);
+  const std::string effective_cwd = cwd.empty()
+                                        ? detail::CurrentWorkingDirectory()
+                                        : detail::NormalizePath(cwd);
+  PIKE_ASSIGN_OR_RETURN(std::string resolved_dir,
+                        ResolveSessionDir(session_dir, effective_cwd));
+  PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                        JsonlSessionStore::Open(resolved_dir, effective_cwd));
+  // Filter by `cwd` whenever using the default `--<encoded-cwd>--` directory
+  // (since distinct paths such as `/a/b` and `/a-b` encode to the same folder
+  // name), or when an explicit session_dir caller passes a non-empty `cwd`.
   std::string ws_filter;
-  if (HasExplicitSessionDirOverride(session_dir)) {
-    if (!cwd.empty()) {
-      ws_filter = detail::NormalizePath(cwd);
-    }
-  } else {
-    ws_filter = cwd.empty() ? detail::CurrentWorkingDirectory()
-                            : detail::NormalizePath(cwd);
+  if (!explicit_dir || !cwd.empty()) {
+    ws_filter = effective_cwd;
   }
   return store.ListSessions(ws_filter);
 }
 
 Result<std::vector<SessionSummary>> ListAllPersistedSessions(
     std::string_view session_dir) {
-  PIKE_ASSIGN_OR_RETURN(std::string db_path,
-                        ResolveSessionDatabasePath(session_dir));
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(db_path));
-  return store.ListSessions({});
+  if (HasExplicitSessionDirOverride(session_dir)) {
+    PIKE_ASSIGN_OR_RETURN(std::string resolved_dir,
+                          ResolveSessionDir(session_dir));
+    if (!IsDefaultEncodedSessionSubdir(resolved_dir)) {
+      PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                            JsonlSessionStore::Open(resolved_dir));
+      return store.ListSessions({});
+    }
+  }
+
+  PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
+  std::vector<SessionSummary> all;
+  for (const std::string& subdir : ListSessionSubdirs(root)) {
+    auto store = JsonlSessionStore::Open(subdir);
+    if (!store.has_value()) {
+      continue;
+    }
+    auto listed = store->ListSessions({});
+    if (!listed.has_value()) {
+      continue;
+    }
+    all.insert(all.end(), std::make_move_iterator(listed->begin()),
+               std::make_move_iterator(listed->end()));
+  }
+  detail::SortSummaries(all);
+  return all;
 }
 
 Result<std::optional<std::string>> FindSessionByExactId(
@@ -202,7 +268,6 @@ Result<std::optional<std::string>> FindSessionByExactId(
       return std::optional<std::string>{s.path};
     }
   }
-  // Also check global DB if shared DB has it under another workspace.
   PIKE_ASSIGN_OR_RETURN(auto all, ListAllPersistedSessions(session_dir));
   for (const SessionSummary& s : all) {
     if (s.session_id == session_id) {
@@ -218,11 +283,6 @@ Result<std::optional<std::string>> FindMostRecentSession(
   if (sessions.empty()) {
     return std::optional<std::string>{std::nullopt};
   }
-  for (const SessionSummary& s : sessions) {
-    if (s.agent_role.empty() || s.agent_role == "root") {
-      return std::optional<std::string>{s.path};
-    }
-  }
   return std::optional<std::string>{sessions.front().path};
 }
 
@@ -236,92 +296,70 @@ Result<ResolvedSessionPath> ResolveSessionPath(std::string_view arg,
                                         ? detail::CurrentWorkingDirectory()
                                         : detail::NormalizePath(cwd);
 
-  // 1. Explicit `<db_path>#<session_id>` locator.
-  if (const auto split = SplitSessionLocator(arg); split.has_value()) {
-    const std::string norm_db =
-        detail::NormalizePath(split->first, effective_cwd);
-    PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                          SqliteSessionStore::Open(norm_db, effective_cwd));
-    auto loaded = store.LoadSession(split->second);
-    if (!loaded.has_value()) {
-      return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
-    }
-    return ResolvedSessionPath{
-        .kind = ResolvedSessionPath::Kind::kLocal,
-        .path = loaded->summary.path,
-        .session_id = loaded->summary.session_id,
-        .db_path = norm_db,
-        .cwd = loaded->summary.cwd,
-    };
-  }
-
-  // 2. External `.jsonl` path for import/open.
+  // 1. Explicit `.jsonl` file path (must carry a valid session header).
   if (arg.ends_with(".jsonl") || arg.find('/') != std::string_view::npos ||
       arg.find('\\') != std::string_view::npos) {
     const std::string norm_path = detail::NormalizePath(arg, effective_cwd);
     std::error_code ec;
-    if (arg.ends_with(".jsonl") &&
-        std::filesystem::is_regular_file(norm_path, ec) && !ec) {
+    if (arg.ends_with(".jsonl") && fs::is_regular_file(norm_path, ec) && !ec) {
+      auto hdr = detail::ReadSessionHeaderOnly(norm_path);
+      if (!hdr.has_value()) {
+        return ResolvedSessionPath{.kind =
+                                       ResolvedSessionPath::Kind::kNotFound};
+      }
       return ResolvedSessionPath{
           .kind = ResolvedSessionPath::Kind::kPath,
           .path = norm_path,
-          .cwd = effective_cwd,
+          .session_id = hdr->id,
+          .cwd = hdr->cwd.empty() ? effective_cwd : hdr->cwd,
       };
     }
     return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
   }
 
-  // 3. Exact & prefix match in local workspace sessions.
+  // 2. Exact & literal prefix match in local workspace sessions.
   if (auto local = ListPersistedSessions(session_dir, effective_cwd);
       local.has_value()) {
     for (const SessionSummary& s : *local) {
       if (s.session_id == arg) {
-        const auto sp = SplitSessionLocator(s.path);
         return ResolvedSessionPath{
             .kind = ResolvedSessionPath::Kind::kLocal,
             .path = s.path,
             .session_id = s.session_id,
-            .db_path = sp.has_value() ? sp->first : std::string{},
             .cwd = s.cwd,
         };
       }
     }
     for (const SessionSummary& s : *local) {
       if (s.session_id.starts_with(arg)) {
-        const auto sp = SplitSessionLocator(s.path);
         return ResolvedSessionPath{
             .kind = ResolvedSessionPath::Kind::kLocal,
             .path = s.path,
             .session_id = s.session_id,
-            .db_path = sp.has_value() ? sp->first : std::string{},
             .cwd = s.cwd,
         };
       }
     }
   }
 
-  // 4. Global search across all workspaces in the database.
+  // 3. Global search across all workspaces.
   if (auto all = ListAllPersistedSessions(session_dir); all.has_value()) {
     for (const SessionSummary& s : *all) {
       if (s.session_id == arg) {
-        const auto sp = SplitSessionLocator(s.path);
         return ResolvedSessionPath{
             .kind = ResolvedSessionPath::Kind::kGlobal,
             .path = s.path,
             .session_id = s.session_id,
-            .db_path = sp.has_value() ? sp->first : std::string{},
             .cwd = s.cwd,
         };
       }
     }
     for (const SessionSummary& s : *all) {
       if (s.session_id.starts_with(arg)) {
-        const auto sp = SplitSessionLocator(s.path);
         return ResolvedSessionPath{
             .kind = ResolvedSessionPath::Kind::kGlobal,
             .path = s.path,
             .session_id = s.session_id,
-            .db_path = sp.has_value() ? sp->first : std::string{},
             .cwd = s.cwd,
         };
       }
@@ -344,12 +382,13 @@ Result<std::string> ExportSessionToJsonl(std::string_view session_arg,
                                         : detail::NormalizePath(cwd);
 
   if (session_arg.ends_with(".jsonl")) {
+    const std::string source_path =
+        detail::NormalizePath(session_arg, effective_cwd);
     PIKE_ASSIGN_OR_RETURN(
         SessionSnapshot snap,
-        SqliteSessionStore::ParseJsonlFile(session_arg, effective_cwd));
-    return SqliteSessionStore::ExportToJsonlFile(snap.header, snap.records,
-                                                 snap.summary.active_record_id,
-                                                 effective_cwd, output_path);
+        JsonlSessionStore::ParseJsonlFile(source_path, effective_cwd));
+    return JsonlSessionStore::ExportToJsonlFile(
+        snap.header, snap.records, effective_cwd, output_path, source_path);
   }
 
   PIKE_ASSIGN_OR_RETURN(
@@ -359,72 +398,56 @@ Result<std::string> ExportSessionToJsonl(std::string_view session_arg,
     return Fail(ErrorCode::kNotFound,
                 "session '" + std::string{session_arg} + "' does not exist");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string db_path,
-                        resolved.db_path.empty()
-                            ? ResolveSessionDatabasePath(session_dir)
-                            : Result<std::string>{resolved.db_path});
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(db_path, effective_cwd));
-  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
-                        store.LoadSession(resolved.session_id));
-  return SqliteSessionStore::ExportToJsonlFile(snap.header, snap.records,
-                                               snap.summary.active_record_id,
-                                               effective_cwd, output_path);
+  PIKE_ASSIGN_OR_RETURN(
+      SessionSnapshot snap,
+      JsonlSessionStore::ParseJsonlFile(resolved.path, effective_cwd));
+  return JsonlSessionStore::ExportToJsonlFile(
+      snap.header, snap.records, effective_cwd, output_path, resolved.path);
 }
 
-Result<void> DeletePersistedSession(std::string_view session_locator_or_id,
+Result<void> DeletePersistedSession(std::string_view session_path_or_id,
                                     std::string_view session_dir) {
-  if (session_locator_or_id.empty()) {
+  if (session_path_or_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
-  }
-  if (const auto split = SplitSessionLocator(session_locator_or_id);
-      split.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                          SqliteSessionStore::Open(split->first));
-    return store.DeleteSession(split->second);
   }
   PIKE_ASSIGN_OR_RETURN(
       ResolvedSessionPath resolved,
-      ResolveSessionPath(session_locator_or_id, {}, session_dir));
+      ResolveSessionPath(session_path_or_id, {}, session_dir));
   if (resolved.kind == ResolvedSessionPath::Kind::kNotFound ||
-      resolved.db_path.empty()) {
+      resolved.path.empty()) {
     return Fail(
         ErrorCode::kNotFound,
-        "session '" + std::string{session_locator_or_id} + "' does not exist");
+        "session '" + std::string{session_path_or_id} + "' does not exist");
   }
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(resolved.db_path));
-  return store.DeleteSession(resolved.session_id);
+  const std::string parent_dir = fs::path{resolved.path}.parent_path().string();
+  PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                        JsonlSessionStore::Open(parent_dir));
+  return store.DeleteSession(resolved.path);
 }
 
-Result<void> RenamePersistedSession(std::string_view session_locator_or_id,
+Result<void> RenamePersistedSession(std::string_view session_path_or_id,
                                     std::string_view new_name,
                                     std::string_view session_dir) {
-  if (session_locator_or_id.empty()) {
+  if (session_path_or_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
   if (detail::SanitizeSessionName(new_name).empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "session name must not be empty or whitespace");
   }
-  if (const auto split = SplitSessionLocator(session_locator_or_id);
-      split.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                          SqliteSessionStore::Open(split->first));
-    return store.RenameSession(split->second, new_name);
-  }
   PIKE_ASSIGN_OR_RETURN(
       ResolvedSessionPath resolved,
-      ResolveSessionPath(session_locator_or_id, {}, session_dir));
+      ResolveSessionPath(session_path_or_id, {}, session_dir));
   if (resolved.kind == ResolvedSessionPath::Kind::kNotFound ||
-      resolved.db_path.empty()) {
+      resolved.path.empty()) {
     return Fail(
         ErrorCode::kNotFound,
-        "session '" + std::string{session_locator_or_id} + "' does not exist");
+        "session '" + std::string{session_path_or_id} + "' does not exist");
   }
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(resolved.db_path));
-  return store.RenameSession(resolved.session_id, new_name);
+  const std::string parent_dir = fs::path{resolved.path}.parent_path().string();
+  PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                        JsonlSessionStore::Open(parent_dir));
+  return store.RenameSession(resolved.path, new_name);
 }
 
 Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
@@ -433,22 +456,49 @@ Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
   if (query.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "search query must not be empty");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string db_path,
-                        ResolveSessionDatabasePath(session_dir));
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(db_path, cwd));
-  std::string ws_filter;
-  if (!all_workspaces) {
-    if (HasExplicitSessionDirOverride(session_dir)) {
-      if (!cwd.empty()) {
-        ws_filter = detail::NormalizePath(cwd);
+  const bool explicit_dir = HasExplicitSessionDirOverride(session_dir);
+  const std::string effective_cwd = cwd.empty()
+                                        ? detail::CurrentWorkingDirectory()
+                                        : detail::NormalizePath(cwd);
+
+  if (explicit_dir || !all_workspaces) {
+    PIKE_ASSIGN_OR_RETURN(std::string resolved_dir,
+                          ResolveSessionDir(session_dir, effective_cwd));
+    if (!all_workspaces || !IsDefaultEncodedSessionSubdir(resolved_dir)) {
+      PIKE_ASSIGN_OR_RETURN(
+          JsonlSessionStore store,
+          JsonlSessionStore::Open(resolved_dir, effective_cwd));
+      std::string ws_filter;
+      if (!all_workspaces && (!explicit_dir || !cwd.empty())) {
+        ws_filter = effective_cwd;
       }
-    } else {
-      ws_filter = cwd.empty() ? detail::CurrentWorkingDirectory()
-                              : detail::NormalizePath(cwd);
+      return store.SearchSessions(query, ws_filter, limit);
     }
   }
-  return store.SearchSessions(query, ws_filter, limit);
+
+  PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
+  std::vector<SessionSnapshot> snapshots;
+  for (const std::string& subdir : ListSessionSubdirs(root)) {
+    std::error_code ec;
+    fs::directory_iterator it(fs::path{subdir}, ec);
+    if (ec) {
+      continue;
+    }
+    for (; it != fs::directory_iterator{}; it.increment(ec)) {
+      if (ec) {
+        break;
+      }
+      const fs::path p = it->path();
+      if (!p.filename().string().ends_with(".jsonl")) {
+        continue;
+      }
+      if (auto snap = detail::ParseSnapshotFromJsonlFile(p.string(), {});
+          snap.has_value()) {
+        snapshots.push_back(std::move(*snap));
+      }
+    }
+  }
+  return detail::SearchSessionSnapshots(snapshots, query, limit);
 }
 
 Result<std::string> ImportSessionFromJsonl(std::string_view input_path,
@@ -460,10 +510,10 @@ Result<std::string> ImportSessionFromJsonl(std::string_view input_path,
   const std::string effective_cwd = cwd.empty()
                                         ? detail::CurrentWorkingDirectory()
                                         : detail::NormalizePath(cwd);
-  PIKE_ASSIGN_OR_RETURN(std::string db_path,
-                        ResolveSessionDatabasePath(session_dir));
-  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
-                        SqliteSessionStore::Open(db_path, effective_cwd));
+  PIKE_ASSIGN_OR_RETURN(std::string resolved_dir,
+                        ResolveSessionDir(session_dir, effective_cwd));
+  PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                        JsonlSessionStore::Open(resolved_dir, effective_cwd));
   return store.ImportJsonlFile(
       detail::NormalizePath(input_path, effective_cwd));
 }

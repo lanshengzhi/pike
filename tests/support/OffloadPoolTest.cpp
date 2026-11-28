@@ -6,8 +6,6 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 
-#include <sqlite3.h>
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -218,33 +216,4 @@ TEST_CASE(
   pool.reset();
   CHECK(loop.DescribePending().starts_with(
       "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
-}
-
-TEST_CASE("Sqlite3 amalgamation: in-memory JSON1 and FTS5 smoke test") {
-  sqlite3* db = nullptr;
-  REQUIRE(::sqlite3_open(":memory:", &db) == SQLITE_OK);
-  REQUIRE(db != nullptr);
-
-  char* err_msg = nullptr;
-  const char* schema_sql =
-      "CREATE VIRTUAL TABLE docs USING fts5(title, body);"
-      "INSERT INTO docs(title, body) VALUES "
-      "('pike', 'deterministic single-threaded C++23 coding engine'),"
-      "('other', 'unrelated document text');";
-  REQUIRE(::sqlite3_exec(db, schema_sql, nullptr, nullptr, &err_msg) ==
-          SQLITE_OK);
-
-  sqlite3_stmt* stmt = nullptr;
-  const char* query_sql =
-      "SELECT title, json_extract('{\"engine\":\"pike\",\"phase\":0}', "
-      "'$.engine') FROM docs WHERE docs MATCH 'deterministic';";
-  REQUIRE(::sqlite3_prepare_v2(db, query_sql, -1, &stmt, nullptr) == SQLITE_OK);
-  REQUIRE(::sqlite3_step(stmt) == SQLITE_ROW);
-  CHECK(std::string{reinterpret_cast<const char*>(
-            ::sqlite3_column_text(stmt, 0))} == "pike");
-  CHECK(std::string{reinterpret_cast<const char*>(
-            ::sqlite3_column_text(stmt, 1))} == "pike");
-  CHECK(::sqlite3_step(stmt) == SQLITE_DONE);
-  ::sqlite3_finalize(stmt);
-  ::sqlite3_close(db);
 }

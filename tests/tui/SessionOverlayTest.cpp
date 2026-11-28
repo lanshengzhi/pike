@@ -5,7 +5,7 @@
 #include "OverlayController.hpp"
 #include "TerminalHost.hpp"
 #include "TerminalInput.hpp"
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include "Theme.hpp"
 #include "TuiController.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
@@ -103,13 +103,15 @@ std::string WriteSampleSession(const std::string& dir, const std::string& id,
                                const std::string& user_msg,
                                const std::string& name = {},
                                const std::string& parent_session = {}) {
-  auto store = pike::session::SqliteSessionStore::Open(dir, cwd);
+  auto store = pike::session::JsonlSessionStore::Open(dir, cwd);
   REQUIRE(store.has_value());
   const pike::session::ConversationRecord rec = pike::session::UserPromptRecord{
       .text = user_msg.empty() ? "init" : user_msg};
   REQUIRE(store->CreateSessionWithRecord(id, name, rec, parent_session)
               .has_value());
-  return store->LocatorFor(id);
+  const auto path = store->FindFileForSessionId(id);
+  REQUIRE(path.has_value());
+  return *path;
 }
 
 class RecordingOverlayHost final : public OverlayHost {
@@ -242,7 +244,7 @@ constexpr const char* kModelJson = R"([
 
 TEST_CASE(
     "SessionDirectory: RenamePersistedSession and DeletePersistedSession "
-    "update SQLite sessions") {
+    "update JSONL sessions") {
   TempDir dir;
   REQUIRE(!dir.Path().empty());
 
@@ -541,7 +543,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionOverlay: TuiController live/offline rename and SQLite delete") {
+    "SessionOverlay: TuiController live/offline rename and JSONL delete") {
   TempDir dir;
   REQUIRE(!dir.Path().empty());
   const std::string sessions_dir = dir.Path() + "/sessions";
@@ -581,6 +583,7 @@ TEST_CASE(
   renderer.SetSize(100, 24);
   FakeTerminalHost host;
   TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.SetTrashCommandForTest("");
   ctrl.Start();
 
   for (const char c : std::string_view{"/resume"}) {

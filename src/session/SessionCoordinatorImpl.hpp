@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ConversationHistory.hpp"
+#include "JsonlSessionStore.hpp"
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
-#include "SqliteSessionStore.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -52,12 +52,11 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // Store + history owned on behalf of a frontend that opened the session
   // through Open().
   struct Owned {
-    std::optional<SqliteSessionStore> owned_store{};
-    std::unique_ptr<SqliteSessionStore> external_store{};
-    SqliteSessionStore* store{nullptr};
+    std::optional<JsonlSessionStore> owned_store{};
+    std::unique_ptr<JsonlSessionStore> external_store{};
+    JsonlSessionStore* store{nullptr};
     ConversationHistory history{};
 
-    Result<void> BindStoreFor(std::string_view db_path);
     Result<ConversationHistory> LoadHistory(std::string_view source);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);

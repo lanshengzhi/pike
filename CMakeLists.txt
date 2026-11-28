@@ -31,19 +31,6 @@ include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
 include(cmake/ArchitectureBoundary.cmake)
 
-add_library(pike_sqlite3 STATIC "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c")
-target_include_directories(pike_sqlite3 SYSTEM PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
-target_compile_definitions(pike_sqlite3
-  PRIVATE
-    SQLITE_THREADSAFE=1
-    SQLITE_ENABLE_FTS5
-    SQLITE_ENABLE_JSON1
-    SQLITE_OMIT_LOAD_EXTENSION
-    SQLITE_DQS=0
-    SQLITE_DEFAULT_MEMSTATUS=0
-)
-target_compile_options(pike_sqlite3 PRIVATE -w)
-
 # Only test harnesses (`PikeE2ERunner.hpp`) allocate PTYs via openpty().
 find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 
@@ -85,7 +72,7 @@ add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
-  PRIVATE glaze::glaze pike_sqlite3
+  PRIVATE glaze::glaze
 )
 
 # ---- Frontends & Entry Point ----
@@ -156,7 +143,6 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
-    pike_sqlite3
     glaze::glaze
     doctest::doctest
     pike_compile_options

@@ -153,6 +153,7 @@ struct CompactionBoundaryRecord {
   std::int64_t tokens_before{0};
   std::optional<pike::ai::TokenUsage> usage{};
   std::string details_json{};
+  std::optional<SessionGenesisRecord> system_checkpoint{};
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 

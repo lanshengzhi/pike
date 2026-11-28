@@ -265,8 +265,8 @@ std::string ProjectThemesDir(std::string_view cwd) {
   return ResolvePath("themes", ProjectConfigDir(cwd));
 }
 
-std::string DatabasePath(std::string_view data_dir) {
-  return ResolvePath("pike.db", data_dir);
+std::string SessionsDir(std::string_view data_dir) {
+  return ResolvePath("sessions", data_dir);
 }
 
 std::string McpCredentialsPath(std::string_view data_dir) {

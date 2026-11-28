@@ -4,7 +4,7 @@
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
 #include "GeneratedId.hpp"
-#include "SqliteSessionStore.hpp"
+#include "JsonlSessionStore.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
@@ -109,7 +109,7 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
 ReadModelBase BuildInitialReadModel(
     const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
-    const SqliteSessionStore* store,
+    const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources) {
   if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {

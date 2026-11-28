@@ -416,7 +416,7 @@ struct SessionReplaced {
   bool operator==(const SessionReplaced&) const = default;
 };
 
-// Published when ExportSession writes a `pike_session_v1` JSONL file.
+// Published when ExportSession writes a session JSONL file.
 struct SessionExported {
   static constexpr std::string_view kKind = "session_exported";
   std::string format{"jsonl"};
@@ -495,11 +495,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // order. Pointers remain valid while `base.records` is not mutated.
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
     const ReadModelBase& base);
-
-// Serializes a ReadRecord as a single pike_session_v1 JSONL record envelope
-// (no trailing newline). Uses `record.timestamp` when present, falling back to
-// epoch 0.
-[[nodiscard]] std::string SerializeReadRecordJson(const ReadRecord& record);
 
 // Cumulative session statistics aggregated over ALL records in `base.records`
 // plus active branch context-window usage (stopping at
