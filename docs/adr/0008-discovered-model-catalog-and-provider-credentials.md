@@ -4,7 +4,7 @@ Status: accepted
 
 ## Context
 
-Compiling a static vendor model list into C++ causes permanent catalog drift: newly released models and local or self-hosted gateway routes (such as OpenAI/Anthropic-compatible local proxies, LiteLLM, or vLLM) miss capability metadata, stale prices fabricate spend, uncredentialed built-in providers clutter model pickers, and tests pin obsolete model IDs. At the same time, requiring shell environment variables for every API key breaks non-login harnesses, daemons, and ACP editors, while putting secrets inside shareable `config.json` risks leaking credentials. Pike must remain standalone and gateway-agnostic (ADR-0007) while delivering fast offline startup and explainable degradation (ADR-0005).
+Compiling a static vendor model list into C++ causes permanent catalog drift: newly released models and local or self-hosted gateway routes (such as OpenAI/Anthropic-compatible local proxies, LiteLLM, or vLLM) miss capability metadata, stale prices fabricate spend, uncredentialed built-in providers clutter model pickers, and tests pin obsolete model IDs. At the same time, requiring shell environment variables for every API key breaks non-login and headless harnesses, while putting secrets inside shareable `config.json` risks leaking credentials. Pike must remain standalone and gateway-agnostic (ADR-0007) while delivering fast offline startup and explainable degradation (ADR-0005).
 
 ## Decision
 
@@ -23,7 +23,7 @@ Compiling a static vendor model list into C++ causes permanent catalog drift: ne
 - **Keep a compiled or bundled `catalog.json` seed updated per release.** Rejected: still drifts between releases, couples tests to vendor model names, and masks stale pricing as authoritative.
 - **Fetch an external third-party metadata registry (e.g. `models.dev`) by default.** Rejected for the core design: adds a hidden third-party network dependency and schema surface; the catalog module keeps a clean internal seam if optional enrichment for bare vendor APIs is ever added later.
 - **Default unknown `context_window` to a fixed 128K constant and unknown `pricing` to `0`.** Rejected: silently mis-triggers or skips compaction on 32K/1M models and fabricates `$0.00` spend, violating ADR-0005.
-- **Store API keys directly in `config.json` or require shell env vars only.** Rejected: inline secrets pollute shareable dotfiles; env-only auth fails in non-login agent harnesses, ACP editors, and background daemons.
+- **Store API keys directly in `config.json` or require shell env vars only.** Rejected: inline secrets pollute shareable dotfiles; env-only auth fails in non-login and headless agent harnesses.
 
 ## Consequences
 

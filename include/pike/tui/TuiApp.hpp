@@ -1,23 +1,18 @@
 #pragma once
 
 #include "pike/frontend/FrontendRuntime.hpp"
-#include "pike/frontend/SessionChannel.hpp"
 
-#include <optional>
 #include <string>
 
 namespace pike::tui {
 
 // Options carried from the CLI into the interactive TUI frontend. Session
-// construction happens inside RunTui (or via `--connect` to a running daemon);
-// the TUI itself observes and mutates session state exclusively through
-// `SessionChannel` (`SessionCommand` + `ReadModel` stream, ADR-0002).
+// construction happens inside RunTui; the TUI itself observes and mutates
+// session state exclusively through `SessionChannel` (`SessionCommand` +
+// `ReadModel` stream, ADR-0002).
 struct TuiOptions {
   // Shared runtime/session/resource/model CLI options.
   pike::frontend::FrontendRuntime::Options runtime{};
-  // Optional AF_UNIX daemon socket path (`--connect [socket]`; empty string
-  // connects to the default XDG runtime `daemon.sock`).
-  std::optional<std::string> connect_socket{};
   // Interactive presentation overrides (`--tui-mode`, `--use-theme`).
   std::string tui_mode{};
   std::string use_theme{};
@@ -32,14 +27,9 @@ struct TuiOptions {
   bool prompt_project_trust_on_startup{false};
 };
 
-// Runs the interactive TUI over an already-connected `SessionChannel`
-// (in-process or remote daemon `SessionTransport`).
-[[nodiscard]] int RunTuiWithChannel(pike::frontend::SessionChannel& channel,
-                                    const TuiOptions& options);
-
 // Runs the interactive TUI on the current TTY. Returns a process exit code:
-// 0 on a clean exit/detach, 2 for configuration/setup errors, 1 for a terminal
-// or runtime failure.
+// 0 on a clean exit, 2 for configuration/setup errors, 1 for a terminal or
+// runtime failure.
 [[nodiscard]] int RunTui(const TuiOptions& options);
 
 }  // namespace pike::tui

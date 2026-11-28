@@ -23,8 +23,8 @@ struct ModelCyclePlan {
 };
 
 // Shared pure model-catalog, scoped-model, and model/thinking cycling logic
-// reused by both `FrontendRuntime` and `SessionChannel` so in-process and
-// remote daemon frontends never drift.
+// reused by both `FrontendRuntime` and `SessionChannel` so model controls
+// never drift.
 class ModelControls {
  public:
   static bool MatchesModelInfo(const pike::ai::ModelInfo& candidate,

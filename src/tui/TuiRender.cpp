@@ -301,7 +301,7 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
 
 std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
                              const std::optional<GitStatusWatcher>& git_watcher,
-                             bool is_remote, int width, const Theme& theme) {
+                             int width, const Theme& theme) {
   std::string pwd =
       base.cwd.empty() ? std::string{} : ShortenHomePath(base.cwd);
   if (git_watcher.has_value() && git_watcher->Branch().has_value() &&
@@ -309,9 +309,6 @@ std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
     const std::string safe_branch =
         SanitizeUntrustedOneLine(*git_watcher->Branch());
     pwd += pwd.empty() ? ("(" + safe_branch + ")") : (" (" + safe_branch + ")");
-  }
-  if (is_remote) {
-    pwd += pwd.empty() ? "[daemon]" : " [daemon]";
   }
   if (!base.session_name.empty()) {
     const std::string safe_name = SanitizeUntrustedOneLine(base.session_name);
@@ -878,9 +875,9 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
     width = 1;
   }
 
-  // Line 1: <cwd> (<git branch>) [daemon] • <sessionName>
+  // Line 1: <cwd> (<git branch>) • <sessionName>
   const std::string line1 =
-      BuildFooterLine1(base_, git_watcher_, channel_.IsRemote(), width, theme_);
+      BuildFooterLine1(base_, git_watcher_, width, theme_);
 
   // Line 2: stats left, (<provider>) <model> • <thinking> right
   const auto model_info = channel_.CurrentModelInfo();

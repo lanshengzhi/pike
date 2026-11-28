@@ -1271,9 +1271,8 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   pike::session::WorkspaceEngine::Config engine_cfg{
       .default_workspace_root = impl->workspace_root,
       .session_dir = impl->session_dir,
-      .in_memory_store = (options.open_initial_session &&
-                          options.session.mode ==
-                              pike::session::SessionOpenSpec::Mode::kInMemory),
+      .in_memory_store = (options.session.mode ==
+                          pike::session::SessionOpenSpec::Mode::kInMemory),
       .state_dir = impl->state_dir,
       .base_session_config = impl->session_config,
       .base_tool_config = impl->tool_config,
@@ -1298,15 +1297,13 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                             impl->loop, *impl->adapter, *impl->offload_pool,
                             std::move(engine_cfg)));
 
-  if (options.open_initial_session) {
-    pike::session::SessionCoordinator::Config init_cfg = impl->session_config;
-    init_cfg.initial_resources = std::move(initial_resources);
-    PIKE_ASSIGN_OR_RETURN(
-        impl->coordinator,
-        impl->OpenSessionWithMcp(options.session, std::move(init_cfg),
-                                 options.async_mcp_startup));
-    impl->pipeline = impl->engine->GetSessionPipeline(impl->coordinator);
-  }
+  pike::session::SessionCoordinator::Config init_cfg = impl->session_config;
+  init_cfg.initial_resources = std::move(initial_resources);
+  PIKE_ASSIGN_OR_RETURN(
+      impl->coordinator,
+      impl->OpenSessionWithMcp(options.session, std::move(init_cfg),
+                               options.async_mcp_startup));
+  impl->pipeline = impl->engine->GetSessionPipeline(impl->coordinator);
 
   return std::make_unique<FrontendRuntime>(PassKey{}, std::move(impl));
 }

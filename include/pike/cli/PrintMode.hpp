@@ -5,7 +5,6 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -32,9 +31,6 @@ struct PrintOptions {
   std::vector<std::string> prompts{};
   // Image attachments from `@image` arguments attached to `prompts[0]`.
   std::vector<pike::ai::ImageBlock> initial_images{};
-  // Optional AF_UNIX daemon socket (`--connect [socket]`; empty string uses
-  // default XDG runtime `daemon.sock`).
-  std::optional<std::string> connect_socket{};
   // Shared runtime/session/resource/model CLI options.
   pike::frontend::FrontendRuntime::Options runtime{};
 };
@@ -52,9 +48,9 @@ struct PrintOptions {
     std::span<const std::string> positionals, std::string_view stdin_content);
 
 // Headless `pike exec` runner (text and `--json` output): runs prompts in order
-// over `SessionChannel` (in-process or `--connect` daemon) and projects output
-// strictly from the ReadModel stream. Returns 0 on completion; non-zero on
-// failure, abort, or length-truncated answer.
+// over an in-process `SessionChannel` and projects output strictly from the
+// ReadModel stream. Returns 0 on completion; non-zero on failure, abort, or
+// length-truncated answer.
 int RunPrintMode(const PrintOptions& options);
 
 }  // namespace pike::cli

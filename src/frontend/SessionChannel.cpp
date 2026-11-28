@@ -1,7 +1,6 @@
 #include "pike/frontend/SessionChannel.hpp"
 
 #include "ModelControls.hpp"
-#include "pike/session/ConversationRecord.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 
 #include <algorithm>
@@ -17,65 +16,11 @@
 #include <vector>
 
 namespace pike::frontend {
-namespace {
-
-enum class OptimisticField : std::uint8_t {
-  kModel = 0,
-  kThinking,
-};
-
-struct PendingOptimistic {
-  std::uint64_t req_id{0};
-  OptimisticField field{OptimisticField::kModel};
-  std::string value{};
-  bool patch_applied{false};
-};
-
-bool PatchUpdatesModel(const pike::session::ReadModelPatch& patch) noexcept {
-  if (const auto* settings =
-          std::get_if<pike::session::SessionSettingsChanged>(&patch.payload)) {
-    return settings->model.has_value();
-  }
-  if (const auto* appended =
-          std::get_if<pike::session::RecordAppended>(&patch.payload)) {
-    if (const auto* mc =
-            std::get_if<pike::session::ModelChangeRecord>(&appended->record)) {
-      return !mc->model_id.empty();
-    }
-  }
-  return false;
-}
-
-bool PatchUpdatesThinking(const pike::session::ReadModelPatch& patch) noexcept {
-  if (const auto* settings =
-          std::get_if<pike::session::SessionSettingsChanged>(&patch.payload)) {
-    return settings->thinking_level.has_value();
-  }
-  if (const auto* reloaded =
-          std::get_if<pike::session::ResourcesReloaded>(&patch.payload)) {
-    return reloaded->thinking_level.has_value();
-  }
-  if (const auto* appended =
-          std::get_if<pike::session::RecordAppended>(&patch.payload)) {
-    if (const auto* tc = std::get_if<pike::session::ThinkingLevelChangeRecord>(
-            &appended->record)) {
-      return !tc->thinking_level.empty();
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 struct SessionChannel::Impl {
   struct Subscriber {
     std::uint64_t id{0};
     EventCallback cb{};
-  };
-
-  struct ErrorSubscriber {
-    std::uint64_t id{0};
-    ErrorCallback cb{};
   };
 
   struct CatalogSubscriber {
@@ -92,15 +37,8 @@ struct SessionChannel::Impl {
   std::string workspace_root_fallback{};
   std::string session_dir_fallback{};
 
-  std::string authoritative_model{};
-  std::string authoritative_thinking{};
-  std::size_t unpatched_model_acks{0};
-  std::size_t unpatched_thinking_acks{0};
-  std::vector<PendingOptimistic> pending_optimistic{};
-
   std::uint64_t next_sub_id{1};
   std::vector<Subscriber> subscribers{};
-  std::vector<ErrorSubscriber> error_subscribers{};
   std::vector<CatalogSubscriber> catalog_subscribers{};
   pike::LifetimeOwner<Impl> lifetime{this};
 
@@ -110,7 +48,6 @@ struct SessionChannel::Impl {
   ~Impl() {
     lifetime.Invalidate();
     subscribers.clear();
-    error_subscribers.clear();
     catalog_subscribers.clear();
   }
 
@@ -119,61 +56,11 @@ struct SessionChannel::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  std::optional<std::string_view> LatestPending(
-      OptimisticField field) const noexcept {
-    for (auto it = pending_optimistic.rbegin(); it != pending_optimistic.rend();
-         ++it) {
-      if (it->field == field) {
-        return std::string_view{it->value};
-      }
-    }
-    return std::nullopt;
-  }
-
-  void MarkOldestPendingPatchApplied(OptimisticField field) noexcept {
-    for (PendingOptimistic& entry : pending_optimistic) {
-      if (entry.field == field && !entry.patch_applied) {
-        entry.patch_applied = true;
-        return;
-      }
-    }
-  }
-
-  void ResetOptimisticState() noexcept {
-    pending_optimistic.clear();
-    unpatched_model_acks = 0;
-    unpatched_thinking_acks = 0;
-  }
-
-  void ReconcileOptimisticFields() {
-    if (const auto pending_model = LatestPending(OptimisticField::kModel);
-        pending_model.has_value()) {
-      base.model = std::string{*pending_model};
-    } else {
-      base.model = authoritative_model;
-    }
-    if (const auto pending_thinking = LatestPending(OptimisticField::kThinking);
-        pending_thinking.has_value()) {
-      base.thinking_level = std::string{*pending_thinking};
-    } else {
-      base.thinking_level = authoritative_thinking;
-    }
-  }
-
   void BroadcastEvent(const pike::session::ReadModelEvent& ev) {
     const std::vector<Subscriber> copy = subscribers;
     for (const Subscriber& sub : copy) {
       if (sub.cb) {
         sub.cb(ev);
-      }
-    }
-  }
-
-  void BroadcastError(const pike::Error& err, bool disconnected) {
-    const std::vector<ErrorSubscriber> copy = error_subscribers;
-    for (const ErrorSubscriber& sub : copy) {
-      if (sub.cb) {
-        sub.cb(err, disconnected);
       }
     }
   }
@@ -187,105 +74,15 @@ struct SessionChannel::Impl {
           using T = std::decay_t<decltype(item)>;
           if constexpr (std::is_same_v<T, pike::session::ReadModelBase>) {
             base = item;
-            authoritative_model = base.model;
-            authoritative_thinking = base.thinking_level;
-            ResetOptimisticState();
           } else if constexpr (std::is_same_v<T,
                                               pike::session::ReadModelPatch>) {
             pike::session::ApplyReadModelPatchInPlace(base, item);
-            if (std::holds_alternative<pike::session::SessionReplaced>(
-                    item.payload)) {
-              authoritative_model = base.model;
-              authoritative_thinking = base.thinking_level;
-              ResetOptimisticState();
-              return;
-            }
-            if (PatchUpdatesModel(item)) {
-              authoritative_model = base.model;
-              if (unpatched_model_acks > 0) {
-                --unpatched_model_acks;
-              } else {
-                MarkOldestPendingPatchApplied(OptimisticField::kModel);
-              }
-              if (const auto pending = LatestPending(OptimisticField::kModel);
-                  pending.has_value()) {
-                base.model = std::string{*pending};
-              }
-            }
-            if (PatchUpdatesThinking(item)) {
-              authoritative_thinking = base.thinking_level;
-              if (unpatched_thinking_acks > 0) {
-                --unpatched_thinking_acks;
-              } else {
-                MarkOldestPendingPatchApplied(OptimisticField::kThinking);
-              }
-              if (const auto pending =
-                      LatestPending(OptimisticField::kThinking);
-                  pending.has_value()) {
-                base.thinking_level = std::string{*pending};
-              }
-            }
           } else {
             static_assert(false, "unhandled ReadModelEvent alternative");
           }
         },
         ev);
     BroadcastEvent(ev);
-  }
-
-  void OnCommandAck(std::uint64_t req_id, bool ok,
-                    const std::optional<pike::Error>& error) {
-    if (!lifetime.Alive()) {
-      return;
-    }
-    bool had_optimistic = false;
-    for (auto it = pending_optimistic.begin();
-         it != pending_optimistic.end();) {
-      if (it->req_id != req_id) {
-        ++it;
-        continue;
-      }
-      had_optimistic = true;
-      if (ok && !it->patch_applied) {
-        // Server acknowledged before its ReadModelPatch drained (e.g.
-        // DaemonServer's 0ms pump). Advance the authoritative baseline now and
-        // track that one delayed patch is still expected for this Ack.
-        if (it->field == OptimisticField::kModel) {
-          authoritative_model = it->value;
-          ++unpatched_model_acks;
-        } else if (it->field == OptimisticField::kThinking) {
-          authoritative_thinking = it->value;
-          ++unpatched_thinking_acks;
-        }
-      }
-      it = pending_optimistic.erase(it);
-    }
-    if (had_optimistic) {
-      ReconcileOptimisticFields();
-    }
-    if (!ok) {
-      const pike::Error err = error.value_or(pike::MakeError(
-          pike::ErrorCode::kInvalidArgument, "remote command failed"));
-      base.last_error_code = std::string{pike::ErrorCodeName(err.code)};
-      base.last_error_message = err.message;
-      BroadcastError(err, /*disconnected=*/false);
-    }
-  }
-
-  void OnTransportError(const pike::Error& err, bool disconnected) {
-    if (!lifetime.Alive()) {
-      return;
-    }
-    if (disconnected) {
-      const bool had_pending = !pending_optimistic.empty();
-      ResetOptimisticState();
-      if (had_pending) {
-        ReconcileOptimisticFields();
-      }
-    }
-    base.last_error_code = std::string{pike::ErrorCodeName(err.code)};
-    base.last_error_message = err.message;
-    BroadcastError(err, disconnected);
   }
 
   void BroadcastCatalogUpdated() {
@@ -324,32 +121,6 @@ struct SessionChannel::Impl {
     provider_statuses = std::move(updated_statuses);
     OnModelsUpdated(std::move(updated_models));
   }
-
-  pike::Result<void> SubmitCommand(
-      const pike::session::SessionCommand& command) {
-    PIKE_ASSIGN_OR_RETURN(const std::uint64_t req_id,
-                          transport->Submit(command));
-    if (transport->IsRemote() && req_id != 0) {
-      if (const auto* sw = std::get_if<pike::session::SwitchModel>(&command)) {
-        pending_optimistic.push_back(PendingOptimistic{
-            .req_id = req_id,
-            .field = OptimisticField::kModel,
-            .value = sw->model,
-        });
-        base.model = sw->model;
-      } else if (const auto* th =
-                     std::get_if<pike::session::SetThinkingLevel>(&command)) {
-        std::string level_name{pike::ai::ThinkingLevelName(th->level)};
-        pending_optimistic.push_back(PendingOptimistic{
-            .req_id = req_id,
-            .field = OptimisticField::kThinking,
-            .value = level_name,
-        });
-        base.thinking_level = std::move(level_name);
-      }
-    }
-    return pike::Ok();
-  }
 };
 
 SessionChannel::SessionChannel(PassKey, std::unique_ptr<Impl> impl) noexcept
@@ -362,8 +133,6 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
   auto impl = std::make_unique<Impl>(std::move(transport));
   SessionTransport::InitialState init = impl->transport->LoadInitialState();
   impl->base = std::move(init.snapshot);
-  impl->authoritative_model = impl->base.model;
-  impl->authoritative_thinking = impl->base.thinking_level;
   impl->active_model_fallback = std::move(init.active_model_fallback);
   impl->provider_fallback = std::move(init.provider_fallback);
   impl->workspace_root_fallback = std::move(init.workspace_root_fallback);
@@ -373,14 +142,6 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
       std::move(init.available_models), std::move(init.model_ids),
       std::move(init.scoped_models), /*user_overrode=*/false,
       init.prefer_unqualified_model_id);
-  if (impl->transport->IsRemote() && impl->models.ScopedModels().empty() &&
-      !impl->base.resources.settings.enabled_models.empty() &&
-      !impl->models.AvailableModels().empty()) {
-    auto copy = impl->models.AvailableModels();
-    impl->models.ApplyCatalog(std::move(copy),
-                              impl->base.resources.settings.enabled_models,
-                              /*filter_chat_only=*/false);
-  }
 
   const auto weak = impl->lifetime.Weak();
   impl->transport->Start(SessionTransport::EventSink{
@@ -388,19 +149,6 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
           [weak](const pike::session::ReadModelEvent& ev) {
             if (Impl* self = weak.Get()) {
               self->OnEvent(ev);
-            }
-          },
-      .on_command_ack =
-          [weak](std::uint64_t req_id, bool ok,
-                 const std::optional<pike::Error>& error) {
-            if (Impl* self = weak.Get()) {
-              self->OnCommandAck(req_id, ok, error);
-            }
-          },
-      .on_error =
-          [weak](const pike::Error& err, bool disconnected) {
-            if (Impl* self = weak.Get()) {
-              self->OnTransportError(err, disconnected);
             }
           },
       .on_models_updated =
@@ -425,21 +173,17 @@ pike::EventLoop& SessionChannel::Loop() noexcept {
   return impl_->transport->Loop();
 }
 
-bool SessionChannel::IsRemote() const noexcept {
-  return impl_->transport->IsRemote();
-}
-
-bool SessionChannel::IsConnected() const noexcept {
-  return impl_->transport->IsConnected();
-}
-
 const pike::session::ReadModelBase& SessionChannel::Snapshot() const {
   return impl_->base;
 }
 
+std::optional<pike::Error> SessionChannel::LastRunError() const {
+  return impl_->transport->LastRunError();
+}
+
 pike::Result<void> SessionChannel::Submit(
     const pike::session::SessionCommand& command) {
-  return impl_->SubmitCommand(command);
+  return impl_->transport->Submit(command);
 }
 
 ChannelSubscription SessionChannel::Subscribe(EventCallback callback) {
@@ -456,24 +200,6 @@ ChannelSubscription SessionChannel::Subscribe(EventCallback callback) {
         std::remove_if(self->subscribers.begin(), self->subscribers.end(),
                        [id](const Impl::Subscriber& s) { return s.id == id; }),
         self->subscribers.end());
-  }};
-}
-
-ChannelSubscription SessionChannel::SubscribeErrors(ErrorCallback callback) {
-  const std::uint64_t id = impl_->next_sub_id++;
-  impl_->error_subscribers.push_back(
-      Impl::ErrorSubscriber{.id = id, .cb = std::move(callback)});
-  const auto weak = impl_->lifetime.Weak();
-  return ChannelSubscription{[weak, id]() {
-    Impl* self = weak.Get();
-    if (self == nullptr) {
-      return;
-    }
-    self->error_subscribers.erase(
-        std::remove_if(
-            self->error_subscribers.begin(), self->error_subscribers.end(),
-            [id](const Impl::ErrorSubscriber& s) { return s.id == id; }),
-        self->error_subscribers.end());
   }};
 }
 
@@ -536,7 +262,7 @@ std::vector<pike::ai::ThinkingLevel> SessionChannel::AvailableThinkingLevels()
 }
 
 pike::Result<void> SessionChannel::SwitchModel(std::string_view model) {
-  return impl_->SubmitCommand(pike::session::SessionCommand{
+  return impl_->transport->Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = std::string{model}}});
 }
 
@@ -552,7 +278,7 @@ SessionChannel::CycleModel(bool backward) {
   }
   PIKE_TRY(SwitchModel(plan->model_key));
   if (plan->set_thinking.has_value()) {
-    PIKE_TRY(impl_->SubmitCommand(pike::session::SessionCommand{
+    PIKE_TRY(impl_->transport->Submit(pike::session::SessionCommand{
         pike::session::SetThinkingLevel{.level = *plan->set_thinking}}));
   }
   return std::optional<ModelCycleResult>{ModelCycleResult{
@@ -570,7 +296,7 @@ SessionChannel::CycleThinkingLevel() {
   if (!next.has_value()) {
     return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
   }
-  PIKE_TRY(impl_->SubmitCommand(pike::session::SessionCommand{
+  PIKE_TRY(impl_->transport->Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = *next}}));
   return next;
 }
@@ -619,8 +345,7 @@ pike::AsyncOp SessionChannel::ReloadProviders(
 }
 
 std::string_view SessionChannel::ActiveModel() const noexcept {
-  if (!impl_->transport->IsRemote() && impl_->base.model == "mock" &&
-      impl_->models.AvailableModels().empty()) {
+  if (impl_->base.model == "mock" && impl_->models.AvailableModels().empty()) {
     return {};
   }
   if (!impl_->base.model.empty()) {
@@ -661,15 +386,6 @@ const std::vector<std::string>& SessionChannel::StartupDiagnostics()
 
 bool SessionChannel::McpStartupPending() const noexcept {
   return impl_->transport->McpStartupPending();
-}
-
-void SessionChannel::Disconnect() {
-  const bool had_pending = !impl_->pending_optimistic.empty();
-  impl_->ResetOptimisticState();
-  if (had_pending) {
-    impl_->ReconcileOptimisticFields();
-  }
-  impl_->transport->Disconnect();
 }
 
 }  // namespace pike::frontend

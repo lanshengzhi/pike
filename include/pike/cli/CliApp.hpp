@@ -20,8 +20,6 @@ enum class CliAction : std::uint8_t {
   kProvider,
   kSession,
   kModels,
-  kAcp,
-  kDaemon,
   kTui,
   kExec,
 };
@@ -58,19 +56,11 @@ struct CliPlan {
   bool list_models_refresh{false};
   bool list_models_all{false};
 
-  // kAcp / kDaemon / kTui / kExec: validated runtime and session configuration.
+  // kTui / kExec: validated runtime and session configuration.
   pike::frontend::FrontendRuntime::Options runtime{};
 
   // kTui / kExec: positional prompt tokens (including `@path` arguments).
   std::vector<std::string> prompt_parts{};
-
-  // kTui / kExec: optional AF_UNIX socket path (`--connect [socket_path]`;
-  // empty string means resolve default XDG runtime `daemon.sock`).
-  std::optional<std::string> connect_socket{};
-
-  // kDaemon: AF_UNIX socket override and optional auto-shutdown idle timeout.
-  std::string daemon_socket_path{};
-  std::optional<std::uint64_t> daemon_idle_timeout_ms{};
 
   // kTui: interactive TUI options.
   std::string tui_mode{};
@@ -93,7 +83,7 @@ struct CliPlan {
 [[nodiscard]] Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
                                            const CliEnvironment& env = {});
 
-[[nodiscard]] std::string FormatPikeHelp(bool daemon_help = false);
+[[nodiscard]] std::string FormatPikeHelp();
 [[nodiscard]] std::string FormatPikeVersion();
 
 }  // namespace pike::cli

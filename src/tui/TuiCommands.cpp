@@ -643,22 +643,8 @@ void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
 bool TuiController::HandleImmediateSlash(const std::string& command,
                                          const std::string& argument) {
   (void)argument;
-  if (command == "/detach") {
-    ClearEditor();
-    if (channel_.IsRemote()) {
-      DetachFromRemoteSession();
-    } else {
-      status_message_ = "not attached to a remote daemon session";
-      Render();
-    }
-    return true;
-  }
   if (command == "/exit" || command == "/quit") {
-    if (channel_.IsRemote()) {
-      DetachFromRemoteSession();
-    } else {
-      RequestExit(0);
-    }
+    RequestExit(0);
     return true;
   }
   if (command == "/help") {

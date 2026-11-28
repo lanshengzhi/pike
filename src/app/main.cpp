@@ -4,11 +4,8 @@
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/ProviderCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
-#include "pike/frontend/AcpServer.hpp"
-#include "pike/frontend/DaemonServer.hpp"
 #include "pike/tui/TuiApp.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -59,7 +56,6 @@ int DispatchExec(pike::cli::CliPlan& plan, bool stdin_tty) {
                                     : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
       .initial_images = std::move(built->initial_images),
-      .connect_socket = std::move(plan.connect_socket),
       .runtime = std::move(plan.runtime),
   });
 }
@@ -74,37 +70,12 @@ int DispatchTui(pike::cli::CliPlan& plan) {
   }
   return pike::tui::RunTui(pike::tui::TuiOptions{
       .runtime = std::move(plan.runtime),
-      .connect_socket = std::move(plan.connect_socket),
       .tui_mode = std::move(plan.tui_mode),
       .use_theme = std::move(plan.use_theme),
       .open_resume_picker = plan.open_resume_picker,
       .initial_prompt = std::move(prompt),
       .verbose = plan.verbose,
   });
-}
-
-int DispatchAcp(pike::cli::CliPlan& plan) {
-  auto runtime = pike::frontend::FrontendRuntime::Open(std::move(plan.runtime));
-  if (!runtime.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
-    return 2;
-  }
-  return pike::frontend::RunAcpStdio(**runtime);
-}
-
-int DispatchDaemon(pike::cli::CliPlan& plan) {
-  auto runtime = pike::frontend::FrontendRuntime::Open(std::move(plan.runtime));
-  if (!runtime.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
-    return 2;
-  }
-  pike::frontend::DaemonServer::Config cfg;
-  cfg.socket_path = std::move(plan.daemon_socket_path);
-  if (plan.daemon_idle_timeout_ms.has_value()) {
-    cfg.idle_timeout = std::chrono::milliseconds{
-        static_cast<std::int64_t>(*plan.daemon_idle_timeout_ms)};
-  }
-  return pike::frontend::RunDaemonForeground(**runtime, std::move(cfg));
 }
 
 }  // namespace
@@ -169,10 +140,6 @@ int main(int argc, char** argv) {
           .all = plan.list_models_all,
       });
     }
-    case pike::cli::CliAction::kAcp:
-      return DispatchAcp(plan);
-    case pike::cli::CliAction::kDaemon:
-      return DispatchDaemon(plan);
     case pike::cli::CliAction::kTui:
       return DispatchTui(plan);
     case pike::cli::CliAction::kExec:

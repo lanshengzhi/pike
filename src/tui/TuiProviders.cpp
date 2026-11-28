@@ -127,21 +127,6 @@ void TuiController::OpenProviderOverlay() {
   Render();
 }
 
-void TuiController::SwitchRemoteToFirstAvailableModelIfIdle() {
-  if (!channel_.IsRemote() || !base_.model.empty() ||
-      channel_.AvailableModels().empty() ||
-      base_.status != pike::session::SessionStatus::kIdle) {
-    return;
-  }
-  const auto& scoped = channel_.ScopedModels();
-  const pike::ai::ModelInfo& first = !scoped.empty()
-                                         ? scoped.front().model
-                                         : channel_.AvailableModels().front();
-  const std::string key =
-      first.provider.empty() ? first.id : (first.provider + "/" + first.id);
-  (void)channel_.SwitchModel(key);
-}
-
 void TuiController::ReloadProvidersAsync(bool refresh_catalog,
                                          std::string status_banner,
                                          bool is_error, bool is_success) {
@@ -173,7 +158,6 @@ void TuiController::ReloadProvidersAsync(bool refresh_catalog,
         }
         self->status_message_ = final_banner;
         self->RefreshStartupHeader();
-        self->SwitchRemoteToFirstAvailableModelIfIdle();
         if (self->overlays_.Kind() == OverlayKind::kProvider) {
           self->overlays_.RefreshProviderOverlay(
               self->BuildProviderOverlayEntries(), std::move(final_banner),
@@ -195,7 +179,6 @@ void TuiController::OnCatalogUpdated() {
       status_message_.starts_with("No providers configured")) {
     status_message_.clear();
   }
-  SwitchRemoteToFirstAvailableModelIfIdle();
   if (overlays_.Kind() == OverlayKind::kModel) {
     std::vector<pike::ai::ModelInfo> scoped;
     for (const auto& sm : channel_.ScopedModels()) {

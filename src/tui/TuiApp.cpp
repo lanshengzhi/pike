@@ -1,5 +1,6 @@
 #include "pike/tui/TuiApp.hpp"
 
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/UniqueFd.hpp"
 
@@ -975,6 +976,8 @@ bool IsEmptyClipboardOutput(ClipboardBackend backend, int exit_code,
 
 }  // namespace detail
 
+namespace {
+
 int RunTuiChannelLoop(
     pike::frontend::SessionChannel& channel, const TuiOptions& options,
     const std::shared_ptr<detail::TuiController*>& active_controller) {
@@ -1050,23 +1053,9 @@ int RunTuiChannelLoop(
   return controller.ExitCode();
 }
 
-int RunTuiWithChannel(pike::frontend::SessionChannel& channel,
-                      const TuiOptions& options) {
-  return RunTuiChannelLoop(channel, options, nullptr);
-}
+}  // namespace
 
 int RunTui(const TuiOptions& options) {
-  if (options.connect_socket.has_value()) {
-    pike::EventLoop loop;
-    auto remote = pike::frontend::SessionChannel::ConnectUnixSocket(
-        loop, *options.connect_socket, options.runtime.session);
-    if (!remote.has_value()) {
-      std::fprintf(stderr, "%s\n", pike::FormatError(remote.error()).c_str());
-      return 2;
-    }
-    return RunTuiWithChannel(**remote, options);
-  }
-
   auto needs_trust_prompt = std::make_shared<bool>(false);
   auto startup_trust_check = std::make_shared<bool>(true);
   pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;

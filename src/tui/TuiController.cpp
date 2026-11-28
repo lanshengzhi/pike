@@ -286,10 +286,6 @@ void TuiController::Start() {
 
   subscription_ = channel_.Subscribe(
       [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
-  error_subscription_ = channel_.SubscribeErrors(
-      [this](const pike::Error& err, bool disconnected) {
-        OnChannelError(err, disconnected);
-      });
   catalog_subscription_ =
       channel_.SubscribeCatalogUpdated([this]() { OnCatalogUpdated(); });
 
@@ -342,7 +338,6 @@ void TuiController::Stop() {
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
   catalog_subscription_ = {};
-  error_subscription_ = {};
   subscription_ = {};
   renderer_.CloseSearch();
   renderer_.EndScrollbarDrag();
@@ -809,16 +804,7 @@ void TuiController::HandleResize(int columns, int rows) {
   Render();
 }
 
-void TuiController::HandleEof(int exit_code) {
-  if (channel_.IsRemote() && exit_code == 0) {
-    DetachFromRemoteSession();
-    return;
-  }
-  if (channel_.IsRemote()) {
-    channel_.Disconnect();
-  }
-  RequestExit(exit_code);
-}
+void TuiController::HandleEof(int exit_code) { RequestExit(exit_code); }
 
 void TuiController::HandleInputBytes(std::string_view bytes) {
   if (bytes.empty() || exit_requested_) {
@@ -1011,11 +997,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   }
   if (keybindings_.Matches(event, "app.exit")) {
     if (editor_.empty() && pending_images_.empty()) {
-      if (channel_.IsRemote()) {
-        DetachFromRemoteSession();
-      } else {
-        RequestExit(0);
-      }
+      RequestExit(0);
     } else {
       editor_.DeleteAtCursor();
       AfterEditorEdit();
@@ -1622,19 +1604,14 @@ void TuiController::HandleCtrlC() {
   if (last_ctrl_c_at_.has_value() &&
       (now - *last_ctrl_c_at_) < kDoublePressWindow) {
     last_ctrl_c_at_.reset();
-    if (channel_.IsRemote()) {
-      DetachFromRemoteSession();
-    } else {
-      RequestExit(0);
-    }
+    RequestExit(0);
     return;
   }
   if (!editor_.empty() || !pending_images_.empty()) {
     ClearEditor();
   }
   last_ctrl_c_at_ = now;
-  status_message_ = channel_.IsRemote() ? "Press Ctrl+C again to detach"
-                                        : "Press Ctrl+C again to exit";
+  status_message_ = "Press Ctrl+C again to exit";
   Render();
 }
 

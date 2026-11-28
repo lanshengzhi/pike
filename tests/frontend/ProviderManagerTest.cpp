@@ -7,7 +7,6 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/DaemonServer.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
@@ -416,12 +415,10 @@ TEST_CASE(
 
 TEST_CASE(
     "ProviderManager hot-reloads active ModelRouter and catalog through "
-    "FrontendRuntime and SessionChannel in both in-process and Workspace "
-    "Daemon modes") {
+    "FrontendRuntime and SessionChannel") {
   using pike::ai::ProviderAuthSource;
   using pike::ai::ProviderProtocol;
   using pike::frontend::AddProviderRequest;
-  using pike::frontend::DaemonServer;
   using pike::frontend::FrontendRuntime;
   using pike::frontend::ProviderAuthMode;
   using pike::frontend::ProviderManager;
@@ -458,6 +455,10 @@ TEST_CASE(
   CHECK(in_proc->AvailableModels().empty());
   REQUIRE(in_proc->ProviderStatuses().size() == 4);
 
+  int catalog_notifications = 0;
+  auto cat_sub = in_proc->SubscribeCatalogUpdated(
+      [&catalog_notifications]() { ++catalog_notifications; });
+
   // Start a loopback gateway serving live `/models` on the SAME EventLoop.
   pike::testing::LoopbackHttpServer server{
       loop, [](std::string_view /*req*/) -> pike::testing::HttpResponseScript {
@@ -470,30 +471,8 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  // Start a Workspace Daemon over the same FrontendRuntime and connect two
-  // remote SessionChannel clients.
-  const std::string sock_path = dir.Path() + "/daemon.sock";
-  auto daemon = DaemonServer::Start(
-      **runtime, DaemonServer::Config{.socket_path = sock_path});
-  REQUIRE(daemon.has_value());
-
-  pike::session::SessionOpenSpec spec{};
-  spec.mode = pike::session::SessionOpenSpec::Mode::kNew;
-  spec.cwd = dir.Path();
-  auto remote1 = SessionChannel::ConnectUnixSocket(loop, sock_path, spec);
-  REQUIRE(remote1.has_value());
-  auto remote2 = SessionChannel::ConnectUnixSocket(loop, sock_path, spec);
-  REQUIRE(remote2.has_value());
-  CHECK((*remote1)->AvailableModels().empty());
-  CHECK((*remote2)->AvailableModels().empty());
-  CHECK((*remote1)->ProviderStatuses().size() == 4);
-
-  bool remote2_notified = false;
-  auto cat_sub = (*remote2)->SubscribeCatalogUpdated(
-      [&remote2_notified]() { remote2_notified = true; });
-
   // Persist a new loopback gateway via ProviderManager and hot-reload through
-  // remote1 (`refresh_catalog = true`) without restarting the daemon!
+  // in-process SessionChannel (`refresh_catalog = true`).
   ProviderManager mgr{paths};
   REQUIRE(
       mgr.AddProvider(AddProviderRequest{
@@ -506,19 +485,22 @@ TEST_CASE(
           .has_value());
 
   std::optional<pike::Result<SessionChannel::ProviderReloadResult>> reload_res;
-  pike::AsyncOp reload_op = (*remote1)->ReloadProviders(
+  pike::AsyncOp reload_op = in_proc->ReloadProviders(
       [&reload_res](pike::Result<SessionChannel::ProviderReloadResult> res) {
         reload_res = std::move(res);
       },
       /*refresh_catalog=*/true);
-  REQUIRE(loop.RunUntil(reload_op.op,
-                        pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
+  if (!reload_res.has_value() && reload_op.op != 0) {
+    REQUIRE(loop.RunUntil(reload_op.op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+  }
   REQUIRE(reload_res.has_value());
   REQUIRE(reload_res->has_value());
-  REQUIRE((*remote1)->AvailableModels().size() == 1);
-  CHECK((*remote1)->AvailableModels().front().provider == "live_gw");
-  CHECK((*remote1)->AvailableModels().front().id == "hot-model-alpha");
+  REQUIRE(in_proc->AvailableModels().size() == 1);
+  CHECK(in_proc->AvailableModels().front().provider == "live_gw");
+  CHECK(in_proc->AvailableModels().front().id == "hot-model-alpha");
+  CHECK(catalog_notifications >= 1);
 
   auto has_ready_live_gw =
       [](const std::vector<pike::ai::ProviderStatus>& statuses) {
@@ -530,43 +512,27 @@ TEST_CASE(
         }
         return false;
       };
-  CHECK(has_ready_live_gw((*remote1)->ProviderStatuses()));
+  CHECK(has_ready_live_gw(in_proc->ProviderStatuses()));
 
-  // Pump briefly so remote2 receives the unsolicited daemon broadcast!
-  const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{2};
-  while (!remote2_notified && pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
-                                  [&loop, tick]() { loop.Complete(tick); });
-    REQUIRE(loop.RunUntil(tick, deadline).has_value());
-  }
-  CHECK(remote2_notified);
-  REQUIRE((*remote2)->AvailableModels().size() == 1);
-  CHECK((*remote2)->AvailableModels().front().id == "hot-model-alpha");
-  CHECK(has_ready_live_gw((*remote2)->ProviderStatuses()));
-
-  // Also verify in-process SessionChannel hot-reload picks up provider removal!
+  // Verify hot-reload also picks up provider removal.
   REQUIRE(mgr.RemoveProvider("live_gw").has_value());
-  std::optional<pike::Result<SessionChannel::ProviderReloadResult>> in_proc_res;
-  pike::AsyncOp in_proc_op = in_proc->ReloadProviders(
-      [&in_proc_res](pike::Result<SessionChannel::ProviderReloadResult> res) {
-        in_proc_res = std::move(res);
+  std::optional<pike::Result<SessionChannel::ProviderReloadResult>> remove_res;
+  pike::AsyncOp remove_op = in_proc->ReloadProviders(
+      [&remove_res](pike::Result<SessionChannel::ProviderReloadResult> res) {
+        remove_res = std::move(res);
       },
       /*refresh_catalog=*/false);
-  if (!in_proc_res.has_value() && in_proc_op.op != 0) {
-    REQUIRE(loop.RunUntil(in_proc_op.op,
+  if (!remove_res.has_value() && remove_op.op != 0) {
+    REQUIRE(loop.RunUntil(remove_op.op,
                           pike::EventLoop::Now() + std::chrono::seconds{5})
                 .has_value());
   }
-  REQUIRE(in_proc_res.has_value());
-  REQUIRE(in_proc_res->has_value());
+  REQUIRE(remove_res.has_value());
+  REQUIRE(remove_res->has_value());
   CHECK(in_proc->AvailableModels().empty());
   CHECK_FALSE(has_ready_live_gw(in_proc->ProviderStatuses()));
 
   cat_sub.Reset();
-  (*remote1)->Disconnect();
-  (*remote2)->Disconnect();
-  (*daemon)->Stop();
 }
 
 TEST_CASE(

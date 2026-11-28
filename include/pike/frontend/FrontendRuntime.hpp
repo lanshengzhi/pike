@@ -66,17 +66,13 @@ class FrontendRuntime {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
-    // When true (interactive TUI, `pike acp`, and `pike daemon`), Open()
-    // returns immediately without blocking on MCP server initialization and
-    // projects MCP readiness/diagnostics into the active session ReadModel once
-    // complete.
+    // When true (interactive TUI), Open() returns immediately without blocking
+    // on MCP server initialization and projects MCP readiness/diagnostics into
+    // the active session ReadModel once complete.
     bool async_mcp_startup{false};
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};
-    // When false (used by `pike acp` and `pike daemon`), initializes
-    // WorkspaceEngine without opening an initial root session upfront.
-    bool open_initial_session{true};
     // When true (`pike exec`), runs catalog readiness before opening the
     // session: 0ms warm cache (with async background ETag refresh if stale),
     // bounded cold `/models` probe when uncached and online, zero network I/O

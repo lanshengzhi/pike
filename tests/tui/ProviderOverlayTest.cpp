@@ -13,7 +13,6 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/DaemonServer.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
@@ -37,7 +36,6 @@
 
 namespace {
 
-using pike::frontend::DaemonServer;
 using pike::frontend::FrontendRuntime;
 using pike::frontend::SessionChannel;
 using pike::tui::BuiltinSlashCommands;
@@ -923,114 +921,6 @@ TEST_CASE(
   PressKey(ctrl, Key::kEscape);
 
   ctrl.Stop();
-}
-
-TEST_CASE(
-    "ProviderOverlay: hot-reload through Workspace Daemon updates both "
-    "initiator and peer TUI controllers") {
-  IsolatedProviderEnv env;
-
-  FrontendRuntime::Options daemon_opts;
-  daemon_opts.open_initial_session = false;
-  daemon_opts.resources.cwd = env.workspace_dir;
-  daemon_opts.resources.config_dir = env.config_dir;
-  auto daemon_rt = FrontendRuntime::Open(std::move(daemon_opts));
-  REQUIRE(daemon_rt.has_value());
-  pike::EventLoop& loop = (*daemon_rt)->Loop();
-
-  pike::testing::LoopbackHttpServer gw{
-      loop, [](std::string_view /*req*/) -> pike::testing::HttpResponseScript {
-        return pike::testing::HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "application/json"}},
-            .chunks =
-                {R"({"data":[{"id":"daemon-live-model","context_window":131072}]})"},
-        };
-      }};
-  REQUIRE(gw.ok());
-
-  const std::string sock_path = env.dir.Path() + "/daemon.sock";
-  auto daemon = DaemonServer::Start(
-      **daemon_rt, DaemonServer::Config{.socket_path = sock_path});
-  REQUIRE(daemon.has_value());
-
-  pike::session::SessionOpenSpec spec{};
-  spec.mode = pike::session::SessionOpenSpec::Mode::kNew;
-  spec.cwd = env.workspace_dir;
-  auto ch1 = SessionChannel::ConnectUnixSocket(loop, sock_path, spec);
-  REQUIRE(ch1.has_value());
-  auto ch2 = SessionChannel::ConnectUnixSocket(loop, sock_path, spec);
-  REQUIRE(ch2.has_value());
-
-  TuiOptions tui_opts;
-  tui_opts.runtime.resources.cwd = env.workspace_dir;
-  tui_opts.runtime.resources.config_dir = env.config_dir;
-
-  std::string out1;
-  DifferentialRenderer r1(-1, TuiMode::kFullscreen,
-                          [&out1](std::string_view c) { out1 += c; });
-  r1.SetSize(100, 26);
-  FakeTerminalHost host1;
-  TuiController ctrl1{**ch1, r1, host1, tui_opts};
-  ctrl1.Start();
-
-  std::string out2;
-  DifferentialRenderer r2(-1, TuiMode::kFullscreen,
-                          [&out2](std::string_view c) { out2 += c; });
-  r2.SetSize(100, 26);
-  FakeTerminalHost host2;
-  TuiController ctrl2{**ch2, r2, host2, tui_opts};
-  ctrl2.Start();
-
-  // Both daemon TUI sessions start in zero-provider onboarding state.
-  CHECK((*ch1)->AvailableModels().empty());
-  CHECK((*ch2)->AvailableModels().empty());
-  CHECK(StripAnsi(out1).find("/provider") != std::string::npos);
-
-  // Add a custom loopback no-auth gateway via `/provider` on ctrl1.
-  TypeText(ctrl1, "/provider");
-  PressKey(ctrl1, Key::kEnter);
-  REQUIRE(ctrl1.Overlays().Kind() == OverlayKind::kProvider);
-  const auto add_idx = FindProviderRowIndex(ctrl1, "", /*add_custom=*/true);
-  REQUIRE(add_idx.has_value());
-  SelectProviderRow(ctrl1, *add_idx);
-  PressKey(ctrl1, Key::kEnter);
-  TypeText(ctrl1, "daemon_gw");
-  PressKey(ctrl1, Key::kEnter);
-  TypeText(ctrl1, gw.BaseUrl() + "/v1");
-  PressKey(ctrl1, Key::kEnter);
-  PressKey(ctrl1, Key::kEnter);  // protocol
-  PressKey(ctrl1, Key::kDown);
-  PressKey(ctrl1, Key::kDown);  // Loopback no-auth
-  PressKey(ctrl1, Key::kEnter);
-
-  REQUIRE(PumpUntil(loop, [&]() {
-    return ctrl1.Overlays().ProviderMode() ==
-               pike::tui::detail::ProviderOverlayMode::kList &&
-           (*ch1)->AvailableModels().size() == 1 &&
-           (*ch2)->AvailableModels().size() == 1;
-  }));
-
-  CHECK((*ch1)->AvailableModels().front().id == "daemon-live-model");
-  CHECK((*ch2)->AvailableModels().front().id == "daemon-live-model");
-  CHECK(StripAnsi(RenderOverlayRaw(ctrl1)).find("ready · 1 model") !=
-        std::string::npos);
-  PressKey(ctrl1, Key::kEscape);
-
-  // Peer TUI controller (`ctrl2`) immediately sees the hot-reloaded model in
-  // `/model` without restarting the daemon or client!
-  TypeText(ctrl2, "/model");
-  PressKey(ctrl2, Key::kEnter);
-  REQUIRE(ctrl2.Overlays().Kind() == OverlayKind::kModel);
-  CHECK(StripAnsi(RenderOverlayRaw(ctrl2)).find("daemon-live-model") !=
-        std::string::npos);
-  PressKey(ctrl2, Key::kEscape);
-
-  ctrl1.Stop();
-  ctrl2.Stop();
-  (*ch1)->Disconnect();
-  (*ch2)->Disconnect();
-  (*daemon)->Stop();
 }
 
 TEST_CASE(

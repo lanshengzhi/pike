@@ -678,7 +678,8 @@ TEST_CASE(
   cfg.state_dir = state_dir.Path();
   cfg.base_session_config.model = "mock-model";
   cfg.base_session_config.provider = "mock";
-  // Simulate daemon startup with resources->cwd baked to repo_a.
+  // Seed base resources->cwd to repo_a while opening sessions in other
+  // workspaces.
   cfg.base_session_config.resources = pike::config::ResourceLoaderOptions{
       .cwd = repo_a.Path(),
       .config_dir = config_dir.Path(),

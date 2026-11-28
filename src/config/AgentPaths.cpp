@@ -205,23 +205,6 @@ pike::Result<std::string> ResolveStateDir(std::string_view override_dir) {
 
 pike::Result<std::string> DefaultStateDir() { return ResolveStateDir({}); }
 
-pike::Result<std::string> ResolveRuntimeDir(std::string_view override_dir) {
-  if (!override_dir.empty()) {
-    return ResolvePath(override_dir);
-  }
-  if (const char* env = std::getenv("PIKE_RUNTIME_DIR");
-      env != nullptr && env[0] != '\0') {
-    return ResolvePath(env);
-  }
-  if (const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-      xdg != nullptr && xdg[0] != '\0') {
-    return ResolvePath(std::string{xdg} + "/pike");
-  }
-  return ResolvePath("/tmp/pike-" + std::to_string(::getuid()));
-}
-
-pike::Result<std::string> DefaultRuntimeDir() { return ResolveRuntimeDir({}); }
-
 std::string ProjectConfigDir(std::string_view cwd) {
   return ResolvePath(kProjectConfigDirName, cwd);
 }
@@ -300,10 +283,6 @@ std::string ArtifactsDir(std::string_view state_dir) {
 
 std::string ModelCatalogCachePath(std::string_view state_dir) {
   return ResolvePath("model-catalog-cache.json", state_dir);
-}
-
-std::string DaemonSocketPath(std::string_view runtime_dir) {
-  return ResolvePath("daemon.sock", runtime_dir);
 }
 
 }  // namespace pike::config

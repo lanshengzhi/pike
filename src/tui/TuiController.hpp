@@ -91,8 +91,7 @@ class TuiController final : public OverlayHost {
   // Re-syncs terminal state and redraws after returning from SIGTSTP suspend.
   void HandleResumeAfterSuspend(int columns, int rows);
 
-  // Handles SIGTSTP / Ctrl+Z: suspends locally or detaches when attached to a
-  // remote daemon session.
+  // Handles SIGTSTP / Ctrl+Z by suspending the TUI process.
   void HandleSuspendSignal();
 
   // Handles EOF or fatal input error on input stream.
@@ -332,7 +331,6 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries(
       std::string* warning_out = nullptr) const;
   void CancelPendingProviderOps() noexcept;
-  void SwitchRemoteToFirstAvailableModelIfIdle();
   void ReloadProvidersAsync(bool refresh_catalog, std::string status_banner,
                             bool is_error, bool is_success);
   void OnCatalogUpdated();
@@ -347,9 +345,7 @@ class TuiController final : public OverlayHost {
   void PopPendingImage();
   void ClearPendingImages() noexcept;
 
-  // ---- Subagent dock & remote detach (TuiRemoteSession.cpp) ---------------
-  void OnChannelError(const pike::Error& error, bool disconnected);
-  void DetachFromRemoteSession();
+  // ---- Subagent dock & suspend (TuiSubagentDock.cpp) ----------------------
   void AppendSubagentsDock(std::vector<std::string>& dock, int width);
 
   enum class JumpMode : std::uint8_t {
@@ -363,7 +359,6 @@ class TuiController final : public OverlayHost {
   DifferentialRenderer& renderer_;
   TerminalHost& host_;
   pike::frontend::ChannelSubscription subscription_{};
-  pike::frontend::ChannelSubscription error_subscription_{};
   pike::frontend::ChannelSubscription catalog_subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};

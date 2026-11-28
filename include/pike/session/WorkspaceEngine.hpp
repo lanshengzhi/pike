@@ -48,7 +48,7 @@ enum class WorkspaceMcpMode : std::uint8_t {
   // Discover and load user/project `mcp.json` plus any explicit servers.
   kDiscoverConfig,
   // Suppress implicit `mcp.json` discovery while still hosting explicit
-  // per-session servers (e.g. ACP `session/new` `mcpServers`).
+  // per-session servers.
   kExplicitOnly,
 };
 
@@ -66,11 +66,9 @@ struct WorkspaceMcpOptions {
 
 struct WorkspaceMcpOpenOptions {
   // When `WorkspaceEngine::Config::mcp.mode == kDisabled`, promote this root
-  // session to `kDiscoverConfig` (used by standalone `AcpServer` /
-  // `DaemonServer` over a bare engine; does not override `kExplicitOnly`).
+  // session to `kDiscoverConfig` (does not override `kExplicitOnly`).
   bool discover_if_unconfigured{false};
-  // Explicit MCP servers merged on top of discovered config (e.g. ACP
-  // `session/new` `mcpServers`).
+  // Explicit MCP servers merged on top of discovered config.
   std::vector<pike::tools::McpServerDefinition> explicit_servers{};
   // When true, startup fails fast on any server error without emitting
   // non-fatal diagnostics/status patches (for callers that wait for startup

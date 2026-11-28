@@ -40,17 +40,10 @@ struct OptionDef {
   std::string_view description{};
   std::optional<std::string>* target{nullptr};
   std::vector<std::string>* multi_target{nullptr};
-  bool* optional_present{nullptr};
-  bool optional_value{false};
-  bool socket_like_optional{false};
 };
 
 struct RawCliOptions {
   bool json_flag{false};
-  bool connect_present{false};
-  std::optional<std::string> connect_socket_arg{};
-  std::optional<std::string> daemon_socket_arg{};
-  std::optional<std::string> daemon_idle_timeout_arg{};
   std::optional<std::string> model_arg{};
   std::vector<std::string> models_args{};
   std::optional<std::string> thinking_arg{};
@@ -131,30 +124,9 @@ struct CliGrammar {
     });
     return *this;
   }
-
-  CliGrammar& AddOptionalOption(std::string_view long_name,
-                                std::string_view short_name,
-                                std::string_view value_name,
-                                std::string_view description,
-                                bool* present_target,
-                                std::optional<std::string>* value_target,
-                                bool socket_like = false) {
-    options.push_back(OptionDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .value_name = value_name,
-        .description = description,
-        .target = value_target,
-        .multi_target = nullptr,
-        .optional_present = present_target,
-        .optional_value = true,
-        .socket_like_optional = socket_like,
-    });
-    return *this;
-  }
 };
 
-CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
+CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
   CliGrammar g;
   g.positional_name = "prompt";
 
@@ -172,11 +144,6 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
       .AddFlag("--json", "",
                "Emit compact NDJSON ReadModelEvent stream in exec mode",
                opts != nullptr ? &opts->json_flag : nullptr)
-      .AddOptionalOption("--connect", "", "SOCKET",
-                         "Attach to local pike daemon Unix socket",
-                         opts != nullptr ? &opts->connect_present : nullptr,
-                         opts != nullptr ? &opts->connect_socket_arg : nullptr,
-                         /*socket_like=*/true)
       .AddOption("--tui-mode", "", "MODE",
                  "Interactive TUI mode: fullscreen (default) or regular",
                  opts != nullptr ? &opts->tui_mode_arg : nullptr)
@@ -271,16 +238,6 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
                          }
                        });
 
-  if (include_daemon_opts) {
-    g.AddOption("--socket", "", "PATH",
-                "Explicit AF_UNIX socket path for 'pike daemon'",
-                opts != nullptr ? &opts->daemon_socket_arg : nullptr)
-        .AddOption("--idle-timeout-ms", "", "MS",
-                   "Auto-shutdown daemon after MS idle milliseconds with 0 "
-                   "clients",
-                   opts != nullptr ? &opts->daemon_idle_timeout_arg : nullptr);
-  }
-
   return g;
 }
 
@@ -295,15 +252,6 @@ std::string FormatOptionNames(std::string_view short_name,
   }
   names += long_name;
   return names;
-}
-
-bool LooksLikeSocketPathToken(std::string_view token) {
-  if (token.empty() || token.starts_with('-') || token.starts_with('@') ||
-      token.find(' ') != std::string_view::npos) {
-    return false;
-  }
-  return token.find('/') != std::string_view::npos ||
-         token.ends_with(".sock") || token.ends_with(".socket");
 }
 
 bool TryApplyFlag(const std::vector<FlagDef>& flags, std::string_view arg) {
@@ -329,25 +277,6 @@ Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
   for (const OptionDef& opt : options) {
     if ((!opt.long_name.empty() && arg == opt.long_name) ||
         (!opt.short_name.empty() && arg == opt.short_name)) {
-      if (opt.optional_value) {
-        if (opt.optional_present != nullptr) {
-          *opt.optional_present = true;
-        }
-        if (index + 1 < args.size()) {
-          const std::string_view next = args[index + 1];
-          const bool consume_next =
-              opt.socket_like_optional
-                  ? LooksLikeSocketPathToken(next)
-                  : (!next.starts_with('-') && !next.starts_with('@'));
-          if (consume_next) {
-            if (opt.target != nullptr) {
-              *opt.target = std::string(next);
-            }
-            ++index;
-          }
-        }
-        return true;
-      }
       if (index + 1 >= args.size()) {
         return Fail(ErrorCode::kInvalidArgument,
                     std::format("Error: Option '{}' requires a value", arg));
@@ -364,9 +293,6 @@ Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
     if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
         arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
       const std::string_view val = arg.substr(opt.long_name.size() + 1);
-      if (opt.optional_present != nullptr) {
-        *opt.optional_present = true;
-      }
       if (opt.target != nullptr) {
         *opt.target = std::string(val);
       }
@@ -563,7 +489,7 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& opts) {
 pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
     RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
     std::optional<pike::ai::ThinkingLevel> thinking_level, bool offline,
-    bool async_mcp_startup, bool open_initial_session = true) {
+    bool async_mcp_startup) {
   if (opts.system_prompt_arg.has_value()) {
     opts.resources.system_prompt = std::move(*opts.system_prompt_arg);
   }
@@ -576,7 +502,6 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
       .thinking_level = thinking_level,
       .async_mcp_startup = async_mcp_startup,
       .offline = offline,
-      .open_initial_session = open_initial_session,
   };
 }
 
@@ -770,9 +695,8 @@ std::string FormatPikeVersion() {
   return std::format("{} {}", kAppName, pike::kVersion);
 }
 
-std::string FormatPikeHelp(bool daemon_help) {
-  const CliGrammar grammar =
-      BuildPikeGrammar(nullptr, /*include_daemon_opts=*/daemon_help);
+std::string FormatPikeHelp() {
+  const CliGrammar grammar = BuildPikeGrammar(nullptr);
   std::string out;
   out += kAppDescription;
   out += "\n\n";
@@ -781,8 +705,6 @@ std::string FormatPikeHelp(bool daemon_help) {
       "Usage:\n"
       "  pike [OPTIONS] [prompt...]\n"
       "  pike exec [OPTIONS] <prompt...>\n"
-      "  pike acp [OPTIONS]\n"
-      "  pike daemon [--socket <PATH>] [--idle-timeout-ms <MS>] [OPTIONS]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
@@ -799,15 +721,9 @@ std::string FormatPikeHelp(bool daemon_help) {
 
   for (const OptionDef& opt : grammar.options) {
     std::string names = FormatOptionNames(opt.short_name, opt.long_name);
-    if (opt.optional_value) {
-      names += " [";
-      names += opt.value_name;
-      names += "]";
-    } else {
-      names += " <";
-      names += opt.value_name;
-      names += ">";
-    }
+    names += " <";
+    names += opt.value_name;
+    names += ">";
     out += std::format("  {:<26} {}\n", names, opt.description);
   }
 
@@ -815,10 +731,6 @@ std::string FormatPikeHelp(bool daemon_help) {
   out += std::format("  {:<26} {}\n", "exec",
                      "Run non-interactively (final reply or --json NDJSON "
                      "ReadModelEvents)");
-  out += std::format("  {:<26} {}\n", "acp",
-                     "Start standard ACP JSON-RPC 2.0 server over stdio");
-  out += std::format("  {:<26} {}\n", "daemon",
-                     "Start local multi-session AF_UNIX workspace daemon");
   out += std::format("  {:<26} {}\n", "session",
                      "Manage SQLite sessions (list|search|export|import|"
                      "delete)");
@@ -844,78 +756,11 @@ Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
   return ParsePikeCli(std::span<const std::string_view>(args), env);
 }
 
-namespace {
-
-Result<CliPlan> BuildAcpCliPlan(
-    RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
-    const std::optional<pike::ai::ThinkingLevel>& thinking_level,
-    bool offline) {
-  if (!opts.prompt_parts.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Positional prompt/@file arguments are not supported in "
-                "'pike acp'");
-  }
-  if (opts.resume_picker) {
-    return FailResumeNonInteractive("ACP");
-  }
-  CliPlan plan;
-  plan.action = CliAction::kAcp;
-  plan.runtime =
-      MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
-                         /*async_mcp_startup=*/true,
-                         /*open_initial_session=*/false);
-  plan.offline = offline;
-  plan.verbose = opts.verbose_flag;
-  return plan;
-}
-
-Result<CliPlan> BuildDaemonCliPlan(
-    RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
-    const std::optional<pike::ai::ThinkingLevel>& thinking_level,
-    bool offline) {
-  if (!opts.prompt_parts.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Positional prompt/@file arguments are not supported in "
-                "'pike daemon'");
-  }
-  if (opts.resume_picker) {
-    return FailResumeNonInteractive("daemon");
-  }
-  std::optional<std::uint64_t> idle_ms;
-  if (opts.daemon_idle_timeout_arg.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(
-        const std::uint64_t parsed_idle,
-        ParseNonNegativeUint64(opts.daemon_idle_timeout_arg.value_or(""),
-                               "--idle-timeout-ms"));
-    idle_ms = parsed_idle;
-  }
-  const std::string sock = opts.daemon_socket_arg.value_or("");
-  if (opts.daemon_socket_arg.has_value() && sock.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--socket' requires a non-empty path");
-  }
-  CliPlan plan;
-  plan.action = CliAction::kDaemon;
-  plan.daemon_socket_path = sock;
-  plan.daemon_idle_timeout_ms = idle_ms;
-  plan.runtime =
-      MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
-                         /*async_mcp_startup=*/true,
-                         /*open_initial_session=*/false);
-  plan.offline = offline;
-  plan.verbose = opts.verbose_flag;
-  return plan;
-}
-
-}  // namespace
-
 Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                              const CliEnvironment& env) {
   enum class Submode : std::uint8_t {
     kDefault = 0,
     kExec,
-    kAcp,
-    kDaemon,
   };
 
   Submode submode = Submode::kDefault;
@@ -944,18 +789,16 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     if (first == "exec") {
       submode = Submode::kExec;
       start_index = 2;
-    } else if (first == "acp") {
-      submode = Submode::kAcp;
-      start_index = 2;
-    } else if (first == "daemon") {
-      submode = Submode::kDaemon;
-      start_index = 2;
+    } else if (first == "acp" || first == "daemon") {
+      return Fail(ErrorCode::kInvalidArgument,
+                  std::format("Error: Unknown subcommand: '{}' (use 'pike exec "
+                              "-- {}' to pass it as prompt text)",
+                              first, first));
     }
   }
 
   RawCliOptions opts;
-  const CliGrammar grammar = BuildPikeGrammar(
-      &opts, /*include_daemon_opts=*/submode == Submode::kDaemon);
+  const CliGrammar grammar = BuildPikeGrammar(&opts);
 
   bool end_of_flags = false;
   for (std::size_t i = start_index; i < args.size(); ++i) {
@@ -967,7 +810,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     if (!end_of_flags && (arg == "-h" || arg == "--help")) {
       return CliPlan{
           .action = CliAction::kHelp,
-          .output = FormatPikeHelp(submode == Submode::kDaemon),
+          .output = FormatPikeHelp(),
       };
     }
     if (!end_of_flags && (arg == "-v" || arg == "--version")) {
@@ -1000,20 +843,6 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       opts.continue_session || opts.session_id.has_value();
   pike::session::SessionOpenSpec session_spec = BuildSessionOpenSpec(opts);
 
-  if (submode == Submode::kAcp) {
-    return BuildAcpCliPlan(opts, std::move(session_spec), thinking_level,
-                           offline);
-  }
-  if (submode == Submode::kDaemon) {
-    return BuildDaemonCliPlan(opts, std::move(session_spec), thinking_level,
-                              offline);
-  }
-
-  std::optional<std::string> connect_socket;
-  if (opts.connect_present) {
-    connect_socket = opts.connect_socket_arg.value_or("");
-  }
-
   const bool json_mode = opts.json_flag;
   const bool explicit_non_interactive =
       (submode == Submode::kExec) || json_mode;
@@ -1025,7 +854,6 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                                       thinking_level, offline,
                                       /*async_mcp_startup=*/true);
     plan.prompt_parts = std::move(opts.prompt_parts);
-    plan.connect_socket = std::move(connect_socket);
     plan.tui_mode = opts.tui_mode_arg.value_or("");
     plan.use_theme = opts.use_theme_arg.value_or("");
     plan.open_resume_picker = opts.resume_picker;
@@ -1046,7 +874,6 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                          /*async_mcp_startup=*/false);
   plan.runtime.prepare_exec_catalog = true;
   plan.prompt_parts = std::move(opts.prompt_parts);
-  plan.connect_socket = std::move(connect_socket);
   plan.json_mode = json_mode;
   plan.explicit_non_interactive = explicit_non_interactive;
   plan.has_session_selection_flag = has_session_selection_flag;

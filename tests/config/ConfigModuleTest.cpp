@@ -97,32 +97,27 @@ void WriteFile(const std::string& path, std::string_view content) {
 }  // namespace
 
 TEST_CASE(
-    "Config AgentPaths: resolves XDG config, data, state, and runtime "
+    "Config AgentPaths: resolves XDG config, data, and state "
     "directories with PIKE_* overrides") {
   TempDir tmp;
   ScopedEnv cfg_env{"PIKE_CONFIG_DIR"};
   ScopedEnv data_env{"PIKE_DATA_DIR"};
   ScopedEnv state_env{"PIKE_STATE_DIR"};
-  ScopedEnv rt_env{"PIKE_RUNTIME_DIR"};
   ScopedEnv xdg_cfg{"XDG_CONFIG_HOME"};
   ScopedEnv xdg_data{"XDG_DATA_HOME"};
   ScopedEnv xdg_state{"XDG_STATE_HOME"};
-  ScopedEnv xdg_rt{"XDG_RUNTIME_DIR"};
   ScopedEnv home_env{"HOME", tmp.Path()};
 
   SUBCASE("defaults to HOME XDG base directories") {
     auto cfg = pike::config::DefaultConfigDir();
     auto data = pike::config::DefaultDataDir();
     auto state = pike::config::DefaultStateDir();
-    auto rt = pike::config::DefaultRuntimeDir();
     REQUIRE(cfg.has_value());
     REQUIRE(data.has_value());
     REQUIRE(state.has_value());
-    REQUIRE(rt.has_value());
     CHECK(*cfg == tmp.Path() + "/.config/pike");
     CHECK(*data == tmp.Path() + "/.local/share/pike");
     CHECK(*state == tmp.Path() + "/.local/state/pike");
-    CHECK(!rt->empty());
     CHECK(pike::config::UserConfigPath(*cfg) ==
           tmp.Path() + "/.config/pike/config.json");
     CHECK(pike::config::DatabasePath(*data) ==
@@ -135,28 +130,23 @@ TEST_CASE(
           tmp.Path() + "/.local/state/pike/artifacts");
     CHECK(pike::config::ModelCatalogCachePath(*state) ==
           tmp.Path() + "/.local/state/pike/model-catalog-cache.json");
-    CHECK(pike::config::DaemonSocketPath(*rt) == *rt + "/daemon.sock");
   }
 
   SUBCASE("XDG_*_HOME overrides HOME defaults and PIKE_*_DIR overrides XDG") {
     xdg_cfg.Set(tmp.Path() + "/xdg-cfg");
     xdg_data.Set(tmp.Path() + "/xdg-data");
     xdg_state.Set(tmp.Path() + "/xdg-state");
-    xdg_rt.Set(tmp.Path() + "/xdg-rt");
 
     CHECK(*pike::config::DefaultConfigDir() == tmp.Path() + "/xdg-cfg/pike");
     CHECK(*pike::config::DefaultDataDir() == tmp.Path() + "/xdg-data/pike");
     CHECK(*pike::config::DefaultStateDir() == tmp.Path() + "/xdg-state/pike");
-    CHECK(*pike::config::DefaultRuntimeDir() == tmp.Path() + "/xdg-rt/pike");
 
     cfg_env.Set("~/custom-cfg");
     data_env.Set("~/custom-data");
     state_env.Set("~/custom-state");
-    rt_env.Set("~/custom-rt");
     CHECK(*pike::config::DefaultConfigDir() == tmp.Path() + "/custom-cfg");
     CHECK(*pike::config::DefaultDataDir() == tmp.Path() + "/custom-data");
     CHECK(*pike::config::DefaultStateDir() == tmp.Path() + "/custom-state");
-    CHECK(*pike::config::DefaultRuntimeDir() == tmp.Path() + "/custom-rt");
   }
 
   SUBCASE("explicit override wins over PIKE_CONFIG_DIR") {

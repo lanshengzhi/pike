@@ -7,7 +7,6 @@
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/session/ReadModel.hpp"
-#include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -371,33 +370,5 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     rec.timestamp = "2026-01-01T00:00:00Z";
     AssertJsonSnakeCase("ReadRecord",
                         pike::session::SerializeReadRecordJson(rec));
-  }
-
-  SUBCASE("every SessionCommand and Daemon protocol frame") {
-    VisitEachVariantAlternative<pike::session::SessionCommand>(
-        std::make_index_sequence<
-            std::variant_size_v<pike::session::SessionCommand>>{},
-        [](pike::session::SessionCommand cmd) {
-          AssertJsonSnakeCase("SessionCommand",
-                              pike::frontend::SerializeSessionCommandJson(cmd));
-        });
-
-    VisitEachVariantAlternative<pike::frontend::DaemonClientFrame>(
-        std::make_index_sequence<
-            std::variant_size_v<pike::frontend::DaemonClientFrame>>{},
-        [](pike::frontend::DaemonClientFrame frame) {
-          AssertJsonSnakeCase(
-              "DaemonClientFrame",
-              pike::frontend::SerializeDaemonClientFrame(frame));
-        });
-
-    VisitEachVariantAlternative<pike::frontend::DaemonServerFrame>(
-        std::make_index_sequence<
-            std::variant_size_v<pike::frontend::DaemonServerFrame>>{},
-        [](pike::frontend::DaemonServerFrame frame) {
-          AssertJsonSnakeCase(
-              "DaemonServerFrame",
-              pike::frontend::SerializeDaemonServerFrame(frame));
-        });
   }
 }

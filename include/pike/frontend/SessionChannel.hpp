@@ -7,13 +7,11 @@
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -59,9 +57,9 @@ class ChannelSubscription {
 };
 
 // Narrow transport seam beneath `SessionChannel` (Ports & Adapters).
-// Implementations handle only transport mechanics (in-process runtime bridge,
-// AF_UNIX daemon socket, or test doubles); `SessionChannel` owns ReadModel
-// caching, subscriber fan-out, model/thinking cycling, and optimistic rollback.
+// Implementations handle transport mechanics (in-process runtime bridge or
+// unit-test doubles); `SessionChannel` owns ReadModel caching, subscriber
+// fan-out, and model/thinking cycling.
 class SessionTransport {
  public:
   struct InitialState {
@@ -84,10 +82,6 @@ class SessionTransport {
 
   struct EventSink {
     std::function<void(const pike::session::ReadModelEvent&)> on_event{};
-    std::function<void(std::uint64_t req_id, bool ok,
-                       const std::optional<pike::Error>& error)>
-        on_command_ack{};
-    std::function<void(const pike::Error& error, bool disconnected)> on_error{};
     std::function<void(std::vector<pike::ai::ModelInfo>)> on_models_updated{};
     std::function<void(std::vector<pike::ai::ModelInfo>,
                        std::vector<pike::ai::ProviderStatus>)>
@@ -102,19 +96,16 @@ class SessionTransport {
   virtual ~SessionTransport() = default;
 
   [[nodiscard]] virtual pike::EventLoop& Loop() noexcept = 0;
-  [[nodiscard]] virtual bool IsRemote() const noexcept = 0;
-  [[nodiscard]] virtual bool IsConnected() const noexcept = 0;
 
   // Returns the initial snapshot and catalog metadata observed when the
-  // transport opened/attached. Called once by `SessionChannel` before `Start`.
+  // transport opened. Called once by `SessionChannel` before `Start`.
   [[nodiscard]] virtual InitialState LoadInitialState() const = 0;
 
   // Registers `SessionChannel`'s single push sink on the transport.
   virtual void Start(EventSink sink) = 0;
 
-  // Submits `command` over the transport and returns its correlation `req_id`
-  // (0 for synchronous local transports without async acks).
-  [[nodiscard]] virtual pike::Result<std::uint64_t> Submit(
+  // Submits `command` through the transport.
+  [[nodiscard]] virtual pike::Status Submit(
       const pike::session::SessionCommand& command) = 0;
 
   // Refreshes the model catalog asynchronously on `Loop()`.
@@ -143,13 +134,13 @@ class SessionTransport {
         });
   }
 
-  // Detaches the transport cleanly without terminating remote daemon sessions.
-  virtual void Disconnect() = 0;
-
   // Optional transport-owned live metadata (default-implemented so minimal
   // transports and test doubles need not override them).
   [[nodiscard]] virtual std::optional<pike::ai::ModelInfo>
   ResolveCurrentModelInfo() const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<pike::Error> LastRunError() const {
     return std::nullopt;
   }
   [[nodiscard]] virtual std::vector<std::string> ActiveToolNames() const {
@@ -171,15 +162,12 @@ class SessionTransport {
   }
 };
 
-// Concrete transport-agnostic client channel between interactive/headless
-// frontends (`pike_tui`, `pike exec --connect`) and `WorkspaceEngine`
-// (ADR-0001, ADR-0002, ADR-0007).
+// In-process client channel between interactive/headless frontends
+// (`pike_tui`, `pike exec`) and `FrontendRuntime` (ADR-0001, ADR-0002).
 class SessionChannel {
  public:
   using EventCallback =
       std::function<void(const pike::session::ReadModelEvent&)>;
-  using ErrorCallback =
-      std::function<void(const pike::Error& error, bool disconnected)>;
   using CatalogUpdatedCallback = std::function<void()>;
   using ModelCycleResult = FrontendRuntime::ModelCycleResult;
   using ModelRefreshCallback = FrontendRuntime::ModelRefreshCallback;
@@ -194,13 +182,6 @@ class SessionChannel {
   [[nodiscard]] static std::unique_ptr<SessionChannel> CreateInProcess(
       FrontendRuntime& runtime);
 
-  // Connects to `socket_path` (or default XDG runtime daemon.sock when empty),
-  // attaches/opens `spec` in the daemon's `WorkspaceEngine`, and returns a
-  // synchronized remote `SessionChannel`.
-  [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>>
-  ConnectUnixSocket(pike::EventLoop& loop, std::string_view socket_path,
-                    pike::session::SessionOpenSpec spec);
-
   ~SessionChannel();
 
   SessionChannel(const SessionChannel&) = delete;
@@ -209,14 +190,12 @@ class SessionChannel {
   SessionChannel& operator=(SessionChannel&&) = delete;
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
-  [[nodiscard]] bool IsRemote() const noexcept;
-  [[nodiscard]] bool IsConnected() const noexcept;
 
   [[nodiscard]] const pike::session::ReadModelBase& Snapshot() const;
+  [[nodiscard]] std::optional<pike::Error> LastRunError() const;
   [[nodiscard]] pike::Result<void> Submit(
       const pike::session::SessionCommand& command);
   [[nodiscard]] ChannelSubscription Subscribe(EventCallback callback);
-  [[nodiscard]] ChannelSubscription SubscribeErrors(ErrorCallback callback);
   [[nodiscard]] ChannelSubscription SubscribeCatalogUpdated(
       CatalogUpdatedCallback callback);
 
@@ -240,8 +219,8 @@ class SessionChannel {
   CycleThinkingLevel();
   [[nodiscard]] pike::AsyncOp RefreshModels(
       ModelRefreshCallback on_complete = {});
-  // Hot-reloads provider configuration, credentials, and catalog across both
-  // in-process and remote `Workspace Daemon` transports without restarting.
+  // Hot-reloads provider configuration, credentials, and catalog without
+  // restarting the session.
   [[nodiscard]] pike::AsyncOp ReloadProviders(
       ProviderReloadCallback on_complete = {}, bool refresh_catalog = false);
 
@@ -256,9 +235,6 @@ class SessionChannel {
   [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
       const noexcept;
   [[nodiscard]] bool McpStartupPending() const noexcept;
-
-  // Detaches the client channel without terminating remote daemon sessions.
-  void Disconnect();
 
  private:
   struct Impl;

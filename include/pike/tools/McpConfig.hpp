@@ -88,7 +88,7 @@ struct McpHttpServerConfig {
 [[nodiscard]] std::string ExpandMcpEnvVars(std::string_view text);
 
 // Returns true when `name` matches `[A-Za-z0-9_-]{1,64}` (portable MCP server
-// identifier shared by `mcp.json` and ACP `mcpServers`).
+// identifier).
 [[nodiscard]] bool IsValidMcpServerName(std::string_view name) noexcept;
 
 // One mcp.json server entry: transport discriminator, transport config,

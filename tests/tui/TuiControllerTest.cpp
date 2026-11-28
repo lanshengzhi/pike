@@ -3545,21 +3545,17 @@ TEST_CASE(
   ctrl.Stop();
 }
 
-TEST_CASE(
-    "TuiController: remote SessionChannel renders subagent + approval dock, "
-    "handles y/a/n approval keys, and detaches cleanly without stopping run") {
-  class FakeRemoteTransport final : public pike::frontend::SessionTransport {
+TEST_CASE("TuiController: SessionChannel renders subagent dock") {
+  class FakeSessionTransport final : public pike::frontend::SessionTransport {
    public:
-    explicit FakeRemoteTransport(pike::EventLoop& loop) : loop_(loop) {}
+    explicit FakeSessionTransport(pike::EventLoop& loop) : loop_(loop) {}
 
     pike::EventLoop& Loop() noexcept override { return loop_; }
-    bool IsRemote() const noexcept override { return true; }
-    bool IsConnected() const noexcept override { return connected_; }
 
     InitialState LoadInitialState() const override {
       InitialState init{};
-      init.snapshot.session_id = "sess-remote-12345678";
-      init.snapshot.cwd = "/tmp/remote-ws";
+      init.snapshot.session_id = "sess-local-12345678";
+      init.snapshot.cwd = "/tmp/local-ws";
       init.snapshot.provider = "mock";
       init.snapshot.model = "mock-pro";
       init.snapshot.status = pike::session::SessionStatus::kRunning;
@@ -3568,10 +3564,9 @@ TEST_CASE(
 
     void Start(EventSink sink) override { sink_ = std::move(sink); }
 
-    pike::Result<std::uint64_t> Submit(
-        const pike::session::SessionCommand& command) override {
+    pike::Status Submit(const pike::session::SessionCommand& command) override {
       submitted.push_back(command);
-      return next_req_id_++;
+      return pike::Ok();
     }
 
     pike::AsyncOp RefreshModels(ModelRefreshCallback cb) override {
@@ -3579,11 +3574,6 @@ TEST_CASE(
         cb(std::vector<pike::ai::ModelInfo>{});
       }
       return {};
-    }
-
-    void Disconnect() override {
-      connected_ = false;
-      ++disconnect_calls;
     }
 
     void PushPatch(pike::session::ReadModelPatchPayload payload) {
@@ -3594,29 +3584,17 @@ TEST_CASE(
       }
     }
 
-    void PushError(const pike::Error& err, bool disconnected) {
-      if (disconnected) {
-        connected_ = false;
-      }
-      if (sink_.on_error) {
-        sink_.on_error(err, disconnected);
-      }
-    }
-
     std::vector<pike::session::SessionCommand> submitted{};
-    int disconnect_calls{0};
 
    private:
     pike::EventLoop& loop_;
-    bool connected_{true};
     std::uint64_t rev_{1};
-    std::uint64_t next_req_id_{1};
     EventSink sink_{};
   };
 
   pike::EventLoop loop;
-  auto owned_transport = std::make_unique<FakeRemoteTransport>(loop);
-  FakeRemoteTransport& transport = *owned_transport;
+  auto owned_transport = std::make_unique<FakeSessionTransport>(loop);
+  FakeSessionTransport& transport = *owned_transport;
   auto channel =
       pike::frontend::SessionChannel::Create(std::move(owned_transport));
   std::string rendered_bytes;
@@ -3631,10 +3609,7 @@ TEST_CASE(
 
   TuiController ctrl{*channel, renderer, host, opts};
   ctrl.Start();
-  CHECK(pike::tui::StripAnsi(rendered_bytes).find("[daemon]") !=
-        std::string::npos);
 
-  // 1. SubagentStateChanged renders in the dock.
   rendered_bytes.clear();
   transport.PushPatch(pike::session::SubagentStateChanged{
       .subagent = pike::session::ActiveSubagent{
@@ -3645,33 +3620,6 @@ TEST_CASE(
       }});
   CHECK(pike::tui::StripAnsi(rendered_bytes).find("Scan module headers") !=
         std::string::npos);
-
-  // Remote command errors and unexpected daemon disconnects surface via
-  // SubscribeErrors.
-  transport.PushError(pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                                      "cannot switch branch while busy"),
-                      /*disconnected=*/false);
-  CHECK(ctrl.StatusMessage().find("cannot switch branch while busy") !=
-        std::string::npos);
-
-  rendered_bytes.clear();
-  transport.PushError(
-      pike::MakeError(pike::ErrorCode::kIoError, "socket closed by peer"),
-      /*disconnected=*/true);
-  CHECK(ctrl.StatusMessage().find("disconnected from daemon") !=
-        std::string::npos);
-  CHECK(pike::tui::StripAnsi(rendered_bytes).find("Daemon disconnected") !=
-        std::string::npos);
-
-  // 3. `/detach` while remote run is active disconnects cleanly WITHOUT sending
-  //    InterruptRun or CloseSession!
-  transport.submitted.clear();
-  TypeText(ctrl, "/detach");
-  PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.ExitRequested());
-  CHECK(ctrl.ExitCode() == 0);
-  CHECK(transport.disconnect_calls == 1);
-  CHECK(transport.submitted.empty());
 
   ctrl.Stop();
 }

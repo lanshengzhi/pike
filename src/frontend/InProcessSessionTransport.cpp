@@ -31,8 +31,6 @@ class InProcessSessionTransport final : public SessionTransport {
   InProcessSessionTransport& operator=(InProcessSessionTransport&&) = delete;
 
   pike::EventLoop& Loop() noexcept override { return runtime_.Loop(); }
-  bool IsRemote() const noexcept override { return false; }
-  bool IsConnected() const noexcept override { return connected_; }
 
   InitialState LoadInitialState() const override {
     InitialState init{};
@@ -61,18 +59,11 @@ class InProcessSessionTransport final : public SessionTransport {
         });
   }
 
-  pike::Result<std::uint64_t> Submit(
-      const pike::session::SessionCommand& command) override {
-    if (!connected_) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "session channel is disconnected");
-    }
+  pike::Status Submit(const pike::session::SessionCommand& command) override {
     if (const auto* sw = std::get_if<pike::session::SwitchModel>(&command)) {
-      PIKE_TRY(runtime_.SwitchModel(sw->model));
-      return std::uint64_t{0};
+      return runtime_.SwitchModel(sw->model);
     }
-    PIKE_TRY(runtime_.Session().Submit(command));
-    return std::uint64_t{0};
+    return runtime_.Session().Submit(command);
   }
 
   pike::AsyncOp RefreshModels(ModelRefreshCallback on_complete) override {
@@ -161,14 +152,12 @@ class InProcessSessionTransport final : public SessionTransport {
         });
   }
 
-  void Disconnect() override {
-    connected_ = false;
-    CancelActiveRefresh();
-    subscription_.Reset();
-  }
-
   std::optional<pike::ai::ModelInfo> ResolveCurrentModelInfo() const override {
     return runtime_.CurrentModelInfo();
+  }
+
+  std::optional<pike::Error> LastRunError() const override {
+    return runtime_.Session().LastRunError();
   }
 
   std::vector<std::string> ActiveToolNames() const override {
@@ -202,7 +191,6 @@ class InProcessSessionTransport final : public SessionTransport {
   }
 
   FrontendRuntime& runtime_;
-  bool connected_{true};
   EventSink sink_{};
   pike::session::ReadModelSubscription subscription_{};
   std::shared_ptr<pike::AsyncOp> active_refresh_{};

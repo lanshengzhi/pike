@@ -889,7 +889,7 @@ expect_pass(
         'if (::fchmod(fd, 0600) != 0) { return Fail(ErrorCode::kIoError, "bad"); }\n'
         'if (::chmod(p, 0700) != 0) { return Fail(ErrorCode::kIoError, "bad"); }\n',
     ) + rules.check_no_shared_bool_liveness_guard(
-        "src/frontend/AcpServer.cpp",
+        "src/frontend/SessionChannel.cpp",
         'std::shared_ptr<bool> done = std::make_shared<bool>(false);\n'
         'std::shared_ptr<bool> cancelled{};\n',
     ),
@@ -905,7 +905,7 @@ expect_fail(
 expect_fail(
     "rejects static_cast<void>(::chmod(...)) silent permission failure",
     rules.check_no_ignored_permission_syscalls(
-        "src/frontend/DaemonServer.cpp",
+        "src/frontend/ProviderManager.cpp",
         'static_cast<void>(::chmod(path.c_str(), 0600));\n',
     ),
     "ignored chmod()/fchmod()",

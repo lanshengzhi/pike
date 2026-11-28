@@ -193,11 +193,11 @@ The complete, self-sufficient, frontend-independent projection of session state,
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Channel**:
-The transport-agnostic client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands identically against either an in-process engine or a remote Workspace Daemon.
+The client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands against an in-process runtime.
 _Avoid_: Direct coordinator reference in UI, transport-specific TUI code
 
 **Session Transport**:
-The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, command acknowledgments, and model catalog refreshes across a specific link (in-process runtime or local daemon socket) without duplicating channel policy.
+The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, and model catalog refreshes between the runtime (or test doubles) and Session Channel without duplicating channel policy.
 _Avoid_: Channel subclass, duplicated client facade
 
 **Workspace Engine**:
@@ -207,14 +207,6 @@ _Avoid_: Global session singleton, per-UI engine copy
 **Subagent**:
 A bounded-depth child session delegated by a parent session under a focused role that executes in its own context—optionally inside an isolated worktree—and returns a synthesized result to its parent.
 _Avoid_: Unbounded recursive prompt, shared-context thread
-
-**ACP Server**:
-The standard Agent Client Protocol endpoint that projects session lifecycle, streaming updates, and history replay to external editors and orchestrators.
-_Avoid_: Bespoke editor RPC dialect, UI-coupled adapter
-
-**Workspace Daemon**:
-The local socket host process that keeps a Workspace Engine alive across client disconnects so multiple terminal, CLI, and ACP clients can attach, detach, and reattach to live sessions without interrupting active work.
-_Avoid_: Remote network server, mandatory background service
 
 ### Repository Engineering
 

@@ -35,7 +35,7 @@ TEST_CASE("ParsePikeCli handles --version, --help, and mcp subcommand") {
     }
   }
 
-  SUBCASE("--help and -h include real options, subcommands, and daemon opts") {
+  SUBCASE("--help and -h include real options and subcommands") {
     const std::array<std::string_view, 2> args{"pike", "--help"};
     auto res = ParsePikeCli(args);
     REQUIRE(res.has_value());
@@ -54,17 +54,9 @@ TEST_CASE("ParsePikeCli handles --version, --help, and mcp subcommand") {
       CHECK(res->output.find("--list-models") == std::string::npos);
       CHECK(res->output.find("--mode ") == std::string::npos);
       CHECK(res->output.find("--export") == std::string::npos);
-      CHECK(res->output.find("Auto-shutdown daemon") == std::string::npos);
-    }
-
-    const std::array<std::string_view, 3> daemon_help{"pike", "daemon",
-                                                      "--help"};
-    auto dres = ParsePikeCli(daemon_help);
-    REQUIRE(dres.has_value());
-    if (dres.has_value()) {
-      CHECK(dres->action == CliAction::kHelp);
-      CHECK(dres->output.find("--socket <PATH>") != std::string::npos);
-      CHECK(dres->output.find("Auto-shutdown daemon") != std::string::npos);
+      CHECK(res->output.find("--connect") == std::string::npos);
+      CHECK(res->output.find("pike acp") == std::string::npos);
+      CHECK(res->output.find("pike daemon") == std::string::npos);
     }
   }
 
@@ -280,7 +272,7 @@ TEST_CASE("ParsePikeCli resolves session specs and runtime modes") {
     }
   }
 
-  SUBCASE("exec, --json, acp, daemon, models, and --connect subcommands") {
+  SUBCASE("exec, --json, and models subcommands") {
     const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
 
     const std::array<std::string_view, 3> json_args{"pike", "--json", "hi"};
@@ -292,37 +284,15 @@ TEST_CASE("ParsePikeCli resolves session specs and runtime modes") {
       CHECK(json_res->explicit_non_interactive);
     }
 
-    const std::array<std::string_view, 5> exec_args{
-        "pike", "exec", "--json", "--connect", "inspect workspace"};
+    const std::array<std::string_view, 4> exec_args{"pike", "exec", "--json",
+                                                    "inspect workspace"};
     auto exec_res = ParsePikeCli(exec_args, tty);
     REQUIRE(exec_res.has_value());
     if (exec_res.has_value()) {
       CHECK(exec_res->action == CliAction::kExec);
       CHECK(exec_res->json_mode);
-      CHECK(exec_res->connect_socket == std::optional<std::string>{""});
       CHECK(exec_res->prompt_parts ==
             std::vector<std::string>{"inspect workspace"});
-    }
-
-    const std::array<std::string_view, 2> acp_args{"pike", "acp"};
-    auto acp_res = ParsePikeCli(acp_args, tty);
-    REQUIRE(acp_res.has_value());
-    if (acp_res.has_value()) {
-      CHECK(acp_res->action == CliAction::kAcp);
-      CHECK_FALSE(acp_res->runtime.open_initial_session);
-    }
-
-    const std::array<std::string_view, 6> daemon_args{
-        "pike", "daemon", "--socket", "/tmp/piked.sock", "--idle-timeout-ms",
-        "5000"};
-    auto daemon_res = ParsePikeCli(daemon_args, tty);
-    REQUIRE(daemon_res.has_value());
-    if (daemon_res.has_value()) {
-      CHECK(daemon_res->action == CliAction::kDaemon);
-      CHECK_FALSE(daemon_res->runtime.open_initial_session);
-      CHECK(daemon_res->daemon_socket_path == "/tmp/piked.sock");
-      CHECK(daemon_res->daemon_idle_timeout_ms ==
-            std::optional<std::uint64_t>{5000});
     }
 
     const std::array<std::string_view, 3> models_args{"pike", "models",
@@ -435,13 +405,33 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
 
   SUBCASE("invalid --tui-mode, --thinking, and retired flags") {
     for (const std::string_view retired :
-         {"--print", "-p", "--mode", "--list-models", "--export"}) {
+         {"--print", "-p", "--mode", "--list-models", "--export", "--connect",
+          "--socket", "--idle-timeout-ms"}) {
       const std::array<std::string_view, 2> bad{"pike", retired};
       auto r = ParsePikeCli(bad);
       REQUIRE_FALSE(r.has_value());
       if (!r.has_value()) {
         CHECK(r.error().message.find("Unknown option") != std::string::npos);
       }
+    }
+
+    for (const std::string_view bad_sub : {"acp", "daemon"}) {
+      const std::array<std::string_view, 2> args{"pike", bad_sub};
+      auto r = ParsePikeCli(args);
+      REQUIRE_FALSE(r.has_value());
+      if (!r.has_value()) {
+        CHECK(r.error().code == pike::ErrorCode::kInvalidArgument);
+        CHECK(r.error().message.find("Unknown subcommand") !=
+              std::string::npos);
+      }
+    }
+
+    const std::array<std::string_view, 3> exec_acp{"pike", "exec", "acp"};
+    auto exec_acp_res = ParsePikeCli(exec_acp);
+    REQUIRE(exec_acp_res.has_value());
+    if (exec_acp_res.has_value()) {
+      CHECK(exec_acp_res->action == CliAction::kExec);
+      CHECK(exec_acp_res->prompt_parts == std::vector<std::string>{"acp"});
     }
 
     const std::array<std::string_view, 3> bad_tui{"pike", "--tui-mode", "mini"};
@@ -547,21 +537,7 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
     }
   }
 
-  SUBCASE("mode-specific rejections: positionals in acp/daemon, --resume") {
-    const std::array<std::string_view, 3> acp_file{"pike", "acp", "@notes.txt"};
-    auto r1 = ParsePikeCli(acp_file);
-    REQUIRE_FALSE(r1.has_value());
-    if (!r1.has_value()) {
-      CHECK(r1.error().message.find("pike acp") != std::string::npos);
-    }
-
-    const std::array<std::string_view, 3> acp_resume{"pike", "acp", "--resume"};
-    auto r2 = ParsePikeCli(acp_resume);
-    REQUIRE_FALSE(r2.has_value());
-    if (!r2.has_value()) {
-      CHECK(r2.error().message.find("in ACP mode") != std::string::npos);
-    }
-
+  SUBCASE("mode-specific rejections: --resume in exec mode") {
     const std::array<std::string_view, 3> exec_resume{"pike", "exec",
                                                       "--resume"};
     auto r3 = ParsePikeCli(exec_resume);
@@ -572,15 +548,6 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
   }
 
   SUBCASE("async_mcp_startup and offline flags propagate by mode") {
-    const std::array<std::string_view, 3> acp_args{"pike", "acp", "--offline"};
-    auto acp = ParsePikeCli(acp_args);
-    REQUIRE(acp.has_value());
-    if (acp.has_value()) {
-      CHECK(acp->action == CliAction::kAcp);
-      CHECK(acp->runtime.async_mcp_startup);
-      CHECK(acp->runtime.offline);
-    }
-
     const std::array<std::string_view, 1> tui_args{"pike"};
     auto tui = ParsePikeCli(tui_args, CliEnvironment{.stdin_tty = true,
                                                      .stdout_tty = true,

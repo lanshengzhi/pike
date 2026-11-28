@@ -2,7 +2,7 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, standalone, Linux-native C++23 coding-agent runtime ([ADR-0001](docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md)). It combines a single-threaded `epoll` reactor, zero-exception `Task<T>` coroutines, an `eventfd`-backed `OffloadPool`, direct multi-provider streaming, a multi-session `WorkspaceEngine` with isolated subagents, cache-monotonic context compilation, SQLite WAL session persistence with full-text search, MCP (`stdio` and Streamable HTTP), a standard ACP JSON-RPC 2.0 server (`pike acp`), an optional local `AF_UNIX` daemon (`pike daemon` / `--connect`), and a differential TUI ([ADR-0004](docs/adr/0004-line-buffered-differential-terminal-renderer.md)).
+**pike** is a deterministic, standalone, Linux-native C++23 coding-agent runtime ([ADR-0001](docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md)). It combines a single-threaded `epoll` reactor, zero-exception `Task<T>` coroutines, an `eventfd`-backed `OffloadPool`, direct multi-provider streaming, a multi-session `WorkspaceEngine` with isolated subagents, cache-monotonic context compilation, SQLite WAL session persistence with full-text search, MCP (`stdio` and Streamable HTTP), and a differential TUI ([ADR-0004](docs/adr/0004-line-buffered-differential-terminal-renderer.md)).
 
 ## Requirements
 
@@ -25,11 +25,6 @@ PIKE_PROVIDER=mock ./build/dev/pike exec --json "hello"
 ./build/dev/pike models
 ./build/dev/pike session list --all
 ./build/dev/pike --model anthropic/claude-sonnet-4-5
-
-# Standard ACP JSON-RPC 2.0 server (stdio) or local AF_UNIX workspace daemon
-./build/dev/pike acp
-./build/dev/pike daemon --idle-timeout-ms 300000
-./build/dev/pike --connect
 ```
 
 Other presets in [CMakePresets.json](CMakePresets.json): `gcc`, `release`, `sanitize`. To install the built binary:
@@ -43,9 +38,8 @@ cmake --install build/release --prefix ~/.local
 ### XDG Configuration & State Paths
 
 - **Config (`$PIKE_CONFIG_DIR` or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json`, `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources). All Pike-owned JSON contracts use `snake_case`.
-- **Data (`$PIKE_DATA_DIR` or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `pike.db`, `mcp-credentials.json`.
-- **State (`$PIKE_STATE_DIR` or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `snapshots/`.
-- **Runtime (`$PIKE_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/pike`):** `daemon.sock`.
+- **Data (`$PIKE_DATA_DIR` or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `pike.db`, `mcp-credentials.json`, `provider-credentials.json`.
+- **State (`$PIKE_STATE_DIR` or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `model-catalog-cache.json`.
 
 Run `./build/dev/pike --help` for the complete CLI reference, or `/hotkeys` inside the TUI for active keybindings.
 
