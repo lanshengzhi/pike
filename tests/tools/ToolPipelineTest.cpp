@@ -1502,9 +1502,11 @@ TEST_CASE(
   REQUIRE(outcomes.size() == 2);
   CHECK(outcomes[0].success == true);
   CHECK(outcomes[0].content.starts_with("1\xE2\x86\x92" +
-                                        std::string(50'000, 'L')));
+                                        std::string(2000, 'L')));
+  CHECK(outcomes[0].content.find("column_offset=2001") != std::string::npos);
   CHECK(outcomes[0].content.find("<read_meta>") != std::string::npos);
-  CHECK(outcomes[0].content.find("stop=line_truncated") != std::string::npos);
+  CHECK(outcomes[0].content.find("soft_truncated_lines=1") !=
+        std::string::npos);
   CHECK(outcomes[1].success == true);
   CHECK(outcomes[1].content ==
         "1\xE2\x86\x92"

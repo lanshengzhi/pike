@@ -1008,25 +1008,52 @@ std::string FormatReadLineRange(const JsonObject& args) {
       GetIntArg(args, "line_offset");
   const std::optional<std::int64_t> offset =
       line_offset.has_value() ? line_offset : GetIntArg(args, "offset");
+  const std::optional<std::int64_t> column_offset =
+      GetIntArg(args, "column_offset");
   const std::optional<std::int64_t> limit = GetIntArg(args, "limit");
-  if (!offset.has_value() && !limit.has_value()) {
+  const bool has_col = column_offset.has_value() && *column_offset > 1;
+  if (!offset.has_value() && !limit.has_value() && !has_col) {
+    return {};
+  }
+  if (column_offset.has_value() && *column_offset < 1) {
+    return {};
+  }
+  if (limit.has_value() && *limit < 1) {
     return {};
   }
   const std::int64_t start = offset.value_or(1);
-  if (start < 1) {
+  if (start == 0) {
     return {};
+  }
+  if (start < 0) {
+    if (!limit.has_value() || *limit == 1) {
+      return ":" + std::to_string(start);
+    }
+    const std::uint64_t mag =
+        std::uint64_t{0} - static_cast<std::uint64_t>(start);
+    const auto lim = static_cast<std::uint64_t>(*limit);
+    const std::int64_t end =
+        (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
+    if (end == start) {
+      return ":" + std::to_string(start);
+    }
+    return ":" + std::to_string(start) + ".." + std::to_string(end);
+  }
+  std::string out = ":" + std::to_string(start);
+  if (has_col) {
+    out += ":" + std::to_string(*column_offset);
   }
   if (!limit.has_value()) {
-    return ":" + std::to_string(start);
-  }
-  if (*limit < 1) {
-    return {};
+    return out;
   }
   if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
-    return ":" + std::to_string(start);
+    return out;
   }
   const std::int64_t end = start + (*limit - 1);
-  return ":" + std::to_string(start) + "-" + std::to_string(end);
+  if (has_col && end == start) {
+    return out;
+  }
+  return out + "-" + std::to_string(end);
 }
 
 std::vector<std::string> RenderReadCard(const ToolCardInput& input,

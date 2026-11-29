@@ -406,21 +406,12 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                                     read_kernel::Cancelled{}, args.path));
   }
 
-  const std::uint64_t raw_line_offset = args.line_offset.value_or(1U);
-  if (raw_line_offset >
-      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-    return FailOutcome(
-        request,
-        pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                        "read: line_offset exceeds maximum supported range"));
-  }
-
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
-      .line_offset = static_cast<std::int64_t>(raw_line_offset),
-      .column_offset = 1U,
+      .line_offset = args.line_offset.value_or(1),
+      .column_offset = args.column_offset.value_or(1U),
       .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
-      .max_chars = read_kernel::kDefaultMaxChars,
+      .max_chars = args.max_chars.value_or(read_kernel::kDefaultMaxChars),
       .raw = args.raw,
   };
   auto projected = read_kernel::ReadFromPath(

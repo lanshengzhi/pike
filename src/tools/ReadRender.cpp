@@ -42,6 +42,7 @@ struct NextReadWire {
   std::int64_t line_offset{1};
   std::optional<std::uint64_t> column_offset{};
   std::uint64_t limit{kDefaultLineLimit};
+  std::optional<std::uint64_t> max_chars{};
   std::optional<bool> raw{};
 };
 
@@ -104,6 +105,9 @@ std::optional<render_wire::NextReadWire> BuildNextRead(
   if (!next.has_value()) {
     return std::nullopt;
   }
+  if (next->line_offset < 0 && next->column_offset > 1U) {
+    return std::nullopt;
+  }
   render_wire::NextReadWire wire{
       .path = request.display_path,
       .line_offset = next->line_offset,
@@ -112,6 +116,9 @@ std::optional<render_wire::NextReadWire> BuildNextRead(
   };
   if (next->column_offset > 1U) {
     wire.column_offset = next->column_offset;
+  }
+  if (request.max_chars != kDefaultMaxChars) {
+    wire.max_chars = request.max_chars;
   }
   if (request.raw) {
     wire.raw = true;
@@ -164,16 +171,21 @@ std::string FormatReadMetaEnvelope(const ReadOutcome& outcome,
     meta.append(value);
   };
 
+  auto format_line_range = [&]() -> std::string {
+    const std::int64_t first_line = proj.page.lines.front().line_number;
+    const std::int64_t last_line = proj.page.lines.back().line_number;
+    const std::string_view sep = (first_line < 0) ? ".." : "-";
+    return std::to_string(first_line) + std::string{sep} +
+           std::to_string(last_line);
+  };
+
   if (std::holds_alternative<EmptyFile>(proj.stop)) {
     append_kv("status", "empty_file");
     append_kv("total_lines", "0");
   } else if (!std::holds_alternative<EndOfFile>(proj.stop)) {
     append_kv("stop", PageStopName(proj.stop));
     if (!proj.page.lines.empty()) {
-      const std::string range =
-          std::to_string(proj.page.lines.front().line_number) + "-" +
-          std::to_string(proj.page.lines.back().line_number);
-      append_kv("range", range);
+      append_kv("range", format_line_range());
     }
     if (proj.total_lines.has_value()) {
       append_kv("total_lines", std::to_string(*proj.total_lines));
@@ -181,6 +193,27 @@ std::string FormatReadMetaEnvelope(const ReadOutcome& outcome,
       append_kv("bytes_scanned", std::to_string(proj.bytes_scanned) + "/" +
                                      std::to_string(outcome.identity.size));
     }
+  } else if (request.line_offset < 0 && !proj.page.lines.empty()) {
+    append_kv("range", format_line_range());
+    if (proj.total_lines.has_value()) {
+      append_kv("total_lines", std::to_string(*proj.total_lines));
+    } else {
+      append_kv("bytes_scanned", std::to_string(proj.bytes_scanned) + "/" +
+                                     std::to_string(outcome.identity.size));
+    }
+  }
+
+  if (request.column_offset > 1U) {
+    append_kv("column_offset", std::to_string(request.column_offset));
+  }
+  std::uint64_t soft_truncated_count = 0;
+  for (const LineSlice& slice : proj.page.lines) {
+    if (slice.soft_truncated_next_col.has_value()) {
+      ++soft_truncated_count;
+    }
+  }
+  if (soft_truncated_count > 0U) {
+    append_kv("soft_truncated_lines", std::to_string(soft_truncated_count));
   }
 
   if (proj.encoding != TextEncoding::kUtf8) {
@@ -329,6 +362,23 @@ std::string RenderModelView(const ReadOutcome& outcome,
       }
       out.append(kLineArrow);
       out.append(text->page.arena, slice.byte_offset, slice.byte_len);
+      if (slice.soft_truncated_next_col.has_value()) {
+        const std::uint64_t kept =
+            *slice.soft_truncated_next_col > slice.start_col
+                ? (*slice.soft_truncated_next_col - slice.start_col)
+                : 0U;
+        if (slice.line_number > 0) {
+          out += std::format(
+              " ... [line truncated at {} chars; continue with "
+              "line_offset={}, column_offset={}, limit=1]",
+              kept, slice.line_number, *slice.soft_truncated_next_col);
+        } else {
+          out += std::format(
+              " ... [line truncated at {} chars; pass limit=1 or raw=true to "
+              "inspect]",
+              kept);
+        }
+      }
       out.push_back('\n');
     }
   }

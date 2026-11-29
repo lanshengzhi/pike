@@ -1050,3 +1050,68 @@ TEST_CASE("TreeOverlay: read tool preview renders line_offset and limit") {
   const std::string text = JoinLines(RenderOverlayPlain(overlays, base));
   CHECK(text.find("[read: src/lib.cpp:20-24]") != std::string::npos);
 }
+
+TEST_CASE(
+    "TreeOverlay: read preview formats negative line_offset and "
+    "column_offset") {
+  ReadModelBase base;
+  base.records = {
+      ReadRecord{
+          .id = "u1",
+          .parent_id = "",
+          .record = ConversationRecord{UserPromptRecord{.text = "check logs"}},
+          .timestamp = "2026-11-29T12:00:00.000Z",
+      },
+      ReadRecord{
+          .id = "a1",
+          .parent_id = "u1",
+          .record = ConversationRecord{AssistantTurnRecord{
+              .text = "reading",
+              .tool_calls =
+                  {
+                      ToolCallRecord{
+                          .id = "tc_tail",
+                          .name = "read",
+                          .arguments =
+                              R"({"path":"app.log","line_offset":-50,"limit":20})",
+                      },
+                      ToolCallRecord{
+                          .id = "tc_col",
+                          .name = "read",
+                          .arguments =
+                              R"({"path":"min.js","line_offset":3,"column_offset":2001,"limit":1})",
+                      },
+                  },
+          }},
+          .timestamp = "2026-11-29T12:00:01.000Z",
+      },
+      ReadRecord{
+          .id = "t1",
+          .parent_id = "a1",
+          .record = ConversationRecord{ToolExecutionRecord{
+              .tool_call_id = "tc_tail",
+              .tool_name = "read",
+              .content = "-50\xE2\x86\x92ok",
+          }},
+          .timestamp = "2026-11-29T12:00:02.000Z",
+      },
+      ReadRecord{
+          .id = "t2",
+          .parent_id = "t1",
+          .record = ConversationRecord{ToolExecutionRecord{
+              .tool_call_id = "tc_col",
+              .tool_name = "read",
+              .content = "3:2001\xE2\x86\x92ok",
+          }},
+          .timestamp = "2026-11-29T12:00:03.000Z",
+      },
+  };
+  base.active_cursor = "t2";
+
+  OverlayController overlays;
+  overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
+                           TreeFilterMode::kDefault);
+  const std::string rendered = JoinLines(RenderOverlayPlain(overlays, base));
+  CHECK(rendered.find("[read: app.log:-50..-31]") != std::string::npos);
+  CHECK(rendered.find("[read: min.js:3:2001]") != std::string::npos);
+}
