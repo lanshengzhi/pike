@@ -666,6 +666,21 @@ TEST_CASE(
           ReadFromByteSource(src, "/work/bom_only.txt", raw_req);
       REQUIRE(raw_res.has_value());
       CHECK(RenderModelView(*raw_res, raw_req).starts_with("\xEF\xBB\xBF"));
+
+      const ReadRequest neg_req{
+          .display_path = "bom_only.txt", .line_offset = -5, .raw = false};
+      const auto neg_res =
+          ReadFromByteSource(src, "/work/bom_only.txt", neg_req);
+      REQUIRE(neg_res.has_value());
+      const auto& neg_text = std::get<TextProjection>(neg_res->content);
+      CHECK(neg_text.encoding == enc);
+      CHECK(neg_text.has_bom == true);
+      CHECK(neg_text.bytes_scanned == bytes.size());
+      CHECK(std::holds_alternative<EmptyFile>(neg_text.stop));
+      CHECK(neg_text.total_lines == 0U);
+      const std::string neg_mv = RenderModelView(*neg_res, neg_req);
+      CHECK(neg_mv.find("status=empty_file") != std::string::npos);
+      CHECK(neg_mv.find("bom=true") != std::string::npos);
     }
   }
 

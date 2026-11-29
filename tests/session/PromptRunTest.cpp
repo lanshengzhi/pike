@@ -1358,3 +1358,137 @@ TEST_CASE(
   }
   verify_tool_map(snap_tools);
 }
+
+TEST_CASE(
+    "PromptRun: truncated, UTF-16 BOM CRLF, and lossy non-UTF-8 reads persist "
+    "next_read and encoding metadata in details_json") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  const std::string long_line =
+      "LONGSECRET-" + std::string(60U, 'x') + "\nsecond-line\n";
+  WriteFile(workspace.Path(), "long_line.txt", long_line);
+
+  // UTF-16LE with BOM + CRLF lines.
+  const std::string u16_ascii = "U16SECRET\r\nline2\r\nline3\r\n";
+  std::string u16_bytes;
+  u16_bytes.reserve(2U + u16_ascii.size() * 2U);
+  u16_bytes.push_back(static_cast<char>(0xFFU));
+  u16_bytes.push_back(static_cast<char>(0xFEU));
+  for (const char ch : u16_ascii) {
+    u16_bytes.push_back(ch);
+    u16_bytes.push_back('\0');
+  }
+  WriteFile(workspace.Path(), "win_u16.txt", u16_bytes);
+
+  // UTF-8 BOM + invalid Latin-1 byte (0xE9) + mixed CRLF/LF endings.
+  std::string lossy_bytes =
+      "\xEF\xBB\xBF"
+      "LOSSYSECRET caf";
+  lossy_bytes.push_back(static_cast<char>(0xE9U));
+  lossy_bytes += "\r\nline-two\n";
+  WriteFile(workspace.Path(), "lossy_mixed.txt", lossy_bytes);
+
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockScript script;
+  script.turns = {
+      MockTurn{
+          .events =
+              {Call(
+                   "rd_trunc", "read",
+                   R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"),
+               Call("rd_u16", "read", R"({"path":"win_u16.txt","limit":2})"),
+               Call("rd_lossy", "read", R"({"path":"lossy_mixed.txt"})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "done"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-read-encoding-meta"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+
+  std::unordered_map<std::string, ToolExecutionRecord> patched_tools;
+  [[maybe_unused]] auto sub =
+      coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+        if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+          if (const auto* tc =
+                  std::get_if<pike::session::ToolCompleted>(&patch->payload)) {
+            if (const auto* rec =
+                    std::get_if<ToolExecutionRecord>(&tc->record)) {
+              patched_tools[rec->tool_call_id] = *rec;
+            }
+          }
+        }
+      });
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"inspect encodings"})
+              .has_value());
+
+  auto verify_tools =
+      [&](const std::unordered_map<std::string, ToolExecutionRecord>& tools) {
+        REQUIRE(tools.contains("rd_trunc"));
+        REQUIRE(tools.contains("rd_u16"));
+        REQUIRE(tools.contains("rd_lossy"));
+
+        {
+          const ToolExecutionRecord& rec = tools.at("rd_trunc");
+          CHECK(rec.success);
+          CHECK(rec.details_json.find("LONGSECRET-") == std::string::npos);
+          glz::generic_u64 det{};
+          REQUIRE(!glz::read_json(det, rec.details_json));
+          CHECK(det["page_stop"].get_string() == "line_truncated");
+          CHECK(det["encoding"].get_string() == "utf-8");
+          CHECK(det["line_endings"].get_string() == "none");
+          CHECK(det["bom"].get_boolean() == false);
+          CHECK(det["lossy"].get_boolean() == false);
+          REQUIRE(det.contains("next_read"));
+          CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
+          CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
+          CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+          CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
+          CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
+        }
+        {
+          const ToolExecutionRecord& rec = tools.at("rd_u16");
+          CHECK(rec.success);
+          CHECK(rec.details_json.find("U16SECRET") == std::string::npos);
+          glz::generic_u64 det{};
+          REQUIRE(!glz::read_json(det, rec.details_json));
+          CHECK(det["page_stop"].get_string() == "line_limit_reached");
+          CHECK(det["encoding"].get_string() == "utf-16le");
+          CHECK(det["line_endings"].get_string() == "crlf");
+          CHECK(det["bom"].get_boolean() == true);
+          CHECK(det["lossy"].get_boolean() == false);
+          REQUIRE(det.contains("next_read"));
+          CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
+          CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+          CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
+        }
+        {
+          const ToolExecutionRecord& rec = tools.at("rd_lossy");
+          CHECK(rec.success);
+          CHECK(rec.content.find("\xEF\xBF\xBD") != std::string::npos);
+          CHECK(rec.details_json.find("LOSSYSECRET") == std::string::npos);
+          glz::generic_u64 det{};
+          REQUIRE(!glz::read_json(det, rec.details_json));
+          CHECK(det["page_stop"].get_string() == "end_of_file");
+          CHECK(det["encoding"].get_string() == "utf-8");
+          CHECK(det["line_endings"].get_string() == "mixed");
+          CHECK(det["bom"].get_boolean() == true);
+          CHECK(det["lossy"].get_boolean() == true);
+          CHECK_FALSE(det.contains("next_read"));
+        }
+      };
+
+  verify_tools(patched_tools);
+
+  std::unordered_map<std::string, ToolExecutionRecord> history_tools;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec)) {
+      history_tools[tool->tool_call_id] = *tool;
+    }
+  }
+  verify_tools(history_tools);
+}

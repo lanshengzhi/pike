@@ -546,6 +546,16 @@ TEST_CASE(
     CHECK(outcome.error.message.find("not a regular file") !=
           std::string::npos);
   }
+
+  SUBCASE("a character device node (/dev/null) is rejected as non-regular") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "devnull", "read", R"({"path":"/dev/null"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("char_device") != std::string::npos);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
 }
 
 TEST_CASE(

@@ -146,6 +146,22 @@ _Avoid_: Idle, finished flag
 The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
+**Read Projection**:
+The literal, deterministic text page or validated image produced by a single `read` invocation alongside its structured file metadata and continuation coordinates.
+_Avoid_: Read Model, file dump, cached snippet
+
+**Read Budget**:
+The coordinated line, character, estimated-token, and per-line soft-cap bounds governing how much literal text a single Read Projection may emit.
+_Avoid_: byte cap, hard truncation limit
+
+**Read Cursor**:
+The 1-based `(line_offset, column_offset)` coordinate pair identifying where a text Read Projection starts or resumes after a Page Stop.
+_Avoid_: file offset, seek pointer
+
+**File Identity**:
+The stat-derived `{dev, ino, size, mtime_ns}` fingerprint attached to a Read Projection to detect concurrent external edits without extra disk I/O.
+_Avoid_: file handle, content hash, inode cache
+
 **Fuzzy Match**:
 The second-chance text match used when an edit's target text is not present verbatim: per-line trailing whitespace, smart quotes, dashes, special spaces, and fullwidth forms are folded before comparing, and the accepted replacement is widened to whole lines so untouched bytes keep their original trailing whitespace, line endings, and byte-order mark.
 _Avoid_: Approximate match, regex replace, best-effort patch

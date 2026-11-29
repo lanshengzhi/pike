@@ -454,6 +454,15 @@ TEST_CASE(
     CHECK(err->kind == FileKind::kSocket);
   }
 
+  SUBCASE("character device node fails with UnsupportedFileKind(kCharDevice)") {
+    const auto res = ReadFromPath("/dev/null", PathPolicy::Unrestricted(),
+                                  ReadRequest{.display_path = "/dev/null"});
+    REQUIRE(!res.has_value());
+    const auto* err = std::get_if<UnsupportedFileKind>(&res.error());
+    REQUIRE(err != nullptr);
+    CHECK(err->kind == FileKind::kCharDevice);
+  }
+
   SUBCASE("symlink to regular file follows under PathPolicy::Unrestricted") {
     KernelTempDir outside;
     REQUIRE(!outside.path.empty());

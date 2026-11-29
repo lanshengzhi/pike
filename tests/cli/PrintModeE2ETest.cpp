@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <sys/stat.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1507,4 +1508,135 @@ TEST_CASE(
   CHECK(saw_img_exec_end);
   CHECK(saw_txt_msg_end);
   CHECK(saw_img_msg_end);
+}
+
+TEST_CASE(
+    "JSON mode E2E: truncated, UTF-16 BOM CRLF, and lossy reads emit "
+    "next_read and encoding metadata in details") {
+  TempDir workspace{"/tmp/pike-json-read-enc-ws-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-json-read-enc-sse-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+
+  WriteFile(workspace.Path() + "/long_line.txt",
+            "JSONMODE-SECRET-" + std::string(60U, 'q') + "\nline2\n");
+
+  const std::string u16_ascii = "U16JSONMODE\r\nline2\r\nline3\r\n";
+  std::string u16_bytes;
+  u16_bytes.reserve(2U + u16_ascii.size() * 2U);
+  u16_bytes.push_back(static_cast<char>(0xFFU));
+  u16_bytes.push_back(static_cast<char>(0xFEU));
+  for (const char ch : u16_ascii) {
+    u16_bytes.push_back(ch);
+    u16_bytes.push_back('\0');
+  }
+  WriteFile(workspace.Path() + "/win_u16.txt", u16_bytes);
+
+  std::string lossy_bytes =
+      "\xEF\xBB\xBF"
+      "LOSSYJSONMODE caf";
+  lossy_bytes.push_back(static_cast<char>(0xE9U));
+  lossy_bytes += "\r\nsecond\n";
+  WriteFile(workspace.Path() + "/lossy_mixed.txt", lossy_bytes);
+
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse(
+          "Reading files.",
+          {ScriptedToolCall{
+               .id = "jm_trunc",
+               .name = "read",
+               .arguments =
+                   R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"},
+           ScriptedToolCall{.id = "jm_u16",
+                            .name = "read",
+                            .arguments = R"({"path":"win_u16.txt","limit":2})"},
+           ScriptedToolCall{.id = "jm_lossy",
+                            .name = "read",
+                            .arguments = R"({"path":"lossy_mixed.txt"})"}},
+          "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("Done.", {}, "stop"));
+
+  const RunResult res =
+      RunPike({"--no-session", "--mode", "json", "read all"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+              workspace.Path());
+  INFO("stderr=" << res.stderr_text);
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+
+  auto verify_details = [](const std::string& call_id,
+                           const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK(serialized.find("JSONMODE-SECRET-") == std::string::npos);
+    CHECK(serialized.find("U16JSONMODE") == std::string::npos);
+    CHECK(serialized.find("LOSSYJSONMODE") == std::string::npos);
+    if (call_id == "jm_trunc") {
+      CHECK(det["page_stop"].get_string() == "line_truncated");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "none");
+      CHECK(det["bom"].get_boolean() == false);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
+      CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
+      CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
+    } else if (call_id == "jm_u16") {
+      CHECK(det["page_stop"].get_string() == "line_limit_reached");
+      CHECK(det["encoding"].get_string() == "utf-16le");
+      CHECK(det["line_endings"].get_string() == "crlf");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
+    } else if (call_id == "jm_lossy") {
+      CHECK(det["page_stop"].get_string() == "end_of_file");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "mixed");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == true);
+      CHECK_FALSE(det.contains("next_read"));
+    }
+  };
+
+  std::unordered_set<std::string> exec_end_ids;
+  std::unordered_set<std::string> msg_end_ids;
+  std::size_t pos = 0;
+  while (pos < res.stdout_text.size()) {
+    const std::size_t nl = res.stdout_text.find('\n', pos);
+    const std::string line = nl == std::string::npos
+                                 ? res.stdout_text.substr(pos)
+                                 : res.stdout_text.substr(pos, nl - pos);
+    pos = nl == std::string::npos ? res.stdout_text.size() : nl + 1;
+    if (line.empty()) {
+      continue;
+    }
+    glz::generic_u64 doc{};
+    REQUIRE(!glz::read_json(doc, line));
+    const std::string& type = doc["type"].get_string();
+    if (type == "tool_execution_end") {
+      const std::string& call_id = doc["toolCallId"].get_string();
+      CHECK_FALSE(doc["isError"].get_boolean());
+      exec_end_ids.insert(call_id);
+      verify_details(call_id, doc["result"]["details"]);
+    } else if (type == "message_end" &&
+               doc["message"]["role"].get_string() == "toolResult") {
+      const std::string& call_id = doc["message"]["toolCallId"].get_string();
+      msg_end_ids.insert(call_id);
+      verify_details(call_id, doc["message"]["details"]);
+    }
+  }
+  CHECK(exec_end_ids.contains("jm_trunc"));
+  CHECK(exec_end_ids.contains("jm_u16"));
+  CHECK(exec_end_ids.contains("jm_lossy"));
+  CHECK(msg_end_ids.contains("jm_trunc"));
+  CHECK(msg_end_ids.contains("jm_u16"));
+  CHECK(msg_end_ids.contains("jm_lossy"));
 }
