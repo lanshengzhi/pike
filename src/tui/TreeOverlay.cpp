@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -34,6 +35,7 @@ struct ToolArgsWire {
   std::optional<std::string> command{};
   std::optional<std::string> pattern{};
   std::optional<std::int64_t> line_offset{};
+  std::optional<std::int64_t> column_offset{};
   std::optional<std::int64_t> offset{};
   std::optional<std::int64_t> limit{};
 };
@@ -100,17 +102,51 @@ bool HasImageContentBlock(const std::vector<pike::ai::ContentBlock>& blocks) {
   return false;
 }
 
-std::string FormatLineRangeSuffix(const std::optional<std::int64_t>& offset,
-                                  const std::optional<std::int64_t>& limit) {
-  if (!offset.has_value() && !limit.has_value()) {
+std::string FormatLineRangeSuffix(
+    const std::optional<std::int64_t>& offset,
+    const std::optional<std::int64_t>& column_offset,
+    const std::optional<std::int64_t>& limit) {
+  const bool has_col = column_offset.has_value() && *column_offset > 1;
+  if (!offset.has_value() && !limit.has_value() && !has_col) {
+    return {};
+  }
+  if ((column_offset.has_value() && *column_offset < 1) ||
+      (limit.has_value() && *limit < 1)) {
     return {};
   }
   const std::int64_t start = offset.value_or(1);
-  if (limit.has_value()) {
-    const std::int64_t end = start + *limit - 1;
-    return ":" + std::to_string(start) + "-" + std::to_string(end);
+  if (start == 0) {
+    return {};
   }
-  return ":" + std::to_string(start);
+  if (start < 0) {
+    if (!limit.has_value() || *limit == 1) {
+      return ":" + std::to_string(start);
+    }
+    const std::uint64_t mag =
+        std::uint64_t{0} - static_cast<std::uint64_t>(start);
+    const auto lim = static_cast<std::uint64_t>(*limit);
+    const std::int64_t end =
+        (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
+    if (end == start) {
+      return ":" + std::to_string(start);
+    }
+    return ":" + std::to_string(start) + ".." + std::to_string(end);
+  }
+  std::string out = ":" + std::to_string(start);
+  if (has_col) {
+    out += ":" + std::to_string(*column_offset);
+  }
+  if (!limit.has_value()) {
+    return out;
+  }
+  if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
+    return out;
+  }
+  const std::int64_t end = start + (*limit - 1);
+  if (has_col && end == start) {
+    return out;
+  }
+  return out + "-" + std::to_string(end);
 }
 
 std::string FormatToolCallPreview(std::string_view tool_name,
@@ -125,7 +161,9 @@ std::string FormatToolCallPreview(std::string_view tool_name,
     const std::optional<std::int64_t> effective_offset =
         args.line_offset.has_value() ? args.line_offset : args.offset;
     return "[read: " + path +
-           FormatLineRangeSuffix(effective_offset, args.limit) + "]";
+           FormatLineRangeSuffix(effective_offset, args.column_offset,
+                                 args.limit) +
+           "]";
   }
   if (tool_name == "write") {
     return "[write: " + path + "]";

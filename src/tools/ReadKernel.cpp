@@ -41,11 +41,31 @@ std::expected<std::vector<std::byte>, ReadError> PeekInitialChunk(
   return peek;
 }
 
+std::optional<InvalidArgument> ValidateReadRequest(const ReadRequest& request) {
+  if (request.line_offset == 0) {
+    return InvalidArgument{.detail = "line_offset must be non-zero"};
+  }
+  if (request.column_offset == 0U) {
+    return InvalidArgument{.detail = "column_offset must be >= 1"};
+  }
+  if (request.limit == 0U) {
+    return InvalidArgument{.detail = "limit must be >= 1"};
+  }
+  if (request.max_chars == 0U || request.max_chars > kMaxCharsCeiling) {
+    return InvalidArgument{.detail = "max_chars must be between 1 and 200000"};
+  }
+  if (request.line_offset < 0 && request.column_offset > 1U) {
+    return InvalidArgument{
+        .detail =
+            "negative line_offset cannot be combined with column_offset > 1"};
+  }
+  return std::nullopt;
+}
+
 ReadBudget BuildBudget(const ReadRequest& request) noexcept {
-  const std::uint64_t max_chars =
-      request.max_chars == 0U ? kDefaultMaxChars : request.max_chars;
+  const std::uint64_t max_chars = request.max_chars;
   return ReadBudget{
-      .max_lines = request.limit == 0U ? kDefaultLineLimit : request.limit,
+      .max_lines = request.limit,
       .max_chars = max_chars,
       .max_est_tokens = (max_chars + 3U) / 4U,
       .per_line_soft_cap = kDefaultPerLineSoftCap,
@@ -60,6 +80,9 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
     const StopCheck& stop) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
+  }
+  if (auto invalid = ValidateReadRequest(request); invalid.has_value()) {
+    return std::unexpected(std::move(*invalid));
   }
 
   auto initial_stat = source.Stat();
@@ -126,6 +149,9 @@ std::expected<ReadOutcome, ReadError> ReadFromPath(
     const StopCheck& stop) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
+  }
+  if (auto invalid = ValidateReadRequest(request); invalid.has_value()) {
+    return std::unexpected(std::move(*invalid));
   }
   auto acquired = AcquireFile(resolved_path, policy);
   if (!acquired.has_value()) {

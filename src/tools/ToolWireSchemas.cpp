@@ -24,8 +24,10 @@ namespace tool_wire {
 
 struct ReadWire {
   std::optional<std::string> path{};
-  std::optional<std::uint64_t> line_offset{};
+  std::optional<std::int64_t> line_offset{};
+  std::optional<std::uint64_t> column_offset{};
   std::optional<std::uint64_t> limit{};
+  std::optional<std::uint64_t> max_chars{};
   std::optional<bool> raw{};
 };
 
@@ -85,6 +87,7 @@ namespace {
 using namespace tool_wire;
 
 constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
+constexpr std::uint64_t kReadMaxCharsCeiling = 200'000ULL;
 
 // ---- Built-in tool schema derivation ---------------------------------------
 
@@ -94,21 +97,37 @@ struct FieldMeta {
   bool required{false};
   std::uint64_t minimum{0};
   bool has_minimum{false};
+  std::uint64_t maximum{0};
+  bool has_maximum{false};
   std::uint64_t min_items{0};
 };
 
-constexpr std::array<FieldMeta, 4> kReadFields{{
+constexpr std::array<FieldMeta, 6> kReadFields{{
     {.key = "path",
      .description = "Path to the file to read (relative or absolute)",
      .required = true},
     {.key = "line_offset",
-     .description = "Line number to start reading from (1-indexed, default: 1)",
+     .description =
+         "Non-zero line number to start reading from (1-indexed; negative "
+         "counts backwards from EOF, default: 1)"},
+    {.key = "column_offset",
+     .description =
+         "1-based Unicode codepoint column offset on the starting line "
+         "(default: 1; cannot be > 1 when line_offset < 0)",
      .minimum = 1,
      .has_minimum = true},
     {.key = "limit",
      .description = "Maximum number of lines to read (default: 2000)",
      .minimum = 1,
      .has_minimum = true},
+    {.key = "max_chars",
+     .description =
+         "Maximum Unicode codepoints to return (1..=200000, default: 50000; "
+         "estimated-token budget scales proportionally)",
+     .minimum = 1,
+     .has_minimum = true,
+     .maximum = kReadMaxCharsCeiling,
+     .has_maximum = true},
     {.key = "raw",
      .description = "Return verbatim decoded text without line-number prefixes "
                     "(default: false)"},
@@ -378,6 +397,10 @@ constexpr void EmitFieldSchema(auto& out) {
       out.Append(R"(,"minimum":)");
       AppendUnsigned(out, field.minimum);
     }
+    if (field.has_maximum) {
+      out.Append(R"(,"maximum":)");
+      AppendUnsigned(out, field.maximum);
+    }
     out.Append(R"(,"description":)");
     AppendJsonString(out, field.description);
     out.Append("}");
@@ -548,10 +571,12 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .description =
             "Read the contents of a file. Supports text files and images "
             "(jpg, png, gif, webp). Images are sent as attachments when the "
-            "active model supports image input. For "
-            "text files, returns 1-based line-numbered output truncated to "
-            "2000 lines or 50,000 characters (whichever is hit first). Use "
-            "line_offset/limit for large files, or raw=true for verbatim text.",
+            "active model supports image input. For text files, returns "
+            "1-based line-numbered output bounded by limit (default 2000), "
+            "max_chars (default 50,000, max 200,000), and a proportional "
+            "estimated-token budget. Supports negative line_offset for tail "
+            "reads, 1-based column_offset for long lines, and raw=true for "
+            "verbatim text.",
         .parameters_schema = kReadSchema,
     },
     ToolSpec{
@@ -734,15 +759,33 @@ pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
   }
   if (wire.line_offset.has_value() && *wire.line_offset == 0) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: line_offset must be >= 1");
+                      "read: line_offset must be non-zero");
   }
-  if (wire.limit.has_value() && *wire.limit == 0) {
+  if (wire.column_offset.has_value() && *wire.column_offset == 0U) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read: column_offset must be >= 1");
+  }
+  if (wire.limit.has_value() && *wire.limit == 0U) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: limit must be >= 1");
   }
+  if (wire.max_chars.has_value() &&
+      (*wire.max_chars == 0U || *wire.max_chars > kReadMaxCharsCeiling)) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read: max_chars must be between 1 and 200000");
+  }
+  const std::int64_t effective_line = wire.line_offset.value_or(1);
+  const std::uint64_t effective_col = wire.column_offset.value_or(1U);
+  if (effective_line < 0 && effective_col > 1U) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "read: negative line_offset cannot be combined with column_offset > 1");
+  }
   return ReadArgs{.path = std::move(*wire.path),
                   .line_offset = wire.line_offset,
+                  .column_offset = wire.column_offset,
                   .limit = wire.limit,
+                  .max_chars = wire.max_chars,
                   .raw = wire.raw.value_or(false)};
 }
 

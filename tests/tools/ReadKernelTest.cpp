@@ -294,7 +294,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "cjk.txt",
                           .line_offset = 1,
                           .limit = 10,
-                          .max_chars = 3};
+                          .max_chars = 12};
     const auto res = ReadFromByteSource(src, "/work/cjk.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);

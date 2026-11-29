@@ -195,6 +195,66 @@ TEST_CASE(
       StripAnsi(JoinLines(RenderToolExecutionCard(line_offset_only, 80, theme)))
           .find("read src/main.cpp:42") != std::string::npos);
 
+  // Negative line_offset (tail addressing) formats cleanly with and without
+  // limit.
+  const ToolCardInput neg_only{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"app.log","line_offset":-50})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_only, 80, theme)))
+            .find("read app.log:-50") != std::string::npos);
+
+  const ToolCardInput neg_range{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"app.log","line_offset":-50,"limit":20})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_range, 80, theme)))
+            .find("read app.log:-50..-31") != std::string::npos);
+
+  const ToolCardInput neg_clamped{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"app.log","line_offset":-10,"limit":50})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_clamped, 80, theme)))
+            .find("read app.log:-10..-1") != std::string::npos);
+
+  // column_offset > 1 formats as :line:col (and :line:col-end when limit > 1).
+  const ToolCardInput col_single{
+      .tool_name = "read",
+      .arguments_json =
+          R"({"path":"min.js","line_offset":1,"column_offset":2001,"limit":1})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(col_single, 80, theme)))
+            .find("read min.js:1:2001") != std::string::npos);
+
+  const ToolCardInput col_no_limit{
+      .tool_name = "read",
+      .arguments_json =
+          R"({"path":"min.js","line_offset":12,"column_offset":500})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(col_no_limit, 80, theme)))
+            .find("read min.js:12:500") != std::string::npos);
+
+  const ToolCardInput col_multi{
+      .tool_name = "read",
+      .arguments_json =
+          R"({"path":"min.js","line_offset":12,"column_offset":500,"limit":5})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(col_multi, 80, theme)))
+            .find("read min.js:12:500-16") != std::string::npos);
+
   // Error card renders error text in kError foreground.
   const ToolCardInput err_input{
       .tool_name = "read",
