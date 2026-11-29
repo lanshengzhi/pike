@@ -168,9 +168,10 @@ void ScanLineCountBuffer(std::string_view data,
 std::expected<std::uint64_t, ReadError> CountRemainingLinesToEof(
     ByteSourceView source, std::uint64_t file_offset,
     std::string_view unread_decoded, LineCountCursor cursor,
-    const StopCheck& stop) {
+    DecodeState decode_state, const StopCheck& stop) {
   ScanLineCountBuffer(unread_decoded, cursor);
   std::vector<std::byte> buf(kPeekChunkBytes);
+  std::string decoded_buf;
   std::uint64_t offset = file_offset;
   for (;;) {
     if (IsStopped(stop)) {
@@ -184,8 +185,19 @@ std::expected<std::uint64_t, ReadError> CountRemainingLinesToEof(
       break;
     }
     offset += *n;
-    const std::string_view view{reinterpret_cast<const char*>(buf.data()), *n};
-    ScanLineCountBuffer(view, cursor);
+    if (decode_state.encoding == TextEncoding::kUtf8) {
+      const std::string_view view{reinterpret_cast<const char*>(buf.data()),
+                                  *n};
+      ScanLineCountBuffer(view, cursor);
+    } else {
+      DecodeChunk(std::span<const std::byte>{buf.data(), *n}, /*is_eof=*/false,
+                  decode_state, decoded_buf);
+      ScanLineCountBuffer(decoded_buf, cursor);
+    }
+  }
+  if (decode_state.encoding != TextEncoding::kUtf8) {
+    DecodeChunk({}, /*is_eof=*/true, decode_state, decoded_buf);
+    ScanLineCountBuffer(decoded_buf, cursor);
   }
   return cursor.completed_lines + (cursor.in_line ? 1U : 0U);
 }
@@ -516,6 +528,12 @@ std::expected<TextProjection, ReadError> ProjectText(
   // Offset out of range check (reached EOF without emitting a single line).
   if (!st.stop_scanning && st.proj.page.lines.empty()) {
     const std::uint64_t total = st.completed_lines;
+    if (total == 0U && request.line_offset == 1) {
+      st.proj.total_lines = 0U;
+      st.proj.has_more = false;
+      st.proj.stop = EmptyFile{};
+      return std::move(st.proj);
+    }
     if (st.start_line > total) {
       return std::unexpected(OffsetOutOfRange{
           .requested_line = request.line_offset,
@@ -541,10 +559,10 @@ std::expected<TextProjection, ReadError> ProjectText(
     const LineCountCursor cursor{
         .completed_lines = st.completed_lines,
         .in_line = st.stopped_mid_line,
-        .prev_cr = false,
+        .prev_cr = st.pending_cr,
     };
-    auto total =
-        CountRemainingLinesToEof(source, file_offset, unread, cursor, stop);
+    auto total = CountRemainingLinesToEof(source, file_offset, unread, cursor,
+                                          st.decode, stop);
     if (!total.has_value()) {
       return std::unexpected(std::move(total.error()));
     }
