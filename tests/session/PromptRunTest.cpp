@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/config/ResourceLoader.hpp>
 #include "ConversationHistory.hpp"
@@ -7,16 +9,19 @@
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/ImageUtils.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "SessionTestHelpers.hpp"
 
 #include <cstdlib>
 #include <fcntl.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1173,4 +1178,183 @@ TEST_CASE(
   CHECK(last_reload_delta->content.find("addendum") != std::string::npos);
   CHECK(last_reload_delta->content.find("STABLE_PROJECT_RULES_DO_NOT_REDUMP") ==
         std::string::npos);
+}
+
+TEST_CASE(
+    "PromptRun: read text and image persist body-free details_json into "
+    "ConversationRecord and ReadModel") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  const std::string text_body =
+      "alpha-unique-body-token\nbeta-line\ngamma-line\ndelta-line\n";
+  WriteFile(workspace.Path(), "sample.txt", text_body);
+
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  WriteFile(workspace.Path(), "pixel.png", png_bytes);
+  const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
+      png_bytes.size()});
+
+  WriteFile(workspace.Path(), "editable.txt", "hello old\n");
+
+  struct stat text_st{};
+  REQUIRE(::stat((workspace.Path() + "/sample.txt").c_str(), &text_st) == 0);
+  const std::int64_t expected_text_mtime_ns =
+      static_cast<std::int64_t>(text_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(text_st.st_mtim.tv_nsec);
+
+  struct stat png_st{};
+  REQUIRE(::stat((workspace.Path() + "/pixel.png").c_str(), &png_st) == 0);
+  const std::int64_t expected_png_mtime_ns =
+      static_cast<std::int64_t>(png_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(png_st.st_mtim.tv_nsec);
+
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockScript script;
+  script.models = {pike::ai::ModelInfo{
+      .id = "vision-model",
+      .provider = "mock",
+      .input_modalities = {pike::ai::InputModality::kText,
+                           pike::ai::InputModality::kImage},
+  }};
+  script.turns = {
+      MockTurn{
+          .events =
+              {Call("rd_text", "read", R"({"path":"sample.txt","limit":2})"),
+               Call("rd_img", "read", R"({"path":"pixel.png"})"),
+               Call("sh_1", "bash", R"({"command":"printf 'bash-ok'"})"),
+               Call(
+                   "ed_1", "edit",
+                   R"({"path":"editable.txt","edits":[{"old_text":"old","new_text":"new"}]})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "all done"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-read-details"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "vision-model"}};
+
+  std::unordered_map<std::string, ToolExecutionRecord> patched_tools;
+  [[maybe_unused]] auto sub =
+      coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+        if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+          if (const auto* tc =
+                  std::get_if<pike::session::ToolCompleted>(&patch->payload)) {
+            if (const auto* rec =
+                    std::get_if<ToolExecutionRecord>(&tc->record)) {
+              patched_tools[rec->tool_call_id] = *rec;
+            }
+          }
+        }
+      });
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"inspect all"})
+              .has_value());
+
+  auto verify_tool_map =
+      [&](const std::unordered_map<std::string, ToolExecutionRecord>& tools) {
+        REQUIRE(tools.contains("rd_text"));
+        REQUIRE(tools.contains("rd_img"));
+        REQUIRE(tools.contains("sh_1"));
+        REQUIRE(tools.contains("ed_1"));
+
+        // 1. Text read: compact body-free structured metadata.
+        const ToolExecutionRecord& rd_text = tools.at("rd_text");
+        CHECK(rd_text.success);
+        REQUIRE_FALSE(rd_text.details_json.empty());
+        CHECK(rd_text.details_json.find("alpha-unique-body-token") ==
+              std::string::npos);
+        CHECK(rd_text.details_json.find("beta-line") == std::string::npos);
+
+        glz::generic_u64 text_det{};
+        REQUIRE(!glz::read_json(text_det, rd_text.details_json));
+        REQUIRE(text_det.is_object());
+        CHECK(text_det["file_kind"].get_string() == "regular");
+        CHECK(text_det["page_stop"].get_string() == "line_limit_reached");
+        CHECK(text_det["mutated_during_read"].get_boolean() == false);
+        CHECK(text_det["page_hash"].get_string().size() == 16U);
+        const auto& tid = text_det["file_identity"];
+        CHECK(tid["dev"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(text_st.st_dev));
+        CHECK(tid["ino"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(text_st.st_ino));
+        CHECK(tid["size"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(text_st.st_size));
+        CHECK(tid["mtime_ns"].as<std::int64_t>() == expected_text_mtime_ns);
+        const auto& next_read = text_det["next_read"];
+        CHECK(next_read["path"].get_string() == "sample.txt");
+        CHECK(next_read["line_offset"].as<std::int64_t>() == 3);
+        CHECK(next_read["limit"].as<std::uint64_t>() == 2U);
+
+        // 2. Image read: body-free image_meta + file_identity, zero base64.
+        const ToolExecutionRecord& rd_img = tools.at("rd_img");
+        CHECK(rd_img.success);
+        REQUIRE_FALSE(rd_img.details_json.empty());
+        CHECK(rd_img.details_json.find(png_b64) == std::string::npos);
+
+        glz::generic_u64 img_det{};
+        REQUIRE(!glz::read_json(img_det, rd_img.details_json));
+        REQUIRE(img_det.is_object());
+        CHECK_FALSE(img_det.contains("data"));
+        CHECK(img_det["file_kind"].get_string() == "regular");
+        CHECK(img_det["mutated_during_read"].get_boolean() == false);
+        const auto& iid = img_det["file_identity"];
+        CHECK(iid["dev"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(png_st.st_dev));
+        CHECK(iid["ino"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(png_st.st_ino));
+        CHECK(iid["size"].as<std::uint64_t>() ==
+              static_cast<std::uint64_t>(png_st.st_size));
+        CHECK(iid["mtime_ns"].as<std::int64_t>() == expected_png_mtime_ns);
+        const auto& meta = img_det["image_meta"];
+        CHECK(meta["mime_type"].get_string() == "image/png");
+        CHECK(meta["width"].as<std::uint64_t>() == 2U);
+        CHECK(meta["height"].as<std::uint64_t>() == 2U);
+        CHECK(meta["byte_size"].as<std::uint64_t>() == 45U);
+
+        // 3. Bash: structured_json wired cleanly without regression.
+        const ToolExecutionRecord& sh = tools.at("sh_1");
+        CHECK(sh.success);
+        glz::generic_u64 sh_det{};
+        REQUIRE(!glz::read_json(sh_det, sh.details_json));
+        CHECK(sh_det["exit_code"].as<std::int64_t>() == 0);
+        CHECK(sh_det["output"].get_string() == "bash-ok");
+        CHECK(sh_det["truncated"].get_boolean() == false);
+
+        // 4. Edit: succeeds with empty details_json.
+        const ToolExecutionRecord& ed = tools.at("ed_1");
+        CHECK(ed.success);
+        CHECK(ed.details_json.empty());
+      };
+
+  // Verify ReadModel ToolCompleted patches.
+  verify_tool_map(patched_tools);
+
+  // Verify ConversationHistory active records.
+  std::unordered_map<std::string, ToolExecutionRecord> history_tools;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec)) {
+      history_tools[tool->tool_call_id] = *tool;
+    }
+  }
+  verify_tool_map(history_tools);
+
+  // Verify ReadModel snapshot.
+  std::unordered_map<std::string, ToolExecutionRecord> snap_tools;
+  for (const pike::session::ReadRecord& rec : coordinator.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec.record)) {
+      snap_tools[tool->tool_call_id] = *tool;
+    }
+  }
+  verify_tool_map(snap_tools);
 }

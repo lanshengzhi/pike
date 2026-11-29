@@ -2,16 +2,21 @@
 
 #include <glaze/glaze.hpp>
 
+#include <array>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <optional>
+#include <span>
 #include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
 #include "PikeE2ERunner.hpp"
 #include "pike/cli/PrintMode.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 using pike::test::RunPike;
 using pike::test::RunPikeWithStreams;
@@ -1353,4 +1358,153 @@ TEST_CASE(
     CHECK(res.exit_code == 1);
     CHECK(res.stderr_text.find("json mode failure") != std::string::npos);
   }
+}
+
+TEST_CASE(
+    "JSON mode E2E: read text and image expose body-free structured details") {
+  TempDir workspace{"/tmp/pike-json-read-det-ws-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-json-read-det-sse-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+
+  const std::string text_path = workspace.Path() + "/hello.txt";
+  WriteFile(text_path, "unique-json-body-secret\nline-two\nline-three\n");
+
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  const std::string png_path = workspace.Path() + "/dot.png";
+  WriteFile(png_path, png_bytes);
+  const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
+      png_bytes.size()});
+
+  constexpr std::int64_t kExactSec = 1'795'846'752LL;
+  constexpr std::int64_t kExactNsec = 123'456'789LL;
+  const std::array<timespec, 2> exact_times{
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+  };
+  REQUIRE(::utimensat(AT_FDCWD, text_path.c_str(), exact_times.data(), 0) == 0);
+  REQUIRE(::utimensat(AT_FDCWD, png_path.c_str(), exact_times.data(), 0) == 0);
+
+  struct stat text_st{};
+  REQUIRE(::stat(text_path.c_str(), &text_st) == 0);
+  const std::int64_t expected_text_mtime_ns =
+      static_cast<std::int64_t>(text_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(text_st.st_mtim.tv_nsec);
+
+  struct stat png_st{};
+  REQUIRE(::stat(png_path.c_str(), &png_st) == 0);
+  const std::int64_t expected_png_mtime_ns =
+      static_cast<std::int64_t>(png_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(png_st.st_mtim.tv_nsec);
+
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse(
+          "Reading text and image.",
+          {ScriptedToolCall{.id = "tc_txt",
+                            .name = "read",
+                            .arguments = R"({"path":"hello.txt","limit":2})"},
+           ScriptedToolCall{.id = "tc_img",
+                            .name = "read",
+                            .arguments = R"({"path":"dot.png"})"}},
+          "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("All read.", {}, "stop"));
+
+  const RunResult res = RunPike(
+      {"--no-session", "--mode", "json", "read both"},
+      {"PIKE_PROVIDER=mock",
+       R"(PIKE_MOCK_MODELS=[{"id":"mock","provider":"mock","context_window":128000,"input_modalities":["text","image"]}])",
+       "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+      workspace.Path());
+  INFO("stderr=" << res.stderr_text);
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+
+  auto check_text_details = [&](const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK(serialized.find("unique-json-body-secret") == std::string::npos);
+    CHECK(det["file_kind"].get_string() == "regular");
+    CHECK(det["page_stop"].get_string() == "line_limit_reached");
+    CHECK(det["page_hash"].get_string().size() == 16U);
+    CHECK(det["mutated_during_read"].get_boolean() == false);
+    CHECK(det["file_identity"]["dev"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_dev));
+    CHECK(det["file_identity"]["ino"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_ino));
+    CHECK(det["file_identity"]["size"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_size));
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_text_mtime_ns);
+  };
+
+  auto check_img_details = [&](const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK_FALSE(det.contains("data"));
+    CHECK(serialized.find(png_b64) == std::string::npos);
+    CHECK(det["file_kind"].get_string() == "regular");
+    CHECK(det["mutated_during_read"].get_boolean() == false);
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_png_mtime_ns);
+    CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
+    CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["height"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() == 45U);
+  };
+
+  bool saw_txt_exec_end = false;
+  bool saw_img_exec_end = false;
+  bool saw_txt_msg_end = false;
+  bool saw_img_msg_end = false;
+
+  std::size_t pos = 0;
+  while (pos < res.stdout_text.size()) {
+    const std::size_t nl = res.stdout_text.find('\n', pos);
+    const std::string line = nl == std::string::npos
+                                 ? res.stdout_text.substr(pos)
+                                 : res.stdout_text.substr(pos, nl - pos);
+    pos = nl == std::string::npos ? res.stdout_text.size() : nl + 1;
+    if (line.empty()) {
+      continue;
+    }
+    glz::generic_u64 doc{};
+    REQUIRE(!glz::read_json(doc, line));
+    const std::string& type = doc["type"].get_string();
+    if (type == "tool_execution_end") {
+      const std::string& call_id = doc["toolCallId"].get_string();
+      CHECK_FALSE(doc["isError"].get_boolean());
+      if (call_id == "tc_txt") {
+        saw_txt_exec_end = true;
+        check_text_details(doc["result"]["details"]);
+      } else if (call_id == "tc_img") {
+        saw_img_exec_end = true;
+        check_img_details(doc["result"]["details"]);
+      }
+    } else if (type == "message_end" &&
+               doc["message"]["role"].get_string() == "toolResult") {
+      const std::string& call_id = doc["message"]["toolCallId"].get_string();
+      if (call_id == "tc_txt") {
+        saw_txt_msg_end = true;
+        check_text_details(doc["message"]["details"]);
+      } else if (call_id == "tc_img") {
+        saw_img_msg_end = true;
+        check_img_details(doc["message"]["details"]);
+      }
+    }
+  }
+  CHECK(saw_txt_exec_end);
+  CHECK(saw_img_exec_end);
+  CHECK(saw_txt_msg_end);
+  CHECK(saw_img_msg_end);
 }

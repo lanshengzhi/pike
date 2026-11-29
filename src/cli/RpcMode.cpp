@@ -136,20 +136,24 @@ std::string TrimAscii(std::string_view text) {
   return std::string{text.substr(start, end - start)};
 }
 
-std::string WriteJsonObj(const glz::generic::object_t& obj) {
-  glz::generic wrapped;
+// Preserve exact 64-bit unsigned/signed integers (e.g., file_identity.mtime_ns)
+// across RPC responses such as get_messages.
+using JsonValue = glz::generic_u64;
+
+std::string WriteJsonObj(const JsonValue::object_t& obj) {
+  JsonValue wrapped;
   wrapped.data = obj;
   std::string out;
   (void)glz::write_json(wrapped, out);
   return out;
 }
 
-glz::generic ParseJsonOrNull(std::string_view raw) {
-  glz::generic parsed{};
+JsonValue ParseJsonOrNull(std::string_view raw) {
+  JsonValue parsed{};
   if (!raw.empty() && !glz::read_json(parsed, raw)) {
     return parsed;
   }
-  return glz::generic{nullptr};
+  return JsonValue{nullptr};
 }
 
 std::optional<pike::config::QueueDeliveryMode> ParseCanonicalQueueMode(
@@ -349,7 +353,7 @@ struct RpcSessionHost::Impl {
     }
     const PendingPromptAck ack = std::move(*pending_prompt_ack);
     pending_prompt_ack.reset();
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["disposition"] = ack.disposition;
     EmitOkRaw(ack.id, ack.command, WriteJsonObj(data));
   }
@@ -399,7 +403,7 @@ struct RpcSessionHost::Impl {
               if (!payload.persist_error.empty()) {
                 EmitError(req.id, req.command, payload.persist_error);
               } else {
-                glz::generic::object_t data;
+                JsonValue::object_t data;
                 data["output"] = payload.record.output;
                 if (!payload.record.cancelled &&
                     payload.record.exit_code >= 0) {
@@ -467,7 +471,7 @@ struct RpcSessionHost::Impl {
       if (!res.has_value()) {
         EmitError(ack.id, ack.command, res.error().message);
       } else {
-        glz::generic::object_t data;
+        JsonValue::object_t data;
         data["disposition"] = ack.disposition;
         EmitOkRaw(ack.id, ack.command, WriteJsonObj(data));
       }
@@ -554,8 +558,8 @@ struct RpcSessionHost::Impl {
 
   void CmdClearQueue(const rpc_wire::RequestWire& req) {
     const auto weak = lifetime.Weak();
-    glz::generic::array_t steering;
-    glz::generic::array_t follow_up;
+    JsonValue::array_t steering;
+    JsonValue::array_t follow_up;
     for (const pike::session::QueuedPrompt& qp :
          channel.Snapshot().queued_prompts) {
       if (qp.delivery == pike::session::PromptDelivery::kFollowUp) {
@@ -573,7 +577,7 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["steering"].data = std::move(steering);
     data["followUp"].data = std::move(follow_up);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
@@ -592,14 +596,14 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["cancelled"] = false;
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
 
   void CmdGetState(const rpc_wire::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    glz::generic::object_t state;
+    JsonValue::object_t state;
     if (const auto info = channel.CurrentModelInfo(); info.has_value()) {
       state["model"] = ParseJsonOrNull(
           detail::EncodeWireModelJson(*info, channel.ProviderStatuses()));
@@ -671,7 +675,7 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["model"] = ParseJsonOrNull(detail::EncodeWireModelJson(
         (*cycled)->model, channel.ProviderStatuses()));
     data["thinkingLevel"] =
@@ -681,7 +685,7 @@ struct RpcSessionHost::Impl {
   }
 
   void CmdGetAvailableModels(const rpc_wire::RequestWire& req) {
-    glz::generic::array_t models;
+    JsonValue::array_t models;
     const auto& avail = channel.AvailableModels();
     const auto& providers = channel.ProviderStatuses();
     if (!avail.empty()) {
@@ -702,7 +706,7 @@ struct RpcSessionHost::Impl {
             ParseJsonOrNull(detail::EncodeWireModelJson(fallback, providers)));
       }
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["models"].data = std::move(models);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
@@ -742,18 +746,18 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["level"] = std::string{pike::ai::ThinkingLevelName(**cycled)};
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
 
   void CmdGetAvailableThinkingLevels(const rpc_wire::RequestWire& req) {
-    glz::generic::array_t levels;
+    JsonValue::array_t levels;
     for (const pike::ai::ThinkingLevel lvl :
          channel.AvailableThinkingLevels()) {
       levels.emplace_back(std::string{pike::ai::ThinkingLevelName(lvl)});
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["levels"].data = std::move(levels);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
@@ -924,7 +928,7 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["cancelled"] = false;
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
@@ -945,7 +949,7 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["text"] = channel.Snapshot().forked_editor_text;
     data["cancelled"] = false;
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
@@ -962,21 +966,21 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["cancelled"] = false;
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
 
   void CmdGetForkMessages(const rpc_wire::RequestWire& req) {
-    glz::generic::array_t messages;
+    JsonValue::array_t messages;
     for (const pike::session::ForkableUserMessage& item :
          pike::session::ListForkableUserMessages(channel.Snapshot())) {
-      glz::generic::object_t m;
+      JsonValue::object_t m;
       m["entryId"] = item.entry_id;
       m["text"] = item.text;
       messages.emplace_back(std::move(m));
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["messages"].data = std::move(messages);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
@@ -998,14 +1002,14 @@ struct RpcSessionHost::Impl {
         return;
       }
     }
-    glz::generic::array_t entries;
+    JsonValue::array_t entries;
     for (std::size_t i = start_idx; i < snap.records.size(); ++i) {
       const pike::session::ReadRecord& rec = snap.records[i];
       entries.emplace_back(
           ParseJsonOrNull(pike::session::EncodeSessionEntryJson(
               rec.id, rec.parent_id, rec.timestamp, rec.record)));
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["entries"].data = std::move(entries);
     if (snap.active_cursor.empty()) {
       data["leafId"] = nullptr;
@@ -1017,7 +1021,7 @@ struct RpcSessionHost::Impl {
 
   void CmdGetTree(const rpc_wire::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["tree"] = ParseJsonOrNull(detail::EncodeWireSessionTreeJson(snap));
     if (snap.active_cursor.empty()) {
       data["leafId"] = nullptr;
@@ -1030,7 +1034,7 @@ struct RpcSessionHost::Impl {
   void CmdGetLastAssistantText(const rpc_wire::RequestWire& req) {
     const auto text =
         pike::session::ExtractLastAssistantText(channel.Snapshot());
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     if (text.has_value()) {
       data["text"] = *text;
     } else {
@@ -1060,7 +1064,7 @@ struct RpcSessionHost::Impl {
 
   void CmdGetMessages(const rpc_wire::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    glz::generic::array_t messages;
+    JsonValue::array_t messages;
     for (const pike::session::ReadRecord* rec :
          pike::session::ActiveLineageRecords(snap)) {
       if (!IsConversationMessage(rec->record)) {
@@ -1072,17 +1076,17 @@ struct RpcSessionHost::Impl {
         messages.emplace_back(ParseJsonOrNull(*encoded));
       }
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["messages"].data = std::move(messages);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }
 
   void CmdGetCommands(const rpc_wire::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    glz::generic::array_t commands;
+    JsonValue::array_t commands;
     for (const pike::session::ResourceCommand& cmd :
          pike::session::ListResourceCommands(snap)) {
-      glz::generic::object_t src;
+      JsonValue::object_t src;
       src["path"] = cmd.file_path;
       src["source"] = "local";
       src["scope"] = (!snap.cwd.empty() && cmd.file_path.starts_with(snap.cwd))
@@ -1090,7 +1094,7 @@ struct RpcSessionHost::Impl {
                          : "user";
       src["origin"] = "top-level";
 
-      glz::generic::object_t item;
+      JsonValue::object_t item;
       item["name"] = cmd.name;
       if (!cmd.description.empty()) {
         item["description"] = cmd.description;
@@ -1101,7 +1105,7 @@ struct RpcSessionHost::Impl {
       item["sourceInfo"].data = std::move(src);
       commands.emplace_back(std::move(item));
     }
-    glz::generic::object_t data;
+    JsonValue::object_t data;
     data["commands"].data = std::move(commands);
     EmitOkRaw(req.id, req.type, WriteJsonObj(data));
   }

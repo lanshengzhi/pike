@@ -75,26 +75,30 @@ constexpr std::size_t kHeaderReadChunkBytes = 4096U;
 constexpr std::string_view kPikeDetailsKey = "_pike";
 constexpr std::string_view kRawDetailsKey = "_raw_details";
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+// Preserve exact 64-bit unsigned/signed integers (e.g., file_identity.mtime_ns,
+// inode numbers, nanosecond timestamps) through JSONL encode/decode
+// round-trips.
+using JsonValue = glz::generic_u64;
 
-std::string WriteGenericJson(const glz::generic& value) {
+std::string WriteGenericJson(const JsonValue& value) {
   std::string out;
   (void)glz::write_json(value, out);
   return out;
 }
 
 template <typename W>
-glz::generic EncodeWireToGeneric(const W& wire) {
+JsonValue EncodeWireToGeneric(const W& wire) {
   std::string json;
   (void)glz::write_json(wire, json);
-  glz::generic out{};
+  JsonValue out{};
   if (const auto ec = glz::read_json(out, json); !ec) {
     return out;
   }
-  return glz::generic::object_t{};
+  return JsonValue::object_t{};
 }
 
 template <typename W>
-std::optional<W> DecodeWireFromGeneric(const glz::generic& value) {
+std::optional<W> DecodeWireFromGeneric(const JsonValue& value) {
   const std::string json = WriteGenericJson(value);
   W wire{};
   if (const auto ec = glz::read<kReadOpts>(wire, json); ec) {
@@ -103,30 +107,30 @@ std::optional<W> DecodeWireFromGeneric(const glz::generic& value) {
   return wire;
 }
 
-glz::generic ParseJsonOrObject(std::string_view raw) {
+JsonValue ParseJsonOrObject(std::string_view raw) {
   if (raw.empty()) {
-    return glz::generic::object_t{};
+    return JsonValue::object_t{};
   }
-  glz::generic parsed{};
+  JsonValue parsed{};
   if (const auto ec = glz::read_json(parsed, raw); !ec) {
     return parsed;
   }
-  return glz::generic::object_t{};
+  return JsonValue::object_t{};
 }
 
-std::optional<glz::generic> TryParseJson(std::string_view raw) {
+std::optional<JsonValue> TryParseJson(std::string_view raw) {
   if (raw.empty()) {
     return std::nullopt;
   }
-  glz::generic parsed{};
+  JsonValue parsed{};
   if (const auto ec = glz::read_json(parsed, raw); !ec) {
     return parsed;
   }
   return std::nullopt;
 }
 
-const glz::generic* FindField(const glz::generic::object_t& obj,
-                              std::string_view key) {
+const JsonValue* FindField(const JsonValue::object_t& obj,
+                           std::string_view key) {
   const auto it = obj.find(std::string{key});
   if (it == obj.end()) {
     return nullptr;
@@ -134,10 +138,9 @@ const glz::generic* FindField(const glz::generic::object_t& obj,
   return &it->second;
 }
 
-std::string GetStringField(const glz::generic::object_t& obj,
-                           std::string_view key,
+std::string GetStringField(const JsonValue::object_t& obj, std::string_view key,
                            std::string_view fallback = {}) {
-  if (const glz::generic* v = FindField(obj, key);
+  if (const JsonValue* v = FindField(obj, key);
       v != nullptr && v->is_string()) {
     return v->get_string();
   }
@@ -145,8 +148,8 @@ std::string GetStringField(const glz::generic::object_t& obj,
 }
 
 std::optional<std::string> GetOptionalStringField(
-    const glz::generic::object_t& obj, std::string_view key) {
-  if (const glz::generic* v = FindField(obj, key);
+    const JsonValue::object_t& obj, std::string_view key) {
+  if (const JsonValue* v = FindField(obj, key);
       v != nullptr && v->is_string()) {
     return v->get_string();
   }
@@ -166,36 +169,55 @@ std::optional<std::int64_t> SafeDoubleToInt64(double value) noexcept {
   return static_cast<std::int64_t>(value);
 }
 
-std::int64_t GetInt64Field(const glz::generic::object_t& obj,
-                           std::string_view key, std::int64_t fallback = 0) {
-  if (const glz::generic* v = FindField(obj, key);
-      v != nullptr && v->is_number()) {
-    return SafeDoubleToInt64(v->get_number()).value_or(fallback);
+std::optional<std::int64_t> SafeJsonToInt64(const JsonValue& v) noexcept {
+  if (v.holds<std::int64_t>()) {
+    return v.get<std::int64_t>();
+  }
+  if (v.holds<std::uint64_t>()) {
+    const std::uint64_t raw = v.get<std::uint64_t>();
+    if (raw <=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return static_cast<std::int64_t>(raw);
+    }
+    return std::nullopt;
+  }
+  if (v.holds<double>()) {
+    return SafeDoubleToInt64(v.get<double>());
+  }
+  return std::nullopt;
+}
+
+std::int64_t GetInt64Field(const JsonValue::object_t& obj, std::string_view key,
+                           std::int64_t fallback = 0) {
+  if (const JsonValue* v = FindField(obj, key); v != nullptr) {
+    return SafeJsonToInt64(*v).value_or(fallback);
   }
   return fallback;
 }
 
 std::optional<std::int64_t> GetOptionalInt64Field(
-    const glz::generic::object_t& obj, std::string_view key) {
-  if (const glz::generic* v = FindField(obj, key);
-      v != nullptr && v->is_number()) {
-    return SafeDoubleToInt64(v->get_number());
+    const JsonValue::object_t& obj, std::string_view key) {
+  if (const JsonValue* v = FindField(obj, key); v != nullptr) {
+    return SafeJsonToInt64(*v);
   }
   return std::nullopt;
 }
 
-double GetDoubleField(const glz::generic::object_t& obj, std::string_view key,
+double GetDoubleField(const JsonValue::object_t& obj, std::string_view key,
                       double fallback = 0.0) {
-  if (const glz::generic* v = FindField(obj, key);
-      v != nullptr && v->is_number() && std::isfinite(v->get_number())) {
-    return v->get_number();
+  if (const JsonValue* v = FindField(obj, key);
+      v != nullptr && v->is_number()) {
+    const double num = v->as_number();
+    if (std::isfinite(num)) {
+      return num;
+    }
   }
   return fallback;
 }
 
-bool GetBoolField(const glz::generic::object_t& obj, std::string_view key,
+bool GetBoolField(const JsonValue::object_t& obj, std::string_view key,
                   bool fallback = false) {
-  if (const glz::generic* v = FindField(obj, key);
+  if (const JsonValue* v = FindField(obj, key);
       v != nullptr && v->is_boolean()) {
     return v->get_boolean();
   }
@@ -206,7 +228,7 @@ bool GetBoolField(const glz::generic::object_t& obj, std::string_view key,
 // `details._pike`, preserving `details_json` losslessly without adding
 // non-standard top-level entry keys.
 template <typename MetaWire>
-void SetDetailsWithPikeMeta(glz::generic::object_t& parent,
+void SetDetailsWithPikeMeta(JsonValue::object_t& parent,
                             std::string_view details_json,
                             const MetaWire& meta) {
   const bool has_meta = !meta.Empty();
@@ -222,7 +244,7 @@ void SetDetailsWithPikeMeta(glz::generic::object_t& parent,
     return;
   }
 
-  glz::generic::object_t det_obj;
+  JsonValue::object_t det_obj;
   if (!details_json.empty()) {
     if (auto parsed = TryParseJson(details_json); parsed.has_value()) {
       if (parsed->is_object()) {
@@ -241,10 +263,10 @@ void SetDetailsWithPikeMeta(glz::generic::object_t& parent,
 // Decodes `details` into `out_details_json` and extracts optional
 // `details._pike` metadata into `MetaWire`.
 template <typename MetaWire>
-MetaWire DecodeDetailsWithPikeMeta(const glz::generic::object_t& parent,
+MetaWire DecodeDetailsWithPikeMeta(const JsonValue::object_t& parent,
                                    std::string& out_details_json) {
   MetaWire meta{};
-  const glz::generic* det = FindField(parent, "details");
+  const JsonValue* det = FindField(parent, "details");
   if (det == nullptr || det->is_null()) {
     return meta;
   }
@@ -253,7 +275,7 @@ MetaWire DecodeDetailsWithPikeMeta(const glz::generic::object_t& parent,
         det->is_string() ? det->get_string() : WriteGenericJson(*det);
     return meta;
   }
-  glz::generic::object_t obj = det->get_object();
+  JsonValue::object_t obj = det->get_object();
   if (const auto pike_it = obj.find(std::string{kPikeDetailsKey});
       pike_it != obj.end()) {
     if (auto parsed = DecodeWireFromGeneric<MetaWire>(pike_it->second);
@@ -270,15 +292,15 @@ MetaWire DecodeDetailsWithPikeMeta(const glz::generic::object_t& parent,
     return meta;
   }
   if (!obj.empty()) {
-    glz::generic wrapped;
+    JsonValue wrapped;
     wrapped.data = std::move(obj);
     out_details_json = WriteGenericJson(wrapped);
   }
   return meta;
 }
 
-glz::generic EncodeUsage(const pike::ai::TokenUsage& u) {
-  glz::generic::object_t obj;
+JsonValue EncodeUsage(const pike::ai::TokenUsage& u) {
+  JsonValue::object_t obj;
   obj["input"] = static_cast<double>(u.input);
   obj["output"] = static_cast<double>(u.output);
   obj["cacheRead"] = static_cast<double>(u.cache_read);
@@ -291,7 +313,7 @@ glz::generic EncodeUsage(const pike::ai::TokenUsage& u) {
   }
   obj["totalTokens"] = static_cast<double>(u.total_tokens);
   if (u.cost.has_value()) {
-    glz::generic::object_t cost;
+    JsonValue::object_t cost;
     cost["input"] = u.cost->input;
     cost["output"] = u.cost->output;
     cost["cacheRead"] = u.cost->cache_read;
@@ -305,7 +327,7 @@ glz::generic EncodeUsage(const pike::ai::TokenUsage& u) {
   return obj;
 }
 
-std::optional<pike::ai::TokenUsage> DecodeUsage(const glz::generic* val) {
+std::optional<pike::ai::TokenUsage> DecodeUsage(const JsonValue* val) {
   if (val == nullptr || !val->is_object()) {
     return std::nullopt;
   }
@@ -318,7 +340,7 @@ std::optional<pike::ai::TokenUsage> DecodeUsage(const glz::generic* val) {
   u.cache_write_1h = GetOptionalInt64Field(obj, "cacheWrite1h");
   u.reasoning = GetOptionalInt64Field(obj, "reasoning");
   u.total_tokens = GetInt64Field(obj, "totalTokens");
-  if (const glz::generic* cost_val = FindField(obj, "cost");
+  if (const JsonValue* cost_val = FindField(obj, "cost");
       cost_val != nullptr && cost_val->is_object()) {
     const auto& cobj = cost_val->get_object();
     u.cost = pike::ai::TokenCost{
@@ -333,17 +355,17 @@ std::optional<pike::ai::TokenUsage> DecodeUsage(const glz::generic* val) {
   return u;
 }
 
-glz::generic EncodeToolSchema(const pike::ai::ToolSchema& schema) {
-  glz::generic::object_t obj;
+JsonValue EncodeToolSchema(const pike::ai::ToolSchema& schema) {
+  JsonValue::object_t obj;
   obj["name"] = schema.name;
   obj["description"] = schema.description;
   obj["parameters"] = ParseJsonOrObject(schema.parameters_json);
   return obj;
 }
 
-glz::generic::array_t EncodeToolSchemas(
+JsonValue::array_t EncodeToolSchemas(
     std::span<const pike::ai::ToolSchema> schemas) {
-  glz::generic::array_t tools;
+  JsonValue::array_t tools;
   tools.reserve(schemas.size());
   for (const pike::ai::ToolSchema& t : schemas) {
     tools.emplace_back(EncodeToolSchema(t));
@@ -351,7 +373,7 @@ glz::generic::array_t EncodeToolSchemas(
   return tools;
 }
 
-std::optional<pike::ai::ToolSchema> DecodeToolSchema(const glz::generic& val) {
+std::optional<pike::ai::ToolSchema> DecodeToolSchema(const JsonValue& val) {
   if (!val.is_object()) {
     return std::nullopt;
   }
@@ -362,7 +384,7 @@ std::optional<pike::ai::ToolSchema> DecodeToolSchema(const glz::generic& val) {
     return std::nullopt;
   }
   schema.description = GetStringField(obj, "description");
-  if (const glz::generic* params = FindField(obj, "parameters");
+  if (const JsonValue* params = FindField(obj, "parameters");
       params != nullptr) {
     schema.parameters_json = WriteGenericJson(*params);
   }
@@ -370,11 +392,11 @@ std::optional<pike::ai::ToolSchema> DecodeToolSchema(const glz::generic& val) {
 }
 
 std::vector<pike::ai::ToolSchema> DecodeToolSchemasField(
-    const glz::generic::object_t& obj, std::string_view key) {
+    const JsonValue::object_t& obj, std::string_view key) {
   std::vector<pike::ai::ToolSchema> out;
-  if (const glz::generic* val = FindField(obj, key);
+  if (const JsonValue* val = FindField(obj, key);
       val != nullptr && val->is_array()) {
-    for (const glz::generic& item : val->get_array()) {
+    for (const JsonValue& item : val->get_array()) {
       if (auto schema = DecodeToolSchema(item); schema.has_value()) {
         out.push_back(std::move(*schema));
       }
@@ -383,16 +405,16 @@ std::vector<pike::ai::ToolSchema> DecodeToolSchemasField(
   return out;
 }
 
-glz::generic::array_t EncodeContentBlocks(
+JsonValue::array_t EncodeContentBlocks(
     std::span<const pike::ai::ContentBlock> blocks) {
-  glz::generic::array_t arr;
+  JsonValue::array_t arr;
   arr.reserve(blocks.size());
   for (const pike::ai::ContentBlock& blk : blocks) {
     std::visit(
         [&arr](const auto& item) {
           using T = std::decay_t<decltype(item)>;
           if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-            glz::generic::object_t obj;
+            JsonValue::object_t obj;
             obj["type"] = "text";
             obj["text"] = item.text;
             if (!item.signature.empty()) {
@@ -400,7 +422,7 @@ glz::generic::array_t EncodeContentBlocks(
             }
             arr.emplace_back(std::move(obj));
           } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-            glz::generic::object_t obj;
+            JsonValue::object_t obj;
             obj["type"] = "image";
             obj["data"] = item.data;
             obj["mimeType"] = item.mime_type;
@@ -414,7 +436,7 @@ glz::generic::array_t EncodeContentBlocks(
   return arr;
 }
 
-void DecodeContentBlocks(const glz::generic& content_val, std::string& out_text,
+void DecodeContentBlocks(const JsonValue& content_val, std::string& out_text,
                          std::vector<pike::ai::ContentBlock>& out_blocks,
                          bool populate_blocks_for_single_plain_text) {
   if (content_val.is_string()) {
@@ -430,7 +452,7 @@ void DecodeContentBlocks(const glz::generic& content_val, std::string& out_text,
   std::string combined;
   bool has_image = false;
   bool has_signature = false;
-  for (const glz::generic& item : arr) {
+  for (const JsonValue& item : arr) {
     if (!item.is_object()) {
       continue;
     }
@@ -489,10 +511,10 @@ std::string InferAssistantApi(std::string_view provider) {
   return provider.empty() ? std::string{"pike"} : std::string{provider};
 }
 
-glz::generic::object_t MakeEntryBase(std::string_view type, std::string_view id,
-                                     std::string_view parent_id,
-                                     std::string_view timestamp) {
-  glz::generic::object_t obj;
+JsonValue::object_t MakeEntryBase(std::string_view type, std::string_view id,
+                                  std::string_view parent_id,
+                                  std::string_view timestamp) {
+  JsonValue::object_t obj;
   obj["type"] = std::string{type};
   obj["id"] = std::string{id};
   if (parent_id.empty()) {
@@ -505,11 +527,11 @@ glz::generic::object_t MakeEntryBase(std::string_view type, std::string_view id,
   return obj;
 }
 
-glz::generic::object_t EncodeToolCallBlock(const std::string& id,
-                                           const std::string& name,
-                                           const std::string& arguments,
-                                           const ToolCallRecord* meta) {
-  glz::generic::object_t obj;
+JsonValue::object_t EncodeToolCallBlock(const std::string& id,
+                                        const std::string& name,
+                                        const std::string& arguments,
+                                        const ToolCallRecord* meta) {
+  JsonValue::object_t obj;
   obj["type"] = "toolCall";
   obj["id"] = id;
   obj["name"] = name;
@@ -525,9 +547,9 @@ glz::generic::object_t EncodeToolCallBlock(const std::string& id,
   return obj;
 }
 
-glz::generic::object_t EncodeGenesisMessage(const SessionGenesisRecord& rec,
-                                            std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeGenesisMessage(const SessionGenesisRecord& rec,
+                                         std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "system";
   msg["content"] = rec.frozen_system_prompt;
   if (!rec.frozen_tools.empty()) {
@@ -538,9 +560,9 @@ glz::generic::object_t EncodeGenesisMessage(const SessionGenesisRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeDeltaMessage(const RuntimeContextDeltaRecord& rec,
-                                          std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeDeltaMessage(const RuntimeContextDeltaRecord& rec,
+                                       std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "system";
   msg["content"] = rec.content;
   if (!rec.kind.empty()) {
@@ -550,10 +572,10 @@ glz::generic::object_t EncodeDeltaMessage(const RuntimeContextDeltaRecord& rec,
     msg["toolsAdded"].data = EncodeToolSchemas(rec.added_tools);
   }
   if (!rec.removed_tools.empty()) {
-    glz::generic::array_t removed;
+    JsonValue::array_t removed;
     removed.reserve(rec.removed_tools.size());
     for (const std::string& name : rec.removed_tools) {
-      glz::generic::object_t ref;
+      JsonValue::object_t ref;
       ref["name"] = name;
       removed.emplace_back(std::move(ref));
     }
@@ -564,9 +586,9 @@ glz::generic::object_t EncodeDeltaMessage(const RuntimeContextDeltaRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeUserMessage(const UserPromptRecord& rec,
-                                         std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeUserMessage(const UserPromptRecord& rec,
+                                      std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "user";
   if (!rec.content_blocks.empty()) {
     msg["content"].data = EncodeContentBlocks(rec.content_blocks);
@@ -578,11 +600,11 @@ glz::generic::object_t EncodeUserMessage(const UserPromptRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
-                                              std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
+                                           std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "assistant";
-  glz::generic::array_t content;
+  JsonValue::array_t content;
 
   // Map tool_calls by id so ToolUseBlock entries preserve thoughtSignature and
   // namespace metadata losslessly.
@@ -599,7 +621,7 @@ glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
           [&content, &meta_by_id](const auto& item) {
             using T = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-              glz::generic::object_t b;
+              JsonValue::object_t b;
               b["type"] = "text";
               b["text"] = item.text;
               if (!item.signature.empty()) {
@@ -607,7 +629,7 @@ glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
               }
               content.emplace_back(std::move(b));
             } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
-              glz::generic::object_t b;
+              JsonValue::object_t b;
               b["type"] = "thinking";
               b["thinking"] = item.thinking;
               if (!item.signature.empty()) {
@@ -628,7 +650,7 @@ glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
     }
   } else {
     if (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) {
-      glz::generic::object_t b;
+      JsonValue::object_t b;
       b["type"] = "thinking";
       b["thinking"] = rec.reasoning;
       if (!rec.reasoning_signature.empty()) {
@@ -637,7 +659,7 @@ glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
       content.emplace_back(std::move(b));
     }
     if (!rec.text.empty() || !rec.text_signature.empty()) {
-      glz::generic::object_t b;
+      JsonValue::object_t b;
       b["type"] = "text";
       b["text"] = rec.text;
       if (!rec.text_signature.empty()) {
@@ -670,17 +692,17 @@ glz::generic::object_t EncodeAssistantMessage(const AssistantTurnRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeToolResultMessage(const ToolExecutionRecord& rec,
-                                               std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeToolResultMessage(const ToolExecutionRecord& rec,
+                                            std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "toolResult";
   msg["toolCallId"] = rec.tool_call_id;
   msg["toolName"] = rec.tool_name;
   if (!rec.content_blocks.empty()) {
     msg["content"].data = EncodeContentBlocks(rec.content_blocks);
   } else {
-    glz::generic::array_t arr;
-    glz::generic::object_t tb;
+    JsonValue::array_t arr;
+    JsonValue::object_t tb;
     tb["type"] = "text";
     tb["text"] = rec.content;
     arr.emplace_back(std::move(tb));
@@ -700,9 +722,9 @@ glz::generic::object_t EncodeToolResultMessage(const ToolExecutionRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeUserBashMessage(const UserBashRecord& rec,
-                                             std::int64_t fallback_ts_ms) {
-  glz::generic::object_t msg;
+JsonValue::object_t EncodeUserBashMessage(const UserBashRecord& rec,
+                                          std::int64_t fallback_ts_ms) {
+  JsonValue::object_t msg;
   msg["role"] = "bashExecution";
   msg["command"] = rec.command;
   msg["output"] = rec.output;
@@ -720,9 +742,10 @@ glz::generic::object_t EncodeUserBashMessage(const UserBashRecord& rec,
   return msg;
 }
 
-glz::generic::object_t EncodeBranchSummaryEntry(
-    std::string_view id, std::string_view parent_id, std::string_view timestamp,
-    const BranchSummaryRecord& rec) {
+JsonValue::object_t EncodeBranchSummaryEntry(std::string_view id,
+                                             std::string_view parent_id,
+                                             std::string_view timestamp,
+                                             const BranchSummaryRecord& rec) {
   auto entry = MakeEntryBase("branch_summary", id, parent_id, timestamp);
   entry["fromId"] = rec.source_record_id;
   entry["summary"] = rec.summary;
@@ -736,9 +759,11 @@ glz::generic::object_t EncodeBranchSummaryEntry(
   return entry;
 }
 
-glz::generic::object_t EncodeCompactionEntry(
-    std::string_view id, std::string_view parent_id, std::string_view timestamp,
-    std::int64_t fallback_ts_ms, const CompactionBoundaryRecord& rec) {
+JsonValue::object_t EncodeCompactionEntry(std::string_view id,
+                                          std::string_view parent_id,
+                                          std::string_view timestamp,
+                                          std::int64_t fallback_ts_ms,
+                                          const CompactionBoundaryRecord& rec) {
   auto entry = MakeEntryBase("compaction", id, parent_id, timestamp);
   entry["summary"] = rec.summary;
   entry["firstKeptEntryId"] = rec.first_kept_record_id;
@@ -758,11 +783,10 @@ glz::generic::object_t EncodeCompactionEntry(
   return entry;
 }
 
-std::optional<glz::generic::object_t> TryEncodeMessageObject(
+std::optional<JsonValue::object_t> TryEncodeMessageObject(
     const ConversationRecord& record, std::int64_t fallback_ts_ms) {
   return std::visit(
-      [fallback_ts_ms](
-          const auto& rec) -> std::optional<glz::generic::object_t> {
+      [fallback_ts_ms](const auto& rec) -> std::optional<JsonValue::object_t> {
         using T = std::decay_t<decltype(rec)>;
         if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
           return EncodeGenesisMessage(rec, fallback_ts_ms);
@@ -791,11 +815,11 @@ std::optional<glz::generic::object_t> TryEncodeMessageObject(
       record);
 }
 
-glz::generic::object_t EncodeRecordEntry(std::string_view id,
-                                         std::string_view parent_id,
-                                         std::string_view timestamp,
-                                         std::int64_t fallback_ts_ms,
-                                         const ConversationRecord& record) {
+JsonValue::object_t EncodeRecordEntry(std::string_view id,
+                                      std::string_view parent_id,
+                                      std::string_view timestamp,
+                                      std::int64_t fallback_ts_ms,
+                                      const ConversationRecord& record) {
   if (auto msg = TryEncodeMessageObject(record, fallback_ts_ms);
       msg.has_value()) {
     auto entry = MakeEntryBase("message", id, parent_id, timestamp);
@@ -803,7 +827,7 @@ glz::generic::object_t EncodeRecordEntry(std::string_view id,
     return entry;
   }
   return std::visit(
-      [&](const auto& rec) -> glz::generic::object_t {
+      [&](const auto& rec) -> JsonValue::object_t {
         using T = std::decay_t<decltype(rec)>;
         if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                       std::is_same_v<T, RuntimeContextDeltaRecord> ||
@@ -857,7 +881,7 @@ glz::generic::object_t EncodeRecordEntry(std::string_view id,
       record);
 }
 
-AssistantTurnRecord DecodeAssistantMessage(const glz::generic::object_t& msg,
+AssistantTurnRecord DecodeAssistantMessage(const JsonValue::object_t& msg,
                                            std::int64_t fallback_ts_ms) {
   AssistantTurnRecord rec;
   rec.provider = GetStringField(msg, "provider");
@@ -868,14 +892,14 @@ AssistantTurnRecord DecodeAssistantMessage(const glz::generic::object_t& msg,
   rec.error_message = GetStringField(msg, "errorMessage");
   rec.timestamp_ms = GetInt64Field(msg, "timestamp", fallback_ts_ms);
 
-  if (const glz::generic* content_val = FindField(msg, "content");
+  if (const JsonValue* content_val = FindField(msg, "content");
       content_val != nullptr) {
     if (content_val->is_string()) {
       rec.text = content_val->get_string();
     } else if (content_val->is_array()) {
       const auto& arr = content_val->get_array();
       rec.blocks.reserve(arr.size());
-      for (const glz::generic& item : arr) {
+      for (const JsonValue& item : arr) {
         if (!item.is_object()) {
           continue;
         }
@@ -903,11 +927,11 @@ AssistantTurnRecord DecodeAssistantMessage(const glz::generic::object_t& msg,
           const std::string tc_id = GetStringField(bobj, "id");
           const std::string tc_name = GetStringField(bobj, "name");
           std::string args_json;
-          if (const glz::generic* args_val = FindField(bobj, "arguments");
+          if (const JsonValue* args_val = FindField(bobj, "arguments");
               args_val != nullptr) {
             args_json = args_val->is_string() ? args_val->get_string()
                                               : WriteGenericJson(*args_val);
-          } else if (const glz::generic* inp = FindField(bobj, "input");
+          } else if (const JsonValue* inp = FindField(bobj, "input");
                      inp != nullptr) {
             args_json =
                 inp->is_string() ? inp->get_string() : WriteGenericJson(*inp);
@@ -931,13 +955,13 @@ AssistantTurnRecord DecodeAssistantMessage(const glz::generic::object_t& msg,
   return rec;
 }
 
-std::string ExtractSystemSectionsText(const glz::generic::object_t& msg) {
+std::string ExtractSystemSectionsText(const JsonValue::object_t& msg) {
   std::string text;
-  if (const glz::generic* c = FindField(msg, "content"); c != nullptr) {
+  if (const JsonValue* c = FindField(msg, "content"); c != nullptr) {
     if (c->is_string()) {
       text = c->get_string();
     } else if (c->is_array()) {
-      for (const glz::generic& item : c->get_array()) {
+      for (const JsonValue& item : c->get_array()) {
         if (item.is_object() &&
             GetStringField(item.get_object(), "type") == "text") {
           if (!text.empty()) {
@@ -951,7 +975,7 @@ std::string ExtractSystemSectionsText(const glz::generic::object_t& msg) {
   if (!text.empty()) {
     return text;
   }
-  if (const glz::generic* sections = FindField(msg, "sections");
+  if (const JsonValue* sections = FindField(msg, "sections");
       sections != nullptr && sections->is_object()) {
     for (const auto& [_, val] : sections->get_object()) {
       if (val.is_string() && !val.get_string().empty()) {
@@ -966,7 +990,7 @@ std::string ExtractSystemSectionsText(const glz::generic::object_t& msg) {
 }
 
 SessionGenesisRecord DecodeSystemMessageAsGenesis(
-    const glz::generic::object_t& msg, std::int64_t fallback_ts_ms) {
+    const JsonValue::object_t& msg, std::int64_t fallback_ts_ms) {
   return SessionGenesisRecord{
       .frozen_system_prompt = ExtractSystemSectionsText(msg),
       .frozen_tools = DecodeToolSchemasField(msg, "toolsAdded"),
@@ -975,9 +999,9 @@ SessionGenesisRecord DecodeSystemMessageAsGenesis(
 }
 
 std::optional<ConversationRecord> DecodeMessageEntry(
-    const glz::generic::object_t& entry_obj, std::int64_t fallback_ts_ms,
+    const JsonValue::object_t& entry_obj, std::int64_t fallback_ts_ms,
     bool& saw_genesis) {
-  const glz::generic* msg_val = FindField(entry_obj, "message");
+  const JsonValue* msg_val = FindField(entry_obj, "message");
   if (msg_val == nullptr || !msg_val->is_object()) {
     return std::nullopt;
   }
@@ -987,7 +1011,7 @@ std::optional<ConversationRecord> DecodeMessageEntry(
   if (role == "system") {
     const std::optional<std::string> delta_kind =
         GetOptionalStringField(msg, "deltaKind");
-    const glz::generic* removed_val = FindField(msg, "toolsRemoved");
+    const JsonValue* removed_val = FindField(msg, "toolsRemoved");
     const bool has_removed = removed_val != nullptr &&
                              removed_val->is_array() &&
                              !removed_val->get_array().empty();
@@ -1000,7 +1024,7 @@ std::optional<ConversationRecord> DecodeMessageEntry(
     }
     std::vector<std::string> removed_tools;
     if (has_removed) {
-      for (const glz::generic& item : removed_val->get_array()) {
+      for (const JsonValue& item : removed_val->get_array()) {
         if (item.is_string() && !item.get_string().empty()) {
           removed_tools.push_back(item.get_string());
         } else if (item.is_object()) {
@@ -1023,7 +1047,7 @@ std::optional<ConversationRecord> DecodeMessageEntry(
   if (role == "user") {
     UserPromptRecord rec;
     rec.timestamp_ms = GetInt64Field(msg, "timestamp", fallback_ts_ms);
-    if (const glz::generic* c = FindField(msg, "content"); c != nullptr) {
+    if (const JsonValue* c = FindField(msg, "content"); c != nullptr) {
       DecodeContentBlocks(*c, rec.text, rec.content_blocks,
                           /*populate_blocks_for_single_plain_text=*/false);
     }
@@ -1048,7 +1072,7 @@ std::optional<ConversationRecord> DecodeMessageEntry(
     rec.error_message = meta.error_message;
     rec.spilled_output_path = meta.spilled_output_path;
     rec.raw_byte_size = meta.raw_byte_size;
-    if (const glz::generic* c = FindField(msg, "content"); c != nullptr) {
+    if (const JsonValue* c = FindField(msg, "content"); c != nullptr) {
       DecodeContentBlocks(*c, rec.content, rec.content_blocks,
                           /*populate_blocks_for_single_plain_text=*/false);
     }
@@ -1074,7 +1098,7 @@ std::optional<ConversationRecord> DecodeMessageEntry(
 }
 
 std::optional<ConversationRecord> DecodeEntryObject(
-    const glz::generic::object_t& obj, std::int64_t fallback_ts_ms,
+    const JsonValue::object_t& obj, std::int64_t fallback_ts_ms,
     bool& saw_genesis) {
   const std::string type = GetStringField(obj, "type");
   if (type == "message") {
@@ -1108,7 +1132,7 @@ std::optional<ConversationRecord> DecodeEntryObject(
     rec.first_kept_record_id = GetStringField(obj, "firstKeptEntryId");
     rec.tokens_before = GetInt64Field(obj, "tokensBefore", 0);
     rec.usage = DecodeUsage(FindField(obj, "usage"));
-    if (const glz::generic* sys = FindField(obj, "systemMessage");
+    if (const JsonValue* sys = FindField(obj, "systemMessage");
         sys != nullptr && sys->is_object()) {
       rec.system_checkpoint =
           DecodeSystemMessageAsGenesis(sys->get_object(), fallback_ts_ms);
@@ -1134,7 +1158,7 @@ std::optional<ConversationRecord> DecodeEntryObject(
   if (type == "label") {
     LabelRecord rec;
     rec.target_id = GetStringField(obj, "targetId");
-    if (const glz::generic* lbl = FindField(obj, "label");
+    if (const JsonValue* lbl = FindField(obj, "label");
         lbl != nullptr && lbl->is_string() && !lbl->get_string().empty()) {
       rec.label = lbl->get_string();
     }
@@ -1142,7 +1166,7 @@ std::optional<ConversationRecord> DecodeEntryObject(
   }
   if (type == "session_info") {
     SessionInfoRecord rec;
-    if (const glz::generic* name = FindField(obj, "name");
+    if (const JsonValue* name = FindField(obj, "name");
         name != nullptr && name->is_string()) {
       rec.name = name->get_string();
     }
@@ -1152,7 +1176,7 @@ std::optional<ConversationRecord> DecodeEntryObject(
 }
 
 std::optional<SessionHeader> ParseHeaderFromObject(
-    const glz::generic::object_t& obj, std::string_view fallback_cwd = {}) {
+    const JsonValue::object_t& obj, std::string_view fallback_cwd = {}) {
   if (GetStringField(obj, "type") != "session") {
     return std::nullopt;
   }
@@ -1173,7 +1197,7 @@ std::optional<SessionHeader> ParseHeaderFromObject(
 }
 
 std::optional<SessionHeader> ParseHeaderLine(std::string_view line) {
-  glz::generic doc{};
+  JsonValue doc{};
   if (const auto ec = glz::read_json(doc, line); ec || !doc.is_object()) {
     return std::nullopt;
   }
@@ -1285,7 +1309,7 @@ Status WriteFileAtomically(const std::string& target_path,
 }  // namespace
 
 std::string EncodeSessionHeaderLine(const SessionHeader& header) {
-  glz::generic::object_t obj;
+  JsonValue::object_t obj;
   obj["type"] = "session";
   obj["version"] = static_cast<double>(
       header.version > 0 ? header.version : kCurrentSessionVersion);
@@ -1357,7 +1381,7 @@ Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
         if (auto hdr = ParseHeaderLine(trimmed); hdr.has_value()) {
           return std::move(*hdr);
         }
-        glz::generic probe{};
+        JsonValue probe{};
         if (!glz::read_json(probe, trimmed) && probe.is_object()) {
           return Fail(ErrorCode::kParseError,
                       "Session file '" + path +
@@ -1417,7 +1441,7 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
       continue;
     }
 
-    glz::generic doc{};
+    JsonValue doc{};
     if (const auto ec = glz::read_json(doc, line); ec || !doc.is_object()) {
       // Skip crash-truncated or malformed lines cleanly.
       continue;

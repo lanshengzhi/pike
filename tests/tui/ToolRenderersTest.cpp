@@ -625,3 +625,75 @@ TEST_CASE(
   CHECK(StripAnsi(tv_lines[1]).starts_with(" read dot.png"));
   CHECK(tv_lines.back().find("[image image/png") != std::string::npos);
 }
+
+TEST_CASE(
+    "ToolRenderers: structured details_json on read, bash, and MCP cards "
+    "renders without regressions") {
+  const Theme theme = Theme::Dark(/*true_color=*/true);
+
+  const ToolCardInput read_base{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"src/app.cpp","line_offset":1,"limit":2})",
+      .content = "1\xE2\x86\x92int main() {}\n2\xE2\x86\x92// end\n",
+      .state = ToolCardState::kSuccess,
+  };
+  ToolCardInput read_with_details = read_base;
+  read_with_details.details_json =
+      R"({"canonical_path":"/ws/src/app.cpp","file_kind":"regular","file_identity":{"dev":1,"ino":2,"size":24,"mtime_ns":1795846752123456789},"page_hash":"0123456789abcdef","mutated_during_read":false,"page_stop":"end_of_file"})";
+  CHECK(RenderToolExecutionCard(read_with_details, 80, theme) ==
+        RenderToolExecutionCard(read_base, 80, theme));
+
+  const ToolCardInput bash_base{
+      .tool_name = "bash",
+      .arguments_json = R"({"command":"echo hi"})",
+      .content = "exit_code=0\nhi\n",
+      .state = ToolCardState::kSuccess,
+  };
+  ToolCardInput bash_with_details = bash_base;
+  bash_with_details.details_json =
+      R"({"output":"hi\n","truncated":false,"exit_code":0,"wall_time_seconds":0.1})";
+  CHECK(RenderToolExecutionCard(bash_with_details, 80, theme) ==
+        RenderToolExecutionCard(bash_base, 80, theme));
+
+  const ToolCardInput mcp_base{
+      .tool_name = "mcp__demo__lookup",
+      .arguments_json = R"({"id":"42"})",
+      .content = R"({"status":"ok"})",
+      .state = ToolCardState::kSuccess,
+  };
+  ToolCardInput mcp_with_details = mcp_base;
+  mcp_with_details.details_json = R"({"structuredContent":{"status":"ok"}})";
+  CHECK(RenderToolExecutionCard(mcp_with_details, 80, theme) ==
+        RenderToolExecutionCard(mcp_base, 80, theme));
+
+  // Image read through TranscriptView with populated body-free image_meta.
+  ReadModelBase base;
+  base.records.push_back(ReadRecord{
+      .id = "img_1",
+      .record = ConversationRecord{ToolExecutionRecord{
+          .tool_call_id = "call_img",
+          .tool_name = "read",
+          .arguments_json = R"({"path":"dot.png"})",
+          .success = true,
+          .content =
+              "Read image file [image/png]\n[Image dimensions: 2x2 (45 bytes)]",
+          .content_blocks = {pike::ai::TextBlock{
+                                 .text = "Read image file [image/png]\n[Image "
+                                         "dimensions: 2x2 (45 bytes)]"},
+                             pike::ai::ImageBlock{.data = "AAAA",
+                                                  .mime_type = "image/png"}},
+          .details_json =
+              R"({"canonical_path":"/ws/dot.png","file_kind":"regular","file_identity":{"dev":1,"ino":3,"size":45,"mtime_ns":1795846752123456789},"mutated_during_read":false,"image_meta":{"mime_type":"image/png","width":2,"height":2,"byte_size":45}})",
+      }},
+  });
+  base.lineage = {"img_1"};
+  TranscriptView view;
+  TranscriptRenderOptions opts;
+  opts.output_pad = 1;
+  opts.caps.images = pike::tui::ImageProtocol::kNone;
+  const std::vector<std::string> tv_lines = view.Render(base, 80, theme, opts);
+  REQUIRE(tv_lines.size() >= 4);
+  CHECK(StripAnsi(tv_lines[1]).starts_with(" read dot.png"));
+  CHECK(JoinLines(tv_lines).find("file_identity") == std::string::npos);
+  CHECK(tv_lines.back().find("[image image/png") != std::string::npos);
+}
