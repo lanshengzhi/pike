@@ -56,6 +56,7 @@ struct BashSessionEnv {
 
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
+  bool supports_image_input{false};
   bool operator==(const ToolBatchContext&) const = default;
 };
 

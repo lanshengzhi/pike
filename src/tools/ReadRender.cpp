@@ -305,6 +305,12 @@ std::string_view PageStopName(const PageStop& stop) noexcept {
 
 std::string RenderModelView(const ReadOutcome& outcome,
                             const ReadRequest& request) {
+  if (const auto* image = std::get_if<ImageProjection>(&outcome.content)) {
+    return std::format(
+        "Read image file [{}]\n[Image dimensions: {}x{} ({} bytes)]",
+        ImageMimeName(image->mime), image->width, image->height,
+        image->bytes.size());
+  }
   const auto* text = std::get_if<TextProjection>(&outcome.content);
   if (text == nullptr) {
     return {};

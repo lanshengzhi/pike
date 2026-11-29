@@ -1,4 +1,5 @@
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/UniqueFd.hpp>
@@ -206,13 +207,14 @@ std::string ReadFileText(const std::string& dir, std::string_view name) {
 }
 
 ToolOutcome RunOne(pike::EventLoop& loop, ToolPipeline& pipeline,
-                   std::string id, std::string name, std::string arguments) {
+                   std::string id, std::string name, std::string arguments,
+                   pike::tools::ToolBatchContext context = {}) {
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = std::move(id),
                       .name = std::move(name),
                       .arguments = std::move(arguments)}};
   const std::vector<ToolOutcome> outcomes =
-      pike::test::ExecuteBatchSync(loop, pipeline, calls);
+      pike::test::ExecuteBatchSync(loop, pipeline, calls, std::move(context));
   REQUIRE(outcomes.size() == 1);
   return outcomes[0];
 }
@@ -1850,25 +1852,36 @@ TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
 }
 
 TEST_CASE(
-    "ToolPipeline read: detects PNG/JPEG/GIF/WebP/BMP images and returns "
-    "ImageBlock") {
+    "ToolPipeline read: vision-gated PNG/JPEG/GIF/WebP images return "
+    "ImageBlock and body-free structured_json while BMP is BinaryFile") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  const pike::tools::ToolBatchContext vision_ctx{.supports_image_input = true};
 
-  // Minimal valid 1x1 PNG header + IHDR chunk (24 bytes).
+  // Minimal structurally valid 4x2 PNG (signature + IHDR with CRC + IEND).
   const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  WriteFile(JoinPath(workspace.Path(), "sample.png"), png_bytes);
+
+  // Truncated PNG (missing IEND trailer).
+  const std::string truncated_png{
       "\x89PNG\r\n\x1a\n"
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00",
       29};
-  WriteFile(JoinPath(workspace.Path(), "sample.png"), png_bytes);
+  WriteFile(JoinPath(workspace.Path(), "truncated.png"), truncated_png);
 
-  // Minimal GIF89a 3x5 header.
-  const std::string gif_bytes{"GIF89a\x03\x00\x05\x00\x00\x00\x00", 13};
+  // Minimal structurally valid GIF89a 3x5 header + 0x3B trailer.
+  const std::string gif_bytes{"GIF89a\x03\x00\x05\x00\x00\x00\x00\x3B", 14};
   WriteFile(JoinPath(workspace.Path(), "anim.gif"), gif_bytes);
 
-  // Minimal valid BMP (BITMAPINFOHEADER, 2x3, 24bpp).
+  // Minimal BMP (BITMAPINFOHEADER, 2x3, 24bpp) — must be rejected as binary.
   std::string bmp_bytes(58, '\0');
   bmp_bytes[0] = 'B';
   bmp_bytes[1] = 'M';
@@ -1887,7 +1900,7 @@ TEST_CASE(
       17};
   WriteFile(JoinPath(workspace.Path(), "photo.jpg"), jpeg_bytes);
 
-  // Minimal valid WebP (VP8X 8x5).
+  // Minimal valid WebP (VP8X 8x5, RIFF size = 22 -> total 30 bytes).
   std::string webp_bytes(30, '\0');
   webp_bytes.replace(0, 4, "RIFF");
   webp_bytes[4] = 22;
@@ -1898,8 +1911,28 @@ TEST_CASE(
   webp_bytes[27] = 4;  // height - 1 = 4 -> 5
   WriteFile(JoinPath(workspace.Path(), "banner.webp"), webp_bytes);
 
-  const ToolOutcome png =
-      RunOne(loop, pipeline, "r_png", "read", R"({"path":"sample.png"})");
+  // Oversized-dimension PNG (8001x2, structurally valid IHDR + IEND).
+  const std::string wide_png{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
+
+  // Default ToolBatchContext has supports_image_input == false (fail-closed).
+  const ToolOutcome gated =
+      RunOne(loop, pipeline, "r_gated", "read", R"({"path":"sample.png"})");
+  CHECK_FALSE(gated.success);
+  CHECK(gated.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(gated.error.message.find("image/png") != std::string::npos);
+  CHECK(gated.error.message.find("4x2") != std::string::npos);
+  CHECK(gated.error.message.find("does not support image input") !=
+        std::string::npos);
+
+  const ToolOutcome png = RunOne(loop, pipeline, "r_png", "read",
+                                 R"({"path":"sample.png"})", vision_ctx);
   REQUIRE(png.success);
   CHECK(png.content.find("image/png") != std::string::npos);
   CHECK(png.content.find("4x2") != std::string::npos);
@@ -1910,31 +1943,56 @@ TEST_CASE(
   CHECK(png_img->mime_type == "image/png");
   CHECK_FALSE(png_img->data.empty());
   REQUIRE(png.structured_json.has_value());
-  CHECK(png.structured_json->find(R"("type":"image")") != std::string::npos);
+  glz::generic parsed{};
+  REQUIRE(!glz::read_json(parsed, *png.structured_json));
+  REQUIRE(parsed.is_object());
+  CHECK(parsed["image_meta"]["mime_type"].get_string() == "image/png");
+  CHECK(parsed["image_meta"]["width"].as<std::uint32_t>() == 4U);
+  CHECK(parsed["image_meta"]["height"].as<std::uint32_t>() == 2U);
+  CHECK(parsed["image_meta"]["byte_size"].as<std::uint64_t>() ==
+        png_bytes.size());
+  CHECK(parsed["file_identity"]["size"].as<std::uint64_t>() ==
+        png_bytes.size());
+  CHECK(png.structured_json->find("\"data\"") == std::string::npos);
+  CHECK(png.structured_json->find(png_img->data) == std::string::npos);
 
-  const ToolOutcome gif =
-      RunOne(loop, pipeline, "r_gif", "read", R"({"path":"anim.gif"})");
+  const ToolOutcome gif = RunOne(loop, pipeline, "r_gif", "read",
+                                 R"({"path":"anim.gif"})", vision_ctx);
   REQUIRE(gif.success);
   CHECK(gif.content.find("image/gif") != std::string::npos);
   CHECK(gif.content.find("3x5") != std::string::npos);
 
-  const ToolOutcome bmp =
-      RunOne(loop, pipeline, "r_bmp", "read", R"({"path":"icon.bmp"})");
-  REQUIRE(bmp.success);
-  CHECK(bmp.content.find("image/bmp") != std::string::npos);
-  CHECK(bmp.content.find("2x3") != std::string::npos);
+  const ToolOutcome bmp = RunOne(loop, pipeline, "r_bmp", "read",
+                                 R"({"path":"icon.bmp"})", vision_ctx);
+  CHECK_FALSE(bmp.success);
+  CHECK(bmp.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(bmp.error.message.find("binary file") != std::string::npos);
 
-  const ToolOutcome jpg =
-      RunOne(loop, pipeline, "r_jpg", "read", R"({"path":"photo.jpg"})");
+  const ToolOutcome jpg = RunOne(loop, pipeline, "r_jpg", "read",
+                                 R"({"path":"photo.jpg"})", vision_ctx);
   REQUIRE(jpg.success);
   CHECK(jpg.content.find("image/jpeg") != std::string::npos);
   CHECK(jpg.content.find("6x4") != std::string::npos);
 
-  const ToolOutcome webp =
-      RunOne(loop, pipeline, "r_webp", "read", R"({"path":"banner.webp"})");
+  const ToolOutcome webp = RunOne(loop, pipeline, "r_webp", "read",
+                                  R"({"path":"banner.webp"})", vision_ctx);
   REQUIRE(webp.success);
   CHECK(webp.content.find("image/webp") != std::string::npos);
   CHECK(webp.content.find("8x5") != std::string::npos);
+
+  const ToolOutcome malformed =
+      RunOne(loop, pipeline, "r_bad", "read", R"({"path":"truncated.png"})",
+             vision_ctx);
+  CHECK_FALSE(malformed.success);
+  CHECK(malformed.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(malformed.error.message.find("malformed image") != std::string::npos);
+
+  const ToolOutcome too_wide = RunOne(loop, pipeline, "r_wide", "read",
+                                      R"({"path":"wide.png"})", vision_ctx);
+  CHECK_FALSE(too_wide.success);
+  CHECK(too_wide.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(too_wide.error.message.find("8001x2") != std::string::npos);
+  CHECK(too_wide.error.message.find("magick") != std::string::npos);
 }
 
 TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
