@@ -1,5 +1,7 @@
 #include "ToolWireSchemas.hpp"
 
+#include "ReadKernelTypes.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <array>
@@ -87,7 +89,6 @@ namespace {
 using namespace tool_wire;
 
 constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
-constexpr std::uint64_t kReadMaxCharsCeiling = 200'000ULL;
 
 // ---- Built-in tool schema derivation ---------------------------------------
 
@@ -126,7 +127,7 @@ constexpr std::array<FieldMeta, 6> kReadFields{{
          "estimated-token budget scales proportionally)",
      .minimum = 1,
      .has_minimum = true,
-     .maximum = kReadMaxCharsCeiling,
+     .maximum = read_kernel::kMaxCharsCeiling,
      .has_maximum = true},
     {.key = "raw",
      .description = "Return verbatim decoded text without line-number prefixes "
@@ -770,7 +771,8 @@ pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
                       "read: limit must be >= 1");
   }
   if (wire.max_chars.has_value() &&
-      (*wire.max_chars == 0U || *wire.max_chars > kReadMaxCharsCeiling)) {
+      (*wire.max_chars == 0U ||
+       *wire.max_chars > read_kernel::kMaxCharsCeiling)) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: max_chars must be between 1 and 200000");
   }

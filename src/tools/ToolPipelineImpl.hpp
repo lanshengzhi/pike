@@ -84,11 +84,11 @@ struct ToolPipeline::Impl {
       const BashSessionEnv& bash_env, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-      const BashSessionEnv& bash_env, bool supports_image_input,
+      const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
       pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> ExecuteSingleCall(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-      const BashSessionEnv& bash_env, bool supports_image_input,
+      const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
       pike::CancelToken token);
   [[nodiscard]] static std::vector<ScheduleStep> BuildBatchSchedule(
       std::span<const std::optional<detail::ValidatedCall>> validated);

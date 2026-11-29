@@ -154,6 +154,7 @@ class ScriptedImageSource {
   }
 
   std::size_t ReadCallCount() const noexcept { return read_calls_; }
+  std::uint64_t TotalBytesRead() const noexcept { return total_bytes_read_; }
   std::size_t StatCallCount() const noexcept { return stat_calls_; }
 
   std::expected<FileIdentity, ReadError> Stat() {
@@ -177,6 +178,7 @@ class ScriptedImageSource {
         data_.size() - static_cast<std::size_t>(offset);
     const std::size_t count = std::min(available, buf.size());
     std::memcpy(buf.data(), data_.data() + offset, count);
+    total_bytes_read_ += count;
     return count;
   }
 
@@ -187,6 +189,7 @@ class ScriptedImageSource {
   std::optional<std::size_t> swap_at_read_{};
   std::string replacement_data_{};
   std::size_t read_calls_{0};
+  std::uint64_t total_bytes_read_{0};
   std::size_t stat_calls_{0};
 };
 
@@ -217,6 +220,51 @@ TEST_CASE(
   CHECK(rendered.message.find("image/png") != std::string::npos);
   CHECK(rendered.message.find("640x480") != std::string::npos);
   CHECK(rendered.message.find(std::to_string(png.size())) != std::string::npos);
+
+  SUBCASE(
+      "JPEG with > 64 KiB APP1/APP2 metadata before SOF0 seeks segment headers "
+      "and reports true dimensions without buffering the file") {
+    std::string jpg;
+    jpg.append("\xFF\xD8", 2U);
+    // APP1 segment: length = 65535 (max 16-bit JPEG segment length -> pushes
+    // past the initial 64 KiB peek).
+    jpg.append("\xFF\xE1", 2U);
+    AppendU16BE(jpg, 65535U);
+    jpg.append(65533U, '\x00');
+    // APP2 segment (e.g. ICC profile): length = 20000.
+    jpg.append("\xFF\xE2", 2U);
+    AppendU16BE(jpg, 20000U);
+    jpg.append(19998U, '\x00');
+    // SOF0 with real dimensions 1920x1080.
+    jpg.append("\xFF\xC0", 2U);
+    AppendU16BE(jpg, 11U);
+    jpg.push_back('\x08');
+    AppendU16BE(jpg, 1080U);  // height
+    AppendU16BE(jpg, 1920U);  // width
+    jpg.append("\x01\x01\x11\x00", 4U);
+    // Trailing entropy payload so file is well over 100 KiB.
+    jpg.append("\xFF\xDA", 2U);
+    AppendU16BE(jpg, 6U);
+    jpg.append("\x01\x01\x00\x3F", 4U);
+    jpg.append(32768U, '\x11');
+    jpg.append("\xFF\xD9", 2U);
+
+    ScriptedImageSource jpg_src{
+        jpg, FileIdentity{.dev = 5, .ino = 102, .size = 0, .mtime_ns = 901}};
+    const ReadRequest jpg_req{.display_path = "exif_heavy.jpg"};
+    const auto jpg_res =
+        ReadFromByteSource(jpg_src, "/work/exif_heavy.jpg", jpg_req,
+                           ReadCapabilities{.image_input = false});
+    REQUIRE(!jpg_res.has_value());
+    const auto* jpg_err = std::get_if<CapabilityUnsupported>(&jpg_res.error());
+    REQUIRE(jpg_err != nullptr);
+    CHECK(jpg_err->mime == ImageMime::kJpeg);
+    CHECK(jpg_err->width == 1920U);
+    CHECK(jpg_err->height == 1080U);
+    CHECK(jpg_err->size_bytes == jpg.size());
+    // Must seek past APP1/APP2 payloads rather than reading the whole file.
+    CHECK(jpg_src.TotalBytesRead() < kPeekChunkBytes + 256U);
+  }
 }
 
 TEST_CASE(
@@ -584,6 +632,79 @@ TEST_CASE(
     CHECK(img.bytes.size() < kMaxImageBytes);
     CHECK(img.width == 400U);
     CHECK(img.height == 300U);
+  }
+
+  SUBCASE(
+      "> 32 MiB valid image invokes ImageProcessor instead of pre-read bypass "
+      "and reports accurate dims without processor") {
+    constexpr std::size_t kOver32MiB = std::size_t{33} * 1024U * 1024U;
+    const std::string giant_png = MakeMinimalPng(1280U, 720U, kOver32MiB - 57U);
+    REQUIRE(giant_png.size() == kOver32MiB);
+
+    bool processor_called = false;
+    ReadCapabilities caps{
+        .image_input = true,
+        .image_processor = [&processor_called, kOver32MiB](
+                               ImageProjection input,
+                               std::uint64_t /*max_bytes*/,
+                               std::uint32_t /*max_dim*/)
+            -> std::expected<ImageProjection, ReadError> {
+          processor_called = true;
+          CHECK(input.width == 1280U);
+          CHECK(input.height == 720U);
+          CHECK(input.bytes.size() == kOver32MiB);
+          const std::string compact = MakeMinimalPng(640U, 360U);
+          std::vector<std::byte> out_bytes(compact.size());
+          std::memcpy(out_bytes.data(), compact.data(), compact.size());
+          return ImageProjection{
+              .mime = ImageMime::kPng,
+              .width = 640U,
+              .height = 360U,
+              .bytes = std::move(out_bytes),
+          };
+        },
+    };
+
+    ScriptedImageSource src_proc{giant_png, FileIdentity{.dev = 2, .ino = 7}};
+    const auto ok_res =
+        ReadFromByteSource(src_proc, "/work/giant.png",
+                           ReadRequest{.display_path = "giant.png"}, caps);
+    REQUIRE(processor_called);
+    REQUIRE(ok_res.has_value());
+    const auto& img = std::get<ImageProjection>(ok_res->content);
+    CHECK(img.width == 640U);
+    CHECK(img.height == 360U);
+
+    // Without ImageProcessor, returns ImageTooLarge with accurate dimensions.
+    ScriptedImageSource src_no_proc{giant_png,
+                                    FileIdentity{.dev = 2, .ino = 8}};
+    const auto large_res =
+        ReadFromByteSource(src_no_proc, "/work/giant.png",
+                           ReadRequest{.display_path = "giant.png"}, vision);
+    REQUIRE(!large_res.has_value());
+    const auto* large_err = std::get_if<ImageTooLarge>(&large_res.error());
+    REQUIRE(large_err != nullptr);
+    CHECK(large_err->width == 1280U);
+    CHECK(large_err->height == 720U);
+    CHECK(large_err->size_bytes == kOver32MiB);
+  }
+
+  SUBCASE(
+      "> 32 MiB corrupt image fails with MalformedImage not ImageTooLarge") {
+    constexpr std::size_t kOver32MiB = std::size_t{33} * 1024U * 1024U;
+    std::string corrupt_png = MakeMinimalPng(100U, 100U, kOver32MiB - 57U);
+    // Strip the 12-byte IEND trailer to corrupt the > 32 MiB PNG.
+    corrupt_png.resize(corrupt_png.size() - 12U);
+    REQUIRE(corrupt_png.size() > std::size_t{32} * 1024U * 1024U);
+
+    ScriptedImageSource src{corrupt_png, FileIdentity{.dev = 2, .ino = 9}};
+    const auto res = ReadFromByteSource(
+        src, "/work/corrupt_giant.png",
+        ReadRequest{.display_path = "corrupt_giant.png"}, vision);
+    REQUIRE(!res.has_value());
+    const auto* err = std::get_if<MalformedImage>(&res.error());
+    REQUIRE(err != nullptr);
+    CHECK(err->mime == ImageMime::kPng);
   }
 }
 

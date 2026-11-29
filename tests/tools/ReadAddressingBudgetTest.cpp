@@ -394,7 +394,9 @@ TEST_CASE(
           std::string::npos);
     CHECK(out.content.find("4\xE2\x86\x92"
                            "after\n") != std::string::npos);
-    CHECK(out.content.find("<read_meta>") != std::string::npos);
+    // Clean UTF-8 LF EOF read with column_offset > 1 must emit zero-noise
+    // output (no <read_meta>) because {line}:{col}→ already carries the offset.
+    CHECK(out.content.find("<read_meta>") == std::string::npos);
     REQUIRE(out.structured_json.has_value());
     glz::generic meta{};
     REQUIRE(!glz::read_json(meta, *out.structured_json));
@@ -882,5 +884,39 @@ TEST_CASE(
     CHECK(mv.starts_with("-3\xE2\x86\x92" + src.LineText(39'998U) + "\n"));
     CHECK(mv.find("-1\xE2\x86\x92" + src.LineText(40'000U) + "\n") !=
           std::string::npos);
+  }
+
+  SUBCASE(
+      "> 4 MiB relative tail LineTruncated omits invalid negative cursor and "
+      "emits explanatory read_meta note") {
+    // 80,000 lines x 64 bytes = ~4.88 MiB > 4 MiB; max_chars=20 forces
+    // LineTruncated on the very first emitted relative tail line (-5).
+    SyntheticLineByteSource src{80'000U, 64U};
+    REQUIRE(src.Size() > kSmallFileLineCountThreshold);
+    const ReadRequest req{.display_path = "huge_tail_trunc.log",
+                          .line_offset = -5,
+                          .limit = 1,
+                          .max_chars = 20};
+    const auto res = ReadFromByteSource(src, "/work/huge_tail_trunc.log", req);
+    REQUIRE(res.has_value());
+    const auto& text = std::get<TextProjection>(res->content);
+    CHECK(text.relative_tail_lines == true);
+    const auto* stop = std::get_if<LineTruncated>(&text.stop);
+    REQUIRE(stop != nullptr);
+    CHECK_FALSE(stop->next.has_value());
+
+    const std::string mv = RenderModelView(*res, req);
+    CHECK(mv.find("<read_meta>") != std::string::npos);
+    CHECK(mv.find("stop=line_truncated") != std::string::npos);
+    CHECK(mv.find("relative_tail_lines=true") != std::string::npos);
+    CHECK(mv.find("next_read=") == std::string::npos);
+    CHECK(mv.find("note=") != std::string::npos);
+    CHECK(mv.find("column_offset") != std::string::npos);
+
+    const std::string structured = RenderStructuredJson(*res, req);
+    glz::generic meta{};
+    REQUIRE(!glz::read_json(meta, structured));
+    CHECK(meta["page_stop"].get_string() == "line_truncated");
+    CHECK_FALSE(meta.contains("next_read"));
   }
 }

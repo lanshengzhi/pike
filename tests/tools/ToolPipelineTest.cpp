@@ -2007,6 +2007,117 @@ TEST_CASE(
   CHECK(too_wide.error.message.find("magick") != std::string::npos);
 }
 
+TEST_CASE(
+    "ToolPipeline read: host opt-in confined_read_root and "
+    "read_image_processor work end-to-end") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("confined_read_root blocks external paths and escaping symlinks") {
+    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "safe\n");
+    const std::string ext_file = JoinPath(outside.Path(), "secret.txt");
+    WriteFile(ext_file, "outside-secret\n");
+    const std::string escape_link = JoinPath(workspace.Path(), "escape.txt");
+    REQUIRE(::symlink(ext_file.c_str(), escape_link.c_str()) == 0);
+
+    // Default ToolBatchContext preserves PathPolicy::Unrestricted.
+    const ToolOutcome unrestricted = RunOne(loop, pipeline, "r_ext_default",
+                                            "read", R"({"path":"escape.txt"})");
+    REQUIRE(unrestricted.success);
+    CHECK(unrestricted.content.find("outside-secret") != std::string::npos);
+
+    const pike::tools::ToolBatchContext confined_ctx{
+        .confined_read_root = workspace.Path(),
+    };
+
+    const ToolOutcome ok_inside =
+        RunOne(loop, pipeline, "r_in", "read", R"({"path":"inside.txt"})",
+               confined_ctx);
+    REQUIRE(ok_inside.success);
+    CHECK(ok_inside.content.find("safe") != std::string::npos);
+
+    const ToolOutcome blocked_abs =
+        RunOne(loop, pipeline, "r_abs", "read",
+               std::string{R"({"path":")"} + ext_file + R"("})", confined_ctx);
+    CHECK_FALSE(blocked_abs.success);
+    CHECK(blocked_abs.error.code == pike::ErrorCode::kPermissionDenied);
+    CHECK(blocked_abs.error.message.find("path policy violation") !=
+          std::string::npos);
+
+    const ToolOutcome blocked_symlink =
+        RunOne(loop, pipeline, "r_sym", "read", R"({"path":"escape.txt"})",
+               confined_ctx);
+    CHECK_FALSE(blocked_symlink.success);
+    CHECK(blocked_symlink.error.code == pike::ErrorCode::kPermissionDenied);
+    CHECK(blocked_symlink.error.message.find("path policy violation") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "read_image_processor downscales oversized image end-to-end through "
+      "ToolPipeline") {
+    // 8001x2 PNG exceeds 8000 px limit without an image processor.
+    const std::string wide_png{
+        "\x89PNG\r\n\x1a\n"
+        "\x00\x00\x00\x0dIHDR"
+        "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+        "\x00\x00\x00\x00"
+        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+        45};
+    const std::string resized_png{
+        "\x89PNG\r\n\x1a\n"
+        "\x00\x00\x00\x0dIHDR"
+        "\x00\x00\x00\x20\x00\x00\x00\x10\x08\x02\x00\x00\x00"
+        "\x00\x00\x00\x00"
+        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+        45};
+    WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
+
+    bool processor_invoked = false;
+    const pike::tools::ToolBatchContext ctx{
+        .supports_image_input = true,
+        .read_image_processor = [&processor_invoked, &resized_png](
+                                    pike::tools::ReadImagePayload input,
+                                    std::uint64_t max_bytes,
+                                    std::uint32_t max_dim)
+            -> pike::Result<pike::tools::ReadImagePayload> {
+          processor_invoked = true;
+          CHECK(input.mime_type == "image/png");
+          CHECK(input.width == 8001U);
+          CHECK(input.height == 2U);
+          CHECK(max_bytes == 3U * 1024U * 1024U + 768U * 1024U);
+          CHECK(max_dim == 8000U);
+          std::vector<std::byte> out_bytes(resized_png.size());
+          std::memcpy(out_bytes.data(), resized_png.data(), resized_png.size());
+          return pike::tools::ReadImagePayload{
+              .mime_type = "image/png",
+              .width = 32U,
+              .height = 16U,
+              .bytes = std::move(out_bytes),
+          };
+        },
+    };
+
+    const ToolOutcome out =
+        RunOne(loop, pipeline, "r_proc", "read", R"({"path":"wide.png"})", ctx);
+    REQUIRE(processor_invoked);
+    REQUIRE(out.success);
+    CHECK(out.content.find("32x16") != std::string::npos);
+    REQUIRE(out.content_blocks.size() == 2U);
+    const auto* img_block =
+        std::get_if<pike::ai::ImageBlock>(&out.content_blocks[1]);
+    REQUIRE(img_block != nullptr);
+    CHECK(img_block->mime_type == "image/png");
+    REQUIRE(out.structured_json.has_value());
+    glz::generic parsed{};
+    REQUIRE(!glz::read_json(parsed, *out.structured_json));
+    CHECK(parsed["image_meta"]["width"].as<std::uint32_t>() == 32U);
+    CHECK(parsed["image_meta"]["height"].as<std::uint32_t>() == 16U);
+  }
+}
+
 TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
   pike::EventLoop loop;
   TempDir workspace;

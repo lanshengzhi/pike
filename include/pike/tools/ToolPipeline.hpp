@@ -54,10 +54,23 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+struct ReadImagePayload {
+  std::string mime_type{};
+  std::uint32_t width{0};
+  std::uint32_t height{0};
+  std::vector<std::byte> bytes{};
+};
+
+// Optional host-injected image processing hook invoked on structurally
+// validated image bytes before enforcing the 3.75 MiB / 8,000 px caps.
+using ReadImageProcessor = std::function<pike::Result<ReadImagePayload>(
+    ReadImagePayload, std::uint64_t, std::uint32_t)>;
+
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
-  bool operator==(const ToolBatchContext&) const = default;
+  std::optional<std::string> confined_read_root{};
+  ReadImageProcessor read_image_processor{};
 };
 
 struct ToolSelectionOptions {
