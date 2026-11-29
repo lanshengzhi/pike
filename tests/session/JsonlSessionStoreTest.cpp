@@ -5,16 +5,28 @@
 #include "ConversationHistory.hpp"
 #include "JsonlSessionCodec.hpp"
 #include "JsonlSessionStore.hpp"
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDir.hpp"
+#include "pike/ai/MockAdapter.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/ReadModel.hpp"
+#include "pike/session/SessionCommand.hpp"
+#include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
+#include <sys/stat.h>
 #include <system_error>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -638,4 +650,218 @@ TEST_CASE(
   CHECK((*ws_list)[0].message_count == 3);
   CHECK((*ws_list)[0].first_message.find("QuantumFluxTokenizer") !=
         std::string::npos);
+}
+
+TEST_CASE(
+    "JsonlSessionStore: read text and image details_json round-trip losslessly "
+    "through JSONL and ReadModel") {
+  pike::test::TempSessionDir temp;
+  const std::string store_dir = temp.path() + "/store";
+  const std::string ws_dir = temp.path() + "/ws";
+  std::error_code fs_ec;
+  REQUIRE(std::filesystem::create_directories(ws_dir, fs_ec));
+
+  const std::string text_path = ws_dir + "/notes.txt";
+  {
+    std::ofstream ofs(text_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << "secret-unique-body-line-1\nline-2\nline-3\n";
+  }
+  // Set an exact 64-bit nanosecond mtime with non-zero low bits (> 2^53) to
+  // prove JSONL persistence does not lose integer precision via IEEE-754
+  // double.
+  constexpr std::int64_t kExactSec = 1'795'846'752LL;
+  constexpr std::int64_t kExactNsec = 123'456'789LL;
+  const std::array<timespec, 2> exact_times{
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+  };
+  REQUIRE(::utimensat(AT_FDCWD, text_path.c_str(), exact_times.data(), 0) == 0);
+
+  struct stat text_st{};
+  REQUIRE(::stat(text_path.c_str(), &text_st) == 0);
+  const std::int64_t expected_text_mtime_ns =
+      static_cast<std::int64_t>(text_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(text_st.st_mtim.tv_nsec);
+
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  const std::string png_path = ws_dir + "/dot.png";
+  {
+    std::ofstream ofs(png_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+  }
+  REQUIRE(::utimensat(AT_FDCWD, png_path.c_str(), exact_times.data(), 0) == 0);
+  struct stat png_st{};
+  REQUIRE(::stat(png_path.c_str(), &png_st) == 0);
+  const std::int64_t expected_png_mtime_ns =
+      static_cast<std::int64_t>(png_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(png_st.st_mtim.tv_nsec);
+
+  const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
+      png_bytes.size()});
+
+  auto store = JsonlSessionStore::Open(store_dir, ws_dir);
+  REQUIRE(store.has_value());
+
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = ws_dir}};
+  pike::ai::MockScript script;
+  script.models = {pike::ai::ModelInfo{
+      .id = "vision-model",
+      .provider = "mock",
+      .input_modalities = {pike::ai::InputModality::kText,
+                           pike::ai::InputModality::kImage},
+  }};
+  script.turns = {
+      pike::ai::MockTurn{
+          .events = {pike::ai::ToolCall{
+                         .index = 0,
+                         .id = "tc_txt",
+                         .name = "read",
+                         .arguments = R"({"path":"notes.txt","limit":2})"},
+                     pike::ai::ToolCall{.index = 1,
+                                        .id = "tc_img",
+                                        .name = "read",
+                                        .arguments = R"({"path":"dot.png"})"},
+                     pike::ai::StreamFinished{
+                         .reason = pike::ai::FinishReason::kToolCalls}}},
+      pike::ai::MockTurn{
+          .events = {pike::ai::TextDelta{.text = "done"},
+                     pike::ai::StreamFinished{
+                         .reason = pike::ai::FinishReason::kStop}}},
+  };
+  pike::ai::MockAdapter adapter{std::move(script)};
+  auto hist_res = ConversationHistory::Create(*store, "Read Details Roundtrip");
+  REQUIRE(hist_res.has_value());
+  ConversationHistory history = std::move(*hist_res);
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "vision-model"}};
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, coordinator, pike::session::SubmitPrompt{"read both"})
+              .has_value());
+
+  // 1. Inspect raw JSONL file on disk: `details` holds read metadata alongside
+  //    `_pike` metadata and NEVER duplicates projected text body or base64.
+  auto list = store->ListSessions(ws_dir);
+  REQUIRE(list.has_value());
+  REQUIRE(list->size() == 1);
+  auto raw_jsonl = pike::ReadFileToString((*list)[0].path);
+  REQUIRE(raw_jsonl.has_value());
+  const auto lines = SplitNonEmptyLines(*raw_jsonl);
+
+  bool saw_raw_txt = false;
+  bool saw_raw_img = false;
+  for (const std::string& line : lines) {
+    glz::generic_u64 entry{};
+    REQUIRE(!glz::read_json(entry, line));
+    if (!entry.contains("type") || entry["type"].get_string() != "message") {
+      continue;
+    }
+    const auto& msg = entry["message"];
+    if (!msg.contains("role") || msg["role"].get_string() != "toolResult") {
+      continue;
+    }
+    const std::string call_id = msg["toolCallId"].get_string();
+    REQUIRE(msg.contains("details"));
+    const auto& det = msg["details"];
+    REQUIRE(det.is_object());
+    CHECK(det.contains("_pike"));
+
+    std::string det_serialized;
+    REQUIRE(!glz::write_json(det, det_serialized));
+
+    if (call_id == "tc_txt") {
+      saw_raw_txt = true;
+      CHECK(det_serialized.find("secret-unique-body-line-1") ==
+            std::string::npos);
+      CHECK(det["page_stop"].get_string() == "line_limit_reached");
+      CHECK(det["page_hash"].get_string().size() == 16U);
+      CHECK(det["mutated_during_read"].get_boolean() == false);
+      CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+            expected_text_mtime_ns);
+    } else if (call_id == "tc_img") {
+      saw_raw_img = true;
+      CHECK_FALSE(det.contains("data"));
+      CHECK(det_serialized.find(png_b64) == std::string::npos);
+      CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
+      CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
+      CHECK(det["image_meta"]["height"].as<std::uint64_t>() == 2U);
+      CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() == 45U);
+      CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+            expected_png_mtime_ns);
+    }
+  }
+  CHECK(saw_raw_txt);
+  CHECK(saw_raw_img);
+
+  // 2. Reload from JSONL into a fresh ConversationHistory and
+  // SessionCoordinator
+  //    ReadModel snapshot: details_json round-trips cleanly with `_pike`
+  //    stripped and exact 64-bit `file_identity.mtime_ns` preserved.
+  auto reloaded_store = JsonlSessionStore::Open(store_dir, ws_dir);
+  REQUIRE(reloaded_store.has_value());
+  auto reloaded_hist =
+      ConversationHistory::Load(*reloaded_store, (*list)[0].path);
+  REQUIRE(reloaded_hist.has_value());
+
+  pike::ai::MockAdapter reload_adapter{pike::ai::MockScript{}};
+  pike::session::SessionCoordinator reload_coord{loop,
+                                                 reload_adapter,
+                                                 pipeline,
+                                                 *reloaded_hist,
+                                                 {.model = "vision-model"}};
+
+  std::unordered_map<std::string, ToolExecutionRecord> reloaded_tools;
+  for (const pike::session::ReadRecord& rec : reload_coord.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec.record)) {
+      reloaded_tools[tool->tool_call_id] = *tool;
+    }
+  }
+  REQUIRE(reloaded_tools.contains("tc_txt"));
+  REQUIRE(reloaded_tools.contains("tc_img"));
+
+  {
+    const ToolExecutionRecord& txt = reloaded_tools.at("tc_txt");
+    CHECK(txt.arguments_json == R"({"path":"notes.txt","limit":2})");
+    CHECK(txt.details_json.find("secret-unique-body-line-1") ==
+          std::string::npos);
+    glz::generic_u64 det{};
+    REQUIRE(!glz::read_json(det, txt.details_json));
+    CHECK_FALSE(det.contains("_pike"));
+    CHECK(det["file_kind"].get_string() == "regular");
+    CHECK(det["page_stop"].get_string() == "line_limit_reached");
+    CHECK(det["page_hash"].get_string().size() == 16U);
+    CHECK(det["file_identity"]["dev"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_dev));
+    CHECK(det["file_identity"]["ino"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_ino));
+    CHECK(det["file_identity"]["size"].as<std::uint64_t>() ==
+          static_cast<std::uint64_t>(text_st.st_size));
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_text_mtime_ns);
+  }
+  {
+    const ToolExecutionRecord& img = reloaded_tools.at("tc_img");
+    CHECK(img.arguments_json == R"({"path":"dot.png"})");
+    CHECK(img.details_json.find(png_b64) == std::string::npos);
+    glz::generic_u64 det{};
+    REQUIRE(!glz::read_json(det, img.details_json));
+    CHECK_FALSE(det.contains("_pike"));
+    CHECK_FALSE(det.contains("data"));
+    CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
+    CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["height"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() == 45U);
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_png_mtime_ns);
+  }
 }

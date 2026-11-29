@@ -5,11 +5,14 @@
 #include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -17,8 +20,10 @@
 #include <optional>
 #include <poll.h>
 #include <signal.h>
+#include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
@@ -185,7 +190,7 @@ class InteractiveRpcProcess {
     }
   }
 
-  std::optional<glz::generic> ReadNextJson(int timeout_ms = 5000) {
+  std::optional<std::string> ReadNextLine(int timeout_ms = 5000) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (true) {
@@ -195,10 +200,7 @@ class InteractiveRpcProcess {
         if (line.empty()) {
           continue;
         }
-        glz::generic doc{};
-        INFO("line=" << line);
-        REQUIRE(!glz::read_json(doc, line));
-        return doc;
+        return line;
       }
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
@@ -226,6 +228,17 @@ class InteractiveRpcProcess {
       }
       stdout_buf_.append(buf, static_cast<std::size_t>(n));
     }
+  }
+
+  std::optional<glz::generic> ReadNextJson(int timeout_ms = 5000) {
+    auto line = ReadNextLine(timeout_ms);
+    if (!line.has_value()) {
+      return std::nullopt;
+    }
+    glz::generic doc{};
+    INFO("line=" << *line);
+    REQUIRE(!glz::read_json(doc, *line));
+    return doc;
   }
 
   std::vector<glz::generic> ReadUntil(
@@ -813,4 +826,215 @@ TEST_CASE(
     }
   }
   CHECK(saw_aborted_settled);
+}
+
+TEST_CASE(
+    "RPC mode E2E: read text and image expose body-free structured details in "
+    "events and get_messages") {
+  TempDir workspace;
+  TempDir script_dir;
+  TempDir session_dir;
+  REQUIRE_FALSE(workspace.Path().empty());
+  REQUIRE_FALSE(script_dir.Path().empty());
+  REQUIRE_FALSE(session_dir.Path().empty());
+
+  const std::string text_path = workspace.Path() + "/notes.txt";
+  {
+    std::ofstream ofs(text_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << "unique-rpc-body-secret\nline-two\nline-three\n";
+  }
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  const std::string png_path = workspace.Path() + "/dot.png";
+  {
+    std::ofstream ofs(png_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs.write(png_bytes.data(), static_cast<std::streamsize>(png_bytes.size()));
+  }
+  const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
+      png_bytes.size()});
+
+  constexpr std::int64_t kExactSec = 1'795'846'752LL;
+  constexpr std::int64_t kExactNsec = 123'456'789LL;
+  const std::array<timespec, 2> exact_times{
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+      timespec{.tv_sec = kExactSec, .tv_nsec = kExactNsec},
+  };
+  REQUIRE(::utimensat(AT_FDCWD, text_path.c_str(), exact_times.data(), 0) == 0);
+  REQUIRE(::utimensat(AT_FDCWD, png_path.c_str(), exact_times.data(), 0) == 0);
+
+  struct stat text_st{};
+  REQUIRE(::stat(text_path.c_str(), &text_st) == 0);
+  const std::int64_t expected_text_mtime_ns =
+      static_cast<std::int64_t>(text_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(text_st.st_mtim.tv_nsec);
+
+  struct stat png_st{};
+  REQUIRE(::stat(png_path.c_str(), &png_st) == 0);
+  const std::int64_t expected_png_mtime_ns =
+      static_cast<std::int64_t>(png_st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(png_st.st_mtim.tv_nsec);
+
+  {
+    const std::string turn0 =
+        "data: {\"id\":\"chatcmpl-rpc-rd\",\"choices\":[{\"index\":0,"
+        "\"delta\":{\"role\":\"assistant\",\"tool_calls\":["
+        "{\"index\":0,\"id\":\"rpc_txt\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\",\\\"limit\\\":2}\""
+        "}},"
+        "{\"index\":1,\"id\":\"rpc_img\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"dot.png\\\"}\""
+        "}}]},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-rpc-rd\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::ofstream ofs(script_dir.Path() + "/turn-0.sse",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << turn0;
+  }
+  {
+    const std::string turn1 =
+        "data: {\"id\":\"chatcmpl-rpc-rd2\",\"choices\":[{\"index\":0,"
+        "\"delta\":{\"role\":\"assistant\",\"content\":\"All read.\"},"
+        "\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-rpc-rd2\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::ofstream ofs(script_dir.Path() + "/turn-1.sse",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << turn1;
+  }
+
+  InteractiveRpcProcess proc(
+      {"--mode", "rpc", "--no-session"},
+      {"PIKE_PROVIDER=mock",
+       R"(PIKE_MOCK_MODELS=[{"id":"mock","provider":"mock","context_window":128000,"input_modalities":["text","image"]}])",
+       "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_SESSION_DIR=" + session_dir.Path()},
+      workspace.Path());
+
+  proc.SendLine(R"({"id":"p1","type":"prompt","message":"read both"})");
+
+  auto read_u64_until =
+      [&](const std::function<bool(const glz::generic_u64&)>& pred) {
+        std::vector<glz::generic_u64> docs;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto rem =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  deadline - std::chrono::steady_clock::now())
+                  .count();
+          if (rem <= 0) {
+            break;
+          }
+          auto line = proc.ReadNextLine(static_cast<int>(rem));
+          if (!line.has_value()) {
+            break;
+          }
+          glz::generic_u64 doc{};
+          REQUIRE(!glz::read_json(doc, *line));
+          const bool done = pred(doc);
+          docs.push_back(std::move(doc));
+          if (done) {
+            break;
+          }
+        }
+        return docs;
+      };
+
+  const auto run_docs = read_u64_until([](const glz::generic_u64& d) {
+    return d.contains("type") && d["type"].get_string() == "agent_settled";
+  });
+
+  proc.SendLine(R"({"id":"m1","type":"get_messages"})");
+  const auto msg_docs = read_u64_until([](const glz::generic_u64& d) {
+    return d.contains("type") && d["type"].get_string() == "response" &&
+           d.contains("id") && d["id"].get_string() == "m1";
+  });
+
+  const auto [exit_code, stderr_out] = proc.CloseStdinAndWait();
+  CHECK(exit_code == 0);
+  CHECK(stderr_out.empty());
+
+  auto check_text_details = [&](const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK(serialized.find("unique-rpc-body-secret") == std::string::npos);
+    CHECK(det["file_kind"].get_string() == "regular");
+    CHECK(det["page_stop"].get_string() == "line_limit_reached");
+    CHECK(det["page_hash"].get_string().size() == 16U);
+    CHECK(det["mutated_during_read"].get_boolean() == false);
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_text_mtime_ns);
+  };
+
+  auto check_img_details = [&](const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK_FALSE(det.contains("data"));
+    CHECK(serialized.find(png_b64) == std::string::npos);
+    CHECK(det["file_kind"].get_string() == "regular");
+    CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
+          expected_png_mtime_ns);
+    CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
+    CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["height"].as<std::uint64_t>() == 2U);
+    CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() == 45U);
+  };
+
+  bool saw_txt_exec_end = false;
+  bool saw_img_exec_end = false;
+  for (const glz::generic_u64& doc : run_docs) {
+    if (doc.contains("type") &&
+        doc["type"].get_string() == "tool_execution_end") {
+      const std::string& call_id = doc["toolCallId"].get_string();
+      CHECK_FALSE(doc["isError"].get_boolean());
+      if (call_id == "rpc_txt") {
+        saw_txt_exec_end = true;
+        check_text_details(doc["result"]["details"]);
+      } else if (call_id == "rpc_img") {
+        saw_img_exec_end = true;
+        check_img_details(doc["result"]["details"]);
+      }
+    }
+  }
+  CHECK(saw_txt_exec_end);
+  CHECK(saw_img_exec_end);
+
+  bool saw_txt_get_msg = false;
+  bool saw_img_get_msg = false;
+  for (const glz::generic_u64& doc : msg_docs) {
+    if (doc.contains("type") && doc["type"].get_string() == "response" &&
+        doc.contains("id") && doc["id"].get_string() == "m1") {
+      REQUIRE(doc["success"].get_boolean());
+      for (const glz::generic_u64& msg : doc["data"]["messages"].get_array()) {
+        if (msg["role"].get_string() != "toolResult") {
+          continue;
+        }
+        const std::string& call_id = msg["toolCallId"].get_string();
+        if (call_id == "rpc_txt") {
+          saw_txt_get_msg = true;
+          check_text_details(msg["details"]);
+        } else if (call_id == "rpc_img") {
+          saw_img_get_msg = true;
+          check_img_details(msg["details"]);
+        }
+      }
+    }
+  }
+  CHECK(saw_txt_get_msg);
+  CHECK(saw_img_get_msg);
 }

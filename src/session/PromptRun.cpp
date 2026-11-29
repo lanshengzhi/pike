@@ -1370,6 +1370,7 @@ struct SessionCoordinator::Impl::PromptRun
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
+          .details_json = outcome.structured_json.value_or(std::string{}),
           .spilled_output_path =
               outcome.spilled_output_path.value_or(std::string{}),
           .raw_byte_size = outcome.raw_byte_size > 0 ? outcome.raw_byte_size
