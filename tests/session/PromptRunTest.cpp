@@ -197,7 +197,9 @@ TEST_CASE(
   }
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].tool_call_id == "c_read");
-  CHECK(second_messages[2].content == "hello pike\n");
+  CHECK(second_messages[2].content ==
+        "1\xE2\x86\x92"
+        "hello pike\n");
   CHECK(second_messages[3].role == MessageRole::kTool);
   CHECK(second_messages[3].tool_call_id == "c_bogus");
   CHECK(second_messages[3].content.find("Error[ToolValidationFailed]") !=

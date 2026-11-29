@@ -24,8 +24,9 @@ namespace tool_wire {
 
 struct ReadWire {
   std::optional<std::string> path{};
-  std::optional<std::uint64_t> offset{};
+  std::optional<std::uint64_t> line_offset{};
   std::optional<std::uint64_t> limit{};
+  std::optional<bool> raw{};
 };
 
 struct WriteWire {
@@ -96,18 +97,21 @@ struct FieldMeta {
   std::uint64_t min_items{0};
 };
 
-constexpr std::array<FieldMeta, 3> kReadFields{{
+constexpr std::array<FieldMeta, 4> kReadFields{{
     {.key = "path",
      .description = "Path to the file to read (relative or absolute)",
      .required = true},
-    {.key = "offset",
-     .description = "Line number to start reading from (1-indexed)",
+    {.key = "line_offset",
+     .description = "Line number to start reading from (1-indexed, default: 1)",
      .minimum = 1,
      .has_minimum = true},
     {.key = "limit",
-     .description = "Maximum number of lines to read",
+     .description = "Maximum number of lines to read (default: 2000)",
      .minimum = 1,
      .has_minimum = true},
+    {.key = "raw",
+     .description = "Return verbatim decoded text without line-number prefixes "
+                    "(default: false)"},
 }};
 
 constexpr std::array<FieldMeta, 2> kWriteFields{{
@@ -544,8 +548,9 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .description =
             "Read the contents of a file. Supports text files and images "
             "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
-            "text files, output is truncated to 2000 lines or 50KB (whichever "
-            "is hit first). Use offset/limit for large files.",
+            "text files, returns 1-based line-numbered output truncated to "
+            "2000 lines or 50,000 characters (whichever is hit first). Use "
+            "line_offset/limit for large files, or raw=true for verbatim text.",
         .parameters_schema = kReadSchema,
     },
     ToolSpec{
@@ -726,17 +731,18 @@ pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: path must be a non-empty string");
   }
-  if (wire.offset.has_value() && *wire.offset == 0) {
+  if (wire.line_offset.has_value() && *wire.line_offset == 0) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: offset must be >= 1");
+                      "read: line_offset must be >= 1");
   }
   if (wire.limit.has_value() && *wire.limit == 0) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: limit must be >= 1");
   }
   return ReadArgs{.path = std::move(*wire.path),
-                  .offset = wire.offset,
-                  .limit = wire.limit};
+                  .line_offset = wire.line_offset,
+                  .limit = wire.limit,
+                  .raw = wire.raw.value_or(false)};
 }
 
 pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {

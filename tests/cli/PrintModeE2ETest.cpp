@@ -324,12 +324,16 @@ TEST_CASE(
   CHECK(saw_call_read);
   CHECK(messages1[2]["role"].get_string() == "tool");
   CHECK(messages1[2]["tool_call_id"].get_string() == "call_read");
-  CHECK(messages1[2]["content"].get_string() == "hello pike\n");
+  CHECK(messages1[2]["content"].get_string() ==
+        "1\xE2\x86\x92"
+        "hello pike\n");
 
   const auto& messages3 = (*request3)["messages"].get_array();
   REQUIRE(messages3.size() == 7);
   CHECK(messages3[2]["tool_call_id"].get_string() == "call_read");
-  CHECK(messages3[2]["content"].get_string() == "hello pike\n");
+  CHECK(messages3[2]["content"].get_string() ==
+        "1\xE2\x86\x92"
+        "hello pike\n");
   CHECK(messages3[4]["tool_call_id"].get_string() == "call_edit");
   CHECK(messages3[4]["content"].get_string().starts_with("edited note.txt\n"));
   CHECK(messages3[4]["content"].get_string().find(

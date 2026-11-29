@@ -1006,3 +1006,47 @@ TEST_CASE(
     ctrl.Stop();
   }
 }
+
+TEST_CASE("TreeOverlay: read tool preview renders line_offset and limit") {
+  ReadModelBase base;
+  base.records = {
+      ReadRecord{
+          .id = "u1",
+          .parent_id = "",
+          .record = ConversationRecord{UserPromptRecord{.text = "inspect"}},
+          .timestamp = "2026-11-23T14:05:00.000Z",
+      },
+      ReadRecord{
+          .id = "a1",
+          .parent_id = "u1",
+          .record = ConversationRecord{AssistantTurnRecord{
+              .text = "reading",
+              .tool_calls = {ToolCallRecord{
+                  .id = "tc1",
+                  .name = "read",
+                  .arguments =
+                      R"({"path":"src/lib.cpp","line_offset":20,"limit":5})",
+              }},
+          }},
+          .timestamp = "2026-11-23T14:06:00.000Z",
+      },
+      ReadRecord{
+          .id = "t1",
+          .parent_id = "a1",
+          .record = ConversationRecord{ToolExecutionRecord{
+              .tool_call_id = "tc1",
+              .tool_name = "read",
+              .content = "20\xE2\x86\x92"
+                         "code\n",
+          }},
+          .timestamp = "2026-11-23T14:07:00.000Z",
+      },
+  };
+  base.active_cursor = "t1";
+
+  OverlayController overlays;
+  overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
+                           TreeFilterMode::kDefault);
+  const std::string text = JoinLines(RenderOverlayPlain(overlays, base));
+  CHECK(text.find("[read: src/lib.cpp:20-24]") != std::string::npos);
+}

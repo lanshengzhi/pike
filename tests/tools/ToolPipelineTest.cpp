@@ -230,14 +230,18 @@ TEST_CASE("ToolPipeline: UpdateWorkspaceRoot re-roots later calls") {
   ToolOutcome before =
       RunOne(loop, pipeline, "before", "read", R"({"path":"where.txt"})");
   REQUIRE(before.success);
-  CHECK(before.content == "first\n");
+  CHECK(before.content ==
+        "1\xE2\x86\x92"
+        "first\n");
 
   pipeline.UpdateWorkspaceRoot(second.Path());
   CHECK(pipeline.WorkspaceRoot() == second.Path());
   ToolOutcome after =
       RunOne(loop, pipeline, "after", "read", R"({"path":"where.txt"})");
   REQUIRE(after.success);
-  CHECK(after.content == "second\n");
+  CHECK(after.content ==
+        "1\xE2\x86\x92"
+        "second\n");
 
   pipeline.UpdateWorkspaceRoot(second.Path() + "/missing");
   const ToolOutcome invalid =
@@ -297,9 +301,19 @@ TEST_CASE(
 
   // Every published "minimum": 0 must be a structured validation failure,
   // exactly as the generated schemas promise.
-  SUBCASE("read offset must be >= 1") {
-    const ToolOutcome outcome = RunOne(loop, pipeline, "c_zero_offset", "read",
-                                       R"({"path":"x.txt","offset":0})");
+  SUBCASE("read line_offset must be >= 1") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c_zero_line_offset", "read",
+               R"({"path":"x.txt","line_offset":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("line_offset") != std::string::npos);
+  }
+
+  SUBCASE("read rejects legacy offset key") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c_legacy_offset", "read",
+               R"({"path":"x.txt","offset":1})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("offset") != std::string::npos);
@@ -332,40 +346,104 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("ToolPipeline read: full content, line offsets, and limits") {
+TEST_CASE(
+    "ToolPipeline read: full content, line_offset, limit, raw, and empty") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(JoinPath(workspace.Path(), "notes.txt"),
             "alpha\nbeta\ngamma\ndelta\n");
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
-  SUBCASE("reads the full file without offset or limit") {
+  SUBCASE("reads the full file without line_offset or limit") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c1", "read", R"({"path":"notes.txt"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "alpha\nbeta\ngamma\ndelta\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "alpha\n2\xE2\x86\x92"
+          "beta\n3\xE2\x86\x92"
+          "gamma\n"
+          "4\xE2\x86\x92"
+          "delta\n");
+    CHECK(outcome.content.find("<read_meta>") == std::string::npos);
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find("\"file_identity\"") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find("\"page_hash\"") != std::string::npos);
+    CHECK(outcome.structured_json->find("\"page_stop\":\"end_of_file\"") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find("alpha") == std::string::npos);
   }
 
-  SUBCASE("offset selects the 1-based starting line") {
-    const ToolOutcome outcome = RunOne(loop, pipeline, "c2", "read",
-                                       R"({"path":"notes.txt","offset":2})");
+  SUBCASE("line_offset selects the 1-based starting line") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c2", "read",
+               R"({"path":"notes.txt","line_offset":2})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "beta\ngamma\ndelta\n");
+    CHECK(outcome.content ==
+          "2\xE2\x86\x92"
+          "beta\n3\xE2\x86\x92"
+          "gamma\n4\xE2\x86\x92"
+          "delta\n");
+    CHECK(outcome.content.find("<read_meta>") == std::string::npos);
   }
 
-  SUBCASE("limit caps the number of returned lines") {
+  SUBCASE("limit caps returned lines and emits replayable next_read") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c3", "read",
-               R"({"path":"notes.txt","offset":2,"limit":2})");
+               R"({"path":"notes.txt","line_offset":2,"limit":2})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "beta\ngamma\n");
+    CHECK(
+        outcome.content.starts_with("2\xE2\x86\x92"
+                                    "beta\n3\xE2\x86\x92"
+                                    "gamma\n"));
+    CHECK(outcome.content.find("<read_meta>") != std::string::npos);
+    CHECK(outcome.content.find(
+              R"(next_read={"path":"notes.txt","line_offset":4,"limit":2})") !=
+          std::string::npos);
   }
 
-  SUBCASE("offset past the end returns empty content successfully") {
-    const ToolOutcome outcome = RunOne(loop, pipeline, "c4", "read",
-                                       R"({"path":"notes.txt","offset":99})");
+  SUBCASE("raw mode omits line prefixes and preserves original bytes") {
+    WriteFile(JoinPath(workspace.Path(), "win.txt"),
+              "\xEF\xBB\xBF"
+              "one\r\ntwo");
+    const ToolOutcome outcome = RunOne(loop, pipeline, "c_raw", "read",
+                                       R"({"path":"win.txt","raw":true})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content.empty());
+    CHECK(
+        outcome.content.starts_with("\xEF\xBB\xBF"
+                                    "one\r\ntwo"));
+    CHECK(outcome.content.find("\xE2\x86\x92") == std::string::npos);
+  }
+
+  SUBCASE("empty file succeeds at line_offset=1 and fails at line_offset=2") {
+    WriteFile(JoinPath(workspace.Path(), "empty.txt"), "");
+    const ToolOutcome ok =
+        RunOne(loop, pipeline, "c_empty1", "read", R"({"path":"empty.txt"})");
+    CHECK(ok.success == true);
+    CHECK(ok.content ==
+          "<read_meta>status=empty_file total_lines=0</read_meta>");
+    REQUIRE(ok.structured_json.has_value());
+    CHECK(ok.structured_json->find("\"page_stop\":\"empty_file\"") !=
+          std::string::npos);
+
+    const ToolOutcome oob = RunOne(loop, pipeline, "c_empty2", "read",
+                                   R"({"path":"empty.txt","line_offset":2})");
+    CHECK(oob.success == false);
+    CHECK(oob.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(oob.error.message.find("total_lines=0") != std::string::npos);
+  }
+
+  SUBCASE(
+      "line_offset past EOF fails with OffsetOutOfRange and exact "
+      "total_lines") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c4", "read",
+               R"({"path":"notes.txt","line_offset":99})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("out of range") != std::string::npos);
+    CHECK(outcome.error.message.find("total_lines=4") != std::string::npos);
   }
 
   SUBCASE("a file without a trailing newline keeps its last line") {
@@ -373,7 +451,10 @@ TEST_CASE("ToolPipeline read: full content, line offsets, and limits") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c5", "read", R"({"path":"bare.txt"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "one\ntwo");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "one\n2\xE2\x86\x92"
+          "two\n");
   }
 
   SUBCASE("reading a missing file is a structured kNotFound outcome") {
@@ -381,6 +462,28 @@ TEST_CASE("ToolPipeline read: full content, line offsets, and limits") {
         RunOne(loop, pipeline, "c6", "read", R"({"path":"missing.txt"})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kNotFound);
+  }
+
+  SUBCASE("cancelled CancelToken aborts read with kCancelled") {
+    pike::CancelSource cancel_source;
+    cancel_source.Cancel();
+    std::vector<ToolOutcome> outcomes;
+    const std::vector<ToolCallRequest> calls{ToolCallRequest{
+        .id = "c_cancel",
+        .name = "read",
+        .arguments = R"({"path":"notes.txt"})",
+    }};
+    auto op = pike::StartTask(
+        loop, pipeline.ExecuteBatch(calls, {}, cancel_source.Token()),
+        [&outcomes](std::vector<ToolOutcome> res) {
+          outcomes = std::move(res);
+        });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
+            .has_value());
+    REQUIRE(outcomes.size() == 1);
+    CHECK(outcomes[0].success == false);
+    CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
   }
 }
 
@@ -561,7 +664,9 @@ TEST_CASE(
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c1", "read", R"({"path":")" + rel + R"("})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "outside text\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "outside text\n");
   }
 
   SUBCASE("absolute paths outside the workspace are permitted") {
@@ -569,7 +674,9 @@ TEST_CASE(
         loop, pipeline, "c2", "read",
         R"({"path":")" + JoinPath(outside.Path(), "secret.txt") + R"("})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "outside text\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "outside text\n");
   }
 
   SUBCASE("absolute paths inside the workspace are allowed") {
@@ -578,7 +685,9 @@ TEST_CASE(
         RunOne(loop, pipeline, "c3", "read",
                R"({"path":")" + workspace.Path() + R"(/ok.txt"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "in\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "in\n");
   }
 
   SUBCASE("leading @ prefix is stripped and dot-dot resolves cleanly") {
@@ -586,7 +695,9 @@ TEST_CASE(
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c4", "read", R"({"path":"@sub/../ok2.txt"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "in\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "in\n");
   }
 
   SUBCASE("tilde expands against HOME") {
@@ -601,7 +712,9 @@ TEST_CASE(
       ::unsetenv("HOME");
     }
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "outside text\n");
+    CHECK(outcome.content ==
+          "1\xE2\x86\x92"
+          "outside text\n");
   }
 }
 
@@ -625,7 +738,9 @@ TEST_CASE(
     const ToolOutcome r =
         RunOne(loop, pipeline, "c1", "read", R"({"path":"link.txt"})");
     CHECK(r.success == true);
-    CHECK(r.content == "outside secret\n");
+    CHECK(r.content ==
+          "1\xE2\x86\x92"
+          "outside secret\n");
 
     const ToolOutcome e = RunOne(
         loop, pipeline, "c1e", "edit",
@@ -642,7 +757,9 @@ TEST_CASE(
     const ToolOutcome r = RunOne(loop, pipeline, "c2", "read",
                                  R"({"path":"linkdir/secret.txt"})");
     CHECK(r.success == true);
-    CHECK(r.content == "outside secret\n");
+    CHECK(r.content ==
+          "1\xE2\x86\x92"
+          "outside secret\n");
 
     const ToolOutcome e = RunOne(
         loop, pipeline, "c3", "edit",
@@ -964,8 +1081,11 @@ TEST_CASE(
   CHECK(schemas[2].name == "edit");
   CHECK(schemas[3].name == "write");
 
-  CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
+  CHECK(schemas[0].parameters_json.find("\"line_offset\"") !=
+        std::string::npos);
+  CHECK(schemas[0].parameters_json.find("\"offset\"") == std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
+  CHECK(schemas[0].parameters_json.find("\"raw\"") != std::string::npos);
   CHECK(schemas[1].parameters_json.find("\"timeout\"") != std::string::npos);
   CHECK(schemas[1].parameters_json.find("timeout_ms") == std::string::npos);
   CHECK(schemas[2].description.find("non-overlapping") != std::string::npos);
@@ -1025,7 +1145,9 @@ TEST_CASE(
               .has_value());
   REQUIRE(coro_outcomes.size() == 1);
   CHECK(coro_outcomes[0].success);
-  CHECK(coro_outcomes[0].content == "hello coro\n");
+  CHECK(coro_outcomes[0].content ==
+        "1\xE2\x86\x92"
+        "hello coro\n");
 }
 
 TEST_CASE(
@@ -1248,10 +1370,14 @@ TEST_CASE(
         pike::test::ExecuteBatchSync(loop, pipeline, calls);
     REQUIRE(outcomes.size() == 3);
     CHECK(outcomes[0].success == true);
-    CHECK(outcomes[0].content == "original\n");
+    CHECK(outcomes[0].content ==
+          "1\xE2\x86\x92"
+          "original\n");
     CHECK(outcomes[1].success == true);
     CHECK(outcomes[2].success == true);
-    CHECK(outcomes[2].content == "updated\n");
+    CHECK(outcomes[2].content ==
+          "1\xE2\x86\x92"
+          "updated\n");
   }
 
   SUBCASE(
@@ -1273,13 +1399,17 @@ TEST_CASE(
         pike::test::ExecuteBatchSync(loop, pipeline, calls);
     REQUIRE(outcomes.size() == 3);
     CHECK(outcomes[0].success == true);
-    CHECK(outcomes[0].content == "original\n");
+    CHECK(outcomes[0].content ==
+          "1\xE2\x86\x92"
+          "original\n");
     CHECK(outcomes[1].success == true);
     CHECK(outcomes[1].content.starts_with("edited doc.txt (2 edits)\n"));
     CHECK(outcomes[1].content.find("-original\n+edited!\n") !=
           std::string::npos);
     CHECK(outcomes[2].success == true);
-    CHECK(outcomes[2].content == "edited!\n");
+    CHECK(outcomes[2].content ==
+          "1\xE2\x86\x92"
+          "edited!\n");
   }
 
   SUBCASE("a failing read does not block the other reads in its group") {
@@ -1299,9 +1429,13 @@ TEST_CASE(
     CHECK(outcomes[0].success == false);
     CHECK(outcomes[0].error.code == pike::ErrorCode::kNotFound);
     CHECK(outcomes[1].success == true);
-    CHECK(outcomes[1].content == "original\n");
+    CHECK(outcomes[1].content ==
+          "1\xE2\x86\x92"
+          "original\n");
     CHECK(outcomes[2].success == true);
-    CHECK(outcomes[2].content == "original\n");
+    CHECK(outcomes[2].content ==
+          "1\xE2\x86\x92"
+          "original\n");
   }
 
   SUBCASE(
@@ -1365,11 +1499,14 @@ TEST_CASE(
 
   REQUIRE(outcomes.size() == 2);
   CHECK(outcomes[0].success == true);
-  CHECK(outcomes[0].content.starts_with(std::string(50 * 1024, 'L')));
-  CHECK(outcomes[0].content.find("[Truncated at line 1; pass offset=2 to read "
-                                 "more]") != std::string::npos);
+  CHECK(outcomes[0].content.starts_with("1\xE2\x86\x92" +
+                                        std::string(50'000, 'L')));
+  CHECK(outcomes[0].content.find("<read_meta>") != std::string::npos);
+  CHECK(outcomes[0].content.find("stop=line_truncated") != std::string::npos);
   CHECK(outcomes[1].success == true);
-  CHECK(outcomes[1].content == "s\n");
+  CHECK(outcomes[1].content ==
+        "1\xE2\x86\x92"
+        "s\n");
 
   using Phase = ToolPipeline::ExecutionPhase;
   REQUIRE(events.size() == 4);
@@ -2152,11 +2289,13 @@ TEST_CASE(
     CHECK(spill_path.ends_with(".log"));
 
     // The model can inspect the spilled file using the `read` tool.
-    const ToolOutcome read_back =
-        RunOne(loop, pipeline, "read_spill", "read",
-               R"({"path":")" + spill_path + R"(","offset":60,"limit":1})");
+    const ToolOutcome read_back = RunOne(
+        loop, pipeline, "read_spill", "read",
+        R"({"path":")" + spill_path + R"(","line_offset":60,"limit":1})");
     REQUIRE(read_back.success);
-    CHECK(read_back.content == "item-60-abcdef\n");
+    CHECK(
+        read_back.content.starts_with("60\xE2\x86\x92"
+                                      "item-60-abcdef\n"));
     pike::tools::detail::RemoveTrackedSpillFile(spill_path);
   }
 
@@ -2173,11 +2312,13 @@ TEST_CASE(
 
     const std::string spill_path = extract_spill_path(outcome.content);
     REQUIRE(!spill_path.empty());
-    const ToolOutcome read_mid =
-        RunOne(loop, pipeline, "read_mid", "read",
-               R"({"path":")" + spill_path + R"(","offset":1100,"limit":1})");
+    const ToolOutcome read_mid = RunOne(
+        loop, pipeline, "read_mid", "read",
+        R"({"path":")" + spill_path + R"(","line_offset":1100,"limit":1})");
     REQUIRE(read_mid.success);
-    CHECK(read_mid.content == "L1100\n");
+    CHECK(
+        read_mid.content.starts_with("1100\xE2\x86\x92"
+                                     "L1100\n"));
     pike::tools::detail::RemoveTrackedSpillFile(spill_path);
   }
 
@@ -2244,8 +2385,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline read: streams multi-MB text files with offset/limit, "
-    "enforces 2000-line and 50KB truncation, and caps binary files") {
+    "ToolPipeline read: streams multi-MB text files with line_offset/limit, "
+    "enforces 2000-line and 50,000-char caps, and rejects binary files") {
   pike::EventLoop loop;
   TempDir workspace;
 
@@ -2278,51 +2419,69 @@ TEST_CASE(
   SUBCASE("streams 50 lines from the middle of a >1.6 MiB text file") {
     const ToolOutcome out =
         RunOne(loop, pipeline, "r_mid", "read",
-               R"({"path":"huge.log","offset":12000,"limit":50})");
+               R"({"path":"huge.log","line_offset":12000,"limit":50})");
     REQUIRE(out.success);
-    CHECK(out.content.starts_with("row_12000_"));
-    CHECK(out.content.find("row_12049_") != std::string::npos);
+    CHECK(
+        out.content.starts_with("12000\xE2\x86\x92"
+                                "row_12000_"));
+    CHECK(out.content.find("12049\xE2\x86\x92"
+                           "row_12049_") != std::string::npos);
     CHECK(out.content.find("row_12050_") == std::string::npos);
-    CHECK(out.content.find("[Truncated") == std::string::npos);
+    CHECK(
+        out.content.find(
+            R"(next_read={"path":"huge.log","line_offset":12050,"limit":50})") !=
+        std::string::npos);
   }
 
-  SUBCASE("truncates at 2000 lines with actionable continuation hint") {
+  SUBCASE("truncates at 2000 lines with replayable next_read") {
     const ToolOutcome first_page = RunOne(loop, pipeline, "r_2000", "read",
                                           R"({"path":"many_lines.txt"})");
     REQUIRE(first_page.success);
-    CHECK(first_page.content.starts_with("L1\n"));
-    CHECK(first_page.content.find("\nL2000\n") != std::string::npos);
-    CHECK(first_page.content.find("\nL2001\n") == std::string::npos);
-    CHECK(first_page.content.find(
-              "[Truncated at line 2000; pass offset=2001 to read more]") !=
-          std::string::npos);
+    CHECK(
+        first_page.content.starts_with("1\xE2\x86\x92"
+                                       "L1\n"));
+    CHECK(first_page.content.find("\n2000\xE2\x86\x92"
+                                  "L2000\n") != std::string::npos);
+    CHECK(first_page.content.find("L2001\n") == std::string::npos);
+    CHECK(
+        first_page.content.find(
+            R"(next_read={"path":"many_lines.txt","line_offset":2001,"limit":2000})") !=
+        std::string::npos);
 
     const ToolOutcome second_page =
         RunOne(loop, pipeline, "r_rest", "read",
-               R"({"path":"many_lines.txt","offset":2001})");
+               R"({"path":"many_lines.txt","line_offset":2001})");
     REQUIRE(second_page.success);
-    CHECK(second_page.content.starts_with("L2001\n"));
-    CHECK(second_page.content.ends_with("L2500\n"));
-    CHECK(second_page.content.find("[Truncated") == std::string::npos);
+    CHECK(
+        second_page.content.starts_with("2001\xE2\x86\x92"
+                                        "L2001\n"));
+    CHECK(
+        second_page.content.ends_with("2500\xE2\x86\x92"
+                                      "L2500\n"));
+    CHECK(second_page.content.find("<read_meta>") == std::string::npos);
   }
 
-  SUBCASE("truncates at 50 KiB with actionable continuation hint") {
-    const ToolOutcome byte_capped =
+  SUBCASE("truncates at 50,000 chars with BudgetExhausted and next_read") {
+    const ToolOutcome char_capped =
         RunOne(loop, pipeline, "r_50k", "read", R"({"path":"huge.log"})");
-    REQUIRE(byte_capped.success);
-    CHECK(byte_capped.content.starts_with("row_1_"));
-    CHECK(byte_capped.content.size() <= (50 * 1024 + 128));
-    CHECK(byte_capped.content.find("[Truncated at line ") != std::string::npos);
-    CHECK(byte_capped.content.find("pass offset=") != std::string::npos);
+    REQUIRE(char_capped.success);
+    CHECK(
+        char_capped.content.starts_with("1\xE2\x86\x92"
+                                        "row_1_"));
+    CHECK(char_capped.content.find("stop=budget_exhausted") !=
+          std::string::npos);
+    CHECK(char_capped.content.find("next_read={") != std::string::npos);
+    REQUIRE(char_capped.structured_json.has_value());
+    CHECK(char_capped.structured_json->find(
+              "\"page_stop\":\"budget_exhausted\"") != std::string::npos);
   }
 
-  SUBCASE("rejects binary file exceeding max_read_bytes") {
+  SUBCASE("rejects binary file containing NUL bytes") {
     const ToolOutcome bin_out =
         RunOne(loop, pipeline, "r_bin", "read", R"({"path":"blob.bin"})");
     CHECK_FALSE(bin_out.success);
     CHECK(bin_out.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(bin_out.error.message.find("exceeds the readable size limit") !=
-          std::string::npos);
+    CHECK(bin_out.error.message.find("binary file") != std::string::npos);
   }
 }
 
@@ -2585,7 +2744,9 @@ TEST_CASE(
   CHECK(outcomes[0].content == "a1-out");
   CHECK(outcomes[1].tool_call_id == "r1");
   CHECK(outcomes[1].success);
-  CHECK(outcomes[1].content == "hello wave\n");
+  CHECK(outcomes[1].content ==
+        "1\xE2\x86\x92"
+        "hello wave\n");
   CHECK(outcomes[2].tool_call_id == "b1");
   CHECK(outcomes[2].content == "b1-out");
   CHECK(outcomes[3].tool_call_id == "rw1");

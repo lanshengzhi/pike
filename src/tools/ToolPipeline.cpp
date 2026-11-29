@@ -397,11 +397,7 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
   switch (call.spec->kind) {
     case detail::ToolKind::kRead: {
       const std::string& raw_path = std::get<detail::ReadArgs>(call.args).path;
-      PIKE_TRY(resolve_target(raw_path));
-      PIKE_ASSIGN_OR_RETURN(
-          call.authorized_identity,
-          detail::InspectFileTarget(call.resolved_path, raw_path));
-      return pike::Ok();
+      return resolve_target(raw_path);
     }
     case detail::ToolKind::kWrite:
     case detail::ToolKind::kEdit: {
@@ -925,15 +921,18 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
 
   pike::OffloadPool* pool = impl->config.offload_pool;
   switch (call.spec->kind) {
-    case detail::ToolKind::kRead:
+    case detail::ToolKind::kRead: {
+      pike::CancelToken stop_token = token;
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
           [req = call.request, args = std::get<detail::ReadArgs>(call.args),
            resolved = call.resolved_path,
            max_read = impl->config.max_read_bytes,
-           auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteRead(req, args, resolved, max_read, auth_id);
+           stop_token = std::move(stop_token)]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteRead(req, args, resolved, max_read,
+                                       stop_token);
           });
+    }
 
     case detail::ToolKind::kLs:
       co_return co_await RunMaybeOffloaded(

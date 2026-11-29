@@ -2,6 +2,7 @@
 
 #include "BashOutput.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -37,10 +38,11 @@ struct ValidatedCall {
 [[nodiscard]] pike::Result<std::optional<FileIdentity>> InspectFileTarget(
     const std::string& resolved, std::string_view display_path);
 
-[[nodiscard]] ToolOutcome ExecuteRead(
-    const ToolCallRequest& request, const ReadArgs& args,
-    const std::string& resolved, std::size_t max_read_bytes,
-    std::optional<FileIdentity> authorized_identity);
+[[nodiscard]] ToolOutcome ExecuteRead(const ToolCallRequest& request,
+                                      const ReadArgs& args,
+                                      const std::string& resolved,
+                                      std::size_t max_read_bytes,
+                                      pike::CancelToken cancel_token = {});
 
 [[nodiscard]] ToolOutcome ExecuteWrite(
     const ToolCallRequest& request, const WriteArgs& args,
