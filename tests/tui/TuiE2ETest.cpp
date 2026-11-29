@@ -896,6 +896,8 @@ TEST_CASE(
                         "stop"));
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
+  env.push_back(
+      R"(PIKE_MOCK_MODELS=[{"id":"mock","provider":"mock","input_modalities":["text","image"]}])");
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   env.push_back("PIKE_IMAGE_PROTOCOL=kitty");
   env.push_back("PIKE_TRUE_COLOR=1");

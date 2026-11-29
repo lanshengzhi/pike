@@ -41,7 +41,7 @@ struct ValidatedCall {
 [[nodiscard]] ToolOutcome ExecuteRead(const ToolCallRequest& request,
                                       const ReadArgs& args,
                                       const std::string& resolved,
-                                      std::size_t max_read_bytes,
+                                      bool supports_image_input = false,
                                       pike::CancelToken cancel_token = {});
 
 [[nodiscard]] ToolOutcome ExecuteWrite(

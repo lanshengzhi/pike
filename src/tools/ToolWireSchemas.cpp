@@ -547,7 +547,8 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .prompt_snippet = "Read file contents",
         .description =
             "Read the contents of a file. Supports text files and images "
-            "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
+            "(jpg, png, gif, webp). Images are sent as attachments when the "
+            "active model supports image input. For "
             "text files, returns 1-based line-numbered output truncated to "
             "2000 lines or 50,000 characters (whichever is hit first). Use "
             "line_offset/limit for large files, or raw=true for verbatim text.",

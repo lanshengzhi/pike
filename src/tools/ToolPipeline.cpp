@@ -910,7 +910,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    const BashSessionEnv& bash_env, pike::CancelToken token) {
+    const BashSessionEnv& bash_env, bool supports_image_input,
+    pike::CancelToken token) {
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return CancelledOutcome(call.request);
@@ -926,11 +927,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
           [req = call.request, args = std::get<detail::ReadArgs>(call.args),
-           resolved = call.resolved_path,
-           max_read = impl->config.max_read_bytes,
+           resolved = call.resolved_path, supports_image_input,
            stop_token = std::move(stop_token)]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteRead(req, args, resolved, max_read,
-                                       stop_token);
+            return detail::ExecuteRead(req, args, resolved,
+                                       supports_image_input, stop_token);
           });
     }
 
@@ -990,7 +990,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::ExecuteSingleCall(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    const BashSessionEnv& bash_env, pike::CancelToken token) {
+    const BashSessionEnv& bash_env, bool supports_image_input,
+    pike::CancelToken token) {
   const ToolCallRequest req = call.request;
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
@@ -1000,9 +1001,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::ExecuteSingleCall(
   if (!owner.Alive()) {
     co_return CancelledOutcome(req);
   }
-  ToolOutcome outcome =
-      token.IsCancelled() ? CancelledOutcome(req)
-                          : co_await RunToolBody(owner, call, bash_env, token);
+  ToolOutcome outcome = token.IsCancelled()
+                            ? CancelledOutcome(req)
+                            : co_await RunToolBody(owner, call, bash_env,
+                                                   supports_image_input, token);
   if (Impl* cur = owner.Get()) {
     cur->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
   }
@@ -1093,8 +1095,10 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   // shell, and non-read-only dynamic tools keep strict serial order.
   const std::vector<ScheduleStep> schedule = BuildBatchSchedule(validated);
 
-  // Copy session env into the coroutine frame so it stays valid across awaits.
+  // Copy session env and capability flags into the coroutine frame so they
+  // stay valid across awaits.
   const BashSessionEnv bash_env = impl->ResolveBashSessionEnv(context);
+  const bool supports_image_input = context.supports_image_input;
 
   // Stage 4 (Execute) wave-by-wave on the single-threaded reactor.
   for (const ScheduleStep& step : schedule) {
@@ -1124,16 +1128,16 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
         continue;
       }
       if (wave.size() == 1) {
-        outcomes[wave[0].first] =
-            co_await ExecuteSingleCall(owner, *wave[0].second, bash_env, token);
+        outcomes[wave[0].first] = co_await ExecuteSingleCall(
+            owner, *wave[0].second, bash_env, supports_image_input, token);
         continue;
       }
       std::vector<pike::Task<ToolOutcome>> wave_tasks;
       wave_tasks.reserve(wave.size());
       for (const auto& [idx, call_ptr] : wave) {
         (void)idx;
-        wave_tasks.push_back(
-            ExecuteSingleCall(owner, *call_ptr, bash_env, token));
+        wave_tasks.push_back(ExecuteSingleCall(owner, *call_ptr, bash_env,
+                                               supports_image_input, token));
       }
       std::vector<ToolOutcome> wave_outcomes =
           co_await pike::WhenAll(std::move(wave_tasks));
@@ -1146,8 +1150,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     if (const std::optional<detail::ValidatedCall>& slot =
             validated[step.begin];
         slot.has_value()) {
-      outcomes[step.begin] =
-          co_await ExecuteSingleCall(owner, *slot, bash_env, token);
+      outcomes[step.begin] = co_await ExecuteSingleCall(
+          owner, *slot, bash_env, supports_image_input, token);
     }
   }
 

@@ -23,6 +23,9 @@ constexpr std::uint64_t kDefaultPerLineSoftCap = 2000U;
 constexpr std::uint64_t kSmallFileLineCountThreshold =
     std::uint64_t{4} * 1024U * 1024U;
 constexpr std::uint64_t kMaxReverseScanBytes = std::uint64_t{8} * 1024U * 1024U;
+constexpr std::uint64_t kMaxImageBytes =
+    std::uint64_t{3} * 1024U * 1024U + std::uint64_t{768} * 1024U;  // 3.75 MiB
+constexpr std::uint32_t kMaxImageDimension = 8000U;
 
 struct FileIdentity {
   std::uint64_t dev{0};
@@ -232,8 +235,16 @@ struct ReadRequest {
   bool raw{false};
 };
 
+// Optional host-injected image processing hook (default null/passthrough).
+// Receives a structurally validated ImageProjection alongside the active
+// raw-byte and longest-edge caps; returns the processed ImageProjection or a
+// ReadError.
+using ImageProcessor = std::function<std::expected<ImageProjection, ReadError>(
+    ImageProjection, std::uint64_t, std::uint32_t)>;
+
 struct ReadCapabilities {
   bool image_input{false};
+  ImageProcessor image_processor{};
 };
 
 using StopCheck = std::function<bool()>;

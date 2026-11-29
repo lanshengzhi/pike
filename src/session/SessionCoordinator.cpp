@@ -274,8 +274,11 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   pending_tools_added.clear();
+  const std::optional<pike::ai::ModelInfo> info =
+      adapter.ResolveModel(config.model);
   return pike::tools::ToolBatchContext{
       .bash_session_env = BuildBashSessionEnv(),
+      .supports_image_input = info.has_value() && info->SupportsImageInput(),
   };
 }
 

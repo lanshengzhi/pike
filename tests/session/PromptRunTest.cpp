@@ -803,6 +803,67 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "PromptRun: read image fails closed for text-only and unresolved models") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
+  WriteFile(workspace.Path(), "pic.png", png_bytes);
+
+  auto run_and_check_gated = [&](std::string model_id,
+                                 std::vector<pike::ai::ModelInfo> models) {
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockScript script;
+    script.models = std::move(models);
+    script.turns = {
+        MockTurn{
+            .events = {Call("img_1", "read", R"({"path":"pic.png"})"),
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "done"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-img-gated"};
+    SessionCoordinator coordinator{
+        loop, adapter, pipeline, history, {.model = std::move(model_id)}};
+
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                            SubmitPrompt{"inspect"})
+                .has_value());
+    REQUIRE(adapter.Requests().size() == 2);
+    const auto& msgs = adapter.Requests()[1].messages;
+    REQUIRE(msgs.size() >= 3);
+    for (const auto& blk : msgs[2].content_blocks) {
+      CHECK_FALSE(std::holds_alternative<pike::ai::ImageBlock>(blk));
+    }
+    CHECK(msgs[2].content.find("image/png") != std::string::npos);
+    CHECK(msgs[2].content.find("2x2") != std::string::npos);
+    CHECK(msgs[2].content.find("does not support image input") !=
+          std::string::npos);
+  };
+
+  SUBCASE("text-only ModelInfo fails image read") {
+    run_and_check_gated(
+        "text-only-model",
+        {pike::ai::ModelInfo{
+            .id = "text-only-model",
+            .provider = "mock",
+            .input_modalities = {pike::ai::InputModality::kText},
+        }});
+  }
+
+  SUBCASE("unresolved model defaults fail-closed to false") {
+    run_and_check_gated("unknown-model", {});
+  }
+}
+
+TEST_CASE(
     "PromptRun: read image propagates ImageBlock and user bash strips PIKE_* "
     "session env vars") {
   pike::EventLoop loop;
@@ -810,13 +871,21 @@ TEST_CASE(
   const std::string png_bytes{
       "\x89PNG\r\n\x1a\n"
       "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00",
-      29};
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+      "\x00\x00\x00\x00"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      45};
   WriteFile(workspace.Path(), "pic.png", png_bytes);
 
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   MockScript script;
+  script.models = {pike::ai::ModelInfo{
+      .id = "test-model",
+      .provider = "mock",
+      .input_modalities = {pike::ai::InputModality::kText,
+                           pike::ai::InputModality::kImage},
+  }};
   script.turns = {
       MockTurn{
           .events =

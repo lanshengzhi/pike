@@ -1,6 +1,7 @@
 #include "ReadKernel.hpp"
 
 #include "ReadClassify.hpp"
+#include "ReadImageProject.hpp"
 #include "ReadTextProject.hpp"
 
 #include <cstddef>
@@ -55,7 +56,7 @@ ReadBudget BuildBudget(const ReadRequest& request) noexcept {
 
 std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
     ByteSourceView source, std::string canonical_path,
-    const ReadRequest& request, const ReadCapabilities& /*capabilities*/,
+    const ReadRequest& request, const ReadCapabilities& capabilities,
     const StopCheck& stop) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
@@ -82,12 +83,19 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
   }
 
   if (const auto* img = std::get_if<ImageClass>(&file_class)) {
-    return std::unexpected(CapabilityUnsupported{
-        .mime = img->mime,
-        .width = 0U,
-        .height = 0U,
-        .size_bytes = initial_identity.size,
-    });
+    auto projected_image =
+        ProjectImage(source, initial_identity, *peek, img->mime,
+                     request.display_path, capabilities, stop);
+    if (!projected_image.has_value()) {
+      return std::unexpected(std::move(projected_image.error()));
+    }
+    return ReadOutcome{
+        .canonical_path = std::move(canonical_path),
+        .file_kind = FileKind::kRegular,
+        .identity = projected_image->identity,
+        .mutated_during_read = false,
+        .content = std::move(projected_image->image),
+    };
   }
 
   const auto& text_class = std::get<TextClass>(file_class);

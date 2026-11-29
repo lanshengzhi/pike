@@ -39,8 +39,6 @@ namespace pike::tools::detail {
 
 namespace {
 
-constexpr std::size_t kStreamChunkBytes = std::size_t{64} * 1024;
-
 FileIdentity IdentityOf(const struct stat& st) noexcept {
   return FileIdentity{.device = st.st_dev, .inode = st.st_ino};
 }
@@ -172,85 +170,6 @@ pike::Result<FileSnapshot> ReadWholeFile(
                       "file '" + path + "' exceeds the readable size limit");
   }
   return FileSnapshot{.data = std::move(data), .identity = opened.identity};
-}
-
-ToolOutcome FormatImageReadOutcome(const ToolCallRequest& request,
-                                   const std::string& data,
-                                   std::string_view mime) {
-  const auto bytes = std::span<const std::uint8_t>{
-      reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
-  const auto dims = pike::ParseImageDimensions(bytes, mime);
-  const std::string b64 = pike::Base64Encode(bytes);
-  const std::string note =
-      pike::FormatImageReadNote(mime, dims, data.size(), true);
-
-  ToolOutcome outcome = OkOutcome(request, note);
-  outcome.content_blocks.push_back(pike::ai::TextBlock{.text = note});
-  outcome.content_blocks.push_back(
-      pike::ai::ImageBlock{.data = b64, .mime_type = std::string{mime}});
-
-  std::string structured = "{\"type\":\"image\",\"data\":";
-  AppendJsonEscaped(structured, b64);
-  structured += ",\"mimeType\":";
-  AppendJsonEscaped(structured, mime);
-  structured += ",\"note\":";
-  AppendJsonEscaped(structured, note);
-  structured.push_back('}');
-  outcome.structured_json = std::move(structured);
-  return outcome;
-}
-
-std::optional<ToolOutcome> TryReadLegacyImage(
-    const ToolCallRequest& request, const ReadArgs& args,
-    read_kernel::OsByteSource& acquired, std::size_t max_read_bytes,
-    const read_kernel::StopCheck& stop) {
-  std::array<std::byte, 64> magic_buf{};
-  const auto peek_n = acquired.ReadAt(0U, magic_buf);
-  if (!peek_n.has_value()) {
-    return FailOutcome(request,
-                       read_kernel::RenderReadError(peek_n.error(), args.path));
-  }
-  const auto header_bytes = std::span<const std::uint8_t>{
-      reinterpret_cast<const std::uint8_t*>(magic_buf.data()), *peek_n};
-  const auto mime = pike::DetectSupportedImageMimeType(header_bytes);
-  if (!mime.has_value()) {
-    return std::nullopt;
-  }
-
-  if (acquired.InitialIdentity().size > max_read_bytes) {
-    return FailOutcome(
-        request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                 "file '" + args.path +
-                                     "' exceeds the readable size limit"));
-  }
-
-  std::string image_data;
-  image_data.reserve(static_cast<std::size_t>(acquired.InitialIdentity().size));
-  std::vector<std::byte> chunk_buf(kStreamChunkBytes);
-  std::uint64_t offset = 0;
-  for (;;) {
-    if (read_kernel::IsStopped(stop)) {
-      return FailOutcome(request, read_kernel::RenderReadError(
-                                      read_kernel::Cancelled{}, args.path));
-    }
-    const auto n = acquired.ReadAt(offset, chunk_buf);
-    if (!n.has_value()) {
-      return FailOutcome(request,
-                         read_kernel::RenderReadError(n.error(), args.path));
-    }
-    if (*n == 0U) {
-      break;
-    }
-    if (image_data.size() + *n > max_read_bytes) {
-      return FailOutcome(
-          request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                   "file '" + args.path +
-                                       "' exceeds the readable size limit"));
-    }
-    image_data.append(reinterpret_cast<const char*>(chunk_buf.data()), *n);
-    offset += *n;
-  }
-  return FormatImageReadOutcome(request, image_data, *mime);
 }
 
 std::pair<std::string, std::string> SplitDirAndFilename(
@@ -477,7 +396,7 @@ pike::Result<std::optional<FileIdentity>> InspectFileTarget(
 }
 
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
-                        const std::string& resolved, std::size_t max_read_bytes,
+                        const std::string& resolved, bool supports_image_input,
                         pike::CancelToken cancel_token) {
   const read_kernel::StopCheck stop = [cancel_token]() noexcept {
     return cancel_token.IsCancelled();
@@ -485,19 +404,6 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   if (read_kernel::IsStopped(stop)) {
     return FailOutcome(request, read_kernel::RenderReadError(
                                     read_kernel::Cancelled{}, args.path));
-  }
-
-  auto acquired = read_kernel::AcquireFile(
-      resolved, read_kernel::PathPolicy::Unrestricted());
-  if (!acquired.has_value()) {
-    return FailOutcome(
-        request, read_kernel::RenderReadError(acquired.error(), args.path));
-  }
-
-  if (auto legacy_image =
-          TryReadLegacyImage(request, args, *acquired, max_read_bytes, stop);
-      legacy_image.has_value()) {
-    return std::move(*legacy_image);
   }
 
   const std::uint64_t raw_line_offset = args.line_offset.value_or(1U);
@@ -517,16 +423,29 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       .max_chars = read_kernel::kDefaultMaxChars,
       .raw = args.raw,
   };
-  auto projected = read_kernel::ReadFromByteSource(
-      *acquired, acquired->CanonicalPath(), kernel_req,
-      read_kernel::ReadCapabilities{}, stop);
+  auto projected = read_kernel::ReadFromPath(
+      resolved, read_kernel::PathPolicy::Unrestricted(), kernel_req,
+      read_kernel::ReadCapabilities{.image_input = supports_image_input}, stop);
   if (!projected.has_value()) {
     return FailOutcome(
         request, read_kernel::RenderReadError(projected.error(), args.path));
   }
 
-  ToolOutcome outcome =
-      OkOutcome(request, read_kernel::RenderModelView(*projected, kernel_req));
+  std::string model_view = read_kernel::RenderModelView(*projected, kernel_req);
+  ToolOutcome outcome = OkOutcome(request, model_view);
+  if (const auto* image =
+          std::get_if<read_kernel::ImageProjection>(&projected->content)) {
+    const auto raw_bytes = std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(image->bytes.data()),
+        image->bytes.size()};
+    const std::string b64 = pike::Base64Encode(raw_bytes);
+    outcome.content_blocks.push_back(
+        pike::ai::TextBlock{.text = std::move(model_view)});
+    outcome.content_blocks.push_back(pike::ai::ImageBlock{
+        .data = b64,
+        .mime_type = std::string{read_kernel::ImageMimeName(image->mime)},
+    });
+  }
   outcome.structured_json =
       read_kernel::RenderStructuredJson(*projected, kernel_req);
   return outcome;
