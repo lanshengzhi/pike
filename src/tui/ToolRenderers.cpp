@@ -1004,7 +1004,10 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
 // ---- Per-tool renderers ----------------------------------------------------
 
 std::string FormatReadLineRange(const JsonObject& args) {
-  const std::optional<std::int64_t> offset = GetIntArg(args, "offset");
+  const std::optional<std::int64_t> line_offset =
+      GetIntArg(args, "line_offset");
+  const std::optional<std::int64_t> offset =
+      line_offset.has_value() ? line_offset : GetIntArg(args, "offset");
   const std::optional<std::int64_t> limit = GetIntArg(args, "limit");
   if (!offset.has_value() && !limit.has_value()) {
     return {};

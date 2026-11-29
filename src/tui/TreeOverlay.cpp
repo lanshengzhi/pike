@@ -33,6 +33,7 @@ struct ToolArgsWire {
   std::optional<std::string> file_path{};
   std::optional<std::string> command{};
   std::optional<std::string> pattern{};
+  std::optional<std::int64_t> line_offset{};
   std::optional<std::int64_t> offset{};
   std::optional<std::int64_t> limit{};
 };
@@ -121,8 +122,10 @@ std::string FormatToolCallPreview(std::string_view tool_name,
   const std::string path = SanitizeUntrustedOneLine(
       args.path.value_or(args.file_path.value_or(std::string{})));
   if (tool_name == "read") {
-    return "[read: " + path + FormatLineRangeSuffix(args.offset, args.limit) +
-           "]";
+    const std::optional<std::int64_t> effective_offset =
+        args.line_offset.has_value() ? args.line_offset : args.offset;
+    return "[read: " + path +
+           FormatLineRangeSuffix(effective_offset, args.limit) + "]";
   }
   if (tool_name == "write") {
     return "[write: " + path + "]";

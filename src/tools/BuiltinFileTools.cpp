@@ -2,6 +2,9 @@
 
 #include "BuiltinSearchTools.hpp"
 #include "EditMatch.hpp"
+#include "ReadAcquire.hpp"
+#include "ReadKernel.hpp"
+#include "ReadRender.hpp"
 #include "UnifiedDiff.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -171,17 +174,6 @@ pike::Result<FileSnapshot> ReadWholeFile(
   return FileSnapshot{.data = std::move(data), .identity = opened.identity};
 }
 
-std::string TruncateUtf8Prefix(std::string_view str, std::size_t max_bytes) {
-  if (str.size() <= max_bytes) {
-    return std::string{str};
-  }
-  std::size_t cut = max_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(str[cut]) & 0xC0U) == 0x80U) {
-    --cut;
-  }
-  return std::string{str.substr(0, cut)};
-}
-
 ToolOutcome FormatImageReadOutcome(const ToolCallRequest& request,
                                    const std::string& data,
                                    std::string_view mime) {
@@ -208,183 +200,57 @@ ToolOutcome FormatImageReadOutcome(const ToolCallRequest& request,
   return outcome;
 }
 
-ToolOutcome FormatTextReadOutcome(const ToolCallRequest& request,
-                                  std::string selected) {
-  std::string structured;
-  AppendJsonEscaped(structured, selected);
-  ToolOutcome outcome = OkOutcome(request, std::move(selected));
-  outcome.structured_json = std::move(structured);
-  return outcome;
-}
-
-struct TextLineStreamState {
-  std::uint64_t start_line{1};
-  std::uint64_t requested_limit{0};
-  std::uint64_t capped_line_limit{0};
-  bool caller_capped_below_default{false};
-
-  std::uint64_t current_line{1};
-  std::uint64_t emitted_lines{0};
-  std::uint64_t last_emitted_line{1};
-  std::string selected{};
-  std::string current_line_buf{};
-  bool current_line_overflowed{false};
-  bool truncated_by_cap{false};
-  bool check_more_after_line_cap{false};
-  bool stop_scanning{false};
-
-  void AppendLineSegment(std::string_view seg) {
-    if (current_line_overflowed) {
-      return;
-    }
-    if (current_line_buf.size() + seg.size() <= kDefaultMaxBytes + 4) {
-      current_line_buf.append(seg);
-      return;
-    }
-    const std::size_t room =
-        (kDefaultMaxBytes + 4) > current_line_buf.size()
-            ? ((kDefaultMaxBytes + 4) - current_line_buf.size())
-            : std::size_t{0};
-    current_line_buf.append(seg.substr(0, room));
-    current_line_overflowed = true;
+std::optional<ToolOutcome> TryReadLegacyImage(
+    const ToolCallRequest& request, const ReadArgs& args,
+    read_kernel::OsByteSource& acquired, std::size_t max_read_bytes,
+    const read_kernel::StopCheck& stop) {
+  std::array<std::byte, 64> magic_buf{};
+  const auto peek_n = acquired.ReadAt(0U, magic_buf);
+  if (!peek_n.has_value()) {
+    return FailOutcome(request,
+                       read_kernel::RenderReadError(peek_n.error(), args.path));
+  }
+  const auto header_bytes = std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(magic_buf.data()), *peek_n};
+  const auto mime = pike::DetectSupportedImageMimeType(header_bytes);
+  if (!mime.has_value()) {
+    return std::nullopt;
   }
 
-  void FlushCompletedLine(bool has_newline) {
-    const std::size_t nl_bytes = has_newline ? 1U : 0U;
-    if (current_line_overflowed ||
-        selected.size() + current_line_buf.size() + nl_bytes >
-            kDefaultMaxBytes) {
-      truncated_by_cap = true;
-      if (emitted_lines == 0) {
-        selected = TruncateUtf8Prefix(current_line_buf, kDefaultMaxBytes);
-        last_emitted_line = current_line;
-      }
-      stop_scanning = true;
-      return;
-    }
-    selected.append(current_line_buf);
-    if (has_newline) {
-      selected.push_back('\n');
-    }
-    current_line_buf.clear();
-    ++emitted_lines;
-    last_emitted_line = current_line;
-    if (emitted_lines >= capped_line_limit) {
-      if (caller_capped_below_default && emitted_lines >= requested_limit) {
-        stop_scanning = true;
-      } else {
-        check_more_after_line_cap = true;
-      }
-    }
+  if (acquired.InitialIdentity().size > max_read_bytes) {
+    return FailOutcome(
+        request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                 "file '" + args.path +
+                                     "' exceeds the readable size limit"));
   }
 
-  void ProcessChunk(std::string_view chunk) {
-    std::size_t pos = 0;
-    while (pos < chunk.size() && !stop_scanning) {
-      if (check_more_after_line_cap) {
-        truncated_by_cap = true;
-        stop_scanning = true;
-        return;
-      }
-      const void* nl_ptr =
-          std::memchr(chunk.data() + pos, '\n', chunk.size() - pos);
-      if (current_line < start_line) {
-        if (nl_ptr == nullptr) {
-          return;
-        }
-        pos = static_cast<std::size_t>(static_cast<const char*>(nl_ptr) -
-                                       chunk.data()) +
-              1;
-        ++current_line;
-        continue;
-      }
-      const std::size_t seg_end =
-          nl_ptr == nullptr
-              ? chunk.size()
-              : static_cast<std::size_t>(static_cast<const char*>(nl_ptr) -
-                                         chunk.data());
-      AppendLineSegment(chunk.substr(pos, seg_end - pos));
-      if (nl_ptr == nullptr) {
-        if (current_line_overflowed) {
-          FlushCompletedLine(false);
-        }
-        return;
-      }
-      pos = seg_end + 1;
-      FlushCompletedLine(true);
-      ++current_line;
+  std::string image_data;
+  image_data.reserve(static_cast<std::size_t>(acquired.InitialIdentity().size));
+  std::vector<std::byte> chunk_buf(kStreamChunkBytes);
+  std::uint64_t offset = 0;
+  for (;;) {
+    if (read_kernel::IsStopped(stop)) {
+      return FailOutcome(request, read_kernel::RenderReadError(
+                                      read_kernel::Cancelled{}, args.path));
     }
-  }
-};
-
-pike::Result<std::string> StreamSelectTextLines(OpenedRegularFile& opened,
-                                                std::string_view initial_chunk,
-                                                const ReadArgs& args,
-                                                std::size_t max_read_bytes) {
-  const std::uint64_t start_line =
-      std::max<std::uint64_t>(1, args.offset.value_or(1));
-  const std::uint64_t requested_limit =
-      args.limit.value_or(std::numeric_limits<std::uint64_t>::max());
-  TextLineStreamState st{
-      .start_line = start_line,
-      .requested_limit = requested_limit,
-      .capped_line_limit =
-          std::min<std::uint64_t>(requested_limit, kDefaultMaxLines),
-      .caller_capped_below_default =
-          args.limit.has_value() && *args.limit <= kDefaultMaxLines,
-      .last_emitted_line = start_line,
-  };
-
-  std::uint64_t total_bytes_read = initial_chunk.size();
-  bool seen_nul =
-      std::memchr(initial_chunk.data(), '\0', initial_chunk.size()) != nullptr;
-  const bool over_initial =
-      opened.stat_size > max_read_bytes || total_bytes_read > max_read_bytes;
-  if (seen_nul && over_initial) {
-    return pike::Fail(
-        pike::ErrorCode::kToolExecutionFailed,
-        "file '" + args.path + "' exceeds the readable size limit");
-  }
-
-  st.ProcessChunk(initial_chunk);
-
-  std::vector<char> buf(kStreamChunkBytes);
-  while (!st.stop_scanning) {
-    PIKE_ASSIGN_OR_RETURN(
-        const ssize_t n,
-        ReadChunkRetryIntr(opened.fd.Get(), buf.data(), buf.size(), args.path));
-    if (n == 0) {
+    const auto n = acquired.ReadAt(offset, chunk_buf);
+    if (!n.has_value()) {
+      return FailOutcome(request,
+                         read_kernel::RenderReadError(n.error(), args.path));
+    }
+    if (*n == 0U) {
       break;
     }
-    const std::string_view chunk{buf.data(), static_cast<std::size_t>(n)};
-    total_bytes_read += chunk.size();
-    if (!seen_nul) {
-      seen_nul = std::memchr(chunk.data(), '\0', chunk.size()) != nullptr;
+    if (image_data.size() + *n > max_read_bytes) {
+      return FailOutcome(
+          request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                   "file '" + args.path +
+                                       "' exceeds the readable size limit"));
     }
-    if (seen_nul && (opened.stat_size > max_read_bytes ||
-                     total_bytes_read > max_read_bytes)) {
-      return pike::Fail(
-          pike::ErrorCode::kToolExecutionFailed,
-          "file '" + args.path + "' exceeds the readable size limit");
-    }
-    st.ProcessChunk(chunk);
+    image_data.append(reinterpret_cast<const char*>(chunk_buf.data()), *n);
+    offset += *n;
   }
-
-  if (!st.stop_scanning && st.current_line >= st.start_line &&
-      (!st.current_line_buf.empty() || st.current_line_overflowed)) {
-    st.FlushCompletedLine(false);
-  }
-
-  if (st.truncated_by_cap) {
-    if (!st.selected.empty() && st.selected.back() != '\n') {
-      st.selected.push_back('\n');
-    }
-    st.selected += "[Truncated at line " +
-                   std::to_string(st.last_emitted_line) +
-                   "; pass offset=" + std::to_string(st.last_emitted_line + 1) +
-                   " to read more]";
-  }
-  return std::move(st.selected);
+  return FormatImageReadOutcome(request, image_data, *mime);
 }
 
 std::pair<std::string, std::string> SplitDirAndFilename(
@@ -612,61 +478,58 @@ pike::Result<std::optional<FileIdentity>> InspectFileTarget(
 
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
-                        std::optional<FileIdentity> authorized_identity) {
-  auto opened = OpenRegularFile(resolved, args.path, authorized_identity);
-  if (!opened.has_value()) {
-    return FailOutcome(request, std::move(opened.error()));
+                        pike::CancelToken cancel_token) {
+  const read_kernel::StopCheck stop = [cancel_token]() noexcept {
+    return cancel_token.IsCancelled();
+  };
+  if (read_kernel::IsStopped(stop)) {
+    return FailOutcome(request, read_kernel::RenderReadError(
+                                    read_kernel::Cancelled{}, args.path));
   }
 
-  std::vector<char> first_buf(kStreamChunkBytes);
-  auto first_n = ReadChunkRetryIntr(opened->fd.Get(), first_buf.data(),
-                                    first_buf.size(), args.path);
-  if (!first_n.has_value()) {
-    return FailOutcome(request, std::move(first_n.error()));
-  }
-  const std::string_view initial_chunk{first_buf.data(),
-                                       static_cast<std::size_t>(*first_n)};
-
-  const auto header_bytes = std::span<const std::uint8_t>{
-      reinterpret_cast<const std::uint8_t*>(initial_chunk.data()),
-      initial_chunk.size()};
-  if (const auto mime = pike::DetectSupportedImageMimeType(header_bytes);
-      mime.has_value()) {
-    if (opened->stat_size > max_read_bytes ||
-        initial_chunk.size() > max_read_bytes) {
-      return FailOutcome(
-          request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                   "file '" + args.path +
-                                       "' exceeds the readable size limit"));
-    }
-    std::string image_data{initial_chunk};
-    for (;;) {
-      auto next_n = ReadChunkRetryIntr(opened->fd.Get(), first_buf.data(),
-                                       first_buf.size(), args.path);
-      if (!next_n.has_value()) {
-        return FailOutcome(request, std::move(next_n.error()));
-      }
-      if (*next_n == 0) {
-        break;
-      }
-      const auto count = static_cast<std::size_t>(*next_n);
-      if (image_data.size() + count > max_read_bytes) {
-        return FailOutcome(
-            request, pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                     "file '" + args.path +
-                                         "' exceeds the readable size limit"));
-      }
-      image_data.append(first_buf.data(), count);
-    }
-    return FormatImageReadOutcome(request, image_data, *mime);
+  auto acquired = read_kernel::AcquireFile(
+      resolved, read_kernel::PathPolicy::Unrestricted());
+  if (!acquired.has_value()) {
+    return FailOutcome(
+        request, read_kernel::RenderReadError(acquired.error(), args.path));
   }
 
-  auto selected =
-      StreamSelectTextLines(*opened, initial_chunk, args, max_read_bytes);
-  if (!selected.has_value()) {
-    return FailOutcome(request, std::move(selected.error()));
+  if (auto legacy_image =
+          TryReadLegacyImage(request, args, *acquired, max_read_bytes, stop);
+      legacy_image.has_value()) {
+    return std::move(*legacy_image);
   }
-  return FormatTextReadOutcome(request, std::move(*selected));
+
+  const std::uint64_t raw_line_offset = args.line_offset.value_or(1U);
+  if (raw_line_offset >
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+    return FailOutcome(
+        request,
+        pike::MakeError(pike::ErrorCode::kToolValidationFailed,
+                        "read: line_offset exceeds maximum supported range"));
+  }
+
+  const read_kernel::ReadRequest kernel_req{
+      .display_path = args.path,
+      .line_offset = static_cast<std::int64_t>(raw_line_offset),
+      .column_offset = 1U,
+      .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
+      .max_chars = read_kernel::kDefaultMaxChars,
+      .raw = args.raw,
+  };
+  auto projected = read_kernel::ReadFromByteSource(
+      *acquired, acquired->CanonicalPath(), kernel_req,
+      read_kernel::ReadCapabilities{}, stop);
+  if (!projected.has_value()) {
+    return FailOutcome(
+        request, read_kernel::RenderReadError(projected.error(), args.path));
+  }
+
+  ToolOutcome outcome =
+      OkOutcome(request, read_kernel::RenderModelView(*projected, kernel_req));
+  outcome.structured_json =
+      read_kernel::RenderStructuredJson(*projected, kernel_req);
+  return outcome;
 }
 
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,

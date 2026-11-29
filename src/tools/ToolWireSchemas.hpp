@@ -40,8 +40,9 @@ struct ToolSpec {
 
 struct ReadArgs {
   std::string path{};
-  std::optional<std::uint64_t> offset{};
+  std::optional<std::uint64_t> line_offset{};
   std::optional<std::uint64_t> limit{};
+  bool raw{false};
 };
 
 struct WriteArgs {

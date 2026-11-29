@@ -164,7 +164,7 @@ TEST_CASE(
   CHECK(e_plain.find("row-15") != std::string::npos);
   CHECK(e_plain.find("Ctrl+O to expand") == std::string::npos);
 
-  // Offset-only range formats as :offset.
+  // Offset-only range formats as :offset (historical persisted sessions).
   const ToolCardInput offset_only{
       .tool_name = "read",
       .arguments_json = R"({"file_path":"README.md","offset":25})",
@@ -173,6 +173,27 @@ TEST_CASE(
   };
   CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(offset_only, 80, theme)))
             .find("read README.md:25") != std::string::npos);
+
+  // New line_offset contract formats both range and offset-only headers.
+  const ToolCardInput line_offset_range{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"src/main.cpp","line_offset":10,"limit":5})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(StripAnsi(
+            JoinLines(RenderToolExecutionCard(line_offset_range, 80, theme)))
+            .find("read src/main.cpp:10-14") != std::string::npos);
+
+  const ToolCardInput line_offset_only{
+      .tool_name = "read",
+      .arguments_json = R"({"path":"src/main.cpp","line_offset":42})",
+      .content = "line",
+      .state = ToolCardState::kSuccess,
+  };
+  CHECK(
+      StripAnsi(JoinLines(RenderToolExecutionCard(line_offset_only, 80, theme)))
+          .find("read src/main.cpp:42") != std::string::npos);
 
   // Error card renders error text in kError foreground.
   const ToolCardInput err_input{
