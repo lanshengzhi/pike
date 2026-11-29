@@ -115,10 +115,11 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceImpl(
               return std::unexpected(std::move(projected.error()));
             }
 
-            bool mutated = false;
-            if (const auto post_stat = source.Stat(); post_stat.has_value()) {
-              mutated = (*post_stat != initial_identity);
+            auto post_stat = source.Stat();
+            if (!post_stat.has_value()) {
+              return std::unexpected(std::move(post_stat.error()));
             }
+            const bool mutated = (*post_stat != initial_identity);
 
             return ReadOutcome{
                 .canonical_path = std::move(canonical_path),

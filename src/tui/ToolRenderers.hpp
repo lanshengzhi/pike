@@ -62,12 +62,12 @@ struct ToolCardOptions {
   int output_pad{1};
 };
 
-// Formats the compact `:line[:col][-end|..end]` range suffix shared by `read`
-// tool cards and the session tree overlay.
-[[nodiscard]] std::string FormatReadRangeSuffix(
-    const std::optional<std::int64_t>& offset,
-    const std::optional<std::int64_t>& column_offset,
-    const std::optional<std::int64_t>& limit);
+// Formats the compact `:line[:col][-end|..end]` range suffix for `read`
+// arguments JSON (used by both `read` tool cards and the session tree overlay),
+// isolating read-only historical JSONL `offset` display compatibility in one
+// place.
+[[nodiscard]] std::string FormatReadRangeFromArgsJson(
+    std::string_view arguments_json);
 
 // Renders a Pi-aligned, full-width themed tool card for built-in and
 // MCP/generic tools, including word-level intra-line diff highlighting for

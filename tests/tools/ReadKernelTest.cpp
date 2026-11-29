@@ -45,9 +45,18 @@ class MemoryByteSource {
     mutated_identity_ = mutated_id;
   }
 
+  void FailStatAfterReads(std::size_t read_threshold, int err_no) {
+    fail_stat_after_reads_ = read_threshold;
+    fail_stat_errno_ = err_no;
+  }
+
   std::size_t ReadCallCount() const noexcept { return read_calls_; }
 
   std::expected<FileIdentity, ReadError> Stat() {
+    if (fail_stat_after_reads_.has_value() &&
+        read_calls_ >= *fail_stat_after_reads_) {
+      return std::unexpected(IoError{.err_no = fail_stat_errno_});
+    }
     if (mutate_after_reads_.has_value() &&
         read_calls_ >= *mutate_after_reads_) {
       return mutated_identity_;
@@ -73,10 +82,26 @@ class MemoryByteSource {
   FileIdentity identity_{};
   std::optional<std::size_t> mutate_after_reads_{};
   FileIdentity mutated_identity_{};
+  std::optional<std::size_t> fail_stat_after_reads_{};
+  int fail_stat_errno_{0};
   std::size_t read_calls_{0};
 };
 
 static_assert(ByteSource<MemoryByteSource>);
+
+std::string MustRenderModelView(const ReadOutcome& outcome,
+                                const ReadRequest& req) {
+  auto rendered = RenderModelView(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
+
+std::string MustRenderStructuredJson(const ReadOutcome& outcome,
+                                     const ReadRequest& req) {
+  auto rendered = RenderStructuredJson(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
 
 }  // namespace
 
@@ -109,14 +134,14 @@ TEST_CASE(
   CHECK(std::holds_alternative<EndOfFile>(text->stop));
   CHECK(text->page_hash != 0U);
 
-  const std::string model_view = RenderModelView(*result, req);
+  const std::string model_view = MustRenderModelView(*result, req);
   CHECK(model_view ==
         "1\xE2\x86\x92"
         "alpha\n2\xE2\x86\x92"
         "beta\n");
   CHECK(model_view.find("<read_meta>") == std::string::npos);
 
-  const std::string structured = RenderStructuredJson(*result, req);
+  const std::string structured = MustRenderStructuredJson(*result, req);
   glz::generic parsed{};
   REQUIRE(!glz::read_json(parsed, structured));
   REQUIRE(parsed.is_object());
@@ -154,7 +179,7 @@ TEST_CASE(
     CHECK(text.line_endings == LineEndings::kCrLf);
     CHECK(text.total_lines == 2U);
 
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv ==
           "1\xE2\x86\x92"
           "first\n2\xE2\x86\x92"
@@ -166,7 +191,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "win.txt", .raw = true};
     const auto res = ReadFromByteSource(source, "/work/win.txt", req);
     REQUIRE(res.has_value());
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.starts_with(payload));
     CHECK(mv.find("\xE2\x86\x92") == std::string::npos);
     CHECK(mv.find("<read_meta>bom=true line_endings=crlf</read_meta>") !=
@@ -178,7 +203,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "clean.txt", .raw = true};
     const auto res = ReadFromByteSource(clean, "/work/clean.txt", req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) == "one\ntwo");
+    CHECK(MustRenderModelView(*res, req) == "one\ntwo");
   }
 }
 
@@ -192,10 +217,10 @@ TEST_CASE("ReadKernel: empty file and OffsetOutOfRange semantics") {
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(std::holds_alternative<EmptyFile>(text.stop));
     CHECK(text.total_lines == 0U);
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "<read_meta>status=empty_file total_lines=0</read_meta>");
 
-    const std::string structured = RenderStructuredJson(*res, req);
+    const std::string structured = MustRenderStructuredJson(*res, req);
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, structured));
     CHECK(parsed["page_stop"].get_string() == "empty_file");
@@ -235,7 +260,8 @@ TEST_CASE(
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(std::holds_alternative<EndOfFile>(text.stop));
-    CHECK(RenderModelView(*res, req).find("<read_meta>") == std::string::npos);
+    CHECK(MustRenderModelView(*res, req).find("<read_meta>") ==
+          std::string::npos);
   }
 
   SUBCASE("LineLimitReached emits replayable next_read and exact total_lines") {
@@ -250,7 +276,7 @@ TEST_CASE(
     CHECK(stop->next == ReadCursor{.line_offset = 4, .column_offset = 1});
     CHECK(text.total_lines == 4U);
 
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(
         mv.starts_with("2\xE2\x86\x92"
                        "b\n3\xE2\x86\x92"
@@ -260,7 +286,7 @@ TEST_CASE(
         mv.find(R"(next_read={"path":"four.txt","line_offset":4,"limit":2})") !=
         std::string::npos);
 
-    const std::string structured = RenderStructuredJson(*res, req);
+    const std::string structured = MustRenderStructuredJson(*res, req);
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, structured));
     CHECK(parsed["page_stop"].get_string() == "line_limit_reached");
@@ -319,17 +345,31 @@ TEST_CASE(
   REQUIRE(res.has_value());
   CHECK(res->mutated_during_read == true);
 
-  const std::string mv = RenderModelView(*res, req);
+  const std::string mv = MustRenderModelView(*res, req);
   CHECK(mv.find("1\xE2\x86\x92"
                 "line1\n2\xE2\x86\x92"
                 "line2\n") == 0U);
   CHECK(mv.find("<read_meta>mutated_during_read=true</read_meta>") !=
         std::string::npos);
 
-  const std::string structured = RenderStructuredJson(*res, req);
+  const auto structured = RenderStructuredJson(*res, req);
+  REQUIRE(structured.has_value());
   glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, structured));
+  REQUIRE(!glz::read_json(parsed, *structured));
   CHECK(parsed["mutated_during_read"].get_boolean() == true);
+
+  SUBCASE("failed post-read Stat propagates IoError instead of silent false") {
+    MemoryByteSource failing_src{
+        "line1\nline2\n",
+        FileIdentity{.dev = 9, .ino = 100, .size = 12, .mtime_ns = 100}};
+    failing_src.FailStatAfterReads(1U, EIO);
+    const auto fail_res =
+        ReadFromByteSource(failing_src, "/work/live.log", req);
+    REQUIRE(!fail_res.has_value());
+    const auto* io_err = std::get_if<IoError>(&fail_res.error());
+    REQUIRE(io_err != nullptr);
+    CHECK(io_err->err_no == EIO);
+  }
 }
 
 TEST_CASE("ReadKernel: StopCheck cancels at 64 KiB chunk boundaries") {
@@ -348,6 +388,9 @@ TEST_CASE("ReadKernel: StopCheck cancels at 64 KiB chunk boundaries") {
     REQUIRE(!res.has_value());
     CHECK(std::holds_alternative<Cancelled>(res.error()));
     CHECK(src.ReadCallCount() == 0U);
+    const pike::Error rendered = RenderReadError(res.error(), req.display_path);
+    CHECK(rendered.code == pike::ErrorCode::kCancelled);
+    CHECK(rendered.message == "Operation aborted");
   }
 
   SUBCASE("mid-stream StopCheck interrupts after the first 64 KiB peek") {
@@ -477,7 +520,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "link.txt"};
     const auto res = ReadFromPath(link, PathPolicy::Unrestricted(), req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "followed\n");
     CHECK(res->canonical_path.ends_with("/real.txt"));

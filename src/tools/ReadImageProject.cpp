@@ -1,6 +1,7 @@
 #include "ReadImageProject.hpp"
 
 #include "ReadBinaryUtils.hpp"
+#include "ReadHash.hpp"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +153,7 @@ std::expected<ImageDims, MalformedImage> ValidatePng(
 
   ImageDims dims{};
   bool saw_ihdr = false;
+  bool saw_idat = false;
   std::size_t offset = 8U;
   while (offset < bytes.size()) {
     if (bytes.size() - offset < 12U) {
@@ -176,10 +178,16 @@ std::expected<ImageDims, MalformedImage> ValidatePng(
             .mime = ImageMime::kPng, .reason = "invalid PNG IHDR dimensions"});
       }
       saw_ihdr = true;
+    } else if (StartsWithAscii(bytes, offset + 4U, "IDAT")) {
+      saw_idat = true;
     } else if (StartsWithAscii(bytes, offset + 4U, "IEND")) {
       if (chunk_len != 0U) {
         return std::unexpected(MalformedImage{
             .mime = ImageMime::kPng, .reason = "non-empty PNG IEND chunk"});
+      }
+      if (!saw_idat) {
+        return std::unexpected(MalformedImage{
+            .mime = ImageMime::kPng, .reason = "missing PNG IDAT image data"});
       }
       return dims;
     }
@@ -225,6 +233,7 @@ std::expected<ImageDims, MalformedImage> ValidateJpeg(
 
   ImageDims dims{};
   bool saw_sof = false;
+  bool saw_sos = false;
   std::size_t pos = 2U;
   while (pos < bytes.size()) {
     if (ByteAt(bytes, pos) != 0xFFU) {
@@ -242,6 +251,10 @@ std::expected<ImageDims, MalformedImage> ValidateJpeg(
       if (!saw_sof) {
         return std::unexpected(MalformedImage{
             .mime = ImageMime::kJpeg, .reason = "missing JPEG SOF header"});
+      }
+      if (!saw_sos) {
+        return std::unexpected(MalformedImage{
+            .mime = ImageMime::kJpeg, .reason = "missing JPEG SOS scan data"});
       }
       return dims;
     }
@@ -278,10 +291,13 @@ std::expected<ImageDims, MalformedImage> ValidateJpeg(
       }
     }
     pos += seg_len;
-    if (marker == 0xDAU && !SkipJpegEntropyScan(bytes, pos)) {
-      return std::unexpected(
-          MalformedImage{.mime = ImageMime::kJpeg,
-                         .reason = "missing JPEG EOI (FF D9) trailer"});
+    if (marker == 0xDAU) {
+      saw_sos = true;
+      if (!SkipJpegEntropyScan(bytes, pos)) {
+        return std::unexpected(
+            MalformedImage{.mime = ImageMime::kJpeg,
+                           .reason = "missing JPEG EOI (FF D9) trailer"});
+      }
     }
   }
   return std::unexpected(MalformedImage{
@@ -398,6 +414,7 @@ std::expected<ImageDims, MalformedImage> ValidateWebp(
   }
 
   std::optional<ImageDims> dims{};
+  bool saw_bitstream = false;
   std::size_t pos = 12U;
   while (pos < bytes.size()) {
     if (bytes.size() - pos < 8U) {
@@ -418,12 +435,25 @@ std::expected<ImageDims, MalformedImage> ValidateWebp(
             MalformedImage{.mime = ImageMime::kWebp,
                            .reason = "invalid or unsupported WebP header"});
       }
+      if (StartsWithAscii(bytes, pos, "VP8 ") ||
+          StartsWithAscii(bytes, pos, "VP8L")) {
+        saw_bitstream = true;
+      }
+    } else if (StartsWithAscii(bytes, pos, "VP8 ") ||
+               StartsWithAscii(bytes, pos, "VP8L") ||
+               StartsWithAscii(bytes, pos, "ANMF")) {
+      saw_bitstream = true;
     }
     pos += 8U + static_cast<std::size_t>(padded_size);
   }
   if (!dims.has_value() || dims->width == 0U || dims->height == 0U) {
     return std::unexpected(MalformedImage{
         .mime = ImageMime::kWebp, .reason = "missing WebP image chunk"});
+  }
+  if (!saw_bitstream) {
+    return std::unexpected(MalformedImage{
+        .mime = ImageMime::kWebp,
+        .reason = "WebP VP8X container missing image bitstream chunk"});
   }
   return *dims;
 }
@@ -760,6 +790,10 @@ std::expected<ProjectedImageResult, ReadError> ProjectImage(
         .resize_hint = BuildResizeHint(display_path, projection.mime),
     });
   }
+
+  PageHasher hasher;
+  hasher.Update(projection.bytes);
+  projection.page_hash = hasher.Finalize();
 
   return ProjectedImageResult{
       .identity = attempt_identity,

@@ -1871,14 +1871,15 @@ TEST_CASE(
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
   const pike::tools::ToolBatchContext vision_ctx{.supports_image_input = true};
 
-  // Minimal structurally valid 4x2 PNG (signature + IHDR with CRC + IEND).
+  // Minimal structurally valid 4x2 PNG (signature + IHDR + IDAT + IEND).
   const std::string png_bytes{
       "\x89PNG\r\n\x1a\n"
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   WriteFile(JoinPath(workspace.Path(), "sample.png"), png_bytes);
 
   // Truncated PNG (missing IEND trailer).
@@ -1906,31 +1907,36 @@ TEST_CASE(
   bmp_bytes[28] = 24;  // bpp
   WriteFile(JoinPath(workspace.Path(), "icon.bmp"), bmp_bytes);
 
-  // Minimal valid JPEG (SOI + SOF0 6x4 + EOI).
+  // Minimal valid JPEG (SOI + SOF0 6x4 + SOS + scan byte + EOI).
   const std::string jpeg_bytes{
-      "\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x04\x00\x06\x01\x01\x11\x00\xFF\xD9",
-      17};
+      "\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x04\x00\x06\x01\x01\x11\x00"
+      "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\xFF\xD9",
+      28};
   WriteFile(JoinPath(workspace.Path(), "photo.jpg"), jpeg_bytes);
 
-  // Minimal valid WebP (VP8X 8x5, RIFF size = 22 -> total 30 bytes).
-  std::string webp_bytes(30, '\0');
+  // Minimal valid WebP (VP8X 8x5 + VP8L bitstream chunk, RIFF size = 36).
+  std::string webp_bytes(44, '\0');
   webp_bytes.replace(0, 4, "RIFF");
-  webp_bytes[4] = 22;
+  webp_bytes[4] = 36;
   webp_bytes.replace(8, 4, "WEBP");
   webp_bytes.replace(12, 4, "VP8X");
   webp_bytes[16] = 10;
   webp_bytes[24] = 7;  // width - 1 = 7 -> 8
   webp_bytes[27] = 4;  // height - 1 = 4 -> 5
+  webp_bytes.replace(30, 4, "VP8L");
+  webp_bytes[34] = 5;
+  webp_bytes[38] = 0x2F;
   WriteFile(JoinPath(workspace.Path(), "banner.webp"), webp_bytes);
 
-  // Oversized-dimension PNG (8001x2, structurally valid IHDR + IEND).
+  // Oversized-dimension PNG (8001x2, structurally valid IHDR + IDAT + IEND).
   const std::string wide_png{
       "\x89PNG\r\n\x1a\n"
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
 
   // Default ToolBatchContext has supports_image_input == false (fail-closed).
@@ -1965,6 +1971,7 @@ TEST_CASE(
         png_bytes.size());
   CHECK(parsed["file_identity"]["size"].as<std::uint64_t>() ==
         png_bytes.size());
+  CHECK(parsed["page_hash"].get_string().size() == 16U);
   CHECK(png.structured_json->find("\"data\"") == std::string::npos);
   CHECK(png.structured_json->find(png_img->data) == std::string::npos);
 
@@ -2064,24 +2071,24 @@ TEST_CASE(
         "\x00\x00\x00\x0dIHDR"
         "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
         "\x00\x00\x00\x00"
+        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
         "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        45};
+        58};
     const std::string resized_png{
         "\x89PNG\r\n\x1a\n"
         "\x00\x00\x00\x0dIHDR"
         "\x00\x00\x00\x20\x00\x00\x00\x10\x08\x02\x00\x00\x00"
         "\x00\x00\x00\x00"
+        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
         "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        45};
+        58};
     WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
 
     bool processor_invoked = false;
-    const pike::tools::ToolBatchContext ctx{
-        .supports_image_input = true,
-        .read_image_processor = [&processor_invoked, &resized_png](
-                                    pike::tools::ReadImagePayload input,
-                                    std::uint64_t max_bytes,
-                                    std::uint32_t max_dim)
+    auto proc = std::make_shared<const pike::tools::ReadImageProcessor>(
+        [&processor_invoked, &resized_png](pike::tools::ReadImagePayload input,
+                                           std::uint64_t max_bytes,
+                                           std::uint32_t max_dim)
             -> pike::Result<pike::tools::ReadImagePayload> {
           processor_invoked = true;
           CHECK(input.mime_type == "image/png");
@@ -2097,8 +2104,14 @@ TEST_CASE(
               .height = 16U,
               .bytes = std::move(out_bytes),
           };
-        },
+        });
+    const pike::tools::ToolBatchContext ctx{
+        .supports_image_input = true,
+        .read_image_processor = proc,
     };
+    const pike::tools::ToolBatchContext ctx_copy = ctx;
+    CHECK(ctx == ctx_copy);
+    CHECK(ctx != pike::tools::ToolBatchContext{.supports_image_input = true});
 
     const ToolOutcome out =
         RunOne(loop, pipeline, "r_proc", "read", R"({"path":"wide.png"})", ctx);
@@ -2115,6 +2128,39 @@ TEST_CASE(
     REQUIRE(!glz::read_json(parsed, *out.structured_json));
     CHECK(parsed["image_meta"]["width"].as<std::uint32_t>() == 32U);
     CHECK(parsed["image_meta"]["height"].as<std::uint32_t>() == 16U);
+    CHECK(parsed["page_hash"].get_string().size() == 16U);
+  }
+
+  SUBCASE(
+      "mid-read cancellation through read_image_processor returns Operation "
+      "aborted per ADR-0003") {
+    const std::string ok_png{
+        "\x89PNG\r\n\x1a\n"
+        "\x00\x00\x00\x0dIHDR"
+        "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00"
+        "\x00\x00\x00\x00"
+        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+        58};
+    WriteFile(JoinPath(workspace.Path(), "cancel_mid.png"), ok_png);
+
+    const pike::tools::ToolBatchContext cancel_ctx{
+        .supports_image_input = true,
+        .read_image_processor =
+            std::make_shared<const pike::tools::ReadImageProcessor>(
+                [](pike::tools::ReadImagePayload, std::uint64_t, std::uint32_t)
+                    -> pike::Result<pike::tools::ReadImagePayload> {
+                  return pike::Fail(pike::ErrorCode::kCancelled,
+                                    "Operation aborted");
+                }),
+    };
+    const ToolOutcome cancelled =
+        RunOne(loop, pipeline, "r_cancel_mid", "read",
+               R"({"path":"cancel_mid.png"})", cancel_ctx);
+    CHECK_FALSE(cancelled.success);
+    CHECK(cancelled.error.code == pike::ErrorCode::kCancelled);
+    CHECK(cancelled.error.message == "Operation aborted");
+    CHECK(cancelled.content.empty());
   }
 }
 

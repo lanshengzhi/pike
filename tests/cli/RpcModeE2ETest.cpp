@@ -850,8 +850,9 @@ TEST_CASE(
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   const std::string png_path = workspace.Path() + "/dot.png";
   {
     std::ofstream ofs(png_path, std::ios::binary | std::ios::trunc);
@@ -993,7 +994,9 @@ TEST_CASE(
     CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
     CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
     CHECK(det["image_meta"]["height"].as<std::uint64_t>() == 2U);
-    CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() == 45U);
+    CHECK(det["image_meta"]["byte_size"].as<std::uint64_t>() ==
+          png_bytes.size());
+    CHECK(det["page_hash"].get_string().size() == 16U);
   };
 
   bool saw_txt_exec_end = false;

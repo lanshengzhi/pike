@@ -758,30 +758,18 @@ pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: path must be a non-empty string");
   }
-  if (wire.line_offset.has_value() && *wire.line_offset == 0) {
+  const read_kernel::ReadRequest normalized{
+      .display_path = *wire.path,
+      .line_offset = wire.line_offset.value_or(1),
+      .column_offset = wire.column_offset.value_or(1U),
+      .limit = wire.limit.value_or(read_kernel::kDefaultLineLimit),
+      .max_chars = wire.max_chars.value_or(read_kernel::kDefaultMaxChars),
+      .raw = wire.raw.value_or(false),
+  };
+  if (auto invalid = read_kernel::ValidateReadRequest(normalized);
+      invalid.has_value()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: line_offset must be non-zero");
-  }
-  if (wire.column_offset.has_value() && *wire.column_offset == 0U) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: column_offset must be >= 1");
-  }
-  if (wire.limit.has_value() && *wire.limit == 0U) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: limit must be >= 1");
-  }
-  if (wire.max_chars.has_value() &&
-      (*wire.max_chars == 0U ||
-       *wire.max_chars > read_kernel::kMaxCharsCeiling)) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: max_chars must be between 1 and 200000");
-  }
-  const std::int64_t effective_line = wire.line_offset.value_or(1);
-  const std::uint64_t effective_col = wire.column_offset.value_or(1U);
-  if (effective_line < 0 && effective_col > 1U) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        "read: negative line_offset cannot be combined with column_offset > 1");
+                      "read: " + invalid->detail);
   }
   return ReadArgs{.path = std::move(*wire.path),
                   .line_offset = wire.line_offset,

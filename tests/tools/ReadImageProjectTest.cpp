@@ -52,7 +52,8 @@ void AppendU32BE(std::string& out, std::uint32_t value) {
 }
 
 std::string MakeMinimalPng(std::uint32_t width, std::uint32_t height,
-                           std::size_t idat_payload_bytes = 0U) {
+                           std::size_t idat_payload_bytes = 1U,
+                           bool include_idat = true) {
   std::string out;
   out.reserve(57U + idat_payload_bytes);
   out.append("\x89PNG\r\n\x1a\n", 8U);
@@ -62,7 +63,7 @@ std::string MakeMinimalPng(std::uint32_t width, std::uint32_t height,
   AppendU32BE(out, height);
   out.append("\x08\x02\x00\x00\x00", 5U);
   AppendU32BE(out, 0U);  // IHDR CRC placeholder.
-  if (idat_payload_bytes > 0U) {
+  if (include_idat) {
     AppendU32BE(out, static_cast<std::uint32_t>(idat_payload_bytes));
     out.append("IDAT", 4U);
     out.append(idat_payload_bytes, '\x00');
@@ -72,7 +73,8 @@ std::string MakeMinimalPng(std::uint32_t width, std::uint32_t height,
   return out;
 }
 
-std::string MakeMinimalJpeg(std::uint16_t width, std::uint16_t height) {
+std::string MakeMinimalJpeg(std::uint16_t width, std::uint16_t height,
+                            bool include_sos = true) {
   std::string out;
   out.append("\xFF\xD8", 2U);          // SOI
   out.append("\xFF\xC0", 2U);          // SOF0
@@ -81,7 +83,13 @@ std::string MakeMinimalJpeg(std::uint16_t width, std::uint16_t height) {
   AppendU16BE(out, height);            // height
   AppendU16BE(out, width);             // width
   out.append("\x01\x01\x11\x00", 4U);  // 1 component
-  out.append("\xFF\xD9", 2U);          // EOI
+  if (include_sos) {
+    out.append("\xFF\xDA", 2U);  // SOS
+    AppendU16BE(out, 8U);        // SOS header length
+    out.append("\x01\x01\x00\x00\x3F\x00", 6U);
+    out.push_back('\x00');  // entropy-coded scan byte
+  }
+  out.append("\xFF\xD9", 2U);  // EOI
   return out;
 }
 
@@ -95,16 +103,26 @@ std::string MakeMinimalGif(std::uint16_t width, std::uint16_t height) {
   return out;
 }
 
-std::string MakeMinimalWebpVp8x(std::uint32_t width, std::uint32_t height) {
+std::string MakeMinimalWebpVp8x(std::uint32_t width, std::uint32_t height,
+                                bool include_bitstream = true) {
   std::string out;
   out.append("RIFF", 4U);
-  AppendU32LE(out, 22U);  // total size (30) - 8
+  AppendU32LE(out, include_bitstream ? 36U : 22U);
   out.append("WEBP", 4U);
   out.append("VP8X", 4U);
   AppendU32LE(out, 10U);
   out.append("\x00\x00\x00\x00", 4U);
   AppendU24LE(out, width - 1U);
   AppendU24LE(out, height - 1U);
+  if (include_bitstream) {
+    out.append("VP8L", 4U);
+    AppendU32LE(out, 5U);
+    out.push_back('\x2F');
+    const std::uint32_t bits =
+        ((width - 1U) & 0x3FFFU) | (((height - 1U) & 0x3FFFU) << 14U);
+    AppendU32LE(out, bits);
+    out.push_back('\x00');  // RIFF odd-size pad byte
+  }
   return out;
 }
 
@@ -293,11 +311,14 @@ TEST_CASE(
     CHECK(img->height == 240U);
     CHECK(img->bytes.size() == png.size());
 
-    const std::string mv = RenderModelView(*res, req);
-    CHECK(mv.find("image/png") != std::string::npos);
-    CHECK(mv.find("320x240") != std::string::npos);
+    const auto mv_res = RenderModelView(*res, req);
+    REQUIRE(mv_res.has_value());
+    CHECK(mv_res->find("image/png") != std::string::npos);
+    CHECK(mv_res->find("320x240") != std::string::npos);
 
-    const std::string structured = RenderStructuredJson(*res, req);
+    const auto structured_res = RenderStructuredJson(*res, req);
+    REQUIRE(structured_res.has_value());
+    const std::string& structured = *structured_res;
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, structured));
     REQUIRE(parsed.is_object());
@@ -305,6 +326,8 @@ TEST_CASE(
     CHECK(parsed["file_kind"].get_string() == "regular");
     CHECK(parsed["file_identity"]["dev"].as<std::uint64_t>() == 11U);
     CHECK(parsed["file_identity"]["ino"].as<std::uint64_t>() == 202U);
+    CHECK(parsed["page_hash"].get_string().size() == 16U);
+    CHECK(img->page_hash != 0U);
     CHECK(parsed["image_meta"]["mime_type"].get_string() == "image/png");
     CHECK(parsed["image_meta"]["width"].as<std::uint32_t>() == 320U);
     CHECK(parsed["image_meta"]["height"].as<std::uint32_t>() == 240U);
@@ -465,6 +488,44 @@ TEST_CASE(
     const auto* err = std::get_if<MalformedImage>(&res.error());
     REQUIRE(err != nullptr);
     CHECK(err->mime == ImageMime::kGif);
+  }
+
+  SUBCASE("PNG missing IDAT image data") {
+    const std::string png =
+        MakeMinimalPng(10U, 10U, 0U, /*include_idat=*/false);
+    ScriptedImageSource src{png, FileIdentity{.dev = 1, .ino = 109}};
+    const auto res =
+        ReadFromByteSource(src, "/work/noidat.png",
+                           ReadRequest{.display_path = "noidat.png"}, vision);
+    REQUIRE(!res.has_value());
+    const auto* err = std::get_if<MalformedImage>(&res.error());
+    REQUIRE(err != nullptr);
+    CHECK(err->mime == ImageMime::kPng);
+  }
+
+  SUBCASE("JPEG missing SOS scan data") {
+    const std::string jpg = MakeMinimalJpeg(16U, 12U, /*include_sos=*/false);
+    ScriptedImageSource src{jpg, FileIdentity{.dev = 1, .ino = 110}};
+    const auto res =
+        ReadFromByteSource(src, "/work/nosos.jpg",
+                           ReadRequest{.display_path = "nosos.jpg"}, vision);
+    REQUIRE(!res.has_value());
+    const auto* err = std::get_if<MalformedImage>(&res.error());
+    REQUIRE(err != nullptr);
+    CHECK(err->mime == ImageMime::kJpeg);
+  }
+
+  SUBCASE("WebP VP8X without image bitstream chunk") {
+    const std::string webp =
+        MakeMinimalWebpVp8x(20U, 10U, /*include_bitstream=*/false);
+    ScriptedImageSource src{webp, FileIdentity{.dev = 1, .ino = 111}};
+    const auto res = ReadFromByteSource(
+        src, "/work/vp8x_only.webp",
+        ReadRequest{.display_path = "vp8x_only.webp"}, vision);
+    REQUIRE(!res.has_value());
+    const auto* err = std::get_if<MalformedImage>(&res.error());
+    REQUIRE(err != nullptr);
+    CHECK(err->mime == ImageMime::kWebp);
   }
 
   SUBCASE("WebP with mismatched RIFF container length") {

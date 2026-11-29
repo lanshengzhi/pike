@@ -266,6 +266,93 @@ ReadError MapConfinedOpenErrno(int root_fd, const std::string& rel_path,
   return IoError{.err_no = saved_errno};
 }
 
+std::string JoinRelativePaths(std::string_view head, std::string_view tail) {
+  if (head.empty() || head == ".") {
+    return tail.empty() ? std::string{"."} : std::string{tail};
+  }
+  if (tail.empty() || tail == ".") {
+    return std::string{head};
+  }
+  return std::string{head} + "/" + std::string{tail};
+}
+
+std::optional<std::string> RewriteFirstInRootSymlink(
+    int root_fd, const std::string& canonical_root, std::string_view root_dir,
+    std::string_view rel_path, int& out_errno) {
+  std::string prefix;
+  std::string parent;
+  std::size_t pos = 0U;
+  while (pos < rel_path.size()) {
+    while (pos < rel_path.size() && rel_path[pos] == '/') {
+      ++pos;
+    }
+    if (pos >= rel_path.size()) {
+      break;
+    }
+    const std::size_t slash = rel_path.find('/', pos);
+    const std::string_view seg = (slash == std::string_view::npos)
+                                     ? rel_path.substr(pos)
+                                     : rel_path.substr(pos, slash - pos);
+    pos = (slash == std::string_view::npos) ? rel_path.size() : (slash + 1U);
+    if (seg == ".") {
+      continue;
+    }
+    parent = prefix;
+    prefix =
+        prefix.empty() ? std::string{seg} : (prefix + "/" + std::string{seg});
+
+    constexpr std::uint64_t kNoFollowFlags =
+        static_cast<std::uint64_t>(O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    auto comp_fd = OpenAt2Beneath(root_fd, prefix, kNoFollowFlags);
+    if (!comp_fd.has_value()) {
+      out_errno = comp_fd.error();
+      return std::nullopt;
+    }
+    struct stat st{};
+    if (::fstat(comp_fd->Get(), &st) != 0) {
+      out_errno = errno;
+      return std::nullopt;
+    }
+    if (!S_ISLNK(st.st_mode)) {
+      continue;
+    }
+
+    std::array<char, PATH_MAX> target_buf{};
+    const ssize_t n =
+        ::readlinkat(comp_fd->Get(), "", target_buf.data(), target_buf.size());
+    if (n < 0) {
+      out_errno = errno;
+      return std::nullopt;
+    }
+    if (static_cast<std::size_t>(n) >= target_buf.size()) {
+      out_errno = ENAMETOOLONG;
+      return std::nullopt;
+    }
+    const std::string_view target{target_buf.data(),
+                                  static_cast<std::size_t>(n)};
+    const std::string_view remaining =
+        (pos < rel_path.size()) ? rel_path.substr(pos) : std::string_view{};
+
+    if (target.starts_with('/')) {
+      std::optional<std::string> stripped =
+          StripRootPrefix(target, canonical_root);
+      if (!stripped.has_value() && root_dir.starts_with('/')) {
+        stripped = StripRootPrefix(target, root_dir);
+      }
+      if (!stripped.has_value()) {
+        out_errno = EXDEV;
+        return std::nullopt;
+      }
+      return JoinRelativePaths(*stripped, remaining);
+    }
+
+    const std::string resolved_rel = JoinRelativePaths(parent, target);
+    return JoinRelativePaths(resolved_rel, remaining);
+  }
+  out_errno = EXDEV;
+  return std::nullopt;
+}
+
 std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
     std::string_view resolved_path, std::string_view root_dir) {
   auto root_fd = OpenRootDirectory(root_dir);
@@ -294,14 +381,34 @@ std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
 
   constexpr std::uint64_t kOpenFlags =
       static_cast<std::uint64_t>(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-  auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
-  if (!opened.has_value()) {
-    return std::unexpected(
-        MapConfinedOpenErrno(root_fd->Get(), rel_path, opened.error()));
+  constexpr int kMaxSymlinkHops = 40;
+  for (int hop = 0; hop <= kMaxSymlinkHops; ++hop) {
+    auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
+    if (opened.has_value()) {
+      return FinalizeOpenedFd(std::move(*opened),
+                              JoinFallbackPath(canonical_root, rel_path));
+    }
+    if (opened.error() != EXDEV) {
+      return std::unexpected(
+          MapConfinedOpenErrno(root_fd->Get(), rel_path, opened.error()));
+    }
+    if (hop == kMaxSymlinkHops) {
+      return std::unexpected(IoError{.err_no = ELOOP});
+    }
+    // Linux RESOLVE_BENEATH rejects even in-root absolute symlinks with EXDEV.
+    // Walk components strictly within root_fd via O_PATH|O_NOFOLLOW to rewrite
+    // absolute symlinks whose target remains inside the root without probing
+    // outside root_fd.
+    int rewrite_errno = EXDEV;
+    auto rewritten = RewriteFirstInRootSymlink(
+        root_fd->Get(), canonical_root, root_dir, rel_path, rewrite_errno);
+    if (!rewritten.has_value()) {
+      return std::unexpected(
+          MapConfinedOpenErrno(root_fd->Get(), rel_path, rewrite_errno));
+    }
+    rel_path = std::move(*rewritten);
   }
-
-  return FinalizeOpenedFd(std::move(*opened),
-                          JoinFallbackPath(canonical_root, rel_path));
+  return std::unexpected(IoError{.err_no = ELOOP});
 }
 
 }  // namespace

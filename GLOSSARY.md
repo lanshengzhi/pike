@@ -158,6 +158,10 @@ _Avoid_: byte cap, hard truncation limit
 The 1-based `(line_offset, column_offset)` coordinate pair identifying where a text Read Projection starts or resumes after a Page Stop.
 _Avoid_: file offset, seek pointer
 
+**Page Stop**:
+The closed terminal outcome of a single text Read Projection (`EndOfFile`, `EmptyFile`, `LineLimitReached`, `BudgetExhausted`, or `LineTruncated`) carrying any continuation Read Cursor, kept distinct from assistant-turn `stop_reason`.
+_Avoid_: stop_reason, truncation flag
+
 **File Identity**:
 The stat-derived `{dev, ino, size, mtime_ns}` fingerprint attached to a Read Projection to detect concurrent external edits without extra disk I/O.
 _Avoid_: file handle, content hash, inode cache

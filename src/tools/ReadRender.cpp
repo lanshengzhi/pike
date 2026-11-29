@@ -63,6 +63,7 @@ struct ImageStructuredWire {
   std::string canonical_path{};
   std::string file_kind{};
   FileIdentity file_identity{};
+  std::string page_hash{};
   bool mutated_during_read{false};
   ImageMetaWire image_meta{};
 };
@@ -142,15 +143,19 @@ bool ShouldEmitReadMeta(const ReadOutcome& outcome, const TextProjection& proj,
   return false;
 }
 
-std::string FormatNextReadJson(const render_wire::NextReadWire& next_read) {
+pike::Result<std::string> FormatNextReadJson(
+    const render_wire::NextReadWire& next_read) {
   std::string out;
-  (void)glz::write_json(next_read, out);
+  if (const auto ec = glz::write_json(next_read, out); ec) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "read: failed to serialize next_read JSON");
+  }
   return out;
 }
 
-std::string FormatReadMetaEnvelope(const ReadOutcome& outcome,
-                                   const TextProjection& proj,
-                                   const ReadRequest& request) {
+pike::Result<std::string> FormatReadMetaEnvelope(const ReadOutcome& outcome,
+                                                 const TextProjection& proj,
+                                                 const ReadRequest& request) {
   std::string meta = "<read_meta>";
   bool first = true;
   auto append_kv = [&](std::string_view key, std::string_view value) {
@@ -227,7 +232,8 @@ std::string FormatReadMetaEnvelope(const ReadOutcome& outcome,
     append_kv("mutated_during_read", "true");
   }
   if (const auto next = BuildNextRead(proj, request); next.has_value()) {
-    append_kv("next_read", FormatNextReadJson(*next));
+    PIKE_ASSIGN_OR_RETURN(std::string next_json, FormatNextReadJson(*next));
+    append_kv("next_read", next_json);
   } else if (std::holds_alternative<LineTruncated>(proj.stop) &&
              proj.relative_tail_lines) {
     std::string note =
@@ -332,17 +338,17 @@ std::string_view PageStopName(const PageStop& stop) noexcept {
       stop);
 }
 
-std::string RenderModelView(const ReadOutcome& outcome,
-                            const ReadRequest& request) {
+pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
+                                          const ReadRequest& request) {
   return std::visit(
       pike::Overloaded{
-          [](const ImageProjection& image) -> std::string {
+          [](const ImageProjection& image) -> pike::Result<std::string> {
             return std::format(
                 "Read image file [{}]\n[Image dimensions: {}x{} ({} bytes)]",
                 ImageMimeName(image.mime), image.width, image.height,
                 image.bytes.size());
           },
-          [&](const TextProjection& text) -> std::string {
+          [&](const TextProjection& text) -> pike::Result<std::string> {
             std::string out;
             if (request.raw) {
               out = text.page.arena;
@@ -383,7 +389,10 @@ std::string RenderModelView(const ReadOutcome& outcome,
               if (!out.empty() && out.back() != '\n') {
                 out.push_back('\n');
               }
-              out += FormatReadMetaEnvelope(outcome, text, request);
+              PIKE_ASSIGN_OR_RETURN(
+                  std::string meta,
+                  FormatReadMetaEnvelope(outcome, text, request));
+              out += meta;
             }
             return out;
           },
@@ -391,11 +400,11 @@ std::string RenderModelView(const ReadOutcome& outcome,
       outcome.content);
 }
 
-std::string RenderStructuredJson(const ReadOutcome& outcome,
-                                 const ReadRequest& request) {
+pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
+                                               const ReadRequest& request) {
   return std::visit(
       pike::Overloaded{
-          [&](const TextProjection& text) -> std::string {
+          [&](const TextProjection& text) -> pike::Result<std::string> {
             render_wire::RangeReturnedWire range{
                 .start_line = text.page.lines.empty()
                                   ? 0
@@ -429,14 +438,18 @@ std::string RenderStructuredJson(const ReadOutcome& outcome,
             };
 
             std::string json;
-            (void)glz::write_json(wire, json);
+            if (const auto ec = glz::write_json(wire, json); ec) {
+              return pike::Fail(pike::ErrorCode::kInternal,
+                                "read: failed to serialize text details JSON");
+            }
             return json;
           },
-          [&](const ImageProjection& image) -> std::string {
+          [&](const ImageProjection& image) -> pike::Result<std::string> {
             render_wire::ImageStructuredWire wire{
                 .canonical_path = outcome.canonical_path,
                 .file_kind = std::string{FileKindName(outcome.file_kind)},
                 .file_identity = outcome.identity,
+                .page_hash = std::format("{:016x}", image.page_hash),
                 .mutated_during_read = outcome.mutated_during_read,
                 .image_meta =
                     render_wire::ImageMetaWire{
@@ -447,7 +460,10 @@ std::string RenderStructuredJson(const ReadOutcome& outcome,
                     },
             };
             std::string json;
-            (void)glz::write_json(wire, json);
+            if (const auto ec = glz::write_json(wire, json); ec) {
+              return pike::Fail(pike::ErrorCode::kInternal,
+                                "read: failed to serialize image details JSON");
+            }
             return json;
           },
       },
@@ -522,7 +538,7 @@ pike::Error RenderReadError(const ReadError& error,
                   "': file was modified concurrently during read");
         } else if constexpr (std::same_as<T, Cancelled>) {
           return pike::MakeError(pike::ErrorCode::kCancelled,
-                                 "tool execution cancelled");
+                                 "Operation aborted");
         } else if constexpr (std::same_as<T, IoError>) {
           return pike::MakeError(
                      pike::ErrorCode::kIoError,

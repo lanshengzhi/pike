@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,7 +42,7 @@ struct ValidatedCall {
 struct ReadExecutionOptions {
   bool supports_image_input{false};
   std::optional<std::string> confined_read_root{};
-  ReadImageProcessor image_processor{};
+  std::shared_ptr<const ReadImageProcessor> image_processor{};
 };
 
 [[nodiscard]] ToolOutcome ExecuteRead(const ToolCallRequest& request,

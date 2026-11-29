@@ -26,6 +26,13 @@ namespace {
 
 using namespace pike::tools::read_kernel;
 
+std::string MustRenderModelView(const ReadOutcome& outcome,
+                                const ReadRequest& req) {
+  auto rendered = RenderModelView(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
+
 struct ConfinementTempDir {
   std::string path{};
 
@@ -84,7 +91,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "hello.txt"};
     const auto res = ReadFromPath("hello.txt", policy, req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "hello confined\n");
     CHECK(res->canonical_path.ends_with("/hello.txt"));
@@ -97,7 +104,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "nested/../hello.txt"};
     const auto res = ReadFromPath("nested/../hello.txt", policy, req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "hello confined\n");
   }
@@ -106,7 +113,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = nested_file};
     const auto res = ReadFromPath(nested_file, policy, req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "deep value\n");
     CHECK(res->canonical_path.ends_with("/nested/deep.txt"));
@@ -116,7 +123,7 @@ TEST_CASE(
     const ReadRequest req{.display_path = "link_to_deep.txt"};
     const auto res = ReadFromPath("link_to_deep.txt", policy, req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "deep value\n");
     CHECK(res->canonical_path.ends_with("/nested/deep.txt"));
@@ -126,10 +133,34 @@ TEST_CASE(
     const ReadRequest req{.display_path = "nested/link_to_top.txt"};
     const auto res = ReadFromPath("nested/link_to_top.txt", policy, req);
     REQUIRE(res.has_value());
-    CHECK(RenderModelView(*res, req) ==
+    CHECK(MustRenderModelView(*res, req) ==
           "1\xE2\x86\x92"
           "hello confined\n");
     CHECK(res->canonical_path.ends_with("/hello.txt"));
+  }
+
+  SUBCASE("absolute symlink pointing inside root succeeds") {
+    const std::string abs_file_link = root.path + "/abs_to_deep.txt";
+    REQUIRE(::symlink(nested_file.c_str(), abs_file_link.c_str()) == 0);
+    const ReadRequest req{.display_path = "abs_to_deep.txt"};
+    const auto res = ReadFromPath("abs_to_deep.txt", policy, req);
+    REQUIRE(res.has_value());
+    CHECK(MustRenderModelView(*res, req) ==
+          "1\xE2\x86\x92"
+          "deep value\n");
+    CHECK(res->canonical_path.ends_with("/nested/deep.txt"));
+  }
+
+  SUBCASE("absolute directory symlink pointing inside root succeeds") {
+    const std::string abs_dir_link = root.path + "/abs_nested_dir";
+    REQUIRE(::symlink(subdir.c_str(), abs_dir_link.c_str()) == 0);
+    const ReadRequest req{.display_path = "abs_nested_dir/deep.txt"};
+    const auto res = ReadFromPath("abs_nested_dir/deep.txt", policy, req);
+    REQUIRE(res.has_value());
+    CHECK(MustRenderModelView(*res, req) ==
+          "1\xE2\x86\x92"
+          "deep value\n");
+    CHECK(res->canonical_path.ends_with("/nested/deep.txt"));
   }
 }
 
@@ -217,8 +248,8 @@ TEST_CASE(
     REQUIRE(::symlink("hop2_escape", (root_dir + "/hop1_escape").c_str()) == 0);
     REQUIRE(::symlink("../outside/secret.txt",
                       (root_dir + "/hop2_escape").c_str()) == 0);
-    REQUIRE(::symlink(inside_file.c_str(),
-                      (root_dir + "/abs_inside_link").c_str()) == 0);
+    REQUIRE(::symlink((root_dir + "/../outside/secret.txt").c_str(),
+                      (root_dir + "/abs_dotdot_escape").c_str()) == 0);
 
     const std::string rel_exist =
         expect_policy_violation("rel_escape_existing");
@@ -238,8 +269,7 @@ TEST_CASE(
 
     (void)expect_policy_violation("hop1_escape");
     (void)expect_policy_violation(root_dir + "/rel_escape_existing");
-    // RESOLVE_BENEATH rejects absolute symlinks even when targeting inside.
-    (void)expect_policy_violation("abs_inside_link");
+    (void)expect_policy_violation("abs_dotdot_escape");
   }
 }
 
@@ -431,7 +461,7 @@ TEST_CASE(
     const auto ext_res = ReadFromPath(outside_file, unrestricted, ext_req);
     REQUIRE(ext_res.has_value());
     if (ext_res.has_value()) {
-      CHECK(RenderModelView(*ext_res, ext_req) ==
+      CHECK(MustRenderModelView(*ext_res, ext_req) ==
             "1\xE2\x86\x92"
             "external\n");
     }
@@ -440,7 +470,7 @@ TEST_CASE(
     const auto link_res = ReadFromPath(ext_link, unrestricted, link_req);
     REQUIRE(link_res.has_value());
     if (link_res.has_value()) {
-      CHECK(RenderModelView(*link_res, link_req) ==
+      CHECK(MustRenderModelView(*link_res, link_req) ==
             "1\xE2\x86\x92"
             "external\n");
       CHECK(link_res->canonical_path.ends_with("/outside/ext.txt"));

@@ -1,6 +1,7 @@
 #include "ReadTextProject.hpp"
 
 #include "ReadDecode.hpp"
+#include "ReadHash.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -17,38 +18,6 @@
 namespace pike::tools::read_kernel {
 
 namespace {
-
-class PageHasher {
- public:
-  void Update(std::string_view bytes) noexcept {
-    for (const char ch : bytes) {
-      hash_ ^= static_cast<std::uint8_t>(ch);
-      hash_ *= kFnvPrime;
-    }
-  }
-
-  void UpdateByte(std::uint8_t value) noexcept {
-    hash_ ^= value;
-    hash_ *= kFnvPrime;
-  }
-
-  [[nodiscard]] std::uint64_t Finalize() const noexcept {
-    std::uint64_t h = hash_;
-    h ^= h >> 33U;
-    h *= kMix1;
-    h ^= h >> 33U;
-    h *= kMix2;
-    h ^= h >> 33U;
-    return h == 0U ? 1U : h;
-  }
-
- private:
-  static constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
-  static constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-  static constexpr std::uint64_t kMix1 = 0xff51afd7ed558ccdULL;
-  static constexpr std::uint64_t kMix2 = 0xc4ceb9fe1a85ec53ULL;
-  std::uint64_t hash_{kFnvOffset};
-};
 
 struct CodepointSlice {
   std::size_t byte_len{0};
@@ -665,7 +634,8 @@ struct ReverseChunkScan {
 
 void ScanChunkBackwards(std::span<const std::byte> chunk,
                         std::uint64_t chunk_start, TextEncoding encoding,
-                        std::uint64_t tail_count, ReverseChunkScan& state) {
+                        std::uint64_t tail_count, bool has_trailing_odd_byte,
+                        ReverseChunkScan& state) {
   const std::size_t unit = (encoding == TextEncoding::kUtf8) ? 1U : 2U;
   std::size_t idx = chunk.size() - (chunk.size() % unit);
   if (idx == 0U) {
@@ -674,14 +644,16 @@ void ScanChunkBackwards(std::span<const std::byte> chunk,
 
   if (state.at_eof) {
     state.at_eof = false;
-    const std::uint16_t last = ReadCodeUnit(chunk, idx - unit, encoding);
-    if (last == '\n') {
-      idx -= unit;
-      if (idx >= unit && ReadCodeUnit(chunk, idx - unit, encoding) == '\r') {
+    if (!has_trailing_odd_byte) {
+      const std::uint16_t last = ReadCodeUnit(chunk, idx - unit, encoding);
+      if (last == '\n') {
+        idx -= unit;
+        if (idx >= unit && ReadCodeUnit(chunk, idx - unit, encoding) == '\r') {
+          idx -= unit;
+        }
+      } else if (last == '\r') {
         idx -= unit;
       }
-    } else if (last == '\r') {
-      idx -= unit;
     }
   }
 
@@ -730,8 +702,8 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
     ++min_offset;
   }
 
-  std::uint64_t cursor =
-      (unit == 2U) ? (file_size - (file_size % 2U)) : file_size;
+  const bool has_trailing_odd_byte = (unit == 2U) && ((file_size % 2U) != 0U);
+  std::uint64_t cursor = has_trailing_odd_byte ? (file_size - 1U) : file_size;
   std::vector<std::byte> chunk_buf(kPeekChunkBytes);
   std::size_t last_chunk_len = 0;
   std::uint64_t chunks_read = 0;
@@ -759,14 +731,15 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
     last_chunk_len = *n;
 
     ScanChunkBackwards(std::span<const std::byte>{chunk_buf.data(), *n},
-                       chunk_start, text_class.encoding, tail_count, scan);
+                       chunk_start, text_class.encoding, tail_count,
+                       has_trailing_odd_byte, scan);
     if (scan.found) {
       ReverseTailWindow win{
           .start_offset = scan.start_offset,
           .line_count = scan.lines_found,
           .reverse_bytes_scanned = file_size - chunk_start,
       };
-      if (chunks_read == 1U) {
+      if (chunks_read == 1U && chunk_start + *n == file_size) {
         chunk_buf.resize(*n);
         win.single_chunk_cache = std::move(chunk_buf);
         win.single_chunk_offset = chunk_start;

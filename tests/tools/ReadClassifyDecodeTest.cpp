@@ -29,6 +29,20 @@ namespace {
 
 using namespace pike::tools::read_kernel;
 
+std::string MustRenderModelView(const ReadOutcome& outcome,
+                                const ReadRequest& req) {
+  auto rendered = RenderModelView(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
+
+std::string MustRenderStructuredJson(const ReadOutcome& outcome,
+                                     const ReadRequest& req) {
+  auto rendered = RenderStructuredJson(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
+
 class MemoryByteSource {
  public:
   explicit MemoryByteSource(std::string data, FileIdentity id = {})
@@ -357,7 +371,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.lossy == true);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(IsStrictlyValidUtf8(mv));
     const std::string r{kReplacement};
     CHECK(mv ==
@@ -389,7 +403,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.lossy == false);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(IsStrictlyValidUtf8(mv));
     CHECK(mv.find("\xF0\x9F\x98\x80"
                   "end\n") != std::string::npos);
@@ -418,7 +432,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.lossy == true);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(IsStrictlyValidUtf8(mv));
     CHECK(mv.find(std::string{kReplacement} + "Z\n") != std::string::npos);
     CHECK(mv.find("<read_meta>lossy=true</read_meta>") != std::string::npos);
@@ -540,7 +554,7 @@ TEST_CASE(
       CHECK(text.encoding == TextEncoding::kUtf16Le);
       CHECK(text.has_bom == false);
       CHECK(text.lossy == false);
-      CHECK(RenderModelView(*res, req) ==
+      CHECK(MustRenderModelView(*res, req) ==
             "1\xE2\x86\x92"
             "key=\xE4\xB8\x80 val\n"
             "<read_meta>encoding=utf-16le</read_meta>");
@@ -556,7 +570,7 @@ TEST_CASE(
       const auto& text = std::get<TextProjection>(res->content);
       CHECK(text.encoding == TextEncoding::kUtf16Be);
       CHECK(text.has_bom == false);
-      CHECK(RenderModelView(*res, req) ==
+      CHECK(MustRenderModelView(*res, req) ==
             "1\xE2\x86\x92"
             "hello\n2\xE2\x86\x92"
             "world\n"
@@ -599,7 +613,7 @@ TEST_CASE(
       CHECK(text.encoding ==
             (big_endian ? TextEncoding::kUtf16Be : TextEncoding::kUtf16Le));
       CHECK(text.lossy == false);
-      const std::string mv = RenderModelView(*res, req);
+      const std::string mv = MustRenderModelView(*res, req);
       CHECK(IsStrictlyValidUtf8(mv));
       CHECK(mv.find("\xF0\x9F\x98\x80!\n") != std::string::npos);
     }
@@ -619,7 +633,7 @@ TEST_CASE(
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.lossy == true);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(IsStrictlyValidUtf8(mv));
     const std::string r{kReplacement};
     CHECK(mv ==
@@ -657,7 +671,7 @@ TEST_CASE(
       CHECK(text.has_bom == true);
       CHECK(std::holds_alternative<EmptyFile>(text.stop));
       CHECK(text.total_lines == 0U);
-      const std::string mv = RenderModelView(*res, req);
+      const std::string mv = MustRenderModelView(*res, req);
       CHECK(mv.find("status=empty_file") != std::string::npos);
       CHECK(mv.find("bom=true") != std::string::npos);
 
@@ -665,7 +679,7 @@ TEST_CASE(
       const auto raw_res =
           ReadFromByteSource(src, "/work/bom_only.txt", raw_req);
       REQUIRE(raw_res.has_value());
-      CHECK(RenderModelView(*raw_res, raw_req).starts_with("\xEF\xBB\xBF"));
+      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with("\xEF\xBB\xBF"));
 
       const ReadRequest neg_req{
           .display_path = "bom_only.txt", .line_offset = -5, .raw = false};
@@ -678,7 +692,7 @@ TEST_CASE(
       CHECK(neg_text.bytes_scanned == bytes.size());
       CHECK(std::holds_alternative<EmptyFile>(neg_text.stop));
       CHECK(neg_text.total_lines == 0U);
-      const std::string neg_mv = RenderModelView(*neg_res, neg_req);
+      const std::string neg_mv = MustRenderModelView(*neg_res, neg_req);
       CHECK(neg_mv.find("status=empty_file") != std::string::npos);
       CHECK(neg_mv.find("bom=true") != std::string::npos);
     }
@@ -747,11 +761,11 @@ TEST_CASE(
       const ReadRequest req{.display_path = "clean.txt"};
       const auto res = ReadFromByteSource(src, "/work/clean.txt", req);
       REQUIRE(res.has_value());
-      CHECK(RenderModelView(*res, req).find("<read_meta>") ==
+      CHECK(MustRenderModelView(*res, req).find("<read_meta>") ==
             std::string::npos);
 
       glz::generic parsed{};
-      REQUIRE(!glz::read_json(parsed, RenderStructuredJson(*res, req)));
+      REQUIRE(!glz::read_json(parsed, MustRenderStructuredJson(*res, req)));
       CHECK(parsed["line_endings"].get_string() == expected_eol);
       CHECK(parsed["bom"].get_boolean() == false);
       CHECK(parsed["lossy"].get_boolean() == false);
@@ -769,7 +783,7 @@ TEST_CASE(
       const auto& text = std::get<TextProjection>(res->content);
       CHECK(text.line_endings == LineEndings::kCr);
       CHECK(text.total_lines == 3U);
-      CHECK(RenderModelView(*res, req) ==
+      CHECK(MustRenderModelView(*res, req) ==
             "1\xE2\x86\x92"
             "one\n2\xE2\x86\x92"
             "two\n3\xE2\x86\x92"
@@ -779,7 +793,7 @@ TEST_CASE(
       const ReadRequest raw_req{.display_path = "mac.txt", .raw = true};
       const auto raw_res = ReadFromByteSource(src, "/work/mac.txt", raw_req);
       REQUIRE(raw_res.has_value());
-      CHECK(RenderModelView(*raw_res, raw_req).starts_with(cr_only));
+      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with(cr_only));
     }
 
     const std::string mixed =
@@ -794,7 +808,7 @@ TEST_CASE(
       CHECK(text.has_bom == true);
       CHECK(text.line_endings == LineEndings::kMixed);
       CHECK(text.total_lines == 4U);
-      CHECK(RenderModelView(*res, req) ==
+      CHECK(MustRenderModelView(*res, req) ==
             "1\xE2\x86\x92"
             "a\n2\xE2\x86\x92"
             "b\n3\xE2\x86\x92"
@@ -803,14 +817,14 @@ TEST_CASE(
             "<read_meta>bom=true line_endings=mixed</read_meta>");
 
       glz::generic parsed{};
-      REQUIRE(!glz::read_json(parsed, RenderStructuredJson(*res, req)));
+      REQUIRE(!glz::read_json(parsed, MustRenderStructuredJson(*res, req)));
       CHECK(parsed["bom"].get_boolean() == true);
       CHECK(parsed["line_endings"].get_string() == "mixed");
 
       const ReadRequest raw_req{.display_path = "mixed.txt", .raw = true};
       const auto raw_res = ReadFromByteSource(src, "/work/mixed.txt", raw_req);
       REQUIRE(raw_res.has_value());
-      CHECK(RenderModelView(*raw_res, raw_req).starts_with(mixed));
+      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with(mixed));
     }
   }
 
@@ -834,7 +848,7 @@ TEST_CASE(
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.line_endings == LineEndings::kCrLf);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.find("<read_meta>line_endings=crlf</read_meta>") !=
           std::string::npos);
   }
@@ -984,9 +998,9 @@ TEST_CASE(
         continue;
       }
       ++succeeded_reads;
-      const std::string mv = RenderModelView(*res, req);
+      const std::string mv = MustRenderModelView(*res, req);
       REQUIRE(IsStrictlyValidUtf8(mv));
-      const std::string structured = RenderStructuredJson(*res, req);
+      const std::string structured = MustRenderStructuredJson(*res, req);
       REQUIRE(IsStrictlyValidUtf8(structured));
       glz::generic parsed{};
       REQUIRE(!glz::read_json(parsed, structured));
@@ -1006,9 +1020,9 @@ TEST_CASE(
     const auto res = ReadFromByteSource(src, "/work/fuzz_large.bin", req);
     REQUIRE(res.has_value());
     ++succeeded_reads;
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     REQUIRE(IsStrictlyValidUtf8(mv));
-    const std::string structured = RenderStructuredJson(*res, req);
+    const std::string structured = MustRenderStructuredJson(*res, req);
     REQUIRE(IsStrictlyValidUtf8(structured));
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, structured));

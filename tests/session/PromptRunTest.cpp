@@ -816,8 +816,9 @@ TEST_CASE(
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   WriteFile(workspace.Path(), "pic.png", png_bytes);
 
   auto run_and_check_gated = [&](std::string model_id,
@@ -878,8 +879,9 @@ TEST_CASE(
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   WriteFile(workspace.Path(), "pic.png", png_bytes);
 
   pike::tools::ToolPipeline pipeline{loop,
@@ -1195,8 +1197,9 @@ TEST_CASE(
       "\x00\x00\x00\x0dIHDR"
       "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
       "\x00\x00\x00\x00"
+      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
       "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      45};
+      58};
   WriteFile(workspace.Path(), "pixel.png", png_bytes);
   const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
       reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
@@ -1320,7 +1323,8 @@ TEST_CASE(
         CHECK(meta["mime_type"].get_string() == "image/png");
         CHECK(meta["width"].as<std::uint64_t>() == 2U);
         CHECK(meta["height"].as<std::uint64_t>() == 2U);
-        CHECK(meta["byte_size"].as<std::uint64_t>() == 45U);
+        CHECK(meta["byte_size"].as<std::uint64_t>() == png_bytes.size());
+        CHECK(img_det["page_hash"].get_string().size() == 16U);
 
         // 3. Bash: structured_json wired cleanly without regression.
         const ToolExecutionRecord& sh = tools.at("sh_1");

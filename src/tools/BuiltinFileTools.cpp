@@ -415,7 +415,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   read_kernel::ReadCapabilities capabilities{
       .image_input = options.supports_image_input,
   };
-  if (options.image_processor) {
+  if (options.image_processor && static_cast<bool>(*options.image_processor)) {
     capabilities.image_processor = [processor = options.image_processor](
                                        read_kernel::ImageProjection input,
                                        std::uint64_t max_bytes,
@@ -428,7 +428,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
           .height = input.height,
           .bytes = std::move(input.bytes),
       };
-      auto processed = processor(std::move(payload), max_bytes, max_dim);
+      auto processed = (*processor)(std::move(payload), max_bytes, max_dim);
       if (!processed.has_value()) {
         const pike::Error& err = processed.error();
         if (err.code == pike::ErrorCode::kCancelled) {
@@ -473,8 +473,17 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
         request, read_kernel::RenderReadError(projected.error(), args.path));
   }
 
-  std::string model_view = read_kernel::RenderModelView(*projected, kernel_req);
-  ToolOutcome outcome = OkOutcome(request, model_view);
+  auto model_view = read_kernel::RenderModelView(*projected, kernel_req);
+  if (!model_view.has_value()) {
+    return FailOutcome(request, std::move(model_view.error()));
+  }
+  auto structured_json =
+      read_kernel::RenderStructuredJson(*projected, kernel_req);
+  if (!structured_json.has_value()) {
+    return FailOutcome(request, std::move(structured_json.error()));
+  }
+
+  ToolOutcome outcome = OkOutcome(request, *model_view);
   if (const auto* image =
           std::get_if<read_kernel::ImageProjection>(&projected->content)) {
     const auto raw_bytes = std::span<const std::uint8_t>{
@@ -482,14 +491,13 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
         image->bytes.size()};
     const std::string b64 = pike::Base64Encode(raw_bytes);
     outcome.content_blocks.push_back(
-        pike::ai::TextBlock{.text = std::move(model_view)});
+        pike::ai::TextBlock{.text = std::move(*model_view)});
     outcome.content_blocks.push_back(pike::ai::ImageBlock{
         .data = b64,
         .mime_type = std::string{read_kernel::ImageMimeName(image->mime)},
     });
   }
-  outcome.structured_json =
-      read_kernel::RenderStructuredJson(*projected, kernel_req);
+  outcome.structured_json = std::move(*structured_json);
   return outcome;
 }
 

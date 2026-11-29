@@ -70,7 +70,9 @@ struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
   std::optional<std::string> confined_read_root{};
-  ReadImageProcessor read_image_processor{};
+  std::shared_ptr<const ReadImageProcessor> read_image_processor{};
+
+  bool operator==(const ToolBatchContext&) const = default;
 };
 
 struct ToolSelectionOptions {

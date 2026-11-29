@@ -1003,12 +1003,67 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
 
 // ---- Per-tool renderers ----------------------------------------------------
 
+// Read-only display compatibility for historical JSONL transcripts persisted
+// before the `offset -> line_offset` rename (ADR-0009; not a tool input alias).
+std::optional<std::int64_t> ExtractReadLineOffsetWithHistoryFallback(
+    const JsonObject& args) {
+  if (const auto line_offset = GetIntArg(args, "line_offset");
+      line_offset.has_value()) {
+    return line_offset;
+  }
+  return GetIntArg(args, "offset");
+}
+
+std::string FormatReadRangeSuffix(
+    const std::optional<std::int64_t>& offset,
+    const std::optional<std::int64_t>& column_offset,
+    const std::optional<std::int64_t>& limit) {
+  const bool has_col = column_offset.has_value() && *column_offset > 1;
+  if (!offset.has_value() && !limit.has_value() && !has_col) {
+    return {};
+  }
+  if ((column_offset.has_value() && *column_offset < 1) ||
+      (limit.has_value() && *limit < 1)) {
+    return {};
+  }
+  const std::int64_t start = offset.value_or(1);
+  if (start == 0) {
+    return {};
+  }
+  if (start < 0) {
+    if (!limit.has_value() || *limit == 1) {
+      return ":" + std::to_string(start);
+    }
+    const std::uint64_t mag =
+        std::uint64_t{0} - static_cast<std::uint64_t>(start);
+    const auto lim = static_cast<std::uint64_t>(*limit);
+    const std::int64_t end =
+        (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
+    if (end == start) {
+      return ":" + std::to_string(start);
+    }
+    return ":" + std::to_string(start) + ".." + std::to_string(end);
+  }
+  std::string out = ":" + std::to_string(start);
+  if (has_col) {
+    out += ":" + std::to_string(*column_offset);
+  }
+  if (!limit.has_value()) {
+    return out;
+  }
+  if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
+    return out;
+  }
+  const std::int64_t end = start + (*limit - 1);
+  if (has_col && end == start) {
+    return out;
+  }
+  return out + "-" + std::to_string(end);
+}
+
 std::string FormatReadLineRange(const JsonObject& args) {
-  const std::optional<std::int64_t> line_offset =
-      GetIntArg(args, "line_offset");
-  const std::optional<std::int64_t> offset =
-      line_offset.has_value() ? line_offset : GetIntArg(args, "offset");
-  return FormatReadRangeSuffix(offset, GetIntArg(args, "column_offset"),
+  return FormatReadRangeSuffix(ExtractReadLineOffsetWithHistoryFallback(args),
+                               GetIntArg(args, "column_offset"),
                                GetIntArg(args, "limit"));
 }
 
@@ -1442,51 +1497,12 @@ ThemeToken BackgroundTokenForState(ToolCardState state) noexcept {
 
 }  // namespace
 
-std::string FormatReadRangeSuffix(
-    const std::optional<std::int64_t>& offset,
-    const std::optional<std::int64_t>& column_offset,
-    const std::optional<std::int64_t>& limit) {
-  const bool has_col = column_offset.has_value() && *column_offset > 1;
-  if (!offset.has_value() && !limit.has_value() && !has_col) {
+std::string FormatReadRangeFromArgsJson(std::string_view arguments_json) {
+  const std::optional<JsonObject> parsed = ParseJsonObject(arguments_json);
+  if (!parsed.has_value()) {
     return {};
   }
-  if ((column_offset.has_value() && *column_offset < 1) ||
-      (limit.has_value() && *limit < 1)) {
-    return {};
-  }
-  const std::int64_t start = offset.value_or(1);
-  if (start == 0) {
-    return {};
-  }
-  if (start < 0) {
-    if (!limit.has_value() || *limit == 1) {
-      return ":" + std::to_string(start);
-    }
-    const std::uint64_t mag =
-        std::uint64_t{0} - static_cast<std::uint64_t>(start);
-    const auto lim = static_cast<std::uint64_t>(*limit);
-    const std::int64_t end =
-        (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
-    if (end == start) {
-      return ":" + std::to_string(start);
-    }
-    return ":" + std::to_string(start) + ".." + std::to_string(end);
-  }
-  std::string out = ":" + std::to_string(start);
-  if (has_col) {
-    out += ":" + std::to_string(*column_offset);
-  }
-  if (!limit.has_value()) {
-    return out;
-  }
-  if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
-    return out;
-  }
-  const std::int64_t end = start + (*limit - 1);
-  if (has_col && end == start) {
-    return out;
-  }
-  return out + "-" + std::to_string(end);
+  return FormatReadLineRange(*parsed);
 }
 
 std::vector<std::string> RenderToolExecutionCard(

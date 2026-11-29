@@ -35,10 +35,6 @@ struct ToolArgsWire {
   std::optional<std::string> file_path{};
   std::optional<std::string> command{};
   std::optional<std::string> pattern{};
-  std::optional<std::int64_t> line_offset{};
-  std::optional<std::int64_t> column_offset{};
-  std::optional<std::int64_t> offset{};
-  std::optional<std::int64_t> limit{};
 };
 
 constexpr glz::opts kToolArgsReadOpts{.error_on_unknown_keys = false};
@@ -112,12 +108,7 @@ std::string FormatToolCallPreview(std::string_view tool_name,
   const std::string path = SanitizeUntrustedOneLine(
       args.path.value_or(args.file_path.value_or(std::string{})));
   if (tool_name == "read") {
-    const std::optional<std::int64_t> effective_offset =
-        args.line_offset.has_value() ? args.line_offset : args.offset;
-    return "[read: " + path +
-           FormatReadRangeSuffix(effective_offset, args.column_offset,
-                                 args.limit) +
-           "]";
+    return "[read: " + path + FormatReadRangeFromArgsJson(arguments_json) + "]";
   }
   if (tool_name == "write") {
     return "[write: " + path + "]";

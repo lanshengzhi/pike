@@ -483,17 +483,20 @@ namespace {
 class SyntheticLineByteSource {
  public:
   SyntheticLineByteSource(std::uint64_t line_count, std::size_t line_bytes,
-                          bool crlf = false, bool utf16le = false)
+                          bool crlf = false, bool utf16le = false,
+                          bool trailing_odd_byte = false)
       : line_count_(line_count),
         line_bytes_(line_bytes),
         crlf_(crlf),
-        utf16le_(utf16le) {
+        utf16le_(utf16le),
+        trailing_odd_byte_(trailing_odd_byte) {
     const std::uint64_t unit_bytes = utf16le_ ? 2U : 1U;
     const std::uint64_t bom_bytes = utf16le_ ? 2U : 0U;
     identity_ = FileIdentity{
         .dev = 77,
         .ino = 8888,
-        .size = bom_bytes + line_count_ * line_bytes_ * unit_bytes,
+        .size = bom_bytes + line_count_ * line_bytes_ * unit_bytes +
+                (trailing_odd_byte_ ? 1U : 0U),
         .mtime_ns = 1700000000,
     };
   }
@@ -542,6 +545,9 @@ class SyntheticLineByteSource {
 
  private:
   std::byte ByteAt(std::uint64_t file_pos) const noexcept {
+    if (trailing_odd_byte_ && file_pos + 1U == identity_.size) {
+      return std::byte{0x41};
+    }
     if (utf16le_) {
       if (file_pos == 0U) {
         return std::byte{0xFF};
@@ -596,6 +602,7 @@ class SyntheticLineByteSource {
   std::size_t line_bytes_{0};
   bool crlf_{false};
   bool utf16le_{false};
+  bool trailing_odd_byte_{false};
   FileIdentity identity_{};
   std::size_t read_calls_{0};
   std::uint64_t total_bytes_read_{0};
@@ -604,6 +611,20 @@ class SyntheticLineByteSource {
 };
 
 static_assert(ByteSource<SyntheticLineByteSource>);
+
+std::string MustRenderModelView(const ReadOutcome& outcome,
+                                const ReadRequest& req) {
+  auto rendered = RenderModelView(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
+
+std::string MustRenderStructuredJson(const ReadOutcome& outcome,
+                                     const ReadRequest& req) {
+  auto rendered = RenderStructuredJson(outcome, req);
+  REQUIRE(rendered.has_value());
+  return std::move(*rendered);
+}
 
 }  // namespace
 
@@ -738,7 +759,7 @@ TEST_CASE(
     CHECK(src.TotalBytesRead() == kPeekChunkBytes);
     CHECK(src.ReadCalls() == 1U);
 
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.find("bytes_scanned=65536/" + std::to_string(src.Size())) !=
           std::string::npos);
     CHECK(mv.find("total_lines=") == std::string::npos);
@@ -803,7 +824,7 @@ TEST_CASE(
     CHECK(text.page.lines[0].line_number == -5);
     CHECK(text.page.lines[4].line_number == -1);
 
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.starts_with("-5\xE2\x86\x92" + src.LineText(79'996U) + "\n"));
     CHECK(mv.find("-1\xE2\x86\x92" + src.LineText(80'000U) + "\n") !=
           std::string::npos);
@@ -880,10 +901,36 @@ TEST_CASE(
     REQUIRE(text.page.lines.size() == 3U);
     CHECK(text.page.lines[0].line_number == -3);
     CHECK(text.page.lines[2].line_number == -1);
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.starts_with("-3\xE2\x86\x92" + src.LineText(39'998U) + "\n"));
     CHECK(mv.find("-1\xE2\x86\x92" + src.LineText(40'000U) + "\n") !=
           std::string::npos);
+  }
+
+  SUBCASE(
+      "> 4 MiB BOM UTF-16LE negative tail preserves trailing odd byte as "
+      "U+FFFD with lossy=true") {
+    SyntheticLineByteSource src{40'000U, 64U, /*crlf=*/false,
+                                /*utf16le=*/true,
+                                /*trailing_odd_byte=*/true};
+    REQUIRE(src.Size() > kSmallFileLineCountThreshold);
+    REQUIRE((src.Size() % 2U) == 1U);
+    const ReadRequest req{
+        .display_path = "huge_u16_odd.txt", .line_offset = -2, .limit = 10};
+    const auto res = ReadFromByteSource(src, "/work/huge_u16_odd.txt", req);
+    REQUIRE(res.has_value());
+    const auto& text = std::get<TextProjection>(res->content);
+    CHECK(text.encoding == TextEncoding::kUtf16Le);
+    CHECK(text.has_bom == true);
+    CHECK(text.lossy == true);
+    CHECK(text.relative_tail_lines == true);
+    REQUIRE(text.page.lines.size() == 2U);
+    CHECK(text.page.lines[0].line_number == -2);
+    CHECK(text.page.lines[1].line_number == -1);
+    const auto mv = RenderModelView(*res, req);
+    REQUIRE(mv.has_value());
+    CHECK(mv->find("-1\xE2\x86\x92\xEF\xBF\xBD\n") != std::string::npos);
+    CHECK(mv->find("lossy=true") != std::string::npos);
   }
 
   SUBCASE(
@@ -905,7 +952,7 @@ TEST_CASE(
     REQUIRE(stop != nullptr);
     CHECK_FALSE(stop->next.has_value());
 
-    const std::string mv = RenderModelView(*res, req);
+    const std::string mv = MustRenderModelView(*res, req);
     CHECK(mv.find("<read_meta>") != std::string::npos);
     CHECK(mv.find("stop=line_truncated") != std::string::npos);
     CHECK(mv.find("relative_tail_lines=true") != std::string::npos);
@@ -913,7 +960,7 @@ TEST_CASE(
     CHECK(mv.find("note=") != std::string::npos);
     CHECK(mv.find("column_offset") != std::string::npos);
 
-    const std::string structured = RenderStructuredJson(*res, req);
+    const std::string structured = MustRenderStructuredJson(*res, req);
     glz::generic meta{};
     REQUIRE(!glz::read_json(meta, structured));
     CHECK(meta["page_stop"].get_string() == "line_truncated");
