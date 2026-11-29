@@ -901,18 +901,19 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
   return std::move(st.proj);
 }
 
-TextProjection MakeEmptyProjection(TextEncoding encoding) noexcept {
+TextProjection MakeEmptyProjection(TextEncoding encoding, bool has_bom = false,
+                                   std::uint64_t bytes_scanned = 0U) noexcept {
   PageHasher empty_hasher;
   return TextProjection{
       .page = {},
       .encoding = encoding,
       .line_endings = LineEndings::kNone,
-      .has_bom = false,
+      .has_bom = has_bom,
       .lossy = false,
       .relative_tail_lines = false,
       .has_more = false,
       .total_lines = std::uint64_t{0},
-      .bytes_scanned = 0U,
+      .bytes_scanned = bytes_scanned,
       .page_hash = empty_hasher.Finalize(),
       .budget_used = {},
       .stop = EmptyFile{},
@@ -1043,7 +1044,8 @@ std::expected<TextProjection, ReadError> ProjectText(
       return std::unexpected(std::move(total.error()));
     }
     if (*total == 0U) {
-      return MakeEmptyProjection(text_class.encoding);
+      return MakeEmptyProjection(text_class.encoding, text_class.has_bom,
+                                 initial_peek.size());
     }
     known_total_lines = *total;
     resolved_start_line =

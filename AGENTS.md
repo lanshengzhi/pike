@@ -13,6 +13,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 - **Provider streaming, JSONL session store, or native runtime boundaries:** Read [ADR-0007](./docs/adr/0007-native-runtime-boundaries-and-multi-session-hosting.md).
 - **Headless `--mode json` / `--mode rpc` wire contracts:** Read [RpcMode.hpp](./include/pike/cli/RpcMode.hpp) and [JsonEventStream.hpp](./src/cli/JsonEventStream.hpp) (and read the authoritative external schema before changing wire fields, enums, or event sequences).
 - **Model catalog discovery, metadata provenance, or `Provider Credential Store`:** Read [ADR-0008](./docs/adr/0008-discovered-model-catalog-and-provider-credentials.md).
+- **`read` tool, `Read Projection`, `Read Budget`, `Read Cursor`, or `File Identity`:** Read [ADR-0009](./docs/adr/0009-literal-multi-budget-read-projection-kernel-and-zero-codec-image-gate.md).
 - **Dependencies or FetchContent cache:** Read [cmake/Dependencies.cmake](./cmake/Dependencies.cmake) (immutable tag-keyed cross-worktree cache).
 - **Issues or specs:** Query GitHub with `gh`.
 

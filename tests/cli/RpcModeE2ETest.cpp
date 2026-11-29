@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1037,4 +1038,208 @@ TEST_CASE(
   }
   CHECK(saw_txt_get_msg);
   CHECK(saw_img_get_msg);
+}
+
+TEST_CASE(
+    "RPC mode E2E: truncated, UTF-16 BOM CRLF, and lossy reads emit next_read "
+    "and encoding metadata in events and get_messages") {
+  TempDir workspace;
+  TempDir script_dir;
+  TempDir session_dir;
+  REQUIRE_FALSE(workspace.Path().empty());
+  REQUIRE_FALSE(script_dir.Path().empty());
+  REQUIRE_FALSE(session_dir.Path().empty());
+
+  {
+    std::ofstream ofs(workspace.Path() + "/long_line.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << "RPCMODE-SECRET-" << std::string(60U, 'r') << "\nline2\n";
+  }
+  {
+    const std::string u16_ascii = "U16RPCMODE\r\nline2\r\nline3\r\n";
+    std::ofstream ofs(workspace.Path() + "/win_u16.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    const std::array<char, 2> bom{static_cast<char>(0xFFU),
+                                  static_cast<char>(0xFEU)};
+    ofs.write(bom.data(), 2);
+    for (const char ch : u16_ascii) {
+      const std::array<char, 2> unit{ch, '\0'};
+      ofs.write(unit.data(), 2);
+    }
+  }
+  {
+    std::string lossy =
+        "\xEF\xBB\xBF"
+        "LOSSYRPCMODE caf";
+    lossy.push_back(static_cast<char>(0xE9U));
+    lossy += "\r\nsecond\n";
+    std::ofstream ofs(workspace.Path() + "/lossy_mixed.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs.write(lossy.data(), static_cast<std::streamsize>(lossy.size()));
+  }
+
+  {
+    const std::string turn0 =
+        "data: {\"id\":\"chatcmpl-rpc-enc\",\"choices\":[{\"index\":0,"
+        "\"delta\":{\"role\":\"assistant\",\"tool_calls\":["
+        "{\"index\":0,\"id\":\"rpc_trunc\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"long_line.txt\\\","
+        "\\\"line_offset\\\":1,\\\"limit\\\":1,\\\"max_chars\\\":20}\""
+        "}},"
+        "{\"index\":1,\"id\":\"rpc_u16\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"win_u16.txt\\\",\\\"limit\\\":2}\""
+        "}},"
+        "{\"index\":2,\"id\":\"rpc_lossy\",\"type\":\"function\",\"function\":{"
+        "\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"lossy_mixed.txt\\\"}\""
+        "}}]},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-rpc-enc\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::ofstream ofs(script_dir.Path() + "/turn-0.sse",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << turn0;
+  }
+  {
+    const std::string turn1 =
+        "data: {\"id\":\"chatcmpl-rpc-enc2\",\"choices\":[{\"index\":0,"
+        "\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},"
+        "\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-rpc-enc2\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::ofstream ofs(script_dir.Path() + "/turn-1.sse",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << turn1;
+  }
+
+  InteractiveRpcProcess proc(
+      {"--mode", "rpc", "--no-session"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_SESSION_DIR=" + session_dir.Path()},
+      workspace.Path());
+
+  proc.SendLine(R"({"id":"p1","type":"prompt","message":"read all"})");
+
+  auto read_u64_until =
+      [&](const std::function<bool(const glz::generic_u64&)>& pred) {
+        std::vector<glz::generic_u64> docs;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto rem =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  deadline - std::chrono::steady_clock::now())
+                  .count();
+          if (rem <= 0) {
+            break;
+          }
+          auto line = proc.ReadNextLine(static_cast<int>(rem));
+          if (!line.has_value()) {
+            break;
+          }
+          glz::generic_u64 doc{};
+          REQUIRE(!glz::read_json(doc, *line));
+          const bool done = pred(doc);
+          docs.push_back(std::move(doc));
+          if (done) {
+            break;
+          }
+        }
+        return docs;
+      };
+
+  const auto run_docs = read_u64_until([](const glz::generic_u64& d) {
+    return d.contains("type") && d["type"].get_string() == "agent_settled";
+  });
+
+  proc.SendLine(R"({"id":"m1","type":"get_messages"})");
+  const auto msg_docs = read_u64_until([](const glz::generic_u64& d) {
+    return d.contains("type") && d["type"].get_string() == "response" &&
+           d.contains("id") && d["id"].get_string() == "m1";
+  });
+
+  const auto [exit_code, stderr_out] = proc.CloseStdinAndWait();
+  CHECK(exit_code == 0);
+  CHECK(stderr_out.empty());
+
+  auto verify_details = [](const std::string& call_id,
+                           const glz::generic_u64& det) {
+    REQUIRE(det.is_object());
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK(serialized.find("RPCMODE-SECRET-") == std::string::npos);
+    CHECK(serialized.find("U16RPCMODE") == std::string::npos);
+    CHECK(serialized.find("LOSSYRPCMODE") == std::string::npos);
+    if (call_id == "rpc_trunc") {
+      CHECK(det["page_stop"].get_string() == "line_truncated");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "none");
+      CHECK(det["bom"].get_boolean() == false);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
+      CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
+      CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
+    } else if (call_id == "rpc_u16") {
+      CHECK(det["page_stop"].get_string() == "line_limit_reached");
+      CHECK(det["encoding"].get_string() == "utf-16le");
+      CHECK(det["line_endings"].get_string() == "crlf");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
+    } else if (call_id == "rpc_lossy") {
+      CHECK(det["page_stop"].get_string() == "end_of_file");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "mixed");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == true);
+      CHECK_FALSE(det.contains("next_read"));
+    }
+  };
+
+  std::unordered_set<std::string> exec_end_ids;
+  for (const glz::generic_u64& doc : run_docs) {
+    if (doc.contains("type") &&
+        doc["type"].get_string() == "tool_execution_end") {
+      const std::string& call_id = doc["toolCallId"].get_string();
+      CHECK_FALSE(doc["isError"].get_boolean());
+      exec_end_ids.insert(call_id);
+      verify_details(call_id, doc["result"]["details"]);
+    }
+  }
+  CHECK(exec_end_ids.contains("rpc_trunc"));
+  CHECK(exec_end_ids.contains("rpc_u16"));
+  CHECK(exec_end_ids.contains("rpc_lossy"));
+
+  std::unordered_set<std::string> get_msg_ids;
+  for (const glz::generic_u64& doc : msg_docs) {
+    if (doc.contains("type") && doc["type"].get_string() == "response" &&
+        doc.contains("id") && doc["id"].get_string() == "m1") {
+      REQUIRE(doc["success"].get_boolean());
+      for (const glz::generic_u64& msg : doc["data"]["messages"].get_array()) {
+        if (msg["role"].get_string() != "toolResult") {
+          continue;
+        }
+        const std::string& call_id = msg["toolCallId"].get_string();
+        get_msg_ids.insert(call_id);
+        verify_details(call_id, msg["details"]);
+      }
+    }
+  }
+  CHECK(get_msg_ids.contains("rpc_trunc"));
+  CHECK(get_msg_ids.contains("rpc_u16"));
+  CHECK(get_msg_ids.contains("rpc_lossy"));
 }

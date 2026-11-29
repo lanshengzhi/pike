@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -864,4 +865,176 @@ TEST_CASE(
     CHECK(det["file_identity"]["mtime_ns"].as<std::int64_t>() ==
           expected_png_mtime_ns);
   }
+}
+
+TEST_CASE(
+    "JsonlSessionStore: truncated, UTF-16 BOM CRLF, and lossy non-UTF-8 read "
+    "details_json round-trip losslessly") {
+  pike::test::TempSessionDir temp;
+  const std::string store_dir = temp.path() + "/store";
+  const std::string ws_dir = temp.path() + "/ws";
+  std::error_code fs_ec;
+  REQUIRE(std::filesystem::create_directories(ws_dir, fs_ec));
+
+  {
+    std::ofstream ofs(ws_dir + "/long_line.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs << "JSONLSECRET-" << std::string(60U, 'z') << "\nline-two\n";
+  }
+  {
+    const std::string u16_ascii = "U16JSONLSECRET\r\nline2\r\nline3\r\n";
+    std::ofstream ofs(ws_dir + "/win_u16.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    const std::array<char, 2> bom{static_cast<char>(0xFFU),
+                                  static_cast<char>(0xFEU)};
+    ofs.write(bom.data(), 2);
+    for (const char ch : u16_ascii) {
+      const std::array<char, 2> unit{ch, '\0'};
+      ofs.write(unit.data(), 2);
+    }
+  }
+  {
+    std::string lossy =
+        "\xEF\xBB\xBF"
+        "LOSSYJSONL caf";
+    lossy.push_back(static_cast<char>(0xE9U));
+    lossy += "\r\nsecond\n";
+    std::ofstream ofs(ws_dir + "/lossy_mixed.txt",
+                      std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs.write(lossy.data(), static_cast<std::streamsize>(lossy.size()));
+  }
+
+  auto store = JsonlSessionStore::Open(store_dir, ws_dir);
+  REQUIRE(store.has_value());
+
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = ws_dir}};
+  pike::ai::MockScript script;
+  script.turns = {
+      pike::ai::MockTurn{
+          .events =
+              {pike::ai::ToolCall{
+                   .index = 0,
+                   .id = "tc_trunc",
+                   .name = "read",
+                   .arguments =
+                       R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"},
+               pike::ai::ToolCall{
+                   .index = 1,
+                   .id = "tc_u16",
+                   .name = "read",
+                   .arguments = R"({"path":"win_u16.txt","limit":2})"},
+               pike::ai::ToolCall{.index = 2,
+                                  .id = "tc_lossy",
+                                  .name = "read",
+                                  .arguments = R"({"path":"lossy_mixed.txt"})"},
+               pike::ai::StreamFinished{
+                   .reason = pike::ai::FinishReason::kToolCalls}}},
+      pike::ai::MockTurn{
+          .events = {pike::ai::TextDelta{.text = "done"},
+                     pike::ai::StreamFinished{
+                         .reason = pike::ai::FinishReason::kStop}}},
+  };
+  pike::ai::MockAdapter adapter{std::move(script)};
+  auto hist_res = ConversationHistory::Create(*store, "Encoding Details Audit");
+  REQUIRE(hist_res.has_value());
+  ConversationHistory history = std::move(*hist_res);
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {}};
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, coordinator, pike::session::SubmitPrompt{"read all three"})
+              .has_value());
+
+  auto check_details = [](const std::string& call_id,
+                          const glz::generic_u64& det, bool expect_pike_meta) {
+    REQUIRE(det.is_object());
+    CHECK(det.contains("_pike") == expect_pike_meta);
+    std::string serialized;
+    REQUIRE(!glz::write_json(det, serialized));
+    CHECK(serialized.find("JSONLSECRET-") == std::string::npos);
+    CHECK(serialized.find("U16JSONLSECRET") == std::string::npos);
+    CHECK(serialized.find("LOSSYJSONL") == std::string::npos);
+    if (call_id == "tc_trunc") {
+      CHECK(det["page_stop"].get_string() == "line_truncated");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "none");
+      CHECK(det["bom"].get_boolean() == false);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
+      CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
+      CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
+    } else if (call_id == "tc_u16") {
+      CHECK(det["page_stop"].get_string() == "line_limit_reached");
+      CHECK(det["encoding"].get_string() == "utf-16le");
+      CHECK(det["line_endings"].get_string() == "crlf");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == false);
+      REQUIRE(det.contains("next_read"));
+      CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
+      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
+    } else if (call_id == "tc_lossy") {
+      CHECK(det["page_stop"].get_string() == "end_of_file");
+      CHECK(det["encoding"].get_string() == "utf-8");
+      CHECK(det["line_endings"].get_string() == "mixed");
+      CHECK(det["bom"].get_boolean() == true);
+      CHECK(det["lossy"].get_boolean() == true);
+      CHECK_FALSE(det.contains("next_read"));
+    }
+  };
+
+  auto list = store->ListSessions(ws_dir);
+  REQUIRE(list.has_value());
+  REQUIRE(list->size() == 1);
+  auto raw_jsonl = pike::ReadFileToString((*list)[0].path);
+  REQUIRE(raw_jsonl.has_value());
+
+  std::unordered_set<std::string> seen_raw;
+  for (const std::string& line : SplitNonEmptyLines(*raw_jsonl)) {
+    glz::generic_u64 entry{};
+    REQUIRE(!glz::read_json(entry, line));
+    if (!entry.contains("type") || entry["type"].get_string() != "message") {
+      continue;
+    }
+    const auto& msg = entry["message"];
+    if (!msg.contains("role") || msg["role"].get_string() != "toolResult") {
+      continue;
+    }
+    const std::string call_id = msg["toolCallId"].get_string();
+    seen_raw.insert(call_id);
+    check_details(call_id, msg["details"], /*expect_pike_meta=*/true);
+  }
+  CHECK(seen_raw.contains("tc_trunc"));
+  CHECK(seen_raw.contains("tc_u16"));
+  CHECK(seen_raw.contains("tc_lossy"));
+
+  auto reloaded_store = JsonlSessionStore::Open(store_dir, ws_dir);
+  REQUIRE(reloaded_store.has_value());
+  auto reloaded_hist =
+      ConversationHistory::Load(*reloaded_store, (*list)[0].path);
+  REQUIRE(reloaded_hist.has_value());
+
+  pike::ai::MockAdapter reload_adapter{pike::ai::MockScript{}};
+  pike::session::SessionCoordinator reload_coord{
+      loop, reload_adapter, pipeline, *reloaded_hist, {}};
+
+  std::unordered_set<std::string> seen_reloaded;
+  for (const pike::session::ReadRecord& rec : reload_coord.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec.record)) {
+      seen_reloaded.insert(tool->tool_call_id);
+      glz::generic_u64 det{};
+      REQUIRE(!glz::read_json(det, tool->details_json));
+      check_details(tool->tool_call_id, det, /*expect_pike_meta=*/false);
+    }
+  }
+  CHECK(seen_reloaded.contains("tc_trunc"));
+  CHECK(seen_reloaded.contains("tc_u16"));
+  CHECK(seen_reloaded.contains("tc_lossy"));
 }
