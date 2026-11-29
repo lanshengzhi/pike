@@ -2,14 +2,17 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -63,6 +66,17 @@ std::string ResolveCanonicalPath(const std::string& path) {
   return path;
 }
 
+std::string ResolveCanonicalPathFromFd(int fd,
+                                       const std::string& fallback_path) {
+  const std::string proc_path = "/proc/self/fd/" + std::to_string(fd);
+  std::array<char, PATH_MAX> buf{};
+  const ssize_t n = ::readlink(proc_path.c_str(), buf.data(), buf.size() - 1U);
+  if (n > 0 && buf[0] == '/') {
+    return std::string{buf.data(), static_cast<std::size_t>(n)};
+  }
+  return ResolveCanonicalPath(fallback_path);
+}
+
 ReadError MapOpenErrno(const std::string& path, int saved_errno) {
   if (saved_errno == ENOENT || saved_errno == ENOTDIR) {
     return NotFound{};
@@ -97,10 +111,12 @@ std::expected<OsByteSource, ReadError> FinalizeOpenedFd(
   if (kind != FileKind::kRegular) {
     return std::unexpected(UnsupportedFileKind{.kind = kind});
   }
+  const std::string canonical =
+      ResolveCanonicalPathFromFd(fd.Get(), path_for_canonical);
   return OsByteSource{
       std::move(fd),
       IdentityFromStat(st),
-      ResolveCanonicalPath(path_for_canonical),
+      canonical,
   };
 }
 
@@ -122,11 +138,170 @@ std::expected<OsByteSource, ReadError> OpenUnrestricted(
   return FinalizeOpenedFd(pike::UniqueFd{raw_fd}, path_str);
 }
 
+std::string JoinFallbackPath(const std::string& base,
+                             const std::string& rel_path) {
+  if (rel_path == ".") {
+    return base;
+  }
+  if (base == "/") {
+    return "/" + rel_path;
+  }
+  return base + "/" + rel_path;
+}
+
+std::optional<std::string> StripRootPrefix(std::string_view abs_path,
+                                           std::string_view root_prefix) {
+  while (root_prefix.size() > 1U && root_prefix.ends_with('/')) {
+    root_prefix.remove_suffix(1U);
+  }
+  if (root_prefix.empty() || !root_prefix.starts_with('/')) {
+    return std::nullopt;
+  }
+  if (root_prefix == "/") {
+    std::string_view tail = abs_path;
+    while (tail.starts_with('/')) {
+      tail.remove_prefix(1U);
+    }
+    return tail.empty() ? std::string{"."} : std::string{tail};
+  }
+  if (abs_path == root_prefix) {
+    return std::string{"."};
+  }
+  if (!abs_path.starts_with(root_prefix) ||
+      abs_path[root_prefix.size()] != '/') {
+    return std::nullopt;
+  }
+  std::string_view tail = abs_path.substr(root_prefix.size() + 1U);
+  while (tail.starts_with('/')) {
+    tail.remove_prefix(1U);
+  }
+  return tail.empty() ? std::string{"."} : std::string{tail};
+}
+
+std::expected<pike::UniqueFd, ReadError> OpenRootDirectory(
+    std::string_view root_dir) {
+  if (root_dir.empty() || root_dir.find('\0') != std::string_view::npos) {
+    return std::unexpected(
+        InvalidArgument{.detail = "confined root_dir must be a valid path"});
+  }
+  const std::string root_str{root_dir};
+  for (;;) {
+    const int raw_fd =
+        ::open(root_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (raw_fd >= 0) {
+      return pike::UniqueFd{raw_fd};
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    const int saved = errno;
+    if (saved == ENOENT) {
+      return std::unexpected(NotFound{});
+    }
+    if (saved == ENOTDIR) {
+      return std::unexpected(
+          InvalidArgument{.detail = "confined root_dir is not a directory"});
+    }
+    if (saved == EACCES || saved == EPERM) {
+      return std::unexpected(PermissionDenied{});
+    }
+    return std::unexpected(IoError{.err_no = saved});
+  }
+}
+
+std::expected<pike::UniqueFd, int> OpenAt2Beneath(int root_fd,
+                                                  const std::string& rel_path,
+                                                  std::uint64_t flags) {
+  struct open_how how{};
+  how.flags = flags;
+  how.mode = 0U;
+  how.resolve = RESOLVE_BENEATH;
+
+  for (;;) {
+    const long raw_fd =
+        ::syscall(SYS_openat2, root_fd, rel_path.c_str(), &how, sizeof(how));
+    if (raw_fd >= 0) {
+      return pike::UniqueFd{static_cast<int>(raw_fd)};
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return std::unexpected(errno);
+  }
+}
+
+ReadError MapConfinedOpenErrno(int root_fd, const std::string& rel_path,
+                               int saved_errno) {
+  if (saved_errno == EXDEV) {
+    return PathPolicyViolation{.detail = "path escapes confined root"};
+  }
+  if (saved_errno == ENOENT || saved_errno == ENOTDIR) {
+    return NotFound{};
+  }
+  if (saved_errno == EACCES || saved_errno == EPERM) {
+    return PermissionDenied{};
+  }
+  if (saved_errno == EISDIR) {
+    return UnsupportedFileKind{.kind = FileKind::kDirectory};
+  }
+  if (saved_errno == ENXIO || saved_errno == EOPNOTSUPP) {
+    // Classify special files such as Unix domain sockets without leaving the
+    // RESOLVE_BENEATH confinement boundary or blocking.
+    auto path_fd = OpenAt2Beneath(
+        root_fd, rel_path, static_cast<std::uint64_t>(O_PATH | O_CLOEXEC));
+    if (!path_fd.has_value()) {
+      if (path_fd.error() == EXDEV) {
+        return PathPolicyViolation{.detail = "path escapes confined root"};
+      }
+      return IoError{.err_no = saved_errno};
+    }
+    struct stat st{};
+    if (::fstat(path_fd->Get(), &st) == 0) {
+      const FileKind kind = ClassifyMode(st.st_mode);
+      if (kind != FileKind::kRegular) {
+        return UnsupportedFileKind{.kind = kind};
+      }
+    }
+  }
+  return IoError{.err_no = saved_errno};
+}
+
 std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
-    std::string_view /*resolved_path*/, std::string_view /*root_dir*/) {
-  return std::unexpected(PathPolicyViolation{
-      .detail = "PathPolicy::ConfinedToRoot requires sandboxed openat2 support",
-  });
+    std::string_view resolved_path, std::string_view root_dir) {
+  auto root_fd = OpenRootDirectory(root_dir);
+  if (!root_fd.has_value()) {
+    return std::unexpected(std::move(root_fd.error()));
+  }
+  const std::string root_str{root_dir};
+  const std::string canonical_root =
+      ResolveCanonicalPathFromFd(root_fd->Get(), root_str);
+
+  std::string rel_path;
+  if (resolved_path.starts_with('/')) {
+    std::optional<std::string> stripped =
+        StripRootPrefix(resolved_path, canonical_root);
+    if (!stripped.has_value() && root_dir.starts_with('/')) {
+      stripped = StripRootPrefix(resolved_path, root_dir);
+    }
+    if (!stripped.has_value()) {
+      return std::unexpected(
+          PathPolicyViolation{.detail = "path escapes confined root"});
+    }
+    rel_path = std::move(*stripped);
+  } else {
+    rel_path = std::string{resolved_path};
+  }
+
+  constexpr std::uint64_t kOpenFlags =
+      static_cast<std::uint64_t>(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+  auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
+  if (!opened.has_value()) {
+    return std::unexpected(
+        MapConfinedOpenErrno(root_fd->Get(), rel_path, opened.error()));
+  }
+
+  return FinalizeOpenedFd(std::move(*opened),
+                          JoinFallbackPath(canonical_root, rel_path));
 }
 
 }  // namespace
@@ -177,6 +352,10 @@ std::expected<OsByteSource, ReadError> AcquireFile(
   if (resolved_path.empty()) {
     return std::unexpected(
         InvalidArgument{.detail = "path must be a non-empty string"});
+  }
+  if (resolved_path.find('\0') != std::string_view::npos) {
+    return std::unexpected(
+        InvalidArgument{.detail = "path must not contain NUL bytes"});
   }
   switch (policy.kind) {
     case PathPolicyKind::kUnrestricted:
