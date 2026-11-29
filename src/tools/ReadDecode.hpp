@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 
@@ -18,8 +19,14 @@ struct DecodeState {
   bool bom_stripped{false};
   bool started{false};
   bool lossy{false};
-  std::array<std::byte, 4> carry{};
-  std::size_t carry_len{0};
+  std::array<std::uint8_t, 4> utf8_buf{};
+  std::uint8_t utf8_len{0};
+  std::uint8_t utf8_expected{0};
+  std::uint8_t utf8_lower{0x80U};
+  std::uint8_t utf8_upper{0xBFU};
+  bool utf16_has_pending_byte{false};
+  std::uint8_t utf16_pending_byte{0};
+  std::uint16_t utf16_pending_high_surrogate{0};
 };
 
 void DecodeChunk(std::span<const std::byte> input, bool is_eof,
