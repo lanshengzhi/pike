@@ -725,13 +725,17 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
     return {};
   }
   const auto& args = std::get<detail::BashArgs>(call.args);
-  const pike::EventLoop::Milliseconds timeout =
+  const std::optional<pike::EventLoop::Milliseconds> timeout =
       detail::BashTimeout(args, impl->config);
   const auto started_at = pike::EventLoop::Now();
+  std::optional<pike::EventLoop::Deadline> deadline{};
+  if (timeout.has_value()) {
+    deadline = started_at + *timeout;
+  }
   pike::ProcDriver::SpawnConfig spawn_cfg{
       .max_output_bytes = impl->config.max_output_bytes,
       .retain_output = false,
-      .deadline = started_at + timeout,
+      .deadline = deadline,
       .working_directory = impl->config.workspace_root,
   };
   detail::ApplyBashSessionEnv(spawn_cfg, bash_env);

@@ -138,7 +138,10 @@ class ToolPipeline {
 
   struct Config {
     std::string workspace_root{};
-    std::chrono::milliseconds bash_default_timeout{30000};
+    // Effective timeout for bash calls that pass no explicit `timeout`.
+    // Zero (the default) means "run to completion": bash calls without an
+    // explicit `timeout` argument get no deadline.
+    std::chrono::milliseconds bash_default_timeout{0};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};

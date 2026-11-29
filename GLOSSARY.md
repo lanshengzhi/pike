@@ -146,6 +146,10 @@ _Avoid_: Idle, finished flag
 The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
+**Fuzzy Match**:
+The second-chance text match used when an edit's target text is not present verbatim: per-line trailing whitespace, smart quotes, dashes, special spaces, and fullwidth forms are folded before comparing, and the accepted replacement is widened to whole lines so untouched bytes keep their original trailing whitespace, line endings, and byte-order mark.
+_Avoid_: Approximate match, regex replace, best-effort patch
+
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor

@@ -55,13 +55,16 @@ struct ValidatedCall {
 void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
                          const BashSessionEnv& env);
 
-[[nodiscard]] ToolOutcome BashOutcome(const ToolCallRequest& request,
-                                      const pike::ProcDriver::Outcome& final,
-                                      const BashOutputResult& output,
-                                      pike::EventLoop::Milliseconds timeout,
-                                      double wall_time_seconds);
+[[nodiscard]] ToolOutcome BashOutcome(
+    const ToolCallRequest& request, const pike::ProcDriver::Outcome& final,
+    const BashOutputResult& output,
+    std::optional<pike::EventLoop::Milliseconds> timeout,
+    double wall_time_seconds);
 
-[[nodiscard]] pike::EventLoop::Milliseconds BashTimeout(
+// Resolves the effective timeout for a bash call. Returns `std::nullopt` when
+// neither the call nor the pipeline config asks for one, so the child process
+// runs to completion (pi behaviour: "no default timeout").
+[[nodiscard]] std::optional<pike::EventLoop::Milliseconds> BashTimeout(
     const BashArgs& args, const ToolPipeline::Config& config);
 
 }  // namespace pike::tools::detail

@@ -796,7 +796,8 @@ TEST_CASE(
         R"({"path":"code.txt","edits":[{"old_text":"missing","new_text":"x"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(outcome.error.message.find("matched 0") != std::string::npos);
+    CHECK(outcome.error.message.find("Could not find the exact text") !=
+          std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "alpha\n");
   }
 
@@ -807,7 +808,7 @@ TEST_CASE(
         R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(outcome.error.message.find("matched 2 locations") !=
+    CHECK(outcome.error.message.find("Found 2 occurrences of the text") !=
           std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "dup\ndup\n");
   }
@@ -872,7 +873,8 @@ TEST_CASE(
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("edits[1]") != std::string::npos);
-    CHECK(outcome.error.message.find("matched 0") != std::string::npos);
+    CHECK(outcome.error.message.find("Could not find edits[1]") !=
+          std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "first\nsecond\n");
   }
 

@@ -1,6 +1,7 @@
 #include "BuiltinFileTools.hpp"
 
 #include "BuiltinSearchTools.hpp"
+#include "EditMatch.hpp"
 #include "UnifiedDiff.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -700,86 +701,25 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
-  const std::string& data = snapshot->data;
 
-  struct Match {
-    std::size_t index{0};
-    std::size_t length{0};
-    std::size_t edit_index{0};
-    const EditPair* edit{nullptr};
-  };
-  std::vector<Match> matches;
-  matches.reserve(args.edits.size());
-  for (std::size_t i = 0; i < args.edits.size(); ++i) {
-    const EditPair& edit = args.edits[i];
-    std::size_t occurrences = 0;
-    std::size_t first = std::string::npos;
-    std::size_t position = 0;
-    while ((position = data.find(edit.old_text, position)) !=
-           std::string::npos) {
-      if (occurrences == 0) {
-        first = position;
-      }
-      ++occurrences;
-      position += edit.old_text.size();
-    }
-    const std::string label = "edits[" + std::to_string(i) + "].old_text";
-    if (occurrences == 0) {
-      return FailOutcome(
-          request,
-          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                          "edit: " + label + " matched 0 locations in '" +
-                              args.path + "' (must match exactly 1)"),
-          label + " must match exactly one location, matched 0");
-    }
-    if (occurrences > 1) {
-      return FailOutcome(
-          request,
-          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                          "edit: " + label + " matched " +
-                              std::to_string(occurrences) + " locations in '" +
-                              args.path + "' (must match exactly 1)"),
-          label + " must match exactly one location");
-    }
-    matches.push_back(Match{.index = first,
-                            .length = edit.old_text.size(),
-                            .edit_index = i,
-                            .edit = &edit});
+  pike::Result<EditPlan> planned =
+      BuildEditPlan(snapshot->data, args.edits, args.path);
+  if (!planned.has_value()) {
+    return FailOutcome(request, std::move(planned.error()));
   }
 
-  std::sort(
-      matches.begin(), matches.end(),
-      [](const Match& lhs, const Match& rhs) { return lhs.index < rhs.index; });
-  for (std::size_t i = 1; i < matches.size(); ++i) {
-    const Match& previous = matches[i - 1];
-    const Match& current = matches[i];
-    if (previous.index + previous.length > current.index) {
-      return FailOutcome(
-          request,
-          pike::MakeError(
-              pike::ErrorCode::kToolExecutionFailed,
-              "edit: edits[" + std::to_string(previous.edit_index) +
-                  "] and edits[" + std::to_string(current.edit_index) +
-                  "] overlap in '" + args.path +
-                  "'; merge them into one edit or target disjoint regions"));
-    }
-  }
-
-  std::string updated = data;
-  for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
-    updated.replace(it->index, it->length, it->edit->new_text);
-  }
-  if (const pike::Status st =
-          WriteWholeFile(*write_target, updated, 0644, snapshot->identity);
+  if (const pike::Status st = WriteWholeFile(*write_target, planned->updated,
+                                             0644, snapshot->identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
-  std::string summary = matches.size() == 1
+
+  std::string summary = planned->edit_count == 1
                             ? ("edited " + args.path)
                             : ("edited " + args.path + " (" +
-                               std::to_string(matches.size()) + " edits)");
-  const std::string diff =
-      MakeUnifiedDiff(data, updated, "a/" + args.path, "b/" + args.path);
+                               std::to_string(planned->edit_count) + " edits)");
+  const std::string diff = MakeUnifiedDiff(planned->old_text, planned->new_text,
+                                           "a/" + args.path, "b/" + args.path);
   if (!diff.empty()) {
     summary.push_back('\n');
     summary += diff;
@@ -813,7 +753,7 @@ void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
 ToolOutcome BashOutcome(const ToolCallRequest& request,
                         const pike::ProcDriver::Outcome& final,
                         const BashOutputResult& output,
-                        pike::EventLoop::Milliseconds timeout,
+                        std::optional<pike::EventLoop::Milliseconds> timeout,
                         double wall_time_seconds) {
   std::string content = "exit_code=" + std::to_string(final.exit_code) + "\n";
   content += output.body;
@@ -863,7 +803,10 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
           pike::MakeError(
               pike::ErrorCode::kTimeout,
               std::format("bash: command timed out after {:.3g} seconds",
-                          static_cast<double>(timeout.count()) / 1000.0)),
+                          static_cast<double>(
+                              timeout.value_or(pike::EventLoop::Milliseconds{0})
+                                  .count()) /
+                              1000.0)),
           std::move(content));
     case pike::ProcDriver::ExitReason::kCancelled: {
       if (output.drain_limit_reached) {
@@ -888,12 +831,15 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
                                               "bash: unreachable exit reason"));
 }
 
-pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
-                                          const ToolPipeline::Config& config) {
+std::optional<pike::EventLoop::Milliseconds> BashTimeout(
+    const BashArgs& args, const ToolPipeline::Config& config) {
   if (args.timeout_seconds.has_value()) {
     const auto ms =
         static_cast<std::int64_t>(std::llround(*args.timeout_seconds * 1000.0));
     return pike::EventLoop::Milliseconds{std::max<std::int64_t>(1, ms)};
+  }
+  if (config.bash_default_timeout.count() <= 0) {
+    return std::nullopt;
   }
   return config.bash_default_timeout;
 }

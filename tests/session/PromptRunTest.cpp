@@ -244,7 +244,7 @@ TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].content.find("Error[ToolExecutionFailed]") !=
         std::string::npos);
-  CHECK(second_messages[2].content.find("matched 0 locations") !=
+  CHECK(second_messages[2].content.find("Could not find the exact text") !=
         std::string::npos);
   // The failed edit left the file alone.
   CHECK(ReadFileText(workspace.Path(), "doc.txt") == "stable\n");
