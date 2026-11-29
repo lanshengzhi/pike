@@ -101,7 +101,10 @@ struct BudgetExhausted {
   ReadCursor next{};
 };
 struct LineTruncated {
-  ReadCursor next{};
+  // Absent when intra-line continuation cannot be represented as a valid
+  // ReadCursor (relative tail reads on > 4 MiB files where line_offset < 0
+  // cannot be combined with column_offset > 1).
+  std::optional<ReadCursor> next{};
 };
 
 using PageStop = std::variant<EndOfFile, EmptyFile, LineLimitReached,
@@ -234,6 +237,28 @@ struct ReadRequest {
   std::uint64_t max_chars{kDefaultMaxChars};
   bool raw{false};
 };
+
+[[nodiscard]] inline std::optional<InvalidArgument> ValidateReadRequest(
+    const ReadRequest& request) {
+  if (request.line_offset == 0) {
+    return InvalidArgument{.detail = "line_offset must be non-zero"};
+  }
+  if (request.column_offset == 0U) {
+    return InvalidArgument{.detail = "column_offset must be >= 1"};
+  }
+  if (request.limit == 0U) {
+    return InvalidArgument{.detail = "limit must be >= 1"};
+  }
+  if (request.max_chars == 0U || request.max_chars > kMaxCharsCeiling) {
+    return InvalidArgument{.detail = "max_chars must be between 1 and 200000"};
+  }
+  if (request.line_offset < 0 && request.column_offset > 1U) {
+    return InvalidArgument{
+        .detail =
+            "negative line_offset cannot be combined with column_offset > 1"};
+  }
+  return std::nullopt;
+}
 
 // Optional host-injected image processing hook (default null/passthrough).
 // Receives a structurally validated ImageProjection alongside the active

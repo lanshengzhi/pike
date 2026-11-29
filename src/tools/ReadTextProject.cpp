@@ -448,10 +448,15 @@ struct ProjectionState {
     const std::uint64_t start_col = CurrentLineStartCol();
     CommitLineSlice(std::string_view{line_buf}.substr(0U, slice.byte_len),
                     slice.codepoints, slice.token_quarters);
-    proj.stop = LineTruncated{.next = ReadCursor{
-                                  .line_offset = CurrentDisplayLine(),
-                                  .column_offset = start_col + slice.codepoints,
-                              }};
+    const std::int64_t display_line = CurrentDisplayLine();
+    std::optional<ReadCursor> next_cursor{};
+    if (display_line > 0) {
+      next_cursor = ReadCursor{
+          .line_offset = display_line,
+          .column_offset = start_col + slice.codepoints,
+      };
+    }
+    proj.stop = LineTruncated{.next = next_cursor};
   }
 
   void FlushCompletedLine(LineEndings ending) {
@@ -922,16 +927,8 @@ TextProjection MakeEmptyProjection(TextEncoding encoding, bool has_bom = false,
 
 std::optional<InvalidArgument> ValidateProjectArgs(const ReadRequest& request,
                                                    const ReadBudget& budget) {
-  if (request.line_offset == 0) {
-    return InvalidArgument{.detail = "line_offset must be non-zero"};
-  }
-  if (request.column_offset == 0U) {
-    return InvalidArgument{.detail = "column_offset must be >= 1"};
-  }
-  if (request.line_offset < 0 && request.column_offset > 1U) {
-    return InvalidArgument{
-        .detail =
-            "negative line_offset cannot be combined with column_offset > 1"};
+  if (auto invalid = ValidateReadRequest(request); invalid.has_value()) {
+    return invalid;
   }
   if (budget.max_lines == 0U || budget.max_chars == 0U) {
     return InvalidArgument{.detail = "read budget limits must be >= 1"};

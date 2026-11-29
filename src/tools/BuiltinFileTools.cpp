@@ -39,12 +39,12 @@ namespace pike::tools::detail {
 
 namespace {
 
-FileIdentity IdentityOf(const struct stat& st) noexcept {
-  return FileIdentity{.device = st.st_dev, .inode = st.st_ino};
+DeviceInode IdentityOf(const struct stat& st) noexcept {
+  return DeviceInode{.device = st.st_dev, .inode = st.st_ino};
 }
 
 bool MatchesIdentity(const struct stat& st,
-                     const FileIdentity& identity) noexcept {
+                     const DeviceInode& identity) noexcept {
   return st.st_dev == identity.device && st.st_ino == identity.inode;
 }
 
@@ -58,12 +58,12 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
 struct OpenedRegularFile {
   pike::UniqueFd fd{};
   std::uint64_t stat_size{0};
-  FileIdentity identity{};
+  DeviceInode identity{};
 };
 
 pike::Result<OpenedRegularFile> OpenRegularFile(
     const std::string& path, std::string_view display_path,
-    std::optional<FileIdentity> expected_identity = std::nullopt) {
+    std::optional<DeviceInode> expected_identity = std::nullopt) {
   struct stat st{};
   if (::stat(path.c_str(), &st) != 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
@@ -139,12 +139,12 @@ pike::Result<ssize_t> ReadChunkRetryIntr(int fd, char* buf, std::size_t len,
 
 struct FileSnapshot {
   std::string data{};
-  FileIdentity identity{};
+  DeviceInode identity{};
 };
 
 pike::Result<FileSnapshot> ReadWholeFile(
     const std::string& path, std::size_t max_bytes,
-    std::optional<FileIdentity> expected_identity = std::nullopt) {
+    std::optional<DeviceInode> expected_identity = std::nullopt) {
   PIKE_ASSIGN_OR_RETURN(OpenedRegularFile opened,
                         OpenRegularFile(path, path, expected_identity));
   std::string data;
@@ -186,10 +186,10 @@ std::pair<std::string, std::string> SplitDirAndFilename(
 
 pike::Status WriteWholeFile(const std::string& path, std::string_view content,
                             mode_t default_mode,
-                            std::optional<FileIdentity> expected_identity) {
+                            std::optional<DeviceInode> expected_identity) {
   struct stat before{};
   bool found_regular = false;
-  FileIdentity before_identity{};
+  DeviceInode before_identity{};
   mode_t effective_mode = default_mode;
 
   if (::lstat(path.c_str(), &before) == 0) {
@@ -376,12 +376,12 @@ pike::Result<std::string> ResolveSymlinkChainForWrite(const std::string& path) {
 
 }  // namespace
 
-pike::Result<std::optional<FileIdentity>> InspectFileTarget(
+pike::Result<std::optional<DeviceInode>> InspectFileTarget(
     const std::string& resolved, std::string_view display_path) {
   struct stat st{};
   if (::stat(resolved.c_str(), &st) != 0) {
     if (errno == ENOENT) {
-      return std::optional<FileIdentity>{};
+      return std::optional<DeviceInode>{};
     }
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot stat '" + std::string{display_path} +
@@ -392,11 +392,12 @@ pike::Result<std::optional<FileIdentity>> InspectFileTarget(
                       "cannot access '" + std::string{display_path} +
                           "': not a regular file");
   }
-  return std::optional<FileIdentity>{IdentityOf(st)};
+  return std::optional<DeviceInode>{IdentityOf(st)};
 }
 
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
-                        const std::string& resolved, bool supports_image_input,
+                        const std::string& resolved,
+                        const ReadExecutionOptions& options,
                         pike::CancelToken cancel_token) {
   const read_kernel::StopCheck stop = [cancel_token]() noexcept {
     return cancel_token.IsCancelled();
@@ -404,6 +405,57 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   if (read_kernel::IsStopped(stop)) {
     return FailOutcome(request, read_kernel::RenderReadError(
                                     read_kernel::Cancelled{}, args.path));
+  }
+
+  const read_kernel::PathPolicy path_policy =
+      options.confined_read_root.has_value()
+          ? read_kernel::PathPolicy::ConfinedToRoot(*options.confined_read_root)
+          : read_kernel::PathPolicy::Unrestricted();
+
+  read_kernel::ReadCapabilities capabilities{
+      .image_input = options.supports_image_input,
+  };
+  if (options.image_processor) {
+    capabilities.image_processor = [processor = options.image_processor](
+                                       read_kernel::ImageProjection input,
+                                       std::uint64_t max_bytes,
+                                       std::uint32_t max_dim)
+        -> std::expected<read_kernel::ImageProjection, read_kernel::ReadError> {
+      const read_kernel::ImageMime orig_mime = input.mime;
+      ReadImagePayload payload{
+          .mime_type = std::string{read_kernel::ImageMimeName(orig_mime)},
+          .width = input.width,
+          .height = input.height,
+          .bytes = std::move(input.bytes),
+      };
+      auto processed = processor(std::move(payload), max_bytes, max_dim);
+      if (!processed.has_value()) {
+        const pike::Error& err = processed.error();
+        if (err.code == pike::ErrorCode::kCancelled) {
+          return std::unexpected(read_kernel::Cancelled{});
+        }
+        if (err.code == pike::ErrorCode::kInvalidArgument ||
+            err.code == pike::ErrorCode::kToolValidationFailed) {
+          return std::unexpected(
+              read_kernel::InvalidArgument{.detail = err.message});
+        }
+        if (err.code == pike::ErrorCode::kIoError && err.sys_or_http_code > 0 &&
+            err.sys_or_http_code <= std::numeric_limits<int>::max()) {
+          return std::unexpected(read_kernel::IoError{
+              .err_no = static_cast<int>(err.sys_or_http_code)});
+        }
+        return std::unexpected(read_kernel::MalformedImage{
+            .mime = orig_mime,
+            .reason = err.message,
+        });
+      }
+      return read_kernel::ImageProjection{
+          .mime = orig_mime,
+          .width = processed->width,
+          .height = processed->height,
+          .bytes = std::move(processed->bytes),
+      };
+    };
   }
 
   const read_kernel::ReadRequest kernel_req{
@@ -414,9 +466,8 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       .max_chars = args.max_chars.value_or(read_kernel::kDefaultMaxChars),
       .raw = args.raw,
   };
-  auto projected = read_kernel::ReadFromPath(
-      resolved, read_kernel::PathPolicy::Unrestricted(), kernel_req,
-      read_kernel::ReadCapabilities{.image_input = supports_image_input}, stop);
+  auto projected = read_kernel::ReadFromPath(resolved, path_policy, kernel_req,
+                                             capabilities, stop);
   if (!projected.has_value()) {
     return FailOutcome(
         request, read_kernel::RenderReadError(projected.error(), args.path));
@@ -444,7 +495,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
                          const std::string& resolved,
-                         std::optional<FileIdentity> authorized_identity) {
+                         std::optional<DeviceInode> authorized_identity) {
   auto write_target = ResolveSymlinkChainForWrite(resolved);
   if (!write_target.has_value()) {
     return FailOutcome(request, std::move(write_target.error()));
@@ -464,7 +515,7 @@ ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
 
 ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
-                        std::optional<FileIdentity> authorized_identity) {
+                        std::optional<DeviceInode> authorized_identity) {
   auto write_target = ResolveSymlinkChainForWrite(resolved);
   if (!write_target.has_value()) {
     return FailOutcome(request, std::move(write_target.error()));

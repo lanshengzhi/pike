@@ -3,10 +3,12 @@
 #include "ReadClassify.hpp"
 #include "ReadImageProject.hpp"
 #include "ReadTextProject.hpp"
+#include "pike/support/Overloaded.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -41,27 +43,6 @@ std::expected<std::vector<std::byte>, ReadError> PeekInitialChunk(
   return peek;
 }
 
-std::optional<InvalidArgument> ValidateReadRequest(const ReadRequest& request) {
-  if (request.line_offset == 0) {
-    return InvalidArgument{.detail = "line_offset must be non-zero"};
-  }
-  if (request.column_offset == 0U) {
-    return InvalidArgument{.detail = "column_offset must be >= 1"};
-  }
-  if (request.limit == 0U) {
-    return InvalidArgument{.detail = "limit must be >= 1"};
-  }
-  if (request.max_chars == 0U || request.max_chars > kMaxCharsCeiling) {
-    return InvalidArgument{.detail = "max_chars must be between 1 and 200000"};
-  }
-  if (request.line_offset < 0 && request.column_offset > 1U) {
-    return InvalidArgument{
-        .detail =
-            "negative line_offset cannot be combined with column_offset > 1"};
-  }
-  return std::nullopt;
-}
-
 ReadBudget BuildBudget(const ReadRequest& request) noexcept {
   const std::uint64_t max_chars = request.max_chars;
   return ReadBudget{
@@ -72,12 +53,11 @@ ReadBudget BuildBudget(const ReadRequest& request) noexcept {
   };
 }
 
-}  // namespace
-
-std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
+std::expected<ReadOutcome, ReadError> ReadFromByteSourceImpl(
     ByteSourceView source, std::string canonical_path,
     const ReadRequest& request, const ReadCapabilities& capabilities,
-    const StopCheck& stop) {
+    const StopCheck& stop,
+    std::optional<FileIdentity> precomputed_initial_identity) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
   }
@@ -85,11 +65,16 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
     return std::unexpected(std::move(*invalid));
   }
 
-  auto initial_stat = source.Stat();
-  if (!initial_stat.has_value()) {
-    return std::unexpected(std::move(initial_stat.error()));
+  FileIdentity initial_identity{};
+  if (precomputed_initial_identity.has_value()) {
+    initial_identity = *precomputed_initial_identity;
+  } else {
+    auto initial_stat = source.Stat();
+    if (!initial_stat.has_value()) {
+      return std::unexpected(std::move(initial_stat.error()));
+    }
+    initial_identity = *initial_stat;
   }
-  const FileIdentity initial_identity = *initial_stat;
 
   auto peek = PeekInitialChunk(source, stop);
   if (!peek.has_value()) {
@@ -98,49 +83,63 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
 
   const FileClass file_class = ClassifyHeader(*peek, initial_identity.size);
 
-  if (const auto* bin = std::get_if<BinaryClass>(&file_class)) {
-    return std::unexpected(BinaryFile{
-        .size_bytes = initial_identity.size,
-        .detected_kind = bin->detected_kind,
-    });
-  }
+  return std::visit(
+      pike::Overloaded{
+          [&](const BinaryClass& bin) -> std::expected<ReadOutcome, ReadError> {
+            return std::unexpected(BinaryFile{
+                .size_bytes = initial_identity.size,
+                .detected_kind = bin.detected_kind,
+            });
+          },
+          [&](const ImageClass& img) -> std::expected<ReadOutcome, ReadError> {
+            auto projected_image =
+                ProjectImage(source, initial_identity, *peek, img.mime,
+                             request.display_path, capabilities, stop);
+            if (!projected_image.has_value()) {
+              return std::unexpected(std::move(projected_image.error()));
+            }
+            return ReadOutcome{
+                .canonical_path = std::move(canonical_path),
+                .file_kind = FileKind::kRegular,
+                .identity = projected_image->identity,
+                .mutated_during_read = false,
+                .content = std::move(projected_image->image),
+            };
+          },
+          [&](const TextClass& text_class)
+              -> std::expected<ReadOutcome, ReadError> {
+            const ReadBudget budget = BuildBudget(request);
+            auto projected = ProjectText(source, initial_identity, *peek,
+                                         text_class, request, budget, stop);
+            if (!projected.has_value()) {
+              return std::unexpected(std::move(projected.error()));
+            }
 
-  if (const auto* img = std::get_if<ImageClass>(&file_class)) {
-    auto projected_image =
-        ProjectImage(source, initial_identity, *peek, img->mime,
-                     request.display_path, capabilities, stop);
-    if (!projected_image.has_value()) {
-      return std::unexpected(std::move(projected_image.error()));
-    }
-    return ReadOutcome{
-        .canonical_path = std::move(canonical_path),
-        .file_kind = FileKind::kRegular,
-        .identity = projected_image->identity,
-        .mutated_during_read = false,
-        .content = std::move(projected_image->image),
-    };
-  }
+            bool mutated = false;
+            if (const auto post_stat = source.Stat(); post_stat.has_value()) {
+              mutated = (*post_stat != initial_identity);
+            }
 
-  const auto& text_class = std::get<TextClass>(file_class);
-  const ReadBudget budget = BuildBudget(request);
-  auto projected = ProjectText(source, initial_identity, *peek, text_class,
-                               request, budget, stop);
-  if (!projected.has_value()) {
-    return std::unexpected(std::move(projected.error()));
-  }
+            return ReadOutcome{
+                .canonical_path = std::move(canonical_path),
+                .file_kind = FileKind::kRegular,
+                .identity = initial_identity,
+                .mutated_during_read = mutated,
+                .content = std::move(*projected),
+            };
+          },
+      },
+      file_class);
+}
 
-  bool mutated = false;
-  if (const auto post_stat = source.Stat(); post_stat.has_value()) {
-    mutated = (*post_stat != initial_identity);
-  }
+}  // namespace
 
-  return ReadOutcome{
-      .canonical_path = std::move(canonical_path),
-      .file_kind = FileKind::kRegular,
-      .identity = initial_identity,
-      .mutated_during_read = mutated,
-      .content = std::move(*projected),
-  };
+std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
+    ByteSourceView source, std::string canonical_path,
+    const ReadRequest& request, const ReadCapabilities& capabilities,
+    const StopCheck& stop) {
+  return ReadFromByteSourceImpl(source, std::move(canonical_path), request,
+                                capabilities, stop, std::nullopt);
 }
 
 std::expected<ReadOutcome, ReadError> ReadFromPath(
@@ -158,7 +157,9 @@ std::expected<ReadOutcome, ReadError> ReadFromPath(
     return std::unexpected(std::move(acquired.error()));
   }
   const std::string canonical = acquired->CanonicalPath();
-  return ReadFromByteSource(*acquired, canonical, request, capabilities, stop);
+  const FileIdentity initial_identity = acquired->InitialIdentity();
+  return ReadFromByteSourceImpl(ByteSourceView{*acquired}, canonical, request,
+                                capabilities, stop, initial_identity);
 }
 
 }  // namespace pike::tools::read_kernel
