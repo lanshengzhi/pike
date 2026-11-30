@@ -3048,6 +3048,133 @@ TEST_CASE(
     CHECK_FALSE(read_escape.success);
     CHECK(read_escape.error.code == pike::ErrorCode::kPermissionDenied);
   }
+
+  SUBCASE(
+      "merged stdout/stderr preserves causal order across memory, live stream, "
+      "and spill file") {
+    TempDir artifacts;
+    std::string live_stream;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_max_output_lines = 4U,
+         .artifacts_dir = artifacts.Path(),
+         .bash_session_env = {.session_id = "sess-causal"},
+         .output_observer =
+             [&live_stream](const pike::tools::ToolOutputChunk& chunk) {
+               live_stream += chunk.text;
+             }}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "causal_spill", "bash",
+        R"({"command":"printf '1:out\\n'; printf '2:err\\n' >&2; printf '3:out\\n'; printf '4:err\\n' >&2; printf '5:out\\n'; printf '6:err\\n' >&2"})");
+    REQUIRE(outcome.success);
+    const std::string expected = "1:out\n2:err\n3:out\n4:err\n5:out\n6:err\n";
+    CHECK(live_stream == expected);
+    REQUIRE(outcome.spilled_output_path.has_value());
+    const auto spilled = pike::ReadFileToString(*outcome.spilled_output_path);
+    REQUIRE(spilled.has_value());
+    CHECK(*spilled == expected);
+  }
+
+  SUBCASE(
+      "NUL byte mid-stream after text spill halts observer and unlinks spill "
+      "file") {
+    TempDir artifacts;
+    std::string observed;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_max_output_lines = 4U,
+         .artifacts_dir = artifacts.Path(),
+         .bash_session_env = {.session_id = "sess-mid-bin"},
+         .output_observer =
+             [&observed](const pike::tools::ToolOutputChunk& chunk) {
+               observed += chunk.text;
+             }}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "mid_bin", "bash",
+        R"({"command":"python3 -c 'import sys, time; [sys.stdout.write(f\"pre-{i}\\n\") for i in range(1, 20)]; sys.stdout.flush(); time.sleep(0.05); sys.stdout.buffer.write(b\"\\x00after-nul-never-seen\\n\"); sys.stdout.buffer.flush(); sys.exit(4)'"})");
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("[binary output suppressed:") !=
+          std::string::npos);
+    CHECK(outcome.content.ends_with("Command exited with code 4"));
+    CHECK_FALSE(outcome.spilled_output_path.has_value());
+    CHECK(observed.find("after-nul-never-seen") == std::string::npos);
+    CHECK(observed.find('\0') == std::string::npos);
+
+    const std::string expected_spill =
+        JoinPath(JoinPath(artifacts.Path(), "sess-mid-bin"), "mid_bin.log");
+    std::error_code ec;
+    CHECK_FALSE(std::filesystem::exists(expected_spill, ec));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("binary":true)") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find(R"("exit_code":4)") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "single 100 KB line with no newlines slices codepoint-safely and spills "
+      "full line") {
+    TempDir artifacts;
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .artifacts_dir = artifacts.Path(),
+                           .bash_session_env = {.session_id = "sess-mega"}}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "mega_100k", "bash",
+        R"({"command":"python3 -c 'import sys; sys.stdout.write(\"MEGAHEAD-\" + \"abc日\" * 17000 + \"-MEGATAIL\")'"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content.find("MEGAHEAD-") == 0U);
+    CHECK(outcome.content.find("chars omitted from line 1") !=
+          std::string::npos);
+    CHECK(outcome.content.find("-MEGATAIL") != std::string::npos);
+    REQUIRE(outcome.spilled_output_path.has_value());
+    const auto disk = pike::ReadFileToString(*outcome.spilled_output_path);
+    REQUIRE(disk.has_value());
+    CHECK(disk->size() > 100'000U);
+    CHECK(disk->starts_with("MEGAHEAD-"));
+    CHECK(disk->ends_with("-MEGATAIL"));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("truncated":true)") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find(R"("lossy":false)") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "spill_error degrades gracefully while preserving command success and "
+      "inline bounded output") {
+    const std::string file_blocker =
+        JoinPath(workspace.Path(), "artifacts_not_a_dir");
+    WriteFile(file_blocker, "blocker");
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_max_output_lines = 8U,
+         .artifacts_dir = file_blocker,
+         .bash_session_env = {.session_id = "sess-spill-err"}}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "spill_err_call", "bash",
+        R"({"command":"i=1; while [ $i -le 30 ]; do echo \"line-$i\"; i=$((i+1)); done"})");
+    REQUIRE(outcome.success);
+    CHECK_FALSE(outcome.spilled_output_path.has_value());
+    CHECK(outcome.content.find("line-1\n") != std::string::npos);
+    CHECK(outcome.content.find("line-30\n") != std::string::npos);
+    CHECK(outcome.content.find("[Note: full output could not be saved:") !=
+          std::string::npos);
+    REQUIRE(outcome.structured_json.has_value());
+    glz::generic_u64 det{};
+    REQUIRE(!glz::read_json(det, *outcome.structured_json));
+    CHECK(det["execution_stop"].get_string() == "exited");
+    CHECK(det["exit_code"].as<std::int64_t>() == 0);
+    CHECK(det["truncated"].get_boolean() == true);
+    REQUIRE(det.contains("spill_error"));
+    CHECK(!det["spill_error"].get_string().empty());
+    CHECK_FALSE(det.contains("output"));
+  }
 }
 
 TEST_CASE(

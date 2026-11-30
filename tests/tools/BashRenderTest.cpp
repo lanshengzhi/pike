@@ -101,6 +101,39 @@ TEST_CASE(
     CHECK(det["foreground_timeout_ms"].as<std::uint64_t>() == 1'800'000U);
     CHECK(det["requested_timeout_ms"].as<std::uint64_t>() == 3'600'000U);
   }
+
+  SUBCASE("spill_error preserves success, inline body, notice, and details") {
+    const BashOutcome outcome{
+        .stop = Exited{.exit_code = 0},
+        .wall_time_ms = 25U,
+        .output =
+            BashOutputSummary{
+                .body = "head\n[... omitted ...]\ntail\n",
+                .truncated = true,
+                .total_bytes = 1200U,
+                .total_lines = 20U,
+                .spill_error =
+                    std::string{"failed to open spill file: No space left"},
+                .truncation_note =
+                    "[Output truncated: showing 2 of 20 lines (1.2K).]",
+            },
+    };
+    const ToolOutcome tool = RenderBashToolOutcome(req, outcome);
+    CHECK(tool.success == true);
+    CHECK_FALSE(tool.spilled_output_path.has_value());
+    CHECK(tool.content.find("head\n") == 0U);
+    CHECK(tool.content.find("tail\n") != std::string::npos);
+    CHECK(tool.content.find(
+              "[Note: full output could not be saved: failed to open spill "
+              "file: No space left]") != std::string::npos);
+
+    const auto det = ParseDetailsObject(tool);
+    CHECK(det["execution_stop"].get_string() == "exited");
+    CHECK(det["exit_code"].as<std::int64_t>() == 0);
+    CHECK(det["truncated"].get_boolean() == true);
+    CHECK(det["spill_error"].get_string() ==
+          "failed to open spill file: No space left");
+  }
 }
 
 TEST_CASE(

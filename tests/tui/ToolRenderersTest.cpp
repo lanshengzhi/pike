@@ -750,6 +750,22 @@ TEST_CASE(
     CHECK(plain.find("$ make test") != std::string::npos);
     CHECK(plain.find("cd /ws/proj") == std::string::npos);
     CHECK(plain.find("all passed") != std::string::npos);
+
+    // Dynamic `cd "$DIR" && make` is NOT provably no-op and stays intact.
+    const ToolCardInput dyn_input{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"cd \"$DIR\" && make"})",
+        .content = "built\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":25,"truncated":false,"binary":false,"lossy":false,"total_bytes":6,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":6,"est_tokens":2}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string dyn_plain = StripAnsi(JoinLines(RenderToolExecutionCard(
+        dyn_input, 80, theme,
+        ToolCardOptions{.expanded = false,
+                        .output_pad = 1,
+                        .workspace_root = "/ws/proj"})));
+    CHECK(dyn_plain.find("$ cd \"$DIR\" && make") != std::string::npos);
   }
 
   SUBCASE("renders non-zero exit from details_json without scraping body") {

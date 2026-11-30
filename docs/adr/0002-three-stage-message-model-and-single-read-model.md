@@ -19,3 +19,5 @@ Coupling persisted session history directly to provider wire payloads leaks prod
 ## Consequences
 
 `pike_ai` stays decoupled from session storage and product policies, any frontend can attach or reattach cleanly from a single `ReadModelBase` snapshot, and `scripts/check_architecture_rules.py` plus `cmake/ArchitectureBoundary.cmake` mechanically block UI dependencies or terminal escapes in `Headless Core`.
+
+*Refinement ([ADR-0010](./0010-stateless-auto-backgrounding-bash-kernel-and-rolling-spill.md)):* Session state separates `turn_settled()` (`Settled`, keeping interactive input unlocked) from `quiescent()` (`Quiescent`: `turn_settled() && !has_active_background_jobs()`), `ReadModel` projects active `Background Job` summaries, and `ToolOutcome` carries explicit `ToolErrorPresentation` so `PromptRun::NormalizeOutcome` preserves tool-rendered failure bodies without prepending framework error prefixes.

@@ -144,6 +144,45 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
     CHECK_FALSE(det.contains("output"));
     CHECK(det["foreground_timeout_ms"].as<std::uint64_t>() == 60'000U);
     CHECK(det["requested_timeout_ms"].as<std::uint64_t>() == 120'000U);
+
+    // Default 1800s ceiling clamps >1800s silently with [timeout clamped].
+    ToolPipeline default_pipeline{loop, {.workspace_root = workspace.Path()}};
+    const ToolOutcome default_clamped =
+        RunBash(loop, default_pipeline, "clamp_1800",
+                R"({"command":"echo ok","timeout":3600})");
+    REQUIRE(default_clamped.success == true);
+    CHECK(default_clamped.content ==
+          "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
+    REQUIRE(default_clamped.structured_json.has_value());
+    const auto default_det = ParseJson(*default_clamped.structured_json);
+    CHECK(default_det["foreground_timeout_ms"].as<std::uint64_t>() ==
+          1'800'000U);
+    CHECK(default_det["requested_timeout_ms"].as<std::uint64_t>() ==
+          3'600'000U);
+  }
+
+  SUBCASE(
+      "leading workspace cd and dynamic cd $DIR both execute verbatim in "
+      "bash -c") {
+    std::error_code ec;
+    const std::string sub = workspace.Path() + "/sub";
+    REQUIRE(std::filesystem::create_directories(sub, ec));
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    // If `cd <workspace_root>` were stripped before exec, OLDPWD would be
+    // empty; seeing non-empty OLDPWD proves raw_command ran verbatim.
+    const ToolOutcome ws_cd =
+        RunBash(loop, pipeline, "verbatim_ws_cd",
+                "{\"command\":\"cd '" + workspace.Path() +
+                    "' && printf 'OLDPWD=%s' \\\"$OLDPWD\\\"\"}");
+    REQUIRE(ws_cd.success == true);
+    CHECK(ws_cd.content == "OLDPWD=" + workspace.Path());
+
+    const ToolOutcome dyn_cd =
+        RunBash(loop, pipeline, "verbatim_dyn_cd",
+                R"({"command":"DIR=sub; cd \"$DIR\" && pwd"})");
+    REQUIRE(dyn_cd.success == true);
+    CHECK(dyn_cd.content == sub + "\n");
   }
 }
 

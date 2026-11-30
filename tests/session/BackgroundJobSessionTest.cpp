@@ -1045,3 +1045,261 @@ TEST_CASE(
     CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
   }
 }
+
+TEST_CASE(
+    "SessionCoordinator: foreground auto-detach wakes turn_settled session "
+    "with synthetic completion notification") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          // Foreground bash (no background:true) exceeding
+                          // scaled 100ms foreground yield threshold.
+                          MakeToolCall(
+                              "tc_fg_auto", "bash",
+                              R"({"command":"echo auto-started; sleep 0.3; echo auto-finished"})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Foreground command auto-detached."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Observed auto-detached completion."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  auto pipe_cfg = MakeBgPipelineConfig(ws.Path(), artifacts);
+  pipe_cfg.bash_default_timeout = std::chrono::milliseconds{100};
+  pike::tools::ToolPipeline pipeline(loop, std::move(pipe_cfg));
+  ConversationHistory history{"sess-auto-detach-wakeup"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  int run_finished_count = 0;
+  auto sub = coordinator.Subscribe(128, [&](const ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      if (std::holds_alternative<RunFinished>(p->payload)) {
+        ++run_finished_count;
+      }
+    }
+  });
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{.prompt = "run build"})
+              .has_value());
+  CHECK(run_finished_count == 1);
+  CHECK(coordinator.turn_settled());
+  CHECK(coordinator.has_active_background_jobs());
+  CHECK_FALSE(coordinator.quiescent());
+
+  REQUIRE(PumpUntil(
+      loop,
+      [&]() { return run_finished_count >= 2 && coordinator.quiescent(); },
+      std::chrono::seconds{5}));
+  CHECK(coordinator.turn_settled());
+  CHECK_FALSE(coordinator.has_active_background_jobs());
+  REQUIRE(adapter.Requests().size() == 3U);
+  const std::string& wakeup_msg = adapter.Requests()[2].messages.back().content;
+  CHECK(wakeup_msg.find("bg_1") != std::string::npos);
+  CHECK(wakeup_msg.find("auto-finished") != std::string::npos);
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: multi-session background jobs and spill roots stay "
+    "strictly isolated on shared EventLoop") {
+  TempWorkspace ws;
+  TempWorkspace artifacts_ws;
+  const std::string artifacts = artifacts_ws.Path();
+  const std::string session_dir = ws.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(session_dir, ec);
+
+  const std::string pid_a_file = ws.Path() + "/sess_a.pid";
+  const std::string pid_b_file = ws.Path() + "/sess_b.pid";
+
+  pike::EventLoop loop;
+  MockAdapter adapter_a(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_a_bg", "bash",
+                              R"({"command":"echo $$ > )" + pid_a_file +
+                                  R"(; echo sess-a-secret; sleep 10","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Session A started bg_1."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+  MockAdapter adapter_b(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_b_bg", "bash",
+                              R"({"command":"echo $$ > )" + pid_b_file +
+                                  R"(; echo sess-b-secret; sleep 0.45; echo sess-b-done","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Session B started bg_1."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              // Turn 3 on Session B: triggered ONLY on Session B when its bg_1
+              // finishes naturally.
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Session B observed bg_1 completion."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline_a(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  pike::tools::ToolPipeline pipeline_b(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+
+  auto opened_a = SessionCoordinator::Open(
+      loop, adapter_a, pipeline_a,
+      SessionCoordinator::Config{.model = "mock-a"},
+      pike::session::SessionOpenSpec::New("iso-a", session_dir));
+  auto opened_b = SessionCoordinator::Open(
+      loop, adapter_b, pipeline_b,
+      SessionCoordinator::Config{.model = "mock-b"},
+      pike::session::SessionOpenSpec::New("iso-b", session_dir));
+  REQUIRE(opened_a.has_value());
+  REQUIRE(opened_b.has_value());
+  SessionCoordinator& coord_a = **opened_a;
+  SessionCoordinator& coord_b = **opened_b;
+
+  int b_runs = 0;
+  auto sub_b = coord_b.Subscribe(128, [&](const ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      if (std::holds_alternative<RunFinished>(p->payload)) {
+        ++b_runs;
+      }
+    }
+  });
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord_a,
+                                          SubmitPrompt{.prompt = "start A"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord_b,
+                                          SubmitPrompt{.prompt = "start B"})
+              .has_value());
+
+  // Both sessions independently allocate session-scoped `bg_1` with distinct
+  // spill paths.
+  REQUIRE(coord_a.Snapshot().active_background_jobs.size() == 1U);
+  REQUIRE(coord_b.Snapshot().active_background_jobs.size() == 1U);
+  const auto& job_a = coord_a.Snapshot().active_background_jobs.front();
+  const auto& job_b = coord_b.Snapshot().active_background_jobs.front();
+  CHECK(job_a.job_id == "bg_1");
+  CHECK(job_b.job_id == "bg_1");
+  REQUIRE(job_a.spill_path.has_value());
+  REQUIRE(job_b.spill_path.has_value());
+  CHECK(*job_a.spill_path != *job_b.spill_path);
+
+  std::optional<pid_t> pid_a;
+  std::optional<pid_t> pid_b;
+  REQUIRE(PumpUntil(loop, [&]() {
+    pid_a = ReadPidFromFile(pid_a_file);
+    pid_b = ReadPidFromFile(pid_b_file);
+    return pid_a.has_value() && pid_b.has_value();
+  }));
+  CHECK(IsProcessAlive(*pid_a));
+  CHECK(IsProcessAlive(*pid_b));
+
+  // Confined `read` on Session A's pipeline allows Session A's spill file and
+  // rejects Session B's spill file (and vice versa).
+  auto run_read = [&](pike::tools::ToolPipeline& pipe,
+                      const std::string& session_id, const std::string& path) {
+    std::optional<std::vector<pike::tools::ToolOutcome>> outcomes;
+    const pike::tools::ToolBatchContext confined{
+        .bash_session_env =
+            pike::tools::BashSessionEnv{.session_id = session_id},
+        .confined_read_root = ws.Path(),
+    };
+    const std::vector<pike::tools::ToolCallRequest> calls{
+        pike::tools::ToolCallRequest{
+            .id = "rd_iso",
+            .name = "read",
+            .arguments = "{\"path\":\"" + path + "\"}"}};
+    const pike::OpId op =
+        pipe.StartBatch(calls, confined,
+                        [&outcomes](std::vector<pike::tools::ToolOutcome> res) {
+                          outcomes = std::move(res);
+                        });
+    (void)loop.RunUntil(op, pike::EventLoop::Now() + std::chrono::seconds{3});
+    REQUIRE(outcomes.has_value());
+    REQUIRE(outcomes->size() == 1U);
+    return (*outcomes)[0];
+  };
+  const std::string sess_a_id = coord_a.Snapshot().session_id;
+  const std::string sess_b_id = coord_b.Snapshot().session_id;
+  CHECK(run_read(pipeline_a, sess_a_id, *job_a.spill_path).success);
+  const auto cross_ab = run_read(pipeline_a, sess_a_id, *job_b.spill_path);
+  CHECK_FALSE(cross_ab.success);
+  CHECK(cross_ab.error.code == pike::ErrorCode::kPermissionDenied);
+  CHECK(run_read(pipeline_b, sess_b_id, *job_b.spill_path).success);
+  const auto cross_ba = run_read(pipeline_b, sess_b_id, *job_a.spill_path);
+  CHECK_FALSE(cross_ba.success);
+  CHECK(cross_ba.error.code == pike::ErrorCode::kPermissionDenied);
+
+  // Tearing down Session A via NewSession kills ONLY Session A's bg_1 and
+  // leaves Session B's bg_1 running undisturbed!
+  REQUIRE(
+      coord_a.Submit(SessionCommand{pike::session::NewSession{}}).has_value());
+  CHECK(WaitForPidDead(loop, *pid_a));
+  CHECK(coord_a.quiescent());
+  CHECK(coord_b.has_active_background_jobs());
+  CHECK(IsProcessAlive(*pid_b));
+
+  // Session B's bg_1 completes naturally and wakes ONLY Session B.
+  REQUIRE(PumpUntil(
+      loop, [&]() { return b_runs >= 2 && coord_b.quiescent(); },
+      std::chrono::seconds{5}));
+  CHECK(adapter_a.Requests().size() == 2U);
+  REQUIRE(adapter_b.Requests().size() == 3U);
+  CHECK(adapter_b.Requests()[2].messages.back().content.find("sess-b-done") !=
+        std::string::npos);
+  sub_b.Reset();
+}
