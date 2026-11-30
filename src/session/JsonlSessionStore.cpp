@@ -109,7 +109,9 @@ Status AppendToExistingFile(const std::string& file_path,
   const Status wrote = WriteAllFd(fd.Get(), data, file_path);
   if (!wrote.has_value()) {
     if (initial_size >= 0) {
-      (void)::ftruncate(fd.Get(), initial_size);
+      if (::ftruncate(fd.Get(), initial_size) != 0) {
+        // Best-effort rollback on already-failing append.
+      }
     }
     return wrote;
   }
