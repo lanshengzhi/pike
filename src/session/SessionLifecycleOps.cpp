@@ -228,15 +228,22 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
 
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
     const NewSession& command) {
+  const auto weak = lifetime.Weak();
   if (owned != nullptr && owned->store != nullptr) {
     PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
                           ConversationHistory::Create(
                               *owned->store, command.name, command.session_id,
                               command.parent_session, history.cwd()));
     TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
     owned->history = std::move(next);
   } else {
     TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
     std::string id = command.session_id.empty() ? detail::GenerateSessionId()
                                                 : command.session_id;
     history = ConversationHistory{std::move(id)};
@@ -250,6 +257,7 @@ Result<void> SessionCoordinator::Impl::SubmitNewSession(
 
 Result<void> SessionCoordinator::Impl::SubmitResumeSession(
     const ResumeSession& command) {
+  const auto weak = lifetime.Weak();
   if (command.session_path_or_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "session path or id must not be empty");
@@ -263,6 +271,9 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
         ConversationHistory loaded,
         ConversationHistory::Load(*owned->store, command.session_path_or_id));
     TerminateBackgroundJobsForLeave("resume_session", /*publish_patches=*/true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
     owned->history = std::move(loaded);
     PublishSessionReplaced("resume");
     return Ok();
@@ -279,6 +290,9 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
   PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
                         owned->LoadHistory(resolved.path, &previous_external));
   TerminateBackgroundJobsForLeave("resume_session", /*publish_patches=*/true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
   owned->history = std::move(loaded);
   PublishSessionReplaced("resume");
   return Ok();
@@ -286,6 +300,7 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
 
 Result<void> SessionCoordinator::Impl::SubmitForkSession(
     const ForkSession& command) {
+  const auto weak = lifetime.Weak();
   std::string target_leaf_id;
   std::string forked_editor_text;
   if (!command.entry_id.empty()) {
@@ -309,6 +324,9 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
   }
 
   TerminateBackgroundJobsForLeave("fork_session", /*publish_patches=*/true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
   if (command.entry_id.empty()) {
     target_leaf_id = std::string{history.active_cursor()};
   }
@@ -358,7 +376,11 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
 
 Result<void> SessionCoordinator::Impl::SubmitCloneSession(
     const CloneSession& /*command*/) {
+  const auto weak = lifetime.Weak();
   TerminateBackgroundJobsForLeave("clone_session", /*publish_patches=*/true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
   const std::string previous_locator{history.session_locator().empty()
                                          ? history.session_id()
                                          : history.session_locator()};
@@ -410,6 +432,7 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
 
 Result<void> SessionCoordinator::Impl::SubmitImportSession(
     const ImportSession& command) {
+  const auto weak = lifetime.Weak();
   if (command.input_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
   }
@@ -420,6 +443,9 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
         ConversationHistory loaded,
         ConversationHistory::Load(*owned->store, imported_path));
     TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
     owned->history = std::move(loaded);
   } else {
     PIKE_ASSIGN_OR_RETURN(
@@ -430,6 +456,9 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
       PIKE_TRY(next.Append(std::move(rec.record)));
     }
     TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
     history = std::move(next);
   }
 

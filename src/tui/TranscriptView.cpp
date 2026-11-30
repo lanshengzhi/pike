@@ -695,8 +695,7 @@ std::vector<std::string> RenderBackgroundDeltaRecord(
     const pike::session::RuntimeContextDeltaRecord& value, int width,
     const Theme& theme, const TranscriptRenderOptions& options) {
   if (value.kind != "background_job_completed" &&
-      value.kind != "background_job_cleanup" &&
-      value.kind != "background_job_stopped") {
+      value.kind != "background_job_cleanup") {
     return {};
   }
   const std::string safe = SanitizeUntrustedOutput(value.content);

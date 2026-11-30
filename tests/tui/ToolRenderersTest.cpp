@@ -682,8 +682,13 @@ TEST_CASE(
   ToolCardInput bash_with_details = bash_base;
   bash_with_details.details_json =
       R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":100,"truncated":false,"binary":false,"lossy":false,"total_bytes":3,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":3,"est_tokens":1}})";
-  CHECK(RenderToolExecutionCard(bash_with_details, 80, theme) ==
-        RenderToolExecutionCard(bash_base, 80, theme));
+  const std::string bash_details_plain = StripAnsi(
+      JoinLines(RenderToolExecutionCard(bash_with_details, 80, theme)));
+  CHECK(bash_details_plain.find("$ echo hi") != std::string::npos);
+  CHECK(bash_details_plain.find("(100ms)") != std::string::npos);
+  CHECK(bash_details_plain.find("hi") != std::string::npos);
+  CHECK(bash_details_plain.find("budget_used") == std::string::npos);
+  CHECK(bash_details_plain.find("execution_stop") == std::string::npos);
 
   const ToolCardInput mcp_base{
       .tool_name = "mcp__demo__lookup",
@@ -784,9 +789,9 @@ TEST_CASE(
     CHECK(joined.find(theme.FgSgr(ThemeToken::kError) + "(exit 2)") !=
           std::string::npos);
     CHECK(plain.find("boom") != std::string::npos);
-    // Bottom-anchored status is shown once as the styled error footer, not
-    // duplicated in the output body.
-    CHECK(plain.find("Command exited with code 2") == std::string::npos);
+    // Body lines are preserved verbatim without English status-line scraping;
+    // the styled error footer comes strictly from typed `BashDetailsWire`.
+    CHECK(plain.find("Command exited with code 2") != std::string::npos);
   }
 
   SUBCASE("renders signal, timeout, aborted, and detached from details_json") {
@@ -857,5 +862,68 @@ TEST_CASE(
         StripAnsi(JoinLines(RenderToolExecutionCard(literal_in, 80, theme)));
     CHECK(lit_plain.find("exit_code=42") != std::string::npos);
     CHECK(lit_plain.find("(exit 42)") == std::string::npos);
+  }
+
+  SUBCASE(
+      "renders wall_time_ms, truncated, and spill_path from shared "
+      "BashDetailsWire") {
+    const ToolCardInput subsec_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"echo fast"})",
+        .content = "fast\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":250,"truncated":false,"binary":false,"lossy":false,"total_bytes":5,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":5,"est_tokens":2}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string subsec_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(subsec_in, 80, theme)));
+    CHECK(subsec_plain.find("(250ms)") != std::string::npos);
+    CHECK(subsec_plain.find("truncated") == std::string::npos);
+    CHECK(subsec_plain.find("log:") == std::string::npos);
+
+    const ToolCardInput trunc_spill_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"ctest"})",
+        .content = "line 1\n...\nline 5000\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":1500,"truncated":true,"binary":false,"lossy":false,"total_bytes":120000,"total_lines":5000,"spill_elided_bytes":0,"budget_used":{"lines":2000,"chars":50000,"est_tokens":12500},"spill_path":"/tmp/artifacts/s1/call_1.log"})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string trunc_joined =
+        JoinLines(RenderToolExecutionCard(trunc_spill_in, 100, theme));
+    const std::string trunc_plain = StripAnsi(trunc_joined);
+    CHECK(trunc_plain.find("(1.5s)") != std::string::npos);
+    CHECK(trunc_plain.find("(truncated; log: /tmp/artifacts/s1/call_1.log)") !=
+          std::string::npos);
+    CHECK(trunc_joined.find(theme.FgSgr(ThemeToken::kMuted)) !=
+          std::string::npos);
+
+    const ToolCardInput detached_spill_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"cmake --build build"})",
+        .content = "building...\n",
+        .details_json =
+            R"({"execution_stop":"detached","job_id":"bg_1","wall_time_ms":120000,"truncated":false,"binary":false,"lossy":false,"total_bytes":12,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":12,"est_tokens":3},"spill_path":"/tmp/artifacts/s1/call_2.log"})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string det_plain = StripAnsi(
+        JoinLines(RenderToolExecutionCard(detached_spill_in, 100, theme)));
+    CHECK(det_plain.find("(bg: bg_1)") != std::string::npos);
+    CHECK(det_plain.find("(120s)") != std::string::npos);
+    CHECK(det_plain.find("(log: /tmp/artifacts/s1/call_2.log)") !=
+          std::string::npos);
+
+    const ToolCardInput trunc_only_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"yes | head -n 5000"})",
+        .content = "y\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":0,"truncated":true,"binary":false,"lossy":false,"total_bytes":10000,"total_lines":5000,"spill_elided_bytes":0,"budget_used":{"lines":2000,"chars":4000,"est_tokens":1000}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string trunc_only_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(trunc_only_in, 80, theme)));
+    CHECK(trunc_only_plain.find("(truncated)") != std::string::npos);
+    CHECK(trunc_only_plain.find("0ms") == std::string::npos);
   }
 }

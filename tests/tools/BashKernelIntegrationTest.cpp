@@ -296,3 +296,103 @@ TEST_CASE(
     CHECK(det["execution_stop"].get_string() == "timed_out");
   }
 }
+
+TEST_CASE(
+    "BashIntegration: relative artifacts_dir resolves cleanly for confined "
+    "read of spill files") {
+  pike::EventLoop loop;
+  TempDir parent;
+  const std::string workspace = parent.Path() + "/ws";
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directories(workspace, ec));
+
+  ToolPipeline pipeline{loop,
+                        {
+                            .workspace_root = workspace,
+                            .bash_max_output_lines = 4U,
+                            .artifacts_dir = "../rel-artifacts",
+                            .bash_session_env = {.session_id = "sess-rel-art"},
+                        }};
+
+  const pike::tools::ToolBatchContext ctx{
+      .bash_session_env =
+          pike::tools::BashSessionEnv{.session_id = "sess-rel-art"},
+      .confined_read_root = workspace,
+  };
+
+  const std::vector<ToolCallRequest> bash_calls{ToolCallRequest{
+      .id = "spill_rel",
+      .name = "bash",
+      .arguments =
+          R"({"command":"i=1; while [ $i -le 20 ]; do echo \"rel-line-$i\"; i=$((i+1)); done"})",
+  }};
+  const std::vector<ToolOutcome> bash_out =
+      ExecuteBatchSync(loop, pipeline, bash_calls, ctx);
+  REQUIRE(bash_out.size() == 1U);
+  REQUIRE(bash_out[0].success);
+  REQUIRE(bash_out[0].spilled_output_path.has_value());
+  const std::string spill_path = *bash_out[0].spilled_output_path;
+  CHECK(spill_path.starts_with('/'));
+
+  // Confined read of the spilled file must succeed even though artifacts_dir
+  // was configured as a relative path outside workspace_root.
+  const std::vector<ToolCallRequest> read_calls{ToolCallRequest{
+      .id = "read_rel_spill",
+      .name = "read",
+      .arguments =
+          "{\"path\":\"" + spill_path + "\",\"offset\":1,\"limit\":20}",
+  }};
+  const std::vector<ToolOutcome> read_out =
+      ExecuteBatchSync(loop, pipeline, read_calls, ctx);
+  REQUIRE(read_out.size() == 1U);
+  CHECK(read_out[0].success);
+  CHECK(read_out[0].content.find("rel-line-10") != std::string::npos);
+}
+
+TEST_CASE(
+    "BashIntegration: injectable ExecutionPolicy seam on ToolPipeline::Config "
+    "allows and denies before spawn") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string side_effect_file = workspace.Path() + "/should-not-exist";
+
+  std::vector<pike::tools::BashExecutionPolicyRequest> observed;
+  ToolPipeline pipeline{
+      loop,
+      {
+          .workspace_root = workspace.Path(),
+          .bash_execution_policy =
+              [&observed](const pike::tools::BashExecutionPolicyRequest& req) {
+                observed.push_back(req);
+                if (req.raw_command.find("blocked_cmd") != std::string::npos) {
+                  return pike::tools::BashExecutionPolicyDecision{
+                      .allowed = false,
+                      .deny_reason = "denied by host execution policy",
+                  };
+                }
+                return pike::tools::BashExecutionPolicyDecision{.allowed =
+                                                                    true};
+              },
+      }};
+
+  const ToolOutcome ok =
+      RunBash(loop, pipeline, "pol_ok", R"({"command":"echo policy-allowed"})");
+  REQUIRE(ok.success);
+  CHECK(ok.content == "policy-allowed\n");
+  REQUIRE(observed.size() == 1U);
+  CHECK(observed[0].raw_command == "echo policy-allowed");
+  CHECK(observed[0].workspace_root == pipeline.WorkspaceRoot());
+  CHECK(!observed[0].shell_executable.empty());
+
+  const ToolOutcome denied = RunBash(
+      loop, pipeline, "pol_deny",
+      "{\"command\":\"touch '" + side_effect_file + "' && blocked_cmd\"}");
+  CHECK_FALSE(denied.success);
+  CHECK(denied.error.code == pike::ErrorCode::kPermissionDenied);
+  CHECK(denied.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
+  CHECK(denied.error.message.find("denied by host execution policy") !=
+        std::string::npos);
+  REQUIRE(observed.size() == 2U);
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(side_effect_file, ec));
+}

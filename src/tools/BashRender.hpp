@@ -1,10 +1,12 @@
 #pragma once
 
 #include "BashKernelTypes.hpp"
+#include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -14,12 +16,12 @@ namespace pike::tools::bash_kernel {
 [[nodiscard]] std::string_view ExecutionStopName(
     const ExecutionStop& stop) noexcept;
 
-// Maps a POSIX signal number to its symbolic name (e.g. `SIGKILL`), falling
-// back to `SIG<N>` for non-standard numbers.
-[[nodiscard]] std::string SignalName(int sig);
-
-// Formats a millisecond duration as concise seconds (`120s`, `0.1s`, `2.5s`).
-[[nodiscard]] std::string FormatDurationSeconds(std::uint64_t ms);
+// Maps a `ProcDriver::Outcome` (plus optional timeout/abort overrides for
+// foreground and background execution) into a closed `ExecutionStop`.
+[[nodiscard]] ExecutionStop MapProcOutcomeToExecutionStop(
+    const pike::ProcDriver::Outcome& outcome,
+    std::optional<std::uint64_t> timeout_ms = std::nullopt,
+    bool force_timed_out = false, bool force_aborted = false);
 
 // Builds the strictly body-free `BashDetailsWire` projection for an outcome.
 [[nodiscard]] BashDetailsWire BuildDetailsWire(const BashOutcome& outcome);

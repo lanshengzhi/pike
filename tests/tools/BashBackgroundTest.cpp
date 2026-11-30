@@ -918,4 +918,122 @@ TEST_CASE(
     // Process must no longer exist (ESRCH).
     CHECK((::kill(pid, 0) != 0 && errno == ESRCH));
   }
+
+  SUBCASE(
+      "Re-entrancy: destroying or cancelling ToolPipeline inside "
+      "background_job_started_observer during detach is safe") {
+    // Case A: observer cancels active foreground ops synchronously during
+    // Adopt(); the newly detached background job must NOT be torn down by
+    // active_bash_teardowns.
+    {
+      std::unique_ptr<ToolPipeline> pipeline;
+      std::size_t cancel_count = 0;
+      pipeline = std::make_unique<ToolPipeline>(
+          loop,
+          ToolPipeline::Config{
+              .workspace_root = workspace.Path(),
+              .background_tasks_enabled = true,
+              .bash_background_launch_window = std::chrono::milliseconds{60},
+              .artifacts_dir = artifacts.Path(),
+              .background_job_started_observer =
+                  [&](const BackgroundJobSnapshot&) {
+                    cancel_count = pipeline->CancelActive();
+                  },
+          });
+      const ToolOutcome bg =
+          RunTool(loop, *pipeline, "reent_cancel", "bash",
+                  R"({"command":"sleep 30","background":true})");
+      REQUIRE(bg.success == true);
+      CHECK(bg.content.find("Detached as background job bg_1") !=
+            std::string::npos);
+      CHECK(pipeline->HasActiveBackgroundJobs());
+      (void)cancel_count;
+      (void)pipeline->TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
+    }
+
+    // Case B: observer destroys ToolPipeline synchronously during Adopt();
+    // HandleDetachWindowExpired must not touch destroyed Impl afterwards.
+    {
+      std::unique_ptr<ToolPipeline> pipeline;
+      bool started_seen = false;
+      bool batch_completed = false;
+      pipeline = std::make_unique<ToolPipeline>(
+          loop,
+          ToolPipeline::Config{
+              .workspace_root = workspace.Path(),
+              .background_tasks_enabled = true,
+              .bash_background_launch_window = std::chrono::milliseconds{60},
+              .artifacts_dir = artifacts.Path(),
+              .background_job_started_observer =
+                  [&](const BackgroundJobSnapshot&) {
+                    started_seen = true;
+                    pipeline.reset();
+                  },
+          });
+      const std::vector<ToolCallRequest> calls{
+          ToolCallRequest{
+              .id = "reent_dtor",
+              .name = "bash",
+              .arguments = R"({"command":"sleep 30","background":true})",
+          },
+      };
+      (void)pipeline->StartBatch(
+          calls, [&](std::vector<ToolOutcome>) { batch_completed = true; });
+      REQUIRE(PumpUntil(
+          loop, [&] { return started_seen && pipeline == nullptr; },
+          std::chrono::seconds{3}));
+      PumpFor(loop, pike::EventLoop::Milliseconds{50});
+      (void)batch_completed;
+    }
+  }
+
+  SUBCASE(
+      "Re-entrancy: destroying ToolPipeline from a StopBackgroundJob waiter "
+      "during TerminateAllBackgroundJobsForTeardown cancels all jobs safely") {
+    std::unique_ptr<ToolPipeline> pipeline = std::make_unique<ToolPipeline>(
+        loop,
+        ToolPipeline::Config{
+            .workspace_root = workspace.Path(),
+            .bash_termination_grace = std::chrono::milliseconds{100},
+            .background_tasks_enabled = true,
+            .bash_background_launch_window = std::chrono::milliseconds{60},
+            .artifacts_dir = artifacts.Path(),
+        });
+    REQUIRE(RunTool(loop, *pipeline, "td_bg1", "bash",
+                    R"({"command":"sleep 30","background":true})")
+                .success);
+    REQUIRE(RunTool(loop, *pipeline, "td_bg2", "bash",
+                    R"({"command":"sleep 30","background":true})")
+                .success);
+    REQUIRE(pipeline->ActiveBackgroundJobs().size() == 2U);
+
+    // Attach stop waiters to both jobs; first waiter callback destroys the
+    // pipeline synchronously during teardown.
+    int cancelled_waiters = 0;
+    const pike::AsyncOp stop1 =
+        pike::StartTask(loop, pipeline->StopBackgroundJob("bg_1"),
+                        [&](pike::Result<BackgroundJobCompleted> res) {
+                          if (!res.has_value()) {
+                            ++cancelled_waiters;
+                          }
+                          pipeline.reset();
+                        });
+    const pike::AsyncOp stop2 =
+        pike::StartTask(loop, pipeline->StopBackgroundJob("bg_2"),
+                        [&](pike::Result<BackgroundJobCompleted> res) {
+                          if (!res.has_value()) {
+                            ++cancelled_waiters;
+                          }
+                          pipeline.reset();
+                        });
+    (void)stop1;
+    (void)stop2;
+
+    const auto terminated =
+        pipeline->TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
+    CHECK(terminated.size() == 2U);
+    CHECK(cancelled_waiters == 2);
+    CHECK(pipeline == nullptr);
+    PumpFor(loop, pike::EventLoop::Milliseconds{50});
+  }
 }

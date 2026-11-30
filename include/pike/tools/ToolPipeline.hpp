@@ -54,6 +54,29 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+struct BashExecutionPolicyRequest {
+  std::string raw_command{};
+  std::string display_command{};
+  std::string workspace_root{};
+  std::string shell_executable{};
+  bool background_requested{false};
+  std::optional<std::uint64_t> foreground_timeout_ms{};
+  std::optional<std::uint64_t> background_hard_timeout_ms{};
+  bool operator==(const BashExecutionPolicyRequest&) const = default;
+};
+
+struct BashExecutionPolicyDecision {
+  bool allowed{true};
+  std::string deny_reason{};
+  bool operator==(const BashExecutionPolicyDecision&) const = default;
+};
+
+// Injectable pre-execution authorization and confinement seam evaluated before
+// spawning a `bash` Command Execution. Empty defaults to unrestricted workspace
+// execution.
+using BashExecutionPolicy = std::function<BashExecutionPolicyDecision(
+    const BashExecutionPolicyRequest&)>;
+
 struct ReadImagePayload {
   std::string mime_type{};
   std::uint32_t width{0};
@@ -240,6 +263,9 @@ class ToolPipeline {
     // Optional shell executable override for `bash` (empty = auto-resolve
     // `/bin/bash` -> `PATH` `bash` -> `/bin/sh`).
     std::string bash_shell{};
+    // Injectable pre-execution authorization policy evaluated before spawning
+    // a `bash` subprocess. Empty defaults to unrestricted workspace execution.
+    BashExecutionPolicy bash_execution_policy{};
     // Bash inline output budget (`Read Budget`-aligned defaults).
     std::uint64_t bash_max_output_lines{2000U};
     std::uint64_t bash_max_output_chars{50'000U};

@@ -2,6 +2,7 @@
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <glaze/glaze.hpp>
@@ -144,27 +145,6 @@ std::vector<std::string> RenderBoxedLines(
   out.push_back(blank_pad_line);
   return out;
 }
-
-namespace detail {
-
-// Subset of `BashDetailsWire` consumed by `RenderBashCard` (tolerates unknown
-// keys so historical or extended details objects parse cleanly).
-struct BashCardDetails {
-  std::optional<std::string> execution_stop{};
-  std::optional<std::string> job_id{};
-  std::optional<int> exit_code{};
-  std::optional<int> signal{};
-  std::optional<std::string> signal_name{};
-  std::optional<std::uint64_t> wall_time_ms{};
-  std::optional<std::uint64_t> foreground_timeout_ms{};
-  std::optional<std::uint64_t> requested_timeout_ms{};
-  std::optional<bool> orphaned_processes_killed{};
-  std::optional<bool> truncated{};
-  std::optional<bool> binary{};
-  std::optional<std::string> spill_path{};
-};
-
-}  // namespace detail
 
 namespace {
 
@@ -1198,12 +1178,12 @@ std::optional<std::string> StripPromptRunErrorPrefix(
   return msg;
 }
 
-std::optional<detail::BashCardDetails> ParseBashCardDetails(
+std::optional<pike::tools::bash_kernel::BashDetailsWire> ParseBashCardDetails(
     std::string_view details_json) {
   if (details_json.empty()) {
     return std::nullopt;
   }
-  detail::BashCardDetails parsed{};
+  pike::tools::bash_kernel::BashDetailsWire parsed{};
   const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
       parsed, details_json);
   if (ec) {
@@ -1212,49 +1192,12 @@ std::optional<detail::BashCardDetails> ParseBashCardDetails(
   return parsed;
 }
 
-std::string FormatBashTimeoutSec(std::uint64_t ms) {
-  if (ms % 1000U == 0U) {
-    return std::to_string(ms / 1000U) + "s";
-  }
-  return std::format("{:.3g}s", static_cast<double>(ms) / 1000.0);
-}
-
-void StripMatchingTrailingBashStatus(
-    std::vector<std::string>& raw_lines,
-    const std::optional<detail::BashCardDetails>& details) {
-  if (raw_lines.empty() || !details.has_value() ||
-      !details->execution_stop.has_value()) {
-    return;
-  }
-  const std::string_view stop = *details->execution_stop;
-  const std::string_view last = raw_lines.back();
-  if ((stop == "exited" || stop == "orphaned_pipe") &&
-      details->exit_code.has_value() && *details->exit_code != 0) {
-    if (last ==
-        "Command exited with code " + std::to_string(*details->exit_code)) {
-      raw_lines.pop_back();
-    }
-  } else if (stop == "signaled") {
-    if (last.starts_with("Command terminated by signal ")) {
-      raw_lines.pop_back();
-    }
-  } else if (stop == "timed_out") {
-    if (last.starts_with("Command timed out after ")) {
-      raw_lines.pop_back();
-    }
-  } else if (stop == "aborted") {
-    if (last == "Command aborted") {
-      raw_lines.pop_back();
-    }
-  }
-}
-
 std::string FormatBashErrorStatus(
     const ToolCardInput& input,
-    const std::optional<detail::BashCardDetails>& details,
+    const std::optional<pike::tools::bash_kernel::BashDetailsWire>& details,
     const std::optional<std::string>& normalized_error) {
-  if (details.has_value() && details->execution_stop.has_value()) {
-    const std::string_view stop = *details->execution_stop;
+  if (details.has_value() && !details->execution_stop.empty()) {
+    const std::string_view stop = details->execution_stop;
     if (stop == "exited" && details->exit_code.has_value() &&
         *details->exit_code != 0) {
       return "(exit " + std::to_string(*details->exit_code) + ")";
@@ -1269,7 +1212,7 @@ std::string FormatBashErrorStatus(
           details->signal_name.has_value() && !details->signal_name->empty()
               ? SanitizeUntrustedOneLine(*details->signal_name)
               : (details->signal.has_value()
-                     ? "SIG" + std::to_string(*details->signal)
+                     ? pike::tools::bash_kernel::SignalName(*details->signal)
                      : std::string{"signal"});
       if (details->signal.has_value()) {
         return "(signal " + sig_name + ", " +
@@ -1281,7 +1224,9 @@ std::string FormatBashErrorStatus(
       if (details->foreground_timeout_ms.has_value() &&
           *details->foreground_timeout_ms > 0U) {
         return "(timed out after " +
-               FormatBashTimeoutSec(*details->foreground_timeout_ms) + ")";
+               pike::tools::bash_kernel::FormatDurationSeconds(
+                   *details->foreground_timeout_ms) +
+               ")";
       }
       return "(timed out)";
     }
@@ -1306,7 +1251,7 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
       args.has_value() ? GetStringArg(*args, "command") : std::nullopt;
   const std::optional<double> timeout =
       args.has_value() ? GetDoubleArg(*args, "timeout") : std::nullopt;
-  const std::optional<detail::BashCardDetails> details =
+  const std::optional<pike::tools::bash_kernel::BashDetailsWire> details =
       ParseBashCardDetails(input.details_json);
 
   std::string display_cmd;
@@ -1325,12 +1270,19 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
     header += ctx.theme.Fg(ThemeToken::kMuted,
                            std::format(" (timeout {:g}s)", *timeout));
   }
-  if (details.has_value() && details->execution_stop.has_value() &&
-      *details->execution_stop == "detached" && details->job_id.has_value() &&
-      !details->job_id->empty()) {
+  if (details.has_value() && details->execution_stop == "detached" &&
+      details->job_id.has_value() && !details->job_id->empty()) {
     header += ctx.theme.Fg(
         ThemeToken::kMuted,
         " (bg: " + SanitizeUntrustedOneLine(*details->job_id) + ")");
+  }
+  if (details.has_value() && details->wall_time_ms > 0U) {
+    const std::string wall_str =
+        details->wall_time_ms < 1000U
+            ? (std::to_string(details->wall_time_ms) + "ms")
+            : pike::tools::bash_kernel::FormatDurationSeconds(
+                  details->wall_time_ms);
+    header += ctx.theme.Fg(ThemeToken::kMuted, " (" + wall_str + ")");
   }
 
   std::vector<std::string> out;
@@ -1343,10 +1295,6 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
   }
   std::vector<std::string> raw_lines = SplitLines(body_text);
   TrimTrailingEmptyLines(raw_lines);
-  if (input.state == ToolCardState::kError) {
-    StripMatchingTrailingBashStatus(raw_lines, details);
-    TrimTrailingEmptyLines(raw_lines);
-  }
 
   if (!raw_lines.empty()) {
     std::vector<std::string> visual_lines;
@@ -1376,16 +1324,37 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
     }
   }
 
+  if (details.has_value()) {
+    const bool has_spill =
+        details->spill_path.has_value() && !details->spill_path->empty();
+    if (details->truncated || has_spill) {
+      std::string meta = "(";
+      if (details->truncated) {
+        meta += "truncated";
+        if (has_spill) {
+          meta += "; ";
+        }
+      }
+      if (has_spill) {
+        meta += "log: " +
+                ShortenHomePath(SanitizeUntrustedOneLine(*details->spill_path));
+      }
+      meta += ")";
+      out.emplace_back();
+      AppendWrapped(out, ctx.theme.Fg(ThemeToken::kMuted, meta), ctx.content_w);
+    }
+  }
+
   const bool failed_from_details =
-      details.has_value() && details->execution_stop.has_value() &&
-      ((*details->execution_stop == "exited" &&
+      details.has_value() && !details->execution_stop.empty() &&
+      ((details->execution_stop == "exited" && details->exit_code.has_value() &&
+        *details->exit_code != 0) ||
+       (details->execution_stop == "orphaned_pipe" &&
         details->exit_code.has_value() && *details->exit_code != 0) ||
-       (*details->execution_stop == "orphaned_pipe" &&
-        details->exit_code.has_value() && *details->exit_code != 0) ||
-       *details->execution_stop == "signaled" ||
-       *details->execution_stop == "timed_out" ||
-       *details->execution_stop == "aborted" ||
-       *details->execution_stop == "spawn_failed");
+       details->execution_stop == "signaled" ||
+       details->execution_stop == "timed_out" ||
+       details->execution_stop == "aborted" ||
+       details->execution_stop == "spawn_failed");
   if (input.state == ToolCardState::kError || failed_from_details) {
     const std::string status =
         FormatBashErrorStatus(input, details, normalized_error);

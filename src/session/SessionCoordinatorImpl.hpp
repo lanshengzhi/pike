@@ -187,6 +187,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
       const pike::tools::BackgroundJobCompleted& completed);
   void EnqueueSyntheticFollowUp(std::string kind, std::string text,
                                 std::string details_json);
+  void MaybeStartNextQueuedPrompt();
   void TerminateBackgroundJobsForLeave(std::string_view reason,
                                        bool publish_patches);
   void CancelActiveRun();

@@ -565,6 +565,9 @@ struct RpcSessionHost::Impl {
     JsonValue::array_t follow_up;
     for (const pike::session::QueuedPrompt& qp :
          channel.Snapshot().queued_prompts) {
+      if (qp.synthetic) {
+        continue;
+      }
       if (qp.delivery == pike::session::PromptDelivery::kFollowUp) {
         follow_up.emplace_back(qp.text);
       } else {
