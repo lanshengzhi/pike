@@ -7,9 +7,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <numbers>
@@ -22,85 +20,9 @@
 #include <vector>
 
 namespace pike::tui {
-
-// ---- Declarative theme Wire Structs -----------------------------------------
-// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
-namespace theme_wire {
-
-using ColorValueWire = std::variant<std::string, double>;
-
-struct ThemeColorsWire {
-  std::optional<ColorValueWire> accent{};
-  std::optional<ColorValueWire> border{};
-  std::optional<ColorValueWire> border_accent{};
-  std::optional<ColorValueWire> border_muted{};
-  std::optional<ColorValueWire> success{};
-  std::optional<ColorValueWire> error{};
-  std::optional<ColorValueWire> warning{};
-  std::optional<ColorValueWire> muted{};
-  std::optional<ColorValueWire> dim{};
-  std::optional<ColorValueWire> text{};
-  std::optional<ColorValueWire> thinking_text{};
-  std::optional<ColorValueWire> scrollbar_track{};
-  std::optional<ColorValueWire> scrollbar_thumb{};
-  std::optional<ColorValueWire> selected_bg{};
-  std::optional<ColorValueWire> search_match_bg{};
-  std::optional<ColorValueWire> search_match_text{};
-  std::optional<ColorValueWire> user_message_bg{};
-  std::optional<ColorValueWire> user_message_text{};
-  std::optional<ColorValueWire> custom_message_bg{};
-  std::optional<ColorValueWire> custom_message_text{};
-  std::optional<ColorValueWire> custom_message_label{};
-  std::optional<ColorValueWire> tool_pending_bg{};
-  std::optional<ColorValueWire> tool_success_bg{};
-  std::optional<ColorValueWire> tool_error_bg{};
-  std::optional<ColorValueWire> tool_title{};
-  std::optional<ColorValueWire> tool_output{};
-  std::optional<ColorValueWire> md_heading{};
-  std::optional<ColorValueWire> md_link{};
-  std::optional<ColorValueWire> md_link_url{};
-  std::optional<ColorValueWire> md_code{};
-  std::optional<ColorValueWire> md_code_block{};
-  std::optional<ColorValueWire> md_code_block_border{};
-  std::optional<ColorValueWire> md_quote{};
-  std::optional<ColorValueWire> md_quote_border{};
-  std::optional<ColorValueWire> md_hr{};
-  std::optional<ColorValueWire> md_list_bullet{};
-  std::optional<ColorValueWire> tool_diff_added{};
-  std::optional<ColorValueWire> tool_diff_removed{};
-  std::optional<ColorValueWire> tool_diff_context{};
-  std::optional<ColorValueWire> syntax_comment{};
-  std::optional<ColorValueWire> syntax_keyword{};
-  std::optional<ColorValueWire> syntax_function{};
-  std::optional<ColorValueWire> syntax_variable{};
-  std::optional<ColorValueWire> syntax_string{};
-  std::optional<ColorValueWire> syntax_number{};
-  std::optional<ColorValueWire> syntax_type{};
-  std::optional<ColorValueWire> syntax_operator{};
-  std::optional<ColorValueWire> syntax_punctuation{};
-  std::optional<ColorValueWire> thinking_off{};
-  std::optional<ColorValueWire> thinking_minimal{};
-  std::optional<ColorValueWire> thinking_low{};
-  std::optional<ColorValueWire> thinking_medium{};
-  std::optional<ColorValueWire> thinking_high{};
-  std::optional<ColorValueWire> thinking_xhigh{};
-  std::optional<ColorValueWire> thinking_max{};
-  std::optional<ColorValueWire> bash_mode{};
-};
-
-struct ThemeWire {
-  std::optional<std::string> name{};
-  std::optional<std::string> appearance{};
-  std::optional<std::map<std::string, ColorValueWire>> vars{};
-  std::optional<ThemeColorsWire> colors{};
-};
-
-}  // namespace theme_wire
-
 namespace {
 
-constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
-
+using ColorValueWire = std::variant<std::string, double>;
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<Vec3, 3>;
 
@@ -177,7 +99,7 @@ RgbColor LinearSrgbToRgb(const Vec3& lin) {
     const double s = std::clamp(LinearToSrgb(v), 0.0, 1.0);
     return static_cast<std::uint8_t>(std::lround(s * 255.0));
   };
-  return RgbColor{.r = ch(lin[0]), .g = ch(lin[1]), .b = ch(lin[2])};
+  return {.r = ch(lin[0]), .g = ch(lin[1]), .b = ch(lin[2])};
 }
 
 Vec3 LmsSlopes(double a, double b) {
@@ -209,7 +131,7 @@ double MaxSaturation(double a, double b) {
     ch = 1;
   }
   const auto& k = kFits[ch].k;
-  const Vec3& w = kLmsToLinearSrgb[static_cast<std::size_t>(ch)];
+  const Vec3& w = kLmsToLinearSrgb[ch];
   const double s = k[0] + k[1] * a + k[2] * b + k[3] * a * a + k[4] * a * b;
   const Vec3 sl = LmsSlopes(a, b);
   const Vec3 base = {1.0 + s * sl[0], 1.0 + s * sl[1], 1.0 + s * sl[2]};
@@ -247,8 +169,8 @@ double MaxChroma(double a, double b, double l, std::pair<double, double> peak) {
   const Vec3 d2 = {6.0 * sl[0] * sl[0] * lms[0], 6.0 * sl[1] * sl[1] * lms[1],
                    6.0 * sl[2] * sl[2] * lms[2]};
   double best = 1e30;
-  for (int i = 0; i < 3; ++i) {
-    const Vec3& row = kLmsToLinearSrgb[static_cast<std::size_t>(i)];
+  for (std::size_t i = 0; i < 3; ++i) {
+    const Vec3& row = kLmsToLinearSrgb[i];
     const double f = Dot3(row, cubes) - 1.0;
     const double f1 = Dot3(row, d1);
     const double f2 = Dot3(row, d2);
@@ -301,7 +223,7 @@ Okhsl RgbToOkhsl(RgbColor rgb) {
   if (chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0) {
     return {.h = 0.0, .s = 0.0, .l = lightness};
   }
-  double hue = std::fmod(
+  const double hue = std::fmod(
       std::atan2(lab[2], lab[1]) * 180.0 / std::numbers::pi + 360.0, 360.0);
   const Vec3 stops = ChromaStops(lab[0], lab[1] / chroma, lab[2] / chroma);
   double sat = 0.0;
@@ -335,31 +257,6 @@ double WcagContrast(RgbColor a, RgbColor b) {
   return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
 }
 
-}  // namespace
-
-ThemeAppearance DetectTerminalAppearance(RgbColor bg,
-                                         std::optional<RgbColor> fg) {
-  const double white_c = WcagContrast({255, 255, 255}, bg);
-  const double black_c = WcagContrast({0, 0, 0}, bg);
-  if (fg.has_value()) {
-    const double fg_l = RgbToOklab(*fg)[0];
-    const double bg_l = RgbToOklab(bg)[0];
-    if (std::abs(fg_l - bg_l) > 0.05) {
-      const ThemeAppearance app =
-          fg_l > bg_l ? ThemeAppearance::kDark : ThemeAppearance::kLight;
-      const double best = app == ThemeAppearance::kDark ? white_c : black_c;
-      if (best >= 4.5) {
-        return app;
-      }
-    }
-  }
-  return white_c >= black_c ? ThemeAppearance::kDark : ThemeAppearance::kLight;
-}
-
-namespace {
-
-std::string_view TrimWs(std::string_view s) { return pike::TrimAscii(s); }
-
 int HexDigit(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -388,163 +285,128 @@ std::optional<std::uint8_t> ParseOscHexChannel(std::string_view ch) {
 struct TokenMeta {
   ThemeToken token;
   std::string_view name;
-  std::optional<theme_wire::ColorValueWire> theme_wire::ThemeColorsWire::*
-      field;
   bool is_bg;
+  bool is_neutral;
+  std::uint8_t family_slot;
   std::optional<ThemeToken> fallback;
 };
 
 constexpr std::array<TokenMeta, static_cast<std::size_t>(ThemeToken::kCount)>
     kTokenMeta = {{
-        {ThemeToken::kAccent, "accent", &theme_wire::ThemeColorsWire::accent,
-         false, std::nullopt},
-        {ThemeToken::kBorder, "border", &theme_wire::ThemeColorsWire::border,
-         false, std::nullopt},
-        {ThemeToken::kBorderAccent, "border_accent",
-         &theme_wire::ThemeColorsWire::border_accent, false, std::nullopt},
-        {ThemeToken::kBorderMuted, "border_muted",
-         &theme_wire::ThemeColorsWire::border_muted, false, std::nullopt},
-        {ThemeToken::kSuccess, "success", &theme_wire::ThemeColorsWire::success,
-         false, std::nullopt},
-        {ThemeToken::kError, "error", &theme_wire::ThemeColorsWire::error,
-         false, std::nullopt},
-        {ThemeToken::kWarning, "warning", &theme_wire::ThemeColorsWire::warning,
-         false, std::nullopt},
-        {ThemeToken::kMuted, "muted", &theme_wire::ThemeColorsWire::muted,
-         false, std::nullopt},
-        {ThemeToken::kDim, "dim", &theme_wire::ThemeColorsWire::dim, false,
+        {ThemeToken::kAccent, "accent", false, false, 5, std::nullopt},
+        {ThemeToken::kBorder, "border", false, false, 4, std::nullopt},
+        {ThemeToken::kBorderAccent, "border_accent", false, false, 5,
          std::nullopt},
-        {ThemeToken::kText, "text", &theme_wire::ThemeColorsWire::text, false,
+        {ThemeToken::kBorderMuted, "border_muted", false, true, 8,
          std::nullopt},
-        {ThemeToken::kThinkingText, "thinking_text",
-         &theme_wire::ThemeColorsWire::thinking_text, false, std::nullopt},
-        {ThemeToken::kScrollbarTrack, "scrollbar_track",
-         &theme_wire::ThemeColorsWire::scrollbar_track, false,
+        {ThemeToken::kSuccess, "success", false, false, 2, std::nullopt},
+        {ThemeToken::kError, "error", false, false, 1, std::nullopt},
+        {ThemeToken::kWarning, "warning", false, false, 3, std::nullopt},
+        {ThemeToken::kMuted, "muted", false, true, 8, std::nullopt},
+        {ThemeToken::kDim, "dim", false, true, 8, std::nullopt},
+        {ThemeToken::kText, "text", false, true, 8, std::nullopt},
+        {ThemeToken::kThinkingText, "thinking_text", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kScrollbarTrack, "scrollbar_track", false, true, 8,
          ThemeToken::kMuted},
-        {ThemeToken::kScrollbarThumb, "scrollbar_thumb",
-         &theme_wire::ThemeColorsWire::scrollbar_thumb, false,
+        {ThemeToken::kScrollbarThumb, "scrollbar_thumb", false, true, 8,
          ThemeToken::kText},
-        {ThemeToken::kSelectedBg, "selected_bg",
-         &theme_wire::ThemeColorsWire::selected_bg, true, std::nullopt},
-        {ThemeToken::kSearchMatchBg, "search_match_bg",
-         &theme_wire::ThemeColorsWire::search_match_bg, true,
+        {ThemeToken::kSelectedBg, "selected_bg", true, false, 4, std::nullopt},
+        {ThemeToken::kSearchMatchBg, "search_match_bg", true, false, 3,
          ThemeToken::kSelectedBg},
-        {ThemeToken::kSearchMatchText, "search_match_text",
-         &theme_wire::ThemeColorsWire::search_match_text, false,
+        {ThemeToken::kSearchMatchText, "search_match_text", false, true, 8,
          ThemeToken::kText},
-        {ThemeToken::kUserMessageBg, "user_message_bg",
-         &theme_wire::ThemeColorsWire::user_message_bg, true, std::nullopt},
-        {ThemeToken::kUserMessageText, "user_message_text",
-         &theme_wire::ThemeColorsWire::user_message_text, false, std::nullopt},
-        {ThemeToken::kCustomMessageBg, "custom_message_bg",
-         &theme_wire::ThemeColorsWire::custom_message_bg, true, std::nullopt},
-        {ThemeToken::kCustomMessageText, "custom_message_text",
-         &theme_wire::ThemeColorsWire::custom_message_text, false,
+        {ThemeToken::kUserMessageBg, "user_message_bg", true, false, 4,
          std::nullopt},
-        {ThemeToken::kCustomMessageLabel, "custom_message_label",
-         &theme_wire::ThemeColorsWire::custom_message_label, false,
+        {ThemeToken::kUserMessageText, "user_message_text", false, true, 8,
          std::nullopt},
-        {ThemeToken::kToolPendingBg, "tool_pending_bg",
-         &theme_wire::ThemeColorsWire::tool_pending_bg, true, std::nullopt},
-        {ThemeToken::kToolSuccessBg, "tool_success_bg",
-         &theme_wire::ThemeColorsWire::tool_success_bg, true, std::nullopt},
-        {ThemeToken::kToolErrorBg, "tool_error_bg",
-         &theme_wire::ThemeColorsWire::tool_error_bg, true, std::nullopt},
-        {ThemeToken::kToolTitle, "tool_title",
-         &theme_wire::ThemeColorsWire::tool_title, false, std::nullopt},
-        {ThemeToken::kToolOutput, "tool_output",
-         &theme_wire::ThemeColorsWire::tool_output, false, std::nullopt},
-        {ThemeToken::kMdHeading, "md_heading",
-         &theme_wire::ThemeColorsWire::md_heading, false, std::nullopt},
-        {ThemeToken::kMdLink, "md_link", &theme_wire::ThemeColorsWire::md_link,
-         false, std::nullopt},
-        {ThemeToken::kMdLinkUrl, "md_link_url",
-         &theme_wire::ThemeColorsWire::md_link_url, false, std::nullopt},
-        {ThemeToken::kMdCode, "md_code", &theme_wire::ThemeColorsWire::md_code,
-         false, std::nullopt},
-        {ThemeToken::kMdCodeBlock, "md_code_block",
-         &theme_wire::ThemeColorsWire::md_code_block, false, std::nullopt},
-        {ThemeToken::kMdCodeBlockBorder, "md_code_block_border",
-         &theme_wire::ThemeColorsWire::md_code_block_border, false,
+        {ThemeToken::kCustomMessageBg, "custom_message_bg", true, false, 5,
          std::nullopt},
-        {ThemeToken::kMdQuote, "md_quote",
-         &theme_wire::ThemeColorsWire::md_quote, false, std::nullopt},
-        {ThemeToken::kMdQuoteBorder, "md_quote_border",
-         &theme_wire::ThemeColorsWire::md_quote_border, false, std::nullopt},
-        {ThemeToken::kMdHr, "md_hr", &theme_wire::ThemeColorsWire::md_hr, false,
+        {ThemeToken::kCustomMessageText, "custom_message_text", false, true, 8,
          std::nullopt},
-        {ThemeToken::kMdListBullet, "md_list_bullet",
-         &theme_wire::ThemeColorsWire::md_list_bullet, false, std::nullopt},
-        {ThemeToken::kToolDiffAdded, "tool_diff_added",
-         &theme_wire::ThemeColorsWire::tool_diff_added, false, std::nullopt},
-        {ThemeToken::kToolDiffRemoved, "tool_diff_removed",
-         &theme_wire::ThemeColorsWire::tool_diff_removed, false, std::nullopt},
-        {ThemeToken::kToolDiffContext, "tool_diff_context",
-         &theme_wire::ThemeColorsWire::tool_diff_context, false, std::nullopt},
-        {ThemeToken::kSyntaxComment, "syntax_comment",
-         &theme_wire::ThemeColorsWire::syntax_comment, false, std::nullopt},
-        {ThemeToken::kSyntaxKeyword, "syntax_keyword",
-         &theme_wire::ThemeColorsWire::syntax_keyword, false, std::nullopt},
-        {ThemeToken::kSyntaxFunction, "syntax_function",
-         &theme_wire::ThemeColorsWire::syntax_function, false, std::nullopt},
-        {ThemeToken::kSyntaxVariable, "syntax_variable",
-         &theme_wire::ThemeColorsWire::syntax_variable, false, std::nullopt},
-        {ThemeToken::kSyntaxString, "syntax_string",
-         &theme_wire::ThemeColorsWire::syntax_string, false, std::nullopt},
-        {ThemeToken::kSyntaxNumber, "syntax_number",
-         &theme_wire::ThemeColorsWire::syntax_number, false, std::nullopt},
-        {ThemeToken::kSyntaxType, "syntax_type",
-         &theme_wire::ThemeColorsWire::syntax_type, false, std::nullopt},
-        {ThemeToken::kSyntaxOperator, "syntax_operator",
-         &theme_wire::ThemeColorsWire::syntax_operator, false, std::nullopt},
-        {ThemeToken::kSyntaxPunctuation, "syntax_punctuation",
-         &theme_wire::ThemeColorsWire::syntax_punctuation, false, std::nullopt},
-        {ThemeToken::kThinkingOff, "thinking_off",
-         &theme_wire::ThemeColorsWire::thinking_off, false, std::nullopt},
-        {ThemeToken::kThinkingMinimal, "thinking_minimal",
-         &theme_wire::ThemeColorsWire::thinking_minimal, false, std::nullopt},
-        {ThemeToken::kThinkingLow, "thinking_low",
-         &theme_wire::ThemeColorsWire::thinking_low, false, std::nullopt},
-        {ThemeToken::kThinkingMedium, "thinking_medium",
-         &theme_wire::ThemeColorsWire::thinking_medium, false, std::nullopt},
-        {ThemeToken::kThinkingHigh, "thinking_high",
-         &theme_wire::ThemeColorsWire::thinking_high, false, std::nullopt},
-        {ThemeToken::kThinkingXhigh, "thinking_xhigh",
-         &theme_wire::ThemeColorsWire::thinking_xhigh, false, std::nullopt},
-        {ThemeToken::kThinkingMax, "thinking_max",
-         &theme_wire::ThemeColorsWire::thinking_max, false,
+        {ThemeToken::kCustomMessageLabel, "custom_message_label", false, false,
+         5, std::nullopt},
+        {ThemeToken::kToolPendingBg, "tool_pending_bg", true, true, 8,
+         std::nullopt},
+        {ThemeToken::kToolSuccessBg, "tool_success_bg", true, false, 2,
+         std::nullopt},
+        {ThemeToken::kToolErrorBg, "tool_error_bg", true, false, 1,
+         std::nullopt},
+        {ThemeToken::kToolTitle, "tool_title", false, true, 8, std::nullopt},
+        {ThemeToken::kToolOutput, "tool_output", false, true, 8, std::nullopt},
+        {ThemeToken::kMdHeading, "md_heading", false, false, 3, std::nullopt},
+        {ThemeToken::kMdLink, "md_link", false, false, 4, std::nullopt},
+        {ThemeToken::kMdLinkUrl, "md_link_url", false, true, 8, std::nullopt},
+        {ThemeToken::kMdCode, "md_code", false, false, 5, std::nullopt},
+        {ThemeToken::kMdCodeBlock, "md_code_block", false, false, 2,
+         std::nullopt},
+        {ThemeToken::kMdCodeBlockBorder, "md_code_block_border", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kMdQuote, "md_quote", false, true, 8, std::nullopt},
+        {ThemeToken::kMdQuoteBorder, "md_quote_border", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kMdHr, "md_hr", false, true, 8, std::nullopt},
+        {ThemeToken::kMdListBullet, "md_list_bullet", false, false, 5,
+         std::nullopt},
+        {ThemeToken::kToolDiffAdded, "tool_diff_added", false, false, 2,
+         std::nullopt},
+        {ThemeToken::kToolDiffRemoved, "tool_diff_removed", false, false, 1,
+         std::nullopt},
+        {ThemeToken::kToolDiffContext, "tool_diff_context", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kSyntaxComment, "syntax_comment", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kSyntaxKeyword, "syntax_keyword", false, false, 4,
+         std::nullopt},
+        {ThemeToken::kSyntaxFunction, "syntax_function", false, false, 3,
+         std::nullopt},
+        {ThemeToken::kSyntaxVariable, "syntax_variable", false, false, 6,
+         std::nullopt},
+        {ThemeToken::kSyntaxString, "syntax_string", false, false, 2,
+         std::nullopt},
+        {ThemeToken::kSyntaxNumber, "syntax_number", false, false, 5,
+         std::nullopt},
+        {ThemeToken::kSyntaxType, "syntax_type", false, false, 5, std::nullopt},
+        {ThemeToken::kSyntaxOperator, "syntax_operator", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kSyntaxPunctuation, "syntax_punctuation", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kThinkingOff, "thinking_off", false, true, 8,
+         std::nullopt},
+        {ThemeToken::kThinkingMinimal, "thinking_minimal", false, false, 4,
+         std::nullopt},
+        {ThemeToken::kThinkingLow, "thinking_low", false, false, 4,
+         std::nullopt},
+        {ThemeToken::kThinkingMedium, "thinking_medium", false, false, 6,
+         std::nullopt},
+        {ThemeToken::kThinkingHigh, "thinking_high", false, false, 5,
+         std::nullopt},
+        {ThemeToken::kThinkingXhigh, "thinking_xhigh", false, false, 13,
+         std::nullopt},
+        {ThemeToken::kThinkingMax, "thinking_max", false, false, 1,
          ThemeToken::kThinkingXhigh},
-        {ThemeToken::kBashMode, "bash_mode",
-         &theme_wire::ThemeColorsWire::bash_mode, false, std::nullopt},
+        {ThemeToken::kBashMode, "bash_mode", false, false, 2, std::nullopt},
     }};
 
-consteval bool TokenMetaMatchesWire() {
-  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeColorsWire>::keys;
-  if (kWireKeys.size() != kTokenMeta.size()) {
-    return false;
-  }
+consteval bool TokenMetaInOrder() {
   for (std::size_t i = 0; i < kTokenMeta.size(); ++i) {
-    if (kTokenMeta[i].name != kWireKeys[i]) {
+    if (static_cast<std::size_t>(kTokenMeta[i].token) != i) {
       return false;
     }
   }
   return true;
 }
+static_assert(TokenMetaInOrder(), "kTokenMeta must match ThemeToken indices");
 
-static_assert(TokenMetaMatchesWire(),
-              "kTokenMeta must match ThemeColorsWire reflected fields 1:1");
-
-[[nodiscard]] bool IsSupportedThemeKey(std::string_view key) noexcept {
-  if (key == "$schema") {
-    return true;
-  }
-  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeWire>::keys;
-  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+bool IsSupportedThemeKey(std::string_view key) noexcept {
+  constexpr std::array<std::string_view, 5> kKeys = {
+      "$schema", "name", "appearance", "vars", "colors"};
+  return std::find(kKeys.begin(), kKeys.end(), key) != kKeys.end();
 }
 
-[[nodiscard]] bool IsSupportedThemeColorToken(std::string_view key) noexcept {
-  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeColorsWire>::keys;
-  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+bool IsSupportedThemeColorToken(std::string_view key) noexcept {
+  return std::any_of(kTokenMeta.begin(), kTokenMeta.end(),
+                     [key](const TokenMeta& m) { return m.name == key; });
 }
 
 void AppendWarning(std::vector<std::string>* warnings_out, std::string msg) {
@@ -565,191 +427,103 @@ std::string JoinWarnings(const std::vector<std::string>& warnings) {
 }
 
 constexpr const char* kDarkThemeJson = R"json({
-  "name": "dark",
-  "appearance": "dark",
+  "name": "dark", "appearance": "dark",
   "vars": {
-    "text": "okhsl(234 3% 89%)",
-    "muted": "okhsl(229 6% 67%)",
-    "violet": "okhsl(295 50% 67%)",
-    "blue": "okhsl(232 54% 67%)",
-    "green": "okhsl(159 59% 67%)",
-    "red": "okhsl(20 72% 67%)",
-    "yellow": "okhsl(83 88% 67%)",
-    "blue_bg": "okhsl(233 41% 24%)"
+    "text": "okhsl(234 3% 89%)", "muted": "okhsl(229 6% 67%)",
+    "violet": "okhsl(295 50% 67%)", "blue": "okhsl(232 54% 67%)",
+    "green": "okhsl(159 59% 67%)", "red": "okhsl(20 72% 67%)",
+    "yellow": "okhsl(83 88% 67%)", "blue_bg": "okhsl(233 41% 24%)"
   },
   "colors": {
-    "accent": "violet",
-    "border": "okhsl(231 57% 65%)",
-    "border_accent": "okhsl(295 53% 64%)",
-    "border_muted": "okhsl(229 8% 53%)",
-    "success": "green",
-    "error": "red",
-    "warning": "yellow",
-    "muted": "muted",
-    "dim": "okhsl(229 8% 56%)",
-    "text": "text",
-    "thinking_text": "okhsl(226 7% 65%)",
-    "selected_bg": "blue_bg",
-    "scrollbar_track": "okhsl(237 7% 33%)",
-    "scrollbar_thumb": "okhsl(232 7% 65%)",
-    "search_match_bg": "okhsl(53 51% 24%)",
-    "search_match_text": "muted",
-    "user_message_bg": "blue_bg",
-    "user_message_text": "text",
-    "custom_message_bg": "okhsl(295 42% 24%)",
-    "custom_message_text": "muted",
-    "custom_message_label": "violet",
-    "tool_pending_bg": "okhsl(229 5% 24%)",
-    "tool_success_bg": "okhsl(158 46% 25%)",
-    "tool_error_bg": "okhsl(19 54% 25%)",
-    "tool_title": "text",
-    "tool_output": "muted",
-    "md_heading": "yellow",
-    "md_link": "blue",
-    "md_link_url": "muted",
-    "md_code": "violet",
-    "md_code_block": "green",
-    "md_code_block_border": "muted",
-    "md_quote": "muted",
-    "md_quote_border": "muted",
-    "md_hr": "muted",
-    "md_list_bullet": "violet",
-    "tool_diff_added": "green",
-    "tool_diff_removed": "red",
-    "tool_diff_context": "muted",
-    "syntax_comment": "muted",
-    "syntax_keyword": "blue",
-    "syntax_function": "yellow",
-    "syntax_variable": "okhsl(202 58% 67%)",
-    "syntax_string": "okhsl(52 67% 67%)",
-    "syntax_number": "green",
-    "syntax_type": "violet",
-    "syntax_operator": "muted",
-    "syntax_punctuation": "muted",
-    "thinking_off": "okhsl(229 8% 49%)",
-    "thinking_minimal": "okhsl(232 20% 52%)",
-    "thinking_low": "okhsl(232 45% 54%)",
-    "thinking_medium": "okhsl(263 59% 56%)",
-    "thinking_high": "okhsl(295 73% 59%)",
-    "thinking_xhigh": "okhsl(337 81% 61%)",
-    "thinking_max": "okhsl(20 99% 63%)",
-    "bash_mode": "okhsl(159 64% 65%)"
+    "accent": "violet", "border": "okhsl(231 57% 65%)", "border_accent": "okhsl(295 53% 64%)",
+    "border_muted": "okhsl(229 8% 53%)", "success": "green", "error": "red",
+    "warning": "yellow", "muted": "muted", "dim": "okhsl(229 8% 56%)",
+    "text": "text", "thinking_text": "okhsl(226 7% 65%)", "selected_bg": "blue_bg",
+    "scrollbar_track": "okhsl(237 7% 33%)", "scrollbar_thumb": "okhsl(232 7% 65%)",
+    "search_match_bg": "okhsl(53 51% 24%)", "search_match_text": "muted",
+    "user_message_bg": "blue_bg", "user_message_text": "text",
+    "custom_message_bg": "okhsl(295 42% 24%)", "custom_message_text": "muted",
+    "custom_message_label": "violet", "tool_pending_bg": "okhsl(229 5% 24%)",
+    "tool_success_bg": "okhsl(158 46% 25%)", "tool_error_bg": "okhsl(19 54% 25%)",
+    "tool_title": "text", "tool_output": "muted", "md_heading": "yellow",
+    "md_link": "blue", "md_link_url": "muted", "md_code": "violet",
+    "md_code_block": "green", "md_code_block_border": "muted",
+    "md_quote": "muted", "md_quote_border": "muted", "md_hr": "muted",
+    "md_list_bullet": "violet", "tool_diff_added": "green", "tool_diff_removed": "red",
+    "tool_diff_context": "muted", "syntax_comment": "muted", "syntax_keyword": "blue",
+    "syntax_function": "yellow", "syntax_variable": "okhsl(202 58% 67%)",
+    "syntax_string": "okhsl(52 67% 67%)", "syntax_number": "green",
+    "syntax_type": "violet", "syntax_operator": "muted", "syntax_punctuation": "muted",
+    "thinking_off": "okhsl(229 8% 49%)", "thinking_minimal": "okhsl(232 20% 52%)",
+    "thinking_low": "okhsl(232 45% 54%)", "thinking_medium": "okhsl(263 59% 56%)",
+    "thinking_high": "okhsl(295 73% 59%)", "thinking_xhigh": "okhsl(337 81% 61%)",
+    "thinking_max": "okhsl(20 99% 63%)", "bash_mode": "okhsl(159 64% 65%)"
   }
 })json";
 
 constexpr const char* kLightThemeJson = R"json({
-  "name": "light",
-  "appearance": "light",
+  "name": "light", "appearance": "light",
   "vars": {
-    "text": "okhsl(225 5% 27%)",
-    "muted": "okhsl(229 8% 47%)",
-    "violet": "okhsl(295 60% 46%)",
-    "blue": "okhsl(231 68% 47%)",
-    "green": "okhsl(159 75% 46%)",
-    "red": "okhsl(20 91% 47%)",
-    "yellow": "okhsl(83 99% 47%)",
-    "blue_bg": "okhsl(235 19% 91%)"
+    "text": "okhsl(225 5% 27%)", "muted": "okhsl(229 8% 47%)",
+    "violet": "okhsl(295 60% 46%)", "blue": "okhsl(231 68% 47%)",
+    "green": "okhsl(159 75% 46%)", "red": "okhsl(20 91% 47%)",
+    "yellow": "okhsl(83 99% 47%)", "blue_bg": "okhsl(235 19% 91%)"
   },
   "colors": {
-    "accent": "violet",
-    "border": "okhsl(231 67% 55%)",
-    "border_accent": "okhsl(295 59% 55%)",
-    "border_muted": "okhsl(235 7% 66%)",
-    "success": "green",
-    "error": "red",
-    "warning": "yellow",
-    "muted": "muted",
-    "dim": "okhsl(229 7% 59%)",
-    "text": "text",
-    "thinking_text": "okhsl(234 8% 55%)",
-    "selected_bg": "blue_bg",
-    "scrollbar_track": "okhsl(248 3% 90%)",
-    "scrollbar_thumb": "okhsl(226 7% 65%)",
-    "search_match_bg": "okhsl(56 22% 91%)",
-    "search_match_text": "muted",
-    "user_message_bg": "blue_bg",
-    "user_message_text": "text",
-    "custom_message_bg": "okhsl(295 25% 91%)",
-    "custom_message_text": "muted",
-    "custom_message_label": "violet",
-    "tool_pending_bg": "okhsl(248 3% 91%)",
-    "tool_success_bg": "okhsl(156 21% 91%)",
-    "tool_error_bg": "okhsl(24 23% 91%)",
-    "tool_title": "text",
-    "tool_output": "muted",
-    "md_heading": "yellow",
-    "md_link": "blue",
-    "md_link_url": "muted",
-    "md_code": "violet",
-    "md_code_block": "green",
-    "md_code_block_border": "muted",
-    "md_quote": "muted",
-    "md_quote_border": "muted",
-    "md_hr": "muted",
-    "md_list_bullet": "violet",
-    "tool_diff_added": "green",
-    "tool_diff_removed": "red",
-    "tool_diff_context": "muted",
-    "syntax_comment": "muted",
-    "syntax_keyword": "blue",
-    "syntax_function": "yellow",
-    "syntax_variable": "okhsl(203 73% 46%)",
-    "syntax_string": "okhsl(52 84% 46%)",
-    "syntax_number": "green",
-    "syntax_type": "violet",
-    "syntax_operator": "muted",
-    "syntax_punctuation": "muted",
-    "thinking_off": "okhsl(223 5% 80%)",
-    "thinking_minimal": "okhsl(229 14% 78%)",
-    "thinking_low": "okhsl(232 33% 76%)",
-    "thinking_medium": "okhsl(264 48% 74%)",
-    "thinking_high": "okhsl(295 62% 72%)",
-    "thinking_xhigh": "okhsl(337 74% 70%)",
-    "thinking_max": "okhsl(20 98% 68%)",
-    "bash_mode": "okhsl(159 74% 55%)"
+    "accent": "violet", "border": "okhsl(231 67% 55%)", "border_accent": "okhsl(295 59% 55%)",
+    "border_muted": "okhsl(235 7% 66%)", "success": "green", "error": "red",
+    "warning": "yellow", "muted": "muted", "dim": "okhsl(229 7% 59%)",
+    "text": "text", "thinking_text": "okhsl(234 8% 55%)", "selected_bg": "blue_bg",
+    "scrollbar_track": "okhsl(248 3% 90%)", "scrollbar_thumb": "okhsl(226 7% 65%)",
+    "search_match_bg": "okhsl(56 22% 91%)", "search_match_text": "muted",
+    "user_message_bg": "blue_bg", "user_message_text": "text",
+    "custom_message_bg": "okhsl(295 25% 91%)", "custom_message_text": "muted",
+    "custom_message_label": "violet", "tool_pending_bg": "okhsl(248 3% 91%)",
+    "tool_success_bg": "okhsl(156 21% 91%)", "tool_error_bg": "okhsl(24 23% 91%)",
+    "tool_title": "text", "tool_output": "muted", "md_heading": "yellow",
+    "md_link": "blue", "md_link_url": "muted", "md_code": "violet",
+    "md_code_block": "green", "md_code_block_border": "muted",
+    "md_quote": "muted", "md_quote_border": "muted", "md_hr": "muted",
+    "md_list_bullet": "violet", "tool_diff_added": "green", "tool_diff_removed": "red",
+    "tool_diff_context": "muted", "syntax_comment": "muted", "syntax_keyword": "blue",
+    "syntax_function": "yellow", "syntax_variable": "okhsl(203 73% 46%)",
+    "syntax_string": "okhsl(52 84% 46%)", "syntax_number": "green",
+    "syntax_type": "violet", "syntax_operator": "muted", "syntax_punctuation": "muted",
+    "thinking_off": "okhsl(223 5% 80%)", "thinking_minimal": "okhsl(229 14% 78%)",
+    "thinking_low": "okhsl(232 33% 76%)", "thinking_medium": "okhsl(264 48% 74%)",
+    "thinking_high": "okhsl(295 62% 72%)", "thinking_xhigh": "okhsl(337 74% 70%)",
+    "thinking_max": "okhsl(20 98% 68%)", "bash_mode": "okhsl(159 74% 55%)"
   }
 })json";
 
 std::optional<ThemeColorEntry> ResolveColorValue(
-    const theme_wire::ColorValueWire& val,
-    const std::map<std::string, theme_wire::ColorValueWire>& vars,
-    int depth = 0) {
+    const ColorValueWire& val,
+    const std::map<std::string, ColorValueWire>& vars, int depth = 0) {
   if (depth > 8) {
     return std::nullopt;
   }
-  std::optional<ThemeColorEntry> result;
-  std::visit(
-      [&](const auto& v) {
-        using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_same_v<T, double>) {
-          if (std::isfinite(v) && v >= 0.0 && v <= 255.0 &&
-              std::floor(v) == v) {
-            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kAnsi256,
-                                     .index = static_cast<std::uint8_t>(v)};
-          }
-        } else if constexpr (std::is_same_v<T, std::string>) {
-          const std::string_view str = TrimWs(v);
-          if (str.empty()) {
-            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
-          } else {
-            auto var_it = vars.find(std::string{str});
-            if (var_it == vars.end() && str.size() > 1 && str.front() == '$') {
-              var_it = vars.find(std::string{str.substr(1)});
-            }
-            if (var_it != vars.end()) {
-              result = ResolveColorValue(var_it->second, vars, depth + 1);
-            } else if (const auto rgb = ParseColorString(str);
-                       rgb.has_value()) {
-              result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb,
-                                       .rgb = *rgb};
-            }
-          }
-        } else {
-          static_assert(false, "unhandled ColorValueWire alternative");
-        }
-      },
-      val);
-  return result;
+  if (const auto* d = std::get_if<double>(&val)) {
+    if (std::isfinite(*d) && *d >= 0.0 && *d <= 255.0 && std::floor(*d) == *d) {
+      return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kAnsi256,
+                             .index = static_cast<std::uint8_t>(*d)};
+    }
+    return std::nullopt;
+  }
+  const std::string_view str = pike::TrimAscii(std::get<std::string>(val));
+  if (str.empty()) {
+    return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
+  }
+  auto var_it = vars.find(std::string{str});
+  if (var_it == vars.end() && str.size() > 1 && str.front() == '$') {
+    var_it = vars.find(std::string{str.substr(1)});
+  }
+  if (var_it != vars.end()) {
+    return ResolveColorValue(var_it->second, vars, depth + 1);
+  }
+  if (const auto rgb = ParseColorString(str); rgb.has_value()) {
+    return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb, .rgb = *rgb};
+  }
+  return std::nullopt;
 }
 
 double BellWeight(double lightness) {
@@ -757,84 +531,6 @@ double BellWeight(double lightness) {
     return std::exp(-((x - 0.5) * (x - 0.5)) / (2.0 * 0.25 * 0.25));
   };
   return (g(lightness) - g(0.0)) / (1.0 - g(0.0));
-}
-
-int FamilySlotForToken(ThemeToken token) {
-  switch (token) {
-    case ThemeToken::kAccent:
-    case ThemeToken::kBorderAccent:
-    case ThemeToken::kCustomMessageLabel:
-    case ThemeToken::kCustomMessageBg:
-    case ThemeToken::kMdCode:
-    case ThemeToken::kMdListBullet:
-    case ThemeToken::kSyntaxType:
-    case ThemeToken::kSyntaxNumber:
-    case ThemeToken::kThinkingHigh:
-      return 5;
-    case ThemeToken::kBorder:
-    case ThemeToken::kMdLink:
-    case ThemeToken::kSyntaxKeyword:
-    case ThemeToken::kSelectedBg:
-    case ThemeToken::kUserMessageBg:
-    case ThemeToken::kThinkingMinimal:
-    case ThemeToken::kThinkingLow:
-      return 4;
-    case ThemeToken::kSuccess:
-    case ThemeToken::kMdCodeBlock:
-    case ThemeToken::kToolDiffAdded:
-    case ThemeToken::kBashMode:
-    case ThemeToken::kToolSuccessBg:
-    case ThemeToken::kSyntaxString:
-      return 2;
-    case ThemeToken::kError:
-    case ThemeToken::kToolDiffRemoved:
-    case ThemeToken::kToolErrorBg:
-    case ThemeToken::kThinkingMax:
-      return 1;
-    case ThemeToken::kWarning:
-    case ThemeToken::kMdHeading:
-    case ThemeToken::kSyntaxFunction:
-    case ThemeToken::kSearchMatchBg:
-      return 3;
-    case ThemeToken::kSyntaxVariable:
-    case ThemeToken::kThinkingMedium:
-      return 6;
-    case ThemeToken::kThinkingXhigh:
-      return 13;
-    default:
-      return 8;
-  }
-}
-
-bool IsNeutralToken(ThemeToken token) {
-  switch (token) {
-    case ThemeToken::kText:
-    case ThemeToken::kUserMessageText:
-    case ThemeToken::kCustomMessageText:
-    case ThemeToken::kToolTitle:
-    case ThemeToken::kSyntaxOperator:
-    case ThemeToken::kSyntaxPunctuation:
-    case ThemeToken::kMuted:
-    case ThemeToken::kDim:
-    case ThemeToken::kThinkingText:
-    case ThemeToken::kToolOutput:
-    case ThemeToken::kMdLinkUrl:
-    case ThemeToken::kMdQuote:
-    case ThemeToken::kMdQuoteBorder:
-    case ThemeToken::kMdHr:
-    case ThemeToken::kMdCodeBlockBorder:
-    case ThemeToken::kToolDiffContext:
-    case ThemeToken::kSyntaxComment:
-    case ThemeToken::kScrollbarTrack:
-    case ThemeToken::kScrollbarThumb:
-    case ThemeToken::kSearchMatchText:
-    case ThemeToken::kBorderMuted:
-    case ThemeToken::kToolPendingBg:
-    case ThemeToken::kThinkingOff:
-      return true;
-    default:
-      return false;
-  }
 }
 
 bool IsBodyTextToken(ThemeToken token) {
@@ -863,7 +559,137 @@ double TargetLightnessForToken(ThemeToken token, ThemeAppearance app,
   return dark ? 0.69 : 0.46;
 }
 
+std::optional<RgbColor> ParseHexColor(std::string_view hex) {
+  if (hex.size() == 3) {
+    const int r = HexDigit(hex[0]);
+    const int g = HexDigit(hex[1]);
+    const int b = HexDigit(hex[2]);
+    if (r < 0 || g < 0 || b < 0) return std::nullopt;
+    return RgbColor{.r = static_cast<std::uint8_t>(r * 17),
+                    .g = static_cast<std::uint8_t>(g * 17),
+                    .b = static_cast<std::uint8_t>(b * 17)};
+  }
+  if (hex.size() == 6) {
+    std::array<int, 6> d{};
+    for (std::size_t i = 0; i < 6; ++i) {
+      d[i] = HexDigit(hex[i]);
+      if (d[i] < 0) return std::nullopt;
+    }
+    return RgbColor{.r = static_cast<std::uint8_t>((d[0] << 4) | d[1]),
+                    .g = static_cast<std::uint8_t>((d[2] << 4) | d[3]),
+                    .b = static_cast<std::uint8_t>((d[4] << 4) | d[5])};
+  }
+  return std::nullopt;
+}
+
+bool ParseColorNumber(std::string_view tok, double& out, bool& pct) {
+  pct = false;
+  if (tok.ends_with('%')) {
+    pct = true;
+    tok.remove_suffix(1);
+  } else if (tok.ends_with("deg")) {
+    tok.remove_suffix(3);
+  }
+  if (tok.empty()) return false;
+  std::string owned{tok};
+  char* end = nullptr;
+  out = std::strtod(owned.c_str(), &end);
+  return end != owned.c_str() && *end == '\0' && std::isfinite(out);
+}
+
+bool ParseThreeColorArgs(std::string_view body, double& a, bool& a_pct,
+                         double& b, bool& b_pct, double& c, bool& c_pct) {
+  std::vector<std::string_view> parts;
+  std::size_t pos = 0;
+  while (pos < body.size()) {
+    while (pos < body.size() &&
+           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == ',')) {
+      ++pos;
+    }
+    if (pos >= body.size()) break;
+    std::size_t end = pos;
+    while (end < body.size() && body[end] != ' ' && body[end] != '\t' &&
+           body[end] != ',') {
+      ++end;
+    }
+    parts.push_back(body.substr(pos, end - pos));
+    pos = end;
+  }
+  return parts.size() == 3 && ParseColorNumber(parts[0], a, a_pct) &&
+         ParseColorNumber(parts[1], b, b_pct) &&
+         ParseColorNumber(parts[2], c, c_pct);
+}
+
+std::string FormatColorSgr(const ThemeColorEntry& entry, bool true_color,
+                           bool is_bg) {
+  if (entry.kind == ThemeColorEntry::Kind::kDefault) {
+    return (!is_bg && entry.dim) ? "\x1b[2m" : std::string{};
+  }
+  const std::string_view prefix = is_bg ? "\x1b[48;" : "\x1b[38;";
+  if (entry.kind == ThemeColorEntry::Kind::kAnsi256) {
+    return std::string{prefix} + "5;" + std::to_string(entry.index) + "m";
+  }
+  if (true_color) {
+    return std::string{prefix} + "2;" + std::to_string(entry.rgb.r) + ";" +
+           std::to_string(entry.rgb.g) + ";" + std::to_string(entry.rgb.b) +
+           "m";
+  }
+  return std::string{prefix} + "5;" + std::to_string(RgbToAnsi256(entry.rgb)) +
+         "m";
+}
+
+pike::Status ApplyThemeFallbacks(
+    std::string_view json_text, ThemeAppearance appearance, bool true_color,
+    std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>&
+        colors,
+    std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)>& resolved) {
+  for (const TokenMeta& meta : kTokenMeta) {
+    const std::size_t idx = static_cast<std::size_t>(meta.token);
+    if (!resolved[idx] && meta.fallback.has_value() &&
+        resolved[static_cast<std::size_t>(*meta.fallback)]) {
+      colors[idx] = colors[static_cast<std::size_t>(*meta.fallback)];
+      resolved[idx] = true;
+    }
+  }
+  if (std::all_of(resolved.begin(), resolved.end(), [](bool r) { return r; })) {
+    return pike::Ok();
+  }
+  if (json_text.data() == kDarkThemeJson ||
+      json_text.data() == kLightThemeJson) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "built-in theme missing required tokens");
+  }
+  const Theme fallback_base = appearance == ThemeAppearance::kLight
+                                  ? Theme::Light(true_color)
+                                  : Theme::Dark(true_color);
+  for (const TokenMeta& meta : kTokenMeta) {
+    const std::size_t idx = static_cast<std::size_t>(meta.token);
+    if (!resolved[idx]) {
+      colors[idx] = fallback_base.Entry(meta.token);
+    }
+  }
+  return pike::Ok();
+}
+
 }  // namespace
+
+ThemeAppearance DetectTerminalAppearance(RgbColor bg,
+                                         std::optional<RgbColor> fg) {
+  const double white_c = WcagContrast({255, 255, 255}, bg);
+  const double black_c = WcagContrast({0, 0, 0}, bg);
+  if (fg.has_value()) {
+    const double fg_l = RgbToOklab(*fg)[0];
+    const double bg_l = RgbToOklab(bg)[0];
+    if (std::abs(fg_l - bg_l) > 0.05) {
+      const ThemeAppearance app =
+          fg_l > bg_l ? ThemeAppearance::kDark : ThemeAppearance::kLight;
+      if ((app == ThemeAppearance::kDark ? white_c : black_c) >= 4.5) {
+        return app;
+      }
+    }
+  }
+  return white_c >= black_c ? ThemeAppearance::kDark : ThemeAppearance::kLight;
+}
 
 std::string TerminalColorQuerySequence() {
   std::string q = "\x1b]10;?\x07\x1b]11;?\x07";
@@ -913,7 +739,7 @@ std::optional<OscColorReply> ParseOscColorResponse(std::string_view seq) {
   }
 
   OscColorReply reply{.target = target, .rgb = std::nullopt};
-  color_part = TrimWs(color_part);
+  color_part = pike::TrimAscii(color_part);
   if (color_part.starts_with('#')) {
     const std::string_view hex = color_part.substr(1);
     if (hex.size() == 6) {
@@ -923,7 +749,7 @@ std::optional<OscColorReply> ParseOscColorResponse(std::string_view seq) {
       const auto g = ParseOscHexChannel(hex.substr(4, 4));
       const auto b = ParseOscHexChannel(hex.substr(8, 4));
       if (r && g && b) {
-        reply.rgb = RgbColor{.r = *r, .g = *g, .b = *b};
+        reply.rgb = {.r = *r, .g = *g, .b = *b};
       }
     }
     return reply;
@@ -936,10 +762,9 @@ std::optional<OscColorReply> ParseOscColorResponse(std::string_view seq) {
     color_part.remove_prefix(5);
   }
   const std::size_t s1 = color_part.find('/');
-  if (s1 == std::string_view::npos) {
-    return reply;
-  }
-  const std::size_t s2 = color_part.find('/', s1 + 1);
+  const std::size_t s2 = s1 != std::string_view::npos
+                             ? color_part.find('/', s1 + 1)
+                             : std::string_view::npos;
   if (s2 == std::string_view::npos) {
     return reply;
   }
@@ -950,7 +775,7 @@ std::optional<OscColorReply> ParseOscColorResponse(std::string_view seq) {
       s3 == std::string_view::npos ? color_part.substr(s2 + 1)
                                    : color_part.substr(s2 + 1, s3 - s2 - 1));
   if (r && g && b) {
-    reply.rgb = RgbColor{.r = *r, .g = *g, .b = *b};
+    reply.rgb = {.r = *r, .g = *g, .b = *b};
   }
   return reply;
 }
@@ -980,85 +805,14 @@ RgbColor OkhslToRgb(double hue, double saturation, double lightness) {
   return LinearSrgbToRgb(OklabToLinearSrgb(lab));
 }
 
-namespace {
-
-std::optional<RgbColor> ParseHexColor(std::string_view hex) {
-  if (hex.size() == 3) {
-    const int r = HexDigit(hex[0]);
-    const int g = HexDigit(hex[1]);
-    const int b = HexDigit(hex[2]);
-    if (r < 0 || g < 0 || b < 0) return std::nullopt;
-    return RgbColor{.r = static_cast<std::uint8_t>(r * 17),
-                    .g = static_cast<std::uint8_t>(g * 17),
-                    .b = static_cast<std::uint8_t>(b * 17)};
-  }
-  if (hex.size() == 6) {
-    const int r1 = HexDigit(hex[0]);
-    const int r2 = HexDigit(hex[1]);
-    const int g1 = HexDigit(hex[2]);
-    const int g2 = HexDigit(hex[3]);
-    const int b1 = HexDigit(hex[4]);
-    const int b2 = HexDigit(hex[5]);
-    if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0) {
-      return std::nullopt;
-    }
-    return RgbColor{.r = static_cast<std::uint8_t>((r1 << 4) | r2),
-                    .g = static_cast<std::uint8_t>((g1 << 4) | g2),
-                    .b = static_cast<std::uint8_t>((b1 << 4) | b2)};
-  }
-  return std::nullopt;
-}
-
-bool ParseColorNumber(std::string_view tok, double& out, bool& pct) {
-  pct = false;
-  if (tok.ends_with('%')) {
-    pct = true;
-    tok.remove_suffix(1);
-  } else if (tok.ends_with("deg")) {
-    tok.remove_suffix(3);
-  }
-  if (tok.empty()) return false;
-  std::string owned{tok};
-  char* end = nullptr;
-  out = std::strtod(owned.c_str(), &end);
-  return end != owned.c_str() && *end == '\0' && std::isfinite(out);
-}
-
-bool ParseThreeColorArgs(std::string_view body, double& a, bool& a_pct,
-                         double& b, bool& b_pct, double& c, bool& c_pct) {
-  std::vector<std::string_view> parts;
-  std::size_t pos = 0;
-  while (pos < body.size()) {
-    while (pos < body.size() &&
-           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == ',')) {
-      ++pos;
-    }
-    if (pos >= body.size()) break;
-    std::size_t end = pos;
-    while (end < body.size() && body[end] != ' ' && body[end] != '\t' &&
-           body[end] != ',') {
-      ++end;
-    }
-    parts.push_back(body.substr(pos, end - pos));
-    pos = end;
-  }
-  if (parts.size() != 3) return false;
-  return ParseColorNumber(parts[0], a, a_pct) &&
-         ParseColorNumber(parts[1], b, b_pct) &&
-         ParseColorNumber(parts[2], c, c_pct);
-}
-
-}  // namespace
-
 std::optional<RgbColor> ParseColorString(std::string_view spec) {
-  spec = TrimWs(spec);
+  spec = pike::TrimAscii(spec);
   if (spec.empty()) {
     return std::nullopt;
   }
   if (spec.front() == '#') {
     return ParseHexColor(spec.substr(1));
   }
-
   if (spec.starts_with("okhsl(") && spec.ends_with(')')) {
     double h = 0, s = 0, l = 0;
     bool hp = false, sp = false, lp = false;
@@ -1066,11 +820,8 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
                              lp)) {
       return std::nullopt;
     }
-    if (sp) s /= 100.0;
-    if (lp) l /= 100.0;
-    return OkhslToRgb(h, s, l);
+    return OkhslToRgb(h, sp ? s / 100.0 : s, lp ? l / 100.0 : l);
   }
-
   if (spec.starts_with("oklch(") && spec.ends_with(')')) {
     double l = 0, c = 0, h = 0;
     bool lp = false, cp = false, hp = false;
@@ -1078,11 +829,8 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
                              hp)) {
       return std::nullopt;
     }
-    if (lp) l /= 100.0;
-    if (cp) c = (c / 100.0) * 0.4;
-    return OklchToRgb(l, c, h);
+    return OklchToRgb(lp ? l / 100.0 : l, cp ? (c / 100.0) * 0.4 : c, h);
   }
-
   return std::nullopt;
 }
 
@@ -1106,21 +854,19 @@ std::uint8_t RgbToAnsi256(RgbColor rgb) {
   const std::size_t bi = nearest_cube(rgb.b);
   const int cube_idx = 16 + 36 * static_cast<int>(ri) +
                        6 * static_cast<int>(gi) + static_cast<int>(bi);
-  const int dr = static_cast<int>(rgb.r) - static_cast<int>(kCube[ri]);
-  const int dg = static_cast<int>(rgb.g) - static_cast<int>(kCube[gi]);
-  const int db = static_cast<int>(rgb.b) - static_cast<int>(kCube[bi]);
-  const int cube_err = dr * dr + dg * dg + db * db;
-
+  const auto sq_err = [](RgbColor c, int r, int g, int b) {
+    const int dr = static_cast<int>(c.r) - r;
+    const int dg = static_cast<int>(c.g) - g;
+    const int db = static_cast<int>(c.b) - b;
+    return dr * dr + dg * dg + db * db;
+  };
+  const int cube_err = sq_err(rgb, kCube[ri], kCube[gi], kCube[bi]);
   const int avg = (static_cast<int>(rgb.r) + static_cast<int>(rgb.g) +
                    static_cast<int>(rgb.b)) /
                   3;
   const int gray_step = std::clamp((avg - 8) / 10, 0, 23);
   const int gray_val = 8 + gray_step * 10;
-  const int gdr = static_cast<int>(rgb.r) - gray_val;
-  const int gdg = static_cast<int>(rgb.g) - gray_val;
-  const int gdb = static_cast<int>(rgb.b) - gray_val;
-  const int gray_err = gdr * gdr + gdg * gdg + gdb * gdb;
-
+  const int gray_err = sq_err(rgb, gray_val, gray_val, gray_val);
   return static_cast<std::uint8_t>(gray_err < cube_err ? (232 + gray_step)
                                                        : cube_idx);
 }
@@ -1143,39 +889,27 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
   theme.name_ = "system";
   theme.true_color_ = true_color;
 
-  // Tier 3: terminal did not report background — emit ANSI palette indices
-  // (0..15) and SGR dim so the terminal's own native theme renders everything.
   if (!colors.background.has_value()) {
     theme.appearance_ = hint.value_or(ThemeAppearance::kDark);
     for (const TokenMeta& meta : kTokenMeta) {
       const std::size_t idx = static_cast<std::size_t>(meta.token);
       if (meta.is_bg) {
-        theme.colors_[idx] =
-            ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
-      } else if (IsNeutralToken(meta.token)) {
-        theme.colors_[idx] = ThemeColorEntry{
-            .kind = ThemeColorEntry::Kind::kDefault,
-            .dim = !IsBodyTextToken(meta.token),
-        };
+        theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kDefault};
+      } else if (meta.is_neutral) {
+        theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kDefault,
+                              .dim = !IsBodyTextToken(meta.token)};
       } else {
-        theme.colors_[idx] = ThemeColorEntry{
-            .kind = ThemeColorEntry::Kind::kAnsi256,
-            .index = static_cast<std::uint8_t>(FamilySlotForToken(meta.token)),
-        };
+        theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kAnsi256,
+                              .index = meta.family_slot};
       }
     }
     return theme;
   }
 
-  // Tier 1 (bg + palette) & Tier 2 (bg only): derive theme colors from the
-  // terminal's background and optional ANSI 0..15 palette in OKHSL.
   const RgbColor bg = *colors.background;
   theme.appearance_ = DetectTerminalAppearance(bg, colors.foreground);
   const double bg_l = RgbToOklab(bg)[0];
   const bool has_palette = colors.palette.size() >= 16;
-
-  // Start from dark/light reference palette hues when no terminal palette was
-  // reported, then anchor lightness and saturation to the terminal background.
   const Theme ref =
       theme.appearance_ == ThemeAppearance::kDark ? Dark(true) : Light(true);
 
@@ -1183,31 +917,21 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
     const std::size_t idx = static_cast<std::size_t>(meta.token);
     if (IsBodyTextToken(meta.token) && colors.foreground.has_value() &&
         WcagContrast(*colors.foreground, bg) >= 4.5) {
-      theme.colors_[idx] =
-          ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
+      theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kDefault};
       continue;
     }
-
-    const double target_oklab_l =
-        TargetLightnessForToken(meta.token, theme.appearance_, bg_l);
-    const double target_okhsl_l = OklabToOkhslL(target_oklab_l);
-
-    if (has_palette && !IsNeutralToken(meta.token)) {
-      const int slot = FamilySlotForToken(meta.token);
-      const Okhsl src =
-          RgbToOkhsl(colors.palette[static_cast<std::size_t>(slot)]);
+    const double target_okhsl_l = OklabToOkhslL(
+        TargetLightnessForToken(meta.token, theme.appearance_, bg_l));
+    if (has_palette && !meta.is_neutral) {
+      const Okhsl src = RgbToOkhsl(colors.palette[meta.family_slot]);
       const double sat = std::clamp(
           src.s * (0.35 + 0.65 * BellWeight(target_okhsl_l)), 0.08, 0.95);
-      theme.colors_[idx] = ThemeColorEntry{
-          .kind = ThemeColorEntry::Kind::kRgb,
-          .rgb = OkhslToRgb(src.h, sat, target_okhsl_l),
-      };
+      theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kRgb,
+                            .rgb = OkhslToRgb(src.h, sat, target_okhsl_l)};
     } else if (ref.colors_[idx].kind == ThemeColorEntry::Kind::kRgb) {
       const Okhsl src = RgbToOkhsl(ref.colors_[idx].rgb);
-      theme.colors_[idx] = ThemeColorEntry{
-          .kind = ThemeColorEntry::Kind::kRgb,
-          .rgb = OkhslToRgb(src.h, src.s, target_okhsl_l),
-      };
+      theme.colors_[idx] = {.kind = ThemeColorEntry::Kind::kRgb,
+                            .rgb = OkhslToRgb(src.h, src.s, target_okhsl_l)};
     } else {
       theme.colors_[idx] = ref.colors_[idx];
     }
@@ -1215,155 +939,11 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
   return theme;
 }
 
-namespace {
-
-void TriageThemeKeys(const std::map<std::string, glz::raw_json>& raw_root,
-                     const std::map<std::string, glz::raw_json>& raw_colors,
-                     std::string_view label, const std::string& theme_name,
-                     std::vector<std::string>* warnings_out) {
-  for (const auto& [key, unused_raw] : raw_root) {
-    (void)unused_raw;
-    if (IsSupportedThemeKey(key)) {
-      continue;
-    }
-    AppendWarning(warnings_out, "unknown theme key '" + key + "' in " +
-                                    std::string{label} + " (check spelling)");
-  }
-  for (const auto& [key, unused_raw] : raw_colors) {
-    (void)unused_raw;
-    if (!IsSupportedThemeColorToken(key)) {
-      AppendWarning(warnings_out, "unknown theme colors token '" + key +
-                                      "' in theme \"" + theme_name +
-                                      "\" (check spelling)");
-    }
-  }
-}
-
-void DecodeOptionalTopLevelFields(
-    const std::map<std::string, glz::raw_json>& raw_root,
-    std::string_view label, const std::string& theme_name,
-    theme_wire::ThemeWire& wire, std::vector<std::string>* warnings_out) {
-  if (const auto it = raw_root.find("name"); it != raw_root.end()) {
-    std::string parsed_name;
-    if (glz::read_json(parsed_name, it->second.str)) {
-      AppendWarning(warnings_out, "invalid value for theme key 'name' in " +
-                                      std::string{label} + ": expected string");
-    } else {
-      wire.name = std::move(parsed_name);
-    }
-  }
-  if (const auto it = raw_root.find("appearance"); it != raw_root.end()) {
-    std::string parsed_appearance;
-    if (glz::read_json(parsed_appearance, it->second.str)) {
-      AppendWarning(warnings_out,
-                    "invalid value for theme key 'appearance' in theme \"" +
-                        theme_name + "\": expected 'dark' or 'light'");
-    } else {
-      wire.appearance = std::move(parsed_appearance);
-    }
-  }
-  if (const auto it = raw_root.find("vars"); it != raw_root.end()) {
-    std::map<std::string, glz::raw_json> raw_vars{};
-    if (glz::read_json(raw_vars, it->second.str)) {
-      AppendWarning(warnings_out,
-                    "invalid value for theme key 'vars' in theme \"" +
-                        theme_name + "\": expected object");
-    } else {
-      std::map<std::string, theme_wire::ColorValueWire> decoded_vars;
-      for (const auto& [vk, vv] : raw_vars) {
-        theme_wire::ColorValueWire val{};
-        if (glz::read_json(val, vv.str)) {
-          AppendWarning(warnings_out,
-                        "invalid value for theme var '" + vk + "' in theme \"" +
-                            theme_name +
-                            "\": expected color string or ANSI-256 index");
-        } else {
-          decoded_vars.emplace(vk, std::move(val));
-        }
-      }
-      wire.vars = std::move(decoded_vars);
-    }
-  }
-}
-
-pike::Result<theme_wire::ThemeWire> DecodeThemeWire(
-    std::string_view json_text,
-    const std::map<std::string, glz::raw_json>& raw_root,
-    const std::map<std::string, glz::raw_json>& raw_colors,
-    std::string_view label, const std::string& theme_name,
-    std::vector<std::string>* warnings_out) {
-  theme_wire::ThemeWire wire{};
-  if (!glz::read<kWireReadOpts>(wire, json_text) && wire.colors.has_value()) {
-    return wire;
-  }
-
-  // Fallback: isolate per-field type mismatches so one bad optional field never
-  // discards valid theme data, while invalid supported color values fail with
-  // the exact token name.
-  wire = theme_wire::ThemeWire{};
-  DecodeOptionalTopLevelFields(raw_root, label, theme_name, wire, warnings_out);
-
-  theme_wire::ThemeColorsWire decoded_colors{};
-  for (const TokenMeta& meta : kTokenMeta) {
-    const auto it = raw_colors.find(std::string{meta.name});
-    if (it == raw_colors.end()) {
-      continue;
-    }
-    theme_wire::ColorValueWire val{};
-    if (glz::read_json(val, it->second.str)) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid color for token \"" + std::string{meta.name} +
-                            "\" in theme \"" + theme_name + "\"");
-    }
-    decoded_colors.*meta.field = std::move(val);
-  }
-  wire.colors = std::move(decoded_colors);
-  return wire;
-}
-
-pike::Status ApplyThemeFallbacks(
-    std::string_view json_text, ThemeAppearance appearance, bool true_color,
-    std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>&
-        colors,
-    std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)>& resolved) {
-  for (const TokenMeta& meta : kTokenMeta) {
-    const std::size_t idx = static_cast<std::size_t>(meta.token);
-    if (!resolved[idx] && meta.fallback.has_value() &&
-        resolved[static_cast<std::size_t>(*meta.fallback)]) {
-      colors[idx] = colors[static_cast<std::size_t>(*meta.fallback)];
-      resolved[idx] = true;
-    }
-  }
-
-  const bool any_unresolved =
-      std::any_of(resolved.begin(), resolved.end(), [](bool r) { return !r; });
-  if (!any_unresolved) {
-    return pike::Ok();
-  }
-  if (json_text.data() == kDarkThemeJson ||
-      json_text.data() == kLightThemeJson) {
-    return pike::Fail(pike::ErrorCode::kInternal,
-                      "built-in theme missing required tokens");
-  }
-  const Theme fallback_base = appearance == ThemeAppearance::kLight
-                                  ? Theme::Light(true_color)
-                                  : Theme::Dark(true_color);
-  for (const TokenMeta& meta : kTokenMeta) {
-    const std::size_t idx = static_cast<std::size_t>(meta.token);
-    if (!resolved[idx]) {
-      colors[idx] = fallback_base.Entry(meta.token);
-    }
-  }
-  return pike::Ok();
-}
-
-}  // namespace
-
 pike::Result<Theme> Theme::LoadFromJsonString(
     std::string_view json_text, std::string_view label, bool true_color,
     std::vector<std::string>* warnings_out) {
   std::map<std::string, glz::raw_json> raw_root{};
-  if (const auto ec = glz::read_json(raw_root, json_text); ec) {
+  if (glz::validate_json(json_text) || glz::read_json(raw_root, json_text)) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "invalid theme JSON in " + std::string{label});
   }
@@ -1371,80 +951,110 @@ pike::Result<Theme> Theme::LoadFromJsonString(
   std::string theme_name{label};
   if (const auto it = raw_root.find("name"); it != raw_root.end()) {
     std::string parsed_name;
-    if (!glz::read_json(parsed_name, it->second.str) && !parsed_name.empty()) {
+    if (glz::read_json(parsed_name, it->second.str)) {
+      AppendWarning(warnings_out, "invalid value for theme key 'name' in " +
+                                      std::string{label} + ": expected string");
+    } else if (!parsed_name.empty()) {
       theme_name = std::move(parsed_name);
     }
   }
 
-  const auto colors_raw_it = raw_root.find("colors");
+  const auto colors_it = raw_root.find("colors");
   std::map<std::string, glz::raw_json> raw_colors{};
-  if (colors_raw_it == raw_root.end() ||
-      glz::read_json(raw_colors, colors_raw_it->second.str)) {
+  if (colors_it == raw_root.end() ||
+      glz::read_json(raw_colors, colors_it->second.str)) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "theme \"" + theme_name + "\" missing colors object");
   }
 
-  TriageThemeKeys(raw_root, raw_colors, label, theme_name, warnings_out);
+  for (const auto& [key, _] : raw_root) {
+    if (!IsSupportedThemeKey(key)) {
+      AppendWarning(warnings_out, "unknown theme key '" + key + "' in " +
+                                      std::string{label} + " (check spelling)");
+    }
+  }
+  for (const auto& [key, _] : raw_colors) {
+    if (!IsSupportedThemeColorToken(key)) {
+      AppendWarning(warnings_out, "unknown theme colors token '" + key +
+                                      "' in theme \"" + theme_name +
+                                      "\" (check spelling)");
+    }
+  }
 
-  PIKE_ASSIGN_OR_RETURN(theme_wire::ThemeWire wire,
-                        DecodeThemeWire(json_text, raw_root, raw_colors, label,
-                                        theme_name, warnings_out));
-  if (!wire.colors.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "theme \"" + theme_name + "\" missing colors object");
+  if (theme_name != label && theme_name.find('/') != std::string::npos) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "invalid theme name containing '/' in " + std::string{label});
   }
 
   Theme theme;
   theme.true_color_ = true_color;
-  if (wire.name.has_value() && !wire.name->empty()) {
-    theme.name_ = *wire.name;
-    if (theme.name_.find('/') != std::string::npos) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "invalid theme name containing '/' in " + std::string{label});
-    }
-  } else {
-    theme.name_ = std::string{label};
-  }
+  theme.name_ = theme_name;
 
-  if (wire.appearance.has_value()) {
-    if (*wire.appearance == "light") {
+  if (const auto it = raw_root.find("appearance"); it != raw_root.end()) {
+    std::string app;
+    if (glz::read_json(app, it->second.str)) {
+      AppendWarning(warnings_out,
+                    "invalid value for theme key 'appearance' in theme \"" +
+                        theme_name + "\": expected 'dark' or 'light'");
+    } else if (app == "light") {
       theme.appearance_ = ThemeAppearance::kLight;
-    } else if (*wire.appearance == "dark") {
+    } else if (app == "dark") {
       theme.appearance_ = ThemeAppearance::kDark;
     } else {
-      AppendWarning(warnings_out, "invalid theme appearance '" +
-                                      *wire.appearance + "' in theme \"" +
-                                      theme.name_ +
+      AppendWarning(warnings_out, "invalid theme appearance '" + app +
+                                      "' in theme \"" + theme.name_ +
                                       "\"; expected 'dark' or 'light'");
-      theme.appearance_ = ThemeAppearance::kDark;
     }
   }
 
-  const std::map<std::string, theme_wire::ColorValueWire> kEmptyVars{};
-  const auto& vars = wire.vars.has_value() ? *wire.vars : kEmptyVars;
-  const theme_wire::ThemeColorsWire& wire_colors = *wire.colors;
+  std::map<std::string, ColorValueWire> vars;
+  if (const auto it = raw_root.find("vars"); it != raw_root.end()) {
+    std::map<std::string, glz::raw_json> raw_vars{};
+    if (glz::read_json(raw_vars, it->second.str)) {
+      AppendWarning(warnings_out,
+                    "invalid value for theme key 'vars' in theme \"" +
+                        theme_name + "\": expected object");
+    } else {
+      for (const auto& [vk, vv] : raw_vars) {
+        ColorValueWire val{};
+        if (glz::read_json(val, vv.str)) {
+          AppendWarning(warnings_out,
+                        "invalid value for theme var '" + vk + "' in theme \"" +
+                            theme_name +
+                            "\": expected color string or ANSI-256 index");
+        } else {
+          vars.emplace(vk, std::move(val));
+        }
+      }
+    }
+  }
 
   std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)> resolved{};
   for (const TokenMeta& meta : kTokenMeta) {
-    const std::size_t idx = static_cast<std::size_t>(meta.token);
-    const auto& opt_val = wire_colors.*meta.field;
-    if (!opt_val.has_value()) {
+    const auto it = raw_colors.find(std::string{meta.name});
+    if (it == raw_colors.end()) {
       continue;
     }
-    const auto entry = ResolveColorValue(*opt_val, vars);
+    ColorValueWire val{};
+    if (glz::read_json(val, it->second.str)) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid color for token \"" + std::string{meta.name} +
+                            "\" in theme \"" + theme.name_ + "\"");
+    }
+    const auto entry = ResolveColorValue(val, vars);
     if (!entry.has_value()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "invalid color for token \"" + std::string{meta.name} +
                             "\" in theme \"" + theme.name_ + "\"");
     }
+    const std::size_t idx = static_cast<std::size_t>(meta.token);
     theme.colors_[idx] = *entry;
     resolved[idx] = true;
   }
 
   PIKE_TRY(ApplyThemeFallbacks(json_text, theme.appearance_, true_color,
                                theme.colors_, resolved));
-
   return theme;
 }
 
@@ -1454,17 +1064,16 @@ pike::Result<Theme> Theme::LoadFromFile(
   const std::string owned{path};
   auto content = pike::ReadFileToString(owned);
   if (!content.has_value()) {
-    if (content.error().code == pike::ErrorCode::kNotFound) {
-      return pike::Fail(pike::ErrorCode::kNotFound,
-                        "cannot open theme file: " + owned);
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed reading theme file: " + owned);
+    return pike::Fail(content.error().code == pike::ErrorCode::kNotFound
+                          ? pike::ErrorCode::kNotFound
+                          : pike::ErrorCode::kIoError,
+                      (content.error().code == pike::ErrorCode::kNotFound
+                           ? "cannot open theme file: "
+                           : "failed reading theme file: ") +
+                          owned);
   }
-  if (content->starts_with("\xEF\xBB\xBF")) {
-    content->erase(0, 3);
-  }
-  return LoadFromJsonString(*content, path, true_color, warnings_out);
+  return LoadFromJsonString(pike::StripUtf8BomView(*content), path, true_color,
+                            warnings_out);
 }
 
 Theme Theme::Resolve(
@@ -1473,12 +1082,11 @@ Theme Theme::Resolve(
     const TerminalColors& terminal_colors, bool true_color,
     std::string* diagnostic_out,
     std::optional<ThemeAppearance> appearance_hint) {
-  std::string_view target = TrimWs(selector);
+  std::string_view target = pike::TrimAscii(selector);
   if (target.empty()) {
     target = "system";
   }
 
-  // Handle dual light/dark spec: "<light-theme>/<dark-theme>".
   if (const std::size_t slash = target.find('/');
       slash != std::string_view::npos) {
     const ThemeAppearance app =
@@ -1486,9 +1094,9 @@ Theme Theme::Resolve(
             ? DetectTerminalAppearance(*terminal_colors.background,
                                        terminal_colors.foreground)
             : appearance_hint.value_or(ThemeAppearance::kDark);
-    target = app == ThemeAppearance::kLight ? target.substr(0, slash)
-                                            : target.substr(slash + 1);
-    target = TrimWs(target);
+    target = pike::TrimAscii(app == ThemeAppearance::kLight
+                                 ? target.substr(0, slash)
+                                 : target.substr(slash + 1));
   }
 
   if (target == "system") {
@@ -1526,51 +1134,23 @@ Theme Theme::Resolve(
 }
 
 std::string Theme::FgSgr(ThemeToken token) const {
-  const ThemeColorEntry& entry = colors_[static_cast<std::size_t>(token)];
-  if (entry.kind == ThemeColorEntry::Kind::kDefault) {
-    return entry.dim ? "\x1b[2m" : std::string{};
-  }
-  if (entry.kind == ThemeColorEntry::Kind::kAnsi256) {
-    return "\x1b[38;5;" + std::to_string(entry.index) + "m";
-  }
-  if (true_color_) {
-    return "\x1b[38;2;" + std::to_string(entry.rgb.r) + ";" +
-           std::to_string(entry.rgb.g) + ";" + std::to_string(entry.rgb.b) +
-           "m";
-  }
-  return "\x1b[38;5;" + std::to_string(RgbToAnsi256(entry.rgb)) + "m";
+  return FormatColorSgr(colors_[static_cast<std::size_t>(token)], true_color_,
+                        /*is_bg=*/false);
 }
 
 std::string Theme::BgSgr(ThemeToken token) const {
-  const ThemeColorEntry& entry = colors_[static_cast<std::size_t>(token)];
-  if (entry.kind == ThemeColorEntry::Kind::kDefault) {
-    return {};
-  }
-  if (entry.kind == ThemeColorEntry::Kind::kAnsi256) {
-    return "\x1b[48;5;" + std::to_string(entry.index) + "m";
-  }
-  if (true_color_) {
-    return "\x1b[48;2;" + std::to_string(entry.rgb.r) + ";" +
-           std::to_string(entry.rgb.g) + ";" + std::to_string(entry.rgb.b) +
-           "m";
-  }
-  return "\x1b[48;5;" + std::to_string(RgbToAnsi256(entry.rgb)) + "m";
+  return FormatColorSgr(colors_[static_cast<std::size_t>(token)], true_color_,
+                        /*is_bg=*/true);
 }
 
 std::string Theme::Fg(ThemeToken token, std::string_view text) const {
   const std::string sgr = FgSgr(token);
-  if (sgr.empty()) {
-    return std::string{text};
-  }
-  return sgr + std::string{text} + "\x1b[0m";
+  return sgr.empty() ? std::string{text} : sgr + std::string{text} + "\x1b[0m";
 }
 
 std::string Theme::Bg(ThemeToken token, std::string_view text) const {
   const std::string sgr = BgSgr(token);
-  if (sgr.empty()) {
-    return std::string{text};
-  }
-  return sgr + std::string{text} + "\x1b[0m";
+  return sgr.empty() ? std::string{text} : sgr + std::string{text} + "\x1b[0m";
 }
 
 std::string Theme::Bold(std::string_view text) const {

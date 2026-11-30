@@ -1,5 +1,7 @@
 #include "McpStdioRecorder.hpp"
 
+#include "ToolWireSchemas.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <cerrno>
@@ -14,46 +16,6 @@ namespace pike::tools {
 namespace {
 
 constexpr glz::opts kJsonOpts{.error_on_unknown_keys = false};
-
-// Embeds `text` as a JSON string. Unescaping yields the original bytes
-// verbatim: this is framing-level escaping, not interpretation.
-void AppendEscapedJsonString(std::string& out, std::string_view text) {
-  out.push_back('"');
-  for (const char raw : text) {
-    const auto c = static_cast<unsigned char>(raw);
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\b':
-        out += "\\b";
-        break;
-      case '\f':
-        out += "\\f";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20) {
-          out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-}
 
 }  // namespace
 
@@ -86,10 +48,9 @@ void McpStdioRecorder::RecordFrame(std::string_view frame) {
       std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
   std::string line;
   line.reserve(frame.size() + 32);
-  line += "{\"ts\":";
-  line += std::to_string(static_cast<std::int64_t>(ms));
-  line += ",\"msg\":";
-  AppendEscapedJsonString(line, frame);
+  line +=
+      "{\"ts\":" + std::to_string(static_cast<std::int64_t>(ms)) + ",\"msg\":";
+  detail::AppendJsonEscaped(line, frame);
   line += "}\n";
   if (std::fwrite(line.data(), 1, line.size(), file_.get()) != line.size() ||
       std::fflush(file_.get()) != 0) {

@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <format>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,13 +19,8 @@
 
 namespace pike::tools {
 
-// ---- Argument wire structs --------------------------------------------------
-// Named (not anonymous): glaze's reflection instantiates cross-TU templates
-// over these types, which requires linkage.
+// Named (not anonymous): glaze reflection requires external linkage.
 namespace tool_wire {
-
-// `ReadWire` is defined in `ReadKernelTypes.hpp` as the single SSOT shared by
-// schema generation, argument parsing, and `next_read` serialization.
 
 struct WriteWire {
   std::optional<std::string> path{};
@@ -43,7 +37,6 @@ struct EditWire {
   std::optional<std::vector<EditPairWire>> edits{};
 };
 
-// `timeout` is in seconds.
 struct BashWire {
   std::optional<std::string> command{};
   std::optional<double> timeout{};
@@ -78,14 +71,11 @@ struct ToolSearchWire {
 }  // namespace tool_wire
 
 namespace detail {
-
 namespace {
 
 using namespace tool_wire;
 
 constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
-
-// ---- Built-in tool schema derivation ---------------------------------------
 
 struct FieldMeta {
   std::string_view key{};
@@ -246,232 +236,25 @@ using WireField =
     std::remove_reference_t<typename glz::reflect<W>::template type<I>>;
 
 template <typename T>
-struct IsWireStringField : std::false_type {};
-template <>
-struct IsWireStringField<std::optional<std::string>> : std::true_type {};
+struct VectorElem {
+  static constexpr bool kIsVec = false;
+  using Type = void;
+};
+template <typename E>
+struct VectorElem<std::optional<std::vector<E>>> {
+  static constexpr bool kIsVec = true;
+  using Type = E;
+};
 
 template <typename T>
-struct IsWireBoolField : std::false_type {};
-template <>
-struct IsWireBoolField<std::optional<bool>> : std::true_type {};
-
-template <typename T>
-struct IsWireNumberField : std::false_type {};
-template <>
-struct IsWireNumberField<std::optional<double>> : std::true_type {};
-
-template <typename T>
-struct IsWireIntegerField : std::false_type {};
+struct IntOpt {
+  static constexpr bool kIsInt = false;
+};
 template <typename V>
   requires(std::integral<V> && !std::same_as<V, bool>)
-struct IsWireIntegerField<std::optional<V>> : std::true_type {};
-
-template <typename T>
-struct IsWireStringArrayField : std::false_type {};
-template <>
-struct IsWireStringArrayField<std::optional<std::vector<std::string>>>
-    : std::true_type {};
-
-template <typename T>
-struct IsWireStructArrayField : std::false_type {};
-template <typename E>
-  requires(!std::same_as<E, std::string>)
-struct IsWireStructArrayField<std::optional<std::vector<E>>> : std::true_type {
-  using Element = E;
+struct IntOpt<std::optional<V>> {
+  static constexpr bool kIsInt = true;
 };
-
-struct SchemaLengthCounter {
-  std::size_t length{0};
-  constexpr void Append(std::string_view text) { length += text.size(); }
-};
-
-template <std::size_t N>
-struct SchemaTextBuffer {
-  std::array<char, N> chars{};
-  std::size_t length{0};
-  constexpr void Append(std::string_view text) {
-    for (const char c : text) {
-      chars[length++] = c;
-    }
-  }
-};
-
-constexpr char HexDigit(unsigned value) {
-  return static_cast<char>(value < 10 ? '0' + value : 'a' + (value - 10));
-}
-
-constexpr void AppendJsonString(auto& out, std::string_view text) {
-  out.Append("\"");
-  for (const char c : text) {
-    switch (c) {
-      case '"':
-        out.Append(R"(\")");
-        break;
-      case '\\':
-        out.Append(R"(\\)");
-        break;
-      case '\b':
-        out.Append(R"(\b)");
-        break;
-      case '\f':
-        out.Append(R"(\f)");
-        break;
-      case '\n':
-        out.Append(R"(\n)");
-        break;
-      case '\r':
-        out.Append(R"(\r)");
-        break;
-      case '\t':
-        out.Append(R"(\t)");
-        break;
-      default: {
-        const unsigned char code = static_cast<unsigned char>(c);
-        if (code >= 0x20) {
-          out.Append(std::string_view{&c, 1});
-        } else {
-          const std::array<char, 6> escape = {
-              '\\', 'u', '0', '0', HexDigit(code >> 4), HexDigit(code & 0xF)};
-          out.Append(std::string_view{escape.data(), escape.size()});
-        }
-      }
-    }
-  }
-  out.Append("\"");
-}
-
-constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
-  std::array<char, 20> reversed{};
-  std::size_t count = 0;
-  do {
-    const unsigned digit = static_cast<unsigned>(value % 10);
-    reversed[count++] = static_cast<char>('0' + digit);
-    value /= 10;
-  } while (value != 0);
-  for (std::size_t i = count; i > 0; --i) {
-    out.Append(std::string_view{&reversed[i - 1], 1});
-  }
-}
-
-template <typename W>
-constexpr void EmitObjectSchema(auto& out);
-
-template <typename W, std::size_t I>
-constexpr void EmitFieldSchema(auto& out) {
-  using Field = WireField<W, I>;
-  const FieldMeta field = FieldTableFor<W>()[I];
-  if constexpr (IsWireStringField<Field>::value) {
-    out.Append(R"({"type":"string","description":)");
-    AppendJsonString(out, field.description);
-    out.Append("}");
-  } else if constexpr (IsWireBoolField<Field>::value) {
-    out.Append(R"({"type":"boolean","description":)");
-    AppendJsonString(out, field.description);
-    out.Append("}");
-  } else if constexpr (IsWireNumberField<Field>::value) {
-    out.Append(R"({"type":"number","description":)");
-    AppendJsonString(out, field.description);
-    out.Append("}");
-  } else if constexpr (IsWireIntegerField<Field>::value) {
-    out.Append(R"({"type":"integer")");
-    if (field.has_minimum) {
-      out.Append(R"(,"minimum":)");
-      AppendUnsigned(out, field.minimum);
-    }
-    if (field.has_maximum) {
-      out.Append(R"(,"maximum":)");
-      AppendUnsigned(out, field.maximum);
-    }
-    out.Append(R"(,"description":)");
-    AppendJsonString(out, field.description);
-    out.Append("}");
-  } else if constexpr (IsWireStringArrayField<Field>::value) {
-    out.Append(R"({"type":"array","minItems":)");
-    AppendUnsigned(out, field.min_items);
-    out.Append(R"(,"description":)");
-    AppendJsonString(out, field.description);
-    out.Append(R"(,"items":{"type":"string"}})");
-  } else if constexpr (IsWireStructArrayField<Field>::value) {
-    out.Append(R"({"type":"array","minItems":)");
-    AppendUnsigned(out, field.min_items);
-    out.Append(R"(,"description":)");
-    AppendJsonString(out, field.description);
-    out.Append(R"(,"items":)");
-    EmitObjectSchema<typename IsWireStructArrayField<Field>::Element>(out);
-    out.Append("}");
-  } else {
-    static_assert(sizeof(W) == 0, "wire field type has no JSON Schema mapping");
-  }
-}
-
-template <typename W, std::size_t I>
-constexpr void EmitPublishedProperty(auto& out, bool& first) {
-  const FieldMeta field = FieldTableFor<W>()[I];
-  if (!first) {
-    out.Append(",");
-  }
-  first = false;
-  AppendJsonString(out, field.key);
-  out.Append(":");
-  EmitFieldSchema<W, I>(out);
-}
-
-template <typename W, std::size_t... I>
-constexpr void EmitProperties(auto& out, bool& first,
-                              std::index_sequence<I...>) {
-  (EmitPublishedProperty<W, I>(out, first), ...);
-}
-
-template <typename W, std::size_t I>
-constexpr void EmitRequiredKey(auto& out, bool& first) {
-  const FieldMeta field = FieldTableFor<W>()[I];
-  if (!field.required) {
-    return;
-  }
-  if (!first) {
-    out.Append(",");
-  }
-  first = false;
-  AppendJsonString(out, field.key);
-}
-
-template <typename W, std::size_t... I>
-constexpr void EmitRequiredKeys(auto& out, bool& first,
-                                std::index_sequence<I...>) {
-  (EmitRequiredKey<W, I>(out, first), ...);
-}
-
-template <typename W>
-constexpr void EmitObjectSchema(auto& out) {
-  constexpr auto kFieldCount = glz::reflect<W>::size;
-  out.Append(R"({"type":"object","properties":{)");
-  bool first = true;
-  EmitProperties<W>(out, first, std::make_index_sequence<kFieldCount>{});
-  out.Append("},\"required\":[");
-  first = true;
-  EmitRequiredKeys<W>(out, first, std::make_index_sequence<kFieldCount>{});
-  out.Append("],\"additionalProperties\":false}");
-}
-
-template <typename W, std::size_t I>
-consteval bool FieldWellFormed() {
-  const FieldMeta field = FieldTableFor<W>()[I];
-  if (field.description.empty()) {
-    return false;
-  }
-  using Field = WireField<W, I>;
-  if constexpr (IsWireStructArrayField<Field>::value ||
-                IsWireStringArrayField<Field>::value) {
-    return field.min_items > 0;
-  } else {
-    return true;
-  }
-}
-
-template <typename W, std::size_t... I>
-consteval bool AllFieldsWellFormed(std::index_sequence<I...>) {
-  return (FieldWellFormed<W, I>() && ...);
-}
 
 template <typename W>
 consteval bool FieldTableLockedToStruct() {
@@ -481,11 +264,15 @@ consteval bool FieldTableLockedToStruct() {
     return false;
   }
   for (std::size_t i = 0; i < kKeys.size(); ++i) {
-    if (kKeys[i] != kTable[i].key) {
+    if (kKeys[i] != kTable[i].key || kTable[i].description.empty()) {
       return false;
     }
   }
-  return AllFieldsWellFormed<W>(std::make_index_sequence<kKeys.size()>{});
+  return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    return (
+        (!VectorElem<WireField<W, Is>>::kIsVec || kTable[Is].min_items > 0) &&
+        ...);
+  }(std::make_index_sequence<kKeys.size()>{});
 }
 
 static_assert(FieldTableLockedToStruct<ReadWire>());
@@ -499,186 +286,95 @@ static_assert(FieldTableLockedToStruct<LsWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
 
 template <typename W>
-constexpr std::size_t SchemaLength() {
-  SchemaLengthCounter counter{};
-  EmitObjectSchema<W>(counter);
-  return counter.length;
+std::string BuildObjectSchema();
+
+template <typename W, std::size_t I>
+std::string BuildFieldSchema() {
+  using Field = WireField<W, I>;
+  const FieldMeta f = FieldTableFor<W>()[I];
+  std::string out;
+  constexpr glz::opts kSkip{.skip_null_members = true};
+  if constexpr (std::same_as<Field, std::optional<std::string>>) {
+    (void)glz::write<kSkip>(
+        glz::obj{"type", "string", "description", f.description}, out);
+  } else if constexpr (std::same_as<Field, std::optional<bool>>) {
+    (void)glz::write<kSkip>(
+        glz::obj{"type", "boolean", "description", f.description}, out);
+  } else if constexpr (std::same_as<Field, std::optional<double>>) {
+    (void)glz::write<kSkip>(
+        glz::obj{"type", "number", "description", f.description}, out);
+  } else if constexpr (IntOpt<Field>::kIsInt) {
+    const std::optional<std::uint64_t> lo =
+        f.has_minimum ? std::optional{f.minimum} : std::nullopt;
+    const std::optional<std::uint64_t> hi =
+        f.has_maximum ? std::optional{f.maximum} : std::nullopt;
+    (void)glz::write<kSkip>(
+        glz::obj{"type", "integer", "minimum", lo, "maximum", hi, "description",
+                 f.description},
+        out);
+  } else if constexpr (VectorElem<Field>::kIsVec) {
+    using Elem = typename VectorElem<Field>::Type;
+    const glz::raw_json items = std::same_as<Elem, std::string>
+                                    ? glz::raw_json{R"({"type":"string"})"}
+                                    : glz::raw_json{BuildObjectSchema<Elem>()};
+    (void)glz::write<kSkip>(
+        glz::obj{"type", "array", "minItems", f.min_items, "description",
+                 f.description, "items", items},
+        out);
+  } else {
+    static_assert(sizeof(W) == 0, "wire field type has no JSON Schema mapping");
+  }
+  return out;
 }
 
 template <typename W>
-struct SchemaTextFor {
-  static constexpr auto kValue = [] {
-    constexpr std::size_t kLength = SchemaLength<W>();
-    SchemaTextBuffer<kLength> buffer{};
-    EmitObjectSchema<W>(buffer);
-    return buffer;
-  }();
-};
+std::string BuildObjectSchema() {
+  constexpr std::size_t kN = glz::reflect<W>::size;
+  constexpr auto kTable = FieldTableFor<W>();
+  std::string props = "{";
+  std::vector<std::string_view> required;
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    bool first = true;
+    (([&] {
+       if (!first) {
+         props.push_back(',');
+       }
+       first = false;
+       AppendJsonEscaped(props, kTable[Is].key);
+       props.push_back(':');
+       props += BuildFieldSchema<W, Is>();
+       if (kTable[Is].required) {
+         required.push_back(kTable[Is].key);
+       }
+     }()),
+     ...);
+  }(std::make_index_sequence<kN>{});
+  props.push_back('}');
 
-constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::kValue;
-constexpr std::string_view kReadSchema{kReadSchemaText.chars.data(),
-                                       kReadSchemaText.length};
-constexpr const auto& kWriteSchemaText = SchemaTextFor<WriteWire>::kValue;
-constexpr std::string_view kWriteSchema{kWriteSchemaText.chars.data(),
-                                        kWriteSchemaText.length};
-constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::kValue;
-constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
-                                       kEditSchemaText.length};
-constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::kValue;
-constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
-                                       kBashSchemaText.length};
-constexpr const auto& kGrepSchemaText = SchemaTextFor<GrepWire>::kValue;
-constexpr std::string_view kGrepSchema{kGrepSchemaText.chars.data(),
-                                       kGrepSchemaText.length};
-constexpr const auto& kFindSchemaText = SchemaTextFor<FindWire>::kValue;
-constexpr std::string_view kFindSchema{kFindSchemaText.chars.data(),
-                                       kFindSchemaText.length};
-constexpr const auto& kLsSchemaText = SchemaTextFor<LsWire>::kValue;
-constexpr std::string_view kLsSchema{kLsSchemaText.chars.data(),
-                                     kLsSchemaText.length};
-constexpr const auto& kToolSearchSchemaText =
-    SchemaTextFor<ToolSearchWire>::kValue;
-constexpr std::string_view kToolSearchSchema{kToolSearchSchemaText.chars.data(),
-                                             kToolSearchSchemaText.length};
-
-constexpr auto kToolSpecs = std::to_array<ToolSpec>({
-    ToolSpec{
-        .name = "read",
-        .kind = ToolKind::kRead,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
-        .default_active = true,
-        .prompt_snippet = "Read file or directory contents",
-        .description =
-            "Read the contents of a file or directory. Supports text files, "
-            "directories, and images (jpg, png, gif, webp). Images are sent as "
-            "attachments when the active model supports image input. For text "
-            "files, each line is prefixed with its 1-based line number (N→); "
-            "the prefix is for reference only and is not part of the file—omit "
-            "it in edit. Use offset (1-based; negative counts backwards from "
-            "EOF for files) and limit (default 2000) to read slices; output is "
-            "bounded by line, character, and estimated-token budgets. Prefer "
-            "parallel read calls for multiple files, call read directly for "
-            "known paths, and do not re-read solely to verify a successful "
-            "edit or write.",
-        .parameters_schema = kReadSchema,
-    },
-    ToolSpec{
-        .name = "bash",
-        .kind = ToolKind::kBash,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
-        .default_active = true,
-        .prompt_snippet = "Execute bash commands",
-        .description =
-            "Execute a bash command in the current working directory. Returns "
-            "stdout and stderr. Optionally provide a timeout in seconds.",
-        .parameters_schema = kBashSchema,
-    },
-    ToolSpec{
-        .name = "edit",
-        .kind = ToolKind::kEdit,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
-        .default_active = true,
-        .prompt_snippet =
-            "Make surgical edits to files using exact old_text/new_text "
-            "matches",
-        .description =
-            "Edit a file with one or more unique, non-overlapping exact-text "
-            "replacements, all matched against the original content.",
-        .parameters_schema = kEditSchema,
-    },
-    ToolSpec{
-        .name = "write",
-        .kind = ToolKind::kWrite,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
-        .default_active = true,
-        .prompt_snippet = "Create or overwrite files",
-        .description =
-            "Write content to a file, creating missing parent directories and "
-            "overwriting an existing file.",
-        .parameters_schema = kWriteSchema,
-    },
-    ToolSpec{
-        .name = "grep",
-        .kind = ToolKind::kGrep,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
-        .default_active = false,
-        .prompt_snippet = "Search file contents for patterns",
-        .description =
-            "Search file contents for a pattern. Returns matching lines with "
-            "file paths and line numbers. Respects .gitignore. Output is "
-            "truncated to 100 matches or 50KB (whichever is hit first). Long "
-            "lines are truncated to 500 chars.",
-        .parameters_schema = kGrepSchema,
-    },
-    ToolSpec{
-        .name = "find",
-        .kind = ToolKind::kFind,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
-        .default_active = false,
-        .prompt_snippet = "Find files by glob pattern",
-        .description =
-            "Search for files by glob pattern. Returns matching file paths "
-            "relative to the search directory. Respects .gitignore. Output is "
-            "truncated to 1000 results or 50KB (whichever is hit first).",
-        .parameters_schema = kFindSchema,
-    },
-    ToolSpec{
-        .name = "ls",
-        .kind = ToolKind::kLs,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
-        .default_active = false,
-        .prompt_snippet = "List directory contents",
-        .description =
-            "List directory contents. Returns entries sorted alphabetically, "
-            "with '/' suffix for directories. Includes dotfiles. Output is "
-            "truncated to 500 entries or 50KB (whichever is hit first).",
-        .parameters_schema = kLsSchema,
-    },
-    ToolSpec{
-        .name = "tool_search",
-        .kind = ToolKind::kToolSearch,
-        .read_only = false,
-        .exposure = ToolExposure::kModelOnly,
-        .default_active = false,
-        .prompt_snippet = "Search deferred tools and activate matching tools",
-        .description =
-            "# Tool discovery\n\nSearches over deferred tool metadata with "
-            "BM25 and exposes matching tools for the next model call.\n\nSome "
-            "of the tools, such as tools of MCP servers, may not have been "
-            "provided to you upfront, and you should use this tool "
-            "(`tool_search`) to search for the required tools. For MCP tool "
-            "discovery, always use `tool_search`.",
-        .parameters_schema = kToolSearchSchema,
-    },
-});
-
-consteval bool AllToolSpecsWellFormed() noexcept {
-  for (const ToolSpec& spec : kToolSpecs) {
-    if (spec.name.empty() || spec.prompt_snippet.empty() ||
-        spec.description.empty() || spec.parameters_schema.empty()) {
-      return false;
-    }
-  }
-  return true;
+  std::string out;
+  (void)glz::write_json(
+      glz::obj{"type", "object", "properties", glz::raw_json{std::move(props)},
+               "required", required, "additionalProperties", false},
+      out);
+  return out;
 }
-static_assert(AllToolSpecsWellFormed(),
-              "every built-in ToolSpec must provide name, prompt_snippet, "
-              "description, and parameters_schema");
+
+template <typename W>
+std::string_view CachedSchema() {
+  static const std::string kSchema = BuildObjectSchema<W>();
+  return kSchema;
+}
+
+constexpr std::array<std::string_view, 4> kDefaultActiveTools = {
+    "read", "bash", "edit", "write"};
 
 template <typename T>
 pike::Result<T> ParseArguments(std::string_view tool,
                                std::string_view arguments) {
   T parsed{};
-  const auto ec =
-      glz::read<glz::opts{.error_on_unknown_keys = true}>(parsed, arguments);
-  if (ec) {
+  if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = true}>(
+          parsed, arguments);
+      ec) {
     return pike::Fail(
         pike::ErrorCode::kToolValidationFailed,
         std::string{tool} +
@@ -695,6 +391,32 @@ pike::Error MissingRequired(std::string_view tool, std::string_view field) {
                              std::string{field} + "'");
 }
 
+pike::Result<std::string> RequireNonEmpty(std::string_view tool,
+                                          std::string_view field,
+                                          std::optional<std::string>& opt,
+                                          bool trim = false) {
+  if (!opt.has_value()) {
+    return std::unexpected(MissingRequired(tool, field));
+  }
+  std::string val = trim ? std::string{pike::TrimAscii(*opt)} : std::move(*opt);
+  if (val.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      std::string{tool} + ": " + std::string{field} +
+                          " must be a non-empty string");
+  }
+  return val;
+}
+
+pike::Result<std::uint64_t> CheckPositiveLimit(
+    std::string_view tool, std::optional<std::uint64_t> limit,
+    std::uint64_t fallback, std::string_view zero_msg = "limit must be >= 1") {
+  if (limit.has_value() && *limit == 0) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      std::string{tool} + ": " + std::string{zero_msg});
+  }
+  return limit.value_or(fallback);
+}
+
 pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   if (!wire.edits.has_value()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
@@ -704,53 +426,40 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "edit: edits must contain at least one replacement");
   }
-
   std::vector<EditPair> edits;
   edits.reserve(wire.edits->size());
   for (std::size_t i = 0; i < wire.edits->size(); ++i) {
-    EditPairWire& entry = (*wire.edits)[i];
+    EditPairWire& e = (*wire.edits)[i];
     const std::string label = "edits[" + std::to_string(i) + "]";
-    if (!entry.old_text.has_value()) {
+    if (!e.old_text.has_value()) {
       return pike::Fail(
           pike::ErrorCode::kToolValidationFailed,
           "edit: " + label + ": missing required string field 'old_text'");
     }
-    if (!entry.new_text.has_value()) {
+    if (!e.new_text.has_value()) {
       return pike::Fail(
           pike::ErrorCode::kToolValidationFailed,
           "edit: " + label + ": missing required string field 'new_text'");
     }
-    if (entry.old_text->empty()) {
+    if (e.old_text->empty()) {
       return pike::Fail(
           pike::ErrorCode::kToolValidationFailed,
           "edit: " + label + ".old_text must be a non-empty string");
     }
-    edits.push_back(EditPair{.old_text = std::move(*entry.old_text),
-                             .new_text = std::move(*entry.new_text)});
+    edits.push_back({.old_text = std::move(*e.old_text),
+                     .new_text = std::move(*e.new_text)});
   }
   return edits;
-}
-
-std::string TrimAsciiWhitespace(std::string_view text) {
-  return std::string{pike::TrimAscii(text)};
 }
 
 pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<ReadWire>(call.name, call.arguments)));
-  if (!wire.path.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "path"));
-  }
-  std::string trimmed_path = TrimAsciiWhitespace(*wire.path);
-  if (trimmed_path.empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: path must be a non-empty string");
-  }
-  // Zero-default normalization (`offset == 0 -> 1`, `limit == 0 -> default`)
-  // lives in `read_kernel::NormalizeReadRequest` as a single policy point.
-  return ReadArgs{.path = std::move(trimmed_path),
-                  .offset = wire.offset,
-                  .limit = wire.limit};
+  PIKE_ASSIGN_OR_RETURN(
+      std::string path,
+      RequireNonEmpty(call.name, "path", wire.path, /*trim=*/true));
+  return ReadArgs{
+      .path = std::move(path), .offset = wire.offset, .limit = wire.limit};
 }
 
 pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {
@@ -773,27 +482,17 @@ pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {
 pike::Result<EditArgs> ValidateEdit(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<EditWire>(call.name, call.arguments)));
-  if (!wire.path.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "path"));
-  }
-  if (wire.path->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit: path must be a non-empty string");
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string path,
+                        RequireNonEmpty(call.name, "path", wire.path));
   PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits, NormalizeEdits(wire));
-  return EditArgs{.path = std::move(*wire.path), .edits = std::move(edits)};
+  return EditArgs{.path = std::move(path), .edits = std::move(edits)};
 }
 
 pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<BashWire>(call.name, call.arguments)));
-  if (!wire.command.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "command"));
-  }
-  if (wire.command->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "bash: command must be a non-empty string");
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string command,
+                        RequireNonEmpty(call.name, "command", wire.command));
   if (wire.timeout.has_value()) {
     const double secs = *wire.timeout;
     if (!std::isfinite(secs) || secs <= 0.0) {
@@ -806,53 +505,41 @@ pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call) {
                         "bash: timeout exceeds maximum supported duration");
     }
   }
-  return BashArgs{.command = std::move(*wire.command),
+  return BashArgs{.command = std::move(command),
                   .timeout_seconds = wire.timeout};
 }
 
 pike::Result<GrepParams> ValidateGrep(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<GrepWire>(call.name, call.arguments)));
-  if (!wire.pattern.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "pattern"));
-  }
-  if (wire.pattern->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "grep: pattern must be a non-empty string");
-  }
-  if (wire.limit.has_value() && *wire.limit == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "grep: limit must be >= 1");
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string pattern,
+                        RequireNonEmpty(call.name, "pattern", wire.pattern));
+  PIKE_ASSIGN_OR_RETURN(
+      std::uint64_t limit,
+      CheckPositiveLimit(call.name, wire.limit, kDefaultGrepLimit));
   return GrepParams{
-      .pattern = std::move(*wire.pattern),
+      .pattern = std::move(pattern),
       .path = std::move(wire.path),
       .glob = std::move(wire.glob),
       .ignore_case = wire.ignore_case.value_or(false),
       .literal = wire.literal.value_or(false),
       .context = wire.context.value_or(0),
-      .limit = wire.limit.value_or(kDefaultGrepLimit),
+      .limit = limit,
   };
 }
 
 pike::Result<FindParams> ValidateFind(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<FindWire>(call.name, call.arguments)));
-  if (!wire.pattern.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "pattern"));
-  }
-  if (wire.pattern->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "find: pattern must be a non-empty string");
-  }
-  if (wire.limit.has_value() && *wire.limit == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "find: limit must be >= 1");
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string pattern,
+                        RequireNonEmpty(call.name, "pattern", wire.pattern));
+  PIKE_ASSIGN_OR_RETURN(
+      std::uint64_t limit,
+      CheckPositiveLimit(call.name, wire.limit, kDefaultFindLimit));
   return FindParams{
-      .pattern = std::move(*wire.pattern),
+      .pattern = std::move(pattern),
       .path = std::move(wire.path),
-      .limit = wire.limit.value_or(kDefaultFindLimit),
+      .limit = limit,
   };
 }
 
@@ -861,14 +548,10 @@ pike::Result<LsParams> ValidateLs(const ToolCallRequest& call) {
                                    ? std::string_view{"{}"}
                                    : std::string_view{call.arguments};
   PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<LsWire>(call.name, raw)));
-  if (wire.limit.has_value() && *wire.limit == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "ls: limit must be >= 1");
-  }
-  return LsParams{
-      .path = std::move(wire.path),
-      .limit = wire.limit.value_or(kDefaultLsLimit),
-  };
+  PIKE_ASSIGN_OR_RETURN(
+      std::uint64_t limit,
+      CheckPositiveLimit(call.name, wire.limit, kDefaultLsLimit));
+  return LsParams{.path = std::move(wire.path), .limit = limit};
 }
 
 pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
@@ -877,58 +560,148 @@ pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   if (!wire.query.has_value()) {
     return std::unexpected(MissingRequired(call.name, "query"));
   }
-  bool has_non_space = false;
-  for (const char c : *wire.query) {
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-      has_non_space = true;
-      break;
-    }
-  }
-  if (!has_non_space) {
+  if (!pike::HasNonWhitespace(*wire.query)) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "tool_search: query must not be empty");
   }
-  if (wire.limit.has_value() && *wire.limit == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "tool_search: limit must be a positive integer");
-  }
-  return ToolSearchArgs{
-      .query = std::move(*wire.query),
-      .limit = wire.limit.value_or(kDefaultToolSearchLimit),
-  };
+  PIKE_ASSIGN_OR_RETURN(
+      std::uint64_t limit,
+      CheckPositiveLimit(call.name, wire.limit, kDefaultToolSearchLimit,
+                         "limit must be a positive integer"));
+  return ToolSearchArgs{.query = std::move(*wire.query), .limit = limit};
 }
-
-consteval std::size_t CountDefaultActiveBuiltinTools() noexcept {
-  std::size_t count = 0;
-  for (const ToolSpec& spec : kToolSpecs) {
-    if (spec.default_active) {
-      ++count;
-    }
-  }
-  return count;
-}
-
-constexpr auto kDefaultActiveTools = []() consteval {
-  std::array<std::string_view, CountDefaultActiveBuiltinTools()> names{};
-  std::size_t idx = 0;
-  for (const ToolSpec& spec : kToolSpecs) {
-    if (spec.default_active) {
-      names[idx++] = spec.name;
-    }
-  }
-  return names;
-}();
 
 }  // namespace
 
-std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
+std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
+  static const std::array<ToolSpec, 8> kSpecs{{
+      {
+          .name = "read",
+          .kind = ToolKind::kRead,
+          .read_only = true,
+          .exposure = ToolExposure::kDirect,
+          .default_active = true,
+          .prompt_snippet = "Read file or directory contents",
+          .description =
+              "Read the contents of a file or directory. Supports text files, "
+              "directories, and images (jpg, png, gif, webp). Images are sent "
+              "as attachments when the active model supports image input. For "
+              "text files, each line is prefixed with its 1-based line number "
+              "(N→); the prefix is for reference only and is not part of the "
+              "file—omit it in edit. Use offset (1-based; negative counts "
+              "backwards from EOF for files) and limit (default 2000) to read "
+              "slices; output is bounded by line, character, and "
+              "estimated-token budgets. Prefer parallel read calls for "
+              "multiple files, call read directly for known paths, and do not "
+              "re-read solely to verify a successful edit or write.",
+          .parameters_schema = CachedSchema<ReadWire>(),
+      },
+      {
+          .name = "bash",
+          .kind = ToolKind::kBash,
+          .read_only = false,
+          .exposure = ToolExposure::kDirect,
+          .default_active = true,
+          .prompt_snippet = "Execute bash commands",
+          .description =
+              "Execute a bash command in the current working directory. "
+              "Returns stdout and stderr. Optionally provide a timeout in "
+              "seconds.",
+          .parameters_schema = CachedSchema<BashWire>(),
+      },
+      {
+          .name = "edit",
+          .kind = ToolKind::kEdit,
+          .read_only = false,
+          .exposure = ToolExposure::kDirect,
+          .default_active = true,
+          .prompt_snippet =
+              "Make surgical edits to files using exact old_text/new_text "
+              "matches",
+          .description =
+              "Edit a file with one or more unique, non-overlapping exact-text "
+              "replacements, all matched against the original content.",
+          .parameters_schema = CachedSchema<EditWire>(),
+      },
+      {
+          .name = "write",
+          .kind = ToolKind::kWrite,
+          .read_only = false,
+          .exposure = ToolExposure::kDirect,
+          .default_active = true,
+          .prompt_snippet = "Create or overwrite files",
+          .description =
+              "Write content to a file, creating missing parent directories "
+              "and overwriting an existing file.",
+          .parameters_schema = CachedSchema<WriteWire>(),
+      },
+      {
+          .name = "grep",
+          .kind = ToolKind::kGrep,
+          .read_only = true,
+          .exposure = ToolExposure::kDirect,
+          .default_active = false,
+          .prompt_snippet = "Search file contents for patterns",
+          .description =
+              "Search file contents for a pattern. Returns matching lines with "
+              "file paths and line numbers. Respects .gitignore. Output is "
+              "truncated to 100 matches or 50KB (whichever is hit first). Long "
+              "lines are truncated to 500 chars.",
+          .parameters_schema = CachedSchema<GrepWire>(),
+      },
+      {
+          .name = "find",
+          .kind = ToolKind::kFind,
+          .read_only = true,
+          .exposure = ToolExposure::kDirect,
+          .default_active = false,
+          .prompt_snippet = "Find files by glob pattern",
+          .description =
+              "Search for files by glob pattern. Returns matching file paths "
+              "relative to the search directory. Respects .gitignore. Output "
+              "is truncated to 1000 results or 50KB (whichever is hit first).",
+          .parameters_schema = CachedSchema<FindWire>(),
+      },
+      {
+          .name = "ls",
+          .kind = ToolKind::kLs,
+          .read_only = true,
+          .exposure = ToolExposure::kDirect,
+          .default_active = false,
+          .prompt_snippet = "List directory contents",
+          .description =
+              "List directory contents. Returns entries sorted alphabetically, "
+              "with '/' suffix for directories. Includes dotfiles. Output is "
+              "truncated to 500 entries or 50KB (whichever is hit first).",
+          .parameters_schema = CachedSchema<LsWire>(),
+      },
+      {
+          .name = "tool_search",
+          .kind = ToolKind::kToolSearch,
+          .read_only = false,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = false,
+          .prompt_snippet = "Search deferred tools and activate matching tools",
+          .description =
+              "# Tool discovery\n\nSearches over deferred tool metadata with "
+              "BM25 and exposes matching tools for the next model "
+              "call.\n\nSome "
+              "of the tools, such as tools of MCP servers, may not have been "
+              "provided to you upfront, and you should use this tool "
+              "(`tool_search`) to search for the required tools. For MCP tool "
+              "discovery, always use `tool_search`.",
+          .parameters_schema = CachedSchema<ToolSearchWire>(),
+      },
+  }};
+  return kSpecs;
+}
 
 std::span<const std::string_view> DefaultActiveToolNames() noexcept {
   return kDefaultActiveTools;
 }
 
 const ToolSpec* FindTool(std::string_view name) noexcept {
-  for (const ToolSpec& spec : kToolSpecs) {
+  for (const ToolSpec& spec : BuiltinToolSpecs()) {
     if (spec.name == name) {
       return &spec;
     }
@@ -947,6 +720,7 @@ bool IsMcpToolName(std::string_view name) noexcept {
 }
 
 void AppendJsonEscaped(std::string& out, std::string_view text) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
   out.push_back('"');
   for (const char raw : text) {
     const auto c = static_cast<unsigned char>(raw);
@@ -974,7 +748,9 @@ void AppendJsonEscaped(std::string& out, std::string_view text) {
         break;
       default:
         if (c < 0x20) {
-          out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+          out += "\\u00";
+          out.push_back(kHex[c >> 4]);
+          out.push_back(kHex[c & 0x0F]);
         } else {
           out.push_back(static_cast<char>(c));
         }
@@ -985,55 +761,55 @@ void AppendJsonEscaped(std::string& out, std::string_view text) {
 }
 
 ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content) {
-  return ToolOutcome{.tool_call_id = request.id,
-                     .name = request.name,
-                     .success = true,
-                     .content = std::move(content),
-                     .error = {}};
+  return {.tool_call_id = request.id,
+          .name = request.name,
+          .success = true,
+          .content = std::move(content),
+          .error = {}};
 }
 
 ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
                         std::string detail) {
-  return ToolOutcome{.tool_call_id = request.id,
-                     .name = request.name,
-                     .success = false,
-                     .content = std::move(detail),
-                     .error = std::move(error)};
+  return {.tool_call_id = request.id,
+          .name = request.name,
+          .success = false,
+          .content = std::move(detail),
+          .error = std::move(error)};
 }
 
 pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     ToolKind kind, const ToolCallRequest& call) {
   switch (kind) {
     case ToolKind::kRead: {
-      PIKE_ASSIGN_OR_RETURN(ReadArgs args, ValidateRead(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateRead(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kWrite: {
-      PIKE_ASSIGN_OR_RETURN(WriteArgs args, ValidateWrite(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateWrite(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kEdit: {
-      PIKE_ASSIGN_OR_RETURN(EditArgs args, ValidateEdit(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateEdit(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kBash: {
-      PIKE_ASSIGN_OR_RETURN(BashArgs args, ValidateBash(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateBash(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {
-      PIKE_ASSIGN_OR_RETURN(GrepParams args, ValidateGrep(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateGrep(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kFind: {
-      PIKE_ASSIGN_OR_RETURN(FindParams args, ValidateFind(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateFind(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kLs: {
-      PIKE_ASSIGN_OR_RETURN(LsParams args, ValidateLs(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateLs(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kToolSearch: {
-      PIKE_ASSIGN_OR_RETURN(ToolSearchArgs args, ValidateToolSearch(call));
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateToolSearch(call));
       return ValidatedArgs{std::move(args)};
     }
   }

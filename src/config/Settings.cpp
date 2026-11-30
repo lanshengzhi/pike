@@ -3,16 +3,14 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
-#include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
+#include <charconv>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -21,21 +19,18 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unistd.h>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::config {
-
-// ---- Declarative snake_case config.json Wire Structs (ADR-0001) ------------
-// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
-namespace config_wire {
+namespace settings_codec {
 
 using BoolOrString = std::variant<bool, std::string>;
 using NumberOrString = std::variant<double, std::string>;
 
-struct ProviderEndpointWire {
+struct ProviderEndpointWriteWire {
   std::optional<std::string> protocol{};
   std::optional<std::string> base_url{};
   std::optional<std::string> api_key_env{};
@@ -43,91 +38,269 @@ struct ProviderEndpointWire {
   std::optional<std::vector<DeclaredModelConfig>> models{};
 };
 
-struct CompactionWire {
-  std::optional<bool> enabled{};
-  std::optional<double> reserve_tokens{};
-  std::optional<double> keep_recent_tokens{};
+template <typename IntT>
+void AssignNonNeg(double src, IntT& dst) noexcept {
+  if (!std::isfinite(src) || src < 0.0) {
+    return;
+  }
+  constexpr double kMax = static_cast<double>(std::numeric_limits<IntT>::max());
+  dst = src >= kMax ? std::numeric_limits<IntT>::max() : static_cast<IntT>(src);
+}
+
+template <typename MemberPtr>
+struct MemberOwner;
+template <typename ClassT, typename FieldT>
+struct MemberOwner<FieldT ClassT::*> {
+  using Type = ClassT;
 };
 
-struct BranchSummaryWire {
-  std::optional<double> reserve_tokens{};
-  std::optional<bool> skip_prompt{};
+template <auto Member>
+consteval auto NonNegField() {
+  using ClassT = typename MemberOwner<decltype(Member)>::Type;
+  return glz::custom<
+      [](ClassT& obj, double v) { AssignNonNeg(v, obj.*Member); }, Member>;
+}
+
+inline std::string NormalizeBoolOrString(const BoolOrString& src) {
+  if (const bool* b = std::get_if<bool>(&src)) {
+    return *b ? std::string{"true"} : std::string{"false"};
+  }
+  return std::get<std::string>(src);
+}
+
+inline bool OneOf(std::string_view v,
+                  std::initializer_list<std::string_view> allowed) noexcept {
+  return std::find(allowed.begin(), allowed.end(), v) != allowed.end();
+}
+
+}  // namespace settings_codec
+}  // namespace pike::config
+
+template <>
+struct glz::meta<pike::config::CompactionSettings> {
+  using T = pike::config::CompactionSettings;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "enabled", &T::enabled, "reserve_tokens",
+      pike::config::settings_codec::NonNegField<&T::reserve_tokens>(),
+      "keep_recent_tokens",
+      pike::config::settings_codec::NonNegField<&T::keep_recent_tokens>());
 };
 
-struct RetryWire {
-  std::optional<bool> enabled{};
-  std::optional<double> max_retries{};
-  std::optional<double> base_delay_ms{};
-  std::optional<double> max_agent_delay_ms{};
+template <>
+struct glz::meta<pike::config::BranchSummarySettings> {
+  using T = pike::config::BranchSummarySettings;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "reserve_tokens",
+      pike::config::settings_codec::NonNegField<&T::reserve_tokens>(),
+      "skip_prompt", &T::skip_prompt);
 };
 
-struct TerminalWire {
-  std::optional<bool> show_images{};
-  std::optional<double> image_width_cells{};
-  std::optional<bool> clear_on_shrink{};
-  std::optional<bool> show_terminal_progress{};
-  std::optional<BoolOrString> hyperlinks{};
-  std::optional<BoolOrString> images{};
-  std::optional<BoolOrString> true_color{};
+template <>
+struct glz::meta<pike::config::RetrySettings> {
+  using T = pike::config::RetrySettings;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "enabled", &T::enabled, "max_retries",
+      pike::config::settings_codec::NonNegField<&T::max_retries>(),
+      "base_delay_ms",
+      pike::config::settings_codec::NonNegField<&T::base_delay_ms>(),
+      "max_agent_delay_ms",
+      pike::config::settings_codec::NonNegField<&T::max_agent_delay_ms>());
 };
 
-struct ImageWire {
-  std::optional<bool> auto_resize{};
-  std::optional<bool> block_images{};
+template <>
+struct glz::meta<pike::config::TerminalSettings> {
+  using T = pike::config::TerminalSettings;
+  using BS = pike::config::settings_codec::BoolOrString;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "show_images", &T::show_images, "image_width_cells",
+      pike::config::settings_codec::NonNegField<&T::image_width_cells>(),
+      "clear_on_shrink", &T::clear_on_shrink, "show_terminal_progress",
+      &T::show_terminal_progress, "hyperlinks",
+      glz::custom<[](T& s, const BS& v) {
+        auto norm = pike::config::settings_codec::NormalizeBoolOrString(v);
+        if (pike::config::settings_codec::OneOf(norm,
+                                                {"auto", "true", "false"})) {
+          s.hyperlinks = std::move(norm);
+        }
+      },
+                  &T::hyperlinks>,
+      "images",
+      glz::custom<[](T& s, const BS& v) {
+        auto norm = pike::config::settings_codec::NormalizeBoolOrString(v);
+        if (pike::config::settings_codec::OneOf(
+                norm, {"kitty", "iterm2", "auto", "false"})) {
+          s.images = std::move(norm);
+        }
+      },
+                  &T::images>,
+      "true_color",
+      glz::custom<[](T& s, const BS& v) {
+        auto norm = pike::config::settings_codec::NormalizeBoolOrString(v);
+        if (pike::config::settings_codec::OneOf(norm,
+                                                {"auto", "true", "false"})) {
+          s.true_color = std::move(norm);
+        }
+      },
+                  &T::true_color>);
 };
 
-struct MarkdownWire {
-  std::optional<std::string> code_block_indent{};
-  std::optional<std::string> mermaid{};
+template <>
+struct glz::meta<pike::config::MarkdownSettings> {
+  using T = pike::config::MarkdownSettings;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value =
+      glz::object("code_block_indent", &T::code_block_indent, "mermaid",
+                  glz::custom<[](T& s, std::string v) {
+                    if (pike::config::settings_codec::OneOf(
+                            v, {"off", "final", "streaming"})) {
+                      s.mermaid = std::move(v);
+                    }
+                  },
+                              &T::mermaid>);
 };
 
-struct TuiWire {
-  std::optional<std::string> default_provider{};
-  std::optional<std::map<std::string, std::string>> model_thinking_levels{};
-  std::optional<std::string> theme{};
-  std::optional<std::string> mode{};
-  std::optional<BoolOrString> quiet_startup{};
-  std::optional<bool> hide_thinking_block{};
-  std::optional<bool> show_cache_miss_notices{};
-  std::optional<bool> enable_skill_commands{};
-  std::optional<std::string> external_editor{};
-  std::optional<std::string> double_escape_action{};
-  std::optional<std::string> tree_filter_mode{};
-  std::optional<double> editor_padding_x{};
-  std::optional<double> output_pad{};
-  std::optional<double> autocomplete_max_visible{};
-  std::optional<bool> show_hardware_cursor{};
-  std::optional<std::string> fullscreen_exit_output{};
-  std::optional<std::string> fullscreen_scrollbar{};
-  std::optional<bool> fullscreen_copy_on_select{};
-  std::optional<NumberOrString> fullscreen_wheel_scroll_lines{};
-  std::optional<BranchSummaryWire> branch_summary{};
-  std::optional<TerminalWire> terminal{};
-  std::optional<ImageWire> images{};
-  std::optional<MarkdownWire> markdown{};
+template <>
+struct glz::meta<pike::config::TuiSettings> {
+  using T = pike::config::TuiSettings;
+  using BS = pike::config::settings_codec::BoolOrString;
+  using NS = pike::config::settings_codec::NumberOrString;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "default_provider", &T::default_provider, "model_thinking_levels",
+      &T::model_thinking_levels, "theme", &T::theme, "mode",
+      glz::custom<[](T& s, std::string v) {
+        if (pike::config::settings_codec::OneOf(v, {"fullscreen", "regular"})) {
+          s.mode = std::move(v);
+        }
+      },
+                  &T::mode>,
+      "quiet_startup",
+      glz::custom<[](T& s, const BS& v) {
+        auto norm = pike::config::settings_codec::NormalizeBoolOrString(v);
+        if (pike::config::settings_codec::OneOf(norm,
+                                                {"false", "true", "header"})) {
+          s.quiet_startup = std::move(norm);
+        }
+      },
+                  &T::quiet_startup>,
+      "hide_thinking_block", &T::hide_thinking_block, "show_cache_miss_notices",
+      &T::show_cache_miss_notices, "enable_skill_commands",
+      &T::enable_skill_commands, "external_editor", &T::external_editor,
+      "double_escape_action",
+      glz::custom<[](T& s, std::string v) {
+        if (pike::config::settings_codec::OneOf(v, {"tree", "fork", "none"})) {
+          s.double_escape_action = std::move(v);
+        }
+      },
+                  &T::double_escape_action>,
+      "tree_filter_mode",
+      glz::custom<[](T& s, std::string v) {
+        if (pike::config::settings_codec::OneOf(
+                v,
+                {"default", "no_tools", "user_only", "labeled_only", "all"})) {
+          s.tree_filter_mode = std::move(v);
+        }
+      },
+                  &T::tree_filter_mode>,
+      "editor_padding_x",
+      pike::config::settings_codec::NonNegField<&T::editor_padding_x>(),
+      "output_pad", pike::config::settings_codec::NonNegField<&T::output_pad>(),
+      "autocomplete_max_visible",
+      pike::config::settings_codec::NonNegField<&T::autocomplete_max_visible>(),
+      "show_hardware_cursor", &T::show_hardware_cursor,
+      "fullscreen_exit_output",
+      glz::custom<[](T& s, std::string v) {
+        if (pike::config::settings_codec::OneOf(
+                v, {"transcript", "resume_hint"})) {
+          s.fullscreen_exit_output = std::move(v);
+        }
+      },
+                  &T::fullscreen_exit_output>,
+      "fullscreen_scrollbar",
+      glz::custom<[](T& s, std::string v) {
+        if (pike::config::settings_codec::OneOf(v,
+                                                {"auto", "always", "hidden"})) {
+          s.fullscreen_scrollbar = std::move(v);
+        }
+      },
+                  &T::fullscreen_scrollbar>,
+      "fullscreen_copy_on_select", &T::fullscreen_copy_on_select,
+      "fullscreen_wheel_scroll_lines",
+      glz::custom<[](T& s, const NS& v) {
+        if (const auto* str = std::get_if<std::string>(&v)) {
+          if (*str == "auto") {
+            s.fullscreen_wheel_scroll_lines = "auto";
+          }
+        } else if (const auto* num = std::get_if<double>(&v);
+                   num != nullptr && std::isfinite(*num)) {
+          s.fullscreen_wheel_scroll_lines =
+              std::to_string(std::clamp(static_cast<int>(*num), 1, 100));
+        }
+      },
+                  &T::fullscreen_wheel_scroll_lines>,
+      "branch_summary", &T::branch_summary, "terminal", &T::terminal, "images",
+      &T::images, "markdown", &T::markdown);
 };
 
-struct ConfigWire {
-  std::optional<std::string> default_model{};
-  std::optional<std::string> default_thinking{};
-  std::optional<std::vector<std::string>> default_tools{};
-  std::optional<std::vector<std::string>> enabled_models{};
-  std::optional<std::map<std::string, ProviderEndpointWire>> providers{};
-  std::optional<CompactionWire> compaction{};
-  std::optional<RetryWire> retry{};
-  std::optional<TuiWire> tui{};
-  std::optional<std::vector<std::string>> skill_dirs{};
-  std::optional<std::vector<std::string>> prompt_dirs{};
-  std::optional<std::vector<std::string>> theme_dirs{};
-  std::optional<std::string> default_project_trust{};
-  std::optional<std::string> steering_mode{};
-  std::optional<std::string> follow_up_mode{};
-  std::optional<std::string> http_proxy{};
-  std::optional<NumberOrString> http_idle_timeout_ms{};
+template <>
+struct glz::meta<pike::config::Settings> {
+  using T = pike::config::Settings;
+  using NS = pike::config::settings_codec::NumberOrString;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value = glz::object(
+      "default_model", &T::default_model, "default_thinking",
+      &T::default_thinking, "default_tools", &T::default_tools,
+      "enabled_models", &T::enabled_models, "providers", &T::providers,
+      "compaction", &T::compaction, "retry", &T::retry, "tui", &T::tui,
+      "skill_dirs", &T::skill_dirs, "prompt_dirs", &T::prompt_dirs,
+      "theme_dirs", &T::theme_dirs, "default_project_trust",
+      glz::custom<[](T& s, const std::string& v) {
+        if (const auto p = pike::config::ParseDefaultProjectTrust(v)) {
+          s.default_project_trust = *p;
+        }
+      },
+                  [](const T& s) {
+                    return pike::config::DefaultProjectTrustName(
+                        s.default_project_trust);
+                  }>,
+      "steering_mode",
+      glz::custom<[](T& s, const std::string& v) {
+        if (const auto m = pike::config::ParseQueueDeliveryMode(v)) {
+          s.steering_mode = *m;
+        }
+      },
+                  [](const T& s) {
+                    return pike::config::QueueDeliveryModeName(s.steering_mode);
+                  }>,
+      "follow_up_mode",
+      glz::custom<[](T& s, const std::string& v) {
+        if (const auto m = pike::config::ParseQueueDeliveryMode(v)) {
+          s.follow_up_mode = *m;
+        }
+      },
+                  [](const T& s) {
+                    return pike::config::QueueDeliveryModeName(
+                        s.follow_up_mode);
+                  }>,
+      "http_proxy", &T::http_proxy, "http_idle_timeout_ms",
+      glz::custom<[](T& s, const NS& v) {
+        if (const auto* str = std::get_if<std::string>(&v)) {
+          if (*str == "disabled") {
+            s.http_idle_timeout_ms = 0;
+          }
+        } else if (const auto* num = std::get_if<double>(&v);
+                   num != nullptr && std::isfinite(*num) && *num >= 0.0) {
+          s.http_idle_timeout_ms = static_cast<std::uint64_t>(*num);
+        }
+      },
+                  &T::http_idle_timeout_ms>);
 };
 
-}  // namespace config_wire
-
+namespace pike::config {
 namespace {
 
 namespace fs = std::filesystem;
@@ -138,164 +311,159 @@ constexpr auto kGlobalOnlyKeys = std::to_array<std::string_view>({
     "default_project_trust",
 });
 
-void EmitWarning(std::vector<ResourceDiagnostic>& diagnostics,
-                 const std::string& path, std::string message) {
+void EmitDiag(std::vector<ResourceDiagnostic>& diagnostics,
+              DiagnosticSeverity severity, const std::string& path,
+              std::string message) {
   diagnostics.push_back(ResourceDiagnostic{
-      .severity = DiagnosticSeverity::kWarning,
+      .severity = severity,
       .scope = "config",
       .path = path,
       .message = std::move(message),
   });
 }
 
-void EmitError(std::vector<ResourceDiagnostic>& diagnostics,
-               const std::string& path, std::string message) {
-  diagnostics.push_back(ResourceDiagnostic{
-      .severity = DiagnosticSeverity::kError,
-      .scope = "config",
-      .path = path,
-      .message = std::move(message),
-  });
-}
-
-template <typename T>
-struct UnwrapOptional {
-  using Type = T;
-};
-template <typename T>
-struct UnwrapOptional<std::optional<T>> {
-  using Type = T;
-};
-
-template <typename T>
-struct StringMapValue {
-  static constexpr bool kIsMap = false;
-  using Type = void;
-};
-template <typename V>
-struct StringMapValue<std::map<std::string, V>> {
-  static constexpr bool kIsMap = true;
-  using Type = V;
-};
-
-template <typename T>
-struct VectorValue {
-  static constexpr bool kIsVector = false;
-  using Type = void;
-};
-template <typename E>
-struct VectorValue<std::vector<E>> {
-  static constexpr bool kIsVector = true;
-  using Type = E;
-};
-
-template <typename T>
-inline constexpr bool kIsNestedWireStruct =
-    std::is_aggregate_v<T> && std::is_class_v<T> &&
-    !std::is_same_v<T, std::string>;
-
-static_assert(kIsNestedWireStruct<DeclaredModelPricingConfig>);
-static_assert(kIsNestedWireStruct<DeclaredModelConfig>);
-
-template <typename WireT>
-void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
-                            const std::string& path,
-                            std::string_view scope_label,
-                            std::vector<ResourceDiagnostic>& diagnostics,
-                            std::string_view prefix = {}) {
-  constexpr auto kWireKeys = glz::reflect<WireT>::keys;
-  constexpr std::size_t kFieldCount = glz::reflect<WireT>::size;
-
+template <typename StructT>
+void CheckUnknownKeys(const glz::generic::object_t& obj,
+                      const std::string& path, std::string_view scope_label,
+                      std::vector<ResourceDiagnostic>& diagnostics,
+                      std::string_view prefix = {}) {
+  constexpr auto kKeys = glz::reflect<StructT>::keys;
   for (const auto& [key, val] : obj) {
     (void)val;
     if (prefix.empty() && key == "$schema") {
       continue;
     }
-    if (std::find(kWireKeys.begin(), kWireKeys.end(), key) == kWireKeys.end()) {
+    if (std::find(kKeys.begin(), kKeys.end(), key) == kKeys.end()) {
       const std::string full_key =
           prefix.empty() ? key : (std::string{prefix} + "." + key);
-      EmitWarning(diagnostics, path,
-                  "unknown " + std::string{scope_label} + " config.json key '" +
-                      full_key + "' (ignored)");
+      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+               "unknown " + std::string{scope_label} + " config.json key '" +
+                   full_key + "' (ignored)");
+    }
+  }
+}
+
+template <typename StructT>
+void CheckSubObjectKeys(const glz::generic::object_t& parent,
+                        std::string_view field, const std::string& path,
+                        std::string_view scope_label,
+                        std::vector<ResourceDiagnostic>& diagnostics,
+                        std::string_view prefix = {}) {
+  const auto it = parent.find(field);
+  if (it == parent.end() || !it->second.is_object()) {
+    return;
+  }
+  const std::string full_key =
+      prefix.empty() ? std::string{field}
+                     : (std::string{prefix} + "." + std::string{field});
+  CheckUnknownKeys<StructT>(it->second.get_object(), path, scope_label,
+                            diagnostics, full_key);
+}
+
+void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
+                            const std::string& path,
+                            std::string_view scope_label,
+                            std::vector<ResourceDiagnostic>& diagnostics) {
+  CheckUnknownKeys<Settings>(obj, path, scope_label, diagnostics);
+
+  if (const auto it = obj.find("providers");
+      it != obj.end() && it->second.is_object()) {
+    for (const auto& [pname, pval] : it->second.get_object()) {
+      if (!pval.is_object()) {
+        continue;
+      }
+      const std::string p_prefix = "providers." + pname;
+      const auto& pobj = pval.get_object();
+      CheckUnknownKeys<ProviderEndpointConfig>(pobj, path, scope_label,
+                                               diagnostics, p_prefix);
+      if (const auto mit = pobj.find("models");
+          mit != pobj.end() && mit->second.is_array()) {
+        const auto& arr = mit->second.get_array();
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+          if (!arr[i].is_object()) {
+            continue;
+          }
+          const std::string m_prefix =
+              p_prefix + ".models[" + std::to_string(i) + "]";
+          CheckUnknownKeys<DeclaredModelConfig>(
+              arr[i].get_object(), path, scope_label, diagnostics, m_prefix);
+          CheckSubObjectKeys<DeclaredModelPricingConfig>(
+              arr[i].get_object(), "pricing", path, scope_label, diagnostics,
+              m_prefix);
+        }
+      }
     }
   }
 
-  WireT dummy{};
-  auto tie = glz::to_tie(dummy);
-  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-    (([&] {
-       using RawField = std::remove_cvref_t<decltype(glz::get<Is>(tie))>;
-       using Inner = typename UnwrapOptional<RawField>::Type;
-       if constexpr (kIsNestedWireStruct<Inner> ||
-                     (StringMapValue<Inner>::kIsMap &&
-                      kIsNestedWireStruct<
-                          typename StringMapValue<Inner>::Type>)) {
-         constexpr std::string_view kKey = kWireKeys[Is];
-         const auto it = obj.find(kKey);
-         if (it == obj.end() || !it->second.is_object()) {
-           return;
-         }
-         const std::string full_key =
-             prefix.empty() ? std::string{kKey}
-                            : (std::string{prefix} + "." + std::string{kKey});
-         if constexpr (kIsNestedWireStruct<Inner>) {
-           ValidateConfigTreeKeys<Inner>(it->second.get_object(), path,
-                                         scope_label, diagnostics, full_key);
-         } else {
-           using MapElem = typename StringMapValue<Inner>::Type;
-           for (const auto& [map_key, map_val] : it->second.get_object()) {
-             if (map_val.is_object()) {
-               ValidateConfigTreeKeys<MapElem>(map_val.get_object(), path,
-                                               scope_label, diagnostics,
-                                               full_key + "." + map_key);
-             }
-           }
-         }
-       } else if constexpr (VectorValue<Inner>::kIsVector &&
-                            kIsNestedWireStruct<
-                                typename VectorValue<Inner>::Type>) {
-         constexpr std::string_view kKey = kWireKeys[Is];
-         const auto it = obj.find(kKey);
-         if (it == obj.end() || !it->second.is_array()) {
-           return;
-         }
-         const std::string full_key =
-             prefix.empty() ? std::string{kKey}
-                            : (std::string{prefix} + "." + std::string{kKey});
-         using VecElem = typename VectorValue<Inner>::Type;
-         const auto& arr = it->second.get_array();
-         for (std::size_t idx = 0; idx < arr.size(); ++idx) {
-           if (arr[idx].is_object()) {
-             ValidateConfigTreeKeys<VecElem>(
-                 arr[idx].get_object(), path, scope_label, diagnostics,
-                 full_key + "[" + std::to_string(idx) + "]");
-           }
-         }
-       }
-     }()),
-     ...);
-  }(std::make_index_sequence<kFieldCount>{});
+  CheckSubObjectKeys<CompactionSettings>(obj, "compaction", path, scope_label,
+                                         diagnostics);
+  CheckSubObjectKeys<RetrySettings>(obj, "retry", path, scope_label,
+                                    diagnostics);
+
+  if (const auto it = obj.find("tui");
+      it != obj.end() && it->second.is_object()) {
+    const auto& tobj = it->second.get_object();
+    CheckUnknownKeys<TuiSettings>(tobj, path, scope_label, diagnostics, "tui");
+    CheckSubObjectKeys<BranchSummarySettings>(tobj, "branch_summary", path,
+                                              scope_label, diagnostics, "tui");
+    CheckSubObjectKeys<TerminalSettings>(tobj, "terminal", path, scope_label,
+                                         diagnostics, "tui");
+    CheckSubObjectKeys<ImageSettings>(tobj, "images", path, scope_label,
+                                      diagnostics, "tui");
+    CheckSubObjectKeys<MarkdownSettings>(tobj, "markdown", path, scope_label,
+                                         diagnostics, "tui");
+  }
 }
 
-template <typename SubWire>
-SubWire DecodeObjectIsolated(const glz::generic::object_t& obj,
+void SanitizeSettings(Settings& s) {
+  if (s.http_proxy.has_value() && s.http_proxy->empty()) {
+    s.http_proxy.reset();
+  }
+  auto clamp_rate = [](double& rate) {
+    if (!std::isfinite(rate) || rate < 0.0) {
+      rate = 0.0;
+    }
+  };
+  for (auto& [_, cfg] : s.providers) {
+    if (cfg.protocol.empty()) {
+      cfg.protocol = "anthropic_messages";
+    }
+    for (DeclaredModelConfig& model : cfg.models) {
+      model.context_window = std::max<std::int64_t>(0, model.context_window);
+      model.max_output_tokens =
+          std::max<std::int64_t>(0, model.max_output_tokens);
+      if (model.pricing.has_value()) {
+        auto& p = *model.pricing;
+        clamp_rate(p.input_per_million);
+        clamp_rate(p.output_per_million);
+        clamp_rate(p.cache_read_per_million);
+        clamp_rate(p.cache_write_per_million);
+        if (p.cache_write_1h_per_million.has_value() &&
+            (!std::isfinite(*p.cache_write_1h_per_million) ||
+             *p.cache_write_1h_per_million < 0.0)) {
+          p.cache_write_1h_per_million = std::nullopt;
+        }
+      }
+    }
+  }
+}
+
+template <typename TargetT>
+TargetT DecodeObjectIsolated(const glz::generic::object_t& obj,
                              std::string_view prefix, const std::string& path,
                              std::string_view scope_label,
-                             std::vector<ResourceDiagnostic>& diagnostics) {
+                             std::vector<ResourceDiagnostic>& diagnostics,
+                             bool& tui_failed) {
   glz::generic wrapper = obj;
   const auto dumped = wrapper.dump();
-  SubWire wire{};
-  if (!dumped.has_value()) {
-    return wire;
-  }
-  if (!glz::read<kWireReadOpts>(wire, *dumped)) {
-    return wire;
+  TargetT out{};
+  if (!dumped.has_value() || !glz::read<kWireReadOpts>(out, *dumped)) {
+    return out;
   }
 
-  // O(K) per-field isolation: serialize and probe each key independently so a
-  // single mistyped field emits an exact diagnostic without re-serializing all
-  // previously accepted keys on every step.
-  wire = SubWire{};
+  // O(K) per-field isolation: probe each key independently so a single
+  // mistyped field emits an exact diagnostic without discarding sibling keys.
+  out = TargetT{};
   for (const auto& [key, val] : obj) {
     glz::generic single = glz::generic::object_t{};
     single.get_object().emplace(key, val);
@@ -303,334 +471,41 @@ SubWire DecodeObjectIsolated(const glz::generic::object_t& obj,
     if (!single_json.has_value()) {
       continue;
     }
-    SubWire probe{};
+    TargetT probe{};
     if (const auto ec = glz::read<kWireReadOpts>(probe, *single_json); ec) {
-      const std::string full_key =
-          prefix.empty() ? key : (std::string{prefix} + "." + key);
       if (val.is_object() && prefix.empty() && key == "tui") {
-        // Recurse into `tui` so one bad nested field doesn't discard sibling
-        // `tui.*` fields.
+        tui_failed = true;
         continue;
       }
-      EmitWarning(diagnostics, path,
-                  "invalid " + std::string{scope_label} + " config.json key '" +
-                      full_key + "': " + glz::format_error(ec, *single_json));
+      const std::string full_key =
+          prefix.empty() ? key : (std::string{prefix} + "." + key);
+      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+               "invalid " + std::string{scope_label} + " config.json key '" +
+                   full_key + "': " + glz::format_error(ec, *single_json));
     } else {
-      (void)glz::read<kWireReadOpts>(wire, *single_json);
+      (void)glz::read<kWireReadOpts>(out, *single_json);
     }
   }
-  return wire;
+  return out;
 }
 
-config_wire::ConfigWire DecodeConfigWire(
-    const glz::generic::object_t& obj, const std::string& path,
-    std::string_view scope_label,
-    std::vector<ResourceDiagnostic>& diagnostics) {
-  config_wire::ConfigWire wire = DecodeObjectIsolated<config_wire::ConfigWire>(
-      obj, "", path, scope_label, diagnostics);
-  if (!wire.tui.has_value()) {
+Settings DecodeSettings(const glz::generic::object_t& obj,
+                        const std::string& path, std::string_view scope_label,
+                        std::vector<ResourceDiagnostic>& diagnostics) {
+  bool tui_failed = false;
+  Settings out = DecodeObjectIsolated<Settings>(obj, "", path, scope_label,
+                                                diagnostics, tui_failed);
+  if (tui_failed) {
     if (const auto it = obj.find("tui");
         it != obj.end() && it->second.is_object()) {
-      wire.tui = DecodeObjectIsolated<config_wire::TuiWire>(
-          it->second.get_object(), "tui", path, scope_label, diagnostics);
+      bool ignored = false;
+      out.tui = DecodeObjectIsolated<TuiSettings>(it->second.get_object(),
+                                                  "tui", path, scope_label,
+                                                  diagnostics, ignored);
     }
   }
-  return wire;
-}
-
-template <typename IntT>
-void AssignNonNeg(const std::optional<double>& src, IntT& dst) {
-  if (!src.has_value() || !std::isfinite(*src) || *src < 0.0) {
-    return;
-  }
-  constexpr double kMax = static_cast<double>(std::numeric_limits<IntT>::max());
-  if (*src >= kMax) {
-    dst = std::numeric_limits<IntT>::max();
-  } else {
-    dst = static_cast<IntT>(*src);
-  }
-}
-
-std::optional<std::string> NormalizeBoolOrString(
-    const std::optional<config_wire::BoolOrString>& src) {
-  if (!src.has_value()) {
-    return std::nullopt;
-  }
-  if (const bool* b = std::get_if<bool>(&*src)) {
-    return *b ? std::string{"true"} : std::string{"false"};
-  }
-  return std::get<std::string>(*src);
-}
-
-void ProjectProvidersWire(const config_wire::ConfigWire& w, Settings& s) {
-  if (!w.providers.has_value()) {
-    return;
-  }
-  for (const auto& [name, pw] : *w.providers) {
-    ProviderEndpointConfig cfg{};
-    if (pw.protocol.has_value() && !pw.protocol->empty()) {
-      cfg.protocol = *pw.protocol;
-    }
-    if (pw.base_url.has_value()) {
-      cfg.base_url = *pw.base_url;
-    }
-    if (pw.api_key_env.has_value()) {
-      cfg.api_key_env = *pw.api_key_env;
-    }
-    if (pw.extra_headers.has_value()) {
-      cfg.extra_headers = *pw.extra_headers;
-    }
-    if (pw.models.has_value()) {
-      cfg.models.reserve(pw.models->size());
-      for (DeclaredModelConfig model : *pw.models) {
-        if (model.context_window < 0) {
-          model.context_window = 0;
-        }
-        if (model.max_output_tokens < 0) {
-          model.max_output_tokens = 0;
-        }
-        if (model.pricing.has_value()) {
-          auto& p = *model.pricing;
-          if (!std::isfinite(p.input_per_million) ||
-              p.input_per_million < 0.0) {
-            p.input_per_million = 0.0;
-          }
-          if (!std::isfinite(p.output_per_million) ||
-              p.output_per_million < 0.0) {
-            p.output_per_million = 0.0;
-          }
-          if (!std::isfinite(p.cache_read_per_million) ||
-              p.cache_read_per_million < 0.0) {
-            p.cache_read_per_million = 0.0;
-          }
-          if (!std::isfinite(p.cache_write_per_million) ||
-              p.cache_write_per_million < 0.0) {
-            p.cache_write_per_million = 0.0;
-          }
-          if (p.cache_write_1h_per_million.has_value() &&
-              (!std::isfinite(*p.cache_write_1h_per_million) ||
-               *p.cache_write_1h_per_million < 0.0)) {
-            p.cache_write_1h_per_million = std::nullopt;
-          }
-        }
-        cfg.models.push_back(std::move(model));
-      }
-    }
-    s.providers[name] = std::move(cfg);
-  }
-}
-
-void ProjectCompactionWire(const config_wire::ConfigWire& w, Settings& s) {
-  if (!w.compaction.has_value()) {
-    return;
-  }
-  const auto& c = *w.compaction;
-  if (c.enabled.has_value()) {
-    s.compaction.enabled = *c.enabled;
-  }
-  AssignNonNeg(c.reserve_tokens, s.compaction.reserve_tokens);
-  AssignNonNeg(c.keep_recent_tokens, s.compaction.keep_recent_tokens);
-}
-
-void ProjectRetryWire(const config_wire::ConfigWire& w, Settings& s) {
-  if (!w.retry.has_value()) {
-    return;
-  }
-  const auto& r = *w.retry;
-  if (r.enabled.has_value()) {
-    s.retry.enabled = *r.enabled;
-  }
-  AssignNonNeg(r.max_retries, s.retry.max_retries);
-  AssignNonNeg(r.base_delay_ms, s.retry.base_delay_ms);
-  AssignNonNeg(r.max_agent_delay_ms, s.retry.max_agent_delay_ms);
-}
-
-void ProjectTuiTerminalWire(const config_wire::TerminalWire& term,
-                            TerminalSettings& out) {
-  if (term.show_images.has_value()) {
-    out.show_images = *term.show_images;
-  }
-  AssignNonNeg(term.image_width_cells, out.image_width_cells);
-  if (term.clear_on_shrink.has_value()) {
-    out.clear_on_shrink = *term.clear_on_shrink;
-  }
-  if (term.show_terminal_progress.has_value()) {
-    out.show_terminal_progress = *term.show_terminal_progress;
-  }
-  if (auto hl = NormalizeBoolOrString(term.hyperlinks);
-      hl == "auto" || hl == "true" || hl == "false") {
-    out.hyperlinks = std::move(hl);
-  }
-  if (auto im = NormalizeBoolOrString(term.images);
-      im == "kitty" || im == "iterm2" || im == "auto" || im == "false") {
-    out.images = std::move(im);
-  }
-  if (auto tc = NormalizeBoolOrString(term.true_color);
-      tc == "auto" || tc == "true" || tc == "false") {
-    out.true_color = std::move(tc);
-  }
-}
-
-void ProjectTuiNestedWire(const config_wire::TuiWire& t, TuiSettings& tui) {
-  if (t.branch_summary.has_value()) {
-    AssignNonNeg(t.branch_summary->reserve_tokens,
-                 tui.branch_summary.reserve_tokens);
-    if (t.branch_summary->skip_prompt.has_value()) {
-      tui.branch_summary.skip_prompt = *t.branch_summary->skip_prompt;
-    }
-  }
-  if (t.terminal.has_value()) {
-    ProjectTuiTerminalWire(*t.terminal, tui.terminal);
-  }
-  if (t.images.has_value()) {
-    if (t.images->auto_resize.has_value()) {
-      tui.images.auto_resize = *t.images->auto_resize;
-    }
-    if (t.images->block_images.has_value()) {
-      tui.images.block_images = *t.images->block_images;
-    }
-  }
-  if (t.markdown.has_value()) {
-    if (t.markdown->code_block_indent.has_value()) {
-      tui.markdown.code_block_indent = *t.markdown->code_block_indent;
-    }
-    if (t.markdown->mermaid == "off" || t.markdown->mermaid == "final" ||
-        t.markdown->mermaid == "streaming") {
-      tui.markdown.mermaid = *t.markdown->mermaid;
-    }
-  }
-}
-
-void ProjectTuiWire(const config_wire::TuiWire& t, TuiSettings& tui) {
-  if (t.default_provider.has_value()) {
-    tui.default_provider = t.default_provider;
-  }
-  if (t.model_thinking_levels.has_value()) {
-    tui.model_thinking_levels = *t.model_thinking_levels;
-  }
-  if (t.theme.has_value()) {
-    tui.theme = t.theme;
-  }
-  if (t.mode == "fullscreen" || t.mode == "regular") {
-    tui.mode = *t.mode;
-  }
-  if (const auto q = NormalizeBoolOrString(t.quiet_startup);
-      q == "false" || q == "true" || q == "header") {
-    tui.quiet_startup = *q;
-  }
-  if (t.hide_thinking_block.has_value()) {
-    tui.hide_thinking_block = *t.hide_thinking_block;
-  }
-  if (t.show_cache_miss_notices.has_value()) {
-    tui.show_cache_miss_notices = *t.show_cache_miss_notices;
-  }
-  if (t.enable_skill_commands.has_value()) {
-    tui.enable_skill_commands = *t.enable_skill_commands;
-  }
-  if (t.external_editor.has_value()) {
-    tui.external_editor = t.external_editor;
-  }
-  if (t.double_escape_action == "tree" || t.double_escape_action == "fork" ||
-      t.double_escape_action == "none") {
-    tui.double_escape_action = *t.double_escape_action;
-  }
-  if (t.tree_filter_mode == "default" || t.tree_filter_mode == "no_tools" ||
-      t.tree_filter_mode == "user_only" ||
-      t.tree_filter_mode == "labeled_only" || t.tree_filter_mode == "all") {
-    tui.tree_filter_mode = *t.tree_filter_mode;
-  }
-  AssignNonNeg(t.editor_padding_x, tui.editor_padding_x);
-  AssignNonNeg(t.output_pad, tui.output_pad);
-  AssignNonNeg(t.autocomplete_max_visible, tui.autocomplete_max_visible);
-  if (t.show_hardware_cursor.has_value()) {
-    tui.show_hardware_cursor = t.show_hardware_cursor;
-  }
-  if (t.fullscreen_exit_output == "transcript" ||
-      t.fullscreen_exit_output == "resume_hint") {
-    tui.fullscreen_exit_output = *t.fullscreen_exit_output;
-  }
-  if (t.fullscreen_scrollbar == "auto" || t.fullscreen_scrollbar == "always" ||
-      t.fullscreen_scrollbar == "hidden") {
-    tui.fullscreen_scrollbar = *t.fullscreen_scrollbar;
-  }
-  if (t.fullscreen_copy_on_select.has_value()) {
-    tui.fullscreen_copy_on_select = *t.fullscreen_copy_on_select;
-  }
-  if (t.fullscreen_wheel_scroll_lines.has_value()) {
-    if (const auto* str =
-            std::get_if<std::string>(&*t.fullscreen_wheel_scroll_lines)) {
-      if (*str == "auto") {
-        tui.fullscreen_wheel_scroll_lines = "auto";
-      }
-    } else if (const auto* num =
-                   std::get_if<double>(&*t.fullscreen_wheel_scroll_lines);
-               num != nullptr && std::isfinite(*num)) {
-      const int clamped = std::clamp(static_cast<int>(*num), 1, 100);
-      tui.fullscreen_wheel_scroll_lines = std::to_string(clamped);
-    }
-  }
-  ProjectTuiNestedWire(t, tui);
-}
-
-Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w) {
-  Settings s;
-  if (w.default_model.has_value()) {
-    s.default_model = w.default_model;
-  }
-  if (w.default_thinking.has_value()) {
-    s.default_thinking = w.default_thinking;
-  }
-  if (w.default_tools.has_value()) {
-    s.default_tools = w.default_tools;
-  }
-  if (w.enabled_models.has_value()) {
-    s.enabled_models = *w.enabled_models;
-  }
-  ProjectProvidersWire(w, s);
-  ProjectCompactionWire(w, s);
-  ProjectRetryWire(w, s);
-  if (w.tui.has_value()) {
-    ProjectTuiWire(*w.tui, s.tui);
-  }
-  if (w.skill_dirs.has_value()) {
-    s.skill_dirs = *w.skill_dirs;
-  }
-  if (w.prompt_dirs.has_value()) {
-    s.prompt_dirs = *w.prompt_dirs;
-  }
-  if (w.theme_dirs.has_value()) {
-    s.theme_dirs = *w.theme_dirs;
-  }
-  if (w.default_project_trust.has_value()) {
-    if (const auto parsed =
-            ParseDefaultProjectTrust(*w.default_project_trust)) {
-      s.default_project_trust = *parsed;
-    }
-  }
-  if (w.steering_mode.has_value()) {
-    if (const auto m = ParseQueueDeliveryMode(*w.steering_mode)) {
-      s.steering_mode = *m;
-    }
-  }
-  if (w.follow_up_mode.has_value()) {
-    if (const auto m = ParseQueueDeliveryMode(*w.follow_up_mode)) {
-      s.follow_up_mode = *m;
-    }
-  }
-  if (w.http_proxy.has_value() && !w.http_proxy->empty()) {
-    s.http_proxy = w.http_proxy;
-  }
-  if (w.http_idle_timeout_ms.has_value()) {
-    if (const auto* str = std::get_if<std::string>(&*w.http_idle_timeout_ms)) {
-      if (*str == "disabled") {
-        s.http_idle_timeout_ms = 0;
-      }
-    } else if (const auto* num = std::get_if<double>(&*w.http_idle_timeout_ms);
-               num != nullptr && std::isfinite(*num) && *num >= 0.0) {
-      s.http_idle_timeout_ms = static_cast<std::uint64_t>(*num);
-    }
-  }
-  return s;
+  SanitizeSettings(out);
+  return out;
 }
 
 std::optional<glz::generic> ReadConfigJsonObject(
@@ -643,22 +518,22 @@ std::optional<glz::generic> ReadConfigJsonObject(
   std::string read_err;
   const auto content = detail::ReadTextFile(path, read_err, /*strip_bom=*/true);
   if (!content.has_value()) {
-    EmitError(diagnostics, path,
-              "failed to read " + std::string{scope_label} +
-                  " config.json: " + read_err);
+    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+             "failed to read " + std::string{scope_label} +
+                 " config.json: " + read_err);
     return std::nullopt;
   }
   glz::generic parsed{};
   if (const auto ec = glz::read_json(parsed, *content); ec) {
-    EmitError(diagnostics, path,
-              "failed to parse " + std::string{scope_label} +
-                  " config.json: " + glz::format_error(ec, *content));
+    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+             "failed to parse " + std::string{scope_label} +
+                 " config.json: " + glz::format_error(ec, *content));
     return std::nullopt;
   }
   if (!parsed.is_object()) {
-    EmitError(diagnostics, path,
-              "invalid " + std::string{scope_label} +
-                  " config.json: expected a JSON object");
+    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+             "invalid " + std::string{scope_label} +
+                 " config.json: expected a JSON object");
     return std::nullopt;
   }
   return parsed;
@@ -675,12 +550,10 @@ void DeepMergeJsonObject(glz::generic::object_t& base,
             return item.is_string() && IsToolModifier(item.get_string());
           });
       if (all_modifiers) {
-        auto it = base.find(key);
-        if (it != base.end() && it->second.is_array()) {
+        if (const auto it = base.find(key);
+            it != base.end() && it->second.is_array()) {
           auto& base_arr = it->second.get_array();
-          for (const glz::generic& item : arr) {
-            base_arr.push_back(item);
-          }
+          base_arr.insert(base_arr.end(), arr.begin(), arr.end());
           continue;
         }
       }
@@ -688,8 +561,8 @@ void DeepMergeJsonObject(glz::generic::object_t& base,
       continue;
     }
 
-    auto it = base.find(key);
-    if (it != base.end() && it->second.is_object() && val.is_object()) {
+    if (const auto it = base.find(key);
+        it != base.end() && it->second.is_object() && val.is_object()) {
       DeepMergeJsonObject(it->second.get_object(), val.get_object());
     } else {
       base[key] = val;
@@ -699,16 +572,25 @@ void DeepMergeJsonObject(glz::generic::object_t& base,
 
 glz::generic::object_t& EnsureSubObject(glz::generic::object_t& root,
                                         std::string_view key) {
-  auto it = root.find(key);
+  const auto it = root.find(key);
   if (it == root.end() || !it->second.is_object()) {
     root[std::string{key}] = glz::generic::object_t{};
   }
   return root[std::string{key}].get_object();
 }
 
+template <typename T>
+glz::generic ToJsonValue(const T& v) {
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    return static_cast<double>(v);
+  } else {
+    return v;
+  }
+}
+
 pike::Result<glz::generic> SerializeProviderEndpointToJson(
     const ProviderEndpointConfig& cfg) {
-  config_wire::ProviderEndpointWire wire{};
+  settings_codec::ProviderEndpointWriteWire wire{};
   if (!cfg.protocol.empty()) {
     wire.protocol = cfg.protocol;
   }
@@ -725,15 +607,12 @@ pike::Result<glz::generic> SerializeProviderEndpointToJson(
     wire.models = cfg.models;
   }
   std::string encoded;
-  if (const auto ec =
-          glz::write<glz::opts{.skip_null_members = true}>(wire, encoded);
-      ec) {
+  if (glz::write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize provider endpoint config");
   }
   glz::generic parsed{};
-  if (const auto ec = glz::read_json(parsed, encoded);
-      ec || !parsed.is_object()) {
+  if (glz::read_json(parsed, encoded) || !parsed.is_object()) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to convert serialized provider endpoint config "
                       "to JSON object");
@@ -741,19 +620,106 @@ pike::Result<glz::generic> SerializeProviderEndpointToJson(
   return parsed;
 }
 
-pike::Status ApplyCorePatchToJsonObject(glz::generic::object_t& root,
-                                        const UserSettingsPatch& patch) {
+void ApplyTuiPatchToJsonObject(glz::generic::object_t& root,
+                               const UserSettingsPatch& patch) {
+  auto tui = [&]() -> glz::generic::object_t& {
+    return EnsureSubObject(root, "tui");
+  };
+  auto set_tui = [&](std::string_view key, const auto& opt) {
+    if (opt.has_value()) {
+      tui()[std::string{key}] = ToJsonValue(*opt);
+    }
+  };
+  auto set_tui_sub = [&](std::string_view sub, std::string_view key,
+                         const auto& opt) {
+    if (opt.has_value()) {
+      EnsureSubObject(tui(), sub)[std::string{key}] = ToJsonValue(*opt);
+    }
+  };
+
+  set_tui("default_provider", patch.default_provider);
+  set_tui("theme", patch.theme);
+  if (!patch.model_thinking_levels.empty()) {
+    auto& mtl = EnsureSubObject(tui(), "model_thinking_levels");
+    for (const auto& [k, maybe_level] : patch.model_thinking_levels) {
+      if (maybe_level.has_value()) {
+        mtl[k] = *maybe_level;
+      } else {
+        mtl.erase(k);
+      }
+    }
+    if (mtl.empty()) {
+      tui().erase("model_thinking_levels");
+    }
+  }
+  set_tui("show_cache_miss_notices", patch.show_cache_miss_notices);
+  if (patch.quiet_startup.has_value()) {
+    if (*patch.quiet_startup == "true") {
+      tui()["quiet_startup"] = true;
+    } else if (*patch.quiet_startup == "false") {
+      tui()["quiet_startup"] = false;
+    } else {
+      tui()["quiet_startup"] = *patch.quiet_startup;
+    }
+  }
+  set_tui("double_escape_action", patch.double_escape_action);
+  set_tui("tree_filter_mode", patch.tree_filter_mode);
+  set_tui("enable_skill_commands", patch.enable_skill_commands);
+  set_tui("mode", patch.tui_mode);
+  set_tui("fullscreen_exit_output", patch.fullscreen_exit_output);
+  set_tui("fullscreen_scrollbar", patch.fullscreen_scrollbar);
+  set_tui("fullscreen_copy_on_select", patch.fullscreen_copy_on_select);
+  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
+    const std::string_view raw = *patch.fullscreen_wheel_scroll_lines;
+    int v = 0;
+    const auto [ptr, ec] =
+        std::from_chars(raw.data(), raw.data() + raw.size(), v);
+    if (raw != "auto" && ec == std::errc{} && ptr == raw.data() + raw.size() &&
+        v >= 1 && v <= 100) {
+      tui()["fullscreen_wheel_scroll_lines"] = static_cast<double>(v);
+    } else {
+      tui()["fullscreen_wheel_scroll_lines"] = std::string{raw};
+    }
+  }
+  set_tui("hide_thinking_block", patch.hide_thinking_block);
+  set_tui("editor_padding_x", patch.editor_padding_x);
+  set_tui("output_pad", patch.output_pad);
+  set_tui("autocomplete_max_visible", patch.autocomplete_max_visible);
+  set_tui("show_hardware_cursor", patch.show_hardware_cursor);
+  set_tui_sub("terminal", "show_images", patch.show_images);
+  set_tui_sub("terminal", "image_width_cells", patch.image_width_cells);
+  set_tui_sub("terminal", "clear_on_shrink", patch.clear_on_shrink);
+  set_tui_sub("terminal", "show_terminal_progress",
+              patch.show_terminal_progress);
+  set_tui_sub("images", "auto_resize", patch.auto_resize_images);
+  set_tui_sub("images", "block_images", patch.block_images);
+  set_tui_sub("markdown", "mermaid", patch.markdown_mermaid);
+}
+
+pike::Status ApplyPatchToJsonObject(glz::generic::object_t& root,
+                                    const UserSettingsPatch& patch) {
+  auto set_opt = [](glz::generic::object_t& obj, std::string_view key,
+                    const auto& opt) {
+    if (opt.has_value()) {
+      obj[std::string{key}] = ToJsonValue(*opt);
+    }
+  };
+  auto set_sub_opt = [](glz::generic::object_t& obj, std::string_view sub,
+                        std::string_view key, const auto& opt) {
+    if (opt.has_value()) {
+      EnsureSubObject(obj, sub)[std::string{key}] = ToJsonValue(*opt);
+    }
+  };
+
   if (patch.clear_default_model) {
     root.erase("default_model");
-  } else if (patch.default_model.has_value()) {
-    root["default_model"] = *patch.default_model;
+  } else {
+    set_opt(root, "default_model", patch.default_model);
   }
-  if (patch.default_thinking.has_value()) {
-    root["default_thinking"] = *patch.default_thinking;
-  }
+  set_opt(root, "default_thinking", patch.default_thinking);
   if (patch.http_idle_timeout_ms.has_value()) {
     if (*patch.http_idle_timeout_ms == 0) {
-      root["http_idle_timeout_ms"] = "disabled";
+      root["http_idle_timeout_ms"] = std::string{"disabled"};
     } else {
       root["http_idle_timeout_ms"] =
           static_cast<double>(*patch.http_idle_timeout_ms);
@@ -771,13 +737,8 @@ pike::Status ApplyCorePatchToJsonObject(glz::generic::object_t& root,
     root["follow_up_mode"] =
         std::string{QueueDeliveryModeName(*patch.follow_up_mode)};
   }
-  if (patch.auto_compaction_enabled.has_value()) {
-    EnsureSubObject(root, "compaction")["enabled"] =
-        *patch.auto_compaction_enabled;
-  }
-  if (patch.auto_retry_enabled.has_value()) {
-    EnsureSubObject(root, "retry")["enabled"] = *patch.auto_retry_enabled;
-  }
+  set_sub_opt(root, "compaction", "enabled", patch.auto_compaction_enabled);
+  set_sub_opt(root, "retry", "enabled", patch.auto_retry_enabled);
   if (patch.clear_enabled_models) {
     root.erase("enabled_models");
   } else if (patch.enabled_models.has_value()) {
@@ -786,28 +747,25 @@ pike::Status ApplyCorePatchToJsonObject(glz::generic::object_t& root,
     for (const std::string& m : *patch.enabled_models) {
       arr.emplace_back(m);
     }
-    root["enabled_models"] = arr;
+    root["enabled_models"].data = std::move(arr);
   }
   if (!patch.providers.empty()) {
     const auto it = root.find("providers");
-    const bool had_providers = (it != root.end() && it->second.is_object());
-    bool has_upsert = false;
-    for (const auto& [name, maybe_cfg] : patch.providers) {
-      if (!name.empty() && maybe_cfg.has_value()) {
-        has_upsert = true;
-        break;
-      }
-    }
-    if (had_providers || has_upsert) {
+    const bool had = (it != root.end() && it->second.is_object());
+    const bool has_upsert = std::any_of(
+        patch.providers.begin(), patch.providers.end(), [](const auto& kv) {
+          return !kv.first.empty() && kv.second.has_value();
+        });
+    if (had || has_upsert) {
       auto& providers = EnsureSubObject(root, "providers");
       for (const auto& [name, maybe_cfg] : patch.providers) {
         if (name.empty()) {
           continue;
         }
         if (maybe_cfg.has_value()) {
-          PIKE_ASSIGN_OR_RETURN(glz::generic serialized_ep,
+          PIKE_ASSIGN_OR_RETURN(glz::generic ep,
                                 SerializeProviderEndpointToJson(*maybe_cfg));
-          providers[name] = std::move(serialized_ep);
+          providers[name] = std::move(ep);
         } else {
           providers.erase(name);
         }
@@ -817,157 +775,8 @@ pike::Status ApplyCorePatchToJsonObject(glz::generic::object_t& root,
       }
     }
   }
-  return pike::Ok();
-}
 
-bool HasTuiPatchFields(const UserSettingsPatch& patch) {
-  const bool top =
-      patch.default_provider.has_value() || patch.theme.has_value() ||
-      !patch.model_thinking_levels.empty() ||
-      patch.show_cache_miss_notices.has_value() ||
-      patch.quiet_startup.has_value() ||
-      patch.double_escape_action.has_value() ||
-      patch.tree_filter_mode.has_value() ||
-      patch.enable_skill_commands.has_value() || patch.tui_mode.has_value();
-  const bool layout = patch.fullscreen_exit_output.has_value() ||
-                      patch.fullscreen_scrollbar.has_value() ||
-                      patch.fullscreen_copy_on_select.has_value() ||
-                      patch.fullscreen_wheel_scroll_lines.has_value() ||
-                      patch.hide_thinking_block.has_value() ||
-                      patch.editor_padding_x.has_value() ||
-                      patch.output_pad.has_value() ||
-                      patch.autocomplete_max_visible.has_value() ||
-                      patch.show_hardware_cursor.has_value();
-  const bool media =
-      patch.show_images.has_value() || patch.image_width_cells.has_value() ||
-      patch.auto_resize_images.has_value() || patch.block_images.has_value() ||
-      patch.clear_on_shrink.has_value() ||
-      patch.show_terminal_progress.has_value() ||
-      patch.markdown_mermaid.has_value();
-  return top || layout || media;
-}
-
-pike::Status ApplyPatchToJsonObject(glz::generic::object_t& root,
-                                    const UserSettingsPatch& patch) {
-  PIKE_TRY(ApplyCorePatchToJsonObject(root, patch));
-  if (!HasTuiPatchFields(patch)) {
-    return pike::Ok();
-  }
-
-  auto& tui = EnsureSubObject(root, "tui");
-  if (patch.default_provider.has_value()) {
-    tui["default_provider"] = *patch.default_provider;
-  }
-  if (patch.theme.has_value()) {
-    tui["theme"] = *patch.theme;
-  }
-  if (!patch.model_thinking_levels.empty()) {
-    auto& mtl = EnsureSubObject(tui, "model_thinking_levels");
-    for (const auto& [model_key, maybe_level] : patch.model_thinking_levels) {
-      if (maybe_level.has_value()) {
-        mtl[model_key] = *maybe_level;
-      } else {
-        mtl.erase(model_key);
-      }
-    }
-    if (mtl.empty()) {
-      tui.erase("model_thinking_levels");
-    }
-  }
-  if (patch.show_cache_miss_notices.has_value()) {
-    tui["show_cache_miss_notices"] = *patch.show_cache_miss_notices;
-  }
-  if (patch.quiet_startup.has_value()) {
-    if (*patch.quiet_startup == "true") {
-      tui["quiet_startup"] = true;
-    } else if (*patch.quiet_startup == "false") {
-      tui["quiet_startup"] = false;
-    } else {
-      tui["quiet_startup"] = *patch.quiet_startup;
-    }
-  }
-  if (patch.double_escape_action.has_value()) {
-    tui["double_escape_action"] = *patch.double_escape_action;
-  }
-  if (patch.tree_filter_mode.has_value()) {
-    tui["tree_filter_mode"] = *patch.tree_filter_mode;
-  }
-  if (patch.enable_skill_commands.has_value()) {
-    tui["enable_skill_commands"] = *patch.enable_skill_commands;
-  }
-  if (patch.tui_mode.has_value()) {
-    tui["mode"] = *patch.tui_mode;
-  }
-  if (patch.fullscreen_exit_output.has_value()) {
-    tui["fullscreen_exit_output"] = *patch.fullscreen_exit_output;
-  }
-  if (patch.fullscreen_scrollbar.has_value()) {
-    tui["fullscreen_scrollbar"] = *patch.fullscreen_scrollbar;
-  }
-  if (patch.fullscreen_copy_on_select.has_value()) {
-    tui["fullscreen_copy_on_select"] = *patch.fullscreen_copy_on_select;
-  }
-  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
-    if (*patch.fullscreen_wheel_scroll_lines == "auto") {
-      tui["fullscreen_wheel_scroll_lines"] = "auto";
-    } else {
-      char* end = nullptr;
-      const long v =
-          std::strtol(patch.fullscreen_wheel_scroll_lines->c_str(), &end, 10);
-      if (end != patch.fullscreen_wheel_scroll_lines->c_str() && *end == '\0' &&
-          v >= 1 && v <= 100) {
-        tui["fullscreen_wheel_scroll_lines"] = static_cast<double>(v);
-      } else {
-        tui["fullscreen_wheel_scroll_lines"] =
-            *patch.fullscreen_wheel_scroll_lines;
-      }
-    }
-  }
-  if (patch.hide_thinking_block.has_value()) {
-    tui["hide_thinking_block"] = *patch.hide_thinking_block;
-  }
-  if (patch.editor_padding_x.has_value()) {
-    tui["editor_padding_x"] = static_cast<double>(*patch.editor_padding_x);
-  }
-  if (patch.output_pad.has_value()) {
-    tui["output_pad"] = static_cast<double>(*patch.output_pad);
-  }
-  if (patch.autocomplete_max_visible.has_value()) {
-    tui["autocomplete_max_visible"] =
-        static_cast<double>(*patch.autocomplete_max_visible);
-  }
-  if (patch.show_hardware_cursor.has_value()) {
-    tui["show_hardware_cursor"] = *patch.show_hardware_cursor;
-  }
-  if (patch.show_images.has_value() || patch.image_width_cells.has_value() ||
-      patch.clear_on_shrink.has_value() ||
-      patch.show_terminal_progress.has_value()) {
-    auto& term = EnsureSubObject(tui, "terminal");
-    if (patch.show_images.has_value()) {
-      term["show_images"] = *patch.show_images;
-    }
-    if (patch.image_width_cells.has_value()) {
-      term["image_width_cells"] = static_cast<double>(*patch.image_width_cells);
-    }
-    if (patch.clear_on_shrink.has_value()) {
-      term["clear_on_shrink"] = *patch.clear_on_shrink;
-    }
-    if (patch.show_terminal_progress.has_value()) {
-      term["show_terminal_progress"] = *patch.show_terminal_progress;
-    }
-  }
-  if (patch.auto_resize_images.has_value() || patch.block_images.has_value()) {
-    auto& imgs = EnsureSubObject(tui, "images");
-    if (patch.auto_resize_images.has_value()) {
-      imgs["auto_resize"] = *patch.auto_resize_images;
-    }
-    if (patch.block_images.has_value()) {
-      imgs["block_images"] = *patch.block_images;
-    }
-  }
-  if (patch.markdown_mermaid.has_value()) {
-    EnsureSubObject(tui, "markdown")["mermaid"] = *patch.markdown_mermaid;
-  }
+  ApplyTuiPatchToJsonObject(root, patch);
   return pike::Ok();
 }
 
@@ -1073,11 +882,10 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
 
   if (auto user_json =
           ReadConfigJsonObject(out.user_path, "user", out.diagnostics)) {
-    ValidateConfigTreeKeys<config_wire::ConfigWire>(
-        user_json->get_object(), out.user_path, "user", out.diagnostics);
-    const auto user_wire = DecodeConfigWire(
-        user_json->get_object(), out.user_path, "user", out.diagnostics);
-    out.user = ProjectSettingsFromWire(user_wire);
+    ValidateConfigTreeKeys(user_json->get_object(), out.user_path, "user",
+                           out.diagnostics);
+    out.user = DecodeSettings(user_json->get_object(), out.user_path, "user",
+                              out.diagnostics);
     merged_obj = std::move(*user_json);
   }
 
@@ -1085,15 +893,10 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
     if (auto proj_json = ReadConfigJsonObject(out.project_path, "project",
                                               out.diagnostics)) {
       out.project_loaded = true;
-      ValidateConfigTreeKeys<config_wire::ConfigWire>(
-          proj_json->get_object(), out.project_path, "project",
-          out.diagnostics);
-      std::vector<ResourceDiagnostic> proj_diags;
-      const auto proj_wire = DecodeConfigWire(
-          proj_json->get_object(), out.project_path, "project", proj_diags);
-      out.diagnostics.insert(out.diagnostics.end(), proj_diags.begin(),
-                             proj_diags.end());
-      out.project = ProjectSettingsFromWire(proj_wire);
+      ValidateConfigTreeKeys(proj_json->get_object(), out.project_path,
+                             "project", out.diagnostics);
+      out.project = DecodeSettings(proj_json->get_object(), out.project_path,
+                                   "project", out.diagnostics);
 
       auto& proj_map = proj_json->get_object();
       for (std::string_view global_key : kGlobalOnlyKeys) {
@@ -1109,9 +912,8 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
   }
 
   std::vector<ResourceDiagnostic> merged_ignored_diags;
-  const auto merged_wire = DecodeConfigWire(merged_obj.get_object(), "",
-                                            "merged", merged_ignored_diags);
-  out.merged = ProjectSettingsFromWire(merged_wire);
+  out.merged = DecodeSettings(merged_obj.get_object(), "", "merged",
+                              merged_ignored_diags);
   return out;
 }
 
@@ -1159,9 +961,7 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
 
   std::string serialized;
-  if (const auto write_ec =
-          glz::write<glz::opts{.prettify = true}>(root, serialized);
-      write_ec) {
+  if (glz::write<glz::opts{.prettify = true}>(root, serialized)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize config.json");
   }

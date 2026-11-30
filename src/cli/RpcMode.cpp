@@ -13,21 +13,19 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
-#include "pike/support/StringUtils.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
@@ -55,36 +53,18 @@ struct ImageWire {
 struct RequestWire {
   std::optional<std::string> id{};
   std::string type{};
-
-  // prompt / steer / follow_up
   std::string message{};
   std::vector<ImageWire> images{};
   std::optional<std::string> streamingBehavior{};
-
-  // new_session
   std::optional<std::string> parentSession{};
-
-  // set_model
   std::optional<std::string> provider{};
   std::string modelId{};
-
-  // set_thinking_level
   std::string level{};
-
-  // set_steering_mode / set_follow_up_mode
   std::string mode{};
-
-  // compact
   std::optional<std::string> customInstructions{};
-
-  // set_auto_compaction / set_auto_retry
   std::optional<bool> enabled{};
-
-  // bash
   std::string command{};
   bool excludeFromContext{false};
-
-  // export_html / switch_session / fork / get_entries / set_session_name
   std::optional<std::string> outputPath{};
   std::string sessionPath{};
   std::string entryId{};
@@ -92,59 +72,34 @@ struct RequestWire {
   std::optional<std::string> name{};
 };
 
-struct OkNoDataWire {
-  std::optional<std::string> id{};
-  std::string type{"response"};
-  std::string command{};
-  bool success{true};
-};
-
-struct OkRawDataWire {
-  std::optional<std::string> id{};
-  std::string type{"response"};
-  std::string command{};
-  bool success{true};
-  glz::raw_json data{};
-};
-
-struct ErrorWire {
-  std::optional<std::string> id{};
-  std::string type{"response"};
-  std::string command{};
-  bool success{false};
-  std::string error{};
-};
-
 }  // namespace pike::cli::rpc_wire
 
 namespace pike::cli {
 namespace {
 
+namespace rw = rpc_wire;
+
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 constexpr glz::opts kWriteOpts{.skip_null_members = true};
 
-std::string TrimAscii(std::string_view text) {
-  return std::string{pike::TrimAscii(text)};
-}
-
-// Preserve exact 64-bit unsigned/signed integers (e.g., file_identity.mtime_ns)
-// across RPC responses such as get_messages.
-using JsonValue = glz::generic_u64;
-
-std::string WriteJsonObj(const JsonValue::object_t& obj) {
-  JsonValue wrapped;
-  wrapped.data = obj;
+template <typename... Args>
+std::string ObjJson(Args&&... args) {
   std::string out;
-  (void)glz::write_json(wrapped, out);
+  (void)glz::write<kWriteOpts>(glz::obj{std::forward<Args>(args)...}, out);
   return out;
 }
 
-JsonValue ParseJsonOrNull(std::string_view raw) {
-  JsonValue parsed{};
-  if (!raw.empty() && !glz::read_json(parsed, raw)) {
-    return parsed;
+std::optional<std::string> OptNonEmpty(std::string_view sv) {
+  return sv.empty() ? std::nullopt : std::optional<std::string>{sv};
+}
+
+glz::raw_json NullableJsonString(std::string_view sv) {
+  if (sv.empty()) {
+    return glz::raw_json{"null"};
   }
-  return JsonValue{nullptr};
+  std::string out;
+  (void)glz::write_json(sv, out);
+  return glz::raw_json{std::move(out)};
 }
 
 std::optional<pike::config::QueueDeliveryMode> ParseCanonicalQueueMode(
@@ -159,40 +114,31 @@ std::optional<pike::config::QueueDeliveryMode> ParseCanonicalQueueMode(
 }
 
 std::vector<pike::ai::ImageBlock> ConvertImages(
-    const std::vector<rpc_wire::ImageWire>& wire_images) {
+    const std::vector<rw::ImageWire>& wire_images) {
   std::vector<pike::ai::ImageBlock> out;
   out.reserve(wire_images.size());
-  for (const rpc_wire::ImageWire& img : wire_images) {
-    out.push_back(pike::ai::ImageBlock{
-        .data = img.data,
-        .mime_type = img.mimeType,
-    });
+  for (const rw::ImageWire& img : wire_images) {
+    out.push_back({.data = img.data, .mime_type = img.mimeType});
   }
   return out;
 }
 
 std::optional<pike::ai::ThinkingLevel> ParseCanonicalThinkingLevel(
     std::string_view raw) noexcept {
-  if (raw == "off") {
-    return pike::ai::ThinkingLevel::kOff;
-  }
-  if (raw == "minimal") {
-    return pike::ai::ThinkingLevel::kMinimal;
-  }
-  if (raw == "low") {
-    return pike::ai::ThinkingLevel::kLow;
-  }
-  if (raw == "medium") {
-    return pike::ai::ThinkingLevel::kMedium;
-  }
-  if (raw == "high") {
-    return pike::ai::ThinkingLevel::kHigh;
-  }
-  if (raw == "xhigh") {
-    return pike::ai::ThinkingLevel::kXHigh;
-  }
-  if (raw == "max") {
-    return pike::ai::ThinkingLevel::kMax;
+  constexpr std::array<std::pair<std::string_view, pike::ai::ThinkingLevel>, 7>
+      kLevels = {{
+          {"off", pike::ai::ThinkingLevel::kOff},
+          {"minimal", pike::ai::ThinkingLevel::kMinimal},
+          {"low", pike::ai::ThinkingLevel::kLow},
+          {"medium", pike::ai::ThinkingLevel::kMedium},
+          {"high", pike::ai::ThinkingLevel::kHigh},
+          {"xhigh", pike::ai::ThinkingLevel::kXHigh},
+          {"max", pike::ai::ThinkingLevel::kMax},
+      }};
+  for (const auto& [name, lvl] : kLevels) {
+    if (name == raw) {
+      return lvl;
+    }
   }
   return std::nullopt;
 }
@@ -218,13 +164,6 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
   return count;
 }
 
-template <typename Wire>
-std::string WriteWire(const Wire& wire) {
-  std::string out;
-  (void)glz::write<kWriteOpts>(wire, out);
-  return out;
-}
-
 }  // namespace
 
 struct RpcSessionHost::Impl {
@@ -239,7 +178,7 @@ struct RpcSessionHost::Impl {
     std::string disposition{};
   };
 
-  using CommandHandler = void (Impl::*)(const rpc_wire::RequestWire&);
+  using CommandHandler = void (Impl::*)(const rw::RequestWire&);
 
   pike::frontend::SessionChannel& channel;
   OutputLineFn write_line;
@@ -267,35 +206,60 @@ struct RpcSessionHost::Impl {
   Impl& operator=(Impl&&) = delete;
 
   void EmitLine(std::string_view line) {
-    if (!write_line) {
-      return;
+    if (write_line) {
+      write_line(line);
     }
-    write_line(line);
   }
 
   void EmitOk(const std::optional<std::string>& id, std::string_view command) {
-    EmitLine(WriteWire(rpc_wire::OkNoDataWire{
-        .id = id,
-        .command = std::string{command},
-    }));
+    EmitLine(ObjJson("id", id, "type", "response", "command", command,
+                     "success", true));
   }
 
   void EmitOkRaw(const std::optional<std::string>& id, std::string_view command,
                  std::string raw_data_json) {
-    EmitLine(WriteWire(rpc_wire::OkRawDataWire{
-        .id = id,
-        .command = std::string{command},
-        .data = glz::raw_json{std::move(raw_data_json)},
-    }));
+    EmitLine(ObjJson("id", id, "type", "response", "command", command,
+                     "success", true, "data",
+                     glz::raw_json{std::move(raw_data_json)}));
+  }
+
+  template <typename... Args>
+  void EmitOkObj(const std::optional<std::string>& id, std::string_view command,
+                 Args&&... fields) {
+    EmitOkRaw(id, command, ObjJson(std::forward<Args>(fields)...));
   }
 
   void EmitError(const std::optional<std::string>& id, std::string_view command,
                  std::string_view message) {
-    EmitLine(WriteWire(rpc_wire::ErrorWire{
-        .id = id,
-        .command = std::string{command},
-        .error = std::string{message},
-    }));
+    EmitLine(ObjJson("id", id, "type", "response", "command", command,
+                     "success", false, "error", message));
+  }
+
+  template <typename CmdT, typename OnOk>
+  void SubmitAndReply(const rw::RequestWire& req, CmdT&& cmd, OnOk&& on_ok) {
+    const auto weak = lifetime.Weak();
+    const auto res =
+        channel.Submit(pike::session::SessionCommand{std::forward<CmdT>(cmd)});
+    if (!weak.Alive()) {
+      return;
+    }
+    if (!res.has_value()) {
+      EmitError(req.id, req.type, res.error().message);
+      return;
+    }
+    std::forward<OnOk>(on_ok)();
+  }
+
+  template <typename CmdT>
+  void SubmitOk(const rw::RequestWire& req, CmdT&& cmd) {
+    SubmitAndReply(req, std::forward<CmdT>(cmd),
+                   [&]() { EmitOk(req.id, req.type); });
+  }
+
+  template <typename CmdT>
+  void SubmitNotCancelled(const rw::RequestWire& req, CmdT&& cmd) {
+    SubmitAndReply(req, std::forward<CmdT>(cmd),
+                   [&]() { EmitOkObj(req.id, req.type, "cancelled", false); });
   }
 
   [[nodiscard]] bool IsIdle() const noexcept {
@@ -344,9 +308,7 @@ struct RpcSessionHost::Impl {
     }
     const PendingPromptAck ack = std::move(*pending_prompt_ack);
     pending_prompt_ack.reset();
-    JsonValue::object_t data;
-    data["disposition"] = ack.disposition;
-    EmitOkRaw(ack.id, ack.command, WriteJsonObj(data));
+    EmitOkObj(ack.id, ack.command, "disposition", ack.disposition);
   }
 
   void OnEvent(const pike::session::ReadModelEvent& event) {
@@ -394,39 +356,30 @@ struct RpcSessionHost::Impl {
               if (!payload.persist_error.empty()) {
                 EmitError(req.id, req.command, payload.persist_error);
               } else {
-                JsonValue::object_t data;
-                data["output"] = payload.record.output;
-                if (!payload.record.cancelled &&
-                    payload.record.exit_code >= 0) {
-                  data["exitCode"] =
-                      static_cast<double>(payload.record.exit_code);
-                }
-                data["cancelled"] = payload.record.cancelled;
-                data["truncated"] = payload.record.truncated;
-                if (!payload.record.full_output_path.empty()) {
-                  data["fullOutputPath"] = payload.record.full_output_path;
-                }
-                EmitOkRaw(req.id, req.command, WriteJsonObj(data));
+                const auto exit_code =
+                    (!payload.record.cancelled && payload.record.exit_code >= 0)
+                        ? std::optional<std::int32_t>{payload.record.exit_code}
+                        : std::nullopt;
+                EmitOkObj(req.id, req.command, "output", payload.record.output,
+                          "exitCode", exit_code, "cancelled",
+                          payload.record.cancelled, "truncated",
+                          payload.record.truncated, "fullOutputPath",
+                          OptNonEmpty(payload.record.full_output_path));
               }
             }
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
             (void)FlushPendingAborts();
           } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionClosed>) {
-            if (pending_compaction.has_value()) {
-              const PendingRequest req = std::move(*pending_compaction);
-              pending_compaction.reset();
-              EmitError(req.id, req.command, "session closed");
-              if (!weak.Alive()) {
-                return;
-              }
-            }
-            if (pending_bash.has_value()) {
-              const PendingRequest req = std::move(*pending_bash);
-              pending_bash.reset();
-              EmitError(req.id, req.command, "session closed");
-              if (!weak.Alive()) {
-                return;
+            for (std::optional<PendingRequest>* slot :
+                 {&pending_compaction, &pending_bash}) {
+              if (slot->has_value()) {
+                const PendingRequest req = std::move(**slot);
+                slot->reset();
+                EmitError(req.id, req.command, "session closed");
+                if (!weak.Alive()) {
+                  return;
+                }
               }
             }
             (void)FlushPendingAborts();
@@ -440,17 +393,13 @@ struct RpcSessionHost::Impl {
     NotifyIfIdle();
   }
 
-  // ---- Command Handlers (one method per command family, single dispatch) ----
-
-  void SubmitPromptWithAck(const rpc_wire::RequestWire& req,
+  void SubmitPromptWithAck(const rw::RequestWire& req,
                            pike::session::SubmitPrompt cmd,
                            std::string disposition) {
     const auto weak = lifetime.Weak();
-    pending_prompt_ack = PendingPromptAck{
-        .id = req.id,
-        .command = req.type,
-        .disposition = std::move(disposition),
-    };
+    pending_prompt_ack = {.id = req.id,
+                          .command = req.type,
+                          .disposition = std::move(disposition)};
     const auto res =
         channel.Submit(pike::session::SessionCommand{std::move(cmd)});
     if (!weak.Alive()) {
@@ -462,14 +411,12 @@ struct RpcSessionHost::Impl {
       if (!res.has_value()) {
         EmitError(ack.id, ack.command, res.error().message);
       } else {
-        JsonValue::object_t data;
-        data["disposition"] = ack.disposition;
-        EmitOkRaw(ack.id, ack.command, WriteJsonObj(data));
+        EmitOkObj(ack.id, ack.command, "disposition", ack.disposition);
       }
     }
   }
 
-  void CmdPrompt(const rpc_wire::RequestWire& req) {
+  void CmdPrompt(const rw::RequestWire& req) {
     if (req.message.empty() && req.images.empty()) {
       EmitError(req.id, req.type, "prompt requires a non-empty message");
       return;
@@ -480,7 +427,7 @@ struct RpcSessionHost::Impl {
         .prompt = req.message,
         .images = ConvertImages(req.images),
         .delivery = pike::session::PromptDelivery::kSteer,
-        .reject_if_busy = false,
+        .reject_if_busy = !req.streamingBehavior.has_value(),
     };
     if (req.streamingBehavior.has_value()) {
       if (*req.streamingBehavior == "steer") {
@@ -492,14 +439,12 @@ struct RpcSessionHost::Impl {
                   "invalid streamingBehavior: expected 'steer' or 'followUp'");
         return;
       }
-    } else {
-      cmd.reject_if_busy = true;
     }
     SubmitPromptWithAck(req, std::move(cmd),
                         was_running ? "queued" : "started");
   }
 
-  void CmdSteerOrFollowUp(const rpc_wire::RequestWire& req) {
+  void CmdSteerOrFollowUp(const rw::RequestWire& req) {
     if (req.message.empty() && req.images.empty()) {
       EmitError(req.id, req.type, req.type + " requires a non-empty message");
       return;
@@ -517,13 +462,12 @@ struct RpcSessionHost::Impl {
         "queued");
   }
 
-  void CmdAbort(const rpc_wire::RequestWire& req) {
+  void CmdAbort(const rw::RequestWire& req) {
     const auto weak = lifetime.Weak();
     const bool running =
         channel.Snapshot().status == pike::session::SessionStatus::kRunning;
     if (running) {
-      pending_aborts.push_back(
-          PendingRequest{.id = req.id, .command = req.type});
+      pending_aborts.push_back({.id = req.id, .command = req.type});
     }
     const auto res = channel.Submit(
         pike::session::SessionCommand{pike::session::InterruptRun{}});
@@ -539,88 +483,57 @@ struct RpcSessionHost::Impl {
     }
     if (!running) {
       EmitOk(req.id, req.type);
-      return;
-    }
-    if (channel.Snapshot().status != pike::session::SessionStatus::kRunning &&
-        !pending_aborts.empty()) {
+    } else if (channel.Snapshot().status !=
+                   pike::session::SessionStatus::kRunning &&
+               !pending_aborts.empty()) {
       (void)FlushPendingAborts();
     }
   }
 
-  void CmdClearQueue(const rpc_wire::RequestWire& req) {
-    const auto weak = lifetime.Weak();
-    JsonValue::array_t steering;
-    JsonValue::array_t follow_up;
+  void CmdClearQueue(const rw::RequestWire& req) {
+    std::vector<std::string> steering;
+    std::vector<std::string> follow_up;
     for (const pike::session::QueuedPrompt& qp :
          channel.Snapshot().queued_prompts) {
-      if (qp.delivery == pike::session::PromptDelivery::kFollowUp) {
-        follow_up.emplace_back(qp.text);
-      } else {
-        steering.emplace_back(qp.text);
-      }
+      (qp.delivery == pike::session::PromptDelivery::kFollowUp ? follow_up
+                                                               : steering)
+          .push_back(qp.text);
     }
-    const auto res = channel.Submit(
-        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    JsonValue::object_t data;
-    data["steering"].data = std::move(steering);
-    data["followUp"].data = std::move(follow_up);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    SubmitAndReply(req, pike::session::ClearQueuedPrompts{}, [&]() {
+      EmitOkObj(req.id, req.type, "steering", steering, "followUp", follow_up);
+    });
   }
 
-  void CmdNewSession(const rpc_wire::RequestWire& req) {
-    const auto weak = lifetime.Weak();
-    const auto res =
-        channel.Submit(pike::session::SessionCommand{pike::session::NewSession{
-            .parent_session = req.parentSession.value_or(""),
-        }});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    JsonValue::object_t data;
-    data["cancelled"] = false;
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+  void CmdNewSession(const rw::RequestWire& req) {
+    SubmitNotCancelled(
+        req, pike::session::NewSession{.parent_session =
+                                           req.parentSession.value_or("")});
   }
 
-  void CmdGetState(const rpc_wire::RequestWire& req) {
+  void CmdGetState(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    JsonValue::object_t state;
-    if (const auto info = channel.CurrentModelInfo(); info.has_value()) {
-      state["model"] = ParseJsonOrNull(
-          detail::EncodeWireModelJson(*info, channel.ProviderStatuses()));
-    }
-    state["thinkingLevel"] = snap.thinking_level;
-    state["isStreaming"] =
-        snap.status == pike::session::SessionStatus::kRunning;
-    state["isCompacting"] =
-        snap.recovery.phase == pike::session::RecoveryPhase::kCompacting;
-    state["steeringMode"] = detail::FormatWireQueueMode(snap.steering_mode);
-    state["followUpMode"] = detail::FormatWireQueueMode(snap.follow_up_mode);
-    if (snap.persisted && !snap.session_locator.empty()) {
-      state["sessionFile"] = snap.session_locator;
-    }
-    state["sessionId"] = snap.session_id;
-    if (!snap.session_name.empty()) {
-      state["sessionName"] = snap.session_name;
-    }
-    state["autoCompactionEnabled"] = snap.auto_compaction_enabled;
-    state["messageCount"] = static_cast<double>(CountActiveMessages(snap));
-    state["pendingMessageCount"] =
-        static_cast<double>(snap.queued_prompts.size());
-    EmitOkRaw(req.id, req.type, WriteJsonObj(state));
+    const auto info = channel.CurrentModelInfo();
+    const std::optional<glz::raw_json> model =
+        info.has_value()
+            ? std::optional<glz::raw_json>{detail::EncodeWireModelJson(
+                  *info, channel.ProviderStatuses())}
+            : std::nullopt;
+    EmitOkObj(
+        req.id, req.type, "model", model, "thinkingLevel", snap.thinking_level,
+        "isStreaming", snap.status == pike::session::SessionStatus::kRunning,
+        "isCompacting",
+        snap.recovery.phase == pike::session::RecoveryPhase::kCompacting,
+        "steeringMode", detail::FormatWireQueueMode(snap.steering_mode),
+        "followUpMode", detail::FormatWireQueueMode(snap.follow_up_mode),
+        "sessionFile",
+        snap.persisted ? OptNonEmpty(snap.session_locator) : std::nullopt,
+        "sessionId", snap.session_id, "sessionName",
+        OptNonEmpty(snap.session_name), "autoCompactionEnabled",
+        snap.auto_compaction_enabled, "messageCount", CountActiveMessages(snap),
+        "pendingMessageCount", snap.queued_prompts.size());
   }
 
-  void CmdSetModel(const rpc_wire::RequestWire& req) {
+  void CmdSetModel(const rw::RequestWire& req) {
     if (req.modelId.empty() || !req.provider.has_value() ||
         req.provider->empty()) {
       EmitError(req.id, req.type, "set_model requires provider and modelId");
@@ -639,8 +552,7 @@ struct RpcSessionHost::Impl {
       return;
     }
     const auto weak = lifetime.Weak();
-    const std::string target = *req.provider + "/" + req.modelId;
-    const auto res = channel.SwitchModel(target);
+    const auto res = channel.SwitchModel(*req.provider + "/" + req.modelId);
     if (!weak.Alive()) {
       return;
     }
@@ -652,7 +564,7 @@ struct RpcSessionHost::Impl {
               detail::EncodeWireModelJson(*found, channel.ProviderStatuses()));
   }
 
-  void CmdCycleModel(const rpc_wire::RequestWire& req) {
+  void CmdCycleModel(const rw::RequestWire& req) {
     const auto weak = lifetime.Weak();
     const auto cycled = channel.CycleModel(/*backward=*/false);
     if (!weak.Alive()) {
@@ -666,24 +578,22 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    JsonValue::object_t data;
-    data["model"] = ParseJsonOrNull(detail::EncodeWireModelJson(
-        (*cycled)->model, channel.ProviderStatuses()));
-    data["thinkingLevel"] =
-        std::string{pike::ai::ThinkingLevelName((*cycled)->thinking_level)};
-    data["isScoped"] = (*cycled)->is_scoped;
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "model",
+              glz::raw_json{detail::EncodeWireModelJson(
+                  (*cycled)->model, channel.ProviderStatuses())},
+              "thinkingLevel",
+              pike::ai::ThinkingLevelName((*cycled)->thinking_level),
+              "isScoped", (*cycled)->is_scoped);
   }
 
-  void CmdGetAvailableModels(const rpc_wire::RequestWire& req) {
-    JsonValue::array_t models;
+  void CmdGetAvailableModels(const rw::RequestWire& req) {
+    std::vector<glz::raw_json> models;
     const auto& avail = channel.AvailableModels();
     const auto& providers = channel.ProviderStatuses();
     if (!avail.empty()) {
       models.reserve(avail.size());
       for (const pike::ai::ModelInfo& m : avail) {
-        models.emplace_back(
-            ParseJsonOrNull(detail::EncodeWireModelJson(m, providers)));
+        models.emplace_back(detail::EncodeWireModelJson(m, providers));
       }
     } else {
       const auto& ids = channel.ModelIds();
@@ -693,16 +603,13 @@ struct RpcSessionHost::Impl {
         fallback.id = id;
         fallback.name = id;
         fallback.provider = std::string{channel.ProviderName()};
-        models.emplace_back(
-            ParseJsonOrNull(detail::EncodeWireModelJson(fallback, providers)));
+        models.emplace_back(detail::EncodeWireModelJson(fallback, providers));
       }
     }
-    JsonValue::object_t data;
-    data["models"].data = std::move(models);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "models", models);
   }
 
-  void CmdSetThinkingLevel(const rpc_wire::RequestWire& req) {
+  void CmdSetThinkingLevel(const rw::RequestWire& req) {
     const auto parsed = ParseCanonicalThinkingLevel(req.level);
     if (!parsed.has_value()) {
       EmitError(req.id, req.type,
@@ -710,20 +617,10 @@ struct RpcSessionHost::Impl {
                 "high, xhigh, or max");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::SetThinkingLevel{.level = *parsed}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+    SubmitOk(req, pike::session::SetThinkingLevel{.level = *parsed});
   }
 
-  void CmdCycleThinkingLevel(const rpc_wire::RequestWire& req) {
+  void CmdCycleThinkingLevel(const rw::RequestWire& req) {
     const auto weak = lifetime.Weak();
     const auto cycled = channel.CycleThinkingLevel();
     if (!weak.Alive()) {
@@ -737,23 +634,19 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    JsonValue::object_t data;
-    data["level"] = std::string{pike::ai::ThinkingLevelName(**cycled)};
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "level", pike::ai::ThinkingLevelName(**cycled));
   }
 
-  void CmdGetAvailableThinkingLevels(const rpc_wire::RequestWire& req) {
-    JsonValue::array_t levels;
+  void CmdGetAvailableThinkingLevels(const rw::RequestWire& req) {
+    std::vector<std::string_view> levels;
     for (const pike::ai::ThinkingLevel lvl :
          channel.AvailableThinkingLevels()) {
-      levels.emplace_back(std::string{pike::ai::ThinkingLevelName(lvl)});
+      levels.push_back(pike::ai::ThinkingLevelName(lvl));
     }
-    JsonValue::object_t data;
-    data["levels"].data = std::move(levels);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "levels", levels);
   }
 
-  void CmdSetQueueMode(const rpc_wire::RequestWire& req) {
+  void CmdSetQueueMode(const rw::RequestWire& req) {
     const auto parsed = ParseCanonicalQueueMode(req.mode);
     if (!parsed.has_value()) {
       EmitError(req.id, req.type,
@@ -766,93 +659,50 @@ struct RpcSessionHost::Impl {
     } else {
       cmd.follow_up_mode = parsed;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{cmd});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+    SubmitOk(req, cmd);
   }
 
-  void CmdCompact(const rpc_wire::RequestWire& req) {
+  void CmdCompact(const rw::RequestWire& req) {
     if (pending_compaction.has_value()) {
       EmitError(req.id, req.type, "compaction already in progress");
       return;
     }
     const auto weak = lifetime.Weak();
-    pending_compaction = PendingRequest{.id = req.id, .command = req.type};
+    pending_compaction = {.id = req.id, .command = req.type};
     const auto res = channel.Submit(
         pike::session::SessionCommand{pike::session::CompactSession{
-            .instructions = req.customInstructions.value_or(""),
-        }});
+            .instructions = req.customInstructions.value_or("")}});
     if (!weak.Alive()) {
       return;
     }
-    // `SubmitCompact` may synchronously emit `CompactionFinished` (which
-    // already responded and cleared `pending_compaction`) before returning
-    // an error; emit an error here only if no response was emitted yet.
     if (!res.has_value() && pending_compaction.has_value()) {
       pending_compaction.reset();
       EmitError(req.id, req.type, res.error().message);
     }
   }
 
-  void CmdSetAutoCompaction(const rpc_wire::RequestWire& req) {
+  void CmdSetAutoCompaction(const rw::RequestWire& req) {
     if (!req.enabled.has_value()) {
       EmitError(req.id, req.type,
                 "set_auto_compaction requires boolean enabled");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::SetAutoCompaction{.enabled = *req.enabled}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+    SubmitOk(req, pike::session::SetAutoCompaction{.enabled = *req.enabled});
   }
 
-  void CmdSetAutoRetry(const rpc_wire::RequestWire& req) {
+  void CmdSetAutoRetry(const rw::RequestWire& req) {
     if (!req.enabled.has_value()) {
       EmitError(req.id, req.type, "set_auto_retry requires boolean enabled");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::SetAutoRetry{.enabled = *req.enabled}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+    SubmitOk(req, pike::session::SetAutoRetry{.enabled = *req.enabled});
   }
 
-  void CmdAbortRetry(const rpc_wire::RequestWire& req) {
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(
-        pike::session::SessionCommand{pike::session::AbortRetry{}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+  void CmdAbortRetry(const rw::RequestWire& req) {
+    SubmitOk(req, pike::session::AbortRetry{});
   }
 
-  void CmdBash(const rpc_wire::RequestWire& req) {
+  void CmdBash(const rw::RequestWire& req) {
     if (req.command.empty()) {
       EmitError(req.id, req.type, "bash requires a non-empty command");
       return;
@@ -862,7 +712,7 @@ struct RpcSessionHost::Impl {
       return;
     }
     const auto weak = lifetime.Weak();
-    pending_bash = PendingRequest{.id = req.id, .command = req.type};
+    pending_bash = {.id = req.id, .command = req.type};
     const auto res =
         channel.Submit(pike::session::SessionCommand{pike::session::RunUserBash{
             .command = req.command,
@@ -878,105 +728,60 @@ struct RpcSessionHost::Impl {
     }
   }
 
-  void CmdAbortBash(const rpc_wire::RequestWire& req) {
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(
-        pike::session::SessionCommand{pike::session::AbortUserBash{}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+  void CmdAbortBash(const rw::RequestWire& req) {
+    SubmitOk(req, pike::session::AbortUserBash{});
   }
 
-  void CmdGetSessionStats(const rpc_wire::RequestWire& req) {
+  void CmdGetSessionStats(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    const pike::session::SessionStats stats =
+    const auto stats =
         pike::session::ComputeSessionStats(snap, channel.CurrentModelInfo());
     EmitOkRaw(req.id, req.type,
               detail::EncodeWireSessionStatsJson(stats, snap));
   }
 
-  void CmdExportHtml(const rpc_wire::RequestWire& req) {
+  void CmdExportHtml(const rw::RequestWire& req) {
     EmitError(req.id, req.type, "export_html is not supported");
   }
 
-  void CmdSwitchSession(const rpc_wire::RequestWire& req) {
+  void CmdSwitchSession(const rw::RequestWire& req) {
     if (req.sessionPath.empty()) {
       EmitError(req.id, req.type, "switch_session requires sessionPath");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::ResumeSession{.session_path_or_id = req.sessionPath}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    JsonValue::object_t data;
-    data["cancelled"] = false;
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    SubmitNotCancelled(req, pike::session::ResumeSession{.session_path_or_id =
+                                                             req.sessionPath});
   }
 
-  void CmdFork(const rpc_wire::RequestWire& req) {
+  void CmdFork(const rw::RequestWire& req) {
     if (req.entryId.empty()) {
       EmitError(req.id, req.type, "fork requires entryId");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res =
-        channel.Submit(pike::session::SessionCommand{pike::session::ForkSession{
-            .entry_id = req.entryId, .at_entry = false}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    JsonValue::object_t data;
-    data["text"] = channel.Snapshot().forked_editor_text;
-    data["cancelled"] = false;
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    SubmitAndReply(
+        req,
+        pike::session::ForkSession{.entry_id = req.entryId, .at_entry = false},
+        [&]() {
+          EmitOkObj(req.id, req.type, "text",
+                    channel.Snapshot().forked_editor_text, "cancelled", false);
+        });
   }
 
-  void CmdClone(const rpc_wire::RequestWire& req) {
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(
-        pike::session::SessionCommand{pike::session::CloneSession{}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    JsonValue::object_t data;
-    data["cancelled"] = false;
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+  void CmdClone(const rw::RequestWire& req) {
+    SubmitNotCancelled(req, pike::session::CloneSession{});
   }
 
-  void CmdGetForkMessages(const rpc_wire::RequestWire& req) {
-    JsonValue::array_t messages;
+  void CmdGetForkMessages(const rw::RequestWire& req) {
+    std::vector<glz::raw_json> messages;
     for (const pike::session::ForkableUserMessage& item :
          pike::session::ListForkableUserMessages(channel.Snapshot())) {
-      JsonValue::object_t m;
-      m["entryId"] = item.entry_id;
-      m["text"] = item.text;
-      messages.emplace_back(std::move(m));
+      messages.emplace_back(
+          ObjJson("entryId", item.entry_id, "text", item.text));
     }
-    JsonValue::object_t data;
-    data["messages"].data = std::move(messages);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "messages", messages);
   }
 
-  void CmdGetEntries(const rpc_wire::RequestWire& req) {
+  void CmdGetEntries(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
     std::size_t start_idx = 0;
     if (req.since.has_value()) {
@@ -993,112 +798,79 @@ struct RpcSessionHost::Impl {
         return;
       }
     }
-    JsonValue::array_t entries;
+    std::vector<glz::raw_json> entries;
+    entries.reserve(snap.records.size() - start_idx);
     for (std::size_t i = start_idx; i < snap.records.size(); ++i) {
       const pike::session::ReadRecord& rec = snap.records[i];
-      entries.emplace_back(
-          ParseJsonOrNull(pike::session::EncodeSessionEntryJson(
-              rec.id, rec.parent_id, rec.timestamp, rec.record)));
+      entries.emplace_back(pike::session::EncodeSessionEntryJson(
+          rec.id, rec.parent_id, rec.timestamp, rec.record));
     }
-    JsonValue::object_t data;
-    data["entries"].data = std::move(entries);
-    if (snap.active_cursor.empty()) {
-      data["leafId"] = nullptr;
-    } else {
-      data["leafId"] = snap.active_cursor;
-    }
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "entries", entries, "leafId",
+              NullableJsonString(snap.active_cursor));
   }
 
-  void CmdGetTree(const rpc_wire::RequestWire& req) {
+  void CmdGetTree(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    JsonValue::object_t data;
-    data["tree"] = ParseJsonOrNull(detail::EncodeWireSessionTreeJson(snap));
-    if (snap.active_cursor.empty()) {
-      data["leafId"] = nullptr;
-    } else {
-      data["leafId"] = snap.active_cursor;
-    }
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "tree",
+              glz::raw_json{detail::EncodeWireSessionTreeJson(snap)}, "leafId",
+              NullableJsonString(snap.active_cursor));
   }
 
-  void CmdGetLastAssistantText(const rpc_wire::RequestWire& req) {
+  void CmdGetLastAssistantText(const rw::RequestWire& req) {
     const auto text =
         pike::session::ExtractLastAssistantText(channel.Snapshot());
-    JsonValue::object_t data;
+    glz::raw_json encoded{"null"};
     if (text.has_value()) {
-      data["text"] = *text;
-    } else {
-      data["text"] = nullptr;
+      std::string out;
+      (void)glz::write_json(*text, out);
+      encoded = glz::raw_json{std::move(out)};
     }
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "text", encoded);
   }
 
-  void CmdSetSessionName(const rpc_wire::RequestWire& req) {
-    const std::string trimmed = TrimAscii(req.name.value_or(""));
+  void CmdSetSessionName(const rw::RequestWire& req) {
+    const std::string trimmed{pike::TrimAscii(req.name.value_or(""))};
     if (trimmed.empty()) {
       EmitError(req.id, req.type, "Session name cannot be empty");
       return;
     }
-    const auto weak = lifetime.Weak();
-    const auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::SetSessionName{.name = trimmed}});
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!res.has_value()) {
-      EmitError(req.id, req.type, res.error().message);
-      return;
-    }
-    EmitOk(req.id, req.type);
+    SubmitOk(req, pike::session::SetSessionName{.name = trimmed});
   }
 
-  void CmdGetMessages(const rpc_wire::RequestWire& req) {
+  void CmdGetMessages(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    JsonValue::array_t messages;
+    std::vector<glz::raw_json> messages;
     for (const pike::session::ReadRecord* rec :
          pike::session::ActiveLineageRecords(snap)) {
       if (!IsConversationMessage(rec->record)) {
         continue;
       }
-      if (const auto encoded =
-              pike::session::EncodeSessionMessageJson(rec->record, 0);
-          encoded.has_value()) {
-        messages.emplace_back(ParseJsonOrNull(*encoded));
+      if (auto enc = pike::session::EncodeSessionMessageJson(rec->record, 0);
+          enc.has_value()) {
+        messages.emplace_back(std::move(*enc));
       }
     }
-    JsonValue::object_t data;
-    data["messages"].data = std::move(messages);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "messages", messages);
   }
 
-  void CmdGetCommands(const rpc_wire::RequestWire& req) {
+  void CmdGetCommands(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    JsonValue::array_t commands;
+    std::vector<glz::raw_json> commands;
     for (const pike::session::ResourceCommand& cmd :
          pike::session::ListResourceCommands(snap)) {
-      JsonValue::object_t src;
-      src["path"] = cmd.file_path;
-      src["source"] = "local";
-      src["scope"] = (!snap.cwd.empty() && cmd.file_path.starts_with(snap.cwd))
-                         ? "project"
-                         : "user";
-      src["origin"] = "top-level";
-
-      JsonValue::object_t item;
-      item["name"] = cmd.name;
-      if (!cmd.description.empty()) {
-        item["description"] = cmd.description;
-      }
-      item["source"] =
+      commands.emplace_back(ObjJson(
+          "name", cmd.name, "description", OptNonEmpty(cmd.description),
+          "source",
           cmd.source == pike::session::ResourceCommandSource::kSkill ? "skill"
-                                                                     : "prompt";
-      item["sourceInfo"].data = std::move(src);
-      commands.emplace_back(std::move(item));
+                                                                     : "prompt",
+          "sourceInfo",
+          glz::obj{"path", cmd.file_path, "source", "local", "scope",
+                   (!snap.cwd.empty() && cmd.file_path.starts_with(snap.cwd))
+                       ? "project"
+                       : "user",
+                   "origin", "top-level"}));
     }
-    JsonValue::object_t data;
-    data["commands"].data = std::move(commands);
-    EmitOkRaw(req.id, req.type, WriteJsonObj(data));
+    EmitOkObj(req.id, req.type, "commands", commands);
   }
 
   static const std::unordered_map<std::string_view, CommandHandler>&
@@ -1143,13 +915,12 @@ struct RpcSessionHost::Impl {
 
   void HandleLine(std::string_view raw_line) {
     const auto weak = lifetime.Weak();
-    const std::string trimmed = TrimAscii(raw_line);
+    const std::string_view trimmed = pike::TrimAscii(raw_line);
     if (trimmed.empty()) {
       return;
     }
-    rpc_wire::RequestWire req{};
-    if (const auto ec = glz::read<kReadOpts>(req, trimmed); ec) {
-      // Never echo raw input bytes back on parse error (ADR-0005 §5).
+    rw::RequestWire req{};
+    if (glz::read<kReadOpts>(req, trimmed)) {
       EmitError(std::nullopt, "parse", "Failed to parse command: invalid JSON");
       return;
     }
@@ -1254,11 +1025,7 @@ void FlushTrailingBuffer(std::string& buffer, RpcSessionHost& host) {
   buffer.clear();
 }
 
-enum class StdinReadResult : std::uint8_t {
-  kWouldBlock = 0,
-  kEof,
-  kError,
-};
+enum class StdinReadResult : std::uint8_t { kWouldBlock = 0, kEof, kError };
 
 StdinReadResult DrainNonBlockingStdin(int fd, std::string& line_buffer,
                                       RpcSessionHost& host,
@@ -1281,10 +1048,9 @@ StdinReadResult DrainNonBlockingStdin(int fd, std::string& line_buffer,
     if (errno == EINTR) {
       continue;
     }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      return StdinReadResult::kWouldBlock;
-    }
-    return StdinReadResult::kError;
+    return (errno == EAGAIN || errno == EWOULDBLOCK)
+               ? StdinReadResult::kWouldBlock
+               : StdinReadResult::kError;
   }
 }
 
@@ -1299,10 +1065,9 @@ bool ReadStdinToEof(int fd, std::string& line_buffer) {
     if (n == 0) {
       return true;
     }
-    if (errno == EINTR) {
-      continue;
+    if (errno != EINTR) {
+      return false;
     }
-    return false;
   }
 }
 
