@@ -313,8 +313,9 @@ TEST_CASE(
 
     const auto mv_res = RenderModelView(*res, req);
     REQUIRE(mv_res.has_value());
-    CHECK(mv_res->find("image/png") != std::string::npos);
-    CHECK(mv_res->find("320x240") != std::string::npos);
+    CHECK(*mv_res ==
+          std::format("File: misnamed.txt (image/png, 320x240, {} bytes)",
+                      png.size()));
 
     const auto structured_res = RenderStructuredJson(*res, req);
     REQUIRE(structured_res.has_value());

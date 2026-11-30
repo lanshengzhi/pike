@@ -331,6 +331,7 @@ TEST_CASE(
   CHECK(messages1[2]["role"].get_string() == "tool");
   CHECK(messages1[2]["tool_call_id"].get_string() == "call_read");
   CHECK(messages1[2]["content"].get_string() ==
+        "File: note.txt (lines 1-1 of 1)\n"
         "1\xE2\x86\x92"
         "hello pike\n");
 
@@ -338,6 +339,7 @@ TEST_CASE(
   REQUIRE(messages3.size() == 7);
   CHECK(messages3[2]["tool_call_id"].get_string() == "call_read");
   CHECK(messages3[2]["content"].get_string() ==
+        "File: note.txt (lines 1-1 of 1)\n"
         "1\xE2\x86\x92"
         "hello pike\n");
   CHECK(messages3[4]["tool_call_id"].get_string() == "call_edit");
@@ -1521,8 +1523,14 @@ TEST_CASE(
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
 
-  WriteFile(workspace.Path() + "/long_line.txt",
-            "JSONMODE-SECRET-" + std::string(60U, 'q') + "\nline2\n");
+  std::string budget_doc;
+  budget_doc.reserve(60U * 1001U);
+  for (int i = 0; i < 60; ++i) {
+    budget_doc += "JSONMODE-SECRET-";
+    budget_doc.append(984U, 'q');
+    budget_doc.push_back('\n');
+  }
+  WriteFile(workspace.Path() + "/long_line.txt", budget_doc);
 
   const std::string u16_ascii = "U16JSONMODE\r\nline2\r\nline3\r\n";
   std::string u16_bytes;
@@ -1546,11 +1554,9 @@ TEST_CASE(
       script_dir.Path() + "/turn-0.sse",
       MakeTurnSse(
           "Reading files.",
-          {ScriptedToolCall{
-               .id = "jm_trunc",
-               .name = "read",
-               .arguments =
-                   R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"},
+          {ScriptedToolCall{.id = "jm_trunc",
+                            .name = "read",
+                            .arguments = R"({"path":"long_line.txt"})"},
            ScriptedToolCall{.id = "jm_u16",
                             .name = "read",
                             .arguments = R"({"path":"win_u16.txt","limit":2})"},
@@ -1578,17 +1584,15 @@ TEST_CASE(
     CHECK(serialized.find("U16JSONMODE") == std::string::npos);
     CHECK(serialized.find("LOSSYJSONMODE") == std::string::npos);
     if (call_id == "jm_trunc") {
-      CHECK(det["page_stop"].get_string() == "line_truncated");
+      CHECK(det["page_stop"].get_string() == "budget_exhausted");
       CHECK(det["encoding"].get_string() == "utf-8");
-      CHECK(det["line_endings"].get_string() == "none");
+      CHECK(det["line_endings"].get_string() == "lf");
       CHECK(det["bom"].get_boolean() == false);
       CHECK(det["lossy"].get_boolean() == false);
       REQUIRE(det.contains("next_read"));
       CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
-      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
-      CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
-      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
-      CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
+      CHECK(det["next_read"]["offset"].as<std::int64_t>() == 50);
+      CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2000U);
     } else if (call_id == "jm_u16") {
       CHECK(det["page_stop"].get_string() == "line_limit_reached");
       CHECK(det["encoding"].get_string() == "utf-16le");
@@ -1597,7 +1601,7 @@ TEST_CASE(
       CHECK(det["lossy"].get_boolean() == false);
       REQUIRE(det.contains("next_read"));
       CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
-      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+      CHECK(det["next_read"]["offset"].as<std::int64_t>() == 3);
       CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
     } else if (call_id == "jm_lossy") {
       CHECK(det["page_stop"].get_string() == "end_of_file");

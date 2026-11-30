@@ -24,14 +24,8 @@ namespace pike::tools {
 // over these types, which requires linkage.
 namespace tool_wire {
 
-struct ReadWire {
-  std::optional<std::string> path{};
-  std::optional<std::int64_t> line_offset{};
-  std::optional<std::uint64_t> column_offset{};
-  std::optional<std::uint64_t> limit{};
-  std::optional<std::uint64_t> max_chars{};
-  std::optional<bool> raw{};
-};
+// `ReadWire` is defined in `ReadKernelTypes.hpp` as the single SSOT shared by
+// schema generation, argument parsing, and `next_read` serialization.
 
 struct WriteWire {
   std::optional<std::string> path{};
@@ -103,35 +97,20 @@ struct FieldMeta {
   std::uint64_t min_items{0};
 };
 
-constexpr std::array<FieldMeta, 6> kReadFields{{
+constexpr std::array<FieldMeta, 3> kReadFields{{
     {.key = "path",
-     .description = "Path to the file to read (relative or absolute)",
+     .description = "Path to the file or directory to read (relative or "
+                    "absolute)",
      .required = true},
-    {.key = "line_offset",
+    {.key = "offset",
      .description =
-         "Non-zero line number to start reading from (1-indexed; negative "
-         "counts backwards from EOF, default: 1)"},
-    {.key = "column_offset",
-     .description =
-         "1-based Unicode codepoint column offset on the starting line "
-         "(default: 1; cannot be > 1 when line_offset < 0)",
-     .minimum = 1,
-     .has_minimum = true},
+         "1-based line number or directory entry to start reading from "
+         "(default: 1; negative counts backwards from EOF for files)"},
     {.key = "limit",
-     .description = "Maximum number of lines to read (default: 2000)",
-     .minimum = 1,
-     .has_minimum = true},
-    {.key = "max_chars",
      .description =
-         "Maximum Unicode codepoints to return (1..=200000, default: 50000; "
-         "estimated-token budget scales proportionally)",
-     .minimum = 1,
-     .has_minimum = true,
-     .maximum = read_kernel::kMaxCharsCeiling,
-     .has_maximum = true},
-    {.key = "raw",
-     .description = "Return verbatim decoded text without line-number prefixes "
-                    "(default: false)"},
+         "Maximum number of lines or directory entries to read (default: 2000)",
+     .minimum = 0,
+     .has_minimum = true},
 }};
 
 constexpr std::array<FieldMeta, 2> kWriteFields{{
@@ -568,16 +547,19 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .read_only = true,
         .exposure = ToolExposure::kDirect,
         .default_active = true,
-        .prompt_snippet = "Read file contents",
+        .prompt_snippet = "Read file or directory contents",
         .description =
-            "Read the contents of a file. Supports text files and images "
-            "(jpg, png, gif, webp). Images are sent as attachments when the "
-            "active model supports image input. For text files, returns "
-            "1-based line-numbered output bounded by limit (default 2000), "
-            "max_chars (default 50,000, max 200,000), and a proportional "
-            "estimated-token budget. Supports negative line_offset for tail "
-            "reads, 1-based column_offset for long lines, and raw=true for "
-            "verbatim text.",
+            "Read the contents of a file or directory. Supports text files, "
+            "directories, and images (jpg, png, gif, webp). Images are sent as "
+            "attachments when the active model supports image input. For text "
+            "files, each line is prefixed with its 1-based line number (N→); "
+            "the prefix is for reference only and is not part of the file—omit "
+            "it in edit. Use offset (1-based; negative counts backwards from "
+            "EOF for files) and limit (default 2000) to read slices; output is "
+            "bounded by line, character, and estimated-token budgets. Prefer "
+            "parallel read calls for multiple files, call read directly for "
+            "known paths, and do not re-read solely to verify a successful "
+            "edit or write.",
         .parameters_schema = kReadSchema,
     },
     ToolSpec{
@@ -748,35 +730,39 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   return edits;
 }
 
+bool IsAsciiWhitespace(char ch) noexcept {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' ||
+         ch == '\r';
+}
+
+std::string TrimAsciiWhitespace(std::string_view text) {
+  std::size_t begin = 0U;
+  while (begin < text.size() && IsAsciiWhitespace(text[begin])) {
+    ++begin;
+  }
+  std::size_t end = text.size();
+  while (end > begin && IsAsciiWhitespace(text[end - 1U])) {
+    --end;
+  }
+  return std::string{text.substr(begin, end - begin)};
+}
+
 pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<ReadWire>(call.name, call.arguments)));
   if (!wire.path.has_value()) {
     return std::unexpected(MissingRequired(call.name, "path"));
   }
-  if (wire.path->empty()) {
+  std::string trimmed_path = TrimAsciiWhitespace(*wire.path);
+  if (trimmed_path.empty()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "read: path must be a non-empty string");
   }
-  const read_kernel::ReadRequest normalized{
-      .display_path = *wire.path,
-      .line_offset = wire.line_offset.value_or(1),
-      .column_offset = wire.column_offset.value_or(1U),
-      .limit = wire.limit.value_or(read_kernel::kDefaultLineLimit),
-      .max_chars = wire.max_chars.value_or(read_kernel::kDefaultMaxChars),
-      .raw = wire.raw.value_or(false),
-  };
-  if (auto invalid = read_kernel::ValidateReadRequest(normalized);
-      invalid.has_value()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read: " + invalid->detail);
-  }
-  return ReadArgs{.path = std::move(*wire.path),
-                  .line_offset = wire.line_offset,
-                  .column_offset = wire.column_offset,
-                  .limit = wire.limit,
-                  .max_chars = wire.max_chars,
-                  .raw = wire.raw.value_or(false)};
+  // Zero-default normalization (`offset == 0 -> 1`, `limit == 0 -> default`)
+  // lives in `read_kernel::NormalizeReadRequest` as a single policy point.
+  return ReadArgs{.path = std::move(trimmed_path),
+                  .offset = wire.offset,
+                  .limit = wire.limit};
 }
 
 pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {

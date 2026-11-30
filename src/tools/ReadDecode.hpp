@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace pike::tools::read_kernel {
 
@@ -29,7 +30,26 @@ struct DecodeState {
   std::uint16_t utf16_pending_high_surrogate{0};
 };
 
+struct CodepointSlice {
+  std::size_t byte_len{0};
+  std::uint64_t codepoints{0};
+  std::uint64_t token_quarters{0};
+};
+
 void DecodeChunk(std::span<const std::byte> input, bool is_eof,
                  DecodeState& state, std::string& out_utf8);
+
+// Lossily sanitizes an arbitrary byte string (e.g. a Linux filename) into
+// strictly valid UTF-8 by replacing malformed sequences with U+FFFD.
+[[nodiscard]] std::string SanitizeUtf8(std::string_view raw);
+
+// Shared O(1)-per-codepoint token-weight measurement (ASCII=0.25, CJK/wide=1.0,
+// other non-ASCII=0.5 tok/char, represented in quarter-tokens).
+[[nodiscard]] CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept;
+[[nodiscard]] CodepointSlice SliceUtf8ToBudget(
+    std::string_view text, std::uint64_t max_codepoints,
+    std::uint64_t max_token_quarters) noexcept;
+[[nodiscard]] CodepointSlice SkipUtf8Codepoints(
+    std::string_view text, std::uint64_t max_skip) noexcept;
 
 }  // namespace pike::tools::read_kernel

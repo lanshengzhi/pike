@@ -460,11 +460,8 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
-      .line_offset = args.line_offset.value_or(1),
-      .column_offset = args.column_offset.value_or(1U),
+      .offset = args.offset.value_or(1),
       .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
-      .max_chars = args.max_chars.value_or(read_kernel::kDefaultMaxChars),
-      .raw = args.raw,
   };
   auto projected = read_kernel::ReadFromPath(resolved, path_policy, kernel_req,
                                              capabilities, stop);

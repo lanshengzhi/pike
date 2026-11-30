@@ -13,13 +13,27 @@
 #include <variant>
 #include <vector>
 
+namespace pike::tools::tool_wire {
+
+// Single authoritative wire struct for the `read` tool contract: drives JSON
+// Schema derivation, argument parsing (`ToolWireSchemas.cpp`), and replayable
+// `next_read` serialization (`ReadRender.cpp`).
+struct ReadWire {
+  std::optional<std::string> path{};
+  std::optional<std::int64_t> offset{};
+  std::optional<std::uint64_t> limit{};
+};
+
+}  // namespace pike::tools::tool_wire
+
 namespace pike::tools::read_kernel {
 
 constexpr std::size_t kPeekChunkBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kDefaultLineLimit = 2000U;
 constexpr std::uint64_t kDefaultMaxChars = 50'000U;
-constexpr std::uint64_t kMaxCharsCeiling = 200'000U;
 constexpr std::uint64_t kDefaultPerLineSoftCap = 2000U;
+constexpr std::uint64_t kPastEofTailLines = 100U;
+constexpr std::size_t kMaxRecoveryScanEntries = 2048U;
 constexpr std::uint64_t kSmallFileLineCountThreshold =
     std::uint64_t{4} * 1024U * 1024U;
 constexpr std::uint64_t kMaxReverseScanBytes = std::uint64_t{8} * 1024U * 1024U;
@@ -37,8 +51,8 @@ struct FileIdentity {
 };
 
 struct ReadCursor {
-  std::int64_t line_offset{1};     // Non-zero (positive 1-based or negative).
-  std::uint64_t column_offset{1};  // >= 1, 1-based Unicode scalar values.
+  // Non-zero: positive 1-based line/entry index, or negative file tail offset.
+  std::int64_t offset{1};
 
   bool operator==(const ReadCursor&) const = default;
 };
@@ -79,6 +93,12 @@ enum class PathPolicyKind : std::uint8_t {
   kConfinedToRoot,
 };
 
+enum class PastEofKind : std::uint8_t {
+  kNone = 0,
+  kAtEof,
+  kTailFallback,
+};
+
 struct PathPolicy {
   PathPolicyKind kind{PathPolicyKind::kUnrestricted};
   std::string root_dir{};
@@ -100,22 +120,19 @@ struct LineLimitReached {
 struct BudgetExhausted {
   ReadCursor next{};
 };
-struct LineTruncated {
-  // Absent when intra-line continuation cannot be represented as a valid
-  // ReadCursor (relative tail reads on > 4 MiB files where line_offset < 0
-  // cannot be combined with column_offset > 1).
-  std::optional<ReadCursor> next{};
-};
+struct LineTruncated {};
 
 using PageStop = std::variant<EndOfFile, EmptyFile, LineLimitReached,
                               BudgetExhausted, LineTruncated>;
 
 struct LineSlice {
-  std::int64_t line_number{0};  // Positive 1-based, or negative relative tail.
-  std::uint64_t start_col{1};
+  // Positive 1-based line number, or 0 when `line_numbers_omitted` is true.
+  std::int64_t line_number{0};
   std::uint32_t byte_offset{0};
   std::uint32_t byte_len{0};
-  std::optional<std::uint64_t> soft_truncated_next_col{};
+  // Non-zero when this line was truncated at `per_line_soft_cap` (stores kept
+  // codepoint count for the inline hint).
+  std::uint64_t soft_truncated_kept_chars{0};
 };
 
 struct TextPage {
@@ -135,10 +152,24 @@ struct TextProjection {
   LineEndings line_endings{LineEndings::kNone};
   bool has_bom{false};
   bool lossy{false};
-  bool relative_tail_lines{false};
+  bool line_numbers_omitted{false};
+  PastEofKind past_eof{PastEofKind::kNone};
+  std::int64_t requested_offset{1};
   bool has_more{false};
   std::optional<std::uint64_t> total_lines{};
   std::uint64_t bytes_scanned{0};
+  std::uint64_t page_hash{0};
+  BudgetUsage budget_used{};
+  PageStop stop{EndOfFile{}};
+};
+
+struct DirectoryProjection {
+  std::vector<std::string> entries{};
+  std::uint64_t start_entry{0};  // 1-based; 0 when empty or past-end.
+  std::uint64_t total_entries{0};
+  bool past_end{false};
+  std::int64_t requested_offset{1};
+  bool has_more{false};
   std::uint64_t page_hash{0};
   BudgetUsage budget_used{};
   PageStop stop{EndOfFile{}};
@@ -154,16 +185,23 @@ struct ImageProjection {
 
 struct ReadOutcome {
   std::string canonical_path{};
+  // Populated when Read Path Recovery silently matched a canonical sibling;
+  // empty otherwise so rendering uses `request.display_path`.
+  std::string resolved_display_path{};
   FileKind file_kind{FileKind::kRegular};
   FileIdentity identity{};
   bool mutated_during_read{false};
-  std::variant<TextProjection, ImageProjection> content{TextProjection{}};
+  std::variant<TextProjection, DirectoryProjection, ImageProjection> content{
+      TextProjection{}};
 };
 
 struct InvalidArgument {
   std::string detail{};
 };
-struct NotFound {};
+struct NotFound {
+  // Optional recovery guidance (nearest existing folder, reroot, Did-you-mean).
+  std::string detail{};
+};
 struct PermissionDenied {};
 struct PathPolicyViolation {
   std::string detail{};
@@ -174,10 +212,6 @@ struct UnsupportedFileKind {
 struct BinaryFile {
   std::uint64_t size_bytes{0};
   std::string detected_kind{};
-};
-struct OffsetOutOfRange {
-  std::int64_t requested_line{0};
-  std::uint64_t total_lines{0};
 };
 struct CapabilityUnsupported {
   ImageMime mime{ImageMime::kPng};
@@ -205,8 +239,8 @@ struct IoError {
 using ReadError =
     std::variant<InvalidArgument, NotFound, PermissionDenied,
                  PathPolicyViolation, UnsupportedFileKind, BinaryFile,
-                 OffsetOutOfRange, CapabilityUnsupported, ImageTooLarge,
-                 MalformedImage, ImageMutatedDuringRead, Cancelled, IoError>;
+                 CapabilityUnsupported, ImageTooLarge, MalformedImage,
+                 ImageMutatedDuringRead, Cancelled, IoError>;
 
 struct TextClass {
   TextEncoding encoding{TextEncoding::kUtf8};
@@ -232,33 +266,20 @@ struct ReadBudget {
 
 struct ReadRequest {
   std::string display_path{};
-  std::int64_t line_offset{1};
-  std::uint64_t column_offset{1};
+  std::int64_t offset{1};
   std::uint64_t limit{kDefaultLineLimit};
-  std::uint64_t max_chars{kDefaultMaxChars};
-  bool raw{false};
 };
 
-[[nodiscard]] inline std::optional<InvalidArgument> ValidateReadRequest(
+[[nodiscard]] inline ReadRequest NormalizeReadRequest(
     const ReadRequest& request) {
-  if (request.line_offset == 0) {
-    return InvalidArgument{.detail = "line_offset must be non-zero"};
+  ReadRequest normalized = request;
+  if (normalized.offset == 0) {
+    normalized.offset = 1;
   }
-  if (request.column_offset == 0U) {
-    return InvalidArgument{.detail = "column_offset must be >= 1"};
+  if (normalized.limit == 0U) {
+    normalized.limit = kDefaultLineLimit;
   }
-  if (request.limit == 0U) {
-    return InvalidArgument{.detail = "limit must be >= 1"};
-  }
-  if (request.max_chars == 0U || request.max_chars > kMaxCharsCeiling) {
-    return InvalidArgument{.detail = "max_chars must be between 1 and 200000"};
-  }
-  if (request.line_offset < 0 && request.column_offset > 1U) {
-    return InvalidArgument{
-        .detail =
-            "negative line_offset cannot be combined with column_offset > 1"};
-  }
-  return std::nullopt;
+  return normalized;
 }
 
 // Optional host-injected image processing hook (default null/passthrough).

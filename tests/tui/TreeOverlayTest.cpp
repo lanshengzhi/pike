@@ -1007,7 +1007,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("TreeOverlay: read tool preview renders line_offset and limit") {
+TEST_CASE("TreeOverlay: read tool preview renders offset and limit") {
   ReadModelBase base;
   base.records = {
       ReadRecord{
@@ -1025,7 +1025,7 @@ TEST_CASE("TreeOverlay: read tool preview renders line_offset and limit") {
                   .id = "tc1",
                   .name = "read",
                   .arguments =
-                      R"({"path":"src/lib.cpp","line_offset":20,"limit":5})",
+                      R"({"path":"src/lib.cpp","offset":20,"limit":5})",
               }},
           }},
           .timestamp = "2026-11-23T14:06:00.000Z",
@@ -1051,9 +1051,7 @@ TEST_CASE("TreeOverlay: read tool preview renders line_offset and limit") {
   CHECK(text.find("[read: src/lib.cpp:20-24]") != std::string::npos);
 }
 
-TEST_CASE(
-    "TreeOverlay: read preview formats negative line_offset and "
-    "column_offset") {
+TEST_CASE("TreeOverlay: read preview formats negative offset") {
   ReadModelBase base;
   base.records = {
       ReadRecord{
@@ -1073,13 +1071,7 @@ TEST_CASE(
                           .id = "tc_tail",
                           .name = "read",
                           .arguments =
-                              R"({"path":"app.log","line_offset":-50,"limit":20})",
-                      },
-                      ToolCallRecord{
-                          .id = "tc_col",
-                          .name = "read",
-                          .arguments =
-                              R"({"path":"min.js","line_offset":3,"column_offset":2001,"limit":1})",
+                              R"({"path":"app.log","offset":-50,"limit":20})",
                       },
                   },
           }},
@@ -1091,27 +1083,16 @@ TEST_CASE(
           .record = ConversationRecord{ToolExecutionRecord{
               .tool_call_id = "tc_tail",
               .tool_name = "read",
-              .content = "-50\xE2\x86\x92ok",
+              .content = "ok",
           }},
           .timestamp = "2026-11-29T12:00:02.000Z",
       },
-      ReadRecord{
-          .id = "t2",
-          .parent_id = "t1",
-          .record = ConversationRecord{ToolExecutionRecord{
-              .tool_call_id = "tc_col",
-              .tool_name = "read",
-              .content = "3:2001\xE2\x86\x92ok",
-          }},
-          .timestamp = "2026-11-29T12:00:03.000Z",
-      },
   };
-  base.active_cursor = "t2";
+  base.active_cursor = "t1";
 
   OverlayController overlays;
   overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
                            TreeFilterMode::kDefault);
   const std::string rendered = JoinLines(RenderOverlayPlain(overlays, base));
   CHECK(rendered.find("[read: app.log:-50..-31]") != std::string::npos);
-  CHECK(rendered.find("[read: min.js:3:2001]") != std::string::npos);
 }

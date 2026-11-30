@@ -203,6 +203,7 @@ TEST_CASE(
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].tool_call_id == "c_read");
   CHECK(second_messages[2].content ==
+        "File: note.txt (lines 1-1 of 1)\n"
         "1\xE2\x86\x92"
         "hello pike\n");
   CHECK(second_messages[3].role == MessageRole::kTool);
@@ -1296,7 +1297,7 @@ TEST_CASE(
         CHECK(tid["mtime_ns"].as<std::int64_t>() == expected_text_mtime_ns);
         const auto& next_read = text_det["next_read"];
         CHECK(next_read["path"].get_string() == "sample.txt");
-        CHECK(next_read["line_offset"].as<std::int64_t>() == 3);
+        CHECK(next_read["offset"].as<std::int64_t>() == 3);
         CHECK(next_read["limit"].as<std::uint64_t>() == 2U);
 
         // 2. Image read: body-free image_meta + file_identity, zero base64.
@@ -1398,13 +1399,12 @@ TEST_CASE(
   MockScript script;
   script.turns = {
       MockTurn{
-          .events =
-              {Call(
-                   "rd_trunc", "read",
-                   R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"),
-               Call("rd_u16", "read", R"({"path":"win_u16.txt","limit":2})"),
-               Call("rd_lossy", "read", R"({"path":"lossy_mixed.txt"})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
+          .events = {Call("rd_trunc", "read",
+                          R"({"path":"long_line.txt","offset":1,"limit":1})"),
+                     Call("rd_u16", "read",
+                          R"({"path":"win_u16.txt","limit":2})"),
+                     Call("rd_lossy", "read", R"({"path":"lossy_mixed.txt"})"),
+                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "done"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -1442,17 +1442,15 @@ TEST_CASE(
           CHECK(rec.details_json.find("LONGSECRET-") == std::string::npos);
           glz::generic_u64 det{};
           REQUIRE(!glz::read_json(det, rec.details_json));
-          CHECK(det["page_stop"].get_string() == "line_truncated");
+          CHECK(det["page_stop"].get_string() == "line_limit_reached");
           CHECK(det["encoding"].get_string() == "utf-8");
-          CHECK(det["line_endings"].get_string() == "none");
+          CHECK(det["line_endings"].get_string() == "lf");
           CHECK(det["bom"].get_boolean() == false);
           CHECK(det["lossy"].get_boolean() == false);
           REQUIRE(det.contains("next_read"));
           CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
-          CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
-          CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+          CHECK(det["next_read"]["offset"].as<std::int64_t>() == 2);
           CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
-          CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
         }
         {
           const ToolExecutionRecord& rec = tools.at("rd_u16");
@@ -1467,7 +1465,7 @@ TEST_CASE(
           CHECK(det["lossy"].get_boolean() == false);
           REQUIRE(det.contains("next_read"));
           CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
-          CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+          CHECK(det["next_read"]["offset"].as<std::int64_t>() == 3);
           CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
         }
         {

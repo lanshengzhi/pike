@@ -270,6 +270,7 @@ TEST_CASE(
         RunReadViaPipeline(dir.path, R"({"path":"mz_note.txt"})");
     CHECK(outcome.success == true);
     CHECK(outcome.content ==
+          "File: mz_note.txt (lines 1-2 of 2)\n"
           "1\xE2\x86\x92"
           "MZ is a plain text note\n2\xE2\x86\x92"
           "second line\n");
@@ -342,11 +343,14 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
         RunReadViaPipeline(dir.path, R"({"path":"latin1.txt"})");
     REQUIRE(outcome.success == true);
     CHECK(IsStrictlyValidUtf8(outcome.content));
-    CHECK(outcome.content == std::string("1\xE2\x86\x92"
-                                         "caf") +
-                                 std::string{kReplacement} +
-                                 "\n2\xE2\x86\x92"
-                                 "line2\n<read_meta>lossy=true</read_meta>");
+    CHECK(outcome.content ==
+          std::string("File: latin1.txt (lines 1-2 of 2)\n"
+                      "1\xE2\x86\x92"
+                      "caf") +
+              std::string{kReplacement} +
+              "\n2\xE2\x86\x92"
+              "line2\n"
+              "[Note: invalid byte sequences were replaced with U+FFFD.]");
 
     REQUIRE(outcome.structured_json.has_value());
     glz::generic parsed{};
@@ -375,10 +379,11 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     CHECK(IsStrictlyValidUtf8(mv));
     const std::string r{kReplacement};
     CHECK(mv ==
+          "File: bad.txt (lines 1-1 of 1)\n"
           "1\xE2\x86\x92"
           "a" +
               r + r + "b" + r + r + r + "c" + r + r + r + r + "d" + r +
-              "\n<read_meta>lossy=true</read_meta>");
+              "\n[Note: invalid byte sequences were replaced with U+FFFD.]");
   }
 
   SUBCASE("valid 4-byte UTF-8 straddling 64 KiB boundary decodes losslessly") {
@@ -398,7 +403,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
 
     MemoryByteSource src{data, FileIdentity{.dev = 2, .ino = 11}};
     const ReadRequest req{
-        .display_path = "split_ok.txt", .line_offset = 1020, .limit = 20};
+        .display_path = "split_ok.txt", .offset = 1020, .limit = 20};
     const auto res = ReadFromByteSource(src, "/work/split_ok.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
@@ -407,7 +412,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     CHECK(IsStrictlyValidUtf8(mv));
     CHECK(mv.find("\xF0\x9F\x98\x80"
                   "end\n") != std::string::npos);
-    CHECK(mv.find("<read_meta>") == std::string::npos);
+    CHECK(mv.find("[Note:") == std::string::npos);
   }
 
   SUBCASE(
@@ -427,7 +432,7 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
 
     MemoryByteSource src{data, FileIdentity{.dev = 2, .ino = 12}};
     const ReadRequest req{
-        .display_path = "split_bad.txt", .line_offset = 1020, .limit = 20};
+        .display_path = "split_bad.txt", .offset = 1020, .limit = 20};
     const auto res = ReadFromByteSource(src, "/work/split_bad.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
@@ -435,7 +440,9 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
     const std::string mv = MustRenderModelView(*res, req);
     CHECK(IsStrictlyValidUtf8(mv));
     CHECK(mv.find(std::string{kReplacement} + "Z\n") != std::string::npos);
-    CHECK(mv.find("<read_meta>lossy=true</read_meta>") != std::string::npos);
+    CHECK(
+        mv.find("[Note: invalid byte sequences were replaced with U+FFFD.]") !=
+        std::string::npos);
   }
 }
 
@@ -479,8 +486,7 @@ TEST_CASE(
     "surrogates, and pagination") {
   constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
 
-  SUBCASE(
-      "UTF-16LE with BOM transcodes CJK+emoji, strips BOM, preserves in raw") {
+  SUBCASE("UTF-16LE with BOM transcodes CJK+emoji, strips BOM, notes UTF-8") {
     TestTempDir dir;
     REQUIRE(!dir.path.empty());
     // BOM + "hi 中 😀\r\nnext\r\n"
@@ -494,13 +500,14 @@ TEST_CASE(
         RunReadViaPipeline(dir.path, R"({"path":"utf16le.txt"})");
     REQUIRE(mv_outcome.success == true);
     CHECK(IsStrictlyValidUtf8(mv_outcome.content));
-    CHECK(
-        mv_outcome.content ==
-        "1\xE2\x86\x92"
-        "hi \xE4\xB8\xAD \xF0\x9F\x98\x80\n"
-        "2\xE2\x86\x92"
-        "next\n"
-        "<read_meta>encoding=utf-16le bom=true line_endings=crlf</read_meta>");
+    CHECK(mv_outcome.content ==
+          "File: utf16le.txt (lines 1-2 of 2)\n"
+          "1\xE2\x86\x92"
+          "hi \xE4\xB8\xAD \xF0\x9F\x98\x80\n"
+          "2\xE2\x86\x92"
+          "next\n"
+          "[Note: decoded from utf-16le; edit/write expect UTF-8; file uses "
+          "crlf line endings.]");
 
     REQUIRE(mv_outcome.structured_json.has_value());
     glz::generic parsed{};
@@ -509,18 +516,9 @@ TEST_CASE(
     CHECK(parsed["bom"].get_boolean() == true);
     CHECK(parsed["line_endings"].get_string() == "crlf");
     CHECK(parsed["lossy"].get_boolean() == false);
-
-    const auto raw_outcome =
-        RunReadViaPipeline(dir.path, R"({"path":"utf16le.txt","raw":true})");
-    REQUIRE(raw_outcome.success == true);
-    CHECK(IsStrictlyValidUtf8(raw_outcome.content));
-    CHECK(raw_outcome.content.starts_with(
-        "\xEF\xBB\xBF"
-        "hi \xE4\xB8\xAD \xF0\x9F\x98\x80\r\nnext\r\n"));
-    CHECK(raw_outcome.content.find("\xE2\x86\x92") == std::string::npos);
   }
 
-  SUBCASE("UTF-16BE with BOM transcodes cleanly and discloses encoding+bom") {
+  SUBCASE("UTF-16BE with BOM transcodes cleanly and discloses encoding") {
     TestTempDir dir;
     REQUIRE(!dir.path.empty());
     const std::vector<std::uint16_t> units = {0xFEFFU, 'B',  'E', ' ',
@@ -532,11 +530,12 @@ TEST_CASE(
         RunReadViaPipeline(dir.path, R"({"path":"utf16be.txt"})");
     REQUIRE(outcome.success == true);
     CHECK(outcome.content ==
+          "File: utf16be.txt (lines 1-2 of 2)\n"
           "1\xE2\x86\x92"
           "BE \xE4\xB8\xAD\n"
           "2\xE2\x86\x92"
           "2\n"
-          "<read_meta>encoding=utf-16be bom=true</read_meta>");
+          "[Note: decoded from utf-16be; edit/write expect UTF-8.]");
   }
 
   SUBCASE(
@@ -555,9 +554,10 @@ TEST_CASE(
       CHECK(text.has_bom == false);
       CHECK(text.lossy == false);
       CHECK(MustRenderModelView(*res, req) ==
+            "File: bomless_le.txt (lines 1-1 of 1)\n"
             "1\xE2\x86\x92"
             "key=\xE4\xB8\x80 val\n"
-            "<read_meta>encoding=utf-16le</read_meta>");
+            "[Note: decoded from utf-16le; edit/write expect UTF-8.]");
     }
     {
       MemoryByteSource be_src{
@@ -571,10 +571,11 @@ TEST_CASE(
       CHECK(text.encoding == TextEncoding::kUtf16Be);
       CHECK(text.has_bom == false);
       CHECK(MustRenderModelView(*res, req) ==
+            "File: bomless_be.txt (lines 1-2 of 2)\n"
             "1\xE2\x86\x92"
             "hello\n2\xE2\x86\x92"
             "world\n"
-            "<read_meta>encoding=utf-16be</read_meta>");
+            "[Note: decoded from utf-16be; edit/write expect UTF-8.]");
     }
   }
 
@@ -606,7 +607,7 @@ TEST_CASE(
       MemoryByteSource src{EncodeUtf16Units(units, big_endian),
                            FileIdentity{.dev = 3, .ino = 3}};
       const ReadRequest req{
-          .display_path = "split_u16.txt", .line_offset = 510, .limit = 20};
+          .display_path = "split_u16.txt", .offset = 510, .limit = 20};
       const auto res = ReadFromByteSource(src, "/work/split_u16.txt", req);
       REQUIRE(res.has_value());
       const auto& text = std::get<TextProjection>(res->content);
@@ -637,8 +638,11 @@ TEST_CASE(
     CHECK(IsStrictlyValidUtf8(mv));
     const std::string r{kReplacement};
     CHECK(mv ==
-          "1\xE2\x86\x92" + r + "A" + r + "B" + r + r +
-              "\n<read_meta>encoding=utf-16le bom=true lossy=true</read_meta>");
+          "File: broken_u16.txt (lines 1-1 of 1)\n"
+          "1\xE2\x86\x92" +
+              r + "A" + r + "B" + r + r +
+              "\n[Note: decoded from utf-16le; edit/write expect UTF-8; "
+              "invalid byte sequences were replaced with U+FFFD.]");
   }
 
   SUBCASE("UTF-16 pagination reports exact total_lines across CRLF lines") {
@@ -647,7 +651,7 @@ TEST_CASE(
                          /*with_bom=*/true);
     MemoryByteSource src{u16, FileIdentity{.dev = 3, .ino = 5}};
     const ReadRequest req{
-        .display_path = "paged_u16.txt", .line_offset = 1, .limit = 2};
+        .display_path = "paged_u16.txt", .offset = 1, .limit = 2};
     const auto res = ReadFromByteSource(src, "/work/paged_u16.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
@@ -655,7 +659,7 @@ TEST_CASE(
     CHECK(text.total_lines == 5U);
   }
 
-  SUBCASE("BOM-only UTF-8 and UTF-16 files return EmptyFile in default mode") {
+  SUBCASE("BOM-only UTF-8 and UTF-16 files return EmptyFile") {
     const std::array<std::pair<std::string, TextEncoding>, 3> bom_files = {{
         {"\xEF\xBB\xBF", TextEncoding::kUtf8},
         {"\xFF\xFE", TextEncoding::kUtf16Le},
@@ -663,7 +667,7 @@ TEST_CASE(
     }};
     for (const auto& [bytes, enc] : bom_files) {
       MemoryByteSource src{bytes, FileIdentity{.dev = 3, .ino = 6}};
-      const ReadRequest req{.display_path = "bom_only.txt", .raw = false};
+      const ReadRequest req{.display_path = "bom_only.txt"};
       const auto res = ReadFromByteSource(src, "/work/bom_only.txt", req);
       REQUIRE(res.has_value());
       const auto& text = std::get<TextProjection>(res->content);
@@ -672,17 +676,9 @@ TEST_CASE(
       CHECK(std::holds_alternative<EmptyFile>(text.stop));
       CHECK(text.total_lines == 0U);
       const std::string mv = MustRenderModelView(*res, req);
-      CHECK(mv.find("status=empty_file") != std::string::npos);
-      CHECK(mv.find("bom=true") != std::string::npos);
+      CHECK(mv.find("empty file, 0 lines") != std::string::npos);
 
-      const ReadRequest raw_req{.display_path = "bom_only.txt", .raw = true};
-      const auto raw_res =
-          ReadFromByteSource(src, "/work/bom_only.txt", raw_req);
-      REQUIRE(raw_res.has_value());
-      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with("\xEF\xBB\xBF"));
-
-      const ReadRequest neg_req{
-          .display_path = "bom_only.txt", .line_offset = -5, .raw = false};
+      const ReadRequest neg_req{.display_path = "bom_only.txt", .offset = -5};
       const auto neg_res =
           ReadFromByteSource(src, "/work/bom_only.txt", neg_req);
       REQUIRE(neg_res.has_value());
@@ -693,8 +689,7 @@ TEST_CASE(
       CHECK(std::holds_alternative<EmptyFile>(neg_text.stop));
       CHECK(neg_text.total_lines == 0U);
       const std::string neg_mv = MustRenderModelView(*neg_res, neg_req);
-      CHECK(neg_mv.find("status=empty_file") != std::string::npos);
-      CHECK(neg_mv.find("bom=true") != std::string::npos);
+      CHECK(neg_mv.find("empty file, 0 lines") != std::string::npos);
     }
   }
 
@@ -735,25 +730,23 @@ TEST_CASE(
         pike::tools::ToolCallRequest{
             .id = "big-u16",
             .name = "read",
-            .arguments =
-                R"({"path":"huge_u16.txt","line_offset":3999,"limit":5})",
+            .arguments = R"({"path":"huge_u16.txt","offset":3999,"limit":5})",
         }};
     auto outcomes = pike::test::ExecuteBatchSync(loop, pipeline, calls);
     REQUIRE(outcomes.size() == 1U);
     REQUIRE(outcomes[0].success == true);
     CHECK(outcomes[0].content ==
+          "File: huge_u16.txt (lines 3999-4000 of 4000, end of file)\n"
           "3999\xE2\x86\x92"
           "row-3999-padding\n"
           "4000\xE2\x86\x92"
           "row-4000-padding\n"
-          "<read_meta>encoding=utf-16le bom=true</read_meta>");
+          "[Note: decoded from utf-16le; edit/write expect UTF-8.]");
   }
 }
 
-TEST_CASE(
-    "ReadTextProject & Render: LineEndings disclosure, BOM handling, and raw "
-    "mode") {
-  SUBCASE("single-line no-terminator (none) and clean LF omit read_meta") {
+TEST_CASE("ReadTextProject & Render: LineEndings disclosure and BOM handling") {
+  SUBCASE("single-line no-terminator (none) and clean LF emit no Note") {
     for (const auto& [payload, expected_eol] :
          std::array<std::pair<std::string, std::string_view>, 2>{
              {{"solo", "none"}, {"a\nb\n", "lf"}}}) {
@@ -761,8 +754,7 @@ TEST_CASE(
       const ReadRequest req{.display_path = "clean.txt"};
       const auto res = ReadFromByteSource(src, "/work/clean.txt", req);
       REQUIRE(res.has_value());
-      CHECK(MustRenderModelView(*res, req).find("<read_meta>") ==
-            std::string::npos);
+      CHECK(MustRenderModelView(*res, req).find("[Note:") == std::string::npos);
 
       glz::generic parsed{};
       REQUIRE(!glz::read_json(parsed, MustRenderStructuredJson(*res, req)));
@@ -772,8 +764,7 @@ TEST_CASE(
     }
   }
 
-  SUBCASE(
-      "CR-only and Mixed line endings disclosed and preserved in raw mode") {
+  SUBCASE("CR-only and Mixed line endings disclosed via Note") {
     const std::string cr_only = "one\rtwo\rthree\r";
     {
       MemoryByteSource src{cr_only, FileIdentity{.dev = 4, .ino = 2}};
@@ -784,16 +775,12 @@ TEST_CASE(
       CHECK(text.line_endings == LineEndings::kCr);
       CHECK(text.total_lines == 3U);
       CHECK(MustRenderModelView(*res, req) ==
+            "File: mac.txt (lines 1-3 of 3)\n"
             "1\xE2\x86\x92"
             "one\n2\xE2\x86\x92"
             "two\n3\xE2\x86\x92"
             "three\n"
-            "<read_meta>line_endings=cr</read_meta>");
-
-      const ReadRequest raw_req{.display_path = "mac.txt", .raw = true};
-      const auto raw_res = ReadFromByteSource(src, "/work/mac.txt", raw_req);
-      REQUIRE(raw_res.has_value());
-      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with(cr_only));
+            "[Note: file uses cr line endings.]");
     }
 
     const std::string mixed =
@@ -809,22 +796,18 @@ TEST_CASE(
       CHECK(text.line_endings == LineEndings::kMixed);
       CHECK(text.total_lines == 4U);
       CHECK(MustRenderModelView(*res, req) ==
+            "File: mixed.txt (lines 1-4 of 4)\n"
             "1\xE2\x86\x92"
             "a\n2\xE2\x86\x92"
             "b\n3\xE2\x86\x92"
             "c\n4\xE2\x86\x92"
             "d\n"
-            "<read_meta>bom=true line_endings=mixed</read_meta>");
+            "[Note: file has a UTF-8 BOM; file uses mixed line endings.]");
 
       glz::generic parsed{};
       REQUIRE(!glz::read_json(parsed, MustRenderStructuredJson(*res, req)));
       CHECK(parsed["bom"].get_boolean() == true);
       CHECK(parsed["line_endings"].get_string() == "mixed");
-
-      const ReadRequest raw_req{.display_path = "mixed.txt", .raw = true};
-      const auto raw_res = ReadFromByteSource(src, "/work/mixed.txt", raw_req);
-      REQUIRE(raw_res.has_value());
-      CHECK(MustRenderModelView(*raw_res, raw_req).starts_with(mixed));
     }
   }
 
@@ -843,14 +826,13 @@ TEST_CASE(
 
     MemoryByteSource src{data, FileIdentity{.dev = 4, .ino = 4}};
     const ReadRequest req{
-        .display_path = "split_crlf.txt", .line_offset = 1020, .limit = 20};
+        .display_path = "split_crlf.txt", .offset = 1020, .limit = 20};
     const auto res = ReadFromByteSource(src, "/work/split_crlf.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(text.line_endings == LineEndings::kCrLf);
     const std::string mv = MustRenderModelView(*res, req);
-    CHECK(mv.find("<read_meta>line_endings=crlf</read_meta>") !=
-          std::string::npos);
+    CHECK(mv.find("[Note: file uses crlf line endings.]") != std::string::npos);
   }
 }
 
@@ -986,25 +968,18 @@ TEST_CASE(
         static_cast<std::size_t>(1U + (NextRng(rng) % 63U));
     ChunkedMemoryByteSource src{data, chunk_sz};
 
-    for (const bool raw : {false, true}) {
-      const std::uint64_t max_chars = (iter % 5 == 0) ? 17U : kDefaultMaxChars;
-      const ReadRequest req{.display_path = "fuzz.bin",
-                            .line_offset = 1,
-                            .limit = 64,
-                            .max_chars = max_chars,
-                            .raw = raw};
-      const auto res = ReadFromByteSource(src, "/work/fuzz.bin", req);
-      if (!res.has_value()) {
-        continue;
-      }
-      ++succeeded_reads;
-      const std::string mv = MustRenderModelView(*res, req);
-      REQUIRE(IsStrictlyValidUtf8(mv));
-      const std::string structured = MustRenderStructuredJson(*res, req);
-      REQUIRE(IsStrictlyValidUtf8(structured));
-      glz::generic parsed{};
-      REQUIRE(!glz::read_json(parsed, structured));
+    const ReadRequest req{.display_path = "fuzz.bin", .offset = 1, .limit = 64};
+    const auto res = ReadFromByteSource(src, "/work/fuzz.bin", req);
+    if (!res.has_value()) {
+      continue;
     }
+    ++succeeded_reads;
+    const std::string mv = MustRenderModelView(*res, req);
+    REQUIRE(IsStrictlyValidUtf8(mv));
+    const std::string structured = MustRenderStructuredJson(*res, req);
+    REQUIRE(IsStrictlyValidUtf8(structured));
+    glz::generic parsed{};
+    REQUIRE(!glz::read_json(parsed, structured));
   }
 
   // Also test >64 KiB adversarial UTF-8 and UTF-16 buffers with odd read sizes.
@@ -1012,11 +987,8 @@ TEST_CASE(
     const std::string large =
         GenerateAdversarialBuffer(rng, mode, kPeekChunkBytes + 517U);
     ChunkedMemoryByteSource src{large, /*max_read_size=*/16'381U};
-    const ReadRequest req{.display_path = "fuzz_large.bin",
-                          .line_offset = 1,
-                          .limit = 200,
-                          .max_chars = 8192U,
-                          .raw = false};
+    const ReadRequest req{
+        .display_path = "fuzz_large.bin", .offset = 1, .limit = 200};
     const auto res = ReadFromByteSource(src, "/work/fuzz_large.bin", req);
     REQUIRE(res.has_value());
     ++succeeded_reads;
@@ -1028,5 +1000,5 @@ TEST_CASE(
     REQUIRE(!glz::read_json(parsed, structured));
   }
 
-  CHECK(succeeded_reads > 300U);
+  CHECK(succeeded_reads > 200U);
 }

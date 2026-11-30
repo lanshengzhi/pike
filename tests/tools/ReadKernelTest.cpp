@@ -1,5 +1,6 @@
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
+#include "ReadTextProject.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <doctest/doctest.h>
@@ -103,11 +104,36 @@ std::string MustRenderStructuredJson(const ReadOutcome& outcome,
   return std::move(*rendered);
 }
 
+struct KernelTempDir {
+  std::string path{};
+  KernelTempDir() {
+    std::array<char, 40> tmpl = {"/tmp/pike-read-kernel-test-XXXXXX"};
+    if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
+      path = made;
+    }
+  }
+  ~KernelTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+  KernelTempDir(const KernelTempDir&) = delete;
+  KernelTempDir& operator=(const KernelTempDir&) = delete;
+};
+
+void WriteBytes(const std::string& path, std::string_view content) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  REQUIRE(out.good());
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  REQUIRE(out.good());
+}
+
 }  // namespace
 
 TEST_CASE(
-    "ReadKernel: clean UTF-8 LF read emits numbered lines and body-free "
-    "metadata") {
+    "ReadKernel: clean UTF-8 LF read emits header, numbered lines, and "
+    "body-free metadata") {
   MemoryByteSource source{
       "alpha\nbeta\n",
       FileIdentity{.dev = 42, .ino = 1001, .size = 0, .mtime_ns = 1700000000}};
@@ -136,10 +162,11 @@ TEST_CASE(
 
   const std::string model_view = MustRenderModelView(*result, req);
   CHECK(model_view ==
+        "File: notes.txt (lines 1-2 of 2)\n"
         "1\xE2\x86\x92"
         "alpha\n2\xE2\x86\x92"
         "beta\n");
-  CHECK(model_view.find("<read_meta>") == std::string::npos);
+  CHECK(model_view.find("[Note:") == std::string::npos);
 
   const std::string structured = MustRenderStructuredJson(*result, req);
   glz::generic parsed{};
@@ -158,67 +185,48 @@ TEST_CASE(
   CHECK(parsed["range_returned"]["end_line"].as<std::int64_t>() == 2LL);
   CHECK(parsed["range_returned"]["line_count"].as<std::uint64_t>() == 2U);
   CHECK(parsed["range_returned"]["total_lines"].as<std::uint64_t>() == 2U);
+  CHECK(parsed["range_returned"]["past_eof"].get_string() == "none");
   // Structured JSON must never duplicate the projected text body.
   CHECK(structured.find("alpha") == std::string::npos);
   CHECK(structured.find("beta") == std::string::npos);
 }
 
-TEST_CASE(
-    "ReadKernel: raw mode preserves verbatim bytes, BOM, and line endings") {
+TEST_CASE("ReadKernel: BOM and CRLF are stripped and disclosed via note") {
   const std::string payload =
       "\xEF\xBB\xBF"
       "first\r\nsecond";
   MemoryByteSource source{payload, FileIdentity{.dev = 1, .ino = 2}};
 
-  SUBCASE("default ModelView strips BOM and CRLF and discloses metadata") {
-    const ReadRequest req{.display_path = "win.txt", .raw = false};
-    const auto res = ReadFromByteSource(source, "/work/win.txt", req);
-    REQUIRE(res.has_value());
-    const auto& text = std::get<TextProjection>(res->content);
-    CHECK(text.has_bom == true);
-    CHECK(text.line_endings == LineEndings::kCrLf);
-    CHECK(text.total_lines == 2U);
+  const ReadRequest req{.display_path = "win.txt"};
+  const auto res = ReadFromByteSource(source, "/work/win.txt", req);
+  REQUIRE(res.has_value());
+  const auto& text = std::get<TextProjection>(res->content);
+  CHECK(text.has_bom == true);
+  CHECK(text.line_endings == LineEndings::kCrLf);
+  CHECK(text.total_lines == 2U);
 
-    const std::string mv = MustRenderModelView(*res, req);
-    CHECK(mv ==
-          "1\xE2\x86\x92"
-          "first\n2\xE2\x86\x92"
-          "second\n"
-          "<read_meta>bom=true line_endings=crlf</read_meta>");
-  }
-
-  SUBCASE("raw mode omits line prefixes and preserves BOM and CRLF verbatim") {
-    const ReadRequest req{.display_path = "win.txt", .raw = true};
-    const auto res = ReadFromByteSource(source, "/work/win.txt", req);
-    REQUIRE(res.has_value());
-    const std::string mv = MustRenderModelView(*res, req);
-    CHECK(mv.starts_with(payload));
-    CHECK(mv.find("\xE2\x86\x92") == std::string::npos);
-    CHECK(mv.find("<read_meta>bom=true line_endings=crlf</read_meta>") !=
-          std::string::npos);
-  }
-
-  SUBCASE("raw mode on clean UTF-8 LF emits verbatim text with no read_meta") {
-    MemoryByteSource clean{"one\ntwo", FileIdentity{.dev = 1, .ino = 3}};
-    const ReadRequest req{.display_path = "clean.txt", .raw = true};
-    const auto res = ReadFromByteSource(clean, "/work/clean.txt", req);
-    REQUIRE(res.has_value());
-    CHECK(MustRenderModelView(*res, req) == "one\ntwo");
-  }
+  const std::string mv = MustRenderModelView(*res, req);
+  CHECK(mv ==
+        "File: win.txt (lines 1-2 of 2)\n"
+        "1\xE2\x86\x92"
+        "first\n2\xE2\x86\x92"
+        "second\n"
+        "[Note: file has a UTF-8 BOM; file uses crlf line endings.]");
 }
 
-TEST_CASE("ReadKernel: empty file and OffsetOutOfRange semantics") {
+TEST_CASE("ReadKernel: empty file and soft past-EOF semantics") {
   MemoryByteSource empty{"", FileIdentity{.dev = 7, .ino = 8}};
 
-  SUBCASE("0-byte file at default line_offset=1 succeeds with EmptyFile") {
+  SUBCASE("0-byte file at default offset=1 succeeds with EmptyFile") {
     const ReadRequest req{.display_path = "empty.txt"};
     const auto res = ReadFromByteSource(empty, "/work/empty.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(std::holds_alternative<EmptyFile>(text.stop));
     CHECK(text.total_lines == 0U);
+    CHECK(text.past_eof == PastEofKind::kNone);
     CHECK(MustRenderModelView(*res, req) ==
-          "<read_meta>status=empty_file total_lines=0</read_meta>");
+          "File: empty.txt (empty file, 0 lines)");
 
     const std::string structured = MustRenderStructuredJson(*res, req);
     glz::generic parsed{};
@@ -227,108 +235,141 @@ TEST_CASE("ReadKernel: empty file and OffsetOutOfRange semantics") {
     CHECK(parsed["range_returned"]["total_lines"].as<std::uint64_t>() == 0U);
   }
 
-  SUBCASE("0-byte file at line_offset=2 fails with OffsetOutOfRange(total=0)") {
-    const ReadRequest req{.display_path = "empty.txt", .line_offset = 2};
+  SUBCASE("0-byte file at offset=2 discloses past EOF cleanly") {
+    const ReadRequest req{.display_path = "empty.txt", .offset = 2};
     const auto res = ReadFromByteSource(empty, "/work/empty.txt", req);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<OffsetOutOfRange>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->requested_line == 2);
-    CHECK(err->total_lines == 0U);
+    REQUIRE(res.has_value());
+    const auto& text = std::get<TextProjection>(res->content);
+    CHECK(std::holds_alternative<EmptyFile>(text.stop));
+    CHECK(text.past_eof == PastEofKind::kAtEof);
+    CHECK(MustRenderModelView(*res, req) ==
+          "File: empty.txt (offset 2 is past EOF; empty file, 0 lines)");
   }
 
-  SUBCASE("non-empty file past EOF fails with exact total_lines") {
+  SUBCASE("offset == total_lines + 1 returns explicit at-EOF header only") {
     MemoryByteSource src{"a\nb\nc\n", FileIdentity{.dev = 7, .ino = 9}};
-    const ReadRequest req{.display_path = "abc.txt", .line_offset = 4};
+    const ReadRequest req{.display_path = "abc.txt", .offset = 4};
     const auto res = ReadFromByteSource(src, "/work/abc.txt", req);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<OffsetOutOfRange>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->requested_line == 4);
-    CHECK(err->total_lines == 3U);
+    REQUIRE(res.has_value());
+    const auto& text = std::get<TextProjection>(res->content);
+    CHECK(text.past_eof == PastEofKind::kAtEof);
+    CHECK(text.page.lines.empty());
+    CHECK(text.total_lines == 3U);
+    CHECK(MustRenderModelView(*res, req) ==
+          "File: abc.txt (offset 4 is past EOF; file has 3 lines)");
+  }
+
+  SUBCASE("offset > total_lines + 1 returns disclosed tail fallback") {
+    MemoryByteSource src{"a\nb\nc\n", FileIdentity{.dev = 7, .ino = 10}};
+    const ReadRequest req{.display_path = "abc.txt", .offset = 99};
+    const auto res = ReadFromByteSource(src, "/work/abc.txt", req);
+    REQUIRE(res.has_value());
+    const auto& text = std::get<TextProjection>(res->content);
+    CHECK(text.past_eof == PastEofKind::kTailFallback);
+    CHECK(text.page.lines.size() == 3U);
+    CHECK(text.total_lines == 3U);
+    CHECK(MustRenderModelView(*res, req) ==
+          "File: abc.txt (offset 99 is past EOF; file has 3 lines — showing "
+          "lines 1-3)\n"
+          "1\xE2\x86\x92"
+          "a\n2\xE2\x86\x92"
+          "b\n3\xE2\x86\x92"
+          "c\n");
   }
 }
 
 TEST_CASE(
     "ReadKernel: line limit, budget exhaustion, and UTF-8 boundary "
     "truncation") {
-  SUBCASE("exact EOF at limit emits EndOfFile with no read_meta") {
+  SUBCASE("exact EOF at limit emits EndOfFile with clean full header") {
     MemoryByteSource src{"a\nb\n", FileIdentity{.dev = 1, .ino = 10}};
-    const ReadRequest req{
-        .display_path = "two.txt", .line_offset = 1, .limit = 2};
+    const ReadRequest req{.display_path = "two.txt", .offset = 1, .limit = 2};
     const auto res = ReadFromByteSource(src, "/work/two.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     CHECK(std::holds_alternative<EndOfFile>(text.stop));
-    CHECK(MustRenderModelView(*res, req).find("<read_meta>") ==
-          std::string::npos);
+    CHECK(MustRenderModelView(*res, req) ==
+          "File: two.txt (lines 1-2 of 2)\n"
+          "1\xE2\x86\x92"
+          "a\n2\xE2\x86\x92"
+          "b\n");
   }
 
-  SUBCASE("LineLimitReached emits replayable next_read and exact total_lines") {
+  SUBCASE("LineLimitReached emits continuation cue and structured next_read") {
     MemoryByteSource src{"a\nb\nc\nd\n", FileIdentity{.dev = 1, .ino = 11}};
-    const ReadRequest req{
-        .display_path = "four.txt", .line_offset = 2, .limit = 2};
+    const ReadRequest req{.display_path = "four.txt", .offset = 2, .limit = 2};
     const auto res = ReadFromByteSource(src, "/work/four.txt", req);
     REQUIRE(res.has_value());
     const auto& text = std::get<TextProjection>(res->content);
     const auto* stop = std::get_if<LineLimitReached>(&text.stop);
     REQUIRE(stop != nullptr);
-    CHECK(stop->next == ReadCursor{.line_offset = 4, .column_offset = 1});
+    CHECK(stop->next == ReadCursor{.offset = 4});
     CHECK(text.total_lines == 4U);
 
     const std::string mv = MustRenderModelView(*res, req);
-    CHECK(
-        mv.starts_with("2\xE2\x86\x92"
-                       "b\n3\xE2\x86\x92"
-                       "c\n"));
-    CHECK(mv.find("<read_meta>") != std::string::npos);
-    CHECK(
-        mv.find(R"(next_read={"path":"four.txt","line_offset":4,"limit":2})") !=
-        std::string::npos);
+    CHECK(mv ==
+          "File: four.txt (lines 2-3 of 4, truncated)\n"
+          "2\xE2\x86\x92"
+          "b\n3\xE2\x86\x92"
+          "c\n"
+          "[Line limit reached. Continue with offset=4, limit=2.]");
 
     const std::string structured = MustRenderStructuredJson(*res, req);
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, structured));
     CHECK(parsed["page_stop"].get_string() == "line_limit_reached");
     CHECK(parsed["next_read"]["path"].get_string() == "four.txt");
-    CHECK(parsed["next_read"]["line_offset"].as<std::int64_t>() == 4LL);
+    CHECK(parsed["next_read"]["offset"].as<std::int64_t>() == 4LL);
     CHECK(parsed["next_read"]["limit"].as<std::uint64_t>() == 2U);
   }
 
   SUBCASE("BudgetExhausted stops cleanly before overflowing line") {
-    MemoryByteSource src{"aaaa\nbbbb\ncccc\n",
-                         FileIdentity{.dev = 1, .ino = 12}};
-    const ReadRequest req{.display_path = "cap.txt",
-                          .line_offset = 1,
-                          .limit = 10,
-                          .max_chars = 9};
-    const auto res = ReadFromByteSource(src, "/work/cap.txt", req);
-    REQUIRE(res.has_value());
-    const auto& text = std::get<TextProjection>(res->content);
-    const auto* stop = std::get_if<BudgetExhausted>(&text.stop);
+    const std::string payload = "aaaa\nbbbb\ncccc\n";
+    MemoryByteSource src{payload, FileIdentity{.dev = 1, .ino = 12}};
+    const std::span<const std::byte> peek{
+        reinterpret_cast<const std::byte*>(payload.data()), payload.size()};
+    const ReadRequest req{.display_path = "cap.txt", .offset = 1, .limit = 10};
+    // "1→aaaa" = 6 chars / 7 quarters; "2→bbbb" = 6 chars / 7 quarters.
+    // Total for 2 lines = 12 chars / 14 quarters (4 est-tokens).
+    const ReadBudget budget{
+        .max_lines = 10U,
+        .max_chars = 12U,
+        .max_est_tokens = 4U,
+        .per_line_soft_cap = kDefaultPerLineSoftCap,
+    };
+    const auto proj = ProjectText(ByteSourceView{src}, *src.Stat(), peek,
+                                  TextClass{}, req, budget);
+    REQUIRE(proj.has_value());
+    const auto* stop = std::get_if<BudgetExhausted>(&proj->stop);
     REQUIRE(stop != nullptr);
-    CHECK(stop->next == ReadCursor{.line_offset = 3, .column_offset = 1});
-    CHECK(text.page.lines.size() == 2U);
-    CHECK(text.total_lines == 3U);
+    CHECK(stop->next == ReadCursor{.offset = 3});
+    CHECK(proj->page.lines.size() == 2U);
+    CHECK(proj->total_lines == 3U);
   }
 
   SUBCASE("LineTruncated splits strictly on UTF-8 codepoint boundaries") {
     // 5 three-byte CJK characters ("中" = E4 B8 AD) = 15 bytes, 5 codepoints.
+    // Line 1 prefix "1→" takes 3 quarters; remaining 9 quarters fit 2 CJK
+    // chars (8 quarters -> 11 quarters = 3 est-tokens).
     const std::string cjk =
         "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\n";
     MemoryByteSource src{cjk, FileIdentity{.dev = 1, .ino = 13}};
-    const ReadRequest req{.display_path = "cjk.txt",
-                          .line_offset = 1,
-                          .limit = 10,
-                          .max_chars = 12};
-    const auto res = ReadFromByteSource(src, "/work/cjk.txt", req);
-    REQUIRE(res.has_value());
-    const auto& text = std::get<TextProjection>(res->content);
-    const auto* stop = std::get_if<LineTruncated>(&text.stop);
+    const std::span<const std::byte> peek{
+        reinterpret_cast<const std::byte*>(cjk.data()), cjk.size()};
+    const ReadRequest req{.display_path = "cjk.txt", .offset = 1, .limit = 10};
+    const ReadBudget budget{
+        .max_lines = 10U,
+        .max_chars = 12U,
+        .max_est_tokens = 3U,
+        .per_line_soft_cap = kDefaultPerLineSoftCap,
+    };
+    const auto proj = ProjectText(ByteSourceView{src}, *src.Stat(), peek,
+                                  TextClass{}, req, budget);
+    REQUIRE(proj.has_value());
+    const auto* stop = std::get_if<LineTruncated>(&proj->stop);
     REQUIRE(stop != nullptr);
-    CHECK(stop->next == ReadCursor{.line_offset = 1, .column_offset = 4});
-    CHECK(text.page.arena == "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD");
-    CHECK(text.total_lines == 1U);
+    CHECK(proj->page.arena == "\xE4\xB8\xAD\xE4\xB8\xAD");
+    CHECK(proj->total_lines == 1U);
   }
 }
 
@@ -346,11 +387,12 @@ TEST_CASE(
   CHECK(res->mutated_during_read == true);
 
   const std::string mv = MustRenderModelView(*res, req);
-  CHECK(mv.find("1\xE2\x86\x92"
-                "line1\n2\xE2\x86\x92"
-                "line2\n") == 0U);
-  CHECK(mv.find("<read_meta>mutated_during_read=true</read_meta>") !=
-        std::string::npos);
+  CHECK(mv ==
+        "File: live.log (lines 1-2 of 2)\n"
+        "1\xE2\x86\x92"
+        "line1\n2\xE2\x86\x92"
+        "line2\n"
+        "[Note: file was modified externally during read.]");
 
   const auto structured = RenderStructuredJson(*res, req);
   REQUIRE(structured.has_value());
@@ -395,7 +437,7 @@ TEST_CASE("ReadKernel: StopCheck cancels at 64 KiB chunk boundaries") {
 
   SUBCASE("mid-stream StopCheck interrupts after the first 64 KiB peek") {
     MemoryByteSource src{payload, FileIdentity{.dev = 1, .ino = 21}};
-    const ReadRequest req{.display_path = "big.txt", .line_offset = 3000};
+    const ReadRequest req{.display_path = "big.txt", .offset = 3000};
     const auto res =
         ReadFromByteSource(src, "/work/big.txt", req, ReadCapabilities{},
                            [&src]() { return src.ReadCallCount() >= 2U; });
@@ -422,24 +464,6 @@ TEST_CASE("ReadKernel: NUL bytes are rejected with BinaryFile") {
 TEST_CASE(
     "ReadKernel OS Acquire: real-FS FIFO, directory, socket, and symlink "
     "semantics") {
-  struct KernelTempDir {
-    std::string path{};
-    KernelTempDir() {
-      std::array<char, 40> tmpl = {"/tmp/pike-read-kernel-test-XXXXXX"};
-      if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-        path = made;
-      }
-    }
-    ~KernelTempDir() {
-      if (!path.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-      }
-    }
-    KernelTempDir(const KernelTempDir&) = delete;
-    KernelTempDir& operator=(const KernelTempDir&) = delete;
-  };
-
   KernelTempDir dir;
   REQUIRE(!dir.path.empty());
 
@@ -467,15 +491,50 @@ TEST_CASE(
     CHECK(elapsed < std::chrono::seconds{2});
   }
 
-  SUBCASE("directory fails with UnsupportedFileKind(kDirectory)") {
+  SUBCASE("directory lists sorted entries with pagination and rejects neg") {
     const std::string subdir = dir.path + "/subdir";
     REQUIRE(::mkdir(subdir.c_str(), 0755) == 0);
-    const auto res = ReadFromPath(subdir, PathPolicy::Unrestricted(),
-                                  ReadRequest{.display_path = "subdir"});
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<UnsupportedFileKind>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->kind == FileKind::kDirectory);
+    REQUIRE(::mkdir((subdir + "/nested").c_str(), 0755) == 0);
+    WriteBytes(subdir + "/b.txt", "b\n");
+    WriteBytes(subdir + "/A.txt", "a\n");
+
+    const ReadRequest req{.display_path = "subdir"};
+    const auto res = ReadFromPath(subdir, PathPolicy::Unrestricted(), req);
+    REQUIRE(res.has_value());
+    CHECK(res->file_kind == FileKind::kDirectory);
+    const auto* dir_proj = std::get_if<DirectoryProjection>(&res->content);
+    REQUIRE(dir_proj != nullptr);
+    REQUIRE(dir_proj->entries.size() == 3U);
+    CHECK(dir_proj->entries[0] == "nested/");
+    CHECK(dir_proj->entries[1] == "A.txt");
+    CHECK(dir_proj->entries[2] == "b.txt");
+    CHECK(MustRenderModelView(*res, req) ==
+          "Directory: subdir (entries 1-3 of 3)\n"
+          "nested/\nA.txt\nb.txt\n");
+
+    const ReadRequest page1_req{
+        .display_path = "subdir", .offset = 1, .limit = 2};
+    const auto page1 =
+        ReadFromPath(subdir, PathPolicy::Unrestricted(), page1_req);
+    REQUIRE(page1.has_value());
+    CHECK(MustRenderModelView(*page1, page1_req) ==
+          "Directory: subdir (entries 1-2 of 3, truncated)\n"
+          "nested/\nA.txt\n"
+          "[Entry limit reached. Continue with offset=3, limit=2.]");
+
+    const ReadRequest past_req{.display_path = "subdir", .offset = 10};
+    const auto past =
+        ReadFromPath(subdir, PathPolicy::Unrestricted(), past_req);
+    REQUIRE(past.has_value());
+    CHECK(MustRenderModelView(*past, past_req) ==
+          "Directory: subdir (offset 10 is past the end; directory has 3 "
+          "entries)");
+
+    const auto neg =
+        ReadFromPath(subdir, PathPolicy::Unrestricted(),
+                     ReadRequest{.display_path = "subdir", .offset = -5});
+    REQUIRE(!neg.has_value());
+    CHECK(std::holds_alternative<InvalidArgument>(neg.error()));
   }
 
   SUBCASE("unix domain socket fails with UnsupportedFileKind(kSocket)") {
@@ -510,10 +569,7 @@ TEST_CASE(
     KernelTempDir outside;
     REQUIRE(!outside.path.empty());
     const std::string target = outside.path + "/real.txt";
-    {
-      std::ofstream out(target, std::ios::binary | std::ios::trunc);
-      out << "followed\n";
-    }
+    WriteBytes(target, "followed\n");
     const std::string link = dir.path + "/link.txt";
     REQUIRE(::symlink(target.c_str(), link.c_str()) == 0);
 
@@ -521,10 +577,122 @@ TEST_CASE(
     const auto res = ReadFromPath(link, PathPolicy::Unrestricted(), req);
     REQUIRE(res.has_value());
     CHECK(MustRenderModelView(*res, req) ==
+          "File: link.txt (lines 1-1 of 1)\n"
           "1\xE2\x86\x92"
           "followed\n");
     CHECK(res->canonical_path.ends_with("/real.txt"));
     CHECK(res->identity.ino != 0U);
     CHECK(res->identity.size == 9U);
+  }
+}
+
+TEST_CASE(
+    "ReadKernel Path Recovery: canonical sibling, Did-you-mean, UTF-8, and "
+    "cancellation") {
+  KernelTempDir sandbox;
+  REQUIRE(!sandbox.path.empty());
+
+  const std::string repo = sandbox.path + "/repo";
+  REQUIRE(::mkdir(repo.c_str(), 0755) == 0);
+  REQUIRE(::mkdir((repo + "/src").c_str(), 0755) == 0);
+  WriteBytes(repo + "/src/ReadRender.hpp", "hdr\n");
+  WriteBytes(repo + "/src/ReadRender.cpp", "impl\n");
+  WriteBytes(repo + "/src/README.md", "docs\n");
+  // Filename with U+202F narrow no-break space (macOS screenshot style).
+  const std::string nbsp_name = "Screen\xE2\x80\xAFShot.txt";
+  WriteBytes(repo + "/src/" + nbsp_name, "recovered\n");
+
+  SUBCASE("silently recovers unique canonical look-alike sibling") {
+    const ReadRequest req{.display_path = "src/Screen Shot.txt"};
+    const auto res = ReadFromPath(repo + "/src/Screen Shot.txt",
+                                  PathPolicy::Unrestricted(), req);
+    REQUIRE(res.has_value());
+    CHECK(res->resolved_display_path == "src/" + nbsp_name);
+    const std::string mv = MustRenderModelView(*res, req);
+    CHECK(mv.starts_with("File: src/" + nbsp_name + " (lines 1-1 of 1)\n"));
+    CHECK(mv.find("recovered") != std::string::npos);
+  }
+
+  SUBCASE("NotFound suggests case-insensitive, same-stem, and typo siblings") {
+    const ReadRequest req{.display_path = "src/ReadRender.h"};
+    const auto res = ReadFromPath(repo + "/src/ReadRender.h",
+                                  PathPolicy::Unrestricted(), req);
+    REQUIRE(!res.has_value());
+    const pike::Error err = RenderReadError(res.error(), req.display_path);
+    CHECK(err.code == pike::ErrorCode::kNotFound);
+    CHECK(err.message.find("Did you mean one of these?") != std::string::npos);
+    CHECK(err.message.find("src/ReadRender.hpp") != std::string::npos);
+    CHECK(err.message.find("src/ReadRender.cpp") != std::string::npos);
+  }
+
+  SUBCASE(
+      "look-alike FIFO sibling does not suppress unique regular-file "
+      "recovery") {
+    // Same canonical form as Screen Shot.txt using U+00A0 NBSP, but a FIFO.
+    const std::string fifo_name = repo + "/src/Screen\xC2\xA0Shot.txt";
+    REQUIRE(::mkfifo(fifo_name.c_str(), 0600) == 0);
+
+    const ReadRequest req{.display_path = "src/Screen Shot.txt"};
+    const auto res = ReadFromPath(repo + "/src/Screen Shot.txt",
+                                  PathPolicy::Unrestricted(), req);
+    REQUIRE(res.has_value());
+    CHECK(res->resolved_display_path == "src/" + nbsp_name);
+  }
+
+  SUBCASE("StopCheck cancellation during recovery returns Cancelled") {
+    int checks = 0;
+    const StopCheck cancel_during_recovery = [&checks]() {
+      // First check happens in ReadFromPath entry; second triggers inside
+      // recovery listing.
+      return ++checks >= 2;
+    };
+    const ReadRequest req{.display_path = "src/Screen Shot.txt"};
+    const auto res =
+        ReadFromPath(repo + "/src/Screen Shot.txt", PathPolicy::Unrestricted(),
+                     req, {}, cancel_during_recovery);
+    REQUIRE(!res.has_value());
+    CHECK(std::holds_alternative<Cancelled>(res.error()));
+  }
+
+  SUBCASE("non-UTF-8 filenames are sanitized in directory views and recovery") {
+    const std::string bad_dir = sandbox.path + "/nonutf8";
+    REQUIRE(::mkdir(bad_dir.c_str(), 0755) == 0);
+    // Raw 0xFF byte in filename is valid on Linux ext4/tmpfs but invalid UTF-8.
+    const std::string bad_name = "note_\xFF.txt";
+    WriteBytes(bad_dir + "/" + bad_name, "ok\n");
+
+    const ReadRequest dir_req{.display_path = "nonutf8"};
+    const auto dir_res =
+        ReadFromPath(bad_dir, PathPolicy::Unrestricted(), dir_req);
+    REQUIRE(dir_res.has_value());
+    const std::string dir_mv = MustRenderModelView(*dir_res, dir_req);
+    CHECK(dir_mv.find('\xFF') == std::string::npos);
+    CHECK(dir_mv.find("note_\xEF\xBF\xBD.txt") != std::string::npos);
+    const auto dir_json = RenderStructuredJson(*dir_res, dir_req);
+    REQUIRE(dir_json.has_value());
+    CHECK(dir_json->find('\xFF') == std::string::npos);
+
+    const ReadRequest miss_req{.display_path = "nonutf8/note_X.txt"};
+    const auto miss_res = ReadFromPath(bad_dir + "/note_X.txt",
+                                       PathPolicy::Unrestricted(), miss_req);
+    REQUIRE(!miss_res.has_value());
+    const pike::Error err = RenderReadError(miss_res.error(), "nonutf8/\xFF");
+    CHECK(err.message.find('\xFF') == std::string::npos);
+    CHECK(err.message.find("note_\xEF\xBF\xBD.txt") != std::string::npos);
+  }
+
+  SUBCASE("at-EOF on UTF-16 BOM file emits strictly header-only output") {
+    const std::string u16_bytes(
+        "\xFF\xFE"
+        "a\x00\n\x00"
+        "b\x00\n\x00",
+        10U);
+    MemoryByteSource src{u16_bytes, FileIdentity{.dev = 1, .ino = 91}};
+    const ReadRequest req{.display_path = "u16.txt", .offset = 3};
+    const auto res = ReadFromByteSource(src, "/work/u16.txt", req);
+    REQUIRE(res.has_value());
+    const std::string mv = MustRenderModelView(*res, req);
+    CHECK(mv == "File: u16.txt (offset 3 is past EOF; file has 2 lines)");
+    CHECK(mv.find("[Note:") == std::string::npos);
   }
 }

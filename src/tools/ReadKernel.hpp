@@ -27,7 +27,8 @@ template <ByteSource S>
                                 capabilities, stop);
 }
 
-// End-to-end local filesystem read through Acquire -> Classify -> Project.
+// End-to-end local filesystem read through Acquire -> Path Recovery ->
+// Classify -> Project for files and directories.
 [[nodiscard]] std::expected<ReadOutcome, ReadError> ReadFromPath(
     std::string_view resolved_path, const PathPolicy& policy,
     const ReadRequest& request, const ReadCapabilities& capabilities = {},

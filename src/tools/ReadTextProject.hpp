@@ -15,6 +15,6 @@ namespace pike::tools::read_kernel {
     ByteSourceView source, const FileIdentity& initial_identity,
     std::span<const std::byte> initial_peek, const TextClass& text_class,
     const ReadRequest& request, const ReadBudget& budget,
-    const StopCheck& stop);
+    const StopCheck& stop = {});
 
 }  // namespace pike::tools::read_kernel

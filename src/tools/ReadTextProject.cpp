@@ -19,125 +19,13 @@ namespace pike::tools::read_kernel {
 
 namespace {
 
-struct CodepointSlice {
-  std::size_t byte_len{0};
-  std::uint64_t codepoints{0};
-  std::uint64_t token_quarters{0};
-};
-
-struct DecodedScalar {
-  std::uint32_t codepoint{0};
-  std::size_t byte_len{1};
-};
-
-constexpr DecodedScalar NextUtf8Scalar(std::string_view text,
-                                       std::size_t pos) noexcept {
-  const auto b0 = static_cast<unsigned char>(text[pos]);
-  if (b0 < 0x80U) {
-    return DecodedScalar{.codepoint = b0, .byte_len = 1U};
+constexpr std::uint64_t DecimalDigits(std::uint64_t value) noexcept {
+  std::uint64_t digits = 1U;
+  while (value >= 10U) {
+    value /= 10U;
+    ++digits;
   }
-  if ((b0 & 0xE0U) == 0xC0U && pos + 2U <= text.size()) {
-    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
-    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x1FU) << 6U) |
-                              static_cast<std::uint32_t>(b1 & 0x3FU));
-    return DecodedScalar{.codepoint = cp, .byte_len = 2U};
-  }
-  if ((b0 & 0xF0U) == 0xE0U && pos + 3U <= text.size()) {
-    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
-    const auto b2 = static_cast<unsigned char>(text[pos + 2U]);
-    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x0FU) << 12U) |
-                              (static_cast<std::uint32_t>(b1 & 0x3FU) << 6U) |
-                              static_cast<std::uint32_t>(b2 & 0x3FU));
-    return DecodedScalar{.codepoint = cp, .byte_len = 3U};
-  }
-  if ((b0 & 0xF8U) == 0xF0U && pos + 4U <= text.size()) {
-    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
-    const auto b2 = static_cast<unsigned char>(text[pos + 2U]);
-    const auto b3 = static_cast<unsigned char>(text[pos + 3U]);
-    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x07U) << 18U) |
-                              (static_cast<std::uint32_t>(b1 & 0x3FU) << 12U) |
-                              (static_cast<std::uint32_t>(b2 & 0x3FU) << 6U) |
-                              static_cast<std::uint32_t>(b3 & 0x3FU));
-    return DecodedScalar{.codepoint = cp, .byte_len = 4U};
-  }
-  return DecodedScalar{.codepoint = 0xFFFDU, .byte_len = 1U};
-}
-
-constexpr bool IsWideOrCjkCodepoint(std::uint32_t cp) noexcept {
-  return (cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
-         (cp >= 0xA960U && cp <= 0xA97FU) || (cp >= 0xAC00U && cp <= 0xD7FFU) ||
-         (cp >= 0xF900U && cp <= 0xFAFFU) || (cp >= 0xFE10U && cp <= 0xFE1FU) ||
-         (cp >= 0xFE30U && cp <= 0xFE6FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
-         (cp >= 0x1B000U && cp <= 0x1B2FFU) ||
-         (cp >= 0x1F000U && cp <= 0x1FAFFU) ||
-         (cp >= 0x20000U && cp <= 0x3FFFFU);
-}
-
-// Deterministic O(1)-per-codepoint token weight in quarter-tokens:
-// ASCII = 1 (0.25 tok/char), CJK/wide/emoji = 4 (1.0 tok/char),
-// other non-ASCII = 2 (0.5 tok/char).
-constexpr std::uint64_t CodepointTokenQuarters(std::uint32_t cp) noexcept {
-  if (cp <= 0x7FU) {
-    return 1U;
-  }
-  if (IsWideOrCjkCodepoint(cp)) {
-    return 4U;
-  }
-  return 2U;
-}
-
-CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept {
-  std::size_t i = 0;
-  std::uint64_t count = 0;
-  std::uint64_t quarters = 0;
-  while (i < text.size()) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    if (b0 < 0x80U) {
-      ++i;
-      ++count;
-      ++quarters;
-      continue;
-    }
-    const DecodedScalar scalar = NextUtf8Scalar(text, i);
-    i += scalar.byte_len;
-    ++count;
-    quarters += CodepointTokenQuarters(scalar.codepoint);
-  }
-  return CodepointSlice{
-      .byte_len = i, .codepoints = count, .token_quarters = quarters};
-}
-
-CodepointSlice SliceUtf8ToBudget(std::string_view text,
-                                 std::uint64_t max_codepoints,
-                                 std::uint64_t max_token_quarters) noexcept {
-  std::size_t i = 0;
-  std::uint64_t count = 0;
-  std::uint64_t quarters = 0;
-  while (i < text.size() && count < max_codepoints) {
-    const DecodedScalar scalar = NextUtf8Scalar(text, i);
-    const std::uint64_t q = CodepointTokenQuarters(scalar.codepoint);
-    if (quarters + q > max_token_quarters) {
-      break;
-    }
-    i += scalar.byte_len;
-    ++count;
-    quarters += q;
-  }
-  return CodepointSlice{
-      .byte_len = i, .codepoints = count, .token_quarters = quarters};
-}
-
-CodepointSlice SkipUtf8Codepoints(std::string_view text,
-                                  std::uint64_t max_skip) noexcept {
-  std::size_t i = 0;
-  std::uint64_t count = 0;
-  while (i < text.size() && count < max_skip) {
-    const DecodedScalar scalar = NextUtf8Scalar(text, i);
-    i += scalar.byte_len;
-    ++count;
-  }
-  return CodepointSlice{
-      .byte_len = i, .codepoints = count, .token_quarters = 0U};
+  return digits;
 }
 
 void RecordLineEnding(LineEndings& current, LineEndings observed) noexcept {
@@ -151,26 +39,30 @@ void RecordLineEnding(LineEndings& current, LineEndings observed) noexcept {
   }
 }
 
-std::string_view TerminatorText(LineEndings ending) noexcept {
-  switch (ending) {
-    case LineEndings::kLf:
-      return "\n";
-    case LineEndings::kCrLf:
-      return "\r\n";
-    case LineEndings::kCr:
-      return "\r";
-    case LineEndings::kNone:
-    case LineEndings::kMixed:
-      return {};
-  }
-  return {};
-}
-
 struct LineCountCursor {
   std::uint64_t completed_lines{0};
   bool in_line{false};
   bool prev_cr{false};
 };
+
+void AdvanceLineCountUnit(std::uint16_t unit,
+                          LineCountCursor& cursor) noexcept {
+  if (unit == '\r') {
+    ++cursor.completed_lines;
+    cursor.in_line = false;
+    cursor.prev_cr = true;
+  } else if (unit == '\n') {
+    if (cursor.prev_cr) {
+      cursor.prev_cr = false;
+    } else {
+      ++cursor.completed_lines;
+      cursor.in_line = false;
+    }
+  } else {
+    cursor.prev_cr = false;
+    cursor.in_line = true;
+  }
+}
 
 void ScanLineCountBuffer(std::string_view data,
                          LineCountCursor& cursor) noexcept {
@@ -197,21 +89,40 @@ void ScanLineCountBuffer(std::string_view data,
   }
 
   for (const char ch : data) {
-    if (ch == '\r') {
-      ++cursor.completed_lines;
-      cursor.in_line = false;
-      cursor.prev_cr = true;
-    } else if (ch == '\n') {
-      if (cursor.prev_cr) {
-        cursor.prev_cr = false;
-      } else {
-        ++cursor.completed_lines;
-        cursor.in_line = false;
-      }
-    } else {
-      cursor.prev_cr = false;
-      cursor.in_line = true;
+    AdvanceLineCountUnit(static_cast<unsigned char>(ch), cursor);
+  }
+}
+
+void ScanUtf16LineCountBuffer(std::span<const std::byte> data,
+                              TextEncoding encoding, bool& has_pending_byte,
+                              std::uint8_t& pending_byte,
+                              LineCountCursor& cursor) noexcept {
+  auto make_unit = [encoding](std::uint8_t b0,
+                              std::uint8_t b1) noexcept -> std::uint16_t {
+    if (encoding == TextEncoding::kUtf16Be) {
+      return static_cast<std::uint16_t>((static_cast<std::uint16_t>(b0) << 8U) |
+                                        b1);
     }
+    return static_cast<std::uint16_t>(b0 |
+                                      (static_cast<std::uint16_t>(b1) << 8U));
+  };
+
+  std::size_t pos = 0U;
+  if (has_pending_byte && !data.empty()) {
+    const auto b1 = std::to_integer<std::uint8_t>(data[0]);
+    has_pending_byte = false;
+    AdvanceLineCountUnit(make_unit(pending_byte, b1), cursor);
+    pos = 1U;
+  }
+  while (pos + 2U <= data.size()) {
+    const auto b0 = std::to_integer<std::uint8_t>(data[pos]);
+    const auto b1 = std::to_integer<std::uint8_t>(data[pos + 1U]);
+    AdvanceLineCountUnit(make_unit(b0, b1), cursor);
+    pos += 2U;
+  }
+  if (pos < data.size()) {
+    has_pending_byte = true;
+    pending_byte = std::to_integer<std::uint8_t>(data[pos]);
   }
 }
 
@@ -221,7 +132,6 @@ std::expected<std::uint64_t, ReadError> CountRemainingLinesToEof(
     DecodeState decode_state, const StopCheck& stop) {
   ScanLineCountBuffer(unread_decoded, cursor);
   std::vector<std::byte> buf(kPeekChunkBytes);
-  std::string decoded_buf;
   std::uint64_t offset = file_offset;
   for (;;) {
     if (IsStopped(stop)) {
@@ -240,14 +150,17 @@ std::expected<std::uint64_t, ReadError> CountRemainingLinesToEof(
                                   *n};
       ScanLineCountBuffer(view, cursor);
     } else {
-      DecodeChunk(std::span<const std::byte>{buf.data(), *n}, /*is_eof=*/false,
-                  decode_state, decoded_buf);
-      ScanLineCountBuffer(decoded_buf, cursor);
+      ScanUtf16LineCountBuffer(std::span<const std::byte>{buf.data(), *n},
+                               decode_state.encoding,
+                               decode_state.utf16_has_pending_byte,
+                               decode_state.utf16_pending_byte, cursor);
     }
   }
-  if (decode_state.encoding != TextEncoding::kUtf8) {
-    DecodeChunk({}, /*is_eof=*/true, decode_state, decoded_buf);
-    ScanLineCountBuffer(decoded_buf, cursor);
+  if (decode_state.encoding != TextEncoding::kUtf8 &&
+      (decode_state.utf16_has_pending_byte ||
+       decode_state.utf16_pending_high_surrogate != 0U)) {
+    cursor.prev_cr = false;
+    cursor.in_line = true;
   }
   return cursor.completed_lines + (cursor.in_line ? 1U : 0U);
 }
@@ -267,7 +180,6 @@ std::expected<bool, ReadError> PeekHasMoreBytes(ByteSourceView source,
 }
 
 struct ProjectionState {
-  const ReadRequest& request;
   const ReadBudget& budget;
   TextProjection proj{};
   PageHasher hasher{};
@@ -276,8 +188,9 @@ struct ProjectionState {
   std::uint64_t start_line{1};
   std::uint64_t current_line{1};
   std::uint64_t completed_lines{0};
-  std::optional<std::int64_t> relative_tail_start{};
-  std::uint64_t start_line_skip_remaining{0};
+  // Present only on >4 MiB reverse-scan tail reads so continuation cursors
+  // remain valid negative offsets while rendered line numbers are omitted.
+  std::optional<std::int64_t> tail_cursor_start{};
   std::uint64_t used_token_quarters{0};
   std::uint64_t max_token_quarters{0};
   bool soft_cap_active{false};
@@ -292,16 +205,58 @@ struct ProjectionState {
   bool need_more_check{false};
   bool stopped_mid_line{false};
 
-  [[nodiscard]] std::int64_t CurrentDisplayLine() const noexcept {
-    if (relative_tail_start.has_value()) {
-      return *relative_tail_start +
-             static_cast<std::int64_t>(current_line - 1U);
+  [[nodiscard]] std::int64_t CurrentCursorOffset() const noexcept {
+    if (tail_cursor_start.has_value()) {
+      return *tail_cursor_start + static_cast<std::int64_t>(current_line - 1U);
     }
     return static_cast<std::int64_t>(current_line);
   }
 
-  [[nodiscard]] std::uint64_t CurrentLineStartCol() const noexcept {
-    return (current_line == start_line) ? request.column_offset : 1U;
+  [[nodiscard]] std::int64_t CurrentRenderedLineNumber() const noexcept {
+    if (proj.line_numbers_omitted) {
+      return 0;
+    }
+    return static_cast<std::int64_t>(current_line);
+  }
+
+  // Account for the rendered "{line}→" prefix using the same codepoint and
+  // quarter-token weights as ReadDecode (ASCII digits = 1, '→' U+2192 = 2).
+  [[nodiscard]] std::uint64_t CurrentLinePrefixChars() const noexcept {
+    if (proj.line_numbers_omitted) {
+      return 0U;
+    }
+    return DecimalDigits(current_line) + 1U;
+  }
+
+  [[nodiscard]] std::uint64_t CurrentLinePrefixQuarters() const noexcept {
+    if (proj.line_numbers_omitted) {
+      return 0U;
+    }
+    return DecimalDigits(current_line) + 2U;
+  }
+
+  [[nodiscard]] std::pair<std::uint64_t, std::uint64_t>
+  CurrentLineAvailablePayloadRoom() const noexcept {
+    const std::uint64_t prefix_chars = CurrentLinePrefixChars();
+    const std::uint64_t prefix_quarters = CurrentLinePrefixQuarters();
+    if (proj.budget_used.lines == 0U) {
+      // Guarantee forward progress on the first line even under tiny budgets.
+      const std::uint64_t chars = budget.max_chars > prefix_chars
+                                      ? (budget.max_chars - prefix_chars)
+                                      : 1U;
+      const std::uint64_t quarters =
+          max_token_quarters > prefix_quarters
+              ? std::max<std::uint64_t>(4U,
+                                        max_token_quarters - prefix_quarters)
+              : 4U;
+      return {chars, quarters};
+    }
+    const std::uint64_t used_chars = proj.budget_used.chars + prefix_chars;
+    const std::uint64_t used_q = used_token_quarters + prefix_quarters;
+    return {
+        budget.max_chars > used_chars ? (budget.max_chars - used_chars) : 0U,
+        max_token_quarters > used_q ? (max_token_quarters - used_q) : 0U,
+    };
   }
 
   void AppendToCurrentLine(std::string_view seg) {
@@ -311,15 +266,6 @@ struct ProjectionState {
     in_current_line = true;
     if (current_line < start_line) {
       return;
-    }
-    if (current_line == start_line && start_line_skip_remaining > 0U) {
-      const CodepointSlice skipped =
-          SkipUtf8Codepoints(seg, start_line_skip_remaining);
-      start_line_skip_remaining -= skipped.codepoints;
-      seg.remove_prefix(skipped.byte_len);
-      if (seg.empty()) {
-        return;
-      }
     }
     if (line_buf_overflowed || line_soft_truncated) {
       return;
@@ -339,18 +285,8 @@ struct ProjectionState {
       }
     }
 
-    const std::uint64_t avail_chars =
-        proj.budget_used.lines == 0U
-            ? budget.max_chars
-            : (budget.max_chars > proj.budget_used.chars
-                   ? (budget.max_chars - proj.budget_used.chars)
-                   : 0U);
-    const std::uint64_t avail_quarters =
-        proj.budget_used.lines == 0U
-            ? max_token_quarters
-            : (max_token_quarters > used_token_quarters
-                   ? (max_token_quarters - used_token_quarters)
-                   : 0U);
+    const auto [avail_chars, avail_quarters] =
+        CurrentLineAvailablePayloadRoom();
 
     const CodepointSlice seg_measure = MeasureUtf8Segment(effective);
     if (line_buf_codepoints + seg_measure.codepoints <= avail_chars &&
@@ -380,24 +316,22 @@ struct ProjectionState {
     line_buf_overflowed = true;
   }
 
-  void CommitLineSlice(
-      std::string_view payload, std::uint64_t codepoints,
-      std::uint64_t token_quarters,
-      std::optional<std::uint64_t> soft_next_col = std::nullopt) {
+  void CommitLineSlice(std::string_view payload, std::uint64_t codepoints,
+                       std::uint64_t token_quarters,
+                       std::uint64_t soft_truncated_kept_chars = 0U) {
     const auto offset = static_cast<std::uint32_t>(proj.page.arena.size());
     proj.page.arena.append(payload);
     hasher.Update(payload);
     hasher.UpdateByte(0U);
     proj.page.lines.push_back(LineSlice{
-        .line_number = CurrentDisplayLine(),
-        .start_col = CurrentLineStartCol(),
+        .line_number = CurrentRenderedLineNumber(),
         .byte_offset = offset,
         .byte_len = static_cast<std::uint32_t>(payload.size()),
-        .soft_truncated_next_col = soft_next_col,
+        .soft_truncated_kept_chars = soft_truncated_kept_chars,
     });
     ++proj.budget_used.lines;
-    proj.budget_used.chars += codepoints;
-    used_token_quarters += token_quarters;
+    proj.budget_used.chars += CurrentLinePrefixChars() + codepoints;
+    used_token_quarters += CurrentLinePrefixQuarters() + token_quarters;
     proj.budget_used.est_tokens = (used_token_quarters + 3U) / 4U;
   }
 
@@ -406,26 +340,18 @@ struct ProjectionState {
     stop_scanning = true;
     stopped_mid_line = mid_line;
     if (proj.budget_used.lines >= 1U) {
-      proj.stop = BudgetExhausted{.next = ReadCursor{
-                                      .line_offset = CurrentDisplayLine(),
-                                      .column_offset = 1U,
-                                  }};
+      proj.stop = BudgetExhausted{
+          .next = ReadCursor{.offset = CurrentCursorOffset()},
+      };
       return;
     }
+    const auto [avail_chars, avail_quarters] =
+        CurrentLineAvailablePayloadRoom();
     const CodepointSlice slice =
-        SliceUtf8ToBudget(line_buf, budget.max_chars, max_token_quarters);
-    const std::uint64_t start_col = CurrentLineStartCol();
+        SliceUtf8ToBudget(line_buf, avail_chars, avail_quarters);
     CommitLineSlice(std::string_view{line_buf}.substr(0U, slice.byte_len),
-                    slice.codepoints, slice.token_quarters);
-    const std::int64_t display_line = CurrentDisplayLine();
-    std::optional<ReadCursor> next_cursor{};
-    if (display_line > 0) {
-      next_cursor = ReadCursor{
-          .line_offset = display_line,
-          .column_offset = start_col + slice.codepoints,
-      };
-    }
-    proj.stop = LineTruncated{.next = next_cursor};
+                    slice.codepoints, slice.token_quarters, slice.codepoints);
+    proj.stop = LineTruncated{};
   }
 
   void FlushCompletedLine(LineEndings ending) {
@@ -437,19 +363,16 @@ struct ProjectionState {
       return;
     }
 
-    const std::string_view term =
-        request.raw ? TerminatorText(ending) : std::string_view{};
-    if (request.raw && !term.empty()) {
-      AppendToCurrentLine(term);
-    }
-
     const std::uint64_t line_cps = line_buf_codepoints;
     const std::uint64_t line_quarters =
         line_buf_token_quarters == 0U ? 1U : line_buf_token_quarters;
+    const std::uint64_t total_line_chars = CurrentLinePrefixChars() + line_cps;
+    const std::uint64_t total_line_quarters =
+        CurrentLinePrefixQuarters() + line_quarters;
 
     if (line_buf_overflowed ||
-        proj.budget_used.chars + line_cps > budget.max_chars ||
-        used_token_quarters + line_quarters > max_token_quarters) {
+        proj.budget_used.chars + total_line_chars > budget.max_chars ||
+        used_token_quarters + total_line_quarters > max_token_quarters) {
       HandleOverflowedLine(/*mid_line=*/false);
       // This line's terminator was already consumed when flushing.
       ++completed_lines;
@@ -462,11 +385,8 @@ struct ProjectionState {
       return;
     }
 
-    const std::optional<std::uint64_t> soft_next_col =
-        line_soft_truncated
-            ? std::optional<std::uint64_t>{CurrentLineStartCol() + line_cps}
-            : std::nullopt;
-    CommitLineSlice(line_buf, line_cps, line_quarters, soft_next_col);
+    const std::uint64_t kept = line_soft_truncated ? line_cps : 0U;
+    CommitLineSlice(line_buf, line_cps, line_quarters, kept);
     line_buf.clear();
     line_buf_codepoints = 0;
     line_buf_token_quarters = 0;
@@ -500,10 +420,9 @@ struct ProjectionState {
     while (pos < chunk.size() && !stop_scanning) {
       if (need_more_check) {
         proj.has_more = true;
-        proj.stop = LineLimitReached{.next = ReadCursor{
-                                         .line_offset = CurrentDisplayLine(),
-                                         .column_offset = 1U,
-                                     }};
+        proj.stop = LineLimitReached{
+            .next = ReadCursor{.offset = CurrentCursorOffset()},
+        };
         stop_scanning = true;
         return pos;
       }
@@ -582,17 +501,17 @@ std::expected<std::size_t, ReadError> ReadFullChunk(ByteSourceView source,
 
 std::expected<std::uint64_t, ReadError> CountTotalLinesFromStart(
     ByteSourceView source, std::span<const std::byte> initial_peek,
-    const TextClass& text_class, bool raw, const StopCheck& stop) {
+    const TextClass& text_class, const StopCheck& stop) {
   DecodeState decode{};
   decode.encoding = text_class.encoding;
-  decode.strip_leading_bom = !raw;
+  decode.strip_leading_bom = true;
 
   LineCountCursor cursor{};
   const bool initial_eof = (initial_peek.size() < kPeekChunkBytes);
 
   if (text_class.encoding == TextEncoding::kUtf8) {
     std::span<const std::byte> peek_span = initial_peek;
-    if (!raw && text_class.has_bom && peek_span.size() >= 3U) {
+    if (text_class.has_bom && peek_span.size() >= 3U) {
       peek_span = peek_span.subspan(3U);
     }
     const std::string_view peek_view{
@@ -605,10 +524,18 @@ std::expected<std::uint64_t, ReadError> CountTotalLinesFromStart(
                                     decode, stop);
   }
 
-  std::string decoded;
-  DecodeChunk(initial_peek, initial_eof, decode, decoded);
-  ScanLineCountBuffer(decoded, cursor);
+  std::span<const std::byte> peek_span = initial_peek;
+  if (text_class.has_bom && peek_span.size() >= 2U) {
+    peek_span = peek_span.subspan(2U);
+  }
+  ScanUtf16LineCountBuffer(peek_span, text_class.encoding,
+                           decode.utf16_has_pending_byte,
+                           decode.utf16_pending_byte, cursor);
   if (initial_eof) {
+    if (decode.utf16_has_pending_byte) {
+      cursor.prev_cr = false;
+      cursor.in_line = true;
+    }
     return cursor.completed_lines + (cursor.in_line ? 1U : 0U);
   }
   return CountRemainingLinesToEof(source, initial_peek.size(), {}, cursor,
@@ -784,7 +711,8 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
 std::expected<TextProjection, ReadError> ProjectLargeFileTail(
     ByteSourceView source, const FileIdentity& initial_identity,
     const TextClass& text_class, const ReadRequest& request,
-    const ReadBudget& budget, std::uint64_t tail_count, const StopCheck& stop) {
+    const ReadBudget& budget, std::uint64_t tail_count,
+    std::optional<std::uint64_t> known_total_lines, const StopCheck& stop) {
   auto tail = LocateLargeFileTail(source, initial_identity.size, text_class,
                                   tail_count, stop);
   if (!tail.has_value()) {
@@ -792,22 +720,22 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
   }
 
   const std::int64_t rel_start = -static_cast<std::int64_t>(tail->line_count);
+
   ProjectionState st{
-      .request = request,
       .budget = budget,
       .start_line = 1U,
-      .relative_tail_start = rel_start,
-      .start_line_skip_remaining = 0U,
+      .current_line = 1U,
+      .tail_cursor_start = rel_start,
       .max_token_quarters = budget.max_est_tokens * 4U,
-      .soft_cap_active = !request.raw && budget.max_lines > 1U &&
-                         budget.per_line_soft_cap > 0U,
+      .soft_cap_active = budget.per_line_soft_cap > 0U,
   };
   st.proj.encoding = text_class.encoding;
   st.proj.has_bom = text_class.has_bom;
-  st.proj.relative_tail_lines = true;
+  st.proj.line_numbers_omitted = true;
+  st.proj.requested_offset = request.offset;
   st.proj.bytes_scanned = tail->reverse_bytes_scanned;
   st.decode.encoding = text_class.encoding;
-  st.decode.strip_leading_bom = (!request.raw && tail->start_offset == 0U);
+  st.decode.strip_leading_bom = (tail->start_offset == 0U);
 
   std::string decoded_chunk;
   if (!tail->single_chunk_cache.empty() &&
@@ -829,11 +757,9 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
         }
         if (*more) {
           st.proj.has_more = true;
-          st.proj.stop =
-              LineLimitReached{.next = ReadCursor{
-                                   .line_offset = st.CurrentDisplayLine(),
-                                   .column_offset = 1U,
-                               }};
+          st.proj.stop = LineLimitReached{
+              .next = ReadCursor{.offset = st.CurrentCursorOffset()},
+          };
           st.stop_scanning = true;
         }
         break;
@@ -871,7 +797,7 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
 
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
-  st.proj.total_lines = std::nullopt;
+  st.proj.total_lines = known_total_lines;
   if (!st.stop_scanning) {
     st.proj.has_more = false;
     st.proj.stop = EndOfFile{};
@@ -879,7 +805,9 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
   return std::move(st.proj);
 }
 
-TextProjection MakeEmptyProjection(TextEncoding encoding, bool has_bom = false,
+TextProjection MakeEmptyProjection(TextEncoding encoding,
+                                   std::int64_t requested_offset,
+                                   bool has_bom = false,
                                    std::uint64_t bytes_scanned = 0U) noexcept {
   PageHasher empty_hasher;
   return TextProjection{
@@ -888,7 +816,10 @@ TextProjection MakeEmptyProjection(TextEncoding encoding, bool has_bom = false,
       .line_endings = LineEndings::kNone,
       .has_bom = has_bom,
       .lossy = false,
-      .relative_tail_lines = false,
+      .line_numbers_omitted = false,
+      .past_eof =
+          requested_offset > 1 ? PastEofKind::kAtEof : PastEofKind::kNone,
+      .requested_offset = requested_offset,
       .has_more = false,
       .total_lines = std::uint64_t{0},
       .bytes_scanned = bytes_scanned,
@@ -898,11 +829,7 @@ TextProjection MakeEmptyProjection(TextEncoding encoding, bool has_bom = false,
   };
 }
 
-std::optional<InvalidArgument> ValidateProjectArgs(const ReadRequest& request,
-                                                   const ReadBudget& budget) {
-  if (auto invalid = ValidateReadRequest(request); invalid.has_value()) {
-    return invalid;
-  }
+std::optional<InvalidArgument> ValidateBudget(const ReadBudget& budget) {
   if (budget.max_lines == 0U || budget.max_chars == 0U) {
     return InvalidArgument{.detail = "read budget limits must be >= 1"};
   }
@@ -929,11 +856,9 @@ std::expected<std::size_t, ReadError> StreamForwardChunks(
       }
       if (*more) {
         st.proj.has_more = true;
-        st.proj.stop =
-            LineLimitReached{.next = ReadCursor{
-                                 .line_offset = st.CurrentDisplayLine(),
-                                 .column_offset = 1U,
-                             }};
+        st.proj.stop = LineLimitReached{
+            .next = ReadCursor{.offset = st.CurrentCursorOffset()},
+        };
         st.stop_scanning = true;
       }
       break;
@@ -972,72 +897,23 @@ std::expected<std::size_t, ReadError> StreamForwardChunks(
   return stop_pos;
 }
 
-}  // namespace
-
-std::expected<TextProjection, ReadError> ProjectText(
+std::expected<TextProjection, ReadError> RunForwardProjection(
     ByteSourceView source, const FileIdentity& initial_identity,
     std::span<const std::byte> initial_peek, const TextClass& text_class,
-    const ReadRequest& request, const ReadBudget& budget,
+    std::uint64_t resolved_start_line, std::int64_t requested_offset,
+    const ReadBudget& budget, std::optional<std::uint64_t> known_total_lines,
     const StopCheck& stop) {
-  if (IsStopped(stop)) {
-    return std::unexpected(Cancelled{});
-  }
-  if (auto invalid = ValidateProjectArgs(request, budget);
-      invalid.has_value()) {
-    return std::unexpected(std::move(*invalid));
-  }
-
-  // 0-byte empty file handling: default/1 and negative tail return EmptyFile;
-  // positive offset > 1 returns OffsetOutOfRange(total=0).
-  if (initial_peek.empty()) {
-    if (request.line_offset > 1) {
-      return std::unexpected(OffsetOutOfRange{
-          .requested_line = request.line_offset,
-          .total_lines = 0U,
-      });
-    }
-    return MakeEmptyProjection(text_class.encoding);
-  }
-
-  std::uint64_t resolved_start_line = 1U;
-  std::optional<std::uint64_t> known_total_lines{};
-  if (request.line_offset < 0) {
-    const std::uint64_t tail_count =
-        std::uint64_t{0} - static_cast<std::uint64_t>(request.line_offset);
-    if (initial_identity.size > kSmallFileLineCountThreshold) {
-      return ProjectLargeFileTail(source, initial_identity, text_class, request,
-                                  budget, tail_count, stop);
-    }
-    auto total = CountTotalLinesFromStart(source, initial_peek, text_class,
-                                          request.raw, stop);
-    if (!total.has_value()) {
-      return std::unexpected(std::move(total.error()));
-    }
-    if (*total == 0U) {
-      return MakeEmptyProjection(text_class.encoding, text_class.has_bom,
-                                 initial_peek.size());
-    }
-    known_total_lines = *total;
-    resolved_start_line =
-        (tail_count >= *total) ? 1U : (*total - tail_count + 1U);
-  } else {
-    resolved_start_line = static_cast<std::uint64_t>(request.line_offset);
-  }
-
   ProjectionState st{
-      .request = request,
       .budget = budget,
       .start_line = resolved_start_line,
-      .start_line_skip_remaining =
-          request.column_offset > 1U ? (request.column_offset - 1U) : 0U,
       .max_token_quarters = budget.max_est_tokens * 4U,
-      .soft_cap_active = !request.raw && request.column_offset == 1U &&
-                         budget.max_lines > 1U && budget.per_line_soft_cap > 0U,
+      .soft_cap_active = budget.per_line_soft_cap > 0U,
   };
   st.proj.encoding = text_class.encoding;
   st.proj.has_bom = text_class.has_bom;
+  st.proj.requested_offset = requested_offset;
   st.decode.encoding = text_class.encoding;
-  st.decode.strip_leading_bom = !request.raw;
+  st.decode.strip_leading_bom = true;
 
   std::string decoded_chunk;
   std::uint64_t file_offset = 0;
@@ -1051,27 +927,17 @@ std::expected<TextProjection, ReadError> ProjectText(
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
 
-  // Offset out of range check (reached EOF without emitting a single line).
-  if (!st.stop_scanning && st.proj.page.lines.empty()) {
-    const std::uint64_t total = st.completed_lines;
-    if (total == 0U && request.line_offset <= 1) {
-      st.proj.total_lines = 0U;
-      st.proj.has_more = false;
-      st.proj.stop = EmptyFile{};
-      return std::move(st.proj);
-    }
-    if (st.start_line > total) {
-      return std::unexpected(OffsetOutOfRange{
-          .requested_line = request.line_offset,
-          .total_lines = total,
-      });
-    }
-  }
-
   if (!st.stop_scanning) {
     st.proj.total_lines = st.completed_lines;
     st.proj.has_more = false;
-    st.proj.stop = EndOfFile{};
+    if (st.completed_lines == 0U) {
+      st.proj.stop = EmptyFile{};
+      if (requested_offset > 1) {
+        st.proj.past_eof = PastEofKind::kAtEof;
+      }
+    } else {
+      st.proj.stop = EndOfFile{};
+    }
     return std::move(st.proj);
   }
 
@@ -1098,6 +964,96 @@ std::expected<TextProjection, ReadError> ProjectText(
   }
 
   return std::move(st.proj);
+}
+
+}  // namespace
+
+std::expected<TextProjection, ReadError> ProjectText(
+    ByteSourceView source, const FileIdentity& initial_identity,
+    std::span<const std::byte> initial_peek, const TextClass& text_class,
+    const ReadRequest& raw_request, const ReadBudget& budget,
+    const StopCheck& stop) {
+  if (IsStopped(stop)) {
+    return std::unexpected(Cancelled{});
+  }
+  if (auto invalid = ValidateBudget(budget); invalid.has_value()) {
+    return std::unexpected(std::move(*invalid));
+  }
+  const ReadRequest request = NormalizeReadRequest(raw_request);
+
+  if (initial_peek.empty()) {
+    return MakeEmptyProjection(text_class.encoding, request.offset);
+  }
+
+  std::uint64_t resolved_start_line = 1U;
+  std::optional<std::uint64_t> known_total_lines{};
+  if (request.offset < 0) {
+    const std::uint64_t tail_count =
+        std::uint64_t{0} - static_cast<std::uint64_t>(request.offset);
+    if (initial_identity.size > kSmallFileLineCountThreshold) {
+      return ProjectLargeFileTail(source, initial_identity, text_class, request,
+                                  budget, tail_count, std::nullopt, stop);
+    }
+    auto total =
+        CountTotalLinesFromStart(source, initial_peek, text_class, stop);
+    if (!total.has_value()) {
+      return std::unexpected(std::move(total.error()));
+    }
+    if (*total == 0U) {
+      return MakeEmptyProjection(text_class.encoding, request.offset,
+                                 text_class.has_bom, initial_peek.size());
+    }
+    known_total_lines = *total;
+    resolved_start_line =
+        (tail_count >= *total) ? 1U : (*total - tail_count + 1U);
+  } else {
+    resolved_start_line = static_cast<std::uint64_t>(request.offset);
+  }
+
+  auto result = RunForwardProjection(
+      source, initial_identity, initial_peek, text_class, resolved_start_line,
+      request.offset, budget, known_total_lines, stop);
+  if (!result.has_value()) {
+    return result;
+  }
+
+  // Handle positive offset past EOF cleanly:
+  // - offset == total + 1 (e.g. stepping past final page): explicit EOF header.
+  // - offset > total + 1 (stale offset after file shrank): disclosed tail
+  //   fallback of up to min(limit, kPastEofTailLines) lines.
+  if (result->page.lines.empty() && result->total_lines.has_value() &&
+      *result->total_lines > 0U && request.offset > 0 &&
+      resolved_start_line > *result->total_lines) {
+    const std::uint64_t total = *result->total_lines;
+    if (resolved_start_line == total + 1U) {
+      result->past_eof = PastEofKind::kAtEof;
+      return result;
+    }
+
+    const std::uint64_t tail_count =
+        std::min<std::uint64_t>(budget.max_lines, kPastEofTailLines);
+    const std::uint64_t effective_tail = std::min(tail_count, total);
+    ReadBudget tail_budget = budget;
+    tail_budget.max_lines = effective_tail;
+
+    std::expected<TextProjection, ReadError> fallback =
+        (initial_identity.size > kSmallFileLineCountThreshold)
+            ? ProjectLargeFileTail(source, initial_identity, text_class,
+                                   request, tail_budget, effective_tail, total,
+                                   stop)
+            : RunForwardProjection(source, initial_identity, initial_peek,
+                                   text_class, total - effective_tail + 1U,
+                                   request.offset, tail_budget, total, stop);
+    if (!fallback.has_value()) {
+      return fallback;
+    }
+    fallback->past_eof = PastEofKind::kTailFallback;
+    fallback->requested_offset = request.offset;
+    fallback->total_lines = total;
+    return fallback;
+  }
+
+  return result;
 }
 
 }  // namespace pike::tools::read_kernel

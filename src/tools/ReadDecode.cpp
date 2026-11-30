@@ -244,4 +244,134 @@ void DecodeChunk(std::span<const std::byte> input, bool is_eof,
   }
 }
 
+namespace {
+
+struct DecodedScalar {
+  std::uint32_t codepoint{0};
+  std::size_t byte_len{1};
+};
+
+constexpr DecodedScalar NextUtf8Scalar(std::string_view text,
+                                       std::size_t pos) noexcept {
+  const auto b0 = static_cast<unsigned char>(text[pos]);
+  if (b0 < 0x80U) {
+    return DecodedScalar{.codepoint = b0, .byte_len = 1U};
+  }
+  if ((b0 & 0xE0U) == 0xC0U && pos + 2U <= text.size()) {
+    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
+    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x1FU) << 6U) |
+                              static_cast<std::uint32_t>(b1 & 0x3FU));
+    return DecodedScalar{.codepoint = cp, .byte_len = 2U};
+  }
+  if ((b0 & 0xF0U) == 0xE0U && pos + 3U <= text.size()) {
+    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
+    const auto b2 = static_cast<unsigned char>(text[pos + 2U]);
+    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x0FU) << 12U) |
+                              (static_cast<std::uint32_t>(b1 & 0x3FU) << 6U) |
+                              static_cast<std::uint32_t>(b2 & 0x3FU));
+    return DecodedScalar{.codepoint = cp, .byte_len = 3U};
+  }
+  if ((b0 & 0xF8U) == 0xF0U && pos + 4U <= text.size()) {
+    const auto b1 = static_cast<unsigned char>(text[pos + 1U]);
+    const auto b2 = static_cast<unsigned char>(text[pos + 2U]);
+    const auto b3 = static_cast<unsigned char>(text[pos + 3U]);
+    const std::uint32_t cp = ((static_cast<std::uint32_t>(b0 & 0x07U) << 18U) |
+                              (static_cast<std::uint32_t>(b1 & 0x3FU) << 12U) |
+                              (static_cast<std::uint32_t>(b2 & 0x3FU) << 6U) |
+                              static_cast<std::uint32_t>(b3 & 0x3FU));
+    return DecodedScalar{.codepoint = cp, .byte_len = 4U};
+  }
+  return DecodedScalar{.codepoint = 0xFFFDU, .byte_len = 1U};
+}
+
+constexpr bool IsWideOrCjkCodepoint(std::uint32_t cp) noexcept {
+  return (cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+         (cp >= 0xA960U && cp <= 0xA97FU) || (cp >= 0xAC00U && cp <= 0xD7FFU) ||
+         (cp >= 0xF900U && cp <= 0xFAFFU) || (cp >= 0xFE10U && cp <= 0xFE1FU) ||
+         (cp >= 0xFE30U && cp <= 0xFE6FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
+         (cp >= 0x1B000U && cp <= 0x1B2FFU) ||
+         (cp >= 0x1F000U && cp <= 0x1FAFFU) ||
+         (cp >= 0x20000U && cp <= 0x3FFFFU);
+}
+
+constexpr std::uint64_t CodepointTokenQuarters(std::uint32_t cp) noexcept {
+  if (cp <= 0x7FU) {
+    return 1U;
+  }
+  if (IsWideOrCjkCodepoint(cp)) {
+    return 4U;
+  }
+  return 2U;
+}
+
+}  // namespace
+
+std::string SanitizeUtf8(std::string_view raw) {
+  if (raw.empty()) {
+    return {};
+  }
+  DecodeState state{};
+  state.encoding = TextEncoding::kUtf8;
+  state.strip_leading_bom = false;
+  std::string out;
+  const std::span<const std::byte> bytes{
+      reinterpret_cast<const std::byte*>(raw.data()), raw.size()};
+  DecodeChunk(bytes, /*is_eof=*/true, state, out);
+  return out;
+}
+
+CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept {
+  std::size_t i = 0;
+  std::uint64_t count = 0;
+  std::uint64_t quarters = 0;
+  while (i < text.size()) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    if (b0 < 0x80U) {
+      ++i;
+      ++count;
+      ++quarters;
+      continue;
+    }
+    const DecodedScalar scalar = NextUtf8Scalar(text, i);
+    i += scalar.byte_len;
+    ++count;
+    quarters += CodepointTokenQuarters(scalar.codepoint);
+  }
+  return CodepointSlice{
+      .byte_len = i, .codepoints = count, .token_quarters = quarters};
+}
+
+CodepointSlice SliceUtf8ToBudget(std::string_view text,
+                                 std::uint64_t max_codepoints,
+                                 std::uint64_t max_token_quarters) noexcept {
+  std::size_t i = 0;
+  std::uint64_t count = 0;
+  std::uint64_t quarters = 0;
+  while (i < text.size() && count < max_codepoints) {
+    const DecodedScalar scalar = NextUtf8Scalar(text, i);
+    const std::uint64_t q = CodepointTokenQuarters(scalar.codepoint);
+    if (quarters + q > max_token_quarters) {
+      break;
+    }
+    i += scalar.byte_len;
+    ++count;
+    quarters += q;
+  }
+  return CodepointSlice{
+      .byte_len = i, .codepoints = count, .token_quarters = quarters};
+}
+
+CodepointSlice SkipUtf8Codepoints(std::string_view text,
+                                  std::uint64_t max_skip) noexcept {
+  std::size_t i = 0;
+  std::uint64_t count = 0;
+  while (i < text.size() && count < max_skip) {
+    const DecodedScalar scalar = NextUtf8Scalar(text, i);
+    i += scalar.byte_len;
+    ++count;
+  }
+  return CodepointSlice{
+      .byte_len = i, .codepoints = count, .token_quarters = 0U};
+}
+
 }  // namespace pike::tools::read_kernel

@@ -1,5 +1,6 @@
 #include "ReadRender.hpp"
 
+#include "ReadDecode.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <glaze/glaze.hpp>
@@ -11,7 +12,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace pike::tools::read_kernel {
 
@@ -20,20 +23,19 @@ namespace render_wire {
 struct RangeReturnedWire {
   std::int64_t start_line{0};
   std::int64_t end_line{0};
-  std::uint64_t start_col{1};
   std::uint64_t line_count{0};
   std::optional<std::uint64_t> total_lines{};
   std::uint64_t bytes_scanned{0};
-  bool relative_tail_lines{false};
+  bool line_numbers_omitted{false};
+  std::string past_eof{};
 };
 
-struct NextReadWire {
-  std::string path{};
-  std::int64_t line_offset{1};
-  std::optional<std::uint64_t> column_offset{};
-  std::uint64_t limit{kDefaultLineLimit};
-  std::optional<std::uint64_t> max_chars{};
-  std::optional<bool> raw{};
+struct DirectoryRangeWire {
+  std::uint64_t start_entry{0};
+  std::uint64_t end_entry{0};
+  std::uint64_t entry_count{0};
+  std::uint64_t total_entries{0};
+  bool past_end{false};
 };
 
 struct TextStructuredWire {
@@ -49,7 +51,18 @@ struct TextStructuredWire {
   RangeReturnedWire range_returned{};
   std::string page_stop{};
   BudgetUsage budget_used{};
-  std::optional<NextReadWire> next_read{};
+  std::optional<tool_wire::ReadWire> next_read{};
+};
+
+struct DirectoryStructuredWire {
+  std::string canonical_path{};
+  std::string file_kind{};
+  FileIdentity file_identity{};
+  std::string page_hash{};
+  DirectoryRangeWire range_returned{};
+  std::string page_stop{};
+  BudgetUsage budget_used{};
+  std::optional<tool_wire::ReadWire> next_read{};
 };
 
 struct ImageMetaWire {
@@ -75,16 +88,41 @@ namespace {
 // UTF-8 encoding of U+2192 RIGHTWARDS ARROW ('→').
 constexpr std::string_view kLineArrow = "\xE2\x86\x92";
 
+std::string EffectiveDisplayPath(const ReadOutcome& outcome,
+                                 const ReadRequest& request) {
+  const std::string_view raw =
+      !outcome.resolved_display_path.empty()
+          ? std::string_view{outcome.resolved_display_path}
+          : std::string_view{request.display_path};
+  return SanitizeUtf8(raw);
+}
+
+std::string FormatByteSize(std::uint64_t bytes) {
+  if (bytes < 1024U) {
+    return std::format("{} B", bytes);
+  }
+  if (bytes < std::uint64_t{1024} * 1024U) {
+    return std::format("{} KB", (bytes + 1023U) / 1024U);
+  }
+  const double mib = static_cast<double>(bytes) / (1024.0 * 1024.0);
+  return std::format("{:.1f} MB", mib);
+}
+
+std::string Plural(std::uint64_t count, std::string_view singular,
+                   std::string_view plural) {
+  return std::string{count == 1U ? singular : plural};
+}
+
 std::optional<ReadCursor> NextCursorFor(const PageStop& stop) noexcept {
   return std::visit(
       [](const auto& s) -> std::optional<ReadCursor> {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::same_as<T, LineLimitReached> ||
-                      std::same_as<T, BudgetExhausted> ||
-                      std::same_as<T, LineTruncated>) {
+                      std::same_as<T, BudgetExhausted>) {
           return s.next;
         } else if constexpr (std::same_as<T, EndOfFile> ||
-                             std::same_as<T, EmptyFile>) {
+                             std::same_as<T, EmptyFile> ||
+                             std::same_as<T, LineTruncated>) {
           return std::nullopt;
         } else {
           static_assert(false, "unhandled PageStop alternative");
@@ -93,31 +131,27 @@ std::optional<ReadCursor> NextCursorFor(const PageStop& stop) noexcept {
       stop);
 }
 
-std::optional<render_wire::NextReadWire> BuildNextRead(
-    const TextProjection& proj, const ReadRequest& request) {
-  const auto next = NextCursorFor(proj.stop);
+std::optional<tool_wire::ReadWire> BuildNextRead(const PageStop& stop,
+                                                 std::string_view display_path,
+                                                 const ReadRequest& request) {
+  const auto next = NextCursorFor(stop);
   if (!next.has_value()) {
     return std::nullopt;
   }
-  if (next->line_offset < 0 && next->column_offset > 1U) {
-    return std::nullopt;
-  }
-  render_wire::NextReadWire wire{
-      .path = request.display_path,
-      .line_offset = next->line_offset,
-      .limit =
-          std::holds_alternative<LineTruncated>(proj.stop) ? 1U : request.limit,
+  return tool_wire::ReadWire{
+      .path = std::string{display_path},
+      .offset = next->offset,
+      .limit = request.limit,
   };
-  if (next->column_offset > 1U) {
-    wire.column_offset = next->column_offset;
+}
+
+std::string FormatContinueArgs(const ReadCursor& next,
+                               const ReadRequest& request) {
+  std::string out = "offset=" + std::to_string(next.offset);
+  if (request.limit != kDefaultLineLimit) {
+    out += ", limit=" + std::to_string(request.limit);
   }
-  if (request.max_chars != kDefaultMaxChars) {
-    wire.max_chars = request.max_chars;
-  }
-  if (request.raw) {
-    wire.raw = true;
-  }
-  return wire;
+  return out;
 }
 
 bool IsNotableLineEndings(LineEndings endings) noexcept {
@@ -125,132 +159,202 @@ bool IsNotableLineEndings(LineEndings endings) noexcept {
          endings == LineEndings::kMixed;
 }
 
-bool ShouldEmitReadMeta(const ReadOutcome& outcome, const TextProjection& proj,
-                        const ReadRequest& request) noexcept {
-  if (!std::holds_alternative<EndOfFile>(proj.stop)) {
-    return true;
+std::string FormatTextNotes(const ReadOutcome& outcome,
+                            const TextProjection& text) {
+  std::vector<std::string> notes;
+  if (text.encoding != TextEncoding::kUtf8) {
+    notes.push_back(std::format("decoded from {}; edit/write expect UTF-8",
+                                TextEncodingName(text.encoding)));
+  } else if (text.has_bom) {
+    notes.push_back("file has a UTF-8 BOM");
   }
-  if (proj.encoding != TextEncoding::kUtf8 || proj.has_bom || proj.lossy ||
-      proj.relative_tail_lines || IsNotableLineEndings(proj.line_endings) ||
-      outcome.mutated_during_read || request.line_offset < 0) {
-    return true;
+  if (IsNotableLineEndings(text.line_endings)) {
+    notes.push_back(std::format("file uses {} line endings",
+                                LineEndingsName(text.line_endings)));
   }
-  for (const LineSlice& slice : proj.page.lines) {
-    if (slice.soft_truncated_next_col.has_value()) {
-      return true;
+  if (text.lossy) {
+    notes.push_back("invalid byte sequences were replaced with U+FFFD");
+  }
+  if (outcome.mutated_during_read) {
+    notes.push_back("file was modified externally during read");
+  }
+  if (notes.empty()) {
+    return {};
+  }
+  std::string out = "[Note: ";
+  for (std::size_t i = 0U; i < notes.size(); ++i) {
+    if (i > 0U) {
+      out += "; ";
     }
+    out += notes[i];
   }
-  return false;
-}
-
-pike::Result<std::string> FormatNextReadJson(
-    const render_wire::NextReadWire& next_read) {
-  std::string out;
-  if (const auto ec = glz::write_json(next_read, out); ec) {
-    return pike::Fail(pike::ErrorCode::kInternal,
-                      "read: failed to serialize next_read JSON");
-  }
+  out += ".]";
   return out;
 }
 
-pike::Result<std::string> FormatReadMetaEnvelope(const ReadOutcome& outcome,
-                                                 const TextProjection& proj,
-                                                 const ReadRequest& request) {
-  std::string meta = "<read_meta>";
-  bool first = true;
-  auto append_kv = [&](std::string_view key, std::string_view value) {
-    if (!first) {
-      meta.push_back(' ');
+std::string FormatTextHeader(const ReadOutcome& outcome,
+                             const TextProjection& text,
+                             std::string_view display_path) {
+  if (std::holds_alternative<EmptyFile>(text.stop)) {
+    if (text.past_eof == PastEofKind::kAtEof) {
+      return std::format(
+          "File: {} (offset {} is past EOF; empty file, 0 lines)", display_path,
+          text.requested_offset);
     }
-    first = false;
-    meta.append(key);
-    meta.push_back('=');
-    meta.append(value);
-  };
-
-  auto format_line_range = [&]() -> std::string {
-    const std::int64_t first_line = proj.page.lines.front().line_number;
-    const std::int64_t last_line = proj.page.lines.back().line_number;
-    const std::string_view sep = (first_line < 0) ? ".." : "-";
-    return std::to_string(first_line) + std::string{sep} +
-           std::to_string(last_line);
-  };
-
-  if (std::holds_alternative<EmptyFile>(proj.stop)) {
-    append_kv("status", "empty_file");
-    append_kv("total_lines", "0");
-  } else if (!std::holds_alternative<EndOfFile>(proj.stop)) {
-    append_kv("stop", PageStopName(proj.stop));
-    if (!proj.page.lines.empty()) {
-      append_kv("range", format_line_range());
-    }
-    if (proj.total_lines.has_value()) {
-      append_kv("total_lines", std::to_string(*proj.total_lines));
-    } else {
-      append_kv("bytes_scanned", std::to_string(proj.bytes_scanned) + "/" +
-                                     std::to_string(outcome.identity.size));
-    }
-  } else if (request.line_offset < 0 && !proj.page.lines.empty()) {
-    append_kv("range", format_line_range());
-    if (proj.total_lines.has_value()) {
-      append_kv("total_lines", std::to_string(*proj.total_lines));
-    } else {
-      append_kv("bytes_scanned", std::to_string(proj.bytes_scanned) + "/" +
-                                     std::to_string(outcome.identity.size));
-    }
+    return std::format("File: {} (empty file, 0 lines)", display_path);
   }
 
-  if (request.column_offset > 1U) {
-    append_kv("column_offset", std::to_string(request.column_offset));
-  }
-  std::uint64_t soft_truncated_count = 0;
-  for (const LineSlice& slice : proj.page.lines) {
-    if (slice.soft_truncated_next_col.has_value()) {
-      ++soft_truncated_count;
-    }
-  }
-  if (soft_truncated_count > 0U) {
-    append_kv("soft_truncated_lines", std::to_string(soft_truncated_count));
+  if (text.past_eof == PastEofKind::kAtEof) {
+    const std::uint64_t total = text.total_lines.value_or(0U);
+    return std::format("File: {} (offset {} is past EOF; file has {} {})",
+                       display_path, text.requested_offset, total,
+                       Plural(total, "line", "lines"));
   }
 
-  if (proj.encoding != TextEncoding::kUtf8) {
-    append_kv("encoding", TextEncodingName(proj.encoding));
-  }
-  if (proj.has_bom) {
-    append_kv("bom", "true");
-  }
-  if (IsNotableLineEndings(proj.line_endings)) {
-    append_kv("line_endings", LineEndingsName(proj.line_endings));
-  }
-  if (proj.lossy) {
-    append_kv("lossy", "true");
-  }
-  if (proj.relative_tail_lines) {
-    append_kv("relative_tail_lines", "true");
-  }
-  if (outcome.mutated_during_read) {
-    append_kv("mutated_during_read", "true");
-  }
-  if (const auto next = BuildNextRead(proj, request); next.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(std::string next_json, FormatNextReadJson(*next));
-    append_kv("next_read", next_json);
-  } else if (std::holds_alternative<LineTruncated>(proj.stop) &&
-             proj.relative_tail_lines) {
-    std::string note =
-        "\"relative tail line truncated; column_offset cannot be combined "
-        "with negative line_offset (raise max_chars up to " +
-        std::to_string(kMaxCharsCeiling) + " or use a positive line_offset";
-    if (!proj.page.lines.empty() && proj.page.lines.front().line_number < -1) {
-      note += ", or pass line_offset=" +
-              std::to_string(proj.page.lines.front().line_number + 1) +
-              " for the next tail line";
+  if (text.past_eof == PastEofKind::kTailFallback && !text.page.lines.empty()) {
+    const std::uint64_t total = text.total_lines.value_or(0U);
+    if (text.line_numbers_omitted) {
+      const std::uint64_t count = text.page.lines.size();
+      return std::format(
+          "File: {} (offset {} is past EOF; file has {} {} — showing last {} "
+          "{}; line numbers omitted)",
+          display_path, text.requested_offset, total,
+          Plural(total, "line", "lines"), count,
+          Plural(count, "line", "lines"));
     }
-    note += ")\"";
-    append_kv("note", note);
+    const std::int64_t first = text.page.lines.front().line_number;
+    const std::int64_t last = text.page.lines.back().line_number;
+    return std::format(
+        "File: {} (offset {} is past EOF; file has {} {} — showing lines "
+        "{}-{})",
+        display_path, text.requested_offset, total,
+        Plural(total, "line", "lines"), first, last);
   }
 
-  meta += "</read_meta>";
-  return meta;
+  if (text.line_numbers_omitted) {
+    const std::uint64_t count = text.page.lines.size();
+    const std::string size_str = FormatByteSize(outcome.identity.size);
+    if (text.has_more) {
+      return std::format(
+          "File: {} (showing {} {} from tail of {} file; line numbers "
+          "omitted, truncated)",
+          display_path, count, Plural(count, "line", "lines"), size_str);
+    }
+    return std::format("File: {} (last {} {} of {} file; line numbers omitted)",
+                       display_path, count, Plural(count, "line", "lines"),
+                       size_str);
+  }
+
+  if (text.page.lines.empty()) {
+    return std::format("File: {} (0 lines)", display_path);
+  }
+
+  const std::int64_t first = text.page.lines.front().line_number;
+  const std::int64_t last = text.page.lines.back().line_number;
+  if (text.total_lines.has_value()) {
+    const std::uint64_t total = *text.total_lines;
+    if (text.has_more) {
+      return std::format("File: {} (lines {}-{} of {}, truncated)",
+                         display_path, first, last, total);
+    }
+    if (first > 1) {
+      return std::format("File: {} (lines {}-{} of {}, end of file)",
+                         display_path, first, last, total);
+    }
+    return std::format("File: {} (lines {}-{} of {})", display_path, first,
+                       last, total);
+  }
+
+  const std::string size_str = FormatByteSize(outcome.identity.size);
+  if (text.has_more) {
+    return std::format("File: {} (lines {}-{} of {} file, truncated)",
+                       display_path, first, last, size_str);
+  }
+  return std::format("File: {} (lines {}-{} of {} file, end of file)",
+                     display_path, first, last, size_str);
+}
+
+std::string FormatContinuationFooter(
+    const PageStop& stop, const ReadRequest& request,
+    std::string_view limit_label,
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> unknown_total_scan =
+        std::nullopt) {
+  return std::visit(
+      pike::Overloaded{
+          [](const EndOfFile&) -> std::string { return {}; },
+          [](const EmptyFile&) -> std::string { return {}; },
+          [&](const LineLimitReached& s) -> std::string {
+            return std::format("[{} limit reached. Continue with {}.]",
+                               limit_label,
+                               FormatContinueArgs(s.next, request));
+          },
+          [&](const BudgetExhausted& s) -> std::string {
+            if (unknown_total_scan.has_value()) {
+              return std::format(
+                  "[Truncated at budget limit (scanned {} / {}). Continue with "
+                  "{}.]",
+                  FormatByteSize(unknown_total_scan->first),
+                  FormatByteSize(unknown_total_scan->second),
+                  FormatContinueArgs(s.next, request));
+            }
+            return std::format("[Truncated at budget limit. Continue with {}.]",
+                               FormatContinueArgs(s.next, request));
+          },
+          [](const LineTruncated&) -> std::string {
+            return "[Line exceeded page budget; showing prefix. Inspect full "
+                   "line with bash/jq/python.]";
+          },
+      },
+      stop);
+}
+
+std::string RenderDirectoryModelView(const DirectoryProjection& dir,
+                                     std::string_view display_path,
+                                     const ReadRequest& request) {
+  if (std::holds_alternative<EmptyFile>(dir.stop)) {
+    if (dir.past_end) {
+      return std::format(
+          "Directory: {} (offset {} is past the end; empty directory, 0 "
+          "entries)",
+          display_path, dir.requested_offset);
+    }
+    return std::format("Directory: {} (empty directory, 0 entries)",
+                       display_path);
+  }
+
+  if (dir.past_end) {
+    return std::format(
+        "Directory: {} (offset {} is past the end; directory has {} {})",
+        display_path, dir.requested_offset, dir.total_entries,
+        Plural(dir.total_entries, "entry", "entries"));
+  }
+
+  const std::uint64_t end_entry =
+      dir.entries.empty() ? 0U : (dir.start_entry + dir.entries.size() - 1U);
+  std::string out;
+  if (dir.has_more) {
+    out = std::format("Directory: {} (entries {}-{} of {}, truncated)\n",
+                      display_path, dir.start_entry, end_entry,
+                      dir.total_entries);
+  } else if (dir.start_entry > 1U) {
+    out = std::format("Directory: {} (entries {}-{} of {}, end of directory)\n",
+                      display_path, dir.start_entry, end_entry,
+                      dir.total_entries);
+  } else {
+    out = std::format("Directory: {} (entries {}-{} of {})\n", display_path,
+                      dir.start_entry, end_entry, dir.total_entries);
+  }
+
+  for (const std::string& entry : dir.entries) {
+    out += SanitizeUtf8(entry);
+    out.push_back('\n');
+  }
+
+  const std::string cont = FormatContinuationFooter(dir.stop, request, "Entry");
+  if (!cont.empty()) {
+    out += cont;
+  }
+  return out;
 }
 
 }  // namespace
@@ -338,61 +442,80 @@ std::string_view PageStopName(const PageStop& stop) noexcept {
       stop);
 }
 
+std::string_view PastEofKindName(PastEofKind kind) noexcept {
+  switch (kind) {
+    case PastEofKind::kNone:
+      return "none";
+    case PastEofKind::kAtEof:
+      return "at_eof";
+    case PastEofKind::kTailFallback:
+      return "tail_fallback";
+  }
+  return "none";
+}
+
 pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
-                                          const ReadRequest& request) {
+                                          const ReadRequest& raw_request) {
+  const ReadRequest request = NormalizeReadRequest(raw_request);
+  const std::string display_path = EffectiveDisplayPath(outcome, request);
   return std::visit(
       pike::Overloaded{
-          [](const ImageProjection& image) -> pike::Result<std::string> {
-            return std::format(
-                "Read image file [{}]\n[Image dimensions: {}x{} ({} bytes)]",
-                ImageMimeName(image.mime), image.width, image.height,
-                image.bytes.size());
+          [&](const ImageProjection& image) -> pike::Result<std::string> {
+            return std::format("File: {} ({}, {}x{}, {} bytes)", display_path,
+                               ImageMimeName(image.mime), image.width,
+                               image.height, image.bytes.size());
+          },
+          [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
+            return RenderDirectoryModelView(dir, display_path, request);
           },
           [&](const TextProjection& text) -> pike::Result<std::string> {
-            std::string out;
-            if (request.raw) {
-              out = text.page.arena;
-            } else {
-              out.reserve(text.page.arena.size() +
+            std::string out = FormatTextHeader(outcome, text, display_path);
+            if (text.past_eof == PastEofKind::kAtEof ||
+                std::holds_alternative<EmptyFile>(text.stop)) {
+              return out;
+            }
+            if (!text.page.lines.empty()) {
+              out.push_back('\n');
+              out.reserve(out.size() + text.page.arena.size() +
                           text.page.lines.size() * 10U);
               for (const LineSlice& slice : text.page.lines) {
-                out += std::to_string(slice.line_number);
-                if (slice.start_col > 1U) {
-                  out.push_back(':');
-                  out += std::to_string(slice.start_col);
+                if (!text.line_numbers_omitted) {
+                  out += std::to_string(slice.line_number);
+                  out.append(kLineArrow);
                 }
-                out.append(kLineArrow);
                 out.append(text.page.arena, slice.byte_offset, slice.byte_len);
-                if (slice.soft_truncated_next_col.has_value()) {
-                  const std::uint64_t kept =
-                      *slice.soft_truncated_next_col > slice.start_col
-                          ? (*slice.soft_truncated_next_col - slice.start_col)
-                          : 0U;
-                  if (slice.line_number > 0) {
-                    out += std::format(
-                        " ... [line truncated at {} chars; continue with "
-                        "line_offset={}, column_offset={}, limit=1]",
-                        kept, slice.line_number,
-                        *slice.soft_truncated_next_col);
-                  } else {
-                    out += std::format(
-                        " ... [line truncated at {} chars; pass limit=1 or "
-                        "raw=true to inspect]",
-                        kept);
-                  }
+                if (slice.soft_truncated_kept_chars > 0U) {
+                  out += std::format(
+                      " ... [line truncated at {} chars; inspect full line "
+                      "with bash/jq/python]",
+                      slice.soft_truncated_kept_chars);
                 }
                 out.push_back('\n');
               }
             }
 
-            if (ShouldEmitReadMeta(outcome, text, request)) {
+            const std::optional<std::pair<std::uint64_t, std::uint64_t>>
+                unknown_scan =
+                    !text.total_lines.has_value()
+                        ? std::optional<
+                              std::pair<std::uint64_t,
+                                        std::uint64_t>>{{text.bytes_scanned,
+                                                         outcome.identity.size}}
+                        : std::nullopt;
+            const std::string cont = FormatContinuationFooter(
+                text.stop, request, "Line", unknown_scan);
+            const std::string notes = FormatTextNotes(outcome, text);
+            if (!cont.empty()) {
               if (!out.empty() && out.back() != '\n') {
                 out.push_back('\n');
               }
-              PIKE_ASSIGN_OR_RETURN(
-                  std::string meta,
-                  FormatReadMetaEnvelope(outcome, text, request));
-              out += meta;
+              out += cont;
+            }
+            if (!notes.empty()) {
+              if (!out.empty() && out.back() != '\n') {
+                out.push_back('\n');
+              }
+              out += notes;
             }
             return out;
           },
@@ -401,7 +524,10 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
 }
 
 pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
-                                               const ReadRequest& request) {
+                                               const ReadRequest& raw_request) {
+  const ReadRequest request = NormalizeReadRequest(raw_request);
+  const std::string display_path = EffectiveDisplayPath(outcome, request);
+  const std::string canonical_path = SanitizeUtf8(outcome.canonical_path);
   return std::visit(
       pike::Overloaded{
           [&](const TextProjection& text) -> pike::Result<std::string> {
@@ -412,17 +538,15 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
                 .end_line = text.page.lines.empty()
                                 ? 0
                                 : text.page.lines.back().line_number,
-                .start_col = text.page.lines.empty()
-                                 ? request.column_offset
-                                 : text.page.lines.front().start_col,
                 .line_count = text.page.lines.size(),
                 .total_lines = text.total_lines,
                 .bytes_scanned = text.bytes_scanned,
-                .relative_tail_lines = text.relative_tail_lines,
+                .line_numbers_omitted = text.line_numbers_omitted,
+                .past_eof = std::string{PastEofKindName(text.past_eof)},
             };
 
             render_wire::TextStructuredWire wire{
-                .canonical_path = outcome.canonical_path,
+                .canonical_path = canonical_path,
                 .file_kind = std::string{FileKindName(outcome.file_kind)},
                 .file_identity = outcome.identity,
                 .page_hash = std::format("{:016x}", text.page_hash),
@@ -434,7 +558,7 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
                 .range_returned = range,
                 .page_stop = std::string{PageStopName(text.stop)},
                 .budget_used = text.budget_used,
-                .next_read = BuildNextRead(text, request),
+                .next_read = BuildNextRead(text.stop, display_path, request),
             };
 
             std::string json;
@@ -444,9 +568,39 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
             }
             return json;
           },
+          [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
+            render_wire::DirectoryRangeWire range{
+                .start_entry = dir.start_entry,
+                .end_entry = dir.entries.empty()
+                                 ? 0U
+                                 : (dir.start_entry + dir.entries.size() - 1U),
+                .entry_count = dir.entries.size(),
+                .total_entries = dir.total_entries,
+                .past_end = dir.past_end,
+            };
+
+            render_wire::DirectoryStructuredWire wire{
+                .canonical_path = canonical_path,
+                .file_kind = std::string{FileKindName(outcome.file_kind)},
+                .file_identity = outcome.identity,
+                .page_hash = std::format("{:016x}", dir.page_hash),
+                .range_returned = range,
+                .page_stop = std::string{PageStopName(dir.stop)},
+                .budget_used = dir.budget_used,
+                .next_read = BuildNextRead(dir.stop, display_path, request),
+            };
+
+            std::string json;
+            if (const auto ec = glz::write_json(wire, json); ec) {
+              return pike::Fail(
+                  pike::ErrorCode::kInternal,
+                  "read: failed to serialize directory details JSON");
+            }
+            return json;
+          },
           [&](const ImageProjection& image) -> pike::Result<std::string> {
             render_wire::ImageStructuredWire wire{
-                .canonical_path = outcome.canonical_path,
+                .canonical_path = canonical_path,
                 .file_kind = std::string{FileKindName(outcome.file_kind)},
                 .file_identity = outcome.identity,
                 .page_hash = std::format("{:016x}", image.page_hash),
@@ -472,17 +626,21 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
 
 pike::Error RenderReadError(const ReadError& error,
                             std::string_view display_path) {
-  const std::string path{display_path};
+  const std::string path = SanitizeUtf8(display_path);
   return std::visit(
       [&](const auto& err) -> pike::Error {
         using T = std::decay_t<decltype(err)>;
         if constexpr (std::same_as<T, InvalidArgument>) {
           return pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                                 "read: " + err.detail);
+                                 "read: " + SanitizeUtf8(err.detail));
         } else if constexpr (std::same_as<T, NotFound>) {
-          return pike::MakeError(
-              pike::ErrorCode::kNotFound,
-              "cannot open '" + path + "': No such file or directory");
+          std::string msg =
+              "cannot open '" + path + "': No such file or directory";
+          if (!err.detail.empty()) {
+            msg.push_back('\n');
+            msg += SanitizeUtf8(err.detail);
+          }
+          return pike::MakeError(pike::ErrorCode::kNotFound, std::move(msg));
         } else if constexpr (std::same_as<T, PermissionDenied>) {
           return pike::MakeError(
               pike::ErrorCode::kPermissionDenied,
@@ -490,25 +648,19 @@ pike::Error RenderReadError(const ReadError& error,
         } else if constexpr (std::same_as<T, PathPolicyViolation>) {
           return pike::MakeError(pike::ErrorCode::kPermissionDenied,
                                  "cannot open '" + path +
-                                     "': path policy violation (" + err.detail +
-                                     ")");
+                                     "': path policy violation (" +
+                                     SanitizeUtf8(err.detail) + ")");
         } else if constexpr (std::same_as<T, UnsupportedFileKind>) {
           return pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                  "cannot open '" + path +
                                      "': unsupported file kind (" +
                                      std::string{FileKindName(err.kind)} +
-                                     "), not a regular file");
+                                     "), not a regular file or directory");
         } else if constexpr (std::same_as<T, BinaryFile>) {
           return pike::MakeError(
               pike::ErrorCode::kToolExecutionFailed,
               "cannot read '" + path + "': binary file (" + err.detected_kind +
                   ", " + std::to_string(err.size_bytes) + " bytes)");
-        } else if constexpr (std::same_as<T, OffsetOutOfRange>) {
-          return pike::MakeError(
-              pike::ErrorCode::kInvalidArgument,
-              "read: line_offset " + std::to_string(err.requested_line) +
-                  " is out of range for '" + path +
-                  "' (total_lines=" + std::to_string(err.total_lines) + ")");
         } else if constexpr (std::same_as<T, CapabilityUnsupported>) {
           return pike::MakeError(
               pike::ErrorCode::kToolExecutionFailed,

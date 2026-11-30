@@ -926,7 +926,7 @@ TEST_CASE(
                    .id = "tc_trunc",
                    .name = "read",
                    .arguments =
-                       R"({"path":"long_line.txt","line_offset":1,"limit":1,"max_chars":20})"},
+                       R"({"path":"long_line.txt","offset":1,"limit":1})"},
                pike::ai::ToolCall{
                    .index = 1,
                    .id = "tc_u16",
@@ -964,17 +964,15 @@ TEST_CASE(
     CHECK(serialized.find("U16JSONLSECRET") == std::string::npos);
     CHECK(serialized.find("LOSSYJSONL") == std::string::npos);
     if (call_id == "tc_trunc") {
-      CHECK(det["page_stop"].get_string() == "line_truncated");
+      CHECK(det["page_stop"].get_string() == "line_limit_reached");
       CHECK(det["encoding"].get_string() == "utf-8");
-      CHECK(det["line_endings"].get_string() == "none");
+      CHECK(det["line_endings"].get_string() == "lf");
       CHECK(det["bom"].get_boolean() == false);
       CHECK(det["lossy"].get_boolean() == false);
       REQUIRE(det.contains("next_read"));
       CHECK(det["next_read"]["path"].get_string() == "long_line.txt");
-      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 1);
-      CHECK(det["next_read"]["column_offset"].as<std::uint64_t>() == 21U);
+      CHECK(det["next_read"]["offset"].as<std::int64_t>() == 2);
       CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 1U);
-      CHECK(det["next_read"]["max_chars"].as<std::uint64_t>() == 20U);
     } else if (call_id == "tc_u16") {
       CHECK(det["page_stop"].get_string() == "line_limit_reached");
       CHECK(det["encoding"].get_string() == "utf-16le");
@@ -983,7 +981,7 @@ TEST_CASE(
       CHECK(det["lossy"].get_boolean() == false);
       REQUIRE(det.contains("next_read"));
       CHECK(det["next_read"]["path"].get_string() == "win_u16.txt");
-      CHECK(det["next_read"]["line_offset"].as<std::int64_t>() == 3);
+      CHECK(det["next_read"]["offset"].as<std::int64_t>() == 3);
       CHECK(det["next_read"]["limit"].as<std::uint64_t>() == 2U);
     } else if (call_id == "tc_lossy") {
       CHECK(det["page_stop"].get_string() == "end_of_file");

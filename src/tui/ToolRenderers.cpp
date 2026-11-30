@@ -1003,35 +1003,19 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
 
 // ---- Per-tool renderers ----------------------------------------------------
 
-// Read-only display compatibility for historical JSONL transcripts persisted
-// before the `offset -> line_offset` rename (ADR-0009; not a tool input alias).
-std::optional<std::int64_t> ExtractReadLineOffsetWithHistoryFallback(
-    const JsonObject& args) {
-  if (const auto line_offset = GetIntArg(args, "line_offset");
-      line_offset.has_value()) {
-    return line_offset;
-  }
-  return GetIntArg(args, "offset");
-}
-
-std::string FormatReadRangeSuffix(
-    const std::optional<std::int64_t>& offset,
-    const std::optional<std::int64_t>& column_offset,
-    const std::optional<std::int64_t>& limit) {
-  const bool has_col = column_offset.has_value() && *column_offset > 1;
-  if (!offset.has_value() && !limit.has_value() && !has_col) {
+std::string FormatReadRangeSuffix(const std::optional<std::int64_t>& offset,
+                                  const std::optional<std::int64_t>& limit) {
+  const bool has_offset = offset.has_value() && *offset != 0;
+  const bool has_limit = limit.has_value() && *limit > 0;
+  if (!has_offset && !has_limit) {
     return {};
   }
-  if ((column_offset.has_value() && *column_offset < 1) ||
-      (limit.has_value() && *limit < 1)) {
+  if (limit.has_value() && *limit < 0) {
     return {};
   }
-  const std::int64_t start = offset.value_or(1);
-  if (start == 0) {
-    return {};
-  }
+  const std::int64_t start = has_offset ? *offset : 1;
   if (start < 0) {
-    if (!limit.has_value() || *limit == 1) {
+    if (!has_limit || *limit == 1) {
       return ":" + std::to_string(start);
     }
     const std::uint64_t mag =
@@ -1045,25 +1029,18 @@ std::string FormatReadRangeSuffix(
     return ":" + std::to_string(start) + ".." + std::to_string(end);
   }
   std::string out = ":" + std::to_string(start);
-  if (has_col) {
-    out += ":" + std::to_string(*column_offset);
-  }
-  if (!limit.has_value()) {
+  if (!has_limit) {
     return out;
   }
   if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
     return out;
   }
   const std::int64_t end = start + (*limit - 1);
-  if (has_col && end == start) {
-    return out;
-  }
   return out + "-" + std::to_string(end);
 }
 
 std::string FormatReadLineRange(const JsonObject& args) {
-  return FormatReadRangeSuffix(ExtractReadLineOffsetWithHistoryFallback(args),
-                               GetIntArg(args, "column_offset"),
+  return FormatReadRangeSuffix(GetIntArg(args, "offset"),
                                GetIntArg(args, "limit"));
 }
 

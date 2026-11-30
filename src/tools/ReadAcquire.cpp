@@ -1,5 +1,6 @@
 #include "ReadAcquire.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
@@ -8,19 +9,32 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace pike::tools::read_kernel {
 
 namespace {
 
 constexpr std::int64_t kNanosPerSecond = 1'000'000'000LL;
+
+struct DirCloser {
+  void operator()(DIR* dir) const noexcept {
+    if (dir != nullptr) {
+      (void)::closedir(dir);
+    }
+  }
+};
+using UniqueDir = std::unique_ptr<DIR, DirCloser>;
 
 FileKind ClassifyMode(mode_t mode) noexcept {
   if (S_ISREG(mode)) {
@@ -84,16 +98,13 @@ ReadError MapOpenErrno(const std::string& path, int saved_errno) {
   if (saved_errno == EACCES || saved_errno == EPERM) {
     return PermissionDenied{};
   }
-  if (saved_errno == EISDIR) {
-    return UnsupportedFileKind{.kind = FileKind::kDirectory};
-  }
   // On Linux, open(..., O_RDONLY | O_NONBLOCK) on a Unix domain socket fails
   // with ENXIO. Classify the special file kind cleanly without blocking.
   if (saved_errno == ENXIO || saved_errno == EOPNOTSUPP) {
     struct stat st{};
     if (::stat(path.c_str(), &st) == 0) {
       const FileKind kind = ClassifyMode(st.st_mode);
-      if (kind != FileKind::kRegular) {
+      if (kind != FileKind::kRegular && kind != FileKind::kDirectory) {
         return UnsupportedFileKind{.kind = kind};
       }
     }
@@ -101,26 +112,37 @@ ReadError MapOpenErrno(const std::string& path, int saved_errno) {
   return IoError{.err_no = saved_errno};
 }
 
-std::expected<OsByteSource, ReadError> FinalizeOpenedFd(
-    pike::UniqueFd fd, const std::string& path_for_canonical) {
+std::expected<AcquiredTarget, ReadError> FinalizeOpenedFd(
+    pike::UniqueFd fd, const std::string& path_for_canonical,
+    const PathPolicy& policy) {
   struct stat st{};
   if (::fstat(fd.Get(), &st) != 0) {
     return std::unexpected(IoError{.err_no = errno});
   }
   const FileKind kind = ClassifyMode(st.st_mode);
-  if (kind != FileKind::kRegular) {
-    return std::unexpected(UnsupportedFileKind{.kind = kind});
+  if (kind == FileKind::kRegular) {
+    const std::string canonical =
+        ResolveCanonicalPathFromFd(fd.Get(), path_for_canonical);
+    return AcquiredTarget{OsByteSource{
+        std::move(fd),
+        IdentityFromStat(st),
+        canonical,
+    }};
   }
-  const std::string canonical =
-      ResolveCanonicalPathFromFd(fd.Get(), path_for_canonical);
-  return OsByteSource{
-      std::move(fd),
-      IdentityFromStat(st),
-      canonical,
-  };
+  if (kind == FileKind::kDirectory) {
+    const std::string canonical =
+        ResolveCanonicalPathFromFd(fd.Get(), path_for_canonical);
+    return AcquiredTarget{OsDirectorySource{
+        std::move(fd),
+        IdentityFromStat(st),
+        canonical,
+        policy,
+    }};
+  }
+  return std::unexpected(UnsupportedFileKind{.kind = kind});
 }
 
-std::expected<OsByteSource, ReadError> OpenUnrestricted(
+std::expected<AcquiredTarget, ReadError> OpenUnrestricted(
     std::string_view resolved_path) {
   const std::string path_str{resolved_path};
   int raw_fd = -1;
@@ -135,7 +157,8 @@ std::expected<OsByteSource, ReadError> OpenUnrestricted(
     }
     return std::unexpected(MapOpenErrno(path_str, errno));
   }
-  return FinalizeOpenedFd(pike::UniqueFd{raw_fd}, path_str);
+  return FinalizeOpenedFd(pike::UniqueFd{raw_fd}, path_str,
+                          PathPolicy::Unrestricted());
 }
 
 std::string JoinFallbackPath(const std::string& base,
@@ -241,9 +264,6 @@ ReadError MapConfinedOpenErrno(int root_fd, const std::string& rel_path,
   if (saved_errno == EACCES || saved_errno == EPERM) {
     return PermissionDenied{};
   }
-  if (saved_errno == EISDIR) {
-    return UnsupportedFileKind{.kind = FileKind::kDirectory};
-  }
   if (saved_errno == ENXIO || saved_errno == EOPNOTSUPP) {
     // Classify special files such as Unix domain sockets without leaving the
     // RESOLVE_BENEATH confinement boundary or blocking.
@@ -258,7 +278,7 @@ ReadError MapConfinedOpenErrno(int root_fd, const std::string& rel_path,
     struct stat st{};
     if (::fstat(path_fd->Get(), &st) == 0) {
       const FileKind kind = ClassifyMode(st.st_mode);
-      if (kind != FileKind::kRegular) {
+      if (kind != FileKind::kRegular && kind != FileKind::kDirectory) {
         return UnsupportedFileKind{.kind = kind};
       }
     }
@@ -353,8 +373,12 @@ std::optional<std::string> RewriteFirstInRootSymlink(
   return std::nullopt;
 }
 
-std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
-    std::string_view resolved_path, std::string_view root_dir) {
+// Classifies a symlink strictly inside `root_fd` via openat2(RESOLVE_BENEATH).
+// Any target escaping the confined root returns `FileKind::kUnknown` without
+// probing outside `root_fd` or revealing external target type.
+std::expected<AcquiredTarget, ReadError> OpenConfinedToRoot(
+    std::string_view resolved_path, const PathPolicy& policy) {
+  const std::string_view root_dir = policy.root_dir;
   auto root_fd = OpenRootDirectory(root_dir);
   if (!root_fd.has_value()) {
     return std::unexpected(std::move(root_fd.error()));
@@ -386,7 +410,8 @@ std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
     auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
     if (opened.has_value()) {
       return FinalizeOpenedFd(std::move(*opened),
-                              JoinFallbackPath(canonical_root, rel_path));
+                              JoinFallbackPath(canonical_root, rel_path),
+                              policy);
     }
     if (opened.error() != EXDEV) {
       return std::unexpected(
@@ -409,6 +434,29 @@ std::expected<OsByteSource, ReadError> OpenConfinedToRoot(
     rel_path = std::move(*rewritten);
   }
   return std::unexpected(IoError{.err_no = ELOOP});
+}
+
+bool DirEntryLess(const DirectoryEntry& lhs,
+                  const DirectoryEntry& rhs) noexcept {
+  const bool lhs_dir = (lhs.kind == FileKind::kDirectory);
+  const bool rhs_dir = (rhs.kind == FileKind::kDirectory);
+  if (lhs_dir != rhs_dir) {
+    return lhs_dir;  // Directories sort before files.
+  }
+  const std::size_t n = std::min(lhs.name.size(), rhs.name.size());
+  for (std::size_t i = 0U; i < n; ++i) {
+    const unsigned char lc = static_cast<unsigned char>(
+        std::tolower(static_cast<unsigned char>(lhs.name[i])));
+    const unsigned char rc = static_cast<unsigned char>(
+        std::tolower(static_cast<unsigned char>(rhs.name[i])));
+    if (lc != rc) {
+      return lc < rc;
+    }
+  }
+  if (lhs.name.size() != rhs.name.size()) {
+    return lhs.name.size() < rhs.name.size();
+  }
+  return lhs.name < rhs.name;
 }
 
 }  // namespace
@@ -454,7 +502,123 @@ std::expected<std::size_t, ReadError> OsByteSource::ReadAt(
   }
 }
 
-std::expected<OsByteSource, ReadError> AcquireFile(
+OsDirectorySource::OsDirectorySource(pike::UniqueFd fd,
+                                     FileIdentity initial_identity,
+                                     std::string canonical_path,
+                                     PathPolicy policy) noexcept
+    : fd_(std::move(fd)),
+      initial_identity_(initial_identity),
+      canonical_path_(std::move(canonical_path)),
+      policy_(std::move(policy)) {}
+
+std::expected<std::vector<DirectoryEntry>, ReadError>
+OsDirectorySource::ListEntries(const StopCheck& stop, std::size_t max_entries,
+                               bool sort_entries) const {
+  if (!fd_) {
+    return std::unexpected(IoError{.err_no = EBADF});
+  }
+  if (IsStopped(stop)) {
+    return std::unexpected(Cancelled{});
+  }
+
+  // Duplicate the directory descriptor so fdopendir owns its own fd while
+  // OsDirectorySource remains reusable and const-safe.
+  const int raw_dup = ::fcntl(fd_.Get(), F_DUPFD_CLOEXEC, 0);
+  if (raw_dup < 0) {
+    return std::unexpected(IoError{.err_no = errno});
+  }
+  pike::UniqueFd dup_fd{raw_dup};
+  if (::lseek(dup_fd.Get(), 0, SEEK_SET) < 0 && errno != ESPIPE) {
+    return std::unexpected(IoError{.err_no = errno});
+  }
+  UniqueDir dir{::fdopendir(dup_fd.Get())};
+  if (!dir) {
+    return std::unexpected(IoError{.err_no = errno});
+  }
+  (void)dup_fd.Release();
+
+  // Under ConfinedToRoot, never follow symlinks during directory listing so no
+  // external target metadata can leak and no extra syscalls are issued.
+  auto classify_symlink = [&](const char* entry_name) -> FileKind {
+    if (policy_.kind == PathPolicyKind::kConfinedToRoot) {
+      return FileKind::kUnknown;
+    }
+    struct stat st{};
+    return ::fstatat(fd_.Get(), entry_name, &st, 0) == 0
+               ? ClassifyMode(st.st_mode)
+               : FileKind::kUnknown;
+  };
+
+  std::vector<DirectoryEntry> entries;
+  std::size_t seen = 0U;
+  for (;;) {
+    if ((seen & 255U) == 0U && IsStopped(stop)) {
+      return std::unexpected(Cancelled{});
+    }
+    if (max_entries > 0U && entries.size() >= max_entries) {
+      break;
+    }
+    errno = 0;
+    const struct dirent* ent = ::readdir(dir.get());
+    if (ent == nullptr) {
+      if (errno != 0) {
+        return std::unexpected(IoError{.err_no = errno});
+      }
+      break;
+    }
+    ++seen;
+    const std::string_view name{ent->d_name};
+    if (name == "." || name == "..") {
+      continue;
+    }
+
+    FileKind kind = FileKind::kUnknown;
+    switch (ent->d_type) {
+      case DT_REG:
+        kind = FileKind::kRegular;
+        break;
+      case DT_DIR:
+        kind = FileKind::kDirectory;
+        break;
+      case DT_FIFO:
+        kind = FileKind::kFifo;
+        break;
+      case DT_SOCK:
+        kind = FileKind::kSocket;
+        break;
+      case DT_CHR:
+        kind = FileKind::kCharDevice;
+        break;
+      case DT_BLK:
+        kind = FileKind::kBlockDevice;
+        break;
+      case DT_LNK:
+        kind = classify_symlink(ent->d_name);
+        break;
+      default: {
+        // Never follow symlinks directly with fstatat; classify links under the
+        // active PathPolicy instead.
+        struct stat st{};
+        if (::fstatat(fd_.Get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+          if (S_ISLNK(st.st_mode)) {
+            kind = classify_symlink(ent->d_name);
+          } else {
+            kind = ClassifyMode(st.st_mode);
+          }
+        }
+        break;
+      }
+    }
+    entries.push_back(DirectoryEntry{.name = std::string{name}, .kind = kind});
+  }
+
+  if (sort_entries) {
+    std::sort(entries.begin(), entries.end(), DirEntryLess);
+  }
+  return entries;
+}
+
+std::expected<AcquiredTarget, ReadError> AcquireTarget(
     std::string_view resolved_path, const PathPolicy& policy) {
   if (resolved_path.empty()) {
     return std::unexpected(
@@ -468,7 +632,7 @@ std::expected<OsByteSource, ReadError> AcquireFile(
     case PathPolicyKind::kUnrestricted:
       return OpenUnrestricted(resolved_path);
     case PathPolicyKind::kConfinedToRoot:
-      return OpenConfinedToRoot(resolved_path, policy.root_dir);
+      return OpenConfinedToRoot(resolved_path, policy);
   }
   return std::unexpected(InvalidArgument{.detail = "unknown path policy kind"});
 }
