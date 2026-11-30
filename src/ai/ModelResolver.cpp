@@ -1,7 +1,8 @@
 #include "pike/ai/ModelResolver.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <format>
 #include <optional>
@@ -15,24 +16,8 @@
 namespace pike::ai {
 namespace {
 
-std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
-
-std::string_view TrimAscii(std::string_view s) {
-  const std::size_t begin = s.find_first_not_of(" \t\r\n");
-  if (begin == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t end = s.find_last_not_of(" \t\r\n");
-  return s.substr(begin, end - begin + 1);
-}
+using pike::ToLowerAscii;
+using pike::TrimAscii;
 
 // Strict pi thinking-level vocabulary for `:<thinking>` suffixes (only
 // canonical spellings so ids like `:min` or `:none` stay literal unless

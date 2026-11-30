@@ -2,6 +2,7 @@
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -35,15 +36,7 @@ OutputLayout ComputeOutputLayout(int requested_pad, int width) {
 }
 
 std::string_view TrimAscii(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
-                           text.front() == '\r' || text.front() == '\n')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
-                           text.back() == '\r' || text.back() == '\n')) {
-    text.remove_suffix(1);
-  }
-  return text;
+  return pike::TrimAscii(text);
 }
 
 std::vector<std::string> SplitLines(std::string_view text) {

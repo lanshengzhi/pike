@@ -3,6 +3,7 @@
 #include "GeneratedId.hpp"
 #include "JsonlSessionCodec.hpp"
 #include "SessionSearch.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <fcntl.h>
@@ -33,22 +34,7 @@ namespace {
 namespace fs = std::filesystem;
 
 Status WriteAllFd(int fd, std::string_view data, std::string_view path) {
-  std::size_t written = 0;
-  while (written < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
-    if (n > 0) {
-      written += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    return Fail(ErrorCode::kIoError, "Failed to write session file '" +
-                                         std::string{path} +
-                                         "': " + std::strerror(errno))
-        .WithSysOrHttpCode(errno);
-  }
-  return Ok();
+  return pike::WriteAllFd(fd, data, "session file '" + std::string{path} + "'");
 }
 
 Status EnsureParentDirectories(const std::string& file_path) {

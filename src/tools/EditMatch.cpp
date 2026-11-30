@@ -1,6 +1,8 @@
 #include "EditMatch.hpp"
 
 #include "pike/support/Result.hpp"
+#include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -12,7 +14,9 @@
 namespace pike::tools::detail {
 namespace {
 
-inline constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+using pike::kUtf8Bom;
+using pike::utf8::AppendCodepoint;
+using pike::utf8::DecodeNext;
 
 // Replacement of `length` bytes at `index` with `new_text`, addressing the
 // LF-normalized view of the file.
@@ -65,83 +69,13 @@ struct TextMatch {
   return cp;
 }
 
-// Decodes one UTF-8 code point. Returns false for malformed input, leaving
-// `index` untouched so callers can pass the raw byte through unchanged.
 [[nodiscard]] bool DecodeUtf8(std::string_view text, std::size_t& index,
                               char32_t& code_point) noexcept {
-  const auto byte_at = [&text](std::size_t at) {
-    return static_cast<unsigned char>(text[at]);
-  };
-  const unsigned char lead = byte_at(index);
-  if (lead < 0x80U) {
-    code_point = lead;
-    ++index;
-    return true;
-  }
-  const auto continuation = [&](std::size_t at, char32_t& out) {
-    if (at >= text.size()) {
-      return false;
-    }
-    const unsigned char value = byte_at(at);
-    if ((value & 0xC0U) != 0x80U) {
-      return false;
-    }
-    out = value & 0x3FU;
-    return true;
-  };
-  char32_t trailing = 0;
-  if ((lead & 0xE0U) == 0xC0U) {
-    if (!continuation(index + 1, trailing)) {
-      return false;
-    }
-    code_point = ((lead & 0x1FU) << 6) | trailing;
-    index += 2;
-    return true;
-  }
-  if ((lead & 0xF0U) == 0xE0U) {
-    char32_t third = 0;
-    if (!continuation(index + 1, trailing) || !continuation(index + 2, third)) {
-      return false;
-    }
-    code_point = ((lead & 0x0FU) << 12) | (trailing << 6) | third;
-    index += 3;
-    return true;
-  }
-  if ((lead & 0xF8U) == 0xF0U) {
-    char32_t third = 0;
-    char32_t fourth = 0;
-    if (!continuation(index + 1, trailing) || !continuation(index + 2, third) ||
-        !continuation(index + 3, fourth)) {
-      return false;
-    }
-    code_point =
-        ((lead & 0x07U) << 18) | (trailing << 12) | (third << 6) | fourth;
-    index += 4;
-    return true;
-  }
-  return false;
+  return DecodeNext(text, index, code_point);
 }
 
 void AppendUtf8(std::string& out, char32_t code_point) {
-  if (code_point <= 0x7F) {
-    out.push_back(static_cast<char>(code_point));
-    return;
-  }
-  if (code_point <= 0x7FF) {
-    out.push_back(static_cast<char>(0xC0U | (code_point >> 6)));
-    out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-    return;
-  }
-  if (code_point <= 0xFFFF) {
-    out.push_back(static_cast<char>(0xE0U | (code_point >> 12)));
-    out.push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-    out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-    return;
-  }
-  out.push_back(static_cast<char>(0xF0U | (code_point >> 18)));
-  out.push_back(static_cast<char>(0x80U | ((code_point >> 12) & 0x3FU)));
-  out.push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-  out.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+  AppendCodepoint(out, code_point);
 }
 
 // Drops trailing whole-code-point whitespace from an encoded line.

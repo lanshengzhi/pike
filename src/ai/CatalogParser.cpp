@@ -2,6 +2,7 @@
 
 #include "AdapterCommon.hpp"
 #include "pike/ai/ModelCatalog.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -288,23 +289,10 @@ std::optional<ModelPricing> ExtractRemotePricing(
 
 }  // namespace
 
-std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
+std::string ToLowerAscii(std::string_view s) { return pike::ToLowerAscii(s); }
 
 std::string_view TrimAscii(std::string_view s) noexcept {
-  const std::size_t first = s.find_first_not_of(" \t\r\n");
-  if (first == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t last = s.find_last_not_of(" \t\r\n");
-  return s.substr(first, last - first + 1);
+  return pike::TrimAscii(s);
 }
 
 std::string ResolveModelsEndpointUrl(const ProviderRouteConfig& route) {

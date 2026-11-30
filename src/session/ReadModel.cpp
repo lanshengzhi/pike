@@ -1,5 +1,7 @@
 #include "pike/session/ReadModel.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -380,14 +382,7 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
 
 namespace {
 
-std::string_view TrimAscii(std::string_view s) noexcept {
-  const std::size_t begin = s.find_first_not_of(" \t\r\n\v\f");
-  if (begin == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t end = s.find_last_not_of(" \t\r\n\v\f");
-  return s.substr(begin, end - begin + 1);
-}
+using pike::TrimAscii;
 
 std::int64_t CalculateContextTokens(const pike::ai::TokenUsage& u) noexcept {
   return u.total_tokens > 0

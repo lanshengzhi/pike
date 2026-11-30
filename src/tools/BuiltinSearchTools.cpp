@@ -1,6 +1,7 @@
 #include "BuiltinSearchTools.hpp"
 
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -49,27 +50,6 @@ std::vector<std::string_view> SplitLinesForCounting(std::string_view content) {
     }
   }
   return lines;
-}
-
-bool IsBlankLine(std::string_view line) {
-  for (const char c : line) {
-    if (std::isspace(static_cast<unsigned char>(c)) == 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::string TruncateUtf8FromEnd(std::string_view str, std::size_t max_bytes) {
-  if (str.size() <= max_bytes) {
-    return std::string{str};
-  }
-  std::size_t start = str.size() - max_bytes;
-  while (start < str.size() &&
-         (static_cast<unsigned char>(str[start]) & 0xC0U) == 0x80U) {
-    ++start;
-  }
-  return std::string{str.substr(start)};
 }
 
 std::string ParentPath(std::string_view absolute) {
@@ -815,91 +795,11 @@ TruncationResult TruncateHead(std::string_view content, std::size_t max_lines,
   };
 }
 
-TruncationResult TruncateTail(std::string_view content, std::size_t max_lines,
-                              std::size_t max_bytes) {
-  const std::size_t total_bytes = content.size();
-  const std::vector<std::string_view> lines = SplitLinesForCounting(content);
-  const std::size_t total_lines = lines.size();
-
-  if (total_lines <= max_lines && total_bytes <= max_bytes) {
-    return TruncationResult{
-        .content = std::string{content},
-        .truncated = false,
-        .truncated_by = TruncatedBy::kNone,
-        .total_lines = total_lines,
-        .total_bytes = total_bytes,
-        .output_lines = total_lines,
-        .output_bytes = total_bytes,
-        .last_line_partial = false,
-        .first_line_exceeds_limit = false,
-        .max_lines = max_lines,
-        .max_bytes = max_bytes,
-    };
-  }
-
-  std::vector<std::string> collected;
-  std::size_t out_bytes = 0;
-  TruncatedBy by = TruncatedBy::kLines;
-  bool last_line_partial = false;
-
-  for (std::size_t rev = lines.size(); rev > 0 && collected.size() < max_lines;
-       --rev) {
-    const std::string_view line = lines[rev - 1];
-    const std::size_t nl_cost = collected.empty() ? 0 : 1;
-    const std::size_t line_bytes = line.size() + nl_cost;
-    if (out_bytes + line_bytes > max_bytes) {
-      by = TruncatedBy::kBytes;
-      const bool all_blank =
-          std::all_of(collected.begin(), collected.end(),
-                      [](const std::string& l) { return IsBlankLine(l); });
-      if (collected.empty() || (!IsBlankLine(line) && all_blank &&
-                                out_bytes + nl_cost < max_bytes)) {
-        const std::size_t remaining = max_bytes - out_bytes - nl_cost;
-        std::string partial = TruncateUtf8FromEnd(line, remaining);
-        out_bytes += partial.size() + nl_cost;
-        collected.push_back(std::move(partial));
-        last_line_partial = true;
-      }
-      break;
-    }
-    collected.emplace_back(line);
-    out_bytes += line_bytes;
-  }
-
-  if (collected.size() >= max_lines && out_bytes <= max_bytes) {
-    by = TruncatedBy::kLines;
-  }
-  std::reverse(collected.begin(), collected.end());
-  std::string out;
-  for (std::size_t i = 0; i < collected.size(); ++i) {
-    if (i > 0) out.push_back('\n');
-    out += collected[i];
-  }
-  return TruncationResult{
-      .content = std::move(out),
-      .truncated = true,
-      .truncated_by = by,
-      .total_lines = total_lines,
-      .total_bytes = total_bytes,
-      .output_lines = collected.size(),
-      .output_bytes = out_bytes,
-      .last_line_partial = last_line_partial,
-      .first_line_exceeds_limit = false,
-      .max_lines = max_lines,
-      .max_bytes = max_bytes,
-  };
-}
-
 LineTruncation TruncateLine(std::string_view line, std::size_t max_chars) {
   if (line.size() <= max_chars) {
     return LineTruncation{.text = std::string{line}, .was_truncated = false};
   }
-  // Cut cleanly at a UTF-8 codepoint boundary.
-  std::size_t cut = max_chars;
-  while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U) {
-    --cut;
-  }
-  std::string out{line.substr(0, cut)};
+  std::string out{line.substr(0, pike::utf8::SafeCutHead(line, max_chars))};
   out += "... [truncated]";
   return LineTruncation{.text = std::move(out), .was_truncated = true};
 }

@@ -5,6 +5,7 @@
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/CancelSlot.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -64,51 +65,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
         const SessionOpenSpec& spec);
   };
 
-  struct CancellableTask {
-    bool active{false};
-    std::uint64_t generation{0};
-    pike::CancelSource cancel{};
-    pike::AsyncOp op{};
-
-    [[nodiscard]] std::uint64_t Begin() {
-      Cancel();
-      ++generation;
-      active = true;
-      cancel = pike::CancelSource{};
-      op = {};
-      return generation;
-    }
-
-    void AttachOp(std::uint64_t gen, pike::AsyncOp pending) noexcept {
-      if (active && generation == gen) {
-        op = std::move(pending);
-      }
-    }
-
-    void Clear(std::uint64_t gen) noexcept {
-      if (generation == gen) {
-        active = false;
-        op = {};
-      }
-    }
-
-    void Cancel() {
-      if (!active) {
-        return;
-      }
-      // Detach all member state onto the stack BEFORE signalling cancellation:
-      // synchronous cancellation callbacks (e.g. ReadModel observers) may
-      // destroy SessionCoordinator or start a new task re-entrantly.
-      active = false;
-      ++generation;
-      auto local_cancel = std::move(cancel);
-      auto local_op = std::move(op);
-      cancel = pike::CancelSource{};
-      op = {};
-      local_cancel.Cancel();
-      local_op.Cancel();
-    }
-  };
+  using CancellableTask = pike::CancelSlot;
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,

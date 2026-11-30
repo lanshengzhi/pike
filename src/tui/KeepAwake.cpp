@@ -1,6 +1,7 @@
 #include "KeepAwake.hpp"
 
-#include <cctype>
+#include "pike/support/StringUtils.hpp"
+
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -12,15 +13,7 @@
 namespace pike::tui {
 namespace {
 
-std::string ToLowerAscii(std::string_view value) {
-  std::string out;
-  out.reserve(value.size());
-  for (const char ch : value) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
 
 std::optional<std::string> ReadEnv(const EnvLookup& lookup,
                                    std::string_view key) {

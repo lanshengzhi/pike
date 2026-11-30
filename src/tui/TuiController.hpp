@@ -22,6 +22,7 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/CancelSlot.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -460,9 +461,7 @@ class TuiController final : public OverlayHost {
 
   // ---- Async `/provider` HTTP probe & hot-reload state ------------------
   std::optional<pike::HttpClient> provider_http_{};
-  pike::AsyncOp active_provider_probe_op_{};
-  pike::AsyncOp active_provider_reload_op_{};
-  std::uint64_t provider_op_generation_{0};
+  pike::CancelSlot active_provider_op_{};
   std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
   std::unordered_map<std::string, std::string> provider_probe_notes_{};
 };

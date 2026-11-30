@@ -163,12 +163,7 @@ std::string ConsumeYamlBlockScalar(const std::vector<std::string_view>& lines,
 }  // namespace
 
 std::string StripUtf8Bom(std::string_view input) {
-  if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
-      static_cast<unsigned char>(input[1]) == 0xBB &&
-      static_cast<unsigned char>(input[2]) == 0xBF) {
-    return std::string{input.substr(3)};
-  }
-  return std::string{input};
+  return std::string{pike::StripUtf8BomView(input)};
 }
 
 std::string NormalizeNewlines(std::string_view input) {

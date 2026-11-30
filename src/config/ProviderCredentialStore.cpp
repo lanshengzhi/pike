@@ -4,24 +4,16 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/FileLock.hpp"
-#include "pike/support/UniqueFd.hpp"
+#include "pike/support/FileUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
-#include <array>
-#include <cerrno>
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <fcntl.h>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 
 namespace pike::config {
@@ -40,114 +32,12 @@ struct StoreWire {
 
 namespace {
 
-std::string DirectoryOf(const std::string& path) {
-  const std::size_t slash = path.find_last_of('/');
-  if (slash == std::string::npos) {
-    return ".";
-  }
-  if (slash == 0) {
-    return "/";
-  }
-  return path.substr(0, slash);
-}
-
-std::string FormatOctalMode(mode_t mode) {
-  std::array<char, 16> buf{};
-  std::snprintf(buf.data(), buf.size(), "%04o",
-                static_cast<unsigned>(mode & 0777));
-  return std::string{buf.data()};
-}
+constexpr std::string_view kStoreLabel = "provider credential store";
 
 std::int64_t NowUnixSeconds() noexcept {
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
-}
-
-pike::Status MakeDirectories0700(const std::string& path) {
-  if (path.empty() || path == ".") {
-    return pike::Ok();
-  }
-  std::string prefix;
-  std::size_t start = 0;
-  if (path.front() == '/') {
-    prefix = "/";
-    start = 1;
-  }
-  while (start <= path.size()) {
-    const std::size_t slash = path.find('/', start);
-    const std::string component = path.substr(
-        start, slash == std::string::npos ? std::string::npos : slash - start);
-    if (!component.empty()) {
-      if (!prefix.empty() && prefix.back() != '/') {
-        prefix.push_back('/');
-      }
-      prefix += component;
-      if (::mkdir(prefix.c_str(), 0700) == 0) {
-        if (::chmod(prefix.c_str(), 0700) != 0) {
-          return pike::Fail(pike::ErrorCode::kIoError,
-                            "cannot set mode 0700 on credential directory '" +
-                                prefix + "': " + std::strerror(errno));
-        }
-      } else if (errno != EEXIST) {
-        return pike::Fail(pike::ErrorCode::kIoError,
-                          "cannot create credential directory '" + prefix +
-                              "': " + std::strerror(errno));
-      }
-      struct stat info{};
-      if (::stat(prefix.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
-        return pike::Fail(
-            pike::ErrorCode::kIoError,
-            "credential path component '" + prefix + "' is not a directory");
-      }
-    }
-    if (slash == std::string::npos) {
-      break;
-    }
-    start = slash + 1;
-  }
-  return pike::Ok();
-}
-
-pike::Status WriteAll(int fd, std::string_view bytes) {
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
-    if (n > 0) {
-      offset += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot write provider credential store: " +
-                          std::string{std::strerror(errno)});
-  }
-  return pike::Ok();
-}
-
-pike::Status CheckStatSecurity(const std::string& path, const struct stat& st) {
-  if (S_ISLNK(st.st_mode)) {
-    return pike::Fail(pike::ErrorCode::kPermissionDenied,
-                      "refusing to load provider credential store '" + path +
-                          "' because it is a symlink; replace it with a "
-                          "regular file and run: chmod 600 " +
-                          path);
-  }
-  if (!S_ISREG(st.st_mode)) {
-    return pike::Fail(pike::ErrorCode::kPermissionDenied,
-                      "refusing to load provider credential store '" + path +
-                          "' because it is not a regular file");
-  }
-  if ((st.st_mode & 077) != 0) {
-    return pike::Fail(
-        pike::ErrorCode::kPermissionDenied,
-        "refusing to load provider credential store '" + path +
-            "' with unsafe permissions " + FormatOctalMode(st.st_mode) +
-            " (group/world access prohibited). Run: chmod 600 " + path);
-  }
-  return pike::Ok();
 }
 
 pike::Result<pike::AdvisoryFileLock> AcquireCredentialLock(
@@ -161,64 +51,15 @@ pike::Result<pike::AdvisoryFileLock> AcquireCredentialLock(
 
 pike::Result<std::map<std::string, ProviderCredential>> ReadStoreUnlocked(
     const std::string& path) {
-  struct stat lst{};
-  if (::lstat(path.c_str(), &lst) != 0) {
-    if (errno == ENOENT) {
+  auto content = pike::ReadSecureRegularFile(path, kStoreLabel);
+  if (!content.has_value()) {
+    if (content.error().code == pike::ErrorCode::kNotFound) {
       return std::map<std::string, ProviderCredential>{};
     }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat provider credential store '" + path +
-                          "': " + std::strerror(errno));
+    return std::unexpected(std::move(content).error());
   }
-  PIKE_TRY(CheckStatSecurity(path, lst));
 
-  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (raw_fd < 0) {
-    if (errno == ENOENT) {
-      return std::map<std::string, ProviderCredential>{};
-    }
-    if (errno == ELOOP) {
-      return pike::Fail(pike::ErrorCode::kPermissionDenied,
-                        "refusing to load provider credential store '" + path +
-                            "' because it is a symlink; replace it with a "
-                            "regular file and run: chmod 600 " +
-                            path);
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot open provider credential store '" + path +
-                          "': " + std::strerror(errno));
-  }
-  pike::UniqueFd fd{raw_fd};
-
-  struct stat fst{};
-  if (::fstat(fd.Get(), &fst) != 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot fstat provider credential store '" + path +
-                          "': " + std::strerror(errno));
-  }
-  PIKE_TRY(CheckStatSecurity(path, fst));
-
-  std::string content;
-  std::array<char, 4096> buffer{};
-  while (true) {
-    const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
-    if (n > 0) {
-      content.append(buffer.data(), static_cast<std::size_t>(n));
-      continue;
-    }
-    if (n == 0) {
-      break;
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot read provider credential store '" + path +
-                          "': " + std::strerror(errno));
-  }
-  (void)fd.Close();
-
-  const std::string stripped = StripUtf8Bom(content);
+  const std::string stripped = StripUtf8Bom(*content);
   if (detail::TrimAscii(stripped).empty()) {
     return std::map<std::string, ProviderCredential>{};
   }
@@ -248,74 +89,11 @@ pike::Status WriteStoreAtomicUnlocked(
                           glz::format_error(ec, json));
   }
   json.push_back('\n');
-
-  static std::uint64_t next_tmp_seq = 0;
-  std::string temp_path;
-  int raw_fd = -1;
-  int last_err = 0;
-  for (int attempt = 0; attempt < 32; ++attempt) {
-    temp_path = path + ".tmp." + std::to_string(::getpid()) + "." +
-                std::to_string(++next_tmp_seq);
-    raw_fd = ::open(temp_path.c_str(),
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (raw_fd >= 0) {
-      break;
-    }
-    last_err = errno;
-    if (last_err != EEXIST) {
-      break;
-    }
-  }
-  if (raw_fd < 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot create temp file for provider credential store "
-                      "'" +
-                          path + "': " + std::strerror(last_err));
-  }
-
-  pike::UniqueFd fd{raw_fd};
-  if (::fchmod(fd.Get(), 0600) != 0) {
-    const int saved = errno;
-    (void)fd.Close();
-    (void)::unlink(temp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot set mode 0600 on provider credential store: " +
-                          std::string{std::strerror(saved)});
-  }
-
-  if (const pike::Status written = WriteAll(fd.Get(), json);
-      !written.has_value()) {
-    (void)fd.Close();
-    (void)::unlink(temp_path.c_str());
-    return written;
-  }
-
-  if (::fsync(fd.Get()) != 0) {
-    const int saved = errno;
-    (void)fd.Close();
-    (void)::unlink(temp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot flush provider credential store: " +
-                          std::string{std::strerror(saved)});
-  }
-
-  if (fd.Close() != 0) {
-    const int saved = errno;
-    (void)::unlink(temp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot close provider credential store temp file: " +
-                          std::string{std::strerror(saved)});
-  }
-
-  if (::rename(temp_path.c_str(), path.c_str()) != 0) {
-    const int saved = errno;
-    (void)::unlink(temp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot publish provider credential store '" + path +
-                          "': " + std::strerror(saved));
-  }
-
-  return pike::Ok();
+  return pike::WriteFileAtomically(path, json,
+                                   {.mode = 0600,
+                                    .enforce_mode = true,
+                                    .fsync = true,
+                                    .label = kStoreLabel});
 }
 
 }  // namespace
@@ -333,16 +111,14 @@ ProviderCredentialStore::LoadAll() const {
   // Fast path & fail-closed pre-check before touching the lock file: avoid
   // creating directories or `.lock` files when the store does not exist yet or
   // fails security validation.
-  struct stat lst{};
-  if (::lstat(credentials_path_.c_str(), &lst) != 0) {
-    if (errno == ENOENT) {
+  if (const pike::Status check =
+          pike::VerifySecureRegularFile(credentials_path_, kStoreLabel);
+      !check.has_value()) {
+    if (check.error().code == pike::ErrorCode::kNotFound) {
       return std::map<std::string, ProviderCredential>{};
     }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat provider credential store '" +
-                          credentials_path_ + "': " + std::strerror(errno));
+    return std::unexpected(check.error());
   }
-  PIKE_TRY(CheckStatSecurity(credentials_path_, lst));
 
   auto lock = AcquireCredentialLock(credentials_path_, /*exclusive=*/false);
   if (!lock.has_value()) {
@@ -392,7 +168,9 @@ pike::Status ProviderCredentialStore::Set(std::string_view provider_name,
                       "cannot write provider credential: api_key is empty");
   }
 
-  PIKE_TRY(MakeDirectories0700(DirectoryOf(credentials_path_)));
+  PIKE_TRY(pike::MakeDirectories(pike::DirectoryOfPath(credentials_path_), 0700,
+                                 /*enforce_mode=*/true,
+                                 "credential directory"));
   PIKE_ASSIGN_OR_RETURN(
       const auto lock,
       AcquireCredentialLock(credentials_path_, /*exclusive=*/true));
@@ -416,16 +194,14 @@ pike::Result<bool> ProviderCredentialStore::Remove(
     return false;
   }
 
-  struct stat lst{};
-  if (::lstat(credentials_path_.c_str(), &lst) != 0) {
-    if (errno == ENOENT) {
+  if (const pike::Status check =
+          pike::VerifySecureRegularFile(credentials_path_, kStoreLabel);
+      !check.has_value()) {
+    if (check.error().code == pike::ErrorCode::kNotFound) {
       return false;
     }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat provider credential store '" +
-                          credentials_path_ + "': " + std::strerror(errno));
+    return std::unexpected(check.error());
   }
-  PIKE_TRY(CheckStatSecurity(credentials_path_, lst));
 
   PIKE_ASSIGN_OR_RETURN(
       const auto lock,

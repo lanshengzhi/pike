@@ -1,0 +1,289 @@
+#include "pike/support/FileUtils.hpp"
+
+#include "pike/support/UniqueFd.hpp"
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace pike {
+namespace {
+
+std::string FormatOctalMode(mode_t mode) {
+  std::array<char, 16> buf{};
+  std::snprintf(buf.data(), buf.size(), "%04o",
+                static_cast<unsigned>(mode & 0777));
+  return std::string{buf.data()};
+}
+
+Status CheckStatSecurity(const std::string& path, const struct stat& st,
+                         std::string_view label) {
+  if (S_ISLNK(st.st_mode)) {
+    return Fail(ErrorCode::kPermissionDenied,
+                "refusing to load " + std::string{label} + " '" + path +
+                    "' because it is a symlink; replace it with a regular file "
+                    "and run: chmod 600 " +
+                    path);
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return Fail(ErrorCode::kPermissionDenied,
+                "refusing to load " + std::string{label} + " '" + path +
+                    "' because it is not a regular file");
+  }
+  if ((st.st_mode & 077) != 0) {
+    return Fail(ErrorCode::kPermissionDenied,
+                "refusing to load " + std::string{label} + " '" + path +
+                    "' with unsafe permissions " + FormatOctalMode(st.st_mode) +
+                    " (group/world access prohibited). Run: chmod 600 " + path);
+  }
+  return Ok();
+}
+
+}  // namespace
+
+std::string DirectoryOfPath(std::string_view path) {
+  const std::size_t slash = path.find_last_of('/');
+  if (slash == std::string_view::npos) {
+    return ".";
+  }
+  if (slash == 0U) {
+    return "/";
+  }
+  return std::string{path.substr(0U, slash)};
+}
+
+Status WriteAllFd(int fd, std::string_view bytes, std::string_view label) {
+  std::size_t offset = 0U;
+  while (offset < bytes.size()) {
+    const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+    if (n > 0) {
+      offset += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    const int saved = errno;
+    return Fail(ErrorCode::kIoError, "cannot write " + std::string{label} +
+                                         ": " +
+                                         std::string{std::strerror(saved)})
+        .WithSysOrHttpCode(saved);
+  }
+  return Ok();
+}
+
+Status MakeDirectories(const std::string& path, mode_t mode, bool enforce_mode,
+                       std::string_view label) {
+  if (path.empty() || path == ".") {
+    return Ok();
+  }
+  std::string prefix;
+  std::size_t start = 0U;
+  if (path.front() == '/') {
+    prefix = "/";
+    start = 1U;
+  }
+  while (start <= path.size()) {
+    const std::size_t slash = path.find('/', start);
+    const std::string component = path.substr(
+        start, slash == std::string::npos ? std::string::npos : slash - start);
+    if (!component.empty()) {
+      if (!prefix.empty() && prefix.back() != '/') {
+        prefix.push_back('/');
+      }
+      prefix += component;
+      if (::mkdir(prefix.c_str(), mode) == 0) {
+        if (enforce_mode && ::chmod(prefix.c_str(), mode) != 0) {
+          const int saved = errno;
+          return Fail(ErrorCode::kIoError,
+                      "cannot set mode " + FormatOctalMode(mode) + " on " +
+                          std::string{label} + " '" + prefix +
+                          "': " + std::strerror(saved))
+              .WithSysOrHttpCode(saved);
+        }
+      } else if (errno != EEXIST) {
+        const int saved = errno;
+        return Fail(ErrorCode::kIoError, "cannot create " + std::string{label} +
+                                             " '" + prefix +
+                                             "': " + std::strerror(saved))
+            .WithSysOrHttpCode(saved);
+      }
+      struct stat info{};
+      if (::stat(prefix.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+        return Fail(ErrorCode::kIoError, std::string{label} + " component '" +
+                                             prefix + "' is not a directory");
+      }
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    start = slash + 1U;
+  }
+  return Ok();
+}
+
+Status WriteFileAtomically(const std::string& path, std::string_view bytes,
+                           const AtomicWriteOptions& opts) {
+  if (opts.create_parent_dirs) {
+    PIKE_TRY(MakeDirectories(DirectoryOfPath(path), opts.parent_dir_mode,
+                             opts.enforce_parent_dir_mode,
+                             std::string{opts.label} + " directory"));
+  }
+
+  static std::uint64_t next_tmp_seq = 0U;
+  std::string temp_path;
+  int raw_fd = -1;
+  int last_err = 0;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    temp_path = path + ".tmp." + std::to_string(::getpid()) + "." +
+                std::to_string(++next_tmp_seq);
+    raw_fd =
+        ::open(temp_path.c_str(),
+               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, opts.mode);
+    if (raw_fd >= 0) {
+      break;
+    }
+    last_err = errno;
+    if (last_err != EEXIST) {
+      break;
+    }
+  }
+  if (raw_fd < 0) {
+    return Fail(ErrorCode::kIoError, "cannot create temp file for " +
+                                         std::string{opts.label} + " '" + path +
+                                         "': " + std::strerror(last_err))
+        .WithSysOrHttpCode(last_err);
+  }
+
+  UniqueFd fd{raw_fd};
+  if (opts.enforce_mode && ::fchmod(fd.Get(), opts.mode) != 0) {
+    const int saved = errno;
+    (void)fd.Close();
+    (void)::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError,
+                "cannot set mode " + FormatOctalMode(opts.mode) + " on " +
+                    std::string{opts.label} + ": " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+
+  if (const Status written = WriteAllFd(fd.Get(), bytes, opts.label);
+      !written.has_value()) {
+    (void)fd.Close();
+    (void)::unlink(temp_path.c_str());
+    return written;
+  }
+
+  if (opts.fsync && ::fsync(fd.Get()) != 0) {
+    const int saved = errno;
+    (void)fd.Close();
+    (void)::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError, "cannot flush " + std::string{opts.label} +
+                                         ": " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+
+  if (fd.Close() != 0) {
+    const int saved = errno;
+    (void)::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError, "cannot close " + std::string{opts.label} +
+                                         " temp file: " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+
+  if (::rename(temp_path.c_str(), path.c_str()) != 0) {
+    const int saved = errno;
+    (void)::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError, "cannot publish " +
+                                         std::string{opts.label} + " '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+
+  return Ok();
+}
+
+Status VerifySecureRegularFile(const std::string& path,
+                               std::string_view label) {
+  struct stat lst{};
+  if (::lstat(path.c_str(), &lst) != 0) {
+    const int saved = errno;
+    if (saved == ENOENT) {
+      return Fail(ErrorCode::kNotFound, std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
+    return Fail(ErrorCode::kIoError, "cannot stat " + std::string{label} +
+                                         " '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  return CheckStatSecurity(path, lst, label);
+}
+
+Result<std::string> ReadSecureRegularFile(const std::string& path,
+                                          std::string_view label) {
+  PIKE_TRY(VerifySecureRegularFile(path, label));
+
+  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (raw_fd < 0) {
+    const int saved = errno;
+    if (saved == ENOENT) {
+      return Fail(ErrorCode::kNotFound, std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
+    if (saved == ELOOP) {
+      return Fail(ErrorCode::kPermissionDenied,
+                  "refusing to load " + std::string{label} + " '" + path +
+                      "' because it is a symlink; replace it with a regular "
+                      "file and run: chmod 600 " +
+                      path);
+    }
+    return Fail(ErrorCode::kIoError, "cannot open " + std::string{label} +
+                                         " '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  UniqueFd fd{raw_fd};
+
+  struct stat fst{};
+  if (::fstat(fd.Get(), &fst) != 0) {
+    const int saved = errno;
+    return Fail(ErrorCode::kIoError, "cannot fstat " + std::string{label} +
+                                         " '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  PIKE_TRY(CheckStatSecurity(path, fst, label));
+
+  std::string content;
+  std::array<char, 4096> buffer{};
+  while (true) {
+    const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
+    if (n > 0) {
+      content.append(buffer.data(), static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    const int saved = errno;
+    return Fail(ErrorCode::kIoError, "cannot read " + std::string{label} +
+                                         " '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  (void)fd.Close();
+  return content;
+}
+
+}  // namespace pike

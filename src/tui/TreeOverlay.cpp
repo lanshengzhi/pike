@@ -5,6 +5,7 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -56,14 +57,7 @@ struct ToolCallSummary {
   std::string arguments{};
 };
 
-bool HasNonWhitespace(std::string_view text) noexcept {
-  for (const char ch : text) {
-    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
-      return true;
-    }
-  }
-  return false;
-}
+using pike::HasNonWhitespace;
 
 std::string BoundedUtf8Prefix(std::string_view text, std::size_t max_bytes) {
   if (text.size() <= max_bytes) {

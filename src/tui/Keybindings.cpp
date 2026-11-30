@@ -1,5 +1,6 @@
 #include "Keybindings.hpp"
 
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
@@ -320,15 +321,7 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
       [key](const KeybindingSpec& spec) { return spec.id == key; });
 }
 
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
 
 std::string JoinDiagnostics(const std::vector<std::string>& items) {
   std::string out;

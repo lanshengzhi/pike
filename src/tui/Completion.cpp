@@ -1,5 +1,7 @@
 #include "Completion.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -66,15 +68,7 @@ bool IsFuzzyBoundaryPrev(char c) {
   return IsQuerySeparator(c) || c == '-' || c == '_' || c == '.' || c == ':';
 }
 
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
 
 std::int64_t ScorePositionsTenths(std::string_view text_lower,
                                   const std::vector<std::size_t>& positions) {

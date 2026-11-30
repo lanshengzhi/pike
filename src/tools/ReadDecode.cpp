@@ -1,5 +1,7 @@
 #include "ReadDecode.hpp"
 
+#include "pike/support/Utf8.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -124,21 +126,7 @@ void DecodeUtf8Chunk(std::span<const std::byte> input, bool is_eof,
 }
 
 void AppendCodepointUtf8(std::uint32_t cp, std::string& out_utf8) {
-  if (cp <= 0x7FU) {
-    out_utf8.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFU) {
-    out_utf8.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-    out_utf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else if (cp <= 0xFFFFU) {
-    out_utf8.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-    out_utf8.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out_utf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  } else {
-    out_utf8.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
-    out_utf8.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-    out_utf8.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-    out_utf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-  }
+  pike::utf8::AppendCodepoint(out_utf8, static_cast<char32_t>(cp));
 }
 
 void ProcessUtf16Unit(std::uint16_t cu, DecodeState& state,

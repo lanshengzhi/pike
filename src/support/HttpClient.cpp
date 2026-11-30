@@ -1,6 +1,7 @@
 #include "pike/support/HttpClient.hpp"
 
 #include "CurlDriver.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <cerrno>
@@ -22,21 +23,8 @@ namespace {
 
 constexpr std::string_view kRedacted = "<redacted>";
 
-[[nodiscard]] constexpr char LowerAsciiChar(char c) noexcept {
-  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-[[nodiscard]] std::string LowerAscii(std::string_view in) {
-  std::string out;
-  out.reserve(in.size());
-  for (const char c : in) {
-    out.push_back(LowerAsciiChar(c));
-  }
-  return out;
-}
-
 [[nodiscard]] bool IsCredentialHeader(std::string_view name) noexcept {
-  const std::string lower = LowerAscii(name);
+  const std::string lower = ToLowerAscii(name);
   return lower == "authorization" || lower == "proxy-authorization" ||
          lower == "x-api-key" || lower == "cookie" || lower == "cookie2" ||
          lower == "set-cookie" || lower == "set-cookie2";
@@ -398,17 +386,7 @@ EventLoop& HttpClient::Loop() noexcept { return impl_->loop; }
 std::optional<std::string_view> FindHttpHeader(
     std::span<const HttpHeader> headers, std::string_view name) noexcept {
   for (const HttpHeader& header : headers) {
-    if (header.name.size() != name.size()) {
-      continue;
-    }
-    bool equal = true;
-    for (std::size_t i = 0; i < name.size(); ++i) {
-      if (LowerAsciiChar(header.name[i]) != LowerAsciiChar(name[i])) {
-        equal = false;
-        break;
-      }
-    }
-    if (equal) {
+    if (EqualsIgnoreCaseAscii(header.name, name)) {
       return header.value;
     }
   }

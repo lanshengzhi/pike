@@ -1,5 +1,6 @@
 #include "Theme.hpp"
 
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
@@ -357,17 +358,7 @@ ThemeAppearance DetectTerminalAppearance(RgbColor bg,
 
 namespace {
 
-std::string_view TrimWs(std::string_view s) {
-  while (!s.empty() &&
-         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() &&
-         std::isspace(static_cast<unsigned char>(s.back())) != 0) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
+std::string_view TrimWs(std::string_view s) { return pike::TrimAscii(s); }
 
 int HexDigit(char c) {
   if (c >= '0' && c <= '9') return c - '0';

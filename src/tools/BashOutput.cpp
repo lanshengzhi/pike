@@ -1,5 +1,8 @@
 #include "BashOutput.hpp"
 
+#include "pike/support/FileUtils.hpp"
+#include "pike/support/Utf8.hpp"
+
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -23,102 +26,11 @@ namespace pike::tools::detail {
 
 namespace {
 
-constexpr std::string_view kUtf8Replacement = "\xEF\xBF\xBD";
+using pike::utf8::IsContinuationByte;
+
 constexpr std::string_view kLineTruncatedMarker = "... [line truncated]";
 constexpr std::size_t kSpillMarginBytes = std::size_t{64} * 1024;
 constexpr std::size_t kReadChunkSize = 8192;
-
-bool IsContinuationByte(unsigned char byte) noexcept {
-  return (byte & 0xC0u) == 0x80u;
-}
-
-std::size_t Utf8SequenceLength(unsigned char lead) noexcept {
-  if (lead < 0x80u) {
-    return 1;
-  }
-  if (lead >= 0xC2u && lead <= 0xDFu) {
-    return 2;
-  }
-  if (lead >= 0xE0u && lead <= 0xEFu) {
-    return 3;
-  }
-  if (lead >= 0xF0u && lead <= 0xF4u) {
-    return 4;
-  }
-  return 1;
-}
-
-bool IsValidUtf8Sequence(const unsigned char* bytes,
-                         std::size_t length) noexcept {
-  if (length < 1 || length > 4 || Utf8SequenceLength(bytes[0]) != length) {
-    return false;
-  }
-  if (length == 1) {
-    return bytes[0] > 0 && bytes[0] < 0x80u;
-  }
-  std::uint32_t codepoint = 0;
-  if (length == 2) {
-    codepoint = static_cast<std::uint32_t>(bytes[0] & 0x1Fu);
-  } else if (length == 3) {
-    codepoint = static_cast<std::uint32_t>(bytes[0] & 0x0Fu);
-  } else {
-    codepoint = static_cast<std::uint32_t>(bytes[0] & 0x07u);
-  }
-  for (std::size_t i = 1; i < length; ++i) {
-    if (!IsContinuationByte(bytes[i])) {
-      return false;
-    }
-    codepoint =
-        (codepoint << 6u) | static_cast<std::uint32_t>(bytes[i] & 0x3Fu);
-  }
-  constexpr std::array<std::uint32_t, 5> kMinimumCodepoint = {0, 0, 0x80u,
-                                                              0x800u, 0x10000u};
-  if (codepoint < kMinimumCodepoint[length]) {
-    return false;
-  }
-  if ((codepoint >= 0xD800u && codepoint <= 0xDFFFu) || codepoint > 0x10FFFFu) {
-    return false;
-  }
-  return true;
-}
-
-void AppendReplacements(std::string& out, std::size_t count) {
-  for (std::size_t i = 0; i < count; ++i) {
-    out.append(kUtf8Replacement);
-  }
-}
-
-std::size_t FindUtf8SafeCut(std::string_view line, std::size_t max_bytes) {
-  if (line.size() <= max_bytes || max_bytes == 0) {
-    return std::min(line.size(), max_bytes);
-  }
-  // If the first dropped byte is a UTF-8 continuation byte, step back to its
-  // lead byte so we never split a valid multi-byte codepoint.
-  const auto next_byte = static_cast<unsigned char>(line[max_bytes]);
-  if (!IsContinuationByte(next_byte)) {
-    return max_bytes;
-  }
-  std::size_t lead = max_bytes - 1;
-  std::size_t walked = 0;
-  while (lead > 0 && walked < 3 &&
-         IsContinuationByte(static_cast<unsigned char>(line[lead]))) {
-    --lead;
-    ++walked;
-  }
-  const auto lead_byte = static_cast<unsigned char>(line[lead]);
-  const std::size_t seq_len = Utf8SequenceLength(lead_byte);
-  if (seq_len > 1 && lead + seq_len > max_bytes &&
-      lead + seq_len <= line.size()) {
-    std::array<unsigned char, 4> seq{};
-    for (std::size_t i = 0; i < seq_len; ++i) {
-      seq[i] = static_cast<unsigned char>(line[lead + i]);
-    }
-    if (IsValidUtf8Sequence(seq.data(), seq_len)) {
-      return lead;
-    }
-  }
-  return max_bytes;
-}
 
 std::size_t CountNewlines(std::string_view data) noexcept {
   std::size_t count = 0;
@@ -199,18 +111,7 @@ int CreateTrackedTempFile(std::string_view prefix, std::string_view extension,
 namespace {
 
 bool WriteAllFd(int fd, std::string_view data) noexcept {
-  std::size_t offset = 0;
-  while (offset < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
-    offset += static_cast<std::size_t>(n);
-  }
-  return true;
+  return pike::WriteAllFd(fd, data, "bash spill file").has_value();
 }
 
 bool PreadRange(int fd, off_t start, std::size_t bytes_to_read,
@@ -349,53 +250,7 @@ std::optional<SliceResult> ReadTailSlice(int fd, std::size_t total_file_bytes,
 }  // namespace
 
 std::string SanitizeUtf8(std::string_view input) {
-  std::string out;
-  out.reserve(input.size());
-  std::array<unsigned char, 4> pending{};
-  std::size_t pending_len = 0;
-
-  for (const char ch : input) {
-    const auto byte = static_cast<unsigned char>(ch);
-    if (pending_len > 0) {
-      if (IsContinuationByte(byte)) {
-        pending[pending_len++] = byte;
-        const std::size_t seq_len = Utf8SequenceLength(pending[0]);
-        if (pending_len < seq_len) {
-          continue;
-        }
-        if (IsValidUtf8Sequence(pending.data(), seq_len)) {
-          out.append(reinterpret_cast<const char*>(pending.data()), seq_len);
-        } else {
-          AppendReplacements(out, pending_len);
-        }
-        pending_len = 0;
-        continue;
-      }
-      AppendReplacements(out, pending_len);
-      pending_len = 0;
-    }
-
-    if (byte == 0) {
-      AppendReplacements(out, 1);
-      continue;
-    }
-    if (byte < 0x80u) {
-      out.push_back(static_cast<char>(byte));
-      continue;
-    }
-    const std::size_t seq_len = Utf8SequenceLength(byte);
-    if (seq_len == 1) {
-      AppendReplacements(out, 1);
-      continue;
-    }
-    pending[0] = byte;
-    pending_len = 1;
-  }
-
-  if (pending_len > 0) {
-    AppendReplacements(out, pending_len);
-  }
-  return out;
+  return pike::utf8::SanitizePerByte(input, /*replace_nul=*/true);
 }
 
 std::string CapLineLengths(std::string_view input, std::size_t max_line_bytes) {
@@ -411,7 +266,7 @@ std::string CapLineLengths(std::string_view input, std::size_t max_line_bytes) {
         nl == std::string_view::npos ? input.size() : nl;
     const std::string_view line = input.substr(offset, line_end - offset);
     if (line.size() > max_line_bytes) {
-      const std::size_t cut = FindUtf8SafeCut(line, max_line_bytes);
+      const std::size_t cut = pike::utf8::SafeCutHead(line, max_line_bytes);
       out.append(line.substr(0, cut));
       out.append(kLineTruncatedMarker);
     } else {

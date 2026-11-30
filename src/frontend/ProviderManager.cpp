@@ -5,6 +5,7 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,27 +20,8 @@
 namespace pike::frontend {
 namespace {
 
-std::string_view TrimAscii(std::string_view s) noexcept {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
-                        s.front() == '\r' || s.front() == '\n')) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
-                        s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char ch : s) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
+using pike::TrimAscii;
 
 bool ContainsAsciiWhitespace(std::string_view s) noexcept {
   for (const char ch : s) {

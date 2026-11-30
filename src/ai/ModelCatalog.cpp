@@ -1,6 +1,7 @@
 #include "pike/ai/ModelCatalog.hpp"
 
 #include "CatalogParser.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/UniqueFd.hpp"
 
@@ -98,78 +99,13 @@ constexpr std::array<ProviderPreset, 4> kProviderPresets = {{
     },
 }};
 
-pike::Status WriteAll(int fd, std::string_view bytes) {
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
-    if (n > 0) {
-      offset += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot write model catalog cache: " +
-                          std::string{std::strerror(errno)});
-  }
-  return pike::Ok();
-}
-
 pike::Status WriteFileAtomically(const std::string& path,
                                  std::string_view bytes) {
-  namespace fs = std::filesystem;
-  const fs::path target{path};
-  if (target.has_parent_path()) {
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    if (ec) {
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "cannot create model catalog cache directory '" +
-                            target.parent_path().string() +
-                            "': " + ec.message());
-    }
-  }
-
-  static std::uint64_t tmp_counter = 0;
-  const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) +
-                               "." + std::to_string(++tmp_counter);
-  pike::UniqueFd fd{
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)};
-  if (!fd) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot create temp cache file '" + tmp_path +
-                          "': " + std::strerror(errno));
-  }
-
-  if (auto st = WriteAll(fd.Get(), bytes); !st.has_value()) {
-    (void)fd.Close();
-    (void)::unlink(tmp_path.c_str());
-    return st;
-  }
-  if (::fsync(fd.Get()) != 0) {
-    const int err = errno;
-    (void)fd.Close();
-    (void)::unlink(tmp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot fsync temp cache file '" + tmp_path +
-                          "': " + std::strerror(err));
-  }
-  if (fd.Close() != 0) {
-    const int err = errno;
-    (void)::unlink(tmp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot close temp cache file '" + tmp_path +
-                          "': " + std::strerror(err));
-  }
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    const int err = errno;
-    (void)::unlink(tmp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot replace model catalog cache '" + path +
-                          "': " + std::strerror(err));
-  }
-  return pike::Ok();
+  return pike::WriteFileAtomically(path, bytes,
+                                   {.mode = 0644,
+                                    .create_parent_dirs = true,
+                                    .fsync = true,
+                                    .label = "model catalog cache"});
 }
 
 std::int64_t SystemNowUnixSec() noexcept {

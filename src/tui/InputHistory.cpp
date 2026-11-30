@@ -1,5 +1,8 @@
 #include "InputHistory.hpp"
 
+#include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
+
 #include <algorithm>
 #include <utility>
 #include <variant>
@@ -7,30 +10,12 @@
 namespace pike::tui {
 namespace {
 
-bool IsAsciiSpace(char c) {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-std::string_view TrimAscii(std::string_view text) {
-  while (!text.empty() && IsAsciiSpace(text.front())) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && IsAsciiSpace(text.back())) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
+using pike::TrimAscii;
 
 // Truncates at a UTF-8 code point boundary so a capped entry stays valid.
 std::string TruncateEntry(std::string_view entry) {
-  if (entry.size() <= InputHistory::kMaxEntryBytes) {
-    return std::string{entry};
-  }
-  std::size_t end = InputHistory::kMaxEntryBytes;
-  while (end > 0 && (static_cast<unsigned char>(entry[end]) & 0xC0) == 0x80) {
-    --end;
-  }
-  return std::string{entry.substr(0, end)};
+  return std::string{entry.substr(
+      0U, pike::utf8::SafeCutHead(entry, InputHistory::kMaxEntryBytes))};
 }
 
 }  // namespace

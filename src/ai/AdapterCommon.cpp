@@ -1,9 +1,10 @@
 #include "AdapterCommon.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <string>
@@ -14,24 +15,8 @@
 namespace pike::ai::detail {
 namespace {
 
-std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
-
-std::string_view TrimAscii(std::string_view s) noexcept {
-  const std::size_t first = s.find_first_not_of(" \t\r\n");
-  if (first == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t last = s.find_last_not_of(" \t\r\n");
-  return s.substr(first, last - first + 1);
-}
+using pike::ToLowerAscii;
+using pike::TrimAscii;
 
 bool ContainsContextOverflowHint(std::string_view lower_type,
                                  std::string_view lower_msg) noexcept {

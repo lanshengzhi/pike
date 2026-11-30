@@ -3,10 +3,12 @@
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/support/StringUtils.hpp"
+
+#include <regex.h>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,38 +30,13 @@ constexpr double kTierNameScore = 0.0;
 constexpr double kTierTextScore = 1'000'000.0;
 constexpr double kTierFuzzyScore = 2'000'000.0;
 constexpr std::size_t kMaxRegexPatternLen = 512;
-constexpr std::size_t kMaxRegexStates = 4096;
-constexpr int kMaxRegexRepeat = 64;
-constexpr int kMaxRegexDepth = 64;
 
-char ToLowerAsciiChar(char c) noexcept {
-  return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-}
-
-bool IsAsciiSpace(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' ||
-         c == '\v';
-}
+using pike::IsAsciiSpace;
+using pike::ToLowerAscii;
+using pike::ToLowerAsciiChar;
 
 std::string TrimLocal(std::string_view text) {
-  std::size_t begin = 0;
-  std::size_t end = text.size();
-  while (begin < end && IsAsciiSpace(text[begin])) {
-    ++begin;
-  }
-  while (end > begin && IsAsciiSpace(text[end - 1])) {
-    --end;
-  }
-  return std::string{text.substr(begin, end - begin)};
-}
-
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(ToLowerAsciiChar(c));
-  }
-  return out;
+  return std::string{pike::TrimAscii(text)};
 }
 
 std::string NormalizeWhitespaceLower(std::string_view text) {
@@ -229,89 +206,106 @@ bool ApplyLineBufferEdit(std::string& buffer, const InputEvent& event,
   return false;
 }
 
-// ---- Noexcept Thompson NFA regex engine for `re:<pattern>` ---------------
+// ---- POSIX ERE regex wrapper for `re:<pattern>` ----------------------------
 
-struct CharBitmap {
-  std::array<std::uint64_t, 4> words{};
-
-  void Set(unsigned char b) noexcept {
-    words[b >> 6U] |= (std::uint64_t{1} << (b & 63U));
-  }
-
-  void SetCaseInsensitive(unsigned char b) noexcept {
-    Set(b);
-    if (b >= 'a' && b <= 'z') Set(static_cast<unsigned char>(b - 'a' + 'A'));
-    if (b >= 'A' && b <= 'Z') Set(static_cast<unsigned char>(b - 'A' + 'a'));
-  }
-
-  [[nodiscard]] bool Test(unsigned char b) const noexcept {
-    return (words[b >> 6U] & (std::uint64_t{1} << (b & 63U))) != 0;
-  }
-
-  template <typename Pred>
-  void AddMatching(Pred pred, bool invert) noexcept {
-    for (int i = 0; i < 256; ++i) {
-      if (pred(i) != invert) {
-        Set(static_cast<unsigned char>(i));
+std::string TranslateRegexShorthands(std::string_view pattern) {
+  std::string out;
+  out.reserve(pattern.size() + 16U);
+  bool in_class = false;
+  for (std::size_t i = 0U; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (c == '\\' && i + 1U < pattern.size()) {
+      const char next = pattern[i + 1U];
+      if (!in_class) {
+        switch (next) {
+          case 'd':
+            out += "[0-9]";
+            ++i;
+            continue;
+          case 'D':
+            out += "[^0-9]";
+            ++i;
+            continue;
+          case 'w':
+            out += "[[:alnum:]_]";
+            ++i;
+            continue;
+          case 'W':
+            out += "[^[:alnum:]_]";
+            ++i;
+            continue;
+          case 's':
+            out += "[[:space:]]";
+            ++i;
+            continue;
+          case 'S':
+            out += "[^[:space:]]";
+            ++i;
+            continue;
+          default:
+            break;
+        }
+      } else {
+        switch (next) {
+          case 'd':
+            out += "0-9";
+            ++i;
+            continue;
+          case 'w':
+            out += "[:alnum:]_";
+            ++i;
+            continue;
+          case 's':
+            out += "[:space:]";
+            ++i;
+            continue;
+          default:
+            break;
+        }
       }
+      out.push_back(c);
+      out.push_back(next);
+      ++i;
+      continue;
     }
-  }
-
-  bool AddEscapeClass(char esc) noexcept {
-    switch (esc) {
-      case 'd':
-      case 'D':
-        AddMatching([](int c) { return c >= '0' && c <= '9'; }, esc == 'D');
-        return true;
-      case 'w':
-      case 'W':
-        AddMatching(
-            [](int c) {
-              return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9') || c == '_';
-            },
-            esc == 'W');
-        return true;
-      case 's':
-      case 'S':
-        AddMatching([](int c) { return IsAsciiSpace(static_cast<char>(c)); },
-                    esc == 'S');
-        return true;
-      default:
-        return false;
+    if (!in_class && c == '(' && i + 2U < pattern.size() &&
+        pattern[i + 1U] == '?' && pattern[i + 2U] == ':') {
+      out.push_back('(');
+      i += 2U;
+      continue;
     }
+    if (c == '[' && !in_class) {
+      in_class = true;
+    } else if (c == ']' && in_class) {
+      in_class = false;
+    }
+    out.push_back(c);
   }
-};
-
-struct NfaState {
-  enum class Op : std::uint8_t {
-    kSplit = 0,
-    kMatch,
-    kLiteral,
-    kDot,
-    kClass,
-    kAnchorStart,
-    kAnchorEnd,
-  };
-
-  Op op{Op::kMatch};
-  char ch{0};
-  bool negated{false};
-  int out{-1};
-  int out1{-1};
-  CharBitmap bitmap{};
-};
-
-struct PatchSlot {
-  int state{-1};
-  bool out1{false};
-};
+  return out;
+}
 
 class CompiledRegex {
  public:
+  CompiledRegex() = default;
+  ~CompiledRegex() { Reset(); }
+
+  CompiledRegex(const CompiledRegex&) = delete;
+  CompiledRegex& operator=(const CompiledRegex&) = delete;
+
+  CompiledRegex(CompiledRegex&& other) noexcept
+      : re_(other.re_), compiled_(std::exchange(other.compiled_, false)) {}
+
+  CompiledRegex& operator=(CompiledRegex&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      re_ = other.re_;
+      compiled_ = std::exchange(other.compiled_, false);
+    }
+    return *this;
+  }
+
   bool Compile(std::string_view pattern, std::string& error_out) {
-    states_.clear();
-    start_ = -1;
+    Reset();
     error_out.clear();
     if (pattern.empty()) {
       error_out = "Empty regex";
@@ -321,493 +315,38 @@ class CompiledRegex {
       error_out = "Regex pattern too long";
       return false;
     }
-    pattern_ = pattern;
-    pos_ = 0;
-    error_.clear();
-    Frag frag = ParseAlt(0);
-    if (!error_.empty()) {
-      error_out = error_;
-      states_.clear();
+    const std::string translated = TranslateRegexShorthands(pattern);
+    const int rc = ::regcomp(&re_, translated.c_str(),
+                             REG_EXTENDED | REG_ICASE | REG_NOSUB);
+    if (rc != 0) {
+      std::array<char, 256> buf{};
+      (void)::regerror(rc, &re_, buf.data(), buf.size());
+      error_out = buf[0] != '\0' ? std::string{buf.data()}
+                                 : std::string{"Invalid regex"};
       return false;
     }
-    if (pos_ != pattern_.size()) {
-      error_out = "Unexpected ')' in regex";
-      states_.clear();
-      return false;
-    }
-    const int match_idx = AddState(NfaState{.op = NfaState::Op::kMatch});
-    if (match_idx < 0) {
-      error_out = error_;
-      states_.clear();
-      return false;
-    }
-    Patch(frag.outs, match_idx);
-    start_ = frag.start;
+    compiled_ = true;
     return true;
   }
 
   [[nodiscard]] bool Match(std::string_view text) const {
-    if (start_ < 0 || states_.empty()) {
+    if (!compiled_) {
       return false;
     }
-    std::vector<std::uint32_t> visited(states_.size(), 0);
-    std::vector<int> cur;
-    std::vector<int> next;
-    std::vector<int> stack;
-    cur.reserve(states_.size());
-    next.reserve(states_.size());
-    stack.reserve(states_.size());
-    std::uint32_t gen = 1;
-
-    auto add_epsilon = [&](std::vector<int>& target, int state_id,
-                           std::size_t text_pos) {
-      if (state_id < 0) return;
-      stack.assign(1, state_id);
-      while (!stack.empty()) {
-        const int id = stack.back();
-        stack.pop_back();
-        if (id < 0 || static_cast<std::size_t>(id) >= states_.size() ||
-            visited[static_cast<std::size_t>(id)] == gen) {
-          continue;
-        }
-        visited[static_cast<std::size_t>(id)] = gen;
-        const NfaState& st = states_[static_cast<std::size_t>(id)];
-        if (st.op == NfaState::Op::kSplit) {
-          stack.push_back(st.out1);
-          stack.push_back(st.out);
-        } else if (st.op == NfaState::Op::kAnchorStart) {
-          if (text_pos == 0) stack.push_back(st.out);
-        } else if (st.op == NfaState::Op::kAnchorEnd) {
-          if (text_pos == text.size()) stack.push_back(st.out);
-        } else {
-          target.push_back(id);
-        }
-      }
-    };
-
-    for (std::size_t i = 0; i <= text.size(); ++i) {
-      ++gen;
-      if (gen == 0) {
-        std::fill(visited.begin(), visited.end(), 0);
-        gen = 1;
-      }
-      add_epsilon(cur, start_, i);
-      for (const int id : cur) {
-        if (states_[static_cast<std::size_t>(id)].op == NfaState::Op::kMatch) {
-          return true;
-        }
-      }
-      if (i == text.size()) {
-        break;
-      }
-      next.clear();
-      ++gen;
-      if (gen == 0) {
-        std::fill(visited.begin(), visited.end(), 0);
-        gen = 1;
-      }
-      const unsigned char uc = static_cast<unsigned char>(text[i]);
-      const char lower = ToLowerAsciiChar(text[i]);
-      for (const int id : cur) {
-        const NfaState& st = states_[static_cast<std::size_t>(id)];
-        bool matched = false;
-        if (st.op == NfaState::Op::kLiteral) {
-          matched = (lower == st.ch);
-        } else if (st.op == NfaState::Op::kDot) {
-          matched = (text[i] != '\n' && text[i] != '\r');
-        } else if (st.op == NfaState::Op::kClass) {
-          matched = st.bitmap.Test(uc) != st.negated;
-        }
-        if (matched) {
-          add_epsilon(next, st.out, i + 1);
-        }
-      }
-      cur.swap(next);
-    }
-    return false;
+    std::string nul_terminated{text};
+    return ::regexec(&re_, nul_terminated.c_str(), 0U, nullptr, 0) == 0;
   }
 
  private:
-  struct Frag {
-    int start{-1};
-    std::vector<PatchSlot> outs{};
-  };
-
-  int AddState(const NfaState& st) {
-    if (states_.size() >= kMaxRegexStates) {
-      if (error_.empty()) error_ = "Regex too complex";
-      return -1;
-    }
-    states_.push_back(st);
-    return static_cast<int>(states_.size() - 1);
-  }
-
-  Frag MakeSingleStateFrag(const NfaState& st) {
-    const int idx = AddState(st);
-    if (idx < 0) return {};
-    return Frag{.start = idx, .outs = {PatchSlot{.state = idx, .out1 = false}}};
-  }
-
-  void Patch(const std::vector<PatchSlot>& outs, int target) {
-    for (const PatchSlot& slot : outs) {
-      if (slot.state >= 0 &&
-          static_cast<std::size_t>(slot.state) < states_.size()) {
-        NfaState& st = states_[static_cast<std::size_t>(slot.state)];
-        if (slot.out1) {
-          st.out1 = target;
-        } else {
-          st.out = target;
-        }
-      }
+  void Reset() noexcept {
+    if (compiled_) {
+      ::regfree(&re_);
+      compiled_ = false;
     }
   }
 
-  Frag ConcatFrags(Frag a, Frag b) {
-    if (!error_.empty()) return {};
-    if (a.start < 0) return b;
-    if (b.start < 0) return a;
-    Patch(a.outs, b.start);
-    return Frag{.start = a.start, .outs = std::move(b.outs)};
-  }
-
-  Frag CloneSubgraph(const Frag& orig, int begin_state, int end_state) {
-    if (!error_.empty()) return {};
-    const int count = end_state - begin_state;
-    if (states_.size() + static_cast<std::size_t>(count) > kMaxRegexStates) {
-      error_ = "Regex too complex";
-      return {};
-    }
-    const int delta = static_cast<int>(states_.size()) - begin_state;
-    for (int i = begin_state; i < end_state; ++i) {
-      NfaState copy = states_[static_cast<std::size_t>(i)];
-      if (copy.out >= begin_state) copy.out += delta;
-      if (copy.out1 >= begin_state) copy.out1 += delta;
-      states_.push_back(copy);
-    }
-    Frag cloned{.start = orig.start + delta};
-    cloned.outs.reserve(orig.outs.size());
-    for (const PatchSlot& slot : orig.outs) {
-      cloned.outs.push_back(
-          PatchSlot{.state = slot.state + delta, .out1 = slot.out1});
-    }
-    return cloned;
-  }
-
-  Frag WrapOptional(Frag frag) {
-    const int sp = AddState(
-        NfaState{.op = NfaState::Op::kSplit, .out = frag.start, .out1 = -1});
-    if (sp < 0) return {};
-    frag.outs.push_back(PatchSlot{.state = sp, .out1 = true});
-    return Frag{.start = sp, .outs = std::move(frag.outs)};
-  }
-
-  Frag WrapRepeat(Frag frag, bool allow_empty) {
-    const int sp = AddState(
-        NfaState{.op = NfaState::Op::kSplit, .out = frag.start, .out1 = -1});
-    if (sp < 0) return {};
-    Patch(frag.outs, sp);
-    return Frag{.start = allow_empty ? sp : frag.start,
-                .outs = {PatchSlot{.state = sp, .out1 = true}}};
-  }
-
-  Frag ParseAlt(int depth) {
-    if (depth > kMaxRegexDepth) {
-      error_ = "Regex nesting too deep";
-      return {};
-    }
-    Frag left = ParseConcat(depth);
-    while (error_.empty() && pos_ < pattern_.size() && pattern_[pos_] == '|') {
-      ++pos_;
-      Frag right = ParseConcat(depth);
-      if (!error_.empty()) return {};
-      const int sp = AddState(NfaState{
-          .op = NfaState::Op::kSplit, .out = left.start, .out1 = right.start});
-      if (sp < 0) return {};
-      left.outs.insert(left.outs.end(), right.outs.begin(), right.outs.end());
-      left.start = sp;
-    }
-    return left;
-  }
-
-  bool TryParseBracedQuantifier(int& min_rep, int& max_rep, bool& unbounded) {
-    if (pos_ >= pattern_.size() || pattern_[pos_] != '{') return false;
-    std::size_t p = pos_ + 1;
-    auto read_uint = [&](int& out) -> bool {
-      if (p >= pattern_.size() || pattern_[p] < '0' || pattern_[p] > '9') {
-        return false;
-      }
-      int v = 0;
-      while (p < pattern_.size() && pattern_[p] >= '0' && pattern_[p] <= '9') {
-        if (v <= kMaxRegexRepeat) v = v * 10 + (pattern_[p] - '0');
-        ++p;
-      }
-      out = v;
-      return true;
-    };
-    int m = 0;
-    if (!read_uint(m)) return false;
-    if (p < pattern_.size() && pattern_[p] == '}') {
-      pos_ = p + 1;
-      min_rep = max_rep = m;
-      unbounded = false;
-      return true;
-    }
-    if (p >= pattern_.size() || pattern_[p] != ',') return false;
-    ++p;
-    if (p < pattern_.size() && pattern_[p] == '}') {
-      pos_ = p + 1;
-      min_rep = max_rep = m;
-      unbounded = true;
-      return true;
-    }
-    int n = 0;
-    if (!read_uint(n) || p >= pattern_.size() || pattern_[p] != '}') {
-      return false;
-    }
-    pos_ = p + 1;
-    min_rep = m;
-    max_rep = n;
-    unbounded = false;
-    return true;
-  }
-
-  Frag ApplyRepeatBounds(Frag atom, int atom_begin, int atom_end, int min_rep,
-                         int max_rep, bool unbounded) {
-    if (min_rep > kMaxRegexRepeat ||
-        (!unbounded && max_rep > kMaxRegexRepeat)) {
-      error_ = "Regex quantifier bound too large";
-      return {};
-    }
-    if (!unbounded && max_rep < min_rep) {
-      error_ = "Regex quantifier out of order";
-      return {};
-    }
-    if (min_rep == 0 && !unbounded && max_rep == 0) {
-      return MakeSingleStateFrag(NfaState{.op = NfaState::Op::kSplit});
-    }
-    Frag result;
-    bool used_orig = false;
-    auto next_copy = [&]() -> Frag {
-      if (!used_orig) {
-        used_orig = true;
-        return atom;
-      }
-      return CloneSubgraph(atom, atom_begin, atom_end);
-    };
-    for (int i = 0; i < min_rep && error_.empty(); ++i) {
-      result = ConcatFrags(std::move(result), next_copy());
-    }
-    if (!error_.empty()) return {};
-    if (unbounded) {
-      return ConcatFrags(std::move(result), WrapRepeat(next_copy(), true));
-    }
-    for (int i = min_rep; i < max_rep && error_.empty(); ++i) {
-      result = ConcatFrags(std::move(result), WrapOptional(next_copy()));
-    }
-    return result;
-  }
-
-  Frag ParseConcat(int depth) {
-    Frag acc;
-    while (pos_ < pattern_.size() && pattern_[pos_] != '|' &&
-           pattern_[pos_] != ')') {
-      const char ch = pattern_[pos_];
-      if (ch == '*' || ch == '+' || ch == '?') {
-        error_ = "Nothing to repeat in regex";
-        return {};
-      }
-      if (ch == '{') {
-        int m = 0, n = 0;
-        bool unb = false;
-        const std::size_t saved = pos_;
-        if (TryParseBracedQuantifier(m, n, unb)) {
-          error_ = "Nothing to repeat in regex";
-          return {};
-        }
-        pos_ = saved;
-      }
-      bool repeatable = true;
-      const int atom_begin = static_cast<int>(states_.size());
-      Frag atom = ParseAtom(depth, repeatable);
-      if (!error_.empty()) return {};
-      const int atom_end = static_cast<int>(states_.size());
-
-      if (pos_ < pattern_.size()) {
-        const char q = pattern_[pos_];
-        if (q == '*' || q == '+' || q == '?') {
-          if (!repeatable) {
-            error_ = "Nothing to repeat in regex";
-            return {};
-          }
-          ++pos_;
-          if (pos_ < pattern_.size() && pattern_[pos_] == '?') ++pos_;
-          atom = (q == '?') ? WrapOptional(std::move(atom))
-                            : WrapRepeat(std::move(atom), q == '*');
-        } else if (q == '{') {
-          int min_rep = 0, max_rep = 0;
-          bool unbounded = false;
-          const std::size_t saved = pos_;
-          if (TryParseBracedQuantifier(min_rep, max_rep, unbounded)) {
-            if (!repeatable) {
-              error_ = "Nothing to repeat in regex";
-              return {};
-            }
-            if (pos_ < pattern_.size() && pattern_[pos_] == '?') ++pos_;
-            atom = ApplyRepeatBounds(std::move(atom), atom_begin, atom_end,
-                                     min_rep, max_rep, unbounded);
-          } else {
-            pos_ = saved;
-          }
-        }
-      }
-      if (!error_.empty()) return {};
-      acc = ConcatFrags(std::move(acc), std::move(atom));
-    }
-    return acc.start < 0
-               ? MakeSingleStateFrag(NfaState{.op = NfaState::Op::kSplit})
-               : acc;
-  }
-
-  bool ReadEscapeSequence(CharBitmap& bitmap, bool& is_single,
-                          unsigned char& single) {
-    if (pos_ >= pattern_.size()) {
-      error_ = "Trailing backslash in regex";
-      return false;
-    }
-    const char esc = pattern_[pos_++];
-    if (bitmap.AddEscapeClass(esc)) {
-      is_single = false;
-      return true;
-    }
-    is_single = true;
-    if (esc == 'n')
-      single = '\n';
-    else if (esc == 'r')
-      single = '\r';
-    else if (esc == 't')
-      single = '\t';
-    else
-      single = static_cast<unsigned char>(esc);
-    return true;
-  }
-
-  bool ReadClassItem(CharBitmap& bitmap, bool& is_single,
-                     unsigned char& single) {
-    if (pos_ >= pattern_.size()) {
-      error_ = "Unterminated character class";
-      return false;
-    }
-    const char c = pattern_[pos_++];
-    if (c == '\\') {
-      return ReadEscapeSequence(bitmap, is_single, single);
-    }
-    is_single = true;
-    single = static_cast<unsigned char>(c);
-    return true;
-  }
-
-  Frag ParseCharClass() {
-    ++pos_;  // skip '['
-    bool negated = false;
-    if (pos_ < pattern_.size() && pattern_[pos_] == '^') {
-      negated = true;
-      ++pos_;
-    }
-    CharBitmap bitmap;
-    bool first = true;
-    while (pos_ < pattern_.size()) {
-      if (pattern_[pos_] == ']' && !first) {
-        ++pos_;
-        return MakeSingleStateFrag(NfaState{
-            .op = NfaState::Op::kClass, .negated = negated, .bitmap = bitmap});
-      }
-      first = false;
-      bool lhs_single = false;
-      unsigned char lhs = 0;
-      if (!ReadClassItem(bitmap, lhs_single, lhs)) return {};
-      if (lhs_single && pos_ + 1 < pattern_.size() && pattern_[pos_] == '-' &&
-          pattern_[pos_ + 1] != ']') {
-        ++pos_;  // skip '-'
-        bool rhs_single = false;
-        unsigned char rhs = 0;
-        if (!ReadClassItem(bitmap, rhs_single, rhs)) return {};
-        if (!rhs_single) {
-          error_ = "Invalid range in character class";
-          return {};
-        }
-        if (lhs > rhs) {
-          error_ = "Character class range out of order";
-          return {};
-        }
-        for (int b = lhs; b <= rhs; ++b) {
-          bitmap.SetCaseInsensitive(static_cast<unsigned char>(b));
-        }
-      } else if (lhs_single) {
-        bitmap.SetCaseInsensitive(lhs);
-      }
-    }
-    error_ = "Unterminated character class";
-    return {};
-  }
-
-  Frag ParseAtom(int depth, bool& repeatable) {
-    const char c = pattern_[pos_];
-    if (c == '(') {
-      ++pos_;
-      if (pos_ + 1 < pattern_.size() && pattern_[pos_] == '?' &&
-          pattern_[pos_ + 1] == ':') {
-        pos_ += 2;
-      }
-      Frag inner = ParseAlt(depth + 1);
-      if (!error_.empty()) return {};
-      if (pos_ >= pattern_.size() || pattern_[pos_] != ')') {
-        error_ = "Unterminated '(' in regex";
-        return {};
-      }
-      ++pos_;
-      repeatable = true;
-      return inner;
-    }
-    if (c == '[') {
-      repeatable = true;
-      return ParseCharClass();
-    }
-    if (c == '\\') {
-      ++pos_;
-      CharBitmap bitmap;
-      bool is_single = false;
-      unsigned char single = 0;
-      if (!ReadEscapeSequence(bitmap, is_single, single)) return {};
-      repeatable = true;
-      if (!is_single) {
-        return MakeSingleStateFrag(
-            NfaState{.op = NfaState::Op::kClass, .bitmap = bitmap});
-      }
-      return MakeSingleStateFrag(NfaState{
-          .op = NfaState::Op::kLiteral,
-          .ch = ToLowerAsciiChar(static_cast<char>(single)),
-      });
-    }
-    ++pos_;
-    if (c == '^' || c == '$') {
-      repeatable = false;
-      return MakeSingleStateFrag(
-          NfaState{.op = (c == '^') ? NfaState::Op::kAnchorStart
-                                    : NfaState::Op::kAnchorEnd});
-    }
-    repeatable = true;
-    if (c == '.') {
-      return MakeSingleStateFrag(NfaState{.op = NfaState::Op::kDot});
-    }
-    return MakeSingleStateFrag(
-        NfaState{.op = NfaState::Op::kLiteral, .ch = ToLowerAsciiChar(c)});
-  }
-
-  std::vector<NfaState> states_{};
-  int start_{-1};
-  std::string_view pattern_{};
-  std::size_t pos_{0};
-  std::string error_{};
+  regex_t re_{};
+  bool compiled_{false};
 };
 
 // ---- Search query parser & multi-field scoring ----------------------------

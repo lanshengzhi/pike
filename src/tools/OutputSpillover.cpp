@@ -1,13 +1,13 @@
 #include "OutputSpillover.hpp"
 
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstddef>
 #include <filesystem>
 #include <string>
@@ -20,38 +20,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t kSpillHeadTailBudgetBytes = std::size_t{6} * 1024U;
-
-bool IsUtf8Continuation(unsigned char byte) noexcept {
-  return (byte & 0xC0U) == 0x80U;
-}
-
-std::size_t SafeUtf8HeadEnd(std::string_view text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) {
-    return text.size();
-  }
-  std::size_t cut = max_bytes;
-  std::size_t backed = 0;
-  while (cut > 0 && backed < 3 &&
-         IsUtf8Continuation(static_cast<unsigned char>(text[cut]))) {
-    --cut;
-    ++backed;
-  }
-  return cut;
-}
-
-std::size_t SafeUtf8TailStart(std::string_view text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) {
-    return 0;
-  }
-  std::size_t start = text.size() - max_bytes;
-  std::size_t skipped = 0;
-  while (start < text.size() && skipped < 3 &&
-         IsUtf8Continuation(static_cast<unsigned char>(text[start]))) {
-    ++start;
-    ++skipped;
-  }
-  return start;
-}
 
 std::string SanitizePathComponent(std::string_view raw,
                                   std::string_view fallback) {
@@ -74,20 +42,7 @@ std::string SanitizePathComponent(std::string_view raw,
 bool WriteAllFile(const fs::path& path, std::string_view data) noexcept {
   pike::UniqueFd fd{
       ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
-  if (!fd) {
-    return false;
-  }
-  std::size_t offset = 0;
-  while (offset < data.size()) {
-    const ssize_t n =
-        ::write(fd.Get(), data.data() + offset, data.size() - offset);
-    if (n > 0) {
-      offset += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
+  if (!fd || !pike::WriteAllFd(fd.Get(), data, "spillover log").has_value()) {
     return false;
   }
   return fd.Close() == 0;
@@ -127,9 +82,9 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
   const std::size_t side_budget =
       std::min<std::size_t>(kSpillHeadTailBudgetBytes, half_cap);
 
-  const std::size_t head_end = SafeUtf8HeadEnd(source, side_budget);
+  const std::size_t head_end = pike::utf8::SafeCutHead(source, side_budget);
   const std::size_t tail_start =
-      std::max(head_end, SafeUtf8TailStart(source, side_budget));
+      std::max(head_end, pike::utf8::SafeCutTail(source, side_budget));
 
   const std::string_view head = source.substr(0, head_end);
   const std::string_view omitted =

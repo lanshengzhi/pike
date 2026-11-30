@@ -2,6 +2,7 @@
 
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
@@ -1166,28 +1167,9 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
   serialized.push_back('\n');
 
-  const std::string tmp_path =
-      config_path + ".tmp." + std::to_string(::getpid());
-  pike::UniqueFile f = pike::OpenFile(tmp_path.c_str(), "wb");
-  if (f == nullptr) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to open config.json for writing");
-  }
-  const std::size_t n =
-      std::fwrite(serialized.data(), 1, serialized.size(), f.get());
-  const int close_rc = pike::CloseFile(f);
-  if (n != serialized.size() || close_rc != 0) {
-    fs::remove(fs::path{tmp_path}, ec);
-    return pike::Fail(pike::ErrorCode::kIoError, "failed to write config.json");
-  }
-  fs::rename(fs::path{tmp_path}, target, ec);
-  if (ec) {
-    std::error_code rm_ec;
-    fs::remove(fs::path{tmp_path}, rm_ec);
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to commit config.json: " + ec.message());
-  }
-  return pike::Ok();
+  return pike::WriteFileAtomically(
+      config_path, serialized,
+      {.mode = 0644, .fsync = false, .label = "config.json"});
 }
 
 }  // namespace pike::config

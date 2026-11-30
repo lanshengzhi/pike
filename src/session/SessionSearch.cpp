@@ -1,5 +1,7 @@
 #include "SessionSearch.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -40,15 +42,7 @@ void AppendAssistantBlockSearchableText(const pike::ai::AssistantBlock& block,
       block);
 }
 
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char ch : text) {
-    const auto c = static_cast<unsigned char>(ch);
-    out.push_back(static_cast<char>(std::tolower(c)));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
 
 std::vector<std::string> TokenizeQuery(std::string_view query) {
   std::vector<std::string> tokens;

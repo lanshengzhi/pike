@@ -1,6 +1,7 @@
 #include "JsonlSessionCodec.hpp"
 
 #include "GeneratedId.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
@@ -1255,55 +1256,9 @@ bool PathsAlias(std::string_view a, std::string_view b) {
 
 Status WriteFileAtomically(const std::string& target_path,
                            std::string_view body) {
-  const std::string tmp_path = target_path + ".tmp." +
-                               std::to_string(::getpid()) + "." +
-                               GenerateShortHexId();
-  pike::UniqueFd fd{
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
-  if (!fd) {
-    return Fail(ErrorCode::kIoError, "Failed to open temporary export file '" +
-                                         tmp_path +
-                                         "': " + std::strerror(errno))
-        .WithSysOrHttpCode(errno);
-  }
-
-  std::size_t written = 0;
-  while (written < body.size()) {
-    const ssize_t n =
-        ::write(fd.Get(), body.data() + written, body.size() - written);
-    if (n > 0) {
-      written += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    const int err = errno;
-    (void)fd.Close();
-    std::error_code rm_ec;
-    fs::remove(fs::path{tmp_path}, rm_ec);
-    return Fail(ErrorCode::kIoError, "Failed to write export file '" +
-                                         target_path +
-                                         "': " + std::strerror(err))
-        .WithSysOrHttpCode(err);
-  }
-  if (fd.Close() != 0) {
-    std::error_code rm_ec;
-    fs::remove(fs::path{tmp_path}, rm_ec);
-    return Fail(ErrorCode::kIoError,
-                "Failed to close export file '" + target_path + "'");
-  }
-
-  std::error_code ren_ec;
-  fs::rename(fs::path{tmp_path}, fs::path{target_path}, ren_ec);
-  if (ren_ec) {
-    std::error_code rm_ec;
-    fs::remove(fs::path{tmp_path}, rm_ec);
-    return Fail(ErrorCode::kIoError, "Failed to finalize export file '" +
-                                         target_path +
-                                         "': " + ren_ec.message());
-  }
-  return Ok();
+  return pike::WriteFileAtomically(
+      target_path, body,
+      {.mode = 0600, .fsync = false, .label = "export file"});
 }
 
 }  // namespace

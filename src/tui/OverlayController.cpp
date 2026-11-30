@@ -4,6 +4,7 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/config/ProjectTrust.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -70,25 +71,11 @@ std::string FormatOverlayKeyLabel(const KeybindingsManager* keybindings,
 }
 
 std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
+  return pike::ToLowerAscii(text);
 }
 
 std::string_view TrimAsciiView(std::string_view text) {
-  while (!text.empty() &&
-         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() &&
-         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
-    text.remove_suffix(1);
-  }
-  return text;
+  return pike::TrimAscii(text);
 }
 
 std::size_t StepOverlayIndex(std::size_t current, std::size_t count,

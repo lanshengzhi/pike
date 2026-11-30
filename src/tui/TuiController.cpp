@@ -4,6 +4,7 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,17 +23,7 @@
 namespace pike::tui::detail {
 
 std::string TrimAscii(std::string_view text) {
-  std::size_t begin = 0;
-  std::size_t end = text.size();
-  while (begin < end && (text[begin] == ' ' || text[begin] == '\t' ||
-                         text[begin] == '\r' || text[begin] == '\n')) {
-    ++begin;
-  }
-  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
-                         text[end - 1] == '\r' || text[end - 1] == '\n')) {
-    --end;
-  }
-  return std::string{text.substr(begin, end - begin)};
+  return std::string{pike::TrimAscii(text)};
 }
 
 std::string ShortSessionId(std::string_view id) {

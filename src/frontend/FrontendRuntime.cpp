@@ -130,67 +130,6 @@ std::vector<std::string> SplitCsvTokens(
   return out;
 }
 
-template <typename RouteCfg>
-void ApplyRouteIdleTimeoutIfSupported(
-    RouteCfg& route, const std::optional<std::uint64_t>& idle_ms) {
-  if (!idle_ms.has_value()) {
-    return;
-  }
-  if constexpr (requires { route.idle_timeout_ms = *idle_ms; }) {
-    route.idle_timeout_ms = *idle_ms;
-  } else if constexpr (requires {
-                         route.idle_timeout = std::chrono::milliseconds{0};
-                       }) {
-    route.idle_timeout =
-        std::chrono::milliseconds{static_cast<std::int64_t>(*idle_ms)};
-  }
-}
-
-template <typename RouterCfg>
-void ApplyRouterIdleTimeoutIfSupported(
-    RouterCfg& cfg, const std::optional<std::uint64_t>& idle_ms) {
-  if (!idle_ms.has_value()) {
-    return;
-  }
-  if constexpr (requires { cfg.idle_timeout_ms = *idle_ms; }) {
-    cfg.idle_timeout_ms = *idle_ms;
-  } else if constexpr (requires {
-                         cfg.idle_timeout = std::chrono::milliseconds{0};
-                       }) {
-    cfg.idle_timeout =
-        std::chrono::milliseconds{static_cast<std::int64_t>(*idle_ms)};
-  }
-}
-
-template <typename HttpT = pike::HttpClient>
-pike::Result<pike::HttpClient> CreateConfiguredHttpClient(
-    pike::EventLoop& loop, const pike::config::Settings& merged,
-    bool& used_config_proxy) {
-  used_config_proxy = false;
-  if constexpr (requires {
-                  typename HttpT::Config;
-                  HttpT::Create(loop, typename HttpT::Config{});
-                }) {
-    typename HttpT::Config http_cfg{};
-    if constexpr (requires { http_cfg.default_proxy = std::string{}; }) {
-      http_cfg.default_proxy = merged.http_proxy.value_or("");
-      used_config_proxy = true;
-    }
-    if (merged.http_idle_timeout_ms.has_value()) {
-      if constexpr (requires {
-                      http_cfg.default_idle_timeout =
-                          std::chrono::milliseconds{0};
-                    }) {
-        http_cfg.default_idle_timeout = std::chrono::milliseconds{
-            static_cast<std::int64_t>(*merged.http_idle_timeout_ms)};
-      }
-    }
-    return HttpT::Create(loop, std::move(http_cfg));
-  } else {
-    return HttpT::Create(loop);
-  }
-}
-
 // Reactor-backed wrapper around ModelRouter enforcing Settings
 // `http_idle_timeout_ms` across streaming requests on the single-threaded
 // EventLoop.
@@ -365,7 +304,6 @@ pike::ai::ModelRouter::Config BuildRouterConfig(
     std::map<std::string, std::string> stored_api_keys, std::string cache_path,
     std::chrono::seconds cache_ttl, std::vector<std::string>& diagnostics) {
   pike::ai::ModelRouter::Config cfg;
-  ApplyRouterIdleTimeoutIfSupported(cfg, merged.http_idle_timeout_ms);
   for (const auto& [name, ep] : merged.providers) {
     auto proto = pike::ai::ParseProviderProtocol(ep.protocol);
     if (!proto.has_value()) {
@@ -379,7 +317,6 @@ pike::ai::ModelRouter::Config BuildRouterConfig(
         .api_key_env = ep.api_key_env,
         .extra_headers = ep.extra_headers,
     };
-    ApplyRouteIdleTimeoutIfSupported(route, merged.http_idle_timeout_ms);
     cfg.providers.emplace(name, std::move(route));
 
     if (!ep.models.empty()) {
@@ -685,12 +622,10 @@ struct FrontendRuntime::Impl {
                                 options.api_key_override);
     }
 
-    bool used_config_proxy = false;
-    PIKE_ASSIGN_OR_RETURN(
-        pike::HttpClient created_http,
-        CreateConfiguredHttpClient(loop, merged, used_config_proxy));
-    if (!used_config_proxy && merged.http_proxy.has_value() &&
-        !merged.http_proxy->empty() && !HasAnyProxyEnv()) {
+    PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
+                          pike::HttpClient::Create(loop));
+    if (merged.http_proxy.has_value() && !merged.http_proxy->empty() &&
+        !HasAnyProxyEnv()) {
       ::setenv("ALL_PROXY", merged.http_proxy->c_str(), 1);
       set_all_proxy_env = true;
     }
@@ -1558,10 +1493,8 @@ FrontendRuntime::DiscoverCatalog(ModelDiscoveryOptions options,
     owned_loop = std::make_unique<pike::EventLoop>();
     loop_ptr = owned_loop.get();
   }
-  bool used_config_proxy = false;
-  PIKE_ASSIGN_OR_RETURN(
-      pike::HttpClient http,
-      CreateConfiguredHttpClient(*loop_ptr, merged, used_config_proxy));
+  PIKE_ASSIGN_OR_RETURN(pike::HttpClient http,
+                        pike::HttpClient::Create(*loop_ptr));
 
   pike::ai::ModelCatalog::Config cat_cfg{
       .providers = std::move(router_cfg.providers),

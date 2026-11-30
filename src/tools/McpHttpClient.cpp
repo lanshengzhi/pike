@@ -1,6 +1,7 @@
 #include "McpHttpClient.hpp"
 
 #include "McpPeer.hpp"
+#include "pike/ai/SseParser.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 
 #include <algorithm>
@@ -486,80 +487,26 @@ struct McpHttpClient::Impl {
       std::string_view raw_body, std::size_t max_bytes,
       std::string_view expected_id) const {
     std::optional<McpIncoming> matched{};
-    std::string sse_line_buffer;
-    std::string sse_event_data;
-    bool sse_has_data = false;
-
-    auto flush_event = [&]() {
-      if (sse_has_data && !matched.has_value() && !sse_event_data.empty()) {
-        auto frame = DecodeMcpFrame(sse_event_data);
-        if (frame.has_value() && frame->kind == McpIncoming::Kind::kResponse &&
-            frame->id_kind != McpIdKind::kNone && frame->id == expected_id) {
-          matched = std::move(*frame);
-        }
+    pike::ai::SseParser parser{
+        [&](const pike::ai::SseParser::Event& ev) {
+          if (matched.has_value() || ev.data.empty()) {
+            return;
+          }
+          auto frame = DecodeMcpFrame(ev.data);
+          if (frame.has_value() &&
+              frame->kind == McpIncoming::Kind::kResponse &&
+              frame->id_kind != McpIdKind::kNone && frame->id == expected_id) {
+            matched = std::move(*frame);
+          }
+        },
+        max_bytes};
+    if (!parser.Feed(raw_body) || !parser.Complete()) {
+      if (matched.has_value()) {
+        return matched;
       }
-      sse_event_data.clear();
-      sse_has_data = false;
-    };
-
-    auto append_data_line = [&](std::string_view line) -> McpResult<void> {
-      const std::size_t colon = line.find(':');
-      const std::string_view field =
-          colon == std::string_view::npos ? line : line.substr(0, colon);
-      if (field != "data") {
-        return {};
-      }
-      std::string_view value = colon == std::string_view::npos
-                                   ? std::string_view{}
-                                   : line.substr(colon + 1);
-      if (!value.empty() && value.front() == ' ') {
-        value.remove_prefix(1);
-      }
-      const std::size_t sep_cost = sse_has_data ? 1U : 0U;
-      if (sse_event_data.size() + sep_cost + value.size() > max_bytes) {
-        return std::unexpected(peer.Error(
-            McpErrorKind::kProtocolError,
-            "MCP SSE event exceeded " + std::to_string(max_bytes) + " bytes"));
-      }
-      if (sse_has_data) {
-        sse_event_data.push_back('\n');
-      }
-      sse_event_data.append(value);
-      sse_has_data = true;
-      return {};
-    };
-
-    const std::string_view raw_view{raw_body};
-    std::size_t pos = 0;
-    while (pos <= raw_view.size() && !matched.has_value()) {
-      const std::size_t nl = raw_view.find('\n', pos);
-      const std::string_view chunk = nl == std::string_view::npos
-                                         ? raw_view.substr(pos)
-                                         : raw_view.substr(pos, nl - pos);
-      if (sse_line_buffer.size() + chunk.size() > max_bytes) {
-        return std::unexpected(peer.Error(
-            McpErrorKind::kProtocolError,
-            "MCP SSE line exceeded " + std::to_string(max_bytes) + " bytes"));
-      }
-      sse_line_buffer.append(chunk);
-      if (!sse_line_buffer.empty() && sse_line_buffer.back() == '\r') {
-        sse_line_buffer.pop_back();
-      }
-      if (sse_line_buffer.empty()) {
-        flush_event();
-      } else if (sse_line_buffer.front() != ':') {
-        if (auto ok = append_data_line(sse_line_buffer); !ok.has_value()) {
-          return std::unexpected(std::move(ok.error()));
-        }
-      }
-      sse_line_buffer.clear();
-      if (nl == std::string_view::npos || nl + 1 == raw_body.size()) {
-        break;
-      }
-      pos = nl + 1;
-    }
-    if (!matched.has_value()) {
-      flush_event();
+      return std::unexpected(peer.Error(
+          McpErrorKind::kProtocolError,
+          "MCP SSE event exceeded " + std::to_string(max_bytes) + " bytes"));
     }
     return matched;
   }

@@ -4,6 +4,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/FileLock.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/glaze.hpp>
@@ -153,30 +154,11 @@ pike::Status WriteTrustMap(
   }
   json += "}\n";
 
-  const std::string tmp_path =
-      trust_path + ".tmp." + std::to_string(::getpid());
-  pike::UniqueFile file = pike::OpenFile(tmp_path.c_str(), "wb");
-  if (file == nullptr) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to write trust store " + trust_path + ": " +
-                          std::strerror(errno));
-  }
-  const std::size_t written =
-      std::fwrite(json.data(), 1, json.size(), file.get());
-  const int close_rc = pike::CloseFile(file);
-  if (written != json.size() || close_rc != 0) {
-    (void)::unlink(tmp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to flush trust store " + trust_path);
-  }
-  if (::rename(tmp_path.c_str(), trust_path.c_str()) != 0) {
-    const int err = errno;
-    (void)::unlink(tmp_path.c_str());
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to replace trust store " + trust_path + ": " +
-                          std::strerror(err));
-  }
-  return pike::Ok();
+  return pike::WriteFileAtomically(trust_path, json,
+                                   {.mode = 0644,
+                                    .create_parent_dirs = true,
+                                    .fsync = false,
+                                    .label = "trust store"});
 }
 
 std::optional<ProjectTrustEntry> FindNearestEntry(

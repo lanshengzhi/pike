@@ -1,6 +1,7 @@
 #include "ToolWireSchemas.hpp"
 
 #include "ReadKernelTypes.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -730,21 +731,8 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   return edits;
 }
 
-bool IsAsciiWhitespace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' ||
-         ch == '\r';
-}
-
 std::string TrimAsciiWhitespace(std::string_view text) {
-  std::size_t begin = 0U;
-  while (begin < text.size() && IsAsciiWhitespace(text[begin])) {
-    ++begin;
-  }
-  std::size_t end = text.size();
-  while (end > begin && IsAsciiWhitespace(text[end - 1U])) {
-    --end;
-  }
-  return std::string{text.substr(begin, end - begin)};
+  return std::string{pike::TrimAscii(text)};
 }
 
 pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {

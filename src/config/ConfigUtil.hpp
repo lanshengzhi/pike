@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Frontmatter.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
@@ -18,12 +19,7 @@
 namespace pike::config::detail {
 
 inline std::string_view TrimAscii(std::string_view text) {
-  const std::size_t first = text.find_first_not_of(" \t\r\n\v\f");
-  if (first == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t last = text.find_last_not_of(" \t\r\n\v\f");
-  return text.substr(first, last - first + 1);
+  return pike::TrimAscii(text);
 }
 
 inline std::optional<std::string> ReadTextFile(const std::string& path,

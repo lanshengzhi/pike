@@ -11,6 +11,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <array>
@@ -32,17 +33,10 @@
 namespace pike::cli {
 namespace {
 
-bool HasNonWhitespace(std::string_view text) {
-  return text.find_first_not_of(" \t\r\n\v\f") != std::string_view::npos;
-}
+using pike::HasNonWhitespace;
 
 std::string_view TrimWhitespace(std::string_view text) {
-  const std::size_t begin = text.find_first_not_of(" \t\r\n\v\f");
-  if (begin == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t end = text.find_last_not_of(" \t\r\n\v\f");
-  return text.substr(begin, end - begin + 1);
+  return pike::TrimAscii(text);
 }
 
 std::string ExpandTilde(const std::string& path) {
@@ -69,10 +63,8 @@ Result<std::string> ReadBinaryFile(const std::string& display_path,
 }
 
 void StripUtf8Bom(std::string& text) {
-  if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
-      static_cast<unsigned char>(text[1]) == 0xBB &&
-      static_cast<unsigned char>(text[2]) == 0xBF) {
-    text.erase(0, 3);
+  if (text.starts_with(pike::kUtf8Bom)) {
+    text.erase(0, pike::kUtf8Bom.size());
   }
 }
 

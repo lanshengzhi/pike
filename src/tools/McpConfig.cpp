@@ -2,6 +2,8 @@
 
 #include "McpToolSource.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/FileUtils.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <glaze/containers/ordered_map.hpp>
@@ -118,19 +120,10 @@ bool IsPortableServerName(std::string_view name) noexcept {
 }
 
 std::string_view StripUtf8Bom(std::string_view text) noexcept {
-  if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
-      static_cast<unsigned char>(text[1]) == 0xBB &&
-      static_cast<unsigned char>(text[2]) == 0xBF) {
-    return text.substr(3);
-  }
-  return text;
+  return pike::StripUtf8BomView(text);
 }
 
-bool HasNonWhitespace(std::string_view text) noexcept {
-  return std::any_of(text.begin(), text.end(), [](char c) {
-    return c != ' ' && c != '\t' && c != '\r' && c != '\n';
-  });
-}
+using pike::HasNonWhitespace;
 
 std::optional<std::uint16_t> ParsePortNumber(std::string_view text) noexcept {
   if (text.empty()) {
@@ -243,37 +236,11 @@ Result<std::string> ReadConfigFile(const std::string& path, LookupMode mode) {
 
 Status WriteConfigFileAtomic(const std::string& path,
                              std::string_view content) {
-  std::error_code ec;
-  const std::filesystem::path fs_path(path);
-  if (fs_path.has_parent_path()) {
-    std::filesystem::create_directories(fs_path.parent_path(), ec);
-    if (ec) {
-      return Fail(ErrorCode::kIoError,
-                  "failed to create directory for MCP config '" + path +
-                      "': " + ec.message());
-    }
-  }
-  const std::string tmp_path = path + ".tmp";
-  pike::UniqueFile file = pike::OpenFile(tmp_path.c_str(), "wb");
-  if (file == nullptr) {
-    return Fail(ErrorCode::kIoError,
-                "failed to open MCP config '" + tmp_path +
-                    "': " + std::string{std::strerror(errno)});
-  }
-  const std::size_t written =
-      std::fwrite(content.data(), 1, content.size(), file.get());
-  const bool err = written != content.size() || std::ferror(file.get()) != 0;
-  if (pike::CloseFile(file) != 0 || err) {
-    std::remove(tmp_path.c_str());
-    return Fail(ErrorCode::kIoError, "failed to write MCP config: " + path);
-  }
-  if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    std::remove(tmp_path.c_str());
-    return Fail(ErrorCode::kIoError,
-                "failed to replace MCP config '" + path +
-                    "': " + std::string{std::strerror(errno)});
-  }
-  return Ok();
+  return pike::WriteFileAtomically(path, content,
+                                   {.mode = 0644,
+                                    .create_parent_dirs = true,
+                                    .fsync = false,
+                                    .label = "MCP config"});
 }
 
 Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(

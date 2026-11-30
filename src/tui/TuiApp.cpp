@@ -2,6 +2,7 @@
 
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include "DifferentialRenderer.hpp"
@@ -44,26 +45,10 @@ constexpr auto kClipboardReadTimeout = std::chrono::milliseconds{2000};
 constexpr std::size_t kMaxClipboardListBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxClipboardReadBytes = std::size_t{20} * 1024 * 1024;
 
-std::string_view TrimAsciiView(std::string_view text) noexcept {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
-                           text.front() == '\r' || text.front() == '\n')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
-                           text.back() == '\r' || text.back() == '\n')) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
+using pike::ToLowerAscii;
 
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
+std::string_view TrimAsciiView(std::string_view text) noexcept {
+  return pike::TrimAscii(text);
 }
 
 bool EqualsAsciiCaseInsensitive(std::string_view a,

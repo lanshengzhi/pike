@@ -43,10 +43,6 @@ struct TruncationResult {
     std::string_view content, std::size_t max_lines = kDefaultMaxLines,
     std::size_t max_bytes = kDefaultMaxBytes);
 
-[[nodiscard]] TruncationResult TruncateTail(
-    std::string_view content, std::size_t max_lines = kDefaultMaxLines,
-    std::size_t max_bytes = kDefaultMaxBytes);
-
 struct LineTruncation {
   std::string text{};
   bool was_truncated{false};

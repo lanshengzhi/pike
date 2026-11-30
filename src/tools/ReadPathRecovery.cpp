@@ -2,6 +2,8 @@
 
 #include "ReadAcquire.hpp"
 #include "ReadDecode.hpp"
+#include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -51,15 +53,7 @@ std::string JoinDirAndName(std::string_view dir, std::string_view name) {
   return out;
 }
 
-std::string ToLowerAscii(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
+using pike::ToLowerAscii;
 
 std::string_view StemOf(std::string_view name) noexcept {
   const std::size_t dot = name.find_last_of('.');
@@ -176,43 +170,12 @@ std::string CanonicalizeFilename(std::string_view name) {
   out.reserve(name.size());
   std::size_t i = 0U;
   while (i < name.size()) {
-    const auto b0 = static_cast<unsigned char>(name[i]);
-    if (b0 < 0x80U) {
+    const std::size_t start = i;
+    char32_t cp = 0U;
+    if (!pike::utf8::DecodeNext(name, i, cp)) {
       out.push_back(name[i++]);
       continue;
     }
-    std::uint32_t cp = 0U;
-    std::size_t len = 1U;
-    if ((b0 & 0xE0U) == 0xC0U && i + 2U <= name.size()) {
-      const auto b1 = static_cast<unsigned char>(name[i + 1U]);
-      if ((b1 & 0xC0U) == 0x80U) {
-        cp = ((static_cast<std::uint32_t>(b0 & 0x1FU) << 6U) |
-              static_cast<std::uint32_t>(b1 & 0x3FU));
-        len = 2U;
-      }
-    } else if ((b0 & 0xF0U) == 0xE0U && i + 3U <= name.size()) {
-      const auto b1 = static_cast<unsigned char>(name[i + 1U]);
-      const auto b2 = static_cast<unsigned char>(name[i + 2U]);
-      if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
-        cp = ((static_cast<std::uint32_t>(b0 & 0x0FU) << 12U) |
-              (static_cast<std::uint32_t>(b1 & 0x3FU) << 6U) |
-              static_cast<std::uint32_t>(b2 & 0x3FU));
-        len = 3U;
-      }
-    } else if ((b0 & 0xF8U) == 0xF0U && i + 4U <= name.size()) {
-      const auto b1 = static_cast<unsigned char>(name[i + 1U]);
-      const auto b2 = static_cast<unsigned char>(name[i + 2U]);
-      const auto b3 = static_cast<unsigned char>(name[i + 3U]);
-      if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U &&
-          (b3 & 0xC0U) == 0x80U) {
-        cp = ((static_cast<std::uint32_t>(b0 & 0x07U) << 18U) |
-              (static_cast<std::uint32_t>(b1 & 0x3FU) << 12U) |
-              (static_cast<std::uint32_t>(b2 & 0x3FU) << 6U) |
-              static_cast<std::uint32_t>(b3 & 0x3FU));
-        len = 4U;
-      }
-    }
-
     if (cp == 0x00A0U || cp == 0x202FU || cp == 0x3000U ||
         (cp >= 0x2000U && cp <= 0x200AU)) {
       out.push_back(' ');
@@ -223,9 +186,8 @@ std::string CanonicalizeFilename(std::string_view name) {
     } else if ((cp >= 0x2010U && cp <= 0x2015U) || cp == 0x2212U) {
       out.push_back('-');
     } else {
-      out.append(name.substr(i, len));
+      out.append(name.substr(start, i - start));
     }
-    i += len;
   }
   return out;
 }

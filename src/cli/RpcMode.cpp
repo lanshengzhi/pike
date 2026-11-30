@@ -13,6 +13,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -123,17 +124,7 @@ constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 constexpr glz::opts kWriteOpts{.skip_null_members = true};
 
 std::string TrimAscii(std::string_view text) {
-  std::size_t start = 0;
-  while (start < text.size() &&
-         std::isspace(static_cast<unsigned char>(text[start])) != 0) {
-    ++start;
-  }
-  std::size_t end = text.size();
-  while (end > start &&
-         std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
-    --end;
-  }
-  return std::string{text.substr(start, end - start)};
+  return std::string{pike::TrimAscii(text)};
 }
 
 // Preserve exact 64-bit unsigned/signed integers (e.g., file_identity.mtime_ns)
