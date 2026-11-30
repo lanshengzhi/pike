@@ -466,12 +466,14 @@ TEST_CASE(
 
   // Bash: 1 long line wrapping into 3 visual lines at content_w=58 + 20 short
   // lines -> 3 earlier visual lines hidden!
-  std::string bash_body = "exit_code=0\n" + std::string(130, 'x') + "\n";
+  std::string bash_body = std::string(130, 'x') + "\n";
   bash_body += MakeNumberedLines("short-", 20);
   const ToolCardInput bash_in{
       .tool_name = "bash",
       .arguments_json = R"({"command":"seq 1 20","timeout":30})",
       .content = bash_body,
+      .details_json =
+          R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":50,"truncated":false,"binary":false,"lossy":false,"total_bytes":290,"total_lines":21,"spill_elided_bytes":0,"budget_used":{"lines":21,"chars":290,"est_tokens":73}})",
       .state = ToolCardState::kSuccess,
   };
   const std::string b_collapsed = StripAnsi(JoinLines(RenderToolExecutionCard(
@@ -490,15 +492,15 @@ TEST_CASE(
   CHECK(b_expanded.find("xxxxxx") != std::string::npos);
   CHECK(b_expanded.find("Ctrl+O to expand") == std::string::npos);
 
-  // Non-zero bash exit (including PromptRun's Error[...] normalization) renders
-  // kToolErrorBg and "(exit 2)" in kError without leaking error/exit_code text.
+  // Non-zero bash exit renders kToolErrorBg and "(exit 2)" in kError from
+  // details_json without duplicating the bottom-anchored status line.
   const ToolCardInput bash_fail{
       .tool_name = "bash",
       .arguments_json = R"({"command":"false"})",
-      .content =
-          "Error[SubprocessFailed]: bash: command exited with exit_code=2\n"
-          "exit_code=2\nboom\n",
-      .error_message = "bash: command exited with exit_code=2",
+      .content = "boom\nCommand exited with code 2",
+      .error_message = "Command exited with code 2",
+      .details_json =
+          R"({"execution_stop":"exited","exit_code":2,"wall_time_ms":10,"truncated":false,"binary":false,"lossy":false,"total_bytes":5,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":5,"est_tokens":2}})",
       .state = ToolCardState::kError,
   };
   const std::string bf_joined =
@@ -674,12 +676,12 @@ TEST_CASE(
   const ToolCardInput bash_base{
       .tool_name = "bash",
       .arguments_json = R"({"command":"echo hi"})",
-      .content = "exit_code=0\nhi\n",
+      .content = "hi\n",
       .state = ToolCardState::kSuccess,
   };
   ToolCardInput bash_with_details = bash_base;
   bash_with_details.details_json =
-      R"({"output":"hi\n","truncated":false,"exit_code":0,"wall_time_seconds":0.1})";
+      R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":100,"truncated":false,"binary":false,"lossy":false,"total_bytes":3,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":3,"est_tokens":1}})";
   CHECK(RenderToolExecutionCard(bash_with_details, 80, theme) ==
         RenderToolExecutionCard(bash_base, 80, theme));
 
@@ -724,4 +726,120 @@ TEST_CASE(
   CHECK(StripAnsi(tv_lines[1]).starts_with(" read dot.png"));
   CHECK(JoinLines(tv_lines).find("file_identity") == std::string::npos);
   CHECK(tv_lines.back().find("[image image/png") != std::string::npos);
+}
+
+TEST_CASE(
+    "ToolRenderers: RenderBashCard consumes BashDetailsWire and strips "
+    "workspace cd for display") {
+  const Theme theme = Theme::Dark(/*true_color=*/true);
+
+  SUBCASE("strips provably-no-op leading workspace cd and cd . on header") {
+    const ToolCardInput input{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"cd /ws/proj && make test"})",
+        .content = "all passed\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":25,"truncated":false,"binary":false,"lossy":false,"total_bytes":11,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":11,"est_tokens":3}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string plain = StripAnsi(JoinLines(RenderToolExecutionCard(
+        input, 80, theme,
+        ToolCardOptions{.expanded = false,
+                        .output_pad = 1,
+                        .workspace_root = "/ws/proj"})));
+    CHECK(plain.find("$ make test") != std::string::npos);
+    CHECK(plain.find("cd /ws/proj") == std::string::npos);
+    CHECK(plain.find("all passed") != std::string::npos);
+  }
+
+  SUBCASE("renders non-zero exit from details_json without scraping body") {
+    const ToolCardInput input{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"false"})",
+        .content = "boom\nCommand exited with code 2",
+        .error_message = "Command exited with code 2",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":2,"wall_time_ms":10,"truncated":false,"binary":false,"lossy":false,"total_bytes":5,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":5,"est_tokens":2}})",
+        .state = ToolCardState::kError,
+    };
+    const std::string joined =
+        JoinLines(RenderToolExecutionCard(input, 80, theme));
+    const std::string plain = StripAnsi(joined);
+    CHECK(joined.find(theme.FgSgr(ThemeToken::kError) + "(exit 2)") !=
+          std::string::npos);
+    CHECK(plain.find("boom") != std::string::npos);
+    // Bottom-anchored status is shown once as the styled error footer, not
+    // duplicated in the output body.
+    CHECK(plain.find("Command exited with code 2") == std::string::npos);
+  }
+
+  SUBCASE("renders signal, timeout, aborted, and detached from details_json") {
+    const ToolCardInput sig_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"kill -9 $$"})",
+        .content = "partial\nCommand terminated by signal SIGKILL (137)",
+        .error_message = "Command terminated by signal SIGKILL (137)",
+        .details_json =
+            R"({"execution_stop":"signaled","signal":9,"signal_name":"SIGKILL","wall_time_ms":15,"truncated":false,"binary":false,"lossy":false,"total_bytes":8,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":8,"est_tokens":2}})",
+        .state = ToolCardState::kError,
+    };
+    const std::string sig_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(sig_in, 80, theme)));
+    CHECK(sig_plain.find("partial") != std::string::npos);
+    CHECK(sig_plain.find("(signal SIGKILL, 137)") != std::string::npos);
+
+    const ToolCardInput to_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"sleep 5","timeout":0.1})",
+        .content = "Command timed out after 0.1s",
+        .error_message = "Command timed out after 0.1s",
+        .details_json =
+            R"({"execution_stop":"timed_out","foreground_timeout_ms":100,"wall_time_ms":102,"truncated":false,"binary":false,"lossy":false,"total_bytes":0,"total_lines":0,"spill_elided_bytes":0,"budget_used":{"lines":0,"chars":0,"est_tokens":0}})",
+        .state = ToolCardState::kError,
+    };
+    const std::string to_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(to_in, 80, theme)));
+    CHECK(to_plain.find("(timed out after 0.1s)") != std::string::npos);
+
+    const ToolCardInput abort_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"sleep 5"})",
+        .content = "halfway\nCommand aborted",
+        .error_message = "Command aborted",
+        .details_json =
+            R"({"execution_stop":"aborted","wall_time_ms":50,"truncated":false,"binary":false,"lossy":false,"total_bytes":8,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":8,"est_tokens":2}})",
+        .state = ToolCardState::kError,
+    };
+    const std::string abort_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(abort_in, 80, theme)));
+    CHECK(abort_plain.find("halfway") != std::string::npos);
+    CHECK(abort_plain.find("(aborted)") != std::string::npos);
+
+    const ToolCardInput det_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"cmake --build build"})",
+        .content = "compiling...\n[Detached as background job bg_1]",
+        .details_json =
+            R"({"execution_stop":"detached","job_id":"bg_1","wall_time_ms":120000,"truncated":false,"binary":false,"lossy":false,"total_bytes":13,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":13,"est_tokens":4}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string det_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(det_in, 80, theme)));
+    CHECK(det_plain.find("bg_1") != std::string::npos);
+  }
+
+  SUBCASE("does not scrape literal exit_code= text emitted by user command") {
+    const ToolCardInput literal_in{
+        .tool_name = "bash",
+        .arguments_json = R"({"command":"echo exit_code=42"})",
+        .content = "exit_code=42\n",
+        .details_json =
+            R"({"execution_stop":"exited","exit_code":0,"wall_time_ms":5,"truncated":false,"binary":false,"lossy":false,"total_bytes":13,"total_lines":1,"spill_elided_bytes":0,"budget_used":{"lines":1,"chars":13,"est_tokens":4}})",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string lit_plain =
+        StripAnsi(JoinLines(RenderToolExecutionCard(literal_in, 80, theme)));
+    CHECK(lit_plain.find("exit_code=42") != std::string::npos);
+    CHECK(lit_plain.find("(exit 42)") == std::string::npos);
+  }
 }

@@ -4,6 +4,7 @@
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "BashPrepare.hpp"
 #include "BuiltinFileTools.hpp"
 #include "ToolWireSchemas.hpp"
 #include "ToolsTestHelpers.hpp"
@@ -299,22 +300,40 @@ TEST_CASE("edit conformance: overlapping edits report the canonical wording") {
         "edit or target disjoint regions.");
 }
 
-TEST_CASE("bash conformance: no implicit default timeout") {
-  pike::tools::detail::BashArgs args{.command = "true"};
-  ToolPipeline::Config config;
+TEST_CASE("bash conformance: default foreground timeout, override, and clamp") {
+  const auto fake_exec = [](std::string_view p) { return p == "/bin/bash"; };
+  pike::tools::bash_kernel::BashPrepareConfig cfg{
+      .workspace_root = "/tmp",
+      .executable_check = fake_exec,
+  };
 
-  CHECK_FALSE(pike::tools::detail::BashTimeout(args, config).has_value());
+  const auto def_req = pike::tools::bash_kernel::PrepareBashRequest(
+      pike::tools::tool_wire::BashWire{.command = "true"}, cfg);
+  REQUIRE(def_req.has_value());
+  CHECK(def_req->foreground_timeout_ms ==
+        pike::tools::bash_kernel::kDefaultForegroundYieldMs);
+  CHECK_FALSE(def_req->timeout_clamped);
 
-  args.timeout_seconds = 2.5;
-  const auto explicit_timeout = pike::tools::detail::BashTimeout(args, config);
-  REQUIRE(explicit_timeout.has_value());
-  CHECK(explicit_timeout->count() == 2500);
+  const auto exp_req = pike::tools::bash_kernel::PrepareBashRequest(
+      pike::tools::tool_wire::BashWire{.command = "true", .timeout = 2.5}, cfg);
+  REQUIRE(exp_req.has_value());
+  CHECK(exp_req->foreground_timeout_ms == 2500U);
+  CHECK_FALSE(exp_req->timeout_clamped);
 
-  args.timeout_seconds.reset();
-  config.bash_default_timeout = std::chrono::milliseconds{1500};
-  const auto configured = pike::tools::detail::BashTimeout(args, config);
-  REQUIRE(configured.has_value());
-  CHECK(configured->count() == 1500);
+  const auto clamped = pike::tools::bash_kernel::PrepareBashRequest(
+      pike::tools::tool_wire::BashWire{.command = "true", .timeout = 3600.0},
+      cfg);
+  REQUIRE(clamped.has_value());
+  CHECK(clamped->foreground_timeout_ms ==
+        pike::tools::bash_kernel::kMaxForegroundYieldMs);
+  CHECK(clamped->requested_timeout_ms == 3'600'000U);
+  CHECK(clamped->timeout_clamped);
+
+  cfg.default_foreground_timeout_ms = 0U;
+  const auto unbounded = pike::tools::bash_kernel::PrepareBashRequest(
+      pike::tools::tool_wire::BashWire{.command = "true"}, cfg);
+  REQUIRE(unbounded.has_value());
+  CHECK_FALSE(unbounded->foreground_timeout_ms.has_value());
 }
 
 TEST_CASE("bash conformance: a command without a timeout parameter runs") {

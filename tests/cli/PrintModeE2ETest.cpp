@@ -347,8 +347,7 @@ TEST_CASE(
   CHECK(messages3[4]["content"].get_string().find(
             "-hello pike\n+hello world\n") != std::string::npos);
   CHECK(messages3[6]["tool_call_id"].get_string() == "call_verify");
-  CHECK(messages3[6]["content"].get_string().find("exit_code=0") !=
-        std::string::npos);
+  CHECK(messages3[6]["content"].get_string() == "(no output)");
 }
 
 TEST_CASE(
