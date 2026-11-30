@@ -39,6 +39,9 @@ class BashSanitizer {
   [[nodiscard]] std::uint64_t TotalBytes() const noexcept {
     return total_bytes_;
   }
+  [[nodiscard]] std::string_view PendingLine() const noexcept {
+    return current_line_;
+  }
 
  private:
   enum class EscapeState : std::uint8_t {

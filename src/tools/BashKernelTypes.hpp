@@ -21,6 +21,11 @@ struct BashWire {
   std::optional<bool> background{};
 };
 
+// Single authoritative wire struct for the `bash_stop` companion tool.
+struct BashStopWire {
+  std::optional<std::string> id{};
+};
+
 }  // namespace pike::tools::tool_wire
 
 namespace pike::tools::bash_kernel {
@@ -181,10 +186,13 @@ struct BashOutputSummary {
 
 struct BashOutcome {
   ExecutionStop stop{Exited{0}};
+  std::optional<std::string> job_id{};
   std::uint64_t wall_time_ms{0};
   std::optional<std::uint64_t> foreground_timeout_ms{};
   std::optional<std::uint64_t> requested_timeout_ms{};
+  std::optional<std::uint64_t> background_hard_timeout_ms{};
   bool timeout_clamped{false};
+  std::string extra_note{};
   BashOutputSummary output{};
 };
 

@@ -134,10 +134,15 @@ class OutputShaper {
     return sanitizer_.TotalBytes();
   }
 
+  // Non-destructive snapshot of bounded output captured so far (for background
+  // detach previews without closing the live spill file).
+  [[nodiscard]] BashOutputSummary Snapshot() const;
+
   // Finalizes shaping and closes the spill fd, returning `BashOutputSummary`.
   [[nodiscard]] BashOutputSummary Finish();
 
  private:
+  [[nodiscard]] BashOutputSummary BuildSummary(bool include_live_pending) const;
   struct ShapedLine {
     std::uint64_t line_number{0};
     std::string text{};

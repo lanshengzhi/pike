@@ -21,6 +21,7 @@ enum class ToolKind : std::uint8_t {
   kWrite,
   kEdit,
   kBash,
+  kBashStop,
   kGrep,
   kFind,
   kLs,
@@ -32,7 +33,8 @@ struct ToolSpec {
   ToolKind kind;
   bool read_only;
   ToolExposure exposure;
-  bool default_active;
+  bool default_active{false};
+  bool requires_background_tasks{false};
   std::string_view prompt_snippet;
   std::string_view description;
   std::string_view parameters_schema;
@@ -65,22 +67,28 @@ struct BashArgs {
   std::optional<bool> background{};
 };
 
+struct BashStopArgs {
+  std::string id{};
+};
+
 struct ToolSearchArgs {
   std::string query{};
   std::uint64_t limit{kDefaultToolSearchLimit};
 };
 
 using ValidatedArgs =
-    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, ToolSearchArgs>;
+    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, BashStopArgs,
+                 GrepParams, FindParams, LsParams, ToolSearchArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
-[[nodiscard]] std::span<const std::string_view>
-DefaultActiveToolNames() noexcept;
-[[nodiscard]] const ToolSpec* FindTool(std::string_view name) noexcept;
+[[nodiscard]] std::span<const std::string_view> DefaultActiveToolNames(
+    bool background_tasks_enabled = false) noexcept;
+[[nodiscard]] const ToolSpec* FindTool(
+    std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] std::string_view BashParametersSchema(
     bool background_tasks_enabled) noexcept;
-[[nodiscard]] bool IsCoreBuiltinToolName(std::string_view name) noexcept;
+[[nodiscard]] bool IsCoreBuiltinToolName(
+    std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;
 
 void AppendJsonEscaped(std::string& out, std::string_view text);

@@ -137,6 +137,7 @@ std::string FormatDurationSeconds(std::uint64_t ms) {
 BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
   BashDetailsWire wire{
       .execution_stop = std::string{ExecutionStopName(outcome.stop)},
+      .job_id = outcome.job_id,
       .wall_time_ms = outcome.wall_time_ms,
       .foreground_timeout_ms = outcome.foreground_timeout_ms,
       .requested_timeout_ms = outcome.requested_timeout_ms,
@@ -195,19 +196,23 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
                                   const BashOutcome& outcome) {
   std::string body = outcome.output.body;
   AppendLine(body, outcome.output.truncation_note);
+  const std::optional<std::uint64_t> effective_clamped_ms =
+      outcome.foreground_timeout_ms.has_value()
+          ? outcome.foreground_timeout_ms
+          : outcome.background_hard_timeout_ms;
   if (outcome.timeout_clamped && outcome.requested_timeout_ms.has_value() &&
-      outcome.foreground_timeout_ms.has_value()) {
+      effective_clamped_ms.has_value()) {
     AppendLine(body, "[timeout clamped: " +
                          FormatDurationSeconds(*outcome.requested_timeout_ms) +
                          " " + std::string{kRightArrow} + " " +
-                         FormatDurationSeconds(*outcome.foreground_timeout_ms) +
-                         "]");
+                         FormatDurationSeconds(*effective_clamped_ms) + "]");
   }
   if (outcome.output.spill_error.has_value() &&
       !outcome.output.spill_error->empty()) {
     AppendLine(body, "[Note: full output could not be saved: " +
                          *outcome.output.spill_error + "]");
   }
+  AppendLine(body, outcome.extra_note);
 
   ToolOutcome res{
       .tool_call_id = request.id,
@@ -305,6 +310,75 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
       },
       outcome.stop);
 
+  return res;
+}
+
+namespace {
+
+std::string DescribeCompletedStatus(const BackgroundJobCompleted& completed) {
+  if (completed.execution_stop == "exited" && completed.exit_code.has_value()) {
+    return "exited with code " + std::to_string(*completed.exit_code);
+  }
+  if (completed.execution_stop == "orphaned_pipe" &&
+      completed.exit_code.has_value()) {
+    return "exited with code " + std::to_string(*completed.exit_code) +
+           " (orphaned descendants terminated)";
+  }
+  if (completed.execution_stop == "signaled" && completed.signal.has_value()) {
+    const std::string name =
+        completed.signal_name.has_value() && !completed.signal_name->empty()
+            ? *completed.signal_name
+            : SignalName(*completed.signal);
+    return "terminated by signal " + name + " (" +
+           std::to_string(128 + *completed.signal) + ")";
+  }
+  if (completed.execution_stop == "timed_out") {
+    return "timed out";
+  }
+  if (completed.execution_stop == "aborted") {
+    return "stopped";
+  }
+  return completed.execution_stop.empty() ? std::string{"finished"}
+                                          : completed.execution_stop;
+}
+
+}  // namespace
+
+ToolOutcome RenderBashStopToolOutcome(const ToolCallRequest& request,
+                                      const BackgroundJobCompleted& completed,
+                                      bool already_finished) {
+  ToolOutcome res{
+      .tool_call_id = request.id,
+      .name = request.name,
+      .success = true,
+      .structured_json = completed.details_json,
+      .spilled_output_path = completed.spill_path,
+  };
+
+  if (already_finished) {
+    std::string summary = "Background job " + completed.job_id +
+                          " already finished (" +
+                          DescribeCompletedStatus(completed) + "; wall time " +
+                          FormatDurationSeconds(completed.wall_time_ms);
+    if (completed.spill_path.has_value() && !completed.spill_path->empty()) {
+      summary += "; output: " + *completed.spill_path;
+    }
+    summary += ")";
+    res.content = std::move(summary);
+    return res;
+  }
+
+  std::string body = completed.rendered_output;
+  constexpr std::string_view kAbortedLine = "Command aborted";
+  if (completed.execution_stop == "aborted") {
+    if (body == kAbortedLine) {
+      body.clear();
+    } else if (body.ends_with("\nCommand aborted")) {
+      body.resize(body.size() - kAbortedLine.size() - 1U);
+    }
+    AppendLine(body, "Background job " + completed.job_id + " stopped");
+  }
+  res.content = std::move(body);
   return res;
 }
 
