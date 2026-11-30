@@ -5,7 +5,6 @@
 #include <pike/support/UniqueFd.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "BashOutput.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <cerrno>
@@ -1516,7 +1515,8 @@ TEST_CASE(
         {.workspace_root = workspace.Path(),
          .bash_termination_grace = std::chrono::milliseconds{600},
          .bash_interrupt_settle_wait = std::chrono::milliseconds{150},
-         .max_output_bytes = 256}};
+         .bash_max_output_chars = 256U,
+         .bash_max_output_est_tokens = 64U}};
     pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
       observed += chunk.text;
       if (!cancel_triggered &&
@@ -1558,7 +1558,6 @@ TEST_CASE(
                    R"(","offset":1,"limit":5})");
     REQUIRE(read_back.success);
     CHECK(read_back.content.find("line-1-partial-data") != std::string::npos);
-    pike::tools::detail::RemoveTrackedSpillFile(*outcome.spilled_output_path);
 
     // CancelActive is idempotent while the child is still finishing grace.
     CHECK(pipeline.CancelActive() == 0);
@@ -1886,7 +1885,9 @@ TEST_CASE(
   CHECK(outcomes[0].error.code == pike::ErrorCode::kInvalidArgument);
 }
 
-TEST_CASE("ToolPipeline bash: >16 KiB output spillover to artifacts log") {
+TEST_CASE(
+    "ToolPipeline bash: RollingSpillSink spills to artifacts log without "
+    "OutputSpillover duplication") {
   pike::EventLoop loop;
   TempDir workspace;
   TempDir artifacts;
@@ -1894,12 +1895,27 @@ TEST_CASE("ToolPipeline bash: >16 KiB output spillover to artifacts log") {
   ToolPipeline::Config cfg{};
   cfg.workspace_root = workspace.Path();
   cfg.artifacts_dir = artifacts.Path();
-  cfg.spillover_threshold_bytes = 16 * 1024;
+  // Set spillover_threshold_bytes deliberately small to prove bash does NOT
+  // invoke OutputSpillover::MaybeSpillToolOutput when within BashBudget.
+  cfg.spillover_threshold_bytes = 256U;
+  cfg.bash_max_output_chars = 16U * 1024U;
+  cfg.bash_max_output_est_tokens = 4U * 1024U;
   cfg.bash_session_env.session_id = "sess-spill";
 
   ToolPipeline pipeline{loop, std::move(cfg)};
 
-  // >16 KiB bash output spills to <artifacts_dir>/<session_id>/<call_id>.log
+  // 1 KiB fits within BashBudget (16 KiB) despite exceeding
+  // spillover_threshold_bytes (256B): no OutputSpillover file should be
+  // created.
+  const ToolOutcome inline_outcome =
+      RunOne(loop, pipeline, "call_inline_ok", "bash",
+             R"({"command":"python3 -c 'print(\"x\" * 500)'"})");
+  REQUIRE(inline_outcome.success);
+  CHECK_FALSE(inline_outcome.spilled_output_path.has_value());
+  CHECK(inline_outcome.content.find("bytes / ") == std::string::npos);
+
+  // >16 KiB bash output overflows BashBudget and streams directly to
+  // <artifacts_dir>/<session_id>/<call_id>.log via RollingSpillSink.
   const std::vector<ToolCallRequest> spill_calls{ToolCallRequest{
       .id = "call_big_out",
       .name = "bash",
@@ -1911,10 +1927,12 @@ TEST_CASE("ToolPipeline bash: >16 KiB output spillover to artifacts log") {
   REQUIRE(spill_outcomes.size() == 1);
   CHECK(spill_outcomes[0].success);
   REQUIRE(spill_outcomes[0].spilled_output_path.has_value());
-  CHECK(spill_outcomes[0].raw_byte_size > 16 * 1024);
-  CHECK(spill_outcomes[0].content.find("bytes / ") != std::string::npos);
-  CHECK(spill_outcomes[0].content.find(
-            "lines omitted — full output saved at ") != std::string::npos);
+  CHECK(*spill_outcomes[0].spilled_output_path ==
+        JoinPath(JoinPath(artifacts.Path(), "sess-spill"), "call_big_out.log"));
+  CHECK(spill_outcomes[0].raw_byte_size > 16U * 1024U);
+  CHECK(spill_outcomes[0].content.find("read(path=\"" +
+                                       *spill_outcomes[0].spilled_output_path +
+                                       "\", offset=") != std::string::npos);
   CHECK(spill_outcomes[0].content.find("LINE_0000_") != std::string::npos);
   CHECK(spill_outcomes[0].content.find("LINE_0599_") != std::string::npos);
   const auto disk_log =
@@ -2806,24 +2824,11 @@ TEST_CASE("ToolPipeline selection and tool_search BM25 promotion") {
 }
 
 TEST_CASE(
-    "ToolPipeline bash output governance: spill-to-disk, head/tail, line cap, "
-    "UTF-8, and binary suppression") {
+    "ToolPipeline bash output governance: spill-to-disk, 1/8+7/8 head/tail, "
+    "line cap, sanitized streaming, binary suppression, compaction, and "
+    "confined read handoff") {
   pike::EventLoop loop;
   TempDir workspace;
-
-  auto extract_spill_path = [](std::string_view text) -> std::string {
-    constexpr std::string_view kMarker = "full output saved to ";
-    const std::size_t pos = text.find(kMarker);
-    if (pos == std::string_view::npos) {
-      return {};
-    }
-    const std::size_t start = pos + kMarker.size();
-    const std::size_t end = text.find(']', start);
-    if (end == std::string_view::npos) {
-      return {};
-    }
-    return std::string{text.substr(start, end - start)};
-  };
 
   SUBCASE("small output stays in memory with no spill file") {
     ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
@@ -2831,7 +2836,7 @@ TEST_CASE(
         RunOne(loop, pipeline, "small", "bash", R"({"command":"echo ok"})");
     REQUIRE(outcome.success);
     CHECK(outcome.content == "ok\n");
-    CHECK(outcome.content.find("full output saved to") == std::string::npos);
+    CHECK_FALSE(outcome.spilled_output_path.has_value());
     REQUIRE(outcome.structured_json.has_value());
     CHECK(outcome.structured_json->find(R"("execution_stop":"exited")") !=
           std::string::npos);
@@ -2842,23 +2847,26 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "oversized output by bytes spills to a readable temp file with head and "
-      "tail") {
-    ToolPipeline pipeline{
-        loop, {.workspace_root = workspace.Path(), .max_output_bytes = 512}};
+      "oversized output by chars spills to a readable pipeline temp file with "
+      "1/8 head and 7/8 tail") {
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash_max_output_chars = 512U,
+                           .bash_max_output_est_tokens = 128U}};
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "big_bytes", "bash",
         R"({"command":"i=1; while [ $i -le 120 ]; do echo \"item-$i-abcdef\"; i=$((i+1)); done"})");
     REQUIRE(outcome.success);
     CHECK(outcome.content.find("item-1-abcdef\n") != std::string::npos);
-    CHECK(outcome.content.find("[output truncated:") != std::string::npos);
+    CHECK(outcome.content.find("lines omitted") != std::string::npos);
     CHECK(outcome.content.find("item-120-abcdef\n") != std::string::npos);
     CHECK(outcome.content.find("item-60-abcdef\n") == std::string::npos);
 
-    const std::string spill_path = extract_spill_path(outcome.content);
-    REQUIRE(!spill_path.empty());
-    CHECK(spill_path.starts_with("/tmp/pike-bash-"));
-    CHECK(spill_path.ends_with(".log"));
+    REQUIRE(outcome.spilled_output_path.has_value());
+    const std::string spill_path = *outcome.spilled_output_path;
+    CHECK(spill_path.ends_with("/big_bytes.log"));
+    CHECK(outcome.content.find("read(path=\"" + spill_path + "\", offset=") !=
+          std::string::npos);
 
     // The model can inspect the spilled file using the `read` tool.
     const ToolOutcome read_back =
@@ -2867,64 +2875,178 @@ TEST_CASE(
     REQUIRE(read_back.success);
     CHECK(read_back.content.find("60\xE2\x86\x92"
                                  "item-60-abcdef\n") != std::string::npos);
-    pike::tools::detail::RemoveTrackedSpillFile(spill_path);
   }
 
-  SUBCASE("oversized output by lines spills even when under max_output_bytes") {
+  SUBCASE("oversized output by lines spills with 1/8 head and 7/8 tail") {
     ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "big_lines", "bash",
         R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})");
     REQUIRE(outcome.success);
     CHECK(outcome.content.find("L1\n") != std::string::npos);
-    CHECK(outcome.content.find("omitted 200 of 2200 lines") !=
+    CHECK(outcome.content.find("L250\n") != std::string::npos);
+    CHECK(outcome.content.find("200 lines omitted (lines 251-450 of 2200)") !=
           std::string::npos);
+    CHECK(outcome.content.find("L451\n") != std::string::npos);
     CHECK(outcome.content.find("L2200\n") != std::string::npos);
 
-    const std::string spill_path = extract_spill_path(outcome.content);
-    REQUIRE(!spill_path.empty());
+    REQUIRE(outcome.spilled_output_path.has_value());
+    const std::string spill_path = *outcome.spilled_output_path;
+    CHECK(outcome.content.find("read(path=\"" + spill_path +
+                               "\", offset=251, limit=200)") !=
+          std::string::npos);
+
     const ToolOutcome read_mid =
         RunOne(loop, pipeline, "read_mid", "read",
-               R"({"path":")" + spill_path + R"(","offset":1100,"limit":1})");
+               R"({"path":")" + spill_path + R"(","offset":300,"limit":1})");
     REQUIRE(read_mid.success);
-    CHECK(read_mid.content.find("1100\xE2\x86\x92"
-                                "L1100\n") != std::string::npos);
-    pike::tools::detail::RemoveTrackedSpillFile(spill_path);
+    CHECK(read_mid.content.find("300\xE2\x86\x92"
+                                "L300\n") != std::string::npos);
   }
 
-  SUBCASE("caps overly long lines and sanitizes invalid UTF-8 bytes") {
+  SUBCASE(
+      "caps lines beyond 2000 codepoints and sanitizes invalid UTF-8 bytes") {
     ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "long_utf8", "bash",
-        R"({"command":"printf 'head\\377'; i=0; while [ $i -lt 600 ]; do printf a; i=$((i+1)); done; printf '\\nend\\n'"})");
+        R"({"command":"python3 -c 'import sys; sys.stdout.buffer.write(b\"head\\xff\" + b\"a\" * 2100 + b\"\\nend\\n\")'"})");
     REQUIRE(outcome.success);
     CHECK(outcome.content.find("head\xEF\xBF\xBD") != std::string::npos);
     CHECK(outcome.content.find("... [line truncated]\nend\n") !=
           std::string::npos);
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("lossy":true)") !=
+          std::string::npos);
   }
 
-  SUBCASE(
-      "binary output with NUL bytes is suppressed and not forwarded to "
-      "output_observer") {
+  SUBCASE("live output_observer receives sanitized UTF-8 without raw ANSI") {
     std::string observed;
     ToolPipeline pipeline{
         loop,
         {.workspace_root = workspace.Path(),
-         .max_output_bytes = 256,
+         .output_observer =
+             [&observed](const pike::tools::ToolOutputChunk& chunk) {
+               observed += chunk.text;
+             }}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "ansi_live", "bash",
+        R"({"command":"printf '\\033[31m10%%\\r\\033[32m100%%\\033[0m\\n'"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content == "100%\n");
+    CHECK(observed == "100%\n");
+    CHECK(observed.find('\x1B') == std::string::npos);
+  }
+
+  SUBCASE(
+      "binary output with NUL bytes is suppressed, preserves exit status, and "
+      "halts output_observer") {
+    std::string observed;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
          .output_observer =
              [&observed](const pike::tools::ToolOutputChunk& chunk) {
                observed += chunk.text;
              }}};
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "bin", "bash",
-               R"({"command":"printf 'abc\\000def\\000ghi'"})");
-    REQUIRE(outcome.success);
+               R"({"command":"printf 'abc\\000def\\000ghi'; exit 2"})");
+    CHECK_FALSE(outcome.success);
     CHECK(outcome.content.find("[binary output suppressed: 11B]") !=
           std::string::npos);
+    CHECK(outcome.content.find("Command exited with code 2") !=
+          std::string::npos);
     CHECK(outcome.content.find("abc") == std::string::npos);
-    CHECK(outcome.content.find("full output saved to") == std::string::npos);
+    CHECK_FALSE(outcome.spilled_output_path.has_value());
     CHECK(observed.find('\0') == std::string::npos);
     CHECK(observed.empty());
+  }
+
+  SUBCASE(
+      "verbose output crossing compaction watermark never kills child and "
+      "records spill_elided_bytes") {
+    TempDir artifacts;
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash_max_output_lines = 10U,
+                           .bash_max_output_chars = 512U,
+                           .bash_max_output_est_tokens = 128U,
+                           .bash_spill_compact_watermark_bytes = 8192U,
+                           .bash_spill_head_bytes = 1024U,
+                           .bash_spill_tail_bytes = 2048U,
+                           .artifacts_dir = artifacts.Path(),
+                           .bash_session_env = {.session_id = "sess-compact"}}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "verbose_build", "bash",
+        R"({"command":"python3 -c 'for i in range(1, 501): print(f\"BUILD-{i:04d}-\" + \"x\" * 40)'"})");
+    REQUIRE(outcome.success);
+    REQUIRE(outcome.spilled_output_path.has_value());
+    REQUIRE(outcome.structured_json.has_value());
+    glz::generic_u64 det{};
+    REQUIRE(!glz::read_json(det, *outcome.structured_json));
+    CHECK(det["spill_elided_bytes"].as<std::uint64_t>() > 0U);
+    CHECK(det["exit_code"].as<std::int64_t>() == 0);
+
+    const auto disk = pike::ReadFileToString(*outcome.spilled_output_path);
+    REQUIRE(disk.has_value());
+    CHECK(disk->size() < 8192U);
+    CHECK(disk->find("BUILD-0001-") == 0U);
+    CHECK(disk->find("[Output file truncated:") != std::string::npos);
+    CHECK(disk->find("BUILD-0500-") != std::string::npos);
+  }
+
+  SUBCASE(
+      "read under confined_read_root authorizes active session spill subdir "
+      "while rejecting sibling sessions and symlink escapes") {
+    TempDir artifacts;
+    const std::string other_sess_dir = JoinPath(artifacts.Path(), "sess-other");
+    REQUIRE(::mkdir(other_sess_dir.c_str(), 0755) == 0);
+    const std::string sibling_secret = JoinPath(other_sess_dir, "secret.log");
+    WriteFile(sibling_secret, "other-session-secret\n");
+
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash_max_output_lines = 8U,
+                           .artifacts_dir = artifacts.Path(),
+                           .bash_session_env = {.session_id = "sess-active"}}};
+
+    const pike::tools::ToolBatchContext confined_ctx{
+        .confined_read_root = workspace.Path(),
+    };
+    const ToolOutcome spilled = RunOne(
+        loop, pipeline, "c_spill", "bash",
+        R"({"command":"i=1; while [ $i -le 30 ]; do echo \"row-$i\"; i=$((i+1)); done"})",
+        confined_ctx);
+    REQUIRE(spilled.success);
+    REQUIRE(spilled.spilled_output_path.has_value());
+    const std::string spill_path = *spilled.spilled_output_path;
+
+    // Reading the active session's spill file succeeds under confinement.
+    const ToolOutcome read_ok =
+        RunOne(loop, pipeline, "r_spill_ok", "read",
+               R"({"path":")" + spill_path + R"(","offset":15,"limit":2})",
+               confined_ctx);
+    REQUIRE(read_ok.success);
+    CHECK(read_ok.content.find("15\xE2\x86\x92"
+                               "row-15\n") != std::string::npos);
+
+    // Reading a sibling session's spill file is rejected.
+    const ToolOutcome read_sibling =
+        RunOne(loop, pipeline, "r_sibling", "read",
+               R"({"path":")" + sibling_secret + R"("})", confined_ctx);
+    CHECK_FALSE(read_sibling.success);
+    CHECK(read_sibling.error.code == pike::ErrorCode::kPermissionDenied);
+
+    // Symlink inside active session spill subdir escaping to sibling is
+    // rejected.
+    const std::string active_dir = JoinPath(artifacts.Path(), "sess-active");
+    const std::string escape_link = JoinPath(active_dir, "escape.log");
+    REQUIRE(::symlink(sibling_secret.c_str(), escape_link.c_str()) == 0);
+    const ToolOutcome read_escape =
+        RunOne(loop, pipeline, "r_escape", "read",
+               R"({"path":")" + escape_link + R"("})", confined_ctx);
+    CHECK_FALSE(read_escape.success);
+    CHECK(read_escape.error.code == pike::ErrorCode::kPermissionDenied);
   }
 }
 

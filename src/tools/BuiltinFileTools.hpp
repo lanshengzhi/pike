@@ -39,6 +39,7 @@ struct ValidatedCall {
 struct ReadExecutionOptions {
   bool supports_image_input{false};
   std::optional<std::string> confined_read_root{};
+  std::vector<std::string> extra_read_roots{};
   std::shared_ptr<const ReadImageProcessor> image_processor{};
 };
 

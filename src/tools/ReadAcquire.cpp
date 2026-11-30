@@ -373,6 +373,43 @@ std::optional<std::string> RewriteFirstInRootSymlink(
   return std::nullopt;
 }
 
+std::expected<AcquiredTarget, ReadError> OpenConfinedBeneathSingleRoot(
+    const pike::UniqueFd& root_fd, std::string_view root_dir,
+    const std::string& canonical_root, std::string rel_path,
+    const PathPolicy& policy) {
+  constexpr std::uint64_t kOpenFlags =
+      static_cast<std::uint64_t>(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+  constexpr int kMaxSymlinkHops = 40;
+  for (int hop = 0; hop <= kMaxSymlinkHops; ++hop) {
+    auto opened = OpenAt2Beneath(root_fd.Get(), rel_path, kOpenFlags);
+    if (opened.has_value()) {
+      return FinalizeOpenedFd(std::move(*opened),
+                              JoinFallbackPath(canonical_root, rel_path),
+                              policy);
+    }
+    if (opened.error() != EXDEV) {
+      return std::unexpected(
+          MapConfinedOpenErrno(root_fd.Get(), rel_path, opened.error()));
+    }
+    if (hop == kMaxSymlinkHops) {
+      return std::unexpected(IoError{.err_no = ELOOP});
+    }
+    // Linux RESOLVE_BENEATH rejects even in-root absolute symlinks with EXDEV.
+    // Walk components strictly within root_fd via O_PATH|O_NOFOLLOW to rewrite
+    // absolute symlinks whose target remains inside the root without probing
+    // outside root_fd.
+    int rewrite_errno = EXDEV;
+    auto rewritten = RewriteFirstInRootSymlink(
+        root_fd.Get(), canonical_root, root_dir, rel_path, rewrite_errno);
+    if (!rewritten.has_value()) {
+      return std::unexpected(
+          MapConfinedOpenErrno(root_fd.Get(), rel_path, rewrite_errno));
+    }
+    rel_path = std::move(*rewritten);
+  }
+  return std::unexpected(IoError{.err_no = ELOOP});
+}
+
 // Classifies a symlink strictly inside `root_fd` via openat2(RESOLVE_BENEATH).
 // Any target escaping the confined root returns `FileKind::kUnknown` without
 // probing outside `root_fd` or revealing external target type.
@@ -387,53 +424,45 @@ std::expected<AcquiredTarget, ReadError> OpenConfinedToRoot(
   const std::string canonical_root =
       ResolveCanonicalPathFromFd(root_fd->Get(), root_str);
 
-  std::string rel_path;
-  if (resolved_path.starts_with('/')) {
-    std::optional<std::string> stripped =
-        StripRootPrefix(resolved_path, canonical_root);
-    if (!stripped.has_value() && root_dir.starts_with('/')) {
-      stripped = StripRootPrefix(resolved_path, root_dir);
-    }
-    if (!stripped.has_value()) {
-      return std::unexpected(
-          PathPolicyViolation{.detail = "path escapes confined root"});
-    }
-    rel_path = std::move(*stripped);
-  } else {
-    rel_path = std::string{resolved_path};
+  if (!resolved_path.starts_with('/')) {
+    return OpenConfinedBeneathSingleRoot(*root_fd, root_dir, canonical_root,
+                                         std::string{resolved_path}, policy);
   }
 
-  constexpr std::uint64_t kOpenFlags =
-      static_cast<std::uint64_t>(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-  constexpr int kMaxSymlinkHops = 40;
-  for (int hop = 0; hop <= kMaxSymlinkHops; ++hop) {
-    auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
-    if (opened.has_value()) {
-      return FinalizeOpenedFd(std::move(*opened),
-                              JoinFallbackPath(canonical_root, rel_path),
-                              policy);
-    }
-    if (opened.error() != EXDEV) {
-      return std::unexpected(
-          MapConfinedOpenErrno(root_fd->Get(), rel_path, opened.error()));
-    }
-    if (hop == kMaxSymlinkHops) {
-      return std::unexpected(IoError{.err_no = ELOOP});
-    }
-    // Linux RESOLVE_BENEATH rejects even in-root absolute symlinks with EXDEV.
-    // Walk components strictly within root_fd via O_PATH|O_NOFOLLOW to rewrite
-    // absolute symlinks whose target remains inside the root without probing
-    // outside root_fd.
-    int rewrite_errno = EXDEV;
-    auto rewritten = RewriteFirstInRootSymlink(
-        root_fd->Get(), canonical_root, root_dir, rel_path, rewrite_errno);
-    if (!rewritten.has_value()) {
-      return std::unexpected(
-          MapConfinedOpenErrno(root_fd->Get(), rel_path, rewrite_errno));
-    }
-    rel_path = std::move(*rewritten);
+  std::optional<std::string> stripped =
+      StripRootPrefix(resolved_path, canonical_root);
+  if (!stripped.has_value() && root_dir.starts_with('/')) {
+    stripped = StripRootPrefix(resolved_path, root_dir);
   }
-  return std::unexpected(IoError{.err_no = ELOOP});
+  if (stripped.has_value()) {
+    return OpenConfinedBeneathSingleRoot(*root_fd, root_dir, canonical_root,
+                                         std::move(*stripped), policy);
+  }
+
+  for (const std::string& extra_root : policy.extra_read_roots) {
+    if (extra_root.empty() || !extra_root.starts_with('/')) {
+      continue;
+    }
+    auto extra_fd = OpenRootDirectory(extra_root);
+    if (!extra_fd.has_value()) {
+      continue;
+    }
+    const std::string extra_canonical =
+        ResolveCanonicalPathFromFd(extra_fd->Get(), extra_root);
+    std::optional<std::string> extra_stripped =
+        StripRootPrefix(resolved_path, extra_canonical);
+    if (!extra_stripped.has_value()) {
+      extra_stripped = StripRootPrefix(resolved_path, extra_root);
+    }
+    if (extra_stripped.has_value()) {
+      return OpenConfinedBeneathSingleRoot(*extra_fd, extra_root,
+                                           extra_canonical,
+                                           std::move(*extra_stripped), policy);
+    }
+  }
+
+  return std::unexpected(
+      PathPolicyViolation{.detail = "path escapes confined root"});
 }
 
 bool DirEntryLess(const DirectoryEntry& lhs,
