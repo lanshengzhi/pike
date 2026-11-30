@@ -834,6 +834,10 @@ void OutputShaper::TrimTailBudget() {
   }
 }
 
+BashOutputSummary OutputShaper::Snapshot() const {
+  return BuildSummary(/*include_live_pending=*/true);
+}
+
 BashOutputSummary OutputShaper::Finish() {
   if (!flushed_) {
     (void)FlushLive();
@@ -857,6 +861,21 @@ BashOutputSummary OutputShaper::Finish() {
     CommitCurrentLine(/*had_newline=*/false);
   }
   spill_.Finish();
+  return BuildSummary(/*include_live_pending=*/false);
+}
+
+BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
+  if (sanitizer_.IsBinary()) {
+    return BashOutputSummary{
+        .body = "[binary output suppressed: " +
+                FormatByteSize(sanitizer_.TotalBytes()) + "]",
+        .truncated = false,
+        .binary = true,
+        .lossy = sanitizer_.IsLossy(),
+        .total_bytes = sanitizer_.TotalBytes(),
+        .total_lines = 0U,
+    };
+  }
 
   BashOutputSummary summary{
       .truncated = overflowed_,
@@ -873,10 +892,30 @@ BashOutputSummary OutputShaper::Finish() {
     for (const ShapedLine& line : pre_overflow_lines_) {
       summary.body.append(line.text);
     }
+    std::uint64_t used_lines = total_lines_;
+    std::uint64_t used_chars = pre_overflow_chars_;
+    std::uint64_t used_quarters = pre_overflow_quarters_;
+    if (include_live_pending) {
+      std::string_view pending;
+      if (cur_line_active_ && !cur_line_head_.empty()) {
+        pending = cur_line_head_;
+      } else if (!sanitizer_.PendingLine().empty()) {
+        pending = sanitizer_.PendingLine();
+      }
+      if (!pending.empty()) {
+        const read_kernel::CodepointSlice slice =
+            read_kernel::SliceUtf8ToBudget(pending, budget_.per_line_cap,
+                                           max_token_quarters_);
+        summary.body.append(pending.substr(0U, slice.byte_len));
+        ++used_lines;
+        used_chars += slice.codepoints;
+        used_quarters += slice.token_quarters;
+      }
+    }
     summary.budget_used = BudgetUsage{
-        .lines = total_lines_,
-        .chars = pre_overflow_chars_,
-        .est_tokens = CeilingTokens(pre_overflow_quarters_),
+        .lines = used_lines,
+        .chars = used_chars,
+        .est_tokens = CeilingTokens(used_quarters),
     };
     return summary;
   }

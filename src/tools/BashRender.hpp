@@ -36,4 +36,10 @@ namespace pike::tools::bash_kernel {
 [[nodiscard]] ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
                                                 const BashOutcome& outcome);
 
+// Renders a `bash_stop` tool response from a completed (just-stopped or
+// already-finished) Background Job, preserving body-free `BashDetailsWire`.
+[[nodiscard]] ToolOutcome RenderBashStopToolOutcome(
+    const ToolCallRequest& request, const BackgroundJobCompleted& completed,
+    bool already_finished);
+
 }  // namespace pike::tools::bash_kernel

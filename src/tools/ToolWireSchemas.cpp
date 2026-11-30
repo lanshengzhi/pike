@@ -159,6 +159,13 @@ constexpr std::array<FieldMeta, 3> kBashFields{{
          "launch observation window"},
 }};
 
+constexpr std::array<FieldMeta, 1> kBashStopFields{{
+    {.key = "id",
+     .description = "Identifier of the running background job to stop (e.g. "
+                    "'bg_1')",
+     .required = true},
+}};
+
 constexpr std::array<FieldMeta, 7> kGrepFields{{
     {.key = "pattern",
      .description = "Search pattern (regex or literal string)",
@@ -230,6 +237,8 @@ constexpr auto FieldTableFor() {
     return kEditPairFields;
   } else if constexpr (std::same_as<W, BashWire>) {
     return kBashFields;
+  } else if constexpr (std::same_as<W, BashStopWire>) {
+    return kBashStopFields;
   } else if constexpr (std::same_as<W, GrepWire>) {
     return kGrepFields;
   } else if constexpr (std::same_as<W, FindWire>) {
@@ -515,6 +524,7 @@ static_assert(FieldTableLockedToStruct<WriteWire>());
 static_assert(FieldTableLockedToStruct<EditWire>());
 static_assert(FieldTableLockedToStruct<EditPairWire>());
 static_assert(FieldTableLockedToStruct<BashWire>());
+static_assert(FieldTableLockedToStruct<BashStopWire>());
 static_assert(FieldTableLockedToStruct<GrepWire>());
 static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
@@ -557,6 +567,9 @@ constexpr std::string_view kBashSchemaWithBackground{
     kBashSchemaWithBackgroundText.chars.data(),
     kBashSchemaWithBackgroundText.length};
 constexpr std::string_view kBashSchema = kBashSchemaForegroundOnly;
+constexpr const auto& kBashStopSchemaText = SchemaTextFor<BashStopWire>::kValue;
+constexpr std::string_view kBashStopSchema{kBashStopSchemaText.chars.data(),
+                                           kBashStopSchemaText.length};
 constexpr const auto& kGrepSchemaText = SchemaTextFor<GrepWire>::kValue;
 constexpr std::string_view kGrepSchema{kGrepSchemaText.chars.data(),
                                        kGrepSchemaText.length};
@@ -599,11 +612,26 @@ constexpr auto kToolSpecs = std::to_array<ToolSpec>({
         .read_only = false,
         .exposure = ToolExposure::kDirect,
         .default_active = true,
+        .requires_background_tasks = false,
         .prompt_snippet = "Execute bash commands",
         .description =
             "Execute a bash command in the current working directory. Returns "
             "stdout and stderr. Optionally provide a timeout in seconds.",
         .parameters_schema = kBashSchema,
+    },
+    ToolSpec{
+        .name = "bash_stop",
+        .kind = ToolKind::kBashStop,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .default_active = true,
+        .requires_background_tasks = true,
+        .prompt_snippet = "Stop a running background bash job",
+        .description =
+            "Gracefully stop a running background bash job (SIGTERM, then "
+            "SIGKILL after grace) and return its final bounded output and "
+            "status.",
+        .parameters_schema = kBashStopSchema,
     },
     ToolSpec{
         .name = "edit",
@@ -845,6 +873,20 @@ pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call,
                   .background = wire.background};
 }
 
+pike::Result<BashStopArgs> ValidateBashStop(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<BashStopWire>(call.name, call.arguments)));
+  if (!wire.id.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "id"));
+  }
+  std::string trimmed_id = TrimAsciiWhitespace(*wire.id);
+  if (trimmed_id.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "bash_stop: id must be a non-empty string");
+  }
+  return BashStopArgs{.id = std::move(trimmed_id)};
+}
+
 pike::Result<GrepParams> ValidateGrep(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<GrepWire>(call.name, call.arguments)));
@@ -933,38 +975,58 @@ pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   };
 }
 
+template <bool IncludeBackgroundTools>
 consteval std::size_t CountDefaultActiveBuiltinTools() noexcept {
   std::size_t count = 0;
   for (const ToolSpec& spec : kToolSpecs) {
-    if (spec.default_active) {
+    if (spec.default_active &&
+        (IncludeBackgroundTools || !spec.requires_background_tasks)) {
       ++count;
     }
   }
   return count;
 }
 
-constexpr auto kDefaultActiveTools = []() consteval {
-  std::array<std::string_view, CountDefaultActiveBuiltinTools()> names{};
+template <bool IncludeBackgroundTools>
+consteval auto MakeDefaultActiveTools() noexcept {
+  std::array<std::string_view,
+             CountDefaultActiveBuiltinTools<IncludeBackgroundTools>()>
+      names{};
   std::size_t idx = 0;
   for (const ToolSpec& spec : kToolSpecs) {
-    if (spec.default_active) {
+    if (spec.default_active &&
+        (IncludeBackgroundTools || !spec.requires_background_tasks)) {
       names[idx++] = spec.name;
     }
   }
   return names;
-}();
+}
+
+constexpr auto kDefaultActiveToolsForegroundOnly =
+    MakeDefaultActiveTools<false>();
+constexpr auto kDefaultActiveToolsWithBackground =
+    MakeDefaultActiveTools<true>();
 
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
 
-std::span<const std::string_view> DefaultActiveToolNames() noexcept {
-  return kDefaultActiveTools;
+std::span<const std::string_view> DefaultActiveToolNames(
+    bool background_tasks_enabled) noexcept {
+  return background_tasks_enabled
+             ? std::span<
+                   const std::string_view>{kDefaultActiveToolsWithBackground}
+             : std::span<const std::string_view>{
+                   kDefaultActiveToolsForegroundOnly};
 }
 
-const ToolSpec* FindTool(std::string_view name) noexcept {
+const ToolSpec* FindTool(std::string_view name,
+                         bool background_tasks_enabled) noexcept {
   for (const ToolSpec& spec : kToolSpecs) {
     if (spec.name == name) {
+      if (spec.requires_background_tasks && !background_tasks_enabled) {
+        return nullptr;
+      }
       return &spec;
     }
   }
@@ -976,8 +1038,9 @@ std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
                                   : kBashSchemaForegroundOnly;
 }
 
-bool IsCoreBuiltinToolName(std::string_view name) noexcept {
-  const ToolSpec* spec = FindTool(name);
+bool IsCoreBuiltinToolName(std::string_view name,
+                           bool background_tasks_enabled) noexcept {
+  const ToolSpec* spec = FindTool(name, background_tasks_enabled);
   return spec != nullptr && spec->exposure == ToolExposure::kDirect;
 }
 
@@ -1059,6 +1122,10 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kBash: {
       PIKE_ASSIGN_OR_RETURN(BashArgs args, ValidateBash(call, options));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kBashStop: {
+      PIKE_ASSIGN_OR_RETURN(BashStopArgs args, ValidateBashStop(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {

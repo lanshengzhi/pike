@@ -1,5 +1,6 @@
 #pragma once
 
+#include "BackgroundJobRegistry.hpp"
 #include "BuiltinFileTools.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -49,6 +50,10 @@ struct ToolPipeline::Impl {
   ~Impl();
 
   // ---- Catalog & selection (src/tools/ToolPipeline.cpp) ----
+  [[nodiscard]] const detail::ToolSpec* FindBuiltin(
+      std::string_view name) const noexcept;
+  [[nodiscard]] std::string_view ParametersSchemaFor(
+      const detail::ToolSpec& spec) const noexcept;
   [[nodiscard]] const DynamicTool* FindDynamic(std::string_view name) const;
   [[nodiscard]] DynamicTool* FindDynamicMutable(std::string_view name);
   [[nodiscard]] bool IsExcludedBySelection(std::string_view name) const;
@@ -116,6 +121,7 @@ struct ToolPipeline::Impl {
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
+  detail::BackgroundJobRegistry bg_registry;
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
