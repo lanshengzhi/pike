@@ -252,3 +252,70 @@ TEST_CASE(
   CHECK(u_provider_zero.cost->total == doctest::Approx(0.0));
   CHECK(u_provider_zero.cost->total_from_provider);
 }
+
+TEST_CASE(
+    "OpenAiCompatAdapter reassembles multi-fragment tool calls, reasoning "
+    "deltas, and granular cache usage across SSE chunks") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::vector<std::string> next_chunks;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view) -> pike::testing::HttpResponseScript {
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = next_chunks,
+        };
+      }};
+  REQUIRE(server.ok());
+
+  OpenAiCompatAdapter adapter{*http,
+                              {.provider_name = "local",
+                               .base_url = server.BaseUrl() + "/v1",
+                               .require_api_key = false}};
+  InferenceRequest req;
+  req.model = "local/m";
+  req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "run"}};
+
+  SUBCASE("multi-fragment tool calls and reasoning stream cleanly") {
+    next_chunks = {
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":"
+        "\"plan\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index"
+        "\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":"
+        "\"read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}"
+        "]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index"
+        "\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},"
+        "\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+        "\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens"
+        "\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens"
+        "\":40},\"completion_tokens_details\":{\"reasoning_tokens\":8}}}\n\n",
+        "data: [DONE]\n\n",
+    };
+
+    StreamCollector stream;
+    REQUIRE(
+        PumpStream(loop, adapter.Stream(req, stream.Callback())).has_value());
+    CHECK(stream.reasoning == "plan");
+    REQUIRE(stream.calls.size() == 1);
+    CHECK(stream.calls[0].id == "call_1");
+    CHECK(stream.calls[0].name == "read");
+    CHECK(stream.calls[0].arguments == R"({"path":"a.txt"})");
+    CHECK(stream.finish == FinishReason::kToolCalls);
+    REQUIRE(stream.usage.has_value());
+    CHECK(stream.usage->cache_read == 40);
+    CHECK(stream.usage->reasoning == 8);
+  }
+
+  SUBCASE("malformed SSE JSON payload fails with parse error") {
+    next_chunks = {"data: {not-json\n\n"};
+    StreamCollector stream;
+    const auto st = PumpStream(loop, adapter.Stream(req, stream.Callback()));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kParseError);
+  }
+}

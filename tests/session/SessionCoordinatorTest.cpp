@@ -1,5 +1,3 @@
-#include "ConversationHistory.hpp"
-#include "JsonlSessionStore.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
@@ -43,7 +41,6 @@ using pike::ai::TextDelta;
 using pike::session::ApplyReadModelPatches;
 using pike::session::BranchSummaryRecord;
 using pike::session::CloseSession;
-using pike::session::ConversationHistory;
 using pike::session::InterruptRun;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
@@ -182,10 +179,12 @@ TEST_CASE(
 
     // 1. Shared ProviderAdapter cancels only session A's OpId.
     ManualStreamAdapter shared{101};
-    ConversationHistory ha{"sess-a"};
-    ConversationHistory hb{"sess-b"};
-    SessionCoordinator ca{loop, shared, pipe_a, ha, {.model = "mock-model"}};
-    SessionCoordinator cb{loop, shared, pipe_b, hb, {.model = "mock-model"}};
+    auto ca_owned = pike::test::OpenInMemorySession(
+        loop, shared, pipe_a, "sess-a", {.model = "mock-model"});
+    auto cb_owned = pike::test::OpenInMemorySession(
+        loop, shared, pipe_b, "sess-b", {.model = "mock-model"});
+    auto& ca = *ca_owned;
+    auto& cb = *cb_owned;
     REQUIRE(ca.Submit(SessionCommand{SubmitPrompt{"a"}}).has_value());
     REQUIRE(cb.Submit(SessionCommand{SubmitPrompt{"b"}}).has_value());
     const pike::OpId op_a = shared.streams[0].op;
@@ -269,13 +268,10 @@ TEST_CASE(
   pike::ai::ModelRouter router{*http, std::move(rcfg)};
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  ConversationHistory history{"s-router"};
-  SessionCoordinator coord{
-      loop,
-      router,
-      pipeline,
-      history,
-      {.model = "local/model-a", .thinking = pike::ai::ThinkingLevel::kHigh}};
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, router, pipeline, "s-router",
+      {.model = "local/model-a", .thinking = pike::ai::ThinkingLevel::kHigh});
+  auto& coord = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"first"})
               .has_value());
@@ -452,23 +448,31 @@ TEST_CASE(
     TempDir ws_a;
     TempDir ws_b;
 
-    auto sa = pike::session::JsonlSessionStore::Open(db.path(), ws_a.Path());
-    auto sb = pike::session::JsonlSessionStore::Open(db.path(), ws_b.Path());
-    REQUIRE(sa.has_value());
-    REQUIRE(sb.has_value());
-    REQUIRE(
-        sa->CreateSessionWithRecord("cwd-a", "A", UserPromptRecord{.text = "a"})
-            .has_value());
-    REQUIRE(
-        sb->CreateSessionWithRecord("cwd-b", "B", UserPromptRecord{.text = "b"})
-            .has_value());
+    auto seed = [&](const std::string& dir, const std::string& cwd,
+                    const std::string& sid, const std::string& name,
+                    const std::string& prompt) {
+      MockAdapter a{MockScript{.turns = {TextTurn("ok")}}};
+      pike::tools::ToolPipeline p{loop, {.workspace_root = cwd}};
+      auto c = pike::test::OpenDurableSession(
+          loop, a, p, SessionOpenSpec::WithSessionId(sid, dir),
+          {.model = "mock-model"});
+      REQUIRE(c->Submit(SessionCommand{pike::session::SetSessionName{name}})
+                  .has_value());
+      REQUIRE(pike::test::SubmitPromptAndWait(loop, *c, SubmitPrompt{prompt})
+                  .has_value());
+      return c->Snapshot().session_locator;
+    };
+    (void)seed(db.path(), ws_a.Path(), "cwd-a", "A", "a");
+    (void)seed(db.path(), ws_b.Path(), "cwd-b", "B", "b");
 
     MockAdapter adapter{MockScript{.turns = {TextTurn("alive")}}};
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = ws_b.Path()}};
+    auto open_b_spec = SessionOpenSpec::WithSessionId("cwd-b", db.path());
+    open_b_spec.cwd = ws_b.Path();
     auto opened = SessionCoordinator::Open(
         loop, adapter, pipe,
         {.model = "mock-model", .user_bash_working_directory = ws_b.Path()},
-        SessionOpenSpec::WithSessionId("cwd-b", db.path()));
+        std::move(open_b_spec));
     REQUIRE(opened.has_value());
     REQUIRE((*opened)
                 ->Submit(SessionCommand{pike::session::ResumeSession{
@@ -484,16 +488,8 @@ TEST_CASE(
     CHECK(ub->output.find(ws_a.Path()) != std::string::npos);
 
     // Failed external resume leaves previous external store intact.
-    auto esa =
-        pike::session::JsonlSessionStore::Open(ext_a.path(), ws_a.Path());
-    REQUIRE(esa.has_value());
-    REQUIRE(esa->CreateSessionWithRecord("ext-good", "Good",
-                                         UserPromptRecord{.text = "hi"})
-                .has_value());
-    const auto listed_ext = pike::session::ListPersistedSessions(ext_a.path());
-    REQUIRE(listed_ext.has_value());
-    REQUIRE(listed_ext->size() == 1);
-    const std::string ext_file = (*listed_ext)[0].path;
+    const std::string ext_file =
+        seed(ext_a.path(), ws_a.Path(), "ext-good", "Good", "hi");
     std::error_code ec;
     std::filesystem::create_directories(ext_b.path(), ec);
     REQUIRE(!ec);
@@ -512,25 +508,24 @@ TEST_CASE(
                                           SubmitPrompt{"still ok"})
               .has_value());
 
-    // In-memory replacement with missing cwd fails tools closed.
-    auto mem_store = pike::session::JsonlSessionStore::InMemory(ws_a.Path());
-    auto mem_hist = ConversationHistory::Create(mem_store, "", "rooted");
-    REQUIRE(mem_hist.has_value());
-    pike::tools::ToolPipeline mem_pipe{loop, {.workspace_root = ws_a.Path()}};
-    SessionCoordinator mem_coord{
-        loop, adapter, mem_pipe, *mem_hist, {.model = "mock-model"}};
-    REQUIRE(mem_coord
-                .Submit(SessionCommand{
-                    pike::session::NewSession{.session_id = "no-cwd"}})
+    // Resuming a session with empty cwd clears workspace root and fails tools
+    // closed.
+    const std::string empty_cwd_file = ext_b.path() + "/empty-cwd.jsonl";
+    WriteFile(empty_cwd_file, pike::session::EncodeSessionHeaderJson(
+                                  "no-cwd", "2026-01-01T00:00:00.000Z", "") +
+                                  "\n");
+    REQUIRE((*opened)
+                ->Submit(SessionCommand{pike::session::ResumeSession{
+                    .session_path_or_id = empty_cwd_file}})
                 .has_value());
-    CHECK(mem_pipe.WorkspaceRoot().empty());
+    CHECK(pipe.WorkspaceRoot().empty());
     std::vector<pike::tools::ToolOutcome> outcomes;
     const std::vector<pike::tools::ToolCallRequest> w_req{
         {.id = "w",
          .name = "write",
          .arguments = R"({"path":"x.txt","content":"x"})"}};
-    const pike::OpId w_op = mem_pipe.StartBatch(
-        w_req, [&](std::vector<pike::tools::ToolOutcome> r) {
+    const pike::OpId w_op =
+        pipe.StartBatch(w_req, [&](std::vector<pike::tools::ToolOutcome> r) {
           outcomes = std::move(r);
         });
     REQUIRE(
@@ -637,14 +632,15 @@ TEST_CASE(
 
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = workspace.Path()}};
     MockAdapter adapter{MockScript{}};
-    ConversationHistory history{"s-offload"};
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.offload_pool = pool->get();
     cfg.resources = {.cwd = workspace.Path(),
                      .config_dir = config_dir.Path(),
                      .project_trust_override = false};
-    SessionCoordinator coord{loop, adapter, pipe, history, std::move(cfg)};
+    auto owned_coord = pike::test::OpenInMemorySession(
+        loop, adapter, pipe, "s-offload", std::move(cfg));
+    auto& coord = *owned_coord;
 
     pike::OpId reload_op = loop.CreateOp();
     auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
@@ -700,9 +696,9 @@ TEST_CASE(
                StreamFinished{.reason = FinishReason::kToolCalls}}},
   };
   MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-bash-adr0003"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "s-bash-adr0003", {.model = "mock-model"});
+  auto& coordinator = *owned_coord;
 
   std::string observed;
   bool interrupted = false;

@@ -1,5 +1,3 @@
-#include "ConversationHistory.hpp"
-#include "ReadModelBroker.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 
@@ -40,7 +38,6 @@ using pike::session::PromptDelivery;
 using pike::session::QueuedPrompt;
 using pike::session::QueuedPromptsChanged;
 using pike::session::ReadModelBase;
-using pike::session::ReadModelBroker;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
 using pike::session::ReadRecord;
@@ -324,80 +321,51 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ReadModelBroker and ReadModelSubscription: live push, re-entrancy, and "
-    "teardown") {
-  SUBCASE("live-push broker delivers initial base and ordered patches") {
-    ReadModelBase initial;
-    initial.session_id = "s-broker";
-    ReadModelBroker broker{initial};
+    "ReadModelSubscription: nested re-entrant observer and RAII surviving "
+    "coordinator teardown") {
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+  pike::ai::MockScript script;
+  script.turns = {pike::test::TextTurn("one"), pike::test::TextTurn("two")};
+  pike::ai::MockAdapter adapter{std::move(script)};
 
-    std::size_t live_hits = 0;
-    MirroredStream mirrored;
-    const auto id0 =
-        broker.Subscribe([&](const ReadModelEvent&) { ++live_hits; });
-    const auto id1 = broker.Subscribe(
-        [&](const ReadModelEvent& ev) { mirrored.Ingest({ev}); });
+  pike::session::ReadModelSubscription outliving;
+  {
+    auto owned = pike::test::OpenInMemorySession(
+        loop, adapter, pipeline, "s-sub-raii", {.model = "mock-model"});
+    auto& coord = *owned;
 
-    for (int i = 0; i < 15; ++i)
-      broker.Publish(AssistantTextDelta{.text = "k"});
-    CHECK(live_hits == 16);
-    CHECK(mirrored.failure.empty());
-    CHECK(mirrored.bases == 1);
-    CHECK(mirrored.state == broker.State());
-    broker.Unsubscribe(id0);
-    broker.Unsubscribe(id1);
-  }
-
-  SUBCASE(
-      "nested/re-entrant observer & subscription RAII surviving coordinator "
-      "teardown") {
-    pike::EventLoop loop;
-    pike::tools::ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-    pike::ai::MockScript script;
-    script.turns = {pike::test::TextTurn("one"), pike::test::TextTurn("two")};
-    pike::ai::MockAdapter adapter{std::move(script)};
-    pike::session::ConversationHistory history{"s-sub-raii"};
-
-    pike::session::ReadModelSubscription outliving;
-    {
-      pike::session::SessionCoordinator coord{
-          loop, adapter, pipeline, history, {.model = "mock-model"}};
-
-      MirroredStream nested_mirror;
-      pike::session::ReadModelSubscription nested;
-      bool started_next = false;
-      auto outer = coord.Subscribe([&](const ReadModelEvent& ev) {
-        if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-          if (std::holds_alternative<RunFinished>(p->payload) &&
-              !started_next) {
-            started_next = true;
-            nested = coord.Subscribe([&](const ReadModelEvent& nev) {
-              nested_mirror.Ingest({nev});
-            });
-            CHECK(coord.Submit(SessionCommand{SubmitPrompt{"second"}})
-                      .has_value());
-          }
+    MirroredStream nested_mirror;
+    pike::session::ReadModelSubscription nested;
+    bool started_next = false;
+    auto outer = coord.Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+        if (std::holds_alternative<RunFinished>(p->payload) && !started_next) {
+          started_next = true;
+          nested = coord.Subscribe(
+              [&](const ReadModelEvent& nev) { nested_mirror.Ingest({nev}); });
+          CHECK(
+              coord.Submit(SessionCommand{SubmitPrompt{"second"}}).has_value());
         }
-      });
-      REQUIRE(
-          pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"first"})
-              .has_value());
-      CHECK(nested_mirror.failure.empty());
-      CHECK(nested_mirror.state == coord.Snapshot());
-      nested.Reset();
-      outer.Reset();
-
-      int scoped_hits = 0;
-      {
-        auto scoped =
-            coord.Subscribe([&](const ReadModelEvent&) { ++scoped_hits; });
-        CHECK(scoped_hits == 1);
       }
-      outliving = coord.Subscribe({});
+    });
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"first"})
+                .has_value());
+    CHECK(nested_mirror.failure.empty());
+    CHECK(nested_mirror.state == coord.Snapshot());
+    nested.Reset();
+    outer.Reset();
+
+    int scoped_hits = 0;
+    {
+      auto scoped =
+          coord.Subscribe([&](const ReadModelEvent&) { ++scoped_hits; });
       CHECK(scoped_hits == 1);
     }
-    outliving.Reset();
+    outliving = coord.Subscribe({});
+    CHECK(scoped_hits == 1);
   }
+  outliving.Reset();
 }
 
 TEST_CASE(

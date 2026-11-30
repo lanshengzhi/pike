@@ -894,6 +894,41 @@ def check_cmake_layer_dag_sync(rel_path, cmake_text):
     return errors
 
 
+def check_no_private_test_includes(rel_path, content):
+    """Forbid tests/ from including private headers under src/ (ADR-0011)."""
+    errors = []
+    stripped = strip_comments(content)
+    for match in _INCLUDE_RE.finditer(stripped):
+        inc = match.group(1)
+        parts = pathlib.PurePosixPath(inc).parts
+        if 'src' in parts:
+            line = stripped.count('\n', 0, match.start()) + 1
+            errors.append(
+                f'{rel_path}:{line}: tests/ must not include private src/ header '
+                f'"{inc}" (ADR-0011: test through public include/pike/ seams only)'
+            )
+    return errors
+
+
+def check_cmake_no_test_src_includes(rel_path, content):
+    """Forbid pike_tests from adding any src/ include directory (ADR-0011)."""
+    errors = []
+    pattern = re.compile(
+        r'target_include_directories\s*\(\s*pike_tests\b([^)]*)\)', re.DOTALL
+    )
+    for match in pattern.finditer(content):
+        block = match.group(1)
+        for line_offset, raw_line in enumerate(block.splitlines()):
+            code_line = raw_line.split('#', 1)[0]
+            if re.search(r'(?:^|[/\s])src(?:/|\s|$)', code_line):
+                line = content.count('\n', 0, match.start(1)) + 1 + line_offset
+                errors.append(
+                    f'{rel_path}:{line}: pike_tests must not add src/ include '
+                    f'directories (ADR-0011: zero private test includes)'
+                )
+    return errors
+
+
 def main():
     errors = []
     valid_adr_ids, adr_errors = collect_accepted_adrs(ROOT)
@@ -947,6 +982,7 @@ def main():
             errors.extend(check_regex_rules(
                 rel_test, test_text, 'capturing_coroutine_lambdas', 'version_macro_ssot',
             ))
+            errors.extend(check_no_private_test_includes(rel_test, test_text))
             errors.extend(check_adr_references(rel_test, test_text, valid_adr_ids))
             errors.extend(check_regex_rules(rel_test, test_text, 'legacy_debt_tokens'))
         except (OSError, UnicodeError) as exc:
@@ -969,6 +1005,8 @@ def main():
             continue
         errors.extend(check_adr_references(rel_extra, extra_text, valid_adr_ids))
         errors.extend(check_regex_rules(rel_extra, extra_text, 'legacy_debt_tokens'))
+        if rel_extra == 'CMakeLists.txt':
+            errors.extend(check_cmake_no_test_src_includes(rel_extra, extra_text))
         if rel_extra == 'cmake/ArchitectureBoundary.cmake':
             errors.extend(check_cmake_layer_dag_sync(rel_extra, extra_text))
 

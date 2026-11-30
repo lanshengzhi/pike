@@ -71,9 +71,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
-       pike::tools::ToolPipeline& pipeline_ref,
-       ConversationHistory& history_ref, SessionCoordinator::Config cfg);
-  Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
 

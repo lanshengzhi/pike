@@ -208,3 +208,101 @@ TEST_CASE(
   REQUIRE(host->DisableServer("def").has_value());
   CHECK_FALSE(pipeline.HasTool("mcp__def__echo"));
 }
+
+TEST_CASE(
+    "McpHost: HTTP SSE framing, paged tool discovery, session recovery, and "
+    "bearer auth") {
+  EventLoop loop;
+  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+
+  SUBCASE("chunked SSE stream and paged tools execute end-to-end") {
+    FakeMcpHttpServer srv{
+        loop,
+        {.mode = FakeMcpHttpServer::Mode::kSse,
+         .sse_chunk_size = 7,
+         .paged_tools = true},
+    };
+    REQUIRE(srv.ok());
+    McpConfig cfg;
+    cfg.servers.push_back(HttpServer("sse", srv));
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
+    REQUIRE(host.has_value());
+    CHECK(pipeline.HasTool("mcp__sse__echo"));
+    CHECK(host->ToolCount() >= 1);
+
+    const std::vector<ToolCallRequest> call1{
+        {.id = "c1", .name = "mcp__sse__echo", .arguments = R"({"k":"v"})"}};
+    const auto out = pike::test::ExecuteBatchSync(loop, pipeline, call1);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].success);
+    CHECK(out[0].content.find("v") != std::string::npos);
+
+    // Expiring the HTTP session recovers transparently on the next tool call.
+    srv.ExpireSession();
+    const std::vector<ToolCallRequest> call2{
+        {.id = "c2",
+         .name = "mcp__sse__echo",
+         .arguments = R"({"k":"after-reinit"})"}};
+    const auto recovered = pike::test::ExecuteBatchSync(loop, pipeline, call2);
+    REQUIRE(recovered.size() == 1);
+    CHECK(recovered[0].success);
+    CHECK(recovered[0].content.find("after-reinit") != std::string::npos);
+    host->Stop();
+  }
+
+  SUBCASE("HTTP 401 marks server needs-auth when fail_fast is false") {
+    FakeMcpHttpServer srv{loop};
+    REQUIRE(srv.ok());
+    srv.RequireBearer("secret-token");
+
+    McpConfig cfg;
+    cfg.servers.push_back(HttpServer("secured", srv));
+    std::optional<pike::Result<McpHost>> res;
+    auto op =
+        McpHost::Start(loop, pipeline, cfg, [&](auto r) { res = std::move(r); },
+                       {.fail_fast = false});
+    if (!res.has_value()) {
+      REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + 10s).has_value());
+    }
+    REQUIRE(res->has_value());
+    REQUIRE((*res)->ServerSnapshots().size() == 1);
+    CHECK((*res)->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+    (*res)->Stop();
+  }
+}
+
+TEST_CASE(
+    "McpHost: stdio paged discovery, tool RPC errors, and server crashes fail "
+    "cleanly") {
+  EventLoop loop;
+  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+
+  SUBCASE("paged stdio server discovers all pages") {
+    McpConfig cfg;
+    cfg.servers.push_back(StdioServer("paged", "paged"));
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
+    REQUIRE(host.has_value());
+    CHECK(host->ToolCount() >= 2);
+    host->Stop();
+  }
+
+  SUBCASE("stdio server crash during tool call returns failed ToolOutcome") {
+    McpConfig cfg;
+    cfg.servers.push_back(StdioServer("flaky", "crash-call"));
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
+    REQUIRE(host.has_value());
+    const std::vector<ToolCallRequest> call{
+        {.id = "c1", .name = "mcp__flaky__echo", .arguments = "{}"}};
+    const auto out = pike::test::ExecuteBatchSync(loop, pipeline, call);
+    REQUIRE(out.size() == 1);
+    CHECK_FALSE(out[0].success);
+    host->Stop();
+  }
+
+  SUBCASE("stdio server crash during init fails Start cleanly") {
+    McpConfig cfg;
+    cfg.servers.push_back(StdioServer("dead", "crash-on-init"));
+    auto res = pike::test::StartMcpHostSync(loop, pipeline, cfg);
+    CHECK_FALSE(res.has_value());
+  }
+}

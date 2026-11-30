@@ -5,8 +5,6 @@
 #include <doctest/doctest.h>
 
 #include "pike/ai/MockAdapter.hpp"
-#include "pike/ai/OpenAiStreamDecoder.hpp"
-#include "pike/ai/SseParser.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
@@ -31,8 +29,6 @@ using pike::OpId;
 using pike::ReadFileToString;
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
-using pike::ai::OpenAiStreamDecoder;
-using pike::ai::SseParser;
 using pike::ai::StreamEvent;
 using pike::test::ScopedEnv;
 using pike::testing::HttpResponseScript;
@@ -154,7 +150,6 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  std::vector<StreamEvent> live_events;
   {
     auto client = HttpClient::Create(loop);
     REQUIRE(client.has_value());
@@ -165,11 +160,6 @@ TEST_CASE(
     REQUIRE_FALSE(dup.has_value());
     CHECK(dup.error().code == pike::ErrorCode::kAlreadyExists);
 
-    OpenAiStreamDecoder dec{
-        [&](const StreamEvent& e) { live_events.push_back(e); }};
-    SseParser parser{[&](const SseParser::Event& e) {
-      REQUIRE(dec.FeedSseEvent(e).has_value());
-    }};
     HttpRequest req{.method = "POST",
                     .url = server.BaseUrl() + "/v1/chat/completions"};
     req.headers = {{"Authorization", "Bearer secret-tok"},
@@ -177,12 +167,10 @@ TEST_CASE(
                    {"Cookie", "secret-cookie"}};
     req.body = R"({"model":"m"})";
     auto op = client->Start(
-        std::move(req), {.on_body = [&](std::string_view c) { parser.Feed(c); },
-                         .on_complete =
-                             [&](OpId, const pike::HttpTransferResult& r) {
-                               CHECK(r.ok());
-                               parser.Complete();
-                             }});
+        std::move(req),
+        {.on_complete = [&](OpId, const pike::HttpTransferResult& r) {
+          CHECK(r.ok());
+        }});
     REQUIRE(op.has_value());
     REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
   }
@@ -199,11 +187,18 @@ TEST_CASE(
         std::string::npos);
 
   MockAdapter adapter{MockScript{.sse_replay = *contents}};
-  std::vector<StreamEvent> replayed;
+  std::string replayed_text;
+  bool saw_stop = false;
   REQUIRE(pike::test::StreamSync(adapter, {}, [&](const StreamEvent& e) {
-            replayed.push_back(e);
+            if (const auto* td = std::get_if<pike::ai::TextDelta>(&e)) {
+              replayed_text += td->text;
+            } else if (const auto* fin =
+                           std::get_if<pike::ai::StreamFinished>(&e)) {
+              saw_stop = (fin->reason == pike::ai::FinishReason::kStop);
+            }
           }).has_value());
-  CHECK(replayed == live_events);
+  CHECK(replayed_text == "trace ok");
+  CHECK(saw_stop);
 
   // Path becomes claimable again after first client teardown.
   CHECK(HttpClient::Create(loop).has_value());

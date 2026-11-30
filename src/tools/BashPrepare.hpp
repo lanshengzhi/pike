@@ -11,10 +11,6 @@
 
 namespace pike::tools::bash_kernel {
 
-// Injectable executable-probe predicate for pure unit tests (defaults to POSIX
-// stat regular-file + `access(X_OK)` check).
-using ExecutableCheck = std::function<bool(std::string_view)>;
-
 struct BashPrepareConfig {
   std::string workspace_root{};
   bool background_tasks_enabled{false};
@@ -25,7 +21,6 @@ struct BashPrepareConfig {
   std::optional<std::string> path_env_override{};
   ChildEnvPolicy env_policy{};
   ExecutionPolicy execution_policy{};
-  ExecutableCheck executable_check{};
 };
 
 // Validates semantic preconditions on `BashWire` (`command` non-empty /
@@ -37,8 +32,7 @@ struct BashPrepareConfig {
 // Resolves the shell executable: configured override -> `/bin/bash` -> `PATH`
 // lookup for `bash` -> `/bin/sh` fallback.
 [[nodiscard]] pike::Result<ShellSpec> ResolveBashShell(
-    std::string_view configured_override, std::string_view path_env,
-    const ExecutableCheck& is_executable = {});
+    std::string_view configured_override, std::string_view path_env);
 
 [[nodiscard]] pike::Result<ShellSpec> ResolveBashShell(
     std::string_view configured_override);

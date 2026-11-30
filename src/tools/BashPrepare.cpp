@@ -285,12 +285,8 @@ pike::Status ValidateBashWireSemantics(const tool_wire::BashWire& wire) {
 }
 
 pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override,
-                                         std::string_view path_env,
-                                         const ExecutableCheck& is_executable) {
-  auto probe = [&](std::string_view candidate) -> bool {
-    if (is_executable) {
-      return is_executable(candidate);
-    }
+                                         std::string_view path_env) {
+  auto probe = [](std::string_view candidate) -> bool {
     return DefaultIsExecutable(candidate);
   };
 
@@ -424,8 +420,7 @@ pike::Result<BashRequest> PrepareBashRequest(
           : (env_path != nullptr ? std::string_view{env_path}
                                  : std::string_view{});
   PIKE_ASSIGN_OR_RETURN(ShellSpec shell,
-                        ResolveBashShell(config.shell_override, path_env,
-                                         config.executable_check));
+                        ResolveBashShell(config.shell_override, path_env));
 
   BashRequest request{
       .raw_command = raw_cmd,

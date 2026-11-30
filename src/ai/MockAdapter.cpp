@@ -1,6 +1,6 @@
 #include "pike/ai/MockAdapter.hpp"
 
-#include "pike/ai/OpenAiStreamDecoder.hpp"
+#include "OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
 

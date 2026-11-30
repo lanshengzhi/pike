@@ -15,6 +15,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 - **Model catalog discovery, metadata provenance, or `Provider Credential Store`:** Read [ADR-0008](./docs/adr/0008-discovered-model-catalog-and-provider-credentials.md).
 - **`read` tool, `Read Projection`, `Read Budget`, `Read Cursor`, or `File Identity`:** Read [ADR-0009](./docs/adr/0009-literal-multi-budget-read-projection-kernel-and-zero-codec-image-gate.md).
 - **`bash` tool, `Command Execution`, `Background Job`, `Output Spill`, or `Execution Stop`:** Read [ADR-0010](./docs/adr/0010-stateless-auto-backgrounding-bash-kernel-and-rolling-spill.md).
+- **Testing seams, `Terminal Port`, or `tests/` rules:** Read [ADR-0011](./docs/adr/0011-public-seam-testing-and-zero-private-test-includes.md).
 - **Dependencies or FetchContent cache:** Read [cmake/Dependencies.cmake](./cmake/Dependencies.cmake) (immutable tag-keyed cross-worktree cache).
 - **Issues or specs:** Query GitHub with `gh`.
 
@@ -30,7 +31,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 2. **Header Hygiene:** Keep third-party headers in `.cpp` files; public headers under `include/` may include only C++/POSIX standard headers, `pike/` headers, and the allowlist in `scripts/check_architecture_rules.py` (mechanically enforced).
 3. **Single-Threaded Determinism & Controlled Offload:** Run all I/O and state machines on the single-threaded `epoll` `EventLoop`, composing async work with `co_await pike::Task<T>` and captureless coroutine lambdas (confine `EventLoop::RunUntil` to outer CLI/test entry points). Confine `<thread>`, `<mutex>`, and `<condition_variable>` to `src/support/OffloadPool.cpp` for pure-value offload, and child process spawning to `ProcDriver` (plus `TuiApp` external editor); mechanically enforced by `scripts/check_architecture_rules.py`.
 4. **Strict Layering:** Follow the acyclic target DAG in `CMakeLists.txt`. Keep `Headless Core` (`pike_session` and below) free of terminal escapes and UI state; frontends talk to sessions exclusively through `FrontendRuntime`, `SessionChannel`, `SessionCommand`, and `ReadModel`.
-5. **Offline Deterministic Testing:** Drive unit and E2E tests via `MockAdapter` (`PIKE_PROVIDER=mock`), `OffloadPool::CreateInline`, and recorded `.sse` fixtures—tests run offline without live API keys or external daemons.
+5. **Public-Seam Offline Testing (ADR-0011):** Tests verify observable behavior strictly through public `include/pike/` interfaces (zero `src/*` include directories on `pike_tests`, mechanically enforced). Prefer real OS resources (`TempDir`, real shells, `EventLoop`, `LoopbackHttpServer`), confining doubles to external boundaries (`MockAdapter`, fake MCP servers, `OffloadPool::CreateInline`, `TerminalPort`)—tests run offline without live API keys or external daemons.
 6. **SSOT & `snake_case` Contracts:** Derive every Pike-owned JSON/CLI/wire contract from one `snake_case` `Wire Struct` without mirror structs or legacy aliases. Record new domain terms in `GLOSSARY.md` and hard-to-reverse decisions as accepted ADRs in `docs/adr/`.
 
 ## Agent skills

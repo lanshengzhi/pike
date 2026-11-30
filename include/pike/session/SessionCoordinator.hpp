@@ -42,7 +42,6 @@ class ToolPipeline;
 
 namespace pike::session {
 
-class ConversationHistory;
 class SessionCoordinator;
 
 // Frontend-described intent for which session a coordinator should open
@@ -259,12 +258,6 @@ class SessionCoordinator {
     pike::OffloadPool* offload_pool{nullptr};
   };
 
-  // `history` is mutated in place and must outlive the coordinator. The
-  // pipeline's live execution/output observers are attached here, and the
-  // adapter's Session Affinity is set from the active session identity.
-  SessionCoordinator(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
-                     pike::tools::ToolPipeline& pipeline,
-                     ConversationHistory& history, Config config);
   ~SessionCoordinator();
   SessionCoordinator(const SessionCoordinator&) = delete;
   SessionCoordinator& operator=(const SessionCoordinator&) = delete;

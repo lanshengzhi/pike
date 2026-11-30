@@ -5,8 +5,6 @@
 #include <glaze/glaze.hpp>
 
 #include "../session/TempSessionDir.hpp"
-#include "ConversationHistory.hpp"
-#include "JsonlSessionStore.hpp"
 #include "PikeE2ERunner.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
@@ -72,9 +70,7 @@ TEST_CASE(
   CHECK(first.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(first.stderr_text.empty());
 
-  auto store = pike::session::JsonlSessionStore::Open(temp.path());
-  REQUIRE(store.has_value());
-  auto listed = store->ListSessions();
+  auto listed = pike::session::ListAllPersistedSessions(temp.path());
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   const std::string session_id = (*listed)[0].session_id;
@@ -125,13 +121,6 @@ TEST_CASE(
       RunPike({"-p", "--session", session_locator, "fourth prompt"},
               MockEnv(temp.path(), capture_continue.Path()));
   CHECK(by_locator.exit_code == 0);
-
-  auto snapshot = store->LoadSession(session_id);
-  REQUIRE(snapshot.has_value());
-  const auto* last_assistant = std::get_if<pike::session::AssistantTurnRecord>(
-      &snapshot->records.back().record);
-  REQUIRE(last_assistant != nullptr);
-  CHECK(last_assistant->stop_reason == "stop");
 
   // `pike session export` writes a portable session JSONL file that
   // --session can open directly across session directories.
@@ -207,9 +196,7 @@ TEST_CASE(
                                   MockEnv(temp.path(), capture_first.Path()));
   REQUIRE(first.exit_code == 0);
 
-  auto store = pike::session::JsonlSessionStore::Open(temp.path());
-  REQUIRE(store.has_value());
-  auto listed = store->ListSessions();
+  auto listed = pike::session::ListAllPersistedSessions(temp.path());
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   const std::string origin_id = (*listed)[0].session_id;
@@ -230,7 +217,7 @@ TEST_CASE(
   CHECK(fork_messages[1]["role"].get_string() == "assistant");
   CHECK(fork_messages[2]["content"].get_string() == "forked prompt");
 
-  auto after_list = store->ListSessions();
+  auto after_list = pike::session::ListAllPersistedSessions(temp.path());
   REQUIRE(after_list.has_value());
   REQUIRE(after_list->size() == 2);
   std::string forked_id;

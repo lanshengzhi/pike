@@ -275,22 +275,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
                                pike::ai::ProviderAdapter& adapter_ref,
                                pike::tools::ToolPipeline& pipeline_ref,
-                               ConversationHistory& history_ref,
-                               SessionCoordinator::Config cfg)
-    : loop(loop_ref),
-      adapter(adapter_ref),
-      pipeline(pipeline_ref),
-      user_bash_procs(loop_ref),
-      history(history_ref),
-      config(std::move(cfg)),
-      broker(BuildInitialReadModel(history, adapter, pipeline, config, nullptr,
-                                   resource_loader, current_resources)) {
-  FinishConstruction();
-}
-
-SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
-                               pike::ai::ProviderAdapter& adapter_ref,
-                               pike::tools::ToolPipeline& pipeline_ref,
                                std::unique_ptr<Owned> owned_in,
                                SessionCoordinator::Config cfg)
     : loop(loop_ref),
@@ -1395,16 +1379,6 @@ ReadModelSubscription SessionCoordinator::Impl::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
   const std::uint64_t id = broker.Subscribe(std::move(live));
   return ReadModelSubscription{coordinator_lifetime.Weak(), id};
-}
-
-SessionCoordinator::SessionCoordinator(pike::EventLoop& loop,
-                                       pike::ai::ProviderAdapter& adapter,
-                                       pike::tools::ToolPipeline& pipeline,
-                                       ConversationHistory& history,
-                                       Config config)
-    : impl_(std::make_unique<Impl>(loop, adapter, pipeline, history,
-                                   std::move(config))) {
-  impl_->coordinator_lifetime.Reset(this);
 }
 
 SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)

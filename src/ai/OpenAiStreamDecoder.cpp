@@ -1,4 +1,4 @@
-#include "pike/ai/OpenAiStreamDecoder.hpp"
+#include "OpenAiStreamDecoder.hpp"
 
 #include <glaze/glaze.hpp>
 

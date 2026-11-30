@@ -167,7 +167,7 @@ The closed terminal outcome of a single paginated Read Projection (`EndOfFile`, 
 _Avoid_: stop_reason, truncation flag
 
 **Read Path Recovery**:
-The bounded single-directory lookup performed when a `read` target is not found: silently opening a unique canonical look-alike regular-file sibling in the same directory, or enriching the `NotFound` error with up to three ranked sibling suggestions without escaping active path confinement.
+The bounded single-directory lookup performed when a `read` target is not found: silently opening a unique canonical look-alike regular-file sibling in the same directory, or enriching the `NotFound` error with up to three ranked sibling suggestions.
 _Avoid_: fuzzy file opener, blind glob fallback
 
 **File Identity**:
@@ -195,7 +195,7 @@ The condition in which a Command Execution's shell process has exited while desc
 _Avoid_: zombie hang, lingering pipe timeout
 
 **Output Spill**:
-The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution overflows its inline budget or detaches into a Background Job, atomically compacted via a sibling file above its watermark without killing the command and authorized for confined `read` continuation.
+The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution overflows its inline budget or detaches into a Background Job, atomically compacted via a sibling file above its watermark without killing the command for `read` continuation.
 _Avoid_: double spillover, leaked temporary log, in-memory tail ring
 
 **Execution Policy**:
@@ -255,6 +255,10 @@ _Avoid_: Direct coordinator reference in UI, transport-specific TUI code
 **Session Transport**:
 The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, and model catalog refreshes between the runtime (or test doubles) and Session Channel without duplicating channel policy.
 _Avoid_: Channel subclass, duplicated client facade
+
+**Terminal Port**:
+The narrow terminal and OS host seam beneath an interactive TUI session that emits rendered terminal byte streams and delegates clipboard, external editor, keep-awake, notification, and exit operations without exposing POSIX TTY mechanics to headless TUI logic.
+_Avoid_: Direct TTY handle, UI test hook, renderer callback bag
 
 ### Repository Engineering
 

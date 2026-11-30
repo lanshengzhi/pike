@@ -3,7 +3,7 @@
 #include "pike/ai/GeminiAdapter.hpp"
 #include "pike/ai/OpenAiCompatAdapter.hpp"
 #include "pike/ai/OpenAiResponsesAdapter.hpp"
-#include "pike/ai/OpenAiStreamDecoder.hpp"
+#include "OpenAiStreamDecoder.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <glaze/glaze.hpp>

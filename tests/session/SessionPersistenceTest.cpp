@@ -1,0 +1,185 @@
+#include "SessionTestFixture.hpp"
+#include "TempSessionDir.hpp"
+#include "TestUtils.hpp"
+
+#include <doctest/doctest.h>
+
+#include <pike/ai/MockAdapter.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
+#include <pike/session/SessionDirectory.hpp>
+#include <pike/support/EventLoop.hpp>
+#include <pike/tools/ToolPipeline.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace {
+
+using pike::ai::MockAdapter;
+using pike::ai::MockScript;
+using pike::session::SessionCommand;
+using pike::session::SessionCoordinator;
+using pike::session::SessionOpenSpec;
+using pike::session::SubmitPrompt;
+using pike::test::OpenDurableSession;
+using pike::test::SubmitPromptAndWait;
+using pike::test::TempDir;
+using pike::test::TextTurn;
+
+}  // namespace
+
+TEST_CASE(
+    "Persisted sessions survive reopen, support search and resolution, and "
+    "stay lazily created until first commit") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::test::TempSessionDir session_dir;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  // Opening a fresh session does not write to disk until a turn commits.
+  {
+    MockAdapter idle_adapter{MockScript{}};
+    auto coord =
+        OpenDurableSession(loop, idle_adapter, pipeline,
+                           SessionOpenSpec::New("empty", session_dir.path()),
+                           {.model = "mock-model"});
+    const auto listed = pike::session::ListPersistedSessions(session_dir.path(),
+                                                             workspace.Path());
+    REQUIRE(listed.has_value());
+    CHECK(listed->empty());
+  }
+
+  // Committing turns persists history; reopening replays it to the model.
+  std::string locator;
+  std::string session_id;
+  {
+    MockAdapter adapter{MockScript{.turns = {TextTurn("alpha reply")}}};
+    auto coord = OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::New("alpha session", session_dir.path()),
+        {.model = "mock-model"});
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"alpha question"})
+                .has_value());
+    session_id = coord->Snapshot().session_id;
+    locator = coord->Snapshot().session_locator;
+    CHECK(!locator.empty());
+    CHECK(std::filesystem::is_regular_file(locator));
+  }
+
+  // Listing, searching, and resolving find the committed session.
+  const auto listed = pike::session::ListPersistedSessions(session_dir.path(),
+                                                           workspace.Path());
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].session_id == session_id);
+  CHECK((*listed)[0].title == "alpha session");
+
+  const auto hits = pike::session::SearchPersistedSessions(
+      "alpha question", /*all_workspaces=*/false, /*limit=*/10,
+      workspace.Path(), session_dir.path());
+  REQUIRE(hits.has_value());
+  REQUIRE(!hits->empty());
+  CHECK((*hits)[0].session_id == session_id);
+
+  const auto resolved = pike::session::ResolveSessionPath(
+      session_id.substr(0, 8), workspace.Path(), session_dir.path());
+  REQUIRE(resolved.has_value());
+  CHECK(resolved->session_id == session_id);
+  CHECK(resolved->path == locator);
+
+  // Reopening replays the persisted history in the next InferenceRequest.
+  {
+    MockAdapter adapter{MockScript{.turns = {TextTurn("beta reply")}}};
+    auto coord =
+        OpenDurableSession(loop, adapter, pipeline,
+                           SessionOpenSpec::Open(locator, session_dir.path()),
+                           {.model = "mock-model"});
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"beta question"})
+                .has_value());
+    REQUIRE(adapter.Requests().size() == 1);
+    CHECK(adapter.Requests()[0].messages.size() == 3);
+    CHECK(adapter.Requests()[0].messages[0].content == "alpha question");
+    CHECK(adapter.Requests()[0].messages[1].content == "alpha reply");
+    CHECK(adapter.Requests()[0].messages[2].content == "beta question");
+  }
+}
+
+TEST_CASE(
+    "Reopening a session with a truncated trailing JSONL line recovers cleanly "
+    "without losing prior turns") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::test::TempSessionDir session_dir;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  std::string locator;
+  {
+    MockAdapter adapter{MockScript{.turns = {TextTurn("saved answer")}}};
+    auto coord =
+        OpenDurableSession(loop, adapter, pipeline,
+                           SessionOpenSpec::New("crash", session_dir.path()),
+                           {.model = "mock-model"});
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"saved prompt"})
+                .has_value());
+    locator = coord->Snapshot().session_locator;
+  }
+
+  // Simulate a mid-write crash leaving an incomplete JSON line at EOF.
+  {
+    std::ofstream out(locator, std::ios::app);
+    out << R"({"type":"message","id":"partial-crash","message":{"role":"user")";
+  }
+
+  MockAdapter adapter{MockScript{.turns = {TextTurn("after recovery")}}};
+  auto coord =
+      OpenDurableSession(loop, adapter, pipeline,
+                         SessionOpenSpec::Open(locator, session_dir.path()),
+                         {.model = "mock-model"});
+  REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"next prompt"})
+              .has_value());
+  REQUIRE(adapter.Requests().size() == 1);
+  CHECK(adapter.Requests()[0].messages.size() == 3);
+  CHECK(adapter.Requests()[0].messages[0].content == "saved prompt");
+  CHECK(adapter.Requests()[0].messages[1].content == "saved answer");
+  CHECK(adapter.Requests()[0].messages[2].content == "next prompt");
+}
+
+TEST_CASE("SessionDirectory validates session IDs and isolates workspaces") {
+  CHECK(pike::session::IsValidSessionId("abc-123_def.0"));
+  CHECK_FALSE(pike::session::IsValidSessionId(""));
+  CHECK_FALSE(pike::session::IsValidSessionId("../escape"));
+  CHECK_FALSE(pike::session::IsValidSessionId("-leading-dash"));
+
+  pike::EventLoop loop;
+  TempDir ws_a;
+  TempDir ws_b;
+  pike::test::TempSessionDir root_dir;
+  pike::tools::ToolPipeline pipe_a{loop, {.workspace_root = ws_a.Path()}};
+  pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
+
+  MockAdapter a1{MockScript{.turns = {TextTurn("ok a")}}};
+  auto ca = OpenDurableSession(loop, a1, pipe_a,
+                               SessionOpenSpec::New("ws-a", root_dir.path()),
+                               {.model = "mock-model"});
+  REQUIRE(SubmitPromptAndWait(loop, *ca, SubmitPrompt{"in a"}).has_value());
+
+  MockAdapter a2{MockScript{.turns = {TextTurn("ok b")}}};
+  auto cb = OpenDurableSession(loop, a2, pipe_b,
+                               SessionOpenSpec::New("ws-b", root_dir.path()),
+                               {.model = "mock-model"});
+  REQUIRE(SubmitPromptAndWait(loop, *cb, SubmitPrompt{"in b"}).has_value());
+
+  const auto only_a =
+      pike::session::ListPersistedSessions(root_dir.path(), ws_a.Path());
+  REQUIRE(only_a.has_value());
+  REQUIRE(only_a->size() == 1);
+  CHECK((*only_a)[0].title == "ws-a");
+
+  const auto all = pike::session::ListAllPersistedSessions(root_dir.path());
+  REQUIRE(all.has_value());
+  CHECK(all->size() == 2);
+}

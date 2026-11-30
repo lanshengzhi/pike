@@ -1,5 +1,4 @@
 #include "ImageTestData.hpp"
-#include "ReadKernel.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 
@@ -31,8 +30,6 @@
 #include <vector>
 
 namespace {
-
-namespace read_kernel = pike::tools::read_kernel;
 
 using pike::test::MakeMinimalGif;
 using pike::test::MakeMinimalJpeg;
@@ -88,48 +85,6 @@ std::string EncodeUtf16(std::u16string_view units, bool big_endian,
   }
   return out;
 }
-
-class ScriptedByteSource {
- public:
-  explicit ScriptedByteSource(std::string data,
-                              read_kernel::FileIdentity id = {})
-      : data_(std::move(data)), id_(id) {
-    id_.size = data_.size();
-  }
-
-  void MutateAfter(std::size_t reads, read_kernel::FileIdentity next_id) {
-    mutate_after_ = reads;
-    mutated_id_ = next_id;
-  }
-
-  std::size_t Reads() const noexcept { return reads_; }
-
-  std::expected<read_kernel::FileIdentity, read_kernel::ReadError> Stat() {
-    if (mutate_after_.has_value() && reads_ >= *mutate_after_) {
-      return mutated_id_;
-    }
-    return id_;
-  }
-
-  std::expected<std::size_t, read_kernel::ReadError> ReadAt(
-      std::uint64_t offset, std::span<std::byte> buf) {
-    ++reads_;
-    if (offset >= data_.size() || buf.empty()) {
-      return std::size_t{0};
-    }
-    const std::size_t n =
-        std::min(data_.size() - static_cast<std::size_t>(offset), buf.size());
-    std::memcpy(buf.data(), data_.data() + offset, n);
-    return n;
-  }
-
- private:
-  std::string data_{};
-  read_kernel::FileIdentity id_{};
-  std::optional<std::size_t> mutate_after_{};
-  read_kernel::FileIdentity mutated_id_{};
-  std::size_t reads_{0};
-};
 
 }  // namespace
 
@@ -586,65 +541,5 @@ TEST_CASE(
     REQUIRE(outcomes.size() == 1U);
     CHECK_FALSE(outcomes[0].success);
     CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
-  }
-}
-
-TEST_CASE("ReadTool kernel guards: mid-read mutation and chunk StopCheck") {
-  SUBCASE("text mutation sets advisory flag") {
-    ScriptedByteSource src{"a\nb\n",
-                           {.dev = 1, .ino = 1, .size = 4, .mtime_ns = 1}};
-    src.MutateAfter(1, {.dev = 1, .ino = 1, .size = 4, .mtime_ns = 2});
-    const auto res = read_kernel::ReadFromByteSource(src, "/t.txt",
-                                                     {.display_path = "t.txt"});
-    REQUIRE(res.has_value());
-    CHECK(res->mutated_during_read);
-  }
-
-  SUBCASE("image mutation retries once and fails on double mutation") {
-    const std::string png = MakeMinimalPng(4, 2, 16);
-    ScriptedByteSource once{
-        png, {.dev = 1, .ino = 2, .size = png.size(), .mtime_ns = 1}};
-    once.MutateAfter(1,
-                     {.dev = 1, .ino = 2, .size = png.size(), .mtime_ns = 2});
-    // Second attempt sees the new mtime_ns consistently and succeeds.
-    const auto ok = read_kernel::ReadFromByteSource(
-        once, "/a.png", {.display_path = "a.png"}, {.image_input = true});
-    REQUIRE(ok.has_value());
-
-    // Always-changing stat fails with ImageMutatedDuringRead.
-    struct AlwaysMutatingSource {
-      std::string data;
-      std::int64_t ticks{0};
-      std::expected<read_kernel::FileIdentity, read_kernel::ReadError> Stat() {
-        return read_kernel::FileIdentity{
-            .dev = 1, .ino = 3, .size = data.size(), .mtime_ns = ++ticks};
-      }
-      std::expected<std::size_t, read_kernel::ReadError> ReadAt(
-          std::uint64_t off, std::span<std::byte> buf) const {
-        if (off >= data.size()) return std::size_t{0};
-        const std::size_t n =
-            std::min(data.size() - static_cast<std::size_t>(off), buf.size());
-        std::memcpy(buf.data(), data.data() + off, n);
-        return n;
-      }
-    };
-    AlwaysMutatingSource always{.data = png};
-    const auto fail = read_kernel::ReadFromByteSource(
-        always, "/b.png", {.display_path = "b.png"}, {.image_input = true});
-    REQUIRE_FALSE(fail.has_value());
-    CHECK(std::holds_alternative<read_kernel::ImageMutatedDuringRead>(
-        fail.error()));
-  }
-
-  SUBCASE("StopCheck interrupts streaming at 64 KiB chunk boundaries") {
-    std::string big(256U * 1024U, 'a');
-    big.push_back('\n');
-    ScriptedByteSource src{big};
-    const auto res = read_kernel::ReadFromByteSource(
-        src, "/big.txt", {.display_path = "big.txt"}, {},
-        [&src]() noexcept { return src.Reads() >= 2U; });
-    REQUIRE_FALSE(res.has_value());
-    CHECK(std::holds_alternative<read_kernel::Cancelled>(res.error()));
-    CHECK(src.Reads() <= 3U);
   }
 }

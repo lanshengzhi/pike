@@ -1,0 +1,99 @@
+#pragma once
+
+#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/Result.hpp"
+#include "pike/tui/TuiApp.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pike::tui {
+
+// Result of an asynchronous clipboard read across TerminalPort.
+struct ClipboardPaste {
+  enum class Kind : std::uint8_t {
+    kEmpty = 0,
+    kText,
+    kImage,
+    kUnavailable,
+    kError,
+  };
+
+  Kind kind{Kind::kEmpty};
+  std::vector<std::uint8_t> bytes{};
+  std::string text{};
+  std::string mime_type{};
+  std::string error_message{};
+};
+
+// Narrow terminal and OS host boundary beneath an interactive TuiSession
+// (GLOSSARY.md "Terminal Port", ADR-0011).
+class TerminalPort {
+ public:
+  virtual ~TerminalPort() = default;
+
+  // Emits raw ANSI/terminal output bytes produced by the TUI renderer.
+  virtual void WriteOutput(std::string_view bytes) = 0;
+
+  [[nodiscard]] virtual pike::Status CopyToClipboard(std::string_view text) = 0;
+
+  virtual void ReadClipboardAsync(
+      std::function<void(ClipboardPaste)> callback) {
+    if (callback) {
+      callback(ClipboardPaste{
+          .kind = ClipboardPaste::Kind::kUnavailable,
+          .error_message = "clipboard reading unavailable",
+      });
+    }
+  }
+
+  [[nodiscard]] virtual pike::Result<std::string> EditExternally(
+      std::string_view editor_cmd, std::string_view initial_text) = 0;
+
+  virtual void SetKeepAwake(bool active) = 0;
+  virtual void NotifyTurnComplete() = 0;
+  virtual void SuspendProcess() = 0;
+  virtual void RequestExit(int code) = 0;
+};
+
+// Public headless interactive TUI session seam (ADR-0011). Drives the TUI
+// state machine, overlays, editor, and differential renderer over an injected
+// TerminalPort and SessionChannel/FrontendRuntime without exposing POSIX TTY
+// mechanics or internal TUI headers.
+class TuiSession {
+ public:
+  TuiSession(pike::frontend::SessionChannel& channel, TerminalPort& port,
+             const TuiOptions& options, int columns = 80, int rows = 24);
+  TuiSession(pike::frontend::FrontendRuntime& runtime, TerminalPort& port,
+             const TuiOptions& options, int columns = 80, int rows = 24);
+  ~TuiSession();
+
+  TuiSession(const TuiSession&) = delete;
+  TuiSession& operator=(const TuiSession&) = delete;
+  TuiSession(TuiSession&&) = delete;
+  TuiSession& operator=(TuiSession&&) = delete;
+
+  void Start();
+  void Stop();
+
+  void SendInputBytes(std::string_view bytes);
+  void Resize(int columns, int rows);
+  void HandleEof(int exit_code = 0);
+  void HandleSuspendSignal();
+  void HandleResumeAfterSuspend(int columns, int rows);
+  void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
+
+  [[nodiscard]] bool ExitRequested() const noexcept;
+  [[nodiscard]] int ExitCode() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace pike::tui

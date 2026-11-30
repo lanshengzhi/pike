@@ -20,3 +20,7 @@ Consult this checklist during PR or diff review. Mechanical checks (formatting, 
 
 ## 5. Concurrent Pending Request Slots
 - Whenever async request state is tracked in `std::optional<PendingRequest>`, verify what happens if a second overlapping request of the same kind arrives before the first finishes: either explicitly reject overlapping requests with an error response, or queue them (`std::vector<PendingRequest>`) so no request ID is silently overwritten and left unanswered.
+
+## 6. Public-Seam Specification Tests (ADR-0011)
+- Verify every new or modified test reads as a standalone capability specification (WHAT, not HOW) and exercises only public `include/pike/` seams.
+- Reject side-channel verification (reading internal `.jsonl` layouts or private state instead of reopening/querying via public seams), tautological assertions (comparing against implementation constants), internal collaborator mocks, brittle non-contract prose matching, and cross-layer duplication of behavior already tested in the deeper owning module.

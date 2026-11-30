@@ -2,8 +2,6 @@
 
 #include <doctest/doctest.h>
 
-#include "ConversationHistory.hpp"
-#include "JsonlSessionStore.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
@@ -259,9 +257,9 @@ TEST_CASE(
       {.base_url = server.BaseUrl() + "/v1", .require_api_key = false}};
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  pike::session::ConversationHistory history{"s-abort-queue"};
-  SessionCoordinator coord{
-      loop, compat_adapter, pipeline, history, {.model = "mock-model"}};
+  auto owned = pike::test::OpenInMemorySession(
+      loop, compat_adapter, pipeline, "s-abort-queue", {.model = "mock-model"});
+  auto& coord = *owned;
 
   const auto t1 =
       loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{20}, [&] {
@@ -362,35 +360,42 @@ TEST_CASE(
 
   SUBCASE("journaled steer persists in commit order and replays on resume") {
     pike::test::TempSessionDir db;
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}),
-                    TextTurn("steered answer")};
-    MockAdapter adapter{std::move(script)};
-    auto journal = pike::session::JsonlSessionStore::Open(db.path());
-    REQUIRE(journal.has_value());
-    auto created =
-        pike::session::ConversationHistory::Create(*journal, "queued");
-    REQUIRE(created.has_value());
-    SessionCoordinator coord{
-        loop, adapter, pipeline, *created, {.model = "mock-model"}};
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"journaled steer"}})
+    std::string locator;
+    {
+      MockScript script;
+      script.turns = {ToolTurn({BashCall("c1", "true")}),
+                      TextTurn("steered answer")};
+      MockAdapter adapter{std::move(script)};
+      auto coord = pike::test::OpenDurableSession(
+          loop, adapter, pipeline,
+          pike::session::SessionOpenSpec::New("queued", db.path()),
+          {.model = "mock-model"});
+      auto live = OnFirst<ToolStarted>(*coord, [&] {
+        REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{"journaled steer"}})
+                    .has_value());
+      });
+      REQUIRE(pike::test::SubmitPromptAndWait(loop, *coord, SubmitPrompt{"go"})
                   .has_value());
-    });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
+      locator = coord->Snapshot().session_locator;
+      REQUIRE(!locator.empty());
+    }
+
+    MockAdapter resume_adapter{MockScript{.turns = {TextTurn("resumed ok")}}};
+    auto reopened = pike::test::OpenDurableSession(
+        loop, resume_adapter, pipeline,
+        pike::session::SessionOpenSpec::Open(locator, db.path()),
+        {.model = "mock-model"});
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, *reopened,
+                                            SubmitPrompt{"after resume"})
                 .has_value());
-    auto snap = journal->LoadSession(created->session_id());
-    REQUIRE(snap.has_value());
-    REQUIRE(snap->records.size() == 7);
-    CHECK(std::get<UserPromptRecord>(snap->records[5].record).text ==
-          "journaled steer");
-    CHECK(snap->records[5].parent_id == snap->records[4].id);
-    CHECK(snap->records[6].parent_id == snap->records[5].id);
-    auto resumed = pike::session::ConversationHistory::Load(
-        *journal, created->session_id());
-    REQUIRE(resumed.has_value());
-    CHECK(std::get<UserPromptRecord>(resumed->ActiveRecords()[5]).text ==
-          "journaled steer");
+    REQUIRE(resume_adapter.Requests().size() == 1);
+    bool saw_steered = false;
+    for (const auto& msg : resume_adapter.Requests()[0].messages) {
+      if (msg.content == "journaled steer") {
+        saw_steered = true;
+      }
+    }
+    CHECK(saw_steered);
   }
 
   SUBCASE(

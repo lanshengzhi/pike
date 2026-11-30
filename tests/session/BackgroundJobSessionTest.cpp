@@ -2,8 +2,6 @@
 
 #include <glaze/glaze.hpp>
 
-#include "ConversationHistory.hpp"
-#include "JsonlSessionStore.hpp"
 #include "SessionTestFixture.hpp"
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/session/ReadModel.hpp>
@@ -39,13 +37,13 @@ using pike::ai::ToolCall;
 using pike::session::ActiveBackgroundJob;
 using pike::session::BackgroundJobFinished;
 using pike::session::BackgroundJobStarted;
-using pike::session::ConversationHistory;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
 using pike::session::RunFinished;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
+using pike::session::SessionOpenSpec;
 using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
 
@@ -148,10 +146,11 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-quiescence"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                                     "sess-bg-quiescence", cfg);
+  auto& coordinator = *owned_coord;
 
   CHECK(coordinator.turn_settled());
   CHECK_FALSE(coordinator.has_active_background_jobs());
@@ -376,13 +375,16 @@ TEST_CASE(
   REQUIRE(jsonl_text.has_value());
   CHECK(jsonl_text->find("background_job_completed") != std::string::npos);
 
-  // Reload persisted JSONL and verify RuntimeContextDeltaRecord::details_json
-  // round-trips intact and body-free.
-  auto parsed =
-      pike::session::JsonlSessionStore::ParseJsonlFile(locator, ws.Path());
-  REQUIRE(parsed.has_value());
+  // Reopen persisted JSONL via SessionCoordinator::Open and verify
+  // RuntimeContextDeltaRecord::details_json round-trips intact and body-free.
+  MockAdapter reload_adapter{MockScript{}};
+  pike::tools::ToolPipeline reload_pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  auto reopened = pike::test::OpenDurableSession(
+      loop, reload_adapter, reload_pipeline,
+      SessionOpenSpec::Open(locator, session_dir), {.model = "mock-model"});
   bool found_reloaded_delta = false;
-  for (const auto& stored : parsed->records) {
+  for (const auto& stored : reopened->Snapshot().records) {
     if (const auto* d = std::get_if<pike::session::RuntimeContextDeltaRecord>(
             &stored.record);
         d != nullptr && d->kind == "background_job_completed") {
@@ -460,10 +462,11 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-followup"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                                     "sess-bg-followup", cfg);
+  auto& coordinator = *owned_coord;
 
   auto run1 = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{.prompt = "start bg_1"});
@@ -571,10 +574,11 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-bash-stop"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                                     "sess-bg-bash-stop", cfg);
+  auto& coordinator = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                           SubmitPrompt{.prompt = "start bg_1"})
@@ -630,12 +634,16 @@ bool WaitForPidDead(pike::EventLoop& loop, pid_t pid,
 bool HasPersistedCleanupNote(const std::string& jsonl_path,
                              const std::string& cwd,
                              std::string_view expected_job_id) {
-  auto parsed =
-      pike::session::JsonlSessionStore::ParseJsonlFile(jsonl_path, cwd);
-  if (!parsed.has_value()) {
+  pike::EventLoop loop;
+  MockAdapter adapter{MockScript{}};
+  pike::tools::ToolPipeline pipeline(loop, {.workspace_root = cwd});
+  auto reopened =
+      SessionCoordinator::Open(loop, adapter, pipeline, {.model = "mock-model"},
+                               SessionOpenSpec::Open(jsonl_path));
+  if (!reopened.has_value()) {
     return false;
   }
-  for (const auto& stored : parsed->records) {
+  for (const auto& stored : (*reopened)->Snapshot().records) {
     if (const auto* d = std::get_if<pike::session::RuntimeContextDeltaRecord>(
             &stored.record);
         d != nullptr && d->kind == "background_job_cleanup") {
@@ -703,10 +711,11 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-operator-control"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "sess-bg-operator-control", cfg);
+  auto& coordinator = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(
               loop, coordinator, SubmitPrompt{.prompt = "start two bg jobs"})
@@ -871,16 +880,25 @@ TEST_CASE(
     std::filesystem::create_directories(artifacts, ec);
     std::filesystem::create_directories(session_dir, ec);
 
-    // Create a target session B on disk first.
-    auto store = pike::session::JsonlSessionStore::Open(session_dir, ws.Path());
-    REQUIRE(store.has_value());
-    auto target_hist =
-        ConversationHistory::Create(*store, "target-b", "", "", ws.Path());
-    REQUIRE(target_hist.has_value());
-    REQUIRE(target_hist
-                ->Append(pike::session::UserPromptRecord{.text = "existing b"})
-                .has_value());
-    const std::string target_locator{target_hist->session_locator()};
+    // Create a target session B on disk first via public
+    // SessionCoordinator::Open.
+    std::string target_locator;
+    {
+      pike::EventLoop seed_loop;
+      MockAdapter seed_adapter(MockScript{
+          .turns = {pike::test::TextTurn("seed reply")},
+      });
+      pike::tools::ToolPipeline seed_pipe(
+          seed_loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+      auto target_coord = pike::test::OpenDurableSession(
+          seed_loop, seed_adapter, seed_pipe,
+          SessionOpenSpec::New("target-b", session_dir),
+          {.model = "mock-model"});
+      REQUIRE(pike::test::SubmitPromptAndWait(seed_loop, *target_coord,
+                                              SubmitPrompt{"existing b"})
+                  .has_value());
+      target_locator = target_coord->Snapshot().session_locator;
+    }
 
     pike::EventLoop loop;
     MockAdapter adapter(make_launch_script(pid_file));
@@ -965,16 +983,23 @@ TEST_CASE(
     std::filesystem::create_directories(session_dir, ec);
     std::filesystem::create_directories(import_dir, ec);
 
-    auto ext_store =
-        pike::session::JsonlSessionStore::Open(import_dir, ws.Path());
-    REQUIRE(ext_store.has_value());
-    auto ext_hist =
-        ConversationHistory::Create(*ext_store, "imported", "", "", ws.Path());
-    REQUIRE(ext_hist.has_value());
-    REQUIRE(
-        ext_hist->Append(pike::session::UserPromptRecord{.text = "from import"})
-            .has_value());
-    const std::string import_path{ext_hist->session_locator()};
+    std::string import_path;
+    {
+      pike::EventLoop seed_loop;
+      MockAdapter seed_adapter(MockScript{
+          .turns = {pike::test::TextTurn("imported reply")},
+      });
+      pike::tools::ToolPipeline seed_pipe(
+          seed_loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+      auto ext_coord = pike::test::OpenDurableSession(
+          seed_loop, seed_adapter, seed_pipe,
+          SessionOpenSpec::New("imported", import_dir),
+          {.model = "mock-model"});
+      REQUIRE(pike::test::SubmitPromptAndWait(seed_loop, *ext_coord,
+                                              SubmitPrompt{"from import"})
+                  .has_value());
+      import_path = ext_coord->Snapshot().session_locator;
+    }
 
     pike::EventLoop loop;
     MockAdapter adapter(make_launch_script(pid_file));
@@ -1089,10 +1114,11 @@ TEST_CASE(
   auto pipe_cfg = MakeBgPipelineConfig(ws.Path(), artifacts);
   pipe_cfg.bash_default_timeout = std::chrono::milliseconds{100};
   pike::tools::ToolPipeline pipeline(loop, std::move(pipe_cfg));
-  ConversationHistory history{"sess-auto-detach-wakeup"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "sess-auto-detach-wakeup", cfg);
+  auto& coordinator = *owned_coord;
 
   int run_finished_count = 0;
   auto sub = coordinator.Subscribe([&](const ReadModelEvent& ev) {
@@ -1331,11 +1357,10 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-close-reent"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  auto coordinator = std::make_unique<SessionCoordinator>(
-      loop, adapter, pipeline, history, cfg);
+  auto coordinator = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "sess-bg-close-reent", cfg);
 
   REQUIRE(pike::test::SubmitPromptAndWait(
               loop, *coordinator, SubmitPrompt{.prompt = "start two bg jobs"})
@@ -1405,11 +1430,12 @@ TEST_CASE(
 
     pike::tools::ToolPipeline pipeline(
         loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-    ConversationHistory history{"sess-bg-during-user-bash"};
     SessionCoordinator::Config cfg{};
     cfg.model = "mock-model";
     cfg.user_bash_working_directory = ws.Path();
-    SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+    auto owned_coord = pike::test::OpenInMemorySession(
+        loop, adapter, pipeline, "sess-bg-during-user-bash", cfg);
+    auto& coordinator = *owned_coord;
 
     REQUIRE(pike::test::SubmitPromptAndWait(
                 loop, coordinator, SubmitPrompt{.prompt = "start bg job"})
@@ -1562,29 +1588,43 @@ TEST_CASE(
                 },
         });
 
+    const std::string session_dir = ws.Path() + "/compact-sessions";
+    std::filesystem::create_directories(session_dir, ec);
+    std::string seeded_locator;
+    {
+      pike::EventLoop seed_loop;
+      MockScript seed_script;
+      for (int i = 0; i < 6; ++i) {
+        seed_script.turns.push_back(
+            pike::test::TextTurn("prior assistant reply " + std::to_string(i) +
+                                 " " + std::string(200, 'b')));
+      }
+      MockAdapter seed_adapter(std::move(seed_script));
+      pike::tools::ToolPipeline seed_pipe(
+          seed_loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+      auto seed_coord = pike::test::OpenDurableSession(
+          seed_loop, seed_adapter, seed_pipe,
+          SessionOpenSpec::New("sess-bg-during-compact", session_dir),
+          {.model = "mock-model"});
+      for (int i = 0; i < 6; ++i) {
+        REQUIRE(pike::test::SubmitPromptAndWait(
+                    seed_loop, *seed_coord,
+                    SubmitPrompt{"prior user message " + std::to_string(i) +
+                                 " " + std::string(200, 'a')})
+                    .has_value());
+      }
+      seeded_locator = seed_coord->Snapshot().session_locator;
+    }
+
     pike::tools::ToolPipeline pipeline(
         loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-    ConversationHistory history{"sess-bg-during-compact"};
-    // Seed enough prior records so manual CompactSession actually runs
-    // compaction instead of returning "nothing to compact".
-    for (int i = 0; i < 6; ++i) {
-      REQUIRE(history
-                  .Append(pike::session::UserPromptRecord{
-                      .text = "prior user message " + std::to_string(i) + " " +
-                              std::string(200, 'a'),
-                  })
-                  .has_value());
-      REQUIRE(history
-                  .Append(pike::session::AssistantTurnRecord{
-                      .text = "prior assistant reply " + std::to_string(i) +
-                              " " + std::string(200, 'b'),
-                  })
-                  .has_value());
-    }
     SessionCoordinator::Config cfg{};
     cfg.model = "mock-model";
     cfg.compaction.keep_recent_tokens = 20;
-    SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+    auto owned_coord = pike::test::OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::Open(seeded_locator, session_dir), cfg);
+    auto& coordinator = *owned_coord;
 
     REQUIRE(pike::test::SubmitPromptAndWait(
                 loop, coordinator, SubmitPrompt{.prompt = "start bg job"})
@@ -1680,10 +1720,11 @@ TEST_CASE(
 
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
-  ConversationHistory history{"sess-bg-clear-preserves-synth"};
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";
-  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "sess-bg-clear-preserves-synth", cfg);
+  auto& coordinator = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                           SubmitPrompt{.prompt = "launch bg"})

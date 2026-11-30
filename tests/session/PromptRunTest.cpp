@@ -39,7 +39,6 @@ using pike::ai::TextDelta;
 using pike::ai::ThinkingSignature;
 using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
-using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::InterruptRun;
 using pike::session::PromptDelivery;
@@ -126,13 +125,13 @@ TEST_CASE(
                 .has_value());
     sub.Reset();
     CHECK(ReadFile(workspace.Path() + "/target.txt") == "after\n");
-    CHECK(LastAssistantText(run.history) == "Updated target.");
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) == "Updated target.");
     CHECK(streamed.find("Updated target.") != std::string::npos);
 
     // Body-free read details_json persists in ConversationRecord.
     bool saw_read_details = false;
-    for (const auto& rec : run.history.ActiveRecords()) {
-      if (const auto* tr = std::get_if<ToolExecutionRecord>(&rec);
+    for (const auto& entry : run.coordinator.Snapshot().records) {
+      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record);
           tr != nullptr && tr->tool_name == "read") {
         saw_read_details =
             !tr->details_json.empty() &&
@@ -156,7 +155,7 @@ TEST_CASE(
     REQUIRE(pike::test::SubmitPromptAndWait(loop, ok_run.coordinator,
                                             SubmitPrompt{"read missing"})
                 .has_value());
-    CHECK(LastAssistantText(ok_run.history) == "handled error");
+    CHECK(LastAssistantText(ok_run.coordinator.Snapshot()) == "handled error");
 
     MockScript err_script;
     err_script.turns = {MockTurn{.terminal_error = pike::MakeError(
@@ -278,10 +277,9 @@ TEST_CASE(
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                             SubmitPrompt{"go"})
                 .has_value());
-    const auto active_records = run.history.ActiveRecords();
     const AssistantTurnRecord* first = nullptr;
-    for (const auto& rec : active_records) {
-      if (const auto* a = std::get_if<AssistantTurnRecord>(&rec)) {
+    for (const auto& entry : run.coordinator.Snapshot().records) {
+      if (const auto* a = std::get_if<AssistantTurnRecord>(&entry.record)) {
         first = a;
         break;
       }
@@ -430,14 +428,17 @@ TEST_CASE(
       TextTurn("done 2"),
       TextTurn("done 3"),
   };
+  pike::test::TempSessionDir db;
   MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-ctx-delta"};
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
   cfg.resources = {.cwd = workspace.Path(),
                    .config_dir = config_dir.Path(),
                    .project_trust_override = true};
-  SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
+  auto owned_coord = pike::test::OpenDurableSession(
+      loop, adapter, pipeline,
+      pike::session::SessionOpenSpec::New("ctx-delta", db.path()), cfg);
+  auto& coord = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"find"})
               .has_value());
@@ -445,17 +446,20 @@ TEST_CASE(
   CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
 
   // Branch switch clears/restores promoted tools; fresh pipeline restores them.
+  const std::string locator = coord.Snapshot().session_locator;
+  const std::string tip = coord.Snapshot().active_cursor;
   pike::tools::ToolPipeline resumed_pipe{loop,
                                          {.workspace_root = workspace.Path()}};
   REQUIRE(resumed_pipe.RegisterTool(make_order_tool()).has_value());
   MockAdapter a2{MockScript{}};
-  SessionCoordinator resumed_coord{loop, a2, resumed_pipe, history, {}};
+  auto resumed_coord = pike::test::OpenDurableSession(
+      loop, a2, resumed_pipe,
+      pike::session::SessionOpenSpec::Open(locator, db.path()));
   CHECK(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
-  const std::string tip{history.active_cursor()};
-  REQUIRE(resumed_coord.Submit(SessionCommand{SwitchBranch{.record_id = ""}})
+  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = ""}})
               .has_value());
   CHECK_FALSE(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
-  REQUIRE(resumed_coord.Submit(SessionCommand{SwitchBranch{.record_id = tip}})
+  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = tip}})
               .has_value());
   CHECK(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
 
@@ -476,8 +480,8 @@ TEST_CASE(
 
   bool saw_v2 = false;
   bool saw_removed_section = false;
-  for (const auto& rec : history.ActiveRecords()) {
-    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(&rec);
+  for (const auto& entry : coord.Snapshot().records) {
+    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(&entry.record);
         d != nullptr && d->kind == "resources_reload") {
       CHECK(d->content.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
       if (d->content.find("APPEND_V2") != std::string::npos) saw_v2 = true;
@@ -510,12 +514,13 @@ TEST_CASE(
         TextTurn("recovered"),
     };
     MockAdapter adapter{std::move(script)};
-    ConversationHistory history{"s-retry"};
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.recovery = FastRecovery(std::chrono::milliseconds{1},
                                 std::chrono::milliseconds{5});
-    SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
+    auto owned_coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                                       "s-retry", cfg);
+    auto& coord = *owned_coord;
 
     std::vector<ReadModelPatch> patches;
     auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
@@ -528,7 +533,7 @@ TEST_CASE(
     sub.Reset();
     CHECK(pike::EventLoop::Now() - t0 >= std::chrono::milliseconds{25});
     CHECK(ReadFile(workspace.Path() + "/side.txt") == "x");
-    CHECK(LastAssistantText(history) == "recovered");
+    CHECK(LastAssistantText(coord.Snapshot()) == "recovered");
     CHECK(CountPatches<RecoveryRetryScheduled>(patches) == 1);
     CHECK(CountPatches<RecoveryRetryCountdown>(patches) >= 1);
     CHECK(CountPatches<RecoveryRetryStarted>(patches) == 1);
@@ -561,13 +566,14 @@ TEST_CASE(
                        pike::ErrorCode::kUpstreamServerError, "503")});
     }
     MockAdapter adapter{std::move(script)};
-    ConversationHistory history{"s-exp"};
     SessionCoordinator::Config cfg;
     cfg.recovery.max_retries = 3;
     cfg.recovery.base_retry_delay = std::chrono::milliseconds{4};
     cfg.recovery.max_retry_delay = std::chrono::milliseconds{12};
     cfg.recovery.countdown_tick = std::chrono::milliseconds{2};
-    SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
+    auto owned_coord =
+        pike::test::OpenInMemorySession(loop, adapter, pipeline, "s-exp", cfg);
+    auto& coord = *owned_coord;
 
     std::vector<std::uint64_t> delays;
     auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
@@ -672,17 +678,17 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-bash-err-pres"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  auto owned_coord = pike::test::OpenInMemorySession(
+      loop, adapter, pipeline, "s-bash-err-pres", {.model = "mock-model"});
+  auto& coordinator = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                           SubmitPrompt{"run bash"})
               .has_value());
 
   std::unordered_map<std::string, ToolExecutionRecord> tools;
-  for (const ConversationRecord& rec : history.ActiveRecords()) {
-    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec)) {
+  for (const auto& entry : coordinator.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
       tools[tool->tool_call_id] = *tool;
     }
   }

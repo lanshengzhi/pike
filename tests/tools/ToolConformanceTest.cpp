@@ -6,9 +6,6 @@
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "BashPrepare.hpp"
-#include "BuiltinFileTools.hpp"
-#include "ToolWireSchemas.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <chrono>
@@ -268,42 +265,6 @@ TEST_CASE("edit conformance: overlapping edits report the canonical wording") {
   CHECK(outcome.error.message ==
         "edits[0] and edits[1] overlap in overlap.txt. Merge them into one "
         "edit or target disjoint regions.");
-}
-
-TEST_CASE("bash conformance: default foreground timeout, override, and clamp") {
-  const auto fake_exec = [](std::string_view p) { return p == "/bin/bash"; };
-  pike::tools::bash_kernel::BashPrepareConfig cfg{
-      .workspace_root = "/tmp",
-      .executable_check = fake_exec,
-  };
-
-  const auto def_req = pike::tools::bash_kernel::PrepareBashRequest(
-      pike::tools::tool_wire::BashWire{.command = "true"}, cfg);
-  REQUIRE(def_req.has_value());
-  CHECK(def_req->foreground_timeout_ms ==
-        pike::tools::bash_kernel::kDefaultForegroundYieldMs);
-  CHECK_FALSE(def_req->timeout_clamped);
-
-  const auto exp_req = pike::tools::bash_kernel::PrepareBashRequest(
-      pike::tools::tool_wire::BashWire{.command = "true", .timeout = 2.5}, cfg);
-  REQUIRE(exp_req.has_value());
-  CHECK(exp_req->foreground_timeout_ms == 2500U);
-  CHECK_FALSE(exp_req->timeout_clamped);
-
-  const auto clamped = pike::tools::bash_kernel::PrepareBashRequest(
-      pike::tools::tool_wire::BashWire{.command = "true", .timeout = 3600.0},
-      cfg);
-  REQUIRE(clamped.has_value());
-  CHECK(clamped->foreground_timeout_ms ==
-        pike::tools::bash_kernel::kMaxForegroundYieldMs);
-  CHECK(clamped->requested_timeout_ms == 3'600'000U);
-  CHECK(clamped->timeout_clamped);
-
-  cfg.default_foreground_timeout_ms = 0U;
-  const auto unbounded = pike::tools::bash_kernel::PrepareBashRequest(
-      pike::tools::tool_wire::BashWire{.command = "true"}, cfg);
-  REQUIRE(unbounded.has_value());
-  CHECK_FALSE(unbounded->foreground_timeout_ms.has_value());
 }
 
 TEST_CASE("bash conformance: a command without a timeout parameter runs") {

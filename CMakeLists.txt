@@ -125,12 +125,6 @@ target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/ai
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/session
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/tui
 )
 target_link_libraries(pike_tests
   PRIVATE

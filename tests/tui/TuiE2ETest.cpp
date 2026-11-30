@@ -1,7 +1,6 @@
 #include "PikeE2ERunner.hpp"
 #include "PtyHarness.hpp"
 #include "TestUtils.hpp"
-#include "TextLayout.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <doctest/doctest.h>
@@ -283,9 +282,26 @@ TEST_CASE(
     REQUIRE(process.WaitForCount("\x1b[?2026l", frames + 1, 3000));
     std::string wide_rule;
     for (int i = 0; i < 140; ++i) wide_rule += "\xe2\x94\x80";
-    CHECK(
-        pike::tui::StripAnsi(process.output().substr(before)).find(wide_rule) !=
-        std::string::npos);
+    auto strip_ansi = [](std::string_view input) {
+      std::string out;
+      out.reserve(input.size());
+      for (std::size_t i = 0; i < input.size();) {
+        if (input[i] == '\x1b' && i + 1 < input.size() && input[i + 1] == '[') {
+          i += 2;
+          while (i < input.size() &&
+                 !(static_cast<unsigned char>(input[i]) >= 0x40 &&
+                   static_cast<unsigned char>(input[i]) <= 0x7e)) {
+            ++i;
+          }
+          if (i < input.size()) ++i;
+          continue;
+        }
+        out.push_back(input[i++]);
+      }
+      return out;
+    };
+    CHECK(strip_ansi(process.output().substr(before)).find(wide_rule) !=
+          std::string::npos);
     CHECK(process.Write("\x03\x04"));
     CHECK(process.WaitExit(5000));
     CHECK(process.exit_code() == 0);

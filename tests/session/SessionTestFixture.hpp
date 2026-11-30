@@ -1,28 +1,52 @@
 #pragma once
 
+#include "TestUtils.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
-#include "TestUtils.hpp"
-#include "pike/tools/ToolPipeline.hpp"
-#include "ContextCompaction.hpp"
-#include "ConversationHistory.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <functional>
-#include <string_view>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::test {
+
+inline std::unique_ptr<session::SessionCoordinator> OpenInMemorySession(
+    EventLoop& loop, ai::ProviderAdapter& adapter,
+    tools::ToolPipeline& pipeline, std::string session_id = {},
+    session::SessionCoordinator::Config config = {}) {
+  auto spec = session::SessionOpenSpec::InMemory(std::move(session_id));
+  spec.cwd = pipeline.WorkspaceRoot();
+  auto opened = session::SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(config), std::move(spec));
+  REQUIRE(opened.has_value());
+  return std::move(*opened);
+}
+
+inline std::unique_ptr<session::SessionCoordinator> OpenDurableSession(
+    EventLoop& loop, ai::ProviderAdapter& adapter,
+    tools::ToolPipeline& pipeline, session::SessionOpenSpec spec,
+    session::SessionCoordinator::Config config = {}) {
+  if (spec.cwd.empty()) {
+    spec.cwd = pipeline.WorkspaceRoot();
+  }
+  auto opened = session::SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(config), std::move(spec));
+  REQUIRE(opened.has_value());
+  return std::move(*opened);
+}
 
 struct SessionTestFixture {
   EventLoop loop{};
@@ -33,12 +57,13 @@ struct SessionTestFixture {
     Run(EventLoop& loop, tools::ToolPipeline& pipeline, ai::MockScript script,
         std::string id, session::SessionCoordinator::Config config = {})
         : adapter(std::move(script)),
-          history(std::move(id)),
-          coordinator(loop, adapter, pipeline, history, std::move(config)) {}
+          owned_coordinator(OpenInMemorySession(
+              loop, adapter, pipeline, std::move(id), std::move(config))),
+          coordinator(*owned_coordinator) {}
 
     ai::MockAdapter adapter;
-    session::ConversationHistory history;
-    session::SessionCoordinator coordinator;
+    std::unique_ptr<session::SessionCoordinator> owned_coordinator;
+    session::SessionCoordinator& coordinator;
   };
 };
 
@@ -202,12 +227,10 @@ std::size_t CountPatches(const std::vector<session::ReadModelPatch>& patches) {
       }));
 }
 
-inline std::string LastAssistantText(
-    const session::ConversationHistory& history) {
-  const auto records = history.ActiveRecords();
-  for (std::size_t i = records.size(); i > 0; --i) {
-    if (const auto* assistant =
-            std::get_if<session::AssistantTurnRecord>(&records[i - 1])) {
+inline std::string LastAssistantText(const session::ReadModelBase& snapshot) {
+  for (std::size_t i = snapshot.records.size(); i > 0; --i) {
+    if (const auto* assistant = std::get_if<session::AssistantTurnRecord>(
+            &snapshot.records[i - 1].record)) {
       return assistant->text;
     }
   }
@@ -224,45 +247,6 @@ inline std::vector<session::CompactionBoundaryRecord> Boundaries(
     }
   }
   return boundaries;
-}
-
-inline std::string AppendRecord(session::ConversationHistory& history,
-                                session::ConversationRecord record) {
-  auto id = history.Append(std::move(record));
-  REQUIRE(id.has_value());
-  return std::move(*id);
-}
-
-inline pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>
-CompactSync(pike::EventLoop& loop,
-            const pike::session::ContextCompaction& compaction,
-            const pike::session::ConversationHistory& history,
-            pike::ai::ProviderAdapter& adapter,
-            pike::session::CompactionRequest request = {},
-            std::chrono::milliseconds timeout = std::chrono::seconds{30}) {
-  const pike::OpId done_op = loop.CreateOp();
-  std::optional<
-      pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>>
-      result{};
-  auto op = pike::StartTask(
-      loop, compaction.Compact(history, adapter, std::move(request)),
-      [&loop, done_op, &result](
-          pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>
-              res) {
-        result = std::move(res);
-        loop.Complete(done_op);
-      });
-  if (!result.has_value()) {
-    const pike::Status pumped =
-        loop.RunUntil(done_op, pike::EventLoop::Now() + timeout);
-    if (!pumped.has_value()) {
-      op.Cancel();
-      return std::unexpected(pumped.error());
-    }
-  }
-  return result.has_value() ? std::move(*result)
-                            : pike::Fail(pike::ErrorCode::kInternal,
-                                         "compaction completed without result");
 }
 
 // Submits a Prompt Run and pumps the EventLoop until RunFinished arrives.
