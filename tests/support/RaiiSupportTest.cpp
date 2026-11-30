@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/FileLock.hpp"
@@ -15,29 +17,9 @@
 
 namespace {
 
-namespace fs = std::filesystem;
+using pike::test::TempDir;
 
-struct TempDirGuard {
-  fs::path path{};
-  TempDirGuard() {
-    std::error_code ec;
-    const fs::path base = fs::temp_directory_path(ec);
-    std::string tmpl = (base / "pike-raii-test-XXXXXX").string();
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path = created;
-    }
-  }
-  ~TempDirGuard() {
-    if (!path.empty()) {
-      std::error_code ec;
-      (void)fs::remove_all(path, ec);
-    }
-  }
-  TempDirGuard(const TempDirGuard&) = delete;
-  TempDirGuard& operator=(const TempDirGuard&) = delete;
-  TempDirGuard(TempDirGuard&&) = delete;
-  TempDirGuard& operator=(TempDirGuard&&) = delete;
-};
+namespace fs = std::filesystem;
 
 }  // namespace
 
@@ -69,9 +51,10 @@ TEST_CASE("UniqueFd manages descriptor ownership and move semantics") {
 }
 
 TEST_CASE("UniqueFile opens, writes, closes, and guards early exit") {
-  TempDirGuard tmp;
-  REQUIRE(!tmp.path.empty());
-  const std::string file_path = (tmp.path / "sample.txt").string();
+  TempDir tmp;
+  REQUIRE(!tmp.Path().empty());
+  const std::string file_path =
+      (std::filesystem::path{tmp.Path()} / "sample.txt").string();
 
   {
     pike::UniqueFile out = pike::OpenFile(file_path.c_str(), "wb");
@@ -90,8 +73,8 @@ TEST_CASE("UniqueFile opens, writes, closes, and guards early exit") {
   }
 
   {
-    const auto missing =
-        pike::ReadFileToString((tmp.path / "does-not-exist.txt").string());
+    const auto missing = pike::ReadFileToString(
+        (std::filesystem::path{tmp.Path()} / "does-not-exist.txt").string());
     REQUIRE(!missing.has_value());
     CHECK(missing.error().code == pike::ErrorCode::kNotFound);
   }
@@ -100,9 +83,10 @@ TEST_CASE("UniqueFile opens, writes, closes, and guards early exit") {
 TEST_CASE(
     "AdvisoryFileLock enforces exclusive lock contention, 0600 mode, and RAII "
     "unlock") {
-  TempDirGuard tmp;
-  REQUIRE(!tmp.path.empty());
-  const std::string lock_path = (tmp.path / "state.lock").string();
+  TempDir tmp;
+  REQUIRE(!tmp.Path().empty());
+  const std::string lock_path =
+      (std::filesystem::path{tmp.Path()} / "state.lock").string();
 
   // Pre-create lockfile with lax permissions to confirm enforce_mode_0600
   // tightens it to 0600.

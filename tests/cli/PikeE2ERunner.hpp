@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ProcTestHelpers.hpp"
+#include "TestUtils.hpp"
+
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -20,6 +23,38 @@ struct RunResult {
   std::string stdout_text{};
   std::string stderr_text{};
 };
+
+struct E2eWorkspace {
+  TempDir workspace;
+  TempDir scripts;
+  TempDir captures;
+  TempDir sessions;
+};
+
+[[noreturn]] inline void ExecPike(const std::vector<std::string>& args,
+                                  const std::vector<std::string>& env,
+                                  const std::string& cwd) {
+  if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+    ::_exit(127);
+  }
+  std::vector<std::string> argv_storage{PIKE_E2E_PIKE_BIN};
+  argv_storage.insert(argv_storage.end(), args.begin(), args.end());
+  std::vector<char*> argv;
+  argv.reserve(argv_storage.size() + 1);
+  for (auto& value : argv_storage) {
+    argv.push_back(value.data());
+  }
+  argv.push_back(nullptr);
+
+  std::vector<char*> envp;
+  envp.reserve(env.size() + 1);
+  for (const auto& value : env) {
+    envp.push_back(const_cast<char*>(value.c_str()));
+  }
+  envp.push_back(nullptr);
+  ::execve(PIKE_E2E_PIKE_BIN, argv.data(), envp.data());
+  ::_exit(127);
+}
 
 inline std::string ReadAll(int fd) {
   std::string out;
@@ -122,9 +157,6 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
 
   const pid_t pid = ::fork();
   if (pid == 0) {
-    if (!options.cwd.empty() && ::chdir(options.cwd.c_str()) != 0) {
-      ::_exit(127);
-    }
     ::dup2(options.stdin_tty ? stdin_slave : in_pipe[0], STDIN_FILENO);
     ::dup2(options.stdout_tty ? stdout_slave : out_pipe[1], STDOUT_FILENO);
     ::dup2(err_pipe[1], STDERR_FILENO);
@@ -136,27 +168,7 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
       }
     }
 
-    std::vector<std::string> argv_storage;
-    argv_storage.push_back(PIKE_E2E_PIKE_BIN);
-    argv_storage.insert(argv_storage.end(), args.begin(), args.end());
-    std::vector<char*> argv;
-    argv.reserve(argv_storage.size() + 1);
-    for (auto& s : argv_storage) {
-      argv.push_back(s.data());
-    }
-    argv.push_back(nullptr);
-
-    std::vector<char*> envp;
-    envp.reserve(child_env.size() + 1);
-    for (auto& s : child_env) {
-      // Strings outlive execve (copied by the kernel at exec); discarding
-      // const here only satisfies the legacy char* const envp[] signature.
-      envp.push_back(const_cast<char*>(s.data()));
-    }
-    envp.push_back(nullptr);
-
-    ::execve(PIKE_E2E_PIKE_BIN, argv.data(), envp.data());
-    _exit(127);
+    ExecPike(args, child_env, options.cwd);
   }
 
   if (options.stdin_tty) {
@@ -229,6 +241,36 @@ inline RunResult RunPike(const std::vector<std::string>& args,
   return RunPikeWithStreams(
       args, env,
       RunStreamOptions{.cwd = cwd, .stdin_text = std::string{stdin_text}});
+}
+
+inline RunResult RunPikeOnLoop(EventLoop& loop,
+                               const std::vector<std::string>& args,
+                               const std::vector<std::string>& env,
+                               const std::string& cwd,
+                               std::string_view stdin_text = {}) {
+  ProcDriver driver{loop};
+  std::vector<std::string> argv{PIKE_E2E_PIKE_BIN};
+  argv.insert(argv.end(), args.begin(), args.end());
+  ProcDriver::SpawnConfig config;
+  config.working_directory = cwd;
+  config.stdin_pipe = !stdin_text.empty();
+  config.env_unset = {
+      "ANTHROPIC_API_KEY", "OPENAI_API_KEY",     "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",    "OPENROUTER_API_KEY", "PIKE_PROVIDER",
+      "PIKE_MODEL",        "PIKE_OFFLINE",       "PIKE_MCP_CONFIG",
+      "ALL_PROXY",         "HTTP_PROXY",         "HTTPS_PROXY",
+      "all_proxy",         "http_proxy",         "https_proxy"};
+  for (const auto& entry : env) {
+    if (const auto eq = entry.find('='); eq != std::string::npos) {
+      config.env_set.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+    }
+  }
+  config.deadline = EventLoop::Now() + std::chrono::seconds{10};
+  auto outcome =
+      RunCmd(loop, driver, std::move(argv), std::move(config), stdin_text);
+  return {.exit_code = outcome.exit_code,
+          .stdout_text = std::move(outcome.stdout_data),
+          .stderr_text = std::move(outcome.stderr_data)};
 }
 
 }  // namespace pike::test

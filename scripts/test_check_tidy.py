@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unittest
 
 sys.dont_write_bytecode = True
 import check_tidy as tidy
@@ -169,12 +170,13 @@ sys.exit(0)
         assert len(call_log.read_text(encoding='utf-8').splitlines()) == 3
 
 
-def main() -> int:
-    test_header_to_tu_mapping()
-    test_cache_hit_and_invalidation()
-    print('PASS: test_check_tidy (all scenarios)')
-    return 0
+class TidyTest(unittest.TestCase):
+    def test_header_to_tu_mapping(self):
+        test_header_to_tu_mapping()
+
+    def test_cache_hit_and_invalidation(self):
+        test_cache_hit_and_invalidation()
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    unittest.main()

@@ -1,3 +1,6 @@
+#include "TestUtils.hpp"
+
+#include <utility>
 #include <doctest/doctest.h>
 
 #include "LoopbackHttpServer.hpp"
@@ -18,74 +21,10 @@
 
 namespace {
 
-class TempDir {
- public:
-  explicit TempDir(std::string_view prefix) {
-    static std::uint64_t counter = 0;
-    std::error_code ec;
-    path_ = std::filesystem::temp_directory_path(ec) /
-            (std::string{prefix} + "-" + std::to_string(::getpid()) + "-" +
-             std::to_string(++counter));
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
-  }
+using pike::test::WriteFileWithParents;
 
-  ~TempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_{};
-};
-
-void WriteTextFile(const std::filesystem::path& path, std::string_view text) {
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-  REQUIRE(ofs.good());
-  ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-  REQUIRE(ofs.good());
-}
-
-class ScopedEnvVar {
- public:
-  ScopedEnvVar(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      had_prev_ = true;
-      prev_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnvVar() {
-    if (had_prev_) {
-      ::setenv(name_.c_str(), prev_.c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ScopedEnvVar(const ScopedEnvVar&) = delete;
-  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
- private:
-  std::string name_{};
-  bool had_prev_{false};
-  std::string prev_{};
-};
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
 }  // namespace
 
@@ -94,28 +33,29 @@ TEST_CASE("ModelCatalog: MetadataProvenance names and parsing round-trip") {
   using pike::ai::MetadataProvenanceName;
   using pike::ai::ParseMetadataProvenance;
 
-  CHECK(MetadataProvenanceName(MetadataProvenance::kUnknown) == "unknown");
-  CHECK(MetadataProvenanceName(MetadataProvenance::kDeclared) == "declared");
-  CHECK(MetadataProvenanceName(MetadataProvenance::kDiscovered) ==
-        "discovered");
-  CHECK(MetadataProvenanceName(MetadataProvenance::kCached) == "cached");
-  CHECK(MetadataProvenanceName(MetadataProvenance::kHeuristic) == "heuristic");
-
-  CHECK(ParseMetadataProvenance("unknown") == MetadataProvenance::kUnknown);
-  CHECK(ParseMetadataProvenance("declared") == MetadataProvenance::kDeclared);
-  CHECK(ParseMetadataProvenance("DISCOVERED") ==
-        MetadataProvenance::kDiscovered);
-  CHECK(ParseMetadataProvenance("cached") == MetadataProvenance::kCached);
-  CHECK(ParseMetadataProvenance("heuristic") == MetadataProvenance::kHeuristic);
+  const std::pair<MetadataProvenance, std::string_view> names[] = {
+      {MetadataProvenance::kUnknown, "unknown"},
+      {MetadataProvenance::kDeclared, "declared"},
+      {MetadataProvenance::kDiscovered, "discovered"},
+      {MetadataProvenance::kCached, "cached"},
+      {MetadataProvenance::kHeuristic, "heuristic"},
+  };
+  for (const auto& [provenance, name] : names) {
+    CAPTURE(name);
+    CHECK(MetadataProvenanceName(provenance) == name);
+    const auto input =
+        provenance == MetadataProvenance::kDiscovered ? "DISCOVERED" : name;
+    CHECK(ParseMetadataProvenance(input) == provenance);
+  }
   CHECK(!ParseMetadataProvenance("bogus").has_value());
 }
 
 TEST_CASE("ModelCatalog: ProviderPreset table and readiness reporting") {
-  ScopedEnvVar clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_goog{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
 
   const auto presets = pike::ai::ProviderPresets();
   REQUIRE(presets.size() == 4);
@@ -170,8 +110,8 @@ TEST_CASE("ModelCatalog: ProviderPreset table and readiness reporting") {
   }
 
   SUBCASE("ready routes via env, stored key, loopback, and unready custom") {
-    ScopedEnvVar set_oai{"OPENAI_API_KEY", std::string{"sk-env-openai"}};
-    ScopedEnvVar unset_remote{"REMOTE_GW_KEY", std::nullopt};
+    ScopedEnv set_oai{"OPENAI_API_KEY", std::string{"sk-env-openai"}};
+    ScopedEnv unset_remote{"REMOTE_GW_KEY", std::nullopt};
 
     pike::ai::ModelCatalog::Config cfg{};
     cfg.stored_api_keys["anthropic"] = "sk-stored-anthropic";
@@ -278,12 +218,12 @@ TEST_CASE("ModelCatalog: family heuristics and four-tier declared precedence") {
   SUBCASE(
       "declared entries, heuristic gap-fill, free vs unknown pricing, and "
       "visibility") {
-    ScopedEnvVar clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
-    ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-    ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-    ScopedEnvVar clear_goog{"GOOGLE_API_KEY", std::nullopt};
-    ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
-    ScopedEnvVar clear_unready{"UNREADY_GW_KEY", std::nullopt};
+    ScopedEnv clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
+    ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+    ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+    ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+    ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
+    ScopedEnv clear_unready{"UNREADY_GW_KEY", std::nullopt};
 
     pike::EventLoop loop;
     pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
@@ -403,16 +343,17 @@ TEST_CASE("ModelCatalog: disk cache load, TTL staleness, and tolerance") {
   using pike::ai::MetadataProvenance;
   using pike::ai::ThinkingLevel;
 
-  ScopedEnvVar clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_goog{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
 
   pike::EventLoop loop;
   pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
-  TempDir tmp{"pike-model-catalog-cache"};
-  const auto cache_file = tmp.path() / "state" / "model-catalog-cache.json";
+  TempDir tmp{"/tmp/pike-model-catalog-cache-XXXXXX"};
+  const auto cache_file =
+      std::filesystem::path{tmp.Path()} / "state" / "model-catalog-cache.json";
 
   SUBCASE("missing and corrupted cache files degrade gracefully") {
     pike::ai::ModelCatalog::Config cfg{};
@@ -430,7 +371,7 @@ TEST_CASE("ModelCatalog: disk cache load, TTL staleness, and tolerance") {
     CHECK(!catalog.HasProviderCache("local_gw"));
     CHECK(catalog.IsProviderCacheStale("local_gw"));
 
-    WriteTextFile(cache_file, "{not valid json!!!");
+    WriteFileWithParents(cache_file, "{not valid json!!!");
     const auto corrupt_report = catalog.LoadCache();
     CHECK(!corrupt_report.loaded);
     CHECK(!corrupt_report.missing);
@@ -439,7 +380,7 @@ TEST_CASE("ModelCatalog: disk cache load, TTL staleness, and tolerance") {
     CHECK(!catalog.HasProviderCache("local_gw"));
     CHECK(catalog.ReadyModels().empty());
 
-    WriteTextFile(cache_file, R"({"version": 999, "providers": {}})");
+    WriteFileWithParents(cache_file, R"({"version": 999, "providers": {}})");
     const auto bad_ver_report = catalog.LoadCache();
     CHECK(!bad_ver_report.loaded);
     CHECK(bad_ver_report.corrupted);
@@ -448,8 +389,8 @@ TEST_CASE("ModelCatalog: disk cache load, TTL staleness, and tolerance") {
 
   SUBCASE(
       "valid cache loads cached provenance, respects TTL and declared merge") {
-    WriteTextFile(cache_file,
-                  R"({
+    WriteFileWithParents(cache_file,
+                         R"({
   "version": 1,
   "providers": {
     "local_gw": {
@@ -577,16 +518,17 @@ TEST_CASE(
   using pike::testing::HttpResponseScript;
   using pike::testing::LoopbackHttpServer;
 
-  ScopedEnvVar clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_goog{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
 
   pike::EventLoop loop;
   pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
-  TempDir tmp{"pike-model-catalog-http"};
-  const auto cache_file = tmp.path() / "model-catalog-cache.json";
+  TempDir tmp{"/tmp/pike-model-catalog-http-XXXXXX"};
+  const auto cache_file =
+      std::filesystem::path{tmp.Path()} / "model-catalog-cache.json";
 
   std::vector<std::string> seen_requests;
   int mode =
@@ -882,16 +824,17 @@ TEST_CASE(
   using pike::testing::HttpResponseScript;
   using pike::testing::LoopbackHttpServer;
 
-  ScopedEnvVar clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_goog{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_anth{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
 
   pike::EventLoop loop;
   pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
-  TempDir tmp{"pike-model-catalog-multi"};
-  const auto cache_file = tmp.path() / "model-catalog-cache.json";
+  TempDir tmp{"/tmp/pike-model-catalog-multi-XXXXXX"};
+  const auto cache_file =
+      std::filesystem::path{tmp.Path()} / "model-catalog-cache.json";
 
   int hits_a = 0;
   int hits_b = 0;

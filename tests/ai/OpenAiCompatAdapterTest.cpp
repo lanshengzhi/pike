@@ -1,3 +1,5 @@
+#include "ProviderTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/InferenceRequest.hpp"
@@ -21,6 +23,10 @@
 #include <vector>
 
 namespace {
+
+using pike::test::CheckMissingApiKey;
+using pike::test::PumpStream;
+using pike::test::StreamCollector;
 
 using pike::ai::FinishReason;
 using pike::ai::ImageBlock;
@@ -113,15 +119,7 @@ TEST_CASE(
                                      .base_url = server.BaseUrl() + "/v1",
                                      .api_key = "",
                                      .require_api_key = true}};
-  pike::Status missing_st = pike::Ok();
-  auto missing_op = pike::StartTask(
-      loop, auth_required.Stream(req, {}),
-      [&missing_st](pike::Status res) { missing_st = std::move(res); });
-  REQUIRE(loop.RunUntil(missing_op.op,
-                        pike::EventLoop::Now() + std::chrono::seconds{2})
-              .has_value());
-  REQUIRE(!missing_st.has_value());
-  CHECK(missing_st.error().code == pike::ErrorCode::kAuthError);
+  CheckMissingApiKey(loop, auth_required, req);
 
   // Local unauthenticated endpoint (`require_api_key = false`) omits
   // Authorization header and streams cleanly.
@@ -130,29 +128,15 @@ TEST_CASE(
                                      .base_url = server.BaseUrl() + "/v1",
                                      .api_key = "",
                                      .require_api_key = false}};
-  std::string text;
-  std::optional<TokenUsage> usage;
-  pike::Status ok_st = pike::Ok();
-  auto ok_op = pike::StartTask(
-      loop,
-      local_adapter.Stream(req,
-                           [&](const StreamEvent& ev) {
-                             if (const auto* td = std::get_if<TextDelta>(&ev))
-                               text += td->text;
-                             if (const auto* tu = std::get_if<TokenUsage>(&ev))
-                               usage = *tu;
-                           }),
-      [&ok_st](pike::Status res) { ok_st = std::move(res); });
-  REQUIRE(
-      loop.RunUntil(ok_op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-          .has_value());
+  StreamCollector stream;
+  auto ok_st = PumpStream(loop, local_adapter.Stream(req, stream.Callback()));
   REQUIRE(ok_st.has_value());
   CHECK(last_req.find("POST /v1/chat/completions ") != std::string::npos);
   CHECK(last_req.find("authorization:") == std::string::npos);
-  CHECK(text == "local vllm ok");
-  REQUIRE(usage.has_value());
-  CHECK(usage->input == 50);
-  CHECK(usage->output == 10);
+  CHECK(stream.text == "local vllm ok");
+  REQUIRE(stream.usage.has_value());
+  CHECK(stream.usage->input == 50);
+  CHECK(stream.usage->output == 10);
 }
 
 TEST_CASE(
@@ -219,23 +203,11 @@ TEST_CASE(
     InferenceRequest req;
     req.model = "local/custom-unlisted-model";
     req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
-    std::optional<TokenUsage> usage;
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        adapter.Stream(req,
-                       [&](const StreamEvent& ev) {
-                         if (const auto* tu = std::get_if<TokenUsage>(&ev)) {
-                           usage = *tu;
-                         }
-                       }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    StreamCollector stream;
+    auto st = PumpStream(loop, adapter.Stream(req, stream.Callback()));
     REQUIRE(st.has_value());
-    REQUIRE(usage.has_value());
-    return *usage;
+    REQUIRE(stream.usage.has_value());
+    return *stream.usage;
   };
 
   // Unknown pricing (std::nullopt) keeps usage.cost absent (not $0.00).

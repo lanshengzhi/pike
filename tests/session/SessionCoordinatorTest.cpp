@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
@@ -16,7 +18,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "LoopbackHttpServer.hpp"
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 
 #include <algorithm>
@@ -34,6 +36,18 @@
 #include <vector>
 
 namespace {
+
+using pike::test::Boundaries;
+using pike::test::CapturedStream;
+using pike::test::CountPatches;
+using pike::test::DrainAll;
+using pike::test::HookedMockAdapter;
+using pike::test::ManualStreamAdapter;
+using pike::test::SessionTestFixture;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
+
+using pike::test::TempDir;
 
 using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
@@ -71,70 +85,15 @@ using pike::session::ToolStarted;
 using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-coordinator-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-struct CapturedStream {
-  ReadModelBase initial{};
-  std::vector<ReadModelPatch> patches{};
-  bool resumed_from_base{false};
-};
-
-CapturedStream DrainAll(pike::session::ReadModelSubscription& subscription) {
-  CapturedStream capture;
-  for (ReadModelEvent& event : subscription.Drain()) {
-    if (auto* base = std::get_if<ReadModelBase>(&event)) {
-      capture.initial = std::move(*base);
-      capture.resumed_from_base = true;
-    } else {
-      capture.patches.push_back(std::get<ReadModelPatch>(std::move(event)));
-    }
-  }
-  return capture;
-}
-
-template <typename T>
-std::size_t CountPatches(const std::vector<ReadModelPatch>& patches) {
-  return static_cast<std::size_t>(std::count_if(
-      patches.begin(), patches.end(), [](const ReadModelPatch& patch) {
-        return std::holds_alternative<T>(patch.payload);
-      }));
-}
-
 MockScript TwoTurnToolScript(std::string command) {
   MockScript script;
   script.turns = {
-      MockTurn{
-          .events = {TextDelta{.text = "Checking. "},
-                     ToolCall{.index = 0,
-                              .id = "c_bash",
-                              .name = "bash",
-                              .arguments = "{\"command\":\"" + command + "\"}"},
-                     StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "Done."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({TextDelta{.text = "Checking. "},
+                ToolCall{.index = 0,
+                         .id = "c_bash",
+                         .name = "bash",
+                         .arguments = "{\"command\":\"" + command + "\"}"}}),
+      TextTurn("Done."),
   };
   return script;
 }
@@ -159,41 +118,6 @@ pike::tools::ToolOutcome RunToolSync(pike::EventLoop& loop,
   REQUIRE(outcomes->size() == 1);
   return std::move(outcomes->front());
 }
-
-class ProbeAdapter final : public pike::ai::ProviderAdapter {
- public:
-  explicit ProbeAdapter(std::function<void()> on_second_stream)
-      : on_second_stream_(std::move(on_second_stream)) {}
-
-  pike::Result<pike::OpId> StartStream(
-      const pike::ai::InferenceRequest&, EventCallback on_event,
-      CompletionCallback on_complete) override {
-    ++calls_;
-    if (calls_ == 2) {
-      on_second_stream_();
-      on_event(TextDelta{.text = "done"});
-      on_event(StreamFinished{.reason = FinishReason::kStop});
-      if (on_complete) {
-        on_complete(pike::Ok());
-      }
-      return static_cast<pike::OpId>(calls_);
-    }
-    on_event(TextDelta{.text = "first"});
-    on_event(ToolCall{.index = 0,
-                      .id = "c_probe",
-                      .name = "bash",
-                      .arguments = R"({"command":"true"})"});
-    on_event(StreamFinished{.reason = FinishReason::kToolCalls});
-    if (on_complete) {
-      on_complete(pike::Ok());
-    }
-    return static_cast<pike::OpId>(calls_);
-  }
-
- private:
-  std::function<void()> on_second_stream_;
-  int calls_{0};
-};
 
 std::string OpenAiSse(std::string text) {
   return "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
@@ -221,18 +145,6 @@ pike::testing::HttpResponseScript ContextOverflowReply() {
   };
 }
 
-std::vector<CompactionBoundaryRecord> Boundaries(
-    const pike::session::ReadModelBase& snapshot) {
-  std::vector<CompactionBoundaryRecord> boundaries;
-  for (const pike::session::ReadRecord& record : snapshot.records) {
-    if (const auto* boundary =
-            std::get_if<CompactionBoundaryRecord>(&record.record)) {
-      boundaries.push_back(*boundary);
-    }
-  }
-  return boundaries;
-}
-
 // A record whose presence makes the injected estimator cross any test window
 // deterministically, independent of tool-schema and system-prompt sizes.
 std::string LargeMarkedText() {
@@ -243,58 +155,13 @@ std::size_t MarkerTokenEstimate(std::string_view text) {
   return text.find("LARGE_CONTEXT_MARKER") != std::string_view::npos ? 1000 : 1;
 }
 
-class MetadataProbeAdapter final : public pike::ai::ProviderAdapter {
- public:
-  pike::Result<pike::OpId> StartStream(
-      const pike::ai::InferenceRequest& request, EventCallback on_event,
-      CompletionCallback on_complete) override {
-    requests_.push_back(request);
-    on_event(TextDelta{.text = "metadata-reply"});
-    on_event(StreamFinished{.reason = FinishReason::kStop});
-    if (on_complete) {
-      on_complete(pike::Ok());
-    }
-    return static_cast<pike::OpId>(requests_.size());
-  }
-
-  pike::Result<void> ValidateModel(std::string_view model) const override {
-    if (model == "old" || model == "new") {
-      return pike::Ok();
-    }
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "unknown model id '" + std::string{model} + "'");
-  }
-
-  std::optional<pike::ai::ModelInfo> ResolveModel(
-      std::string_view model) const override {
-    if (model == "old") {
-      return pike::ai::ModelInfo{
-          .id = "old",
-          .context_window = 120,
-          .max_output_tokens = 8000,
-      };
-    }
-    // "new" is accepted by SelectModel but its metadata refresh fails.
-    return std::nullopt;
-  }
-
-  const std::vector<pike::ai::InferenceRequest>& Requests() const noexcept {
-    return requests_;
-  }
-
- private:
-  std::vector<pike::ai::InferenceRequest> requests_;
-};
-
 }  // namespace
 
 TEST_CASE(
     "SessionCoordinator: every turn transition is published through one patch "
     "stream") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockAdapter adapter{TwoTurnToolScript("printf 'one\\ntwo\\n'")};
   pike::session::ConversationHistory history{"s-transitions"};
   SessionCoordinator coordinator{
@@ -344,10 +211,8 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: a mid-turn late joiner receives the live tool tail "
     "and converges") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockAdapter adapter{
       TwoTurnToolScript("printf 'first'; sleep 0.8; printf -- '-second'")};
   pike::session::ConversationHistory history{"s-late"};
@@ -399,7 +264,7 @@ TEST_CASE(
   CHECK(*early_applied == final_state);
 
   const ReadModelBase late_start =
-      late_capture.resumed_from_base ? late_capture.initial : mid_turn;
+      late_capture.saw_base ? late_capture.initial : mid_turn;
   const auto late_applied =
       ApplyReadModelPatches(late_start, late_capture.patches);
   REQUIRE(late_applied.has_value());
@@ -410,20 +275,17 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: a subscription queue overflow recovers with one fresh "
     "Base") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockScript script;
   for (int i = 0; i < 20; ++i) {
     script.events.push_back(
         TextDelta{.text = std::string(1, static_cast<char>('a' + i))});
   }
   script.events.push_back(StreamFinished{.reason = FinishReason::kStop});
-  MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-overflow"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-overflow", {.model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   auto overflowing = coordinator.Subscribe(2);
   auto healthy = coordinator.Subscribe(512);
@@ -447,10 +309,8 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: branch switch and close are versioned transitions") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockAdapter adapter{MockScript{}};
   pike::session::ConversationHistory history{"s-branch"};
   REQUIRE(history.Append(UserPromptRecord{.text = "root"}).has_value());
@@ -500,18 +360,15 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: UserBash and BranchSummary commands append records "
     "through the stream") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{}};
-  pike::session::ConversationHistory history{"s-producers"};
-  SessionCoordinator coordinator{
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  SessionTestFixture::Run session_run{
       loop,
-      adapter,
       pipeline,
-      history,
+      MockScript{},
+      "s-producers",
       {.model = "mock-model", .user_bash_working_directory = workspace.Path()}};
+  auto& [adapter, history, coordinator] = session_run;
   auto stream = coordinator.Subscribe(64);
 
   REQUIRE(pike::test::SubmitUserBashAndWait(loop, coordinator,
@@ -549,10 +406,8 @@ TEST_CASE(
     "SessionCoordinator: records are committed to the journal before the run "
     "completes") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
@@ -562,11 +417,19 @@ TEST_CASE(
   pike::session::ConversationHistory history = std::move(*created);
 
   std::size_t records_during_run = 0;
-  ProbeAdapter adapter{[&] {
-    auto snapshot = journal->LoadSession(history.session_id());
-    REQUIRE(snapshot.has_value());
-    records_during_run = snapshot->records.size();
-  }};
+  HookedMockAdapter adapter{
+      MockScript{.turns = {
+                     ToolTurn({TextDelta{.text = "first"},
+                               pike::test::BashCall("c_probe", "true")}),
+                     TextTurn("done"),
+                 }}};
+  adapter.before_stream = [&](std::size_t request_index) {
+    if (request_index == 1) {
+      auto snapshot = journal->LoadSession(history.session_id());
+      REQUIRE(snapshot.has_value());
+      records_during_run = snapshot->records.size();
+    }
+  };
   SessionCoordinator coordinator{
       loop, adapter, pipeline, history, {.model = "mock-model"}};
 
@@ -638,23 +501,19 @@ TEST_CASE(
     "SessionCoordinator: an interrupt during in-flight tool work records "
     "aborted results and persists them") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   // Turn 1 requests a slow bash call; the scripted second turn must never be
   // consumed because the interrupt ends the run at the next model request.
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Working. "},
-                          ToolCall{.index = 0,
-                                   .id = "c_slow",
-                                   .name = "bash",
-                                   .arguments = "{\"command\":\"sleep 30\"}"},
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "must not arrive"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({TextDelta{.text = "Working. "},
+                ToolCall{.index = 0,
+                         .id = "c_slow",
+                         .name = "bash",
+                         .arguments = "{\"command\":\"sleep 30\"}"}}),
+      TextTurn("must not arrive"),
   };
   MockAdapter adapter{std::move(script)};
 
@@ -716,17 +575,12 @@ TEST_CASE(
     "SessionCoordinator::Open owns the journal and history through the session "
     "lifecycle") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   // One-turn script reused for every prompt submitted in this test.
   const auto make_adapter = [] {
-    return MockAdapter{MockScript{
-        .turns = {MockTurn{
-            .events = {TextDelta{.text = "hi"},
-                       StreamFinished{.reason = FinishReason::kStop}}}}}};
+    return MockAdapter{MockScript{.turns = {TextTurn("hi")}}};
   };
 
   std::string session_id;
@@ -804,14 +658,9 @@ TEST_CASE(
 
 TEST_CASE("SessionCoordinator::Open surfaces typed resume and fork errors") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{
-      .turns = {MockTurn{
-          .events = {TextDelta{.text = "hi"},
-                     StreamFinished{.reason = FinishReason::kStop}}}}}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockAdapter adapter{MockScript{.turns = {TextTurn("hi")}}};
 
   const auto missing = SessionCoordinator::Open(
       loop, adapter, pipeline, {.model = "mock-model"},
@@ -928,10 +777,8 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: model switches refresh proactive compaction and keep "
     "overflow recovery") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   std::vector<std::string> requests_a;
   std::vector<std::string> requests_b;
@@ -1063,11 +910,25 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: a failed model refresh preserves model and compaction "
     "budget") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MetadataProbeAdapter adapter;
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  HookedMockAdapter adapter{
+      MockScript{.events = TextTurn("metadata-reply").events}};
+  adapter.validate_model = [](std::string_view model) -> pike::Status {
+    if (model == "old" || model == "new") {
+      return pike::Ok();
+    }
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "unknown model id '" + std::string{model} + "'");
+  };
+  adapter.resolve_model =
+      [](std::string_view model) -> std::optional<pike::ai::ModelInfo> {
+    if (model == "old") {
+      return pike::ai::ModelInfo{
+          .id = "old", .context_window = 120, .max_output_tokens = 8000};
+    }
+    return std::nullopt;
+  };
 
   SessionCoordinator::Config config;
   config.model = "old";
@@ -1121,14 +982,9 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: configured thinking level reaches the inference "
     "request") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{
-      .turns = {MockTurn{
-          .events = {TextDelta{.text = "ok"},
-                     StreamFinished{.reason = FinishReason::kStop}}}}}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockAdapter adapter{MockScript{.turns = {TextTurn("ok")}}};
   pike::session::ConversationHistory history{"s-thinking"};
   SessionCoordinator coordinator{
       loop,
@@ -1147,25 +1003,23 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: SubmitPrompt and RunUserBash admit non-blockingly and "
     "InterruptRun cancels UserBash") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("SubmitPrompt returns immediately while slow bash tool runs") {
     MockScript script;
     script.turns = {
-        MockTurn{
-            .events = {ToolCall{.index = 0,
-                                .id = "c_wait",
-                                .name = "bash",
-                                .arguments = R"({"command":"sleep 30"})"},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        ToolTurn({ToolCall{.index = 0,
+                           .id = "c_wait",
+                           .name = "bash",
+                           .arguments = R"({"command":"sleep 30"})"}}),
     };
-    MockAdapter adapter{std::move(script)};
-    pike::session::ConversationHistory history{"s-async-admit"};
-    SessionCoordinator coordinator{
-        loop, adapter, pipeline, history, {.model = "mock-model"}};
+    SessionTestFixture::Run session_run{loop,
+                                        pipeline,
+                                        std::move(script),
+                                        "s-async-admit",
+                                        {.model = "mock-model"}};
+    auto& [adapter, history, coordinator] = session_run;
 
     const auto started = pike::EventLoop::Now();
     REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
@@ -1207,15 +1061,14 @@ TEST_CASE(
   }
 
   SUBCASE("RunUserBash admits non-blockingly and InterruptRun cancels it") {
-    MockAdapter adapter{MockScript{}};
-    pike::session::ConversationHistory history{"s-userbash-cancel"};
-    SessionCoordinator coordinator{
+    SessionTestFixture::Run session_run{
         loop,
-        adapter,
         pipeline,
-        history,
+        MockScript{},
+        "s-userbash-cancel",
         {.model = "mock-model",
          .user_bash_working_directory = workspace.Path()}};
+    auto& [adapter, history, coordinator] = session_run;
 
     const auto started = pike::EventLoop::Now();
     REQUIRE(
@@ -1237,23 +1090,22 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: InterruptRun cancels in-flight bash tool calls") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {ToolCall{.index = 0,
-                                   .id = "c_slow_bash",
-                                   .name = "bash",
-                                   .arguments = R"({"command":"sleep 30"})"},
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({ToolCall{.index = 0,
+                         .id = "c_slow_bash",
+                         .name = "bash",
+                         .arguments = R"({"command":"sleep 30"})"}}),
   };
-  MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-bash-cancel"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  SessionTestFixture::Run session_run{loop,
+                                      pipeline,
+                                      std::move(script),
+                                      "s-bash-cancel",
+                                      {.model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto started = pike::EventLoop::Now();
   bool interrupted = false;
@@ -1291,19 +1143,13 @@ TEST_CASE(
     "SessionCoordinator: lifecycle commands cover /new, /resume, /name, "
     "/tree, /fork, /clone, /import, /export, and label") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{
-      .turns = {
-          MockTurn{.events = {TextDelta{.text = "reply one"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-          MockTurn{.events = {TextDelta{.text = "reply two"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-          MockTurn{.events = {TextDelta{.text = "reply three"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-      }}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockAdapter adapter{MockScript{.turns = {
+                                     TextTurn("reply one"),
+                                     TextTurn("reply two"),
+                                     TextTurn("reply three"),
+                                 }}};
 
   auto opened = SessionCoordinator::Open(
       loop, adapter, pipeline, {.model = "mock-model"},
@@ -1415,15 +1261,10 @@ TEST_CASE(
     "SessionCoordinator::Open supports kInMemory, kContinue, kFork, and "
     "kSessionId modes") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   const auto make_adapter = [] {
-    return MockAdapter{MockScript{
-        .turns = {MockTurn{
-            .events = {TextDelta{.text = "ok"},
-                       StreamFinished{.reason = FinishReason::kStop}}}}}};
+    return MockAdapter{MockScript{.turns = {TextTurn("ok")}}};
   };
 
   // kInMemory never creates a session directory or file.
@@ -1490,15 +1331,10 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: exact session-id mode never resumes a prefix match") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   const auto make_adapter = [] {
-    return MockAdapter{MockScript{
-        .turns = {MockTurn{
-            .events = {TextDelta{.text = "ok"},
-                       StreamFinished{.reason = FinishReason::kStop}}}}}};
+    return MockAdapter{MockScript{.turns = {TextTurn("ok")}}};
   };
   {
     MockAdapter adapter = make_adapter();
@@ -1675,28 +1511,6 @@ class FakeMcpPort final : public pike::session::McpRuntimePort {
   }
 };
 
-class PausingAdapter final : public pike::ai::ProviderAdapter {
- public:
-  CompletionCallback pending_done{};
-  int cancel_calls{0};
-
-  pike::Result<pike::OpId> StartStream(
-      const pike::ai::InferenceRequest& /*request*/, EventCallback /*on_event*/,
-      CompletionCallback on_complete) override {
-    pending_done = std::move(on_complete);
-    return pike::OpId{42};
-  }
-
-  bool Cancel(pike::OpId /*op*/) override {
-    ++cancel_calls;
-    if (pending_done) {
-      auto done = std::move(pending_done);
-      done(pike::Fail(pike::ErrorCode::kCancelled, "aborted"));
-    }
-    return true;
-  }
-};
-
 }  // namespace
 
 TEST_CASE(
@@ -1840,7 +1654,7 @@ TEST_CASE(
   pike::EventLoop loop;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  PausingAdapter adapter;
+  ManualStreamAdapter adapter{42, "aborted"};
   pike::session::ConversationHistory history{"s-admission"};
   FakeMcpPort mcp_port;
   mcp_port.async_reload = true;
@@ -1948,15 +1762,11 @@ TEST_CASE("SessionCoordinator: JSONL export persists session history") {
   };
 
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{
-      .turns = {
-          MockTurn{.events = {TextDelta{.text = "Fixed FTS5 tokenizer crash"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-      }}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockAdapter adapter{MockScript{.turns = {
+                                     TextTurn("Fixed FTS5 tokenizer crash"),
+                                 }}};
 
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
@@ -1986,70 +1796,12 @@ TEST_CASE("SessionCoordinator: JSONL export persists session history") {
 TEST_CASE(
     "SessionCoordinator: shared ProviderAdapter isolation cancels only the "
     "interrupted session's OpId") {
-  class SharedStreamAdapter final : public pike::ai::ProviderAdapter {
-   public:
-    struct PendingStream {
-      pike::OpId op{0};
-      EventCallback on_event{};
-      CompletionCallback on_complete{};
-    };
-
-    std::vector<PendingStream> streams{};
-    std::vector<pike::OpId> cancelled_ops{};
-    pike::OpId next_op{100};
-
-    pike::Result<pike::OpId> StartStream(
-        const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
-        CompletionCallback on_complete) override {
-      const pike::OpId op = ++next_op;
-      streams.push_back(PendingStream{
-          .op = op,
-          .on_event = std::move(on_event),
-          .on_complete = std::move(on_complete),
-      });
-      return op;
-    }
-
-    bool Cancel(pike::OpId op) override {
-      cancelled_ops.push_back(op);
-      for (auto it = streams.begin(); it != streams.end(); ++it) {
-        if (it->op == op) {
-          auto done = std::move(it->on_complete);
-          streams.erase(it);
-          if (done) {
-            done(pike::Fail(pike::ErrorCode::kCancelled, "stream cancelled"));
-          }
-          return true;
-        }
-      }
-      return false;
-    }
-
-    void CompleteStream(pike::OpId op, std::string reply) {
-      for (auto it = streams.begin(); it != streams.end(); ++it) {
-        if (it->op == op) {
-          auto ev = std::move(it->on_event);
-          auto done = std::move(it->on_complete);
-          streams.erase(it);
-          if (ev) {
-            ev(TextDelta{.text = std::move(reply)});
-            ev(StreamFinished{.reason = FinishReason::kStop});
-          }
-          if (done) {
-            done(pike::Ok());
-          }
-          return;
-        }
-      }
-    }
-  };
-
   pike::EventLoop loop;
   TempDir ws_a;
   TempDir ws_b;
   pike::tools::ToolPipeline pipe_a{loop, {.workspace_root = ws_a.Path()}};
   pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
-  SharedStreamAdapter shared_adapter;
+  ManualStreamAdapter shared_adapter{101};
 
   pike::session::ConversationHistory hist_a{"sess-shared-a"};
   pike::session::ConversationHistory hist_b{"sess-shared-b"};
@@ -2176,11 +1928,9 @@ TEST_CASE(
   pike::EventLoop loop;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{
-      .turns = {
-          MockTurn{.events = {TextDelta{.text = "still alive"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-      }}};
+  MockAdapter adapter{MockScript{.turns = {
+                                     TextTurn("still alive"),
+                                 }}};
 
   // Seed a valid external session in ext_dir_a and a corrupt file in ext_dir_b.
   auto ext_store_a = pike::session::JsonlSessionStore::Open(ext_dir_a.path(),

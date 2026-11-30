@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "Completion.hpp"
@@ -12,6 +14,10 @@
 
 namespace {
 
+using pike::test::WriteFileWithParents;
+
+using pike::test::TempDir;
+
 using pike::tui::CompleteFilePaths;
 using pike::tui::CompleteSlashCommands;
 using pike::tui::CompletionInsertion;
@@ -22,39 +28,6 @@ using pike::tui::FileSearchLimits;
 using pike::tui::FormatCompletionInsertion;
 using pike::tui::FuzzyMatch;
 using pike::tui::FuzzyMatchResult;
-
-class TempDir {
- public:
-  explicit TempDir(const char* tmpl) {
-    std::vector<char> buffer(tmpl, tmpl + std::strlen(tmpl) + 1);
-    if (::mkdtemp(buffer.data()) != nullptr) {
-      path_ = buffer.data();
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-void WriteFile(const std::string& path, const std::string& content = "x\n") {
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
-                                      ec);
-  std::FILE* file = std::fopen(path.c_str(), "wb");
-  REQUIRE(file != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
-          content.size());
-  REQUIRE(std::fclose(file) == 0);
-}
 
 std::vector<std::string> Inserts(const std::vector<CompletionItem>& items) {
   std::vector<std::string> inserts;
@@ -141,11 +114,13 @@ TEST_CASE(
     "Completion: file candidates are sorted, bounded and workspace-relative") {
   TempDir workspace{"/tmp/pike-completion-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
-  WriteFile(workspace.Path() + "/note.txt");
-  WriteFile(workspace.Path() + "/notes/second.md");
-  WriteFile(workspace.Path() + "/src/main.cpp");
-  WriteFile(workspace.Path() + "/.git/config");          // skipped directory
-  WriteFile(workspace.Path() + "/node_modules/x/i.js");  // skipped directory
+  WriteFileWithParents(workspace.Path() + "/note.txt", "x\n");
+  WriteFileWithParents(workspace.Path() + "/notes/second.md", "x\n");
+  WriteFileWithParents(workspace.Path() + "/src/main.cpp", "x\n");
+  WriteFileWithParents(workspace.Path() + "/.git/config",
+                       "x\n");  // skipped directory
+  WriteFileWithParents(workspace.Path() + "/node_modules/x/i.js",
+                       "x\n");  // skipped directory
 
   FileSearchLimits limits;
   const std::vector<CompletionItem> note =
@@ -178,7 +153,8 @@ TEST_CASE("Completion: traversal respects max_entries and max_results") {
   TempDir workspace{"/tmp/pike-completion-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
   for (int i = 0; i < 30; ++i) {
-    WriteFile(workspace.Path() + "/f" + std::to_string(100 + i) + ".txt");
+    WriteFileWithParents(
+        workspace.Path() + "/f" + std::to_string(100 + i) + ".txt", "x\n");
   }
 
   FileSearchLimits limited;
@@ -254,10 +230,11 @@ TEST_CASE("Completion: fuzzy slash command and file path ranking") {
 
   TempDir workspace{"/tmp/pike-completion-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
-  WriteFile(workspace.Path() + "/docs/alpha_readme.txt");
-  WriteFile(workspace.Path() + "/src/frontend/PromptEditor.cpp");
-  WriteFile(workspace.Path() + "/src/other_pe_util.cpp");
-  WriteFile(workspace.Path() + "/PromptEditor.cpp");
+  WriteFileWithParents(workspace.Path() + "/docs/alpha_readme.txt", "x\n");
+  WriteFileWithParents(workspace.Path() + "/src/frontend/PromptEditor.cpp",
+                       "x\n");
+  WriteFileWithParents(workspace.Path() + "/src/other_pe_util.cpp", "x\n");
+  WriteFileWithParents(workspace.Path() + "/PromptEditor.cpp", "x\n");
 
   FileSearchLimits limits;
   const std::vector<std::string> pe =
@@ -399,10 +376,10 @@ TEST_CASE(
       ".git", "node_modules", "build", "out",         ".cache", ".venv",
       "venv", "target",       "dist",  "__pycache__", "vendor"};
   for (const std::string& d : skipped_dirs) {
-    WriteFile(workspace.Path() + "/" + d + "/ignored.cpp");
+    WriteFileWithParents(workspace.Path() + "/" + d + "/ignored.cpp", "x\n");
   }
-  WriteFile(workspace.Path() + "/src/alpha.cpp");
-  WriteFile(workspace.Path() + "/src/alphabet.cpp");
+  WriteFileWithParents(workspace.Path() + "/src/alpha.cpp", "x\n");
+  WriteFileWithParents(workspace.Path() + "/src/alphabet.cpp", "x\n");
 
   pike::tui::ClearFileCompletionCacheForTest();
   const std::uint64_t walks_initial =

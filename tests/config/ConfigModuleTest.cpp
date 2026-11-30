@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/config/AgentPaths.hpp"
@@ -23,76 +25,12 @@
 
 namespace {
 
+using pike::test::WriteFileWithParents;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 namespace fs = std::filesystem;
-
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-config-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      fs::remove_all(fs::path{path_}, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-class ScopedEnv {
- public:
-  explicit ScopedEnv(std::string name,
-                     std::optional<std::string> value = std::nullopt)
-      : name_(std::move(name)) {
-    if (const char* existing = std::getenv(name_.c_str());
-        existing != nullptr) {
-      previous_ = std::string{existing};
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnv(const ScopedEnv&) = delete;
-  ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-  void Set(const std::string& value) {
-    ::setenv(name_.c_str(), value.c_str(), 1);
-  }
-  void Unset() { ::unsetenv(name_.c_str()); }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_{};
-};
-
-void WriteFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  fs::create_directories(fs::path{path}.parent_path(), ec);
-  REQUIRE(!ec);
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  REQUIRE(f != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), f) == content.size());
-  REQUIRE(std::fclose(f) == 0);
-}
 
 }  // namespace
 
@@ -269,7 +207,7 @@ TEST_CASE(
   const std::string config_dir = tmp.Path() + "/config";
   const std::string project_dir = tmp.Path() + "/project";
 
-  WriteFile(config_dir + "/config.json", R"({
+  WriteFileWithParents(config_dir + "/config.json", R"({
     "$schema": "https://example.invalid/pike-config.schema.json",
     "default_model": "anthropic/claude-sonnet-4-5",
     "default_thinking": "medium",
@@ -299,7 +237,7 @@ TEST_CASE(
     "default_tools": ["read", "bash", "edit", "write"]
   })");
 
-  WriteFile(project_dir + "/.pike/config.json", R"({
+  WriteFileWithParents(project_dir + "/.pike/config.json", R"({
     "default_model": "openai/gpt-5",
     "default_project_trust": "always",
     "providers": {
@@ -373,7 +311,7 @@ TEST_CASE(
   }
 
   SUBCASE("unknown keys emit high-SNR warnings without aborting load") {
-    WriteFile(config_dir + "/config.json", R"({
+    WriteFileWithParents(config_dir + "/config.json", R"({
       "default_model": "claude-sonnet",
       "defaultModle": "typo-value",
       "unknown_future_key": {"nested": [1, 2, 3]},
@@ -408,7 +346,7 @@ TEST_CASE(
   SUBCASE(
       "polymorphic union fields decode cleanly and invalid field types "
       "isolate with warnings") {
-    WriteFile(config_dir + "/config.json", R"({
+    WriteFileWithParents(config_dir + "/config.json", R"({
       "default_model": "gpt-5",
       "http_idle_timeout_ms": "disabled",
       "tui": {
@@ -444,7 +382,7 @@ TEST_CASE(
   }
 
   SUBCASE("malformed config.json emits diagnostic without failing") {
-    WriteFile(config_dir + "/config.json", "{ broken json");
+    WriteFileWithParents(config_dir + "/config.json", "{ broken json");
     const auto loaded =
         pike::config::LoadSettings(project_dir, config_dir, false);
     REQUIRE(loaded.diagnostics.size() == 1);
@@ -466,7 +404,7 @@ TEST_CASE(
   CHECK_FALSE(bad.has_value());
   CHECK(bad.error().code == pike::ErrorCode::kInvalidArgument);
 
-  WriteFile(config_dir + "/config.json", R"({
+  WriteFileWithParents(config_dir + "/config.json", R"({
     "default_model": "claude-sonnet",
     "compaction": {"reserve_tokens": 12000},
     "custom_user_note": "keep-me"
@@ -529,7 +467,7 @@ TEST_CASE(
 
   SUBCASE(
       "parses declared models with full, omitted, and explicit-free pricing") {
-    WriteFile(config_dir + "/config.json", R"({
+    WriteFileWithParents(config_dir + "/config.json", R"({
       "providers": {
         "local_gw": {
           "protocol": "openai_chat_completions",
@@ -615,7 +553,7 @@ TEST_CASE(
   }
 
   SUBCASE("emits warnings for unknown keys inside providers.<name>.models[]") {
-    WriteFile(config_dir + "/config.json", R"({
+    WriteFileWithParents(config_dir + "/config.json", R"({
       "providers": {
         "local_gw": {
           "protocol": "openai_chat_completions",
@@ -660,7 +598,7 @@ TEST_CASE(
   const std::string config_dir = tmp.Path() + "/config";
   const std::string project_dir = tmp.Path() + "/project";
 
-  WriteFile(config_dir + "/config.json", R"({
+  WriteFileWithParents(config_dir + "/config.json", R"({
     "default_model": "keep_provider/m0",
     "custom_user_note": "keep-me",
     "providers": {
@@ -827,13 +765,14 @@ TEST_CASE(
   }
 
   // $HOME/.agents/skills is a user resource, never triggers project trust.
-  WriteFile(tmp.Path() + "/home/.agents/skills/user-skill/SKILL.md",
-            "---\ndescription: user skill\n---\nbody\n");
+  WriteFileWithParents(tmp.Path() + "/home/.agents/skills/user-skill/SKILL.md",
+                       "---\ndescription: user skill\n---\nbody\n");
   CHECK_FALSE(
       pike::config::HasTrustRequiringProjectResources(tmp.Path() + "/home"));
 
   // Adding .pike/config.json triggers trust gating.
-  WriteFile(proj + "/.pike/config.json", R"({"default_model":"gpt-5"})");
+  WriteFileWithParents(proj + "/.pike/config.json",
+                       R"({"default_model":"gpt-5"})");
   CHECK(pike::config::HasTrustRequiringProjectResources(proj));
 
   // Non-interactive ask -> untrusted by default.
@@ -921,11 +860,11 @@ TEST_CASE(
   const std::string root_dir = tmp.Path() + "/ws";
   const std::string sub_dir = root_dir + "/pkg";
 
-  WriteFile(config_dir + "/AGENTS.md", "global agents");
-  WriteFile(root_dir + "/CLAUDE.md", "root claude");
-  WriteFile(root_dir + "/AGENTS.md", "root agents");
-  WriteFile(sub_dir + "/AGENTS.md", "sub agents");
-  WriteFile(sub_dir + "/AGENTS.override.md", "sub override");
+  WriteFileWithParents(config_dir + "/AGENTS.md", "global agents");
+  WriteFileWithParents(root_dir + "/CLAUDE.md", "root claude");
+  WriteFileWithParents(root_dir + "/AGENTS.md", "root agents");
+  WriteFileWithParents(sub_dir + "/AGENTS.md", "sub agents");
+  WriteFileWithParents(sub_dir + "/AGENTS.override.md", "sub override");
 
   const auto files = pike::config::DiscoverContextFiles(sub_dir, config_dir);
   REQUIRE(files.size() == 3);
@@ -936,10 +875,10 @@ TEST_CASE(
   CHECK(files[2].path == sub_dir + "/AGENTS.override.md");
   CHECK(files[2].content == "sub override");
 
-  WriteFile(config_dir + "/SYSTEM.md", "user system");
-  WriteFile(sub_dir + "/.pike/SYSTEM.md", "project system");
-  WriteFile(config_dir + "/APPEND_SYSTEM.md", "user append");
-  WriteFile(sub_dir + "/.pike/APPEND_SYSTEM.md", "project append");
+  WriteFileWithParents(config_dir + "/SYSTEM.md", "user system");
+  WriteFileWithParents(sub_dir + "/.pike/SYSTEM.md", "project system");
+  WriteFileWithParents(config_dir + "/APPEND_SYSTEM.md", "user append");
+  WriteFileWithParents(sub_dir + "/.pike/APPEND_SYSTEM.md", "project append");
 
   CHECK(pike::config::DiscoverSystemPromptFile(sub_dir, config_dir, false) ==
         std::optional<std::string>{config_dir + "/SYSTEM.md"});
@@ -981,18 +920,21 @@ TEST_CASE(
   fs::create_directories(fs::path{repo + "/.git"}, ec);
   fs::create_directories(fs::path{cwd}, ec);
 
-  WriteFile(config_dir + "/skills/user-tool/SKILL.md",
-            "---\nname: user-tool\ndescription: User skill desc\n---\n# "
-            "User\nDo user stuff.");
-  WriteFile(cwd + "/.pike/skills/proj-tool/SKILL.md",
-            "---\nname: proj-tool\ndescription: Project skill desc\n---\n# "
-            "Project\nDo project stuff.");
-  WriteFile(repo + "/.agents/skills/shared-agent/SKILL.md",
-            "---\nname: shared-agent\ndescription: Ancestor agents "
-            "skill\n---\n# Shared\nDo shared stuff.");
-  WriteFile(config_dir + "/skills/hidden-skill/SKILL.md",
-            "---\nname: hidden-skill\ndescription: Manual "
-            "only\ndisable-model-invocation: true\n---\nManual body.");
+  WriteFileWithParents(
+      config_dir + "/skills/user-tool/SKILL.md",
+      "---\nname: user-tool\ndescription: User skill desc\n---\n# "
+      "User\nDo user stuff.");
+  WriteFileWithParents(
+      cwd + "/.pike/skills/proj-tool/SKILL.md",
+      "---\nname: proj-tool\ndescription: Project skill desc\n---\n# "
+      "Project\nDo project stuff.");
+  WriteFileWithParents(repo + "/.agents/skills/shared-agent/SKILL.md",
+                       "---\nname: shared-agent\ndescription: Ancestor agents "
+                       "skill\n---\n# Shared\nDo shared stuff.");
+  WriteFileWithParents(
+      config_dir + "/skills/hidden-skill/SKILL.md",
+      "---\nname: hidden-skill\ndescription: Manual "
+      "only\ndisable-model-invocation: true\n---\nManual body.");
 
   SUBCASE("untrusted excludes .pike/skills and ancestor .agents/skills") {
     const auto res = pike::config::LoadSkills({
@@ -1049,12 +991,13 @@ TEST_CASE(
   const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/proj";
 
-  WriteFile(
+  WriteFileWithParents(
       config_dir + "/prompts/review.md",
       "---\ndescription: Review code\nargument-hint: <file> [focus]\n---\n"
       "Review $1 focusing on ${2:-correctness}. All: $ARGUMENTS. Rest: ${@:2}. "
       "Slice: ${@:1:2}.");
-  WriteFile(cwd + "/.pike/prompts/deploy.md", "Deploy ${1:-staging} with $@");
+  WriteFileWithParents(cwd + "/.pike/prompts/deploy.md",
+                       "Deploy ${1:-staging} with $@");
 
   const auto untrusted = pike::config::LoadPromptTemplates({
       .cwd = cwd,
@@ -1098,17 +1041,20 @@ TEST_CASE(
   const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/workspace";
 
-  WriteFile(cwd + "/AGENTS.md", "workspace context v1");
-  WriteFile(cwd + "/.pike/config.json", R"({"default_model":"project-model"})");
-  WriteFile(cwd + "/.pike/SYSTEM.md", "project system");
-  WriteFile(cwd + "/.pike/APPEND_SYSTEM.md", "project append");
-  WriteFile(cwd + "/.pike/skills/p-skill/SKILL.md",
-            "---\ndescription: project skill\n---\nbody");
-  WriteFile(cwd + "/.pike/prompts/p-prompt.md", "project prompt $1");
-  WriteFile(cwd + "/.pike/themes/p-theme.json", R"({"name":"proj-dark"})");
-  WriteFile(cwd + "/.agents/skills/a-skill/SKILL.md",
-            "---\ndescription: agents skill\n---\nbody");
-  WriteFile(config_dir + "/keybindings.json", R"({"app.interrupt":"escape"})");
+  WriteFileWithParents(cwd + "/AGENTS.md", "workspace context v1");
+  WriteFileWithParents(cwd + "/.pike/config.json",
+                       R"({"default_model":"project-model"})");
+  WriteFileWithParents(cwd + "/.pike/SYSTEM.md", "project system");
+  WriteFileWithParents(cwd + "/.pike/APPEND_SYSTEM.md", "project append");
+  WriteFileWithParents(cwd + "/.pike/skills/p-skill/SKILL.md",
+                       "---\ndescription: project skill\n---\nbody");
+  WriteFileWithParents(cwd + "/.pike/prompts/p-prompt.md", "project prompt $1");
+  WriteFileWithParents(cwd + "/.pike/themes/p-theme.json",
+                       R"({"name":"proj-dark"})");
+  WriteFileWithParents(cwd + "/.agents/skills/a-skill/SKILL.md",
+                       "---\ndescription: agents skill\n---\nbody");
+  WriteFileWithParents(config_dir + "/keybindings.json",
+                       R"({"app.interrupt":"escape"})");
 
   pike::config::ResourceLoader loader({
       .cwd = cwd,
@@ -1130,7 +1076,7 @@ TEST_CASE(
 
   pike::config::ProjectTrustStore store{config_dir};
   REQUIRE(store.Set(cwd, pike::config::TrustDecision::kTrusted).has_value());
-  WriteFile(cwd + "/AGENTS.md", "workspace context v2");
+  WriteFileWithParents(cwd + "/AGENTS.md", "workspace context v2");
 
   auto snap2 = loader.Reload();
   REQUIRE(snap2.has_value());
@@ -1164,17 +1110,19 @@ TEST_CASE(
   const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/workspace";
 
-  WriteFile(config_dir + "/extra-skills/u-extra/SKILL.md",
-            "---\ndescription: user extra skill\n---\nbody");
-  WriteFile(config_dir + "/extra-prompts/u-extra.md", "user extra prompt");
-  WriteFile(
+  WriteFileWithParents(config_dir + "/extra-skills/u-extra/SKILL.md",
+                       "---\ndescription: user extra skill\n---\nbody");
+  WriteFileWithParents(config_dir + "/extra-prompts/u-extra.md",
+                       "user extra prompt");
+  WriteFileWithParents(
       config_dir + "/config.json",
       R"({"skill_dirs":["extra-skills"],"prompt_dirs":["extra-prompts"]})");
 
-  WriteFile(cwd + "/.pike/extra-skills/p-extra/SKILL.md",
-            "---\ndescription: project extra skill\n---\nbody");
-  WriteFile(cwd + "/.pike/extra-prompts/p-extra.md", "project extra prompt");
-  WriteFile(
+  WriteFileWithParents(cwd + "/.pike/extra-skills/p-extra/SKILL.md",
+                       "---\ndescription: project extra skill\n---\nbody");
+  WriteFileWithParents(cwd + "/.pike/extra-prompts/p-extra.md",
+                       "project extra prompt");
+  WriteFileWithParents(
       cwd + "/.pike/config.json",
       R"({"skill_dirs":["extra-skills"],"prompt_dirs":["extra-prompts"]})");
 

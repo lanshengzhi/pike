@@ -1,3 +1,4 @@
+#include "ImageTestData.hpp"
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -5,7 +6,7 @@
 #include "ConversationHistory.hpp"
 #include "JsonlSessionCodec.hpp"
 #include "JsonlSessionStore.hpp"
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -32,6 +33,8 @@
 #include <vector>
 
 namespace {
+
+using pike::test::MakeMinimalPng;
 
 using pike::session::AssistantTurnRecord;
 using pike::session::BranchSummaryRecord;
@@ -685,14 +688,7 @@ TEST_CASE(
       static_cast<std::int64_t>(text_st.st_mtim.tv_sec) * 1'000'000'000LL +
       static_cast<std::int64_t>(text_st.st_mtim.tv_nsec);
 
-  const std::string png_bytes{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
+  const std::string png_bytes = MakeMinimalPng(2, 2);
   const std::string png_path = ws_dir + "/dot.png";
   {
     std::ofstream ofs(png_path, std::ios::binary | std::ios::trunc);

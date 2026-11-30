@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HttpTestRequest.hpp"
+
 #include "pike/support/EventLoop.hpp"
 
 #include <sys/epoll.h>
@@ -143,19 +145,8 @@ class LoopbackHttpServer {
     if (header_end == std::string::npos) {
       return std::string::npos;
     }
-    std::size_t content_length = 0;
-    const auto len_pos = received.find("Content-Length:");
-    if (len_pos != std::string::npos && len_pos < header_end) {
-      const auto value_begin = received.find_first_not_of(' ', len_pos + 15);
-      if (value_begin != std::string::npos && value_begin < header_end) {
-        const auto value_end = received.find("\r\n", value_begin);
-        const std::string digits =
-            received.substr(value_begin, value_end - value_begin);
-        content_length =
-            static_cast<std::size_t>(std::strtol(digits.c_str(), nullptr, 10));
-      }
-    }
-    return header_end + 4 + content_length;
+    const auto head = std::string_view{received}.substr(0, header_end);
+    return header_end + 4 + ParseRecordedRequest(head).ContentLength();
   }
 
   void ConnReady(int fd, std::uint32_t events) {

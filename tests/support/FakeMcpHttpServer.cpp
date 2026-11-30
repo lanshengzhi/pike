@@ -12,6 +12,8 @@
 // JSON frames are hand-written literals so the server is an independent
 // source of truth for the client's protocol implementation.
 
+#include "HttpTestRequest.hpp"
+
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdint>
@@ -30,39 +32,8 @@ constexpr std::string_view kSessionId = "e2e-session";
 constexpr std::string_view kFreshToken = "e2e-fresh-token";
 constexpr std::string_view kRefreshToken = "e2e-refresh-token";
 
-struct Request {
-  std::string method{};
-  std::string target{};
-  std::string body{};
-  std::string headers{};
-};
-
-std::string Lower(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
-                                         : c);
-  }
-  return out;
-}
-
-std::string HeaderValue(const std::string& headers, std::string_view name) {
-  const std::string lowered = Lower(headers);
-  const std::string needle = Lower(name) + ":";
-  std::size_t pos = lowered.find(needle);
-  if (pos == std::string::npos) {
-    return {};
-  }
-  pos += needle.size();
-  while (pos < headers.size() &&
-         (headers[pos] == ' ' || headers[pos] == '\t')) {
-    ++pos;
-  }
-  const std::size_t end = headers.find("\r\n", pos);
-  return headers.substr(
-      pos, end == std::string::npos ? std::string::npos : end - pos);
-}
+using pike::testing::ParseRecordedRequest;
+using pike::testing::RecordedHttpRequest;
 
 bool SendAll(int fd, std::string_view bytes) {
   std::size_t offset = 0;
@@ -97,7 +68,7 @@ bool WriteAll(int fd, std::string_view bytes) {
   return true;
 }
 
-bool ReadRequest(int fd, Request& request) {
+bool ReadRequest(int fd, RecordedHttpRequest& request) {
   std::string buffer;
   char chunk[4096];
   std::size_t header_end = std::string::npos;
@@ -111,31 +82,18 @@ bool ReadRequest(int fd, Request& request) {
       return false;
     }
   }
-  request.headers = buffer.substr(0, header_end + 2);
-  const std::size_t content_length = static_cast<std::size_t>(std::strtoul(
-      HeaderValue(request.headers, "content-length").c_str(), nullptr, 10));
-  std::string body = buffer.substr(header_end + 4);
-  while (body.size() < content_length) {
+  request = ParseRecordedRequest(buffer);
+  if (request.method.empty() || request.target.empty()) {
+    return false;
+  }
+  const auto content_length = request.ContentLength();
+  while (request.body.size() < content_length) {
     const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) {
       return false;
     }
-    body.append(chunk, static_cast<std::size_t>(n));
+    request.body.append(chunk, static_cast<std::size_t>(n));
   }
-  request.body = std::move(body);
-
-  const std::size_t line_end = request.headers.find("\r\n");
-  const std::string_view line =
-      std::string_view{request.headers}.substr(0, line_end);
-  const std::size_t first = line.find(' ');
-  const std::size_t second = first == std::string_view::npos
-                                 ? std::string_view::npos
-                                 : line.find(' ', first + 1);
-  if (first == std::string_view::npos || second == std::string_view::npos) {
-    return false;
-  }
-  request.method = std::string{line.substr(0, first)};
-  request.target = std::string{line.substr(first + 1, second - first - 1)};
   return true;
 }
 
@@ -277,7 +235,7 @@ void SendResponse(int fd, const Response& response) {
   (void)SendAll(fd, head);
 }
 
-Response Handle(std::string_view mode, const Request& request) {
+Response Handle(std::string_view mode, const RecordedHttpRequest& request) {
   if (request.method == "POST" && request.target == "/token") {
     if (mode != "refresh") {
       return Empty(404, "Not Found");
@@ -295,8 +253,8 @@ Response Handle(std::string_view mode, const Request& request) {
                     R"(","expires_in":3600,"scope":"tools.read"})");
   }
 
-  if (mode == "refresh" && HeaderValue(request.headers, "authorization") !=
-                               "Bearer " + std::string{kFreshToken}) {
+  if (mode == "refresh" &&
+      request.Header("authorization") != "Bearer " + std::string{kFreshToken}) {
     Response unauthorized = Json(
         401, "Unauthorized",
         R"({"error":"invalid_token","error_description":"bearer required"})");
@@ -314,12 +272,11 @@ Response Handle(std::string_view mode, const Request& request) {
   const std::string rpc_method = JsonString(request.body, "method");
   const std::string id = JsonNumber(request.body, "id");
   const bool is_initialize = rpc_method == "initialize";
-  if (!is_initialize &&
-      HeaderValue(request.headers, "mcp-session-id") != kSessionId) {
+  if (!is_initialize && request.Header("mcp-session-id") != kSessionId) {
     return Empty(404, "Not Found");
   }
   if (!is_initialize &&
-      HeaderValue(request.headers, "mcp-protocol-version") != "2025-06-18") {
+      request.Header("mcp-protocol-version") != "2025-06-18") {
     return Empty(400, "Bad Request");
   }
 
@@ -402,7 +359,7 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    Request request;
+    RecordedHttpRequest request;
     if (ReadRequest(fd, request)) {
       SendResponse(fd, Handle(mode, request));
     }

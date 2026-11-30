@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/ai/InferenceRequest.hpp>
@@ -14,7 +16,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 
 #include <chrono>
@@ -29,6 +31,15 @@
 #include <vector>
 
 namespace {
+
+using pike::test::BashCall;
+using pike::test::SessionTestFixture;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
+
+using pike::test::ReadFile;
+
+using pike::test::TempDir;
 
 using pike::ai::FinishReason;
 using pike::ai::InferenceRequest;
@@ -66,60 +77,11 @@ using pike::session::ToolExecutionRecord;
 using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-queue-compaction-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-ToolCall BashCall(std::string id, std::string command) {
-  return ToolCall{.index = 0,
-                  .id = std::move(id),
-                  .name = "bash",
-                  .arguments = "{\"command\":\"" + command + "\"}"};
-}
-
 ToolCall BashPrint(std::string id, const std::string& payload) {
   return BashCall(std::move(id), "printf '" + payload + "'");
 }
 
-MockTurn TextTurn(std::string text) {
-  return MockTurn{.events = {TextDelta{.text = std::move(text)},
-                             StreamFinished{.reason = FinishReason::kStop}}};
-}
-
 std::string LargeText(std::size_t size) { return std::string(size, 'x'); }
-
-std::string ReadFile(const std::string& path) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  REQUIRE(file != nullptr);
-  std::string content;
-  char buffer[256];
-  while (const std::size_t read = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, read);
-  }
-  REQUIRE(std::fclose(file) == 0);
-  return content;
-}
 
 bool HasUserText(const InferenceRequest& request, std::string_view text) {
   for (const ModelMessage& message : request.messages) {
@@ -165,10 +127,8 @@ TEST_CASE(
     "QueueCompactionIntegration: steering survives proactive compaction and "
     "JSONL resume") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::string tool_output = LargeText(400);
   std::string session_id;
@@ -176,10 +136,8 @@ TEST_CASE(
   {
     MockScript script;
     script.turns = {
-        MockTurn{
-            .events = {TextDelta{.text = "working. "},
-                       BashPrint("c_big", tool_output),
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        ToolTurn(
+            {TextDelta{.text = "working. "}, BashPrint("c_big", tool_output)}),
         TextTurn("PROACTIVE SUMMARY"),
         TextTurn("final answer"),
     };
@@ -408,16 +366,13 @@ TEST_CASE(
 TEST_CASE(
     "QueueCompactionIntegration: steering queued during retry waits past the "
     "retried request") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "checking. "},
-                          BashCall("c_retry", "printf x >> side-effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "checking. "},
+                BashCall("c_retry", "printf x >> side-effects.txt")}),
       MockTurn{.terminal_error =
                    pike::MakeError(pike::ErrorCode::kRateLimited, "slow down")},
       TextTurn("Retry answer."),
@@ -547,19 +502,15 @@ TEST_CASE(
 TEST_CASE(
     "QueueCompactionIntegration: queued messages wait for the compacted retry "
     "to finish") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::string tool_output = LargeText(400);
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "checking. "},
-                          BashCall("c_overflow",
-                                   "printf '" + tool_output +
-                                       "'; printf x >> side-effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "checking. "},
+                BashCall("c_overflow", "printf '" + tool_output +
+                                           "'; printf x >> side-effects.txt")}),
       MockTurn{.terminal_error =
                    pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
                                    "maximum context length exceeded")},
@@ -709,18 +660,15 @@ TEST_CASE(
 TEST_CASE(
     "QueueCompactionIntegration: a failed run leaves both queue classes to the "
     "next run") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
       MockTurn{.terminal_error =
                    pike::MakeError(pike::ErrorCode::kUpstreamServerError,
                                    "upstream unavailable")},
-      MockTurn{.events = {BashCall("c_second", "printf y >> side-effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({BashCall("c_second", "printf y >> side-effects.txt")}),
       TextTurn("answer after steer"),
       TextTurn("answer after follow"),
   };
@@ -860,10 +808,8 @@ TEST_CASE(
 TEST_CASE(
     "QueueCompactionIntegration: aborting during retry backoff preserves the "
     "queue") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {MockTurn{.terminal_error = pike::MakeError(

@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
@@ -17,6 +19,9 @@
 
 namespace {
 
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using namespace std::chrono_literals;
 
 using pike::EventLoop;
@@ -35,60 +40,6 @@ using pike::testing::WriteSeededCredentialStore;
 using pike::tools::McpErrorKind;
 using pike::tools::McpOAuthConfig;
 using pike::tools::McpOAuthSession;
-
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-mcp-oauth-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-class ScopedEnv {
- public:
-  explicit ScopedEnv(const char* name) : name_(name) {
-    if (const char* value = std::getenv(name); value != nullptr) {
-      had_value_ = true;
-      value_ = value;
-    }
-    ::unsetenv(name);
-  }
-  ~ScopedEnv() {
-    if (had_value_) {
-      ::setenv(name_.c_str(), value_.c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnv(const ScopedEnv&) = delete;
-  ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-  void Set(const std::string& value) {
-    ::setenv(name_.c_str(), value.c_str(), 1);
-  }
-
- private:
-  std::string name_{};
-  std::string value_{};
-  bool had_value_{false};
-};
 
 mode_t FileMode(const std::string& path) {
   struct stat info{};

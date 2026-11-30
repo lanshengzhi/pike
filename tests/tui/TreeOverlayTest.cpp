@@ -1,3 +1,5 @@
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "DifferentialRenderer.hpp"
@@ -24,6 +26,21 @@
 #include <vector>
 
 namespace {
+
+using pike::test::OverlayDriver;
+
+using pike::test::HelloFixturePath;
+using pike::test::JoinLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
+
+using pike::test::ReadFileOrEmpty;
+using pike::test::TryWriteFile;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
 using pike::frontend::FrontendRuntime;
 using pike::session::AssistantTurnRecord;
@@ -63,104 +80,12 @@ using pike::tui::detail::TreeFilterMode;
 using pike::tui::detail::TreeNode;
 using pike::tui::detail::TuiController;
 
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-tree-overlay-XXXXXX";
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  std::fclose(f);
-  return n == content.size();
-}
-
-std::string ReadFileText(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return {};
-  }
-  std::string out;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    out.append(buf, n);
-    if (n < sizeof(buf)) {
-      break;
-    }
-  }
-  std::fclose(f);
-  return out;
-}
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
-
-class RecordingOverlayHost final : public OverlayHost {
+class RecordingOverlayHost final : public pike::test::RecordingOverlayHost {
  public:
   std::vector<BranchSwitchRequest> switch_requests{};
   std::vector<std::string> copied_texts{};
   std::vector<std::pair<std::string, std::optional<std::string>>> label_edits{};
-  std::vector<std::string> status_messages{};
-  int render_requests{0};
 
-  void OnSelectModel(const std::string&) override {}
-  void OnSelectDefaultModel(const std::string&, const std::string&) override {}
-  void OnSelectThinking(pike::ai::ThinkingLevel) override {}
-  void OnSaveDefaultThinking(pike::ai::ThinkingLevel) override {}
-  void OnApplyScopedModels(const std::optional<std::vector<std::string>>&,
-                           bool) override {}
-  void OnCycleSetting(const std::string&) override {}
-  void OnPreviewTheme(const std::string&) override {}
-  void OnApplyTheme(const std::string&) override {}
-  void OnSetModelThinkingLevel(
-      const std::string&, const std::string&,
-      const std::optional<pike::ai::ThinkingLevel>&) override {}
   void OnSwitchBranch(const BranchSwitchRequest& request) override {
     switch_requests.push_back(request);
   }
@@ -171,62 +96,7 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnCopyTreeNode(const std::string& text) override {
     copied_texts.push_back(text);
   }
-  void OnForkSession(const std::string&) override {}
-  void OnSetProjectTrust(const std::string&) override {}
-  void OnMcpSubcommand(const std::string&) override {}
-  void OnSessionSelected(const std::string&) override {}
-  void OnToggleSessionScope(bool) override {}
-  void OnRenameSession(const std::string&, const std::string&, bool) override {}
-  void OnDeleteSession(const std::string&, bool) override {}
-  void OnAcceptCompletion(const pike::tui::CompletionRequest&,
-                          const pike::tui::CompletionItem&,
-                          bool /*submit*/) override {}
-  void OnRefreshCompletion(bool) override {}
-  void OnStatusMessage(std::string message) override {
-    status_messages.push_back(std::move(message));
-  }
-  void OnRequestRender() override { ++render_requests; }
 };
-
-class FakeTerminalHost final : public TerminalHost {
- public:
-  std::vector<std::string> clipboard_writes{};
-
-  pike::Status CopyToClipboard(std::string_view text,
-                               const TerminalCapabilities&) override {
-    clipboard_writes.emplace_back(text);
-    return pike::Ok();
-  }
-  pike::Result<std::string> EditExternally(std::string_view,
-                                           std::string_view) override {
-    return std::string{};
-  }
-  void SetKeepAwake(bool) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int) override {}
-};
-
-void TypeText(TuiController& ctrl, std::string_view text) {
-  for (const char c : text) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
-
-void FeedBytes(OverlayController& overlays, TerminalInputParser& parser,
-               const KeybindingsManager& kb, const ReadModelBase& base,
-               OverlayHost& host, std::string_view bytes) {
-  for (const InputEvent& ev : parser.Feed(bytes)) {
-    overlays.HandleKey(ev, kb, base, host);
-  }
-}
 
 std::vector<std::string> RenderOverlayPlain(OverlayController& overlays,
                                             const ReadModelBase& base,
@@ -239,15 +109,6 @@ std::vector<std::string> RenderOverlayPlain(OverlayController& overlays,
   out.reserve(spec->lines.size());
   for (const std::string& line : spec->lines) {
     out.push_back(StripAnsi(line));
-  }
-  return out;
-}
-
-std::string JoinLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (const std::string& line : lines) {
-    out += line;
-    out.push_back('\n');
   }
   return out;
 }
@@ -441,7 +302,7 @@ TEST_CASE(
   CHECK(overlays.TreeSelectedId() == "b_act_child");
 
   const std::vector<std::string> lines = RenderOverlayPlain(overlays, base);
-  const std::string joined = JoinLines(lines);
+  const std::string joined = JoinLines(lines, true);
   CHECK(joined.find("Session tree [default] (5/5)") != std::string::npos);
   CHECK(joined.find("├─ ") != std::string::npos);
   CHECK(joined.find("└─ ") != std::string::npos);
@@ -458,45 +319,46 @@ TEST_CASE(
 
   // Fold / Up via Ctrl+Left: leaf moves up to parent `b_act`, then folds
   // `b_act`!
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;5D");
+  OverlayDriver driver{overlays, kb, base, host};
+  driver.Feed(parser, "\x1b[1;5D");
   CHECK(overlays.TreeSelectedId() == "b_act");
   CHECK_FALSE(overlays.IsTreeNodeFolded("b_act"));
 
   // Fold `b_act` via Alt+Left: collapses `b_act_child` and shows [+1].
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;3D");
+  driver.Feed(parser, "\x1b[1;3D");
   CHECK(overlays.IsTreeNodeFolded("b_act"));
   CHECK(overlays.TreeVisibleCount() == 4);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[+1]") !=
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base), true).find("[+1]") !=
         std::string::npos);
 
   // Pressing foldOrUp again on folded `b_act` moves up to parent `r1`.
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;5D");
+  driver.Feed(parser, "\x1b[1;5D");
   CHECK(overlays.TreeSelectedId() == "r1");
 
   // Fold `r1` collapses entire subtree (`b_act` + `b_act_child` + `b_old` +
   // `b_old_child` = [+4] matching descendants hidden).
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;5D");
+  driver.Feed(parser, "\x1b[1;5D");
   CHECK(overlays.IsTreeNodeFolded("r1"));
   CHECK(overlays.TreeVisibleCount() == 1);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[+4]") !=
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base), true).find("[+4]") !=
         std::string::npos);
 
   // Unfold `r1` via Ctrl+Right, then move down to first visible child
   // (`b_act`).
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;5C");
+  driver.Feed(parser, "\x1b[1;5C");
   CHECK_FALSE(overlays.IsTreeNodeFolded("r1"));
   CHECK(overlays.TreeVisibleCount() == 4);
   CHECK(overlays.TreeSelectedId() == "r1");
 
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;3C");
+  driver.Feed(parser, "\x1b[1;3C");
   CHECK(overlays.TreeSelectedId() == "b_act");
   CHECK(overlays.IsTreeNodeFolded("b_act"));
 
   // Unfold `b_act` via Alt+Right, then move down to `b_act_child`.
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;3C");
+  driver.Feed(parser, "\x1b[1;3C");
   CHECK_FALSE(overlays.IsTreeNodeFolded("b_act"));
   CHECK(overlays.TreeVisibleCount() == 5);
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[1;5C");
+  driver.Feed(parser, "\x1b[1;5C");
   CHECK(overlays.TreeSelectedId() == "b_act_child");
 }
 
@@ -519,7 +381,8 @@ TEST_CASE(
   // `t1` (toolResult), `b1` (bash), `c1` (compaction), and `bs1` (branch
   // summary). Total 13 records - 3 hidden = 10 visible.
   CHECK(overlays.TreeVisibleCount() == 10);
-  const std::string def_text = JoinLines(RenderOverlayPlain(overlays, base));
+  const std::string def_text =
+      JoinLines(RenderOverlayPlain(overlays, base), true);
   CHECK(def_text.find("[checkpoint]") != std::string::npos);
   CHECK(def_text.find("[keep-me]") != std::string::npos);
   CHECK(def_text.find("[read: src/main.cpp:1-10]") != std::string::npos);
@@ -530,69 +393,71 @@ TEST_CASE(
   CHECK(def_text.find("claude-sonnet-4-5") == std::string::npos);
 
   // Ctrl+T toggles no_tools (hides `t1` -> 9 visible), second Ctrl+T restores.
-  FeedBytes(overlays, parser, kb, base, host, "\x14");
+  OverlayDriver driver{overlays, kb, base, host};
+  driver.Feed(parser, "\x14");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kNoTools);
   CHECK(overlays.TreeVisibleCount() == 9);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[no_tools]") !=
-        std::string::npos);
-  FeedBytes(overlays, parser, kb, base, host, "\x14");
+  CHECK(
+      JoinLines(RenderOverlayPlain(overlays, base), true).find("[no_tools]") !=
+      std::string::npos);
+  driver.Feed(parser, "\x14");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kDefault);
   CHECK(overlays.TreeVisibleCount() == 10);
 
   // Ctrl+U toggles user-only (`u1`, `u_side`, `u2` -> 3 visible).
-  FeedBytes(overlays, parser, kb, base, host, "\x15");
+  driver.Feed(parser, "\x15");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kUserOnly);
   CHECK(overlays.TreeVisibleCount() == 3);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[user]") !=
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base), true).find("[user]") !=
         std::string::npos);
 
   // Ctrl+L switches to labeled-only (`a1`, `th_labeled` -> 2 visible).
-  FeedBytes(overlays, parser, kb, base, host, "\x0c");
+  driver.Feed(parser, "\x0c");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kLabeledOnly);
   CHECK(overlays.TreeVisibleCount() == 2);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[labeled]") !=
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base), true).find("[labeled]") !=
         std::string::npos);
 
   // Ctrl+A switches to all (all 12 non-usage entries, including `m_hidden` &
   // `a_tool_only`).
-  FeedBytes(overlays, parser, kb, base, host, "\x01");
+  driver.Feed(parser, "\x01");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kAll);
   CHECK(overlays.TreeVisibleCount() == 12);
-  CHECK(
-      JoinLines(RenderOverlayPlain(overlays, base)).find("claude-sonnet-4-5") !=
-      std::string::npos);
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base), true)
+            .find("claude-sonnet-4-5") != std::string::npos);
 
   // Ctrl+D resets straight to default.
-  FeedBytes(overlays, parser, kb, base, host, "\x04");
+  driver.Feed(parser, "\x04");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kDefault);
 
   // Ctrl+O cycles forward through all 5 modes; Shift+Ctrl+O cycles backward.
-  FeedBytes(overlays, parser, kb, base, host, "\x0f");
+  driver.Feed(parser, "\x0f");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kNoTools);
-  FeedBytes(overlays, parser, kb, base, host, "\x0f");
+  driver.Feed(parser, "\x0f");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kUserOnly);
-  FeedBytes(overlays, parser, kb, base, host, "\x0f");
+  driver.Feed(parser, "\x0f");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kLabeledOnly);
-  FeedBytes(overlays, parser, kb, base, host, "\x0f");
+  driver.Feed(parser, "\x0f");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kAll);
-  FeedBytes(overlays, parser, kb, base, host, "\x0f");
+  driver.Feed(parser, "\x0f");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kDefault);
 
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[111;6u");
+  driver.Feed(parser, "\x1b[111;6u");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kAll);
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[111;6u");
+  driver.Feed(parser, "\x1b[111;6u");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kLabeledOnly);
-  FeedBytes(overlays, parser, kb, base, host, "\x04");
+  driver.Feed(parser, "\x04");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kDefault);
 
   // Toggle timestamps via Shift+T.
   CHECK_FALSE(overlays.TreeShowTimestamps());
-  FeedBytes(overlays, parser, kb, base, host, "T");
+  driver.Feed(parser, "T");
   CHECK(overlays.TreeShowTimestamps());
-  const std::string with_time = JoinLines(RenderOverlayPlain(overlays, base));
+  const std::string with_time =
+      JoinLines(RenderOverlayPlain(overlays, base), true);
   CHECK(with_time.find("[+label time]") != std::string::npos);
   CHECK(with_time.find("2026-11-23 14:") != std::string::npos);
-  FeedBytes(overlays, parser, kb, base, host, "\x1b[116;2u");
+  driver.Feed(parser, "\x1b[116;2u");
   CHECK_FALSE(overlays.TreeShowTimestamps());
 
   // Switching through labeled-only moved selection to `th_labeled` (nearest
@@ -603,42 +468,43 @@ TEST_CASE(
 
   // Ctrl+X copies raw text of current selection (`bs1`) while staying open.
   REQUIRE(overlays.TreeSelectedId() == "bs1");
-  FeedBytes(overlays, parser, kb, base, host, "\x18");
+  driver.Feed(parser, "\x18");
   CHECK(overlays.Kind() == OverlayKind::kTree);
   REQUIRE(host.copied_texts.size() == 1);
   CHECK(host.copied_texts[0] == "explored alternative layout");
 
   // Non-contiguous fuzzy search: "chkp" matches `a1` via its `[checkpoint]`
   // label, then Esc clears query while keeping cursor on `a1`.
-  FeedBytes(overlays, parser, kb, base, host, "chkp");
+  driver.Feed(parser, "chkp");
   CHECK(overlays.TreeVisibleCount() == 1);
   CHECK(overlays.TreeSelectedId() == "a1");
-  FeedBytes(overlays, parser, kb, base, host, "\x1b");
+  driver.Feed(parser, "\x1b");
   CHECK(overlays.Filter().empty());
   CHECK(overlays.TreeVisibleCount() == 10);
   CHECK(overlays.TreeSelectedId() == "a1");
 
   // Fuzzy text search: typing "side" narrows to `u_side` and `a_side` -> 2
   // matches (`bs1`'s summary "explored alternative layout" is not duplicated).
-  FeedBytes(overlays, parser, kb, base, host, "side");
+  driver.Feed(parser, "side");
   CHECK(overlays.Filter() == "side");
   CHECK(overlays.TreeVisibleCount() == 2);
-  const std::string searched = JoinLines(RenderOverlayPlain(overlays, base));
+  const std::string searched =
+      JoinLines(RenderOverlayPlain(overlays, base), true);
   CHECK(searched.find("search: side_") != std::string::npos);
   CHECK(searched.find("(2/13)") != std::string::npos);
 
   // Backspace trims query; Esc clears query first without closing and
   // preserves cursor on the matched node (`a_side`).
-  FeedBytes(overlays, parser, kb, base, host, "\x7f");
+  driver.Feed(parser, "\x7f");
   CHECK(overlays.Filter() == "sid");
-  FeedBytes(overlays, parser, kb, base, host, "\x1b");
+  driver.Feed(parser, "\x1b");
   CHECK(overlays.Kind() == OverlayKind::kTree);
   CHECK(overlays.Filter().empty());
   CHECK(overlays.TreeVisibleCount() == 10);
   CHECK(overlays.TreeSelectedId() == "a_side");
 
   // Ctrl+X copies raw text of the preserved selection (`a_side`).
-  FeedBytes(overlays, parser, kb, base, host, "\x18");
+  driver.Feed(parser, "\x18");
   CHECK(overlays.Kind() == OverlayKind::kTree);
   REQUIRE(host.copied_texts.size() == 2);
   CHECK(host.copied_texts[1] == "side branch answer");
@@ -647,16 +513,16 @@ TEST_CASE(
   // Esc returns to kTree preserving tree state, Enter submits label edit.
   overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
                            TreeFilterMode::kDefault, "a1");
-  FeedBytes(overlays, parser, kb, base, host, "L");
+  driver.Feed(parser, "L");
   CHECK(overlays.Kind() == OverlayKind::kTreeLabelInput);
   CHECK(overlays.Filter() == "checkpoint");
-  FeedBytes(overlays, parser, kb, base, host, "\x1b");
+  driver.Feed(parser, "\x1b");
   CHECK(overlays.Kind() == OverlayKind::kTree);
   CHECK(overlays.TreeSelectedId() == "a1");
 
-  FeedBytes(overlays, parser, kb, base, host, "L");
+  driver.Feed(parser, "L");
   CHECK(overlays.Kind() == OverlayKind::kTreeLabelInput);
-  FeedBytes(overlays, parser, kb, base, host, "-v2\r");
+  driver.Feed(parser, "-v2\r");
   REQUIRE(host.label_edits.size() == 1);
   CHECK(host.label_edits[0].first == "a1");
   CHECK(host.label_edits[0].second ==
@@ -698,17 +564,12 @@ TEST_CASE(
   std::filesystem::create_directories(agent);
   std::filesystem::create_directories(capture_dir);
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{dir.Path(), agent};
   ScopedEnv env_capture{"PIKE_MOCK_CAPTURE_DIR", capture_dir};
 
   SUBCASE(
       "tree_filter_mode setting, Ctrl+X copy, Shift+L edit, and skip_prompt") {
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent + "/config.json",
         R"({"tui":{"tree_filter_mode":"user_only","branch_summary":{"skip_prompt":true}}})"));
 
@@ -716,14 +577,9 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& host = test_session.host;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     // Build a 2-turn linear conversation (`u1`, `a1`, `u2`, `a2`, plus initial
@@ -792,7 +648,7 @@ TEST_CASE(
     // Default 128k context window minus 127960 reserveTokens leaves a 40-token
     // digest budget so earlier abandoned entries are omitted in favor of the
     // most recent entry.
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent + "/config.json",
         R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":127960}}})"));
 
@@ -804,14 +660,8 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "root anchor");
@@ -833,7 +683,8 @@ TEST_CASE(
     PressKey(ctrl, Key::kDown);  // Summarize branch
     PressKey(ctrl, Key::kEnter);
 
-    const std::string captured = ReadFileText(sub_capture + "/request-3.json");
+    const std::string captured =
+        ReadFileOrEmpty(sub_capture + "/request-3.json");
     REQUIRE(!captured.empty());
     CHECK(captured.find("[Earlier records omitted]") != std::string::npos);
     CHECK(captured.find("recent-kept-marker") != std::string::npos);
@@ -843,17 +694,17 @@ TEST_CASE(
   }
 
   SUBCASE("branchSummary reports provider failure without switching cursor") {
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent + "/config.json",
         R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":16384}}})"));
 
     const std::string sse_dir = dir.Path() + "/sse-fail";
     std::filesystem::create_directories(sse_dir);
-    const std::string hello_bytes = ReadFileText(HelloFixturePath());
+    const std::string hello_bytes = ReadFileOrEmpty(HelloFixturePath());
     REQUIRE(!hello_bytes.empty());
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", hello_bytes));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", hello_bytes));
-    REQUIRE(WriteFile(sse_dir + "/turn-2.sse", hello_bytes));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", hello_bytes));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", hello_bytes));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-2.sse", hello_bytes));
 
     ScopedEnv err_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
     ScopedEnv err_single{"PIKE_MOCK_SSE", std::nullopt};
@@ -864,14 +715,8 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "root question");
@@ -901,7 +746,7 @@ TEST_CASE(
   }
 
   SUBCASE("branchSummary prompt: No summary, Summarize, and custom prompt") {
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent + "/config.json",
         R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":16384}}})"));
 
@@ -909,14 +754,8 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "root question");
@@ -971,7 +810,8 @@ TEST_CASE(
 
     // Verify captured request received both the abandoned conversation and
     // custom instructions.
-    const std::string captured = ReadFileText(capture_dir + "/request-2.json");
+    const std::string captured =
+        ReadFileOrEmpty(capture_dir + "/request-2.json");
     REQUIRE(!captured.empty());
     CHECK(captured.find("abandoned work") != std::string::npos);
     CHECK(captured.find("focus on API decisions") != std::string::npos);
@@ -1047,7 +887,7 @@ TEST_CASE("TreeOverlay: read tool preview renders offset and limit") {
   OverlayController overlays;
   overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
                            TreeFilterMode::kDefault);
-  const std::string text = JoinLines(RenderOverlayPlain(overlays, base));
+  const std::string text = JoinLines(RenderOverlayPlain(overlays, base), true);
   CHECK(text.find("[read: src/lib.cpp:20-24]") != std::string::npos);
 }
 
@@ -1093,6 +933,7 @@ TEST_CASE("TreeOverlay: read preview formats negative offset") {
   OverlayController overlays;
   overlays.OpenTreeOverlay(BuildTreeNodes(base), base.active_cursor,
                            TreeFilterMode::kDefault);
-  const std::string rendered = JoinLines(RenderOverlayPlain(overlays, base));
+  const std::string rendered =
+      JoinLines(RenderOverlayPlain(overlays, base), true);
   CHECK(rendered.find("[read: app.log:-50..-31]") != std::string::npos);
 }

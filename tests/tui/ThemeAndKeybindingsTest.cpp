@@ -5,6 +5,8 @@
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
 
+#include <initializer_list>
+#include <utility>
 #include <map>
 #include <optional>
 #include <string>
@@ -32,6 +34,16 @@ using pike::tui::TerminalInputParser;
 using pike::tui::Theme;
 using pike::tui::ThemeAppearance;
 using pike::tui::ThemeToken;
+
+void CheckKeysets(
+    const KeybindingsManager& keybindings,
+    std::initializer_list<std::pair<std::string_view, std::vector<std::string>>>
+        cases) {
+  for (const auto& [action, keys] : cases) {
+    CAPTURE(action);
+    CHECK(keybindings.KeysFor(action) == keys);
+  }
+}
 
 }  // namespace
 
@@ -463,18 +475,17 @@ TEST_CASE("Keybindings: editor/input actions, 3-key defaults, and overrides") {
         std::vector<std::string>{"alt+d", "alt+delete"});
   CHECK(kb.KeysFor("tui.editor.history_next").empty());
   CHECK(kb.KeysFor("tui.editor.history_previous").empty());
-  CHECK(kb.KeysFor("tui.editor.jump_backward") ==
-        std::vector<std::string>{"ctrl+alt+]"});
-  CHECK(kb.KeysFor("tui.editor.jump_forward") ==
-        std::vector<std::string>{"ctrl+]"});
-  CHECK(kb.KeysFor("tui.editor.page_down") ==
-        std::vector<std::string>{"page_down", "ctrl+page_down"});
-  CHECK(kb.KeysFor("tui.editor.page_up") ==
-        std::vector<std::string>{"page_up", "ctrl+page_up"});
-  CHECK(kb.KeysFor("tui.editor.undo") == std::vector<std::string>{"ctrl+-"});
-  CHECK(kb.KeysFor("tui.editor.yank") == std::vector<std::string>{"ctrl+y"});
-  CHECK(kb.KeysFor("tui.editor.yank_pop") == std::vector<std::string>{"alt+y"});
-  CHECK(kb.KeysFor("tui.input.copy") == std::vector<std::string>{"ctrl+c"});
+  CheckKeysets(kb,
+               {
+                   {"tui.editor.jump_backward", {"ctrl+alt+]"}},
+                   {"tui.editor.jump_forward", {"ctrl+]"}},
+                   {"tui.editor.page_down", {"page_down", "ctrl+page_down"}},
+                   {"tui.editor.page_up", {"page_up", "ctrl+page_up"}},
+                   {"tui.editor.undo", {"ctrl+-"}},
+                   {"tui.editor.yank", {"ctrl+y"}},
+                   {"tui.editor.yank_pop", {"alt+y"}},
+                   {"tui.input.copy", {"ctrl+c"}},
+               });
 
   const auto check_match = [&](std::string_view bytes,
                                std::string_view action) {
@@ -538,18 +549,16 @@ TEST_CASE(
   CHECK(kb.KeysFor("tui.alt_screen.half_page_down").empty());
   CHECK(kb.KeysFor("tui.alt_screen.line_up").empty());
   CHECK(kb.KeysFor("tui.alt_screen.line_down").empty());
-  CHECK(kb.KeysFor("tui.alt_screen.previous_prompt") ==
-        std::vector<std::string>{"shift+ctrl+up", "ctrl+up"});
-  CHECK(kb.KeysFor("tui.alt_screen.next_prompt") ==
-        std::vector<std::string>{"shift+ctrl+down", "ctrl+down"});
-  CHECK(kb.KeysFor("tui.alt_screen.search") ==
-        std::vector<std::string>{"shift+ctrl+f"});
-  CHECK(kb.KeysFor("tui.alt_screen.search_next") ==
-        std::vector<std::string>{"enter", "ctrl+g"});
-  CHECK(kb.KeysFor("tui.alt_screen.search_previous") ==
-        std::vector<std::string>{"shift+enter", "shift+ctrl+g"});
-  CHECK(kb.KeysFor("tui.alt_screen.search_close") ==
-        std::vector<std::string>{"escape"});
+  CheckKeysets(
+      kb,
+      {
+          {"tui.alt_screen.previous_prompt", {"shift+ctrl+up", "ctrl+up"}},
+          {"tui.alt_screen.next_prompt", {"shift+ctrl+down", "ctrl+down"}},
+          {"tui.alt_screen.search", {"shift+ctrl+f"}},
+          {"tui.alt_screen.search_next", {"enter", "ctrl+g"}},
+          {"tui.alt_screen.search_previous", {"shift+enter", "shift+ctrl+g"}},
+          {"tui.alt_screen.search_close", {"escape"}},
+      });
 
   // 2. TerminalInputParser events match default bindings.
   const auto ctrl_shift_f = parser.Feed("\x1b[102;6u");
@@ -604,14 +613,12 @@ TEST_CASE(
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("tui.alt_screen.half_page_up") ==
-        std::vector<std::string>{"ctrl+u"});
-  CHECK(kb.KeysFor("tui.alt_screen.half_page_down") ==
-        std::vector<std::string>{"ctrl+d"});
-  CHECK(kb.KeysFor("tui.alt_screen.line_up") ==
-        std::vector<std::string>{"alt+k"});
-  CHECK(kb.KeysFor("tui.alt_screen.line_down") ==
-        std::vector<std::string>{"alt+j"});
+  CheckKeysets(kb, {
+                       {"tui.alt_screen.half_page_up", {"ctrl+u"}},
+                       {"tui.alt_screen.half_page_down", {"ctrl+d"}},
+                       {"tui.alt_screen.line_up", {"alt+k"}},
+                       {"tui.alt_screen.line_down", {"alt+j"}},
+                   });
 }
 
 TEST_CASE(
@@ -661,26 +668,18 @@ TEST_CASE("Keybindings: app.tree.* defaults, parsing, and JSON overrides") {
   CHECK(kb.Definitions().size() == 90);
 
   // 1. Default bindings.
-  CHECK(kb.KeysFor("app.tree.fold_or_up") ==
-        std::vector<std::string>{"ctrl+left", "alt+left"});
-  CHECK(kb.KeysFor("app.tree.unfold_or_down") ==
-        std::vector<std::string>{"ctrl+right", "alt+right"});
-  CHECK(kb.KeysFor("app.tree.toggle_label_timestamp") ==
-        std::vector<std::string>{"shift+t"});
-  CHECK(kb.KeysFor("app.tree.filter.default") ==
-        std::vector<std::string>{"ctrl+d"});
-  CHECK(kb.KeysFor("app.tree.filter.no_tools") ==
-        std::vector<std::string>{"ctrl+t"});
-  CHECK(kb.KeysFor("app.tree.filter.user_only") ==
-        std::vector<std::string>{"ctrl+u"});
-  CHECK(kb.KeysFor("app.tree.filter.labeled_only") ==
-        std::vector<std::string>{"ctrl+l"});
-  CHECK(kb.KeysFor("app.tree.filter.all") ==
-        std::vector<std::string>{"ctrl+a"});
-  CHECK(kb.KeysFor("app.tree.filter.cycle_forward") ==
-        std::vector<std::string>{"ctrl+o"});
-  CHECK(kb.KeysFor("app.tree.filter.cycle_backward") ==
-        std::vector<std::string>{"shift+ctrl+o"});
+  CheckKeysets(kb, {
+                       {"app.tree.fold_or_up", {"ctrl+left", "alt+left"}},
+                       {"app.tree.unfold_or_down", {"ctrl+right", "alt+right"}},
+                       {"app.tree.toggle_label_timestamp", {"shift+t"}},
+                       {"app.tree.filter.default", {"ctrl+d"}},
+                       {"app.tree.filter.no_tools", {"ctrl+t"}},
+                       {"app.tree.filter.user_only", {"ctrl+u"}},
+                       {"app.tree.filter.labeled_only", {"ctrl+l"}},
+                       {"app.tree.filter.all", {"ctrl+a"}},
+                       {"app.tree.filter.cycle_forward", {"ctrl+o"}},
+                       {"app.tree.filter.cycle_backward", {"shift+ctrl+o"}},
+                   });
 
   // 2. TerminalInputParser events match default bindings.
   const auto check_match = [&](std::string_view bytes,
@@ -721,40 +720,31 @@ TEST_CASE("Keybindings: app.tree.* defaults, parsing, and JSON overrides") {
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.tree.fold_or_up") == std::vector<std::string>{"alt+h"});
-  CHECK(kb.KeysFor("app.tree.unfold_or_down") ==
-        std::vector<std::string>{"alt+l"});
-  CHECK(kb.KeysFor("app.tree.toggle_label_timestamp") ==
-        std::vector<std::string>{"alt+t"});
-  CHECK(kb.KeysFor("app.tree.filter.default") ==
-        std::vector<std::string>{"ctrl+0"});
-  CHECK(kb.KeysFor("app.tree.filter.no_tools") ==
-        std::vector<std::string>{"ctrl+1"});
-  CHECK(kb.KeysFor("app.tree.filter.user_only") ==
-        std::vector<std::string>{"ctrl+2"});
-  CHECK(kb.KeysFor("app.tree.filter.labeled_only") ==
-        std::vector<std::string>{"ctrl+3"});
-  CHECK(kb.KeysFor("app.tree.filter.all") ==
-        std::vector<std::string>{"ctrl+4"});
-  CHECK(kb.KeysFor("app.tree.filter.cycle_forward") ==
-        std::vector<std::string>{"tab"});
-  CHECK(kb.KeysFor("app.tree.filter.cycle_backward") ==
-        std::vector<std::string>{"shift+tab"});
+  CheckKeysets(kb, {
+                       {"app.tree.fold_or_up", {"alt+h"}},
+                       {"app.tree.unfold_or_down", {"alt+l"}},
+                       {"app.tree.toggle_label_timestamp", {"alt+t"}},
+                       {"app.tree.filter.default", {"ctrl+0"}},
+                       {"app.tree.filter.no_tools", {"ctrl+1"}},
+                       {"app.tree.filter.user_only", {"ctrl+2"}},
+                       {"app.tree.filter.labeled_only", {"ctrl+3"}},
+                       {"app.tree.filter.all", {"ctrl+4"}},
+                       {"app.tree.filter.cycle_forward", {"tab"}},
+                       {"app.tree.filter.cycle_backward", {"shift+tab"}},
+                   });
 }
 
 TEST_CASE("Keybindings: app.session.* defaults, parsing, and JSON overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.KeysFor("app.session.toggle_path") ==
-        std::vector<std::string>{"ctrl+p"});
-  CHECK(kb.KeysFor("app.session.toggle_sort") ==
-        std::vector<std::string>{"ctrl+s"});
-  CHECK(kb.KeysFor("app.session.toggle_named_filter") ==
-        std::vector<std::string>{"ctrl+n"});
-  CHECK(kb.KeysFor("app.session.rename") == std::vector<std::string>{"ctrl+r"});
-  CHECK(kb.KeysFor("app.session.delete_noninvasive") ==
-        std::vector<std::string>{"ctrl+backspace"});
+  CheckKeysets(kb, {
+                       {"app.session.toggle_path", {"ctrl+p"}},
+                       {"app.session.toggle_sort", {"ctrl+s"}},
+                       {"app.session.toggle_named_filter", {"ctrl+n"}},
+                       {"app.session.rename", {"ctrl+r"}},
+                       {"app.session.delete_noninvasive", {"ctrl+backspace"}},
+                   });
 
   const auto check_match = [&](std::string_view bytes,
                                std::string_view action) {
@@ -781,14 +771,12 @@ TEST_CASE("Keybindings: app.session.* defaults, parsing, and JSON overrides") {
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.session.toggle_path") ==
-        std::vector<std::string>{"alt+p"});
-  CHECK(kb.KeysFor("app.session.toggle_sort") ==
-        std::vector<std::string>{"alt+s"});
-  CHECK(kb.KeysFor("app.session.toggle_named_filter") ==
-        std::vector<std::string>{"alt+n"});
-  CHECK(kb.KeysFor("app.session.rename") ==
-        std::vector<std::string>{"f2", "ctrl+r"});
+  CheckKeysets(kb, {
+                       {"app.session.toggle_path", {"alt+p"}},
+                       {"app.session.toggle_sort", {"alt+s"}},
+                       {"app.session.toggle_named_filter", {"alt+n"}},
+                       {"app.session.rename", {"f2", "ctrl+r"}},
+                   });
   CHECK(kb.KeysFor("app.session.delete_noninvasive").empty());
 }
 
@@ -797,13 +785,12 @@ TEST_CASE("Keybindings: app.models.* defaults, parsing, and JSON overrides") {
   TerminalInputParser parser;
 
   CHECK(kb.Definitions().size() == 90);
-  CHECK(kb.KeysFor("app.models.reorder_up") ==
-        std::vector<std::string>{"alt+up"});
-  CHECK(kb.KeysFor("app.models.reorder_down") ==
-        std::vector<std::string>{"alt+down"});
-  CHECK(kb.KeysFor("app.models.toggle_provider") ==
-        std::vector<std::string>{"ctrl+p"});
-  CHECK(kb.KeysFor("app.thinking.save") == std::vector<std::string>{"ctrl+s"});
+  CheckKeysets(kb, {
+                       {"app.models.reorder_up", {"alt+up"}},
+                       {"app.models.reorder_down", {"alt+down"}},
+                       {"app.models.toggle_provider", {"ctrl+p"}},
+                       {"app.thinking.save", {"ctrl+s"}},
+                   });
 
   const auto check_match = [&](std::string_view bytes,
                                std::string_view action) {

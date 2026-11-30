@@ -1,3 +1,7 @@
+#include "ReadTestHelpers.hpp"
+
+#include "TestUtils.hpp"
+
 #include "ReadAcquire.hpp"
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
@@ -24,68 +28,37 @@
 
 namespace {
 
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using namespace pike::tools::read_kernel;
 
-std::string MustRenderModelView(const ReadOutcome& outcome,
-                                const ReadRequest& req) {
-  auto rendered = RenderModelView(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
-
-struct ConfinementTempDir {
-  std::string path{};
-
-  ConfinementTempDir() {
-    std::array<char, 44> tmpl = {"/tmp/pike-read-confine-test-XXXXXX"};
-    if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-      path = made;
-    }
-  }
-
-  ~ConfinementTempDir() noexcept {
-    if (!path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-    }
-  }
-
-  ConfinementTempDir(const ConfinementTempDir&) = delete;
-  ConfinementTempDir& operator=(const ConfinementTempDir&) = delete;
-  ConfinementTempDir(ConfinementTempDir&&) = delete;
-  ConfinementTempDir& operator=(ConfinementTempDir&&) = delete;
-};
-
-void WriteTextFile(const std::string& path, std::string_view content) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  REQUIRE(out.good());
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-  REQUIRE(out.good());
-}
+using pike::test::MustRenderModelView;
 
 }  // namespace
 
 TEST_CASE(
     "ReadAcquire ConfinedToRoot: reads regular files and intra-root symlinks "
     "inside root") {
-  ConfinementTempDir root;
-  REQUIRE(!root.path.empty());
+  TempDir root;
+  REQUIRE(!root.Path().empty());
 
-  const std::string top_file = root.path + "/hello.txt";
-  WriteTextFile(top_file, "hello confined\n");
+  const std::string top_file = root.Path() + "/hello.txt";
+  WriteFile(top_file, "hello confined\n");
 
-  const std::string subdir = root.path + "/nested";
+  const std::string subdir = root.Path() + "/nested";
   REQUIRE(::mkdir(subdir.c_str(), 0755) == 0);
   const std::string nested_file = subdir + "/deep.txt";
-  WriteTextFile(nested_file, "deep value\n");
+  WriteFile(nested_file, "deep value\n");
 
-  const std::string sibling_link = root.path + "/link_to_deep.txt";
+  const std::string sibling_link = root.Path() + "/link_to_deep.txt";
   REQUIRE(::symlink("nested/deep.txt", sibling_link.c_str()) == 0);
 
   const std::string up_inside_link = subdir + "/link_to_top.txt";
   REQUIRE(::symlink("../hello.txt", up_inside_link.c_str()) == 0);
 
-  const PathPolicy policy = PathPolicy::ConfinedToRoot(root.path);
+  const PathPolicy policy = PathPolicy::ConfinedToRoot(root.Path());
 
   SUBCASE("relative path at root succeeds") {
     const ReadRequest req{.display_path = "hello.txt"};
@@ -145,7 +118,7 @@ TEST_CASE(
   }
 
   SUBCASE("absolute symlink pointing inside root succeeds") {
-    const std::string abs_file_link = root.path + "/abs_to_deep.txt";
+    const std::string abs_file_link = root.Path() + "/abs_to_deep.txt";
     REQUIRE(::symlink(nested_file.c_str(), abs_file_link.c_str()) == 0);
     const ReadRequest req{.display_path = "abs_to_deep.txt"};
     const auto res = ReadFromPath("abs_to_deep.txt", policy, req);
@@ -158,7 +131,7 @@ TEST_CASE(
   }
 
   SUBCASE("absolute directory symlink pointing inside root succeeds") {
-    const std::string abs_dir_link = root.path + "/abs_nested_dir";
+    const std::string abs_dir_link = root.Path() + "/abs_nested_dir";
     REQUIRE(::symlink(subdir.c_str(), abs_dir_link.c_str()) == 0);
     const ReadRequest req{.display_path = "abs_nested_dir/deep.txt"};
     const auto res = ReadFromPath("abs_nested_dir/deep.txt", policy, req);
@@ -174,27 +147,27 @@ TEST_CASE(
 TEST_CASE(
     "ReadAcquire ConfinedToRoot: rejects traversal, external absolute paths, "
     "and escaping symlinks without leaking existence") {
-  ConfinementTempDir sandbox;
-  REQUIRE(!sandbox.path.empty());
+  TempDir sandbox;
+  REQUIRE(!sandbox.Path().empty());
 
-  const std::string root_dir = sandbox.path + "/workspace";
-  const std::string sibling_dir = sandbox.path + "/workspace_sibling";
-  const std::string outside_dir = sandbox.path + "/outside";
+  const std::string root_dir = sandbox.Path() + "/workspace";
+  const std::string sibling_dir = sandbox.Path() + "/workspace_sibling";
+  const std::string outside_dir = sandbox.Path() + "/outside";
   REQUIRE(::mkdir(root_dir.c_str(), 0755) == 0);
   REQUIRE(::mkdir(sibling_dir.c_str(), 0755) == 0);
   REQUIRE(::mkdir(outside_dir.c_str(), 0755) == 0);
 
   const std::string inside_file = root_dir + "/inside.txt";
-  WriteTextFile(inside_file, "safe\n");
+  WriteFile(inside_file, "safe\n");
   const std::string nested_dir = root_dir + "/sub";
   REQUIRE(::mkdir(nested_dir.c_str(), 0755) == 0);
 
   const std::string outside_secret = outside_dir + "/secret.txt";
   const std::string outside_missing = outside_dir + "/does_not_exist.txt";
-  WriteTextFile(outside_secret, "top secret\n");
+  WriteFile(outside_secret, "top secret\n");
 
   const std::string sibling_secret = sibling_dir + "/secret.txt";
-  WriteTextFile(sibling_secret, "sibling secret\n");
+  WriteFile(sibling_secret, "sibling secret\n");
 
   const PathPolicy policy = PathPolicy::ConfinedToRoot(root_dir);
 
@@ -286,12 +259,12 @@ TEST_CASE(
 TEST_CASE(
     "ReadAcquire ConfinedToRoot: supports in-root directories and rejects "
     "FIFO and socket non-blockingly with UnsupportedFileKind") {
-  ConfinementTempDir root;
-  REQUIRE(!root.path.empty());
-  const PathPolicy policy = PathPolicy::ConfinedToRoot(root.path);
+  TempDir root;
+  REQUIRE(!root.Path().empty());
+  const PathPolicy policy = PathPolicy::ConfinedToRoot(root.Path());
 
   SUBCASE("FIFO without writer fails non-blockingly with kFifo") {
-    const std::string fifo = root.path + "/unopened.fifo";
+    const std::string fifo = root.Path() + "/unopened.fifo";
     REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
 
     const auto started = std::chrono::steady_clock::now();
@@ -309,9 +282,9 @@ TEST_CASE(
   }
 
   SUBCASE("FIFO with live writer and symlink to FIFO fail with kFifo") {
-    const std::string fifo = root.path + "/live.fifo";
+    const std::string fifo = root.Path() + "/live.fifo";
     REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
-    const std::string fifo_link = root.path + "/fifo_link";
+    const std::string fifo_link = root.Path() + "/fifo_link";
     REQUIRE(::symlink("live.fifo", fifo_link.c_str()) == 0);
 
     pike::UniqueFd reader{
@@ -342,14 +315,14 @@ TEST_CASE(
   SUBCASE(
       "in-root directory, root dot, root absolute path, and dir symlink "
       "list cleanly") {
-    const std::string subdir = root.path + "/subdir";
+    const std::string subdir = root.Path() + "/subdir";
     REQUIRE(::mkdir(subdir.c_str(), 0755) == 0);
-    WriteTextFile(subdir + "/child.txt", "ok\n");
-    REQUIRE(::symlink("subdir", (root.path + "/dir_link").c_str()) == 0);
+    WriteFile(subdir + "/child.txt", "ok\n");
+    REQUIRE(::symlink("subdir", (root.Path() + "/dir_link").c_str()) == 0);
 
     for (std::string_view target :
          {std::string_view{"subdir"}, std::string_view{"."},
-          std::string_view{root.path}, std::string_view{"dir_link"}}) {
+          std::string_view{root.Path()}, std::string_view{"dir_link"}}) {
       const auto res = ReadFromPath(
           target, policy, ReadRequest{.display_path = std::string{target}});
       REQUIRE(res.has_value());
@@ -359,7 +332,7 @@ TEST_CASE(
   }
 
   SUBCASE("unix domain socket inside root fails with kSocket") {
-    const std::string sock_path = root.path + "/ipc.sock";
+    const std::string sock_path = root.Path() + "/ipc.sock";
     pike::UniqueFd sock{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     REQUIRE(static_cast<bool>(sock));
     sockaddr_un addr{};
@@ -383,18 +356,18 @@ TEST_CASE(
 TEST_CASE(
     "ReadAcquire ConfinedToRoot: root edge cases and Unrestricted default "
     "preservation") {
-  ConfinementTempDir sandbox;
-  REQUIRE(!sandbox.path.empty());
+  TempDir sandbox;
+  REQUIRE(!sandbox.Path().empty());
 
-  const std::string root_dir = sandbox.path + "/root";
-  const std::string outside_dir = sandbox.path + "/outside";
+  const std::string root_dir = sandbox.Path() + "/root";
+  const std::string outside_dir = sandbox.Path() + "/outside";
   REQUIRE(::mkdir(root_dir.c_str(), 0755) == 0);
   REQUIRE(::mkdir(outside_dir.c_str(), 0755) == 0);
 
   const std::string inside_file = root_dir + "/note.txt";
-  WriteTextFile(inside_file, "inside\n");
+  WriteFile(inside_file, "inside\n");
   const std::string outside_file = outside_dir + "/ext.txt";
-  WriteTextFile(outside_file, "external\n");
+  WriteFile(outside_file, "external\n");
   const std::string ext_link = root_dir + "/ext_link.txt";
   REQUIRE(::symlink(outside_file.c_str(), ext_link.c_str()) == 0);
 
@@ -422,7 +395,7 @@ TEST_CASE(
   }
 
   SUBCASE("trailing slash and symlinked root_dir still confine properly") {
-    const std::string root_link = sandbox.path + "/root_link";
+    const std::string root_link = sandbox.Path() + "/root_link";
     REQUIRE(::symlink(root_dir.c_str(), root_link.c_str()) == 0);
 
     const PathPolicy trailing_policy =
@@ -463,7 +436,7 @@ TEST_CASE(
     CHECK(std::holds_alternative<InvalidArgument>(file_root.error()));
 
     const auto missing_root = AcquireTarget(
-        "note.txt", PathPolicy::ConfinedToRoot(sandbox.path + "/missing"));
+        "note.txt", PathPolicy::ConfinedToRoot(sandbox.Path() + "/missing"));
     REQUIRE(!missing_root.has_value());
     CHECK(std::holds_alternative<NotFound>(missing_root.error()));
 

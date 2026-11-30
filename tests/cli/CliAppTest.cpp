@@ -42,25 +42,18 @@ TEST_CASE(
     REQUIRE(res.has_value());
     if (res.has_value()) {
       CHECK(res->action == CliAction::kHelp);
-      CHECK(res->output.find("Usage:") != std::string::npos);
-      CHECK(res->output.find("--version") != std::string::npos);
-      CHECK(res->output.find("--provider") != std::string::npos);
-      CHECK(res->output.find("--model") != std::string::npos);
-      CHECK(res->output.find("--api-key") != std::string::npos);
-      CHECK(res->output.find("--print") != std::string::npos);
-      CHECK(res->output.find("--mode") != std::string::npos);
-      CHECK(res->output.find("--list-models") != std::string::npos);
-      CHECK(res->output.find("--agent-dir") != std::string::npos);
-      CHECK(res->output.find("--fork") != std::string::npos);
-      CHECK(res->output.find("--approve") != std::string::npos);
-      CHECK(res->output.find("Subcommands:") != std::string::npos);
-      CHECK(res->output.find("provider") != std::string::npos);
-      CHECK(res->output.find("mcp") != std::string::npos);
-      CHECK(res->output.find("session") != std::string::npos);
-      CHECK(res->output.find("--export") == std::string::npos);
-      CHECK(res->output.find("--json") == std::string::npos);
-      CHECK(res->output.find("pike exec") == std::string::npos);
-      CHECK(res->output.find("--connect") == std::string::npos);
+      for (const std::string_view required :
+           {"Usage:", "--version", "--provider", "--model", "--api-key",
+            "--print", "--mode", "--list-models", "--agent-dir", "--fork",
+            "--approve", "Subcommands:", "provider", "mcp", "session"}) {
+        CAPTURE(required);
+        CHECK(res->output.find(required) != std::string::npos);
+      }
+      for (const std::string_view removed :
+           {"--export", "--json", "pike exec", "--connect"}) {
+        CAPTURE(removed);
+        CHECK(res->output.find(removed) == std::string::npos);
+      }
     }
   }
 

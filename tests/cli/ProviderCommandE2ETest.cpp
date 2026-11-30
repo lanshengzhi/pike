@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "LoopbackHttpServer.hpp"
@@ -25,87 +27,11 @@
 
 namespace {
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-provider-e2e-XXXXXX";
-    if (char* made = ::mkdtemp(tmpl); made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
+using pike::test::ReadFileOrEmpty;
 
-  [[nodiscard]] const std::string& Path() const { return path_; }
+using pike::test::TempDir;
 
- private:
-  std::string path_{};
-};
-
-std::string ReadText(const std::string& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.good()) {
-    return {};
-  }
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  return oss.str();
-}
-
-pike::test::RunResult RunPikeOnLoop(pike::EventLoop& loop,
-                                    const std::vector<std::string>& args,
-                                    const std::vector<std::string>& env,
-                                    const std::string& cwd,
-                                    std::string_view stdin_text = {}) {
-  pike::ProcDriver driver{loop};
-  std::vector<std::string> argv;
-  argv.push_back(PIKE_E2E_PIKE_BIN);
-  argv.insert(argv.end(), args.begin(), args.end());
-
-  pike::ProcDriver::SpawnConfig cfg{};
-  cfg.working_directory = cwd;
-  cfg.stdin_pipe = !stdin_text.empty();
-  cfg.env_unset = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY",     "GEMINI_API_KEY",
-                   "GOOGLE_API_KEY",    "OPENROUTER_API_KEY", "PIKE_PROVIDER",
-                   "PIKE_MODEL",        "PIKE_OFFLINE",       "PIKE_MCP_CONFIG",
-                   "ALL_PROXY",         "HTTP_PROXY",         "HTTPS_PROXY",
-                   "all_proxy",         "http_proxy",         "https_proxy"};
-  for (const std::string& entry : env) {
-    if (const std::size_t eq = entry.find('='); eq != std::string::npos) {
-      cfg.env_set.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
-    }
-  }
-  cfg.deadline = pike::EventLoop::Now() + std::chrono::seconds{10};
-
-  pike::test::RunResult res{};
-  std::optional<pike::ProcDriver::Outcome> outcome;
-  const pike::OpId done_op = loop.CreateOp();
-  auto started = driver.Spawn(
-      std::move(argv), std::move(cfg), {},
-      [&](pike::OpId /*op*/, const pike::ProcDriver::Outcome& out) {
-        outcome = out;
-        loop.Complete(done_op);
-      });
-  REQUIRE(started.has_value());
-  if (!stdin_text.empty()) {
-    REQUIRE(driver.WriteStdin(*started, stdin_text).has_value());
-    REQUIRE(driver.CloseStdin(*started).has_value());
-  }
-  REQUIRE(
-      loop.RunUntil(done_op, pike::EventLoop::Now() + std::chrono::seconds{10})
-          .has_value());
-  REQUIRE(outcome.has_value());
-  res.exit_code = outcome->exit_code;
-  res.stdout_text = std::move(outcome->stdout_data);
-  res.stderr_text = std::move(outcome->stderr_data);
-  return res;
-}
+using pike::test::RunPikeOnLoop;
 
 }  // namespace
 
@@ -220,7 +146,7 @@ TEST_CASE(
   CHECK(added.stdout_text.find(secret) == std::string::npos);
   CHECK(last_auth.find("Bearer " + secret) != std::string::npos);
 
-  const std::string cfg_text = ReadText(cfg_dir + "/config.json");
+  const std::string cfg_text = ReadFileOrEmpty(cfg_dir + "/config.json");
   CHECK(cfg_text.find("local_gw") != std::string::npos);
   CHECK(cfg_text.find("local_gw/gw-alpha") != std::string::npos);
   CHECK(cfg_text.find(secret) == std::string::npos);
@@ -230,7 +156,7 @@ TEST_CASE(
   struct stat st{};
   REQUIRE(::stat(creds_path.c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0600);
-  CHECK(ReadText(creds_path).find(secret) != std::string::npos);
+  CHECK(ReadFileOrEmpty(creds_path).find(secret) != std::string::npos);
 
   // 5. `pike provider list` shows `local_gw` ready with `stored` auth, and
   //    `pike --list-models --offline` sees the newly probed models immediately!
@@ -323,7 +249,7 @@ TEST_CASE(
   CHECK(removed.exit_code == 0);
   CHECK(removed.stdout_text.find("Removed provider 'local_gw'") !=
         std::string::npos);
-  CHECK(ReadText(cfg_dir + "/config.json").find("local_gw") ==
+  CHECK(ReadFileOrEmpty(cfg_dir + "/config.json").find("local_gw") ==
         std::string::npos);
 }
 
@@ -379,8 +305,8 @@ TEST_CASE(
   CHECK(out.find("HTTP 200") != std::string::npos);
   CHECK(out.find("wiz_gw/wizard-model-2") != std::string::npos);
   CHECK(out.find("sk-wiz-secret") == std::string::npos);
-  CHECK(ReadText(dir.Path() + "/config/config.json").find("sk-wiz-secret") ==
-        std::string::npos);
+  CHECK(ReadFileOrEmpty(dir.Path() + "/config/config.json")
+            .find("sk-wiz-secret") == std::string::npos);
 
   // Declining non-loopback plaintext HTTP confirmation aborts cleanly.
   const std::string declined_http =
@@ -405,6 +331,7 @@ TEST_CASE(
                                     &out2, &err2);
   CHECK(rc2 == 1);
   CHECK(err2.find("aborted insecure HTTP") != std::string::npos);
-  CHECK(ReadText(dir.Path() + "/config/config.json").find("bad_remote") ==
-        std::string::npos);
+  CHECK(
+      ReadFileOrEmpty(dir.Path() + "/config/config.json").find("bad_remote") ==
+      std::string::npos);
 }

@@ -8,6 +8,8 @@
 // same canned responses, turning a captured session into a deterministic
 // regression scenario with no live server.
 
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
@@ -28,6 +30,11 @@
 #include <unistd.h>
 
 namespace {
+
+using pike::test::ReadFile;
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
 
 using namespace std::chrono_literals;
 
@@ -50,51 +57,6 @@ McpServerConfig Config(std::string mode, std::string name = "fake") {
   config.initialize_timeout = 5000ms;
   config.request_timeout = 5000ms;
   return config;
-}
-
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-mcp-recording-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-std::string ReadFile(const std::string& path) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  REQUIRE(file != nullptr);
-  std::string content;
-  char buffer[4096];
-  while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
-    content.append(buffer, n);
-  }
-  std::fclose(file);
-  return content;
-}
-
-void WriteFile(const std::string& path, std::string_view content) {
-  std::FILE* file = std::fopen(path.c_str(), "wb");
-  REQUIRE(file != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
-          content.size());
-  REQUIRE(std::fclose(file) == 0);
 }
 
 bool FileExists(const std::string& path) {

@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -20,51 +22,17 @@
 
 namespace {
 
+using pike::test::HelloFixturePath;
+
+using pike::test::ReadFileOrEmpty;
+
+using pike::test::TempDir;
+
 using pike::test::RunPike;
 using pike::test::RunResult;
 
-class TempDir {
- public:
-  explicit TempDir(const char* tmpl) {
-    std::vector<char> buf(tmpl, tmpl + std::strlen(tmpl) + 1);
-    if (::mkdtemp(buf.data()) != nullptr) {
-      path_ = buf.data();
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
-
-std::string ReadFile(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return {};
-  }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    content.append(buf, n);
-  }
-  std::fclose(f);
-  return content;
-}
-
 std::optional<glz::generic> ReadJsonFile(const std::string& path) {
-  const std::string text = ReadFile(path);
+  const std::string text = ReadFileOrEmpty(path);
   if (text.empty()) {
     return std::nullopt;
   }
@@ -92,12 +60,12 @@ TEST_CASE(
   TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_continue{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
-  REQUIRE(!capture_first.path().empty());
-  REQUIRE(!capture_session.path().empty());
-  REQUIRE(!capture_continue.path().empty());
+  REQUIRE(!capture_first.Path().empty());
+  REQUIRE(!capture_session.Path().empty());
+  REQUIRE(!capture_continue.Path().empty());
 
   const std::vector<std::string> env_first =
-      MockEnv(temp.path(), capture_first.path());
+      MockEnv(temp.path(), capture_first.Path());
   const RunResult first =
       RunPike({"-p", "-n", "my named session", "first prompt"}, env_first);
   CHECK(first.exit_code == 0);
@@ -121,12 +89,12 @@ TEST_CASE(
   const std::string prefix = session_id.substr(0, 8);
   const RunResult resumed =
       RunPike({"-p", "--session", prefix, "second prompt"},
-              MockEnv(temp.path(), capture_session.path()));
+              MockEnv(temp.path(), capture_session.Path()));
   CHECK(resumed.exit_code == 0);
   CHECK(resumed.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(resumed.stderr_text.empty());
 
-  const auto request = ReadJsonFile(capture_session.path() + "/request-0.json");
+  const auto request = ReadJsonFile(capture_session.Path() + "/request-0.json");
   REQUIRE(request.has_value());
   const auto& messages = (*request)["messages"].get_array();
   REQUIRE(messages.size() == 3);
@@ -139,12 +107,12 @@ TEST_CASE(
 
   // -c / --continue resumes the most recent session in the session dir.
   const RunResult cont = RunPike({"-p", "-c", "third prompt"},
-                                 MockEnv(temp.path(), capture_continue.path()));
+                                 MockEnv(temp.path(), capture_continue.Path()));
   CHECK(cont.exit_code == 0);
   CHECK(cont.stderr_text.empty());
 
   const auto cont_request =
-      ReadJsonFile(capture_continue.path() + "/request-0.json");
+      ReadJsonFile(capture_continue.Path() + "/request-0.json");
   REQUIRE(cont_request.has_value());
   const auto& cont_messages = (*cont_request)["messages"].get_array();
   REQUIRE(cont_messages.size() == 5);
@@ -155,7 +123,7 @@ TEST_CASE(
   // --session also accepts a direct `.jsonl` file path.
   const RunResult by_locator =
       RunPike({"-p", "--session", session_locator, "fourth prompt"},
-              MockEnv(temp.path(), capture_continue.path()));
+              MockEnv(temp.path(), capture_continue.Path()));
   CHECK(by_locator.exit_code == 0);
 
   auto snapshot = store->LoadSession(session_id);
@@ -171,7 +139,7 @@ TEST_CASE(
   const RunResult exported =
       RunPike({"session", "export", session_id, export_jsonl, "--session-dir",
                temp.path()},
-              MockEnv(temp.path(), capture_continue.path()));
+              MockEnv(temp.path(), capture_continue.Path()));
   CHECK(exported.exit_code == 0);
   std::error_code ec;
   CHECK(std::filesystem::is_regular_file(export_jsonl, ec));
@@ -180,9 +148,9 @@ TEST_CASE(
   TempDir capture_import{"/tmp/pike-session-capture-XXXXXX"};
   const RunResult imported_run =
       RunPike({"-p", "--session", export_jsonl, "fifth prompt"},
-              MockEnv(imported_db.path(), capture_import.path()));
+              MockEnv(imported_db.path(), capture_import.Path()));
   CHECK(imported_run.exit_code == 0);
-  const auto imp_req = ReadJsonFile(capture_import.path() + "/request-0.json");
+  const auto imp_req = ReadJsonFile(capture_import.Path() + "/request-0.json");
   REQUIRE(imp_req.has_value());
   CHECK((*imp_req)["messages"].get_array().size() == 9);
 
@@ -232,11 +200,11 @@ TEST_CASE(
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_fork{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
-  REQUIRE(!capture_first.path().empty());
-  REQUIRE(!capture_fork.path().empty());
+  REQUIRE(!capture_first.Path().empty());
+  REQUIRE(!capture_fork.Path().empty());
 
   const RunResult first = RunPike({"-p", "origin prompt"},
-                                  MockEnv(temp.path(), capture_first.path()));
+                                  MockEnv(temp.path(), capture_first.Path()));
   REQUIRE(first.exit_code == 0);
 
   auto store = pike::session::JsonlSessionStore::Open(temp.path());
@@ -249,12 +217,12 @@ TEST_CASE(
   const std::size_t origin_records_before = (*listed)[0].record_count;
 
   const RunResult forked = RunPike({"-p", "--fork", origin_id, "forked prompt"},
-                                   MockEnv(temp.path(), capture_fork.path()));
+                                   MockEnv(temp.path(), capture_fork.Path()));
   CHECK(forked.exit_code == 0);
   CHECK(forked.stderr_text.empty());
 
   const auto fork_request =
-      ReadJsonFile(capture_fork.path() + "/request-0.json");
+      ReadJsonFile(capture_fork.Path() + "/request-0.json");
   REQUIRE(fork_request.has_value());
   const auto& fork_messages = (*fork_request)["messages"].get_array();
   REQUIRE(fork_messages.size() == 3);
@@ -284,7 +252,7 @@ TEST_CASE(
   pike::test::TempSessionDir temp;
   TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
-  REQUIRE(!capture.path().empty());
+  REQUIRE(!capture.Path().empty());
 
   std::error_code ec;
   const RunResult ephemeral = RunPike(
@@ -303,10 +271,10 @@ TEST_CASE(
       RunPike({"-p", "--session-id", "my-custom.id_1", "--session-dir",
                temp.path(), "second"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-               "PIKE_MOCK_CAPTURE_DIR=" + capture.path()});
+               "PIKE_MOCK_CAPTURE_DIR=" + capture.Path()});
   CHECK(second.exit_code == 0);
 
-  const auto req = ReadJsonFile(capture.path() + "/request-0.json");
+  const auto req = ReadJsonFile(capture.Path() + "/request-0.json");
   REQUIRE(req.has_value());
   const auto& msgs = (*req)["messages"].get_array();
   REQUIRE(msgs.size() == 3);
@@ -397,10 +365,10 @@ TEST_CASE(
   pike::test::TempSessionDir temp;
   TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
   REQUIRE(!temp.path().empty());
-  REQUIRE(!capture.path().empty());
+  REQUIRE(!capture.Path().empty());
 
   const RunResult first =
-      RunPike({"-p", "first prompt"}, MockEnv(temp.path(), capture.path()));
+      RunPike({"-p", "first prompt"}, MockEnv(temp.path(), capture.Path()));
   REQUIRE(first.exit_code == 0);
 
   REQUIRE(::chmod(temp.path().c_str(), 0555) == 0);

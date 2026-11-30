@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PikeE2ERunner.hpp"
+
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -57,27 +59,7 @@ class PtyProcess {
       return std::nullopt;
     }
     if (pid == 0) {
-      if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
-        ::_exit(127);
-      }
-      std::vector<std::string> argv_storage;
-      argv_storage.push_back(PIKE_E2E_PIKE_BIN);
-      argv_storage.insert(argv_storage.end(), args.begin(), args.end());
-      std::vector<char*> argv;
-      argv.reserve(argv_storage.size() + 1);
-      for (std::string& value : argv_storage) {
-        argv.push_back(value.data());
-      }
-      argv.push_back(nullptr);
-
-      std::vector<char*> envp;
-      envp.reserve(child_env.size() + 1);
-      for (std::string& value : child_env) {
-        envp.push_back(value.data());
-      }
-      envp.push_back(nullptr);
-      ::execve(PIKE_E2E_PIKE_BIN, argv.data(), envp.data());
-      _exit(127);
+      ExecPike(args, child_env, cwd);
     }
 
     (void)::fcntl(master, F_SETFL, ::fcntl(master, F_GETFL, 0) | O_NONBLOCK);
@@ -304,5 +286,14 @@ class PtyProcess {
   int exit_code_{-1};
   bool reaped_{false};
 };
+
+inline PtyProcess OpenPtySession(const std::vector<std::string>& args,
+                                 const std::vector<std::string>& env,
+                                 const std::string& cwd = {}, int columns = 100,
+                                 int rows = 30) {
+  auto process = PtyProcess::Spawn(args, env, cwd, columns, rows);
+  REQUIRE(process.has_value());
+  return std::move(*process);
+}
 
 }  // namespace pike::test

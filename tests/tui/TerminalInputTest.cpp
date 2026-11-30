@@ -186,29 +186,32 @@ TEST_CASE("TerminalInput: malformed UTF-8 cannot stall the parser") {
 
 TEST_CASE("TerminalInput: arrows, Home, End and Delete") {
   TerminalInputParser parser;
-  CHECK(Keys(parser.Feed("\x1b[A")) == std::vector<Key>{Key::kUp});
-  CHECK(Keys(parser.Feed("\x1b[B")) == std::vector<Key>{Key::kDown});
-  CHECK(Keys(parser.Feed("\x1b[C")) == std::vector<Key>{Key::kRight});
-  CHECK(Keys(parser.Feed("\x1b[D")) == std::vector<Key>{Key::kLeft});
-  CHECK(Keys(parser.Feed("\x1b[H")) == std::vector<Key>{Key::kHome});
-  CHECK(Keys(parser.Feed("\x1b[F")) == std::vector<Key>{Key::kEnd});
-  CHECK(Keys(parser.Feed("\x1b[1~")) == std::vector<Key>{Key::kHome});
-  CHECK(Keys(parser.Feed("\x1b[4~")) == std::vector<Key>{Key::kEnd});
-  CHECK(Keys(parser.Feed("\x1b[3~")) == std::vector<Key>{Key::kDelete});
-  CHECK(Keys(parser.Feed("\x1bOH")) == std::vector<Key>{Key::kHome});
-  CHECK(Keys(parser.Feed("\x1bOF")) == std::vector<Key>{Key::kEnd});
+  const std::pair<std::string_view, Key> cases[] = {
+      {"\x1b[A", Key::kUp},      {"\x1b[B", Key::kDown},
+      {"\x1b[C", Key::kRight},   {"\x1b[D", Key::kLeft},
+      {"\x1b[H", Key::kHome},    {"\x1b[F", Key::kEnd},
+      {"\x1b[1~", Key::kHome},   {"\x1b[4~", Key::kEnd},
+      {"\x1b[3~", Key::kDelete}, {"\x1bOH", Key::kHome},
+      {"\x1bOF", Key::kEnd},
+  };
+  for (const auto& [bytes, key] : cases) {
+    CAPTURE(bytes);
+    CHECK(Keys(parser.Feed(bytes)) == std::vector<Key>{key});
+  }
 }
 
 TEST_CASE("TerminalInput: control keys") {
   TerminalInputParser parser;
-  CHECK(Keys(parser.Feed("\x03")) == std::vector<Key>{Key::kCtrlC});
-  CHECK(Keys(parser.Feed("\x04")) == std::vector<Key>{Key::kCtrlD});
-  CHECK(Keys(parser.Feed("\x0c")) == std::vector<Key>{Key::kCtrlL});
-  CHECK(Keys(parser.Feed("\x15")) == std::vector<Key>{Key::kCtrlU});
-  CHECK(Keys(parser.Feed("\x17")) == std::vector<Key>{Key::kCtrlW});
-  CHECK(Keys(parser.Feed("\x7f")) == std::vector<Key>{Key::kBackspace});
-  CHECK(Keys(parser.Feed("\x08")) == std::vector<Key>{Key::kBackspace});
-  CHECK(Keys(parser.Feed("\t")) == std::vector<Key>{Key::kTab});
+  const std::pair<std::string_view, Key> cases[] = {
+      {"\x03", Key::kCtrlC},     {"\x04", Key::kCtrlD},
+      {"\x0c", Key::kCtrlL},     {"\x15", Key::kCtrlU},
+      {"\x17", Key::kCtrlW},     {"\x7f", Key::kBackspace},
+      {"\x08", Key::kBackspace}, {"\t", Key::kTab},
+  };
+  for (const auto& [bytes, key] : cases) {
+    CAPTURE(bytes);
+    CHECK(Keys(parser.Feed(bytes)) == std::vector<Key>{key});
+  }
 }
 
 TEST_CASE("TerminalInput: an incomplete escape sequence waits for more bytes") {

@@ -1,3 +1,7 @@
+#include "ProviderTestHelpers.hpp"
+
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/ModelCatalog.hpp"
@@ -22,6 +26,11 @@
 
 namespace {
 
+using pike::test::PumpStream;
+using pike::test::StreamCollector;
+
+using pike::test::ScopedEnv;
+
 using pike::ai::DeclaredModelEntry;
 using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
@@ -34,32 +43,6 @@ using pike::ai::ProviderRouteConfig;
 using pike::ai::StreamEvent;
 using pike::ai::TextDelta;
 using pike::ai::ThinkingLevel;
-
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      prev_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ~ScopedEnv() {
-    if (prev_.has_value()) {
-      ::setenv(name_.c_str(), prev_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> prev_;
-};
 
 }  // namespace
 
@@ -165,18 +148,11 @@ TEST_CASE(
     req.thinking = ThinkingLevel::kMax;
     req.messages = {
         ModelMessage{.role = MessageRole::kUser, .content = "ping"}};
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        router.Stream(req,
-                      [&out_text](const StreamEvent& ev) {
-                        if (const auto* td = std::get_if<TextDelta>(&ev))
-                          out_text += td->text;
-                      }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    auto st =
+        PumpStream(loop, router.Stream(req, [&out_text](const StreamEvent& ev) {
+          if (const auto* td = std::get_if<TextDelta>(&ev))
+            out_text += td->text;
+        }));
     return st;
   };
 
@@ -649,19 +625,12 @@ TEST_CASE(
     InferenceRequest req;
     req.model = std::move(model);
     req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        router.Stream(req,
-                      [&out_text](const StreamEvent& ev) {
-                        if (const auto* td = std::get_if<TextDelta>(&ev)) {
-                          out_text += td->text;
-                        }
-                      }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    auto st =
+        PumpStream(loop, router.Stream(req, [&out_text](const StreamEvent& ev) {
+          if (const auto* td = std::get_if<TextDelta>(&ev)) {
+            out_text += td->text;
+          }
+        }));
     return st;
   };
 
@@ -1006,12 +975,7 @@ TEST_CASE(
     req.model = "gw/vision-xhigh";
     req.thinking = level;
     req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "go"}};
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, router.Stream(req, {}),
-                              [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    auto st = PumpStream(loop, router.Stream(req, {}));
     REQUIRE(st.has_value());
     CHECK(last_chat_req.find(wire_str) != std::string::npos);
   }
@@ -1188,22 +1152,10 @@ TEST_CASE(
   InferenceRequest req;
   req.model = "gw/gw-alpha";
   req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "ping"}};
-  std::string streamed;
-  pike::Status st = pike::Ok();
-  auto stream_op = pike::StartTask(
-      loop,
-      router.Stream(req,
-                    [&](const StreamEvent& ev) {
-                      if (const auto* td = std::get_if<TextDelta>(&ev)) {
-                        streamed += td->text;
-                      }
-                    }),
-      [&](pike::Status res) { st = std::move(res); });
-  REQUIRE(loop.RunUntil(stream_op.op,
-                        pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
+  StreamCollector stream;
+  auto st = PumpStream(loop, router.Stream(req, stream.Callback()));
   REQUIRE(st.has_value());
-  CHECK(streamed == "reply-v1");
+  CHECK(stream.text == "reply-v1");
 
   fs::remove_all(tmp_dir, ec);
 }

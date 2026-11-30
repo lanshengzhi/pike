@@ -3,6 +3,7 @@
 import pathlib
 import re
 import sys
+from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -61,14 +62,6 @@ ALLOWED_PUBLIC_SYSTEM_HEADERS = frozenset({
     'unistd.h',
 })
 
-TERMINAL_ESCAPE_RE = re.compile(
-    r'\\x1[bB]|\\033|\\u001[bB]|\\e[\[\]()78]|\x1b'
-)
-
-SESSION_NO_ESCAPE_PREFIXES = (
-    'src/session/',
-    'include/pike/session/',
-)
 
 _MD_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$', re.MULTILINE)
 _MD_INLINE_CODE_RE = re.compile(r'`[^`\n]+`')
@@ -143,7 +136,6 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
 
 VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
-VERSION_MACRO_RE = re.compile(r'\bPIKE_VERSION_STRING\b')
 
 
 def _preserve_newlines(match):
@@ -209,20 +201,6 @@ def check_header_hygiene(rel_path, source, *, _includes=None):
                 f'{rel_path}:{line_no}: third-party header <{inc}> is not allowed in public header '
                 f'(AGENTS.md: Header Hygiene; keep third-party headers in .cpp files or allowlist explicitly)'
             )
-    return errors
-
-
-def check_no_terminal_escapes(rel_path, source, *, _cleaned=None):
-    errors = []
-    if not any(rel_path.startswith(prefix) for prefix in SESSION_NO_ESCAPE_PREFIXES):
-        return errors
-    cleaned = strip_comments(source) if _cleaned is None else _cleaned
-    for m in TERMINAL_ESCAPE_RE.finditer(cleaned):
-        line_no = cleaned.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden terminal escape sequence "{m.group(0)}" in Headless Core '
-            f'(AGENTS.md: Strict Layering / ADR-0002: pike_session knows nothing about terminal escape codes)'
-        )
     return errors
 
 
@@ -317,73 +295,6 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
     return errors
 
 
-def check_version_macro_ssot(rel_path, source, *, _code_only=None):
-    """Ban direct PIKE_VERSION_STRING usage outside include/pike/support/Version.hpp."""
-    if rel_path == VERSION_SSOT_HEADER:
-        return []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    errors = []
-    for m in VERSION_MACRO_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: direct PIKE_VERSION_STRING usage outside {VERSION_SSOT_HEADER} '
-            f'(include "pike/support/Version.hpp" and use pike::kVersion)'
-        )
-    return errors
-
-
-FORBIDDEN_RUN_UNTIL_RE = re.compile(r'\bRunUntil\b')
-RUN_UNTIL_EXEMPT_PATHS = frozenset({
-    'src/support/EventLoop.cpp',
-    'include/pike/support/EventLoop.hpp',
-})
-RUN_UNTIL_BANNED_PREFIXES = (
-    'src/support/',
-    'src/config/',
-    'src/ai/',
-    'src/session/',
-    'src/tools/',
-    'include/pike/support/',
-    'include/pike/config/',
-    'include/pike/ai/',
-    'include/pike/session/',
-    'include/pike/tools/',
-)
-
-
-def check_no_run_until(rel_path, source, *, _code_only=None):
-    errors = []
-    if rel_path in RUN_UNTIL_EXEMPT_PATHS:
-        return errors
-    if not any(rel_path.startswith(prefix) for prefix in RUN_UNTIL_BANNED_PREFIXES):
-        return errors
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_RUN_UNTIL_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden EventLoop::RunUntil call in core layer '
-            f'(ADR-0001: co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)'
-        )
-    return errors
-
-
-FORBIDDEN_BLOCKING_PROCESS_RE = re.compile(
-    r'\b(?:fork|vfork|waitpid|waitid|popen|system)\s*\('
-)
-# Only ProcDriver (reactor-owned child spawning) and TuiApp (Ctrl+G interactive
-# external editor while RawTerminal is suspended) may invoke fork/waitpid.
-BLOCKING_PROCESS_EXEMPT_PATHS = frozenset({
-    'src/support/ProcDriver.cpp',
-    'src/tui/TuiApp.cpp',
-})
-
-FORBIDDEN_BLOCKING_WAIT_RE = re.compile(
-    r'(?<![.\w>])(?:sleep|usleep|nanosleep|select|pselect|poll|ppoll|epoll_wait|epoll_pwait)\s*\('
-)
-BLOCKING_WAIT_EXEMPT_PATHS = frozenset({
-    'src/support/EventLoop.cpp',
-})
-
 FORBIDDEN_THROWING_STDLIB_RE = re.compile(
     r'\bstd\s*::\s*(?:stoi|stol|stoll|stoul|stoull|stof|stod|stold|regex|wregex|smatch|cmatch)\b'
 )
@@ -427,61 +338,12 @@ FS_MIN_NONTHROWING_ARGS = {
 _BARE_NOLINT_RE = re.compile(r'\bNOLINT(?:NEXTLINE|BEGIN)?\b(?!\s*\([^)\n]+\))')
 
 FORBIDDEN_C_ASSERT_HEADERS = frozenset({'cassert', 'assert.h'})
-FORBIDDEN_C_ASSERT_RE = re.compile(r'(?<![.\w>])assert\s*\(')
 
-# C++ Core Guidelines CP.51: capturing lambda coroutines store only a pointer to
-# the lambda closure object, causing stack-use-after-scope if a temporary lambda
-# suspends. Pass state as explicit coroutine parameters on a `[]` lambda or
-# dedicated coroutine function instead.
-FORBIDDEN_CAPTURING_CORO_LAMBDA_RE = re.compile(
-    r'\[\s*[^\s\]]+[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s+)?(?:noexcept\s+)?->\s*(?:pike\s*::\s*)?Task\b'
-)
 
-FORBIDDEN_RAW_NEW_RE = re.compile(r'\bnew\b')
-FORBIDDEN_RAW_DELETE_RE = re.compile(r'\bdelete\b')
-FORBIDDEN_C_ALLOC_RE = re.compile(
-    r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:malloc|calloc|realloc|free)(?:\s*\))?\s*\('
-)
-FORBIDDEN_RAW_CLOSE_RE = re.compile(
-    r'(?<![.\w>])(?:\(\s*)?(?:::\s*)?close(?:\s*\))?\s*\('
-)
-FORBIDDEN_RAW_FOPEN_RE = re.compile(
-    r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:fopen|fclose)(?:\s*\))?\s*\('
-)
-FORBIDDEN_IGNORED_CHMOD_RE = re.compile(
-    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('
-)
-FORBIDDEN_IGNORED_REGISTER_FD_RE = re.compile(
-    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:[A-Za-z_]\w*(?:\.|->))?RegisterFd\s*\('
-)
-FORBIDDEN_IGNORED_FCNTL_SETFL_RE = re.compile(
-    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?fcntl\s*\([^;\n]*\bF_SETFL\b'
-)
-REACTOR_IO_PREFIXES = (
-    'src/cli/',
-    'src/frontend/',
-    'src/support/',
-    'src/tui/',
-)
-FORBIDDEN_UNREDACTED_PARSE_ERROR_PREFIXES = (
-    'src/cli/',
-    'src/frontend/',
-)
-FORBIDDEN_GLZ_FORMAT_ERROR_RE = re.compile(r'\bglz\s*::\s*format_error\s*\(')
 ORPHAN_PUBLIC_HEADER_ALLOWLIST = frozenset({
     'include/pike/support/Overloaded.hpp',
 })
-FORBIDDEN_SHARED_BOOL_ALIVE_RE = re.compile(
-    r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'
-)
 
-RAW_FD_EXEMPT_PATHS = frozenset({
-    'include/pike/support/UniqueFd.hpp',
-    'src/support/ProcDriver.cpp',
-})
-RAW_FILE_EXEMPT_PATHS = frozenset({
-    'include/pike/support/UniqueFd.hpp',
-})
 
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
@@ -534,36 +396,6 @@ def _count_call_args(source, open_delim_index):
             has_token = True
         i += 1
     return None
-
-
-def check_no_blocking_process_calls(rel_path, source, *, _code_only=None):
-    errors = []
-    if rel_path in BLOCKING_PROCESS_EXEMPT_PATHS:
-        return errors
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_BLOCKING_PROCESS_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        sym = m.group(0).rstrip('(').strip()
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden blocking process call "{sym}()" outside ProcDriver '
-            f'(ADR-0001: spawn subprocesses via ProcDriver on EventLoop)'
-        )
-    return errors
-
-
-def check_no_blocking_wait_calls(rel_path, source, *, _code_only=None):
-    errors = []
-    if rel_path in BLOCKING_WAIT_EXEMPT_PATHS:
-        return errors
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_BLOCKING_WAIT_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        sym = m.group(0).rstrip('(').strip()
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden blocking wait call "{sym}()" outside EventLoop '
-            f'(ADR-0001: suspend via EventLoop timers/fd watches and co_await)'
-        )
-    return errors
 
 
 def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=None):
@@ -621,136 +453,14 @@ def check_no_bare_nolint(rel_path, source):
     return errors
 
 
-def check_no_c_assert(rel_path, source, *, _includes=None, _code_only=None):
-    """Ban <cassert>/<assert.h> and bare assert() calls in src/ and include/."""
+def check_assert_headers(rel_path, includes):
     errors = []
-    includes = iter_includes(source) if _includes is None else _includes
     for line_no, inc in includes:
         if inc in FORBIDDEN_C_ASSERT_HEADERS:
             errors.append(
                 f'{rel_path}:{line_no}: forbidden C assert header <{inc}> '
                 f'(High-SNR Diagnostics / -fno-exceptions: return pike::Fail / pike::Status instead of assert)'
             )
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_C_ASSERT_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden bare assert() call '
-            f'(High-SNR Diagnostics / -fno-exceptions: assert() vanishes under -DNDEBUG or aborts '
-            f'without structured ErrorCode/frames; return pike::Fail instead)'
-        )
-    return errors
-
-
-def check_no_capturing_coroutine_lambdas(rel_path, source, *, _code_only=None):
-    """Ban capturing lambda coroutines (C++ Core Guidelines CP.51)."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_CAPTURING_CORO_LAMBDA_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden capturing lambda coroutine (C++ Core Guidelines CP.51: '
-            f'capturing lambda closures dangle across suspension; use a captureless [] lambda with '
-            f'explicit parameters or pass Task directly to StartTask)'
-        )
-    return errors
-
-
-def check_no_raw_heap_management(rel_path, source, *, _code_only=None):
-    """Ban raw new/delete and C heap allocators (malloc/calloc/realloc/free) in src/ and include/."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_RAW_NEW_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden raw "new" expression '
-            f'(use std::make_unique / std::make_shared / value semantics instead)'
-        )
-    for m in FORBIDDEN_RAW_DELETE_RE.finditer(code_only):
-        if code_only[:m.start()].rstrip().endswith('='):
-            continue
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden raw "delete" expression '
-            f'(use RAII smart pointers instead of manual delete)'
-        )
-    for m in FORBIDDEN_C_ALLOC_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        sym = m.group(0).rstrip('(').strip()
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden C heap allocator "{sym}()" '
-            f'(use std::vector / std::string / std::unique_ptr instead)'
-        )
-    return errors
-
-
-def check_no_raw_fd_or_file_handles(rel_path, source, *, _code_only=None):
-    """Ban direct ::close() and fopen()/fclose() outside RAII wrapper primitives."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    if rel_path not in RAW_FD_EXEMPT_PATHS:
-        for m in FORBIDDEN_RAW_CLOSE_RE.finditer(code_only):
-            line_no = code_only.count('\n', 0, m.start()) + 1
-            errors.append(
-                f'{rel_path}:{line_no}: forbidden raw close() call outside UniqueFd / ProcDriver '
-                f'(manage POSIX file descriptors with pike::UniqueFd)'
-            )
-    if rel_path not in RAW_FILE_EXEMPT_PATHS:
-        for m in FORBIDDEN_RAW_FOPEN_RE.finditer(code_only):
-            line_no = code_only.count('\n', 0, m.start()) + 1
-            sym = m.group(0).rstrip('(').strip()
-            errors.append(
-                f'{rel_path}:{line_no}: forbidden raw "{sym}()" call outside UniqueFd.hpp '
-                f'(manage FILE* streams with pike::OpenFile / pike::UniqueFile / pike::CloseFile)'
-            )
-    return errors
-
-
-def check_no_ignored_permission_syscalls(rel_path, source, *, _code_only=None):
-    """Ban silently discarding chmod()/fchmod() errors (ADR-0005 Decision 5)."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_IGNORED_CHMOD_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: ignored chmod()/fchmod() return value '
-            f'(ADR-0005: check the return code and fail closed with errno)'
-        )
-    return errors
-
-
-def check_no_ignored_io_setup(rel_path, source, *, _code_only=None):
-    """Ban silently discarding RegisterFd() or reactor fcntl(..., F_SETFL, ...) errors (ADR-0001 / ADR-0005)."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_IGNORED_REGISTER_FD_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: ignored RegisterFd() return value '
-            f'(ADR-0001 / ADR-0005: check the Status and fail closed so queued I/O is never stranded)'
-        )
-    if rel_path.startswith(REACTOR_IO_PREFIXES):
-        for m in FORBIDDEN_IGNORED_FCNTL_SETFL_RE.finditer(code_only):
-            line_no = code_only.count('\n', 0, m.start()) + 1
-            errors.append(
-                f'{rel_path}:{line_no}: ignored fcntl(..., F_SETFL, ...) return value '
-                f'(ADR-0001 / ADR-0005: verify O_NONBLOCK setup or fail closed with errno)'
-            )
-    return errors
-
-
-def check_no_unredacted_parse_errors(rel_path, source, *, _code_only=None):
-    """Ban echoing raw input payloads via glz::format_error() in CLI/frontend wire boundaries (ADR-0005)."""
-    errors = []
-    if not rel_path.startswith(FORBIDDEN_UNREDACTED_PARSE_ERROR_PREFIXES):
-        return errors
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_GLZ_FORMAT_ERROR_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden glz::format_error() in external wire/CLI boundary '
-            f'(ADR-0005: emit a redacted diagnostic without echoing raw input bytes)'
-        )
     return errors
 
 
@@ -776,19 +486,6 @@ def check_no_orphan_public_headers(source_entries):
                 f'{hdr}: orphan public header with no production include under include/ or src/ '
                 f'(remove dead code or wire it into a production module)'
             )
-    return errors
-
-
-def check_no_shared_bool_liveness_guard(rel_path, source, *, _code_only=None):
-    """Ban hand-rolled shared_ptr<bool> owner-liveness tokens in favor of LifetimeOwner/WeakHandle."""
-    errors = []
-    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_SHARED_BOOL_ALIVE_RE.finditer(code_only):
-        line_no = code_only.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden shared_ptr<bool> liveness token "{m.group(0)}" '
-            f'(use pike::LifetimeOwner<T> and pike::WeakHandle<T> from pike/support/LifetimeGuard.hpp)'
-        )
     return errors
 
 
@@ -824,22 +521,20 @@ def check_source_file(rel_path, source):
     errors = []
     errors.extend(check_header_hygiene(rel_path, source, _includes=includes))
     errors.extend(check_single_threaded(rel_path, source, _includes=includes, _code_only=code_only))
-    errors.extend(check_no_blocking_process_calls(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_blocking_wait_calls(rel_path, source, _code_only=code_only))
+    views = {'code': code_only, 'comments_removed': cleaned}
+    errors.extend(check_regex_rules(rel_path, source, 'blocking_process', 'blocking_wait', views=views))
     errors.extend(check_no_throwing_stdlib(rel_path, source, _includes=includes, _code_only=code_only))
-    errors.extend(check_no_c_assert(rel_path, source, _includes=includes, _code_only=code_only))
-    errors.extend(check_no_capturing_coroutine_lambdas(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_raw_heap_management(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_raw_fd_or_file_handles(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_ignored_permission_syscalls(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_ignored_io_setup(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_unredacted_parse_errors(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_shared_bool_liveness_guard(rel_path, source, _code_only=code_only))
+    errors.extend(check_assert_headers(rel_path, includes))
+    errors.extend(check_regex_rules(
+        rel_path, source, 'c_assert', 'capturing_coroutine_lambdas', 'raw_heap_management',
+        'raw_fd_or_file_handles', 'ignored_permission_syscalls', 'ignored_io_setup',
+        'unredacted_parse_errors', 'shared_bool_liveness_guard', views=views,
+    ))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
-    errors.extend(check_version_macro_ssot(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_run_until(rel_path, source, _code_only=code_only))
-    errors.extend(check_no_terminal_escapes(rel_path, source, _cleaned=cleaned))
+    errors.extend(check_regex_rules(
+        rel_path, source, 'version_macro_ssot', 'run_until', 'terminal_escapes', views=views,
+    ))
     return errors
 
 
@@ -880,27 +575,6 @@ def check_markdown_links(rel_path, markdown_text, repo_root=ROOT):
 _ADR_FILE_RE = re.compile(r'^(\d{4})-[a-z0-9-]+\.md$')
 _ADR_STATUS_RE = re.compile(r'^[ \t]*-?[ \t]*Status:[ \t]*(\S+)', re.MULTILINE)
 _ADR_REF_RE = re.compile(r'\bADR-(\d{4})\b')
-
-FORBIDDEN_LEGACY_DEBT_RE = re.compile(
-    r'\b(?:'
-    r'ftxui'
-    r'|magpie\w*'
-    r'|codemode'
-    r'|quickjs'
-    r'|PiStopReason'
-    r'|pi-tui'
-    r'|pi\s+v\d+\.\d+'
-    r'|pi\s+parity'
-    r"|pi's"
-    r'|like\s+pi'
-    r'|aligned\s+with\s+pi'
-    r'|matching\s+pi'
-    r'|JSONL\s+v3'
-    r'|Slice\s+\d+'
-    r'|JournalWriter'
-    r')\b',
-    re.IGNORECASE,
-)
 
 
 def collect_accepted_adrs(repo_root=ROOT):
@@ -960,15 +634,207 @@ def check_adr_references(rel_path, text, valid_adr_ids):
     return errors
 
 
-def check_no_legacy_debt_tokens(rel_path, text):
-    """Ban historical debt / compatibility-era tokens across code, tests, and docs."""
+@dataclass(frozen=True)
+class RegexRule:
+    pattern: re.Pattern
+    diagnostic: str
+    prefixes: tuple = ('',)
+    exempt: tuple | frozenset = ()
+    view: str = 'code'
+    call: bool = False
+    skip_deleted_member: bool = False
+
+
+REGEX_RULES = {
+    # ProcDriver owns child spawning. TuiApp owns the suspended external editor.
+    'blocking_process': (
+        RegexRule(
+            re.compile(r'\b(?:fork|vfork|waitpid|waitid|popen|system)\s*\('),
+            'forbidden blocking process call "{match}()" outside ProcDriver '
+            '(ADR-0001: spawn subprocesses via ProcDriver on EventLoop)',
+            exempt=('src/support/ProcDriver.cpp', 'src/tui/TuiApp.cpp',),
+            call=True,
+        ),
+    ),
+    'blocking_wait': (
+        RegexRule(
+            re.compile(
+                r'(?<![.\w>])(?:sleep|usleep|nanosleep|select|pselect|poll|ppoll|epoll_wait|epoll_pwait)\s*\('
+            ),
+            'forbidden blocking wait call "{match}()" outside EventLoop '
+            '(ADR-0001: suspend via EventLoop timers/fd watches and co_await)',
+            exempt=('src/support/EventLoop.cpp',),
+            call=True,
+        ),
+    ),
+    'c_assert': (
+        RegexRule(
+            re.compile(r'(?<![.\w>])assert\s*\('),
+            'forbidden bare assert() call '
+            '(High-SNR Diagnostics / -fno-exceptions: assert() vanishes under -DNDEBUG or aborts '
+            'without structured ErrorCode/frames; return pike::Fail instead)',
+        ),
+    ),
+    # Coroutine closures can dangle after suspension (CP.51).
+    'capturing_coroutine_lambdas': (
+        RegexRule(
+            re.compile(
+                r'\[\s*[^\s\]]+[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s+)?(?:noexcept\s+)?->\s*(?:pike\s*::\s*)?Task\b'
+            ),
+            'forbidden capturing lambda coroutine (C++ Core Guidelines CP.51: '
+            'capturing lambda closures dangle across suspension; use a captureless [] lambda with '
+            'explicit parameters or pass Task directly to StartTask)',
+        ),
+    ),
+    'raw_heap_management': (
+        RegexRule(
+            re.compile(r'\bnew\b'),
+            'forbidden raw "new" expression '
+            '(use std::make_unique / std::make_shared / value semantics instead)',
+        ),
+        RegexRule(
+            re.compile(r'\bdelete\b'),
+            'forbidden raw "delete" expression '
+            '(use RAII smart pointers instead of manual delete)',
+            skip_deleted_member=True,
+        ),
+        RegexRule(
+            re.compile(
+                r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:malloc|calloc|realloc|free)(?:\s*\))?\s*\('
+            ),
+            'forbidden C heap allocator "{match}()" '
+            '(use std::vector / std::string / std::unique_ptr instead)',
+            call=True,
+        ),
+    ),
+    'raw_fd_or_file_handles': (
+        RegexRule(
+            re.compile(r'(?<![.\w>])(?:\(\s*)?(?:::\s*)?close(?:\s*\))?\s*\('),
+            'forbidden raw close() call outside UniqueFd / ProcDriver '
+            '(manage POSIX file descriptors with pike::UniqueFd)',
+            exempt=('include/pike/support/UniqueFd.hpp', 'src/support/ProcDriver.cpp',),
+        ),
+        RegexRule(
+            re.compile(r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:fopen|fclose)(?:\s*\))?\s*\('),
+            'forbidden raw "{match}()" call outside UniqueFd.hpp '
+            '(manage FILE* streams with pike::OpenFile / pike::UniqueFile / pike::CloseFile)',
+            exempt=('include/pike/support/UniqueFd.hpp',),
+            call=True,
+        ),
+    ),
+    'ignored_permission_syscalls': (
+        RegexRule(
+            re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('),
+            'ignored chmod()/fchmod() return value '
+            '(ADR-0005: check the return code and fail closed with errno)',
+        ),
+    ),
+    'ignored_io_setup': (
+        RegexRule(
+            re.compile(
+                r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:[A-Za-z_]\w*(?:\.|->))?RegisterFd\s*\('
+            ),
+            'ignored RegisterFd() return value '
+            '(ADR-0001 / ADR-0005: check the Status and fail closed so queued I/O is never stranded)',
+        ),
+        RegexRule(
+            re.compile(
+                r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?fcntl\s*\([^;\n]*\bF_SETFL\b'
+            ),
+            'ignored fcntl(..., F_SETFL, ...) return value '
+            '(ADR-0001 / ADR-0005: verify O_NONBLOCK setup or fail closed with errno)',
+            prefixes=('src/cli/', 'src/frontend/', 'src/support/', 'src/tui/',),
+        ),
+    ),
+    'unredacted_parse_errors': (
+        RegexRule(
+            re.compile(r'\bglz\s*::\s*format_error\s*\('),
+            'forbidden glz::format_error() in external wire/CLI boundary '
+            '(ADR-0005: emit a redacted diagnostic without echoing raw input bytes)',
+            prefixes=('src/cli/', 'src/frontend/',),
+        ),
+    ),
+    'shared_bool_liveness_guard': (
+        RegexRule(
+            re.compile(r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'),
+            'forbidden shared_ptr<bool> liveness token "{match}" '
+            '(use pike::LifetimeOwner<T> and pike::WeakHandle<T> from pike/support/LifetimeGuard.hpp)',
+        ),
+    ),
+    'version_macro_ssot': (
+        RegexRule(
+            re.compile(r'\bPIKE_VERSION_STRING\b'),
+            f'direct PIKE_VERSION_STRING usage outside {VERSION_SSOT_HEADER} '
+            '(include "pike/support/Version.hpp" and use pike::kVersion)',
+            exempt=(VERSION_SSOT_HEADER,),
+        ),
+    ),
+    'run_until': (
+        RegexRule(
+            re.compile(r'\bRunUntil\b'),
+            'forbidden EventLoop::RunUntil call in core layer '
+            '(ADR-0001: co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)',
+            prefixes=tuple(f'{root}/{layer}/' for root in ('src', 'include/pike')
+                           for layer in ('support', 'config', 'ai', 'session', 'tools')),
+            exempt=('src/support/EventLoop.cpp', 'include/pike/support/EventLoop.hpp',),
+        ),
+    ),
+    'terminal_escapes': (
+        RegexRule(
+            re.compile(r'\\x1[bB]|\\033|\\u001[bB]|\\e[\[\]()78]|\x1b'),
+            'forbidden terminal escape sequence "{match}" in Headless Core '
+            '(AGENTS.md: Strict Layering / ADR-0002: pike_session knows nothing about terminal escape codes)',
+            prefixes=('src/session/', 'include/pike/session/',),
+            view='comments_removed',
+        ),
+    ),
+    'legacy_debt_tokens': (
+        RegexRule(
+            re.compile(
+                r'\b(?:'
+                r'ftxui'
+                r'|magpie\w*'
+                r'|codemode'
+                r'|quickjs'
+                r'|PiStopReason'
+                r'|pi-tui'
+                r'|pi\s+v\d+\.\d+'
+                r'|pi\s+parity'
+                r"|pi's"
+                r'|like\s+pi'
+                r'|aligned\s+with\s+pi'
+                r'|matching\s+pi'
+                r'|JSONL\s+v3'
+                r'|Slice\s+\d+'
+                r'|JournalWriter'
+                r')\b',
+                re.IGNORECASE,
+            ),
+            'forbidden historical debt token "{match}" '
+            '(AGENTS.md: SSOT & snake_case Contracts / ADR-0005: keep codebase free of legacy compatibility traces)',
+            view='raw',
+        ),
+    ),
+}
+
+
+def check_regex_rules(rel_path, source, *groups, views=None):
+    scans = {'raw': source, **(views or {})}
+    cleaners = {'code': strip_comments_and_literals, 'comments_removed': strip_comments}
     errors = []
-    for m in FORBIDDEN_LEGACY_DEBT_RE.finditer(text):
-        line_no = text.count('\n', 0, m.start()) + 1
-        errors.append(
-            f'{rel_path}:{line_no}: forbidden historical debt token "{m.group(0)}" '
-            f'(AGENTS.md: SSOT & snake_case Contracts / ADR-0005: keep codebase free of legacy compatibility traces)'
-        )
+    for group in groups:
+        for rule in REGEX_RULES[group]:
+            if not rel_path.startswith(rule.prefixes) or rel_path in rule.exempt:
+                continue
+            if rule.view not in scans:
+                scans[rule.view] = cleaners[rule.view](source)
+            text = scans[rule.view]
+            for match in rule.pattern.finditer(text):
+                if rule.skip_deleted_member and text[:match.start()].rstrip().endswith('='):
+                    continue
+                token = match.group().rstrip('(').strip() if rule.call else match.group()
+                line = text.count('\n', 0, match.start()) + 1
+                errors.append(f'{rel_path}:{line}: {rule.diagnostic.format(match=token)}')
     return errors
 
 
@@ -1049,7 +915,7 @@ def main():
         source_entries.append((rel_path, content))
         errors.extend(check_source_file(rel_path, content))
         errors.extend(check_adr_references(rel_path, content, valid_adr_ids))
-        errors.extend(check_no_legacy_debt_tokens(rel_path, content))
+        errors.extend(check_regex_rules(rel_path, content, 'legacy_debt_tokens'))
     errors.extend(check_no_orphan_public_headers(source_entries))
 
     markdown_paths = [
@@ -1065,7 +931,7 @@ def main():
             continue
         errors.extend(check_markdown_links(rel_md, md_text, ROOT))
         errors.extend(check_adr_references(rel_md, md_text, valid_adr_ids))
-        errors.extend(check_no_legacy_debt_tokens(rel_md, md_text))
+        errors.extend(check_regex_rules(rel_md, md_text, 'legacy_debt_tokens'))
 
     test_paths = sorted(
         p for p in (ROOT / 'tests').rglob('*')
@@ -1078,10 +944,11 @@ def main():
             test_text = test_path.read_text(encoding='utf-8')
             if test_path.suffix == '.cpp':
                 test_sources.append((rel_test, test_text))
-            errors.extend(check_no_capturing_coroutine_lambdas(rel_test, test_text))
-            errors.extend(check_version_macro_ssot(rel_test, test_text))
+            errors.extend(check_regex_rules(
+                rel_test, test_text, 'capturing_coroutine_lambdas', 'version_macro_ssot',
+            ))
             errors.extend(check_adr_references(rel_test, test_text, valid_adr_ids))
-            errors.extend(check_no_legacy_debt_tokens(rel_test, test_text))
+            errors.extend(check_regex_rules(rel_test, test_text, 'legacy_debt_tokens'))
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_test}: {exc}')
     errors.extend(check_duplicate_test_cases(test_sources))
@@ -1101,7 +968,7 @@ def main():
             errors.append(f'{rel_extra}: {exc}')
             continue
         errors.extend(check_adr_references(rel_extra, extra_text, valid_adr_ids))
-        errors.extend(check_no_legacy_debt_tokens(rel_extra, extra_text))
+        errors.extend(check_regex_rules(rel_extra, extra_text, 'legacy_debt_tokens'))
         if rel_extra == 'cmake/ArchitectureBoundary.cmake':
             errors.extend(check_cmake_layer_dag_sync(rel_extra, extra_text))
 

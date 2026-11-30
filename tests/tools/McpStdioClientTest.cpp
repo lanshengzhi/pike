@@ -10,7 +10,7 @@
 #include "McpStdioClient.hpp"
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "../session/SessionTestHelpers.hpp"
+#include "../session/SessionTestFixture.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <chrono>

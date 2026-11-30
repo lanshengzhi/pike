@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include "pike/support/PathUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -11,31 +13,9 @@
 
 namespace {
 
+using pike::test::ScopedEnv;
+
 namespace fs = std::filesystem;
-
-class ScopedHomeEnv {
- public:
-  explicit ScopedHomeEnv(std::string value) {
-    if (const char* cur = std::getenv("HOME"); cur != nullptr) {
-      saved_ = std::string{cur};
-    }
-    REQUIRE(::setenv("HOME", value.c_str(), 1) == 0);
-  }
-
-  ~ScopedHomeEnv() {
-    if (saved_.has_value()) {
-      (void)::setenv("HOME", saved_->c_str(), 1);
-    } else {
-      (void)::unsetenv("HOME");
-    }
-  }
-
-  ScopedHomeEnv(const ScopedHomeEnv&) = delete;
-  ScopedHomeEnv& operator=(const ScopedHomeEnv&) = delete;
-
- private:
-  std::optional<std::string> saved_{};
-};
 
 }  // namespace
 
@@ -74,7 +54,7 @@ TEST_SUITE("PathUtils") {
 
     const std::string fake_home =
         (base / "fake_home").lexically_normal().generic_string();
-    ScopedHomeEnv home_env{fake_home};
+    ScopedEnv home_env{"HOME", fake_home};
 
     auto home_only = pike::ResolvePathToCwd("~", base_str);
     REQUIRE(home_only.has_value());

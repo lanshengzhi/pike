@@ -1,3 +1,6 @@
+#include "MockSse.hpp"
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "Completion.hpp"
@@ -25,6 +28,22 @@
 
 namespace {
 
+using pike::test::OpenAiChunk;
+using pike::test::OpenAiToolTurn;
+using pike::test::OpenAiTurn;
+
+using pike::test::FakeTerminalHost;
+using pike::test::HelloFixturePath;
+using pike::test::MockProviderEnvironment;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
+
+using pike::test::TryWriteFile;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
 using pike::tui::DifferentialRenderer;
 using pike::tui::InputEvent;
@@ -35,118 +54,6 @@ using pike::tui::TuiOptions;
 using pike::tui::detail::OverlayKind;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
-
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-tui-ctrl-XXXXXX";
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  std::fclose(f);
-  return n == content.size();
-}
-
-class FakeTerminalHost final : public TerminalHost {
- public:
-  std::vector<std::string> clipboard_writes{};
-  std::string external_editor_cmd{};
-  std::string external_editor_initial{};
-  pike::Result<std::string> external_editor_result{
-      std::string{"edited prompt"}};
-  std::vector<bool> keep_awake_calls{};
-  bool keep_awake_active{false};
-  int notify_turn_complete_count{0};
-  int suspend_process_count{0};
-  std::optional<int> exit_code{};
-
-  pike::Status CopyToClipboard(std::string_view text,
-                               const TerminalCapabilities& /*caps*/) override {
-    clipboard_writes.emplace_back(text);
-    return pike::Ok();
-  }
-
-  pike::Result<std::string> EditExternally(
-      std::string_view editor_cmd, std::string_view initial_text) override {
-    external_editor_cmd = std::string{editor_cmd};
-    external_editor_initial = std::string{initial_text};
-    return external_editor_result;
-  }
-
-  void SetKeepAwake(bool active) override {
-    keep_awake_active = active;
-    keep_awake_calls.push_back(active);
-  }
-
-  void NotifyTurnComplete() override { ++notify_turn_complete_count; }
-
-  void SuspendProcess() override { ++suspend_process_count; }
-
-  void RequestExit(int code) override { exit_code = code; }
-};
-
-void TypeText(TuiController& ctrl, std::string_view text) {
-  for (const char c : text) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
 
 constexpr const char* kTwoModelCatalogJson = R"([
   {"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic","context_window":200000,"max_output_tokens":16384,"reasoning_levels":["low","medium","high"],"input_modalities":["text","image"]},
@@ -159,13 +66,10 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
   TempDir dir;
   REQUIRE(!dir.Path().empty());
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(),
+      dir.Path() + "/agent",
+      {.models = std::string{kTwoModelCatalogJson}}};
   ScopedEnv env_editor{"EDITOR", std::string{"fake-vim"}};
 
   TuiOptions opts;
@@ -174,21 +78,13 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
   std::vector<std::string> rendered_chunks;
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [&rendered_chunks](std::string_view chunk) {
-                                  rendered_chunks.emplace_back(chunk);
-                                });
-  renderer.SetSize(100, 24);
-
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts, 100, 24,
+                              [&rendered_chunks](std::string_view chunk) {
+                                rendered_chunks.emplace_back(chunk);
+                              }};
+  auto& host = test_session.host;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
   CHECK(!rendered_chunks.empty());
 
@@ -322,50 +218,25 @@ TEST_CASE(
   // while the EventLoop is idle between ticks; Turn 1 completes cleanly.
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
-  const std::string turn0 =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-      "\"function\":{\"name\":\"bash\","
-      "\"arguments\":\"{\\\"command\\\":\\\"sleep 0.5\\\"}\"}}]},"
-      "\"finish_reason\":null}]}\n\n"
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"tool_calls\"}]}\n\n"
-      "data: [DONE]\n\n";
+  const std::string turn0 = OpenAiToolTurn(
+      "c0", "call_1", "bash", R"args({"command":"sleep 0.5"})args");
   const std::string turn1 =
-      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
-      "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
-  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+      OpenAiTurn("c1", R"sse({"role":"assistant","content":"done"})sse");
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn1));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(),
+      dir.Path() + "/agent",
+      {.sse = std::nullopt, .sse_directory = sse_dir}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   const std::string initial_session_id = ctrl.State().session_id;
@@ -409,51 +280,28 @@ TEST_CASE(
   std::filesystem::create_directories(sse_dir);
   // Turn 0 completes immediately.
   const std::string turn0 =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
-      "data: [DONE]\n\n";
+      OpenAiTurn("c0", R"sse({"role":"assistant","content":"hello"})sse");
   // Turn 1 invokes a slow bash tool so we can observe active keep-awake and
   // test abort via Esc.
-  const std::string turn1 =
-      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-      "\"function\":{\"name\":\"bash\","
-      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-      "\"finish_reason\":null}]}\n\n"
-      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"tool_calls\"}]}\n\n"
-      "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
-  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+  const std::string turn1 = OpenAiToolTurn("c1", "call_1", "bash",
+                                           R"args({"command":"sleep 1"})args");
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn1));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(),
+      dir.Path() + "/agent",
+      {.sse = std::nullopt, .sse_directory = sse_dir}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& runtime = test_session.runtime;
+  auto& host = test_session.host;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
   CHECK_FALSE(host.keep_awake_active);
   CHECK(host.notify_turn_complete_count == 0);
@@ -482,10 +330,7 @@ TEST_CASE(
   const auto deadline = pike::EventLoop::Now() + 2s;
   while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
          pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
   REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
   CHECK_FALSE(host.keep_awake_active);
@@ -522,56 +367,36 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
 
   const std::string script_path = dir.Path() + "/emit.sh";
-  REQUIRE(WriteFile(script_path,
-                    "printf '\\033[2J\\033]52;c;ZXZpbA==\\007safe-stream"
-                    "\\342\\200\\256\\n'\nsleep 1\n"));
+  REQUIRE(TryWriteFile(script_path,
+                       "printf '\\033[2J\\033]52;c;ZXZpbA==\\007safe-stream"
+                       "\\342\\200\\256\\n'\nsleep 1\n"));
 
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
   // Emit a bash tool call whose arguments contain an OSC title injection and
   // whose stdout emits CSI clear-screen + OSC 52 + BiDi override before
   // sleeping briefly so AppendStreamingDock renders the active tool card.
-  const std::string turn0 =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"tool_calls\":[{\"index\":0,\"id\":\"call_s\",\"type\":\"function\","
-      "\"function\":{\"name\":\"bash\","
-      "\"arguments\":\"{\\\"command\\\":\\\"sh emit.sh # "
-      "\\\\u001b]0;arg-pwn\\\\u0007\\\"}\"}}"
-      "]},\"finish_reason\":null}]}\n\n"
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"tool_calls\"}]}\n\n"
-      "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+  const std::string turn0 = OpenAiToolTurn(
+      "c0", "call_s", "bash",
+      R"args({"command":"sh emit.sh # \u001b]0;arg-pwn\u0007"})args");
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(),
+      dir.Path() + "/agent",
+      {.sse = std::nullopt, .sse_directory = sse_dir}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
   std::string rendered_frames;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; });
-  renderer.SetSize(120, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{
+      opts, 120, 24,
+      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; }};
+  auto& runtime = test_session.runtime;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   TypeText(ctrl, "stream sanitize");
@@ -581,10 +406,7 @@ TEST_CASE(
   const auto deadline = pike::EventLoop::Now() + 2s;
   while (rendered_frames.find("safe-stream?") == std::string::npos &&
          pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
 
   CHECK(rendered_frames.find("safe-stream?") != std::string::npos);
@@ -596,10 +418,7 @@ TEST_CASE(
   const auto abort_deadline = pike::EventLoop::Now() + 2s;
   while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
          pike::EventLoop::Now() < abort_deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, abort_deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), abort_deadline, 10ms);
   }
   ctrl.Stop();
 }
@@ -1055,34 +874,20 @@ TEST_CASE("TuiController: wires settings.outputPad into transcript rendering") {
   const std::string agent_dir = dir.Path() + "/agent";
   std::filesystem::create_directories(agent_dir);
   REQUIRE(
-      WriteFile(agent_dir + "/config.json", R"({"tui":{"output_pad": 3}})"));
+      TryWriteFile(agent_dir + "/config.json", R"({"tui":{"output_pad": 3}})"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  MockProviderEnvironment environment{dir.Path(), agent_dir};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
   std::string rendered_frames;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; });
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{
+      opts, 100, 24,
+      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; }};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   rendered_frames.clear();
@@ -1104,13 +909,7 @@ TEST_CASE(
   TempDir dir;
   REQUIRE(!dir.Path().empty());
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1205,44 +1004,24 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
-    const std::string turn0 =
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-        "\"function\":{\"name\":\"bash\","
-        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-        "\"finish_reason\":null}]}\n\n"
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-        "\"tool_calls\"}]}\n\n"
-        "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+    const std::string turn0 = OpenAiToolTurn(
+        "c0", "call_1", "bash", R"args({"command":"sleep 1"})args");
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt, .sse_directory = sse_dir}};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 30);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 30};
+    auto& runtime = test_session.runtime;
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "abort check");
@@ -1253,10 +1032,7 @@ TEST_CASE(
     const auto deadline = pike::EventLoop::Now() + 2s;
     while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
            pike::EventLoop::Now() < deadline) {
-      const pike::OpId tick = (*runtime)->Loop().CreateOp();
-      (void)(*runtime)->Loop().ScheduleTimerAfter(
-          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+      (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
     }
     REQUIRE(ctrl.State().last_outcome == pike::session::RunOutcome::kAborted);
 
@@ -1272,40 +1048,26 @@ TEST_CASE(
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
     const std::string turn_ok =
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
-        "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn_ok));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn_ok));
+        OpenAiTurn("c0", R"sse({"role":"assistant","content":"ok"})sse");
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn_ok));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn_ok));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR",
-                      std::string{"RateLimited:mock rate limit"}};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt,
+         .sse_directory = sse_dir,
+         .error = std::string{"RateLimited:mock rate limit"}}};
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 30);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 30};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "first ok turn");
@@ -1343,13 +1105,7 @@ TEST_CASE(
     TempDir dir;
     REQUIRE(!dir.Path().empty());
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+    MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
     ScopedEnv env_editor{"EDITOR", std::string{"fake-vim"}};
 
     TuiOptions opts;
@@ -1357,17 +1113,9 @@ TEST_CASE(
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& host = test_session.host;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     // Small multi-line bracketed paste inserts directly without
@@ -1422,44 +1170,23 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
-    const std::string turn0 =
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-        "\"function\":{\"name\":\"bash\","
-        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-        "\"finish_reason\":null}]}\n\n"
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-        "\"tool_calls\"}]}\n\n"
-        "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+    const std::string turn0 = OpenAiToolTurn(
+        "c0", "call_1", "bash", R"args({"command":"sleep 1"})args");
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt, .sse_directory = sse_dir}};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& runtime = test_session.runtime;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "initial run");
@@ -1482,10 +1209,7 @@ TEST_CASE(
     const auto deadline = pike::EventLoop::Now() + 2s;
     while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
            pike::EventLoop::Now() < deadline) {
-      const pike::OpId tick = (*runtime)->Loop().CreateOp();
-      (void)(*runtime)->Loop().ScheduleTimerAfter(
-          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+      (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
     }
     ctrl.Stop();
   }
@@ -1502,39 +1226,22 @@ TEST_CASE(
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(ws);
   std::filesystem::create_directories(agent);
-  REQUIRE(WriteFile(agent + "/config.json",
-                    R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
+  REQUIRE(
+      TryWriteFile(agent + "/config.json",
+                   R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
 
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
   const std::string turn_ok =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
-      "data: [DONE]\n\n";
-  const std::string turn_slow =
-      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-      "\"function\":{\"name\":\"bash\","
-      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-      "\"finish_reason\":null}]}\n\n"
-      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"tool_calls\"}]}\n\n"
-      "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn_ok));
-  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn_ok));
-  REQUIRE(WriteFile(sse_dir + "/turn-2.sse", turn_slow));
+      OpenAiTurn("c0", R"sse({"role":"assistant","content":"done"})sse");
+  const std::string turn_slow = OpenAiToolTurn(
+      "c1", "call_1", "bash", R"args({"command":"sleep 1"})args");
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn_ok));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn_ok));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-2.sse", turn_slow));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", ws};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{
+      ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
   ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", std::nullopt};
 
   TuiOptions opts;
@@ -1542,17 +1249,12 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) return;
-
   std::string output;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&output](std::string_view chunk) { output += chunk; });
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{
+      opts, 100, 24, [&output](std::string_view chunk) { output += chunk; }};
+  auto& runtime = test_session.runtime;
+  auto& renderer = test_session.renderer;
+  auto& ctrl = test_session.controller;
   ctrl.SetProgressKeepaliveIntervalForTest(15ms);
   ctrl.Start();
 
@@ -1570,8 +1272,7 @@ TEST_CASE(
 
   // SetSessionName with control chars sanitizes OSC 0 window title.
   output.clear();
-  REQUIRE((*runtime)
-              ->Session()
+  REQUIRE(runtime->Session()
               .Submit(pike::session::SessionCommand{
                   pike::session::SetSessionName{.name = "alpha\x07"
                                                         "beta"}})
@@ -1597,8 +1298,8 @@ TEST_CASE(
   // Settings reload disabling showTerminalProgress suppresses OSC 9;4 on
   // subsequent runs.
   REQUIRE(
-      WriteFile(agent + "/config.json",
-                R"({"tui":{"terminal":{"show_terminal_progress":false}}})"));
+      TryWriteFile(agent + "/config.json",
+                   R"({"tui":{"terminal":{"show_terminal_progress":false}}})"));
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
   CHECK(ctrl.StatusMessage().starts_with("reloaded resources"));
@@ -1621,8 +1322,9 @@ TEST_CASE(
 
   // Re-enable showTerminalProgress and run slow turn to exercise keepalive +
   // abort cleanup.
-  REQUIRE(WriteFile(agent + "/config.json",
-                    R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
+  REQUIRE(
+      TryWriteFile(agent + "/config.json",
+                   R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
   output.clear();
@@ -1636,10 +1338,7 @@ TEST_CASE(
   const auto ka_deadline = pike::EventLoop::Now() + 500ms;
   while (output.find("\x1b]9;4;3\x07", before_ka) == std::string::npos &&
          pike::EventLoop::Now() < ka_deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, ka_deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), ka_deadline, 10ms);
   }
   CHECK(output.find("\x1b]9;4;3\x07", before_ka) != std::string::npos);
 
@@ -1647,10 +1346,7 @@ TEST_CASE(
   const auto abort_deadline = pike::EventLoop::Now() + 2s;
   while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
          pike::EventLoop::Now() < abort_deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, abort_deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), abort_deadline, 10ms);
   }
   CHECK_FALSE(renderer.terminal_progress_active());
   CHECK(output.find("\x1b]9;4;0\x07") != std::string::npos);
@@ -1680,7 +1376,7 @@ TEST_CASE(
         [&off_output](std::string_view chunk) { off_output += chunk; });
     off_renderer.SetSize(100, 24);
     FakeTerminalHost off_host;
-    TuiController off_ctrl{**runtime, off_renderer, off_host, opts};
+    TuiController off_ctrl{*runtime, off_renderer, off_host, opts};
     off_ctrl.Start();
     CHECK_FALSE(off_renderer.program_status_supported());
     CHECK(off_output.find(pike::tui::kProgramStatusQuery) == std::string::npos);
@@ -1700,15 +1396,12 @@ TEST_CASE(
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
     ScopedEnv env_ps_on{"PIKE_PROGRAM_STATUS", std::string{"1"}};
 
-    auto err_runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(err_runtime.has_value());
     std::string err_output;
-    DifferentialRenderer err_renderer(
-        -1, TuiMode::kFullscreen,
-        [&err_output](std::string_view chunk) { err_output += chunk; });
-    err_renderer.SetSize(100, 24);
-    FakeTerminalHost err_host;
-    TuiController err_ctrl{**err_runtime, err_renderer, err_host, opts};
+    TuiTestSession error_session{
+        opts, 100, 24,
+        [&err_output](std::string_view chunk) { err_output += chunk; }};
+    auto& err_renderer = error_session.renderer;
+    auto& err_ctrl = error_session.controller;
     err_ctrl.Start();
     CHECK(err_renderer.program_status_supported());
 
@@ -1733,13 +1426,7 @@ TEST_CASE(
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent);
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{dir.Path(), agent};
 
   auto now = pike::EventLoop::Deadline{pike::EventLoop::Milliseconds{10000}};
 
@@ -1748,16 +1435,12 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
     std::string output;
-    DifferentialRenderer renderer(
-        -1, TuiMode::kFullscreen,
-        [&output](std::string_view chunk) { output += chunk; });
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{
+        opts, 100, 24, [&output](std::string_view chunk) { output += chunk; }};
+    auto& renderer = test_session.renderer;
+    auto& host = test_session.host;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     PressKey(ctrl, Key::kCtrlZ);
@@ -1776,14 +1459,9 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& host = test_session.host;
+    auto& ctrl = test_session.controller;
     ctrl.SetClockForTest([&now]() { return now; });
     ctrl.Start();
 
@@ -1818,20 +1496,14 @@ TEST_CASE(
   }
 
   SUBCASE("doubleEscapeAction supports tree, fork, none, and bash clear") {
-    REQUIRE(WriteFile(agent + "/config.json",
-                      R"({"tui":{"double_escape_action":"fork"}})"));
+    REQUIRE(TryWriteFile(agent + "/config.json",
+                         R"({"tui":{"double_escape_action":"fork"}})"));
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& ctrl = test_session.controller;
     ctrl.SetClockForTest([&now]() { return now; });
     ctrl.Start();
 
@@ -1868,8 +1540,8 @@ TEST_CASE(
     // Reload to "tree" -> double Escape opens tree selector, even if an
     // OAuth notice was posted.
     ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
-    REQUIRE(WriteFile(agent + "/config.json",
-                      R"({"tui":{"double_escape_action":"tree"}})"));
+    REQUIRE(TryWriteFile(agent + "/config.json",
+                         R"({"tui":{"double_escape_action":"tree"}})"));
     TypeText(ctrl, "/reload");
     PressKey(ctrl, Key::kEnter);
     now += 1000ms;
@@ -1880,8 +1552,8 @@ TEST_CASE(
     PressKey(ctrl, Key::kEscape);
 
     // Reload to "none" -> double Escape is a no-op.
-    REQUIRE(WriteFile(agent + "/config.json",
-                      R"({"tui":{"double_escape_action":"none"}})"));
+    REQUIRE(TryWriteFile(agent + "/config.json",
+                         R"({"tui":{"double_escape_action":"none"}})"));
     TypeText(ctrl, "/reload");
     PressKey(ctrl, Key::kEnter);
     now += 1000ms;
@@ -2013,15 +1685,9 @@ TEST_CASE(
   TempDir dir;
   REQUIRE(!dir.Path().empty());
   const std::string script_path = dir.Path() + "/live_bash.sh";
-  REQUIRE(WriteFile(script_path, "printf 'live-bash-out\\n'\nsleep 1\n"));
+  REQUIRE(TryWriteFile(script_path, "printf 'live-bash-out\\n'\nsleep 1\n"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
   ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
   TuiOptions opts;
@@ -2029,17 +1695,10 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 26);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts, 100, 26};
+  auto& runtime = test_session.runtime;
+  auto& renderer = test_session.renderer;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
@@ -2058,10 +1717,7 @@ TEST_CASE(
         live_plain.find("Running... (esc to cancel)") != std::string::npos) {
       break;
     }
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
   CHECK(live_plain.find("$ sh " + script_path) != std::string::npos);
   CHECK(live_plain.find("live-bash-out") != std::string::npos);
@@ -2073,10 +1729,7 @@ TEST_CASE(
   // Abort and verify transition to committed UserBashRecord.
   PressKey(ctrl, Key::kEscape);
   while (ctrl.State().records.empty() && pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
   REQUIRE(ctrl.State().records.size() == 1);
   const std::string after_abort =
@@ -2096,10 +1749,7 @@ TEST_CASE(
         bang2_plain.find("Running... (esc to cancel)") != std::string::npos) {
       break;
     }
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
   CHECK(bang2_plain.find("Running... (esc to cancel)") != std::string::npos);
   CHECK(bang2_raw.find(dim_fg) != std::string::npos);
@@ -2120,39 +1770,25 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string agent_dir = dir.Path() + "/agent";
     std::filesystem::create_directories(agent_dir);
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent_dir + "/config.json",
         R"({"tui":{"editor_padding_x": 2}, "default_thinking": "high"})"));
 
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
     const std::string turn0 =
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
-        "data: [DONE]\n\n";
-    const std::string turn1 =
-        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-        "\"function\":{\"name\":\"bash\","
-        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-        "\"finish_reason\":null}]}\n\n"
-        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-        "\"tool_calls\"}]}\n\n"
-        "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+        OpenAiTurn("c0", R"sse({"role":"assistant","content":"ok"})sse");
+    const std::string turn1 = OpenAiToolTurn(
+        "c1", "call_1", "bash", R"args({"command":"sleep 1"})args");
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn1));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        agent_dir,
+        {.models = std::string{kTwoModelCatalogJson},
+         .sse = std::nullopt,
+         .sse_directory = sse_dir}};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -2160,20 +1796,14 @@ TEST_CASE(
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
     std::string rendered_stream;
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [&rendered_stream](std::string_view chunk) {
-                                    rendered_stream += chunk;
-                                  });
-    renderer.SetSize(80, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 80, 24,
+                                [&rendered_stream](std::string_view chunk) {
+                                  rendered_stream += chunk;
+                                }};
+    auto& runtime = test_session.runtime;
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
@@ -2271,10 +1901,7 @@ TEST_CASE(
         }
       }
       if (!saw_advanced_frame) {
-        const pike::OpId tick = (*runtime)->Loop().CreateOp();
-        (void)(*runtime)->Loop().ScheduleTimerAfter(
-            20ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-        (void)(*runtime)->Loop().RunUntil(tick, deadline);
+        (void)pike::test::PumpTick(runtime->Loop(), deadline, 20ms);
       }
     }
     CHECK(saw_advanced_frame);
@@ -2321,10 +1948,7 @@ TEST_CASE(
           std::string::npos) {
         saw_stopping = true;
       }
-      const pike::OpId tick = (*runtime)->Loop().CreateOp();
-      (void)(*runtime)->Loop().ScheduleTimerAfter(
-          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+      (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
     }
     CHECK(saw_stopping);
     ctrl.Stop();
@@ -2335,15 +1959,12 @@ TEST_CASE(
     TempDir dir;
     REQUIRE(!dir.Path().empty());
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR",
-                      std::string{"RateLimited:transient rate limit"}};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt,
+         .error = std::string{"RateLimited:transient rate limit"}}};
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"2"}};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -2351,17 +1972,9 @@ TEST_CASE(
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) {
-      return;
-    }
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "trigger retry");
@@ -2389,44 +2002,24 @@ TEST_CASE("TuiController: Pi queued messages display format") {
   REQUIRE(!dir.Path().empty());
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
-  const std::string turn0 =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
-      "\"function\":{\"name\":\"bash\","
-      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
-      "\"finish_reason\":null}]}\n\n"
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"tool_calls\"}]}\n\n"
-      "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+  const std::string turn0 = OpenAiToolTurn("c0", "call_1", "bash",
+                                           R"args({"command":"sleep 1"})args");
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(),
+      dir.Path() + "/agent",
+      {.sse = std::nullopt, .sse_directory = sse_dir}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& runtime = test_session.runtime;
+  auto& renderer = test_session.renderer;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   TypeText(ctrl, "start work");
@@ -2453,10 +2046,7 @@ TEST_CASE("TuiController: Pi queued messages display format") {
   const auto deadline = pike::EventLoop::Now() + 2s;
   while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
          pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(
-        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    (void)pike::test::PumpTick(runtime->Loop(), deadline, 10ms);
   }
   ctrl.Stop();
 }
@@ -2468,7 +2058,7 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string repo = dir.Path() + "/repo";
   std::filesystem::create_directories(repo + "/.git");
-  REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/feat/footer\n"));
+  REQUIRE(TryWriteFile(repo + "/.git/HEAD", "ref: refs/heads/feat/footer\n"));
 
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
@@ -2490,17 +2080,15 @@ TEST_CASE(
       "\"prompt_tokens_details\":{\"cached_tokens\":150000,"
       "\"cache_write_tokens\":0},\"cost\":0.050}}\n\n"
       "data: [DONE]\n\n";
-  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
-  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn1));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", repo};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      repo,
+      dir.Path() + "/agent",
+      {.models = std::string{kTwoModelCatalogJson},
+       .sse = std::nullopt,
+       .sse_directory = sse_dir}};
   ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
   TuiOptions opts;
@@ -2509,17 +2097,9 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-  if (!runtime.has_value()) {
-    return;
-  }
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(120, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts, 120, 24};
+  auto& renderer = test_session.renderer;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   TypeText(ctrl, "/name demo-session");
@@ -2593,31 +2173,21 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent);
-  REQUIRE(WriteFile(agent + "/config.json",
-                    R"({"tui":{"fullscreen_copy_on_select":false}})"));
+  REQUIRE(TryWriteFile(agent + "/config.json",
+                       R"({"tui":{"fullscreen_copy_on_select":false}})"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{dir.Path(), agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
   auto now = pike::EventLoop::Deadline{pike::EventLoop::Milliseconds{1000}};
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& renderer = test_session.renderer;
+  auto& host = test_session.host;
+  auto& ctrl = test_session.controller;
   ctrl.SetClockForTest([&now]() { return now; });
   ctrl.Start();
 
@@ -2667,18 +2237,13 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent);
-  REQUIRE(WriteFile(agent + "/keybindings.json", R"json({
+  REQUIRE(TryWriteFile(agent + "/keybindings.json", R"json({
     "tui.editor.history_previous": "ctrl+p",
     "tui.editor.history_next": "ctrl+n"
   })json"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{
+      dir.Path(), agent, {.models = std::string{kTwoModelCatalogJson}}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -2686,14 +2251,9 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& runtime = test_session.runtime;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   // Submit two prompts to populate history; verify user-bound ctrl+p/ctrl+n
@@ -2797,7 +2357,7 @@ TEST_CASE(
                                     [](std::string_view) {});
   reg_renderer.SetSize(100, 24);
   FakeTerminalHost reg_host;
-  TuiController reg_ctrl{**runtime, reg_renderer, reg_host, reg_opts};
+  TuiController reg_ctrl{*runtime, reg_renderer, reg_host, reg_opts};
   reg_ctrl.Start();
   TypeText(reg_ctrl, "r0\nr1\nr2\nr3\nr4\nr5\nr6\nr7\nr8");
   const std::size_t end_pos = reg_ctrl.EditorCursor();
@@ -2815,38 +2375,28 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent + "/prompts");
-  REQUIRE(WriteFile(agent + "/config.json",
-                    R"({"tui":{"autocomplete_max_visible":3}})"));
-  REQUIRE(WriteFile(agent + "/prompts/quick-review.md",
-                    "---\ndescription: Quick code review\n---\nReview $1\n"));
+  REQUIRE(TryWriteFile(agent + "/config.json",
+                       R"({"tui":{"autocomplete_max_visible":3}})"));
+  REQUIRE(
+      TryWriteFile(agent + "/prompts/quick-review.md",
+                   "---\ndescription: Quick code review\n---\nReview $1\n"));
   for (int i = 1; i <= 8; ++i) {
-    REQUIRE(WriteFile(dir.Path() + "/item0" + std::to_string(i) + ".txt", "x"));
+    REQUIRE(
+        TryWriteFile(dir.Path() + "/item0" + std::to_string(i) + ".txt", "x"));
   }
-  REQUIRE(WriteFile(dir.Path() + "/my file.txt", "hello"));
+  REQUIRE(TryWriteFile(dir.Path() + "/my file.txt", "hello"));
   std::filesystem::create_directories(dir.Path() + "/dir with space");
-  REQUIRE(WriteFile(dir.Path() + "/dir with space/nested doc.md", "nested"));
+  REQUIRE(TryWriteFile(dir.Path() + "/dir with space/nested doc.md", "nested"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{dir.Path(), agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   CHECK(ctrl.Overlays().AutocompleteMaxVisible() == 3);
@@ -2873,8 +2423,8 @@ TEST_CASE(
   PressKey(ctrl, Key::kEscape);
 
   // /reload dynamically updates autocompleteMaxVisible.
-  REQUIRE(WriteFile(agent + "/config.json",
-                    R"({"tui":{"autocomplete_max_visible":2}})"));
+  REQUIRE(TryWriteFile(agent + "/config.json",
+                       R"({"tui":{"autocomplete_max_visible":2}})"));
   PressKey(ctrl, Key::kCtrlC);
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
@@ -2938,8 +2488,8 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string agent_dir = dir.Path() + "/agent";
     std::filesystem::create_directories(agent_dir);
-    REQUIRE(WriteFile(agent_dir + "/keybindings.json",
-                      R"json({
+    REQUIRE(TryWriteFile(agent_dir + "/keybindings.json",
+                         R"json({
                         "tui.alt_screen.half_page_up": "alt+u",
                         "tui.alt_screen.half_page_down": "alt+d",
                         "tui.alt_screen.line_up": "alt+k",
@@ -2965,18 +2515,12 @@ TEST_CASE(
              "\"},\"finish_reason\":\"stop\"}]}\n\n"
              "data: [DONE]\n\n";
     };
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", make_long_turn(0, "alpha")));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", make_long_turn(1, "beta")));
-    REQUIRE(WriteFile(sse_dir + "/turn-2.sse", make_long_turn(2, "gamma")));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", make_long_turn(0, "alpha")));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", make_long_turn(1, "beta")));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-2.sse", make_long_turn(2, "gamma")));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+    MockProviderEnvironment environment{
+        dir.Path(), agent_dir, {.sse = std::nullopt, .sse_directory = sse_dir}};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -2984,15 +2528,10 @@ TEST_CASE(
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) return;
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(90, 14);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 90, 14};
+    auto& runtime = test_session.runtime;
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.SetFlashDurationForTest(25ms);
     ctrl.Start();
 
@@ -3045,11 +2584,11 @@ TEST_CASE(
     CHECK(renderer.flash_message() == "No previous prompt");
 
     // Auto-dismiss flash after timer expires.
-    const pike::OpId flash_wait = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(60ms, [&runtime, flash_wait]() {
-      (*runtime)->Loop().Complete(flash_wait);
+    const pike::OpId flash_wait = runtime->Loop().CreateOp();
+    (void)runtime->Loop().ScheduleTimerAfter(60ms, [&runtime, flash_wait]() {
+      runtime->Loop().Complete(flash_wait);
     });
-    (void)(*runtime)->Loop().RunUntil(flash_wait, pike::EventLoop::Now() + 2s);
+    (void)runtime->Loop().RunUntil(flash_wait, pike::EventLoop::Now() + 2s);
     CHECK(renderer.flash_message().empty());
 
     // Open fullscreen search (Ctrl+Shift+F) and verify placeholder & editor
@@ -3130,31 +2669,22 @@ TEST_CASE(
         body +
         "\"},\"finish_reason\":\"stop\"}]}\n\n"
         "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt, .sse_directory = sse_dir}};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) return;
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(80, 14);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 80, 14};
+    auto& renderer = test_session.renderer;
+    auto& host = test_session.host;
+    auto& ctrl = test_session.controller;
     auto fake_now = pike::EventLoop::Deadline{};
     ctrl.SetClockForTest([&fake_now]() { return fake_now; });
     ctrl.Start();
@@ -3239,8 +2769,8 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string agent_dir = dir.Path() + "/agent";
     std::filesystem::create_directories(agent_dir);
-    REQUIRE(WriteFile(agent_dir + "/config.json",
-                      R"({"tui":{"hide_thinking_block": true}})"));
+    REQUIRE(TryWriteFile(agent_dir + "/config.json",
+                         R"({"tui":{"hide_thinking_block": true}})"));
 
     std::string alpha_body;
     std::string beta_body;
@@ -3248,57 +2778,34 @@ TEST_CASE(
       alpha_body += "alpha_line_" + std::to_string(i) + "\n";
       beta_body += "beta_line_" + std::to_string(i) + "\n";
     }
-    REQUIRE(WriteFile(dir.Path() + "/alpha.txt", alpha_body));
-    REQUIRE(WriteFile(dir.Path() + "/beta.txt", beta_body));
+    REQUIRE(TryWriteFile(dir.Path() + "/alpha.txt", alpha_body));
+    REQUIRE(TryWriteFile(dir.Path() + "/beta.txt", beta_body));
 
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
     const std::string turn0 =
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"tool_calls\":["
-        "{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":"
-        "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}"
-        "},"
-        "{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":"
-        "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"beta.txt\\\"}\"}}"
-        "]},\"finish_reason\":null}]}\n\n"
-        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-        "\"tool_calls\"}]}\n\n"
-        "data: [DONE]\n\n";
-    const std::string turn1 =
-        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
-        "\"reasoning_content\":\"secret_reasoning_line\","
-        "\"content\":\"done reading\"},\"finish_reason\":\"stop\"}]}\n\n"
-        "data: [DONE]\n\n";
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+        OpenAiChunk(
+            "c0",
+            R"sse({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"alpha.txt\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"beta.txt\"}"}}]})sse") +
+        OpenAiTurn("c0", "{}", R"sse("tool_calls")sse");
+    const std::string turn1 = OpenAiTurn(
+        "c1",
+        R"sse({"role":"assistant","reasoning_content":"secret_reasoning_line","content":"done reading"})sse");
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", turn0));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", turn1));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+    MockProviderEnvironment environment{
+        dir.Path(), agent_dir, {.sse = std::nullopt, .sse_directory = sse_dir}};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) return;
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(90, 80);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 90, 80};
+    auto& runtime = test_session.runtime;
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     TypeText(ctrl, "read both");
@@ -3306,10 +2813,7 @@ TEST_CASE(
     const auto run_deadline = pike::EventLoop::Now() + 2s;
     while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
            pike::EventLoop::Now() < run_deadline) {
-      const pike::OpId tick = (*runtime)->Loop().CreateOp();
-      (void)(*runtime)->Loop().ScheduleTimerAfter(
-          5ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-      (void)(*runtime)->Loop().RunUntil(tick, run_deadline);
+      (void)pike::test::PumpTick(runtime->Loop(), run_deadline, 5ms);
     }
     REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
 
@@ -3401,33 +2905,24 @@ TEST_CASE(
              "\"},\"finish_reason\":\"stop\"}]}\n\n"
              "data: [DONE]\n\n";
     };
-    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", make_turn(0, 12)));
-    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", make_turn(1, 0)));
-    REQUIRE(WriteFile(sse_dir + "/turn-2.sse", make_turn(2, 0)));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", make_turn(0, 12)));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-1.sse", make_turn(1, 0)));
+    REQUIRE(TryWriteFile(sse_dir + "/turn-2.sse", make_turn(2, 0)));
 
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
-    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
-    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+    MockProviderEnvironment environment{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.sse = std::nullopt, .sse_directory = sse_dir}};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
     opts.use_theme = "dark";
 
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-    if (!runtime.has_value()) return;
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(80, 20);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 80, 20};
+    auto& runtime = test_session.runtime;
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
 
     for (const std::string_view p :
@@ -3437,10 +2932,7 @@ TEST_CASE(
       const auto run_deadline = pike::EventLoop::Now() + 2s;
       while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
              pike::EventLoop::Now() < run_deadline) {
-        const pike::OpId tick = (*runtime)->Loop().CreateOp();
-        (void)(*runtime)->Loop().ScheduleTimerAfter(
-            5ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
-        (void)(*runtime)->Loop().RunUntil(tick, run_deadline);
+        (void)pike::test::PumpTick(runtime->Loop(), run_deadline, 5ms);
       }
       REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
     }
@@ -3492,30 +2984,18 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent + "/prompts");
-  REQUIRE(WriteFile(agent + "/prompts/new-pr.md",
-                    "---\ndescription: Open PR helper\n---\nPR\n"));
+  REQUIRE(TryWriteFile(agent + "/prompts/new-pr.md",
+                       "---\ndescription: Open PR helper\n---\nPR\n"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
+  MockProviderEnvironment environment{dir.Path(), agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   // 1. Ctrl+C cancels jump mode without clearing editor text or arming exit.

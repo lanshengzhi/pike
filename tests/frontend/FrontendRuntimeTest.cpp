@@ -1,3 +1,6 @@
+#include "MockProviderEnvironment.hpp"
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -35,78 +38,15 @@
 
 namespace {
 
+using pike::test::HelloFixturePath;
+using pike::test::MockProviderEnvironment;
+
+using pike::test::TryWriteFile;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
-
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-frontend-rt-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-class ScopedEnv {
- public:
-  explicit ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* existing = std::getenv(name_.c_str());
-        existing != nullptr) {
-      previous_ = std::string{existing};
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ScopedEnv(const ScopedEnv&) = delete;
-  ScopedEnv& operator=(const ScopedEnv&) = delete;
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_{};
-};
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::FILE* file = std::fopen(path.c_str(), "wb");
-  if (file == nullptr) {
-    return false;
-  }
-  const std::size_t written =
-      std::fwrite(content.data(), 1, content.size(), file);
-  std::fclose(file);
-  return written == content.size();
-}
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
 
 }  // namespace
 
@@ -121,16 +61,12 @@ TEST_CASE(
       std::string{R"({"mcp_servers":{"demo":{"command":")"} +
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct"}}})";
-  REQUIRE(WriteFile(mcp_path, mcp_json));
+  REQUIRE(TryWriteFile(mcp_path, mcp_json));
 
   const std::string session_dir = dir.Path() + "/sessions";
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
+  MockProviderEnvironment environment{
+      dir.Path(), dir.Path() + "/agent", {.mcp_config = mcp_path}};
   ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
 
   auto runtime = FrontendRuntime::Open(FrontendRuntime::Options{
@@ -193,13 +129,8 @@ TEST_CASE(
     {"id":"gpt-4o-mini","name":"GPT-4o mini","provider":"openai","context_window":128000,"max_output_tokens":16384,"input_modalities":["text"]}
   ])";
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", catalog_json};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(), dir.Path() + "/agent", {.models = catalog_json}};
 
   FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -282,13 +213,7 @@ TEST_CASE(
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
 
   FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -309,12 +234,7 @@ TEST_CASE(
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
 
   SUBCASE("negative value rejected") {
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"-1"}};
@@ -352,7 +272,7 @@ TEST_CASE(
     const std::string mk =
         "mkdir -p '" + p.substr(0, p.find_last_of('/')) + "'";
     REQUIRE(std::system(mk.c_str()) == 0);
-    REQUIRE(WriteFile(p, content));
+    REQUIRE(TryWriteFile(p, content));
   };
 
   // Context File always loads even when untrusted.
@@ -376,14 +296,9 @@ TEST_CASE(
   write_path(workspace + "/.pike/themes/proj-theme.json",
              R"({"name":"proj-dark"})");
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  MockProviderEnvironment environment{workspace, agent_dir};
   ScopedEnv env_data{"PIKE_DATA_DIR", custom_sessions};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
   ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::nullopt};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", std::nullopt};
 
@@ -554,20 +469,15 @@ TEST_CASE(
     const std::string mk =
         "mkdir -p '" + p.substr(0, p.find_last_of('/')) + "'";
     REQUIRE(std::system(mk.c_str()) == 0);
-    REQUIRE(WriteFile(p, content));
+    REQUIRE(TryWriteFile(p, content));
   };
 
   write_path(workspace + "/.pike/config.json",
              R"({"default_thinking":"high"})");
   write_path(workspace + "/.pike/prompts/p.md", "trusted prompt");
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  MockProviderEnvironment environment{workspace, agent_dir};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", dir.Path() + "/sessions"};
 
   // Open with CLI `--no-approve` (`project_trust_override = false`).
@@ -651,12 +561,7 @@ TEST_CASE(
     CHECK(out.find("exposure=deferred") != std::string::npos);
   }
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  MockProviderEnvironment environment{workspace, agent_dir};
 
   // 2. --no-mcp skips MCP startup completely; --tools selects exact tools.
   {
@@ -736,12 +641,8 @@ TEST_CASE(
   REQUIRE_FALSE(dir.Path().empty());
   const std::string mcp_path = dir.Path() + "/mcp.json";
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
+  MockProviderEnvironment environment{
+      dir.Path(), dir.Path() + "/agent", {.mcp_config = mcp_path}};
 
   SUBCASE("gated MCP server completes asynchronously and updates ReadModel") {
     const std::string gate_path = dir.Path() + "/mcp-init.gate";
@@ -749,7 +650,7 @@ TEST_CASE(
         std::string{R"({"mcp_servers":{"demo":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["gate-init",")" + gate_path +
         R"("],"exposure":"deferred"}}})";
-    REQUIRE(WriteFile(mcp_path, mcp_json));
+    REQUIRE(TryWriteFile(mcp_path, mcp_json));
 
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -808,7 +709,7 @@ TEST_CASE(
     (void)sub.Drain();
 
     // Release the gated fake server deterministically (no wall-clock race).
-    REQUIRE(WriteFile(gate_path, "go\n"));
+    REQUIRE(TryWriteFile(gate_path, "go\n"));
     REQUIRE((*runtime)
                 ->Loop()
                 .RunUntil(ready_op,
@@ -854,7 +755,7 @@ TEST_CASE(
         std::string{R"({"mcp_servers":{"hang":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["slow-init"],"exposure":"direct"}}})";
-    REQUIRE(WriteFile(mcp_path, mcp_json));
+    REQUIRE(TryWriteFile(mcp_path, mcp_json));
 
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -877,7 +778,7 @@ TEST_CASE(
         std::string{R"({"mcp_servers":{"hang":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["slow-init"],"exposure":"direct"}}})";
-    REQUIRE(WriteFile(mcp_path, slow_json));
+    REQUIRE(TryWriteFile(mcp_path, slow_json));
 
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -890,7 +791,7 @@ TEST_CASE(
         std::string{R"({"mcp_servers":{"fast":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["normal"],"exposure":"direct"}}})";
-    REQUIRE(WriteFile(mcp_path, fast_json));
+    REQUIRE(TryWriteFile(mcp_path, fast_json));
 
     pike::OpId reload_op = (*runtime)->Loop().CreateOp();
     auto sub = (*runtime)->Session().Subscribe(
@@ -986,7 +887,7 @@ TEST_CASE(
   SUBCASE(
       "loads ProviderCredentialStore, declared models, and disk cache in 0ms "
       "and fails closed on permissive credential store permissions") {
-    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+    REQUIRE(TryWriteFile(agent_dir + "/config.json", R"({
       "providers": {
         "anthropic": {
           "protocol": "anthropic_messages",
@@ -1017,7 +918,7 @@ TEST_CASE(
     const pike::config::ProviderCredentialStore cred_store{data_dir};
     REQUIRE(cred_store.Set("anthropic", "sk-ant-stored-123").has_value());
 
-    REQUIRE(WriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
+    REQUIRE(TryWriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
       "version": 1,
       "providers": {
         "local_vllm": {
@@ -1151,7 +1052,7 @@ TEST_CASE(
     REQUIRE(server.ok());
 
     // Add a loopback gateway route to config.json and hot-reload in place.
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         agent_dir + "/config.json",
         "{\"providers\":{\"gw\":{\"protocol\":\"openai_chat_completions\","
         "\"base_url\":\"" +
@@ -1176,7 +1077,7 @@ TEST_CASE(
 
     // 3. Stale cache starts immediately and kicks off non-blocking background
     // If-None-Match (304) revalidation on the EventLoop.
-    REQUIRE(WriteFile(
+    REQUIRE(TryWriteFile(
         pike::config::ModelCatalogCachePath(state_dir),
         "{\"version\":1,\"providers\":{\"gw\":{\"endpoint_url\":\"" +
             server.BaseUrl() +
@@ -1243,7 +1144,7 @@ TEST_CASE(
   SUBCASE(
       "declared reasoning_levels: [] in config.json overrides cached and "
       "heuristic reasoning levels") {
-    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+    REQUIRE(TryWriteFile(agent_dir + "/config.json", R"({
       "default_model": "local_gw/claude-sonnet-4-5",
       "providers": {
         "local_gw": {
@@ -1258,7 +1159,7 @@ TEST_CASE(
         }
       }
     })"));
-    REQUIRE(WriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
+    REQUIRE(TryWriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
       "version": 1,
       "providers": {
         "local_gw": {
@@ -1297,7 +1198,7 @@ TEST_CASE(
       "ReloadProviders propagates updated context_window to active session "
       "compaction diagnostics and clears stale model when last provider is "
       "removed") {
-    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+    REQUIRE(TryWriteFile(agent_dir + "/config.json", R"({
       "default_model": "local_gw/opaque-model",
       "providers": {
         "local_gw": {
@@ -1333,7 +1234,7 @@ TEST_CASE(
     CHECK(has_compaction_warning((*runtime)->Session().Snapshot()));
 
     // Update config.json to declare context_window and hot-reload in place.
-    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+    REQUIRE(TryWriteFile(agent_dir + "/config.json", R"({
       "default_model": "local_gw/opaque-model",
       "providers": {
         "local_gw": {
@@ -1355,7 +1256,7 @@ TEST_CASE(
 
     // Remove the last ready provider and hot-reload -> active model/provider
     // must be cleared across FrontendRuntime and ReadModel.
-    REQUIRE(WriteFile(agent_dir + "/config.json", R"({})"));
+    REQUIRE(TryWriteFile(agent_dir + "/config.json", R"({})"));
     REQUIRE((*runtime)->ReloadProviders().has_value());
     CHECK((*runtime)->AvailableModels().empty());
     CHECK((*runtime)->ActiveModel().empty());
@@ -1381,7 +1282,7 @@ TEST_CASE(
       std::string{R"({"mcp_servers":{"demo":{"command":")"} +
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct"}}})";
-  REQUIRE(WriteFile(untrusted_ws + "/.pike/mcp.json", mcp_json));
+  REQUIRE(TryWriteFile(untrusted_ws + "/.pike/mcp.json", mcp_json));
 
   const pike::config::ProjectTrustStore trust_store{agent_dir};
   REQUIRE(trust_store.Set(trusted_ws, pike::config::TrustDecision::kTrusted)

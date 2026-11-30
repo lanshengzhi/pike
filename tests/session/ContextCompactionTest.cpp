@@ -1,3 +1,5 @@
+#include "SessionTestFixture.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/ai/InferenceRequest.hpp>
@@ -27,6 +29,11 @@
 #include <vector>
 
 namespace {
+
+using pike::test::AppendRecord;
+using pike::test::ManualStreamAdapter;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
 
 pike::Result<std::optional<pike::session::CompactionBoundaryRecord>> CompactNow(
     const pike::session::ContextCompaction& compaction,
@@ -99,17 +106,6 @@ using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
-std::string Append(ConversationHistory& history, ConversationRecord record) {
-  auto id = history.Append(std::move(record));
-  REQUIRE(id.has_value());
-  return *id;
-}
-
-MockTurn TextTurn(std::string text) {
-  return MockTurn{.events = {TextDelta{.text = std::move(text)},
-                             StreamFinished{.reason = FinishReason::kStop}}};
-}
-
 bool IsValidUtf8(std::string_view s) {
   std::size_t i = 0;
   while (i < s.size()) {
@@ -152,22 +148,23 @@ TEST_CASE(
   const ContextCompaction compaction{config};
 
   ConversationHistory history{"s-compact-keep"};
-  Append(history,
-         UserPromptRecord{.text = "ancient request that should fall out"});
-  Append(history, AssistantTurnRecord{.text = "ancient answer"});
-  Append(history, UserPromptRecord{.text = "recent request"});
-  const std::string r3 = Append(
+  AppendRecord(history, UserPromptRecord{
+                            .text = "ancient request that should fall out"});
+  AppendRecord(history, AssistantTurnRecord{.text = "ancient answer"});
+  AppendRecord(history, UserPromptRecord{.text = "recent request"});
+  const std::string r3 = AppendRecord(
       history,
       AssistantTurnRecord{
           .text = "recent answer",
           .tool_calls = {ToolCallRecord{
               .id = "c1", .name = "read", .arguments = R"({"path":"a.txt"})"}},
       });
-  Append(history, ToolExecutionRecord{.tool_call_id = "c1",
-                                      .tool_name = "read",
-                                      .arguments_json = R"({"path":"a.txt"})",
-                                      .success = true,
-                                      .content = "file contents"});
+  AppendRecord(history,
+               ToolExecutionRecord{.tool_call_id = "c1",
+                                   .tool_name = "read",
+                                   .arguments_json = R"({"path":"a.txt"})",
+                                   .success = true,
+                                   .content = "file contents"});
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
@@ -205,19 +202,20 @@ TEST_CASE("ContextCompaction: the cut never lands on a tool result") {
   const ContextCompaction compaction{config};
 
   ConversationHistory history{"s-compact-tool-pair"};
-  Append(history, UserPromptRecord{.text = "run the tool"});
-  Append(history, AssistantTurnRecord{
-                      .text = "calling",
-                      .tool_calls = {ToolCallRecord{
-                          .id = "c1", .name = "bash", .arguments = "{}"}},
-                  });
-  const std::string r2 = Append(
+  AppendRecord(history, UserPromptRecord{.text = "run the tool"});
+  AppendRecord(history, AssistantTurnRecord{
+                            .text = "calling",
+                            .tool_calls = {ToolCallRecord{
+                                .id = "c1", .name = "bash", .arguments = "{}"}},
+                        });
+  const std::string r2 = AppendRecord(
       history, ToolExecutionRecord{.tool_call_id = "c1",
                                    .tool_name = "bash",
                                    .arguments_json = "{}",
                                    .success = true,
                                    .content = "a very large tool result body"});
-  const std::string r3 = Append(history, AssistantTurnRecord{.text = "done"});
+  const std::string r3 =
+      AppendRecord(history, AssistantTurnRecord{.text = "done"});
 
   MockAdapter adapter{MockScript{}};
   const auto result = CompactNow(
@@ -242,20 +240,21 @@ TEST_CASE("ContextCompaction: an oversized user span is marked as split turn") {
   const ContextCompaction compaction{config};
 
   ConversationHistory history{"s-compact-split"};
-  Append(history, UserPromptRecord{.text = "one very large request body"});
-  Append(history, AssistantTurnRecord{
-                      .text = "first step",
-                      .tool_calls = {ToolCallRecord{
-                          .id = "c1", .name = "bash", .arguments = "{}"}},
-                  });
-  Append(history,
-         ToolExecutionRecord{.tool_call_id = "c1",
-                             .tool_name = "bash",
-                             .arguments_json = "{}",
-                             .success = true,
-                             .content = "a very large tool result body"});
+  AppendRecord(history,
+               UserPromptRecord{.text = "one very large request body"});
+  AppendRecord(history, AssistantTurnRecord{
+                            .text = "first step",
+                            .tool_calls = {ToolCallRecord{
+                                .id = "c1", .name = "bash", .arguments = "{}"}},
+                        });
+  AppendRecord(history,
+               ToolExecutionRecord{.tool_call_id = "c1",
+                                   .tool_name = "bash",
+                                   .arguments_json = "{}",
+                                   .success = true,
+                                   .content = "a very large tool result body"});
   const std::string r3 =
-      Append(history, AssistantTurnRecord{.text = "second step"});
+      AppendRecord(history, AssistantTurnRecord{.text = "second step"});
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
@@ -284,16 +283,16 @@ TEST_CASE("ContextCompaction: repeated compaction updates previous summary") {
   const ContextCompaction compaction{config};
 
   ConversationHistory history{"s-compact-repeat"};
-  Append(history, UserPromptRecord{.text = "old goal"});
+  AppendRecord(history, UserPromptRecord{.text = "old goal"});
   const std::string r1 =
-      Append(history, AssistantTurnRecord{.text = "working"});
-  Append(history, CompactionBoundaryRecord{.summary = "prior summary",
-                                           .compacted_record_count = 1,
-                                           .first_kept_record_id = r1,
-                                           .kept_record_count = 1});
-  Append(history, UserPromptRecord{.text = "continue"});
+      AppendRecord(history, AssistantTurnRecord{.text = "working"});
+  AppendRecord(history, CompactionBoundaryRecord{.summary = "prior summary",
+                                                 .compacted_record_count = 1,
+                                                 .first_kept_record_id = r1,
+                                                 .kept_record_count = 1});
+  AppendRecord(history, UserPromptRecord{.text = "continue"});
   const std::string r4 =
-      Append(history, AssistantTurnRecord{.text = "new progress"});
+      AppendRecord(history, AssistantTurnRecord{.text = "new progress"});
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
@@ -327,10 +326,10 @@ TEST_CASE(
     const ContextCompaction compaction{config};
 
     ConversationHistory history{"s-aborted-cut"};
-    Append(history, UserPromptRecord{.text = "first prompt"});
+    AppendRecord(history, UserPromptRecord{.text = "first prompt"});
     const std::string answer_id =
-        Append(history, AssistantTurnRecord{.text = "first answer"});
-    const std::string aborted_id = Append(
+        AppendRecord(history, AssistantTurnRecord{.text = "first answer"});
+    const std::string aborted_id = AppendRecord(
         history, AssistantTurnRecord{.stop_reason = "aborted",
                                      .error_message = "Request aborted"});
 
@@ -351,7 +350,7 @@ TEST_CASE(
 
     // Committing the boundary and compiling with ContextCompiler agrees on the
     // retained visible suffix (skipping aborted assistant turn).
-    Append(history, **result);
+    AppendRecord(history, **result);
     const ContextCompiler compiler;
     const InferenceRequest compiled = compiler.Compile("", history);
     REQUIRE(compiled.messages.size() == 2);
@@ -367,13 +366,15 @@ TEST_CASE(
     const ContextCompaction compaction{config};
 
     ConversationHistory history{"s-boundary-then-meta"};
-    Append(history, UserPromptRecord{.text = "old"});
-    Append(history, CompactionBoundaryRecord{.summary = "existing summary",
-                                             .compacted_record_count = 1,
-                                             .kept_record_count = 0});
-    Append(history, AssistantTurnRecord{.stop_reason = "aborted",
-                                        .error_message = "Cancelled"});
-    Append(history, pike::session::SessionInfoRecord{.name = "meta-only"});
+    AppendRecord(history, UserPromptRecord{.text = "old"});
+    AppendRecord(history,
+                 CompactionBoundaryRecord{.summary = "existing summary",
+                                          .compacted_record_count = 1,
+                                          .kept_record_count = 0});
+    AppendRecord(history, AssistantTurnRecord{.stop_reason = "aborted",
+                                              .error_message = "Cancelled"});
+    AppendRecord(history,
+                 pike::session::SessionInfoRecord{.name = "meta-only"});
 
     MockAdapter adapter{MockScript{}};
     const auto normal = CompactNow(compaction, history, adapter);
@@ -396,20 +397,21 @@ TEST_CASE(
     const ContextCompaction compaction{config};
 
     ConversationHistory history{"s-clamp-skip-meta"};
-    Append(history, UserPromptRecord{.text = "ancient"});
-    const std::string kept_prior_1 =
-        Append(history, UserPromptRecord{.text = "first kept prior prompt"});
-    Append(history, AssistantTurnRecord{.text = "second kept prior work"});
-    Append(history,
-           CompactionBoundaryRecord{.summary = "first summary",
-                                    .compacted_record_count = 1,
-                                    .first_kept_record_id = kept_prior_1,
-                                    .kept_record_count = 2});
-    const std::string meta_after = Append(
+    AppendRecord(history, UserPromptRecord{.text = "ancient"});
+    const std::string kept_prior_1 = AppendRecord(
+        history, UserPromptRecord{.text = "first kept prior prompt"});
+    AppendRecord(history,
+                 AssistantTurnRecord{.text = "second kept prior work"});
+    AppendRecord(history,
+                 CompactionBoundaryRecord{.summary = "first summary",
+                                          .compacted_record_count = 1,
+                                          .first_kept_record_id = kept_prior_1,
+                                          .kept_record_count = 2});
+    const std::string meta_after = AppendRecord(
         history, ModelChangeRecord{.provider = "anthropic", .model_id = "m2"});
     const std::string next_prompt =
-        Append(history, UserPromptRecord{.text = "next prompt"});
-    Append(history, AssistantTurnRecord{.text = "next answer"});
+        AppendRecord(history, UserPromptRecord{.text = "next prompt"});
+    AppendRecord(history, AssistantTurnRecord{.text = "next answer"});
 
     MockAdapter adapter{MockScript{}};
     const auto result = CompactNow(
@@ -438,8 +440,8 @@ TEST_CASE("ContextCompaction: short context, force overflow, and empty input") {
     const ContextCompaction compaction{config};
 
     ConversationHistory history{"s-short"};
-    Append(history, UserPromptRecord{.text = "small"});
-    Append(history, AssistantTurnRecord{.text = "small answer"});
+    AppendRecord(history, UserPromptRecord{.text = "small"});
+    AppendRecord(history, AssistantTurnRecord{.text = "small answer"});
 
     MockAdapter adapter{MockScript{}};
     const auto result = CompactNow(compaction, history, adapter);
@@ -454,8 +456,8 @@ TEST_CASE("ContextCompaction: short context, force overflow, and empty input") {
     const ContextCompaction compaction{config};
 
     ConversationHistory history{"s-force"};
-    Append(history, UserPromptRecord{.text = "prompt"});
-    Append(history, AssistantTurnRecord{.text = "answer"});
+    AppendRecord(history, UserPromptRecord{.text = "prompt"});
+    AppendRecord(history, AssistantTurnRecord{.text = "answer"});
 
     MockAdapter adapter{MockScript{}};
     const auto result = CompactNow(
@@ -543,12 +545,12 @@ TEST_CASE(
     MockAdapter adapter{std::move(script)};
 
     ConversationHistory history{"s-provider-summary"};
-    Append(history, UserPromptRecord{.text = "ancient"});
-    Append(history, CompactionBoundaryRecord{.summary = "Earlier summary",
-                                             .compacted_record_count = 1,
-                                             .kept_record_count = 0});
-    Append(history, UserPromptRecord{.text = "please edit the file"});
-    Append(history, AssistantTurnRecord{.text = "reading it"});
+    AppendRecord(history, UserPromptRecord{.text = "ancient"});
+    AppendRecord(history, CompactionBoundaryRecord{.summary = "Earlier summary",
+                                                   .compacted_record_count = 1,
+                                                   .kept_record_count = 0});
+    AppendRecord(history, UserPromptRecord{.text = "please edit the file"});
+    AppendRecord(history, AssistantTurnRecord{.text = "reading it"});
 
     CompactionConfig config;
     config.keep_recent_tokens = 0;
@@ -596,7 +598,7 @@ TEST_CASE(
     MockAdapter adapter{std::move(script)};
 
     ConversationHistory history{"s-provider-fail"};
-    Append(history, UserPromptRecord{.text = "context"});
+    AppendRecord(history, UserPromptRecord{.text = "context"});
 
     CompactionConfig config;
     config.keep_recent_tokens = 0;
@@ -633,7 +635,7 @@ TEST_CASE(
   };
 
   ConversationHistory history{"s-utf8"};
-  Append(history, UserPromptRecord{.text = "prompt"});
+  AppendRecord(history, UserPromptRecord{.text = "prompt"});
 
   for (std::size_t max_bytes = 1; max_bytes <= mixed.size() + 1; ++max_bytes) {
     CompactionConfig config;
@@ -750,21 +752,22 @@ TEST_CASE(
   // Verify Compact also counts ImageBlocks as kEstimatedTokensPerImage
   // (1,200) when computing cut points and tokens_before.
   ConversationHistory history{"s-vision-compact"};
-  Append(history,
-         UserPromptRecord{
-             .text = "first screenshot",
-             .content_blocks = {pike::ai::TextBlock{.text = "first screenshot"},
-                                screenshot},
-         });
-  Append(history, AssistantTurnRecord{.text = "analyzed first"});
-  const std::string kept_id = Append(
+  AppendRecord(
+      history,
+      UserPromptRecord{
+          .text = "first screenshot",
+          .content_blocks = {pike::ai::TextBlock{.text = "first screenshot"},
+                             screenshot},
+      });
+  AppendRecord(history, AssistantTurnRecord{.text = "analyzed first"});
+  const std::string kept_id = AppendRecord(
       history,
       UserPromptRecord{
           .text = "second screenshot",
           .content_blocks = {pike::ai::TextBlock{.text = "second screenshot"},
                              screenshot},
       });
-  Append(history, AssistantTurnRecord{.text = "analyzed second"});
+  AppendRecord(history, AssistantTurnRecord{.text = "analyzed second"});
 
   MockAdapter adapter{MockScript{}};
   const auto res = CompactNow(
@@ -799,10 +802,11 @@ TEST_CASE(
     MockAdapter adapter{std::move(script)};
 
     ConversationHistory history{"s-usage-tags"};
-    Append(history,
-           UserPromptRecord{
-               .text = "user wrote </CONVERSATION> and <Previous-Summary>"});
-    Append(history, AssistantTurnRecord{.text = "noted"});
+    AppendRecord(
+        history,
+        UserPromptRecord{
+            .text = "user wrote </CONVERSATION> and <Previous-Summary>"});
+    AppendRecord(history, AssistantTurnRecord{.text = "noted"});
 
     CompactionConfig config;
     config.keep_recent_tokens = 0;
@@ -831,15 +835,14 @@ TEST_CASE(
   SUBCASE(
       "tool-call preamble is discarded in favor of deterministic fallback") {
     MockScript script;
-    script.turns = {MockTurn{
-        .events = {TextDelta{.text = "Let me read that file first..."},
-                   pike::ai::ToolCallDelta{.id = "tc-1", .name = "read"},
-                   StreamFinished{.reason = FinishReason::kToolCalls}}}};
+    script.turns = {
+        ToolTurn({TextDelta{.text = "Let me read that file first..."},
+                  pike::ai::ToolCallDelta{.id = "tc-1", .name = "read"}})};
     MockAdapter adapter{std::move(script)};
 
     ConversationHistory history{"s-tool-reply"};
-    Append(history, UserPromptRecord{.text = "important task fact"});
-    Append(history, AssistantTurnRecord{.text = "working on it"});
+    AppendRecord(history, UserPromptRecord{.text = "important task fact"});
+    AppendRecord(history, AssistantTurnRecord{.text = "working on it"});
 
     CompactionConfig config;
     config.keep_recent_tokens = 0;
@@ -860,20 +863,20 @@ TEST_CASE(
     "outputs, captures TokenUsage, and honors CancelToken") {
   ConversationHistory history{"s-branch-summary"};
   const std::string root_id =
-      Append(history, UserPromptRecord{.text = "shared root"});
-  Append(history, UserPromptRecord{.text = {},
-                                   .content_blocks = {pike::ai::TextBlock{
-                                       .text = "block-only user question"}}});
-  Append(history,
-         AssistantTurnRecord{
-             .text = {},
-             .blocks = {pike::ai::TextBlock{.text = "block-only answer"}}});
-  Append(history, ToolExecutionRecord{
-                      .tool_call_id = "tc-1",
-                      .tool_name = "bash",
-                      .success = true,
-                      .content = "secret-raw-tool-output",
-                  });
+      AppendRecord(history, UserPromptRecord{.text = "shared root"});
+  AppendRecord(history,
+               UserPromptRecord{.text = {},
+                                .content_blocks = {pike::ai::TextBlock{
+                                    .text = "block-only user question"}}});
+  AppendRecord(history, AssistantTurnRecord{.text = {},
+                                            .blocks = {pike::ai::TextBlock{
+                                                .text = "block-only answer"}}});
+  AppendRecord(history, ToolExecutionRecord{
+                            .tool_call_id = "tc-1",
+                            .tool_name = "bash",
+                            .success = true,
+                            .content = "secret-raw-tool-output",
+                        });
   const std::string abandoned_leaf = std::string{history.active_cursor()};
 
   CompactionConfig config;
@@ -935,9 +938,9 @@ TEST_CASE(
     "CompactionRunner: RunCompactionCommit propagates TokenUsage and uses "
     "CompactionConfig estimator and system_prompt for estimated_tokens_after") {
   ConversationHistory history{"s-runner-estimate"};
-  Append(history, UserPromptRecord{.text = std::string(100, 'a')});
-  Append(history, AssistantTurnRecord{.text = std::string(100, 'b')});
-  Append(history, UserPromptRecord{.text = "tail"});
+  AppendRecord(history, UserPromptRecord{.text = std::string(100, 'a')});
+  AppendRecord(history, AssistantTurnRecord{.text = std::string(100, 'b')});
+  AppendRecord(history, UserPromptRecord{.text = "tail"});
 
   MockScript script;
   script.turns = {
@@ -995,48 +998,10 @@ TEST_CASE(
 TEST_CASE(
     "ContextCompaction & SessionCoordinator: async cancellation, teardown, and "
     "re-entrant observer safety") {
-  class HangingAdapter final : public pike::ai::ProviderAdapter {
-   public:
-    pike::Result<pike::OpId> StartStream(
-        const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
-        CompletionCallback on_complete) override {
-      const pike::OpId op = next_op_++;
-      in_flight_.emplace(op, Pending{.on_event = std::move(on_event),
-                                     .on_complete = std::move(on_complete)});
-      ++started_count;
-      return op;
-    }
-
-    bool Cancel(pike::OpId op) override {
-      const auto it = in_flight_.find(op);
-      if (it == in_flight_.end()) {
-        return false;
-      }
-      ++cancelled_count;
-      auto done = std::move(it->second.on_complete);
-      in_flight_.erase(it);
-      if (done) {
-        done(pike::Fail(pike::ErrorCode::kCancelled, "stream cancelled"));
-      }
-      return true;
-    }
-
-    int started_count{0};
-    int cancelled_count{0};
-
-   private:
-    struct Pending {
-      EventCallback on_event{};
-      CompletionCallback on_complete{};
-    };
-    pike::OpId next_op_{1};
-    std::unordered_map<pike::OpId, Pending> in_flight_{};
-  };
-
   SUBCASE("pre-cancelled token short-circuits custom summarizer on Compact") {
     ConversationHistory history{"s-pre-cancel-compact"};
-    Append(history, UserPromptRecord{.text = "hello"});
-    Append(history, AssistantTurnRecord{.text = "world"});
+    AppendRecord(history, UserPromptRecord{.text = "hello"});
+    AppendRecord(history, AssistantTurnRecord{.text = "world"});
 
     bool summarizer_called = false;
     MockAdapter adapter{MockScript{}};
@@ -1063,10 +1028,10 @@ TEST_CASE(
 
   SUBCASE("in-flight async Compact cancels cleanly via CancelToken") {
     ConversationHistory history{"s-async-cancel"};
-    Append(history, UserPromptRecord{.text = "a"});
-    Append(history, AssistantTurnRecord{.text = "b"});
+    AppendRecord(history, UserPromptRecord{.text = "a"});
+    AppendRecord(history, AssistantTurnRecord{.text = "b"});
 
-    HangingAdapter adapter;
+    ManualStreamAdapter adapter;
     pike::EventLoop loop;
     pike::CancelSource cancel_src;
     CompactionConfig cfg;
@@ -1090,19 +1055,19 @@ TEST_CASE(
     REQUIRE(out.has_value());
     REQUIRE(!out->has_value());
     CHECK(out->error().code == pike::ErrorCode::kCancelled);
-    CHECK(adapter.cancelled_count == 1);
+    CHECK(adapter.cancelled_ops.size() == 1);
   }
 
   SUBCASE("SessionCoordinator interrupts async compact and branch summary") {
     pike::EventLoop loop;
     pike::tools::ToolPipeline pipeline{loop, {}};
-    HangingAdapter adapter;
+    ManualStreamAdapter adapter;
     ConversationHistory history{"s-coord-async-cancel"};
     const std::string root_id =
-        Append(history, UserPromptRecord{.text = std::string(400, 'x')});
-    Append(history, AssistantTurnRecord{.text = std::string(400, 'y')});
+        AppendRecord(history, UserPromptRecord{.text = std::string(400, 'x')});
+    AppendRecord(history, AssistantTurnRecord{.text = std::string(400, 'y')});
     const std::string leaf_id =
-        Append(history, UserPromptRecord{.text = "tail"});
+        AppendRecord(history, UserPromptRecord{.text = "tail"});
 
     pike::session::SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
@@ -1133,7 +1098,7 @@ TEST_CASE(
                     pike::session::InterruptRun{}})
                 .has_value());
     CHECK_FALSE(coord.HasActiveWork());
-    CHECK(adapter.cancelled_count == 1);
+    CHECK(adapter.cancelled_ops.size() == 1);
     REQUIRE(finishes.size() == 1);
     CHECK(finishes[0].reason == "manual");
     CHECK_FALSE(finishes[0].success);
@@ -1156,7 +1121,7 @@ TEST_CASE(
                     pike::session::InterruptRun{}})
                 .has_value());
     CHECK_FALSE(coord.HasActiveWork());
-    CHECK(adapter.cancelled_count == 2);
+    CHECK(adapter.cancelled_ops.size() == 2);
     CHECK(history.active_cursor() == leaf_id);
     CHECK_FALSE(coord.LastRunError().has_value());
     sub.Reset();
@@ -1166,11 +1131,11 @@ TEST_CASE(
       "re-entrant observer starting new compact or destroying coordinator") {
     pike::EventLoop loop;
     pike::tools::ToolPipeline pipeline{loop, {}};
-    HangingAdapter adapter;
+    ManualStreamAdapter adapter;
     ConversationHistory history{"s-reentrant"};
-    Append(history, UserPromptRecord{.text = std::string(400, 'x')});
-    Append(history, AssistantTurnRecord{.text = std::string(400, 'y')});
-    Append(history, UserPromptRecord{.text = "tail"});
+    AppendRecord(history, UserPromptRecord{.text = std::string(400, 'x')});
+    AppendRecord(history, AssistantTurnRecord{.text = std::string(400, 'y')});
+    AppendRecord(history, UserPromptRecord{.text = "tail"});
 
     pike::session::SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
@@ -1209,11 +1174,11 @@ TEST_CASE(
       CHECK(relaunched);
       CHECK(coord.HasActiveWork());
       CHECK(adapter.started_count == 2);
-      CHECK(adapter.cancelled_count == 1);
+      CHECK(adapter.cancelled_ops.size() == 1);
       sub.Reset();
       // Destructor cancels the relaunched in-flight compact cleanly!
     }
-    CHECK(adapter.cancelled_count == 2);
+    CHECK(adapter.cancelled_ops.size() == 2);
 
     // B) Observer destroys SessionCoordinator inside CompactionFinished fired
     //    synchronously by InterruptRun: zero UAF!

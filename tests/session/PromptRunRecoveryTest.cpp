@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
@@ -11,7 +13,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 
 #include <algorithm>
@@ -27,6 +29,19 @@
 #include <vector>
 
 namespace {
+
+using pike::test::BashCall;
+using pike::test::CapturedStream;
+using pike::test::CountPatches;
+using pike::test::DrainAll;
+using pike::test::LastAssistantText;
+using pike::test::SessionTestFixture;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
+
+using pike::test::ReadFile;
+
+using pike::test::TempDir;
 
 using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
@@ -57,51 +72,8 @@ using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
 using pike::session::ToolStarted;
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-recovery-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-std::string ReadFileText(const std::string& dir, std::string_view name) {
-  const std::string path = dir + "/" + std::string{name};
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  REQUIRE(fd >= 0);
-  std::string content;
-  char buf[256];
-  ssize_t n;
-  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
-    content.append(buf, static_cast<std::size_t>(n));
-  }
-  REQUIRE(::close(fd) == 0);
-  return content;
-}
-
 ToolCall BashAppend(std::string id, std::string path) {
-  return ToolCall{
-      .index = 0,
-      .id = std::move(id),
-      .name = "bash",
-      .arguments = "{\"command\":\"printf x >> " + std::move(path) + "\"}"};
+  return BashCall(std::move(id), "printf x >> " + path);
 }
 
 RecoveryConfig FastRecovery(std::chrono::milliseconds base,
@@ -117,61 +89,20 @@ RecoveryConfig FastRecovery(std::chrono::milliseconds base,
   return config;
 }
 
-struct CapturedStream {
-  ReadModelBase initial{};
-  std::vector<ReadModelPatch> patches{};
-  bool saw_base{false};
-};
-
-CapturedStream DrainAll(pike::session::ReadModelSubscription& subscription) {
-  CapturedStream capture;
-  for (ReadModelEvent& event : subscription.Drain()) {
-    if (auto* base = std::get_if<ReadModelBase>(&event)) {
-      capture.initial = std::move(*base);
-      capture.saw_base = true;
-    } else {
-      capture.patches.push_back(std::get<ReadModelPatch>(std::move(event)));
-    }
-  }
-  return capture;
-}
-
-template <typename T>
-std::size_t CountPatches(const std::vector<ReadModelPatch>& patches) {
-  return static_cast<std::size_t>(std::count_if(
-      patches.begin(), patches.end(), [](const ReadModelPatch& patch) {
-        return std::holds_alternative<T>(patch.payload);
-      }));
-}
-
-std::string LastAssistantText(const ConversationHistory& history) {
-  const auto records = history.ActiveRecords();
-  for (std::size_t i = records.size(); i > 0; --i) {
-    if (const auto* assistant =
-            std::get_if<AssistantTurnRecord>(&records[i - 1])) {
-      return assistant->text;
-    }
-  }
-  return {};
-}
-
 struct RunStats {
   std::size_t requests{0};
   std::size_t retries{0};
 };
 
 RunStats RunRewordedRateLimit(std::string message) {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
       MockTurn{.terminal_error = pike::MakeError(pike::ErrorCode::kRateLimited,
                                                  std::move(message))},
-      MockTurn{.events = {TextDelta{.text = "recovered"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("recovered"),
   };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-reword"};
@@ -201,22 +132,18 @@ RunStats RunRewordedRateLimit(std::string message) {
 TEST_CASE(
     "PromptRun: rate-limited failures retry on the reactor timer without "
     "rerunning tools") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   pike::Error rate_limited =
       pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
   rate_limited.retry_after_ms = 30;
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Checking. "},
-                          BashAppend("c_append", "side_effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "Checking. "},
+                BashAppend("c_append", "side_effects.txt")}),
       MockTurn{.terminal_error = rate_limited},
-      MockTurn{.events = {TextDelta{.text = "recovered"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("recovered"),
   };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-retry-no-rerun"};
@@ -245,7 +172,7 @@ TEST_CASE(
   CHECK(elapsed >= std::chrono::milliseconds{30});
   // The bash side effect ran exactly once (before the failed turn), and the
   // retried request reused the same tool-result transcript.
-  CHECK(ReadFileText(workspace.Path(), "side_effects.txt") == "x");
+  CHECK(ReadFile(workspace.Path() + "/side_effects.txt") == "x");
   REQUIRE(adapter.Requests().size() == 3);
   CHECK(adapter.Requests()[1].messages.size() ==
         adapter.Requests()[2].messages.size());
@@ -271,10 +198,8 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: exponential backoff doubles up to max_retry_delay then "
     "exhausts") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   for (int i = 0; i < 4; ++i) {
@@ -326,15 +251,12 @@ TEST_CASE(
   for (const pike::ErrorCode code :
        {pike::ErrorCode::kNetworkError, pike::ErrorCode::kTimeout,
         pike::ErrorCode::kUpstreamServerError, pike::ErrorCode::kRateLimited}) {
-    pike::EventLoop loop;
-    TempDir workspace;
-    pike::tools::ToolPipeline pipeline{loop,
-                                       {.workspace_root = workspace.Path()}};
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
     MockScript script;
     script.turns = {
         MockTurn{.terminal_error = pike::MakeError(code, "transient")},
-        MockTurn{.events = {TextDelta{.text = "ok"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
+        TextTurn("ok"),
     };
     MockAdapter adapter{std::move(script)};
     ConversationHistory history{"s-transient"};
@@ -352,15 +274,12 @@ TEST_CASE(
   for (const pike::ErrorCode code :
        {pike::ErrorCode::kAuthError, pike::ErrorCode::kUpstreamBadRequest,
         pike::ErrorCode::kCancelled, pike::ErrorCode::kProtocolError}) {
-    pike::EventLoop loop;
-    TempDir workspace;
-    pike::tools::ToolPipeline pipeline{loop,
-                                       {.workspace_root = workspace.Path()}};
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
     MockScript script;
     script.turns = {
         MockTurn{.terminal_error = pike::MakeError(code, "terminal")},
-        MockTurn{.events = {TextDelta{.text = "unreachable"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
+        TextTurn("unreachable"),
     };
     MockAdapter adapter{std::move(script)};
     ConversationHistory history{"s-terminal"};
@@ -388,18 +307,15 @@ TEST_CASE(
   for (const pike::ErrorCode code :
        {pike::ErrorCode::kRateLimited, pike::ErrorCode::kUpstreamServerError,
         pike::ErrorCode::kContextLengthExceeded}) {
-    pike::EventLoop loop;
-    TempDir workspace;
-    pike::tools::ToolPipeline pipeline{loop,
-                                       {.workspace_root = workspace.Path()}};
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
     MockTurn failing;
     failing.events = {TextDelta{.text = "already emitted"}};
     failing.terminal_error = pike::MakeError(code, "failed mid-stream");
     MockScript script;
     script.turns = {
         std::move(failing),
-        MockTurn{.events = {TextDelta{.text = "unreachable"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
+        TextTurn("unreachable"),
     };
     MockAdapter adapter{std::move(script)};
     ConversationHistory history{"s-partial"};
@@ -419,10 +335,8 @@ TEST_CASE(
 
 TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
   {
-    pike::EventLoop loop;
-    TempDir workspace;
-    pike::tools::ToolPipeline pipeline{loop,
-                                       {.workspace_root = workspace.Path()}};
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
     MockScript script;
     script.turns = {
         MockTurn{.terminal_error =
@@ -442,10 +356,8 @@ TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
     CHECK(adapter.Requests().size() == 1);
   }
   {
-    pike::EventLoop loop;
-    TempDir workspace;
-    pike::tools::ToolPipeline pipeline{loop,
-                                       {.workspace_root = workspace.Path()}};
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
     MockScript script;
     script.turns = {
         MockTurn{.terminal_error = pike::MakeError(
@@ -469,21 +381,17 @@ TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
 TEST_CASE(
     "PromptRun: context overflow compacts within its budget then fails when "
     "exhausted") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Checking. "},
-                          BashAppend("c_append", "side_effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "Checking. "},
+                BashAppend("c_append", "side_effects.txt")}),
       MockTurn{.terminal_error =
                    pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
                                    "maximum context length exceeded")},
-      MockTurn{.events = {TextDelta{.text = "finished after compaction"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("finished after compaction"),
   };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-overflow-compact"};
@@ -512,7 +420,7 @@ TEST_CASE(
 
   REQUIRE(result.has_value());
   CHECK(LastAssistantText(history) == "finished after compaction");
-  CHECK(ReadFileText(workspace.Path(), "side_effects.txt") == "x");
+  CHECK(ReadFile(workspace.Path() + "/side_effects.txt") == "x");
   REQUIRE(adapter.Requests().size() == 3);
   // The retried request is the compacted context: one summary message only.
   REQUIRE(adapter.Requests()[2].messages.size() == 1);
@@ -544,18 +452,15 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: retry countdown and attempt count are projected into "
     "the ReadModel") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
       MockTurn{.terminal_error = pike::MakeError(
                    pike::ErrorCode::kRateLimited,
                    "provider-specific prose that must not be parsed")},
-      MockTurn{.events = {TextDelta{.text = "ok"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("ok"),
   };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-retry-projection"};
@@ -621,10 +526,8 @@ TEST_CASE(
     "SessionCoordinator: overflow commits a boundary to history and journal "
     "without replaying tools") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
@@ -634,18 +537,13 @@ TEST_CASE(
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Checking. "},
-                          BashAppend("c_append", "side_effects.txt"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "Checking. "},
+                BashAppend("c_append", "side_effects.txt")}),
       MockTurn{.terminal_error =
                    pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
                                    "context window is full")},
-      MockTurn{
-          .events = {TextDelta{.text =
-                                   "Work summary: the file was appended once."},
-                     StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "done"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("Work summary: the file was appended once."),
+      TextTurn("done"),
   };
   MockAdapter adapter{std::move(script)};
 
@@ -667,7 +565,7 @@ TEST_CASE(
   REQUIRE(result.has_value());
 
   // Completed tool side effects are durable and never replayed.
-  CHECK(ReadFileText(workspace.Path(), "side_effects.txt") == "x");
+  CHECK(ReadFile(workspace.Path() + "/side_effects.txt") == "x");
   CHECK(CountPatches<ToolStarted>(patches) == 1);
   CHECK(CountPatches<CompactionStarted>(patches) == 1);
 
@@ -751,10 +649,8 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: interrupt during retry backoff ends the run without "
     "waiting") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {

@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "LoopbackHttpServer.hpp"
@@ -21,88 +23,11 @@
 
 namespace {
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-models-e2e-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
+using pike::test::TempDir;
 
- private:
-  std::string path_{};
-};
+using pike::test::TryWriteFileWithParents;
 
-bool WriteText(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  const std::filesystem::path p{path};
-  if (p.has_parent_path()) {
-    std::filesystem::create_directories(p.parent_path(), ec);
-    if (ec) {
-      return false;
-    }
-  }
-  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-  if (!ofs.good()) {
-    return false;
-  }
-  ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-  return ofs.good();
-}
-
-pike::test::RunResult RunPikeOnLoop(pike::EventLoop& loop,
-                                    const std::vector<std::string>& args,
-                                    const std::vector<std::string>& env,
-                                    const std::string& cwd) {
-  pike::ProcDriver driver{loop};
-  std::vector<std::string> argv;
-  argv.push_back(PIKE_E2E_PIKE_BIN);
-  argv.insert(argv.end(), args.begin(), args.end());
-
-  pike::ProcDriver::SpawnConfig cfg{};
-  cfg.working_directory = cwd;
-  cfg.env_unset = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY",     "GEMINI_API_KEY",
-                   "GOOGLE_API_KEY",    "OPENROUTER_API_KEY", "PIKE_PROVIDER",
-                   "PIKE_MODEL",        "PIKE_OFFLINE",       "PIKE_MCP_CONFIG",
-                   "ALL_PROXY",         "HTTP_PROXY",         "HTTPS_PROXY",
-                   "all_proxy",         "http_proxy",         "https_proxy"};
-  for (const std::string& entry : env) {
-    if (const std::size_t eq = entry.find('='); eq != std::string::npos) {
-      cfg.env_set.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
-    }
-  }
-  cfg.deadline = pike::EventLoop::Now() + std::chrono::seconds{10};
-
-  pike::test::RunResult res{};
-  std::optional<pike::ProcDriver::Outcome> outcome;
-  const pike::OpId done_op = loop.CreateOp();
-  auto started = driver.Spawn(
-      std::move(argv), std::move(cfg), {},
-      [&](pike::OpId /*op*/, const pike::ProcDriver::Outcome& out) {
-        outcome = out;
-        loop.Complete(done_op);
-      });
-  REQUIRE(started.has_value());
-  REQUIRE(
-      loop.RunUntil(done_op, pike::EventLoop::Now() + std::chrono::seconds{10})
-          .has_value());
-  REQUIRE(outcome.has_value());
-  res.exit_code = outcome->exit_code;
-  res.stdout_text = std::move(outcome->stdout_data);
-  res.stderr_text = std::move(outcome->stderr_data);
-  return res;
-}
+using pike::test::RunPikeOnLoop;
 
 }  // namespace
 
@@ -208,7 +133,7 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
       "\"base_url\":\"" +
@@ -344,7 +269,7 @@ TEST_CASE(
         };
       }};
   REQUIRE(server.ok());
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
       "\"base_url\":\"" +
@@ -425,7 +350,7 @@ TEST_CASE(
 
   // 1. Cold start (no cache) with bare discovered model via CLI --model +
   //    --provider + --api-key.
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
       "\"base_url\":\"" +
@@ -445,7 +370,7 @@ TEST_CASE(
 
   // 2. Cold start (no cache) with bare discovered model via config.json
   //    default_model.
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"default_model\":\"bare-default-model\",\"providers\":{\"local_gw\":{"
       "\"protocol\":\"openai_chat_completions\",\"base_url\":\"" +
@@ -461,7 +386,7 @@ TEST_CASE(
   CHECK(last_post_body.find("\"bare-default-model\"") != std::string::npos);
 
   // 3. Cold start (no cache) honoring config.json enabled_models scope.
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"enabled_models\":[\"local_gw/scoped-only-model\"],\"providers\":{"
       "\"local_gw\":{\"protocol\":\"openai_chat_completions\",\"base_url\":\"" +
@@ -478,7 +403,7 @@ TEST_CASE(
 
   // 4. `--api-key` paired with `--models <provider>/*` resolves target provider
   //    from the scoped pattern without requiring `--provider` or `--model`.
-  REQUIRE(WriteText(
+  REQUIRE(TryWriteFileWithParents(
       cfg_dir + "/config.json",
       "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
       "\"base_url\":\"" +

@@ -1,3 +1,7 @@
+#include "ReadTestHelpers.hpp"
+
+#include "TestUtils.hpp"
+
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
 #include "ToolsTestHelpers.hpp"
@@ -27,77 +31,17 @@
 
 namespace {
 
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using namespace pike::tools::read_kernel;
 
-std::string MustRenderModelView(const ReadOutcome& outcome,
-                                const ReadRequest& req) {
-  auto rendered = RenderModelView(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
+using pike::test::MustRenderModelView;
 
-std::string MustRenderStructuredJson(const ReadOutcome& outcome,
-                                     const ReadRequest& req) {
-  auto rendered = RenderStructuredJson(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
+using pike::test::MustRenderStructuredJson;
 
-class MemoryByteSource {
- public:
-  explicit MemoryByteSource(std::string data, FileIdentity id = {})
-      : data_(std::move(data)), identity_(id) {
-    identity_.size = data_.size();
-  }
-
-  std::expected<FileIdentity, ReadError> Stat() { return identity_; }
-
-  std::expected<std::size_t, ReadError> ReadAt(std::uint64_t offset,
-                                               std::span<std::byte> buf) {
-    if (offset >= data_.size() || buf.empty()) {
-      return std::size_t{0};
-    }
-    const std::size_t available =
-        data_.size() - static_cast<std::size_t>(offset);
-    const std::size_t count = std::min(available, buf.size());
-    std::memcpy(buf.data(), data_.data() + offset, count);
-    return count;
-  }
-
- private:
-  std::string data_{};
-  FileIdentity identity_{};
-};
-
-static_assert(ByteSource<MemoryByteSource>);
-
-struct TestTempDir {
-  std::string path{};
-
-  TestTempDir() {
-    std::array<char, 48> tmpl = {"/tmp/pike-read-classify-test-XXXXXX"};
-    if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-      path = made;
-    }
-  }
-
-  ~TestTempDir() {
-    if (!path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-    }
-  }
-
-  TestTempDir(const TestTempDir&) = delete;
-  TestTempDir& operator=(const TestTempDir&) = delete;
-};
-
-void WriteBytes(const std::string& path, std::string_view bytes) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  REQUIRE(out.good());
-  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  REQUIRE(out.good());
-}
+using pike::test::MemoryByteSource;
 
 pike::tools::ToolOutcome RunReadViaPipeline(const std::string& workspace,
                                             std::string_view args_json) {
@@ -238,8 +182,8 @@ TEST_CASE(
        .expected_kind = "wasm"},
   };
 
-  TestTempDir dir;
-  REQUIRE(!dir.path.empty());
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
 
   for (const MagicCase& tc : cases) {
     CAPTURE(tc.name);
@@ -253,10 +197,10 @@ TEST_CASE(
     CHECK(bin->size_bytes == tc.bytes.size());
     CHECK(bin->detected_kind == tc.expected_kind);
 
-    const std::string file_path = dir.path + "/" + std::string{tc.name};
-    WriteBytes(file_path, tc.bytes);
+    const std::string file_path = dir.Path() + "/" + std::string{tc.name};
+    WriteFile(file_path, tc.bytes);
     const auto outcome = RunReadViaPipeline(
-        dir.path, std::string(R"({"path":")") + std::string{tc.name} + "\"}");
+        dir.Path(), std::string(R"({"path":")") + std::string{tc.name} + "\"}");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find(std::string{tc.expected_kind}) !=
@@ -265,9 +209,9 @@ TEST_CASE(
 
   SUBCASE("plain text starting with MZ is not misclassified as PE") {
     const std::string text_mz = "MZ is a plain text note\nsecond line\n";
-    WriteBytes(dir.path + "/mz_note.txt", text_mz);
+    WriteFile(dir.Path() + "/mz_note.txt", text_mz);
     const auto outcome =
-        RunReadViaPipeline(dir.path, R"({"path":"mz_note.txt"})");
+        RunReadViaPipeline(dir.Path(), R"({"path":"mz_note.txt"})");
     CHECK(outcome.success == true);
     CHECK(outcome.content ==
           "File: mz_note.txt (lines 1-2 of 2)\n"
@@ -333,14 +277,14 @@ TEST_CASE("ReadDecode: streaming UTF-8 lossy DFA replaces invalid sequences") {
   constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
 
   SUBCASE("legacy Latin-1 bytes decode with U+FFFD and disclose lossy=true") {
-    TestTempDir dir;
-    REQUIRE(!dir.path.empty());
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
     // "café\n" in Latin-1: 0xE9 is invalid UTF-8 lead before '\n'.
     const std::string latin1 = "caf\xE9\nline2\n";
-    WriteBytes(dir.path + "/latin1.txt", latin1);
+    WriteFile(dir.Path() + "/latin1.txt", latin1);
 
     const auto outcome =
-        RunReadViaPipeline(dir.path, R"({"path":"latin1.txt"})");
+        RunReadViaPipeline(dir.Path(), R"({"path":"latin1.txt"})");
     REQUIRE(outcome.success == true);
     CHECK(IsStrictlyValidUtf8(outcome.content));
     CHECK(outcome.content ==
@@ -487,17 +431,17 @@ TEST_CASE(
   constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
 
   SUBCASE("UTF-16LE with BOM transcodes CJK+emoji, strips BOM, notes UTF-8") {
-    TestTempDir dir;
-    REQUIRE(!dir.path.empty());
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
     // BOM + "hi 中 😀\r\nnext\r\n"
     const std::vector<std::uint16_t> units = {
         0xFEFFU, 'h',  'i', ' ', 0x4E2DU, ' ', 0xD83DU, 0xDE00U,
         '\r',    '\n', 'n', 'e', 'x',     't', '\r',    '\n'};
-    WriteBytes(dir.path + "/utf16le.txt",
-               EncodeUtf16Units(units, /*big_endian=*/false));
+    WriteFile(dir.Path() + "/utf16le.txt",
+              EncodeUtf16Units(units, /*big_endian=*/false));
 
     const auto mv_outcome =
-        RunReadViaPipeline(dir.path, R"({"path":"utf16le.txt"})");
+        RunReadViaPipeline(dir.Path(), R"({"path":"utf16le.txt"})");
     REQUIRE(mv_outcome.success == true);
     CHECK(IsStrictlyValidUtf8(mv_outcome.content));
     CHECK(mv_outcome.content ==
@@ -519,15 +463,15 @@ TEST_CASE(
   }
 
   SUBCASE("UTF-16BE with BOM transcodes cleanly and discloses encoding") {
-    TestTempDir dir;
-    REQUIRE(!dir.path.empty());
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
     const std::vector<std::uint16_t> units = {0xFEFFU, 'B',  'E', ' ',
                                               0x4E2DU, '\n', '2', '\n'};
-    WriteBytes(dir.path + "/utf16be.txt",
-               EncodeUtf16Units(units, /*big_endian=*/true));
+    WriteFile(dir.Path() + "/utf16be.txt",
+              EncodeUtf16Units(units, /*big_endian=*/true));
 
     const auto outcome =
-        RunReadViaPipeline(dir.path, R"({"path":"utf16be.txt"})");
+        RunReadViaPipeline(dir.Path(), R"({"path":"utf16be.txt"})");
     REQUIRE(outcome.success == true);
     CHECK(outcome.content ==
           "File: utf16be.txt (lines 1-2 of 2)\n"
@@ -706,8 +650,8 @@ TEST_CASE(
   }
 
   SUBCASE("streaming UTF-16 has no whole-file size cap in ToolPipeline") {
-    TestTempDir dir;
-    REQUIRE(!dir.path.empty());
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
     // 160 KiB UTF-16LE file (4,000 lines of 20 chars) with max_read_bytes=1024.
     std::string ascii;
     ascii.reserve(80'000U);
@@ -719,11 +663,11 @@ TEST_CASE(
     const std::string u16 =
         EncodeAsciiUtf16(ascii, /*big_endian=*/false, /*with_bom=*/true);
     REQUIRE(u16.size() > 2U * kPeekChunkBytes);
-    WriteBytes(dir.path + "/huge_u16.txt", u16);
+    WriteFile(dir.Path() + "/huge_u16.txt", u16);
 
     pike::EventLoop loop;
     pike::tools::ToolPipeline pipeline(loop, pike::tools::ToolPipeline::Config{
-                                                 .workspace_root = dir.path,
+                                                 .workspace_root = dir.Path(),
                                                  .max_read_bytes = 1024U,
                                              });
     const std::array<pike::tools::ToolCallRequest, 1> calls = {

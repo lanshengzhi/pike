@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "PtyHarness.hpp"
@@ -15,41 +17,15 @@
 #include <utility>
 #include <vector>
 
-using pike::test::PtyProcess;
+using pike::test::OpenPtySession;
 using pike::test::RunPike;
 using pike::test::RunResult;
 
 namespace {
 
-class TempDir {
- public:
-  explicit TempDir(const char* tmpl) {
-    std::vector<char> buffer(tmpl, tmpl + std::strlen(tmpl) + 1);
-    if (::mkdtemp(buffer.data()) != nullptr) {
-      path_ = buffer.data();
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
+using pike::test::WriteFile;
 
- private:
-  std::string path_{};
-};
-
-void WriteFile(const std::string& path, const std::string& content) {
-  std::FILE* file = std::fopen(path.c_str(), "wb");
-  REQUIRE(file != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
-          content.size());
-  REQUIRE(std::fclose(file) == 0);
-}
+using pike::test::TempDir;
 
 std::string JsonEscape(std::string_view value) {
   std::string out;
@@ -135,19 +111,18 @@ TEST_CASE(
     "TUI E2E: a PTY launches fullscreen mode by default and restores the "
     "terminal") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
+  auto process = OpenPtySession({}, TuiEnv(config));
 
-  CHECK(process->WaitFor("mock", 5000));
-  CHECK(process->WaitFor("type a prompt", 5000));
-  CHECK(process->Write("\x04"));  // Ctrl+D on the empty editor.
-  CHECK(process->WaitExit(5000));
+  CHECK(process.WaitFor("mock", 5000));
+  CHECK(process.WaitFor("type a prompt", 5000));
+  CHECK(process.Write("\x04"));  // Ctrl+D on the empty editor.
+  CHECK(process.WaitExit(5000));
 
-  CHECK(process->exit_code() == 0);
-  CHECK(process->output().find(kEnterAltScreen) != std::string::npos);
-  CHECK(process->output().find("\x1b[?1049l") != std::string::npos);
-  CHECK(process->output().find("\x1b[?25h") != std::string::npos);
-  CHECK(process->output().find("\x1b[0m") != std::string::npos);
+  CHECK(process.exit_code() == 0);
+  CHECK(process.output().find(kEnterAltScreen) != std::string::npos);
+  CHECK(process.output().find("\x1b[?1049l") != std::string::npos);
+  CHECK(process.output().find("\x1b[?25h") != std::string::npos);
+  CHECK(process.output().find("\x1b[0m") != std::string::npos);
 }
 
 TEST_CASE(
@@ -155,68 +130,66 @@ TEST_CASE(
     "session switch, visibility toggles, and resize") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process =
-      PtyProcess::Spawn({"--tui-mode", "regular"}, TuiEnv(config), {}, 100, 30);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+      OpenPtySession({"--tui-mode", "regular"}, TuiEnv(config), {}, 100, 30);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("first turn\r"));
-  CHECK(process->WaitFor("first turn", 5000));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
-  CHECK(process->output().find("\x1b]133;A\x07") != std::string::npos);
-  CHECK(process->output().find("\x1b]133;B\x07\x1b]133;C\x07") !=
+  CHECK(process.Write("first turn\r"));
+  CHECK(process.WaitFor("first turn", 5000));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
+  CHECK(process.output().find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(process.output().find("\x1b]133;B\x07\x1b]133;C\x07") !=
         std::string::npos);
-  CHECK(process->output().find("you> ") == std::string::npos);
-  CHECK(process->output().find("assistant> ") == std::string::npos);
+  CHECK(process.output().find("you> ") == std::string::npos);
+  CHECK(process.output().find("assistant> ") == std::string::npos);
 
   // Ctrl+O toggles tool output folding with deterministic clear-and-replay.
-  CHECK(process->Write("\x0f"));
-  CHECK(process->WaitFor("tool outputs expanded", 5000));
-  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J") != std::string::npos);
+  CHECK(process.Write("\x0f"));
+  CHECK(process.WaitFor("tool outputs expanded", 5000));
+  CHECK(process.output().find("\x1b[2J\x1b[H\x1b[3J") != std::string::npos);
 
   // Ctrl+T toggles thinking folding with clear-and-replay.
-  const std::size_t before_t = process->output().size();
-  CHECK(process->Write("\x14"));
-  CHECK(process->WaitFor("thinking blocks hidden", 5000));
-  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J", before_t) !=
+  const std::size_t before_t = process.output().size();
+  CHECK(process.Write("\x14"));
+  CHECK(process.WaitFor("thinking blocks hidden", 5000));
+  CHECK(process.output().find("\x1b[2J\x1b[H\x1b[3J", before_t) !=
         std::string::npos);
 
   // Width resize triggers clear-and-replay.
-  const std::size_t before_resize = process->output().size();
-  REQUIRE(process->Resize(75, 24));
-  CHECK(process->WaitForCount("\x1b[2J\x1b[H\x1b[3J", 3, 3000));
-  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J", before_resize) !=
+  const std::size_t before_resize = process.output().size();
+  REQUIRE(process.Resize(75, 24));
+  CHECK(process.WaitForCount("\x1b[2J\x1b[H\x1b[3J", 3, 3000));
+  CHECK(process.output().find("\x1b[2J\x1b[H\x1b[3J", before_resize) !=
         std::string::npos);
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
-  CHECK(process->output().find(kEnterAltScreen) == std::string::npos);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
+  CHECK(process.output().find(kEnterAltScreen) == std::string::npos);
 }
 
 TEST_CASE(
     "TUI E2E: multi-turn prompts render and emit exit transcript cleanly") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, TuiEnv(config));
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("first turn\r"));
-  CHECK(process->WaitFor("first turn", 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("first turn\r"));
+  CHECK(process.WaitFor("first turn", 5000));
+  CHECK(process.WaitFor("ready", 5000));
 
-  CHECK(process->Write("second turn\r"));
-  CHECK(process->WaitFor("second turn", 5000));
-  CHECK(process->WaitForCount("ready", 2, 5000));
+  CHECK(process.Write("second turn\r"));
+  CHECK(process.WaitFor("second turn", 5000));
+  CHECK(process.WaitForCount("ready", 2, 5000));
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
   // Default fullscreenExitOutput=transcript writes the conversation after
   // exiting the alternate screen buffer.
-  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  const std::size_t exit_alt = process.output().find("\x1b[?1049l");
   REQUIRE(exit_alt != std::string::npos);
-  const std::string after_exit = process->output().substr(exit_alt);
+  const std::string after_exit = process.output().substr(exit_alt);
   CHECK(after_exit.find("first turn") != std::string::npos);
   CHECK(after_exit.find("second turn") != std::string::npos);
 }
@@ -240,61 +213,59 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
-  auto process = PtyProcess::Spawn({}, env, workspace.Path());
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path());
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("read the note\r"));
-  CHECK(process->WaitFor("note.txt", 5000));
-  CHECK(process->WaitFor("hello from the tool", 5000));
-  CHECK(process->WaitFor("Tool result received.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
-  CHECK(process->output().find("tool> ") == std::string::npos);
-  CHECK(pike::tui::StripAnsi(process->output()).find("read note.txt") !=
+  CHECK(process.Write("read the note\r"));
+  CHECK(process.WaitFor("note.txt", 5000));
+  CHECK(process.WaitFor("hello from the tool", 5000));
+  CHECK(process.WaitFor("Tool result received.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
+  CHECK(process.output().find("tool> ") == std::string::npos);
+  CHECK(pike::tui::StripAnsi(process.output()).find("read note.txt") !=
         std::string::npos);
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
     "TUI E2E: slash commands and !bash dispatch without blocking the reactor") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, TuiEnv(config));
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("/model\r"));
-  CHECK(process->WaitFor("Select model", 5000));
-  CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("mock", 5000));
+  CHECK(process.Write("/model\r"));
+  CHECK(process.WaitFor("Select model", 5000));
+  CHECK(process.Write("\x1b"));
+  CHECK(process.WaitFor("mock", 5000));
 
-  CHECK(process->Write("/resume\r"));
-  CHECK(process->WaitFor("Select session", 5000));
-  CHECK(process->WaitFor("+ new session", 5000));
-  CHECK(process->Write("\x1b"));
+  CHECK(process.Write("/resume\r"));
+  CHECK(process.WaitFor("Select session", 5000));
+  CHECK(process.WaitFor("+ new session", 5000));
+  CHECK(process.Write("\x1b"));
 
-  CHECK(process->Write("/session\r"));
-  CHECK(process->WaitFor("session ", 5000));
+  CHECK(process.Write("/session\r"));
+  CHECK(process.WaitFor("session ", 5000));
 
   // An empty session has no record to replace: the command reports the clear
   // boundary error instead of inventing a summary.
-  CHECK(process->Write("/compact\r"));
-  CHECK(process->WaitFor("cannot compact an empty conversation", 5000));
+  CHECK(process.Write("/compact\r"));
+  CHECK(process.WaitFor("cannot compact an empty conversation", 5000));
 
-  CHECK(process->Write("/new\r"));
-  CHECK(process->WaitFor("new session", 5000));
+  CHECK(process.Write("/new\r"));
+  CHECK(process.WaitFor("new session", 5000));
 
-  CHECK(process->Write("!echo shell-output\r"));
-  CHECK(process->WaitFor("$ echo shell-output", 5000));
-  CHECK(process->WaitFor("shell command finished", 5000));
-  CHECK(process->WaitForCount("shell-output", 2, 5000));
-  CHECK(process->output().find("shell> ") == std::string::npos);
+  CHECK(process.Write("!echo shell-output\r"));
+  CHECK(process.WaitFor("$ echo shell-output", 5000));
+  CHECK(process.WaitFor("shell command finished", 5000));
+  CHECK(process.WaitForCount("shell-output", 2, 5000));
+  CHECK(process.output().find("shell> ") == std::string::npos);
 
-  CHECK(process->Write("/quit\r"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("/quit\r"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
@@ -317,26 +288,25 @@ TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
-  auto process = PtyProcess::Spawn({}, env, workspace.Path());
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path());
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("start the task\r"));
-  CHECK(process->WaitFor("$ sleep 1", 5000));
-  CHECK(process->Write("steer now\r"));
-  CHECK(process->WaitFor("steering queued", 5000));
-  CHECK(process->Write("follow later\x1b[13;3u"));
-  CHECK(process->WaitFor("follow-up queued", 5000));
-  CHECK(process->WaitFor("steered answer", 5000));
-  CHECK(process->WaitFor("follow-up answer", 5000));
-  CHECK(process->WaitFor("ready", 5000));
-  CHECK(process->output().find("a run is active") == std::string::npos);
-  CHECK(process->output().find("not available in this build") ==
+  CHECK(process.Write("start the task\r"));
+  CHECK(process.WaitFor("$ sleep 1", 5000));
+  CHECK(process.Write("steer now\r"));
+  CHECK(process.WaitFor("steering queued", 5000));
+  CHECK(process.Write("follow later\x1b[13;3u"));
+  CHECK(process.WaitFor("follow-up queued", 5000));
+  CHECK(process.WaitFor("steered answer", 5000));
+  CHECK(process.WaitFor("follow-up answer", 5000));
+  CHECK(process.WaitFor("ready", 5000));
+  CHECK(process.output().find("a run is active") == std::string::npos);
+  CHECK(process.output().find("not available in this build") ==
         std::string::npos);
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
@@ -357,25 +327,24 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
-  auto process = PtyProcess::Spawn({}, env, workspace.Path());
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path());
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("run the slow tool\r"));
-  CHECK(process->WaitFor("sleep 10", 5000));
-  CHECK(process->Write("\x1b"));  // Escape interrupts the active Prompt Run.
-  CHECK(process->WaitFor("stopping", 5000));
+  CHECK(process.Write("run the slow tool\r"));
+  CHECK(process.WaitFor("sleep 10", 5000));
+  CHECK(process.Write("\x1b"));  // Escape interrupts the active Prompt Run.
+  CHECK(process.WaitFor("stopping", 5000));
   // The aborted run renders its preserved detail without an Error: prefix
   // (ADR-0003).
-  CHECK(process->WaitFor("prompt run interrupted", 5000));
-  CHECK(process->WaitFor("aborted", 5000));
-  CHECK(process->output().find("Error:") == std::string::npos);
-  CHECK(process->output().find("aborted> ") == std::string::npos);
+  CHECK(process.WaitFor("prompt run interrupted", 5000));
+  CHECK(process.WaitFor("aborted", 5000));
+  CHECK(process.output().find("Error:") == std::string::npos);
+  CHECK(process.output().find("aborted> ") == std::string::npos);
 
   // The interrupted prompt is restored into the editor; clear it, then exit.
-  CHECK(process->Write("\x15\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x15\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -384,20 +353,19 @@ TEST_CASE(
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_MOCK_ERROR=RateLimited:mock rate limit");
   env.push_back("PIKE_RECOVERY_MAX_RETRIES=0");
-  auto process = PtyProcess::Spawn({}, env);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("please fail\r"));
-  CHECK(process->WaitFor("Error: RateLimited: mock rate limit", 5000));
-  CHECK(process->WaitForCount("RateLimited: mock rate limit", 2, 5000));
-  CHECK(process->output().find("please fail") != std::string::npos);
-  CHECK(process->output().find("you> ") == std::string::npos);
-  CHECK(process->output().find("error> ") == std::string::npos);
+  CHECK(process.Write("please fail\r"));
+  CHECK(process.WaitFor("Error: RateLimited: mock rate limit", 5000));
+  CHECK(process.WaitForCount("RateLimited: mock rate limit", 2, 5000));
+  CHECK(process.output().find("please fail") != std::string::npos);
+  CHECK(process.output().find("you> ") == std::string::npos);
+  CHECK(process.output().find("error> ") == std::string::npos);
 
-  CHECK(process->Write("\x15\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x15\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
@@ -416,17 +384,16 @@ TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
   const std::string session_id = (*listed)[0].session_id;
   REQUIRE(!session_id.empty());
 
-  auto process = PtyProcess::Spawn({"--session", session_id}, base_env);
-  REQUIRE(process.has_value());
-  CHECK(process->WaitFor("remember this", 5000));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->output().find("\x1b]133;A\x07") != std::string::npos);
-  CHECK(process->output().find("you> ") == std::string::npos);
-  CHECK(process->output().find("assistant> ") == std::string::npos);
+  auto process = OpenPtySession({"--session", session_id}, base_env);
+  CHECK(process.WaitFor("remember this", 5000));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.output().find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(process.output().find("you> ") == std::string::npos);
+  CHECK(process.output().find("assistant> ") == std::string::npos);
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: -r / --resume opens the interactive session picker") {
@@ -439,85 +406,81 @@ TEST_CASE("TUI E2E: -r / --resume opens the interactive session picker") {
   const RunResult printed = RunPike({"-p", "picker target"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
-  auto process = PtyProcess::Spawn({"-r"}, base_env);
-  REQUIRE(process.has_value());
-  CHECK(process->WaitFor("Select session", 5000));
-  CHECK(process->WaitFor("picker target", 5000));
-  CHECK(process->Write("\x1b"));  // Dismiss picker.
-  CHECK(process->Write("\x04"));  // Exit cleanly.
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  auto process = OpenPtySession({"-r"}, base_env);
+  CHECK(process.WaitFor("Select session", 5000));
+  CHECK(process.WaitFor("picker target", 5000));
+  CHECK(process.Write("\x1b"));  // Dismiss picker.
+  CHECK(process.Write("\x04"));  // Exit cleanly.
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
     "TUI E2E: Ctrl+J and Shift+Enter insert newlines and Enter submits once") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, TuiEnv(config));
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
   // Ctrl+J (0x0A) inserts a line break instead of submitting.
-  CHECK(process->Write("line one\nline two"));
-  CHECK_FALSE(process->WaitFor("Hello from the pike mock adapter.", 300));
+  CHECK(process.Write("line one\nline two"));
+  CHECK_FALSE(process.WaitFor("Hello from the pike mock adapter.", 300));
   // Shift+Enter as a Kitty CSI-u sequence does the same.
-  CHECK(process->Write("\x1b[13;2uline three"));
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("\x1b[13;2uline three"));
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: UTF-8 prompts survive editing and commit intact") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, TuiEnv(config));
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C\r"));
-  CHECK(process->WaitFor("\xE4\xB8\x96\xE7\x95\x8C", 5000));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitForCount("ready", 1, 5000));
+  CHECK(process.Write("h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C\r"));
+  CHECK(process.WaitFor("\xE4\xB8\x96\xE7\x95\x8C", 5000));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitForCount("ready", 1, 5000));
 
   // One Backspace removes a whole three-byte glyph, never a partial one.
-  CHECK(process->Write("\xE4\xB8\x96\xE7\x95\x8C\x7f\xE5\xA5\xBD\r"));
-  CHECK(process->WaitFor("\xE4\xB8\x96\xE5\xA5\xBD", 5000));
-  CHECK(process->WaitForCount("ready", 2, 5000));
+  CHECK(process.Write("\xE4\xB8\x96\xE7\x95\x8C\x7f\xE5\xA5\xBD\r"));
+  CHECK(process.WaitFor("\xE4\xB8\x96\xE5\xA5\xBD", 5000));
+  CHECK(process.WaitForCount("ready", 2, 5000));
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config));
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, TuiEnv(config));
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("alpha prompt\r"));
-  CHECK(process->WaitFor("alpha prompt", 5000));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitForCount("ready", 1, 5000));
+  CHECK(process.Write("alpha prompt\r"));
+  CHECK(process.WaitFor("alpha prompt", 5000));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitForCount("ready", 1, 5000));
 
   // A draft survives a round trip through history.
-  CHECK(process->Write("draft-marker"));
-  CHECK(process->Write("\x1b[A"));  // Up: recall the previous prompt.
-  CHECK(process->Write("\x1b[B"));  // Down: back to the saved draft.
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("draft-marker", 5000));
-  CHECK(process->WaitForCount("ready", 2, 5000));
+  CHECK(process.Write("draft-marker"));
+  CHECK(process.Write("\x1b[A"));  // Up: recall the previous prompt.
+  CHECK(process.Write("\x1b[B"));  // Down: back to the saved draft.
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("draft-marker", 5000));
+  CHECK(process.WaitForCount("ready", 2, 5000));
 
   // Two Ups reach the oldest entry, which is then submitted again.
-  CHECK(process->Write("\x1b[A\x1b[A\r"));
-  CHECK(process->WaitForCount("alpha prompt", 2, 5000));
-  CHECK(process->WaitForCount("ready", 3, 5000));
+  CHECK(process.Write("\x1b[A\x1b[A\r"));
+  CHECK(process.WaitForCount("alpha prompt", 2, 5000));
+  CHECK(process.WaitForCount("ready", 3, 5000));
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -529,97 +492,94 @@ TEST_CASE(
   WriteFile(workspace.Path() + "/note.txt", "hello from the completion file\n");
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
-  auto process = PtyProcess::Spawn({}, env, workspace.Path());
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path());
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
   // Typing '/' opens the command list; typing narrows it.
-  CHECK(process->Write("/"));
-  CHECK(process->WaitFor("commands", 5000));
-  CHECK(process->Write("mo"));
-  CHECK(process->WaitFor("/model", 5000));
+  CHECK(process.Write("/"));
+  CHECK(process.WaitFor("commands", 5000));
+  CHECK(process.Write("mo"));
+  CHECK(process.WaitFor("/model", 5000));
 
   // Tab accepts the completion without submitting the command.
-  CHECK(process->Write("\t"));
-  CHECK_FALSE(process->WaitFor("Select model", 300));
+  CHECK(process.Write("\t"));
+  CHECK_FALSE(process.WaitFor("Select model", 300));
   // A following Enter submits the completed command.
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Select model", 5000));
-  CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("mock", 5000));
-  CHECK(process->Write("\x15"));  // Clear the completed command.
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Select model", 5000));
+  CHECK(process.Write("\x1b"));
+  CHECK(process.WaitFor("mock", 5000));
+  CHECK(process.Write("\x15"));  // Clear the completed command.
 
   // Enter on the open command menu accepts and submits in one step.
-  CHECK(process->Write("/mo"));
-  CHECK(process->WaitFor("commands", 5000));
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Select model", 5000));
-  CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("mock", 5000));
-  CHECK(process->Write("\x15"));
+  CHECK(process.Write("/mo"));
+  CHECK(process.WaitFor("commands", 5000));
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Select model", 5000));
+  CHECK(process.Write("\x1b"));
+  CHECK(process.WaitFor("mock", 5000));
+  CHECK(process.Write("\x15"));
 
   // @path completion lists workspace files and completes without submitting.
-  CHECK(process->Write("read @not"));
-  CHECK(process->WaitFor("paths", 5000));
-  CHECK(process->WaitFor("note.txt", 5000));
-  CHECK(process->Write("\r"));
-  CHECK_FALSE(process->WaitFor("Hello from the pike mock adapter.", 300));
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("read @not"));
+  CHECK(process.WaitFor("paths", 5000));
+  CHECK(process.WaitFor("note.txt", 5000));
+  CHECK(process.Write("\r"));
+  CHECK_FALSE(process.WaitFor("Hello from the pike mock adapter.", 300));
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_HARDWARE_CURSOR=1");
-  auto process = PtyProcess::Spawn({}, env, {}, 100, 30);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, {}, 100, 30);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
   // Ten visual lines exceed the editor window, so it scrolls with the caret.
   for (int i = 1; i <= 9; ++i) {
-    CHECK(process->Write("line-" + std::to_string(i) + "\n"));
+    CHECK(process.Write("line-" + std::to_string(i) + "\n"));
   }
-  CHECK(process->Write("tail-marker"));
-  CHECK(process->WaitFor("tail-marker", 5000));
+  CHECK(process.Write("tail-marker"));
+  CHECK(process.WaitFor("tail-marker", 5000));
 
   std::size_t frames = 0;
-  for (std::size_t at = process->output().find("\x1b[?2026h");
+  for (std::size_t at = process.output().find("\x1b[?2026h");
        at != std::string::npos;
-       at = process->output().find("\x1b[?2026h", at + 1)) {
+       at = process.output().find("\x1b[?2026h", at + 1)) {
     ++frames;
   }
-  const std::size_t before = process->output().size();
-  REQUIRE(process->Resize(70, 14));
+  const std::size_t before = process.output().size();
+  REQUIRE(process.Resize(70, 14));
   // One atomic synchronized frame repaints after SIGWINCH.
-  CHECK(process->WaitForCount("\x1b[?2026h", frames + 1, 3000));
+  CHECK(process.WaitForCount("\x1b[?2026h", frames + 1, 3000));
 
   // The frame drawn after the resize still shows the caret line.
-  const std::string fresh = process->output().substr(before);
+  const std::string fresh = process.output().substr(before);
   CHECK(fresh.find("tail-marker") != std::string::npos);
   CHECK(fresh.find("\x1b[?25h") != std::string::npos);
 
   // The whole multi-line prompt is still submitted as one prompt.
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
   // Exit transcript includes the entire multi-line prompt wrapped in OSC 133.
-  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  const std::size_t exit_alt = process.output().find("\x1b[?1049l");
   REQUIRE(exit_alt != std::string::npos);
-  CHECK(process->output().find("line-1", exit_alt) != std::string::npos);
-  CHECK(process->output().find("tail-marker", exit_alt) != std::string::npos);
-  CHECK(process->output().find("\x1b]133;A\x07", exit_alt) !=
-        std::string::npos);
-  CHECK(process->output().find("you> ", exit_alt) == std::string::npos);
+  CHECK(process.output().find("line-1", exit_alt) != std::string::npos);
+  CHECK(process.output().find("tail-marker", exit_alt) != std::string::npos);
+  CHECK(process.output().find("\x1b]133;A\x07", exit_alt) != std::string::npos);
+  CHECK(process.output().find("you> ", exit_alt) == std::string::npos);
 }
 
 TEST_CASE(
@@ -643,40 +603,40 @@ TEST_CASE(
             R"({"default_thinking":"medium"})");
 
   auto process =
-      PtyProcess::Spawn({}, TuiEnv(config, workspace.Path()), workspace.Path());
-  REQUIRE(process.has_value());
+      OpenPtySession({}, TuiEnv(config, workspace.Path()), workspace.Path());
 
   // Startup opens the in-TUI Project Trust selector when untrusted .pike
   // resources exist (without blocking pre-TUI stdin).
-  REQUIRE(process->WaitFor("Project trust", 5000));
-  REQUIRE(process->WaitFor("Trust this project?", 5000));
-  REQUIRE(process->WaitFor("Current session: untrusted", 5000));
-  const std::string modal_plain = pike::tui::StripAnsi(process->output());
-  CHECK(process->output().find(kEnterAltScreen) != std::string::npos);
+  REQUIRE(process.WaitFor("Project trust", 5000));
+  REQUIRE(process.WaitFor("Trust this project?", 5000));
+  REQUIRE(process.WaitFor("Current session: untrusted", 5000));
+  const std::string modal_plain = pike::tui::StripAnsi(process.output());
+  CHECK(process.output().find(kEnterAltScreen) != std::string::npos);
   CHECK(modal_plain.find("↑↓ navigate  enter save  esc cancel") !=
         std::string::npos);
 
   // Confirm default option ("Trust (save to trust.json)") inside the TUI.
-  CHECK(process->Write("\r"));
-  REQUIRE(process->WaitFor("reloaded resources (trust=trusted", 5000));
-  REQUIRE(process->WaitFor("medium", 5000));
+  CHECK(process.Write("\r"));
+  REQUIRE(process.WaitFor("reloaded resources (trust=trusted", 5000));
+  REQUIRE(process.WaitFor("medium", 5000));
 
-  const std::string after_trust_plain = pike::tui::StripAnsi(process->output());
+  const std::string after_trust_plain = pike::tui::StripAnsi(process.output());
   CHECK(after_trust_plain.find("pike v") != std::string::npos);
   CHECK(after_trust_plain.find("type a prompt") != std::string::npos);
 
   // /trust with no args reopens the selector showing saved decision and ✓.
-  const std::size_t before_reopen = process->output().size();
-  CHECK(process->Write("/trust\r"));
-  CHECK(process->WaitFor("Saved decision: trusted", 5000));
-  CHECK(process->WaitFor("Current session: trusted", 5000));
-  CHECK(pike::tui::StripAnsi(process->output().substr(before_reopen))
-            .find("✓ ") != std::string::npos);
-  CHECK(process->Write("\x1b"));
+  const std::size_t before_reopen = process.output().size();
+  CHECK(process.Write("/trust\r"));
+  CHECK(process.WaitFor("Saved decision: trusted", 5000));
+  CHECK(process.WaitFor("Current session: trusted", 5000));
+  CHECK(
+      pike::tui::StripAnsi(process.output().substr(before_reopen)).find("✓ ") !=
+      std::string::npos);
+  CHECK(process.Write("\x1b"));
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -690,58 +650,57 @@ TEST_CASE(
 
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_CLIPBOARD_OSC52=1");
-  auto process = PtyProcess::Spawn({"--use-theme", "dark"}, env);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({"--use-theme", "dark"}, env);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
   // Submit one turn so /copy and /session have real content.
-  CHECK(process->Write("hello copy\r"));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("hello copy\r"));
+  CHECK(process.WaitFor("ready", 5000));
 
   // /copy emits OSC 52 clipboard sequence.
-  CHECK(process->Write("/copy\r"));
-  CHECK(process->WaitFor("\x1b]52;c;", 5000));
-  CHECK(process->WaitFor("copied last assistant message", 5000));
+  CHECK(process.Write("/copy\r"));
+  CHECK(process.WaitFor("\x1b]52;c;", 5000));
+  CHECK(process.WaitFor("copied last assistant message", 5000));
 
   // /thinking sets level directly and Shift+Tab cycles it.
-  CHECK(process->Write("/thinking low\r"));
-  CHECK(process->WaitFor("thinking=low", 5000));
-  CHECK(process->Write("\x1b[Z"));  // Shift+Tab
-  CHECK(process->WaitFor("thinking=medium", 5000));
+  CHECK(process.Write("/thinking low\r"));
+  CHECK(process.WaitFor("thinking=low", 5000));
+  CHECK(process.Write("\x1b[Z"));  // Shift+Tab
+  CHECK(process.WaitFor("thinking=medium", 5000));
 
   // /scoped-models opens modal and saves with Ctrl+S.
-  CHECK(process->Write("/scoped-models\r"));
-  CHECK(process->WaitFor("Scoped models", 5000));
-  CHECK(process->Write("\x1b"));
+  CHECK(process.Write("/scoped-models\r"));
+  CHECK(process.WaitFor("Scoped models", 5000));
+  CHECK(process.Write("\x1b"));
 
   // /settings opens interactive settings modal and applies a theme via the
   // live Theme submenu without triggering a full resource/MCP reload.
-  CHECK(process->Write("/settings\r"));
-  CHECK(process->WaitFor("Settings", 5000));
-  CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("Theme", 5000));
-  CHECK(process->Write("light\r"));
-  CHECK(process->WaitFor("theme=light", 5000));
-  CHECK(process->Write("\x1b"));
+  CHECK(process.Write("/settings\r"));
+  CHECK(process.WaitFor("Settings", 5000));
+  CHECK(process.Write("\r"));
+  CHECK(process.WaitFor("Theme", 5000));
+  CHECK(process.Write("light\r"));
+  CHECK(process.WaitFor("theme=light", 5000));
+  CHECK(process.Write("\x1b"));
 
   // /hotkeys opens keybindings reference modal; PageDown scrolls to app.*.
-  CHECK(process->Write("/hotkeys\r"));
-  CHECK(process->WaitFor("Hotkeys", 5000));
-  CHECK(process->Write("\x1b[6~\x1b[6~\x1b[6~\x1b[6~"));
-  CHECK(process->WaitFor("shift+tab", 5000));
-  CHECK(process->Write("\x1b"));
+  CHECK(process.Write("/hotkeys\r"));
+  CHECK(process.WaitFor("Hotkeys", 5000));
+  CHECK(process.Write("\x1b[6~\x1b[6~\x1b[6~\x1b[6~"));
+  CHECK(process.WaitFor("shift+tab", 5000));
+  CHECK(process.Write("\x1b"));
 
   // /session prints detailed session statistics.
-  CHECK(process->Write("/session\r"));
-  CHECK(process->WaitFor("Session statistics", 5000));
+  CHECK(process.Write("/session\r"));
+  CHECK(process.WaitFor("Session statistics", 5000));
 
   // /quit exits cleanly and prints resume-hint per settings.json.
-  CHECK(process->Write("/quit\r"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
-  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  CHECK(process.Write("/quit\r"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
+  const std::size_t exit_alt = process.output().find("\x1b[?1049l");
   REQUIRE(exit_alt != std::string::npos);
-  CHECK(process->output().find("pike --session ", exit_alt) !=
+  CHECK(process.output().find("pike --session ", exit_alt) !=
         std::string::npos);
 }
 
@@ -759,25 +718,24 @@ TEST_CASE("TUI E2E: Alt+Up restores queued prompts into the editor") {
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
-  auto process = PtyProcess::Spawn({}, env, workspace.Path());
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path());
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("launch slow\r"));
-  CHECK(process->WaitFor("$ sleep 5", 5000));
-  CHECK(process->Write("queued-restore-text\r"));
-  CHECK(process->WaitFor("steering queued", 5000));
+  CHECK(process.Write("launch slow\r"));
+  CHECK(process.WaitFor("$ sleep 5", 5000));
+  CHECK(process.Write("queued-restore-text\r"));
+  CHECK(process.WaitFor("steering queued", 5000));
 
   // Alt+Up pops the queued message back into the editor.
-  CHECK(process->Write("\x1b[1;3A"));
-  CHECK(process->WaitFor("restored queued prompts to editor", 5000));
+  CHECK(process.Write("\x1b[1;3A"));
+  CHECK(process.WaitFor("restored queued prompts to editor", 5000));
 
   // Interrupt the running sleep tool and exit cleanly.
-  CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("prompt run interrupted", 5000));
-  CHECK(process->Write("\x15\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x1b"));
+  CHECK(process.WaitFor("prompt run interrupted", 5000));
+  CHECK(process.Write("\x15\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: Ctrl+G invokes external editor and reloads prompt") {
@@ -788,17 +746,16 @@ TEST_CASE("TUI E2E: Ctrl+G invokes external editor and reloads prompt") {
 
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("EDITOR=" + editor_script);
-  auto process = PtyProcess::Spawn({}, env);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process = OpenPtySession({}, env);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("\x07"));  // Ctrl+G
-  CHECK(process->WaitFor("loaded prompt from external editor", 5000));
-  CHECK(process->WaitFor("edited-by-external", 5000));
+  CHECK(process.Write("\x07"));  // Ctrl+G
+  CHECK(process.WaitFor("loaded prompt from external editor", 5000));
+  CHECK(process.WaitFor("edited-by-external", 5000));
 
-  CHECK(process->Write("\x15\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x15\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: /resume Tab toggles all directories and Ctrl+D deletes") {
@@ -814,28 +771,27 @@ TEST_CASE("TUI E2E: /resume Tab toggles all directories and Ctrl+D deletes") {
   REQUIRE(r2.exit_code == 0);
 
   auto process =
-      PtyProcess::Spawn({"-r"}, TuiEnv(config, dir_a.Path()), dir_a.Path());
-  REQUIRE(process.has_value());
-  CHECK(process->WaitFor("Select session", 5000));
-  CHECK(process->WaitFor("alpha-session-msg", 5000));
+      OpenPtySession({"-r"}, TuiEnv(config, dir_a.Path()), dir_a.Path());
+  CHECK(process.WaitFor("Select session", 5000));
+  CHECK(process.WaitFor("alpha-session-msg", 5000));
 
   // Tab switches to all directories and surfaces dir_b's session too.
-  CHECK(process->Write("\t"));
-  CHECK(process->WaitFor("Select session (all directories)", 5000));
-  CHECK(process->WaitFor("beta-session-msg", 5000));
+  CHECK(process.Write("\t"));
+  CHECK(process.WaitFor("Select session (all directories)", 5000));
+  CHECK(process.WaitFor("beta-session-msg", 5000));
 
   // Select first real session (down past "+ new session"), press Ctrl+D twice
   // to confirm deletion.
-  CHECK(process->Write("\x1b[B"));
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitFor("press Ctrl+D again to delete session", 5000));
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitFor("deleted session", 5000));
+  CHECK(process.Write("\x1b[B"));
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitFor("press Ctrl+D again to delete session", 5000));
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitFor("deleted session", 5000));
 
-  CHECK(process->Write("\x1b"));
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x1b"));
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -903,42 +859,41 @@ TEST_CASE(
   env.push_back("PIKE_TRUE_COLOR=1");
   env.push_back("PIKE_HYPERLINKS=1");
 
-  auto process = PtyProcess::Spawn(
-      {"--theme", custom_theme, "--use-theme", "custom-solar"}, env,
-      workspace.Path(), 100, 30);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  auto process =
+      OpenPtySession({"--theme", custom_theme, "--use-theme", "custom-solar"},
+                     env, workspace.Path(), 100, 30);
+  REQUIRE(process.WaitFor("type a prompt", 5000));
 
-  CHECK(process->Write("show dot\r"));
-  CHECK(process->WaitFor("dot.png", 5000));
-  CHECK(process->WaitFor("for details.", 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process.Write("show dot\r"));
+  CHECK(process.WaitFor("dot.png", 5000));
+  CHECK(process.WaitFor("for details.", 5000));
+  CHECK(process.WaitFor("ready", 5000));
   // Custom theme truecolor accent (#123456 -> 18;52;86) is applied.
-  CHECK(process->output().find("38;2;18;52;86") != std::string::npos);
-  CHECK(process->output().find("tool> ") == std::string::npos);
-  CHECK(pike::tui::StripAnsi(process->output()).find("read dot.png") !=
+  CHECK(process.output().find("38;2;18;52;86") != std::string::npos);
+  CHECK(process.output().find("tool> ") == std::string::npos);
+  CHECK(pike::tui::StripAnsi(process.output()).find("read dot.png") !=
         std::string::npos);
 
   // OSC 8 hyperlink sequence emitted for markdown link.
-  CHECK(process->output().find("\x1b]8;;https://example.com/pike\x07") !=
+  CHECK(process.output().find("\x1b]8;;https://example.com/pike\x07") !=
         std::string::npos);
 
   // Expand tool output with Ctrl+O so the inline Kitty image renders.
-  CHECK(process->Write("\x0f"));
-  CHECK(process->WaitFor("\x1b_G", 5000));
+  CHECK(process.Write("\x0f"));
+  CHECK(process.WaitFor("\x1b_G", 5000));
 
   // Open floating overlay (/hotkeys) over the image — must emit Kitty delete
   // sequence (\x1b_Ga=d,d=I) so the image never paints over the modal.
-  const std::size_t before_overlay = process->output().size();
-  CHECK(process->Write("/hotkeys\r"));
-  CHECK(process->WaitFor("Hotkeys", 5000));
-  CHECK(process->output().find("\x1b_Ga=d,d=I", before_overlay) !=
+  const std::size_t before_overlay = process.output().size();
+  CHECK(process.Write("/hotkeys\r"));
+  CHECK(process.WaitFor("Hotkeys", 5000));
+  CHECK(process.output().find("\x1b_Ga=d,d=I", before_overlay) !=
         std::string::npos);
-  CHECK(process->Write("\x1b"));
+  CHECK(process.Write("\x1b"));
 
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -956,13 +911,12 @@ TEST_CASE(
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_MCP_CONFIG=" + mcp_path);
 
-  auto process = PtyProcess::Spawn({}, env);
-  REQUIRE(process.has_value());
-  CHECK(process->WaitFor("mock", 2500));
-  CHECK(process->WaitFor("type a prompt", 2500));
-  CHECK(process->Write("\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  auto process = OpenPtySession({}, env);
+  CHECK(process.WaitFor("mock", 2500));
+  CHECK(process.WaitFor("type a prompt", 2500));
+  CHECK(process.Write("\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }
 
 TEST_CASE(
@@ -986,25 +940,24 @@ TEST_CASE(
       "PIKE_WORKSPACE=" + workspace.Path(),
   };
 
-  auto process = PtyProcess::Spawn({}, env, workspace.Path(), 80, 24);
-  REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("\x1b[?2026l", 5000));
+  auto process = OpenPtySession({}, env, workspace.Path(), 80, 24);
+  REQUIRE(process.WaitFor("\x1b[?2026l", 5000));
 
   std::size_t frames = 0;
-  for (std::size_t at = process->output().find("\x1b[?2026h");
+  for (std::size_t at = process.output().find("\x1b[?2026h");
        at != std::string::npos;
-       at = process->output().find("\x1b[?2026h", at + 1)) {
+       at = process.output().find("\x1b[?2026h", at + 1)) {
     ++frames;
   }
-  const std::size_t before_resize = process->output().size();
+  const std::size_t before_resize = process.output().size();
 
   // Widen from half-screen (80 cols) to full-screen (160 cols).
-  REQUIRE(process->Resize(160, 24));
-  REQUIRE(process->WaitForCount("\x1b[?2026h", frames + 1, 3000));
-  REQUIRE(process->WaitForCount("\x1b[?2026l", frames + 1, 3000));
+  REQUIRE(process.Resize(160, 24));
+  REQUIRE(process.WaitForCount("\x1b[?2026h", frames + 1, 3000));
+  REQUIRE(process.WaitForCount("\x1b[?2026l", frames + 1, 3000));
 
   const std::string fresh_plain =
-      pike::tui::StripAnsi(process->output().substr(before_resize));
+      pike::tui::StripAnsi(process.output().substr(before_resize));
   // Bottom composer rule is drawn at full terminal width (160 horizontal box
   // drawing chars), proving the frame expanded past the original 80 columns.
   std::string wide_rule;
@@ -1014,7 +967,7 @@ TEST_CASE(
   }
   CHECK(fresh_plain.find(wide_rule) != std::string::npos);
 
-  CHECK(process->Write("\x03\x04"));
-  CHECK(process->WaitExit(5000));
-  CHECK(process->exit_code() == 0);
+  CHECK(process.Write("\x03\x04"));
+  CHECK(process.WaitExit(5000));
+  CHECK(process.exit_code() == 0);
 }

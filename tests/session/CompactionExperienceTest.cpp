@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/ai/InferenceRequest.hpp>
@@ -15,7 +17,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 
 #include <chrono>
@@ -27,6 +29,15 @@
 #include <vector>
 
 namespace {
+
+using pike::test::AppendRecord;
+using pike::test::BashCall;
+using pike::test::Boundaries;
+using pike::test::SessionTestFixture;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
+
+using pike::test::TempDir;
 
 using pike::ai::FinishReason;
 using pike::ai::InferenceRequest;
@@ -55,36 +66,6 @@ using pike::session::SubmitPrompt;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-compaction-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-MockTurn TextTurn(std::string text) {
-  return MockTurn{.events = {TextDelta{.text = std::move(text)},
-                             StreamFinished{.reason = FinishReason::kStop}}};
-}
-
 std::string LargeText(std::size_t size, char filler = 'x') {
   return std::string(size, filler);
 }
@@ -95,28 +76,7 @@ pike::Error ContextOverflow() {
 }
 
 ToolCall BashPrint(std::string id, const std::string& payload) {
-  return ToolCall{.index = 0,
-                  .id = std::move(id),
-                  .name = "bash",
-                  .arguments = "{\"command\":\"printf '" + payload + "'\"}"};
-}
-
-std::string Append(ConversationHistory& history, ConversationRecord record) {
-  auto id = history.Append(std::move(record));
-  REQUIRE(id.has_value());
-  return *id;
-}
-
-std::vector<CompactionBoundaryRecord> Boundaries(
-    const pike::session::ReadModelBase& snapshot) {
-  std::vector<CompactionBoundaryRecord> boundaries;
-  for (const pike::session::ReadRecord& record : snapshot.records) {
-    if (const auto* boundary =
-            std::get_if<CompactionBoundaryRecord>(&record.record)) {
-      boundaries.push_back(*boundary);
-    }
-  }
-  return boundaries;
+  return BashCall(std::move(id), "printf '" + payload + "'");
 }
 
 }  // namespace
@@ -124,21 +84,19 @@ std::vector<CompactionBoundaryRecord> Boundaries(
 TEST_CASE(
     "SessionCoordinator: manual compaction summarizes through the provider and "
     "keeps recent records") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   ConversationHistory history{"s-manual-compact"};
-  const std::string p0 = Append(
+  const std::string p0 = AppendRecord(
       history, ConversationRecord{UserPromptRecord{.text = "first request"}});
-  const std::string a0 = Append(
+  const std::string a0 = AppendRecord(
       history, ConversationRecord{AssistantTurnRecord{.text = "first answer"}});
-  const std::string p1 = Append(
+  const std::string p1 = AppendRecord(
       history, ConversationRecord{UserPromptRecord{.text = "second request"}});
-  const std::string a1 =
-      Append(history,
-             ConversationRecord{AssistantTurnRecord{.text = "second answer"}});
+  const std::string a1 = AppendRecord(
+      history,
+      ConversationRecord{AssistantTurnRecord{.text = "second answer"}});
   REQUIRE(!p0.empty());
   REQUIRE(!a0.empty());
   REQUIRE(!p1.empty());
@@ -201,10 +159,8 @@ TEST_CASE(
     "SessionCoordinator: manual compaction persists a resumable retained "
     "boundary") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   auto journal = pike::session::JsonlSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
@@ -212,12 +168,14 @@ TEST_CASE(
   REQUIRE(created.has_value());
   ConversationHistory history = std::move(*created);
 
-  Append(history, ConversationRecord{UserPromptRecord{.text = "old goal"}});
-  Append(history, ConversationRecord{AssistantTurnRecord{.text = "old work"}});
-  const std::string kept_id =
-      Append(history, ConversationRecord{UserPromptRecord{.text = "keep me"}});
-  Append(history,
-         ConversationRecord{AssistantTurnRecord{.text = "kept answer"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "old goal"}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = "old work"}});
+  const std::string kept_id = AppendRecord(
+      history, ConversationRecord{UserPromptRecord{.text = "keep me"}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = "kept answer"}});
 
   MockScript script;
   script.turns = {TextTurn("persisted summary")};
@@ -256,16 +214,16 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: manual compaction reports clear boundary errors") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("empty history") {
-    MockAdapter adapter{MockScript{}};
-    ConversationHistory history{"s-compact-empty"};
-    SessionCoordinator coordinator{
-        loop, adapter, pipeline, history, {.model = "mock-model"}};
+    SessionTestFixture::Run session_run{loop,
+                                        pipeline,
+                                        MockScript{},
+                                        "s-compact-empty",
+                                        {.model = "mock-model"}};
+    auto& [adapter, history, coordinator] = session_run;
     const auto submitted = coordinator.Submit(SessionCommand{CompactSession{}});
     REQUIRE(!submitted.has_value());
     CHECK(submitted.error().code == pike::ErrorCode::kInvalidArgument);
@@ -277,8 +235,9 @@ TEST_CASE(
   SUBCASE("visible context already fits the keep budget") {
     MockAdapter adapter{MockScript{}};
     ConversationHistory history{"s-compact-recent"};
-    Append(history, ConversationRecord{UserPromptRecord{.text = "hi"}});
-    Append(history, ConversationRecord{AssistantTurnRecord{.text = "hello"}});
+    AppendRecord(history, ConversationRecord{UserPromptRecord{.text = "hi"}});
+    AppendRecord(history,
+                 ConversationRecord{AssistantTurnRecord{.text = "hello"}});
     SessionCoordinator coordinator{
         loop, adapter, pipeline, history, {.model = "mock-model"}};
     const auto submitted = coordinator.Submit(SessionCommand{CompactSession{}});
@@ -297,8 +256,9 @@ TEST_CASE(
     script.turns = {std::move(failing)};
     MockAdapter adapter{std::move(script)};
     ConversationHistory history{"s-compact-fail"};
-    Append(history, ConversationRecord{UserPromptRecord{.text = "hi"}});
-    Append(history, ConversationRecord{AssistantTurnRecord{.text = "hello"}});
+    AppendRecord(history, ConversationRecord{UserPromptRecord{.text = "hi"}});
+    AppendRecord(history,
+                 ConversationRecord{AssistantTurnRecord{.text = "hello"}});
     SessionCoordinator::Config config;
     config.model = "mock-model";
     config.compaction.keep_recent_tokens = 0;
@@ -314,10 +274,8 @@ TEST_CASE(
     "SessionCoordinator: unknown context window disables proactive compaction, "
     "emits deduplicated actionable diagnostic, and keeps reactive overflow "
     "compaction active") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockScript script;
   script.models = {
       pike::ai::ModelInfo{
@@ -427,10 +385,8 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: proactive threshold compacts before a new prompt") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -450,11 +406,13 @@ TEST_CASE(
   config.compaction.keep_recent_tokens = 20;
 
   ConversationHistory history{"s-proactive-prompt"};
-  Append(history, ConversationRecord{UserPromptRecord{.text = "first goal"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "first goal"}});
   const std::string long_answer = LargeText(400);
-  const std::string answer_id = Append(
+  const std::string answer_id = AppendRecord(
       history, ConversationRecord{AssistantTurnRecord{.text = long_answer}});
-  Append(history, ConversationRecord{UserPromptRecord{.text = "continue"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "continue"}});
 
   MockScript script;
   script.turns = {TextTurn("SUMMARY BEFORE PROMPT"),
@@ -496,10 +454,8 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: proactive threshold after tool results keeps "
     "tool-call pairing") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -521,14 +477,13 @@ TEST_CASE(
   const ToolCall call = BashPrint("c_big", tool_output);
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "running. "}, call,
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "running. "}, call}),
       TextTurn("SUMMARY AFTER TOOL"),
       TextTurn("final answer"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-proactive-tool"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+  SessionTestFixture::Run session_run{loop, pipeline, std::move(script),
+                                      "s-proactive-tool", config};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto submitted = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"run the tool"});
@@ -576,17 +531,14 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: overflow recovery retains the recent tool pair") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::string tool_output = LargeText(400);
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "running. "},
-                          BashPrint("c_overflow", tool_output),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({TextDelta{.text = "running. "},
+                BashPrint("c_overflow", tool_output)}),
       MockTurn{.terminal_error = ContextOverflow()},
       TextTurn("OVERFLOW SUMMARY"),
       TextTurn("recovered answer"),
@@ -652,14 +604,14 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: an empty summarizer result falls back "
     "deterministically") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   ConversationHistory history{"s-compact-fallback"};
-  Append(history, ConversationRecord{UserPromptRecord{.text = "keep this"}});
-  Append(history, ConversationRecord{AssistantTurnRecord{.text = "and this"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "keep this"}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = "and this"}});
 
   // A provider that produces no text at all.
   MockScript script;
@@ -682,10 +634,8 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: disabled automatic compaction leaves overflow "
     "terminal") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   MockScript script;
   script.turns = {
       MockTurn{.terminal_error = ContextOverflow()},
@@ -711,10 +661,8 @@ TEST_CASE(
     "SessionCoordinator::Open: automatic threshold compaction survives "
     "resume") {
   pike::test::TempSessionDir db;
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::string long_answer = LargeText(400);
   std::string session_id;
@@ -726,10 +674,12 @@ TEST_CASE(
     REQUIRE(created.has_value());
     ConversationHistory history = std::move(*created);
     session_id = std::string{history.session_id()};
-    Append(history, ConversationRecord{UserPromptRecord{.text = "first goal"}});
-    answer_id = Append(
+    AppendRecord(history,
+                 ConversationRecord{UserPromptRecord{.text = "first goal"}});
+    answer_id = AppendRecord(
         history, ConversationRecord{AssistantTurnRecord{.text = long_answer}});
-    Append(history, ConversationRecord{UserPromptRecord{.text = "continue"}});
+    AppendRecord(history,
+                 ConversationRecord{UserPromptRecord{.text = "continue"}});
   }
 
   SessionCoordinator::Config config;
@@ -782,14 +732,14 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: repeated manual compaction updates the previous "
     "summary") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   ConversationHistory history{"s-repeated-compact"};
-  Append(history, ConversationRecord{UserPromptRecord{.text = "old goal"}});
-  Append(history, ConversationRecord{AssistantTurnRecord{.text = "old work"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "old goal"}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = "old work"}});
 
   std::vector<pike::session::CompactionPlan> plans;
   MockAdapter adapter{MockScript{}};
@@ -808,8 +758,10 @@ TEST_CASE(
   REQUIRE(plans.size() == 1);
   CHECK(plans[0].previous_summary.empty());
 
-  Append(history, ConversationRecord{UserPromptRecord{.text = "new request"}});
-  Append(history, ConversationRecord{AssistantTurnRecord{.text = "new work"}});
+  AppendRecord(history,
+               ConversationRecord{UserPromptRecord{.text = "new request"}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = "new work"}});
 
   REQUIRE(coordinator.Submit(SessionCommand{CompactSession{}}).has_value());
   REQUIRE(plans.size() == 2);
@@ -832,16 +784,15 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: manual compaction populates estimated_tokens_after "
     "and details_json") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   ConversationHistory history{"s-compact-estimate"};
   const std::string filler(2000, 'x');
-  Append(history, ConversationRecord{UserPromptRecord{.text = filler}});
-  Append(history, ConversationRecord{AssistantTurnRecord{.text = filler}});
-  Append(history, ConversationRecord{UserPromptRecord{.text = "recent"}});
+  AppendRecord(history, ConversationRecord{UserPromptRecord{.text = filler}});
+  AppendRecord(history,
+               ConversationRecord{AssistantTurnRecord{.text = filler}});
+  AppendRecord(history, ConversationRecord{UserPromptRecord{.text = "recent"}});
 
   MockAdapter adapter{MockScript{}};
   SessionCoordinator::Config config;

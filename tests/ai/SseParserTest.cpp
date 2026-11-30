@@ -84,33 +84,34 @@ struct StringMaker<CapturedEvent> {
 
 namespace {
 
-std::vector<CapturedEvent> FeedInChunks(std::string_view input,
-                                        std::size_t chunk_size) {
+template <typename Feed>
+std::vector<CapturedEvent> CaptureEvents(Feed feed) {
   std::vector<CapturedEvent> events;
-  SseParser parser{[&events](const SseParser::Event& ev) {
-    events.push_back(CapturedEvent{.name = ev.name, .data = ev.data});
+  SseParser parser{[&events](const SseParser::Event& event) {
+    events.push_back({.name = event.name, .data = event.data});
   }};
-
-  while (!input.empty()) {
-    const std::size_t n = std::min(chunk_size, input.size());
-    parser.Feed(input.substr(0, n));
-    input.remove_prefix(n);
-  }
+  feed(parser);
   parser.Complete();
   return events;
 }
 
-// Splits the document at one byte offset: every split must frame identically.
+std::vector<CapturedEvent> FeedInChunks(std::string_view input,
+                                        std::size_t chunk_size) {
+  return CaptureEvents([&](SseParser& parser) {
+    while (!input.empty()) {
+      const auto size = std::min(chunk_size, input.size());
+      parser.Feed(input.substr(0, size));
+      input.remove_prefix(size);
+    }
+  });
+}
+
 std::vector<CapturedEvent> FeedInTwoParts(std::string_view input,
                                           std::size_t split) {
-  std::vector<CapturedEvent> events;
-  SseParser parser{[&events](const SseParser::Event& ev) {
-    events.push_back(CapturedEvent{.name = ev.name, .data = ev.data});
-  }};
-  parser.Feed(input.substr(0, split));
-  parser.Feed(input.substr(split));
-  parser.Complete();
-  return events;
+  return CaptureEvents([&](SseParser& parser) {
+    parser.Feed(input.substr(0, split));
+    parser.Feed(input.substr(split));
+  });
 }
 
 struct FramingMismatch {

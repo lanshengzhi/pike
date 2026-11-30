@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "GitStatus.hpp"
@@ -19,70 +21,14 @@
 
 namespace {
 
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnv(const ScopedEnv&) = delete;
-  ScopedEnv& operator=(const ScopedEnv&) = delete;
+using pike::test::TryWriteFile;
 
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  explicit TempDir(const char* tmpl = "/tmp/pike-git-status-XXXXXX") {
-    std::string buf{tmpl};
-    if (char* created = ::mkdtemp(buf.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_{};
-};
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  const int rc = std::fclose(f);
-  return n == content.size() && rc == 0;
-}
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
 bool AtomicReplaceHead(const std::string& head_path, std::string_view content) {
   const std::string tmp = head_path + ".lock";
-  if (!WriteFile(tmp, content)) {
+  if (!TryWriteFile(tmp, content)) {
     return false;
   }
   std::error_code ec;
@@ -111,7 +57,8 @@ TEST_CASE(
     std::error_code ec;
     REQUIRE(std::filesystem::create_directories(repo + "/.git", ec));
     REQUIRE(std::filesystem::create_directories(nested, ec));
-    REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/feat/slice-6\n"));
+    REQUIRE(
+        TryWriteFile(repo + "/.git/HEAD", "ref: refs/heads/feat/slice-6\n"));
 
     const auto paths = pike::tui::FindGitPaths(nested);
     REQUIRE(paths.has_value());
@@ -128,8 +75,8 @@ TEST_CASE(
     const std::string repo = root.Path() + "/detached";
     std::error_code ec;
     REQUIRE(std::filesystem::create_directories(repo + "/.git", ec));
-    REQUIRE(WriteFile(repo + "/.git/HEAD",
-                      "0123456789abcdef0123456789abcdef01234567\n"));
+    REQUIRE(TryWriteFile(repo + "/.git/HEAD",
+                         "0123456789abcdef0123456789abcdef01234567\n"));
 
     const auto paths = pike::tui::FindGitPaths(repo);
     REQUIRE(paths.has_value());
@@ -145,9 +92,9 @@ TEST_CASE(
     std::error_code ec;
     REQUIRE(std::filesystem::create_directories(wt_gitdir, ec));
     REQUIRE(std::filesystem::create_directories(wt_dir + "/src", ec));
-    REQUIRE(WriteFile(wt_gitdir + "/HEAD", "ref: refs/heads/wt-branch\n"));
-    REQUIRE(WriteFile(wt_gitdir + "/commondir", "../..\n"));
-    REQUIRE(WriteFile(wt_dir + "/.git", "gitdir: " + wt_gitdir + "\n"));
+    REQUIRE(TryWriteFile(wt_gitdir + "/HEAD", "ref: refs/heads/wt-branch\n"));
+    REQUIRE(TryWriteFile(wt_gitdir + "/commondir", "../..\n"));
+    REQUIRE(TryWriteFile(wt_dir + "/.git", "gitdir: " + wt_gitdir + "\n"));
 
     const auto paths = pike::tui::FindGitPaths(wt_dir + "/src");
     REQUIRE(paths.has_value());
@@ -164,7 +111,7 @@ TEST_CASE(
     const std::string repo = root.Path() + "/reftable";
     std::error_code ec;
     REQUIRE(std::filesystem::create_directories(repo + "/.git", ec));
-    REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/.invalid\n"));
+    REQUIRE(TryWriteFile(repo + "/.git/HEAD", "ref: refs/heads/.invalid\n"));
 
     const auto paths = pike::tui::FindGitPaths(repo);
     REQUIRE(paths.has_value());
@@ -189,8 +136,8 @@ TEST_CASE(
   REQUIRE(std::filesystem::create_directories(repo_a + "/.git", ec));
   REQUIRE(std::filesystem::create_directories(repo_b + "/.git", ec));
   REQUIRE(std::filesystem::create_directories(non_git, ec));
-  REQUIRE(WriteFile(repo_a + "/.git/HEAD", "ref: refs/heads/main\n"));
-  REQUIRE(WriteFile(repo_b + "/.git/HEAD", "ref: refs/heads/other\n"));
+  REQUIRE(TryWriteFile(repo_a + "/.git/HEAD", "ref: refs/heads/main\n"));
+  REQUIRE(TryWriteFile(repo_b + "/.git/HEAD", "ref: refs/heads/other\n"));
 
   pike::EventLoop loop;
   int notifications = 0;
@@ -245,8 +192,8 @@ TEST_CASE(
   std::error_code ec;
   REQUIRE(std::filesystem::create_directories(bin_dir, ec));
   REQUIRE(std::filesystem::create_directories(reftable_dir, ec));
-  REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/.invalid\n"));
-  REQUIRE(WriteFile(reftable_dir + "/branch.txt", "reftable-main\n"));
+  REQUIRE(TryWriteFile(repo + "/.git/HEAD", "ref: refs/heads/.invalid\n"));
+  REQUIRE(TryWriteFile(reftable_dir + "/branch.txt", "reftable-main\n"));
 
   const std::string fake_git = bin_dir + "/git";
   const std::string script =
@@ -263,7 +210,7 @@ TEST_CASE(
       "  exit 0\n"
       "fi\n"
       "exit 1\n";
-  REQUIRE(WriteFile(fake_git, script));
+  REQUIRE(TryWriteFile(fake_git, script));
   REQUIRE(::chmod(fake_git.c_str(), 0755) == 0);
 
   const char* prev_path_env = std::getenv("PATH");

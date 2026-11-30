@@ -1,3 +1,7 @@
+#include "ReadTestHelpers.hpp"
+
+#include "TestUtils.hpp"
+
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
 #include "ReadTextProject.hpp"
@@ -32,102 +36,17 @@
 
 namespace {
 
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using namespace pike::tools::read_kernel;
 
-class MemoryByteSource {
- public:
-  MemoryByteSource(std::string data, FileIdentity initial_id)
-      : data_(std::move(data)), identity_(initial_id) {
-    identity_.size = data_.size();
-  }
+using pike::test::MemoryByteSource;
 
-  void MutateAfterReads(std::size_t read_threshold, FileIdentity mutated_id) {
-    mutate_after_reads_ = read_threshold;
-    mutated_identity_ = mutated_id;
-  }
+using pike::test::MustRenderModelView;
 
-  void FailStatAfterReads(std::size_t read_threshold, int err_no) {
-    fail_stat_after_reads_ = read_threshold;
-    fail_stat_errno_ = err_no;
-  }
-
-  std::size_t ReadCallCount() const noexcept { return read_calls_; }
-
-  std::expected<FileIdentity, ReadError> Stat() {
-    if (fail_stat_after_reads_.has_value() &&
-        read_calls_ >= *fail_stat_after_reads_) {
-      return std::unexpected(IoError{.err_no = fail_stat_errno_});
-    }
-    if (mutate_after_reads_.has_value() &&
-        read_calls_ >= *mutate_after_reads_) {
-      return mutated_identity_;
-    }
-    return identity_;
-  }
-
-  std::expected<std::size_t, ReadError> ReadAt(std::uint64_t offset,
-                                               std::span<std::byte> buf) {
-    ++read_calls_;
-    if (offset >= data_.size() || buf.empty()) {
-      return std::size_t{0};
-    }
-    const std::size_t available =
-        data_.size() - static_cast<std::size_t>(offset);
-    const std::size_t count = std::min(available, buf.size());
-    std::memcpy(buf.data(), data_.data() + offset, count);
-    return count;
-  }
-
- private:
-  std::string data_{};
-  FileIdentity identity_{};
-  std::optional<std::size_t> mutate_after_reads_{};
-  FileIdentity mutated_identity_{};
-  std::optional<std::size_t> fail_stat_after_reads_{};
-  int fail_stat_errno_{0};
-  std::size_t read_calls_{0};
-};
-
-static_assert(ByteSource<MemoryByteSource>);
-
-std::string MustRenderModelView(const ReadOutcome& outcome,
-                                const ReadRequest& req) {
-  auto rendered = RenderModelView(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
-
-std::string MustRenderStructuredJson(const ReadOutcome& outcome,
-                                     const ReadRequest& req) {
-  auto rendered = RenderStructuredJson(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
-
-struct KernelTempDir {
-  std::string path{};
-  KernelTempDir() {
-    std::array<char, 40> tmpl = {"/tmp/pike-read-kernel-test-XXXXXX"};
-    if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-      path = made;
-    }
-  }
-  ~KernelTempDir() {
-    if (!path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-    }
-  }
-  KernelTempDir(const KernelTempDir&) = delete;
-  KernelTempDir& operator=(const KernelTempDir&) = delete;
-};
-
-void WriteBytes(const std::string& path, std::string_view content) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  REQUIRE(out.good());
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-  REQUIRE(out.good());
-}
+using pike::test::MustRenderStructuredJson;
 
 }  // namespace
 
@@ -464,13 +383,13 @@ TEST_CASE("ReadKernel: NUL bytes are rejected with BinaryFile") {
 TEST_CASE(
     "ReadKernel OS Acquire: real-FS FIFO, directory, socket, and symlink "
     "semantics") {
-  KernelTempDir dir;
-  REQUIRE(!dir.path.empty());
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
 
   SUBCASE(
       "FIFO with live writer fails non-blockingly with "
       "UnsupportedFileKind(kFifo)") {
-    const std::string fifo = dir.path + "/live.fifo";
+    const std::string fifo = dir.Path() + "/live.fifo";
     REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
     pike::UniqueFd reader{
         ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
@@ -492,11 +411,11 @@ TEST_CASE(
   }
 
   SUBCASE("directory lists sorted entries with pagination and rejects neg") {
-    const std::string subdir = dir.path + "/subdir";
+    const std::string subdir = dir.Path() + "/subdir";
     REQUIRE(::mkdir(subdir.c_str(), 0755) == 0);
     REQUIRE(::mkdir((subdir + "/nested").c_str(), 0755) == 0);
-    WriteBytes(subdir + "/b.txt", "b\n");
-    WriteBytes(subdir + "/A.txt", "a\n");
+    WriteFile(subdir + "/b.txt", "b\n");
+    WriteFile(subdir + "/A.txt", "a\n");
 
     const ReadRequest req{.display_path = "subdir"};
     const auto res = ReadFromPath(subdir, PathPolicy::Unrestricted(), req);
@@ -538,7 +457,7 @@ TEST_CASE(
   }
 
   SUBCASE("unix domain socket fails with UnsupportedFileKind(kSocket)") {
-    const std::string sock_path = dir.path + "/ipc.sock";
+    const std::string sock_path = dir.Path() + "/ipc.sock";
     pike::UniqueFd sock{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     REQUIRE(static_cast<bool>(sock));
     sockaddr_un addr{};
@@ -566,11 +485,11 @@ TEST_CASE(
   }
 
   SUBCASE("symlink to regular file follows under PathPolicy::Unrestricted") {
-    KernelTempDir outside;
-    REQUIRE(!outside.path.empty());
-    const std::string target = outside.path + "/real.txt";
-    WriteBytes(target, "followed\n");
-    const std::string link = dir.path + "/link.txt";
+    TempDir outside;
+    REQUIRE(!outside.Path().empty());
+    const std::string target = outside.Path() + "/real.txt";
+    WriteFile(target, "followed\n");
+    const std::string link = dir.Path() + "/link.txt";
     REQUIRE(::symlink(target.c_str(), link.c_str()) == 0);
 
     const ReadRequest req{.display_path = "link.txt"};
@@ -589,18 +508,18 @@ TEST_CASE(
 TEST_CASE(
     "ReadKernel Path Recovery: canonical sibling, Did-you-mean, UTF-8, and "
     "cancellation") {
-  KernelTempDir sandbox;
-  REQUIRE(!sandbox.path.empty());
+  TempDir sandbox;
+  REQUIRE(!sandbox.Path().empty());
 
-  const std::string repo = sandbox.path + "/repo";
+  const std::string repo = sandbox.Path() + "/repo";
   REQUIRE(::mkdir(repo.c_str(), 0755) == 0);
   REQUIRE(::mkdir((repo + "/src").c_str(), 0755) == 0);
-  WriteBytes(repo + "/src/ReadRender.hpp", "hdr\n");
-  WriteBytes(repo + "/src/ReadRender.cpp", "impl\n");
-  WriteBytes(repo + "/src/README.md", "docs\n");
+  WriteFile(repo + "/src/ReadRender.hpp", "hdr\n");
+  WriteFile(repo + "/src/ReadRender.cpp", "impl\n");
+  WriteFile(repo + "/src/README.md", "docs\n");
   // Filename with U+202F narrow no-break space (macOS screenshot style).
   const std::string nbsp_name = "Screen\xE2\x80\xAFShot.txt";
-  WriteBytes(repo + "/src/" + nbsp_name, "recovered\n");
+  WriteFile(repo + "/src/" + nbsp_name, "recovered\n");
 
   SUBCASE("silently recovers unique canonical look-alike sibling") {
     const ReadRequest req{.display_path = "src/Screen Shot.txt"};
@@ -655,11 +574,11 @@ TEST_CASE(
   }
 
   SUBCASE("non-UTF-8 filenames are sanitized in directory views and recovery") {
-    const std::string bad_dir = sandbox.path + "/nonutf8";
+    const std::string bad_dir = sandbox.Path() + "/nonutf8";
     REQUIRE(::mkdir(bad_dir.c_str(), 0755) == 0);
     // Raw 0xFF byte in filename is valid on Linux ext4/tmpfs but invalid UTF-8.
     const std::string bad_name = "note_\xFF.txt";
-    WriteBytes(bad_dir + "/" + bad_name, "ok\n");
+    WriteFile(bad_dir + "/" + bad_name, "ok\n");
 
     const ReadRequest dir_req{.display_path = "nonutf8"};
     const auto dir_res =

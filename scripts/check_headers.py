@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify every public header under include/pike/**/*.hpp is self-contained."""
 import argparse
-import concurrent.futures
 import json
 import os
 import pathlib
@@ -10,21 +9,10 @@ import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _common import ROOT, changed_paths, parallel_results, resolve_build_dir
+
 INCLUDE_DIR = ROOT / 'include'
 PIKE_INCLUDE_DIR = INCLUDE_DIR / 'pike'
-
-
-def resolve_build_dir(explicit):
-    if explicit:
-        return pathlib.Path(explicit)
-    env_dir = os.environ.get('PIKE_HEADERS_BUILD_DIR', '').strip()
-    if env_dir:
-        return pathlib.Path(env_dir)
-    for candidate in (ROOT / 'build' / 'dev', ROOT / 'build' / 'clang'):
-        if (candidate / 'compile_commands.json').is_file():
-            return candidate
-    return None
 
 
 def _extract_command_tokens(entry):
@@ -142,31 +130,9 @@ def resolve_compiler_and_includes(build_dir, explicit_cxx):
 
 
 def collect_changed_headers(base_ref):
-    files = set()
-    diff_cmd = ['git', '-C', str(ROOT), 'diff', '--name-only', '--diff-filter=ACMR']
-    if base_ref:
-        diff_cmd.append(base_ref)
-    res = subprocess.run(diff_cmd, capture_output=True, text=True)
-    if res.returncode == 0:
-        for line in res.stdout.splitlines():
-            rel = line.strip()
-            p = ROOT / rel
-            if rel.startswith('include/pike/') and p.suffix == '.hpp' and p.is_file():
-                files.add(p.resolve())
-    status = subprocess.run(
-        ['git', '-C', str(ROOT), 'status', '--porcelain'],
-        capture_output=True,
-        text=True,
-    )
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].split(' -> ')[-1].strip()
-            p = ROOT / rel
-            if rel.startswith('include/pike/') and p.suffix == '.hpp' and p.is_file():
-                files.add(p.resolve())
-    return sorted(files)
+    return sorted({p.resolve() for rel in changed_paths(ROOT, base_ref)
+                   if rel.startswith('include/pike/') and (p := ROOT / rel).suffix == '.hpp'
+                   and p.is_file()})
 
 
 def collect_headers(explicit_headers, changed, base_ref):
@@ -222,7 +188,7 @@ def main():
         print('FAIL: no public headers found under include/pike/', file=sys.stderr)
         return 1
 
-    build_dir = resolve_build_dir(args.build_dir)
+    build_dir = resolve_build_dir(args.build_dir, 'PIKE_HEADERS_BUILD_DIR')
     if args.build_dir and (build_dir is None or not (build_dir / 'compile_commands.json').is_file()):
         print(
             f'FAIL: compile_commands.json not found in {args.build_dir}',
@@ -270,15 +236,14 @@ def main():
         return rel_repo, res.returncode, res.stdout, res.stderr
 
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        for rel_repo, rc, stdout, stderr in ex.map(check_one, headers):
-            if rc != 0:
-                failed += 1
-                print(f'FAIL: {rel_repo}', file=sys.stderr)
-                if stdout:
-                    print(stdout, end='', file=sys.stderr)
-                if stderr:
-                    print(stderr, end='', file=sys.stderr)
+    for rel_repo, rc, stdout, stderr in parallel_results(check_one, headers, args.jobs):
+        if rc != 0:
+            failed += 1
+            print(f'FAIL: {rel_repo}', file=sys.stderr)
+            if stdout:
+                print(stdout, end='', file=sys.stderr)
+            if stderr:
+                print(stderr, end='', file=sys.stderr)
 
     if failed:
         print(

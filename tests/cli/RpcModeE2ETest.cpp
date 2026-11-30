@@ -1,3 +1,7 @@
+#include "RpcClient.hpp"
+
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -33,300 +37,12 @@
 
 namespace {
 
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
+using pike::test::HelloFixturePath;
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-rpc-e2e-XXXXXX";
-    if (char* p = ::mkdtemp(tmpl); p != nullptr) {
-      path_ = p;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
- private:
-  std::string path_{};
-};
-
-class ScopedEnvVar {
- public:
-  ScopedEnvVar(std::string name, std::string value) : name_(std::move(name)) {
-    if (const char* cur = std::getenv(name_.c_str()); cur != nullptr) {
-      had_prev_ = true;
-      prev_ = cur;
-    }
-    (void)::setenv(name_.c_str(), value.c_str(), 1);
-  }
-  ~ScopedEnvVar() {
-    if (had_prev_) {
-      (void)::setenv(name_.c_str(), prev_.c_str(), 1);
-    } else {
-      (void)::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnvVar(const ScopedEnvVar&) = delete;
-  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
- private:
-  std::string name_{};
-  bool had_prev_{false};
-  std::string prev_{};
-};
-
-// Bidirectional pipe harness for interactive `--mode rpc` E2E tests.
-class InteractiveRpcProcess {
- public:
-  InteractiveRpcProcess(const std::vector<std::string>& args,
-                        const std::vector<std::string>& env,
-                        const std::string& cwd) {
-    int in_fds[2]{-1, -1};
-    int out_fds[2]{-1, -1};
-    int err_fds[2]{-1, -1};
-    REQUIRE(::pipe(in_fds) == 0);
-    pike::UniqueFd in_read(in_fds[0]);
-    pike::UniqueFd in_write(in_fds[1]);
-    REQUIRE(::pipe(out_fds) == 0);
-    pike::UniqueFd out_read(out_fds[0]);
-    pike::UniqueFd out_write(out_fds[1]);
-    REQUIRE(::pipe(err_fds) == 0);
-    pike::UniqueFd err_read(err_fds[0]);
-    pike::UniqueFd err_write(err_fds[1]);
-
-    const pid_t pid = ::fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0) {
-      (void)::dup2(in_read.Get(), STDIN_FILENO);
-      (void)::dup2(out_write.Get(), STDOUT_FILENO);
-      (void)::dup2(err_write.Get(), STDERR_FILENO);
-      in_read.Reset();
-      in_write.Reset();
-      out_read.Reset();
-      out_write.Reset();
-      err_read.Reset();
-      err_write.Reset();
-
-      if (!cwd.empty()) {
-        (void)::chdir(cwd.c_str());
-      }
-
-      std::vector<std::string> argv_storage;
-      argv_storage.reserve(args.size() + 1);
-      argv_storage.emplace_back(PIKE_E2E_PIKE_BIN);
-      for (const std::string& arg : args) {
-        argv_storage.push_back(arg);
-      }
-      std::vector<char*> argv_ptrs;
-      argv_ptrs.reserve(argv_storage.size() + 1);
-      for (std::string& s : argv_storage) {
-        argv_ptrs.push_back(s.data());
-      }
-      argv_ptrs.push_back(nullptr);
-
-      std::vector<std::string> env_storage = env;
-      bool has_path = false;
-      for (const std::string& e : env_storage) {
-        if (e.starts_with("PATH=")) {
-          has_path = true;
-          break;
-        }
-      }
-      if (!has_path) {
-        if (const char* path = std::getenv("PATH"); path != nullptr) {
-          env_storage.push_back(std::string{"PATH="} + path);
-        }
-      }
-      std::vector<char*> env_ptrs;
-      env_ptrs.reserve(env_storage.size() + 1);
-      for (std::string& e : env_storage) {
-        env_ptrs.push_back(e.data());
-      }
-      env_ptrs.push_back(nullptr);
-
-      ::execve(PIKE_E2E_PIKE_BIN, argv_ptrs.data(), env_ptrs.data());
-      ::_exit(127);
-    }
-
-    pid_ = pid;
-    stdin_fd_ = std::move(in_write);
-    stdout_fd_ = std::move(out_read);
-    stderr_fd_ = std::move(err_read);
-  }
-
-  ~InteractiveRpcProcess() {
-    if (pid_ > 0) {
-      stdin_fd_.Reset();
-      (void)::kill(pid_, SIGKILL);
-      int status = 0;
-      (void)::waitpid(pid_, &status, 0);
-    }
-  }
-
-  InteractiveRpcProcess(const InteractiveRpcProcess&) = delete;
-  InteractiveRpcProcess& operator=(const InteractiveRpcProcess&) = delete;
-
-  void SendLine(std::string_view line) {
-    REQUIRE(stdin_fd_.Valid());
-    std::string payload{line};
-    payload.push_back('\n');
-    std::size_t off = 0;
-    while (off < payload.size()) {
-      const ssize_t n =
-          ::write(stdin_fd_.Get(), payload.data() + off, payload.size() - off);
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      REQUIRE(n > 0);
-      off += static_cast<std::size_t>(n);
-    }
-  }
-
-  std::optional<std::string> ReadNextLine(int timeout_ms = 5000) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (true) {
-      if (const auto nl = stdout_buf_.find('\n'); nl != std::string::npos) {
-        std::string line = stdout_buf_.substr(0, nl);
-        stdout_buf_.erase(0, nl + 1);
-        if (line.empty()) {
-          continue;
-        }
-        return line;
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        return std::nullopt;
-      }
-      const auto remaining =
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-      pollfd pfd{};
-      pfd.fd = stdout_fd_.Get();
-      pfd.events = POLLIN;
-      const int pr = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
-      if (pr < 0 && errno == EINTR) {
-        continue;
-      }
-      if (pr <= 0) {
-        return std::nullopt;
-      }
-      char buf[4096];
-      const ssize_t n = ::read(stdout_fd_.Get(), buf, sizeof(buf));
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      if (n <= 0) {
-        return std::nullopt;
-      }
-      stdout_buf_.append(buf, static_cast<std::size_t>(n));
-    }
-  }
-
-  std::optional<glz::generic> ReadNextJson(int timeout_ms = 5000) {
-    auto line = ReadNextLine(timeout_ms);
-    if (!line.has_value()) {
-      return std::nullopt;
-    }
-    glz::generic doc{};
-    INFO("line=" << *line);
-    REQUIRE(!glz::read_json(doc, *line));
-    return doc;
-  }
-
-  std::vector<glz::generic> ReadUntil(
-      const std::function<bool(const glz::generic&)>& pred,
-      int timeout_ms = 5000) {
-    std::vector<glz::generic> collected;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (true) {
-      const auto now = std::chrono::steady_clock::now();
-      const int rem = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-              .count());
-      if (rem <= 0) {
-        break;
-      }
-      auto doc = ReadNextJson(rem);
-      if (!doc.has_value()) {
-        break;
-      }
-      const bool done = pred(*doc);
-      collected.push_back(std::move(*doc));
-      if (done) {
-        break;
-      }
-    }
-    return collected;
-  }
-
-  std::pair<int, std::string> CloseStdinAndWait() {
-    stdin_fd_.Reset();
-    std::string stderr_text;
-    bool out_open = stdout_fd_.Valid();
-    bool err_open = stderr_fd_.Valid();
-    char buf[4096];
-    while (out_open || err_open) {
-      pollfd pfds[2]{};
-      nfds_t nfds = 0;
-      int out_idx = -1;
-      int err_idx = -1;
-      if (out_open) {
-        out_idx = static_cast<int>(nfds);
-        pfds[nfds++] =
-            pollfd{.fd = stdout_fd_.Get(), .events = POLLIN, .revents = 0};
-      }
-      if (err_open) {
-        err_idx = static_cast<int>(nfds);
-        pfds[nfds++] =
-            pollfd{.fd = stderr_fd_.Get(), .events = POLLIN, .revents = 0};
-      }
-      const int pr = ::poll(pfds, nfds, 5000);
-      if (pr < 0 && errno == EINTR) {
-        continue;
-      }
-      if (pr <= 0) {
-        break;
-      }
-      if (out_idx >= 0 && pfds[out_idx].revents != 0) {
-        const ssize_t n = ::read(stdout_fd_.Get(), buf, sizeof(buf));
-        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
-          out_open = false;
-        }
-      }
-      if (err_idx >= 0 && pfds[err_idx].revents != 0) {
-        const ssize_t n = ::read(stderr_fd_.Get(), buf, sizeof(buf));
-        if (n > 0) {
-          stderr_text.append(buf, static_cast<std::size_t>(n));
-        } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
-          err_open = false;
-        }
-      }
-    }
-    int status = 0;
-    while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-    }
-    pid_ = -1;
-    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return {code, std::move(stderr_text)};
-  }
-
- private:
-  pid_t pid_{-1};
-  pike::UniqueFd stdin_fd_{};
-  pike::UniqueFd stdout_fd_{};
-  pike::UniqueFd stderr_fd_{};
-  std::string stdout_buf_{};
-};
+using pike::test::RpcClient;
 
 bool IsResponseWithId(const glz::generic& doc, std::string_view id) {
   if (!doc.is_object()) {
@@ -358,11 +74,10 @@ TEST_CASE(
   TempDir tmp;
   REQUIRE_FALSE(tmp.Path().empty());
 
-  InteractiveRpcProcess proc(
-      {"--mode", "rpc", "--no-session", "--no-mcp"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-       "HOME=" + tmp.Path()},
-      tmp.Path());
+  RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
+                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                  "HOME=" + tmp.Path()},
+                 tmp.Path());
 
   // First emitted line is the response to our first command (no unsolicited
   // session header or snapshot preamble).
@@ -560,11 +275,10 @@ TEST_CASE(
   const std::string agent_dir = tmp.Path() + "/agent";
 
   {
-    InteractiveRpcProcess proc(
-        {"--agent-dir", agent_dir, "--mode", "rpc", "--no-mcp"},
-        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-         "HOME=" + tmp.Path()},
-        tmp.Path());
+    RpcClient proc({"--agent-dir", agent_dir, "--mode", "rpc", "--no-mcp"},
+                   {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                    "HOME=" + tmp.Path()},
+                   tmp.Path());
 
     proc.SendLine(
         R"({"id":"b1","type":"bash","command":"printf 'rpc-bash-ok'"})");
@@ -587,7 +301,7 @@ TEST_CASE(
   }
 
   {
-    InteractiveRpcProcess proc(
+    RpcClient proc(
         {"--agent-dir", agent_dir, "--mode", "rpc", "-c", "--no-mcp"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "HOME=" + tmp.Path()},
@@ -680,8 +394,8 @@ TEST_CASE(
 TEST_CASE(
     "RpcSessionHost unit: exact-once compact error, strict streamingBehavior, "
     "and re-entrant destruction safety") {
-  ScopedEnvVar prov("PIKE_PROVIDER", "mock");
-  ScopedEnvVar sse("PIKE_MOCK_SSE", HelloFixturePath());
+  ScopedEnv prov("PIKE_PROVIDER", "mock");
+  ScopedEnv sse("PIKE_MOCK_SSE", HelloFixturePath());
 
   pike::frontend::FrontendRuntime::Options opts;
   opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
@@ -768,8 +482,8 @@ TEST_CASE(
     REQUIRE(ofs.good());
   }
 
-  ScopedEnvVar prov("PIKE_PROVIDER", "mock");
-  ScopedEnvVar sse_dir("PIKE_MOCK_SSE_DIR", script_dir.Path());
+  ScopedEnv prov("PIKE_PROVIDER", "mock");
+  ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR", script_dir.Path());
 
   pike::frontend::FrontendRuntime::Options opts;
   opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
@@ -832,9 +546,10 @@ TEST_CASE(
 TEST_CASE(
     "RPC mode E2E: read text and image expose body-free structured details in "
     "events and get_messages") {
-  TempDir workspace;
-  TempDir script_dir;
-  TempDir session_dir;
+  pike::test::E2eWorkspace fixture;
+  auto& workspace = fixture.workspace;
+  auto& script_dir = fixture.scripts;
+  auto& session_dir = fixture.sessions;
   REQUIRE_FALSE(workspace.Path().empty());
   REQUIRE_FALSE(script_dir.Path().empty());
   REQUIRE_FALSE(session_dir.Path().empty());
@@ -917,7 +632,7 @@ TEST_CASE(
     ofs << turn1;
   }
 
-  InteractiveRpcProcess proc(
+  RpcClient proc(
       {"--mode", "rpc", "--no-session"},
       {"PIKE_PROVIDER=mock",
        R"(PIKE_MOCK_MODELS=[{"id":"mock","provider":"mock","context_window":128000,"input_modalities":["text","image"]}])",
@@ -1046,9 +761,10 @@ TEST_CASE(
 TEST_CASE(
     "RPC mode E2E: truncated, UTF-16 BOM CRLF, and lossy reads emit next_read "
     "and encoding metadata in events and get_messages") {
-  TempDir workspace;
-  TempDir script_dir;
-  TempDir session_dir;
+  pike::test::E2eWorkspace fixture;
+  auto& workspace = fixture.workspace;
+  auto& script_dir = fixture.scripts;
+  auto& session_dir = fixture.sessions;
   REQUIRE_FALSE(workspace.Path().empty());
   REQUIRE_FALSE(script_dir.Path().empty());
   REQUIRE_FALSE(session_dir.Path().empty());
@@ -1123,7 +839,7 @@ TEST_CASE(
     ofs << turn1;
   }
 
-  InteractiveRpcProcess proc(
+  RpcClient proc(
       {"--mode", "rpc", "--no-session"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
        "PIKE_SESSION_DIR=" + session_dir.Path()},

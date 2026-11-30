@@ -1,3 +1,7 @@
+#include "ReadTestHelpers.hpp"
+
+#include "TestUtils.hpp"
+
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
 #include "ReadTextProject.hpp"
@@ -30,36 +34,14 @@
 
 namespace {
 
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 using namespace pike::tools::read_kernel;
-
-struct ScopedTempDir {
-  std::string path{};
-
-  ScopedTempDir() {
-    std::array<char, 48> tmpl = {"/tmp/pike-read-budget-test-XXXXXX"};
-    if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-      path = made;
-    }
-  }
-
-  ~ScopedTempDir() {
-    if (!path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-    }
-  }
-
-  ScopedTempDir(const ScopedTempDir&) = delete;
-  ScopedTempDir& operator=(const ScopedTempDir&) = delete;
-};
-
-void WriteBytes(const std::string& path, std::string_view content) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-}
 
 ToolOutcome RunRead(pike::EventLoop& loop, ToolPipeline& pipeline,
                     std::string id, std::string args_json) {
@@ -75,41 +57,16 @@ ToolOutcome RunRead(pike::EventLoop& loop, ToolPipeline& pipeline,
   return std::move(outcomes[0]);
 }
 
-class MemoryByteSource {
- public:
-  MemoryByteSource(std::string data, FileIdentity id)
-      : data_(std::move(data)), identity_(id) {
-    identity_.size = data_.size();
-  }
-
-  std::expected<FileIdentity, ReadError> Stat() { return identity_; }
-
-  std::expected<std::size_t, ReadError> ReadAt(std::uint64_t offset,
-                                               std::span<std::byte> buf) {
-    if (offset >= data_.size() || buf.empty()) {
-      return std::size_t{0};
-    }
-    const std::size_t avail = data_.size() - static_cast<std::size_t>(offset);
-    const std::size_t n = std::min(avail, buf.size());
-    std::memcpy(buf.data(), data_.data() + offset, n);
-    return n;
-  }
-
- private:
-  std::string data_{};
-  FileIdentity identity_{};
-};
-
-static_assert(ByteSource<MemoryByteSource>);
+using pike::test::MemoryByteSource;
 
 }  // namespace
 
 TEST_CASE(
     "ReadAddressing: 3-field ReadArgs schema and forgiving normalization") {
   pike::EventLoop loop;
-  ScopedTempDir dir;
-  REQUIRE(!dir.path.empty());
-  ToolPipeline pipeline{loop, {.workspace_root = dir.path}};
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
 
   SUBCASE("published read schema exposes only path, offset, limit") {
     const auto schemas = pipeline.ToolSchemas();
@@ -147,7 +104,7 @@ TEST_CASE(
   }
 
   SUBCASE("normalizes offset=0, limit=0, and trims whitespace on path") {
-    WriteBytes(dir.path + "/ok.txt", "abcdef\nsecond\n");
+    WriteFile(dir.Path() + "/ok.txt", "abcdef\nsecond\n");
     const ToolOutcome out =
         RunRead(loop, pipeline, "forgive",
                 R"({"path":" \u000b ok.txt \u000c ","offset":0,"limit":0})");
@@ -164,9 +121,9 @@ TEST_CASE(
     "ReadAddressing: multi-dimensional ReadBudget enforces CJK-fair tokens and "
     "unbounded short-line limits") {
   pike::EventLoop loop;
-  ScopedTempDir dir;
-  REQUIRE(!dir.path.empty());
-  ToolPipeline pipeline{loop, {.workspace_root = dir.path}};
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
 
   SUBCASE(
       "ASCII and CJK files respect proportional max_est_tokens = "
@@ -240,7 +197,7 @@ TEST_CASE(
       }
       cjk_large.push_back('\n');
     }
-    WriteBytes(dir.path + "/cjk_large.txt", cjk_large);
+    WriteFile(dir.Path() + "/cjk_large.txt", cjk_large);
 
     const ToolOutcome page1 =
         RunRead(loop, pipeline, "cjk_p1", R"({"path":"cjk_large.txt"})");
@@ -271,7 +228,7 @@ TEST_CASE(
     for (int i = 0; i < 3500; ++i) {
       short_lines += "x\n";
     }
-    WriteBytes(dir.path + "/short.txt", short_lines);
+    WriteFile(dir.Path() + "/short.txt", short_lines);
 
     const ToolOutcome out = RunRead(loop, pipeline, "high_limit",
                                     R"({"path":"short.txt","limit":5000})");
@@ -288,9 +245,9 @@ TEST_CASE(
 
 TEST_CASE("ReadAddressing: per_line_soft_cap truncates long lines cleanly") {
   pike::EventLoop loop;
-  ScopedTempDir dir;
-  REQUIRE(!dir.path.empty());
-  ToolPipeline pipeline{loop, {.workspace_root = dir.path}};
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
 
   // Line 1: "before"
   // Line 2: 2000 'a' + 500 'b' + 1000 'c' = 3500 ASCII codepoints
@@ -300,8 +257,8 @@ TEST_CASE("ReadAddressing: per_line_soft_cap truncates long lines cleanly") {
                                 std::string(500U, 'b') +
                                 std::string(1000U, 'c');
   const std::string exact_cap_line(2000U, 'd');
-  WriteBytes(dir.path + "/mixed_lines.txt",
-             "before\n" + long_line + "\n" + exact_cap_line + "\nafter\n");
+  WriteFile(dir.Path() + "/mixed_lines.txt",
+            "before\n" + long_line + "\n" + exact_cap_line + "\nafter\n");
 
   SUBCASE(
       "scan soft-caps >2000-codepoint line with shell hint and continues "
@@ -481,24 +438,19 @@ class SyntheticLineByteSource {
 
 static_assert(ByteSource<SyntheticLineByteSource>);
 
-std::string MustRenderModelView(const ReadOutcome& outcome,
-                                const ReadRequest& req) {
-  auto rendered = RenderModelView(outcome, req);
-  REQUIRE(rendered.has_value());
-  return std::move(*rendered);
-}
+using pike::test::MustRenderModelView;
 
 }  // namespace
 
 TEST_CASE(
     "ReadAddressing: real-file <= 4 MiB negative tail and exact total_lines") {
   pike::EventLoop loop;
-  ScopedTempDir dir;
-  REQUIRE(!dir.path.empty());
-  ToolPipeline pipeline{loop, {.workspace_root = dir.path}};
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
 
   SUBCASE("negative offset on 0-byte empty file returns EmptyFile") {
-    WriteBytes(dir.path + "/empty.txt", "");
+    WriteFile(dir.Path() + "/empty.txt", "");
     const ToolOutcome out = RunRead(loop, pipeline, "neg_empty",
                                     R"({"path":"empty.txt","offset":-10})");
     REQUIRE(out.success);
@@ -517,7 +469,7 @@ TEST_CASE(
     for (int i = 1; i <= 10; ++i) {
       ten_lines += "row-" + std::to_string(i) + "\n";
     }
-    WriteBytes(dir.path + "/ten.txt", ten_lines);
+    WriteFile(dir.Path() + "/ten.txt", ten_lines);
 
     const ToolOutcome tail3 =
         RunRead(loop, pipeline, "tail3", R"({"path":"ten.txt","offset":-3})");
@@ -580,7 +532,7 @@ TEST_CASE(
         u16.push_back('\0');
       }
     }
-    WriteBytes(dir.path + "/u16.txt", u16);
+    WriteFile(dir.Path() + "/u16.txt", u16);
 
     const ToolOutcome out = RunRead(loop, pipeline, "u16_tail",
                                     R"({"path":"u16.txt","offset":-2})");

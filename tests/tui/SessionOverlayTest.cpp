@@ -1,3 +1,5 @@
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "DifferentialRenderer.hpp"
@@ -30,6 +32,15 @@
 
 namespace {
 
+using pike::test::OverlayDriver;
+
+using pike::test::JoinLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::TuiTestSession;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
 using pike::session::ReadModelBase;
 using pike::session::SessionSummary;
@@ -51,53 +62,6 @@ using pike::tui::detail::SessionSortMode;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
 
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-session-overlay-XXXXXX";
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
 std::string WriteSampleSession(const std::string& dir, const std::string& id,
                                const std::string& cwd,
                                const std::string& user_msg,
@@ -114,27 +78,8 @@ std::string WriteSampleSession(const std::string& dir, const std::string& id,
   return *path;
 }
 
-class RecordingOverlayHost final : public OverlayHost {
+class RecordingOverlayHost final : public pike::test::RecordingOverlayHost {
  public:
-  void OnSelectModel(const std::string&) override {}
-  void OnSelectDefaultModel(const std::string&, const std::string&) override {}
-  void OnSelectThinking(pike::ai::ThinkingLevel) override {}
-  void OnSaveDefaultThinking(pike::ai::ThinkingLevel) override {}
-  void OnApplyScopedModels(const std::optional<std::vector<std::string>>&,
-                           bool) override {}
-  void OnCycleSetting(const std::string&) override {}
-  void OnPreviewTheme(const std::string&) override {}
-  void OnApplyTheme(const std::string&) override {}
-  void OnSetModelThinkingLevel(
-      const std::string&, const std::string&,
-      const std::optional<pike::ai::ThinkingLevel>&) override {}
-  void OnSwitchBranch(const pike::tui::detail::BranchSwitchRequest&) override {}
-  void OnSetEntryLabel(const std::string&,
-                       const std::optional<std::string>&) override {}
-  void OnCopyTreeNode(const std::string&) override {}
-  void OnForkSession(const std::string&) override {}
-  void OnSetProjectTrust(const std::string&) override {}
-  void OnMcpSubcommand(const std::string&) override {}
   void OnSessionSelected(const std::string& value) override {
     selected_values.push_back(value);
   }
@@ -154,11 +99,6 @@ class RecordingOverlayHost final : public OverlayHost {
   }
   std::vector<std::tuple<std::string, bool, CompletionRequest::Kind>>
       completion_accepts{};
-  void OnRefreshCompletion(bool) override {}
-  void OnStatusMessage(std::string message) override {
-    status_messages.push_back(std::move(message));
-  }
-  void OnRequestRender() override { ++render_count; }
 
   struct RenameCall {
     std::string path;
@@ -174,44 +114,7 @@ class RecordingOverlayHost final : public OverlayHost {
   std::vector<bool> toggle_scope_calls{};
   std::vector<RenameCall> rename_calls{};
   std::vector<DeleteCall> delete_calls{};
-  std::vector<std::string> status_messages{};
-  int render_count{0};
 };
-
-class FakeTerminalHost final : public TerminalHost {
- public:
-  pike::Status CopyToClipboard(std::string_view,
-                               const TerminalCapabilities&) override {
-    return pike::Ok();
-  }
-  pike::Result<std::string> EditExternally(std::string_view,
-                                           std::string_view) override {
-    return std::string{};
-  }
-  void SetKeepAwake(bool) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int code) override { exit_code = code; }
-  std::optional<int> exit_code{};
-};
-
-std::string JoinLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (const std::string& l : lines) {
-    out += l;
-    out.push_back('\n');
-  }
-  return out;
-}
-
-void SendText(OverlayController& ov, const KeybindingsManager& kb,
-              const ReadModelBase& base, OverlayHost& host,
-              std::string_view text) {
-  for (const char c : text) {
-    ov.HandleKey(InputEvent{.key = Key::kText, .text = std::string(1, c)}, kb,
-                 base, host);
-  }
-}
 
 SessionSummary MakeSummary(std::string id, std::string path, std::string cwd,
                            std::int64_t updated_ms, std::size_t msg_count,
@@ -230,10 +133,6 @@ SessionSummary MakeSummary(std::string id, std::string path, std::string cwd,
   s.first_message = first_msg;
   s.title = !s.name.empty() ? s.name : std::move(first_msg);
   return s;
-}
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
 }
 
 constexpr const char* kModelJson = R"([
@@ -336,7 +235,7 @@ TEST_CASE(
 
   auto spec = ov.BuildModalOverlay(base, theme, 100, 24);
   REQUIRE(spec.has_value());
-  std::string rendered = JoinLines(spec->lines);
+  std::string rendered = JoinLines(spec->lines, true);
   CHECK(rendered.find("Threaded") != std::string::npos);
   CHECK(rendered.find("├─ ") != std::string::npos);
   CHECK(rendered.find("└─ ") != std::string::npos);
@@ -384,7 +283,7 @@ TEST_CASE(
   CHECK(ov.SessionShowPath());
   spec = ov.BuildModalOverlay(base, theme, 100, 24);
   REQUIRE(spec.has_value());
-  rendered = JoinLines(spec->lines);
+  rendered = JoinLines(spec->lines, true);
   CHECK(rendered.find("grandchild.jsonl") != std::string::npos);
   CHECK(rendered.find("path (on)") != std::string::npos);
 
@@ -447,7 +346,8 @@ TEST_CASE(
 
   // Typing "invoice bug" matches first_message across tokens; Ctrl+Backspace
   // now erases the previous word ("bug") instead of deleting a session!
-  SendText(ov, kb, base, host, "invoice bug");
+  OverlayDriver driver{ov, kb, base, host};
+  driver.Type("invoice bug");
   CHECK(ov.Filter() == "invoice bug");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
@@ -463,27 +363,27 @@ TEST_CASE(
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
   CHECK(ov.Filter().empty());
 
-  SendText(ov, kb, base, host, "ml-core");
+  driver.Type("ml-core");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
         "33334444-uuid");
 
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "33334444");
+  driver.Type("33334444");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
         "33334444-uuid");
 
   // Fuzzy match (non-contiguous subsequence "tkcln" -> "Tokenizer Cleanup").
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "tkcln");
+  driver.Type("tkcln");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
         "33334444-uuid");
 
   // Quoted exact phrase.
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "\"invoice 404\"");
+  driver.Type("\"invoice 404\"");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
         "11112222-uuid");
@@ -491,21 +391,22 @@ TEST_CASE(
   // Regex `re:<pattern>` tests (case-insensitive, anchors, classes,
   // alternation) plus malformed regex handling without crashing or throwing.
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "re:^billing\\s+fix$");
+  driver.Type("re:^billing\\s+fix$");
   REQUIRE(ov.SessionRows().size() == 1);
   CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
         "11112222-uuid");
 
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "re:(404|unicode)");
+  driver.Type("re:(404|unicode)");
   CHECK(ov.SessionRows().size() == 2);
 
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  SendText(ov, kb, base, host, "re:[unclosed");
+  driver.Type("re:[unclosed");
   CHECK(ov.SessionRows().empty());
   const auto err_spec = ov.BuildModalOverlay(base, Theme::Dark(false), 100, 24);
   REQUIRE(err_spec.has_value());
-  CHECK(JoinLines(err_spec->lines).find("Invalid regex") != std::string::npos);
+  CHECK(JoinLines(err_spec->lines, true).find("Invalid regex") !=
+        std::string::npos);
 
   // Two-step Ctrl+D -> Enter confirms deletion on non-active session.
   ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
@@ -533,7 +434,7 @@ TEST_CASE(
   // Empty name stays in rename mode.
   ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
   CHECK(ov.IsSessionRenaming());
-  SendText(ov, kb, base, host, "Renamed Billing");
+  driver.Type("Renamed Billing");
   ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
   CHECK_FALSE(ov.IsSessionRenaming());
   REQUIRE(host.rename_calls.size() == 1);
@@ -560,11 +461,8 @@ TEST_CASE(
   (void)offline_file;
   (void)delete_file;
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kModelJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{
+      dir.Path(), dir.Path() + "/agent", {.models = std::string{kModelJson}}};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", sessions_dir};
 
   TuiOptions opts;
@@ -573,16 +471,11 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
   std::string output;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&output](std::string_view chunk) { output.append(chunk); });
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts, 100, 24, [&output](std::string_view chunk) {
+                                output.append(chunk);
+                              }};
+  auto& ctrl = test_session.controller;
   ctrl.SetTrashCommandForTest("");
   ctrl.Start();
 

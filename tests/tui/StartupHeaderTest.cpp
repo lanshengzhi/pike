@@ -1,3 +1,5 @@
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "DifferentialRenderer.hpp"
@@ -29,6 +31,16 @@
 
 namespace {
 
+using pike::test::JoinLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+
+using pike::test::TryWriteFileWithParents;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using pike::cli::CliAction;
 using pike::cli::CliEnvironment;
 using pike::cli::ParsePikeCli;
@@ -51,102 +63,6 @@ using pike::tui::VisibleWidth;
 using pike::tui::detail::OverlayKind;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
-
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-startup-hdr-XXXXXX";
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  const std::filesystem::path parent =
-      std::filesystem::path{path}.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) return false;
-  }
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  return std::fclose(f) == 0 && n == content.size();
-}
-
-class FakeTerminalHost final : public TerminalHost {
- public:
-  pike::Status CopyToClipboard(std::string_view,
-                               const TerminalCapabilities&) override {
-    return pike::Ok();
-  }
-  pike::Result<std::string> EditExternally(std::string_view,
-                                           std::string_view) override {
-    return std::string{};
-  }
-  void SetKeepAwake(bool) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int code) override { exit_code = code; }
-
-  std::optional<int> exit_code{};
-};
-
-std::string JoinLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (i > 0) out.push_back('\n');
-    out += lines[i];
-  }
-  return out;
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
 
 }  // namespace
 
@@ -413,30 +329,22 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   const std::string workspace_dir = dir.Path() + "/ws";
-  REQUIRE(WriteFile(agent_dir + "/config.json",
-                    R"({"tui":{"quiet_startup": true}})"));
-  REQUIRE(WriteFile(workspace_dir + "/AGENTS.md", "# Project\n"));
+  REQUIRE(TryWriteFileWithParents(agent_dir + "/config.json",
+                                  R"({"tui":{"quiet_startup": true}})"));
+  REQUIRE(TryWriteFileWithParents(workspace_dir + "/AGENTS.md", "# Project\n"));
 
+  MockProviderEnvironment environment{
+      workspace_dir, agent_dir, {.sse = std::nullopt}};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   // 1. quietStartup: true suppresses startup header & keeps status clear.
   {
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 24);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     CHECK(ctrl.StatusMessage().empty());
     const std::string screen = StripAnsi(JoinLines(renderer.last_screen()));
@@ -450,14 +358,9 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
     opts.verbose = true;
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 40);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 40};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     const std::string screen = StripAnsi(JoinLines(renderer.last_screen()));
     CHECK(screen.find("pike v") != std::string::npos);
@@ -468,20 +371,15 @@ TEST_CASE(
   }
 
   // 3. Default startup expands header & resources on Ctrl+O.
-  REQUIRE(WriteFile(agent_dir + "/config.json",
-                    R"({"tui":{"quiet_startup": false}})"));
+  REQUIRE(TryWriteFileWithParents(agent_dir + "/config.json",
+                                  R"({"tui":{"quiet_startup": false}})"));
   {
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 40);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 40};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     const std::string before = StripAnsi(JoinLines(renderer.last_screen()));
     CHECK(before.find("Press ctrl+o to show full startup help") !=
@@ -504,29 +402,21 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   const std::string workspace_dir = dir.Path() + "/ws";
-  REQUIRE(WriteFile(workspace_dir + "/.pike/config.json",
-                    R"({"default_thinking":"medium"})"));
+  REQUIRE(TryWriteFileWithParents(workspace_dir + "/.pike/config.json",
+                                  R"({"default_thinking":"medium"})"));
 
+  MockProviderEnvironment environment{
+      workspace_dir, agent_dir, {.sse = std::nullopt}};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   // 1. Esc dismisses without saving; session stays untrusted.
   {
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 26);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 26};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kTrust);
 
@@ -552,14 +442,8 @@ TEST_CASE(
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 26);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 26};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kTrust);
 
@@ -578,14 +462,8 @@ TEST_CASE(
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 26);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 26};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     CHECK(ctrl.Overlays().Kind() == OverlayKind::kNone);
     ctrl.Stop();
@@ -602,14 +480,8 @@ TEST_CASE(
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
     opts.runtime.resources.project_trust_override = false;  // --no-approve
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 26);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 26};
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     CHECK(ctrl.Overlays().Kind() == OverlayKind::kNone);
     ctrl.Stop();
@@ -619,14 +491,9 @@ TEST_CASE(
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.use_theme = "dark";
-    auto runtime = FrontendRuntime::Open(opts.runtime);
-    REQUIRE(runtime.has_value());
-
-    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                  [](std::string_view) {});
-    renderer.SetSize(100, 26);
-    FakeTerminalHost host;
-    TuiController ctrl{**runtime, renderer, host, opts};
+    TuiTestSession test_session{opts, 100, 26};
+    auto& renderer = test_session.renderer;
+    auto& ctrl = test_session.controller;
     ctrl.Start();
     REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kTrust);
 

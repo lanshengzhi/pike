@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/MockAdapter.hpp"
@@ -12,6 +14,8 @@
 #include <vector>
 
 namespace {
+
+using pike::test::ScopedEnv;
 
 using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
@@ -73,27 +77,6 @@ const char* kRecordedStream =
     "{\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,"
     "\"completion_tokens\":2,\"total_tokens\":5}}\r\n"
     "\r\n";
-
-struct EnvGuard {
-  explicit EnvGuard(const char* key) : key_(key) {
-    const char* v = std::getenv(key_);
-    if (v != nullptr) {
-      saved_ = v;
-      had_ = true;
-    }
-    unsetenv(key_);
-  }
-  ~EnvGuard() {
-    if (had_) {
-      setenv(key_, saved_.c_str(), 1);
-    } else {
-      unsetenv(key_);
-    }
-  }
-  const char* key_;
-  bool had_{false};
-  std::string saved_{};
-};
 
 }  // namespace
 
@@ -185,8 +168,8 @@ TEST_CASE("MockAdapter: immediate scripted error carries no partial output") {
 }
 
 TEST_CASE("MockScriptFromEnv: environment knobs build deterministic scripts") {
-  EnvGuard sse("PIKE_MOCK_SSE");
-  EnvGuard err("PIKE_MOCK_ERROR");
+  ScopedEnv sse("PIKE_MOCK_SSE");
+  ScopedEnv err("PIKE_MOCK_ERROR");
 
   SUBCASE("canned greeting when neither knob is set") {
     const auto script = pike::ai::MockScriptFromEnv();
@@ -321,9 +304,9 @@ TEST_CASE("MockAdapter: Stream records every request for verification") {
 
 TEST_CASE(
     "MockScriptFromEnv: PIKE_MOCK_SSE_DIR scripts one SSE fixture per turn") {
-  EnvGuard sse("PIKE_MOCK_SSE");
-  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
-  EnvGuard err("PIKE_MOCK_ERROR");
+  ScopedEnv sse("PIKE_MOCK_SSE");
+  ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR");
+  ScopedEnv err("PIKE_MOCK_ERROR");
 
   char tmpl[] = "/tmp/pike-mock-turns-XXXXXX";
   REQUIRE(::mkdtemp(tmpl) != nullptr);
@@ -364,9 +347,9 @@ TEST_CASE(
 TEST_CASE(
     "MockScriptFromEnv: PIKE_MOCK_ERROR with a turn directory fails the last "
     "turn") {
-  EnvGuard sse("PIKE_MOCK_SSE");
-  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
-  EnvGuard err("PIKE_MOCK_ERROR");
+  ScopedEnv sse("PIKE_MOCK_SSE");
+  ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR");
+  ScopedEnv err("PIKE_MOCK_ERROR");
 
   char tmpl[] = "/tmp/pike-mock-turns-err-XXXXXX";
   REQUIRE(::mkdtemp(tmpl) != nullptr);
@@ -403,9 +386,9 @@ TEST_CASE(
 TEST_CASE(
     "MockScriptFromEnv: a turn directory without turn-0.sse is a config "
     "error") {
-  EnvGuard sse("PIKE_MOCK_SSE");
-  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
-  EnvGuard err("PIKE_MOCK_ERROR");
+  ScopedEnv sse("PIKE_MOCK_SSE");
+  ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR");
+  ScopedEnv err("PIKE_MOCK_ERROR");
 
   char tmpl[] = "/tmp/pike-mock-turns-empty-XXXXXX";
   REQUIRE(::mkdtemp(tmpl) != nullptr);
@@ -458,7 +441,7 @@ TEST_CASE(
 TEST_CASE(
     "MockAdapter: PIKE_MOCK_CAPTURE_DIR captures thinking, cache retention, "
     "images, and signatures") {
-  EnvGuard capture_guard("PIKE_MOCK_CAPTURE_DIR");
+  ScopedEnv capture_guard("PIKE_MOCK_CAPTURE_DIR");
 
   char tmpl[] = "/tmp/pike-mock-capture-v2-XXXXXX";
   REQUIRE(::mkdtemp(tmpl) != nullptr);

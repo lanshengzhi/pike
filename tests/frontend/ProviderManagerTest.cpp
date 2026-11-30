@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "LoopbackHttpServer.hpp"
@@ -29,66 +31,10 @@
 
 namespace {
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-provider-mgr-XXXXXX";
-    if (char* made = ::mkdtemp(tmpl); made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
+using pike::test::ReadFileOrEmpty;
 
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-class ScopedEnvVar {
- public:
-  ScopedEnvVar(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      prev_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ~ScopedEnvVar() {
-    if (prev_.has_value()) {
-      ::setenv(name_.c_str(), prev_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnvVar(const ScopedEnvVar&) = delete;
-  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
- private:
-  std::string name_;
-  std::optional<std::string> prev_{};
-};
-
-std::string ReadFile(const std::string& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.good()) {
-    return {};
-  }
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  return oss.str();
-}
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
 pike::frontend::ProviderManagerPaths MakePaths(const TempDir& dir) {
   return pike::frontend::ProviderManagerPaths{
@@ -189,11 +135,11 @@ TEST_CASE(
 
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
-  ScopedEnvVar clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar clear_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar clear_goo{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goo{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
 
   const auto paths = MakePaths(dir);
   ProviderManager mgr{paths};
@@ -226,7 +172,8 @@ TEST_CASE(
   CHECK(added->default_model == std::optional<std::string>{"my_gw/coder-xl"});
 
   // config.json must NEVER contain the secret token!
-  const std::string cfg_text = ReadFile(paths.config_dir + "/config.json");
+  const std::string cfg_text =
+      ReadFileOrEmpty(paths.config_dir + "/config.json");
   CHECK_FALSE(cfg_text.empty());
   CHECK(cfg_text.find("my_gw") != std::string::npos);
   CHECK(cfg_text.find("https://gw.example.test/v1") != std::string::npos);
@@ -239,7 +186,7 @@ TEST_CASE(
   struct stat st{};
   REQUIRE(::stat(creds_path.c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0600);
-  const std::string creds_text = ReadFile(creds_path);
+  const std::string creds_text = ReadFileOrEmpty(creds_path);
   CHECK(creds_text.find(secret_token) != std::string::npos);
 
   // Listing now reports `my_gw` as ready with auth_source == stored.
@@ -371,7 +318,7 @@ TEST_CASE(
   CHECK(last_auth_header.find("Bearer sk-probe-token") != std::string::npos);
 
   const std::string cache_text =
-      ReadFile(pike::config::ModelCatalogCachePath(paths.state_dir));
+      ReadFileOrEmpty(pike::config::ModelCatalogCachePath(paths.state_dir));
   CHECK(cache_text.find("gw-model-1") != std::string::npos);
 
   // 2. Save provider with stored key and test it via TestProvider().
@@ -428,15 +375,15 @@ TEST_CASE(
   REQUIRE_FALSE(dir.Path().empty());
   const auto paths = MakePaths(dir);
 
-  ScopedEnvVar env_provider{"PIKE_PROVIDER", std::nullopt};
-  ScopedEnvVar env_ant{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnvVar env_oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnvVar env_gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnvVar env_goo{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnvVar env_or{"OPENROUTER_API_KEY", std::nullopt};
-  ScopedEnvVar env_cfg{"PIKE_CONFIG_DIR", paths.config_dir};
-  ScopedEnvVar env_data{"PIKE_DATA_DIR", paths.data_dir};
-  ScopedEnvVar env_state{"PIKE_STATE_DIR", paths.state_dir};
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::nullopt};
+  ScopedEnv env_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv env_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv env_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv env_goo{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv env_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv env_cfg{"PIKE_CONFIG_DIR", paths.config_dir};
+  ScopedEnv env_data{"PIKE_DATA_DIR", paths.data_dir};
+  ScopedEnv env_state{"PIKE_STATE_DIR", paths.state_dir};
 
   FrontendRuntime::Options rt_opts{};
   rt_opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;

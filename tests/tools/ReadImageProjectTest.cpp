@@ -1,3 +1,5 @@
+#include "ReadTestHelpers.hpp"
+
 #include "ReadKernel.hpp"
 #include "ReadRender.hpp"
 
@@ -21,139 +23,13 @@ namespace {
 
 using namespace pike::tools::read_kernel;
 
-void AppendU16LE(std::string& out, std::uint16_t value) {
-  out.push_back(static_cast<char>(value & 0xFFU));
-  out.push_back(static_cast<char>((value >> 8U) & 0xFFU));
-}
-
-void AppendU16BE(std::string& out, std::uint16_t value) {
-  out.push_back(static_cast<char>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<char>(value & 0xFFU));
-}
-
-void AppendU24LE(std::string& out, std::uint32_t value) {
-  out.push_back(static_cast<char>(value & 0xFFU));
-  out.push_back(static_cast<char>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<char>((value >> 16U) & 0xFFU));
-}
-
-void AppendU32LE(std::string& out, std::uint32_t value) {
-  out.push_back(static_cast<char>(value & 0xFFU));
-  out.push_back(static_cast<char>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<char>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<char>((value >> 24U) & 0xFFU));
-}
-
-void AppendU32BE(std::string& out, std::uint32_t value) {
-  out.push_back(static_cast<char>((value >> 24U) & 0xFFU));
-  out.push_back(static_cast<char>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<char>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<char>(value & 0xFFU));
-}
-
-std::string MakeMinimalPng(std::uint32_t width, std::uint32_t height,
-                           std::size_t idat_payload_bytes = 1U,
-                           bool include_idat = true) {
-  std::string out;
-  out.reserve(57U + idat_payload_bytes);
-  out.append("\x89PNG\r\n\x1a\n", 8U);
-  AppendU32BE(out, 13U);
-  out.append("IHDR", 4U);
-  AppendU32BE(out, width);
-  AppendU32BE(out, height);
-  out.append("\x08\x02\x00\x00\x00", 5U);
-  AppendU32BE(out, 0U);  // IHDR CRC placeholder.
-  if (include_idat) {
-    AppendU32BE(out, static_cast<std::uint32_t>(idat_payload_bytes));
-    out.append("IDAT", 4U);
-    out.append(idat_payload_bytes, '\x00');
-    AppendU32BE(out, 0U);  // IDAT CRC placeholder.
-  }
-  out.append("\x00\x00\x00\x00IEND\xAE\x42\x60\x82", 12U);
-  return out;
-}
-
-std::string MakeMinimalJpeg(std::uint16_t width, std::uint16_t height,
-                            bool include_sos = true) {
-  std::string out;
-  out.append("\xFF\xD8", 2U);          // SOI
-  out.append("\xFF\xC0", 2U);          // SOF0
-  AppendU16BE(out, 11U);               // segment length
-  out.push_back('\x08');               // precision
-  AppendU16BE(out, height);            // height
-  AppendU16BE(out, width);             // width
-  out.append("\x01\x01\x11\x00", 4U);  // 1 component
-  if (include_sos) {
-    out.append("\xFF\xDA", 2U);  // SOS
-    AppendU16BE(out, 8U);        // SOS header length
-    out.append("\x01\x01\x00\x00\x3F\x00", 6U);
-    out.push_back('\x00');  // entropy-coded scan byte
-  }
-  out.append("\xFF\xD9", 2U);  // EOI
-  return out;
-}
-
-std::string MakeMinimalGif(std::uint16_t width, std::uint16_t height) {
-  std::string out;
-  out.append("GIF89a", 6U);
-  AppendU16LE(out, width);
-  AppendU16LE(out, height);
-  out.append("\x00\x00\x00", 3U);
-  out.push_back('\x3B');  // GIF trailer
-  return out;
-}
-
-std::string MakeMinimalWebpVp8x(std::uint32_t width, std::uint32_t height,
-                                bool include_bitstream = true) {
-  std::string out;
-  out.append("RIFF", 4U);
-  AppendU32LE(out, include_bitstream ? 36U : 22U);
-  out.append("WEBP", 4U);
-  out.append("VP8X", 4U);
-  AppendU32LE(out, 10U);
-  out.append("\x00\x00\x00\x00", 4U);
-  AppendU24LE(out, width - 1U);
-  AppendU24LE(out, height - 1U);
-  if (include_bitstream) {
-    out.append("VP8L", 4U);
-    AppendU32LE(out, 5U);
-    out.push_back('\x2F');
-    const std::uint32_t bits =
-        ((width - 1U) & 0x3FFFU) | (((height - 1U) & 0x3FFFU) << 14U);
-    AppendU32LE(out, bits);
-    out.push_back('\x00');  // RIFF odd-size pad byte
-  }
-  return out;
-}
-
-std::string MakeMinimalWebpVp8l(std::uint32_t width, std::uint32_t height) {
-  std::string out;
-  out.append("RIFF", 4U);
-  AppendU32LE(out, 18U);  // total size (26) - 8 (chunk_size=5 + 1 pad byte)
-  out.append("WEBP", 4U);
-  out.append("VP8L", 4U);
-  AppendU32LE(out, 5U);
-  out.push_back('\x2F');
-  const std::uint32_t bits =
-      ((width - 1U) & 0x3FFFU) | (((height - 1U) & 0x3FFFU) << 14U);
-  AppendU32LE(out, bits);
-  out.push_back('\x00');  // RIFF odd-size pad byte
-  return out;
-}
-
-std::string MakeMinimalWebpVp8(std::uint16_t width, std::uint16_t height) {
-  std::string out;
-  out.append("RIFF", 4U);
-  AppendU32LE(out, 22U);  // total size (30) - 8
-  out.append("WEBP", 4U);
-  out.append("VP8 ", 4U);
-  AppendU32LE(out, 10U);
-  out.append("\x00\x00\x00", 3U);  // frame tag
-  out.append("\x9D\x01\x2A", 3U);  // VP8 keyframe start code
-  AppendU16LE(out, width);
-  AppendU16LE(out, height);
-  return out;
-}
+using pike::test::AppendU16BE;
+using pike::test::MakeMinimalGif;
+using pike::test::MakeMinimalJpeg;
+using pike::test::MakeMinimalPng;
+using pike::test::MakeMinimalWebpVp8;
+using pike::test::MakeMinimalWebpVp8l;
+using pike::test::MakeMinimalWebpVp8x;
 
 class ScriptedImageSource {
  public:
@@ -427,16 +303,22 @@ TEST_CASE(
     "MalformedImage") {
   const ReadCapabilities vision{.image_input = true};
 
+  const auto check_malformed = [&](std::string bytes, std::uint64_t inode,
+                                   const std::string& name, ImageMime mime) {
+    ScriptedImageSource source{std::move(bytes),
+                               FileIdentity{.dev = 1, .ino = inode}};
+    const auto result = ReadFromByteSource(
+        source, "/work/" + name, ReadRequest{.display_path = name}, vision);
+    REQUIRE_FALSE(result.has_value());
+    const auto* error = std::get_if<MalformedImage>(&result.error());
+    REQUIRE(error != nullptr);
+    CHECK(error->mime == mime);
+  };
+
   SUBCASE("PNG missing IEND trailer") {
     std::string png = MakeMinimalPng(10U, 10U);
     png.resize(png.size() - 12U);  // Strip IEND chunk.
-    ScriptedImageSource src{png, FileIdentity{.dev = 1, .ino = 10}};
-    const auto res = ReadFromByteSource(
-        src, "/work/bad.png", ReadRequest{.display_path = "bad.png"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kPng);
+    check_malformed(png, 10, "bad.png", ImageMime::kPng);
   }
 
   SUBCASE("PNG with truncated IHDR/chunk") {
@@ -445,100 +327,47 @@ TEST_CASE(
         "\x00\x00\x00\x0dIHDR"
         "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00",
         29};
-    ScriptedImageSource src{png, FileIdentity{.dev = 1, .ino = 11}};
-    const auto res =
-        ReadFromByteSource(src, "/work/trunc.png",
-                           ReadRequest{.display_path = "trunc.png"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kPng);
+    check_malformed(png, 11, "trunc.png", ImageMime::kPng);
   }
 
   SUBCASE("JPEG missing EOI trailer") {
     std::string jpg = MakeMinimalJpeg(16U, 12U);
     jpg.resize(jpg.size() - 2U);  // Strip FF D9.
-    ScriptedImageSource src{jpg, FileIdentity{.dev = 1, .ino = 12}};
-    const auto res = ReadFromByteSource(
-        src, "/work/bad.jpg", ReadRequest{.display_path = "bad.jpg"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kJpeg);
+    check_malformed(jpg, 12, "bad.jpg", ImageMime::kJpeg);
   }
 
   SUBCASE("JPEG missing SOF header") {
     const std::string jpg{"\xFF\xD8\xFF\xD9", 4U};
-    ScriptedImageSource src{jpg, FileIdentity{.dev = 1, .ino = 13}};
-    const auto res =
-        ReadFromByteSource(src, "/work/nosof.jpg",
-                           ReadRequest{.display_path = "nosof.jpg"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kJpeg);
+    check_malformed(jpg, 13, "nosof.jpg", ImageMime::kJpeg);
   }
 
   SUBCASE("GIF missing 0x3B trailer") {
     std::string gif = MakeMinimalGif(5U, 7U);
     gif.pop_back();  // Strip 0x3B.
-    ScriptedImageSource src{gif, FileIdentity{.dev = 1, .ino = 14}};
-    const auto res = ReadFromByteSource(
-        src, "/work/bad.gif", ReadRequest{.display_path = "bad.gif"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kGif);
+    check_malformed(gif, 14, "bad.gif", ImageMime::kGif);
   }
 
   SUBCASE("PNG missing IDAT image data") {
     const std::string png =
         MakeMinimalPng(10U, 10U, 0U, /*include_idat=*/false);
-    ScriptedImageSource src{png, FileIdentity{.dev = 1, .ino = 109}};
-    const auto res =
-        ReadFromByteSource(src, "/work/noidat.png",
-                           ReadRequest{.display_path = "noidat.png"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kPng);
+    check_malformed(png, 109, "noidat.png", ImageMime::kPng);
   }
 
   SUBCASE("JPEG missing SOS scan data") {
     const std::string jpg = MakeMinimalJpeg(16U, 12U, /*include_sos=*/false);
-    ScriptedImageSource src{jpg, FileIdentity{.dev = 1, .ino = 110}};
-    const auto res =
-        ReadFromByteSource(src, "/work/nosos.jpg",
-                           ReadRequest{.display_path = "nosos.jpg"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kJpeg);
+    check_malformed(jpg, 110, "nosos.jpg", ImageMime::kJpeg);
   }
 
   SUBCASE("WebP VP8X without image bitstream chunk") {
     const std::string webp =
         MakeMinimalWebpVp8x(20U, 10U, /*include_bitstream=*/false);
-    ScriptedImageSource src{webp, FileIdentity{.dev = 1, .ino = 111}};
-    const auto res = ReadFromByteSource(
-        src, "/work/vp8x_only.webp",
-        ReadRequest{.display_path = "vp8x_only.webp"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kWebp);
+    check_malformed(webp, 111, "vp8x_only.webp", ImageMime::kWebp);
   }
 
   SUBCASE("WebP with mismatched RIFF container length") {
     std::string webp = MakeMinimalWebpVp8x(20U, 10U);
     webp[4] = 40;  // Claim 40 bytes instead of 22.
-    ScriptedImageSource src{webp, FileIdentity{.dev = 1, .ino = 15}};
-    const auto res = ReadFromByteSource(
-        src, "/work/bad.webp", ReadRequest{.display_path = "bad.webp"}, vision);
-    REQUIRE(!res.has_value());
-    const auto* err = std::get_if<MalformedImage>(&res.error());
-    REQUIRE(err != nullptr);
-    CHECK(err->mime == ImageMime::kWebp);
+    check_malformed(webp, 15, "bad.webp", ImageMime::kWebp);
   }
 
   SUBCASE("BMP is classified as BinaryFile rather than an image") {

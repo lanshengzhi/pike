@@ -1,3 +1,5 @@
+#include "ProviderTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/GeminiAdapter.hpp"
@@ -23,6 +25,11 @@
 
 namespace {
 
+using pike::test::CheckMissingApiKey;
+using pike::test::ParseJson;
+using pike::test::PumpStream;
+using pike::test::StreamCollector;
+
 using pike::ai::FinishReason;
 using pike::ai::GeminiAdapter;
 using pike::ai::ImageBlock;
@@ -43,12 +50,6 @@ using pike::ai::TokenUsage;
 using pike::ai::ToolCall;
 using pike::ai::ToolSchema;
 using pike::ai::ToolUseBlock;
-
-glz::generic ParseJson(std::string_view raw) {
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, raw));
-  return doc;
-}
 
 }  // namespace
 
@@ -179,58 +180,27 @@ TEST_CASE(
              "\"thoughtsTokenCount\":15}}\n\n"},
     };
 
-    std::string text;
-    std::string text_sig;
-    std::string reasoning;
-    std::string think_sig;
-    std::vector<ToolCall> calls;
-    std::optional<TokenUsage> usage;
-    std::optional<FinishReason> finish;
-
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        adapter.Stream(req,
-                       [&](const StreamEvent& ev) {
-                         if (const auto* td = std::get_if<TextDelta>(&ev))
-                           text += td->text;
-                         if (const auto* tsg = std::get_if<TextSignature>(&ev))
-                           text_sig += tsg->signature;
-                         if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
-                           reasoning += rd->text;
-                         if (const auto* ths =
-                                 std::get_if<ThinkingSignature>(&ev))
-                           think_sig += ths->signature;
-                         if (const auto* tc = std::get_if<ToolCall>(&ev))
-                           calls.push_back(*tc);
-                         if (const auto* tu = std::get_if<TokenUsage>(&ev))
-                           usage = *tu;
-                         if (const auto* sf = std::get_if<StreamFinished>(&ev))
-                           finish = sf->reason;
-                       }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    StreamCollector stream;
+    auto st = PumpStream(loop, adapter.Stream(req, stream.Callback()));
     REQUIRE(st.has_value());
     CHECK(last_req.find(
               "POST "
               "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse ") !=
           std::string::npos);
     CHECK(last_req.find("x-goog-api-key: goog-key-test") != std::string::npos);
-    CHECK(reasoning == "Thinking step");
-    CHECK(think_sig == "gsig_1");
-    CHECK(text == "Hello Gemini");
-    CHECK(text_sig == "tsig_2");
-    REQUIRE(calls.size() == 1);
-    CHECK(calls[0].name == "ls");
-    CHECK(calls[0].arguments == R"({"path":"."})");
-    REQUIRE(usage.has_value());
-    CHECK(usage->input == 200);
-    CHECK(usage->cache_read == 300);
-    CHECK(usage->reasoning == 15);
-    CHECK(usage->output == 40);
-    CHECK(finish == FinishReason::kToolCalls);
+    CHECK(stream.reasoning == "Thinking step");
+    CHECK(stream.thinking_signature == "gsig_1");
+    CHECK(stream.text == "Hello Gemini");
+    CHECK(stream.text_signature == "tsig_2");
+    REQUIRE(stream.calls.size() == 1);
+    CHECK(stream.calls[0].name == "ls");
+    CHECK(stream.calls[0].arguments == R"({"path":"."})");
+    REQUIRE(stream.usage.has_value());
+    CHECK(stream.usage->input == 200);
+    CHECK(stream.usage->cache_read == 300);
+    CHECK(stream.usage->reasoning == 15);
+    CHECK(stream.usage->output == 40);
+    CHECK(stream.finish == FinishReason::kToolCalls);
   }
 
   SUBCASE("classifies RESOURCE_EXHAUSTED as kRateLimited") {
@@ -240,12 +210,7 @@ TEST_CASE(
         .chunks =
             {R"([{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}])"},
     };
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, adapter.Stream(req, {}),
-                              [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    auto st = PumpStream(loop, adapter.Stream(req, {}));
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kRateLimited);
   }
@@ -280,15 +245,7 @@ TEST_CASE(
   // Default require_api_key=true fails closed on empty api_key.
   GeminiAdapter auth_required{
       *http, GeminiAdapter::Config{.base_url = server.BaseUrl()}};
-  pike::Status missing_st = pike::Ok();
-  auto missing_op = pike::StartTask(
-      loop, auth_required.Stream(req, {}),
-      [&missing_st](pike::Status res) { missing_st = std::move(res); });
-  REQUIRE(loop.RunUntil(missing_op.op,
-                        pike::EventLoop::Now() + std::chrono::seconds{2})
-              .has_value());
-  REQUIRE(!missing_st.has_value());
-  CHECK(missing_st.error().code == pike::ErrorCode::kAuthError);
+  CheckMissingApiKey(loop, auth_required, req);
 
   // require_api_key=false allows empty api_key, omits x-goog-api-key, and
   // forwards extra_headers.
@@ -299,22 +256,10 @@ TEST_CASE(
                  .require_api_key = false,
                  .extra_headers = {{"authorization", "Bearer gw-token"}},
              }};
-  std::string text;
-  pike::Status ok_st = pike::Ok();
-  auto ok_op = pike::StartTask(
-      loop,
-      unauth.Stream(req,
-                    [&](const StreamEvent& ev) {
-                      if (const auto* td = std::get_if<TextDelta>(&ev)) {
-                        text += td->text;
-                      }
-                    }),
-      [&ok_st](pike::Status res) { ok_st = std::move(res); });
-  REQUIRE(
-      loop.RunUntil(ok_op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-          .has_value());
+  StreamCollector stream;
+  auto ok_st = PumpStream(loop, unauth.Stream(req, stream.Callback()));
   REQUIRE(ok_st.has_value());
-  CHECK(text == "ok");
+  CHECK(stream.text == "ok");
   CHECK(last_req.find("x-goog-api-key:") == std::string::npos);
   CHECK(last_req.find("authorization: Bearer gw-token") != std::string::npos);
 }

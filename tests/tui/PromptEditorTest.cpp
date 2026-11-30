@@ -293,10 +293,10 @@ TEST_CASE("PromptEditor: small and large paste marker thresholds") {
     editor.InsertPaste(ten_lines);
     CHECK(editor.text().find("[paste #") == std::string::npos);
     CHECK(editor.ExpandedText() == editor.text());
-    CHECK(editor.text().find('\r') == std::string::npos);
-    CHECK(editor.text().find('\t') == std::string::npos);
-    CHECK(editor.text().find('\x07') == std::string::npos);
-    CHECK(editor.text().find('\x7f') == std::string::npos);
+    for (const char removed : {'\r', '\t', '\x07', '\x7f'}) {
+      CAPTURE(removed);
+      CHECK(editor.text().find(removed) == std::string::npos);
+    }
 
     editor.Clear();
     const std::string exact_1000(1000, 'a');

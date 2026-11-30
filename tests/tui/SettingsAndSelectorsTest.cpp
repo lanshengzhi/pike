@@ -1,3 +1,5 @@
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "DifferentialRenderer.hpp"
@@ -24,6 +26,19 @@
 
 namespace {
 
+using pike::test::OverlayDriver;
+
+using pike::test::JoinLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
+
+using pike::test::ReadFileOrEmpty;
+using pike::test::TryWriteFileWithParents;
+
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
 using pike::tui::CompletionItem;
 using pike::tui::CompletionRequest;
@@ -48,103 +63,7 @@ using pike::tui::detail::SettingsSubmenuKind;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
 
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  explicit TempDir(const char* prefix = "/tmp/pike-sel-XXXXXX") {
-    std::string tmpl = prefix;
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
-                                      ec);
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  std::fclose(f);
-  return n == content.size();
-}
-
-std::string ReadFile(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return {};
-  }
-  std::string out;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    out.append(buf, n);
-  }
-  std::fclose(f);
-  return out;
-}
-
-class FakeTerminalHost final : public TerminalHost {
- public:
-  pike::Status CopyToClipboard(std::string_view /*text*/,
-                               const TerminalCapabilities& /*caps*/) override {
-    return pike::Ok();
-  }
-  pike::Result<std::string> EditExternally(
-      std::string_view /*editor_cmd*/, std::string_view initial_text) override {
-    return std::string{initial_text};
-  }
-  void SetKeepAwake(bool /*active*/) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int code) override { exit_code = code; }
-
-  std::optional<int> exit_code{};
-};
-
-class RecordingOverlayHost final : public OverlayHost {
+class RecordingOverlayHost final : public pike::test::RecordingOverlayHost {
  public:
   std::vector<std::string> selected_models{};
   std::vector<std::pair<std::string, std::string>> default_models{};
@@ -154,7 +73,6 @@ class RecordingOverlayHost final : public OverlayHost {
   std::vector<std::string> previewed_themes{};
   std::vector<std::string> applied_themes{};
   std::vector<std::string> mcp_subcommands{};
-  int render_requests{0};
 
   void OnSelectModel(const std::string& model) override {
     selected_models.push_back(model);
@@ -169,9 +87,6 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnSaveDefaultThinking(pike::ai::ThinkingLevel level) override {
     saved_default_thinking.push_back(level);
   }
-  void OnApplyScopedModels(
-      const std::optional<std::vector<std::string>>& /*enabled*/,
-      bool /*persist*/) override {}
   void OnCycleSetting(const std::string& key) override {
     cycled_settings.push_back(key);
   }
@@ -181,64 +96,10 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnApplyTheme(const std::string& theme_selector) override {
     applied_themes.push_back(theme_selector);
   }
-  void OnSetModelThinkingLevel(
-      const std::string& /*provider*/, const std::string& /*model_id*/,
-      const std::optional<pike::ai::ThinkingLevel>& /*level*/) override {}
-  void OnSwitchBranch(const BranchSwitchRequest& /*request*/) override {}
-  void OnSetEntryLabel(const std::string& /*target_id*/,
-                       const std::optional<std::string>& /*label*/) override {}
-  void OnCopyTreeNode(const std::string& /*text*/) override {}
-  void OnForkSession(const std::string& /*entry_id*/) override {}
-  void OnSetProjectTrust(const std::string& /*action*/) override {}
   void OnMcpSubcommand(const std::string& argument) override {
     mcp_subcommands.push_back(argument);
   }
-  void OnSessionSelected(const std::string& /*value*/) override {}
-  void OnToggleSessionScope(bool /*all_dirs*/) override {}
-  void OnRenameSession(const std::string& /*path*/,
-                       const std::string& /*new_name*/,
-                       bool /*all_dirs*/) override {}
-  void OnDeleteSession(const std::string& /*path*/,
-                       bool /*all_dirs*/) override {}
-  void OnAcceptCompletion(const CompletionRequest& /*req*/,
-                          const CompletionItem& /*item*/,
-                          bool /*submit*/) override {}
-  void OnRefreshCompletion(bool /*allow_exact*/) override {}
-  void OnStatusMessage(std::string /*message*/) override {}
-  void OnRequestRender() override { ++render_requests; }
 };
-
-void TypeText(TuiController& ctrl, std::string_view text) {
-  for (const char c : text) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
-
-void SendTextEvent(OverlayController& overlays,
-                   const KeybindingsManager& keybindings,
-                   const pike::session::ReadModelBase& base, OverlayHost& host,
-                   std::string_view text) {
-  for (const char c : text) {
-    overlays.HandleKey(InputEvent{.key = Key::kText, .text = std::string(1, c)},
-                       keybindings, base, host);
-  }
-}
-
-std::string JoinLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (i > 0) out += '\n';
-    out += lines[i];
-  }
-  return out;
-}
 
 std::string RenderOverlayRaw(OverlayController& overlays,
                              const pike::session::ReadModelBase& base,
@@ -330,9 +191,9 @@ TEST_CASE(
   std::filesystem::create_directories(project_dir, fs_ec);
   REQUIRE_FALSE(fs_ec);
 
-  REQUIRE(
-      WriteFile(agent_dir + "/config.json",
-                R"({"customUserExtra":{"keep":true},"tui":{"theme":"dark"}})"));
+  REQUIRE(TryWriteFileWithParents(
+      agent_dir + "/config.json",
+      R"({"customUserExtra":{"keep":true},"tui":{"theme":"dark"}})"));
 
   pike::config::UserSettingsPatch patch;
   patch.default_provider = "anthropic";
@@ -362,7 +223,7 @@ TEST_CASE(
 
   REQUIRE(pike::config::UpdateUserSettings(agent_dir, patch).has_value());
 
-  const std::string raw = ReadFile(agent_dir + "/config.json");
+  const std::string raw = ReadFileOrEmpty(agent_dir + "/config.json");
   CHECK(raw.find("customUserExtra") != std::string::npos);
   CHECK(raw.find("\"disabled\"") != std::string::npos);
   CHECK(raw.find("\"header\"") != std::string::npos);
@@ -424,13 +285,13 @@ TEST_CASE(
 
   // Corrupt existing config.json must fail closed and leave file intact.
   const std::string corrupt = "{not-valid-json\n";
-  REQUIRE(WriteFile(agent_dir + "/config.json", corrupt));
+  REQUIRE(TryWriteFileWithParents(agent_dir + "/config.json", corrupt));
   pike::config::UserSettingsPatch fail_patch;
   fail_patch.theme = "light";
   const auto fail_st = pike::config::UpdateUserSettings(agent_dir, fail_patch);
   CHECK_FALSE(fail_st.has_value());
   CHECK(fail_st.error().code == pike::ErrorCode::kParseError);
-  CHECK(ReadFile(agent_dir + "/config.json") == corrupt);
+  CHECK(ReadFileOrEmpty(agent_dir + "/config.json") == corrupt);
 }
 
 TEST_CASE(
@@ -439,29 +300,21 @@ TEST_CASE(
   TempDir dir{"/tmp/pike-tui-settings-XXXXXX"};
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(WriteFile(agent_dir + "/themes/nord.json", kCustomNordThemeJson));
+  REQUIRE(TryWriteFileWithParents(agent_dir + "/themes/nord.json",
+                                  kCustomNordThemeJson));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  MockProviderEnvironment environment{
+      dir.Path(), agent_dir, {.models = std::string{kThreeModelCatalogJson}}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
   std::vector<std::string> chunks;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&chunks](std::string_view chunk) { chunks.emplace_back(chunk); });
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts, 100, 24, [&chunks](std::string_view chunk) {
+                                chunks.emplace_back(chunk);
+                              }};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   // Open /settings -> filter "scrollbar" -> Esc clears filter before closing.
@@ -513,7 +366,7 @@ TEST_CASE(
   TypeText(ctrl, "light");
   // Wait for preview side effect without persisting to config.json yet.
   CHECK(ctrl.ActiveTheme().name() == "light");
-  CHECK(ReadFile(agent_dir + "/config.json").find("\"light\"") ==
+  CHECK(ReadFileOrEmpty(agent_dir + "/config.json").find("\"light\"") ==
         std::string::npos);
   PressKey(ctrl, Key::kEscape);  // Esc reverts theme to "dark"
   CHECK_FALSE(ctrl.Overlays().IsSettingsSubmenuOpen());
@@ -526,7 +379,7 @@ TEST_CASE(
   PressKey(ctrl, Key::kEnter);
   CHECK_FALSE(ctrl.Overlays().IsSettingsSubmenuOpen());
   CHECK(ctrl.StatusMessage() == "theme=nord");
-  CHECK(ReadFile(agent_dir + "/config.json").find("\"nord\"") !=
+  CHECK(ReadFileOrEmpty(agent_dir + "/config.json").find("\"nord\"") !=
         std::string::npos);
 
   // Automatic theme mode: configure Light="light", Dark="nord", Apply.
@@ -604,27 +457,18 @@ TEST_CASE(
   TempDir dir{"/tmp/pike-tui-model-XXXXXX"};
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(WriteFile(
+  REQUIRE(TryWriteFileWithParents(
       agent_dir + "/config.json",
       R"({"tui":{"default_provider":"xai"},"default_model":"grok-3-alias","enabled_models":["openai/gpt-4o-mini","anthropic/claude-sonnet-4-5"]})"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  MockProviderEnvironment environment{
+      dir.Path(), agent_dir, {.models = std::string{kThreeModelCatalogJson}}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& runtime = test_session.runtime;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   // Open /model: scoped models exist so initial scope is scoped.
@@ -676,7 +520,7 @@ TEST_CASE(
   // Unit test RefreshModelOverlay preserves highlighted selection across
   // reorder.
   OverlayController overlays;
-  std::vector<pike::ai::ModelInfo> models = (*runtime)->AvailableModels();
+  std::vector<pike::ai::ModelInfo> models = runtime->AvailableModels();
   pike::tui::detail::ModelOverlayState st;
   st.all_models = models;
   st.current_provider = "anthropic";
@@ -707,23 +551,13 @@ TEST_CASE(
   std::filesystem::create_directories(agent_dir, dir_ec);
   REQUIRE_FALSE(dir_ec);
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  MockProviderEnvironment environment{
+      dir.Path(), agent_dir, {.models = std::string{kThreeModelCatalogJson}}};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{opts};
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   const KeybindingsManager kb;
@@ -868,7 +702,8 @@ TEST_CASE(
   overlays.HandleKey(InputEvent{.key = Key::kText, .text = "/"}, kb, base,
                      host);
   CHECK(overlays.McpSearchActive());
-  SendTextEvent(overlays, kb, base, host, "srv-1");
+  OverlayDriver driver{overlays, kb, base, host};
+  driver.Type("srv-1");
   CHECK(!overlays.McpState().visible_indices.empty());
   overlays.HandleKey(InputEvent{.key = Key::kEscape}, kb, base, host);
   overlays.HandleKey(InputEvent{.key = Key::kEscape}, kb, base, host);

@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/HttpClient.hpp"
@@ -70,22 +72,7 @@ std::string JoinChunks(const std::vector<std::string>& chunks) {
 // assertions must wait for the observable state (still bounded) instead of
 // assuming one fixed-duration pump is enough. That scheduling race, not the
 // driver, is what intermittently left ConnectionCount at 1.
-template <typename Predicate>
-bool PumpUntil(EventLoop& loop, Predicate predicate,
-               std::chrono::milliseconds budget) {
-  const EventLoop::Deadline deadline = EventLoop::Now() + budget;
-  while (!predicate()) {
-    if (EventLoop::Now() >= deadline) {
-      break;
-    }
-    const OpId tick = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(5ms, [tick, &loop] { loop.Complete(tick); });
-    if (!loop.RunUntil(tick, deadline).has_value()) {
-      break;
-    }
-  }
-  return predicate();
-}
+using pike::test::PumpUntil;
 
 }  // namespace
 

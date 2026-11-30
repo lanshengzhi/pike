@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/HttpClient.hpp"
@@ -23,6 +25,10 @@
 
 namespace {
 
+using pike::ReadFileToString;
+
+using pike::test::ScopedEnv;
+
 using namespace std::chrono_literals;
 using pike::FindHttpHeader;
 using pike::HttpClient;
@@ -36,47 +42,6 @@ using pike::ai::SseParser;
 using pike::ai::StreamEvent;
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
-
-struct EnvGuard {
-  explicit EnvGuard(const char* key) : key_(key) {
-    const char* v = std::getenv(key_);
-    if (v != nullptr) {
-      saved_ = v;
-      had_ = true;
-    }
-    unsetenv(key_);
-  }
-  ~EnvGuard() {
-    if (had_) {
-      setenv(key_, saved_.c_str(), 1);
-    } else {
-      unsetenv(key_);
-    }
-  }
-  EnvGuard(const EnvGuard&) = delete;
-  EnvGuard& operator=(const EnvGuard&) = delete;
-  const char* key_;
-  bool had_{false};
-  std::string saved_{};
-};
-
-pike::Result<std::string> ReadFile(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return pike::Fail(pike::ErrorCode::kIoError, "open failed: " + path);
-  }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    content.append(buf, n);
-  }
-  const bool read_error = std::ferror(f) != 0;
-  std::fclose(f);
-  if (read_error) {
-    return pike::Fail(pike::ErrorCode::kIoError, "read failed: " + path);
-  }
-  return content;
-}
 
 std::string TempTracePath() {
   return "/tmp/pike_http_client_" + std::to_string(getpid()) + ".sse";
@@ -157,7 +122,7 @@ TEST_CASE("FindHttpHeader: performs case-insensitive lookup") {
 TEST_CASE(
     "HttpClient: StartBuffered buffers responses, enforces max_response_bytes, "
     "and honours PIKE_TRACE") {
-  EnvGuard guard("PIKE_TRACE");
+  ScopedEnv guard("PIKE_TRACE");
   pike::EventLoop loop;
   LoopbackHttpServer server{loop, [](std::string_view) {
                               HttpResponseScript script;
@@ -189,7 +154,7 @@ TEST_CASE(
 }
 
 TEST_CASE("HttpClient: unwritable PIKE_TRACE fails Create with kIoError") {
-  EnvGuard guard("PIKE_TRACE");
+  ScopedEnv guard("PIKE_TRACE");
   setenv("PIKE_TRACE", "/nonexistent-dir/pike/trace.sse", 1);
   pike::EventLoop loop;
   const auto client = HttpClient::Create(loop);
@@ -200,7 +165,7 @@ TEST_CASE("HttpClient: unwritable PIKE_TRACE fails Create with kIoError") {
 TEST_CASE(
     "HttpClient: a second live client on the same PIKE_TRACE path fails "
     "Create without truncating the first") {
-  EnvGuard trace_guard("PIKE_TRACE");
+  ScopedEnv trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".collision";
   std::remove(path.c_str());
   setenv("PIKE_TRACE", path.c_str(), 1);
@@ -230,7 +195,7 @@ TEST_CASE(
     REQUIRE(resp.has_value());
   }
 
-  const auto contents = ReadFile(path);
+  const auto contents = ReadFileToString(path);
   REQUIRE(contents.has_value());
   CHECK(contents->starts_with(": PIKE_TRACE v1\n"));
   CHECK(contents->find("data: first-client") != std::string::npos);
@@ -248,7 +213,7 @@ TEST_CASE(
   if (::access("/dev/full", W_OK) != 0) {
     return;
   }
-  EnvGuard trace_guard("PIKE_TRACE");
+  ScopedEnv trace_guard("PIKE_TRACE");
   setenv("PIKE_TRACE", "/dev/full", 1);
 
   SUBCASE("mid-stream / flush failure surfaces at on_complete") {
@@ -301,7 +266,7 @@ TEST_CASE(
 TEST_CASE(
     "HttpClient: PIKE_TRACE redacts request/response credentials, defangs "
     "CR/LF, and replays identically through MockAdapter") {
-  EnvGuard trace_guard("PIKE_TRACE");
+  ScopedEnv trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".replay";
   std::remove(path.c_str());
   setenv("PIKE_TRACE", path.c_str(), 1);
@@ -378,7 +343,7 @@ TEST_CASE(
   CHECK(JoinChunks(log.chunks) == payload);
   REQUIRE(!live_events.empty());
 
-  const auto contents = ReadFile(path);
+  const auto contents = ReadFileToString(path);
   std::remove(path.c_str());
   REQUIRE(contents.has_value());
   CHECK(contents->find("pike-secret-token") == std::string::npos);
@@ -411,7 +376,7 @@ TEST_CASE(
 TEST_CASE(
     "HttpClient: non-OpenAI provider stream records and replays "
     "provider-neutrally through SseParser") {
-  EnvGuard trace_guard("PIKE_TRACE");
+  ScopedEnv trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".anthropic";
   std::remove(path.c_str());
   setenv("PIKE_TRACE", path.c_str(), 1);
@@ -467,7 +432,7 @@ TEST_CASE(
   REQUIRE(op.has_value());
   REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
 
-  const auto contents = ReadFile(path);
+  const auto contents = ReadFileToString(path);
   std::remove(path.c_str());
   REQUIRE(contents.has_value());
   CHECK(contents->find("pike-secret-anthropic-key") == std::string::npos);
@@ -487,7 +452,7 @@ TEST_CASE(
 TEST_CASE(
     "HttpClient: concurrent traced transfers write isolated per-request files "
     "that replay through MockAdapter") {
-  EnvGuard trace_guard("PIKE_TRACE");
+  ScopedEnv trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".concurrent";
   const std::string alpha_path = path;
   const std::string beta_path = path + ".req1";
@@ -571,8 +536,8 @@ TEST_CASE(
   CHECK(alpha.log.outcome.ok());
   CHECK(beta.log.outcome.ok());
 
-  const auto alpha_trace = ReadFile(alpha_path);
-  const auto beta_trace = ReadFile(beta_path);
+  const auto alpha_trace = ReadFileToString(alpha_path);
+  const auto beta_trace = ReadFileToString(beta_path);
   std::remove(alpha_path.c_str());
   std::remove(beta_path.c_str());
   REQUIRE(alpha_trace.has_value());
@@ -600,7 +565,7 @@ TEST_CASE(
 
 TEST_CASE(
     "HttpClient::CreateUntraced ignores PIKE_TRACE and executes transfers") {
-  EnvGuard guard{"PIKE_TRACE"};
+  ScopedEnv guard{"PIKE_TRACE"};
   const std::string path = TempTracePath();
   std::remove(path.c_str());
   setenv("PIKE_TRACE", path.c_str(), 1);
@@ -630,5 +595,5 @@ TEST_CASE(
   }
 
   // Trace file must not have been created.
-  CHECK_FALSE(ReadFile(path).has_value());
+  CHECK_FALSE(ReadFileToString(path).has_value());
 }

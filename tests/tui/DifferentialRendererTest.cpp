@@ -7,6 +7,7 @@
 #include "Theme.hpp"
 #include "TranscriptView.hpp"
 
+#include <utility>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -47,12 +48,16 @@ using pike::tui::WrapAnsiText;
 }  // namespace
 
 TEST_CASE("TextLayout: utf8proc width, ANSI stripping, slicing, and wrapping") {
-  CHECK(VisibleWidth("hello") == 5);
-  CHECK(VisibleWidth("\x1b[1;32mhello\x1b[0m") == 5);
-  // CJK wide glyphs count as 2 cells each.
-  CHECK(VisibleWidth("\xE4\xB8\x96\xE7\x95\x8C") == 4);
-  // Combining accent adds 0 width.
-  CHECK(VisibleWidth("e\xCC\x81") == 1);
+  const std::pair<std::string_view, int> widths[] = {
+      {"hello", 5},
+      {"\x1b[1;32mhello\x1b[0m", 5},
+      {"\xE4\xB8\x96\xE7\x95\x8C", 4},  // Two double-width CJK glyphs.
+      {"e\xCC\x81", 1},                 // Combining accent adds no width.
+  };
+  for (const auto& [text, width] : widths) {
+    CAPTURE(text);
+    CHECK(VisibleWidth(text) == width);
+  }
   // OSC 8 hyperlink does not add visible width.
   const std::string link = FormatHyperlink("docs", "https://example.com",
                                            /*hyperlinks_enabled=*/true);

@@ -1,3 +1,6 @@
+#include "ImageTestData.hpp"
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 #include <glaze/glaze.hpp>
 
@@ -9,6 +12,7 @@
 #include "ToolsTestHelpers.hpp"
 
 #include <cstdlib>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -23,35 +27,24 @@
 
 namespace {
 
+using pike::test::MakeMinimalGif;
+using pike::test::MakeMinimalJpeg;
+using pike::test::MakeMinimalPng;
+using pike::test::MakeMinimalWebpVp8x;
+
+using pike::test::ReadFile;
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 
-// RAII-owned unique temporary directory (mkdtemp + recursive removal).
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-tools-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup; leaks a temp dir on failure.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
+struct ToolTestFixture {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 };
 
 ToolPipeline MakePipeline(pike::EventLoop& loop, const std::string& workspace) {
@@ -73,9 +66,8 @@ const ToolOutcome* FindOutcome(const std::vector<ToolOutcome>& outcomes,
 TEST_CASE(
     "ToolPipeline validation: unknown tool names become structured error "
     "outcomes") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{
@@ -101,9 +93,8 @@ TEST_CASE(
 TEST_CASE(
     "ToolPipeline validation: malformed arguments JSON is rejected at the "
     "validation stage") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::vector<ToolCallRequest> calls{ToolCallRequest{
       .id = "call_bad_json", .name = "read", .arguments = R"({"path":)"}};
@@ -116,9 +107,8 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline validation: missing required fields are rejected") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = "call_missing", .name = "read", .arguments = "{}"}};
@@ -132,9 +122,8 @@ TEST_CASE("ToolPipeline validation: missing required fields are rejected") {
 }
 
 TEST_CASE("ToolPipeline validation: wrong argument types are rejected") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = "call_wrong_type",
@@ -176,34 +165,8 @@ TEST_CASE("ResolveDefaultTools derives default-active tools from kToolSpecs") {
 
 namespace {
 
-void WriteFile(const std::string& path, std::string_view content) {
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  REQUIRE(fd >= 0);
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n =
-        ::write(fd, content.data() + written, content.size() - written);
-    REQUIRE(n > 0);
-    written += static_cast<std::size_t>(n);
-  }
-  REQUIRE(::close(fd) == 0);
-}
-
 std::string JoinPath(const std::string& dir, std::string_view name) {
   return dir + "/" + std::string{name};
-}
-
-std::string ReadFileText(const std::string& dir, std::string_view name) {
-  const int fd = ::open(JoinPath(dir, name).c_str(), O_RDONLY);
-  REQUIRE(fd >= 0);
-  std::string content;
-  char buf[256];
-  ssize_t n;
-  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
-    content.append(buf, static_cast<std::size_t>(n));
-  }
-  REQUIRE(::close(fd) == 0);
-  return content;
 }
 
 ToolOutcome RunOne(pike::EventLoop& loop, ToolPipeline& pipeline,
@@ -289,19 +252,18 @@ TEST_CASE(
 
   // A missing required field is not the same request as an explicit empty
   // value: only the latter is allowed to produce an empty file.
-  CHECK(ReadFileText(workspace.Path(), "keep.txt") == "keep me\n");
+  CHECK(ReadFile(workspace.Path() + "/keep.txt") == "keep me\n");
   const ToolOutcome empty = RunOne(loop, pipeline, "c_empty", "write",
                                    R"({"path":"empty.txt","content":""})");
   CHECK(empty.success == true);
-  CHECK(ReadFileText(workspace.Path(), "empty.txt").empty());
+  CHECK(ReadFile(workspace.Path() + "/empty.txt").empty());
 }
 
 TEST_CASE(
     "ToolPipeline validation: argument values outside the schema are "
     "rejected") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("read rejects unknown legacy keys") {
     const ToolOutcome outcome =
@@ -482,9 +444,8 @@ TEST_CASE(
 TEST_CASE(
     "ToolPipeline read: non-regular files are rejected with a structured "
     "error") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("a FIFO with a live writer fails immediately instead of spinning") {
     const std::string fifo = JoinPath(workspace.Path(), "pipe.fifo");
@@ -549,9 +510,8 @@ TEST_CASE(
 TEST_CASE(
     "ToolPipeline write: non-regular targets are rejected without opening "
     "them") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("a FIFO target with a live reader never receives a write") {
     const std::string fifo = JoinPath(workspace.Path(), "sink.fifo");
@@ -752,7 +712,7 @@ TEST_CASE(
         loop, pipeline, "c1e", "edit",
         R"({"path":"link.txt","edits":[{"old_text":"outside","new_text":"symlinked"}]})");
     CHECK(e.success == true);
-    CHECK(ReadFileText(outside.Path(), "secret.txt") == "symlinked secret\n");
+    CHECK(ReadFile(outside.Path() + "/secret.txt") == "symlinked secret\n");
     struct stat link_st{};
     REQUIRE(::lstat(JoinPath(workspace.Path(), "link.txt").c_str(), &link_st) ==
             0);
@@ -772,7 +732,7 @@ TEST_CASE(
         loop, pipeline, "c3", "edit",
         R"({"path":"linkdir/secret.txt","edits":[{"old_text":"outside","new_text":"updated"}]})");
     CHECK(e.success == true);
-    CHECK(ReadFileText(outside.Path(), "secret.txt") == "updated secret\n");
+    CHECK(ReadFile(outside.Path() + "/secret.txt") == "updated secret\n");
   }
 
   SUBCASE("writing through a dangling symlink creates its target") {
@@ -780,7 +740,7 @@ TEST_CASE(
         RunOne(loop, pipeline, "c4", "write",
                R"({"path":"dangling.txt","content":"created via link\n"})");
     CHECK(outcome.success == true);
-    CHECK(ReadFileText(outside.Path(), "dangling_target.txt") ==
+    CHECK(ReadFile(outside.Path() + "/dangling_target.txt") ==
           "created via link\n");
     struct stat link_st{};
     REQUIRE(::lstat(JoinPath(workspace.Path(), "dangling.txt").c_str(),
@@ -791,9 +751,8 @@ TEST_CASE(
 
 TEST_CASE(
     "ToolPipeline write: creates missing parent directories and overwrites") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("creates missing parent directories") {
     const ToolOutcome outcome =
@@ -864,15 +823,14 @@ TEST_CASE(
   CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
   CHECK(outcome.error.message.find("changed") != std::string::npos);
   // The swap target outside the workspace is never opened or truncated.
-  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside\n");
+  CHECK(ReadFile(outside.Path() + "/secret.txt") == "outside\n");
 }
 
 TEST_CASE(
     "ToolPipeline edit: edits[] applies unique replacements against the "
     "original content") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("replaces exactly one occurrence") {
     WriteFile(JoinPath(workspace.Path(), "code.txt"),
@@ -887,7 +845,7 @@ TEST_CASE(
     CHECK(outcome.content.find("@@ -1,3 +1,3 @@\n") != std::string::npos);
     CHECK(outcome.content.find("-    return 0;\n+    return 42;\n") !=
           std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") ==
+    CHECK(ReadFile(workspace.Path() + "/code.txt") ==
           "int main() {\n    return 42;\n}\n");
   }
 
@@ -900,7 +858,7 @@ TEST_CASE(
     CHECK(outcome.content.starts_with("edited code.txt (2 edits)\n"));
     CHECK(outcome.content.find("-alpha beta gamma\n+ALPHA beta GAMMA\n") !=
           std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "ALPHA beta GAMMA\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "ALPHA beta GAMMA\n");
   }
 
   SUBCASE(
@@ -910,7 +868,7 @@ TEST_CASE(
         loop, pipeline, "c3", "edit",
         R"({"path":"code.txt","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]})");
     CHECK(outcome.success == true);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "two three\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "two three\n");
   }
 
   SUBCASE("fails deterministically when old_text occurs zero times") {
@@ -922,7 +880,7 @@ TEST_CASE(
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("Could not find the exact text") !=
           std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "alpha\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "alpha\n");
   }
 
   SUBCASE("fails deterministically when old_text occurs multiple times") {
@@ -934,7 +892,7 @@ TEST_CASE(
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("Found 2 occurrences of the text") !=
           std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "dup\ndup\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "dup\ndup\n");
   }
 }
 
@@ -955,15 +913,14 @@ TEST_CASE("ToolPipeline edit: rejects unschemaed top-level or camelCase keys") {
       R"({"path":"code.txt","edits":[{"oldText":"before","newText":"after"}]})");
   CHECK(entry_camel.success == false);
   CHECK(entry_camel.error.code == pike::ErrorCode::kToolValidationFailed);
-  CHECK(ReadFileText(workspace.Path(), "code.txt") == "before\n");
+  CHECK(ReadFile(workspace.Path() + "/code.txt") == "before\n");
 }
 
 TEST_CASE(
     "ToolPipeline edit: overlaps and any failed edit leave the file "
     "untouched") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("rejects overlapping edits before writing") {
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "abcde\n");
@@ -975,7 +932,7 @@ TEST_CASE(
     CHECK(outcome.error.message.find("overlap") != std::string::npos);
     CHECK(outcome.error.message.find("edits[0]") != std::string::npos);
     CHECK(outcome.error.message.find("edits[1]") != std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "abcde\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "abcde\n");
   }
 
   SUBCASE("rejects duplicate edits of the same region as overlapping") {
@@ -986,7 +943,7 @@ TEST_CASE(
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("overlap") != std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "only once\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "only once\n");
   }
 
   SUBCASE("a later failed edit does not commit the earlier matches") {
@@ -999,7 +956,7 @@ TEST_CASE(
     CHECK(outcome.error.message.find("edits[1]") != std::string::npos);
     CHECK(outcome.error.message.find("Could not find edits[1]") !=
           std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "first\nsecond\n");
+    CHECK(ReadFile(workspace.Path() + "/code.txt") == "first\nsecond\n");
   }
 
   SUBCASE("a missing target file is reported without creating it") {
@@ -1071,15 +1028,14 @@ TEST_CASE(
     CHECK(outcome.error.message.find("non-empty") != std::string::npos);
   }
 
-  CHECK(ReadFileText(workspace.Path(), "code.txt") == "alpha\n");
+  CHECK(ReadFile(workspace.Path() + "/code.txt") == "alpha\n");
 }
 
 TEST_CASE(
     "ToolPipeline schema: default active tools are Pi coding defaults and "
     "ExecuteBatch coroutine") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
   REQUIRE(schemas.size() == 4);
@@ -1193,14 +1149,13 @@ TEST_CASE(
   CHECK(outcome.success == false);
   CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
   CHECK(outcome.error.message.find("changed") != std::string::npos);
-  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside text\n");
+  CHECK(ReadFile(outside.Path() + "/secret.txt") == "outside text\n");
 }
 
 TEST_CASE(
     "ToolPipeline bash: asynchronous shell execution inside the workspace") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("captures stdout and exit code") {
     const ToolOutcome outcome = RunOne(loop, pipeline, "c1", "bash",
@@ -1268,9 +1223,8 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   // The interrupt arrives from a reactor callback while Execute() pumps the
   // child, exactly like a Session Coordinator InterruptRun.
@@ -1298,9 +1252,8 @@ TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
 TEST_CASE(
     "ToolPipeline scheduling: write and shell tools run in strict request "
     "order") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("shell commands append in request order") {
     const std::vector<ToolCallRequest> calls{
@@ -1585,9 +1538,8 @@ TEST_CASE("ToolPipeline bash: >16 KiB output spillover to artifacts log") {
 
 TEST_CASE(
     "ToolPipeline registers dynamic tools and advertises them to the model") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   const std::size_t base_tools = pipeline.ToolSchemas().size();
 
   int calls = 0;
@@ -1634,9 +1586,8 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline rejects invalid dynamic tool registrations") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   auto start =
       [](const ToolCallRequest&,
@@ -1688,9 +1639,8 @@ TEST_CASE("ToolPipeline rejects invalid dynamic tool registrations") {
 }
 
 TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   std::vector<std::string> order;
   REQUIRE(
@@ -1742,9 +1692,8 @@ TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
 TEST_CASE(
     "ToolPipeline normalizes dynamic tool failures without aborting the "
     "batch") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   REQUIRE(
       pipeline
@@ -1786,9 +1735,8 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline validates dynamic tool arguments as JSON objects") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   int calls = 0;
   REQUIRE(
@@ -1836,9 +1784,8 @@ TEST_CASE("ToolPipeline validates dynamic tool arguments as JSON objects") {
 }
 
 TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   REQUIRE(
       pipeline
@@ -1867,32 +1814,21 @@ TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
 TEST_CASE(
     "ToolPipeline read: vision-gated PNG/JPEG/GIF/WebP images return "
     "ImageBlock and body-free structured_json while BMP is BinaryFile") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   const pike::tools::ToolBatchContext vision_ctx{.supports_image_input = true};
 
   // Minimal structurally valid 4x2 PNG (signature + IHDR + IDAT + IEND).
-  const std::string png_bytes{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
+  const std::string png_bytes = MakeMinimalPng(4, 2);
   WriteFile(JoinPath(workspace.Path(), "sample.png"), png_bytes);
 
   // Truncated PNG (missing IEND trailer).
-  const std::string truncated_png{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00",
-      29};
+  const std::string truncated_png =
+      MakeMinimalPng(4, 2, 0, false).substr(0, 29);
   WriteFile(JoinPath(workspace.Path(), "truncated.png"), truncated_png);
 
   // Minimal structurally valid GIF89a 3x5 header + 0x3B trailer.
-  const std::string gif_bytes{"GIF89a\x03\x00\x05\x00\x00\x00\x00\x3B", 14};
+  const std::string gif_bytes = MakeMinimalGif(3, 5);
   WriteFile(JoinPath(workspace.Path(), "anim.gif"), gif_bytes);
 
   // Minimal BMP (BITMAPINFOHEADER, 2x3, 24bpp) — must be rejected as binary.
@@ -1909,35 +1845,15 @@ TEST_CASE(
   WriteFile(JoinPath(workspace.Path(), "icon.bmp"), bmp_bytes);
 
   // Minimal valid JPEG (SOI + SOF0 6x4 + SOS + scan byte + EOI).
-  const std::string jpeg_bytes{
-      "\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x04\x00\x06\x01\x01\x11\x00"
-      "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\xFF\xD9",
-      28};
+  const std::string jpeg_bytes = MakeMinimalJpeg(6, 4);
   WriteFile(JoinPath(workspace.Path(), "photo.jpg"), jpeg_bytes);
 
   // Minimal valid WebP (VP8X 8x5 + VP8L bitstream chunk, RIFF size = 36).
-  std::string webp_bytes(44, '\0');
-  webp_bytes.replace(0, 4, "RIFF");
-  webp_bytes[4] = 36;
-  webp_bytes.replace(8, 4, "WEBP");
-  webp_bytes.replace(12, 4, "VP8X");
-  webp_bytes[16] = 10;
-  webp_bytes[24] = 7;  // width - 1 = 7 -> 8
-  webp_bytes[27] = 4;  // height - 1 = 4 -> 5
-  webp_bytes.replace(30, 4, "VP8L");
-  webp_bytes[34] = 5;
-  webp_bytes[38] = 0x2F;
+  const std::string webp_bytes = MakeMinimalWebpVp8x(8, 5);
   WriteFile(JoinPath(workspace.Path(), "banner.webp"), webp_bytes);
 
   // Oversized-dimension PNG (8001x2, structurally valid IHDR + IDAT + IEND).
-  const std::string wide_png{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
+  const std::string wide_png = MakeMinimalPng(8001, 2);
   WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
 
   // Default ToolBatchContext has supports_image_input == false (fail-closed).
@@ -1976,29 +1892,24 @@ TEST_CASE(
   CHECK(png.structured_json->find("\"data\"") == std::string::npos);
   CHECK(png.structured_json->find(png_img->data) == std::string::npos);
 
-  const ToolOutcome gif = RunOne(loop, pipeline, "r_gif", "read",
-                                 R"({"path":"anim.gif"})", vision_ctx);
-  REQUIRE(gif.success);
-  CHECK(gif.content.find("image/gif") != std::string::npos);
-  CHECK(gif.content.find("3x5") != std::string::npos);
+  for (const auto& [id, args, mime, dimensions] : std::array{
+           std::array{"r_gif", R"({"path":"anim.gif"})", "image/gif", "3x5"},
+           std::array{"r_jpg", R"({"path":"photo.jpg"})", "image/jpeg", "6x4"},
+           std::array{"r_webp", R"({"path":"banner.webp"})", "image/webp",
+                      "8x5"},
+       }) {
+    CAPTURE(id);
+    const auto image = RunOne(loop, pipeline, id, "read", args, vision_ctx);
+    REQUIRE(image.success);
+    CHECK(image.content.find(mime) != std::string::npos);
+    CHECK(image.content.find(dimensions) != std::string::npos);
+  }
 
   const ToolOutcome bmp = RunOne(loop, pipeline, "r_bmp", "read",
                                  R"({"path":"icon.bmp"})", vision_ctx);
   CHECK_FALSE(bmp.success);
   CHECK(bmp.error.code == pike::ErrorCode::kToolExecutionFailed);
   CHECK(bmp.error.message.find("binary file") != std::string::npos);
-
-  const ToolOutcome jpg = RunOne(loop, pipeline, "r_jpg", "read",
-                                 R"({"path":"photo.jpg"})", vision_ctx);
-  REQUIRE(jpg.success);
-  CHECK(jpg.content.find("image/jpeg") != std::string::npos);
-  CHECK(jpg.content.find("6x4") != std::string::npos);
-
-  const ToolOutcome webp = RunOne(loop, pipeline, "r_webp", "read",
-                                  R"({"path":"banner.webp"})", vision_ctx);
-  REQUIRE(webp.success);
-  CHECK(webp.content.find("image/webp") != std::string::npos);
-  CHECK(webp.content.find("8x5") != std::string::npos);
 
   const ToolOutcome malformed =
       RunOne(loop, pipeline, "r_bad", "read", R"({"path":"truncated.png"})",
@@ -2067,22 +1978,8 @@ TEST_CASE(
       "read_image_processor downscales oversized image end-to-end through "
       "ToolPipeline") {
     // 8001x2 PNG exceeds 8000 px limit without an image processor.
-    const std::string wide_png{
-        "\x89PNG\r\n\x1a\n"
-        "\x00\x00\x00\x0dIHDR"
-        "\x00\x00\x1f\x41\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-        "\x00\x00\x00\x00"
-        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        58};
-    const std::string resized_png{
-        "\x89PNG\r\n\x1a\n"
-        "\x00\x00\x00\x0dIHDR"
-        "\x00\x00\x00\x20\x00\x00\x00\x10\x08\x02\x00\x00\x00"
-        "\x00\x00\x00\x00"
-        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        58};
+    const std::string wide_png = MakeMinimalPng(8001, 2);
+    const std::string resized_png = MakeMinimalPng(32, 16);
     WriteFile(JoinPath(workspace.Path(), "wide.png"), wide_png);
 
     bool processor_invoked = false;
@@ -2135,14 +2032,7 @@ TEST_CASE(
   SUBCASE(
       "mid-read cancellation through read_image_processor returns Operation "
       "aborted per ADR-0003") {
-    const std::string ok_png{
-        "\x89PNG\r\n\x1a\n"
-        "\x00\x00\x00\x0dIHDR"
-        "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-        "\x00\x00\x00\x00"
-        "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        58};
+    const std::string ok_png = MakeMinimalPng(4, 2);
     WriteFile(JoinPath(workspace.Path(), "cancel_mid.png"), ok_png);
 
     const pike::tools::ToolBatchContext cancel_ctx{
@@ -2166,9 +2056,8 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   const std::vector<ToolCallRequest> calls{ToolCallRequest{
       .id = "env_check",
       .name = "bash",
@@ -2370,9 +2259,8 @@ TEST_CASE("ToolPipeline built-in search tools: grep, find, and ls") {
 }
 
 TEST_CASE("ToolPipeline selection and tool_search BM25 promotion") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   // Register a deferred dynamic tool.
   REQUIRE(
@@ -2985,9 +2873,8 @@ TEST_CASE(
 TEST_CASE(
     "ToolPipeline cancellation: cancelling a parallel read-only wave aborts "
     "all in-flight tools and skips later steps") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   int cancelled_count = 0;
   int later_starts = 0;

@@ -1,3 +1,5 @@
+#include "ProcTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "KeepAwake.hpp"
@@ -32,23 +34,7 @@ EnvLookup MakeEnvLookup(const std::map<std::string, std::string>& env) {
   };
 }
 
-void PumpUntilChildrenReaped(EventLoop& loop) {
-  int status = 0;
-  for (int beat = 0; beat < 100; ++beat) {
-    errno = 0;
-    const pid_t reaped = ::waitpid(-1, &status, WNOHANG);
-    if (reaped == -1 && errno == ECHILD) {
-      break;
-    }
-    const pike::OpId done = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(5ms,
-                                  [&loop, done]() { loop.Complete(done); });
-    (void)loop.RunUntil(done, EventLoop::Now() + 1s);
-  }
-  const pike::OpId done = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(5ms, [&loop, done]() { loop.Complete(done); });
-  (void)loop.RunUntil(done, EventLoop::Now() + 1s);
-}
+using pike::test::PumpUntilChildrenReaped;
 
 }  // namespace
 

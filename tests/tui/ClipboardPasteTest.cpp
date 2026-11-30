@@ -1,3 +1,6 @@
+#include "ImageTestData.hpp"
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "DifferentialRenderer.hpp"
@@ -28,6 +31,17 @@
 
 namespace {
 
+using pike::test::FakeClipboardHost;
+using pike::test::JoinScreenLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
+
+using pike::test::TryWriteFileWithParents;
+
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
 using pike::tui::DifferentialRenderer;
 using pike::tui::InputEvent;
@@ -54,190 +68,16 @@ using pike::tui::detail::SelectPreferredClipboardMime;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
 
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-clipboard-test-XXXXXX";
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
-
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
-                                      ec);
-  if (ec) {
-    return false;
-  }
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  return std::fclose(f) == 0 && n == content.size();
-}
-
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
-
 std::vector<std::uint8_t> MakeTestPng(std::uint32_t width,
                                       std::uint32_t height) {
-  std::vector<std::uint8_t> out = {
-      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,  // PNG signature
-      0x00, 0x00, 0x00, 0x0D,                          // IHDR length = 13
-      'I',  'H',  'D',  'R',
-  };
-  out.push_back(static_cast<std::uint8_t>((width >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((width >> 16U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((width >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(width & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((height >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((height >> 16U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((height >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(height & 0xFFU));
-  out.insert(out.end(), {0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-  // IEND chunk
-  out.insert(out.end(), {0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xAE, 0x42,
-                         0x60, 0x82});
-  return out;
+  const auto bytes = pike::test::MakeMinimalPng(width, height, 0, false);
+  return {bytes.begin(), bytes.end()};
 }
 
 std::vector<std::uint8_t> MakeTestJpeg(std::uint16_t width,
                                        std::uint16_t height) {
-  return {
-      0xFF,
-      0xD8,  // SOI
-      0xFF,
-      0xC0,  // SOF0
-      0x00,
-      0x0B,  // length = 11
-      0x08,  // precision = 8
-      static_cast<std::uint8_t>((height >> 8U) & 0xFFU),
-      static_cast<std::uint8_t>(height & 0xFFU),
-      static_cast<std::uint8_t>((width >> 8U) & 0xFFU),
-      static_cast<std::uint8_t>(width & 0xFFU),
-      0x01,  // 1 component
-      0x01,
-      0x11,
-      0x00,
-      0xFF,
-      0xD9,  // EOI
-  };
-}
-
-class FakeClipboardHost final : public TerminalHost {
- public:
-  bool defer_reads{false};
-  int read_calls{0};
-  std::vector<ClipboardReadResult> queued_results{};
-  std::vector<std::function<void(ClipboardReadResult)>> pending_callbacks{};
-
-  pike::Status CopyToClipboard(std::string_view /*text*/,
-                               const TerminalCapabilities& /*caps*/) override {
-    return pike::Ok();
-  }
-
-  void ReadClipboardAsync(
-      std::function<void(ClipboardReadResult)> callback) override {
-    ++read_calls;
-    if (defer_reads) {
-      pending_callbacks.push_back(std::move(callback));
-      return;
-    }
-    ClipboardReadResult next;
-    if (!queued_results.empty()) {
-      next = std::move(queued_results.front());
-      queued_results.erase(queued_results.begin());
-    }
-    if (callback) {
-      callback(std::move(next));
-    }
-  }
-
-  void ResolveNext(ClipboardReadResult result) {
-    REQUIRE(!pending_callbacks.empty());
-    auto cb = std::move(pending_callbacks.front());
-    pending_callbacks.erase(pending_callbacks.begin());
-    if (cb) {
-      cb(std::move(result));
-    }
-  }
-
-  pike::Result<std::string> EditExternally(
-      std::string_view /*editor_cmd*/,
-      std::string_view /*initial_text*/) override {
-    return std::string{};
-  }
-  void SetKeepAwake(bool /*active*/) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int code) override { exit_code = code; }
-
-  std::optional<int> exit_code{};
-};
-
-void TypeText(TuiController& ctrl, std::string_view text) {
-  for (const char c : text) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
-
-std::string JoinScreenLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    out += StripAnsi(lines[i]);
-  }
-  return out;
+  const auto bytes = pike::test::MakeMinimalJpeg(width, height, false);
+  return {bytes.begin(), bytes.end()};
 }
 
 }  // namespace
@@ -360,28 +200,17 @@ TEST_CASE(
   TempDir dir;
   REQUIRE(!dir.Path().empty());
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  MockProviderEnvironment environment{dir.Path(), dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
-  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
-                                [](std::string_view) {});
-  renderer.SetSize(100, 24);
-
-  FakeClipboardHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession<FakeClipboardHost> test_session{opts};
+  auto& renderer = test_session.renderer;
+  auto& host = test_session.host;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   SUBCASE(
@@ -663,17 +492,11 @@ TEST_CASE(
   TempDir dir;
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(WriteFile(
+  REQUIRE(TryWriteFileWithParents(
       agent_dir + "/config.json",
       R"({"tui":{"images":{"block_images":true,"auto_resize":false}}})"));
 
-  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
-  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
-  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  MockProviderEnvironment environment{dir.Path(), agent_dir};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -719,7 +542,7 @@ TEST_CASE(
 
   // Also verify auto_resize=false omits the resize hint threshold notice on
   // oversized images.
-  REQUIRE(WriteFile(
+  REQUIRE(TryWriteFileWithParents(
       agent_dir + "/config.json",
       R"({"tui":{"images":{"block_images":false,"auto_resize":false}}})"));
   auto runtime2 = FrontendRuntime::Open(opts.runtime);

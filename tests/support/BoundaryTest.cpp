@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/Result.hpp"
@@ -11,6 +13,8 @@
 #include <vector>
 
 namespace {
+
+using pike::ReadFileToString;
 
 using Graph = std::map<std::string, std::vector<std::string>>;
 
@@ -95,27 +99,12 @@ pike::Status CheckHeadlessCoreBoundaries(const Graph& g) {
   return pike::Ok();
 }
 
-pike::Result<std::string> ReadFile(const char* path) {
-  std::FILE* f = std::fopen(path, "rb");
-  if (f == nullptr) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      std::string("Failed to open ") + path);
-  }
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    content.append(buf, n);
-  }
-  std::fclose(f);
-  return content;
-}
-
 }  // namespace
 
 TEST_CASE(
     "Architecture boundary: Headless Core has no TUI/frontend dependencies") {
   SUBCASE("generated CMake target graph satisfies Headless Core boundaries") {
-    auto content = ReadFile(PIKE_TARGET_GRAPH_PATH);
+    auto content = ReadFileToString(PIKE_TARGET_GRAPH_PATH);
     REQUIRE(content.has_value());
     if (!content.has_value()) {
       return;

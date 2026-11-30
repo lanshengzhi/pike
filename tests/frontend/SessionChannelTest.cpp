@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/ModelInfo.hpp"
@@ -23,68 +25,8 @@
 
 namespace {
 
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-channel-XXXXXX";
-    if (char* made = ::mkdtemp(tmpl); made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-class ScopedEnvVar {
- public:
-  ScopedEnvVar(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      prev_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ~ScopedEnvVar() {
-    if (prev_.has_value()) {
-      ::setenv(name_.c_str(), prev_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-  ScopedEnvVar(const ScopedEnvVar&) = delete;
-  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
- private:
-  std::string name_;
-  std::optional<std::string> prev_{};
-};
-
-void PumpUntil(pike::EventLoop& loop, const std::function<bool()>& pred,
-               std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
-  const auto deadline = pike::EventLoop::Now() + timeout;
-  while (!pred() && pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
-                                  [&loop, tick]() { loop.Complete(tick); });
-    const auto st = loop.RunUntil(tick, deadline);
-    REQUIRE(st.has_value());
-  }
-  REQUIRE(pred());
-}
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
 
 class FakeSessionTransport final : public pike::frontend::SessionTransport {
  public:
@@ -167,11 +109,11 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
     {"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic","context_window":200000,"max_output_tokens":16384,"reasoning_levels":["low","high"],"input_modalities":["text"]},
     {"id":"gpt-4o-mini","name":"GPT-4o mini","provider":"openai","context_window":128000,"max_output_tokens":16384,"input_modalities":["text"]}
   ])";
-  ScopedEnvVar env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-  ScopedEnvVar env_models{"PIKE_MOCK_MODELS", mock_models};
-  ScopedEnvVar env_sse{"PIKE_MOCK_SSE", sse_path};
-  ScopedEnvVar env_err{"PIKE_MOCK_ERROR", std::nullopt};
-  ScopedEnvVar env_ws{"PIKE_WORKSPACE", workspace};
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", mock_models};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", sse_path};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_ws{"PIKE_WORKSPACE", workspace};
 
   pike::frontend::FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::New("conf-sess", session_dir);
@@ -198,10 +140,10 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
               ->Submit(pike::session::SessionCommand{
                   pike::session::SubmitPrompt{.prompt = "hello conformance"}})
               .has_value());
-  PumpUntil(channel->Loop(), [&channel]() {
+  REQUIRE(pike::test::PumpUntil(channel->Loop(), [&channel]() {
     return channel->Snapshot().status == pike::session::SessionStatus::kIdle &&
            channel->Snapshot().prompt_runs == 1;
-  });
+  }));
   CHECK(events_seen > 0);
 
   const int events_before_reset = events_seen;
@@ -239,11 +181,11 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
   REQUIRE(cyc_think->has_value());
   CHECK(*cyc_think == pike::ai::ThinkingLevel::kOff);
 
-  PumpUntil(channel->Loop(), [&channel]() {
+  REQUIRE(pike::test::PumpUntil(channel->Loop(), [&channel]() {
     return channel->Snapshot().thinking_level == "off" &&
            channel->Snapshot().model.find("claude-sonnet-4-5") !=
                std::string::npos;
-  });
+  }));
   CHECK(events_seen == events_before_reset);
 
   // 3. RefreshModels completes cleanly.
@@ -253,7 +195,8 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
         refreshed = std::move(res);
       });
   (void)refresh_op;
-  PumpUntil(channel->Loop(), [&refreshed]() { return refreshed.has_value(); });
+  REQUIRE(pike::test::PumpUntil(
+      channel->Loop(), [&refreshed] { return refreshed.has_value(); }));
   REQUIRE(refreshed->has_value());
   CHECK(**refreshed == 2);
 }

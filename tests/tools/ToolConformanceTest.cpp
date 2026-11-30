@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
@@ -19,51 +21,18 @@
 
 namespace {
 
+using pike::test::ReadFileOrEmpty;
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
+
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 
 // RAII-owned unique temporary directory (mkdtemp + recursive removal).
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-conformance-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup; leaks a temp dir on failure.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
 std::string JoinPath(std::string_view base, std::string_view name) {
   return std::string{base} + "/" + std::string{name};
-}
-
-void WriteFile(const std::string& path, std::string_view content) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-}
-
-std::string ReadFile(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  std::ostringstream buf;
-  buf << in.rdbuf();
-  return buf.str();
 }
 
 std::string JsonEscape(std::string_view text) {
@@ -137,7 +106,7 @@ TEST_CASE("edit conformance: fuzzy matching tolerates trailing whitespace") {
 
   CHECK(outcome.success == true);
   // Untouched lines keep their exact bytes, including trailing whitespace.
-  CHECK(ReadFile(JoinPath(workspace.Path(), "fuzzy.txt")) ==
+  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "fuzzy.txt")) ==
         "keep \t\nalpha\nBRAVO\nCHARLIE\n");
 }
 
@@ -153,7 +122,7 @@ TEST_CASE("edit conformance: fuzzy matching folds smart quotes and dashes") {
                                       {{"it's a - dash", "it is one dash"}});
 
   CHECK(outcome.success == true);
-  CHECK(ReadFile(JoinPath(workspace.Path(), "quotes.txt")) ==
+  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "quotes.txt")) ==
         "it is one dash\n");
 }
 
@@ -170,7 +139,8 @@ TEST_CASE("edit conformance: fuzzy matching folds fullwidth forms and spaces") {
       RunEdit(loop, pipeline, "wide.txt", {{"pike: name", "pike name"}});
 
   CHECK(outcome.success == true);
-  CHECK(ReadFile(JoinPath(workspace.Path(), "wide.txt")) == "pike name\n");
+  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "wide.txt")) ==
+        "pike name\n");
 }
 
 TEST_CASE("edit conformance: CRLF files keep their line endings") {
@@ -184,7 +154,7 @@ TEST_CASE("edit conformance: CRLF files keep their line endings") {
       RunEdit(loop, pipeline, "crlf.txt", {{"b\nc", "B\nC"}});
 
   CHECK(outcome.success == true);
-  CHECK(ReadFile(path) == "a\r\nB\r\nC\r\n");
+  CHECK(ReadFileOrEmpty(path) == "a\r\nB\r\nC\r\n");
 }
 
 TEST_CASE("edit conformance: a UTF-8 BOM survives edits") {
@@ -198,7 +168,7 @@ TEST_CASE("edit conformance: a UTF-8 BOM survives edits") {
       RunEdit(loop, pipeline, "bom.txt", {{"hello", "bye"}});
 
   CHECK(outcome.success == true);
-  CHECK(ReadFile(path) ==
+  CHECK(ReadFileOrEmpty(path) ==
         "\xEF\xBB\xBF"
         "bye\n");
 }
@@ -215,7 +185,7 @@ TEST_CASE(
       RunEdit(loop, pipeline, "mixed.txt", {{"keep\nb", "KEEP\nB"}});
 
   CHECK(outcome.success == true);
-  CHECK(ReadFile(path) == "a\r\nKEEP\r\nB\r\n");
+  CHECK(ReadFileOrEmpty(path) == "a\r\nKEEP\r\nB\r\n");
 }
 
 TEST_CASE("edit conformance: identical replacement is rejected") {

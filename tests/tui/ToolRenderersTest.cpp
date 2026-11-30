@@ -1,3 +1,6 @@
+#include "TestUtils.hpp"
+
+#include <utility>
 #include <doctest/doctest.h>
 
 #include "TextLayout.hpp"
@@ -14,6 +17,8 @@
 #include <vector>
 
 namespace {
+
+using pike::test::ScopedEnv;
 
 using pike::session::ConversationRecord;
 using pike::session::ReadModelBase;
@@ -48,30 +53,6 @@ std::string MakeNumberedLines(std::string_view prefix, int count) {
   }
   return out;
 }
-
-class ScopedHomeEnv {
- public:
-  explicit ScopedHomeEnv(const char* value) {
-    if (const char* old = std::getenv("HOME"); old != nullptr) {
-      had_old_ = true;
-      old_value_ = old;
-    }
-    ::setenv("HOME", value, 1);
-  }
-  ~ScopedHomeEnv() {
-    if (had_old_) {
-      ::setenv("HOME", old_value_.c_str(), 1);
-    } else {
-      ::unsetenv("HOME");
-    }
-  }
-  ScopedHomeEnv(const ScopedHomeEnv&) = delete;
-  ScopedHomeEnv& operator=(const ScopedHomeEnv&) = delete;
-
- private:
-  bool had_old_{false};
-  std::string old_value_{};
-};
 
 }  // namespace
 
@@ -133,7 +114,7 @@ TEST_CASE(
   const std::string warning = theme.FgSgr(ThemeToken::kWarning);
   const std::string err_fg = theme.FgSgr(ThemeToken::kError);
 
-  ScopedHomeEnv home_guard("/tmp/pike-test-home");
+  ScopedEnv home_guard("HOME", "/tmp/pike-test-home");
   const std::string path = "/tmp/pike-test-home/work/src/app.cpp";
 
   const std::string read_args =
@@ -164,62 +145,27 @@ TEST_CASE(
   CHECK(e_plain.find("row-15") != std::string::npos);
   CHECK(e_plain.find("Ctrl+O to expand") == std::string::npos);
 
-  // Offset-only range formats as :offset (historical persisted sessions).
-  const ToolCardInput offset_only{
-      .tool_name = "read",
-      .arguments_json = R"({"file_path":"README.md","offset":25})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
+  // Include the persisted file_path spelling and positive and tail ranges.
+  const std::pair<const char*, std::string_view> ranges[] = {
+      {R"({"file_path":"README.md","offset":25})", "read README.md:25"},
+      {R"({"path":"src/main.cpp","offset":10,"limit":5})",
+       "read src/main.cpp:10-14"},
+      {R"({"path":"src/main.cpp","offset":42})", "read src/main.cpp:42"},
+      {R"({"path":"app.log","offset":-50})", "read app.log:-50"},
+      {R"({"path":"app.log","offset":-50,"limit":20})",
+       "read app.log:-50..-31"},
+      {R"({"path":"app.log","offset":-10,"limit":50})", "read app.log:-10..-1"},
   };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(offset_only, 80, theme)))
-            .find("read README.md:25") != std::string::npos);
-
-  // Offset and limit range formats as :offset-end or :offset.
-  const ToolCardInput offset_range{
-      .tool_name = "read",
-      .arguments_json = R"({"path":"src/main.cpp","offset":10,"limit":5})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
-  };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(offset_range, 80, theme)))
-            .find("read src/main.cpp:10-14") != std::string::npos);
-
-  const ToolCardInput offset_single{
-      .tool_name = "read",
-      .arguments_json = R"({"path":"src/main.cpp","offset":42})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
-  };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(offset_single, 80, theme)))
-            .find("read src/main.cpp:42") != std::string::npos);
-
-  // Negative offset (tail addressing) formats cleanly with and without limit.
-  const ToolCardInput neg_only{
-      .tool_name = "read",
-      .arguments_json = R"({"path":"app.log","offset":-50})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
-  };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_only, 80, theme)))
-            .find("read app.log:-50") != std::string::npos);
-
-  const ToolCardInput neg_range{
-      .tool_name = "read",
-      .arguments_json = R"({"path":"app.log","offset":-50,"limit":20})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
-  };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_range, 80, theme)))
-            .find("read app.log:-50..-31") != std::string::npos);
-
-  const ToolCardInput neg_clamped{
-      .tool_name = "read",
-      .arguments_json = R"({"path":"app.log","offset":-10,"limit":50})",
-      .content = "line",
-      .state = ToolCardState::kSuccess,
-  };
-  CHECK(StripAnsi(JoinLines(RenderToolExecutionCard(neg_clamped, 80, theme)))
-            .find("read app.log:-10..-1") != std::string::npos);
+  for (const auto& [args, expected] : ranges) {
+    CAPTURE(args);
+    const ToolCardInput card{.tool_name = "read",
+                             .arguments_json = args,
+                             .content = "line",
+                             .state = ToolCardState::kSuccess};
+    const auto text =
+        StripAnsi(JoinLines(RenderToolExecutionCard(card, 80, theme)));
+    CHECK(text.find(expected) != std::string::npos);
+  }
 
   // Error card renders error text in kError foreground.
   const ToolCardInput err_input{

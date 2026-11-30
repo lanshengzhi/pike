@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/EventLoop.hpp"
@@ -24,6 +26,8 @@
 
 namespace {
 
+using pike::test::TempDir;
+
 using namespace std::chrono_literals;
 
 using pike::EventLoop;
@@ -46,31 +50,6 @@ using pike::tools::McpQualifiedToolName;
 using pike::tools::RegisterMcpTools;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolPipeline;
-
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-mcp-http-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
 
 McpHttpServerConfig HttpConfig(const FakeMcpHttpServer& server,
                                std::string name = "remote") {

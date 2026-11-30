@@ -1,3 +1,5 @@
+#include "ProviderTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/AnthropicAdapter.hpp"
@@ -23,6 +25,11 @@
 
 namespace {
 
+using pike::test::CheckMissingApiKey;
+using pike::test::ParseJson;
+using pike::test::PumpStream;
+using pike::test::StreamCollector;
+
 using pike::ai::AnthropicAdapter;
 using pike::ai::CachePlan;
 using pike::ai::CacheRetention;
@@ -45,12 +52,6 @@ using pike::ai::ToolCall;
 using pike::ai::ToolCallDelta;
 using pike::ai::ToolSchema;
 using pike::ai::ToolUseBlock;
-
-glz::generic ParseJson(std::string_view raw) {
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, raw));
-  return doc;
-}
 
 }  // namespace
 
@@ -262,36 +263,8 @@ TEST_CASE(
             },
     };
 
-    std::string text;
-    std::string reasoning;
-    std::string sig;
-    std::vector<ToolCall> calls;
-    std::optional<TokenUsage> usage;
-    std::optional<FinishReason> finish;
-
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        adapter.Stream(req,
-                       [&](const StreamEvent& ev) {
-                         if (const auto* td = std::get_if<TextDelta>(&ev))
-                           text += td->text;
-                         if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
-                           reasoning += rd->text;
-                         if (const auto* ts =
-                                 std::get_if<ThinkingSignature>(&ev))
-                           sig += ts->signature;
-                         if (const auto* tc = std::get_if<ToolCall>(&ev))
-                           calls.push_back(*tc);
-                         if (const auto* tu = std::get_if<TokenUsage>(&ev))
-                           usage = *tu;
-                         if (const auto* sf = std::get_if<StreamFinished>(&ev))
-                           finish = sf->reason;
-                       }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    StreamCollector stream;
+    auto st = PumpStream(loop, adapter.Stream(req, stream.Callback()));
     REQUIRE(st.has_value());
     CHECK(last_req.find("POST /v1/messages ") != std::string::npos);
     CHECK(last_req.find("x-api-key: sk-ant-test") != std::string::npos);
@@ -299,21 +272,21 @@ TEST_CASE(
     CHECK(last_req.find("anthropic-beta: interleaved-thinking-2025-05-14") !=
           std::string::npos);
 
-    CHECK(reasoning == "Plan. ");
-    CHECK(sig == "sig_99");
-    CHECK(text == "Hi world");
-    REQUIRE(calls.size() == 1);
-    CHECK(calls[0].id == "toolu_1");
-    CHECK(calls[0].name == "ls");
-    CHECK(calls[0].arguments == R"({"path":"."})");
-    REQUIRE(usage.has_value());
-    CHECK(usage->input == 100);
-    CHECK(usage->cache_read == 500);
-    CHECK(usage->cache_write == 200);
-    CHECK(usage->output == 40);
-    REQUIRE(usage->cost.has_value());
-    CHECK(usage->cost->total > 0.0);
-    CHECK(finish == FinishReason::kToolCalls);
+    CHECK(stream.reasoning == "Plan. ");
+    CHECK(stream.thinking_signature == "sig_99");
+    CHECK(stream.text == "Hi world");
+    REQUIRE(stream.calls.size() == 1);
+    CHECK(stream.calls[0].id == "toolu_1");
+    CHECK(stream.calls[0].name == "ls");
+    CHECK(stream.calls[0].arguments == R"({"path":"."})");
+    REQUIRE(stream.usage.has_value());
+    CHECK(stream.usage->input == 100);
+    CHECK(stream.usage->cache_read == 500);
+    CHECK(stream.usage->cache_write == 200);
+    CHECK(stream.usage->output == 40);
+    REQUIRE(stream.usage->cost.has_value());
+    CHECK(stream.usage->cost->total > 0.0);
+    CHECK(stream.finish == FinishReason::kToolCalls);
   }
 
   SUBCASE(
@@ -337,24 +310,12 @@ TEST_CASE(
              "\"usage\":{\"output_tokens\":20}}\n\n"
              "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
     };
-    std::optional<TokenUsage> usage;
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(
-        loop,
-        no_pricing_adapter.Stream(req,
-                                  [&](const StreamEvent& ev) {
-                                    if (const auto* tu =
-                                            std::get_if<TokenUsage>(&ev)) {
-                                      usage = *tu;
-                                    }
-                                  }),
-        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    StreamCollector stream;
+    auto st =
+        PumpStream(loop, no_pricing_adapter.Stream(req, stream.Callback()));
     REQUIRE(st.has_value());
-    REQUIRE(usage.has_value());
-    CHECK(!usage->cost.has_value());
+    REQUIRE(stream.usage.has_value());
+    CHECK(!stream.usage->cost.has_value());
   }
 
   SUBCASE("classifies HTTP 429 Retry-After, 400 overflow, and SSE error") {
@@ -365,12 +326,7 @@ TEST_CASE(
         .chunks =
             {R"({"type":"error","error":{"type":"rate_limit_error","message":"slow down"}})"},
     };
-    pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, adapter.Stream(req, {}),
-                              [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    auto st = PumpStream(loop, adapter.Stream(req, {}));
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kRateLimited);
     CHECK(st.error().retry_after_ms == 2000);
@@ -381,12 +337,7 @@ TEST_CASE(
         .chunks =
             {R"({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}})"},
     };
-    auto op2 =
-        pike::StartTask(loop, adapter.Stream(req, {}),
-                        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op2.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    st = PumpStream(loop, adapter.Stream(req, {}));
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kContextLengthExceeded);
 
@@ -403,12 +354,7 @@ TEST_CASE(
              "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\","
              "\"message\":\"Overloaded\"}}\n\n"},
     };
-    auto op3 =
-        pike::StartTask(loop, adapter.Stream(req, [](const StreamEvent&) {}),
-                        [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op3.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
+    st = PumpStream(loop, adapter.Stream(req, [](const StreamEvent&) {}));
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kRateLimited);
     CHECK(st.error().partial_output_emitted);
@@ -422,11 +368,8 @@ TEST_CASE(
     pike::Status st = pike::Ok();
     (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30},
                                   [&]() { cancel_src.Cancel(); });
-    auto op = pike::StartTask(loop, adapter.Stream(req, {}, cancel_src.Token()),
-                              [&st](pike::Status res) { st = std::move(res); });
-    REQUIRE(
-        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
-            .has_value());
+    st = PumpStream(loop, adapter.Stream(req, {}, cancel_src.Token()),
+                    std::chrono::seconds{2});
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kCancelled);
 
@@ -474,15 +417,7 @@ TEST_CASE(
   // Default require_api_key=true fails closed on empty api_key.
   AnthropicAdapter auth_required{
       *http, AnthropicAdapter::Config{.base_url = server.BaseUrl()}};
-  pike::Status missing_st = pike::Ok();
-  auto missing_op = pike::StartTask(
-      loop, auth_required.Stream(req, {}),
-      [&missing_st](pike::Status res) { missing_st = std::move(res); });
-  REQUIRE(loop.RunUntil(missing_op.op,
-                        pike::EventLoop::Now() + std::chrono::seconds{2})
-              .has_value());
-  REQUIRE(!missing_st.has_value());
-  CHECK(missing_st.error().code == pike::ErrorCode::kAuthError);
+  CheckMissingApiKey(loop, auth_required, req);
 
   // require_api_key=false allows empty api_key, omits x-api-key, and forwards
   // extra_headers.
@@ -493,22 +428,10 @@ TEST_CASE(
                  .require_api_key = false,
                  .extra_headers = {{"authorization", "Bearer gw-token"}},
              }};
-  std::string text;
-  pike::Status ok_st = pike::Ok();
-  auto ok_op = pike::StartTask(
-      loop,
-      unauth.Stream(req,
-                    [&](const StreamEvent& ev) {
-                      if (const auto* td = std::get_if<TextDelta>(&ev)) {
-                        text += td->text;
-                      }
-                    }),
-      [&ok_st](pike::Status res) { ok_st = std::move(res); });
-  REQUIRE(
-      loop.RunUntil(ok_op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-          .has_value());
+  StreamCollector stream;
+  auto ok_st = PumpStream(loop, unauth.Stream(req, stream.Callback()));
   REQUIRE(ok_st.has_value());
-  CHECK(text == "ok");
+  CHECK(stream.text == "ok");
   CHECK(last_req.find("x-api-key:") == std::string::npos);
   CHECK(last_req.find("authorization: Bearer gw-token") != std::string::npos);
 }

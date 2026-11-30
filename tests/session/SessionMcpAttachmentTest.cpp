@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/ai/MockAdapter.hpp"
@@ -24,6 +26,8 @@
 
 namespace {
 
+using pike::test::TempDir;
+
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::session::McpRuntimePort;
@@ -33,37 +37,6 @@ using pike::session::SessionMcpAttachment;
 using pike::session::SessionMcpMode;
 using pike::session::SessionMcpOptions;
 using pike::session::SessionOpenSpec;
-
-class TempWorkspaceDir {
- public:
-  TempWorkspaceDir() {
-    static std::atomic<int> seq{0};
-    std::error_code ec;
-    auto base = std::filesystem::temp_directory_path(ec);
-    if (ec || base.empty()) {
-      base = "/tmp";
-    }
-    path_ = (base / ("pike-session-mcp-test-" + std::to_string(::getpid()) +
-                     "-" + std::to_string(++seq)))
-                .string();
-    std::filesystem::create_directories(path_, ec);
-  }
-
-  ~TempWorkspaceDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-
-  TempWorkspaceDir(const TempWorkspaceDir&) = delete;
-  TempWorkspaceDir& operator=(const TempWorkspaceDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_{};
-};
 
 // Mirrors FrontendRuntime's RAII ownership order:
 //   coordinator -> mcp -> pipeline -> pool -> adapter -> loop.
@@ -188,7 +161,7 @@ pike::Status WaitForStartup(pike::EventLoop& loop, SessionMcpAttachment& mcp) {
 TEST_CASE(
     "SessionMcpAttachment: RAII per-session MCP hosting and fake port "
     "override") {
-  TempWorkspaceDir ws;
+  TempDir ws;
   REQUIRE(!ws.Path().empty());
 
   SUBCASE("hosts explicit MCP servers and tears down cleanly via RAII") {

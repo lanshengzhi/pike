@@ -1,3 +1,6 @@
+#include "ImageTestData.hpp"
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -12,7 +15,7 @@
 #include <pike/support/ImageUtils.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include "SessionTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -27,6 +30,18 @@
 #include <vector>
 
 namespace {
+
+using pike::test::LastAssistantText;
+using pike::test::SessionTestFixture;
+using pike::test::TextTurn;
+using pike::test::ToolTurn;
+
+using pike::test::MakeMinimalPng;
+
+using pike::test::ReadFile;
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
 
 using pike::ai::FinishReason;
 using pike::ai::MessageRole;
@@ -55,77 +70,11 @@ using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 
 // RAII-owned unique temporary directory (mkdtemp + recursive removal).
-class TempDir {
- public:
-  TempDir() {
-    char tmpl[] = "/tmp/pike-prompt-run-test-XXXXXX";
-    char* made = ::mkdtemp(tmpl);
-    if (made != nullptr) {
-      path_ = made;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-void WriteFile(const std::string& dir, std::string_view name,
-               std::string_view content) {
-  const std::string path = dir + "/" + std::string{name};
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  REQUIRE(fd >= 0);
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n =
-        ::write(fd, content.data() + written, content.size() - written);
-    REQUIRE(n > 0);
-    written += static_cast<std::size_t>(n);
-  }
-  REQUIRE(::close(fd) == 0);
-}
-
-std::string ReadFileText(const std::string& dir, std::string_view name) {
-  const std::string path = dir + "/" + std::string{name};
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  REQUIRE(fd >= 0);
-  std::string content;
-  char buf[256];
-  ssize_t n;
-  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
-    content.append(buf, static_cast<std::size_t>(n));
-  }
-  REQUIRE(::close(fd) == 0);
-  return content;
-}
-
 ToolCall Call(std::string id, std::string name, std::string arguments) {
   return ToolCall{.index = 0,
                   .id = std::move(id),
                   .name = std::move(name),
                   .arguments = std::move(arguments)};
-}
-
-std::string LastAssistantText(const ConversationHistory& history) {
-  const auto records = history.ActiveRecords();
-  for (std::size_t i = records.size(); i > 0; --i) {
-    if (const auto* assistant =
-            std::get_if<AssistantTurnRecord>(&records[i - 1])) {
-      return assistant->text;
-    }
-  }
-  return {};
 }
 
 }  // namespace
@@ -134,40 +83,33 @@ TEST_CASE(
     "PromptRun: multi-turn loop reads, edits, and verifies a workspace file") {
   pike::EventLoop loop;
   TempDir workspace;
-  WriteFile(workspace.Path(), "note.txt", "hello pike\n");
+  WriteFile(workspace.Path() + "/note.txt", "hello pike\n");
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Reading the note. "},
-                          Call("c_read", "read", R"({"path":"note.txt"})"),
-                          // An invalid batch-mate must not abort the turn.
-                          Call("c_bogus", "frobnicate", "{}"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{
-          .events =
-              {TextDelta{.text = "Fixing the typo. "},
-               Call(
-                   "c_edit", "edit",
-                   R"({"path":"note.txt","edits":[{"old_text":"hello pike","new_text":"hello world"}]})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{
-          .events = {TextDelta{.text = "Verifying. "},
-                     Call("c_verify", "bash",
-                          R"({"command":"grep -q 'hello world' note.txt"})"),
-                     StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "All done."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({TextDelta{.text = "Reading the note. "},
+                Call("c_read", "read", R"({"path":"note.txt"})"),
+                // An invalid batch-mate must not abort the turn.
+                Call("c_bogus", "frobnicate", "{}")}),
+      ToolTurn(
+          {TextDelta{.text = "Fixing the typo. "},
+           Call(
+               "c_edit", "edit",
+               R"({"path":"note.txt","edits":[{"old_text":"hello pike","new_text":"hello world"}]})")}),
+      ToolTurn({TextDelta{.text = "Verifying. "},
+                Call("c_verify", "bash",
+                     R"({"command":"grep -q 'hello world' note.txt"})")}),
+      TextTurn("All done."),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-multi-turn"};
-  SessionCoordinator coordinator{
+  SessionTestFixture::Run session_run{
       loop,
-      adapter,
       pipeline,
-      history,
+      std::move(script),
+      "s-multi-turn",
       {.system_prompt = "system", .model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"please fix the note"});
@@ -175,7 +117,7 @@ TEST_CASE(
   REQUIRE(result.has_value());
   CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kCompleted);
   CHECK(LastAssistantText(history) == "All done.");
-  CHECK(ReadFileText(workspace.Path(), "note.txt") == "hello world\n");
+  CHECK(ReadFile(workspace.Path() + "/note.txt") == "hello world\n");
 
   // Every subsequent request carried the full transcript and the tool catalog.
   REQUIRE(adapter.Requests().size() == 4);
@@ -216,24 +158,20 @@ TEST_CASE(
 TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   pike::EventLoop loop;
   TempDir workspace;
-  WriteFile(workspace.Path(), "doc.txt", "stable\n");
+  WriteFile(workspace.Path() + "/doc.txt", "stable\n");
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{
-          .events =
-              {Call(
-                   "c_edit", "edit",
-                   R"({"path":"doc.txt","edits":[{"old_text":"not-there","new_text":"x"}]})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "recovered"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({Call(
+          "c_edit", "edit",
+          R"({"path":"doc.txt","edits":[{"old_text":"not-there","new_text":"x"}]})")}),
+      TextTurn("recovered"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-tool-fail"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-tool-fail", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"try an edit"});
@@ -255,21 +193,19 @@ TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   CHECK(second_messages[2].content.find("Could not find the exact text") !=
         std::string::npos);
   // The failed edit left the file alone.
-  CHECK(ReadFileText(workspace.Path(), "doc.txt") == "stable\n");
+  CHECK(ReadFile(workspace.Path() + "/doc.txt") == "stable\n");
 }
 
 TEST_CASE("PromptRun: a single-turn answer completes without tools") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.events = {TextDelta{.text = "plain answer"},
                    StreamFinished{.reason = FinishReason::kStop}};
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-single-turn"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-single-turn", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result =
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hi"});
@@ -288,10 +224,8 @@ TEST_CASE("PromptRun: a single-turn answer completes without tools") {
 }
 
 TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockTurn failing;
   failing.events = {TextDelta{.text = "partial "}};
@@ -299,9 +233,9 @@ TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
       pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
   MockScript script;
   script.turns = {std::move(failing)};
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-stream-err"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-stream-err", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result =
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
@@ -315,24 +249,18 @@ TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
 }
 
 TEST_CASE("PromptRun: exceeding max_turns fails deterministically") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {Call("c1", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {Call("c2", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {Call("c3", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      ToolTurn({Call("c1", "bash", R"({"command":"true"})")}),
+      ToolTurn({Call("c2", "bash", R"({"command":"true"})")}),
+      ToolTurn({Call("c3", "bash", R"({"command":"true"})")}),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-max-turns"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.max_turns = 2}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-max-turns", {.max_turns = 2}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"loop forever"});
@@ -344,17 +272,15 @@ TEST_CASE("PromptRun: exceeding max_turns fails deterministically") {
 }
 
 TEST_CASE("PromptRun: live ReadModel subscriber sees streamed text in order") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.events = {TextDelta{.text = "a"}, TextDelta{.text = "b"},
                    StreamFinished{.reason = FinishReason::kStop}};
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-stream-order"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-stream-order", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   std::string observed;
   [[maybe_unused]] auto stream =
@@ -378,26 +304,24 @@ TEST_CASE("PromptRun: live ReadModel subscriber sees streamed text in order") {
 
 TEST_CASE(
     "PromptRun: extended-thinking tool history retains signature for replay") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {ReasoningDelta{.text = "Let me check. "},
-                          ThinkingSignature{.signature = "SigMock123"},
-                          TextDelta{.text = "Checking. "},
-                          pike::ai::TextSignature{.signature = "TextSig456"},
-                          Call("toolu_01Mock", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "Done."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({ReasoningDelta{.text = "Let me check. "},
+                ThinkingSignature{.signature = "SigMock123"},
+                TextDelta{.text = "Checking. "},
+                pike::ai::TextSignature{.signature = "TextSig456"},
+                Call("toolu_01Mock", "bash", R"({"command":"true"})")}),
+      TextTurn("Done."),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-thinking-sig"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "claude-mock-1"}};
+  SessionTestFixture::Run session_run{loop,
+                                      pipeline,
+                                      std::move(script),
+                                      "s-thinking-sig",
+                                      {.model = "claude-mock-1"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"check the workspace"});
@@ -444,10 +368,8 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: structural history runs compile only the active branch "
     "lineage") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   ConversationHistory history{"s-structural"};
   REQUIRE(history.Append(UserPromptRecord{.text = "root"}).has_value());
@@ -478,24 +400,19 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: steering is injected after the whole tool batch, before the "
     "next request") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "Checking. "},
-                          Call("c1", "bash", R"({"command":"true"})"),
-                          Call("c2", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "Done."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({TextDelta{.text = "Checking. "},
+                Call("c1", "bash", R"({"command":"true"})"),
+                Call("c2", "bash", R"({"command":"true"})")}),
+      TextTurn("Done."),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-steer"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-steer", {.model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   bool submitted_steer = false;
   [[maybe_unused]] auto stream =
@@ -552,24 +469,18 @@ TEST_CASE(
 }
 
 TEST_CASE("PromptRun: a follow-up is injected only when the run would settle") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {Call("c1", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "First answer."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "Second answer."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({Call("c1", "bash", R"({"command":"true"})")}),
+      TextTurn("First answer."),
+      TextTurn("Second answer."),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-followup"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-followup", {.model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   bool submitted_followup = false;
   [[maybe_unused]] auto stream =
@@ -607,26 +518,22 @@ TEST_CASE("PromptRun: a follow-up is injected only when the run would settle") {
 TEST_CASE(
     "PromptRun: one queued message is delivered per boundary, steering before "
     "follow-up") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {Call("c1", "bash", R"({"command":"true"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "answer one"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "answer two"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "answer three"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({Call("c1", "bash", R"({"command":"true"})")}),
+      TextTurn("answer one"),
+      TextTurn("answer two"),
+      TextTurn("answer three"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-queue-order"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "mock-model"}};
+  SessionTestFixture::Run session_run{loop,
+                                      pipeline,
+                                      std::move(script),
+                                      "s-queue-order",
+                                      {.model = "mock-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   bool queued_all = false;
   [[maybe_unused]] auto stream =
@@ -673,25 +580,19 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: no turn bound is imposed by default, so long tool chains "
     "complete") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   constexpr std::size_t kToolTurns = 40;
   MockScript script;
   for (std::size_t i = 0; i < kToolTurns; ++i) {
-    script.turns.push_back(MockTurn{
-        .events = {
-            Call("c" + std::to_string(i), "bash", R"({"command":"true"})"),
-            StreamFinished{.reason = FinishReason::kToolCalls}}});
+    script.turns.push_back(ToolTurn(
+        {Call("c" + std::to_string(i), "bash", R"({"command":"true"})")}));
   }
-  script.turns.push_back(
-      MockTurn{.events = {TextDelta{.text = "chain complete"},
-                          StreamFinished{.reason = FinishReason::kStop}}});
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-long-chain"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  script.turns.push_back(TextTurn("chain complete"));
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-long-chain", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"walk a long tool chain"});
@@ -704,10 +605,8 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: tool_search commits RuntimeContextDeltaRecord and activates "
     "tools on next turn and resume") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
   REQUIRE(pipeline
               .RegisterTool(pike::tools::DynamicTool{
                   .schema = {.name = "mcp__crm__lookup_order",
@@ -727,17 +626,13 @@ TEST_CASE(
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {Call("ts_1", "tool_search",
-                               R"({"query":"customer order"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {Call("ord_1", "mcp__crm__lookup_order", "{}"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "found order #42"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({Call("ts_1", "tool_search", R"({"query":"customer order"})")}),
+      ToolTurn({Call("ord_1", "mcp__crm__lookup_order", "{}")}),
+      TextTurn("found order #42"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-tool-search"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-tool-search", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto result = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"find order"});
@@ -812,15 +707,8 @@ TEST_CASE(
     "PromptRun: read image fails closed for text-only and unresolved models") {
   pike::EventLoop loop;
   TempDir workspace;
-  const std::string png_bytes{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
-  WriteFile(workspace.Path(), "pic.png", png_bytes);
+  const std::string png_bytes = MakeMinimalPng(2, 2);
+  WriteFile(workspace.Path() + "/pic.png", png_bytes);
 
   auto run_and_check_gated = [&](std::string model_id,
                                  std::vector<pike::ai::ModelInfo> models) {
@@ -829,16 +717,15 @@ TEST_CASE(
     MockScript script;
     script.models = std::move(models);
     script.turns = {
-        MockTurn{
-            .events = {Call("img_1", "read", R"({"path":"pic.png"})"),
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-        MockTurn{.events = {TextDelta{.text = "done"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
+        ToolTurn({Call("img_1", "read", R"({"path":"pic.png"})")}),
+        TextTurn("done"),
     };
-    MockAdapter adapter{std::move(script)};
-    ConversationHistory history{"s-img-gated"};
-    SessionCoordinator coordinator{
-        loop, adapter, pipeline, history, {.model = std::move(model_id)}};
+    SessionTestFixture::Run session_run{loop,
+                                        pipeline,
+                                        std::move(script),
+                                        "s-img-gated",
+                                        {.model = std::move(model_id)}};
+    auto& [adapter, history, coordinator] = session_run;
 
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                             SubmitPrompt{"inspect"})
@@ -875,15 +762,8 @@ TEST_CASE(
     "session env vars") {
   pike::EventLoop loop;
   TempDir workspace;
-  const std::string png_bytes{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
-  WriteFile(workspace.Path(), "pic.png", png_bytes);
+  const std::string png_bytes = MakeMinimalPng(2, 2);
+  WriteFile(workspace.Path() + "/pic.png", png_bytes);
 
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -895,24 +775,20 @@ TEST_CASE(
                            pike::ai::InputModality::kImage},
   }};
   script.turns = {
-      MockTurn{
-          .events =
-              {Call("img_1", "read", R"({"path":"pic.png"})"),
-               Call(
-                   "env_1", "bash",
-                   R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "ok"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn(
+          {Call("img_1", "read", R"({"path":"pic.png"})"),
+           Call(
+               "env_1", "bash",
+               R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
+      TextTurn("ok"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-img-env"};
-  SessionCoordinator coordinator{
+  SessionTestFixture::Run session_run{
       loop,
-      adapter,
       pipeline,
-      history,
+      std::move(script),
+      "s-img-env",
       {.model = "test-model", .user_bash_working_directory = workspace.Path()}};
+  auto& [adapter, history, coordinator] = session_run;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                           SubmitPrompt{"inspect"})
@@ -971,45 +847,43 @@ TEST_CASE(
 TEST_CASE(
     "PromptRun: preserves interleaved thinking, text, and tool_use blocks plus "
     "ToolCallRecord thought_signature") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {ReasoningDelta{.text = "Think 1. "},
-                          ThinkingSignature{.signature = "sig_thought_1"},
-                          TextDelta{.text = "Plan A. "},
-                          pike::ai::ToolCallDelta{
-                              .index = 0,
-                              .id = "call_1",
-                              .name = "bash",
-                              .arguments_fragment = R"({"command":"true"})"},
-                          ReasoningDelta{.text = "Think 2. "},
-                          ThinkingSignature{.signature = "sig_thought_2"},
-                          TextDelta{.text = "Plan B. "},
-                          pike::ai::ToolCallDelta{
-                              .index = 1,
-                              .id = "call_2",
-                              .name = "bash",
-                              .arguments_fragment = R"({"command":"true"})"},
-                          ToolCall{.index = 0,
-                                   .id = "call_1",
-                                   .name = "bash",
-                                   .arguments = R"({"command":"true"})"},
-                          ToolCall{.index = 0,
-                                   .id = "call_2",
-                                   .name = "bash",
-                                   .arguments = R"({"command":"true"})"},
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "Interleaved complete."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({ReasoningDelta{.text = "Think 1. "},
+                ThinkingSignature{.signature = "sig_thought_1"},
+                TextDelta{.text = "Plan A. "},
+                pike::ai::ToolCallDelta{
+                    .index = 0,
+                    .id = "call_1",
+                    .name = "bash",
+                    .arguments_fragment = R"({"command":"true"})"},
+                ReasoningDelta{.text = "Think 2. "},
+                ThinkingSignature{.signature = "sig_thought_2"},
+                TextDelta{.text = "Plan B. "},
+                pike::ai::ToolCallDelta{
+                    .index = 1,
+                    .id = "call_2",
+                    .name = "bash",
+                    .arguments_fragment = R"({"command":"true"})"},
+                ToolCall{.index = 0,
+                         .id = "call_1",
+                         .name = "bash",
+                         .arguments = R"({"command":"true"})"},
+                ToolCall{.index = 0,
+                         .id = "call_2",
+                         .name = "bash",
+                         .arguments = R"({"command":"true"})"}}),
+      TextTurn("Interleaved complete."),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-interleaved-blocks"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "gemini-mock"}};
+  SessionTestFixture::Run session_run{loop,
+                                      pipeline,
+                                      std::move(script),
+                                      "s-interleaved-blocks",
+                                      {.model = "gemini-mock"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   const auto res = pike::test::SubmitPromptAndWait(
       loop, coordinator, SubmitPrompt{"run interleaved"});
@@ -1066,9 +940,9 @@ TEST_CASE(
   TempDir workspace;
   TempDir config_dir;
   REQUIRE(::mkdir((workspace.Path() + "/.pike").c_str(), 0755) == 0);
-  WriteFile(workspace.Path(), "AGENTS.md",
+  WriteFile(workspace.Path() + "/AGENTS.md",
             "STABLE_PROJECT_RULES_DO_NOT_REDUMP\n");
-  WriteFile(workspace.Path() + "/.pike", "APPEND_SYSTEM.md",
+  WriteFile(workspace.Path() + "/.pike" + "/APPEND_SYSTEM.md",
             "DYNAMIC_APPEND_V1\n");
 
   pike::tools::ToolPipeline pipeline{loop,
@@ -1090,12 +964,9 @@ TEST_CASE(
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "t1"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "t2"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      MockTurn{.events = {TextDelta{.text = "t3"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      TextTurn("t1"),
+      TextTurn("t2"),
+      TextTurn("t3"),
   };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-compact-reload"};
@@ -1119,7 +990,7 @@ TEST_CASE(
   // Deactivate mcp__demo__ephemeral and update APPEND_SYSTEM.md -> V2 while
   // keeping AGENTS.md unchanged.
   pipeline.SetActiveTools({"read", "bash"});
-  WriteFile(workspace.Path() + "/.pike", "APPEND_SYSTEM.md",
+  WriteFile(workspace.Path() + "/.pike" + "/APPEND_SYSTEM.md",
             "DYNAMIC_APPEND_V2\n");
   REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
               .has_value());
@@ -1191,22 +1062,15 @@ TEST_CASE(
 
   const std::string text_body =
       "alpha-unique-body-token\nbeta-line\ngamma-line\ndelta-line\n";
-  WriteFile(workspace.Path(), "sample.txt", text_body);
+  WriteFile(workspace.Path() + "/sample.txt", text_body);
 
-  const std::string png_bytes{
-      "\x89PNG\r\n\x1a\n"
-      "\x00\x00\x00\x0dIHDR"
-      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00"
-      "\x00\x00\x00\x00"
-      "\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
-      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-      58};
-  WriteFile(workspace.Path(), "pixel.png", png_bytes);
+  const std::string png_bytes = MakeMinimalPng(2, 2);
+  WriteFile(workspace.Path() + "/pixel.png", png_bytes);
   const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
       reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
       png_bytes.size()});
 
-  WriteFile(workspace.Path(), "editable.txt", "hello old\n");
+  WriteFile(workspace.Path() + "/editable.txt", "hello old\n");
 
   struct stat text_st{};
   REQUIRE(::stat((workspace.Path() + "/sample.txt").c_str(), &text_st) == 0);
@@ -1230,22 +1094,21 @@ TEST_CASE(
                            pike::ai::InputModality::kImage},
   }};
   script.turns = {
-      MockTurn{
-          .events =
-              {Call("rd_text", "read", R"({"path":"sample.txt","limit":2})"),
-               Call("rd_img", "read", R"({"path":"pixel.png"})"),
-               Call("sh_1", "bash", R"({"command":"printf 'bash-ok'"})"),
-               Call(
-                   "ed_1", "edit",
-                   R"({"path":"editable.txt","edits":[{"old_text":"old","new_text":"new"}]})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "all done"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn(
+          {Call("rd_text", "read", R"({"path":"sample.txt","limit":2})"),
+           Call("rd_img", "read", R"({"path":"pixel.png"})"),
+           Call("sh_1", "bash", R"({"command":"printf 'bash-ok'"})"),
+           Call(
+               "ed_1", "edit",
+               R"({"path":"editable.txt","edits":[{"old_text":"old","new_text":"new"}]})")}),
+      TextTurn("all done"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-read-details"};
-  SessionCoordinator coordinator{
-      loop, adapter, pipeline, history, {.model = "vision-model"}};
+  SessionTestFixture::Run session_run{loop,
+                                      pipeline,
+                                      std::move(script),
+                                      "s-read-details",
+                                      {.model = "vision-model"}};
+  auto& [adapter, history, coordinator] = session_run;
 
   std::unordered_map<std::string, ToolExecutionRecord> patched_tools;
   [[maybe_unused]] auto sub =
@@ -1372,7 +1235,7 @@ TEST_CASE(
 
   const std::string long_line =
       "LONGSECRET-" + std::string(60U, 'x') + "\nsecond-line\n";
-  WriteFile(workspace.Path(), "long_line.txt", long_line);
+  WriteFile(workspace.Path() + "/long_line.txt", long_line);
 
   // UTF-16LE with BOM + CRLF lines.
   const std::string u16_ascii = "U16SECRET\r\nline2\r\nline3\r\n";
@@ -1384,7 +1247,7 @@ TEST_CASE(
     u16_bytes.push_back(ch);
     u16_bytes.push_back('\0');
   }
-  WriteFile(workspace.Path(), "win_u16.txt", u16_bytes);
+  WriteFile(workspace.Path() + "/win_u16.txt", u16_bytes);
 
   // UTF-8 BOM + invalid Latin-1 byte (0xE9) + mixed CRLF/LF endings.
   std::string lossy_bytes =
@@ -1392,25 +1255,21 @@ TEST_CASE(
       "LOSSYSECRET caf";
   lossy_bytes.push_back(static_cast<char>(0xE9U));
   lossy_bytes += "\r\nline-two\n";
-  WriteFile(workspace.Path(), "lossy_mixed.txt", lossy_bytes);
+  WriteFile(workspace.Path() + "/lossy_mixed.txt", lossy_bytes);
 
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   MockScript script;
   script.turns = {
-      MockTurn{
-          .events = {Call("rd_trunc", "read",
-                          R"({"path":"long_line.txt","offset":1,"limit":1})"),
-                     Call("rd_u16", "read",
-                          R"({"path":"win_u16.txt","limit":2})"),
-                     Call("rd_lossy", "read", R"({"path":"lossy_mixed.txt"})"),
-                     StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "done"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      ToolTurn({Call("rd_trunc", "read",
+                     R"({"path":"long_line.txt","offset":1,"limit":1})"),
+                Call("rd_u16", "read", R"({"path":"win_u16.txt","limit":2})"),
+                Call("rd_lossy", "read", R"({"path":"lossy_mixed.txt"})")}),
+      TextTurn("done"),
   };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-read-encoding-meta"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+  SessionTestFixture::Run session_run{
+      loop, pipeline, std::move(script), "s-read-encoding-meta", {}};
+  auto& [adapter, history, coordinator] = session_run;
 
   std::unordered_map<std::string, ToolExecutionRecord> patched_tools;
   [[maybe_unused]] auto sub =

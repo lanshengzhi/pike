@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include <glaze/glaze.hpp>
@@ -26,9 +28,12 @@ using pike::test::RunStreamOptions;
 
 namespace {
 
-std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
-}
+using pike::test::HelloFixturePath;
+
+using pike::test::ReadFile;
+using pike::test::WriteFile;
+
+using pike::test::TempDir;
 
 }  // namespace
 
@@ -178,49 +183,6 @@ std::string MakeTurnSse(const std::string& text,
   return sse;
 }
 
-class TempDir {
- public:
-  TempDir(const char* tmpl) {
-    std::vector<char> buf(tmpl, tmpl + std::strlen(tmpl) + 1);
-    if (::mkdtemp(buf.data()) != nullptr) {
-      path_ = buf.data();
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-  [[nodiscard]] const std::string& Path() const { return path_; }
-
- private:
-  std::string path_{};
-};
-
-void WriteFile(const std::string& path, const std::string& content) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  REQUIRE(f != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), f) == content.size());
-  REQUIRE(std::fclose(f) == 0);
-}
-
-std::string ReadFile(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  REQUIRE(f != nullptr);
-  std::string content;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    content.append(buf, n);
-  }
-  REQUIRE(std::fclose(f) == 0);
-  return content;
-}
-
 std::optional<glz::generic> ReadJsonFile(const std::string& path) {
   const std::string text = ReadFile(path);
   glz::generic doc{};
@@ -235,9 +197,10 @@ std::optional<glz::generic> ReadJsonFile(const std::string& path) {
 TEST_CASE(
     "Print mode E2E: mock multi-turn loop reads, edits, verifies, and feeds "
     "results back") {
-  TempDir workspace{"/tmp/pike-e2e-workspace-XXXXXX"};
-  TempDir script_dir{"/tmp/pike-e2e-mock-XXXXXX"};
-  TempDir capture_dir{"/tmp/pike-e2e-capture-XXXXXX"};
+  pike::test::E2eWorkspace fixture;
+  auto& workspace = fixture.workspace;
+  auto& script_dir = fixture.scripts;
+  auto& capture_dir = fixture.captures;
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
   REQUIRE(!capture_dir.Path().empty());
@@ -541,9 +504,10 @@ TEST_CASE("Print mode E2E: piped stdin prefixes the first prompt") {
 TEST_CASE(
     "Print mode E2E: multiple prompts run in order and only the final answer "
     "is printed") {
-  TempDir workspace{"/tmp/pike-e2e-multi-workspace-XXXXXX"};
-  TempDir script_dir{"/tmp/pike-e2e-multi-script-XXXXXX"};
-  TempDir capture_dir{"/tmp/pike-e2e-multi-capture-XXXXXX"};
+  pike::test::E2eWorkspace fixture;
+  auto& workspace = fixture.workspace;
+  auto& script_dir = fixture.scripts;
+  auto& capture_dir = fixture.captures;
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
   REQUIRE(!capture_dir.Path().empty());
@@ -1142,9 +1106,10 @@ TEST_CASE(
 TEST_CASE(
     "Print mode E2E: startup exports AI_AGENT/PIKE_CODING_AGENT and honors "
     "--tools and --no-mcp") {
-  TempDir workspace{"/tmp/pike-e2e-p5-ws-XXXXXX"};
-  TempDir script_dir{"/tmp/pike-e2e-p5-script-XXXXXX"};
-  TempDir capture_dir{"/tmp/pike-e2e-p5-cap-XXXXXX"};
+  pike::test::E2eWorkspace fixture;
+  auto& workspace = fixture.workspace;
+  auto& script_dir = fixture.scripts;
+  auto& capture_dir = fixture.captures;
   REQUIRE(!workspace.Path().empty());
 
   WriteFile(

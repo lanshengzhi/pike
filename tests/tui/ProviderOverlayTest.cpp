@@ -1,3 +1,5 @@
+#include "TuiTestHarness.hpp"
+
 #include <doctest/doctest.h>
 
 #include "Completion.hpp"
@@ -36,6 +38,18 @@
 
 namespace {
 
+using pike::test::FakeTerminalHost;
+using pike::test::JoinLines;
+using pike::test::PressKey;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
+
+using pike::test::ReadFileOrEmpty;
+using pike::test::TryWriteFileWithParents;
+
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+
 using pike::frontend::FrontendRuntime;
 using pike::frontend::SessionChannel;
 using pike::tui::BuiltinSlashCommands;
@@ -54,53 +68,6 @@ using pike::tui::TuiOptions;
 using pike::tui::detail::OverlayKind;
 using pike::tui::detail::TerminalHost;
 using pike::tui::detail::TuiController;
-
-class ScopedEnv {
- public:
-  ScopedEnv(std::string name, std::optional<std::string> value)
-      : name_(std::move(name)) {
-    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
-      previous_ = prev;
-    }
-    if (value.has_value()) {
-      ::setenv(name_.c_str(), value->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
-  ~ScopedEnv() {
-    if (previous_.has_value()) {
-      ::setenv(name_.c_str(), previous_->c_str(), 1);
-    } else {
-      ::unsetenv(name_.c_str());
-    }
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> previous_;
-};
-
-class TempDir {
- public:
-  explicit TempDir(const char* prefix = "/tmp/pike-tui-prov-XXXXXX") {
-    std::string tmpl = prefix;
-    if (char* created = ::mkdtemp(tmpl.data()); created != nullptr) {
-      path_ = created;
-    }
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_;
-};
 
 // Isolates every provider env var and XDG/PIKE directory to a clean TempDir.
 struct IsolatedProviderEnv {
@@ -143,46 +110,6 @@ struct IsolatedProviderEnv {
   }
 };
 
-class FakeTerminalHost final : public TerminalHost {
- public:
-  pike::Status CopyToClipboard(std::string_view /*text*/,
-                               const TerminalCapabilities& /*caps*/) override {
-    return pike::Ok();
-  }
-  pike::Result<std::string> EditExternally(
-      std::string_view /*editor_cmd*/, std::string_view initial_text) override {
-    return std::string{initial_text};
-  }
-  void SetKeepAwake(bool /*active*/) override {}
-  void NotifyTurnComplete() override {}
-  void SuspendProcess() override {}
-  void RequestExit(int code) override { exit_code = code; }
-
-  std::optional<int> exit_code{};
-};
-
-void TypeText(TuiController& ctrl, std::string_view text) {
-  for (const char c : text) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-}
-
-void PressKey(TuiController& ctrl, Key key, bool shift_mod = false,
-              bool ctrl_mod = false, bool alt_mod = false) {
-  ctrl.HandleInputEvent(InputEvent{
-      .key = key, .shift = shift_mod, .ctrl = ctrl_mod, .alt = alt_mod});
-}
-
-std::string JoinLines(const std::vector<std::string>& lines) {
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (i > 0) out += '\n';
-    out += lines[i];
-  }
-  return out;
-}
-
 std::string RenderOverlayRaw(TuiController& ctrl, int width = 100,
                              int height = 26) {
   const KeybindingsManager kb;
@@ -194,46 +121,7 @@ std::string RenderOverlayRaw(TuiController& ctrl, int width = 100,
   return JoinLines(spec->lines);
 }
 
-bool WriteFile(const std::string& path, std::string_view content) {
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
-                                      ec);
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    return false;
-  }
-  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
-  return std::fclose(f) == 0 && n == content.size();
-}
-
-std::string ReadTextFile(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return {};
-  }
-  std::string out;
-  char buf[4096];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-    out.append(buf, n);
-  }
-  std::fclose(f);
-  return out;
-}
-
-template <typename Pred>
-bool PumpUntil(pike::EventLoop& loop, Pred&& pred,
-               std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
-  const auto deadline = pike::EventLoop::Now() + timeout;
-  while (!pred() && pike::EventLoop::Now() < deadline) {
-    const pike::OpId tick = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
-                                  [&loop, tick]() { loop.Complete(tick); });
-    if (!loop.RunUntil(tick, deadline).has_value()) {
-      break;
-    }
-  }
-  return pred();
-}
+using pike::test::PumpUntil;
 
 std::optional<std::size_t> FindProviderRowIndex(const TuiController& ctrl,
                                                 std::string_view name,
@@ -261,45 +149,10 @@ void SelectProviderRow(TuiController& ctrl, std::size_t target_index) {
 }
 
 class CapturingProviderOverlayHost final
-    : public pike::tui::detail::OverlayHost {
+    : public pike::test::RecordingOverlayHost {
  public:
   std::optional<pike::tui::detail::ProviderAddDraft> submitted_draft{};
 
-  void OnSelectModel(const std::string& /*model*/) override {}
-  void OnSelectDefaultModel(const std::string& /*provider*/,
-                            const std::string& /*model_id*/) override {}
-  void OnSelectThinking(pike::ai::ThinkingLevel /*level*/) override {}
-  void OnSaveDefaultThinking(pike::ai::ThinkingLevel /*level*/) override {}
-  void OnApplyScopedModels(
-      const std::optional<std::vector<std::string>>& /*enabled*/,
-      bool /*persist*/) override {}
-  void OnCycleSetting(const std::string& /*key*/) override {}
-  void OnPreviewTheme(const std::string& /*theme_selector*/) override {}
-  void OnApplyTheme(const std::string& /*theme_selector*/) override {}
-  void OnSetModelThinkingLevel(
-      const std::string& /*provider*/, const std::string& /*model_id*/,
-      const std::optional<pike::ai::ThinkingLevel>& /*level*/) override {}
-  void OnSwitchBranch(
-      const pike::tui::detail::BranchSwitchRequest& /*request*/) override {}
-  void OnSetEntryLabel(const std::string& /*target_id*/,
-                       const std::optional<std::string>& /*label*/) override {}
-  void OnCopyTreeNode(const std::string& /*text*/) override {}
-  void OnForkSession(const std::string& /*entry_id*/) override {}
-  void OnSetProjectTrust(const std::string& /*action*/) override {}
-  void OnMcpSubcommand(const std::string& /*argument*/) override {}
-  void OnSessionSelected(const std::string& /*value*/) override {}
-  void OnToggleSessionScope(bool /*all_dirs*/) override {}
-  void OnRenameSession(const std::string& /*path*/,
-                       const std::string& /*new_name*/,
-                       bool /*all_dirs*/) override {}
-  void OnDeleteSession(const std::string& /*path*/,
-                       bool /*all_dirs*/) override {}
-  void OnAcceptCompletion(const pike::tui::CompletionRequest& /*req*/,
-                          const pike::tui::CompletionItem& /*item*/,
-                          bool /*submit*/) override {}
-  void OnRefreshCompletion(bool /*allow_exact*/) override {}
-  void OnStatusMessage(std::string /*message*/) override {}
-  void OnRequestRender() override {}
   void OnProviderAdd(
       const pike::tui::detail::ProviderAddDraft& draft) override {
     submitted_draft = draft;
@@ -406,7 +259,7 @@ TEST_CASE(
     "honestly in status bar, /session, and /model") {
   IsolatedProviderEnv env;
   const std::string usage_sse = env.dir.Path() + "/usage.sse";
-  REQUIRE(WriteFile(
+  REQUIRE(TryWriteFileWithParents(
       usage_sse,
       "data: {\"id\":\"chatcmpl-u\",\"object\":\"chat.completion.chunk\","
       "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
@@ -431,16 +284,12 @@ TEST_CASE(
   opts.runtime.resources.cwd = env.workspace_dir;
   opts.runtime.resources.config_dir = env.config_dir;
 
-  auto runtime = FrontendRuntime::Open(opts.runtime);
-  REQUIRE(runtime.has_value());
-
   std::string rendered_output;
-  DifferentialRenderer renderer(
-      -1, TuiMode::kFullscreen,
-      [&rendered_output](std::string_view chunk) { rendered_output += chunk; });
-  renderer.SetSize(100, 26);
-  FakeTerminalHost host;
-  TuiController ctrl{**runtime, renderer, host, opts};
+  TuiTestSession test_session{
+      opts, 100, 26,
+      [&rendered_output](std::string_view chunk) { rendered_output += chunk; }};
+  auto& runtime = test_session.runtime;
+  auto& ctrl = test_session.controller;
   ctrl.Start();
 
   // Status bar must never fabricate $0.00 or /0 or /128k.
@@ -474,7 +323,7 @@ TEST_CASE(
   rendered_output.clear();
   TypeText(ctrl, "hello");
   PressKey(ctrl, Key::kEnter);
-  REQUIRE(PumpUntil((*runtime)->Loop(), [&ctrl]() {
+  REQUIRE(PumpUntil(runtime->Loop(), [&ctrl]() {
     return ctrl.State().prompt_runs >= 1 &&
            ctrl.State().status == pike::session::SessionStatus::kIdle;
   }));
@@ -590,7 +439,7 @@ TEST_CASE(
   // Now configure `openai` to point to our local server via config.json so we
   // can exercise masked key entry + live probe + 503 unreachable + logout
   // offline without touching any remote host.
-  REQUIRE(WriteFile(
+  REQUIRE(TryWriteFileWithParents(
       env.config_dir + "/config.json",
       std::string{R"({"providers":{"openai":{"protocol":"openai_responses",)"
                   R"("base_url":")"} +
@@ -640,7 +489,7 @@ TEST_CASE(
   struct stat st{};
   REQUIRE(::stat(cred_path.c_str(), &st) == 0);
   CHECK((st.st_mode & 077) == 0);
-  CHECK(ReadTextFile(env.config_dir + "/config.json").find(secret) ==
+  CHECK(ReadFileOrEmpty(env.config_dir + "/config.json").find(secret) ==
         std::string::npos);
 
   const std::string ready_plain = StripAnsi(RenderOverlayRaw(ctrl));
@@ -866,7 +715,7 @@ TEST_CASE(
   }));
 
   CHECK(rendered_output.find(gw_secret) == std::string::npos);
-  CHECK(ReadTextFile(env.config_dir + "/config.json").find(gw_secret) ==
+  CHECK(ReadFileOrEmpty(env.config_dir + "/config.json").find(gw_secret) ==
         std::string::npos);
   const std::string after_add_list = StripAnsi(RenderOverlayRaw(ctrl));
   CHECK(after_add_list.find("local_gw") != std::string::npos);
@@ -1011,7 +860,7 @@ TEST_CASE(
   CHECK(saved_overlay.find(
             "Saved 'env_gw'; export PIKE_TEST_UNSET_GATEWAY_KEY to activate") !=
         std::string::npos);
-  CHECK(ReadTextFile(env.config_dir + "/config.json")
+  CHECK(ReadFileOrEmpty(env.config_dir + "/config.json")
             .find("PIKE_TEST_UNSET_GATEWAY_KEY") != std::string::npos);
 
   // 2. Add a ready loopback gateway, then remove it via `/provider` ->

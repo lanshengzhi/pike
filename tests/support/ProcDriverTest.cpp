@@ -1,3 +1,5 @@
+#include "ProcTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/ProcDriver.hpp"
@@ -101,36 +103,7 @@ long CountOpenFds() {
   return count;
 }
 
-// Reaping is reactor-owned: a killed child becomes reapable only when the
-// reactor observes the pidfd on some later dispatch. This process is the
-// child's parent, so waitpid(-1, WNOHANG) is the ground truth: it reports
-// a pid while the child is still un-reaped (zombie or still exiting) and
-// fails with ECHILD once the child is gone. (ECHILD cannot be spoofed by a
-// still-running child: waitpid only returns it when the process has no
-// children at all.) Between beats the reactor gets first refusal at the
-// reap; a beat that beats the kernel to the exit reaps the child itself,
-// which the reaper observes as ECHILD and cleans up from on the next
-// dispatch.
-void PumpUntilChildrenReaped(EventLoop& loop) {
-  int status = 0;
-  for (int beat = 0; beat < 100; ++beat) {
-    errno = 0;
-    const pid_t reaped = waitpid(-1, &status, WNOHANG);
-    if (reaped == -1 && errno == ECHILD) {
-      break;
-    }
-    const pike::OpId done = loop.CreateOp();
-    (void)loop.ScheduleTimer(EventLoop::Now() + 5ms,
-                             [&loop, done] { loop.Complete(done); });
-    (void)loop.RunUntil(done, EventLoop::Now() + 1s);
-  }
-  // One unconditional beat so a reaper that observed ECHILD (test-side
-  // steal) or a just-exited child can self-clean on a real dispatch.
-  const pike::OpId done = loop.CreateOp();
-  (void)loop.ScheduleTimer(EventLoop::Now() + 5ms,
-                           [&loop, done] { loop.Complete(done); });
-  (void)loop.RunUntil(done, EventLoop::Now() + 1s);
-}
+using pike::test::PumpUntilChildrenReaped;
 
 }  // namespace
 
@@ -430,17 +403,11 @@ TEST_CASE("ProcDriver reports signal death with the terminating signal") {
   EventLoop loop;
   ProcDriver procs(loop);
 
-  Captured captured;
-  const auto spawn = procs.Spawn({"/bin/sh", "-c", "kill -9 $$"}, {}, {},
-                                 CaptureExit(captured));
-  REQUIRE(spawn.has_value());
-
-  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
-  REQUIRE(st.has_value());
-  REQUIRE(captured.finished);
-  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSignaled);
-  CHECK(captured.outcome.term_signal == SIGKILL);
-  CHECK(captured.outcome.exit_code == -1);
+  const auto outcome = pike::test::RunCmd(
+      loop, procs, {"/bin/sh", "-c", "kill -9 $$"}, {}, {}, 5s);
+  CHECK(outcome.reason == ProcDriver::ExitReason::kSignaled);
+  CHECK(outcome.term_signal == SIGKILL);
+  CHECK(outcome.exit_code == -1);
 }
 
 TEST_CASE(

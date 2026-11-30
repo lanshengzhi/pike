@@ -2,7 +2,6 @@
 """Run clang-tidy in parallel across Pike's C++ implementation files."""
 import argparse
 import collections
-import concurrent.futures
 import hashlib
 import json
 import os
@@ -13,7 +12,8 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _common import ROOT, changed_paths, parallel_results, resolve_build_dir
+
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 _CACHE_SCHEMA_VERSION = 'v1'
 
@@ -26,18 +26,6 @@ def resolve_clang_tidy():
         path = shutil.which(candidate)
         if path:
             return path
-    return None
-
-
-def resolve_build_dir(explicit):
-    if explicit:
-        return pathlib.Path(explicit)
-    env_dir = os.environ.get('PIKE_CLANG_TIDY_BUILD_DIR', '').strip()
-    if env_dir:
-        return pathlib.Path(env_dir)
-    for candidate in (ROOT / 'build' / 'dev', ROOT / 'build' / 'clang'):
-        if (candidate / 'compile_commands.json').is_file():
-            return candidate
     return None
 
 
@@ -186,39 +174,14 @@ def collect_changed_files(base_ref, build_dir=None, root=None):
     cpp_files = set()
     changed_headers = set()
 
-    def _record_rel(rel):
-        rel = rel.strip()
-        if not rel:
-            return
+    for rel in changed_paths(base_root, base_ref):
         p = base_root / rel
         if not p.is_file():
-            return
-        resolved = p.resolve()
+            continue
         if p.suffix == '.cpp' and rel.startswith('src/'):
-            cpp_files.add(resolved)
-        elif p.suffix == '.hpp' and (rel.startswith('include/') or rel.startswith('src/')):
-            changed_headers.add(resolved)
-
-    diff_cmd = ['git', '-C', str(base_root), 'diff', '--name-only', '--diff-filter=ACMR']
-    if base_ref:
-        diff_cmd.append(base_ref)
-    res = subprocess.run(diff_cmd, capture_output=True, text=True)
-    if res.returncode == 0:
-        for line in res.stdout.splitlines():
-            _record_rel(line)
-
-    # Include staged and untracked src/ and include/ files too.
-    status = subprocess.run(
-        ['git', '-C', str(base_root), 'status', '--porcelain'],
-        capture_output=True,
-        text=True,
-    )
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].split(' -> ')[-1].strip()
-            _record_rel(rel)
+            cpp_files.add(p.resolve())
+        elif p.suffix == '.hpp' and rel.startswith(('include/', 'src/')):
+            changed_headers.add(p.resolve())
 
     if changed_headers:
         cpp_files.update(
@@ -364,7 +327,7 @@ def main():
         )
         return 1
 
-    build_dir = resolve_build_dir(args.build_dir)
+    build_dir = resolve_build_dir(args.build_dir, 'PIKE_CLANG_TIDY_BUILD_DIR')
     if build_dir is None or not (build_dir / 'compile_commands.json').is_file():
         print(
             'FAIL: compile_commands.json not found — configure a Clang build first (e.g. `cmake --preset dev`)',
@@ -440,41 +403,37 @@ def main():
     failed = 0
     completed = 0
     last_report = time.monotonic()
-    if to_run:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-            future_map = {ex.submit(run_one, p): p for p in to_run}
-            for fut in concurrent.futures.as_completed(future_map):
-                path, rc, stdout, stderr = fut.result()
-                completed += 1
-                if rc != 0:
-                    failed += 1
-                    if use_cache and path in cache_keys:
-                        stamp, _ = cache_keys[path]
-                        try:
-                            stamp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    if stdout:
-                        print(stdout, end='', file=sys.stderr)
-                    if stderr:
-                        print(stderr, end='', file=sys.stderr)
-                elif use_cache and path in cache_keys:
-                    stamp, key = cache_keys[path]
-                    try:
-                        tmp_stamp = stamp.with_suffix('.tmp')
-                        tmp_stamp.write_text(key + '\n', encoding='utf-8')
-                        tmp_stamp.replace(stamp)
-                    except OSError:
-                        pass
-                if show_progress:
-                    now = time.monotonic()
-                    if completed == len(to_run) or now - last_report >= 15.0:
-                        print(
-                            f'[tidy] progress {completed}/{len(to_run)} checked (failed={failed})',
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        last_report = now
+    for path, rc, stdout, stderr in parallel_results(run_one, to_run, args.jobs, ordered=False):
+        completed += 1
+        if rc != 0:
+            failed += 1
+            if use_cache and path in cache_keys:
+                stamp, _ = cache_keys[path]
+                try:
+                    stamp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if stdout:
+                print(stdout, end='', file=sys.stderr)
+            if stderr:
+                print(stderr, end='', file=sys.stderr)
+        elif use_cache and path in cache_keys:
+            stamp, key = cache_keys[path]
+            try:
+                tmp_stamp = stamp.with_suffix('.tmp')
+                tmp_stamp.write_text(key + '\n', encoding='utf-8')
+                tmp_stamp.replace(stamp)
+            except OSError:
+                pass
+        if show_progress:
+            now = time.monotonic()
+            if completed == len(to_run) or now - last_report >= 15.0:
+                print(
+                    f'[tidy] progress {completed}/{len(to_run)} checked (failed={failed})',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_report = now
 
     if failed:
         print(f'FAIL: clang-tidy ({failed}/{len(files)} files failed)', file=sys.stderr)

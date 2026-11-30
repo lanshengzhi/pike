@@ -2,12 +2,12 @@
 """Check or apply clang-format across Pike's C++ source files."""
 import argparse
 import os
-import pathlib
 import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _common import ROOT, changed_paths, git
+
 SCAN_DIRS = ('include', 'src', 'tests')
 EXCLUDED_DIR_NAMES = frozenset({'fixtures'})
 
@@ -53,45 +53,10 @@ def collect_files():
 
 
 def collect_changed_files(base_ref):
-    git_check = subprocess.run(
-        ['git', '-C', str(ROOT), 'rev-parse', '--is-inside-work-tree'],
-        capture_output=True,
-        text=True,
-    )
-    if git_check.returncode != 0:
+    if git(ROOT, 'rev-parse', '--is-inside-work-tree').returncode != 0:
         return collect_files()
-
-    files = set()
-
-    def _record(rel):
-        rel = rel.strip()
-        if not rel:
-            return
-        p = ROOT / rel
-        if _is_eligible_path(p):
-            files.add(p.resolve())
-
-    diff_cmd = ['git', '-C', str(ROOT), 'diff', '--name-only', '--diff-filter=ACMR']
-    if base_ref:
-        diff_cmd.append(base_ref)
-    res = subprocess.run(diff_cmd, capture_output=True, text=True)
-    if res.returncode == 0:
-        for line in res.stdout.splitlines():
-            _record(line)
-
-    status = subprocess.run(
-        ['git', '-C', str(ROOT), 'status', '--porcelain'],
-        capture_output=True,
-        text=True,
-    )
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].split(' -> ')[-1].strip()
-            _record(rel)
-
-    return sorted(files)
+    return sorted({p.resolve() for rel in changed_paths(ROOT, base_ref)
+                   if _is_eligible_path(p := ROOT / rel)})
 
 
 def main():
