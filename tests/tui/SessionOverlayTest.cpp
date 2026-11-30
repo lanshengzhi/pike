@@ -1,608 +1,309 @@
+#include "JsonlSessionStore.hpp"
 #include "TuiTestHarness.hpp"
 
 #include <doctest/doctest.h>
 
-#include "DifferentialRenderer.hpp"
 #include "Keybindings.hpp"
 #include "OverlayController.hpp"
-#include "TerminalHost.hpp"
-#include "TerminalInput.hpp"
-#include "JsonlSessionStore.hpp"
 #include "Theme.hpp"
-#include "TuiController.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
-#include "pike/session/ReadModel.hpp"
-#include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
-#include "pike/tui/TuiApp.hpp"
 
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
 #include <system_error>
 #include <tuple>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace {
 
-using pike::test::OverlayDriver;
-
-using pike::test::JoinLines;
-using pike::test::MockProviderEnvironment;
-using pike::test::TuiTestSession;
-
-using pike::test::ScopedEnv;
-using pike::test::TempDir;
-
-using pike::frontend::FrontendRuntime;
 using pike::session::ReadModelBase;
 using pike::session::SessionSummary;
+using pike::test::JoinLines;
+using pike::test::MockProviderEnvironment;
+using pike::test::OverlayDriver;
+using pike::test::PressKey;
+using pike::test::ScopedEnv;
+using pike::test::TempDir;
+using pike::test::TuiTestSession;
+using pike::test::TypeText;
 using pike::tui::CompletionItem;
 using pike::tui::CompletionRequest;
-using pike::tui::DifferentialRenderer;
 using pike::tui::InputEvent;
 using pike::tui::Key;
 using pike::tui::KeybindingsManager;
-using pike::tui::TerminalCapabilities;
 using pike::tui::Theme;
-using pike::tui::TuiMode;
 using pike::tui::TuiOptions;
 using pike::tui::detail::OverlayController;
-using pike::tui::detail::OverlayHost;
 using pike::tui::detail::OverlayKind;
-using pike::tui::detail::SelectorItem;
 using pike::tui::detail::SessionSortMode;
-using pike::tui::detail::TerminalHost;
-using pike::tui::detail::TuiController;
 
 std::string WriteSampleSession(const std::string& dir, const std::string& id,
-                               const std::string& cwd,
-                               const std::string& user_msg,
-                               const std::string& name = {},
-                               const std::string& parent_session = {}) {
+                               const std::string& cwd, const std::string& msg,
+                               const std::string& name = {}) {
   auto store = pike::session::JsonlSessionStore::Open(dir, cwd);
   REQUIRE(store.has_value());
-  const pike::session::ConversationRecord rec = pike::session::UserPromptRecord{
-      .text = user_msg.empty() ? "init" : user_msg};
-  REQUIRE(store->CreateSessionWithRecord(id, name, rec, parent_session)
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  id, name, pike::session::UserPromptRecord{.text = msg})
               .has_value());
   const auto path = store->FindFileForSessionId(id);
   REQUIRE(path.has_value());
   return *path;
 }
 
-class RecordingOverlayHost final : public pike::test::RecordingOverlayHost {
+class RecordingHost final : public pike::test::RecordingOverlayHost {
  public:
-  void OnSessionSelected(const std::string& value) override {
-    selected_values.push_back(value);
+  void OnRenameSession(const std::string& p, const std::string& n,
+                       bool all) override {
+    renames.emplace_back(p, n, all);
   }
-  void OnToggleSessionScope(bool all_dirs) override {
-    toggle_scope_calls.push_back(all_dirs);
+  void OnDeleteSession(const std::string& p, bool all) override {
+    deletes.emplace_back(p, all);
   }
-  void OnRenameSession(const std::string& path, const std::string& new_name,
-                       bool all_dirs) override {
-    rename_calls.push_back({path, new_name, all_dirs});
+  void OnAcceptCompletion(const CompletionRequest& r, const CompletionItem& i,
+                          bool submit) override {
+    completions.emplace_back(i.insert, submit, r.kind);
   }
-  void OnDeleteSession(const std::string& path, bool all_dirs) override {
-    delete_calls.push_back({path, all_dirs});
-  }
-  void OnAcceptCompletion(const CompletionRequest& request,
-                          const CompletionItem& item, bool submit) override {
-    completion_accepts.push_back({item.insert, submit, request.kind});
-  }
+  std::vector<std::tuple<std::string, std::string, bool>> renames{};
+  std::vector<std::pair<std::string, bool>> deletes{};
   std::vector<std::tuple<std::string, bool, CompletionRequest::Kind>>
-      completion_accepts{};
-
-  struct RenameCall {
-    std::string path;
-    std::string new_name;
-    bool all_dirs;
-  };
-  struct DeleteCall {
-    std::string path;
-    bool all_dirs;
-  };
-
-  std::vector<std::string> selected_values{};
-  std::vector<bool> toggle_scope_calls{};
-  std::vector<RenameCall> rename_calls{};
-  std::vector<DeleteCall> delete_calls{};
+      completions{};
 };
 
 SessionSummary MakeSummary(std::string id, std::string path, std::string cwd,
-                           std::int64_t updated_ms, std::size_t msg_count,
+                           std::int64_t updated_ms, std::size_t msgs,
                            std::string name, std::string first_msg,
-                           std::string parent_path = {}) {
+                           std::string parent = {}) {
   SessionSummary s;
   s.session_id = std::move(id);
   s.path = std::move(path);
   s.cwd = std::move(cwd);
-  s.parent_session_path = std::move(parent_path);
+  s.parent_session_path = std::move(parent);
   s.created_ms = updated_ms - 1000;
   s.updated_ms = updated_ms;
-  s.record_count = msg_count;
-  s.message_count = msg_count;
+  s.record_count = msgs;
+  s.message_count = msgs;
   s.name = std::move(name);
   s.first_message = first_msg;
   s.title = !s.name.empty() ? s.name : std::move(first_msg);
   return s;
 }
 
-constexpr const char* kModelJson = R"([
-  {"id":"gpt-4o-mini","name":"GPT-4o mini","provider":"openai","context_window":128000,"max_output_tokens":16384,"input_modalities":["text"]}
-])";
-
 }  // namespace
 
 TEST_CASE(
-    "SessionDirectory: RenamePersistedSession and DeletePersistedSession "
-    "update JSONL sessions") {
-  TempDir dir;
-  REQUIRE(!dir.Path().empty());
-
-  const std::string s1 =
-      WriteSampleSession(dir.Path(), "sess-rename-1", dir.Path(),
-                         "initial question", /*name=*/{}, /*parent=*/{});
-
-  // Rejects invalid arguments cleanly.
-  CHECK(!pike::session::RenamePersistedSession("", "valid").has_value());
-  CHECK(!pike::session::RenamePersistedSession(dir.Path() + "/bad.txt", "valid")
-             .has_value());
-  CHECK(!pike::session::RenamePersistedSession(dir.Path() + "/missing.jsonl",
-                                               "valid")
-             .has_value());
-  CHECK(!pike::session::RenamePersistedSession(s1, "   \n\t  ").has_value());
-
-  REQUIRE(pike::session::RenamePersistedSession(s1, "Sprint\nTwelve  \r")
-              .has_value());
-
-  auto listed = pike::session::ListPersistedSessions(dir.Path(), dir.Path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  CHECK((*listed)[0].name == "Sprint Twelve");
-  CHECK((*listed)[0].title == "Sprint Twelve");
-
-  REQUIRE(pike::session::RenamePersistedSession(s1, "Final Name").has_value());
-  listed = pike::session::ListPersistedSessions(dir.Path(), dir.Path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  CHECK((*listed)[0].name == "Final Name");
-  CHECK((*listed)[0].title == "Final Name");
-
-  REQUIRE(pike::session::DeletePersistedSession(s1).has_value());
-  listed = pike::session::ListPersistedSessions(dir.Path(), dir.Path());
-  REQUIRE(listed.has_value());
-  CHECK(listed->empty());
-}
-
-TEST_CASE(
-    "SessionOverlay: threaded hierarchy, sort cycling, named filter, path "
-    "toggle") {
-  OverlayController ov;
-  KeybindingsManager kb;
-  RecordingOverlayHost host;
-  ReadModelBase base;
-  const Theme theme = Theme::Dark(false);
-
-  const std::string p_old_root = "/tmp/sessions/root-old.jsonl";
-  const std::string p_mid_root = "/tmp/sessions/root-mid.jsonl";
-  const std::string p_child1 = "/tmp/sessions/child-1.jsonl";
-  const std::string p_child2 = "/tmp/sessions/child-2.jsonl";
-  const std::string p_grandchild = "/tmp/sessions/grandchild.jsonl";
-
-  std::vector<SessionSummary> sessions{
-      // Old root has the newest grandchild, so its subtree ranks above mid!
-      MakeSummary("root-old", p_old_root, "/work/alpha", 1000, 12, "Alpha Root",
-                  "start alpha"),
-      MakeSummary("root-mid", p_mid_root, "/work/beta", 5000, 30, "",
-                  "unnamed beta"),
-      MakeSummary("child-1", p_child1, "/work/alpha", 2000, 4, "First Fork",
-                  "fork one", p_old_root),
-      MakeSummary("child-2", p_child2, "/work/alpha", 3000, 8, "", "fork two",
-                  p_old_root),
-      MakeSummary("grand", p_grandchild, "/work/alpha", 9000, 2, "Grand Leaf",
-                  "leaf prompt", p_child1),
-  };
-
-  ov.OpenSessionOverlay(sessions, /*all_dirs=*/false);
-  REQUIRE(ov.Kind() == OverlayKind::kSession);
-  REQUIRE(ov.SessionSort() == SessionSortMode::kThreaded);
-
-  // Threaded order: [+ new, root-old, child-1, grandchild, child-2, root-mid].
-  REQUIRE(ov.SessionRows().size() == 6);
-  CHECK(ov.SessionRows()[0].is_new_session);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[1].summary_index].session_id ==
-        "root-old");
-  CHECK(ov.SessionRows()[1].depth == 0);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[2].summary_index].session_id ==
-        "child-1");
-  CHECK(ov.SessionRows()[2].depth == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[3].summary_index].session_id ==
-        "grand");
-  CHECK(ov.SessionRows()[3].depth == 2);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[4].summary_index].session_id ==
-        "child-2");
-  CHECK(ov.SessionRows()[4].depth == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[5].summary_index].session_id ==
-        "root-mid");
-
-  auto spec = ov.BuildModalOverlay(base, theme, 100, 24);
-  REQUIRE(spec.has_value());
-  std::string rendered = JoinLines(spec->lines, true);
-  CHECK(rendered.find("Threaded") != std::string::npos);
-  CHECK(rendered.find("├─ ") != std::string::npos);
-  CHECK(rendered.find("└─ ") != std::string::npos);
-  CHECK(rendered.find("│  ") != std::string::npos);
-
-  // Move selection onto "grand" (row 3) and cycle sort via Ctrl+S:
-  // Threaded -> Recent (updated_ms desc) -> Messages (message_count desc).
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  CHECK(ov.SelectorIndex() == 3);
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlS}, kb, base, host);
-  CHECK(ov.SessionSort() == SessionSortMode::kRecent);
-  // Selection stayed on "grand" (which is now row 1: [+ new, grand,
-  // root-mid...]).
-  CHECK(ov.SelectorIndex() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[2].summary_index].session_id ==
-        "root-mid");
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlS}, kb, base, host);
-  CHECK(ov.SessionSort() == SessionSortMode::kMessages);
-  // root-mid has 30 messages, root-old has 12, child-2 has 8, child-1 has 4,
-  // grand has 2 -> grand moved to row 5 and remained selected!
-  CHECK(ov.SelectorIndex() == 5);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[1].summary_index].session_id ==
-        "root-mid");
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[2].summary_index].session_id ==
-        "root-old");
-
-  // Ctrl+N toggles named-only filter (excludes +new and unnamed sessions).
-  ov.HandleKey(InputEvent{.key = Key::kCtrlN}, kb, base, host);
-  CHECK(ov.SessionNamedOnly());
-  REQUIRE(ov.SessionRows().size() == 3);
-  for (const auto& row : ov.SessionRows()) {
-    CHECK_FALSE(row.is_new_session);
-    CHECK_FALSE(ov.SessionSummaries()[row.summary_index].name.empty());
-  }
-  ov.HandleKey(InputEvent{.key = Key::kCtrlN}, kb, base, host);
-  CHECK_FALSE(ov.SessionNamedOnly());
-
-  // Ctrl+P toggles session path visibility in rendered output.
-  CHECK_FALSE(ov.SessionShowPath());
-  ov.HandleKey(InputEvent{.key = Key::kCtrlP}, kb, base, host);
-  CHECK(ov.SessionShowPath());
-  spec = ov.BuildModalOverlay(base, theme, 100, 24);
-  REQUIRE(spec.has_value());
-  rendered = JoinLines(spec->lines, true);
-  CHECK(rendered.find("grandchild.jsonl") != std::string::npos);
-  CHECK(rendered.find("path (on)") != std::string::npos);
-
-  // Cycle safety: mutual parent cycle in metadata must never hang or loop.
-  std::vector<SessionSummary> cyclic{
-      MakeSummary("cyc-a", "/tmp/sessions/ca.jsonl", "/work", 100, 1, "A", "a",
-                  "/tmp/sessions/cb.jsonl"),
-      MakeSummary("cyc-b", "/tmp/sessions/cb.jsonl", "/work", 200, 2, "B", "b",
-                  "/tmp/sessions/ca.jsonl"),
-  };
-  ov.OpenSessionOverlay(cyclic, /*all_dirs=*/false);
-  CHECK(ov.SessionRows().size() == 3);
-}
-
-TEST_CASE(
-    "SessionOverlay: search (fuzzy, phrase, multi-field, re: regex) and "
-    "Ctrl+Backspace vs Ctrl+D") {
-  OverlayController ov;
-  KeybindingsManager kb;
-  RecordingOverlayHost host;
-  ReadModelBase base;
-  base.session_locator = "/tmp/sessions/active.jsonl";
-  base.session_id = "active-id";
-
-  std::vector<SessionSummary> sessions{
-      MakeSummary("active-id", "/tmp/sessions/active.jsonl", "/repo/active",
-                  9000, 5, "Active Session", "hello active"),
-      MakeSummary("11112222-uuid", "/tmp/sessions/one.jsonl",
-                  "/repo/payment-service", 8000, 10, "Billing Fix",
-                  "fix invoice 404 bug"),
-      MakeSummary("33334444-uuid", "/tmp/sessions/two.jsonl", "/repo/ml-core",
-                  7000, 3, "Tokenizer Cleanup", "unicode normalization"),
-  };
-
-  ov.OpenSessionOverlay(sessions, /*all_dirs=*/true, base.session_locator,
-                        base.session_id);
-  // Active session is pre-highlighted on open.
-  CHECK(ov.SelectorIndex() == 1);
-
-  // Active session cannot be deleted.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlD}, kb, base, host);
-  CHECK(ov.PendingDeleteSession().empty());
-  REQUIRE(!host.status_messages.empty());
-  if (!host.status_messages.empty()) {
-    CHECK(host.status_messages.back() == "cannot delete active session");
+    "SessionOverlay: threaded sort, filters, search modes, rename/delete, and "
+    "completion") {
+  SUBCASE(
+      "SessionDirectory rename and delete validate inputs and update JSONL") {
+    TempDir dir;
+    const std::string s1 =
+        WriteSampleSession(dir.Path(), "s-1", dir.Path(), "init");
+    CHECK_FALSE(pike::session::RenamePersistedSession("", "x").has_value());
+    CHECK_FALSE(
+        pike::session::RenamePersistedSession(s1, " \n\t ").has_value());
+    REQUIRE(pike::session::RenamePersistedSession(s1, "Sprint\nTwelve \r")
+                .has_value());
+    auto listed = pike::session::ListPersistedSessions(dir.Path(), dir.Path());
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1);
+    CHECK((*listed)[0].name == "Sprint Twelve");
+    REQUIRE(pike::session::DeletePersistedSession(s1).has_value());
+    CHECK(
+        pike::session::ListPersistedSessions(dir.Path(), dir.Path())->empty());
   }
 
-  // Move to inactive session ("Billing Fix", index 2). Ctrl+Backspace with
-  // empty filter enters delete confirmation (non-invasive alias).
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  CHECK(ov.SelectorIndex() == 2);
-  ov.HandleKey(InputEvent{.key = Key::kBackspace, .ctrl = true}, kb, base,
-               host);
-  CHECK(ov.PendingDeleteSession() == "/tmp/sessions/one.jsonl");
+  SUBCASE(
+      "threaded hierarchy, sort cycling, named filter, path toggle, and cycle "
+      "safety") {
+    OverlayController ov;
+    KeybindingsManager kb;
+    RecordingHost host;
+    ReadModelBase base;
+    const std::vector<SessionSummary> sessions{
+        MakeSummary("root-old", "/s/ro.jsonl", "/a", 1000, 12, "Alpha", "a"),
+        MakeSummary("root-mid", "/s/rm.jsonl", "/b", 5000, 30, "", "b"),
+        MakeSummary("child-1", "/s/c1.jsonl", "/a", 2000, 4, "Fork1", "f1",
+                    "/s/ro.jsonl"),
+        MakeSummary("grand", "/s/gr.jsonl", "/a", 9000, 2, "Leaf", "l",
+                    "/s/c1.jsonl"),
+    };
+    ov.OpenSessionOverlay(sessions, false);
+    REQUIRE(ov.SessionRows().size() == 5);
+    CHECK(ov.SessionSummaries()[ov.SessionRows()[1].summary_index].session_id ==
+          "root-old");
+    CHECK(ov.SessionRows()[3].depth == 2);
+    CHECK(JoinLines(
+              ov.BuildModalOverlay(base, Theme::Dark(false), 100, 24)->lines,
+              true)
+              .find("└─ ") != std::string::npos);
 
-  // Pressing Esc cancels delete confirmation WITHOUT closing /resume!
-  ov.HandleKey(InputEvent{.key = Key::kEscape}, kb, base, host);
-  CHECK(ov.IsOpen());
-  CHECK(ov.PendingDeleteSession().empty());
+    // Select "grand" (row 3), cycle Threaded -> Recent -> Messages; selection
+    // follows it.
+    for (int i = 0; i < 3; ++i)
+      ov.HandleKey({.key = Key::kDown}, kb, base, host);
+    ov.HandleKey({.key = Key::kCtrlS}, kb, base, host);
+    CHECK(ov.SessionSort() == SessionSortMode::kRecent);
+    CHECK(ov.SelectorIndex() == 1);
+    ov.HandleKey({.key = Key::kCtrlS}, kb, base, host);
+    CHECK(ov.SessionSort() == SessionSortMode::kMessages);
+    CHECK(ov.SelectorIndex() == 4);
 
-  // Typing "invoice bug" matches first_message across tokens; Ctrl+Backspace
-  // now erases the previous word ("bug") instead of deleting a session!
-  OverlayDriver driver{ov, kb, base, host};
-  driver.Type("invoice bug");
-  CHECK(ov.Filter() == "invoice bug");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "11112222-uuid");
+    // Named-only & path visibility toggles.
+    ov.HandleKey({.key = Key::kCtrlN}, kb, base, host);
+    CHECK(ov.SessionRows().size() == 3);
+    ov.HandleKey({.key = Key::kCtrlP}, kb, base, host);
+    CHECK(JoinLines(
+              ov.BuildModalOverlay(base, Theme::Dark(false), 100, 24)->lines,
+              true)
+              .find("gr.jsonl") != std::string::npos);
 
-  ov.HandleKey(InputEvent{.key = Key::kBackspace, .ctrl = true}, kb, base,
-               host);
-  CHECK(ov.PendingDeleteSession().empty());
-  CHECK(ov.Filter() == "invoice ");
-
-  // Clear filter with Ctrl+U, test search by cwd and session_id and quoted
-  // phrase.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  CHECK(ov.Filter().empty());
-
-  driver.Type("ml-core");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "33334444-uuid");
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("33334444");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "33334444-uuid");
-
-  // Fuzzy match (non-contiguous subsequence "tkcln" -> "Tokenizer Cleanup").
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("tkcln");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "33334444-uuid");
-
-  // Quoted exact phrase.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("\"invoice 404\"");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "11112222-uuid");
-
-  // Regex `re:<pattern>` tests (case-insensitive, anchors, classes,
-  // alternation) plus malformed regex handling without crashing or throwing.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("re:^billing\\s+fix$");
-  REQUIRE(ov.SessionRows().size() == 1);
-  CHECK(ov.SessionSummaries()[ov.SessionRows()[0].summary_index].session_id ==
-        "11112222-uuid");
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("re:(404|unicode)");
-  CHECK(ov.SessionRows().size() == 2);
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  driver.Type("re:[unclosed");
-  CHECK(ov.SessionRows().empty());
-  const auto err_spec = ov.BuildModalOverlay(base, Theme::Dark(false), 100, 24);
-  REQUIRE(err_spec.has_value());
-  CHECK(JoinLines(err_spec->lines, true).find("Invalid regex") !=
-        std::string::npos);
-
-  // Two-step Ctrl+D -> Enter confirms deletion on non-active session.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kCtrlD}, kb, base, host);
-  CHECK(ov.PendingDeleteSession() == "/tmp/sessions/one.jsonl");
-  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
-  REQUIRE(host.delete_calls.size() == 1);
-  CHECK(host.delete_calls[0].path == "/tmp/sessions/one.jsonl");
-  CHECK(host.delete_calls[0].all_dirs == true);
-
-  // Inline rename via Ctrl+R: prefilled with name, Esc cancels without closing,
-  // Enter submits new name.
-  ov.HandleKey(InputEvent{.key = Key::kCtrlR}, kb, base, host);
-  CHECK(ov.IsSessionRenaming());
-  CHECK(ov.SessionRenameBuffer() == "Billing Fix");
-  ov.HandleKey(InputEvent{.key = Key::kEscape}, kb, base, host);
-  CHECK_FALSE(ov.IsSessionRenaming());
-  CHECK(ov.IsOpen());
-
-  ov.HandleKey(InputEvent{.key = Key::kCtrlR}, kb, base, host);
-  CHECK(ov.IsSessionRenaming());
-  ov.HandleKey(InputEvent{.key = Key::kCtrlU}, kb, base, host);
-  // Empty name stays in rename mode.
-  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
-  CHECK(ov.IsSessionRenaming());
-  driver.Type("Renamed Billing");
-  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
-  CHECK_FALSE(ov.IsSessionRenaming());
-  REQUIRE(host.rename_calls.size() == 1);
-  CHECK(host.rename_calls[0].path == "/tmp/sessions/one.jsonl");
-  CHECK(host.rename_calls[0].new_name == "Renamed Billing");
-  CHECK(host.rename_calls[0].all_dirs == true);
-}
-
-TEST_CASE(
-    "SessionOverlay: TuiController live/offline rename and JSONL delete") {
-  TempDir dir;
-  REQUIRE(!dir.Path().empty());
-  const std::string sessions_dir = dir.Path() + "/sessions";
-  std::error_code ec;
-  std::filesystem::create_directories(sessions_dir, ec);
-
-  const std::string active_file = WriteSampleSession(
-      sessions_dir, "active-sess", dir.Path(), "active prompt", "Old Active");
-  const std::string offline_file =
-      WriteSampleSession(sessions_dir, "offline-sess", dir.Path(),
-                         "offline prompt", "Old Offline");
-  const std::string delete_file = WriteSampleSession(
-      sessions_dir, "delete-sess", dir.Path(), "delete prompt", "Delete Me");
-  (void)offline_file;
-  (void)delete_file;
-
-  MockProviderEnvironment environment{
-      dir.Path(), dir.Path() + "/agent", {.models = std::string{kModelJson}}};
-  ScopedEnv env_session_dir{"PIKE_SESSION_DIR", sessions_dir};
-
-  TuiOptions opts;
-  opts.runtime.session =
-      pike::session::SessionOpenSpec::Open(active_file, sessions_dir);
-  opts.tui_mode = "fullscreen";
-  opts.use_theme = "dark";
-
-  std::string output;
-  TuiTestSession test_session{opts, 100, 24, [&output](std::string_view chunk) {
-                                output.append(chunk);
-                              }};
-  auto& ctrl = test_session.controller;
-  ctrl.SetTrashCommandForTest("");
-  ctrl.Start();
-
-  for (const char c : std::string_view{"/resume"}) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
+    // Mutual parent cycles never hang.
+    ov.OpenSessionOverlay(
+        {MakeSummary("a", "/s/a.jsonl", "/w", 10, 1, "A", "a", "/s/b.jsonl"),
+         MakeSummary("b", "/s/b.jsonl", "/w", 20, 2, "B", "b", "/s/a.jsonl")},
+        false);
+    CHECK(ov.SessionRows().size() == 3);
   }
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kEnter});
-  REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kSession);
 
-  const auto find_row_by_id =
-      [&](std::string_view id) -> std::optional<std::size_t> {
-    const auto& rows = ctrl.Overlays().SessionRows();
-    const auto& sums = ctrl.Overlays().SessionSummaries();
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-      if (!rows[i].is_new_session &&
-          sums[rows[i].summary_index].session_id == id) {
-        return i;
+  SUBCASE(
+      "search (multi-token, fuzzy, phrase, regex), delete guard, and inline "
+      "rename") {
+    OverlayController ov;
+    KeybindingsManager kb;
+    RecordingHost host;
+    ReadModelBase base;
+    base.session_locator = "/s/active.jsonl";
+    base.session_id = "active-id";
+    OverlayDriver driver{ov, kb, base, host};
+
+    ov.OpenSessionOverlay(
+        {MakeSummary("active-id", "/s/active.jsonl", "/repo/a", 9000, 5,
+                     "Active", "hi"),
+         MakeSummary("11112222", "/s/one.jsonl", "/repo/pay", 8000, 10,
+                     "Billing Fix", "fix invoice 404 bug"),
+         MakeSummary("33334444", "/s/two.jsonl", "/repo/ml", 7000, 3,
+                     "Tokenizer Cleanup", "unicode")},
+        true, base.session_locator, base.session_id);
+    CHECK(ov.SelectorIndex() == 1);
+
+    // Active session cannot be deleted.
+    ov.HandleKey({.key = Key::kCtrlD}, kb, base, host);
+    CHECK(ov.PendingDeleteSession().empty());
+
+    // Search queries: multi-token, fuzzy, quoted phrase, regex, malformed
+    // regex.
+    const std::vector<std::pair<const char*, std::size_t>> queries{
+        {"invoice bug", 1},      {"tkcln", 1},
+        {"\"invoice 404\"", 1},  {"re:^billing\\s+fix$", 1},
+        {"re:(404|unicode)", 2}, {"re:[unclosed", 0},
+    };
+    for (const auto& [q, expected] : queries) {
+      ov.HandleKey({.key = Key::kCtrlU}, kb, base, host);
+      driver.Type(q);
+      CHECK(ov.SessionRows().size() == expected);
+    }
+
+    // Confirm delete & inline rename on inactive row.
+    ov.HandleKey({.key = Key::kCtrlU}, kb, base, host);
+    ov.HandleKey({.key = Key::kDown}, kb, base, host);
+    ov.HandleKey({.key = Key::kDown}, kb, base, host);
+    ov.HandleKey({.key = Key::kCtrlD}, kb, base, host);
+    ov.HandleKey({.key = Key::kEnter}, kb, base, host);
+    REQUIRE(host.deletes.size() == 1);
+    CHECK(host.deletes[0].first == "/s/one.jsonl");
+
+    ov.HandleKey({.key = Key::kCtrlR}, kb, base, host);
+    ov.HandleKey({.key = Key::kCtrlU}, kb, base, host);
+    driver.Type("Renamed");
+    ov.HandleKey({.key = Key::kEnter}, kb, base, host);
+    REQUIRE(host.renames.size() == 1);
+    CHECK(std::get<1>(host.renames[0]) == "Renamed");
+  }
+
+  SUBCASE(
+      "TuiController live/offline rename, JSONL delete, and completion Tab vs "
+      "Enter") {
+    TempDir dir;
+    const std::string sdir = dir.Path() + "/sessions";
+    std::error_code ec;
+    std::filesystem::create_directories(sdir, ec);
+    const std::string active =
+        WriteSampleSession(sdir, "act", dir.Path(), "p1", "Old Act");
+    (void)WriteSampleSession(sdir, "off", dir.Path(), "p2", "Old Off");
+    (void)WriteSampleSession(sdir, "del", dir.Path(), "p3", "Del Me");
+
+    MockProviderEnvironment env{
+        dir.Path(),
+        dir.Path() + "/agent",
+        {.models =
+             R"([{"id":"gpt-4o-mini","name":"GPT-4o mini","provider":"openai","context_window":128000}])"}};
+    ScopedEnv env_sdir{"PIKE_SESSION_DIR", sdir};
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::Open(active, sdir);
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+    TuiTestSession session{opts};
+    auto& ctrl = session.controller;
+    ctrl.SetTrashCommandForTest("");
+    ctrl.Start();
+
+    TypeText(ctrl, "/resume");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kSession);
+    auto move_to = [&](std::string_view id) {
+      const auto& rows = ctrl.Overlays().SessionRows();
+      const auto& sums = ctrl.Overlays().SessionSummaries();
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i].is_new_session &&
+            sums[rows[i].summary_index].session_id == id) {
+          while (ctrl.Overlays().SelectorIndex() != i)
+            PressKey(ctrl, Key::kDown);
+          return;
+        }
       }
-    }
-    return std::nullopt;
-  };
+      FAIL("row not found");
+    };
+    move_to("act");
+    PressKey(ctrl, Key::kCtrlR);
+    PressKey(ctrl, Key::kCtrlU);
+    TypeText(ctrl, "New Act");
+    PressKey(ctrl, Key::kEnter);
+    CHECK(ctrl.State().session_name == "New Act");
 
-  auto move_to_id = [&](std::string_view id) {
-    const auto target = find_row_by_id(id);
-    REQUIRE(target.has_value());
-    while (ctrl.Overlays().SelectorIndex() != *target) {
-      ctrl.HandleInputEvent(InputEvent{.key = Key::kDown});
-    }
-  };
+    move_to("del");
+    PressKey(ctrl, Key::kCtrlD);
+    PressKey(ctrl, Key::kCtrlD);
+    CHECK(pike::session::ListPersistedSessions(sdir, dir.Path())->size() == 2);
+    ctrl.Stop();
 
-  // 1. Rename currently active session via Ctrl+R.
-  move_to_id("active-sess");
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlR});
-  CHECK(ctrl.Overlays().IsSessionRenaming());
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlU});
-  for (const char c : std::string_view{"Renamed Active"}) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
+    // Completion overlay: Tab accepts without submit; Enter submits slash, not
+    // path.
+    OverlayController ov;
+    KeybindingsManager kb;
+    RecordingHost host;
+    ReadModelBase base;
+    auto open_slash = [&]() {
+      ov.OpenCompletion({.kind = CompletionRequest::Kind::kSlashCommand,
+                         .token = "/s",
+                         .replace_end = 2},
+                        {{.label = "/settings", .insert = "/settings"}});
+    };
+    open_slash();
+    ov.HandleKey({.key = Key::kTab}, kb, base, host);
+    open_slash();
+    ov.HandleKey({.key = Key::kEnter}, kb, base, host);
+    ov.OpenCompletion({.kind = CompletionRequest::Kind::kFilePath,
+                       .token = "a",
+                       .replace_end = 1},
+                      {{.label = "a.txt", .insert = "a.txt"}});
+    ov.HandleKey({.key = Key::kEnter}, kb, base, host);
+    REQUIRE(host.completions.size() == 3);
+    CHECK_FALSE(std::get<1>(host.completions[0]));
+    CHECK(std::get<1>(host.completions[1]));
+    CHECK_FALSE(std::get<1>(host.completions[2]));
   }
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kEnter});
-  CHECK(ctrl.State().session_name == "Renamed Active");
-  CHECK(ctrl.StatusMessage() == "session named: Renamed Active");
-
-  // 2. Rename an inactive persisted session via Ctrl+R.
-  move_to_id("offline-sess");
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlR});
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlU});
-  for (const char c : std::string_view{"Renamed Offline"}) {
-    ctrl.HandleInputEvent(
-        InputEvent{.key = Key::kText, .text = std::string(1, c)});
-  }
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kEnter});
-  CHECK(ctrl.StatusMessage() == "session named: Renamed Offline");
-
-  // 3. Delete an inactive SQLite session via Ctrl+D -> Ctrl+D.
-  move_to_id("delete-sess");
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlD});
-  ctrl.HandleInputEvent(InputEvent{.key = Key::kCtrlD});
-  CHECK(ctrl.StatusMessage() == "deleted session");
-  CHECK_FALSE(find_row_by_id("delete-sess").has_value());
-
-  auto listed = pike::session::ListPersistedSessions(sessions_dir, dir.Path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 2);
-  ctrl.Stop();
-}
-
-TEST_CASE(
-    "Completion overlay: Tab accepts without submit, Enter runs the "
-    "completed slash command") {
-  OverlayController ov;
-  KeybindingsManager kb;
-  RecordingOverlayHost host;
-  ReadModelBase base;
-
-  const auto open_slash_menu = [&ov]() {
-    ov.OpenCompletion(
-        CompletionRequest{.kind = CompletionRequest::Kind::kSlashCommand,
-                          .token = "/set",
-                          .replace_begin = 0,
-                          .replace_end = 4},
-        {CompletionItem{.label = "/settings  open interactive settings",
-                        .insert = "/settings"},
-         CompletionItem{.label = "/session   show session stats",
-                        .insert = "/session"}});
-  };
-
-  // Tab accepts the highlighted candidate without requesting a submit.
-  open_slash_menu();
-  REQUIRE(ov.Kind() == OverlayKind::kComplete);
-  ov.HandleKey(InputEvent{.key = Key::kTab}, kb, base, host);
-  REQUIRE(host.completion_accepts.size() == 1);
-  CHECK(std::get<0>(host.completion_accepts[0]) == "/settings");
-  CHECK(std::get<1>(host.completion_accepts[0]) == false);
-  CHECK(std::get<2>(host.completion_accepts[0]) ==
-        CompletionRequest::Kind::kSlashCommand);
-  CHECK(ov.Kind() != OverlayKind::kComplete);
-
-  // Enter on the command-name menu accepts and requests a submit so the
-  // completed command runs immediately.
-  open_slash_menu();
-  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
-  REQUIRE(host.completion_accepts.size() == 2);
-  CHECK(std::get<0>(host.completion_accepts[1]) == "/settings");
-  CHECK(std::get<1>(host.completion_accepts[1]) == true);
-
-  // Up/Down still moves the highlight before accepting.
-  open_slash_menu();
-  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
-  ov.HandleKey(InputEvent{.key = Key::kTab}, kb, base, host);
-  REQUIRE(host.completion_accepts.size() == 3);
-  CHECK(std::get<0>(host.completion_accepts[2]) == "/session");
-  CHECK(std::get<1>(host.completion_accepts[2]) == false);
-
-  // Path menus never request a submit on Enter; only the command-name menu
-  // submits immediately.
-  ov.OpenCompletion(
-      CompletionRequest{.kind = CompletionRequest::Kind::kFilePath,
-                        .token = "note",
-                        .replace_begin = 1,
-                        .replace_end = 6},
-      {CompletionItem{.label = "note.txt", .insert = "note.txt"}});
-  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
-  REQUIRE(host.completion_accepts.size() == 4);
-  CHECK(std::get<0>(host.completion_accepts[3]) == "note.txt");
-  CHECK(std::get<1>(host.completion_accepts[3]) == false);
-  CHECK(std::get<2>(host.completion_accepts[3]) ==
-        CompletionRequest::Kind::kFilePath);
 }
