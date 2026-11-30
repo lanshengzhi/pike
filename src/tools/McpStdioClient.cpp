@@ -80,7 +80,6 @@ struct McpStdioClient::Impl {
       stop_timer = 0;
     }
     peer.MarkEnded();
-    recorder.Stop();
     FailAllPending(
         peer.Error(McpErrorKind::kTransportClosed, "MCP stdio client stopped"));
     if (server_op != 0 && !server_exited) {
@@ -213,7 +212,6 @@ struct McpStdioClient::Impl {
                             "MCP stdio outbound buffer exceeded limit"));
       return false;
     }
-    recorder.RecordFrame(frame);
     outbound.append(frame);
     outbound.push_back('\n');
     FlushOutbound();
@@ -476,11 +474,6 @@ struct McpStdioClient::Impl {
     pending_requests.clear();
     abandoned_ids.clear();
 
-    recorder.Stop();
-    if (!config.record_path.empty()) {
-      (void)recorder.Start(config.record_path);
-    }
-
     ProcDriver::SpawnConfig spawn;
     spawn.retain_output = false;
     spawn.stdin_pipe = true;
@@ -615,7 +608,6 @@ struct McpStdioClient::Impl {
 
   void Stop(std::chrono::milliseconds grace) {
     peer.MarkEnded();
-    recorder.Stop();
     FailAllPending(
         peer.Error(McpErrorKind::kTransportClosed, "MCP stdio client stopped"));
     if (server_op == 0 || server_exited) {
@@ -655,7 +647,6 @@ struct McpStdioClient::Impl {
   std::vector<std::string> stderr_lines{};
   std::string stderr_buffer{};
   McpFrameDecoder decoder{};
-  McpStdioRecorder recorder{};
   std::string outbound{};
   pike::OpId server_op{0};
   pike::OpId stop_timer{0};

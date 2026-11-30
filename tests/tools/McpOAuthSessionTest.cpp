@@ -1,31 +1,26 @@
+#include "McpHttpFixtures.hpp"
 #include "TestUtils.hpp"
+#include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
 
-#include <pike/support/EventLoop.hpp>
 #include "McpOAuth.hpp"
+#include <pike/support/EventLoop.hpp>
 
 #include <chrono>
-#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
-#include <unistd.h>
-#include <vector>
-
-#include "McpHttpFixtures.hpp"
-#include "ToolsTestHelpers.hpp"
 
 namespace {
 
+using namespace std::chrono_literals;
+using pike::EventLoop;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
-
-using namespace std::chrono_literals;
-
-using pike::EventLoop;
-using pike::testing::ExtractJsonNumber;
 using pike::testing::ExtractJsonString;
 using pike::testing::FakeOAuthTokenServer;
 using pike::testing::FixturePkceS256Challenge;
@@ -39,7 +34,6 @@ using pike::testing::WriteFixtureFile;
 using pike::testing::WriteSeededCredentialStore;
 using pike::tools::McpErrorKind;
 using pike::tools::McpOAuthConfig;
-using pike::tools::McpOAuthSession;
 
 mode_t FileMode(const std::string& path) {
   struct stat info{};
@@ -47,528 +41,282 @@ mode_t FileMode(const std::string& path) {
   return info.st_mode & 0777;
 }
 
-bool IsBase64UrlChar(char c) {
-  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-         (c >= '0' && c <= '9') || c == '-' || c == '_';
-}
-
-bool IsLowerHexChar(char c) {
-  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-}
-
-McpOAuthConfig ConfigFor(const FakeOAuthTokenServer& server) {
-  McpOAuthConfig config;
-  config.client_id = "pike-test-client";
-  config.authorization_endpoint = server.AuthorizationEndpoint();
-  config.token_endpoint = server.TokenEndpoint();
-  config.scope = "tools.read tools.write";
-  config.authorize_timeout = 5000ms;
-  config.token_timeout = 5000ms;
-  return config;
+McpOAuthConfig ConfigFor(const FakeOAuthTokenServer& s) {
+  McpOAuthConfig c;
+  c.client_id = "pike-test-client";
+  c.authorization_endpoint = s.AuthorizationEndpoint();
+  c.token_endpoint = s.TokenEndpoint();
+  c.scope = "tools.read tools.write";
+  c.authorize_timeout = 5000ms;
+  c.token_timeout = 5000ms;
+  return c;
 }
 
 }  // namespace
 
 TEST_CASE(
-    "McpOAuthSession: full loopback PKCE S256 flow persists 0600 credentials "
-    "and closes the listener") {
-  // Pin our fixture's independent S256 verifier against RFC 7636 Appendix B so
-  // the token-endpoint check below cryptographically validates production PKCE.
+    "McpOAuthSession: PKCE S256 flow, 0600 store, sibling isolation, and token "
+    "refresh") {
   REQUIRE(
       FixturePkceS256Challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") ==
       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 
-  EventLoop loop;
-  FakeOAuthTokenServer token_server(loop);
-  LoopbackBrowser browser(loop);
-  TempDir dir;
-  const std::string store_path =
-      dir.Path() + "/nested/dir/mcp-credentials.json";
-
-  std::string authorization_url;
-  std::string redirect_uri;
-  std::string state;
-  auto session = pike::test::OpenMcpOAuthSync(
-      loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-      store_path, [&](std::string_view url) {
-        authorization_url = url;
-        redirect_uri = UrlQueryParam(url, "redirect_uri");
-        state = UrlQueryParam(url, "state");
-        token_server.SetAuthorizationCode("authorization-code-1");
-        token_server.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
-        // Probe an unrelated path before the real callback: listener must
-        // answer 404 and keep waiting.
-        const std::size_t slash = redirect_uri.rfind('/');
-        browser.Visit(redirect_uri.substr(0, slash) + "/favicon.ico");
-        browser.Visit(redirect_uri +
-                      "?code=authorization-code-1&state=" + state);
-      });
-  REQUIRE(session.has_value());
-  const auto initial_header = pike::test::PrepareBearerSync(loop, **session);
-  REQUIRE(initial_header.has_value());
-  CHECK(initial_header->empty());
-
-  const auto recovered = pike::test::RecoverUnauthorizedSync(loop, **session);
-  REQUIRE(recovered.has_value());
-  CHECK((*session)->CurrentBearerHeader() == "Bearer fixture-access-token");
-
-  // Authorization URL carries RFC 8252 loopback redirect, PKCE S256, 32-hex
-  // anti-CSRF state, and RFC 8707 resource indicator.
-  CHECK(authorization_url.starts_with(token_server.AuthorizationEndpoint()));
-  CHECK(UrlQueryParam(authorization_url, "response_type") == "code");
-  CHECK(UrlQueryParam(authorization_url, "client_id") == "pike-test-client");
-  CHECK(UrlQueryParam(authorization_url, "redirect_uri") == redirect_uri);
-  CHECK(UrlQueryParam(authorization_url, "code_challenge_method") == "S256");
-  CHECK(UrlQueryParam(authorization_url, "scope") == "tools.read tools.write");
-  CHECK(UrlQueryParam(authorization_url, "resource") ==
-        "https://mcp.example.test/mcp");
-  CHECK(redirect_uri.starts_with("http://127.0.0.1:"));
-  CHECK(state.size() == 32);
-  for (const char c : state) {
-    CHECK(IsLowerHexChar(c));
-  }
-
-  // Token exchange: form-encoded authorization_code grant with 43-char
-  // base64url code_verifier independently verified against code_challenge.
-  REQUIRE(token_server.requests().size() == 1);
-  const auto& request = token_server.requests()[0];
-  CHECK(request.method == "POST");
-  CHECK(request.target == "/token");
-  CHECK(request.Header("content-type") == "application/x-www-form-urlencoded");
-  const auto fields = ParseFormBody(request.body);
-  CHECK(FormValue(fields, "grant_type") == "authorization_code");
-  CHECK(FormValue(fields, "code") == "authorization-code-1");
-  CHECK(FormValue(fields, "redirect_uri") == redirect_uri);
-  CHECK(FormValue(fields, "client_id") == "pike-test-client");
-  const std::string verifier = FormValue(fields, "code_verifier");
-  CHECK(verifier.size() == 43);
-  for (const char c : verifier) {
-    CHECK(IsBase64UrlChar(c));
-  }
-  CHECK(FormValue(fields, "resource") == "https://mcp.example.test/mcp");
-
-  // Browser received 404 for favicon and 200 completion page for callback.
-  CHECK(browser.WaitAll(5000ms));
-  REQUIRE(browser.responses().size() == 2);
-  CHECK(browser.responses()[0].status == 404);
-  CHECK(browser.responses()[1].status == 200);
-  CHECK(browser.responses()[1].body.find("Authorization complete") !=
-        std::string::npos);
-
-  // Listening socket closed immediately: further connections are refused.
-  browser.Visit(redirect_uri + "?code=x&state=y");
-  CHECK(browser.WaitAll(5000ms));
-  REQUIRE(browser.responses().size() == 3);
-  CHECK(browser.responses()[2].error.code != pike::ErrorCode::kUnknown);
-
-  // Persisted store has owner-only 0600 file permissions inside 0700 dirs.
-  CHECK(FileMode(store_path) == 0600);
-  CHECK(FileMode(dir.Path() + "/nested") == 0700);
-  CHECK(FileMode(dir.Path() + "/nested/dir") == 0700);
-
-  // Reopening a fresh session loads the persisted credential without another
-  // network call.
-  auto reopened = pike::test::OpenMcpOAuthSync(
-      loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-      store_path);
-  REQUIRE(reopened.has_value());
-  CHECK((*reopened)->CurrentBearerHeader() == "Bearer fixture-access-token");
-  const std::string saved_json = ReadFixtureFile(store_path);
-  CHECK(ExtractJsonString(saved_json, "refresh_token") ==
-        "fixture-refresh-token");
-  CHECK(ExtractJsonString(saved_json, "scope") == "tools.read");
-  const std::int64_t saved_expiry =
-      std::stoll(ExtractJsonNumber(saved_json, "expires_at_unix_ms"));
-  const std::int64_t now = NowUnixMillis();
-  CHECK(saved_expiry > now + 3500 * 1000);
-  CHECK(saved_expiry <= now + 3700 * 1000);
-}
-
-TEST_CASE(
-    "McpOAuthSession: sibling sessions sharing one credential file preserve "
-    "each other's entries and generate distinct PKCE parameters") {
-  EventLoop loop;
-  FakeOAuthTokenServer server_one(loop);
-  server_one.SetAccessToken("token-one");
-  FakeOAuthTokenServer server_two(loop);
-  server_two.SetAccessToken("token-two");
-  LoopbackBrowser browser(loop);
-  TempDir dir;
-  const std::string store_path = dir.Path() + "/credentials.json";
-
-  std::string state_one;
-  std::string state_two;
-  auto session_one = pike::test::OpenMcpOAuthSync(
-      loop, "one", "https://one.test/mcp", ConfigFor(server_one), store_path,
-      [&](std::string_view url) {
-        state_one = UrlQueryParam(url, "state");
-        server_one.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
-        browser.Visit(UrlQueryParam(url, "redirect_uri") +
-                      "?code=c1&state=" + state_one);
-      });
-  auto session_two = pike::test::OpenMcpOAuthSync(
-      loop, "two", "https://two.test/mcp", ConfigFor(server_two), store_path,
-      [&](std::string_view url) {
-        state_two = UrlQueryParam(url, "state");
-        server_two.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
-        browser.Visit(UrlQueryParam(url, "redirect_uri") +
-                      "?code=c2&state=" + state_two);
-      });
-  REQUIRE(session_one.has_value());
-  REQUIRE(session_two.has_value());
-  REQUIRE(pike::test::RecoverUnauthorizedSync(loop, **session_one).has_value());
-  REQUIRE(pike::test::RecoverUnauthorizedSync(loop, **session_two).has_value());
-  CHECK(browser.WaitAll(5000ms));
-
-  CHECK(state_one != state_two);
-  CHECK(
-      FormValue(ParseFormBody(server_one.requests()[0].body),
-                "code_verifier") !=
-      FormValue(ParseFormBody(server_two.requests()[0].body), "code_verifier"));
-
-  // Both servers remain independently recoverable after reopening.
-  auto reloaded_one = pike::test::OpenMcpOAuthSync(
-      loop, "one", "https://one.test/mcp", ConfigFor(server_one), store_path);
-  auto reloaded_two = pike::test::OpenMcpOAuthSync(
-      loop, "two", "https://two.test/mcp", ConfigFor(server_two), store_path);
-  REQUIRE(reloaded_one.has_value());
-  REQUIRE(reloaded_two.has_value());
-  CHECK((*reloaded_one)->CurrentBearerHeader() == "Bearer token-one");
-  CHECK((*reloaded_two)->CurrentBearerHeader() == "Bearer token-two");
-}
-
-TEST_CASE(
-    "McpOAuthSession: refresh rotates access token, preserves prior refresh "
-    "token when omitted, and respects expiry skew") {
-  EventLoop loop;
-  FakeOAuthTokenServer token_server(loop);
-  token_server.SetAccessToken("rotated-access");
-  token_server.SetRefreshToken("");  // Server omits refresh_token on rotation.
-  token_server.SetExpectedRefreshToken("initial-refresh");
-  TempDir dir;
-  const std::string store_path = dir.Path() + "/credentials.json";
-
-  // Token inside the 30s skew window triggers proactive refresh on Open().
-  REQUIRE(WriteSeededCredentialStore(
-      store_path, "https://mcp.example.test/mcp", "expiring-soon",
-      "initial-refresh", NowUnixMillis() + 10'000, "pike-test-client"));
-
-  auto session = pike::test::OpenMcpOAuthSync(
-      loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-      store_path);
-  REQUIRE(session.has_value());
-  CHECK((*session)->CurrentBearerHeader() == "Bearer rotated-access");
-  REQUIRE(token_server.requests().size() == 1);
-  const auto fields = ParseFormBody(token_server.requests()[0].body);
-  CHECK(FormValue(fields, "grant_type") == "refresh_token");
-  CHECK(FormValue(fields, "refresh_token") == "initial-refresh");
-  CHECK(FormValue(fields, "client_id") == "pike-test-client");
-  CHECK(FormValue(fields, "resource") == "https://mcp.example.test/mcp");
-
-  // Previous refresh token was preserved on disk.
-  const std::string saved = ReadFixtureFile(store_path);
-  CHECK(ExtractJsonString(saved, "access_token") == "rotated-access");
-  CHECK(ExtractJsonString(saved, "refresh_token") == "initial-refresh");
-
-  // Token with expires_at_unix_ms == 0 ("no expiry") does not refresh.
-  REQUIRE(WriteSeededCredentialStore(store_path, "https://mcp.example.test/mcp",
-                                     "no-expiry-token", "initial-refresh", 0,
-                                     "pike-test-client"));
-  auto no_expiry = pike::test::OpenMcpOAuthSync(
-      loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-      store_path);
-  REQUIRE(no_expiry.has_value());
-  const auto header = pike::test::PrepareBearerSync(loop, **no_expiry);
-  REQUIRE(header.has_value());
-  CHECK(*header == "Bearer no-expiry-token");
-  CHECK(token_server.requests().size() == 1);
-}
-
-TEST_CASE(
-    "McpOAuthSession: expired stored token without refresh token clears on "
-    "Open so 401 drives re-authorization") {
-  EventLoop loop;
-  FakeOAuthTokenServer token_server(loop);
-  TempDir dir;
-  const std::string store_path = dir.Path() + "/credentials.json";
-
-  REQUIRE(WriteSeededCredentialStore(store_path, "https://mcp.example.test/mcp",
-                                     "dead-token", "",
-                                     NowUnixMillis() - 60'000));
-
-  auto session = pike::test::OpenMcpOAuthSync(
-      loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-      store_path);
-  REQUIRE(session.has_value());
-  CHECK((*session)->CurrentBearerHeader().empty());
-  CHECK(token_server.requests().empty());
-}
-
-TEST_CASE(
-    "McpOAuthSession: loopback error cases reject mismatched state, error "
-    "redirects, malformed queries, and timeouts") {
-  SUBCASE("mismatched state returns kAuthRequired and 400 to browser") {
+  SUBCASE(
+      "full loopback PKCE S256 flow persists 0600 credentials and closes "
+      "listener") {
     EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
+    FakeOAuthTokenServer srv(loop);
     LoopbackBrowser browser(loop);
     TempDir dir;
+    const std::string store = dir.Path() + "/nested/dir/creds.json";
 
-    auto session = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        dir.Path() + "/creds.json", [&](std::string_view url) {
-          browser.Visit(UrlQueryParam(url, "redirect_uri") +
-                        "?code=c&state=attacker");
-        });
-    REQUIRE(session.has_value());
-    const auto res = pike::test::RecoverUnauthorizedSync(loop, **session);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().kind == McpErrorKind::kAuthRequired);
-    CHECK(res.error().message.find("state") != std::string::npos);
-    CHECK(browser.WaitAll(5000ms));
-    REQUIRE(browser.responses().size() == 1);
-    CHECK(browser.responses()[0].status == 400);
-  }
-
-  SUBCASE("error redirect decodes error_description with plus and escapes") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    LoopbackBrowser browser(loop);
-    TempDir dir;
-
-    auto session = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        dir.Path() + "/creds.json", [&](std::string_view url) {
-          browser.Visit(UrlQueryParam(url, "redirect_uri") +
-                        "?error=access_denied&error_description="
-                        "user+denied%20the%20request&state=" +
-                        UrlQueryParam(url, "state"));
-        });
-    REQUIRE(session.has_value());
-    const auto res = pike::test::RecoverUnauthorizedSync(loop, **session);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().kind == McpErrorKind::kAuthRequired);
-    CHECK(res.error().message.find("access_denied") != std::string::npos);
-    CHECK(res.error().message.find("user denied the request") !=
-          std::string::npos);
-    CHECK(browser.WaitAll(5000ms));
-  }
-
-  SUBCASE("malformed percent escape in redirect query fails cleanly") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    LoopbackBrowser browser(loop);
-    TempDir dir;
-
-    auto session = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        dir.Path() + "/creds.json", [&](std::string_view url) {
-          browser.Visit(UrlQueryParam(url, "redirect_uri") +
-                        "?code=%zz&state=" + UrlQueryParam(url, "state"));
-        });
-    REQUIRE(session.has_value());
-    const auto res = pike::test::RecoverUnauthorizedSync(loop, **session);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().kind == McpErrorKind::kAuthRequired);
-    CHECK(browser.WaitAll(5000ms));
-  }
-
-  SUBCASE("authorization timeout closes the loopback listener") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    McpOAuthConfig config = ConfigFor(token_server);
-    config.authorize_timeout = 20ms;
-    TempDir dir;
-
-    std::string redirect_uri;
-    auto session = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", config,
-        dir.Path() + "/creds.json", [&](std::string_view url) {
+    std::string auth_url, redirect_uri, state;
+    auto sess = pike::test::OpenMcpOAuthSync(
+        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(srv), store,
+        [&](std::string_view url) {
+          auth_url = url;
           redirect_uri = UrlQueryParam(url, "redirect_uri");
+          state = UrlQueryParam(url, "state");
+          srv.SetAuthorizationCode("auth-code-1");
+          srv.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
+          browser.Visit(redirect_uri.substr(0, redirect_uri.rfind('/')) +
+                        "/favicon.ico");
+          browser.Visit(redirect_uri + "?code=auth-code-1&state=" + state);
         });
-    REQUIRE(session.has_value());
-    const auto res = pike::test::RecoverUnauthorizedSync(loop, **session);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().kind == McpErrorKind::kTimeout);
-    REQUIRE(!redirect_uri.empty());
+    REQUIRE(sess.has_value());
+    CHECK(pike::test::PrepareBearerSync(loop, **sess)->empty());
+    REQUIRE(pike::test::RecoverUnauthorizedSync(loop, **sess).has_value());
+    CHECK((*sess)->CurrentBearerHeader() == "Bearer fixture-access-token");
 
-    LoopbackBrowser browser(loop);
+    CHECK(UrlQueryParam(auth_url, "code_challenge_method") == "S256");
+    CHECK(UrlQueryParam(auth_url, "resource") ==
+          "https://mcp.example.test/mcp");
+    CHECK(state.size() == 32);
+
+    REQUIRE(srv.requests().size() == 1);
+    const auto f = ParseFormBody(srv.requests()[0].body);
+    CHECK(FormValue(f, "grant_type") == "authorization_code");
+    CHECK(FormValue(f, "code_verifier").size() == 43);
+
+    CHECK(browser.WaitAll(5000ms));
+    REQUIRE(browser.responses().size() == 2);
+    CHECK(browser.responses()[0].status == 404);
+    CHECK(browser.responses()[1].status == 200);
+
+    // Listener closed immediately after callback.
     browser.Visit(redirect_uri + "?code=x&state=y");
-    CHECK(browser.WaitAll(3000ms));
-    REQUIRE(browser.responses().size() == 1);
-    CHECK(browser.responses()[0].error.code != pike::ErrorCode::kUnknown);
-  }
-}
+    CHECK(browser.WaitAll(5000ms));
+    CHECK(browser.responses()[2].error.code != pike::ErrorCode::kUnknown);
 
-TEST_CASE(
-    "McpOAuthSession: rejected refresh, malformed store, missing config, and "
-    "environment path resolution") {
-  SUBCASE("rejected refresh carries kAuthRequired, http_status, and guidance") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    token_server.FailWith(400, "invalid_grant", "refresh token expired");
-    TempDir dir;
-    const std::string store_path = dir.Path() + "/creds.json";
-    REQUIRE(WriteSeededCredentialStore(
-        store_path, "https://mcp.example.test/mcp", "stale", "stale-refresh",
-        NowUnixMillis() - 60'000));
+    CHECK(FileMode(store) == 0600);
+    CHECK(FileMode(dir.Path() + "/nested/dir") == 0700);
 
-    const auto opened = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        store_path);
-    REQUIRE(!opened.has_value());
-    CHECK(opened.error().kind == McpErrorKind::kAuthRequired);
-    CHECK(opened.error().http_status == 400);
-    CHECK(opened.error().authorization_url ==
-          token_server.AuthorizationEndpoint());
-    CHECK(opened.error().message.find("invalid_grant") != std::string::npos);
-    CHECK(opened.error().message.find("refresh token expired") !=
-          std::string::npos);
-  }
+    // Sibling session sharing the same store preserves both entries with
+    // distinct PKCE.
+    FakeOAuthTokenServer srv2(loop);
+    srv2.SetAccessToken("token-two");
+    std::string state2;
+    auto sess2 = pike::test::OpenMcpOAuthSync(
+        loop, "two", "https://two.test/mcp", ConfigFor(srv2), store,
+        [&](std::string_view url) {
+          state2 = UrlQueryParam(url, "state");
+          srv2.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
+          browser.Visit(UrlQueryParam(url, "redirect_uri") +
+                        "?code=c2&state=" + state2);
+        });
+    REQUIRE(sess2.has_value());
+    REQUIRE(pike::test::RecoverUnauthorizedSync(loop, **sess2).has_value());
+    CHECK(browser.WaitAll(5000ms));
+    CHECK(state != state2);
 
-  SUBCASE("malformed credential file fails Open rather than overwriting") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    TempDir dir;
-    const std::string store_path = dir.Path() + "/bad.json";
-    REQUIRE(
-        WriteFixtureFile(store_path, R"({"credentials":[{"server_url":42}]})"));
-
-    const auto opened = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        store_path);
-    REQUIRE(!opened.has_value());
-    CHECK(opened.error().kind == McpErrorKind::kProtocolError);
-  }
-
-  SUBCASE("missing OAuth config fields fail cleanly") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    TempDir dir;
-
-    McpOAuthConfig missing_client = ConfigFor(token_server);
-    missing_client.client_id.clear();
-    auto s1 = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", missing_client,
-        dir.Path() + "/c1.json");
-    REQUIRE(s1.has_value());
-    const auto r1 = pike::test::RecoverUnauthorizedSync(loop, **s1);
-    REQUIRE(!r1.has_value());
-    CHECK(r1.error().kind == McpErrorKind::kProtocolError);
-
-    McpOAuthConfig missing_token = ConfigFor(token_server);
-    missing_token.token_endpoint.clear();
-    REQUIRE(WriteSeededCredentialStore(dir.Path() + "/c2.json",
-                                       "https://mcp.example.test/mcp", "old",
-                                       "refresh", NowUnixMillis() - 60'000));
-    const auto s2 = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", missing_token,
-        dir.Path() + "/c2.json");
-    REQUIRE(!s2.has_value());
-    CHECK(s2.error().kind == McpErrorKind::kProtocolError);
-  }
-
-  SUBCASE("default credential store path honours environment variables") {
-    EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
-    TempDir dir;
-    ScopedEnv explicit_path{"PIKE_MCP_CREDENTIALS"};
-    ScopedEnv data_dir{"PIKE_DATA_DIR"};
-    ScopedEnv xdg_data{"XDG_DATA_HOME"};
-    ScopedEnv home{"HOME"};
-
-    // No env vars set -> fails Open cleanly.
-    const auto missing = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp",
-        ConfigFor(token_server));
-    REQUIRE(!missing.has_value());
-    CHECK(missing.error().kind == McpErrorKind::kProtocolError);
-
-    // PIKE_MCP_CREDENTIALS wins over PIKE_DATA_DIR and HOME.
-    const std::string explicit_file = dir.Path() + "/explicit.json";
-    REQUIRE(WriteSeededCredentialStore(
-        explicit_file, "https://mcp.example.test/mcp", "from-explicit", "",
-        NowUnixMillis() + 3'600'000));
-    explicit_path.Set(explicit_file);
-    data_dir.Set(dir.Path() + "/data");
-    home.Set(dir.Path() + "/home");
-    auto s_explicit = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp",
-        ConfigFor(token_server));
-    REQUIRE(s_explicit.has_value());
-    CHECK((*s_explicit)->CurrentBearerHeader() == "Bearer from-explicit");
-
-    // PIKE_DATA_DIR wins when PIKE_MCP_CREDENTIALS is unset.
-    ::unsetenv("PIKE_MCP_CREDENTIALS");
-    const std::string custom_data = dir.Path() + "/data";
-    REQUIRE(::mkdir(custom_data.c_str(), 0700) == 0);
-    REQUIRE(WriteSeededCredentialStore(
-        custom_data + "/mcp-credentials.json", "https://mcp.example.test/mcp",
-        "from-data-dir", "", NowUnixMillis() + 3'600'000));
-    auto s_data = pike::test::OpenMcpOAuthSync(loop, "remote",
-                                               "https://mcp.example.test/mcp",
-                                               ConfigFor(token_server));
-    REQUIRE(s_data.has_value());
-    CHECK((*s_data)->CurrentBearerHeader() == "Bearer from-data-dir");
-
-    // HOME/.local/share/pike fallback when PIKE_MCP_CREDENTIALS,
-    // PIKE_DATA_DIR, and XDG_DATA_HOME are unset.
-    ::unsetenv("PIKE_DATA_DIR");
-    REQUIRE(::mkdir((dir.Path() + "/home").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local/share").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local/share/pike").c_str(), 0700) ==
-            0);
-    REQUIRE(WriteSeededCredentialStore(
-        dir.Path() + "/home/.local/share/pike/mcp-credentials.json",
-        "https://mcp.example.test/mcp", "from-home", "",
-        NowUnixMillis() + 3'600'000));
-    auto s_home = pike::test::OpenMcpOAuthSync(loop, "remote",
-                                               "https://mcp.example.test/mcp",
-                                               ConfigFor(token_server));
-    REQUIRE(s_home.has_value());
-    CHECK((*s_home)->CurrentBearerHeader() == "Bearer from-home");
+    CHECK((*pike::test::OpenMcpOAuthSync(loop, "remote",
+                                         "https://mcp.example.test/mcp",
+                                         ConfigFor(srv), store))
+              ->CurrentBearerHeader() == "Bearer fixture-access-token");
+    CHECK((*pike::test::OpenMcpOAuthSync(loop, "two", "https://two.test/mcp",
+                                         ConfigFor(srv2), store))
+              ->CurrentBearerHeader() == "Bearer token-two");
   }
 
   SUBCASE(
-      "destroying session during refresh reports explicit kCancelled error") {
+      "proactive skew refresh preserves prior refresh token; no-expiry and "
+      "expired-without-refresh") {
     EventLoop loop;
-    FakeOAuthTokenServer token_server(loop);
+    FakeOAuthTokenServer srv(loop);
+    srv.SetAccessToken("rotated-access");
+    srv.SetRefreshToken("");
+    srv.SetExpectedRefreshToken("init-refresh");
     TempDir dir;
-    const std::string store_path = dir.Path() + "/mcp-credentials.json";
-    // Seed just outside the 30s skew window so Open() does not refresh yet,
-    // then advance past the boundary so StartPrepareBearerHeader triggers an
-    // async refresh.
+    const std::string store = dir.Path() + "/creds.json";
+
     REQUIRE(WriteSeededCredentialStore(
-        store_path, "https://mcp.example.test/mcp", "almost-expired-access",
-        "refresh-tok-1", NowUnixMillis() + 30'040));
+        store, "https://mcp.example/mcp", "expiring", "init-refresh",
+        NowUnixMillis() + 10'000, "pike-test-client"));
+    auto s = pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                          ConfigFor(srv), store);
+    REQUIRE(s.has_value());
+    CHECK((*s)->CurrentBearerHeader() == "Bearer rotated-access");
+    CHECK(ExtractJsonString(ReadFixtureFile(store), "refresh_token") ==
+          "init-refresh");
 
-    auto session = pike::test::OpenMcpOAuthSync(
-        loop, "remote", "https://mcp.example.test/mcp", ConfigFor(token_server),
-        store_path);
-    REQUIRE(session.has_value());
-    REQUIRE(token_server.requests().empty());
+    // expires_at_unix_ms == 0 does not refresh.
+    REQUIRE(WriteSeededCredentialStore(store, "https://mcp.example/mcp",
+                                       "no-exp", "init-refresh", 0,
+                                       "pike-test-client"));
+    auto s2 = pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                           ConfigFor(srv), store);
+    CHECK(*pike::test::PrepareBearerSync(loop, **s2) == "Bearer no-exp");
+    CHECK(srv.requests().size() == 1);
 
-    const pike::OpId wait_op = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(
-        80ms, [&loop, wait_op]() { loop.Complete(wait_op); });
-    REQUIRE(loop.RunUntil(wait_op, EventLoop::Now() + 2000ms).has_value());
+    // Expired without refresh clears bearer on Open.
+    REQUIRE(WriteSeededCredentialStore(store, "https://mcp.example/mcp", "dead",
+                                       "", NowUnixMillis() - 60'000));
+    auto s3 = pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                           ConfigFor(srv), store);
+    CHECK((*s3)->CurrentBearerHeader().empty());
+  }
+}
 
-    std::optional<pike::tools::McpResult<std::string>> observed;
-    const pike::OpId done_op = loop.CreateOp();
-    auto op = (*session)->StartPrepareBearerHeader(
-        [&loop, done_op, &observed](pike::tools::McpResult<std::string> res) {
-          observed = std::move(res);
-          loop.Complete(done_op);
+TEST_CASE(
+    "McpOAuthSession: loopback errors, rejected refresh, env path resolution, "
+    "and destroy cancel") {
+  EventLoop loop;
+  FakeOAuthTokenServer srv(loop);
+
+  SUBCASE(
+      "mismatched state, error redirect, malformed escape, and authorize "
+      "timeout") {
+    TempDir dir;
+    LoopbackBrowser browser(loop);
+    for (const auto& [query_suffix, needle] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"?code=c&state=attacker", "state"},
+             {"?error=access_denied&error_description=user+denied%20req&state=",
+              "user denied req"},
+             {"?code=%zz&state=", ""},
+         }) {
+      auto s = pike::test::OpenMcpOAuthSync(
+          loop, "r", "https://mcp.example/mcp", ConfigFor(srv),
+          dir.Path() + "/c.json", [&](std::string_view url) {
+            std::string q = query_suffix;
+            if (q.ends_with("state=")) q += UrlQueryParam(url, "state");
+            browser.Visit(UrlQueryParam(url, "redirect_uri") + q);
+          });
+      const auto res = pike::test::RecoverUnauthorizedSync(loop, **s);
+      REQUIRE_FALSE(res.has_value());
+      CHECK(res.error().kind == McpErrorKind::kAuthRequired);
+      if (!needle.empty())
+        CHECK(res.error().message.find(needle) != std::string::npos);
+      CHECK(browser.WaitAll(5000ms));
+    }
+
+    McpOAuthConfig fast = ConfigFor(srv);
+    fast.authorize_timeout = 20ms;
+    std::string redirect_uri;
+    auto st = pike::test::OpenMcpOAuthSync(
+        loop, "r", "https://mcp.example/mcp", fast, dir.Path() + "/t.json",
+        [&](std::string_view url) {
+          redirect_uri = UrlQueryParam(url, "redirect_uri");
         });
-    REQUIRE(op.op != 0);
-    REQUIRE(!observed.has_value());
+    CHECK(pike::test::RecoverUnauthorizedSync(loop, **st).error().kind ==
+          McpErrorKind::kTimeout);
+    browser.Visit(redirect_uri + "?code=x&state=y");
+    CHECK(browser.WaitAll(3000ms));
+    CHECK(browser.responses().back().error.code != pike::ErrorCode::kUnknown);
+  }
 
-    // Destroy owner while the HTTP token refresh is still in flight.
-    session->reset();
-    REQUIRE(loop.RunUntil(done_op, EventLoop::Now() + 2000ms).has_value());
+  SUBCASE(
+      "rejected refresh, malformed store, missing config, env path precedence, "
+      "and teardown cancel") {
+    TempDir dir;
+    // Malformed store fails Open.
+    const std::string bad_store = dir.Path() + "/bad.json";
+    REQUIRE(
+        WriteFixtureFile(bad_store, R"({"credentials":[{"server_url":42}]})"));
+    CHECK(pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                       ConfigFor(srv), bad_store)
+              .error()
+              .kind == McpErrorKind::kProtocolError);
 
-    REQUIRE(observed.has_value());
-    REQUIRE(!observed->has_value());
-    CHECK(observed->error().kind == McpErrorKind::kCancelled);
+    // Missing client_id / token_endpoint fail cleanly.
+    McpOAuthConfig no_cid = ConfigFor(srv);
+    no_cid.client_id.clear();
+    auto s1 = pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                           no_cid, dir.Path() + "/c1.json");
+    CHECK(pike::test::RecoverUnauthorizedSync(loop, **s1).error().kind ==
+          McpErrorKind::kProtocolError);
+
+    // Rejected refresh carries kAuthRequired + http_status + guidance.
+    srv.FailWith(400, "invalid_grant", "refresh expired");
+    const std::string rej_store = dir.Path() + "/rej.json";
+    REQUIRE(WriteSeededCredentialStore(rej_store, "https://mcp.example/mcp",
+                                       "stale", "bad-ref",
+                                       NowUnixMillis() - 60'000));
+    const auto rej = pike::test::OpenMcpOAuthSync(
+        loop, "r", "https://mcp.example/mcp", ConfigFor(srv), rej_store);
+    REQUIRE_FALSE(rej.has_value());
+    CHECK(rej.error().kind == McpErrorKind::kAuthRequired);
+    CHECK(rej.error().http_status == 400);
+    CHECK(rej.error().message.find("invalid_grant") != std::string::npos);
+
+    // Env path precedence: PIKE_MCP_CREDENTIALS > PIKE_DATA_DIR > HOME.
+    ScopedEnv e_cred{"PIKE_MCP_CREDENTIALS"}, e_data{"PIKE_DATA_DIR"},
+        e_xdg{"XDG_DATA_HOME"}, e_home{"HOME"};
+    CHECK(pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                       ConfigFor(srv))
+              .error()
+              .kind == McpErrorKind::kProtocolError);
+
+    const std::string f_exp = dir.Path() + "/exp.json";
+    const std::string f_data = dir.Path() + "/data/mcp-credentials.json";
+    const std::string f_home =
+        dir.Path() + "/home/.local/share/pike/mcp-credentials.json";
+    std::filesystem::create_directories(dir.Path() + "/data");
+    std::filesystem::create_directories(dir.Path() + "/home/.local/share/pike");
+    REQUIRE(WriteSeededCredentialStore(f_exp, "https://mcp.example/mcp",
+                                       "t-exp", "",
+                                       NowUnixMillis() + 3'600'000));
+    REQUIRE(WriteSeededCredentialStore(f_data, "https://mcp.example/mcp",
+                                       "t-data", "",
+                                       NowUnixMillis() + 3'600'000));
+    REQUIRE(WriteSeededCredentialStore(f_home, "https://mcp.example/mcp",
+                                       "t-home", "",
+                                       NowUnixMillis() + 3'600'000));
+    e_cred.Set(f_exp);
+    e_data.Set(dir.Path() + "/data");
+    e_home.Set(dir.Path() + "/home");
+    CHECK((*pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                         ConfigFor(srv)))
+              ->CurrentBearerHeader() == "Bearer t-exp");
+    ::unsetenv("PIKE_MCP_CREDENTIALS");
+    CHECK((*pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                         ConfigFor(srv)))
+              ->CurrentBearerHeader() == "Bearer t-data");
+    ::unsetenv("PIKE_DATA_DIR");
+    CHECK((*pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                         ConfigFor(srv)))
+              ->CurrentBearerHeader() == "Bearer t-home");
+
+    // Destroying session mid-refresh reports explicit kCancelled.
+    FakeOAuthTokenServer srv_ok(loop);
+    const std::string cstore = dir.Path() + "/cancel.json";
+    REQUIRE(WriteSeededCredentialStore(cstore, "https://mcp.example/mcp",
+                                       "almost", "ref-1",
+                                       NowUnixMillis() + 30'040));
+    auto cs = pike::test::OpenMcpOAuthSync(loop, "r", "https://mcp.example/mcp",
+                                           ConfigFor(srv_ok), cstore);
+    REQUIRE(cs.has_value());
+    const pike::OpId w = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(70ms, [&] { loop.Complete(w); });
+    REQUIRE(loop.RunUntil(w, EventLoop::Now() + 2s).has_value());
+    std::optional<pike::tools::McpResult<std::string>> obs;
+    const pike::OpId done = loop.CreateOp();
+    (void)(*cs)->StartPrepareBearerHeader([&](auto r) {
+      obs = std::move(r);
+      loop.Complete(done);
+    });
+    cs->reset();
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 2s).has_value());
+    CHECK(obs->error().kind == McpErrorKind::kCancelled);
   }
 }

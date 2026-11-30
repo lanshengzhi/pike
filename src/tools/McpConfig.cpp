@@ -60,7 +60,6 @@ struct McpServerEntryWire {
   std::optional<std::string> cwd{};
   std::optional<double> max_frame_bytes{};
   std::optional<double> max_stderr_bytes{};
-  std::optional<std::string> record_path{};
 
   // Streamable HTTP transport fields.
   std::optional<std::string> url{};
@@ -454,10 +453,9 @@ bool HasDisallowedOverrideFields(
     const mcp_config_wire::McpServerEntryWire& entry) noexcept {
   return entry.args.has_value() || entry.env.has_value() ||
          entry.cwd.has_value() || entry.max_frame_bytes.has_value() ||
-         entry.max_stderr_bytes.has_value() || entry.record_path.has_value() ||
-         entry.headers.has_value() || entry.max_response_bytes.has_value() ||
-         entry.oauth.has_value() || entry.timeout.has_value() ||
-         entry.initialize_timeout_ms.has_value() ||
+         entry.max_stderr_bytes.has_value() || entry.headers.has_value() ||
+         entry.max_response_bytes.has_value() || entry.oauth.has_value() ||
+         entry.timeout.has_value() || entry.initialize_timeout_ms.has_value() ||
          entry.request_timeout_ms.has_value();
 }
 
@@ -574,9 +572,6 @@ Status DecodeStdioServerWire(
         def.stdio.max_stderr_bytes,
         ParsePositiveSize(*entry.max_stderr_bytes, name, "max_stderr_bytes"));
   }
-  if (entry.record_path.has_value()) {
-    def.stdio.record_path = ExpandMcpEnvVars(*entry.record_path);
-  }
   return Ok();
 }
 
@@ -613,11 +608,6 @@ Status RejectStdioOnlyFieldsOnHttp(
                 "MCP config server '" + name +
                     "' sets \"max_stderr_bytes\" which is only supported on "
                     "stdio");
-  }
-  if (entry.record_path.has_value() && !entry.record_path->empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + name +
-                    "' sets \"record_path\" which is only supported on stdio");
   }
   return Ok();
 }
@@ -928,9 +918,6 @@ Result<mcp_config_wire::McpServerEntryWire> BuildStdioServerWire(
   }
   if (!stdio.cwd.empty()) {
     entry.cwd = stdio.cwd;
-  }
-  if (!stdio.record_path.empty()) {
-    entry.record_path = stdio.record_path;
   }
   PopulateTimeoutWireFields(stdio.initialize_timeout, stdio.request_timeout,
                             entry);

@@ -55,10 +55,6 @@ struct McpServerConfig {
   std::size_t max_frame_bytes{kDefaultMaxMcpFrameBytes};
   // Rolling cap on captured stderr diagnostics (oldest lines are dropped).
   std::size_t max_stderr_bytes{64u << 10};
-  // Opt-in client->server transport recording (JSONL, one line per framed
-  // message; see McpStdioRecorder). Empty (the default) disables recording
-  // entirely: no file is opened and the seam costs one branch per frame.
-  std::string record_path{};
 };
 
 // One MCP server reached over the Streamable-HTTP transport. `name` scopes

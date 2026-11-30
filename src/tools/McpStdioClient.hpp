@@ -1,6 +1,5 @@
 #pragma once
 
-#include "McpStdioRecorder.hpp"
 #include "McpToolSource.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"

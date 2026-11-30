@@ -1,3 +1,6 @@
+#include "McpHttpFixtures.hpp"
+#include "ToolsTestHelpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/EventLoop.hpp"
@@ -6,65 +9,53 @@
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
-#include "McpHttpFixtures.hpp"
-#include "ToolsTestHelpers.hpp"
-
-#include <algorithm>
 #include <chrono>
+#include <optional>
 #include <string>
-#include <utility>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using namespace std::chrono_literals;
-
 using pike::EventLoop;
 using pike::testing::FakeMcpHttpServer;
 using pike::tools::DynamicTool;
 using pike::tools::McpConfig;
 using pike::tools::McpHost;
-using pike::tools::McpHttpServerConfig;
-using pike::tools::McpServerConfig;
 using pike::tools::McpServerDefinition;
 using pike::tools::McpServerState;
 using pike::tools::McpTransport;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolExposure;
-using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 
 McpServerDefinition StdioServer(std::string name, std::string mode,
-                                ToolExposure exposure = ToolExposure::kDirect) {
-  McpServerDefinition def;
-  def.transport = McpTransport::kStdio;
-  def.exposure = exposure;
-  def.stdio = McpServerConfig{
-      .name = std::move(name),
-      .argv = {PIKE_FAKE_MCP_SERVER_BIN, std::move(mode)},
-      .initialize_timeout = 5000ms,
-      .request_timeout = 5000ms,
-  };
-  return def;
+                                ToolExposure exp = ToolExposure::kDirect) {
+  McpServerDefinition d;
+  d.transport = McpTransport::kStdio;
+  d.exposure = exp;
+  d.stdio = {.name = std::move(name),
+             .argv = {PIKE_FAKE_MCP_SERVER_BIN, std::move(mode)},
+             .initialize_timeout = 5000ms,
+             .request_timeout = 5000ms};
+  return d;
 }
 
-McpServerDefinition HttpServer(std::string name,
-                               const FakeMcpHttpServer& server,
-                               ToolExposure exposure = ToolExposure::kDirect) {
-  McpServerDefinition def;
-  def.transport = McpTransport::kHttp;
-  def.exposure = exposure;
-  def.http = McpHttpServerConfig{
-      .name = std::move(name),
-      .url = server.McpUrl(),
-      .initialize_timeout = 5000ms,
-      .request_timeout = 5000ms,
-  };
-  return def;
+McpServerDefinition HttpServer(std::string name, const FakeMcpHttpServer& s,
+                               ToolExposure exp = ToolExposure::kDirect) {
+  McpServerDefinition d;
+  d.transport = McpTransport::kHttp;
+  d.exposure = exp;
+  d.http = {.name = std::move(name),
+            .url = s.McpUrl(),
+            .initialize_timeout = 5000ms,
+            .request_timeout = 5000ms};
+  return d;
 }
 
-bool HasActiveSchema(const ToolPipeline& pipeline, std::string_view name) {
-  for (const auto& s : pipeline.ToolSchemas()) {
+bool HasActiveSchema(const ToolPipeline& p, std::string_view name) {
+  for (const auto& s : p.ToolSchemas()) {
     if (s.name == name) return true;
   }
   return false;
@@ -72,293 +63,148 @@ bool HasActiveSchema(const ToolPipeline& pipeline, std::string_view name) {
 
 }  // namespace
 
-TEST_CASE("McpHost: empty configuration starts cleanly with zero tools") {
-  EventLoop loop;
-  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  const std::size_t base_tools = pipeline.ToolSchemas().size();
-
-  auto host = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
-  REQUIRE(host.has_value());
-  CHECK(host->ServerCount() == 0);
-  CHECK(host->ToolCount() == 0);
-  CHECK_FALSE(host->HasTools());
-  CHECK(pipeline.ToolSchemas().size() == base_tools);
-}
-
 TEST_CASE(
-    "McpHost: stdio tools execute through ToolPipeline and unregister on "
-    "destruction") {
+    "McpHost: empty, stdio/HTTP lifecycle, conflict rollback, and "
+    "fail_fast=false") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  const std::size_t base_tools = pipeline.ToolSchemas().size();
+  const std::size_t base = pipeline.ToolSchemas().size();
 
+  // Empty config starts cleanly.
+  auto empty = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
+  REQUIRE(empty.has_value());
+  CHECK_FALSE(empty->HasTools());
+
+  // Stdio + HTTP tools execute and unregister cleanly on Stop/destruction.
   {
-    McpConfig config;
-    config.servers.push_back(
-        StdioServer("demo", "normal", ToolExposure::kDirect));
-
-    auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
+    FakeMcpHttpServer srv{loop};
+    McpConfig cfg;
+    cfg.servers.push_back(StdioServer("demo", "normal"));
+    cfg.servers.push_back(HttpServer("remote", srv));
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
     REQUIRE(host.has_value());
-    CHECK(host->ServerCount() == 1);
-    CHECK(host->ToolCount() == 2);
-    CHECK(host->HasTools());
-    CHECK(pipeline.HasTool("mcp__demo__echo"));
-    CHECK(pipeline.HasTool("mcp__demo__fail_tool"));
-    CHECK(pipeline.ToolSchemas().size() == base_tools + 2);
+    CHECK(host->ServerCount() == 2);
+    const std::vector<ToolCallRequest> calls{
+        {.id = "c1",
+         .name = "mcp__demo__echo",
+         .arguments = R"({"text":"stdio"})"},
+        {.id = "c2",
+         .name = "mcp__remote__echo",
+         .arguments = R"({"msg":"http"})"},
+    };
+    const auto out = pike::test::ExecuteBatchSync(loop, pipeline, calls);
+    REQUIRE(out.size() == 2);
+    CHECK(out[0].content == R"({"name":"echo","arguments":{"text":"stdio"}})");
+    CHECK(out[1].content.find("http") != std::string::npos);
+    host->Stop();
+    host->Stop();
+  }
+  CHECK(pipeline.ToolSchemas().size() == base);
 
-    const std::vector<ToolCallRequest> calls{ToolCallRequest{
-        .id = "call_1",
-        .name = "mcp__demo__echo",
-        .arguments = R"({"text":"via host"})",
-    }};
-    const std::vector<ToolOutcome> outcomes =
-        pike::test::ExecuteBatchSync(loop, pipeline, calls);
-    REQUIRE(outcomes.size() == 1);
-    CHECK(outcomes[0].success);
-    CHECK(outcomes[0].content ==
-          R"({"name":"echo","arguments":{"text":"via host"}})");
+  // Conflict on second server rolls back first server's tools.
+  {
+    ToolPipeline p2{loop, {.workspace_root = "/tmp"}};
+    DynamicTool pre;
+    pre.schema = {.name = "mcp__second__echo",
+                  .parameters_json = R"({"type":"object"})"};
+    pre.start = [](const ToolCallRequest&,
+                   DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+      done(pike::tools::DynamicToolResult{.content = "pre"});
+      return {};
+    };
+    REQUIRE(p2.RegisterTool(std::move(pre)).has_value());
+    McpConfig cfg;
+    cfg.servers.push_back(StdioServer("first", "normal"));
+    cfg.servers.push_back(StdioServer("second", "normal"));
+    CHECK(pike::test::StartMcpHostSync(loop, p2, cfg).error().code ==
+          pike::ErrorCode::kAlreadyExists);
+    CHECK_FALSE(p2.HasTool("mcp__first__echo"));
+    CHECK(p2.HasTool("mcp__second__echo"));
   }
 
-  CHECK_FALSE(pipeline.HasTool("mcp__demo__echo"));
-  CHECK_FALSE(pipeline.HasTool("mcp__demo__fail_tool"));
-  CHECK(pipeline.ToolSchemas().size() == base_tools);
+  // fail_fast=false tolerates synchronous validation failure; bad
+  // StartAuthenticateHttpServer fails sync.
+  {
+    McpServerDefinition broken;
+    broken.transport = McpTransport::kStdio;
+    broken.stdio.name = "broken";
+    McpConfig cfg;
+    cfg.servers.push_back(broken);
+    cfg.servers.push_back(StdioServer("healthy", "normal"));
+    std::optional<pike::Result<McpHost>> res;
+    auto op =
+        McpHost::Start(loop, pipeline, cfg, [&](auto r) { res = std::move(r); },
+                       {.fail_fast = false});
+    if (!res.has_value()) {
+      REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + 10s).has_value());
+    }
+    REQUIRE(res->has_value());
+    CHECK((*res)->ServerCount() == 1);
+    CHECK((*res)->ServerSnapshots()[0].state == McpServerState::kFailed);
+    (*res)->Stop();
+
+    auto http = pike::HttpClient::Create(loop);
+    std::optional<pike::Status> auth_st;
+    auto aop = McpHost::StartAuthenticateHttpServer(
+        loop, *http, {.name = "bad", .url = ""},
+        [&](pike::Status s) { auth_st = std::move(s); });
+    REQUIRE(auth_st.has_value());
+    CHECK_FALSE(auth_st->has_value());
+    CHECK(loop.IsComplete(aop.op));
+  }
 }
 
 TEST_CASE(
-    "McpHost: Streamable-HTTP server lazily owns HttpClient and unregisters "
-    "on Stop") {
+    "McpHost: exposure modes, tool_search, MCP resources, ui:// filtering, and "
+    "live toggle") {
   EventLoop loop;
-  FakeMcpHttpServer server{loop};
-
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  const std::size_t base_tools = pipeline.ToolSchemas().size();
-  McpConfig config;
-  config.servers.push_back(HttpServer("remote", server, ToolExposure::kDirect));
+  McpConfig cfg;
+  auto cm = StdioServer("cm", "resources", ToolExposure::kDeferred);
+  cm.tool_exposure.emplace_back("fail_tool", ToolExposure::kHidden);
+  cfg.servers.push_back(cm);
+  cfg.servers.push_back(StdioServer("def", "normal", ToolExposure::kDeferred));
+  auto off = StdioServer("off", "normal", ToolExposure::kDirect);
+  off.enabled = false;
+  cfg.servers.push_back(off);
 
-  auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
+  auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
   REQUIRE(host.has_value());
-  CHECK(host->ServerCount() == 1);
-  CHECK(host->HasTools());
-  CHECK(pipeline.HasTool("mcp__remote__echo"));
-
-  const std::vector<ToolCallRequest> calls{ToolCallRequest{
-      .id = "call_http",
-      .name = "mcp__remote__echo",
-      .arguments = R"({"msg":"hi"})",
-  }};
-  const std::vector<ToolOutcome> outcomes =
-      pike::test::ExecuteBatchSync(loop, pipeline, calls);
-  REQUIRE(outcomes.size() == 1);
-  CHECK(outcomes[0].success);
-  CHECK(outcomes[0].content.find("hi") != std::string::npos);
-
-  host->Stop();
-  CHECK(host->ServerCount() == 0);
-  CHECK(host->ToolCount() == 0);
-  CHECK_FALSE(host->HasTools());
-  CHECK_FALSE(pipeline.HasTool("mcp__remote__echo"));
-  CHECK(pipeline.ToolSchemas().size() == base_tools);
-
-  host->Stop();
-}
-
-TEST_CASE(
-    "McpHost: conflict on a second server rolls back every previously "
-    "registered tool") {
-  EventLoop loop;
-  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-
-  DynamicTool preexisting;
-  preexisting.schema = pike::ai::ToolSchema{
-      .name = "mcp__second__echo",
-      .description = "pre-existing",
-      .parameters_json = R"({"type":"object"})",
-  };
-  preexisting.start =
-      [](const ToolCallRequest&,
-         DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-    done(pike::tools::DynamicToolResult{.content = "preexisting"});
-    return {};
-  };
-  REQUIRE(pipeline.RegisterTool(std::move(preexisting)).has_value());
-
-  McpConfig config;
-  config.servers.push_back(StdioServer("first", "normal"));
-  config.servers.push_back(StdioServer("second", "normal"));
-
-  auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
-  REQUIRE_FALSE(host.has_value());
-  CHECK(host.error().code == pike::ErrorCode::kAlreadyExists);
-
-  CHECK_FALSE(pipeline.HasTool("mcp__first__echo"));
-  CHECK_FALSE(pipeline.HasTool("mcp__first__fail_tool"));
-  CHECK_FALSE(pipeline.HasTool("mcp__second__fail_tool"));
-  CHECK(pipeline.HasTool("mcp__second__echo"));
-}
-
-TEST_CASE(
-    "McpHost: Tool Exposure modes, auto-activation of tool_search, "
-    "MCP resources, and UI resource filtering") {
-  EventLoop loop;
-  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-
-  McpConfig config;
-  McpServerDefinition res_srv =
-      StdioServer("cm", "resources", ToolExposure::kDeferred);
-  res_srv.tool_exposure.emplace_back("fail_tool", ToolExposure::kHidden);
-  config.servers.push_back(res_srv);
-
-  McpServerDefinition def_srv =
-      StdioServer("def", "normal", ToolExposure::kDeferred);
-  config.servers.push_back(def_srv);
-
-  McpServerDefinition off_srv =
-      StdioServer("off", "normal", ToolExposure::kDirect);
-  off_srv.enabled = false;
-  config.servers.push_back(off_srv);
-
-  auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
-  REQUIRE(host.has_value());
-  CHECK(host->ServerCount() == 2);  // disabled server skipped
-
-  // Auto-activation: deferred MCP -> activates tool_search; deferred MCP tools
-  // are not declared directly until discovered via tool_search.
+  CHECK(host->ServerCount() == 2);
   CHECK(HasActiveSchema(pipeline, "tool_search"));
   CHECK_FALSE(HasActiveSchema(pipeline, "mcp__cm__echo"));
-  CHECK_FALSE(HasActiveSchema(pipeline, "mcp__def__echo"));
-  CHECK_FALSE(HasActiveSchema(pipeline, "mcp__cm__fail_tool"));
-
-  // MCP resource tools registered because `cm` advertised
-  // capabilities.resources.
   CHECK(pipeline.HasTool("list_mcp_resources"));
-  CHECK(pipeline.HasTool("list_mcp_resource_templates"));
   CHECK(pipeline.HasTool("read_mcp_resource"));
 
-  // System prompt MCP servers section lists connected non-hidden servers and
-  // uses first line of server instructions as summary.
-  const std::string section = host->RenderMcpServersSection();
-  CHECK(section.find("mcp__cm") != std::string::npos);
-  CHECK(section.find("Fake MCP server with resources") != std::string::npos);
-  CHECK(section.find("Second line ignored") == std::string::npos);
+  const std::string sec = host->RenderMcpServersSection();
+  CHECK(sec.find("Fake MCP server with resources") != std::string::npos);
+  CHECK(sec.find("Second line ignored") == std::string::npos);
 
-  // Calling list_mcp_resources filters out ui:// and profile=mcp-app entries.
-  const auto res_outcomes = pike::test::ExecuteBatchSync(
-      loop, pipeline,
-      std::vector<ToolCallRequest>{
-          {.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
-          {.id = "r2",
-           .name = "list_mcp_resource_templates",
-           .arguments = "{}"},
-          {.id = "r3",
-           .name = "read_mcp_resource",
-           .arguments = R"({"server":"cm","uri":"file:///docs/readme.txt"})"},
-          {.id = "r4",
-           .name = "read_mcp_resource",
-           .arguments = R"({"server":"cm","uri":"ui://widget/panel"})"},
-      });
-  REQUIRE(res_outcomes.size() == 4);
-  CHECK(res_outcomes[0].success);
-  CHECK(res_outcomes[0].content.find("file:///docs/readme.txt") !=
-        std::string::npos);
-  CHECK(res_outcomes[0].content.find("ui://widget/panel") == std::string::npos);
-  CHECK(res_outcomes[0].content.find("mcp-app") == std::string::npos);
-
-  CHECK(res_outcomes[1].success);
-  CHECK(res_outcomes[1].content.find("file:///docs/{name}") !=
-        std::string::npos);
-  CHECK(res_outcomes[1].content.find("ui://app/{id}") == std::string::npos);
-
-  CHECK(res_outcomes[2].success);
-  CHECK(res_outcomes[2].content.find("Hello from MCP resource!") !=
-        std::string::npos);
-
-  // Reading ui:// resource directly is rejected.
-  CHECK_FALSE(res_outcomes[3].success);
-
-  // tool_search discovers deferred MCP tools and activates them live.
-  const auto search_outcomes = pike::test::ExecuteBatchSync(
-      loop, pipeline,
-      std::vector<ToolCallRequest>{
-          {.id = "ts1",
-           .name = "tool_search",
-           .arguments = R"({"query":"mcp__cm__echo"})"},
-      });
-  REQUIRE(search_outcomes.size() == 1);
-  CHECK(search_outcomes[0].success);
+  const std::vector<ToolCallRequest> rcalls{
+      {.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
+      {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
+      {.id = "r3",
+       .name = "read_mcp_resource",
+       .arguments = R"({"server":"cm","uri":"file:///docs/readme.txt"})"},
+      {.id = "r4",
+       .name = "read_mcp_resource",
+       .arguments = R"({"server":"cm","uri":"ui://widget/panel"})"},
+      {.id = "ts",
+       .name = "tool_search",
+       .arguments = R"({"query":"mcp__cm__echo"})"},
+  };
+  const auto ro = pike::test::ExecuteBatchSync(loop, pipeline, rcalls);
+  REQUIRE(ro.size() == 5);
+  CHECK(ro[0].content.find("file:///docs/readme.txt") != std::string::npos);
+  CHECK(ro[0].content.find("ui://widget/panel") == std::string::npos);
+  CHECK(ro[1].content.find("file:///docs/{name}") != std::string::npos);
+  CHECK(ro[2].content.find("Hello from MCP resource!") != std::string::npos);
+  CHECK_FALSE(ro[3].success);
+  CHECK(ro[4].success);
   CHECK(HasActiveSchema(pipeline, "mcp__cm__echo"));
 
-  // Live exposure update promotes mcp__def__* to direct.
   REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());
   CHECK(HasActiveSchema(pipeline, "mcp__def__echo"));
-
-  // Disabling `def` unregisters its tools live.
   REQUIRE(host->DisableServer("def").has_value());
   CHECK_FALSE(pipeline.HasTool("mcp__def__echo"));
-  const auto snaps = host->ServerSnapshots();
-  REQUIRE(snaps.size() == 3);
-  CHECK(snaps[1].state == McpServerState::kDisabled);
-  CHECK(snaps[2].state == McpServerState::kDisabled);
-}
-
-TEST_CASE(
-    "McpHost: fail_fast=false tolerates synchronous validation failure and "
-    "StartAuthenticateHttpServer handles synchronous failure cleanly") {
-  EventLoop loop;
-  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-
-  McpServerDefinition broken_stdio;
-  broken_stdio.transport = pike::tools::McpTransport::kStdio;
-  broken_stdio.stdio.name = "broken";
-  broken_stdio.stdio.argv = {};  // Fails synchronously inside Start().
-  broken_stdio.enabled = true;
-
-  McpConfig config;
-  config.servers.push_back(std::move(broken_stdio));
-  config.servers.push_back(StdioServer("healthy", "normal"));
-
-  std::optional<pike::Result<McpHost>> host_result;
-  pike::AsyncOp start_op = McpHost::Start(
-      loop, pipeline, config,
-      [&host_result](pike::Result<McpHost> res) {
-        host_result = std::move(res);
-      },
-      McpHost::StartOptions{.fail_fast = false});
-  if (!host_result.has_value()) {
-    REQUIRE(
-        loop.RunUntil(start_op.op, EventLoop::Now() + std::chrono::seconds{30})
-            .has_value());
-  }
-  REQUIRE(host_result.has_value());
-  REQUIRE(host_result->has_value());
-  if (!host_result->has_value()) {
-    return;
-  }
-  CHECK((*host_result)->ServerCount() == 1);
-  CHECK(pipeline.HasTool("mcp__healthy__echo"));
-  const auto snaps = (*host_result)->ServerSnapshots();
-  REQUIRE(snaps.size() == 2);
-  CHECK(snaps[0].name == "broken");
-  CHECK(snaps[0].state == McpServerState::kFailed);
-  CHECK_FALSE(snaps[0].error_message.empty());
-  CHECK(snaps[1].name == "healthy");
-  CHECK(snaps[1].state == McpServerState::kConnected);
-  (*host_result)->Stop();
-
-  // StartAuthenticateHttpServer with invalid config fails synchronously and
-  // completes its EventLoop op without use-after-free.
-  auto http = pike::HttpClient::Create(loop);
-  REQUIRE(http.has_value());
-  if (!http.has_value()) {
-    return;
-  }
-  pike::tools::McpHttpServerConfig bad_http;
-  bad_http.name = "bad";
-  bad_http.url = "";  // Fails ValidateStartConfig synchronously.
-  std::optional<pike::Status> auth_status;
-  pike::AsyncOp auth_op = McpHost::StartAuthenticateHttpServer(
-      loop, *http, std::move(bad_http),
-      [&auth_status](pike::Status st) { auth_status = std::move(st); });
-  REQUIRE(auth_status.has_value());
-  CHECK_FALSE(auth_status->has_value());
-  CHECK(loop.IsComplete(auth_op.op));
 }

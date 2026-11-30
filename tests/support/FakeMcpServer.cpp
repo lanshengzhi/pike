@@ -117,123 +117,6 @@ bool Contains(std::string_view haystack, std::string_view needle) {
   return haystack.find(needle) != std::string_view::npos;
 }
 
-int HexValue(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-// Decodes one JSON string body (the text after the opening quote, up to the
-// first unescaped closing quote). Recordings embed JSON-RPC frames as JSON
-// strings, so replay needs the standard escapes; \uXXXX is BMP-only, which
-// covers every frame the client's encoder can emit.
-std::string DecodeJsonString(std::string_view body) {
-  std::string out;
-  std::size_t i = 0;
-  while (i < body.size()) {
-    const char c = body[i];
-    if (c == '"') {
-      break;
-    }
-    if (c != '\\' || i + 1 >= body.size()) {
-      out.push_back(c);
-      ++i;
-      continue;
-    }
-    const char escape = body[i + 1];
-    i += 2;
-    switch (escape) {
-      case '"':
-      case '\\':
-      case '/':
-        out.push_back(escape);
-        break;
-      case 'b':
-        out.push_back('\b');
-        break;
-      case 'f':
-        out.push_back('\f');
-        break;
-      case 'n':
-        out.push_back('\n');
-        break;
-      case 'r':
-        out.push_back('\r');
-        break;
-      case 't':
-        out.push_back('\t');
-        break;
-      case 'u': {
-        if (i + 4 > body.size()) {
-          return out;  // Malformed escape: stop like a closed string.
-        }
-        std::uint32_t code = 0;
-        for (std::size_t k = 0; k < 4; ++k) {
-          const int value = HexValue(body[i + k]);
-          if (value < 0) {
-            return out;
-          }
-          code = code * 16 + static_cast<std::uint32_t>(value);
-        }
-        i += 4;
-        if (code < 0x80) {
-          out.push_back(static_cast<char>(code));
-        } else if (code < 0x800) {
-          out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-          out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-        } else {
-          out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-          out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-          out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-        }
-        break;
-      }
-      default:
-        out.push_back(escape);
-        break;
-    }
-  }
-  return out;
-}
-
-// Loads a recorded client->server transcript (the McpStdioRecorder JSONL
-// format, one {"ts":N,"msg":"..."} line per frame) as the exact client
-// frames in order. The "ts" pacing metadata is ignored: replay is about
-// message content and order.
-std::vector<std::string> LoadReplayTranscript(const char* path) {
-  std::vector<std::string> frames;
-  std::FILE* file = std::fopen(path, "rb");
-  if (file == nullptr) {
-    std::fprintf(stderr, "fake-mcp: replay transcript not readable: %s\n",
-                 path);
-    std::_Exit(6);
-  }
-  std::string content;
-  char chunk[4096];
-  while (const std::size_t n = std::fread(chunk, 1, sizeof(chunk), file)) {
-    content.append(chunk, n);
-  }
-  std::fclose(file);
-  std::size_t start = 0;
-  while (start <= content.size()) {
-    const std::size_t newline = content.find('\n', start);
-    const std::string line = newline == std::string::npos
-                                 ? content.substr(start)
-                                 : content.substr(start, newline - start);
-    const std::size_t key = line.find("\"msg\":\"");
-    if (key != std::string::npos) {
-      frames.push_back(
-          DecodeJsonString(std::string_view{line}.substr(key + 7)));
-    }
-    if (newline == std::string::npos) {
-      break;
-    }
-    start = newline + 1;
-  }
-  return frames;
-}
-
 void SleepForever() {
   for (;;) {
     timespec ts{.tv_sec = 1, .tv_nsec = 0};
@@ -320,10 +203,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s gate-init <gate-file>\n", argv[0]);
     return 2;
   }
-  if (mode == "replay" && argc < 3) {
-    std::fprintf(stderr, "usage: %s replay <transcript.jsonl>\n", argv[0]);
-    return 2;
-  }
 
   if (mode == "oversized-stderr") {
     std::string line(99, 'e');
@@ -334,15 +213,6 @@ int main(int argc, char** argv) {
   }
   Log(kReadyBanner);
   Log("fake-mcp: pid=" + std::to_string(::getpid()));
-
-  // Replay mode (argv[2] = recorded transcript): assert every client frame
-  // against the transcript and answer with the same canned responses as the
-  // "normal" mode, so a session recorded against any server replays as a
-  // deterministic regression scenario.
-  const std::vector<std::string> replay_transcript =
-      mode == "replay" ? LoadReplayTranscript(argv[2])
-                       : std::vector<std::string>{};
-  std::size_t replay_index = 0;
 
   std::string buffer;
   char chunk[4096];
@@ -366,39 +236,6 @@ int main(int argc, char** argv) {
       const std::string line = buffer.substr(0, newline);
       buffer.erase(0, newline + 1);
       if (line.empty()) {
-        continue;
-      }
-
-      if (mode == "replay") {
-        if (replay_index >= replay_transcript.size()) {
-          Log("fake-mcp: replay mismatch: client sent an extra frame");
-          std::_Exit(5);
-        }
-        const std::string& expected = replay_transcript[replay_index];
-        if (line != expected) {
-          Log("fake-mcp: replay mismatch " + std::to_string(replay_index + 1) +
-              "/" + std::to_string(replay_transcript.size()));
-          Log("fake-mcp: expected: " + expected);
-          Log("fake-mcp: received: " + line);
-          std::_Exit(5);
-        }
-        ++replay_index;
-        Log("fake-mcp: replay match " + std::to_string(replay_index) + "/" +
-            std::to_string(replay_transcript.size()));
-        const std::string id = ExtractNumericId(line);
-        if (Contains(expected, "\"method\":\"initialize\"")) {
-          std::string frame = kInitializeResult;
-          const std::size_t placeholder = frame.find("%s");
-          if (placeholder != std::string::npos) {
-            frame.replace(placeholder, 2, id);
-          }
-          Respond(frame);
-        } else if (Contains(expected, "\"method\":\"tools/list\"")) {
-          Respond(ToolsListResult(id, "normal", line));
-        } else if (Contains(expected, "\"method\":\"tools/call\"")) {
-          Respond(CallToolResponse(id, "normal", line));
-        }
-        // notifications/initialized and anything else: no response.
         continue;
       }
 
