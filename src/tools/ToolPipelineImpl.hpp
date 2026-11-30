@@ -71,6 +71,9 @@ struct ToolPipeline::Impl {
       const ToolCallRequest& request, const detail::ToolSearchArgs& args);
   [[nodiscard]] const BashSessionEnv& ResolveBashSessionEnv(
       const ToolBatchContext& context) const noexcept;
+  [[nodiscard]] std::string ResolveBashSpillDir(std::string_view session_id);
+  [[nodiscard]] std::vector<std::string> ResolveExtraReadRoots(
+      std::string_view session_id) const;
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
   [[nodiscard]] static pike::AsyncOp StartBashProcess(
@@ -117,6 +120,7 @@ struct ToolPipeline::Impl {
   std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
+  std::string fallback_spill_dir{};
   pike::LifetimeOwner<Impl> lifetime{this};
 };
 

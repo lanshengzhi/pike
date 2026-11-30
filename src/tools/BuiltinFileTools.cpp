@@ -409,7 +409,8 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 
   const read_kernel::PathPolicy path_policy =
       options.confined_read_root.has_value()
-          ? read_kernel::PathPolicy::ConfinedToRoot(*options.confined_read_root)
+          ? read_kernel::PathPolicy::ConfinedToRoot(*options.confined_read_root,
+                                                    options.extra_read_roots)
           : read_kernel::PathPolicy::Unrestricted();
 
   read_kernel::ReadCapabilities capabilities{

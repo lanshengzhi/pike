@@ -1,9 +1,9 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include "BashKernelTypes.hpp"
-#include "BashOutput.hpp"
 #include "BashPrepare.hpp"
 #include "BashRender.hpp"
+#include "BashSpill.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
 #include "OutputSpillover.hpp"
@@ -86,6 +86,11 @@ ToolPipeline::Impl::~Impl() {
     // owned externally.
     batch->task_op.Cancel();
     batch->cancel.Cancel();
+  }
+  if (!fallback_spill_dir.empty()) {
+    std::error_code ec;
+    (void)std::filesystem::remove_all(fallback_spill_dir, ec);
+    fallback_spill_dir.clear();
   }
 }
 
@@ -519,6 +524,46 @@ const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
                                               : config.bash_session_env;
 }
 
+std::string ToolPipeline::Impl::ResolveBashSpillDir(
+    std::string_view session_id) {
+  namespace fs = std::filesystem;
+  if (!config.artifacts_dir.empty()) {
+    const fs::path session_dir =
+        fs::path{config.artifacts_dir} /
+        bash_kernel::SanitizeSpillSegment(session_id, "default");
+    return session_dir.generic_string();
+  }
+  if (!fallback_spill_dir.empty()) {
+    return fallback_spill_dir;
+  }
+  std::error_code ec;
+  fs::path tmp_base = fs::temp_directory_path(ec);
+  if (ec || tmp_base.empty()) {
+    tmp_base = "/tmp";
+  }
+  std::string tmpl = (tmp_base / "pike-bash-spill-XXXXXX").generic_string();
+  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
+    fallback_spill_dir = made;
+    return fallback_spill_dir;
+  }
+  return {};
+}
+
+std::vector<std::string> ToolPipeline::Impl::ResolveExtraReadRoots(
+    std::string_view session_id) const {
+  namespace fs = std::filesystem;
+  std::vector<std::string> roots;
+  if (!config.artifacts_dir.empty()) {
+    const fs::path session_dir =
+        fs::path{config.artifacts_dir} /
+        bash_kernel::SanitizeSpillSegment(session_id, "default");
+    roots.push_back(session_dir.generic_string());
+  } else if (!fallback_spill_dir.empty()) {
+    roots.push_back(fallback_spill_dir);
+  }
+  return roots;
+}
+
 namespace {
 
 using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
@@ -719,22 +764,6 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
   co_return UnwrapOffloadedOutcome(req, std::move(res));
 }
 
-std::uint64_t CountTextLines(std::string_view text) noexcept {
-  if (text.empty()) {
-    return 0U;
-  }
-  std::uint64_t count = 0U;
-  for (const char ch : text) {
-    if (ch == '\n') {
-      ++count;
-    }
-  }
-  if (text.back() != '\n') {
-    ++count;
-  }
-  return count;
-}
-
 bash_kernel::ExecutionStop MapProcOutcomeToExecutionStop(
     const pike::ProcDriver::Outcome& outcome,
     std::optional<std::uint64_t> foreground_timeout_ms) {
@@ -825,34 +854,46 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
   };
 
   struct BashCallState {
-    explicit BashCallState(detail::BashOutputLimits limits, ToolCallRequest req,
-                           SingleToolCallback cb,
-                           std::optional<std::uint64_t> fg_timeout_ms,
-                           std::optional<std::uint64_t> req_timeout_ms,
-                           bool clamped)
-        : accumulator(limits),
+    BashCallState(bash_kernel::BashBudget budget,
+                  bash_kernel::RollingSpillConfig spill_cfg,
+                  ToolCallRequest req, SingleToolCallback cb,
+                  std::optional<std::uint64_t> fg_timeout_ms,
+                  std::optional<std::uint64_t> req_timeout_ms, bool clamped)
+        : shaper(budget, std::move(spill_cfg)),
           request(std::move(req)),
           on_complete(std::move(cb)),
           foreground_timeout_ms(fg_timeout_ms),
           requested_timeout_ms(req_timeout_ms),
           timeout_clamped(clamped) {}
-    detail::BashOutputAccumulator accumulator;
+    bash_kernel::OutputShaper shaper;
     ToolCallRequest request;
     SingleToolCallback on_complete;
     std::optional<std::uint64_t> foreground_timeout_ms{};
     std::optional<std::uint64_t> requested_timeout_ms{};
     bool timeout_clamped{false};
-    std::string raw_capture{};
     pike::OpId proc_op{0};
-    bool drain_killed{false};
     bool done{false};
   };
 
+  const bash_kernel::BashBudget budget{
+      .max_lines = impl->config.bash_max_output_lines,
+      .max_chars = impl->config.bash_max_output_chars,
+      .max_est_tokens = impl->config.bash_max_output_est_tokens,
+      .per_line_cap = impl->config.bash_per_line_cap,
+  };
+  const bash_kernel::RollingSpillConfig spill_cfg{
+      .spill_dir = impl->ResolveBashSpillDir(bash_env.session_id),
+      .file_stem = call.request.id,
+      .compact_watermark_bytes =
+          impl->config.bash_spill_compact_watermark_bytes,
+      .head_bytes = impl->config.bash_spill_head_bytes,
+      .tail_bytes = impl->config.bash_spill_tail_bytes,
+  };
+
   auto bash = std::make_shared<BashCallState>(
-      detail::BashOutputLimits{.max_bytes = impl->config.max_output_bytes},
-      call.request, std::move(on_complete), prepared->foreground_timeout_ms,
-      prepared->requested_timeout_ms, prepared->timeout_clamped);
-  const std::string session_id_copy = bash_env.session_id;
+      budget, spill_cfg, call.request, std::move(on_complete),
+      prepared->foreground_timeout_ms, prepared->requested_timeout_ms,
+      prepared->timeout_clamped);
   auto spawned = impl->procs.Spawn(
       {prepared->shell.executable, "-c", prepared->raw_command},
       std::move(spawn_cfg),
@@ -861,37 +902,21 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
         if (bash->done || cur == nullptr) {
           return;
         }
-        if (!cur->config.artifacts_dir.empty() &&
-            bash->raw_capture.size() < cur->config.max_output_bytes) {
-          const std::size_t room =
-              cur->config.max_output_bytes - bash->raw_capture.size();
-          bash->raw_capture.append(data.substr(0, std::min(room, data.size())));
-        }
-        bash->accumulator.Append(stream, data);
-        if (cur->config.output_observer && !bash->accumulator.IsBinary() &&
-            !bash->accumulator.DrainLimitReached()) {
+        const std::string sanitized = bash->shaper.FeedRaw(data);
+        if (cur->config.output_observer && !sanitized.empty() &&
+            !bash->shaper.IsBinary()) {
           cur->config.output_observer(ToolOutputChunk{
               .tool_call_id = bash->request.id,
               .tool_name = bash->request.name,
               .stream = stream == pike::ProcDriver::Stream::kStdout
                             ? ToolOutputStream::kStdout
                             : ToolOutputStream::kStderr,
-              .text = std::string{data},
+              .text = sanitized,
           });
         }
-        cur = owner.Get();
-        if (bash->done || cur == nullptr) {
-          return;
-        }
-        if (bash->accumulator.DrainLimitReached() && !bash->drain_killed) {
-          bash->drain_killed = true;
-          if (bash->proc_op != 0) {
-            (void)cur->procs.Cancel(bash->proc_op);
-          }
-        }
       },
-      [owner, started_at, bash, session_id_copy](
-          pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+      [owner, started_at, bash](pike::OpId,
+                                const pike::ProcDriver::Outcome& outcome) {
         Impl* cur = owner.Get();
         if (bash->done || cur == nullptr) {
           return;
@@ -903,7 +928,17 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
         const std::uint64_t wall_ms =
             elapsed.count() > 0 ? static_cast<std::uint64_t>(elapsed.count())
                                 : 0U;
-        const detail::BashOutputResult governed = bash->accumulator.Finish();
+        const std::string trailing = bash->shaper.FlushLive();
+        if (cur->config.output_observer && !trailing.empty() &&
+            !bash->shaper.IsBinary()) {
+          cur->config.output_observer(ToolOutputChunk{
+              .tool_call_id = bash->request.id,
+              .tool_name = bash->request.name,
+              .stream = ToolOutputStream::kStdout,
+              .text = trailing,
+          });
+        }
+        bash_kernel::BashOutputSummary summary = bash->shaper.Finish();
         const bash_kernel::BashOutcome bash_outcome{
             .stop = MapProcOutcomeToExecutionStop(outcome,
                                                   bash->foreground_timeout_ms),
@@ -911,29 +946,10 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
             .foreground_timeout_ms = bash->foreground_timeout_ms,
             .requested_timeout_ms = bash->requested_timeout_ms,
             .timeout_clamped = bash->timeout_clamped,
-            .output =
-                bash_kernel::BashOutputSummary{
-                    .body = governed.body,
-                    .truncated = governed.truncated,
-                    .binary = governed.binary,
-                    .total_bytes = governed.total_bytes,
-                    .total_lines = CountTextLines(governed.body),
-                    .spill_path = governed.spill_path,
-                },
+            .output = std::move(summary),
         };
         ToolOutcome tool =
             bash_kernel::RenderBashToolOutcome(bash->request, bash_outcome);
-        if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled &&
-            governed.drain_limit_reached) {
-          tool.error =
-              pike::MakeError(pike::ErrorCode::kSubprocessFailed,
-                              "bash: command output exceeded drain limit");
-        }
-        const std::string_view spill_src =
-            !bash->raw_capture.empty() ? std::string_view{bash->raw_capture}
-                                       : std::string_view{tool.content};
-        detail::MaybeSpillToolOutput(tool, spill_src, cur->config,
-                                     session_id_copy);
         if (auto cb = std::move(bash->on_complete)) {
           cb(std::move(tool));
         }
@@ -957,10 +973,6 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
   }
   const pike::OpId proc_op = *spawned;
   bash->proc_op = proc_op;
-  if (bash->accumulator.DrainLimitReached() && !bash->done) {
-    bash->drain_killed = true;
-    (void)impl->procs.Cancel(proc_op);
-  }
   return pike::AsyncOp{
       .op = proc_op,
       .cancel =
@@ -1058,6 +1070,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
   pike::OffloadPool* pool = impl->config.offload_pool;
   switch (call.spec->kind) {
     case detail::ToolKind::kRead: {
+      if (read_options.confined_read_root.has_value()) {
+        read_options.extra_read_roots =
+            impl->ResolveExtraReadRoots(bash_env.session_id);
+      }
       pike::CancelToken stop_token = token;
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),

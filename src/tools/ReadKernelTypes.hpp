@@ -102,12 +102,15 @@ enum class PastEofKind : std::uint8_t {
 struct PathPolicy {
   PathPolicyKind kind{PathPolicyKind::kUnrestricted};
   std::string root_dir{};
+  std::vector<std::string> extra_read_roots{};
 
   [[nodiscard]] static PathPolicy Unrestricted() { return {}; }
-  [[nodiscard]] static PathPolicy ConfinedToRoot(std::string root) {
+  [[nodiscard]] static PathPolicy ConfinedToRoot(
+      std::string root, std::vector<std::string> extra_roots = {}) {
     return PathPolicy{
         .kind = PathPolicyKind::kConfinedToRoot,
         .root_dir = std::move(root),
+        .extra_read_roots = std::move(extra_roots),
     };
   }
 };

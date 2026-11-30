@@ -179,6 +179,16 @@ class ToolPipeline {
     // Optional shell executable override for `bash` (empty = auto-resolve
     // `/bin/bash` -> `PATH` `bash` -> `/bin/sh`).
     std::string bash_shell{};
+    // Bash inline output budget (`Read Budget`-aligned defaults).
+    std::uint64_t bash_max_output_lines{2000U};
+    std::uint64_t bash_max_output_chars{50'000U};
+    std::uint64_t bash_max_output_est_tokens{12'500U};
+    std::uint64_t bash_per_line_cap{2000U};
+    // Disk-driven rolling spill compaction thresholds (never kills child).
+    std::uint64_t bash_spill_compact_watermark_bytes{std::uint64_t{32} * 1024U *
+                                                     1024U};
+    std::uint64_t bash_spill_head_bytes{std::uint64_t{3} * 1024U * 1024U};
+    std::uint64_t bash_spill_tail_bytes{std::uint64_t{13} * 1024U * 1024U};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};
