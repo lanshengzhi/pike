@@ -1102,7 +1102,6 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   const BashSessionEnv bash_env = impl->ResolveBashSessionEnv(context);
   const detail::ReadExecutionOptions read_options{
       .supports_image_input = context.supports_image_input,
-      .confined_read_root = std::move(context.confined_read_root),
       .image_processor = std::move(context.read_image_processor),
   };
 

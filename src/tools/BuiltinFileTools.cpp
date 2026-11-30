@@ -407,11 +407,6 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                                     read_kernel::Cancelled{}, args.path));
   }
 
-  const read_kernel::PathPolicy path_policy =
-      options.confined_read_root.has_value()
-          ? read_kernel::PathPolicy::ConfinedToRoot(*options.confined_read_root)
-          : read_kernel::PathPolicy::Unrestricted();
-
   read_kernel::ReadCapabilities capabilities{
       .image_input = options.supports_image_input,
   };
@@ -463,8 +458,8 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       .offset = args.offset.value_or(1),
       .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
   };
-  auto projected = read_kernel::ReadFromPath(resolved, path_policy, kernel_req,
-                                             capabilities, stop);
+  auto projected =
+      read_kernel::ReadFromPath(resolved, kernel_req, capabilities, stop);
   if (!projected.has_value()) {
     return FailOutcome(
         request, read_kernel::RenderReadError(projected.error(), args.path));

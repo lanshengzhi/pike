@@ -645,11 +645,6 @@ pike::Error RenderReadError(const ReadError& error,
           return pike::MakeError(
               pike::ErrorCode::kPermissionDenied,
               "cannot open '" + path + "': Permission denied");
-        } else if constexpr (std::same_as<T, PathPolicyViolation>) {
-          return pike::MakeError(pike::ErrorCode::kPermissionDenied,
-                                 "cannot open '" + path +
-                                     "': path policy violation (" +
-                                     SanitizeUtf8(err.detail) + ")");
         } else if constexpr (std::same_as<T, UnsupportedFileKind>) {
           return pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                  "cannot open '" + path +

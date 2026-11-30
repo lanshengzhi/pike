@@ -229,28 +229,27 @@ std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
 }
 
 std::expected<ReadOutcome, ReadError> ReadFromPath(
-    std::string_view resolved_path, const PathPolicy& policy,
-    const ReadRequest& raw_request, const ReadCapabilities& capabilities,
-    const StopCheck& stop) {
+    std::string_view resolved_path, const ReadRequest& raw_request,
+    const ReadCapabilities& capabilities, const StopCheck& stop) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
   }
   ReadRequest request = NormalizeReadRequest(raw_request);
 
   std::string recovered_display;
-  auto acquired = AcquireTarget(resolved_path, policy);
+  auto acquired = AcquireTarget(resolved_path);
   if (!acquired.has_value()) {
     if (std::holds_alternative<NotFound>(acquired.error())) {
       const ReadPathPair path_pair{
           .resolved = resolved_path,
           .display = request.display_path,
       };
-      auto recovery = RecoverNotFoundInParent(path_pair, policy, stop);
+      auto recovery = RecoverNotFoundInParent(path_pair, stop);
       if (!recovery.has_value()) {
         return std::unexpected(std::move(recovery.error()));
       }
       if (recovery->recovered.has_value()) {
-        auto retry = AcquireTarget(recovery->recovered->resolved_path, policy);
+        auto retry = AcquireTarget(recovery->recovered->resolved_path);
         if (retry.has_value() && std::holds_alternative<OsByteSource>(*retry)) {
           recovered_display = recovery->recovered->display_path;
           request.display_path = recovery->recovered->display_path;

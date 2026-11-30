@@ -193,7 +193,7 @@ std::string CanonicalizeFilename(std::string_view name) {
 }
 
 std::expected<NotFoundRecovery, ReadError> RecoverNotFoundInParent(
-    ReadPathPair path, const PathPolicy& policy, const StopCheck& stop) {
+    ReadPathPair path, const StopCheck& stop) {
   if (IsStopped(stop)) {
     return std::unexpected(Cancelled{});
   }
@@ -202,7 +202,7 @@ std::expected<NotFoundRecovery, ReadError> RecoverNotFoundInParent(
     return NotFoundRecovery{};
   }
 
-  auto target = AcquireTarget(resolved_dir, policy);
+  auto target = AcquireTarget(resolved_dir);
   if (!target.has_value()) {
     return NotFoundRecovery{};
   }

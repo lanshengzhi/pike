@@ -54,8 +54,7 @@ class OsDirectorySource {
  public:
   OsDirectorySource() = default;
   OsDirectorySource(pike::UniqueFd fd, FileIdentity initial_identity,
-                    std::string canonical_path,
-                    PathPolicy policy = {}) noexcept;
+                    std::string canonical_path) noexcept;
 
   OsDirectorySource(const OsDirectorySource&) = delete;
   OsDirectorySource& operator=(const OsDirectorySource&) = delete;
@@ -63,8 +62,7 @@ class OsDirectorySource {
   OsDirectorySource& operator=(OsDirectorySource&&) noexcept = default;
   ~OsDirectorySource() noexcept = default;
 
-  // Lists directory entries directly from the opened directory descriptor
-  // without following symlinks outside an active ConfinedToRoot boundary.
+  // Lists directory entries directly from the opened directory descriptor.
   // When `max_entries > 0`, stops scanning after collecting at most that many
   // entries.
   [[nodiscard]] std::expected<std::vector<DirectoryEntry>, ReadError>
@@ -82,7 +80,6 @@ class OsDirectorySource {
   pike::UniqueFd fd_{};
   FileIdentity initial_identity_{};
   std::string canonical_path_{};
-  PathPolicy policy_{};
 };
 
 using AcquiredTarget = std::variant<OsByteSource, OsDirectorySource>;
@@ -91,6 +88,6 @@ using AcquiredTarget = std::variant<OsByteSource, OsDirectorySource>;
 // validates its FileKind via fstat(fd). Rejects FIFOs, sockets, and device
 // nodes with `UnsupportedFileKind`.
 [[nodiscard]] std::expected<AcquiredTarget, ReadError> AcquireTarget(
-    std::string_view resolved_path, const PathPolicy& policy);
+    std::string_view resolved_path);
 
 }  // namespace pike::tools::read_kernel

@@ -28,12 +28,11 @@ struct NotFoundRecovery {
 // for unambiguous sibling filename recovery.
 [[nodiscard]] std::string CanonicalizeFilename(std::string_view name);
 
-// Performs a single bounded same-directory lookup on NotFound strictly within
-// `policy` confinement: silently recovers a unique canonical look-alike
-// regular-file sibling, or builds up to 3 ranked UTF-8-sanitized sibling
-// suggestions. Explicitly propagates `Cancelled`.
+// Performs a single bounded same-directory lookup on NotFound: silently
+// recovers a unique canonical look-alike regular-file sibling, or builds up to
+// 3 ranked UTF-8-sanitized sibling suggestions. Explicitly propagates
+// `Cancelled`.
 [[nodiscard]] std::expected<NotFoundRecovery, ReadError>
-RecoverNotFoundInParent(ReadPathPair path, const PathPolicy& policy,
-                        const StopCheck& stop = {});
+RecoverNotFoundInParent(ReadPathPair path, const StopCheck& stop = {});
 
 }  // namespace pike::tools::read_kernel

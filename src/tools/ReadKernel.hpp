@@ -30,8 +30,7 @@ template <ByteSource S>
 // End-to-end local filesystem read through Acquire -> Path Recovery ->
 // Classify -> Project for files and directories.
 [[nodiscard]] std::expected<ReadOutcome, ReadError> ReadFromPath(
-    std::string_view resolved_path, const PathPolicy& policy,
-    const ReadRequest& request, const ReadCapabilities& capabilities = {},
-    const StopCheck& stop = {});
+    std::string_view resolved_path, const ReadRequest& request,
+    const ReadCapabilities& capabilities = {}, const StopCheck& stop = {});
 
 }  // namespace pike::tools::read_kernel

@@ -3,10 +3,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/openat2.h>
 #include <stdlib.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,7 +14,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -113,8 +110,7 @@ ReadError MapOpenErrno(const std::string& path, int saved_errno) {
 }
 
 std::expected<AcquiredTarget, ReadError> FinalizeOpenedFd(
-    pike::UniqueFd fd, const std::string& path_for_canonical,
-    const PathPolicy& policy) {
+    pike::UniqueFd fd, const std::string& path_for_canonical) {
   struct stat st{};
   if (::fstat(fd.Get(), &st) != 0) {
     return std::unexpected(IoError{.err_no = errno});
@@ -136,13 +132,12 @@ std::expected<AcquiredTarget, ReadError> FinalizeOpenedFd(
         std::move(fd),
         IdentityFromStat(st),
         canonical,
-        policy,
     }};
   }
   return std::unexpected(UnsupportedFileKind{.kind = kind});
 }
 
-std::expected<AcquiredTarget, ReadError> OpenUnrestricted(
+std::expected<AcquiredTarget, ReadError> OpenLocalPath(
     std::string_view resolved_path) {
   const std::string path_str{resolved_path};
   int raw_fd = -1;
@@ -157,283 +152,7 @@ std::expected<AcquiredTarget, ReadError> OpenUnrestricted(
     }
     return std::unexpected(MapOpenErrno(path_str, errno));
   }
-  return FinalizeOpenedFd(pike::UniqueFd{raw_fd}, path_str,
-                          PathPolicy::Unrestricted());
-}
-
-std::string JoinFallbackPath(const std::string& base,
-                             const std::string& rel_path) {
-  if (rel_path == ".") {
-    return base;
-  }
-  if (base == "/") {
-    return "/" + rel_path;
-  }
-  return base + "/" + rel_path;
-}
-
-std::optional<std::string> StripRootPrefix(std::string_view abs_path,
-                                           std::string_view root_prefix) {
-  while (root_prefix.size() > 1U && root_prefix.ends_with('/')) {
-    root_prefix.remove_suffix(1U);
-  }
-  if (root_prefix.empty() || !root_prefix.starts_with('/')) {
-    return std::nullopt;
-  }
-  if (root_prefix == "/") {
-    std::string_view tail = abs_path;
-    while (tail.starts_with('/')) {
-      tail.remove_prefix(1U);
-    }
-    return tail.empty() ? std::string{"."} : std::string{tail};
-  }
-  if (abs_path == root_prefix) {
-    return std::string{"."};
-  }
-  if (!abs_path.starts_with(root_prefix) ||
-      abs_path[root_prefix.size()] != '/') {
-    return std::nullopt;
-  }
-  std::string_view tail = abs_path.substr(root_prefix.size() + 1U);
-  while (tail.starts_with('/')) {
-    tail.remove_prefix(1U);
-  }
-  return tail.empty() ? std::string{"."} : std::string{tail};
-}
-
-std::expected<pike::UniqueFd, ReadError> OpenRootDirectory(
-    std::string_view root_dir) {
-  if (root_dir.empty() || root_dir.find('\0') != std::string_view::npos) {
-    return std::unexpected(
-        InvalidArgument{.detail = "confined root_dir must be a valid path"});
-  }
-  const std::string root_str{root_dir};
-  for (;;) {
-    const int raw_fd =
-        ::open(root_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (raw_fd >= 0) {
-      return pike::UniqueFd{raw_fd};
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    const int saved = errno;
-    if (saved == ENOENT) {
-      return std::unexpected(NotFound{});
-    }
-    if (saved == ENOTDIR) {
-      return std::unexpected(
-          InvalidArgument{.detail = "confined root_dir is not a directory"});
-    }
-    if (saved == EACCES || saved == EPERM) {
-      return std::unexpected(PermissionDenied{});
-    }
-    return std::unexpected(IoError{.err_no = saved});
-  }
-}
-
-std::expected<pike::UniqueFd, int> OpenAt2Beneath(int root_fd,
-                                                  const std::string& rel_path,
-                                                  std::uint64_t flags) {
-  struct open_how how{};
-  how.flags = flags;
-  how.mode = 0U;
-  how.resolve = RESOLVE_BENEATH;
-
-  for (;;) {
-    const long raw_fd =
-        ::syscall(SYS_openat2, root_fd, rel_path.c_str(), &how, sizeof(how));
-    if (raw_fd >= 0) {
-      return pike::UniqueFd{static_cast<int>(raw_fd)};
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return std::unexpected(errno);
-  }
-}
-
-ReadError MapConfinedOpenErrno(int root_fd, const std::string& rel_path,
-                               int saved_errno) {
-  if (saved_errno == EXDEV) {
-    return PathPolicyViolation{.detail = "path escapes confined root"};
-  }
-  if (saved_errno == ENOENT || saved_errno == ENOTDIR) {
-    return NotFound{};
-  }
-  if (saved_errno == EACCES || saved_errno == EPERM) {
-    return PermissionDenied{};
-  }
-  if (saved_errno == ENXIO || saved_errno == EOPNOTSUPP) {
-    // Classify special files such as Unix domain sockets without leaving the
-    // RESOLVE_BENEATH confinement boundary or blocking.
-    auto path_fd = OpenAt2Beneath(
-        root_fd, rel_path, static_cast<std::uint64_t>(O_PATH | O_CLOEXEC));
-    if (!path_fd.has_value()) {
-      if (path_fd.error() == EXDEV) {
-        return PathPolicyViolation{.detail = "path escapes confined root"};
-      }
-      return IoError{.err_no = saved_errno};
-    }
-    struct stat st{};
-    if (::fstat(path_fd->Get(), &st) == 0) {
-      const FileKind kind = ClassifyMode(st.st_mode);
-      if (kind != FileKind::kRegular && kind != FileKind::kDirectory) {
-        return UnsupportedFileKind{.kind = kind};
-      }
-    }
-  }
-  return IoError{.err_no = saved_errno};
-}
-
-std::string JoinRelativePaths(std::string_view head, std::string_view tail) {
-  if (head.empty() || head == ".") {
-    return tail.empty() ? std::string{"."} : std::string{tail};
-  }
-  if (tail.empty() || tail == ".") {
-    return std::string{head};
-  }
-  return std::string{head} + "/" + std::string{tail};
-}
-
-std::optional<std::string> RewriteFirstInRootSymlink(
-    int root_fd, const std::string& canonical_root, std::string_view root_dir,
-    std::string_view rel_path, int& out_errno) {
-  std::string prefix;
-  std::string parent;
-  std::size_t pos = 0U;
-  while (pos < rel_path.size()) {
-    while (pos < rel_path.size() && rel_path[pos] == '/') {
-      ++pos;
-    }
-    if (pos >= rel_path.size()) {
-      break;
-    }
-    const std::size_t slash = rel_path.find('/', pos);
-    const std::string_view seg = (slash == std::string_view::npos)
-                                     ? rel_path.substr(pos)
-                                     : rel_path.substr(pos, slash - pos);
-    pos = (slash == std::string_view::npos) ? rel_path.size() : (slash + 1U);
-    if (seg == ".") {
-      continue;
-    }
-    parent = prefix;
-    prefix =
-        prefix.empty() ? std::string{seg} : (prefix + "/" + std::string{seg});
-
-    constexpr std::uint64_t kNoFollowFlags =
-        static_cast<std::uint64_t>(O_PATH | O_NOFOLLOW | O_CLOEXEC);
-    auto comp_fd = OpenAt2Beneath(root_fd, prefix, kNoFollowFlags);
-    if (!comp_fd.has_value()) {
-      out_errno = comp_fd.error();
-      return std::nullopt;
-    }
-    struct stat st{};
-    if (::fstat(comp_fd->Get(), &st) != 0) {
-      out_errno = errno;
-      return std::nullopt;
-    }
-    if (!S_ISLNK(st.st_mode)) {
-      continue;
-    }
-
-    std::array<char, PATH_MAX> target_buf{};
-    const ssize_t n =
-        ::readlinkat(comp_fd->Get(), "", target_buf.data(), target_buf.size());
-    if (n < 0) {
-      out_errno = errno;
-      return std::nullopt;
-    }
-    if (static_cast<std::size_t>(n) >= target_buf.size()) {
-      out_errno = ENAMETOOLONG;
-      return std::nullopt;
-    }
-    const std::string_view target{target_buf.data(),
-                                  static_cast<std::size_t>(n)};
-    const std::string_view remaining =
-        (pos < rel_path.size()) ? rel_path.substr(pos) : std::string_view{};
-
-    if (target.starts_with('/')) {
-      std::optional<std::string> stripped =
-          StripRootPrefix(target, canonical_root);
-      if (!stripped.has_value() && root_dir.starts_with('/')) {
-        stripped = StripRootPrefix(target, root_dir);
-      }
-      if (!stripped.has_value()) {
-        out_errno = EXDEV;
-        return std::nullopt;
-      }
-      return JoinRelativePaths(*stripped, remaining);
-    }
-
-    const std::string resolved_rel = JoinRelativePaths(parent, target);
-    return JoinRelativePaths(resolved_rel, remaining);
-  }
-  out_errno = EXDEV;
-  return std::nullopt;
-}
-
-// Classifies a symlink strictly inside `root_fd` via openat2(RESOLVE_BENEATH).
-// Any target escaping the confined root returns `FileKind::kUnknown` without
-// probing outside `root_fd` or revealing external target type.
-std::expected<AcquiredTarget, ReadError> OpenConfinedToRoot(
-    std::string_view resolved_path, const PathPolicy& policy) {
-  const std::string_view root_dir = policy.root_dir;
-  auto root_fd = OpenRootDirectory(root_dir);
-  if (!root_fd.has_value()) {
-    return std::unexpected(std::move(root_fd.error()));
-  }
-  const std::string root_str{root_dir};
-  const std::string canonical_root =
-      ResolveCanonicalPathFromFd(root_fd->Get(), root_str);
-
-  std::string rel_path;
-  if (resolved_path.starts_with('/')) {
-    std::optional<std::string> stripped =
-        StripRootPrefix(resolved_path, canonical_root);
-    if (!stripped.has_value() && root_dir.starts_with('/')) {
-      stripped = StripRootPrefix(resolved_path, root_dir);
-    }
-    if (!stripped.has_value()) {
-      return std::unexpected(
-          PathPolicyViolation{.detail = "path escapes confined root"});
-    }
-    rel_path = std::move(*stripped);
-  } else {
-    rel_path = std::string{resolved_path};
-  }
-
-  constexpr std::uint64_t kOpenFlags =
-      static_cast<std::uint64_t>(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-  constexpr int kMaxSymlinkHops = 40;
-  for (int hop = 0; hop <= kMaxSymlinkHops; ++hop) {
-    auto opened = OpenAt2Beneath(root_fd->Get(), rel_path, kOpenFlags);
-    if (opened.has_value()) {
-      return FinalizeOpenedFd(std::move(*opened),
-                              JoinFallbackPath(canonical_root, rel_path),
-                              policy);
-    }
-    if (opened.error() != EXDEV) {
-      return std::unexpected(
-          MapConfinedOpenErrno(root_fd->Get(), rel_path, opened.error()));
-    }
-    if (hop == kMaxSymlinkHops) {
-      return std::unexpected(IoError{.err_no = ELOOP});
-    }
-    // Linux RESOLVE_BENEATH rejects even in-root absolute symlinks with EXDEV.
-    // Walk components strictly within root_fd via O_PATH|O_NOFOLLOW to rewrite
-    // absolute symlinks whose target remains inside the root without probing
-    // outside root_fd.
-    int rewrite_errno = EXDEV;
-    auto rewritten = RewriteFirstInRootSymlink(
-        root_fd->Get(), canonical_root, root_dir, rel_path, rewrite_errno);
-    if (!rewritten.has_value()) {
-      return std::unexpected(
-          MapConfinedOpenErrno(root_fd->Get(), rel_path, rewrite_errno));
-    }
-    rel_path = std::move(*rewritten);
-  }
-  return std::unexpected(IoError{.err_no = ELOOP});
+  return FinalizeOpenedFd(pike::UniqueFd{raw_fd}, path_str);
 }
 
 bool DirEntryLess(const DirectoryEntry& lhs,
@@ -504,12 +223,10 @@ std::expected<std::size_t, ReadError> OsByteSource::ReadAt(
 
 OsDirectorySource::OsDirectorySource(pike::UniqueFd fd,
                                      FileIdentity initial_identity,
-                                     std::string canonical_path,
-                                     PathPolicy policy) noexcept
+                                     std::string canonical_path) noexcept
     : fd_(std::move(fd)),
       initial_identity_(initial_identity),
-      canonical_path_(std::move(canonical_path)),
-      policy_(std::move(policy)) {}
+      canonical_path_(std::move(canonical_path)) {}
 
 std::expected<std::vector<DirectoryEntry>, ReadError>
 OsDirectorySource::ListEntries(const StopCheck& stop, std::size_t max_entries,
@@ -537,12 +254,7 @@ OsDirectorySource::ListEntries(const StopCheck& stop, std::size_t max_entries,
   }
   (void)dup_fd.Release();
 
-  // Under ConfinedToRoot, never follow symlinks during directory listing so no
-  // external target metadata can leak and no extra syscalls are issued.
   auto classify_symlink = [&](const char* entry_name) -> FileKind {
-    if (policy_.kind == PathPolicyKind::kConfinedToRoot) {
-      return FileKind::kUnknown;
-    }
     struct stat st{};
     return ::fstatat(fd_.Get(), entry_name, &st, 0) == 0
                ? ClassifyMode(st.st_mode)
@@ -619,7 +331,7 @@ OsDirectorySource::ListEntries(const StopCheck& stop, std::size_t max_entries,
 }
 
 std::expected<AcquiredTarget, ReadError> AcquireTarget(
-    std::string_view resolved_path, const PathPolicy& policy) {
+    std::string_view resolved_path) {
   if (resolved_path.empty()) {
     return std::unexpected(
         InvalidArgument{.detail = "path must be a non-empty string"});
@@ -628,13 +340,7 @@ std::expected<AcquiredTarget, ReadError> AcquireTarget(
     return std::unexpected(
         InvalidArgument{.detail = "path must not contain NUL bytes"});
   }
-  switch (policy.kind) {
-    case PathPolicyKind::kUnrestricted:
-      return OpenUnrestricted(resolved_path);
-    case PathPolicyKind::kConfinedToRoot:
-      return OpenConfinedToRoot(resolved_path, policy);
-  }
-  return std::unexpected(InvalidArgument{.detail = "unknown path policy kind"});
+  return OpenLocalPath(resolved_path);
 }
 
 }  // namespace pike::tools::read_kernel

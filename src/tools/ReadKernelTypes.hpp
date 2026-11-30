@@ -88,28 +88,10 @@ enum class ImageMime : std::uint8_t {
   kWebp,
 };
 
-enum class PathPolicyKind : std::uint8_t {
-  kUnrestricted = 0,
-  kConfinedToRoot,
-};
-
 enum class PastEofKind : std::uint8_t {
   kNone = 0,
   kAtEof,
   kTailFallback,
-};
-
-struct PathPolicy {
-  PathPolicyKind kind{PathPolicyKind::kUnrestricted};
-  std::string root_dir{};
-
-  [[nodiscard]] static PathPolicy Unrestricted() { return {}; }
-  [[nodiscard]] static PathPolicy ConfinedToRoot(std::string root) {
-    return PathPolicy{
-        .kind = PathPolicyKind::kConfinedToRoot,
-        .root_dir = std::move(root),
-    };
-  }
 };
 
 struct EndOfFile {};
@@ -203,9 +185,6 @@ struct NotFound {
   std::string detail{};
 };
 struct PermissionDenied {};
-struct PathPolicyViolation {
-  std::string detail{};
-};
 struct UnsupportedFileKind {
   FileKind kind{FileKind::kUnknown};
 };
@@ -238,9 +217,9 @@ struct IoError {
 
 using ReadError =
     std::variant<InvalidArgument, NotFound, PermissionDenied,
-                 PathPolicyViolation, UnsupportedFileKind, BinaryFile,
-                 CapabilityUnsupported, ImageTooLarge, MalformedImage,
-                 ImageMutatedDuringRead, Cancelled, IoError>;
+                 UnsupportedFileKind, BinaryFile, CapabilityUnsupported,
+                 ImageTooLarge, MalformedImage, ImageMutatedDuringRead,
+                 Cancelled, IoError>;
 
 struct TextClass {
   TextEncoding encoding{TextEncoding::kUtf8};
