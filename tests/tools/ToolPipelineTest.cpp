@@ -7,17 +7,22 @@
 
 #include "ToolsTestHelpers.hpp"
 
-#include <cstdlib>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -1221,13 +1226,12 @@ TEST_CASE(
     CHECK(outcome.content.find(workspace.Path()) != std::string::npos);
   }
 
-  SUBCASE("captures stdout and stderr cleanly in a single stream") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c3", "bash",
-               R"({"command":"echo out; echo err 1>&2"})");
+  SUBCASE("merges stdout and stderr in causal order without [stderr] marker") {
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "c3", "bash",
+        R"({"command":"printf '1:out\\n'; printf '2:err\\n' >&2; printf '3:out\\n'; printf '4:err\\n' >&2"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content.find("out") != std::string::npos);
-    CHECK(outcome.content.find("err") != std::string::npos);
+    CHECK(outcome.content == "1:out\n2:err\n3:out\n4:err\n");
     CHECK(outcome.content.find("[stderr]") == std::string::npos);
   }
 
@@ -1293,6 +1297,342 @@ TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
   CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
   // The interrupt is idempotent: nothing is left in flight to cancel.
   CHECK(pipeline.CancelActive() == 0);
+}
+
+namespace {
+
+bool BashTestProcessIsNotAlive(long pid) {
+  const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+  FILE* file = std::fopen(path.c_str(), "re");
+  if (file == nullptr) {
+    return true;
+  }
+  char buffer[512];
+  const std::size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+  std::fclose(file);
+  buffer[n] = '\0';
+  const char* rparen = std::strrchr(buffer, ')');
+  if (rparen == nullptr || rparen[1] == '\0' || rparen[2] == '\0') {
+    return true;
+  }
+  return rparen[2] == 'Z' || rparen[2] == 'X';
+}
+
+bool WaitBashTestProcessNotAlive(long pid, std::chrono::milliseconds grace) {
+  const auto deadline = std::chrono::steady_clock::now() + grace;
+  while (true) {
+    if (BashTestProcessIsNotAlive(pid)) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return BashTestProcessIsNotAlive(pid);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+}
+
+}  // namespace
+
+TEST_CASE(
+    "ToolPipeline bash: uniform SIGTERM->SIGKILL timeout grace and "
+    "OrphanedPipe cleanup") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE("timeout sends SIGTERM first and lets cooperative child flush") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_termination_grace = std::chrono::milliseconds{2000}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "t_coop", "bash",
+        R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait","timeout":0.15})");
+    const auto elapsed = pike::EventLoop::Now() - started;
+    CHECK(elapsed < std::chrono::milliseconds{1500});
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kTimeout);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("armed\n") != std::string::npos);
+    CHECK(outcome.content.find("cleaned\n") != std::string::npos);
+    CHECK(outcome.content.find("Command timed out after") != std::string::npos);
+  }
+
+  SUBCASE(
+      "timeout escalates to SIGKILL across process group when SIGTERM is "
+      "ignored") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_termination_grace = std::chrono::milliseconds{120}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "t_trap", "bash",
+        R"({"command":"trap '' TERM; bash -c \"trap '' TERM; sleep 60\" & printf '%s\\n%s\\n' $$ $!; wait","timeout":0.1})");
+    const auto elapsed = pike::EventLoop::Now() - started;
+    CHECK(elapsed >= std::chrono::milliseconds{180});
+    CHECK(elapsed < std::chrono::seconds{2});
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kTimeout);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+
+    const std::size_t nl1 = outcome.content.find('\n');
+    REQUIRE(nl1 != std::string::npos);
+    const std::size_t nl2 = outcome.content.find('\n', nl1 + 1);
+    REQUIRE(nl2 != std::string::npos);
+    const long leader_pid = std::atol(outcome.content.substr(0, nl1).c_str());
+    const long child_pid =
+        std::atol(outcome.content.substr(nl1 + 1, nl2 - nl1 - 1).c_str());
+    REQUIRE(leader_pid > 1);
+    REQUIRE(child_pid > 1);
+    CHECK(WaitBashTestProcessNotAlive(leader_pid, std::chrono::seconds{2}));
+    CHECK(WaitBashTestProcessNotAlive(child_pid, std::chrono::seconds{2}));
+  }
+
+  SUBCASE(
+      "echo ok; sleep 60 & resolves in ~200ms as OrphanedPipe{0} and kills "
+      "descendant") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_orphan_pipe_drain = std::chrono::milliseconds{200}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "orphan_ok", "bash",
+               R"({"command":"sleep 60 & echo $!; echo ok"})");
+    const auto elapsed = pike::EventLoop::Now() - started;
+    CHECK(elapsed >= std::chrono::milliseconds{150});
+    CHECK(elapsed < std::chrono::milliseconds{1500});
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.find("ok\n") != std::string::npos);
+    CHECK(outcome.content.find(
+              "[Note: shell exited with code 0, but background child processes "
+              "kept stdout/stderr open and were terminated]") !=
+          std::string::npos);
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(
+              R"("execution_stop":"orphaned_pipe")") != std::string::npos);
+    CHECK(outcome.structured_json->find(R"("exit_code":0)") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find(
+              R"("orphaned_processes_killed":true)") != std::string::npos);
+
+    const long descendant_pid = std::atol(outcome.content.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitBashTestProcessNotAlive(descendant_pid, std::chrono::seconds{2}));
+  }
+
+  SUBCASE(
+      "echo fail; sleep 60 &; exit 1 resolves in ~200ms as OrphanedPipe{1}") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_orphan_pipe_drain = std::chrono::milliseconds{200}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "orphan_fail", "bash",
+               R"({"command":"sleep 60 & echo $!; echo fail; exit 1"})");
+    const auto elapsed = pike::EventLoop::Now() - started;
+    CHECK(elapsed >= std::chrono::milliseconds{150});
+    CHECK(elapsed < std::chrono::milliseconds{1500});
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kSubprocessFailed);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("fail\n") != std::string::npos);
+    CHECK(outcome.content.find(
+              "[Note: shell exited with code 1, but background child processes "
+              "kept stdout/stderr open and were terminated]") !=
+          std::string::npos);
+    CHECK(outcome.content.ends_with("Command exited with code 1"));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(
+              R"("execution_stop":"orphaned_pipe")") != std::string::npos);
+    CHECK(outcome.structured_json->find(R"("exit_code":1)") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find(
+              R"("orphaned_processes_killed":true)") != std::string::npos);
+
+    const long descendant_pid = std::atol(outcome.content.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitBashTestProcessNotAlive(descendant_pid, std::chrono::seconds{2}));
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline bash: ADR-0003 fast Interrupt settle preserves partial "
+    "output, spill path, and async reaping") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE("cooperative SIGTERM child flushes output and settles promptly") {
+    std::string observed;
+    bool cancel_triggered = false;
+    std::optional<pike::EventLoop::Deadline> cancel_at;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_termination_grace = std::chrono::milliseconds{2000},
+         .bash_interrupt_settle_wait = std::chrono::milliseconds{500}}};
+    pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+      observed += chunk.text;
+      if (!cancel_triggered && observed.find("armed\n") != std::string::npos) {
+        cancel_triggered = true;
+        cancel_at = pike::EventLoop::Now();
+        CHECK(pipeline.CancelActive() == 1);
+      }
+    });
+
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "int_coop", "bash",
+        R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait"})");
+    REQUIRE(cancel_triggered);
+    REQUIRE(cancel_at.has_value());
+    CHECK(pike::EventLoop::Now() - *cancel_at < std::chrono::milliseconds{450});
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kCancelled);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("armed\n") != std::string::npos);
+    CHECK(outcome.content.find("cleaned\n") != std::string::npos);
+    CHECK(outcome.content.ends_with("Command aborted"));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("execution_stop":"aborted")") !=
+          std::string::npos);
+    CHECK(pipeline.CancelActive() == 0);
+  }
+
+  SUBCASE(
+      "SIGTERM-ignoring child settles at settle window with partial output "
+      "and spill file intact while reaping asynchronously at grace expiry") {
+    std::string observed;
+    bool cancel_triggered = false;
+    std::optional<pike::EventLoop::Deadline> cancel_at;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_termination_grace = std::chrono::milliseconds{600},
+         .bash_interrupt_settle_wait = std::chrono::milliseconds{150},
+         .bash_max_output_chars = 256U,
+         .bash_max_output_est_tokens = 64U}};
+    pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+      observed += chunk.text;
+      if (!cancel_triggered &&
+          observed.find("DONE_EMIT\n") != std::string::npos) {
+        cancel_triggered = true;
+        cancel_at = pike::EventLoop::Now();
+        CHECK(pipeline.CancelActive() == 1);
+      }
+    });
+
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "int_trap", "bash",
+        R"({"command":"trap '' TERM; echo $$; i=1; while [ $i -le 40 ]; do echo \"line-$i-partial-data\"; i=$((i+1)); done; echo DONE_EMIT; exec sleep 60"})");
+    REQUIRE(cancel_triggered);
+    REQUIRE(cancel_at.has_value());
+    const auto settle_elapsed = pike::EventLoop::Now() - *cancel_at;
+    CHECK(settle_elapsed >= std::chrono::milliseconds{100});
+    CHECK(settle_elapsed < std::chrono::milliseconds{500});
+
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kCancelled);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("line-1-partial-data\n") != std::string::npos);
+    CHECK(outcome.content.find("DONE_EMIT\n") != std::string::npos);
+    CHECK(outcome.content.ends_with("Command aborted"));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("execution_stop":"aborted")") !=
+          std::string::npos);
+    REQUIRE(outcome.spilled_output_path.has_value());
+    REQUIRE(!outcome.spilled_output_path->empty());
+    CHECK(outcome.structured_json->find(*outcome.spilled_output_path) !=
+          std::string::npos);
+
+    // Spill file MUST NOT be unlinked on abort and must remain readable.
+    const ToolOutcome read_back =
+        RunOne(loop, pipeline, "read_aborted_spill", "read",
+               R"({"path":")" + *outcome.spilled_output_path +
+                   R"(","offset":1,"limit":5})");
+    REQUIRE(read_back.success);
+    CHECK(read_back.content.find("line-1-partial-data") != std::string::npos);
+
+    // CancelActive is idempotent while the child is still finishing grace.
+    CHECK(pipeline.CancelActive() == 0);
+
+    // First line of captured output is the child's PID. Pump the EventLoop
+    // past the 600ms grace window and confirm ProcDriver SIGKILLed and reaped
+    // the child asynchronously with zero zombies.
+    const long child_pid = std::atol(observed.c_str());
+    REQUIRE(child_pid > 1);
+    const pike::OpId reap_marker = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{750},
+                                  [&] { loop.Complete(reap_marker); });
+    REQUIRE(loop.RunUntil(reap_marker,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    CHECK(WaitBashTestProcessNotAlive(child_pid, std::chrono::seconds{2}));
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(static_cast<pid_t>(child_pid), &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+  }
+
+  SUBCASE("destroying ToolPipeline mid-interrupt-settle resumes cleanly") {
+    auto pipeline = std::make_unique<ToolPipeline>(
+        loop,
+        ToolPipeline::Config{
+            .workspace_root = workspace.Path(),
+            .bash_termination_grace = std::chrono::milliseconds{2000},
+            .bash_interrupt_settle_wait = std::chrono::milliseconds{1000}});
+    std::string observed;
+    bool cancelled = false;
+    pipeline->SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+      observed += chunk.text;
+      if (!cancelled && observed.find("ready\n") != std::string::npos) {
+        cancelled = true;
+        CHECK(pipeline->CancelActive() == 1);
+        (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30},
+                                      [&pipeline] { pipeline.reset(); });
+      }
+    });
+
+    const std::vector<ToolCallRequest> calls{ToolCallRequest{
+        .id = "int_teardown",
+        .name = "bash",
+        .arguments =
+            R"({"command":"trap '' TERM; echo $$; echo ready; exec sleep 60"})",
+    }};
+    std::vector<ToolOutcome> outcomes;
+    const pike::AsyncOp op =
+        pike::StartTask(loop, pipeline->ExecuteBatch(calls),
+                        [&outcomes](std::vector<ToolOutcome> res) {
+                          outcomes = std::move(res);
+                        });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{3})
+            .has_value());
+    CHECK(pipeline == nullptr);
+    REQUIRE(outcomes.size() == 1);
+    CHECK_FALSE(outcomes[0].success);
+    CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
+
+    const long child_pid = std::atol(observed.c_str());
+    REQUIRE(child_pid > 1);
+    const pike::OpId reap_marker = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{100},
+                                  [&] { loop.Complete(reap_marker); });
+    REQUIRE(loop.RunUntil(reap_marker,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    CHECK(WaitBashTestProcessNotAlive(child_pid, std::chrono::seconds{2}));
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(static_cast<pid_t>(child_pid), &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+  }
 }
 
 TEST_CASE(

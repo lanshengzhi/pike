@@ -68,6 +68,10 @@ class ProcDriver {
     std::string stderr_data{};
     bool stdout_truncated{false};
     bool stderr_truncated{false};
+    // True when the child leader exited while descendants still held output
+    // pipes open past SpawnConfig::orphan_pipe_drain_window and were
+    // terminated.
+    bool orphaned_pipe{false};
 
     // Normalizes a kSpawnFailed outcome into a structured Error, filling in
     // `sys_or_http_code` from `exec_errno` when absent.
@@ -89,6 +93,12 @@ class ProcDriver {
     // non-blocking pipe instead of /dev/null. Frames are written with
     // WriteStdin() and EOF is delivered with CloseStdin().
     bool stdin_pipe{false};
+    // When true, a single non-blocking pipe is allocated and dup2'd onto both
+    // STDOUT_FILENO and STDERR_FILENO so the Linux kernel strictly serializes
+    // stdout and stderr in causal order; all chunks arrive via Stream::kStdout
+    // and Outcome::stderr_data remains empty. Defaults to false so callers like
+    // MCP stdio coprocesses keep stdout and stderr strictly separate.
+    bool merge_stderr{false};
     // When set, the child exceeding this monotonic deadline is terminated
     // along with its process group (immediately with SIGKILL when
     // termination_grace <= 0ms, or with SIGTERM followed by SIGKILL after
@@ -98,6 +108,13 @@ class ProcDriver {
     // child times out or is cancelled. Default 0ms preserves immediate
     // SIGKILL semantics.
     EventLoop::Milliseconds termination_grace{0};
+    // Optional post-exit drain window when the child leader has already exited
+    // (observed via pidfd) while descendant processes still hold inherited
+    // output pipes open. Once the window expires without EOF, surviving
+    // process-group members are SIGKILLed, remaining pipe readers are closed,
+    // Outcome::orphaned_pipe is set to true, and the leader's exit status is
+    // preserved. Default nullopt preserves unbounded pipe draining.
+    std::optional<EventLoop::Milliseconds> orphan_pipe_drain_window{};
     // When set, the child chdirs into this directory before exec; a chdir
     // failure surfaces asynchronously through ExitCallback with
     // ExitReason::kSpawnFailed (`exec_errno` and `spawn_error` carrying
@@ -199,6 +216,7 @@ class ProcDriver {
   void OnDeadline(OpId op);
   void BeginTermination(OpId op, ExitReason reason) noexcept;
   void OnGraceExpired(OpId op);
+  void OnOrphanPipeDrainExpired(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);
   void OnExecReadable(OpId op);

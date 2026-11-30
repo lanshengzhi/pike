@@ -689,9 +689,10 @@ TEST_CASE(
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
   CHECK(snapshot.last_error_code.empty());
 
-  // The in-flight tool call recorded an aborted result ("Operation aborted"),
-  // and the run's aborted assistant entry persists stop_reason="aborted" +
-  // error_message directly on the AssistantTurnRecord (ADR-0003).
+  // The in-flight bash tool call recorded an aborted result ("Command aborted")
+  // with kToolRenderedBody, and the run's aborted assistant entry persists
+  // stop_reason="aborted" + error_message directly on the AssistantTurnRecord
+  // (ADR-0003).
   const auto persisted = journal->LoadSession(history.session_id());
   REQUIRE(persisted.has_value());
   // session_info ("tool abort"), session_genesis, user prompt, tool-calling
@@ -703,7 +704,7 @@ TEST_CASE(
   CHECK(aborted_tool->tool_call_id == "c_slow");
   CHECK(!aborted_tool->success);
   CHECK(aborted_tool->error_code == "Cancelled");
-  CHECK(aborted_tool->error_message == "Operation aborted");
+  CHECK(aborted_tool->error_message == "Command aborted");
   const auto* aborted_turn = std::get_if<pike::session::AssistantTurnRecord>(
       &persisted->records[5].record);
   REQUIRE(aborted_turn != nullptr);
@@ -1285,6 +1286,85 @@ TEST_CASE(
     }
   }
   CHECK(saw_aborted);
+}
+
+TEST_CASE(
+    "SessionCoordinator: InterruptRun settles foreground bash within settle "
+    "window preserving partial output per ADR-0003") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .bash_termination_grace = std::chrono::milliseconds{500},
+       .bash_interrupt_settle_wait = std::chrono::milliseconds{150}}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{
+          .events =
+              {ToolCall{
+                   .index = 0,
+                   .id = "c_trap_bash",
+                   .name = "bash",
+                   .arguments =
+                       R"({"command":"trap '' TERM; echo partial-before-abort; exec sleep 60"})"},
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-bash-adr0003"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::string observed;
+  bool interrupted = false;
+  std::optional<pike::EventLoop::Deadline> interrupted_at;
+  pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+    observed += chunk.text;
+    if (!interrupted &&
+        observed.find("partial-before-abort\n") != std::string::npos) {
+      interrupted_at = pike::EventLoop::Now();
+      interrupted =
+          coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
+    }
+  });
+
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
+  REQUIRE(interrupted);
+  REQUIRE(interrupted_at.has_value());
+  const auto settle_elapsed = pike::EventLoop::Now() - *interrupted_at;
+  CHECK(settle_elapsed < std::chrono::milliseconds{450});
+  REQUIRE(!result.has_value());
+  CHECK(result.error().code == pike::ErrorCode::kCancelled);
+  CHECK(coordinator.Snapshot().last_outcome ==
+        pike::session::RunOutcome::kAborted);
+
+  bool saw_record = false;
+  for (const auto& stored : coordinator.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&stored.record)) {
+      if (tool->tool_call_id == "c_trap_bash") {
+        saw_record = true;
+        CHECK_FALSE(tool->success);
+        CHECK(tool->error_code == "Cancelled");
+        CHECK(tool->content.find("Error[") == std::string::npos);
+        CHECK(tool->content.find("partial-before-abort\n") !=
+              std::string::npos);
+        CHECK(tool->content.ends_with("Command aborted"));
+        CHECK(tool->details_json.find(R"("execution_stop":"aborted")") !=
+              std::string::npos);
+      }
+    }
+  }
+  CHECK(saw_record);
+
+  // Pump past grace expiry so ProcDriver finishes asynchronous reaping cleanly.
+  const pike::OpId reap_marker = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{650},
+                                [&] { loop.Complete(reap_marker); });
+  REQUIRE(loop.RunUntil(reap_marker,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
 }
 
 TEST_CASE(
