@@ -31,6 +31,12 @@ struct QueuedPrompt {
   // without expanding an already-expanded skill or prompt template again.
   std::string raw_text{};
   std::vector<pike::ai::ImageBlock> images{};
+  // True for runtime-injected notifications (e.g. completed Background Jobs)
+  // that bypass user prompt expansion and commit as RuntimeContextDeltaRecord
+  // rather than UserPromptRecord.
+  bool synthetic{false};
+  std::string synthetic_kind{};
+  std::string details_json{};
   bool operator==(const QueuedPrompt&) const = default;
 };
 

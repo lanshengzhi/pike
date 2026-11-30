@@ -672,4 +672,33 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
       CHECK_FALSE(pr->runtime.offline);
     }
   }
+
+  SUBCASE("background_tasks_enabled defaults by host mode") {
+    const std::array<std::string_view, 1> tui_args{"pike"};
+    auto tui = ParsePikeCli(
+        tui_args, CliEnvironment{.stdin_tty = true, .stdout_tty = true});
+    REQUIRE(tui.has_value());
+    CHECK(tui->action == CliAction::kTui);
+    CHECK(tui->runtime.background_tasks_enabled);
+
+    const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
+    auto rpc = ParsePikeCli(rpc_args);
+    REQUIRE(rpc.has_value());
+    CHECK(rpc->action == CliAction::kRpc);
+    CHECK(rpc->runtime.background_tasks_enabled);
+
+    const std::array<std::string_view, 3> print_args{"pike", "-p", "hello"};
+    auto pr = ParsePikeCli(print_args);
+    REQUIRE(pr.has_value());
+    CHECK(pr->action == CliAction::kPrint);
+    CHECK_FALSE(pr->runtime.background_tasks_enabled);
+
+    const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
+                                                    "hello"};
+    auto js = ParsePikeCli(json_args);
+    REQUIRE(js.has_value());
+    CHECK(js->action == CliAction::kPrint);
+    CHECK(js->json_mode);
+    CHECK_FALSE(js->runtime.background_tasks_enabled);
+  }
 }

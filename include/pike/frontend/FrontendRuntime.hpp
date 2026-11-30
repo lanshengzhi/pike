@@ -73,6 +73,10 @@ class FrontendRuntime {
     // on MCP server initialization and projects MCP readiness/diagnostics into
     // the active session ReadModel once complete.
     bool async_mcp_startup{false};
+    // Gates `bash` auto-backgrounding, explicit `background: true`, and
+    // `bash_stop` tool exposure. Defaults to false (one-shot `--mode print` /
+    // `--mode json`); interactive TUI and `--mode rpc` enable it.
+    bool background_tasks_enabled{false};
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};

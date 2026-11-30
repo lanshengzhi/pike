@@ -708,8 +708,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
         } else if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
           interrupt_retries_ = 0;
           ClearOAuthBlocked();
-          pending_prompt_ = payload.prompt;
-          status_message_ = "running";
+          if (payload.synthetic) {
+            pending_prompt_.clear();
+            status_message_ = "background job wakeup";
+          } else {
+            pending_prompt_ = payload.prompt;
+            status_message_ = "running";
+          }
           host_.SetKeepAwake(true);
           SyncTerminalProgress();
           UpdateProgramStatus();
@@ -765,6 +770,14 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleCompactionFinished(payload);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobStarted>) {
+          status_message_ = "background job " + payload.job.job_id + " running";
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobFinished>) {
+          status_message_ =
+              "background job " + payload.job_id +
+              (payload.stopped_by_request ? " stopped" : " finished");
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||

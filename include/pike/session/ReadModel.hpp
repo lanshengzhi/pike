@@ -136,6 +136,18 @@ struct ActiveToolExecution {
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
+// Projected state of one session-scoped detached Background Job.
+struct ActiveBackgroundJob {
+  std::string job_id{};
+  std::string tool_call_id{};
+  std::string display_command{};
+  std::uint64_t started_ms{0};
+  std::optional<std::string> spill_path{};
+  bool running{true};
+  bool auto_backgrounded{false};
+  bool operator==(const ActiveBackgroundJob&) const = default;
+};
+
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
   kStderr,
@@ -195,6 +207,7 @@ struct ReadModelBase {
   std::string streaming_text{};
   std::string streaming_reasoning{};
   std::vector<ActiveToolExecution> active_tools{};
+  std::vector<ActiveBackgroundJob> active_background_jobs{};
   ReadRecoveryState recovery{};
   // Steering/Follow-Up messages accepted but not yet injected into the active
   // (or next) Prompt Run, in submission order. This is the authoritative queue
@@ -222,10 +235,26 @@ struct ReadModelBase {
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
-  // behind; that state is idle but NOT settled, and the next run delivers it.
-  [[nodiscard]] bool settled() const noexcept {
+  // behind; that state is idle but NOT turn-settled, and the next run delivers
+  // it. Interactive input stays unlocked whenever turn_settled() is true, even
+  // while detached Background Jobs are running (ADR-0002).
+  [[nodiscard]] bool turn_settled() const noexcept {
     return status != SessionStatus::kRunning && queued_prompts.empty();
   }
+
+  // True whenever one or more session-scoped Background Jobs are running.
+  [[nodiscard]] bool has_active_background_jobs() const noexcept {
+    return !active_background_jobs.empty();
+  }
+
+  // True when the session is both turn-settled and has no running Background
+  // Jobs.
+  [[nodiscard]] bool quiescent() const noexcept {
+    return turn_settled() && !has_active_background_jobs();
+  }
+
+  // Alias preserving existing Settled (turn-settled) semantics.
+  [[nodiscard]] bool settled() const noexcept { return turn_settled(); }
 
   bool operator==(const ReadModelBase&) const = default;
 };
@@ -233,6 +262,7 @@ struct ReadModelBase {
 struct PromptAdmitted {
   static constexpr std::string_view kKind = "prompt_admitted";
   std::string prompt{};
+  bool synthetic{false};
   bool operator==(const PromptAdmitted&) const = default;
 };
 
@@ -296,6 +326,33 @@ struct ToolCompleted {
   ConversationRecord record{};
   std::string timestamp{};
   bool operator==(const ToolCompleted&) const = default;
+};
+
+struct BackgroundJobStarted {
+  static constexpr std::string_view kKind = "background_job_started";
+  ActiveBackgroundJob job{};
+  bool operator==(const BackgroundJobStarted&) const = default;
+};
+
+struct BackgroundJobFinished {
+  static constexpr std::string_view kKind = "background_job_finished";
+  std::string job_id{};
+  std::string tool_call_id{};
+  std::string display_command{};
+  std::string execution_stop{};
+  std::optional<int> exit_code{};
+  std::optional<int> signal{};
+  std::optional<std::string> signal_name{};
+  std::uint64_t wall_time_ms{0};
+  bool success{false};
+  bool truncated{false};
+  bool binary{false};
+  bool orphaned_processes_killed{false};
+  bool stopped_by_request{false};
+  std::optional<std::string> spill_path{};
+  // Strictly body-free BashDetailsWire JSON object.
+  std::string details_json{};
+  bool operator==(const BackgroundJobFinished&) const = default;
 };
 
 // Incremental output chunk from an active RunUserBash command.
@@ -461,7 +518,8 @@ struct SessionClosed {
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolPhaseChanged, ToolCompleted, UserBashOutputDelta, UserBashFinished,
+    ToolPhaseChanged, ToolCompleted, BackgroundJobStarted,
+    BackgroundJobFinished, UserBashOutputDelta, UserBashFinished,
     BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
     RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
     CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,

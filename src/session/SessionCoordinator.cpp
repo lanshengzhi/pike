@@ -93,6 +93,75 @@ std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   return output;
 }
 
+std::string FormatBackgroundJobStatus(
+    const pike::tools::BackgroundJobCompleted& completed) {
+  if (completed.execution_stop == "exited" && completed.exit_code.has_value()) {
+    return "exited with code " + std::to_string(*completed.exit_code);
+  }
+  if (completed.execution_stop == "orphaned_pipe" &&
+      completed.exit_code.has_value()) {
+    return "exited with code " + std::to_string(*completed.exit_code) +
+           " (orphaned descendants terminated)";
+  }
+  if (completed.execution_stop == "signaled" && completed.signal.has_value()) {
+    const std::string name =
+        completed.signal_name.has_value() && !completed.signal_name->empty()
+            ? *completed.signal_name
+            : ("SIG" + std::to_string(*completed.signal));
+    return "terminated by signal " + name + " (" +
+           std::to_string(128 + *completed.signal) + ")";
+  }
+  if (completed.execution_stop == "timed_out") {
+    return "timed out";
+  }
+  if (completed.execution_stop == "aborted") {
+    return "stopped";
+  }
+  return completed.execution_stop.empty() ? std::string{"finished"}
+                                          : completed.execution_stop;
+}
+
+std::string FormatBackgroundJobCompletedMessage(
+    const pike::tools::BackgroundJobCompleted& completed) {
+  std::string out = "Background job " + completed.job_id + " finished (" +
+                    FormatBackgroundJobStatus(completed) +
+                    "; wall_time_ms=" + std::to_string(completed.wall_time_ms) +
+                    ").\n";
+  if (!completed.display_command.empty()) {
+    out += "Command: " + completed.display_command + "\n";
+  }
+  if (completed.spill_path.has_value() && !completed.spill_path->empty()) {
+    out += "Output log: " + *completed.spill_path + "\n";
+  }
+  if (!completed.rendered_output.empty()) {
+    out += "\n";
+    out += completed.rendered_output;
+  }
+  return out;
+}
+
+std::string FormatBackgroundJobCleanupNote(
+    std::span<const pike::tools::BackgroundJobSnapshot> terminated,
+    std::string_view reason) {
+  std::string out = "Terminated ";
+  out += std::to_string(terminated.size());
+  out += terminated.size() == 1U ? " running background job ("
+                                 : " running background jobs (";
+  out += reason;
+  out += "); these jobs are no longer running:\n";
+  for (const pike::tools::BackgroundJobSnapshot& job : terminated) {
+    out += "- " + job.job_id;
+    if (!job.display_command.empty()) {
+      out += ": " + job.display_command;
+    }
+    if (job.spill_path.has_value() && !job.spill_path->empty()) {
+      out += " (log: " + *job.spill_path + ")";
+    }
+    out += "\n";
+  }
+  return out;
+}
+
 void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
                                 const pike::ai::ModelInfo& info) {
   if (config.model.empty()) {
@@ -156,6 +225,18 @@ ReadModelBase BuildInitialReadModel(
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
+  for (const pike::tools::BackgroundJobSnapshot& snap :
+       pipeline.ActiveBackgroundJobs()) {
+    base.active_background_jobs.push_back(ActiveBackgroundJob{
+        .job_id = snap.job_id,
+        .tool_call_id = snap.tool_call_id,
+        .display_command = snap.display_command,
+        .started_ms = snap.started_ms,
+        .spill_path = snap.spill_path,
+        .running = snap.running,
+        .auto_backgrounded = snap.auto_backgrounded,
+    });
+  }
   return base;
 }
 
@@ -175,6 +256,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                       std::is_same_v<T, ClearQueuedPrompts>) {
           return CommandAdmission::kAlways;
         } else if constexpr (std::is_same_v<T, SubmitPrompt> ||
+                             std::is_same_v<T, StopBackgroundJob> ||
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
@@ -344,6 +426,105 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
           self->pending_tools_added.push_back(schema);
         }
       });
+  pipeline.SetBackgroundJobStartedObserver(
+      [weak](const pike::tools::BackgroundJobSnapshot& snap) {
+        Impl* self = weak.Get();
+        if (self == nullptr ||
+            self->broker.State().status == SessionStatus::kClosed) {
+          return;
+        }
+        self->Publish(BackgroundJobStarted{
+            .job =
+                ActiveBackgroundJob{
+                    .job_id = snap.job_id,
+                    .tool_call_id = snap.tool_call_id,
+                    .display_command = snap.display_command,
+                    .started_ms = snap.started_ms,
+                    .spill_path = snap.spill_path,
+                    .running = snap.running,
+                    .auto_backgrounded = snap.auto_backgrounded,
+                },
+        });
+      });
+  pipeline.SetBackgroundJobCompletedObserver(
+      [weak](const pike::tools::BackgroundJobCompleted& completed) {
+        Impl* self = weak.Get();
+        if (self == nullptr) {
+          return;
+        }
+        self->HandleBackgroundJobCompleted(completed);
+      });
+}
+
+void SessionCoordinator::Impl::EnqueueSyntheticFollowUp(
+    std::string kind, std::string text, std::string details_json) {
+  std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
+  queued.push_back(QueuedPrompt{
+      .id = next_queued_prompt_id++,
+      .delivery = PromptDelivery::kFollowUp,
+      .text = text,
+      .raw_text = std::move(text),
+      .synthetic = true,
+      .synthetic_kind = std::move(kind),
+      .details_json = std::move(details_json),
+  });
+  PublishQueue(std::move(queued));
+}
+
+void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
+    const pike::tools::BackgroundJobCompleted& completed) {
+  const auto weak = lifetime.Weak();
+  const std::string details_json =
+      completed.details_json.value_or(std::string{});
+  Publish(BackgroundJobFinished{
+      .job_id = completed.job_id,
+      .tool_call_id = completed.tool_call_id,
+      .display_command = completed.display_command,
+      .execution_stop = completed.execution_stop,
+      .exit_code = completed.exit_code,
+      .signal = completed.signal,
+      .signal_name = completed.signal_name,
+      .wall_time_ms = completed.wall_time_ms,
+      .success = completed.success,
+      .truncated = completed.truncated,
+      .binary = completed.binary,
+      .orphaned_processes_killed = completed.orphaned_processes_killed,
+      .stopped_by_request = completed.stopped_by_request,
+      .spill_path = completed.spill_path,
+      .details_json = details_json,
+  });
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return;
+  }
+  // Explicit stop requests (via `bash_stop` tool or operator
+  // `StopBackgroundJob`) already report their terminal status directly and do
+  // not trigger an automatic synthetic wakeup turn.
+  if (completed.stopped_by_request) {
+    return;
+  }
+
+  // Strictly bypass ExpandUserPrompt so command text or output containing
+  // `/slash` or template syntax is never expanded.
+  std::string body = FormatBackgroundJobCompletedMessage(completed);
+  if (broker.State().turn_settled() && !HasActiveWork()) {
+    last_run_error.reset();
+    const std::string label =
+        "[background job " + completed.job_id + " completed]";
+    Publish(PromptAdmitted{.prompt = label, .synthetic = true});
+    if (!weak.Alive()) {
+      return;
+    }
+    StartSyntheticPromptRun(RuntimeContextDeltaRecord{
+        .kind = "background_job_completed",
+        .content = std::move(body),
+        .timestamp_ms = detail::NowMs(),
+        .details_json = details_json,
+    });
+    return;
+  }
+
+  EnqueueSyntheticFollowUp("background_job_completed", std::move(body),
+                           details_json);
 }
 
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
@@ -670,6 +851,97 @@ Result<void> SessionCoordinator::Impl::SubmitAbortUserBash() {
   return Ok();
 }
 
+Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
+    const StopBackgroundJob& command) {
+  const auto weak = lifetime.Weak();
+  if (!command.job_id.empty()) {
+    bool found = false;
+    for (const pike::tools::BackgroundJobSnapshot& snap :
+         pipeline.ActiveBackgroundJobs()) {
+      if (snap.job_id == command.job_id) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return Fail(ErrorCode::kNotFound,
+                  "unknown background job '" + command.job_id + "'");
+    }
+    const std::uint64_t stop_id = next_bg_stop_id++;
+    auto done = std::make_shared<bool>(false);
+    pike::AsyncOp op = pike::StartTask(
+        loop, pipeline.StopBackgroundJob(command.job_id),
+        [weak, stop_id,
+         done](pike::Result<pike::tools::BackgroundJobCompleted> /*res*/) {
+          *done = true;
+          if (Impl* self = weak.Get()) {
+            self->active_bg_stop_ops.erase(stop_id);
+          }
+        });
+    if (!*done && weak.Alive()) {
+      active_bg_stop_ops.emplace(stop_id, std::move(op));
+    }
+    return Ok();
+  }
+
+  if (!pipeline.HasActiveBackgroundJobs()) {
+    return Ok();
+  }
+  const std::uint64_t stop_id = next_bg_stop_id++;
+  auto done = std::make_shared<bool>(false);
+  pike::AsyncOp op = pike::StartTask(
+      loop, pipeline.StopAllBackgroundJobs(),
+      [weak, stop_id,
+       done](std::vector<pike::tools::BackgroundJobCompleted> /*res*/) {
+        *done = true;
+        if (Impl* self = weak.Get()) {
+          self->active_bg_stop_ops.erase(stop_id);
+        }
+      });
+  if (!*done && weak.Alive()) {
+    active_bg_stop_ops.emplace(stop_id, std::move(op));
+  }
+  return Ok();
+}
+
+void SessionCoordinator::Impl::TerminateBackgroundJobsForLeave(
+    std::string_view reason, bool publish_patches) {
+  auto pending_stops = std::move(active_bg_stop_ops);
+  active_bg_stop_ops.clear();
+  for (auto& [_, op] : pending_stops) {
+    op.Cancel();
+  }
+
+  const std::vector<pike::tools::BackgroundJobSnapshot> terminated =
+      pipeline.TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
+  if (terminated.empty()) {
+    return;
+  }
+
+  RuntimeContextDeltaRecord note{
+      .kind = "background_job_cleanup",
+      .content = FormatBackgroundJobCleanupNote(terminated, reason),
+      .timestamp_ms = detail::NowMs(),
+  };
+
+  if (publish_patches) {
+    for (const pike::tools::BackgroundJobSnapshot& job : terminated) {
+      Publish(BackgroundJobFinished{
+          .job_id = job.job_id,
+          .tool_call_id = job.tool_call_id,
+          .display_command = job.display_command,
+          .execution_stop = "aborted",
+          .success = false,
+          .stopped_by_request = true,
+          .spill_path = job.spill_path,
+      });
+    }
+    (void)CommitRecord(ConversationRecord{std::move(note)});
+  } else {
+    (void)history.Append(ConversationRecord{std::move(note)});
+  }
+}
+
 Result<void> SessionCoordinator::Impl::SubmitUserBash(
     const RunUserBash& command) {
   if (command.command.empty()) {
@@ -987,6 +1259,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetEntryLabel(
 }
 
 Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
+  TerminateBackgroundJobsForLeave("session_closed", /*publish_patches=*/true);
   Publish(SessionClosed{});
   return Ok();
 }
@@ -1014,6 +1287,8 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return SubmitUserBash(value);
         } else if constexpr (std::is_same_v<T, AbortUserBash>) {
           return SubmitAbortUserBash();
+        } else if constexpr (std::is_same_v<T, StopBackgroundJob>) {
+          return SubmitStopBackgroundJob(value);
         } else if constexpr (std::is_same_v<T, SwitchModel>) {
           return SubmitSwitchModel(value);
         } else if constexpr (std::is_same_v<T, SetThinkingLevel>) {
@@ -1094,6 +1369,10 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->host_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
+  impl_->pipeline.SetBackgroundJobStartedObserver({});
+  impl_->pipeline.SetBackgroundJobCompletedObserver({});
+  impl_->TerminateBackgroundJobsForLeave("session_teardown",
+                                         /*publish_patches=*/false);
   impl_->ShutdownActiveRun();
   impl_->active_compact.Cancel();
   impl_->active_branch_summary.Cancel();
@@ -1107,6 +1386,19 @@ Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
 
 bool SessionCoordinator::HasActiveWork() const noexcept {
   return impl_->HasActiveWork();
+}
+
+bool SessionCoordinator::turn_settled() const noexcept {
+  return impl_->broker.State().turn_settled();
+}
+
+bool SessionCoordinator::has_active_background_jobs() const noexcept {
+  return impl_->broker.State().has_active_background_jobs() ||
+         impl_->pipeline.HasActiveBackgroundJobs();
+}
+
+bool SessionCoordinator::quiescent() const noexcept {
+  return turn_settled() && !has_active_background_jobs();
 }
 
 std::optional<pike::Error> SessionCoordinator::LastRunError() const {

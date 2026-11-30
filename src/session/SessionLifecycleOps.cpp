@@ -31,7 +31,8 @@ Result<ConversationHistory> FinishOpenedHistory(ConversationHistory history,
 }  // namespace
 
 Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
-    std::string_view session_id_or_path) {
+    std::string_view session_id_or_path,
+    std::unique_ptr<JsonlSessionStore>* previous_external_out) {
   if (session_id_or_path.ends_with(".jsonl") ||
       session_id_or_path.find('/') != std::string_view::npos ||
       session_id_or_path.find('\\') != std::string_view::npos) {
@@ -48,6 +49,9 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
       auto staged = std::make_unique<JsonlSessionStore>(std::move(opened));
       PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
                             ConversationHistory::Load(*staged, norm));
+      if (previous_external_out != nullptr) {
+        *previous_external_out = std::move(external_store);
+      }
       external_store = std::move(staged);
       store = external_store.get();
       return loaded;
@@ -229,8 +233,10 @@ Result<void> SessionCoordinator::Impl::SubmitNewSession(
                           ConversationHistory::Create(
                               *owned->store, command.name, command.session_id,
                               command.parent_session, history.cwd()));
+    TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
     owned->history = std::move(next);
   } else {
+    TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
     std::string id = command.session_id.empty() ? detail::GenerateSessionId()
                                                 : command.session_id;
     history = ConversationHistory{std::move(id)};
@@ -256,6 +262,7 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
     PIKE_ASSIGN_OR_RETURN(
         ConversationHistory loaded,
         ConversationHistory::Load(*owned->store, command.session_path_or_id));
+    TerminateBackgroundJobsForLeave("resume_session", /*publish_patches=*/true);
     owned->history = std::move(loaded);
     PublishSessionReplaced("resume");
     return Ok();
@@ -268,8 +275,10 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
     return Fail(ErrorCode::kNotFound,
                 "session '" + command.session_path_or_id + "' does not exist");
   }
+  std::unique_ptr<JsonlSessionStore> previous_external;
   PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                        owned->LoadHistory(resolved.path));
+                        owned->LoadHistory(resolved.path, &previous_external));
+  TerminateBackgroundJobsForLeave("resume_session", /*publish_patches=*/true);
   owned->history = std::move(loaded);
   PublishSessionReplaced("resume");
   return Ok();
@@ -279,9 +288,7 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
     const ForkSession& command) {
   std::string target_leaf_id;
   std::string forked_editor_text;
-  if (command.entry_id.empty()) {
-    target_leaf_id = std::string{history.active_cursor()};
-  } else {
+  if (!command.entry_id.empty()) {
     const HistoryEntry* selected = history.Find(command.entry_id);
     if (selected == nullptr) {
       return Fail(ErrorCode::kNotFound,
@@ -299,6 +306,11 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
       target_leaf_id = selected->parent_id;
       forked_editor_text = user->text;
     }
+  }
+
+  TerminateBackgroundJobsForLeave("fork_session", /*publish_patches=*/true);
+  if (command.entry_id.empty()) {
+    target_leaf_id = std::string{history.active_cursor()};
   }
 
   const std::string previous_locator{history.session_locator().empty()
@@ -346,6 +358,7 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
 
 Result<void> SessionCoordinator::Impl::SubmitCloneSession(
     const CloneSession& /*command*/) {
+  TerminateBackgroundJobsForLeave("clone_session", /*publish_patches=*/true);
   const std::string previous_locator{history.session_locator().empty()
                                          ? history.session_id()
                                          : history.session_locator()};
@@ -406,6 +419,7 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
     PIKE_ASSIGN_OR_RETURN(
         ConversationHistory loaded,
         ConversationHistory::Load(*owned->store, imported_path));
+    TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
     owned->history = std::move(loaded);
   } else {
     PIKE_ASSIGN_OR_RETURN(
@@ -415,6 +429,7 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
     for (StoredRecord& rec : snap.records) {
       PIKE_TRY(next.Append(std::move(rec.record)));
     }
+    TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
     history = std::move(next);
   }
 
