@@ -174,6 +174,19 @@ class ToolPipeline {
     // larger requests clamp silently with a disclosure notice.
     std::chrono::milliseconds bash_max_foreground_timeout{
         std::chrono::seconds{1800}};
+    // Uniform process-group SIGTERM -> SIGKILL grace window for `bash`
+    // timeouts and operator interrupts.
+    std::chrono::milliseconds bash_termination_grace{
+        std::chrono::milliseconds{2000}};
+    // Maximum time an operator-interrupted foreground `bash` call waits for
+    // graceful exit output before settling as `Aborted` with partial output
+    // while `ProcDriver` finishes reaping asynchronously.
+    std::chrono::milliseconds bash_interrupt_settle_wait{
+        std::chrono::milliseconds{500}};
+    // Post-`pidfd`-exit pipe drain window before killing surviving
+    // pipe-holding descendants and classifying the run as `OrphanedPipe`.
+    std::chrono::milliseconds bash_orphan_pipe_drain{
+        std::chrono::milliseconds{200}};
     // Gates advertisement and acceptance of `bash`'s `background` parameter.
     bool background_tasks_enabled{false};
     // Optional shell executable override for `bash` (empty = auto-resolve
