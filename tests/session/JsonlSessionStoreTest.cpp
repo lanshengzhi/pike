@@ -592,7 +592,7 @@ TEST_CASE(
   }
   REQUIRE(tools.contains("tc_txt"));
   REQUIRE(tools.contains("tc_img"));
-  for (const std::string& id : {"tc_txt", "tc_img"}) {
+  for (const char* id : {"tc_txt", "tc_img"}) {
     glz::generic_u64 det{};
     REQUIRE(!glz::read_json(det, tools.at(id).details_json));
     CHECK_FALSE(det.contains("_pike"));
