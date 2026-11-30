@@ -474,49 +474,12 @@ TEST_CASE(
   CHECK_FALSE(bmp_out.success);
   CHECK(bmp_out.error.message.find("binary file") != std::string::npos);
 
-  // 8001 px fails with resize hint; read_image_processor downscales or cancels.
+  // 8001 px fails with executable resize hint.
   WriteFile(f.Path("wide.png"), MakeMinimalPng(8001, 2));
   const ToolOutcome too_wide = f.Read(R"({"path":"wide.png"})", vision);
   CHECK_FALSE(too_wide.success);
   CHECK(too_wide.error.message.find("8001x2") != std::string::npos);
   CHECK(too_wide.error.message.find("magick") != std::string::npos);
-
-  const std::string resized = MakeMinimalPng(32, 16);
-  const ToolBatchContext resize_ctx{
-      .supports_image_input = true,
-      .read_image_processor =
-          std::make_shared<const pike::tools::ReadImageProcessor>(
-              [resized](pike::tools::ReadImagePayload, std::uint64_t,
-                        std::uint32_t)
-                  -> pike::Result<pike::tools::ReadImagePayload> {
-                std::vector<std::byte> bytes(resized.size());
-                std::memcpy(bytes.data(), resized.data(), resized.size());
-                return pike::tools::ReadImagePayload{
-                    .mime_type = "image/png",
-                    .width = 32U,
-                    .height = 16U,
-                    .bytes = std::move(bytes),
-                };
-              }),
-  };
-  const ToolOutcome ok_resized = f.Read(R"({"path":"wide.png"})", resize_ctx);
-  REQUIRE(ok_resized.success);
-  CHECK(ok_resized.content.find("32x16") != std::string::npos);
-
-  const ToolBatchContext cancel_ctx{
-      .supports_image_input = true,
-      .read_image_processor =
-          std::make_shared<const pike::tools::ReadImageProcessor>(
-              [](pike::tools::ReadImagePayload, std::uint64_t,
-                 std::uint32_t) -> pike::Result<pike::tools::ReadImagePayload> {
-                return pike::Fail(pike::ErrorCode::kCancelled,
-                                  "Operation aborted");
-              }),
-  };
-  const ToolOutcome aborted = f.Read(R"({"path":"sample.dat"})", cancel_ctx);
-  CHECK_FALSE(aborted.success);
-  CHECK(aborted.error.code == pike::ErrorCode::kCancelled);
-  CHECK(aborted.error.message == "Operation aborted");
 }
 
 TEST_CASE(

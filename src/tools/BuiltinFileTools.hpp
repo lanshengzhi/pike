@@ -41,7 +41,6 @@ struct ValidatedCall {
 
 struct ReadExecutionOptions {
   bool supports_image_input{false};
-  std::shared_ptr<const ReadImageProcessor> image_processor{};
 };
 
 [[nodiscard]] ToolOutcome ExecuteRead(const ToolCallRequest& request,

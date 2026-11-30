@@ -1,0 +1,152 @@
+#pragma once
+
+#include "ReadKernel.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+
+namespace pike::tools::read_kernel {
+
+struct TextClass {
+  TextEncoding encoding{TextEncoding::kUtf8};
+  bool has_bom{false};
+};
+struct ImageClass {
+  ImageMime mime{ImageMime::kPng};
+};
+struct BinaryClass {
+  std::string detected_kind{};
+};
+using FileClass = std::variant<TextClass, ImageClass, BinaryClass>;
+
+struct ReadBudget {
+  std::uint64_t max_lines{kDefaultLineLimit};
+  std::uint64_t max_chars{kDefaultMaxChars};
+  std::uint64_t max_est_tokens{(kDefaultMaxChars + 3U) / 4U};
+  std::uint64_t per_line_soft_cap{kDefaultPerLineSoftCap};
+};
+
+struct CodepointSlice {
+  std::size_t byte_len{0};
+  std::uint64_t codepoints{0};
+  std::uint64_t token_quarters{0};
+};
+
+struct ProjectedImageResult {
+  FileIdentity identity{};
+  ImageProjection image{};
+};
+
+class PageHasher {
+ public:
+  void Update(std::string_view bytes) noexcept {
+    for (const char ch : bytes) {
+      UpdateByte(static_cast<std::uint8_t>(ch));
+    }
+  }
+  void Update(std::span<const std::byte> bytes) noexcept {
+    for (const std::byte b : bytes) {
+      UpdateByte(std::to_integer<std::uint8_t>(b));
+    }
+  }
+  void UpdateByte(std::uint8_t value) noexcept {
+    hash_ ^= value;
+    hash_ *= 1099511628211ULL;
+  }
+  [[nodiscard]] std::uint64_t Finalize() const noexcept {
+    std::uint64_t h = hash_;
+    h ^= h >> 33U;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33U;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33U;
+    return h == 0U ? 1U : h;
+  }
+
+ private:
+  std::uint64_t hash_{14695981039346656037ULL};
+};
+
+constexpr std::uint8_t ByteAt(std::span<const std::byte> bytes,
+                              std::size_t index) noexcept {
+  return std::to_integer<std::uint8_t>(bytes[index]);
+}
+
+constexpr std::uint16_t ReadU16Le(std::span<const std::byte> b,
+                                  std::size_t off) noexcept {
+  return static_cast<std::uint16_t>(
+      ByteAt(b, off) | (static_cast<std::uint16_t>(ByteAt(b, off + 1U)) << 8U));
+}
+
+constexpr std::uint16_t ReadU16Be(std::span<const std::byte> b,
+                                  std::size_t off) noexcept {
+  return static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>(ByteAt(b, off)) << 8U) | ByteAt(b, off + 1U));
+}
+
+constexpr std::uint32_t ReadU24Le(std::span<const std::byte> b,
+                                  std::size_t off) noexcept {
+  return static_cast<std::uint32_t>(ByteAt(b, off)) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 1U)) << 8U) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 2U)) << 16U);
+}
+
+constexpr std::uint32_t ReadU32Le(std::span<const std::byte> b,
+                                  std::size_t off) noexcept {
+  return static_cast<std::uint32_t>(ByteAt(b, off)) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 1U)) << 8U) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 2U)) << 16U) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 3U)) << 24U);
+}
+
+constexpr std::uint32_t ReadU32Be(std::span<const std::byte> b,
+                                  std::size_t off) noexcept {
+  return (static_cast<std::uint32_t>(ByteAt(b, off)) << 24U) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 1U)) << 16U) |
+         (static_cast<std::uint32_t>(ByteAt(b, off + 2U)) << 8U) |
+         static_cast<std::uint32_t>(ByteAt(b, off + 3U));
+}
+
+inline bool StartsWithBytes(std::span<const std::byte> bytes, std::size_t off,
+                            std::string_view pat) noexcept {
+  if (bytes.size() < off || bytes.size() - off < pat.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < pat.size(); ++i) {
+    if (ByteAt(bytes, off + i) != static_cast<std::uint8_t>(pat[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Shared chunk reader that fills `buf` up to EOF with cancellation checks.
+[[nodiscard]] std::expected<std::size_t, ReadError> ReadFullChunk(
+    ByteSourceView source, std::uint64_t offset, std::span<std::byte> buf,
+    const StopCheck& stop);
+
+// Stage 2 & 3 (media): classification + image gate & validation.
+[[nodiscard]] FileClass ClassifyHeader(std::span<const std::byte> peek_bytes,
+                                       std::uint64_t file_size);
+[[nodiscard]] std::expected<ProjectedImageResult, ReadError> ProjectImage(
+    ByteSourceView source, const FileIdentity& initial_identity,
+    std::span<const std::byte> peek_bytes, ImageMime initial_mime,
+    std::string_view display_path, const ReadCapabilities& capabilities,
+    const StopCheck& stop);
+
+// Stage 2 & 3 (text): UTF-8 sanitization, measurement, and text projection.
+[[nodiscard]] std::string SanitizeUtf8(std::string_view raw);
+[[nodiscard]] CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept;
+[[nodiscard]] std::expected<TextProjection, ReadError> ProjectText(
+    ByteSourceView source, const FileIdentity& initial_identity,
+    std::span<const std::byte> initial_peek, const TextClass& text_class,
+    const ReadRequest& request, const ReadBudget& budget,
+    const StopCheck& stop);
+
+}  // namespace pike::tools::read_kernel

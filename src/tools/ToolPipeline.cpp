@@ -1102,7 +1102,6 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   const BashSessionEnv bash_env = impl->ResolveBashSessionEnv(context);
   const detail::ReadExecutionOptions read_options{
       .supports_image_input = context.supports_image_input,
-      .image_processor = std::move(context.read_image_processor),
   };
 
   // Stage 4 (Execute) wave-by-wave on the single-threaded reactor.

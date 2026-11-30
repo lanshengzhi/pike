@@ -2,9 +2,7 @@
 
 #include "BuiltinSearchTools.hpp"
 #include "EditMatch.hpp"
-#include "ReadAcquire.hpp"
 #include "ReadKernel.hpp"
-#include "ReadRender.hpp"
 #include "UnifiedDiff.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -407,51 +405,9 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                                     read_kernel::Cancelled{}, args.path));
   }
 
-  read_kernel::ReadCapabilities capabilities{
+  const read_kernel::ReadCapabilities capabilities{
       .image_input = options.supports_image_input,
   };
-  if (options.image_processor && static_cast<bool>(*options.image_processor)) {
-    capabilities.image_processor = [processor = options.image_processor](
-                                       read_kernel::ImageProjection input,
-                                       std::uint64_t max_bytes,
-                                       std::uint32_t max_dim)
-        -> std::expected<read_kernel::ImageProjection, read_kernel::ReadError> {
-      const read_kernel::ImageMime orig_mime = input.mime;
-      ReadImagePayload payload{
-          .mime_type = std::string{read_kernel::ImageMimeName(orig_mime)},
-          .width = input.width,
-          .height = input.height,
-          .bytes = std::move(input.bytes),
-      };
-      auto processed = (*processor)(std::move(payload), max_bytes, max_dim);
-      if (!processed.has_value()) {
-        const pike::Error& err = processed.error();
-        if (err.code == pike::ErrorCode::kCancelled) {
-          return std::unexpected(read_kernel::Cancelled{});
-        }
-        if (err.code == pike::ErrorCode::kInvalidArgument ||
-            err.code == pike::ErrorCode::kToolValidationFailed) {
-          return std::unexpected(
-              read_kernel::InvalidArgument{.detail = err.message});
-        }
-        if (err.code == pike::ErrorCode::kIoError && err.sys_or_http_code > 0 &&
-            err.sys_or_http_code <= std::numeric_limits<int>::max()) {
-          return std::unexpected(read_kernel::IoError{
-              .err_no = static_cast<int>(err.sys_or_http_code)});
-        }
-        return std::unexpected(read_kernel::MalformedImage{
-            .mime = orig_mime,
-            .reason = err.message,
-        });
-      }
-      return read_kernel::ImageProjection{
-          .mime = orig_mime,
-          .width = processed->width,
-          .height = processed->height,
-          .bytes = std::move(processed->bytes),
-      };
-    };
-  }
 
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
