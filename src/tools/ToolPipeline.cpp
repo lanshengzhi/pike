@@ -557,12 +557,41 @@ const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
                                               : config.bash_session_env;
 }
 
+std::string ToolPipeline::Impl::ResolveNormalizedArtifactsDir() const {
+  namespace fs = std::filesystem;
+  if (config.artifacts_dir.empty()) {
+    return {};
+  }
+  fs::path base{config.artifacts_dir};
+  if (base.is_relative()) {
+    if (!config.workspace_root.empty()) {
+      base = fs::path{config.workspace_root} / base;
+    } else {
+      std::error_code ec;
+      const fs::path abs = fs::absolute(base, ec);
+      if (!ec && !abs.empty()) {
+        base = abs;
+      }
+    }
+  }
+  base = base.lexically_normal();
+  if (base.is_relative()) {
+    std::error_code ec;
+    const fs::path abs = fs::absolute(base, ec);
+    if (!ec && !abs.empty()) {
+      base = abs.lexically_normal();
+    }
+  }
+  return base.generic_string();
+}
+
 std::string ToolPipeline::Impl::ResolveBashSpillDir(
     std::string_view session_id) {
   namespace fs = std::filesystem;
-  if (!config.artifacts_dir.empty()) {
+  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
+  if (!artifacts_root.empty()) {
     const fs::path session_dir =
-        fs::path{config.artifacts_dir} /
+        fs::path{artifacts_root} /
         bash_kernel::SanitizeSpillSegment(session_id, "default");
     return session_dir.generic_string();
   }
@@ -586,9 +615,10 @@ std::vector<std::string> ToolPipeline::Impl::ResolveExtraReadRoots(
     std::string_view session_id) const {
   namespace fs = std::filesystem;
   std::vector<std::string> roots;
-  if (!config.artifacts_dir.empty()) {
+  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
+  if (!artifacts_root.empty()) {
     const fs::path session_dir =
-        fs::path{config.artifacts_dir} /
+        fs::path{artifacts_root} /
         bash_kernel::SanitizeSpillSegment(session_id, "default");
     roots.push_back(session_dir.generic_string());
   } else if (!fallback_spill_dir.empty()) {
@@ -820,38 +850,6 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
   co_return UnwrapOffloadedOutcome(req, std::move(res));
 }
 
-bash_kernel::ExecutionStop MapProcOutcomeToExecutionStop(
-    const pike::ProcDriver::Outcome& outcome,
-    std::optional<std::uint64_t> foreground_timeout_ms) {
-  switch (outcome.reason) {
-    case pike::ProcDriver::ExitReason::kExited:
-      if (outcome.orphaned_pipe) {
-        return bash_kernel::OrphanedPipe{.shell_exit_code = outcome.exit_code};
-      }
-      return bash_kernel::Exited{.exit_code = outcome.exit_code};
-    case pike::ProcDriver::ExitReason::kSignaled:
-      return bash_kernel::Signaled{
-          .signal = outcome.term_signal,
-          .signal_name = bash_kernel::SignalName(outcome.term_signal),
-      };
-    case pike::ProcDriver::ExitReason::kTimeout:
-      return bash_kernel::TimedOut{
-          .timeout_ms = foreground_timeout_ms.value_or(0U),
-      };
-    case pike::ProcDriver::ExitReason::kCancelled:
-      return bash_kernel::Aborted{.still_stopping = false};
-    case pike::ProcDriver::ExitReason::kSpawnFailed: {
-      const pike::Error err =
-          outcome.SpawnError("bash: failed to exec subprocess");
-      return bash_kernel::SpawnFailed{
-          .err_no = static_cast<int>(err.sys_or_http_code),
-          .detail = err.message,
-      };
-    }
-  }
-  return bash_kernel::SpawnFailed{.detail = "bash: unreachable exit reason"};
-}
-
 }  // namespace
 
 struct ToolPipeline::Impl::BashCallState {
@@ -941,18 +939,14 @@ struct ToolPipeline::Impl::BashCallState {
                std::move(notice));
       return;
     }
-    if (background_requested &&
-        outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
-      Complete(cur, bash_kernel::TimedOut{
-                        .timeout_ms = background_hard_timeout_ms.value_or(0U),
-                    });
-      return;
-    }
+    const std::optional<std::uint64_t> effective_timeout_ms =
+        background_requested ? background_hard_timeout_ms
+                             : foreground_timeout_ms;
     bash_kernel::ExecutionStop stop =
-        interrupt_requested
-            ? bash_kernel::ExecutionStop{bash_kernel::Aborted{.still_stopping =
-                                                                  false}}
-            : MapProcOutcomeToExecutionStop(outcome, foreground_timeout_ms);
+        bash_kernel::MapProcOutcomeToExecutionStop(
+            outcome, effective_timeout_ms,
+            /*force_timed_out=*/false,
+            /*force_aborted=*/interrupt_requested);
     Complete(cur, std::move(stop));
   }
 
@@ -1032,21 +1026,45 @@ struct ToolPipeline::Impl::BashCallState {
         .timeout_clamped = self->timeout_clamped,
         .shaper = self->shaper,
     };
+
+    // Set detached/done state and remove foreground teardown BEFORE calling
+    // `Adopt()`, because `Adopt()` synchronously fires
+    // `background_job_started_observer` (which may cancel active foreground
+    // batches or destroy `ToolPipeline` re-entrantly).
+    std::move_only_function<void()> saved_teardown{};
+    if (self->proc_op != 0) {
+      if (const auto it = cur->active_bash_teardowns.find(self->proc_op);
+          it != cur->active_bash_teardowns.end()) {
+        saved_teardown = std::move(it->second);
+        cur->active_bash_teardowns.erase(it);
+      }
+    }
+    self->detached_to_bg = true;
+    self->done = true;
+    self->CancelTimers();
+
     pike::Result<std::string> adopted = cur->bg_registry.Adopt(
         std::move(spec), /*arm_hard_timeout_timer=*/auto_bg);
+    Impl* after_cur = owner.Get();
     if (!adopted.has_value()) {
+      self->detached_to_bg = false;
+      self->done = false;
+      if (after_cur == nullptr) {
+        return;
+      }
+      if (self->proc_op != 0 && saved_teardown) {
+        after_cur->active_bash_teardowns.emplace(self->proc_op,
+                                                 std::move(saved_teardown));
+      }
       self->cap_overflow_timeout = true;
-      self->cap_overflow_max_jobs = cur->bg_registry.MaxJobs();
-      (void)cur->bg_registry.ProcDriver().Cancel(self->proc_op);
+      self->cap_overflow_max_jobs = after_cur->bg_registry.MaxJobs();
+      (void)after_cur->bg_registry.ProcDriver().Cancel(self->proc_op);
       return;
     }
 
-    self->detached_to_bg = true;
     self->bg_job_id = std::move(*adopted);
-    self->done = true;
-    self->CancelTimers();
-    if (self->proc_op != 0) {
-      cur->active_bash_teardowns.erase(self->proc_op);
+    if (after_cur == nullptr) {
+      return;
     }
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1156,7 +1174,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
       .timeout = args.timeout_seconds,
       .background = args.background,
   };
-  const bash_kernel::BashPrepareConfig prepare_cfg{
+  bash_kernel::BashPrepareConfig prepare_cfg{
       .workspace_root = impl->config.workspace_root,
       .background_tasks_enabled = impl->config.background_tasks_enabled,
       .default_foreground_timeout_ms =
@@ -1176,6 +1194,26 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
               : 0U,
       .shell_override = impl->config.bash_shell,
   };
+  if (impl->config.bash_execution_policy) {
+    const auto& policy = impl->config.bash_execution_policy;
+    prepare_cfg.execution_policy =
+        [&policy](const bash_kernel::BashRequest& req) {
+          const BashExecutionPolicyDecision decision =
+              policy(BashExecutionPolicyRequest{
+                  .raw_command = req.raw_command,
+                  .display_command = req.display_command,
+                  .workspace_root = req.workspace_root,
+                  .shell_executable = req.shell.executable,
+                  .background_requested = req.background_requested,
+                  .foreground_timeout_ms = req.foreground_timeout_ms,
+                  .background_hard_timeout_ms = req.background_hard_timeout_ms,
+              });
+          return bash_kernel::ExecutionPolicyDecision{
+              .allowed = decision.allowed,
+              .deny_reason = decision.deny_reason,
+          };
+        };
+  }
   pike::Result<bash_kernel::BashRequest> prepared =
       bash_kernel::PrepareBashRequest(wire, prepare_cfg, bash_env);
   if (!prepared.has_value()) {

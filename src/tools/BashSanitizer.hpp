@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ReadDecode.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +40,8 @@ class BashSanitizer {
   [[nodiscard]] std::uint64_t TotalBytes() const noexcept {
     return total_bytes_;
   }
-  [[nodiscard]] std::string_view PendingLine() const noexcept {
+  [[nodiscard]] std::string_view PendingLine() const noexcept
+      PIKE_LIFETIMEBOUND {
     return current_line_;
   }
 

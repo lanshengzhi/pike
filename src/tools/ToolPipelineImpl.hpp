@@ -78,6 +78,7 @@ struct ToolPipeline::Impl {
       const ToolCallRequest& request, const detail::ToolSearchArgs& args);
   [[nodiscard]] const BashSessionEnv& ResolveBashSessionEnv(
       const ToolBatchContext& context) const noexcept;
+  [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
   [[nodiscard]] std::string ResolveBashSpillDir(std::string_view session_id);
   [[nodiscard]] std::vector<std::string> ResolveExtraReadRoots(
       std::string_view session_id) const;

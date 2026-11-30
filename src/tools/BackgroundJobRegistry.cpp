@@ -18,43 +18,6 @@ namespace pike::tools::detail {
 
 namespace {
 
-bash_kernel::ExecutionStop MapBackgroundExitToStop(
-    const pike::ProcDriver::Outcome& outcome, bool hard_timed_out,
-    bool stop_requested, std::optional<std::uint64_t> hard_timeout_ms) {
-  if (hard_timed_out ||
-      outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
-    return bash_kernel::TimedOut{.timeout_ms = hard_timeout_ms.value_or(0U)};
-  }
-  if (stop_requested ||
-      outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
-    return bash_kernel::Aborted{.still_stopping = false};
-  }
-  switch (outcome.reason) {
-    case pike::ProcDriver::ExitReason::kExited:
-      if (outcome.orphaned_pipe) {
-        return bash_kernel::OrphanedPipe{.shell_exit_code = outcome.exit_code};
-      }
-      return bash_kernel::Exited{.exit_code = outcome.exit_code};
-    case pike::ProcDriver::ExitReason::kSignaled:
-      return bash_kernel::Signaled{
-          .signal = outcome.term_signal,
-          .signal_name = bash_kernel::SignalName(outcome.term_signal),
-      };
-    case pike::ProcDriver::ExitReason::kSpawnFailed: {
-      const pike::Error err =
-          outcome.SpawnError("bash: failed to exec subprocess");
-      return bash_kernel::SpawnFailed{
-          .err_no = static_cast<int>(err.sys_or_http_code),
-          .detail = err.message,
-      };
-    }
-    case pike::ProcDriver::ExitReason::kTimeout:
-    case pike::ProcDriver::ExitReason::kCancelled:
-      break;
-  }
-  return bash_kernel::SpawnFailed{.detail = "bash: unreachable exit reason"};
-}
-
 // Single-shot coroutine awaiter for `BackgroundJobRegistry::StartStopJob`.
 class StopJobAwaiter {
  public:
@@ -286,8 +249,9 @@ void BackgroundJobRegistry::HandleExit(
   }
 
   const bash_kernel::ExecutionStop stop =
-      MapBackgroundExitToStop(outcome, job->hard_timed_out, job->stop_requested,
-                              job->background_hard_timeout_ms);
+      bash_kernel::MapProcOutcomeToExecutionStop(
+          outcome, job->background_hard_timeout_ms, job->hard_timed_out,
+          job->stop_requested);
   const bash_kernel::BashOutcome bash_outcome{
       .stop = stop,
       .job_id = job->job_id,
@@ -481,6 +445,7 @@ BackgroundJobRegistry::TerminateAllForTeardown(bool reset_ids) {
     next_job_seq_ = 1U;
   }
 
+  std::vector<StopWaiter> waiters;
   for (auto& [id, job] : jobs) {
     (void)id;
     CancelJobTimer(*job);
@@ -490,11 +455,16 @@ BackgroundJobRegistry::TerminateAllForTeardown(bool reset_ids) {
       (void)job->shaper->Finish();
     }
     for (StopWaiter& waiter : job->stop_waiters) {
-      if (waiter.callback) {
-        waiter.callback(
-            pike::Fail(pike::ErrorCode::kCancelled,
-                       "background job terminated during teardown"));
-      }
+      waiters.push_back(std::move(waiter));
+    }
+    job->stop_waiters.clear();
+  }
+  jobs.clear();
+
+  for (StopWaiter& waiter : waiters) {
+    if (waiter.callback) {
+      waiter.callback(pike::Fail(pike::ErrorCode::kCancelled,
+                                 "background job terminated during teardown"));
     }
   }
   return terminated;

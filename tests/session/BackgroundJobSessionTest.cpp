@@ -1303,3 +1303,448 @@ TEST_CASE(
         std::string::npos);
   sub_b.Reset();
 }
+
+TEST_CASE(
+    "SessionCoordinator: destroying coordinator synchronously inside "
+    "BackgroundJobFinished during CloseSession is re-entrancy safe") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_reent_1", "bash",
+                              R"({"command":"sleep 30","background":true})"),
+                          MakeToolCall(
+                              "tc_reent_2", "bash",
+                              R"({"command":"sleep 30","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Started both."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-close-reent"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  auto coordinator = std::make_unique<SessionCoordinator>(
+      loop, adapter, pipeline, history, cfg);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, *coordinator, SubmitPrompt{.prompt = "start two bg jobs"})
+              .has_value());
+  REQUIRE(coordinator->Snapshot().active_background_jobs.size() == 2U);
+
+  int finished_events = 0;
+  auto sub = coordinator->Subscribe(64, [&](const ReadModelEvent& ev) {
+    const auto* patch = std::get_if<ReadModelPatch>(&ev);
+    if (patch == nullptr) {
+      return;
+    }
+    if (std::holds_alternative<pike::session::BackgroundJobFinished>(
+            patch->payload)) {
+      ++finished_events;
+      coordinator.reset();
+    }
+  });
+
+  const auto res =
+      coordinator->Submit(SessionCommand{pike::session::CloseSession{}});
+  CHECK(res.has_value());
+  CHECK(finished_events == 1);
+  CHECK(coordinator == nullptr);
+  CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: synthetic background completion during non-PromptRun "
+    "work wakes PromptRun immediately after that work finishes") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  SUBCASE("completes during RunUserBash") {
+    pike::EventLoop loop;
+    MockAdapter adapter(MockScript{
+        .turns =
+            {
+                MockTurn{
+                    .events =
+                        {
+                            MakeToolCall(
+                                "tc_bg_ub", "bash",
+                                R"({"command":"sleep 0.25; echo bg-during-user-bash","background":true})"),
+                            StreamFinished{FinishReason::kToolCalls},
+                        },
+                },
+                MockTurn{
+                    .events =
+                        {
+                            TextDelta{"Launched bg_1."},
+                            StreamFinished{FinishReason::kStop},
+                        },
+                },
+                MockTurn{
+                    .events =
+                        {
+                            TextDelta{"Handled bg completion after user bash."},
+                            StreamFinished{FinishReason::kStop},
+                        },
+                },
+            },
+    });
+
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    ConversationHistory history{"sess-bg-during-user-bash"};
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    cfg.user_bash_working_directory = ws.Path();
+    SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+    REQUIRE(pike::test::SubmitPromptAndWait(
+                loop, coordinator, SubmitPrompt{.prompt = "start bg job"})
+                .has_value());
+    REQUIRE(coordinator.turn_settled());
+    REQUIRE(coordinator.has_active_background_jobs());
+
+    bool user_bash_finished = false;
+    bool saw_synthetic_queued_during_user_bash = false;
+    auto sub = coordinator.Subscribe(128, [&](const ReadModelEvent& ev) {
+      const auto* patch = std::get_if<ReadModelPatch>(&ev);
+      if (patch == nullptr) {
+        return;
+      }
+      if (std::holds_alternative<pike::session::UserBashFinished>(
+              patch->payload)) {
+        user_bash_finished = true;
+      }
+      if (!user_bash_finished) {
+        if (const auto* q = std::get_if<pike::session::QueuedPromptsChanged>(
+                &patch->payload)) {
+          for (const auto& item : q->prompts) {
+            if (item.synthetic) {
+              saw_synthetic_queued_during_user_bash = true;
+            }
+          }
+        }
+      }
+    });
+
+    // Run a user bash command that outlives the background job so bg_1
+    // finishes while RunUserBash is active (`HasActiveWork() == true`).
+    REQUIRE(coordinator
+                .Submit(SessionCommand{pike::session::RunUserBash{
+                    .command = "sleep 0.5; echo user-bash-done",
+                }})
+                .has_value());
+
+    REQUIRE(PumpUntil(
+        loop,
+        [&]() {
+          return user_bash_finished &&
+                 coordinator.Snapshot().prompt_runs >= 2U &&
+                 coordinator.quiescent();
+        },
+        std::chrono::seconds{5}));
+
+    CHECK(saw_synthetic_queued_during_user_bash);
+    CHECK(coordinator.turn_settled());
+    CHECK(coordinator.quiescent());
+    REQUIRE(adapter.Requests().size() == 3U);
+    CHECK(adapter.Requests()[2].messages.back().content.find(
+              "bg-during-user-bash") != std::string::npos);
+    sub.Reset();
+  }
+
+  SUBCASE("completes during async CompactSession") {
+    pike::EventLoop loop;
+    // Wraps MockAdapter so the compaction summary Stream (turn index 2)
+    // completes asynchronously after bg_1 finishes while CompactSession is
+    // still in flight (`active_compact.active == true`).
+    class DelayedCompactAdapter final : public pike::ai::ProviderAdapter {
+     public:
+      DelayedCompactAdapter(pike::EventLoop& loop_ref, MockScript script)
+          : loop_(loop_ref), inner_(std::move(script)) {}
+
+      pike::Result<pike::OpId> StartStream(
+          const pike::ai::InferenceRequest& request, EventCallback on_event,
+          CompletionCallback on_complete) override {
+        const std::size_t idx = call_index_++;
+        if (idx == 2U) {
+          requests_.push_back(request);
+          const pike::OpId op = loop_.CreateOp();
+          (void)loop_.ScheduleTimerAfter(
+              std::chrono::milliseconds{450},
+              [this, op, ev = std::move(on_event),
+               done = std::move(on_complete)]() mutable {
+                if (ev) {
+                  ev(TextDelta{"Summary of earlier turns."});
+                  ev(StreamFinished{FinishReason::kStop});
+                }
+                loop_.Complete(op);
+                if (done) {
+                  done(pike::Ok());
+                }
+              });
+          return op;
+        }
+        requests_.push_back(request);
+        return inner_.StartStream(request, std::move(on_event),
+                                  std::move(on_complete));
+      }
+
+      bool Cancel(pike::OpId op) override { return inner_.Cancel(op); }
+      pike::Result<void> ValidateModel(std::string_view m) const override {
+        return inner_.ValidateModel(m);
+      }
+      pike::Result<void> SelectModel(std::string_view m) override {
+        return inner_.SelectModel(m);
+      }
+      std::optional<pike::ai::ModelInfo> ResolveModel(
+          std::string_view m) const override {
+        return inner_.ResolveModel(m);
+      }
+      std::vector<pike::ai::ModelInfo> CatalogModels() const override {
+        return inner_.CatalogModels();
+      }
+      const std::vector<pike::ai::InferenceRequest>& Requests() const noexcept {
+        return requests_;
+      }
+
+     private:
+      pike::EventLoop& loop_;
+      MockAdapter inner_;
+      std::size_t call_index_{0};
+      std::vector<pike::ai::InferenceRequest> requests_{};
+    };
+
+    DelayedCompactAdapter adapter(
+        loop,
+        MockScript{
+            .turns =
+                {
+                    MockTurn{
+                        .events =
+                            {
+                                MakeToolCall(
+                                    "tc_bg_cmp", "bash",
+                                    R"({"command":"sleep 0.2; echo bg-during-compact","background":true})"),
+                                StreamFinished{FinishReason::kToolCalls},
+                            },
+                    },
+                    MockTurn{
+                        .events =
+                            {
+                                TextDelta{"Launched bg_1 before compact."},
+                                StreamFinished{FinishReason::kStop},
+                            },
+                    },
+                    // Turn 4 (inner index 2): synthetic wakeup PromptRun after
+                    // compaction finishes.
+                    MockTurn{
+                        .events =
+                            {
+                                TextDelta{
+                                    "Handled bg completion after compact."},
+                                StreamFinished{FinishReason::kStop},
+                            },
+                    },
+                },
+        });
+
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    ConversationHistory history{"sess-bg-during-compact"};
+    // Seed enough prior records so manual CompactSession actually runs
+    // compaction instead of returning "nothing to compact".
+    for (int i = 0; i < 6; ++i) {
+      REQUIRE(history
+                  .Append(pike::session::UserPromptRecord{
+                      .text = "prior user message " + std::to_string(i) + " " +
+                              std::string(200, 'a'),
+                  })
+                  .has_value());
+      REQUIRE(history
+                  .Append(pike::session::AssistantTurnRecord{
+                      .text = "prior assistant reply " + std::to_string(i) +
+                              " " + std::string(200, 'b'),
+                  })
+                  .has_value());
+    }
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    cfg.compaction.keep_recent_tokens = 20;
+    SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+    REQUIRE(pike::test::SubmitPromptAndWait(
+                loop, coordinator, SubmitPrompt{.prompt = "start bg job"})
+                .has_value());
+    REQUIRE(coordinator.turn_settled());
+    REQUIRE(coordinator.has_active_background_jobs());
+
+    bool compaction_finished = false;
+    auto sub = coordinator.Subscribe(128, [&](const ReadModelEvent& ev) {
+      const auto* patch = std::get_if<ReadModelPatch>(&ev);
+      if (patch != nullptr &&
+          std::holds_alternative<pike::session::CompactionFinished>(
+              patch->payload)) {
+        compaction_finished = true;
+      }
+    });
+
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::CompactSession{}})
+                .has_value());
+
+    REQUIRE(PumpUntil(
+        loop,
+        [&]() {
+          return compaction_finished &&
+                 coordinator.Snapshot().prompt_runs >= 2U &&
+                 coordinator.quiescent();
+        },
+        std::chrono::seconds{5}));
+
+    CHECK(coordinator.turn_settled());
+    CHECK(coordinator.quiescent());
+    REQUIRE(adapter.Requests().size() == 4U);
+    CHECK(adapter.Requests()[3].messages.back().content.find(
+              "bg-during-compact") != std::string::npos);
+    sub.Reset();
+  }
+}
+
+TEST_CASE(
+    "SessionCoordinator: ClearQueuedPrompts clears user prompts while "
+    "preserving queued synthetic background completions") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_bg_clear", "bash",
+                              R"({"command":"sleep 0.2; echo bg-preserved-across-clear","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Started bg_1."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_fg_hold", "bash",
+                              R"({"command":"sleep 0.6; echo fg-ok","timeout":2})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Foreground done."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{
+                              "Acknowledged preserved synthetic completion."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-clear-preserves-synth"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{.prompt = "launch bg"})
+              .has_value());
+  REQUIRE(coordinator.has_active_background_jobs());
+
+  // Start a foreground run that holds the session busy while bg_1 finishes.
+  REQUIRE(
+      coordinator.Submit(SessionCommand{SubmitPrompt{.prompt = "hold busy"}})
+          .has_value());
+  REQUIRE(coordinator
+              .Submit(SessionCommand{SubmitPrompt{
+                  .prompt = "user queued note",
+                  .delivery = pike::session::PromptDelivery::kFollowUp,
+              }})
+              .has_value());
+
+  // Wait until both the user prompt and the synthetic bg completion are queued.
+  REQUIRE(PumpUntil(
+      loop,
+      [&]() {
+        bool has_user = false;
+        bool has_synth = false;
+        for (const auto& qp : coordinator.Snapshot().queued_prompts) {
+          if (qp.synthetic) {
+            has_synth = true;
+          } else {
+            has_user = true;
+          }
+        }
+        return has_user && has_synth;
+      },
+      std::chrono::seconds{3}));
+
+  // ClearQueuedPrompts must drop ONLY the user prompt and keep the synthetic
+  // background completion queued.
+  REQUIRE(
+      coordinator.Submit(SessionCommand{pike::session::ClearQueuedPrompts{}})
+          .has_value());
+  REQUIRE(coordinator.Snapshot().queued_prompts.size() == 1U);
+  CHECK(coordinator.Snapshot().queued_prompts[0].synthetic == true);
+
+  // Wait for the run to drain the preserved synthetic completion and settle.
+  REQUIRE(PumpUntil(
+      loop, [&]() { return coordinator.quiescent(); },
+      std::chrono::seconds{5}));
+  REQUIRE(adapter.Requests().size() == 5U);
+  const auto& final_msgs = adapter.Requests()[4].messages;
+  REQUIRE(!final_msgs.empty());
+  CHECK(final_msgs.back().content.find("bg-preserved-across-clear") !=
+        std::string::npos);
+  for (const auto& msg : final_msgs) {
+    CHECK(msg.content.find("user queued note") == std::string::npos);
+  }
+}

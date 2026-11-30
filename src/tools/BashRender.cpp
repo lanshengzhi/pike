@@ -134,6 +134,71 @@ std::string FormatDurationSeconds(std::uint64_t ms) {
   return std::format("{:.3g}s", secs);
 }
 
+std::string DescribeBashStopStatus(
+    std::string_view execution_stop, std::optional<int> exit_code,
+    std::optional<int> signal, std::optional<std::string_view> signal_name) {
+  if (execution_stop == "exited" && exit_code.has_value()) {
+    return "exited with code " + std::to_string(*exit_code);
+  }
+  if (execution_stop == "orphaned_pipe" && exit_code.has_value()) {
+    return "exited with code " + std::to_string(*exit_code) +
+           " (orphaned descendants terminated)";
+  }
+  if (execution_stop == "signaled" && signal.has_value()) {
+    const std::string name = signal_name.has_value() && !signal_name->empty()
+                                 ? std::string{*signal_name}
+                                 : SignalName(*signal);
+    return "terminated by signal " + name + " (" +
+           std::to_string(128 + *signal) + ")";
+  }
+  if (execution_stop == "timed_out") {
+    return "timed out";
+  }
+  if (execution_stop == "aborted") {
+    return "stopped";
+  }
+  return execution_stop.empty() ? std::string{"finished"}
+                                : std::string{execution_stop};
+}
+
+ExecutionStop MapProcOutcomeToExecutionStop(
+    const pike::ProcDriver::Outcome& outcome,
+    std::optional<std::uint64_t> timeout_ms, bool force_timed_out,
+    bool force_aborted) {
+  if (force_timed_out ||
+      outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
+    return TimedOut{.timeout_ms = timeout_ms.value_or(0U)};
+  }
+  if (force_aborted ||
+      outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
+    return Aborted{.still_stopping = false};
+  }
+  switch (outcome.reason) {
+    case pike::ProcDriver::ExitReason::kExited:
+      if (outcome.orphaned_pipe) {
+        return OrphanedPipe{.shell_exit_code = outcome.exit_code};
+      }
+      return Exited{.exit_code = outcome.exit_code};
+    case pike::ProcDriver::ExitReason::kSignaled:
+      return Signaled{
+          .signal = outcome.term_signal,
+          .signal_name = SignalName(outcome.term_signal),
+      };
+    case pike::ProcDriver::ExitReason::kSpawnFailed: {
+      const pike::Error err =
+          outcome.SpawnError("bash: failed to exec subprocess");
+      return SpawnFailed{
+          .err_no = static_cast<int>(err.sys_or_http_code),
+          .detail = err.message,
+      };
+    }
+    case pike::ProcDriver::ExitReason::kTimeout:
+    case pike::ProcDriver::ExitReason::kCancelled:
+      break;
+  }
+  return SpawnFailed{.detail = "bash: unreachable exit reason"};
+}
+
 BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
   BashDetailsWire wire{
       .execution_stop = std::string{ExecutionStopName(outcome.stop)},
@@ -287,13 +352,15 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
           res.success = true;
           res.content = std::move(body);
         } else if constexpr (std::same_as<T, Aborted>) {
-          constexpr std::string_view kStatus = "Command aborted";
-          AppendLine(body, kStatus);
+          const std::string status =
+              outcome.job_id.has_value() && !outcome.job_id->empty()
+                  ? ("Background job " + *outcome.job_id + " stopped")
+                  : std::string{"Command aborted"};
+          AppendLine(body, status);
           res.success = false;
           res.error_presentation = ToolErrorPresentation::kToolRenderedBody;
           res.content = std::move(body);
-          res.error = pike::MakeError(pike::ErrorCode::kCancelled,
-                                      std::string{kStatus});
+          res.error = pike::MakeError(pike::ErrorCode::kCancelled, status);
         } else if constexpr (std::same_as<T, SpawnFailed>) {
           res.success = false;
           res.error_presentation = ToolErrorPresentation::kFrameworkPrefix;
@@ -313,37 +380,6 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
   return res;
 }
 
-namespace {
-
-std::string DescribeCompletedStatus(const BackgroundJobCompleted& completed) {
-  if (completed.execution_stop == "exited" && completed.exit_code.has_value()) {
-    return "exited with code " + std::to_string(*completed.exit_code);
-  }
-  if (completed.execution_stop == "orphaned_pipe" &&
-      completed.exit_code.has_value()) {
-    return "exited with code " + std::to_string(*completed.exit_code) +
-           " (orphaned descendants terminated)";
-  }
-  if (completed.execution_stop == "signaled" && completed.signal.has_value()) {
-    const std::string name =
-        completed.signal_name.has_value() && !completed.signal_name->empty()
-            ? *completed.signal_name
-            : SignalName(*completed.signal);
-    return "terminated by signal " + name + " (" +
-           std::to_string(128 + *completed.signal) + ")";
-  }
-  if (completed.execution_stop == "timed_out") {
-    return "timed out";
-  }
-  if (completed.execution_stop == "aborted") {
-    return "stopped";
-  }
-  return completed.execution_stop.empty() ? std::string{"finished"}
-                                          : completed.execution_stop;
-}
-
-}  // namespace
-
 ToolOutcome RenderBashStopToolOutcome(const ToolCallRequest& request,
                                       const BackgroundJobCompleted& completed,
                                       bool already_finished) {
@@ -356,10 +392,15 @@ ToolOutcome RenderBashStopToolOutcome(const ToolCallRequest& request,
   };
 
   if (already_finished) {
-    std::string summary = "Background job " + completed.job_id +
-                          " already finished (" +
-                          DescribeCompletedStatus(completed) + "; wall time " +
-                          FormatDurationSeconds(completed.wall_time_ms);
+    const std::optional<std::string_view> sig_name =
+        completed.signal_name.has_value()
+            ? std::optional<std::string_view>{*completed.signal_name}
+            : std::nullopt;
+    std::string summary =
+        "Background job " + completed.job_id + " already finished (" +
+        DescribeBashStopStatus(completed.execution_stop, completed.exit_code,
+                               completed.signal, sig_name) +
+        "; wall time " + FormatDurationSeconds(completed.wall_time_ms);
     if (completed.spill_path.has_value() && !completed.spill_path->empty()) {
       summary += "; output: " + *completed.spill_path;
     }
@@ -368,17 +409,12 @@ ToolOutcome RenderBashStopToolOutcome(const ToolCallRequest& request,
     return res;
   }
 
-  std::string body = completed.rendered_output;
-  constexpr std::string_view kAbortedLine = "Command aborted";
-  if (completed.execution_stop == "aborted") {
-    if (body == kAbortedLine) {
-      body.clear();
-    } else if (body.ends_with("\nCommand aborted")) {
-      body.resize(body.size() - kAbortedLine.size() - 1U);
-    }
-    AppendLine(body, "Background job " + completed.job_id + " stopped");
+  if (completed.rendered_output.empty() &&
+      completed.execution_stop == "aborted") {
+    res.content = "Background job " + completed.job_id + " stopped";
+  } else {
+    res.content = completed.rendered_output;
   }
-  res.content = std::move(body);
   return res;
 }
 

@@ -3752,3 +3752,163 @@ TEST_CASE(
 
   ctrl.Stop();
 }
+
+TEST_CASE(
+    "TuiController: Alt+Up restores user queued prompts while preserving "
+    "synthetic background completions") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+
+  const std::string turn0 =
+      "data: "
+      "{\"id\":\"chatcmpl-altup-0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_bg_altup\","
+      "\"type\":\"function\",\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sleep 2.3; echo "
+      "bg-survived-altup\\\",\\\"background\\\":true}\"}}]},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: "
+      "{\"id\":\"chatcmpl-altup-0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn1 =
+      "data: "
+      "{\"id\":\"chatcmpl-altup-1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"Started background job.\"},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn2 =
+      "data: "
+      "{\"id\":\"chatcmpl-altup-2\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_fg_altup\","
+      "\"type\":\"function\",\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sleep 0.9; echo "
+      "fg-finished\\\"}\"}}]},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: "
+      "{\"id\":\"chatcmpl-altup-2\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn3 =
+      "data: "
+      "{\"id\":\"chatcmpl-altup-3\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"Foreground finished.\"},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn4 =
+      "data: "
+      "{\"id\":\"chatcmpl-altup-4\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"Synthetic completion delivered.\"},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+  REQUIRE(WriteFile(sse_dir + "/turn-2.sse", turn2));
+  REQUIRE(WriteFile(sse_dir + "/turn-3.sse", turn3));
+  REQUIRE(WriteFile(sse_dir + "/turn-4.sse", turn4));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_state{"PIKE_STATE_DIR", dir.Path() + "/state"};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.runtime.background_tasks_enabled = true;
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 26);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  auto pump_until = [&](const auto& pred, std::chrono::milliseconds limit =
+                                              std::chrono::milliseconds{6000}) {
+    const auto deadline = pike::EventLoop::Now() + limit;
+    while (!pred() && pike::EventLoop::Now() < deadline) {
+      const pike::OpId tick = (*runtime)->Loop().CreateOp();
+      (void)(*runtime)->Loop().ScheduleTimerAfter(
+          std::chrono::milliseconds{15},
+          [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    }
+    return pred();
+  };
+
+  // Launch background job (takes ~2s launch window to detach, then ~0.3s more
+  // to finish).
+  TypeText(ctrl, "start bg");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(pump_until([&]() {
+    return ctrl.State().prompt_runs >= 1U && ctrl.State().turn_settled() &&
+           ctrl.State().has_active_background_jobs();
+  }));
+
+  // Start foreground work (~0.9s) and queue a user follow-up while running.
+  TypeText(ctrl, "run foreground");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+
+  TypeText(ctrl, "user queued draft");
+  PressKey(ctrl, Key::kAltEnter);
+
+  // Wait until bg_1 finishes mid-run and queues its synthetic completion.
+  REQUIRE(pump_until([&]() {
+    bool has_user = false;
+    bool has_synth = false;
+    for (const auto& qp : ctrl.State().queued_prompts) {
+      if (qp.synthetic) {
+        has_synth = true;
+      } else {
+        has_user = true;
+      }
+    }
+    return has_user && has_synth;
+  }));
+
+  // Alt+Up restores ONLY the user prompt to the editor and keeps the synthetic
+  // completion in the queue.
+  PressKey(ctrl, Key::kUp, /*shift_mod=*/false, /*ctrl_mod=*/false,
+           /*alt_mod=*/true);
+  CHECK(ctrl.EditorText() == "user queued draft");
+  REQUIRE(ctrl.State().queued_prompts.size() == 1U);
+  CHECK(ctrl.State().queued_prompts[0].synthetic == true);
+
+  // Foreground run finishes and drains the preserved synthetic completion.
+  REQUIRE(pump_until([&]() { return ctrl.State().quiescent(); }));
+
+  bool saw_synthetic_record = false;
+  for (const auto& rec : ctrl.State().records) {
+    if (const auto* delta =
+            std::get_if<pike::session::RuntimeContextDeltaRecord>(
+                &rec.record)) {
+      if (delta->kind == "background_job_completed" &&
+          delta->content.find("bg-survived-altup") != std::string::npos) {
+        saw_synthetic_record = true;
+      }
+    }
+  }
+  CHECK(saw_synthetic_record);
+
+  ctrl.Stop();
+}

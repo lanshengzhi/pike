@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/tools/BashDetailsWire.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -86,36 +88,6 @@ struct SpawnFailed {
 
 using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
                                    Detached, Aborted, SpawnFailed>;
-
-struct BudgetUsage {
-  std::uint64_t lines{0};
-  std::uint64_t chars{0};
-  std::uint64_t est_tokens{0};
-  bool operator==(const BudgetUsage&) const = default;
-};
-
-// Strictly body-free wire struct serialized via Glaze into `details_json` on
-// every terminal and `detached` bash outcome.
-struct BashDetailsWire {
-  std::string execution_stop{};
-  std::optional<std::string> job_id{};
-  std::optional<int> exit_code{};
-  std::optional<int> signal{};
-  std::optional<std::string> signal_name{};
-  std::uint64_t wall_time_ms{0};
-  std::optional<std::uint64_t> foreground_timeout_ms{};
-  std::optional<std::uint64_t> requested_timeout_ms{};
-  bool orphaned_processes_killed{false};
-  bool truncated{false};
-  bool binary{false};
-  bool lossy{false};
-  std::uint64_t total_bytes{0};
-  std::uint64_t total_lines{0};
-  std::uint64_t spill_elided_bytes{0};
-  BudgetUsage budget_used{};
-  std::optional<std::string> spill_path{};
-  std::optional<std::string> spill_error{};
-};
 
 enum class ShellKind : std::uint8_t {
   kBash = 0,
