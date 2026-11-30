@@ -119,7 +119,9 @@ TEST_CASE(
     CHECK(!first.empty());
     // Every emitted boundary must decode cleanly with zero lossy replacements.
     BashSanitizer verify_first;
-    CHECK(verify_first.Feed(first) + verify_first.Flush() == first);
+    std::string verified = verify_first.Feed(first);
+    verified += verify_first.Flush();
+    CHECK(verified == first);
     CHECK_FALSE(verify_first.IsLossy());
 
     const std::string rest = sanitizer.Flush();

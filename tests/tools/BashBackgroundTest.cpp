@@ -368,6 +368,18 @@ TEST_CASE(
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
     CHECK(started.empty());
     CHECK(completed.empty());
+
+    const ToolOutcome fast_sig =
+        RunTool(loop, pipeline, "bg_fast_sig", "bash",
+                R"({"command":"echo dying; kill -9 $$","background":true})");
+    CHECK(fast_sig.success == false);
+    CHECK(fast_sig.error_presentation ==
+          ToolErrorPresentation::kToolRenderedBody);
+    CHECK(fast_sig.content.find("Command terminated by signal SIGKILL (137)") !=
+          std::string::npos);
+    CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
+    CHECK(started.empty());
+    CHECK(completed.empty());
   }
 
   SUBCASE(
@@ -847,21 +859,29 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{100},
+            .bash_default_timeout = std::chrono::milliseconds{150},
             .bash_termination_grace = std::chrono::milliseconds{100},
             .background_tasks_enabled = false,
+            .bash_max_output_lines = 4U,
             .artifacts_dir = artifacts.Path(),
+            .bash_session_env = {.session_id = "sess-sync-to"},
         }};
 
-    const ToolOutcome timed_out =
-        RunTool(loop, pipeline, "sync_to", "bash",
-                R"({"command":"echo before-kill; sleep 30"})");
+    const ToolOutcome timed_out = RunTool(
+        loop, pipeline, "sync_to", "bash",
+        R"({"command":"i=1; while [ $i -le 20 ]; do echo \"before-kill-$i\"; i=$((i+1)); done; sleep 30"})");
     CHECK(timed_out.success == false);
     CHECK(timed_out.error.code == pike::ErrorCode::kTimeout);
     CHECK(timed_out.error_presentation ==
           ToolErrorPresentation::kToolRenderedBody);
-    CHECK(timed_out.content.find("before-kill") != std::string::npos);
-    CHECK(timed_out.content.find("Command timed out after 0.1s") !=
+    CHECK(timed_out.content.find("before-kill-1\n") != std::string::npos);
+    CHECK(timed_out.content.find("before-kill-20\n") != std::string::npos);
+    CHECK(timed_out.content.find("Command timed out after 0.15s") !=
+          std::string::npos);
+    REQUIRE(timed_out.spilled_output_path.has_value());
+    std::error_code ec;
+    CHECK(std::filesystem::exists(*timed_out.spilled_output_path, ec));
+    CHECK(ReadFile(*timed_out.spilled_output_path).find("before-kill-10\n") !=
           std::string::npos);
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
   }

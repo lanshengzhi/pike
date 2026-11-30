@@ -1,5 +1,7 @@
 #include "BashSpill.hpp"
 
+#include "ReadKernel.hpp"
+#include "ReadRender.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <doctest/doctest.h>
@@ -205,13 +207,35 @@ TEST_CASE(
   }
 
   SUBCASE("real >32 MiB stream compacts cleanly to ~16 MiB bounded disk") {
+    const std::string spill_dir = tmp.path + "/real32m";
     RollingSpillSink sink{RollingSpillConfig{
-        .spill_dir = tmp.path + "/real32m",
+        .spill_dir = spill_dir,
         .file_stem = "big_build",
     }};
     REQUIRE(sink.Materialize());
+    REQUIRE(sink.SpillPath().has_value());
+    const std::string spill_path = *sink.SpillPath();
+    const pike::tools::read_kernel::PathPolicy confined =
+        pike::tools::read_kernel::PathPolicy::ConfinedToRoot(tmp.path,
+                                                             {spill_dir});
 
-    // Build a 64 KiB block of 64-byte lines and stream 34 MiB (~544 blocks).
+    auto read_live_tail = [&]() -> std::string {
+      const pike::tools::read_kernel::ReadRequest req{
+          .display_path = spill_path,
+          .offset = -100,
+      };
+      const auto res =
+          pike::tools::read_kernel::ReadFromPath(spill_path, confined, req);
+      REQUIRE(res.has_value());
+      const auto rendered =
+          pike::tools::read_kernel::RenderModelView(*res, req);
+      REQUIRE(rendered.has_value());
+      return *rendered;
+    };
+
+    // Build a 64 KiB block of 64-byte lines and stream ~36 MiB (~576 blocks),
+    // verifying concurrent `read(path, offset=-100)` before compaction,
+    // immediately after compaction while still streaming, and after Finish().
     std::string block;
     block.reserve(64U * 1024U);
     for (int i = 0; i < 1024; ++i) {
@@ -219,24 +243,41 @@ TEST_CASE(
           "build-log-line-0123456789abcdef0123456789abcdef0123456789abcde\n";
     }
     sink.Append("FIRST-HEAD-MARKER-LINE\n");
-    for (int b = 0; b < 544; ++b) {
+    for (int b = 0; b < 576; ++b) {
       sink.Append(block);
+      if (b == 160) {
+        // ~10 MiB (pre-compaction): live tail read succeeds.
+        sink.Append("PRE-COMPACT-LIVE-MARKER\n");
+        CHECK(sink.SpillElidedBytes() == 0U);
+        const std::string pre_tail = read_live_tail();
+        CHECK(pre_tail.find("PRE-COMPACT-LIVE-MARKER\n") != std::string::npos);
+      } else if (b == 540) {
+        // ~34 MiB (post-compaction, while sink is STILL open & appending):
+        // concurrent `read(path, offset=-100)` sees live tail without tearing.
+        sink.Append("POST-COMPACT-LIVE-MARKER\n");
+        CHECK(sink.SpillElidedBytes() >= 15ULL * 1024U * 1024U);
+        const std::string mid_tail = read_live_tail();
+        CHECK(mid_tail.find("POST-COMPACT-LIVE-MARKER\n") != std::string::npos);
+      }
     }
     sink.Append("FINAL-TAIL-MARKER-LINE\n");
     sink.Finish();
 
     CHECK_FALSE(sink.SpillError().has_value());
     CHECK(sink.SpillElidedBytes() >= 15ULL * 1024U * 1024U);
-    REQUIRE(sink.SpillPath().has_value());
 
     struct stat st{};
-    REQUIRE(::stat(sink.SpillPath()->c_str(), &st) == 0);
-    // Bounded well below 32 MiB watermark (~16 MiB + 2 MiB post-compaction).
+    REQUIRE(::stat(spill_path.c_str(), &st) == 0);
+    // Bounded well below 32 MiB watermark (~16 MiB + ~4 MiB post-compaction).
     CHECK(static_cast<std::uint64_t>(st.st_size) < 24ULL * 1024U * 1024U);
     CHECK(static_cast<std::uint64_t>(st.st_size) > 15ULL * 1024U * 1024U);
 
+    // Final `read(path, offset=-100)` observes the final tail cleanly.
+    const std::string final_tail = read_live_tail();
+    CHECK(final_tail.find("FINAL-TAIL-MARKER-LINE\n") != std::string::npos);
+
     // Verify head and tail markers are readable from the compacted file.
-    const int rfd_raw = ::open(sink.SpillPath()->c_str(), O_RDONLY | O_CLOEXEC);
+    const int rfd_raw = ::open(spill_path.c_str(), O_RDONLY | O_CLOEXEC);
     REQUIRE(rfd_raw >= 0);
     pike::UniqueFd rfd{rfd_raw};
     std::array<char, 64> head_buf{};
@@ -249,6 +290,43 @@ TEST_CASE(
             static_cast<ssize_t>(tail_buf.size()));
     CHECK(std::string_view{tail_buf.data(), tail_buf.size()}.ends_with(
         "FINAL-TAIL-MARKER-LINE\n"));
+  }
+
+  SUBCASE(
+      "compaction failure on read-only spill directory records spill_error "
+      "gracefully") {
+    const std::string ro_dir = tmp.path + "/ro_compact";
+    RollingSpillSink sink{RollingSpillConfig{
+        .spill_dir = ro_dir,
+        .file_stem = "ro_call",
+        .compact_watermark_bytes = 2048U,
+        .head_bytes = 256U,
+        .tail_bytes = 512U,
+    }};
+    REQUIRE(sink.Materialize("first-line\n"));
+
+    struct ModeRestoreGuard {
+      std::string dir;
+      ~ModeRestoreGuard() noexcept {
+        if (!dir.empty()) {
+          std::error_code ec;
+          std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                       ec);
+        }
+      }
+    } restore{ro_dir};
+
+    // Only enforce EACCES if not running as root (root bypasses DAC mode bits).
+    if (::geteuid() != 0) {
+      REQUIRE(::chmod(ro_dir.c_str(), 0500) == 0);
+      for (int i = 0; i < 200; ++i) {
+        sink.Append("overflow-row-0123456789abcdef\n");
+      }
+      sink.Finish();
+      REQUIRE(sink.SpillError().has_value());
+      CHECK(!sink.SpillError()->empty());
+      CHECK_FALSE(sink.IsMaterialized());
+    }
   }
 }
 
@@ -461,8 +539,52 @@ TEST_CASE(
     CHECK(out.budget_used.chars <= 40U);
     // Resulting body must be strictly valid UTF-8.
     pike::tools::bash_kernel::BashSanitizer check_utf8;
-    CHECK(check_utf8.Feed(out.body) + check_utf8.Flush() == out.body);
+    std::string verified = check_utf8.Feed(out.body);
+    verified += check_utf8.Flush();
+    CHECK(verified == out.body);
     CHECK_FALSE(check_utf8.IsLossy());
+  }
+
+  SUBCASE("single 100 KB line with no newlines slices codepoint-safely") {
+    OutputShaper shaper{BashBudget{},
+                        RollingSpillConfig{.spill_dir = tmp.path + "/mega100k",
+                                           .file_stem = "mega100k"}};
+    std::string mega = "START-100KB-";
+    // Mix ASCII and 3-byte UTF-8 ('日') across >100 KB with zero newlines.
+    while (mega.size() < 102'400U) {
+      mega += "abcdef\xE6\x97\xA5";
+    }
+    mega += "-END-100KB";
+
+    // Feed in realistic 4 KiB pipe-sized chunks.
+    for (std::size_t off = 0U; off < mega.size(); off += 4096U) {
+      const std::size_t len = std::min<std::size_t>(4096U, mega.size() - off);
+      (void)shaper.FeedRaw(std::string_view{mega.data() + off, len});
+    }
+    const BashOutputSummary out = shaper.Finish();
+    CHECK(out.truncated);
+    CHECK_FALSE(out.binary);
+    CHECK_FALSE(out.lossy);
+    CHECK(out.total_lines == 1U);
+    CHECK(out.total_bytes == mega.size());
+    CHECK(out.budget_used.chars <=
+          pike::tools::bash_kernel::kDefaultPerLineCap);
+    CHECK(out.body.starts_with("START-100KB-"));
+    CHECK(out.body.ends_with("-END-100KB"));
+    CHECK(out.body.find("chars omitted from line 1") != std::string::npos);
+
+    // Inline preview must be strictly valid UTF-8 with zero U+FFFD
+    // replacements.
+    pike::tools::bash_kernel::BashSanitizer utf8_check;
+    std::string verified = utf8_check.Feed(out.body);
+    verified += utf8_check.Flush();
+    CHECK(verified == out.body);
+    CHECK_FALSE(utf8_check.IsLossy());
+
+    REQUIRE(out.spill_path.has_value());
+    const auto disk = pike::ReadFileToString(*out.spill_path);
+    REQUIRE(disk.has_value());
+    CHECK(*disk == mega);
   }
 
   SUBCASE("gracefully records spill_error when spill directory is unwritable") {

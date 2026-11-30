@@ -137,8 +137,12 @@ The ordered, observable holding area for Steering and Follow-Up messages not yet
 _Avoid_: Worker queue, thread mailbox
 
 **Settled**:
-The session state in which no Prompt Run is active and no queued message remains, as opposed to the end of one low-level run that may leave queued messages behind.
-_Avoid_: Idle, finished flag
+The session state in which no Prompt Run is active and no queued message remains, keeping interactive input unlocked even while Background Jobs continue running; distinct from Quiescent and from the end of one low-level run that may leave queued messages behind.
+_Avoid_: Idle, finished flag, fully drained
+
+**Quiescent**:
+The session state in which the session is Settled (no active Prompt Run and no queued messages) and no Background Jobs are running, distinct from Settled so interactive input stays unlocked while background commands execute.
+_Avoid_: turn-settled, blocked idle
 
 ### Tools and MCP
 
@@ -173,6 +177,30 @@ _Avoid_: file handle, content hash, inode cache
 **Fuzzy Match**:
 The second-chance text match used when an edit's target text is not present verbatim: per-line trailing whitespace, smart quotes, dashes, special spaces, and fullwidth forms are folded before comparing, and the accepted replacement is widened to whole lines so untouched bytes keep their original trailing whitespace, line endings, and byte-order mark.
 _Avoid_: Approximate match, regex replace, best-effort patch
+
+**Command Execution**:
+A single stateless, process-group-isolated shell invocation and its deterministic terminal or detached outcome, sanitized bounded output projection, and body-free structured metadata.
+_Avoid_: persistent shell session, raw subprocess wrapper
+
+**Execution Stop**:
+The closed terminal or handoff outcome of a single Command Execution (`Exited`, `Signaled`, `TimedOut`, `OrphanedPipe`, `Detached`, `Aborted`, or `SpawnFailed`), kept distinct from assistant-turn `stop_reason` and Page Stop.
+_Avoid_: stop_reason, raw exit status
+
+**Background Job**:
+A session-scoped Command Execution that has detached from its originating foreground tool call to continue running asynchronously within the session runtime, waking the Session Coordinator with a synthetic completion notification when finished.
+_Avoid_: detached daemon, background worker thread, polled task
+
+**Orphaned Pipe**:
+The condition in which a Command Execution's shell process has exited while descendant processes still hold inherited output descriptors open past the post-exit drain window, resolved by terminating surviving process-group members and disclosing the shell's exit status.
+_Avoid_: zombie hang, lingering pipe timeout
+
+**Output Spill**:
+The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution overflows its inline budget or detaches into a Background Job, atomically compacted via a sibling file above its watermark without killing the command and authorized for confined `read` continuation.
+_Avoid_: double spillover, leaked temporary log, in-memory tail ring
+
+**Execution Policy**:
+The injectable pre-execution authorization and confinement seam evaluated before spawning a Command Execution, defaulting to unrestricted workspace execution.
+_Avoid_: hardcoded regex blacklist, inline approval UI
 
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
