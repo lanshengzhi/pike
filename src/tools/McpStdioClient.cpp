@@ -1,13 +1,12 @@
 #include "McpStdioClient.hpp"
 
+#include "McpAsync.hpp"
 #include "McpPeer.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include <pike/support/ProcDriver.hpp>
-#include <pike/tools/ToolPipeline.hpp>
 
 #include <algorithm>
 #include <charconv>
-#include <cstring>
 #include <format>
 #include <memory>
 #include <unordered_map>
@@ -43,20 +42,14 @@ std::optional<std::int64_t> ParseResponseId(const McpIncoming& frame) noexcept {
     return std::nullopt;
   }
   std::int64_t value = 0;
-  const char* begin = frame.id.data();
-  const char* end = begin + frame.id.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  if (ec != std::errc{} || ptr != end) {
-    return std::nullopt;
-  }
-  return value;
+  const char* end = frame.id.data() + frame.id.size();
+  const auto [ptr, ec] = std::from_chars(frame.id.data(), end, value);
+  return (ec == std::errc{} && ptr == end) ? std::optional<std::int64_t>{value}
+                                           : std::nullopt;
 }
 
 }  // namespace
 
-// Non-blocking MCP stdio transport (ADR-0001): McpPeer owns the JSON-RPC
-// conversation; this Impl owns the child process, stdin/stdout pipes, stderr
-// capture, recording seam, and multiplexed pending request table.
 struct McpStdioClient::Impl {
   struct PendingRequest {
     std::int64_t id{0};
@@ -82,18 +75,12 @@ struct McpStdioClient::Impl {
     peer.MarkEnded();
     FailAllPending(
         peer.Error(McpErrorKind::kTransportClosed, "MCP stdio client stopped"));
-    if (server_op != 0 && !server_exited) {
-      (void)procs.Cancel(server_op);
-    }
+    if (server_op != 0 && !server_exited) (void)procs.Cancel(server_op);
   }
-
-  // ---- transport seam (what the peer cannot know) ----
 
   void ResolvePending(const std::shared_ptr<PendingRequest>& req,
                       McpResult<McpIncoming> result) {
-    if (req->done) {
-      return;
-    }
+    if (req->done) return;
     req->done = true;
     if (req->timer != 0) {
       (void)loop.CancelTimer(req->timer);
@@ -102,31 +89,25 @@ struct McpStdioClient::Impl {
     pending_requests.erase(req->id);
     pike::EventLoop& loop_ref = loop;
     const pike::OpId op = req->op;
-    McpExchangeCallback cb = std::move(req->on_complete);
-    if (cb) {
-      cb(std::move(result));
-    }
+    if (auto cb = std::move(req->on_complete)) cb(std::move(result));
     loop_ref.Complete(op);
   }
 
-  [[nodiscard]] pike::AsyncOp StartExchange(std::int64_t id,
-                                            std::string_view method,
-                                            std::string_view frame,
-                                            std::chrono::milliseconds timeout,
-                                            McpExchangeCallback on_complete) {
+  pike::AsyncOp StartExchange(std::int64_t id, std::string_view method,
+                              std::string_view frame,
+                              std::chrono::milliseconds timeout,
+                              McpExchangeCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
-    auto req = std::make_shared<PendingRequest>();
-    req->id = id;
-    req->method = std::string{method};
-    req->op = op;
-    req->on_complete = std::move(on_complete);
-
+    auto req = std::make_shared<PendingRequest>(PendingRequest{
+        .id = id,
+        .method = std::string{method},
+        .op = op,
+        .on_complete = std::move(on_complete),
+    });
     const auto weak = lifetime.Weak();
     req->timer = loop.ScheduleTimerAfter(timeout, [weak, req, timeout]() {
       Impl* self = weak.Get();
-      if (self == nullptr || req->done) {
-        return;
-      }
+      if (self == nullptr || req->done) return;
       req->timer = 0;
       self->abandoned_ids.insert(req->id);
       self->ResolvePending(
@@ -135,20 +116,14 @@ struct McpStdioClient::Impl {
                    std::format("request '{}' timed out after {}ms", req->method,
                                timeout.count()))));
     });
-
     pending_requests.emplace(id, req);
-    if (!QueueOutbound(frame)) {
-      return pike::AsyncOp{.op = op};
-    }
-
+    if (!QueueOutbound(frame)) return pike::AsyncOp{.op = op};
     return pike::AsyncOp{
         .op = op,
         .cancel =
             [weak, req]() {
               Impl* self = weak.Get();
-              if (self == nullptr || req->done) {
-                return;
-              }
+              if (self == nullptr || req->done) return;
               self->abandoned_ids.insert(req->id);
               self->ResolvePending(
                   req, std::unexpected(self->peer.Error(
@@ -157,57 +132,43 @@ struct McpStdioClient::Impl {
     };
   }
 
-  [[nodiscard]] McpExchange MakeExchange() {
+  McpExchange MakeExchange() {
     return [this](std::int64_t id, McpRequestKind, std::string_view method,
                   std::string_view frame, std::chrono::milliseconds timeout,
-                  McpExchangeCallback on_complete) {
-      return StartExchange(id, method, frame, timeout, std::move(on_complete));
+                  McpExchangeCallback cb) {
+      return StartExchange(id, method, frame, timeout, std::move(cb));
     };
   }
 
-  [[nodiscard]] pike::AsyncOp StartNotify(std::string_view frame,
-                                          McpNotifyCallback on_complete) {
-    (void)QueueOutbound(frame);
-    if (peer.Ended()) {
-      if (on_complete) {
-        on_complete(std::unexpected(peer.TerminalError().value_or(peer.Error(
-            McpErrorKind::kTransportClosed, "client already failed"))));
-      }
-      return {};
-    }
-    if (on_complete) {
-      on_complete({});
-    }
-    return {};
-  }
-
-  [[nodiscard]] McpNotify MakeNotify() {
-    return [this](std::string_view frame, McpNotifyCallback on_complete) {
-      return StartNotify(frame, std::move(on_complete));
-    };
-  }
-
-  // ---- pipe internals ----
-
-  [[nodiscard]] std::size_t MaxOutboundBytes() const noexcept {
-    const std::size_t scaled =
-        config.max_frame_bytes > (kHardMaxOutboundBufferBytes / 2)
-            ? kHardMaxOutboundBufferBytes
-            : config.max_frame_bytes * 2;
-    return std::clamp<std::size_t>(scaled, kMinOutboundBufferBytes,
-                                   kHardMaxOutboundBufferBytes);
+  McpNotify MakeNotify() {
+    return
+        [this](std::string_view frame, McpNotifyCallback cb) -> pike::AsyncOp {
+          (void)QueueOutbound(frame);
+          if (cb) {
+            if (peer.Ended()) {
+              cb(std::unexpected(peer.TerminalError().value_or(peer.Error(
+                  McpErrorKind::kTransportClosed, "client already failed"))));
+            } else {
+              cb({});
+            }
+          }
+          return {};
+        };
   }
 
   bool QueueOutbound(std::string_view frame) {
     if (!outbound.empty()) {
       FlushOutbound();
-      if (peer.Ended()) {
-        return false;
-      }
+      if (peer.Ended()) return false;
     }
-    const std::size_t max_outbound = MaxOutboundBytes();
-    if (frame.size() >= max_outbound ||
-        outbound.size() + frame.size() + 1 > max_outbound) {
+    const std::size_t scaled =
+        config.max_frame_bytes > (kHardMaxOutboundBufferBytes / 2)
+            ? kHardMaxOutboundBufferBytes
+            : config.max_frame_bytes * 2;
+    const std::size_t max_out = std::clamp<std::size_t>(
+        scaled, kMinOutboundBufferBytes, kHardMaxOutboundBufferBytes);
+    if (frame.size() >= max_out ||
+        outbound.size() + frame.size() + 1 > max_out) {
       FailClient(peer.Error(McpErrorKind::kTransportClosed,
                             "MCP stdio outbound buffer exceeded limit"));
       return false;
@@ -225,58 +186,43 @@ struct McpStdioClient::Impl {
       (void)id;
       to_fail.push_back(req);
     }
-    for (const std::shared_ptr<PendingRequest>& req : to_fail) {
-      ResolvePending(req, std::unexpected(error));
-    }
+    for (const auto& req : to_fail) ResolvePending(req, std::unexpected(error));
   }
 
-  [[nodiscard]] McpProtocolError TerminalErrorOrFallback() const {
-    if (const auto& terminal = peer.TerminalError(); terminal.has_value()) {
-      return *terminal;
-    }
-    return peer.Error(McpErrorKind::kTransportClosed,
-                      "MCP stdio client terminated");
+  McpProtocolError TerminalErrorOrFallback() const {
+    return peer.TerminalError().value_or(peer.Error(
+        McpErrorKind::kTransportClosed, "MCP stdio client terminated"));
   }
 
   void FailClient(McpProtocolError error) {
     const auto weak = lifetime.Weak();
     peer.Fail(std::move(error));
     FailAllPending(TerminalErrorOrFallback());
-    if (!weak.Alive()) {
-      return;
-    }
-    if (server_op != 0 && !server_exited) {
+    if (weak.Alive() && server_op != 0 && !server_exited) {
       (void)procs.Cancel(server_op);
     }
   }
 
   void FlushOutbound() {
-    if (server_op == 0) {
-      return;
-    }
+    if (server_op == 0) return;
     while (!outbound.empty()) {
       auto written = procs.WriteStdin(server_op, outbound);
       if (!written.has_value()) {
-        std::string message =
+        std::string msg =
             written.error().code == pike::ErrorCode::kSubprocessFailed
                 ? "failed to spawn MCP server '" + config.name +
                       "': " + written.error().message
                 : "cannot write to server stdin: " + written.error().message;
-        FailClient(
-            peer.Error(McpErrorKind::kTransportClosed, std::move(message)));
+        FailClient(peer.Error(McpErrorKind::kTransportClosed, std::move(msg)));
         return;
       }
-      if (*written == 0) {
-        return;  // Backpressure; the writable callback resumes the flush.
-      }
+      if (*written == 0) return;
       outbound.erase(0, *written);
     }
   }
 
   void OnStderr(std::string_view data) {
-    if (data.empty()) {
-      return;
-    }
+    if (data.empty()) return;
     const std::size_t cap =
         std::min<std::size_t>(config.max_stderr_bytes, kHardMaxStderrBytes);
     if (cap == 0) {
@@ -289,43 +235,31 @@ struct McpStdioClient::Impl {
       stderr_buffer.clear();
       stderr_lines.clear();
     } else if (stderr_buffer.size() + data.size() > cap * 2) {
-      const std::size_t keep =
-          cap > data.size() ? (cap - data.size()) : std::size_t{0};
-      if (keep == 0) {
+      const std::size_t keep = cap > data.size() ? (cap - data.size()) : 0U;
+      if (keep == 0)
         stderr_buffer.clear();
-      } else if (stderr_buffer.size() > keep) {
+      else if (stderr_buffer.size() > keep) {
         stderr_buffer.erase(0, stderr_buffer.size() - keep);
       }
     }
     stderr_buffer.append(data);
     std::size_t start = 0;
-    while (true) {
-      const std::size_t newline = stderr_buffer.find('\n', start);
-      if (newline == std::string::npos) {
-        break;
-      }
-      std::size_t end = newline;
-      if (end > start && stderr_buffer[end - 1] == '\r') {
-        --end;
-      }
-      std::string_view line_sv =
+    for (std::size_t nl = stderr_buffer.find('\n'); nl != std::string::npos;
+         nl = stderr_buffer.find('\n', start)) {
+      std::size_t end =
+          (nl > start && stderr_buffer[nl - 1] == '\r') ? nl - 1 : nl;
+      std::string_view line =
           std::string_view{stderr_buffer}.substr(start, end - start);
-      if (line_sv.size() > cap) {
-        line_sv = line_sv.substr(line_sv.size() - cap);
-      }
-      stderr_lines.emplace_back(line_sv);
-      start = newline + 1;
+      if (line.size() > cap) line = line.substr(line.size() - cap);
+      stderr_lines.emplace_back(line);
+      start = nl + 1;
     }
-    if (start > 0) {
-      stderr_buffer.erase(0, start);
-    }
+    if (start > 0) stderr_buffer.erase(0, start);
     if (stderr_buffer.size() > cap) {
       stderr_buffer.erase(0, stderr_buffer.size() - cap);
     }
     std::size_t total = stderr_buffer.size();
-    for (const std::string& line : stderr_lines) {
-      total += line.size() + 1;
-    }
+    for (const auto& l : stderr_lines) total += l.size() + 1;
     while (total > cap && !stderr_lines.empty()) {
       total -= stderr_lines.front().size() + 1;
       stderr_lines.erase(stderr_lines.begin());
@@ -339,128 +273,117 @@ struct McpStdioClient::Impl {
       stop_timer = 0;
     }
     peer.MarkEnded();
-    std::string message = outcome.reason == ProcDriver::ExitReason::kSpawnFailed
-                              ? "failed to spawn MCP server '" + config.name +
-                                    "': " + ExitDescription(outcome)
-                              : ExitDescription(outcome);
-    if (!stderr_lines.empty()) {
-      message += " (last stderr: " + stderr_lines.back() + ")";
-    }
-    FailAllPending(
-        peer.Error(McpErrorKind::kTransportClosed, std::move(message)));
+    std::string msg = outcome.reason == ProcDriver::ExitReason::kSpawnFailed
+                          ? "failed to spawn MCP server '" + config.name +
+                                "': " + ExitDescription(outcome)
+                          : ExitDescription(outcome);
+    if (!stderr_lines.empty())
+      msg += " (last stderr: " + stderr_lines.back() + ")";
+    FailAllPending(peer.Error(McpErrorKind::kTransportClosed, std::move(msg)));
   }
 
   void OnFrame(McpIncoming frame) {
-    if (peer.Ended()) {
+    if (peer.Ended()) return;
+    if (frame.kind == McpIncoming::Kind::kNotification) return;
+    if (frame.kind == McpIncoming::Kind::kRequest) {
+      auto reply = EncodeMcpErrorResponse(
+          frame.id_kind, frame.id, kMcpMethodNotFound,
+          "method '" + frame.method + "' is not supported by this client");
+      if (!reply.has_value()) {
+        FailClient(peer.RejectIncoming(std::move(reply.error())));
+      } else {
+        (void)QueueOutbound(*reply);
+      }
       return;
     }
-    switch (frame.kind) {
-      case McpIncoming::Kind::kNotification:
-        return;  // e.g. notifications/tools/list_changed: advisory only.
-      case McpIncoming::Kind::kRequest: {
-        auto reply = EncodeMcpErrorResponse(
-            frame.id_kind, frame.id, kMcpMethodNotFound,
-            "method '" + frame.method + "' is not supported by this client");
-        if (!reply.has_value()) {
-          FailClient(peer.RejectIncoming(std::move(reply.error())));
-          return;
-        }
-        (void)QueueOutbound(*reply);
-        return;
-      }
-      case McpIncoming::Kind::kResponse: {
-        const std::optional<std::int64_t> parsed_id = ParseResponseId(frame);
-        if (parsed_id.has_value()) {
-          if (const auto abandoned = abandoned_ids.find(*parsed_id);
-              abandoned != abandoned_ids.end()) {
-            abandoned_ids.erase(abandoned);
-            return;  // Late response to a timed-out or cancelled request.
-          }
-          if (const auto it = pending_requests.find(*parsed_id);
-              it != pending_requests.end()) {
-            const std::shared_ptr<PendingRequest> req = it->second;
-            auto matched = peer.MatchResponse(req->id, std::move(frame));
-            if (!matched.has_value()) {
-              if (matched.error().kind == McpErrorKind::kRemoteError) {
-                ResolvePending(req,
-                               std::unexpected(std::move(matched.error())));
-              } else {
-                FailClient(std::move(matched.error()));
-              }
-              return;
-            }
-            ResolvePending(req, std::move(*matched));
-            return;
-          }
-        }
-
-        if (pending_requests.empty()) {
-          // Unsolicited response while nothing is in flight: drop it.
-          return;
-        }
-
-        // A response with a null or mismatched id while a request is pending
-        // violates the stdio protocol (kEnd policy).
-        const std::int64_t awaited_id = pending_requests.begin()->first;
-        auto matched = peer.MatchResponse(awaited_id, std::move(frame));
+    if (const auto id = ParseResponseId(frame); id.has_value()) {
+      if (abandoned_ids.erase(*id) > 0) return;
+      if (const auto it = pending_requests.find(*id);
+          it != pending_requests.end()) {
+        const auto req = it->second;
+        auto matched = peer.MatchResponse(req->id, std::move(frame));
         if (!matched.has_value()) {
-          FailClient(std::move(matched.error()));
+          if (matched.error().kind == McpErrorKind::kRemoteError) {
+            ResolvePending(req, std::unexpected(std::move(matched.error())));
+          } else {
+            FailClient(std::move(matched.error()));
+          }
+          return;
         }
+        ResolvePending(req, std::move(*matched));
         return;
       }
     }
+    if (pending_requests.empty()) return;
+    auto matched =
+        peer.MatchResponse(pending_requests.begin()->first, std::move(frame));
+    if (!matched.has_value()) FailClient(std::move(matched.error()));
   }
 
   void OnStdout(std::string_view data) {
-    if (peer.Ended()) {
-      return;
-    }
+    if (peer.Ended()) return;
     const auto weak = lifetime.Weak();
-    auto status = decoder.Feed(data, [weak](McpIncoming&& frame) {
-      if (Impl* self = weak.Get()) {
-        self->OnFrame(std::move(frame));
-      }
+    auto st = decoder.Feed(data, [weak](McpIncoming&& f) {
+      if (Impl* s = weak.Get()) s->OnFrame(std::move(f));
     });
-    if (!weak.Alive()) {
-      return;
-    }
-    if (!status.has_value()) {
-      FailClient(peer.RejectIncoming(std::move(status.error())));
+    if (weak.Alive() && !st.has_value()) {
+      FailClient(peer.RejectIncoming(std::move(st.error())));
     }
   }
 
-  [[nodiscard]] pike::AsyncOp Start(McpServerConfig new_config,
-                                    StartCallback on_complete) {
-    pike::EventLoop& loop_ref = loop;
-    const pike::OpId op = loop_ref.CreateOp();
-    auto finish_now = [&loop_ref, op, &on_complete](McpResult<void> result) {
-      StartCallback cb = std::move(on_complete);
-      if (cb) {
-        cb(std::move(result));
-      }
-      loop_ref.Complete(op);
-      return pike::AsyncOp{.op = op};
-    };
+  static pike::Task<McpResult<void>> RunStart(pike::WeakHandle<Impl> owner) {
+    Impl* self = owner.Get();
+    if (self == nullptr) co_return McpResult<void>{};
+    auto hs = co_await detail::AwaitOp<McpResult<void>>(
+        [self](McpPeer::VoidCallback cb) {
+          return self->peer.StartInitializeHandshake(
+              self->loop, self->MakeExchange(), self->MakeNotify(),
+              self->config.initialize_timeout, std::move(cb));
+        });
+    self = owner.Get();
+    if (self == nullptr) co_return McpResult<void>{};
+    if (!hs.has_value()) {
+      self->FailClient(std::move(hs.error()));
+      co_return std::unexpected(self->TerminalErrorOrFallback());
+    }
+    auto disc = co_await detail::AwaitOp<McpResult<void>>(
+        [self](McpPeer::VoidCallback cb) {
+          return self->peer.StartDiscoverTools(self->loop, self->MakeExchange(),
+                                               self->config.request_timeout,
+                                               std::move(cb));
+        });
+    self = owner.Get();
+    if (self == nullptr) co_return McpResult<void>{};
+    if (!disc.has_value()) {
+      self->FailClient(std::move(disc.error()));
+      co_return std::unexpected(self->TerminalErrorOrFallback());
+    }
+    co_return McpResult<void>{};
+  }
 
+  pike::AsyncOp Start(McpServerConfig new_config, StartCallback on_complete) {
+    auto fail_now = [&](McpProtocolError err) {
+      return detail::CompleteNow<McpResult<void>>(
+          loop, on_complete, std::unexpected(std::move(err)));
+    };
     if (server_op != 0 || peer.Running()) {
-      return finish_now(std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError, "MCP client is already started")));
+      return fail_now(peer.Error(McpErrorKind::kProtocolError,
+                                 "MCP client is already started"));
     }
     if (!IsPortableMcpServerName(new_config.name)) {
-      return finish_now(
-          std::unexpected(peer.Error(McpErrorKind::kProtocolError,
-                                     "MCP server name '" + new_config.name +
-                                         "' must match [A-Za-z0-9_-]{1,64}")));
+      return fail_now(peer.Error(McpErrorKind::kProtocolError,
+                                 "MCP server name '" + new_config.name +
+                                     "' must match [A-Za-z0-9_-]{1,64}"));
     }
     if (new_config.argv.empty() || new_config.argv[0].empty()) {
-      return finish_now(std::unexpected(peer.Error(
+      return fail_now(peer.Error(
           McpErrorKind::kTransportClosed,
-          "MCP server '" + new_config.name + "' has an empty command")));
+          "MCP server '" + new_config.name + "' has an empty command"));
     }
-    auto valid_timeouts = ValidateMcpTimeouts(new_config.initialize_timeout,
-                                              new_config.request_timeout);
-    if (!valid_timeouts.has_value()) {
-      return finish_now(std::unexpected(std::move(valid_timeouts.error())));
+    if (auto valid = ValidateMcpTimeouts(new_config.initialize_timeout,
+                                         new_config.request_timeout);
+        !valid.has_value()) {
+      return fail_now(std::move(valid.error()));
     }
 
     config = std::move(new_config);
@@ -477,133 +400,49 @@ struct McpStdioClient::Impl {
     ProcDriver::SpawnConfig spawn;
     spawn.retain_output = false;
     spawn.stdin_pipe = true;
-    if (!config.cwd.empty()) {
-      spawn.working_directory = config.cwd;
-    }
+    if (!config.cwd.empty()) spawn.working_directory = config.cwd;
     spawn.env_set = config.env;
     auto spawned = procs.Spawn(
         config.argv, spawn,
-        [this](ProcDriver::Stream stream, std::string_view data) {
-          if (stream == ProcDriver::Stream::kStdout) {
-            OnStdout(data);
-          } else {
-            OnStderr(data);
-          }
+        [this](ProcDriver::Stream s, std::string_view d) {
+          if (s == ProcDriver::Stream::kStdout)
+            OnStdout(d);
+          else
+            OnStderr(d);
         },
-        [this](pike::OpId spawned_op, const ProcDriver::Outcome& outcome) {
-          OnServerExit(spawned_op, outcome);
+        [this](pike::OpId op_id, const ProcDriver::Outcome& o) {
+          OnServerExit(op_id, o);
         });
     if (!spawned.has_value()) {
-      return finish_now(std::unexpected(
-          peer.Error(McpErrorKind::kTransportClosed,
-                     "failed to spawn MCP server '" + config.name +
-                         "': " + spawned.error().message)));
+      return fail_now(peer.Error(McpErrorKind::kTransportClosed,
+                                 "failed to spawn MCP server '" + config.name +
+                                     "': " + spawned.error().message));
     }
     server_op = *spawned;
     peer.MarkRunning();
 
-    const pike::Status writable = procs.SetStdinWritableCallback(
-        server_op, [this](pike::OpId) { FlushOutbound(); });
-    if (!writable.has_value()) {
-      FailClient(peer.Error(
-          McpErrorKind::kTransportClosed,
-          "cannot register the server stdin: " + writable.error().message));
-      return finish_now(std::unexpected(TerminalErrorOrFallback()));
+    if (const pike::Status w = procs.SetStdinWritableCallback(
+            server_op, [this](pike::OpId) { FlushOutbound(); });
+        !w.has_value()) {
+      FailClient(
+          peer.Error(McpErrorKind::kTransportClosed,
+                     "cannot register the server stdin: " + w.error().message));
+      return fail_now(TerminalErrorOrFallback());
     }
 
-    struct StartState {
-      pike::WeakHandle<Impl> owner{};
-      pike::OpId op{0};
-      StartCallback on_complete{};
-      pike::AsyncOp active{};
-      bool done{false};
-
-      void Finish(McpResult<void> result) {
-        if (done) {
-          return;
-        }
-        done = true;
-        active = {};
-        pike::EventLoop* loop_ptr = nullptr;
-        if (Impl* impl = owner.Get()) {
-          loop_ptr = &impl->loop;
-        }
-        const pike::OpId op_id = op;
-        auto cb = std::move(on_complete);
-        if (cb) {
-          cb(std::move(result));
-        }
-        if (loop_ptr != nullptr) {
-          loop_ptr->Complete(op_id);
-        }
-      }
-    };
-
-    auto state = std::make_shared<StartState>();
-    state->owner = lifetime.Weak();
-    state->op = op;
-    state->on_complete = std::move(on_complete);
-    return StartHandshakeAndDiscover(op, std::move(state));
-  }
-
-  // Helper to keep Start clean without touching lambda captures.
-  template <typename StartStatePtr>
-  pike::AsyncOp StartHandshakeAndDiscover(pike::OpId op, StartStatePtr state) {
-    state->active = peer.StartInitializeHandshake(
-        loop, MakeExchange(), MakeNotify(), config.initialize_timeout,
-        [state](McpResult<void> handshake) {
-          Impl* self = state->owner.Get();
-          if (self == nullptr || state->done) {
-            return;
-          }
-          if (!handshake.has_value()) {
-            self->FailClient(std::move(handshake.error()));
-            state->Finish(std::unexpected(self->TerminalErrorOrFallback()));
-            return;
-          }
-          state->active = self->peer.StartDiscoverTools(
-              self->loop, self->MakeExchange(), self->config.request_timeout,
-              [state](McpResult<void> discovered) {
-                Impl* cur = state->owner.Get();
-                if (cur == nullptr || state->done) {
-                  return;
-                }
-                if (!discovered.has_value()) {
-                  cur->FailClient(std::move(discovered.error()));
-                  state->Finish(
-                      std::unexpected(cur->TerminalErrorOrFallback()));
-                  return;
-                }
-                state->Finish({});
-              });
+    const auto weak = lifetime.Weak();
+    return detail::LaunchCancelableTask<McpResult<void>>(
+        loop, RunStart(weak), std::move(on_complete),
+        [weak]() -> std::optional<McpResult<void>> {
+          Impl* self = weak.Get();
+          if (self == nullptr) return std::nullopt;
+          self->FailClient(
+              self->peer.Error(McpErrorKind::kCancelled, "Operation aborted"));
+          self = weak.Get();
+          if (self == nullptr) return std::nullopt;
+          return McpResult<void>{
+              std::unexpected(self->TerminalErrorOrFallback())};
         });
-
-    return pike::AsyncOp{
-        .op = op,
-        .cancel =
-            [state]() {
-              Impl* self = state->owner.Get();
-              if (self == nullptr || state->done) {
-                return;
-              }
-              auto cancel = std::move(state->active.cancel);
-              state->active = {};
-              if (cancel) {
-                cancel();
-              }
-              self = state->owner.Get();
-              if (self == nullptr || state->done) {
-                return;
-              }
-              self->FailClient(self->peer.Error(McpErrorKind::kCancelled,
-                                                "Operation aborted"));
-              self = state->owner.Get();
-              if (self == nullptr || state->done) {
-                return;
-              }
-              state->Finish(std::unexpected(self->TerminalErrorOrFallback()));
-            },
-    };
   }
 
   void Stop(std::chrono::milliseconds grace) {
@@ -628,9 +467,7 @@ struct McpStdioClient::Impl {
       const auto weak = lifetime.Weak();
       stop_timer = loop.ScheduleTimerAfter(grace, [weak, op]() {
         Impl* self = weak.Get();
-        if (self == nullptr) {
-          return;
-        }
+        if (self == nullptr) return;
         self->stop_timer = 0;
         if (!self->server_exited && self->server_op == op) {
           (void)self->procs.Cancel(op);
@@ -660,35 +497,27 @@ struct McpStdioClient::Impl {
 
 McpStdioClient::McpStdioClient(pike::EventLoop& loop)
     : impl_(std::make_unique<Impl>(loop)) {}
-
 McpStdioClient::~McpStdioClient() = default;
 
 pike::AsyncOp McpStdioClient::Start(McpServerConfig config,
                                     StartCallback on_complete) {
   return impl_->Start(std::move(config), std::move(on_complete));
 }
-
 const std::vector<std::string>& McpStdioClient::StderrLines() const noexcept {
   return impl_->stderr_lines;
 }
-
 void McpStdioClient::Stop(std::chrono::milliseconds grace) {
   impl_->Stop(grace);
 }
-
 pike::EventLoop& McpStdioClient::PeerLoop() const noexcept {
   return impl_->loop;
 }
-
 McpPeer& McpStdioClient::Peer() noexcept { return impl_->peer; }
-
 const McpPeer& McpStdioClient::Peer() const noexcept { return impl_->peer; }
-
 std::chrono::milliseconds McpStdioClient::DefaultRequestTimeout()
     const noexcept {
   return impl_->config.request_timeout;
 }
-
 McpExchange McpStdioClient::MakePeerExchange() { return impl_->MakeExchange(); }
 
 }  // namespace pike::tools

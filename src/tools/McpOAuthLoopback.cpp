@@ -1,7 +1,5 @@
 #include "McpOAuthLoopback.hpp"
 
-#include "McpOAuthPkce.hpp"
-
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -34,6 +32,39 @@ struct QueryPair {
   std::string key{};
   std::string value{};
 };
+
+int HexValue(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+Result<std::string> PercentDecode(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '+') {
+      out.push_back(' ');
+    } else if (c != '%') {
+      out.push_back(c);
+    } else if (i + 2U >= text.size()) {
+      return Fail(ErrorCode::kParseError,
+                  "truncated percent escape in '" + std::string{text} + "'");
+    } else {
+      const int hi = HexValue(text[i + 1U]);
+      const int lo = HexValue(text[i + 2U]);
+      if (hi < 0 || lo < 0) {
+        return Fail(ErrorCode::kParseError,
+                    "invalid percent escape in '" + std::string{text} + "'");
+      }
+      out.push_back(static_cast<char>((hi << 4) | lo));
+      i += 2U;
+    }
+  }
+  return out;
+}
 
 Result<std::vector<QueryPair>> ParseQuery(std::string_view query) {
   std::vector<QueryPair> pairs;
