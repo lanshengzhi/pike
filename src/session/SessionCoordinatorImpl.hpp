@@ -173,7 +173,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
   ReadModelSubscription Subscribe(
-      std::size_t capacity, std::function<void(const ReadModelEvent&)> live);
+      std::function<void(const ReadModelEvent&)> live);
 
   pike::EventLoop& loop;
   pike::ai::ProviderAdapter& adapter;

@@ -130,25 +130,14 @@ std::vector<SubmenuOption> FilterSubmenuOptions(
   if (query.empty()) {
     return options;
   }
-  struct Scored {
-    double score{0.0};
-    std::size_t idx{0};
-  };
-  std::vector<Scored> matches;
-  for (std::size_t i = 0; i < options.size(); ++i) {
-    const std::string text = options[i].label + " " + options[i].description;
-    const FuzzyMatchResult res = FuzzyMatch(query, text);
-    if (res.matches) {
-      matches.push_back(Scored{.score = res.score, .idx = i});
-    }
-  }
-  std::stable_sort(
-      matches.begin(), matches.end(),
-      [](const Scored& a, const Scored& b) { return a.score < b.score; });
+  const auto indices =
+      FuzzyFilterAndSortIndices(options.size(), query, [&](std::size_t i) {
+        return options[i].label + " " + options[i].description;
+      });
   std::vector<SubmenuOption> filtered;
-  filtered.reserve(matches.size());
-  for (const Scored& m : matches) {
-    filtered.push_back(options[m.idx]);
+  filtered.reserve(indices.size());
+  for (const std::size_t idx : indices) {
+    filtered.push_back(options[idx]);
   }
   return filtered;
 }
@@ -451,10 +440,8 @@ void AppendSettingsMainBody(std::vector<std::string>& lines,
   const int desc_rows = std::min(desc_cap, static_cast<int>(desc_lines.size()));
   const int spacer_rows = (desc_rows > 0 && avail_body >= 7) ? 1 : 0;
 
-  const int count = static_cast<int>(visible.size());
   const int non_list = 1 + spacer_rows + desc_rows;
   const int raw_list = std::max(1, avail_body - non_list);
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
 
   int max_label_w = 18;
   for (const std::size_t idx : visible) {
@@ -463,28 +450,19 @@ void AppendSettingsMainBody(std::vector<std::string>& lines,
   const int label_col =
       std::clamp(max_label_w + 2, 16, std::max(16, inner_w - 18));
 
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selected_idx, list_rows);
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selected_idx;
-    const SettingsItemSpec& item =
-        s.items[visible[static_cast<std::size_t>(i)]];
-    const std::string prefix =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string padded_label =
-        PadToWidth(TruncateToWidth(item.label, label_col), label_col);
-    const std::string styled_label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, padded_label))
-            : theme.Fg(ThemeToken::kText, padded_label);
-    const std::string val_str = SanitizeUntrustedOneLine(item.value);
-    const std::string styled_val = sel ? theme.Fg(ThemeToken::kAccent, val_str)
-                                       : theme.Fg(ThemeToken::kMuted, val_str);
-    const std::string row = prefix + styled_label + styled_val;
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selected_idx, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, visible.size(), selected_idx, raw_list, theme, inner_w,
+      [&](std::size_t i, bool sel) {
+        const SettingsItemSpec& item = s.items[visible[i]];
+        const std::string padded_label =
+            PadToWidth(TruncateToWidth(item.label, label_col), label_col);
+        const std::string val_str = SanitizeUntrustedOneLine(item.value);
+        const std::string styled_val =
+            sel ? theme.Fg(ThemeToken::kAccent, val_str)
+                : theme.Fg(ThemeToken::kMuted, val_str);
+        return FormatModalCursor(sel, theme) +
+               FormatModalLabel(sel, padded_label, theme) + styled_val;
+      });
   if (spacer_rows > 0) {
     lines.push_back(WrapModalRow("", theme, inner_w));
   }
@@ -520,39 +498,29 @@ void AppendSettingsSubmenuBody(std::vector<std::string>& lines,
   const int desc_rows =
       (!active.description.empty() && avail_body - used >= 4) ? 1 : 0;
   const int raw_list = std::max(1, avail_body - used - desc_rows);
-  const int count = static_cast<int>(opts.size());
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, s.submenu_index, list_rows);
   const bool show_check = s.submenu != SettingsSubmenuKind::kThemeAutomatic &&
                           s.submenu != SettingsSubmenuKind::kModelThinkingModel;
 
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == s.submenu_index;
-    const SubmenuOption& opt = opts[static_cast<std::size_t>(i)];
-    const std::string prefix =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    std::string mark;
-    if (show_check) {
-      mark = opt.is_current ? theme.Fg(ThemeToken::kAccent, "✓ ")
-                            : std::string{"  "};
-    }
-    const std::string label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, opt.label))
-            : theme.Fg(ThemeToken::kText, opt.label);
-    std::string content = prefix + mark + label;
-    if (s.submenu == SettingsSubmenuKind::kThemeAutomatic) {
-      content += "  " + theme.Fg(ThemeToken::kMuted,
-                                 AutomaticThemeValueTag(s, opt.value));
-    } else if (s.submenu == SettingsSubmenuKind::kModelThinkingModel &&
-               !opt.description.empty()) {
-      content += "  " + theme.Fg(ThemeToken::kMuted, opt.description);
-    }
-    lines.push_back(sel ? StyleModalSelectedRow(content, theme, inner_w)
-                        : WrapModalRow(content, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, s.submenu_index, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, opts.size(), s.submenu_index, raw_list, theme, inner_w,
+      [&](std::size_t i, bool sel) {
+        const SubmenuOption& opt = opts[i];
+        std::string mark;
+        if (show_check) {
+          mark = opt.is_current ? theme.Fg(ThemeToken::kAccent, "✓ ")
+                                : std::string{"  "};
+        }
+        std::string content = FormatModalCursor(sel, theme) + mark +
+                              FormatModalLabel(sel, opt.label, theme);
+        if (s.submenu == SettingsSubmenuKind::kThemeAutomatic) {
+          content += "  " + theme.Fg(ThemeToken::kMuted,
+                                     AutomaticThemeValueTag(s, opt.value));
+        } else if (s.submenu == SettingsSubmenuKind::kModelThinkingModel &&
+                   !opt.description.empty()) {
+          content += "  " + theme.Fg(ThemeToken::kMuted, opt.description);
+        }
+        return content;
+      });
   AppendWrappedMutedBlock(lines, active.description, theme, inner_w, desc_rows,
                           ThemeToken::kMuted);
 }

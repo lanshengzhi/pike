@@ -61,10 +61,10 @@ using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CapturedStream;
-using pike::test::DrainAll;
 using pike::test::ManualStreamAdapter;
 using pike::test::ReadFile;
 using pike::test::SessionTestFixture;
+using pike::test::StreamRecorder;
 using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
@@ -153,8 +153,7 @@ TEST_CASE(
         "s-stream",
         {.model = "mock-model",
          .user_bash_working_directory = workspace.Path()}};
-    auto full_sub = run.coordinator.Subscribe(256);
-    auto tiny_sub = run.coordinator.Subscribe(2);
+    StreamRecorder full_sub{run.coordinator};
 
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                             SubmitPrompt{"run"})
@@ -165,18 +164,11 @@ TEST_CASE(
     REQUIRE(run.coordinator.Submit(SessionCommand{CloseSession{}}).has_value());
     CHECK(run.coordinator.Snapshot().status == SessionStatus::kClosed);
 
-    const CapturedStream full = DrainAll(full_sub);
+    const CapturedStream& full = full_sub.Captured();
+    CHECK(full.saw_base);
     const auto replayed = ApplyReadModelPatches(full.initial, full.patches);
     REQUIRE(replayed.has_value());
     CHECK(*replayed == run.coordinator.Snapshot());
-
-    // Overflowed tiny subscription recovers via one fresh Base snapshot.
-    CHECK(tiny_sub.overflowed());
-    const CapturedStream rec = DrainAll(tiny_sub);
-    CHECK(rec.saw_base);
-    const auto rec_replayed = ApplyReadModelPatches(rec.initial, rec.patches);
-    REQUIRE(rec_replayed.has_value());
-    CHECK(*rec_replayed == run.coordinator.Snapshot());
   }
 
   SUBCASE(
@@ -366,7 +358,7 @@ TEST_CASE(
                                            SessionOpenSpec::New("", db.path()));
     REQUIRE(opened.has_value());
     SessionCoordinator& coord = **opened;
-    auto stream = coord.Subscribe(256);
+    StreamRecorder stream{coord};
 
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t1"})
                 .has_value());
@@ -426,7 +418,7 @@ TEST_CASE(
                 .has_value());
     CHECK(coord.Snapshot().session_id != first_id);
 
-    const CapturedStream cap = DrainAll(stream);
+    const CapturedStream& cap = stream.Captured();
     const auto replayed = ApplyReadModelPatches(cap.initial, cap.patches);
     REQUIRE(replayed.has_value());
     CHECK(*replayed == coord.Snapshot());
@@ -559,7 +551,7 @@ TEST_CASE(
                                            SessionOpenSpec::New("", db.path()));
     REQUIRE(opened.has_value());
     SessionCoordinator& coord = **opened;
-    auto stream = coord.Subscribe(256);
+    StreamRecorder stream{coord};
 
     // Mid-PromptRun admission allows UpdateUserSettings & SetSessionName
     // without MCP reload.
@@ -600,7 +592,7 @@ TEST_CASE(
     REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
     CHECK(mcp.manage_cancels == 1);
 
-    const CapturedStream cap = DrainAll(stream);
+    const CapturedStream& cap = stream.Captured();
     const auto replayed = ApplyReadModelPatches(cap.initial, cap.patches);
     REQUIRE(replayed.has_value());
     CHECK(*replayed == coord.Snapshot());
@@ -637,7 +629,7 @@ TEST_CASE(
     SessionCoordinator coord{loop, adapter, pipe, history, std::move(cfg)};
 
     pike::OpId reload_op = loop.CreateOp();
-    auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev);
           p != nullptr &&
           std::holds_alternative<pike::session::ResourcesReloaded>(

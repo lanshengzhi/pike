@@ -8,17 +8,11 @@
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/support/EventLoop.hpp"
 
-#include <chrono>
-#include <cstdint>
-#include <cstdlib>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -28,73 +22,9 @@ namespace {
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
 
-class FakeSessionTransport final : public pike::frontend::SessionTransport {
- public:
-  FakeSessionTransport(pike::EventLoop& loop, InitialState init)
-      : loop_(loop), init_(std::move(init)) {}
-
-  pike::EventLoop& Loop() noexcept override { return loop_; }
-
-  InitialState LoadInitialState() const override { return init_; }
-
-  void Start(EventSink sink) override { sink_ = std::move(sink); }
-
-  pike::Status Submit(const pike::session::SessionCommand& command) override {
-    submitted.push_back(command);
-    return pike::Ok();
-  }
-
-  pike::AsyncOp RefreshModels(ModelRefreshCallback on_complete) override {
-    if (on_complete) {
-      on_complete(refreshed_models);
-    }
-    return {};
-  }
-
-  std::vector<pike::session::SessionCommand> submitted{};
-  std::vector<pike::ai::ModelInfo> refreshed_models{};
-
- private:
-  pike::EventLoop& loop_;
-  InitialState init_{};
-  EventSink sink_{};
-};
-
-pike::frontend::SessionTransport::InitialState MakeSampleState() {
-  pike::frontend::SessionTransport::InitialState init{};
-  init.snapshot.session_id = "sess-opt-1";
-  init.snapshot.cwd = "/tmp/ws";
-  init.snapshot.provider = "anthropic";
-  init.snapshot.model = "anthropic/claude-sonnet-4-5";
-  init.snapshot.thinking_level = "low";
-  init.available_models = {
-      pike::ai::ModelInfo{
-          .id = "claude-sonnet-4-5",
-          .name = "Claude Sonnet 4.5",
-          .provider = "anthropic",
-          .reasoning_levels = {pike::ai::ThinkingLevel::kLow,
-                               pike::ai::ThinkingLevel::kHigh},
-      },
-      pike::ai::ModelInfo{
-          .id = "gpt-4o-mini",
-          .name = "GPT-4o mini",
-          .provider = "openai",
-      },
-      pike::ai::ModelInfo{
-          .id = "gemini-2.5-pro",
-          .name = "Gemini 2.5 Pro",
-          .provider = "google",
-          .reasoning_levels = {pike::ai::ThinkingLevel::kLow,
-                               pike::ai::ThinkingLevel::kMedium,
-                               pike::ai::ThinkingLevel::kHigh},
-      },
-  };
-  return init;
-}
-
 }  // namespace
 
-TEST_CASE("SessionChannel conformance: in-process transport") {
+TEST_CASE("SessionChannel conformance: in-process channel") {
   TempDir dir;
   REQUIRE(!dir.Path().empty());
 
@@ -199,46 +129,21 @@ TEST_CASE("SessionChannel conformance: in-process transport") {
       channel->Loop(), [&refreshed] { return refreshed.has_value(); }));
   REQUIRE(refreshed->has_value());
   CHECK(**refreshed == 2);
-}
 
-TEST_CASE(
-    "SessionChannel: RefreshModels survives synchronous channel destruction "
-    "from catalog subscriber") {
-  pike::EventLoop loop;
-  auto owned = std::make_unique<FakeSessionTransport>(loop, MakeSampleState());
-  owned->refreshed_models = {
-      pike::ai::ModelInfo{
-          .id = "claude-sonnet-4-5",
-          .name = "Claude Sonnet 4.5",
-          .provider = "anthropic",
-      },
-      pike::ai::ModelInfo{
-          .id = "gpt-4o-mini",
-          .name = "GPT-4o mini",
-          .provider = "openai",
-      },
-      pike::ai::ModelInfo{
-          .id = "gpt-4o",
-          .name = "GPT-4o",
-          .provider = "openai",
-      },
-  };
-  auto channel = pike::frontend::SessionChannel::Create(std::move(owned));
-
+  // 4. RefreshModels survives synchronous channel destruction from catalog
+  // subscriber.
   bool subscriber_fired = false;
-  pike::frontend::ChannelSubscription sub =
+  pike::frontend::ChannelSubscription catalog_sub =
       channel->SubscribeCatalogUpdated([&]() {
         subscriber_fired = true;
         channel.reset();
       });
-
   std::optional<pike::Result<std::size_t>> observed;
   (void)channel->RefreshModels(
       [&](pike::Result<std::size_t> count) { observed = std::move(count); });
-
   CHECK(subscriber_fired);
   CHECK(channel == nullptr);
   REQUIRE(observed.has_value());
   REQUIRE(observed->has_value());
-  CHECK(**observed == 3U);
+  CHECK(**observed == 2U);
 }

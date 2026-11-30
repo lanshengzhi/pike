@@ -44,8 +44,8 @@ bool RunUntilPatch(FrontendRuntime& rt, pike::session::SessionCommand cmd,
                    std::string* mcp_status_out = nullptr) {
   pike::OpId op = rt.Loop().CreateOp();
   bool saw = false;
-  auto sub = rt.Session().Subscribe(0, [&](const pike::session::ReadModelEvent&
-                                               ev) {
+  auto sub = rt.Session().Subscribe([&](const pike::session::ReadModelEvent&
+                                            ev) {
     if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev)) {
       if (const auto* payload = std::get_if<PatchT>(&p->payload)) {
         saw = true;
@@ -58,7 +58,6 @@ bool RunUntilPatch(FrontendRuntime& rt, pike::session::SessionCommand cmd,
       }
     }
   });
-  (void)sub.Drain();
   REQUIRE(rt.Session().Submit(std::move(cmd)).has_value());
   if (!saw && rt.Session().HasActiveWork()) {
     REQUIRE(rt.Loop()
@@ -236,12 +235,11 @@ TEST_CASE(
     const auto pre_trust = (*rt)->Session().Snapshot();
     std::vector<pike::session::ReadModelPatch> patches;
     auto psub = (*rt)->Session().Subscribe(
-        pre_trust.revision, [&](const pike::session::ReadModelEvent& ev) {
+        [&](const pike::session::ReadModelEvent& ev) {
           if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev)) {
             patches.push_back(*p);
           }
         });
-    (void)psub.Drain();
     CHECK(RunUntilPatch<pike::session::ResourcesReloaded>(
         **rt, pike::session::SetProjectTrust{
                   .action = pike::session::ProjectTrustAction::kTrust}));
@@ -405,7 +403,7 @@ TEST_CASE(
     // Release gate -> MCP connects and populates ReadModel.
     pike::OpId ready = (*rt)->Loop().CreateOp();
     auto sub = (*rt)->Session().Subscribe(
-        0, [&](const pike::session::ReadModelEvent& ev) {
+        [&](const pike::session::ReadModelEvent& ev) {
           if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev);
               p != nullptr &&
               std::holds_alternative<pike::session::McpStateUpdated>(
@@ -413,7 +411,6 @@ TEST_CASE(
             (*rt)->Loop().Complete(ready);
           }
         });
-    (void)sub.Drain();
     REQUIRE(TryWriteFile(gate, "go\n"));
     REQUIRE(
         (*rt)

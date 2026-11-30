@@ -12,6 +12,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -99,6 +100,24 @@ struct BranchSwitchRequest {
 [[nodiscard]] std::string StyleModalSelectedRow(std::string_view content,
                                                 const Theme& theme,
                                                 int inner_w);
+inline void AppendModalItemRow(std::vector<std::string>& lines, bool selected,
+                               std::string_view content, const Theme& theme,
+                               int inner_w) {
+  lines.push_back(selected ? StyleModalSelectedRow(content, theme, inner_w)
+                           : WrapModalRow(content, theme, inner_w));
+}
+[[nodiscard]] inline std::string FormatModalCursor(bool selected,
+                                                   const Theme& theme) {
+  return selected ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
+}
+[[nodiscard]] inline std::string FormatModalLabel(bool selected,
+                                                  std::string_view text,
+                                                  const Theme& theme,
+                                                  bool dimmed = false) {
+  return selected
+             ? theme.Bold(theme.Fg(ThemeToken::kAccent, text))
+             : theme.Fg(dimmed ? ThemeToken::kDim : ThemeToken::kText, text);
+}
 [[nodiscard]] std::string FormatOverlayKeyLabel(
     const KeybindingsManager* keybindings, std::string_view action_id,
     std::string_view fallback);
@@ -125,6 +144,59 @@ void AppendOverlayScrollIndicator(std::vector<std::string>& lines,
 [[nodiscard]] std::pair<int, int> ComputeOverlayWindow(int count,
                                                        std::size_t selected,
                                                        int visible_rows);
+
+template <typename RenderRowFn>
+void AppendModalWindowedList(std::vector<std::string>& lines, std::size_t count,
+                             std::size_t& selected, int raw_list_rows,
+                             const Theme& theme, int inner_w,
+                             const RenderRowFn& render_row) {
+  if (count == 0) {
+    return;
+  }
+  selected = std::min(selected, count - 1);
+  const int n = static_cast<int>(count);
+  const int list_rows =
+      n > raw_list_rows ? std::max(1, raw_list_rows - 1) : raw_list_rows;
+  const auto [start, end] = ComputeOverlayWindow(n, selected, list_rows);
+  for (int i = start; i < end; ++i) {
+    const auto idx = static_cast<std::size_t>(i);
+    const bool sel = idx == selected;
+    AppendModalItemRow(lines, sel, render_row(idx, sel), theme, inner_w);
+  }
+  AppendOverlayScrollIndicator(lines, selected, start, end, n, theme, inner_w);
+}
+
+template <typename MakeTextFn>
+[[nodiscard]] std::vector<std::size_t> FuzzyFilterAndSortIndices(
+    std::size_t count, std::string_view query, const MakeTextFn& make_text) {
+  std::vector<std::size_t> out;
+  if (query.empty()) {
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      out.push_back(i);
+    }
+    return out;
+  }
+  struct Scored {
+    double score{0.0};
+    std::size_t idx{0};
+  };
+  std::vector<Scored> matches;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (const FuzzyMatchResult res = FuzzyMatch(query, make_text(i));
+        res.matches) {
+      matches.push_back(Scored{.score = res.score, .idx = i});
+    }
+  }
+  std::stable_sort(
+      matches.begin(), matches.end(),
+      [](const Scored& a, const Scored& b) { return a.score < b.score; });
+  out.reserve(matches.size());
+  for (const Scored& m : matches) {
+    out.push_back(m.idx);
+  }
+  return out;
+}
 [[nodiscard]] std::string MakeFullModelId(std::string_view provider,
                                           std::string_view id);
 [[nodiscard]] bool ModelsMatch(const pike::ai::ModelInfo& m,

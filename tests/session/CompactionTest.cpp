@@ -480,7 +480,7 @@ TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
       "in-flight Compact and SwitchBranch(generate_summary) cancel cleanly") {
     SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
     std::vector<CompactionFinished> finishes;
-    auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (const auto* f = std::get_if<CompactionFinished>(&p->payload)) {
           finishes.push_back(*f);
@@ -511,7 +511,7 @@ TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
     {
       SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
       bool relaunched = false;
-      auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+      auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
         if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
           if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
               f != nullptr && f->aborted && !relaunched) {
@@ -530,7 +530,7 @@ TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
     auto coord = std::make_unique<SessionCoordinator>(loop, adapter, pipeline,
                                                       history, cfg);
     pike::session::ReadModelSubscription sub;
-    sub = coord->Subscribe(0, [&](const ReadModelEvent& ev) {
+    sub = coord->Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
             f != nullptr && f->aborted) {
@@ -677,7 +677,7 @@ TEST_CASE(
       session_id = coord->Snapshot().session_id;
 
       bool steered = false;
-      auto sub = coord->Subscribe(0, [&](const ReadModelEvent& ev) {
+      auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
         if (steered) return;
         if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
           if (std::holds_alternative<ToolStarted>(p->payload)) {
@@ -735,7 +735,7 @@ TEST_CASE(
     SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
 
     bool interrupted = false;
-    auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
       if (interrupted) return;
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {

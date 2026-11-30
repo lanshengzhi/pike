@@ -223,8 +223,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       history(history_ref),
       config(std::move(cfg)),
       broker(BuildInitialReadModel(history, adapter, pipeline, config, nullptr,
-                                   resource_loader, current_resources),
-             config.subscription_capacity) {
+                                   resource_loader, current_resources)) {
   FinishConstruction();
 }
 
@@ -242,8 +241,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       config(std::move(cfg)),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
                                    owned->store, resource_loader,
-                                   current_resources),
-             config.subscription_capacity) {
+                                   current_resources)) {
   FinishConstruction();
 }
 
@@ -1070,8 +1068,8 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
 }
 
 ReadModelSubscription SessionCoordinator::Impl::Subscribe(
-    std::size_t capacity, std::function<void(const ReadModelEvent&)> live) {
-  const std::uint64_t id = broker.Subscribe(capacity, std::move(live));
+    std::function<void(const ReadModelEvent&)> live) {
+  const std::uint64_t id = broker.Subscribe(std::move(live));
   return ReadModelSubscription{coordinator_lifetime.Weak(), id};
 }
 
@@ -1129,9 +1127,8 @@ void SessionCoordinator::RefreshModelMetadata() {
 void SessionCoordinator::ClearActiveModel() { impl_->ClearActiveModel(); }
 
 ReadModelSubscription SessionCoordinator::Subscribe(
-    std::size_t queue_capacity,
     std::function<void(const ReadModelEvent&)> live) {
-  return impl_->Subscribe(queue_capacity, std::move(live));
+  return impl_->Subscribe(std::move(live));
 }
 
 ReadModelSubscription::~ReadModelSubscription() { Reset(); }
@@ -1159,24 +1156,6 @@ void ReadModelSubscription::Reset() noexcept {
   }
   owner_ = {};
   id_ = 0;
-}
-
-std::vector<ReadModelEvent> ReadModelSubscription::Drain() {
-  SessionCoordinator* owner = owner_.Get();
-  if (owner == nullptr) {
-    owner_ = {};
-    id_ = 0;
-    return {};
-  }
-  return owner->impl_->broker.Drain(id_);
-}
-
-bool ReadModelSubscription::overflowed() const {
-  SessionCoordinator* owner = owner_.Get();
-  if (owner == nullptr) {
-    return false;
-  }
-  return owner->impl_->broker.Overflowed(id_);
 }
 
 }  // namespace pike::session

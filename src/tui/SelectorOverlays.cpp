@@ -87,50 +87,27 @@ void RebuildModelVisible(ModelOverlayState& m, std::string_view filter) {
   const auto& active = (m.scope_scoped && !m.scoped_models.empty())
                            ? m.scoped_models
                            : m.all_models;
-  m.visible_indices.clear();
-  if (filter.empty()) {
-    m.visible_indices.reserve(active.size());
-    for (std::size_t i = 0; i < active.size(); ++i) {
-      m.visible_indices.push_back(i);
-    }
+  auto matches =
+      FuzzyFilterAndSortIndices(active.size(), filter, [&](std::size_t i) {
+        const pike::ai::ModelInfo& item = active[i];
+        const bool is_def =
+            ModelsMatch(item, m.default_provider, m.default_model_id);
+        return BuildModelSearchText(item, /*include_leading_id=*/false, is_def);
+      });
+  if (filter.empty() || !IsDefaultPrefixQuery(filter)) {
+    m.visible_indices = std::move(matches);
     return;
   }
-  struct Scored {
-    double score{0.0};
-    std::size_t idx{0};
-    bool is_default{false};
-  };
-  std::vector<Scored> matches;
+  m.visible_indices.clear();
+  m.visible_indices.reserve(matches.size());
   for (std::size_t i = 0; i < active.size(); ++i) {
-    const pike::ai::ModelInfo& item = active[i];
-    const bool is_def =
-        ModelsMatch(item, m.default_provider, m.default_model_id);
-    const std::string haystack =
-        BuildModelSearchText(item, /*include_leading_id=*/false, is_def);
-    const FuzzyMatchResult res = FuzzyMatch(filter, haystack);
-    if (res.matches) {
-      matches.push_back(
-          Scored{.score = res.score, .idx = i, .is_default = is_def});
+    if (ModelsMatch(active[i], m.default_provider, m.default_model_id)) {
+      m.visible_indices.push_back(i);
     }
   }
-  std::stable_sort(
-      matches.begin(), matches.end(),
-      [](const Scored& a, const Scored& b) { return a.score < b.score; });
-  m.visible_indices.reserve(matches.size());
-  if (IsDefaultPrefixQuery(filter)) {
-    for (std::size_t i = 0; i < active.size(); ++i) {
-      if (ModelsMatch(active[i], m.default_provider, m.default_model_id)) {
-        m.visible_indices.push_back(i);
-      }
-    }
-    for (const Scored& match : matches) {
-      if (!match.is_default) {
-        m.visible_indices.push_back(match.idx);
-      }
-    }
-  } else {
-    for (const Scored& match : matches) {
-      m.visible_indices.push_back(match.idx);
+  for (const std::size_t idx : matches) {
+    if (!ModelsMatch(active[idx], m.default_provider, m.default_model_id)) {
+      m.visible_indices.push_back(idx);
     }
   }
 }
@@ -268,29 +245,18 @@ void RebuildScopedModelItems(ScopedModelsOverlayState& s,
   if (filter.empty()) {
     s.items = std::move(ordered);
   } else {
-    struct Scored {
-      double score{0.0};
-      std::size_t idx{0};
-    };
-    std::vector<Scored> matches;
-    for (std::size_t i = 0; i < ordered.size(); ++i) {
-      const ScopedModelRow& row = ordered[i];
-      const std::string search_text =
-          row.available ? BuildModelSearchText(
-                              row.model, /*include_leading_id=*/true, false)
-                        : row.full_id;
-      const FuzzyMatchResult res = FuzzyMatch(filter, search_text);
-      if (res.matches) {
-        matches.push_back(Scored{.score = res.score, .idx = i});
-      }
-    }
-    std::stable_sort(
-        matches.begin(), matches.end(),
-        [](const Scored& a, const Scored& b) { return a.score < b.score; });
+    const auto matched =
+        FuzzyFilterAndSortIndices(ordered.size(), filter, [&](std::size_t i) {
+          const ScopedModelRow& row = ordered[i];
+          return row.available
+                     ? BuildModelSearchText(row.model,
+                                            /*include_leading_id=*/true, false)
+                     : row.full_id;
+        });
     s.items.clear();
-    s.items.reserve(matches.size());
-    for (const Scored& m : matches) {
-      s.items.push_back(std::move(ordered[m.idx]));
+    s.items.reserve(matched.size());
+    for (const std::size_t idx : matched) {
+      s.items.push_back(std::move(ordered[idx]));
     }
   }
   selected_idx =
@@ -572,50 +538,37 @@ void OverlayController::AppendModelOverlayBody(
   const int detail_rows = (avail_body - used - status_rows >= 4) ? 1 : 0;
   const int raw_list =
       std::max(1, avail_body - used - detail_rows - status_rows);
-  const int count = static_cast<int>(model_.visible_indices.size());
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selector_index_, list_rows);
-
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index_;
-    const pike::ai::ModelInfo& m =
-        active_list[model_.visible_indices[static_cast<std::size_t>(i)]];
-    const bool is_cur =
-        ModelsMatch(m, model_.current_provider, model_.current_model_id);
-    const bool is_def =
-        ModelsMatch(m, model_.default_provider, model_.default_model_id);
-
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string mark =
-        is_cur ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
-    const std::string id_str =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, m.id))
-            : theme.Fg(ThemeToken::kText, m.id);
-    std::string meta;
-    if (const auto distinct = GetDistinctModelName(m); distinct.has_value()) {
-      meta += " (" + SanitizeUntrustedOneLine(*distinct) + ")";
-    }
-    if (!m.provider.empty()) {
-      meta += " [" + m.provider + "]";
-    }
-    if (m.context_window > 0) {
-      meta += " " + FormatCompactCount(m.context_window);
-    }
-    if (m.SupportsReasoning()) {
-      meta += " [thinking]";
-    }
-    if (is_def) {
-      meta += " · default";
-    }
-    const std::string row =
-        cursor + mark + id_str + theme.Fg(ThemeToken::kMuted, meta);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selector_index_, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, model_.visible_indices.size(), selector_index_, raw_list, theme,
+      inner_w, [&](std::size_t i, bool sel) {
+        const pike::ai::ModelInfo& m = active_list[model_.visible_indices[i]];
+        const bool is_cur =
+            ModelsMatch(m, model_.current_provider, model_.current_model_id);
+        const bool is_def =
+            ModelsMatch(m, model_.default_provider, model_.default_model_id);
+        const std::string mark =
+            is_cur ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
+        std::string meta;
+        if (const auto distinct = GetDistinctModelName(m);
+            distinct.has_value()) {
+          meta += " (" + SanitizeUntrustedOneLine(*distinct) + ")";
+        }
+        if (!m.provider.empty()) {
+          meta += " [" + m.provider + "]";
+        }
+        if (m.context_window > 0) {
+          meta += " " + FormatCompactCount(m.context_window);
+        }
+        if (m.SupportsReasoning()) {
+          meta += " [thinking]";
+        }
+        if (is_def) {
+          meta += " · default";
+        }
+        return FormatModalCursor(sel, theme) + mark +
+               FormatModalLabel(sel, m.id, theme) +
+               theme.Fg(ThemeToken::kMuted, meta);
+      });
   if (detail_rows > 0) {
     const std::string disp_name = selected.name.empty()
                                       ? selected.id
@@ -832,46 +785,32 @@ void OverlayController::AppendScopedModelsOverlayBody(
   const int detail_rows = (avail_body - used - status_rows >= 4) ? 1 : 0;
   const int raw_list =
       std::max(1, avail_body - used - detail_rows - status_rows);
-  const int count = static_cast<int>(scoped_models_.items.size());
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selector_index_, list_rows);
-
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index_;
-    const ScopedModelRow& item =
-        scoped_models_.items[static_cast<std::size_t>(i)];
-    const std::string prefix =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string mark = (item.available && item.enabled)
-                                 ? theme.Fg(ThemeToken::kAccent, "✓ ")
-                                 : std::string{"  "};
-    const std::string base_id = item.available ? item.model.id : item.full_id;
-    std::string id_str;
-    if (sel) {
-      id_str = theme.Bold(theme.Fg(ThemeToken::kAccent, base_id));
-    } else if (item.available) {
-      id_str = theme.Fg(ThemeToken::kText, base_id);
-    } else {
-      id_str = theme.Strikethrough(theme.Fg(ThemeToken::kMuted, base_id));
-    }
-    std::string meta;
-    if (item.available) {
-      if (const auto distinct = GetDistinctModelName(item.model);
-          distinct.has_value()) {
-        meta += " (" + SanitizeUntrustedOneLine(*distinct) + ")";
-      }
-      meta += " [" + item.model.provider + "]";
-    } else {
-      meta += " [unavailable]";
-    }
-    const std::string row =
-        prefix + mark + id_str + theme.Fg(ThemeToken::kMuted, meta);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selector_index_, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, scoped_models_.items.size(), selector_index_, raw_list, theme,
+      inner_w, [&](std::size_t i, bool sel) {
+        const ScopedModelRow& item = scoped_models_.items[i];
+        const std::string mark = (item.available && item.enabled)
+                                     ? theme.Fg(ThemeToken::kAccent, "✓ ")
+                                     : std::string{"  "};
+        const std::string base_id =
+            item.available ? item.model.id : item.full_id;
+        const std::string id_str =
+            (sel || item.available)
+                ? FormatModalLabel(sel, base_id, theme)
+                : theme.Strikethrough(theme.Fg(ThemeToken::kMuted, base_id));
+        std::string meta;
+        if (item.available) {
+          if (const auto distinct = GetDistinctModelName(item.model);
+              distinct.has_value()) {
+            meta += " (" + SanitizeUntrustedOneLine(*distinct) + ")";
+          }
+          meta += " [" + item.model.provider + "]";
+        } else {
+          meta += " [unavailable]";
+        }
+        return FormatModalCursor(sel, theme) + mark + id_str +
+               theme.Fg(ThemeToken::kMuted, meta);
+      });
   if (detail_rows > 0) {
     const std::string detail =
         selected.available
@@ -1040,43 +979,26 @@ void OverlayController::AppendThinkingOverlayBody(
     return;
   }
 
-  selector_index_ =
-      std::min(selector_index_, thinking_.visible_indices.size() - 1);
-  const int count = static_cast<int>(thinking_.visible_indices.size());
-  const int raw_list = std::max(1, avail_body - used);
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selector_index_, list_rows);
-
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index_;
-    const pike::ai::ThinkingLevel lvl =
-        thinking_
-            .levels[thinking_.visible_indices[static_cast<std::size_t>(i)]];
-    const std::string name{pike::ai::ThinkingLevelName(lvl)};
-    const bool is_cur = (name == thinking_.current_level);
-    const bool is_def = thinking_.default_level.has_value() &&
-                        (name == *thinking_.default_level);
-
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string mark =
-        is_cur ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
-    const std::string padded_name = PadToWidth(name, 10);
-    const std::string styled_name =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, padded_name))
-            : theme.Fg(ThemeToken::kText, padded_name);
-    std::string desc{ThinkingLevelDescription(lvl)};
-    if (is_def) {
-      desc += " · default";
-    }
-    const std::string row =
-        cursor + mark + styled_name + " " + theme.Fg(ThemeToken::kMuted, desc);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selector_index_, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, thinking_.visible_indices.size(), selector_index_,
+      std::max(1, avail_body - used), theme, inner_w,
+      [&](std::size_t i, bool sel) {
+        const pike::ai::ThinkingLevel lvl =
+            thinking_.levels[thinking_.visible_indices[i]];
+        const std::string name{pike::ai::ThinkingLevelName(lvl)};
+        const bool is_cur = (name == thinking_.current_level);
+        const bool is_def = thinking_.default_level.has_value() &&
+                            (name == *thinking_.default_level);
+        const std::string mark =
+            is_cur ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
+        std::string desc{ThinkingLevelDescription(lvl)};
+        if (is_def) {
+          desc += " · default";
+        }
+        return FormatModalCursor(sel, theme) + mark +
+               FormatModalLabel(sel, PadToWidth(name, 10), theme) + " " +
+               theme.Fg(ThemeToken::kMuted, desc);
+      });
 }
 
 void OverlayController::HandleThinkingKey(const InputEvent& event,
@@ -1222,38 +1144,26 @@ void OverlayController::AppendMcpOverlayBody(std::vector<std::string>& lines,
     return;
   }
 
-  selector_index_ = std::min(selector_index_, mcp_.visible_indices.size() - 1);
-  const int count = static_cast<int>(mcp_.visible_indices.size());
-  const int raw_list = std::max(1, avail_body - used);
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selector_index_, list_rows);
-
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index_;
-    const pike::session::ReadMcpServer& srv =
-        mcp_.servers[mcp_.visible_indices[static_cast<std::size_t>(i)]];
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string name_str =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, srv.name))
-            : theme.Fg(ThemeToken::kText, srv.name);
-    const std::string state_str =
-        theme.Fg(McpStateToken(srv.state), "(" + srv.state + ")");
-    const std::string detail = theme.Fg(
-        ThemeToken::kMuted,
-        "  " + srv.exposure + " tools=" + std::to_string(srv.tool_count));
-    std::string err;
-    if (!srv.error_message.empty()) {
-      err = " " + theme.Fg(ThemeToken::kError,
-                           SanitizeUntrustedOneLine(srv.error_message));
-    }
-    const std::string row = cursor + name_str + " " + state_str + detail + err;
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selector_index_, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(
+      lines, mcp_.visible_indices.size(), selector_index_,
+      std::max(1, avail_body - used), theme, inner_w,
+      [&](std::size_t i, bool sel) {
+        const pike::session::ReadMcpServer& srv =
+            mcp_.servers[mcp_.visible_indices[i]];
+        const std::string state_str =
+            theme.Fg(McpStateToken(srv.state), "(" + srv.state + ")");
+        const std::string detail = theme.Fg(
+            ThemeToken::kMuted,
+            "  " + srv.exposure + " tools=" + std::to_string(srv.tool_count));
+        const std::string err =
+            srv.error_message.empty()
+                ? std::string{}
+                : (" " + theme.Fg(ThemeToken::kError,
+                                  SanitizeUntrustedOneLine(srv.error_message)));
+        return FormatModalCursor(sel, theme) +
+               FormatModalLabel(sel, srv.name, theme) + " " + state_str +
+               detail + err;
+      });
 }
 
 void OverlayController::HandleMcpOverlayKey(

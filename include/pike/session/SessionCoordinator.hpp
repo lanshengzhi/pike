@@ -135,10 +135,7 @@ struct SessionOpenSpec {
   }
 };
 
-// Handle to one Read Model subscription. Drain() returns the initial Base
-// snapshot followed by ordered Patches. When the bounded queue overflows,
-// overflowed() becomes true and Drain() returns one fresh Base snapshot
-// instead, so a recovering observer always converges. Destroying or resetting
+// RAII handle to one live Read Model subscription. Destroying or resetting
 // the handle unsubscribes immediately (safe even if the coordinator has already
 // been destroyed).
 class ReadModelSubscription {
@@ -152,8 +149,6 @@ class ReadModelSubscription {
   ReadModelSubscription& operator=(ReadModelSubscription&& other) noexcept;
 
   void Reset() noexcept;
-  [[nodiscard]] std::vector<ReadModelEvent> Drain();
-  [[nodiscard]] bool overflowed() const;
 
  private:
   friend class SessionCoordinator;
@@ -239,7 +234,6 @@ class SessionCoordinator {
     std::optional<std::size_t> max_turns{};
     std::chrono::milliseconds user_bash_timeout{30000};
     std::string user_bash_working_directory{};
-    std::size_t subscription_capacity{64};
     RecoveryConfig recovery{};
     CompactionConfig compaction{};
     // Optional summarizer override; empty uses the active Provider Adapter.
@@ -321,12 +315,10 @@ class SessionCoordinator {
   // state to ReadModel subscribers.
   void ClearActiveModel();
 
-  // Subscribes to the stream. `queue_capacity` bounds the queued patch
-  // backlog (0 uses Config::subscription_capacity); `live` optionally
-  // receives the Base and every Patch synchronously as they are published.
+  // Subscribes to the live Read Model stream. `live` synchronously receives
+  // the initial Base snapshot and every subsequent Patch as published.
   [[nodiscard]] ReadModelSubscription Subscribe(
-      std::size_t queue_capacity = 0,
-      std::function<void(const ReadModelEvent&)> live = {});
+      std::function<void(const ReadModelEvent&)> live);
 
  private:
   friend class ReadModelSubscription;

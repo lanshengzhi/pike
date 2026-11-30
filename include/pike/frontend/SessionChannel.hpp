@@ -56,128 +56,24 @@ class ChannelSubscription {
   std::move_only_function<void()> unsubscribe_{};
 };
 
-// Narrow transport seam beneath `SessionChannel` (Ports & Adapters).
-// Implementations handle transport mechanics (in-process runtime bridge or
-// unit-test doubles); `SessionChannel` owns ReadModel caching, subscriber
-// fan-out, and model/thinking cycling.
-class SessionTransport {
+// In-process client channel between interactive/headless frontends
+// (`pike_tui`, `-p`, `--mode json`, `--mode rpc`) and `FrontendRuntime`
+// (ADR-0001, ADR-0002). Owns ReadModel caching, subscriber fan-out, and
+// model/thinking cycling.
+class SessionChannel {
  public:
-  struct InitialState {
-    pike::session::ReadModelBase snapshot{};
-    std::vector<pike::ai::ModelInfo> available_models{};
-    std::vector<std::string> model_ids{};
-    std::vector<pike::ai::ScopedModel> scoped_models{};
-    std::vector<pike::ai::ProviderStatus> provider_statuses{};
-    bool prefer_unqualified_model_id{false};
-    std::string active_model_fallback{};
-    std::string provider_fallback{};
-    std::string workspace_root_fallback{};
-    std::string session_dir_fallback{};
-  };
-
   struct ProviderReloadResult {
     std::vector<pike::ai::ModelInfo> available_models{};
     std::vector<pike::ai::ProviderStatus> provider_statuses{};
   };
 
-  struct EventSink {
-    std::function<void(const pike::session::ReadModelEvent&)> on_event{};
-    std::function<void(std::vector<pike::ai::ModelInfo>)> on_models_updated{};
-    std::function<void(std::vector<pike::ai::ModelInfo>,
-                       std::vector<pike::ai::ProviderStatus>)>
-        on_providers_reloaded{};
-  };
-
-  using ModelRefreshCallback = std::move_only_function<void(
-      pike::Result<std::vector<pike::ai::ModelInfo>>)>;
-  using ProviderReloadCallback =
-      std::move_only_function<void(pike::Result<ProviderReloadResult>)>;
-
-  virtual ~SessionTransport() = default;
-
-  [[nodiscard]] virtual pike::EventLoop& Loop() noexcept = 0;
-
-  // Returns the initial snapshot and catalog metadata observed when the
-  // transport opened. Called once by `SessionChannel` before `Start`.
-  [[nodiscard]] virtual InitialState LoadInitialState() const = 0;
-
-  // Registers `SessionChannel`'s single push sink on the transport.
-  virtual void Start(EventSink sink) = 0;
-
-  // Submits `command` through the transport.
-  [[nodiscard]] virtual pike::Status Submit(
-      const pike::session::SessionCommand& command) = 0;
-
-  // Refreshes the model catalog asynchronously on `Loop()`.
-  [[nodiscard]] virtual pike::AsyncOp RefreshModels(
-      ModelRefreshCallback on_complete) = 0;
-
-  // Hot-reloads provider configuration, stored credentials, and disk catalog
-  // cache (and optionally refreshes remote `/models` when `refresh_catalog` is
-  // true) asynchronously on `Loop()`.
-  [[nodiscard]] virtual pike::AsyncOp ReloadProviders(
-      bool refresh_catalog, ProviderReloadCallback on_complete) {
-    (void)refresh_catalog;
-    return RefreshModels(
-        [cb = std::move(on_complete)](
-            pike::Result<std::vector<pike::ai::ModelInfo>> res) mutable {
-          if (!cb) {
-            return;
-          }
-          if (!res.has_value()) {
-            cb(std::unexpected(std::move(res.error())));
-            return;
-          }
-          cb(ProviderReloadResult{
-              .available_models = std::move(*res),
-          });
-        });
-  }
-
-  // Optional transport-owned live metadata (default-implemented so minimal
-  // transports and test doubles need not override them).
-  [[nodiscard]] virtual std::optional<pike::ai::ModelInfo>
-  ResolveCurrentModelInfo() const {
-    return std::nullopt;
-  }
-  [[nodiscard]] virtual std::optional<pike::Error> LastRunError() const {
-    return std::nullopt;
-  }
-  [[nodiscard]] virtual std::vector<std::string> ActiveToolNames() const {
-    return {};
-  }
-  [[nodiscard]] virtual const std::vector<std::string>& StartupDiagnostics()
-      const noexcept {
-    static const std::vector<std::string> kEmpty{};
-    return kEmpty;
-  }
-  [[nodiscard]] virtual bool McpStartupPending() const noexcept {
-    return false;
-  }
-  virtual void OnScopedModelsChanged(
-      const std::vector<pike::ai::ScopedModel>& /*scoped*/) {}
-  [[nodiscard]] virtual std::optional<std::vector<pike::ai::ScopedModel>>
-  SyncedScopedModels() const {
-    return std::nullopt;
-  }
-};
-
-// In-process client channel between interactive/headless frontends
-// (`pike_tui`, `-p`, `--mode json`, `--mode rpc`) and `FrontendRuntime`
-// (ADR-0001, ADR-0002).
-class SessionChannel {
- public:
   using EventCallback =
       std::function<void(const pike::session::ReadModelEvent&)>;
   using CatalogUpdatedCallback = std::function<void()>;
   using ModelCycleResult = FrontendRuntime::ModelCycleResult;
   using ModelRefreshCallback = FrontendRuntime::ModelRefreshCallback;
-  using ProviderReloadResult = SessionTransport::ProviderReloadResult;
-  using ProviderReloadCallback = SessionTransport::ProviderReloadCallback;
-
-  // Constructs a `SessionChannel` over any `SessionTransport` implementation.
-  [[nodiscard]] static std::unique_ptr<SessionChannel> Create(
-      std::unique_ptr<SessionTransport> transport);
+  using ProviderReloadCallback =
+      std::move_only_function<void(pike::Result<ProviderReloadResult>)>;
 
   // Creates an in-process `SessionChannel` backed by `FrontendRuntime`.
   [[nodiscard]] static std::unique_ptr<SessionChannel> CreateInProcess(

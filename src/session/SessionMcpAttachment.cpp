@@ -645,7 +645,7 @@ void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
 
   const auto weak = impl_->lifetime.Weak();
   impl_->lifecycle_sub =
-      coordinator.Subscribe(8, [weak](const ReadModelEvent& ev) {
+      coordinator.Subscribe([weak](const ReadModelEvent& ev) {
         Impl* self = weak.Get();
         if (self == nullptr || self->stopped) {
           return;
@@ -663,7 +663,6 @@ void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
           }
         }
       });
-  (void)impl_->lifecycle_sub.Drain();
 }
 
 Status SessionMcpAttachment::Start(bool project_trusted, bool fail_fast) {

@@ -112,7 +112,7 @@ TEST_CASE(
     SessionTestFixture::Run run{
         loop, pipeline, std::move(script), "s-loop", {}};
     std::string streamed;
-    auto sub = run.coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (const auto* d =
                 std::get_if<pike::session::AssistantTextDelta>(&p->payload)) {
@@ -200,7 +200,7 @@ TEST_CASE(
   SessionTestFixture::Run run{loop, pipeline, std::move(script), "s-queue", {}};
 
   bool queued = false;
-  auto sub = run.coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+  auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
     if (queued) return;
     if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
       if (std::holds_alternative<ToolStarted>(p->payload)) {
@@ -356,7 +356,7 @@ TEST_CASE(
     ::setenv("PIKE_MODEL", "leaked", 1);
     const pike::OpId done = loop.CreateOp();
     std::string ub_out;
-    auto sub = run.coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (const auto* a =
                 std::get_if<pike::session::RecordAppended>(&p->payload)) {
@@ -517,7 +517,7 @@ TEST_CASE(
     SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
 
     std::vector<ReadModelPatch> patches;
-    auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev))
         patches.push_back(*p);
     });
@@ -569,7 +569,7 @@ TEST_CASE(
     SessionCoordinator coord{loop, adapter, pipeline, history, cfg};
 
     std::vector<std::uint64_t> delays;
-    auto sub = coord.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (const auto* s = std::get_if<RecoveryRetryScheduled>(&p->payload)) {
           delays.push_back(s->delay_ms);
@@ -634,7 +634,7 @@ TEST_CASE(
                                 std::chrono::milliseconds{500}, 2);
     SessionTestFixture::Run run{loop, pipeline, std::move(script), "s-int",
                                 cfg};
-    auto sub = run.coordinator.Subscribe(0, [&](const ReadModelEvent& ev) {
+    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
         if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
           CHECK(run.coordinator.Submit(SessionCommand{InterruptRun{}})

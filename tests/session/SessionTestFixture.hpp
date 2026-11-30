@@ -163,29 +163,36 @@ struct CapturedStream {
   bool saw_base{false};
 };
 
-inline CapturedStream DrainAll(session::ReadModelSubscription& subscription) {
-  CapturedStream capture;
-  for (auto& event : subscription.Drain()) {
-    if (auto* base = std::get_if<session::ReadModelBase>(&event)) {
-      capture.initial = std::move(*base);
-      capture.saw_base = true;
-    } else {
-      capture.patches.push_back(
-          std::get<session::ReadModelPatch>(std::move(event)));
-    }
+class StreamRecorder {
+ public:
+  StreamRecorder() = default;
+  explicit StreamRecorder(
+      session::SessionCoordinator& coordinator,
+      std::function<void(const session::ReadModelEvent&)> on_event = {})
+      : state_(std::make_shared<CapturedStream>()) {
+    auto state = state_;
+    sub_ = coordinator.Subscribe(
+        [state = std::move(state),
+         cb = std::move(on_event)](const session::ReadModelEvent& ev) {
+          if (const auto* base = std::get_if<session::ReadModelBase>(&ev)) {
+            state->initial = *base;
+            state->saw_base = true;
+          } else {
+            state->patches.push_back(std::get<session::ReadModelPatch>(ev));
+          }
+          if (cb) {
+            cb(ev);
+          }
+        });
   }
-  return capture;
-}
 
-inline std::vector<session::ReadModelPatch> DrainPatches(
-    session::ReadModelSubscription& subscription,
-    session::ReadModelBase* initial = nullptr) {
-  auto capture = DrainAll(subscription);
-  if (initial != nullptr && capture.saw_base) {
-    *initial = std::move(capture.initial);
-  }
-  return std::move(capture.patches);
-}
+  [[nodiscard]] const CapturedStream& Captured() const { return *state_; }
+  void Reset() noexcept { sub_.Reset(); }
+
+ private:
+  std::shared_ptr<CapturedStream> state_{};
+  session::ReadModelSubscription sub_{};
+};
 
 template <typename Patch>
 std::size_t CountPatches(const std::vector<session::ReadModelPatch>& patches) {
@@ -268,7 +275,7 @@ inline pike::Result<void> SubmitPromptAndWait(
   const pike::OpId done_op = loop.CreateOp();
   std::optional<pike::session::RunFinished> finished{};
   [[maybe_unused]] auto sub = coordinator.Subscribe(
-      0, [&loop, done_op, &finished](const pike::session::ReadModelEvent& ev) {
+      [&loop, done_op, &finished](const pike::session::ReadModelEvent& ev) {
         const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev);
         if (patch == nullptr) {
           return;
@@ -321,7 +328,7 @@ inline pike::Result<void> SubmitUserBashAndWait(
   const pike::OpId done_op = loop.CreateOp();
   bool committed = false;
   [[maybe_unused]] auto sub = coordinator.Subscribe(
-      0, [&loop, done_op, &committed](const pike::session::ReadModelEvent& ev) {
+      [&loop, done_op, &committed](const pike::session::ReadModelEvent& ev) {
         const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev);
         if (patch == nullptr) {
           return;

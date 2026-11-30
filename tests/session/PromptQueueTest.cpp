@@ -50,8 +50,8 @@ using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CountPatches;
-using pike::test::DrainPatches;
 using pike::test::SessionTestFixture;
+using pike::test::StreamRecorder;
 using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
@@ -80,28 +80,27 @@ std::vector<std::vector<pike::session::QueuedPrompt>> QueueStates(
 }
 
 template <typename PayloadT, typename Fn>
-pike::session::ReadModelSubscription OnFirst(SessionCoordinator& coord,
-                                             Fn&& fn) {
+StreamRecorder OnFirst(SessionCoordinator& coord, Fn&& fn) {
   auto fired = std::make_shared<bool>(false);
-  return coord.Subscribe(512, [fired, fn = std::forward<Fn>(fn)](
-                                  const ReadModelEvent& ev) mutable {
-    const auto* patch = std::get_if<ReadModelPatch>(&ev);
-    if (patch != nullptr && !*fired &&
-        std::holds_alternative<PayloadT>(patch->payload)) {
-      *fired = true;
-      fn();
-    }
-  });
+  return StreamRecorder{
+      coord,
+      [fired, fn = std::forward<Fn>(fn)](const ReadModelEvent& ev) mutable {
+        const auto* patch = std::get_if<ReadModelPatch>(&ev);
+        if (patch != nullptr && !*fired &&
+            std::holds_alternative<PayloadT>(patch->payload)) {
+          *fired = true;
+          fn();
+        }
+      }};
 }
 
-std::vector<ReadModelPatch> VerifyPatches(
-    pike::session::ReadModelSubscription& sub, const ReadModelBase& snap) {
-  ReadModelBase initial{};
-  const auto patches = DrainPatches(sub, &initial);
-  const auto applied = ApplyReadModelPatches(initial, patches);
+std::vector<ReadModelPatch> VerifyPatches(const StreamRecorder& sub,
+                                          const ReadModelBase& snap) {
+  const auto& cap = sub.Captured();
+  const auto applied = ApplyReadModelPatches(cap.initial, cap.patches);
   REQUIRE(applied.has_value());
   CHECK(*applied == snap);
-  return patches;
+  return cap.patches;
 }
 
 }  // namespace
@@ -289,11 +288,10 @@ TEST_CASE(
   CHECK(snap.queued_prompts[0].text == "check other branch");
   CHECK(!snap.settled());
 
-  auto late = coord.Subscribe(64);
-  ReadModelBase late_base{};
-  CHECK(DrainPatches(late, &late_base).empty());
-  REQUIRE(late_base.queued_prompts.size() == 1);
-  CHECK(late_base.queued_prompts[0].text == "check other branch");
+  StreamRecorder late{coord};
+  CHECK(late.Captured().patches.empty());
+  REQUIRE(late.Captured().initial.queued_prompts.size() == 1);
+  CHECK(late.Captured().initial.queued_prompts[0].text == "check other branch");
 
   REQUIRE(coord.Submit(SessionCommand{ClearQueuedPrompts{}}).has_value());
   CHECK(coord.Snapshot().settled());
@@ -393,7 +391,6 @@ TEST_CASE(
     REQUIRE(resumed.has_value());
     CHECK(std::get<UserPromptRecord>(resumed->ActiveRecords()[5]).text ==
           "journaled steer");
-    DrainPatches(live);
   }
 
   SUBCASE(
@@ -406,22 +403,20 @@ TEST_CASE(
                                 "s-reentrant",
                                 {.model = "mock-model"}};
     auto& [adapter, history, coord] = run;
-    std::optional<pike::session::ReadModelSubscription> late;
+    std::optional<StreamRecorder> late;
     auto existing = OnFirst<PromptAdmitted>(coord, [&] {
       REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"queued"}}).has_value());
-      late.emplace(coord.Subscribe(512));
+      late.emplace(coord);
     });
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
                 .has_value());
     REQUIRE(late.has_value());
-    ReadModelBase initial{};
-    const auto patches = DrainPatches(*late, &initial);
-    CHECK(initial.revision == 2);
-    REQUIRE(!patches.empty());
-    CHECK(patches.front().revision == initial.revision + 1);
-    const auto applied = ApplyReadModelPatches(initial, patches);
+    const auto& cap = late->Captured();
+    CHECK(cap.initial.revision == 2);
+    REQUIRE(!cap.patches.empty());
+    CHECK(cap.patches.front().revision == cap.initial.revision + 1);
+    const auto applied = ApplyReadModelPatches(cap.initial, cap.patches);
     REQUIRE(applied.has_value());
     CHECK(*applied == coord.Snapshot());
-    DrainPatches(existing);
   }
 }

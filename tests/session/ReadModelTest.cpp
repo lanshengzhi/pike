@@ -324,40 +324,28 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ReadModelBroker and ReadModelSubscription: live-only, re-entrancy, and "
+    "ReadModelBroker and ReadModelSubscription: live push, re-entrancy, and "
     "teardown") {
-  SUBCASE(
-      "live-only subscriptions hoard zero events; queued subscriber "
-      "converges") {
+  SUBCASE("live-push broker delivers initial base and ordered patches") {
     ReadModelBase initial;
     initial.session_id = "s-broker";
-    ReadModelBroker broker{initial, 32};
+    ReadModelBroker broker{initial};
 
-    std::size_t live_zero = 0;
-    std::size_t live_sentinel = 0;
+    std::size_t live_hits = 0;
+    MirroredStream mirrored;
     const auto id0 =
-        broker.Subscribe(0, [&](const ReadModelEvent&) { ++live_zero; });
-    const auto id1 =
-        broker.Subscribe(pike::session::kLiveOnlySubscription,
-                         [&](const ReadModelEvent&) { ++live_sentinel; });
-    const auto poll_id = broker.Subscribe(0, {});
-
-    CHECK(broker.PendingEventCount(id0) == 0);
-    CHECK(broker.PendingEventCount(id1) == 0);
-    CHECK(broker.PendingEventCount(poll_id) == 1);
+        broker.Subscribe([&](const ReadModelEvent&) { ++live_hits; });
+    const auto id1 = broker.Subscribe(
+        [&](const ReadModelEvent& ev) { mirrored.Ingest({ev}); });
 
     for (int i = 0; i < 15; ++i)
       broker.Publish(AssistantTextDelta{.text = "k"});
-    CHECK(live_zero == 16);
-    CHECK(live_sentinel == 16);
-    CHECK(broker.PendingEventCount(id0) == 0);
-    CHECK(broker.Drain(id0).empty());
-
-    MirroredStream mirrored;
-    mirrored.Ingest(broker.Drain(poll_id));
+    CHECK(live_hits == 16);
     CHECK(mirrored.failure.empty());
     CHECK(mirrored.bases == 1);
     CHECK(mirrored.state == broker.State());
+    broker.Unsubscribe(id0);
+    broker.Unsubscribe(id1);
   }
 
   SUBCASE(
@@ -378,12 +366,12 @@ TEST_CASE(
       MirroredStream nested_mirror;
       pike::session::ReadModelSubscription nested;
       bool started_next = false;
-      auto outer = coord.Subscribe(64, [&](const ReadModelEvent& ev) {
+      auto outer = coord.Subscribe([&](const ReadModelEvent& ev) {
         if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
           if (std::holds_alternative<RunFinished>(p->payload) &&
               !started_next) {
             started_next = true;
-            nested = coord.Subscribe(64, [&](const ReadModelEvent& nev) {
+            nested = coord.Subscribe([&](const ReadModelEvent& nev) {
               nested_mirror.Ingest({nev});
             });
             CHECK(coord.Submit(SessionCommand{SubmitPrompt{"second"}})
@@ -402,14 +390,13 @@ TEST_CASE(
       int scoped_hits = 0;
       {
         auto scoped =
-            coord.Subscribe(64, [&](const ReadModelEvent&) { ++scoped_hits; });
+            coord.Subscribe([&](const ReadModelEvent&) { ++scoped_hits; });
         CHECK(scoped_hits == 1);
       }
-      outliving = coord.Subscribe(64);
+      outliving = coord.Subscribe({});
       CHECK(scoped_hits == 1);
     }
-    CHECK(outliving.Drain().empty());
-    CHECK_FALSE(outliving.overflowed());
+    outliving.Reset();
   }
 }
 

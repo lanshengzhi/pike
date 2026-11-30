@@ -73,29 +73,6 @@ std::string MaskSecretForDisplay(std::string_view secret) {
   return out;
 }
 
-bool ApplySingleLineInputKey(const InputEvent& event, std::string& buffer) {
-  if (event.key == Key::kBackspace) {
-    if (buffer.empty()) {
-      return false;
-    }
-    buffer.resize(PreviousCodepoint(buffer, buffer.size()));
-    return true;
-  }
-  if (event.key == Key::kText && !event.ctrl && !event.alt &&
-      !event.text.empty()) {
-    bool changed = false;
-    for (const char ch : event.text) {
-      if (ch == '\r' || ch == '\n') {
-        continue;
-      }
-      buffer.push_back(ch);
-      changed = true;
-    }
-    return changed;
-  }
-  return false;
-}
-
 std::size_t ProtocolIndex(pike::ai::ProviderProtocol proto) noexcept {
   for (std::size_t i = 0; i < kProtocolChoices.size(); ++i) {
     if (kProtocolChoices[i].protocol == proto) {
@@ -246,29 +223,27 @@ void AppendProviderListBody(std::vector<std::string>& lines,
       theme, inner_w));
   const int banner_rows = state.status_banner.empty() ? 0 : 1;
   const int raw_list = std::max(1, avail_body - 1 - banner_rows);
-  const int count = static_cast<int>(state.entries.size());
-  if (count == 0) {
+  if (state.entries.empty()) {
     lines.push_back(WrapModalRow(
         theme.Fg(ThemeToken::kMuted, "  (no providers)"), theme, inner_w));
     AppendBannerIfPresent(lines, state, theme, inner_w);
     return;
   }
-  selector_index =
-      std::min(selector_index, static_cast<std::size_t>(count - 1));
-  const int list_rows = count > raw_list ? std::max(1, raw_list - 1) : raw_list;
-  const auto [start, end] =
-      ComputeOverlayWindow(count, selector_index, list_rows);
-
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index;
-    const std::string row = FormatProviderListRow(
-        state.entries[static_cast<std::size_t>(i)], sel, theme);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
-  }
-  AppendOverlayScrollIndicator(lines, selector_index, start, end, count, theme,
-                               inner_w);
+  AppendModalWindowedList(lines, state.entries.size(), selector_index, raw_list,
+                          theme, inner_w, [&](std::size_t i, bool sel) {
+                            return FormatProviderListRow(state.entries[i], sel,
+                                                         theme);
+                          });
   AppendBannerIfPresent(lines, state, theme, inner_w);
+}
+
+void AppendProviderChoiceRow(std::vector<std::string>& lines, bool sel,
+                             std::string_view label, std::string_view detail,
+                             bool dimmed, const Theme& theme, int inner_w) {
+  const std::string row = FormatModalCursor(sel, theme) +
+                          FormatModalLabel(sel, label, theme, dimmed) + "  " +
+                          theme.Fg(ThemeToken::kMuted, detail);
+  AppendModalItemRow(lines, sel, row, theme, inner_w);
 }
 
 void AppendProviderActionsBody(std::vector<std::string>& lines,
@@ -307,17 +282,9 @@ void AppendProviderActionsBody(std::vector<std::string>& lines,
     state.sub_index = std::min(state.sub_index, state.actions.size() - 1);
   }
   for (std::size_t i = 0; i < state.actions.size(); ++i) {
-    const bool sel = i == state.sub_index;
-    const ProviderOverlayAction& act = state.actions[i];
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, act.label))
-            : theme.Fg(ThemeToken::kText, act.label);
-    const std::string row =
-        cursor + label + "  " + theme.Fg(ThemeToken::kMuted, act.detail);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
+    AppendProviderChoiceRow(lines, i == state.sub_index, state.actions[i].label,
+                            state.actions[i].detail, /*dimmed=*/false, theme,
+                            inner_w);
   }
   AppendBannerIfPresent(lines, state, theme, inner_w);
 }
@@ -332,18 +299,9 @@ void AppendProviderProtocolBody(std::vector<std::string>& lines,
       theme, inner_w));
   state.sub_index = std::min(state.sub_index, kProtocolChoices.size() - 1);
   for (std::size_t i = 0; i < kProtocolChoices.size(); ++i) {
-    const bool sel = i == state.sub_index;
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string name{kProtocolChoices[i].name};
-    const std::string desc{kProtocolChoices[i].description};
-    const std::string label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, name))
-            : theme.Fg(ThemeToken::kText, name);
-    const std::string row =
-        cursor + label + "  " + theme.Fg(ThemeToken::kMuted, desc);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
+    AppendProviderChoiceRow(
+        lines, i == state.sub_index, kProtocolChoices[i].name,
+        kProtocolChoices[i].description, /*dimmed=*/false, theme, inner_w);
   }
   AppendBannerIfPresent(lines, state, theme, inner_w);
 }
@@ -358,22 +316,12 @@ void AppendProviderAuthModeBody(std::vector<std::string>& lines,
       theme, inner_w));
   state.sub_index = std::min(state.sub_index, kAuthModeChoices.size() - 1);
   for (std::size_t i = 0; i < kAuthModeChoices.size(); ++i) {
-    const bool sel = i == state.sub_index;
-    const std::string cursor =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string label_txt{kAuthModeChoices[i].label};
-    const std::string desc_txt{kAuthModeChoices[i].description};
     const bool disabled =
         kAuthModeChoices[i].mode == pike::frontend::ProviderAuthMode::kNoAuth &&
         !state.draft.is_loopback;
-    const std::string styled_label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, label_txt))
-            : theme.Fg(disabled ? ThemeToken::kDim : ThemeToken::kText,
-                       label_txt);
-    const std::string row =
-        cursor + styled_label + "  " + theme.Fg(ThemeToken::kMuted, desc_txt);
-    lines.push_back(sel ? StyleModalSelectedRow(row, theme, inner_w)
-                        : WrapModalRow(row, theme, inner_w));
+    AppendProviderChoiceRow(
+        lines, i == state.sub_index, kAuthModeChoices[i].label,
+        kAuthModeChoices[i].description, disabled, theme, inner_w);
   }
   AppendBannerIfPresent(lines, state, theme, inner_w);
 }
@@ -519,7 +467,7 @@ void HandleProviderApiKeyInputKey(const InputEvent& event,
     host.OnProviderLogin(target, trimmed);
     return;
   }
-  if (ApplySingleLineInputKey(event, state.secret_buffer)) {
+  if (ApplyOverlayFilterKey(event, state.secret_buffer)) {
     ClearProviderBanner(state);
     host.OnRequestRender();
   }
@@ -550,7 +498,7 @@ void HandleProviderAddNameKey(const InputEvent& event,
     host.OnRequestRender();
     return;
   }
-  if (ApplySingleLineInputKey(event, state.input_buffer)) {
+  if (ApplyOverlayFilterKey(event, state.input_buffer)) {
     ClearProviderBanner(state);
     host.OnRequestRender();
   }
@@ -598,7 +546,7 @@ void HandleProviderAddUrlKey(const InputEvent& event,
     host.OnRequestRender();
     return;
   }
-  if (ApplySingleLineInputKey(event, state.input_buffer)) {
+  if (ApplyOverlayFilterKey(event, state.input_buffer)) {
     ClearProviderBanner(state);
     host.OnRequestRender();
   }
@@ -716,7 +664,7 @@ void HandleProviderAddAuthValueKey(const InputEvent& event,
       host.OnProviderAdd(submit_draft);
       return;
     }
-    if (ApplySingleLineInputKey(event, state.secret_buffer)) {
+    if (ApplyOverlayFilterKey(event, state.secret_buffer)) {
       ClearProviderBanner(state);
       host.OnRequestRender();
     }
@@ -743,7 +691,7 @@ void HandleProviderAddAuthValueKey(const InputEvent& event,
     host.OnProviderAdd(submit_draft);
     return;
   }
-  if (ApplySingleLineInputKey(event, state.input_buffer)) {
+  if (ApplyOverlayFilterKey(event, state.input_buffer)) {
     ClearProviderBanner(state);
     host.OnRequestRender();
   }

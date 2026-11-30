@@ -133,8 +133,15 @@ bool ApplyOverlayFilterKey(const InputEvent& event, std::string& filter) {
   }
   if (event.key == Key::kText && !event.ctrl && !event.alt &&
       !event.text.empty()) {
-    filter += event.text;
-    return true;
+    bool changed = false;
+    for (const char ch : event.text) {
+      if (ch == '\r' || ch == '\n') {
+        continue;
+      }
+      filter.push_back(ch);
+      changed = true;
+    }
+    return changed;
   }
   return false;
 }
@@ -329,41 +336,19 @@ void AppendTrustOverlayBody(std::vector<std::string>& lines,
       theme.Fg(ThemeToken::kText, "Trust this project?"), theme, inner_w));
 
   const int raw_list_rows = std::max(1, avail_rows - (include_spacers ? 7 : 4));
-  const int count = static_cast<int>(items.size());
-  const int list_rows =
-      count > raw_list_rows ? std::max(1, raw_list_rows - 1) : raw_list_rows;
   if (items.empty()) {
     lines.push_back(WrapModalRow(theme.Dim("(none)"), theme, inner_w));
   } else {
-    selector_index =
-        std::min(selector_index, static_cast<std::size_t>(count - 1));
-    const int start =
-        count > list_rows
-            ? std::clamp(static_cast<int>(selector_index) - list_rows / 2, 0,
-                         count - list_rows)
-            : 0;
-    for (int i = start; i < std::min(count, start + list_rows); ++i) {
-      const SelectorItem& item = items[static_cast<std::size_t>(i)];
-      const bool sel = static_cast<std::size_t>(i) == selector_index;
-      const bool current = IsSavedTrustOption(item, meta);
-      const std::string prefix =
-          sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-      const std::string marker =
-          current ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
-      const std::string label =
-          sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, item.label))
-              : theme.Fg(ThemeToken::kText, item.label);
-      const std::string content = prefix + marker + label;
-      lines.push_back(sel ? StyleModalSelectedRow(content, theme, inner_w)
-                          : WrapModalRow(content, theme, inner_w));
-    }
-    if (start > 0 || std::min(count, start + list_rows) < count) {
-      lines.push_back(WrapModalRow(
-          theme.Fg(ThemeToken::kMuted, "  (" +
-                                           std::to_string(selector_index + 1) +
-                                           "/" + std::to_string(count) + ")"),
-          theme, inner_w));
-    }
+    AppendModalWindowedList(lines, items.size(), selector_index, raw_list_rows,
+                            theme, inner_w, [&](std::size_t i, bool sel) {
+                              const SelectorItem& item = items[i];
+                              const std::string marker =
+                                  IsSavedTrustOption(item, meta)
+                                      ? theme.Fg(ThemeToken::kAccent, "✓ ")
+                                      : std::string{"  "};
+                              return FormatModalCursor(sel, theme) + marker +
+                                     FormatModalLabel(sel, item.label, theme);
+                            });
   }
   if (include_spacers) {
     lines.push_back(WrapModalRow("", theme, inner_w));
@@ -506,42 +491,18 @@ void OverlayController::AppendSelectorBody(std::vector<std::string>& lines,
     lines.push_back(WrapModalRow(theme.Dim("(none)"), theme, inner_w));
     return;
   }
-  const int count = static_cast<int>(visible_indices.size());
   const int raw_body_rows = std::max(1, max_h - (filter_.empty() ? 4 : 5));
-  const bool needs_scroll = count > raw_body_rows;
-  const int body_rows =
-      needs_scroll ? std::max(1, raw_body_rows - 1) : raw_body_rows;
-  selector_index_ =
-      std::min(selector_index_, static_cast<std::size_t>(count - 1));
-  const int start =
-      count > body_rows
-          ? std::clamp(static_cast<int>(selector_index_) - body_rows / 2, 0,
-                       count - body_rows)
-          : 0;
-  const int end = std::min(count, start + body_rows);
-  for (int i = start; i < end; ++i) {
-    const bool sel = static_cast<std::size_t>(i) == selector_index_;
-    const SelectorItem& item =
-        selector_items_[visible_indices[static_cast<std::size_t>(i)]];
-    const std::string prefix =
-        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
-    const std::string label =
-        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, item.label))
-            : theme.Fg(ThemeToken::kText, item.label);
-    std::string content = prefix + label;
-    if (!item.detail.empty()) {
-      content += "  " + theme.Fg(ThemeToken::kMuted, item.detail);
-    }
-    lines.push_back(sel ? StyleModalSelectedRow(content, theme, inner_w)
-                        : WrapModalRow(content, theme, inner_w));
-  }
-  if (start > 0 || end < count) {
-    lines.push_back(WrapModalRow(
-        theme.Fg(ThemeToken::kMuted, "  (" +
-                                         std::to_string(selector_index_ + 1) +
-                                         "/" + std::to_string(count) + ")"),
-        theme, inner_w));
-  }
+  AppendModalWindowedList(
+      lines, visible_indices.size(), selector_index_, raw_body_rows, theme,
+      inner_w, [&](std::size_t i, bool sel) {
+        const SelectorItem& item = selector_items_[visible_indices[i]];
+        std::string content = FormatModalCursor(sel, theme) +
+                              FormatModalLabel(sel, item.label, theme);
+        if (!item.detail.empty()) {
+          content += "  " + theme.Fg(ThemeToken::kMuted, item.detail);
+        }
+        return content;
+      });
 }
 
 std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
