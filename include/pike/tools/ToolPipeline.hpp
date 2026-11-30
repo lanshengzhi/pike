@@ -94,6 +94,17 @@ struct ToolSelectionOptions {
 [[nodiscard]] std::string_view BuiltinToolPromptSnippet(
     std::string_view name) noexcept;
 
+// Conservatively strips provably side-effect-free leading
+// `cd <workspace_root> &&` or `cd . &&` prefixes strictly for UI/log display.
+// Never mutates the command executed by `<shell> -c`.
+[[nodiscard]] std::string StripLeadingWorkspaceCdForDisplay(
+    std::string_view command, std::string_view workspace_root);
+
+enum class ToolErrorPresentation : std::uint8_t {
+  kFrameworkPrefix = 0,  // PromptRun prepends "Error[<code>]: <msg>\n".
+  kToolRenderedBody,     // Tool already rendered natural status in `content`.
+};
+
 struct ToolCallRequest {
   std::string id{};
   std::string name{};
@@ -111,6 +122,8 @@ struct ToolOutcome {
   std::optional<std::string> spilled_output_path{};
   std::size_t raw_byte_size{0};
   pike::Error error{};  // Meaningful only when success == false.
+  ToolErrorPresentation error_presentation{
+      ToolErrorPresentation::kFrameworkPrefix};
 };
 
 struct DynamicToolResult {
@@ -154,10 +167,18 @@ class ToolPipeline {
 
   struct Config {
     std::string workspace_root{};
-    // Effective timeout for bash calls that pass no explicit `timeout`.
-    // Zero (the default) means "run to completion": bash calls without an
-    // explicit `timeout` argument get no deadline.
-    std::chrono::milliseconds bash_default_timeout{0};
+    // Effective foreground timeout for bash calls that pass no explicit
+    // `timeout`. Defaults to 120s; zero explicitly disables the default.
+    std::chrono::milliseconds bash_default_timeout{std::chrono::seconds{120}};
+    // Configurable upper ceiling for foreground `bash` `timeout` values;
+    // larger requests clamp silently with a disclosure notice.
+    std::chrono::milliseconds bash_max_foreground_timeout{
+        std::chrono::seconds{1800}};
+    // Gates advertisement and acceptance of `bash`'s `background` parameter.
+    bool background_tasks_enabled{false};
+    // Optional shell executable override for `bash` (empty = auto-resolve
+    // `/bin/bash` -> `PATH` `bash` -> `/bin/sh`).
+    std::string bash_shell{};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};

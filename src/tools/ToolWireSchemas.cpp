@@ -1,5 +1,7 @@
 #include "ToolWireSchemas.hpp"
 
+#include "BashKernelTypes.hpp"
+#include "BashPrepare.hpp"
 #include "ReadKernelTypes.hpp"
 
 #include <glaze/glaze.hpp>
@@ -42,11 +44,8 @@ struct EditWire {
   std::optional<std::vector<EditPairWire>> edits{};
 };
 
-// `timeout` is in seconds.
-struct BashWire {
-  std::optional<std::string> command{};
-  std::optional<double> timeout{};
-};
+// `BashWire` is defined in `BashKernelTypes.hpp` as the single SSOT shared by
+// schema generation, argument parsing, and `BashPrepare`.
 
 struct GrepWire {
   std::optional<std::string> pattern{};
@@ -81,8 +80,6 @@ namespace detail {
 namespace {
 
 using namespace tool_wire;
-
-constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
 
 // ---- Built-in tool schema derivation ---------------------------------------
 
@@ -148,12 +145,18 @@ constexpr std::array<FieldMeta, 2> kEditPairFields{{
      .required = true},
 }};
 
-constexpr std::array<FieldMeta, 2> kBashFields{{
+constexpr std::array<FieldMeta, 3> kBashFields{{
     {.key = "command",
      .description = "Shell command to execute",
      .required = true},
     {.key = "timeout",
-     .description = "Timeout in seconds (optional, no default timeout)"},
+     .description =
+         "Optional positive timeout in seconds (foreground default: 120s, "
+         "clamped to 1800s)"},
+    {.key = "background",
+     .description =
+         "Optional boolean: run as a session background job after a short "
+         "launch observation window"},
 }};
 
 constexpr std::array<FieldMeta, 7> kGrepFields{{
@@ -352,7 +355,11 @@ constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
   }
 }
 
-template <typename W>
+constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
+  return key != "background";
+}
+
+template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
 constexpr void EmitObjectSchema(auto& out);
 
 template <typename W, std::size_t I>
@@ -403,9 +410,15 @@ constexpr void EmitFieldSchema(auto& out) {
   }
 }
 
-template <typename W, std::size_t I>
+template <typename W, std::size_t I,
+          bool (*IncludeField)(std::string_view) = nullptr>
 constexpr void EmitPublishedProperty(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
+  if constexpr (IncludeField != nullptr) {
+    if (!IncludeField(field.key)) {
+      return;
+    }
+  }
   if (!first) {
     out.Append(",");
   }
@@ -415,15 +428,22 @@ constexpr void EmitPublishedProperty(auto& out, bool& first) {
   EmitFieldSchema<W, I>(out);
 }
 
-template <typename W, std::size_t... I>
+template <typename W, bool (*IncludeField)(std::string_view) = nullptr,
+          std::size_t... I>
 constexpr void EmitProperties(auto& out, bool& first,
                               std::index_sequence<I...>) {
-  (EmitPublishedProperty<W, I>(out, first), ...);
+  (EmitPublishedProperty<W, I, IncludeField>(out, first), ...);
 }
 
-template <typename W, std::size_t I>
+template <typename W, std::size_t I,
+          bool (*IncludeField)(std::string_view) = nullptr>
 constexpr void EmitRequiredKey(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
+  if constexpr (IncludeField != nullptr) {
+    if (!IncludeField(field.key)) {
+      return;
+    }
+  }
   if (!field.required) {
     return;
   }
@@ -434,21 +454,24 @@ constexpr void EmitRequiredKey(auto& out, bool& first) {
   AppendJsonString(out, field.key);
 }
 
-template <typename W, std::size_t... I>
+template <typename W, bool (*IncludeField)(std::string_view) = nullptr,
+          std::size_t... I>
 constexpr void EmitRequiredKeys(auto& out, bool& first,
                                 std::index_sequence<I...>) {
-  (EmitRequiredKey<W, I>(out, first), ...);
+  (EmitRequiredKey<W, I, IncludeField>(out, first), ...);
 }
 
-template <typename W>
+template <typename W, bool (*IncludeField)(std::string_view)>
 constexpr void EmitObjectSchema(auto& out) {
   constexpr auto kFieldCount = glz::reflect<W>::size;
   out.Append(R"({"type":"object","properties":{)");
   bool first = true;
-  EmitProperties<W>(out, first, std::make_index_sequence<kFieldCount>{});
+  EmitProperties<W, IncludeField>(out, first,
+                                  std::make_index_sequence<kFieldCount>{});
   out.Append("},\"required\":[");
   first = true;
-  EmitRequiredKeys<W>(out, first, std::make_index_sequence<kFieldCount>{});
+  EmitRequiredKeys<W, IncludeField>(out, first,
+                                    std::make_index_sequence<kFieldCount>{});
   out.Append("],\"additionalProperties\":false}");
 }
 
@@ -497,19 +520,19 @@ static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
 
-template <typename W>
+template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
 constexpr std::size_t SchemaLength() {
   SchemaLengthCounter counter{};
-  EmitObjectSchema<W>(counter);
+  EmitObjectSchema<W, IncludeField>(counter);
   return counter.length;
 }
 
-template <typename W>
+template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
 struct SchemaTextFor {
   static constexpr auto kValue = [] {
-    constexpr std::size_t kLength = SchemaLength<W>();
+    constexpr std::size_t kLength = SchemaLength<W, IncludeField>();
     SchemaTextBuffer<kLength> buffer{};
-    EmitObjectSchema<W>(buffer);
+    EmitObjectSchema<W, IncludeField>(buffer);
     return buffer;
   }();
 };
@@ -523,9 +546,17 @@ constexpr std::string_view kWriteSchema{kWriteSchemaText.chars.data(),
 constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::kValue;
 constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
                                        kEditSchemaText.length};
-constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::kValue;
-constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
-                                       kBashSchemaText.length};
+constexpr const auto& kBashSchemaForegroundOnlyText =
+    SchemaTextFor<BashWire, ExcludeBackgroundField>::kValue;
+constexpr std::string_view kBashSchemaForegroundOnly{
+    kBashSchemaForegroundOnlyText.chars.data(),
+    kBashSchemaForegroundOnlyText.length};
+constexpr const auto& kBashSchemaWithBackgroundText =
+    SchemaTextFor<BashWire>::kValue;
+constexpr std::string_view kBashSchemaWithBackground{
+    kBashSchemaWithBackgroundText.chars.data(),
+    kBashSchemaWithBackgroundText.length};
+constexpr std::string_view kBashSchema = kBashSchemaForegroundOnly;
 constexpr const auto& kGrepSchemaText = SchemaTextFor<GrepWire>::kValue;
 constexpr std::string_view kGrepSchema{kGrepSchemaText.chars.data(),
                                        kGrepSchemaText.length};
@@ -796,30 +827,22 @@ pike::Result<EditArgs> ValidateEdit(const ToolCallRequest& call) {
   return EditArgs{.path = std::move(*wire.path), .edits = std::move(edits)};
 }
 
-pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call) {
+pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call,
+                                    const BuiltinValidationOptions& options) {
   PIKE_ASSIGN_OR_RETURN(auto wire,
                         (ParseArguments<BashWire>(call.name, call.arguments)));
+  if (!options.background_tasks_enabled && wire.background.has_value()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "bash: 'background' parameter is not enabled in this "
+                      "session mode");
+  }
   if (!wire.command.has_value()) {
     return std::unexpected(MissingRequired(call.name, "command"));
   }
-  if (wire.command->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "bash: command must be a non-empty string");
-  }
-  if (wire.timeout.has_value()) {
-    const double secs = *wire.timeout;
-    if (!std::isfinite(secs) || secs <= 0.0) {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "bash: timeout must be a finite positive number of seconds");
-    }
-    if (secs * 1000.0 > static_cast<double>(kMaxTimeoutMs)) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "bash: timeout exceeds maximum supported duration");
-    }
-  }
+  PIKE_TRY(bash_kernel::ValidateBashWireSemantics(wire));
   return BashArgs{.command = std::move(*wire.command),
-                  .timeout_seconds = wire.timeout};
+                  .timeout_seconds = wire.timeout,
+                  .background = wire.background};
 }
 
 pike::Result<GrepParams> ValidateGrep(const ToolCallRequest& call) {
@@ -948,6 +971,11 @@ const ToolSpec* FindTool(std::string_view name) noexcept {
   return nullptr;
 }
 
+std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
+  return background_tasks_enabled ? kBashSchemaWithBackground
+                                  : kBashSchemaForegroundOnly;
+}
+
 bool IsCoreBuiltinToolName(std::string_view name) noexcept {
   const ToolSpec* spec = FindTool(name);
   return spec != nullptr && spec->exposure == ToolExposure::kDirect;
@@ -1014,7 +1042,8 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
 }
 
 pike::Result<ValidatedArgs> ValidateBuiltinArguments(
-    ToolKind kind, const ToolCallRequest& call) {
+    ToolKind kind, const ToolCallRequest& call,
+    const BuiltinValidationOptions& options) {
   switch (kind) {
     case ToolKind::kRead: {
       PIKE_ASSIGN_OR_RETURN(ReadArgs args, ValidateRead(call));
@@ -1029,7 +1058,7 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kBash: {
-      PIKE_ASSIGN_OR_RETURN(BashArgs args, ValidateBash(call));
+      PIKE_ASSIGN_OR_RETURN(BashArgs args, ValidateBash(call, options));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {

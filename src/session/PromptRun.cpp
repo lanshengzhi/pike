@@ -113,7 +113,9 @@ std::chrono::milliseconds ComputeRetryDelay(const RecoveryConfig& config,
 }
 
 std::string NormalizeOutcome(const pike::tools::ToolOutcome& outcome) {
-  if (outcome.success) {
+  if (outcome.success ||
+      outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody) {
     return outcome.content;
   }
   std::string text = "Error[" +

@@ -113,6 +113,7 @@ class TranscriptView {
     int image_width_cells{60};
     int output_pad{1};
     std::string code_block_indent{"  "};
+    std::string workspace_root{};
     ImageProtocol image_protocol{ImageProtocol::kNone};
     bool hyperlinks{false};
 
@@ -129,7 +130,7 @@ class TranscriptView {
       const std::string& record_id,
       const pike::session::ConversationRecord& record, int width,
       const Theme& theme, const TranscriptRenderOptions& options,
-      int* thinking_lines_out = nullptr);
+      std::string_view workspace_root, int* thinking_lines_out = nullptr);
 
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
                                         int width, const Theme& theme,

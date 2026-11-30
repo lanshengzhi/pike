@@ -324,7 +324,7 @@ TEST_CASE(
         RunOne(loop, pipeline, "c_zero_bash_timeout", "bash",
                R"({"command":"true","timeout":0})");
     CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
     CHECK(outcome.error.message.find("timeout") != std::string::npos);
   }
 
@@ -1207,9 +1207,10 @@ TEST_CASE(
                                        R"({"command":"printf hello; exit 3"})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kSubprocessFailed);
-    CHECK(outcome.error.message.find("exit_code=3") != std::string::npos);
-    CHECK(outcome.content.find("hello") != std::string::npos);
-    CHECK(outcome.content.find("exit_code") != std::string::npos);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.error.message == "Command exited with code 3");
+    CHECK(outcome.content == "hello\nCommand exited with code 3");
   }
 
   SUBCASE("runs with the workspace as its working directory") {
@@ -2489,11 +2490,14 @@ TEST_CASE(
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "small", "bash", R"({"command":"echo ok"})");
     REQUIRE(outcome.success);
-    CHECK(outcome.content == "exit_code=0\nok\n");
+    CHECK(outcome.content == "ok\n");
     CHECK(outcome.content.find("full output saved to") == std::string::npos);
     REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("execution_stop":"exited")") !=
+          std::string::npos);
     CHECK(outcome.structured_json->find(R"("truncated":false)") !=
           std::string::npos);
+    CHECK(outcome.structured_json->find(R"("output")") == std::string::npos);
     CHECK(outcome.structured_json->find("spill_path") == std::string::npos);
   }
 
