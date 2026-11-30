@@ -30,6 +30,8 @@ struct ToolPipeline::Impl {
     bool cancelled{false};
   };
 
+  struct BashCallState;
+
   enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
 
   struct ScheduleStep {
@@ -117,6 +119,8 @@ struct ToolPipeline::Impl {
   std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
+  std::unordered_map<pike::OpId, std::move_only_function<void()>>
+      active_bash_teardowns{};
   pike::LifetimeOwner<Impl> lifetime{this};
 };
 
