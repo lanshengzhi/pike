@@ -49,6 +49,16 @@ void RemoveActiveTool(ReadModelBase& base, std::string_view tool_call_id) {
   }
 }
 
+void RemoveActiveBackgroundJob(ReadModelBase& base, std::string_view job_id) {
+  for (auto it = base.active_background_jobs.begin();
+       it != base.active_background_jobs.end(); ++it) {
+    if (it->job_id == job_id) {
+      base.active_background_jobs.erase(it);
+      return;
+    }
+  }
+}
+
 void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
                  const std::optional<std::string>& label,
                  std::string_view timestamp = {}) {
@@ -211,6 +221,7 @@ void ApplySessionReplacedPatch(ReadModelBase& next,
   next.streaming_text.clear();
   next.streaming_reasoning.clear();
   next.active_tools.clear();
+  next.active_background_jobs.clear();
   next.recovery = ReadRecoveryState{};
   next.queued_prompts.clear();
   next.interrupt_requested = false;
@@ -282,6 +293,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.active_cursor = value.record_id;
           AppendRecord(next, value.record_id, value.parent_id, value.record,
                        value.timestamp);
+        } else if constexpr (std::is_same_v<T, BackgroundJobStarted>) {
+          RemoveActiveBackgroundJob(next, value.job.job_id);
+          next.active_background_jobs.push_back(value.job);
+        } else if constexpr (std::is_same_v<T, BackgroundJobFinished>) {
+          RemoveActiveBackgroundJob(next, value.job_id);
         } else if constexpr (std::is_same_v<T, UserBashOutputDelta> ||
                              std::is_same_v<T, UserBashFinished>) {
           // Transient output/completion signal streamed to live observers;
@@ -332,6 +348,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
+          next.active_background_jobs.clear();
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
         } else {

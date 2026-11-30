@@ -581,6 +581,12 @@ JsonValue::object_t EncodeDeltaMessage(const RuntimeContextDeltaRecord& rec,
     }
     msg["toolsRemoved"].data = std::move(removed);
   }
+  if (!rec.details_json.empty()) {
+    JsonValue parsed = ParseJsonOrObject(rec.details_json);
+    if (parsed.is_object() && !parsed.get_object().empty()) {
+      msg["details"] = std::move(parsed);
+    }
+  }
   msg["timestamp"] = static_cast<double>(
       rec.timestamp_ms != 0 ? rec.timestamp_ms : fallback_ts_ms);
   return msg;
@@ -1035,12 +1041,18 @@ std::optional<ConversationRecord> DecodeMessageEntry(
         }
       }
     }
+    std::string details_json;
+    if (const JsonValue* details = FindField(msg, "details");
+        details != nullptr && details->is_object()) {
+      (void)glz::write_json(*details, details_json);
+    }
     return ConversationRecord{RuntimeContextDeltaRecord{
         .kind = delta_kind.value_or("system_delta"),
         .content = ExtractSystemSectionsText(msg),
         .added_tools = DecodeToolSchemasField(msg, "toolsAdded"),
         .timestamp_ms = GetInt64Field(msg, "timestamp", fallback_ts_ms),
         .removed_tools = std::move(removed_tools),
+        .details_json = std::move(details_json),
     }};
   }
 

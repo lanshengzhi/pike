@@ -249,8 +249,7 @@ TEST_CASE(
   REQUIRE(adapter.Requests().size() == 3);
   CHECK(adapter.Requests()[1].messages.size() ==
         adapter.Requests()[2].messages.size());
-  CHECK(adapter.Requests()[1].messages.back().content.find("exit_code=0") !=
-        std::string::npos);
+  CHECK(adapter.Requests()[1].messages.back().content == "(no output)");
 
   bool saw_scheduled = false;
   for (const ReadModelPatch& patch : patches) {

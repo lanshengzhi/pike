@@ -317,6 +317,13 @@ std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
     }
     pwd += safe_name;
   }
+  if (!base.active_background_jobs.empty()) {
+    if (!pwd.empty()) {
+      pwd += " • ";
+    }
+    pwd += "bg: " + std::to_string(base.active_background_jobs.size()) +
+           " running";
+  }
   return theme.Fg(ThemeToken::kDim,
                   TruncateToWidth(OneLine(pwd), width, "..."));
 }
@@ -733,8 +740,9 @@ void TuiController::AppendQueuedDock(std::vector<std::string>& dock,
   }
   for (const pike::session::QueuedPrompt& qp : base_.queued_prompts) {
     if (qp.delivery == pike::session::PromptDelivery::kFollowUp) {
-      const std::string line =
-          " Follow-up: " + OneLine(StripTerminalControls(qp.text));
+      const std::string prefix =
+          qp.synthetic ? " Background: " : " Follow-up: ";
+      const std::string line = prefix + OneLine(StripTerminalControls(qp.text));
       dock.push_back(theme_.Fg(ThemeToken::kDim, TruncateToWidth(line, width)));
     }
   }

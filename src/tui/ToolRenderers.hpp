@@ -60,6 +60,7 @@ struct ToolCardInput {
 struct ToolCardOptions {
   bool expanded{false};
   int output_pad{1};
+  std::string_view workspace_root{};
 };
 
 // Formats the compact `:line[:col][-end|..end]` range suffix for `read`

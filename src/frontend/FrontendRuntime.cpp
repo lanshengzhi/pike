@@ -926,6 +926,7 @@ struct FrontendRuntime::Impl {
 
     tool_config = pike::tools::ToolPipeline::Config{
         .workspace_root = workspace_root,
+        .background_tasks_enabled = options.background_tasks_enabled,
         .artifacts_dir = artifacts_dir,
         .selection = std::move(sel),
     };

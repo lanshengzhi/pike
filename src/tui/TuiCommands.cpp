@@ -1,5 +1,6 @@
 #include "TuiController.hpp"
 
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/session/SessionDirectory.hpp"
@@ -110,6 +111,54 @@ std::vector<std::string> CollectAvailableThemeNames(
   return names;
 }
 
+std::string FormatActiveBackgroundJobsSummary(
+    const pike::session::ReadModelBase& base) {
+  if (base.active_background_jobs.empty()) {
+    return "no active background jobs";
+  }
+  std::string summary = "bg jobs: ";
+  for (std::size_t i = 0; i < base.active_background_jobs.size(); ++i) {
+    if (i > 0) {
+      summary += ", ";
+    }
+    const pike::session::ActiveBackgroundJob& job =
+        base.active_background_jobs[i];
+    summary += job.job_id;
+    if (!job.display_command.empty()) {
+      summary += " (" + SanitizeUntrustedOneLine(job.display_command) + ")";
+    }
+  }
+  return summary;
+}
+
+std::string ExecuteJobsSlash(const pike::session::ReadModelBase& base,
+                             pike::frontend::SessionChannel& channel,
+                             std::string_view argument) {
+  const std::string arg = TrimAscii(argument);
+  if (arg.empty() || arg == "list") {
+    return FormatActiveBackgroundJobsSummary(base);
+  }
+  if (arg == "stop" || arg == "stop all") {
+    auto res = channel.Submit(pike::session::SessionCommand{
+        pike::session::StopBackgroundJob{.job_id = {}}});
+    return res.has_value() ? std::string{"stopping all background jobs"}
+                           : ResultMessage(res.error());
+  }
+  constexpr std::string_view kStopPrefix = "stop ";
+  if (arg.starts_with(kStopPrefix)) {
+    const std::string target = TrimAscii(arg.substr(kStopPrefix.size()));
+    const std::string job_id = target == "all" ? std::string{} : target;
+    auto res = channel.Submit(pike::session::SessionCommand{
+        pike::session::StopBackgroundJob{.job_id = job_id}});
+    if (!res.has_value()) {
+      return ResultMessage(res.error());
+    }
+    return job_id.empty() ? std::string{"stopping all background jobs"}
+                          : ("stopping background job " + job_id);
+  }
+  return "usage: /jobs [list | stop <job_id|all>]";
+}
+
 }  // namespace
 
 // ---- Interactive Actions --------------------------------------------------
@@ -122,8 +171,16 @@ void TuiController::DequeuePromptsToEditor() {
   }
   std::string combined;
   for (const pike::session::QueuedPrompt& qp : base_.queued_prompts) {
+    if (qp.synthetic) {
+      continue;
+    }
     if (!combined.empty()) combined += "\n\n";
     combined += qp.text;
+  }
+  if (combined.empty()) {
+    status_message_ = "no user queued prompts to restore";
+    Render();
+    return;
   }
   if (!editor_.empty()) {
     combined += "\n\n" + editor_.ExpandedText();
@@ -704,6 +761,12 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
   if (command == "/session") {
     ClearEditor();
     ShowSessionStats();
+    return true;
+  }
+  if (command == "/jobs") {
+    ClearEditor();
+    status_message_ = ExecuteJobsSlash(base_, channel_, argument);
+    Render();
     return true;
   }
   return false;

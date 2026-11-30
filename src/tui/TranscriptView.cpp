@@ -136,6 +136,7 @@ std::vector<std::string> TranscriptView::Render(
       .image_width_cells = options.image_width_cells,
       .output_pad = options.output_pad,
       .code_block_indent = options.code_block_indent,
+      .workspace_root = base.cwd,
       .image_protocol = options.caps.images,
       .hyperlinks = options.caps.hyperlinks,
   };
@@ -177,7 +178,7 @@ std::vector<std::string> TranscriptView::Render(
       entry.key = rec_key;
       int thinking_lines = 0;
       entry.lines = RenderRecord(id, rec->record, width, theme, rec_options,
-                                 &thinking_lines);
+                                 base.cwd, &thinking_lines);
       entry.thinking_line_count = thinking_lines;
       cache_it = cache_.insert_or_assign(id, std::move(entry)).first;
     }
@@ -416,6 +417,7 @@ std::vector<std::string> RenderAssistantRecord(
 std::vector<std::string> RenderToolRecord(
     const pike::session::ToolExecutionRecord& value, int width,
     const Theme& theme, const TranscriptRenderOptions& options,
+    std::string_view workspace_root,
     std::unordered_map<std::string, std::uint32_t>& image_ids,
     std::uint32_t& next_kitty_image_id) {
   const ToolCardInput card_input{
@@ -429,6 +431,7 @@ std::vector<std::string> RenderToolRecord(
   const ToolCardOptions card_options{
       .expanded = options.expand_tools,
       .output_pad = options.output_pad,
+      .workspace_root = workspace_root,
   };
   std::vector<std::string> out =
       RenderToolExecutionCard(card_input, width, theme, card_options);
@@ -574,7 +577,8 @@ std::string CombineLiveToolOutput(std::string_view stdout_tail,
 
 std::vector<std::string> RenderLiveActiveTool(
     const pike::session::ActiveToolExecution& tool, int width,
-    const Theme& theme, const TranscriptRenderOptions& options) {
+    const Theme& theme, const TranscriptRenderOptions& options,
+    std::string_view workspace_root) {
   const std::string combined =
       CombineLiveToolOutput(tool.stdout_tail, tool.stderr_tail);
   const ToolCardInput card_input{
@@ -586,6 +590,7 @@ std::vector<std::string> RenderLiveActiveTool(
   const ToolCardOptions card_options{
       .expanded = options.expand_tools,
       .output_pad = options.output_pad,
+      .workspace_root = workspace_root,
   };
   return RenderToolExecutionCard(card_input, width, theme, card_options);
 }
@@ -686,13 +691,32 @@ std::vector<std::string> RenderCompactionRecord(
                            options);
 }
 
+std::vector<std::string> RenderBackgroundDeltaRecord(
+    const pike::session::RuntimeContextDeltaRecord& value, int width,
+    const Theme& theme, const TranscriptRenderOptions& options) {
+  if (value.kind != "background_job_completed" &&
+      value.kind != "background_job_cleanup") {
+    return {};
+  }
+  const std::string safe = SanitizeUntrustedOutput(value.content);
+  const std::string_view trimmed = TrimAscii(safe);
+  if (trimmed.empty()) {
+    return {};
+  }
+  const std::size_t nl = trimmed.find('\n');
+  const std::string first_line = SanitizeUntrustedOneLine(
+      nl == std::string_view::npos ? trimmed : trimmed.substr(0, nl));
+  return RenderSummaryCard("[background]", first_line, safe, width, theme,
+                           options);
+}
+
 }  // namespace
 
 std::vector<std::string> TranscriptView::RenderRecord(
     const std::string& record_id,
     const pike::session::ConversationRecord& record, int width,
     const Theme& theme, const TranscriptRenderOptions& options,
-    int* thinking_lines_out) {
+    std::string_view workspace_root, int* thinking_lines_out) {
   if (thinking_lines_out != nullptr) {
     *thinking_lines_out = 0;
   }
@@ -708,8 +732,8 @@ std::vector<std::string> TranscriptView::RenderRecord(
                                        thinking_lines_out);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolExecutionRecord>) {
-          return RenderToolRecord(value, width, theme, options, image_ids_,
-                                  next_kitty_image_id_);
+          return RenderToolRecord(value, width, theme, options, workspace_root,
+                                  image_ids_, next_kitty_image_id_);
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {
           return RenderUserBashRecord(value, width, theme, options);
         } else if constexpr (std::is_same_v<
@@ -718,9 +742,11 @@ std::vector<std::string> TranscriptView::RenderRecord(
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
           return RenderCompactionRecord(value, width, theme, options);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::RuntimeContextDeltaRecord>) {
+          return RenderBackgroundDeltaRecord(value, width, theme, options);
         } else if constexpr (
             std::is_same_v<T, pike::session::SessionGenesisRecord> ||
-            std::is_same_v<T, pike::session::RuntimeContextDeltaRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||
@@ -816,7 +842,8 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
   AppendLiveBlock(lines, std::move(assistant_tail));
 
   for (const pike::session::ActiveToolExecution& tool : base.active_tools) {
-    AppendLiveBlock(lines, RenderLiveActiveTool(tool, width, theme, options));
+    AppendLiveBlock(
+        lines, RenderLiveActiveTool(tool, width, theme, options, base.cwd));
   }
 
   if (options.live_user_bash != nullptr && options.live_user_bash->active) {

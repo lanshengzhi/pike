@@ -1,0 +1,1021 @@
+#include "BashSpill.hpp"
+
+#include "ReadDecode.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace pike::tools::bash_kernel {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::uint64_t kKiB = 1024ULL;
+constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+std::string FormatScaledSize(std::uint64_t bytes, std::uint64_t unit,
+                             char suffix) {
+  const std::uint64_t tenths = (bytes * 10U + unit / 2U) / unit;
+  const std::uint64_t whole = tenths / 10U;
+  const std::uint64_t frac = tenths % 10U;
+  if (frac == 0U || whole >= 10U) {
+    const std::uint64_t rounded = (bytes + unit / 2U) / unit;
+    return std::to_string(rounded) + suffix;
+  }
+  return std::to_string(whole) + "." + std::to_string(frac) + suffix;
+}
+
+bool WriteAllFd(int fd, std::string_view data, int& out_errno) noexcept {
+  std::size_t offset = 0U;
+  while (offset < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
+    if (n > 0) {
+      offset += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    out_errno = (n < 0) ? errno : EIO;
+    return false;
+  }
+  return true;
+}
+
+constexpr std::size_t kCopyBufferBytes = std::size_t{64} * 1024U;
+constexpr std::uint64_t kLineAlignScanBytes = 64ULL * 1024U;
+
+constexpr bool IsUtf8Continuation(unsigned char byte) noexcept {
+  return (byte & 0xC0U) == 0x80U;
+}
+
+bool PreadAll(int fd, std::uint64_t offset, std::span<char> buf,
+              std::size_t& out_read, int& out_errno) noexcept {
+  out_read = 0U;
+  while (out_read < buf.size()) {
+    const auto cur_off = offset + out_read;
+    if (cur_off >
+        static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+      out_errno = EINVAL;
+      return false;
+    }
+    const ssize_t n = ::pread(fd, buf.data() + out_read, buf.size() - out_read,
+                              static_cast<off_t>(cur_off));
+    if (n > 0) {
+      out_read += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      return true;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    out_errno = errno;
+    return false;
+  }
+  return true;
+}
+
+// Finds a line-aligned (or UTF-8-codepoint-safe) head boundary <= `target`.
+std::uint64_t AlignHeadEnd(int fd, std::uint64_t target,
+                           std::uint64_t file_size) noexcept {
+  const std::uint64_t capped = std::min(target, file_size);
+  if (capped == 0U || capped == file_size) {
+    return capped;
+  }
+  const std::uint64_t scan_len = std::min(capped, kLineAlignScanBytes);
+  const std::uint64_t scan_start = capped - scan_len;
+  std::string window(static_cast<std::size_t>(scan_len), '\0');
+  std::size_t got = 0U;
+  int err_no = 0;
+  if (!PreadAll(fd, scan_start, window, got, err_no) || got == 0U) {
+    return capped;
+  }
+  for (std::size_t i = got; i > 0U; --i) {
+    if (window[i - 1U] == '\n') {
+      return scan_start + i;
+    }
+  }
+  // Mega-line without newline: step back at most 3 bytes if `capped` lands in
+  // the middle of a multi-byte UTF-8 sequence.
+  std::array<char, 1> next_byte{};
+  std::size_t next_got = 0U;
+  if (PreadAll(fd, capped, next_byte, next_got, err_no) && next_got == 1U &&
+      IsUtf8Continuation(static_cast<unsigned char>(next_byte[0]))) {
+    std::size_t cut = got;
+    std::size_t backed = 0U;
+    while (cut > 0U && backed < 3U &&
+           IsUtf8Continuation(static_cast<unsigned char>(window[cut - 1U]))) {
+      --cut;
+      ++backed;
+    }
+    if (cut > 0U) {
+      --cut;
+    }
+    return scan_start + cut;
+  }
+  return capped;
+}
+
+// Finds a line-aligned (or UTF-8-codepoint-safe) tail start >= `desired`.
+std::uint64_t AlignTailStart(int fd, std::uint64_t desired,
+                             std::uint64_t file_size) noexcept {
+  if (desired >= file_size) {
+    return file_size;
+  }
+  const std::uint64_t scan_len =
+      std::min(file_size - desired, kLineAlignScanBytes);
+  std::string window(static_cast<std::size_t>(scan_len), '\0');
+  std::size_t got = 0U;
+  int err_no = 0;
+  if (!PreadAll(fd, desired, window, got, err_no) || got == 0U) {
+    return desired;
+  }
+  for (std::size_t i = 0U; i < got; ++i) {
+    if (window[i] == '\n') {
+      return desired + i + 1U;
+    }
+  }
+  // Mega-line without newline: skip at most 3 UTF-8 continuation bytes.
+  std::size_t skip = 0U;
+  while (skip < got && skip < 3U &&
+         IsUtf8Continuation(static_cast<unsigned char>(window[skip]))) {
+    ++skip;
+  }
+  return desired + skip;
+}
+
+bool CopyRangeFallback(int src_fd, std::uint64_t src_off, int dst_fd,
+                       std::uint64_t length, int& out_errno) noexcept {
+  std::array<char, kCopyBufferBytes> buf{};
+  std::uint64_t remaining = length;
+  std::uint64_t cur_off = src_off;
+  while (remaining > 0U) {
+    const std::size_t want = static_cast<std::size_t>(
+        std::min<std::uint64_t>(remaining, buf.size()));
+    std::size_t got = 0U;
+    if (!PreadAll(src_fd, cur_off, std::span<char>{buf.data(), want}, got,
+                  out_errno)) {
+      return false;
+    }
+    if (got == 0U) {
+      out_errno = EIO;
+      return false;
+    }
+    if (!WriteAllFd(dst_fd, std::string_view{buf.data(), got}, out_errno)) {
+      return false;
+    }
+    cur_off += got;
+    remaining -= got;
+  }
+  return true;
+}
+
+bool CopyRangeBetweenFds(int src_fd, std::uint64_t src_off, int dst_fd,
+                         std::uint64_t length, bool force_fallback,
+                         int& out_errno) noexcept {
+  if (length == 0U) {
+    return true;
+  }
+  if (force_fallback) {
+    return CopyRangeFallback(src_fd, src_off, dst_fd, length, out_errno);
+  }
+  std::uint64_t remaining = length;
+  std::uint64_t cur_off = src_off;
+  while (remaining > 0U) {
+    if (cur_off >
+        static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+      out_errno = EINVAL;
+      return false;
+    }
+    auto off_in = static_cast<off_t>(cur_off);
+    const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(
+        remaining,
+        static_cast<std::uint64_t>(std::numeric_limits<ssize_t>::max())));
+    const ssize_t n =
+        ::copy_file_range(src_fd, &off_in, dst_fd, nullptr, chunk, 0U);
+    if (n > 0) {
+      cur_off += static_cast<std::uint64_t>(n);
+      remaining -= static_cast<std::uint64_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      out_errno = EIO;
+      return false;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    if (errno == EXDEV || errno == ENOSYS || errno == EINVAL ||
+        errno == EOPNOTSUPP) {
+      return CopyRangeFallback(src_fd, cur_off, dst_fd, remaining, out_errno);
+    }
+    out_errno = errno;
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string SanitizeSpillSegment(std::string_view raw,
+                                 std::string_view fallback) {
+  std::string out;
+  out.reserve(raw.size());
+  for (const char ch : raw) {
+    const auto uc = static_cast<unsigned char>(ch);
+    if (std::isalnum(uc) != 0 || ch == '-' || ch == '_' || ch == '.') {
+      out.push_back(ch);
+    } else {
+      out.push_back('_');
+    }
+  }
+  if (out.empty() || out == "." || out == "..") {
+    return std::string{fallback};
+  }
+  return out;
+}
+
+std::string FormatByteSize(std::uint64_t bytes) {
+  if (bytes < kKiB) {
+    return std::to_string(bytes) + "B";
+  }
+  if (bytes < kMiB) {
+    return FormatScaledSize(bytes, kKiB, 'K');
+  }
+  if (bytes < kGiB) {
+    return FormatScaledSize(bytes, kMiB, 'M');
+  }
+  return FormatScaledSize(bytes, kGiB, 'G');
+}
+
+RollingSpillSink::RollingSpillSink(RollingSpillConfig config)
+    : config_(std::move(config)) {}
+
+RollingSpillSink::~RollingSpillSink() noexcept = default;
+
+bool RollingSpillSink::Materialize(std::string_view initial_content) {
+  if (binary_ || spill_error_.has_value()) {
+    return false;
+  }
+  if (materialized_) {
+    return true;
+  }
+
+  std::error_code ec;
+  fs::path dir_path = config_.spill_dir;
+  if (dir_path.empty()) {
+    dir_path = fs::temp_directory_path(ec);
+    if (ec || dir_path.empty()) {
+      spill_error_ = "unable to resolve temp spill directory";
+      return false;
+    }
+  }
+  (void)fs::create_directories(dir_path, ec);
+  if (ec) {
+    spill_error_ = "failed to create spill directory: " + ec.message();
+    return false;
+  }
+
+  const std::string stem = SanitizeSpillSegment(config_.file_stem, "call");
+  const fs::path full_path = dir_path / (stem + ".log");
+  const std::string path_str = full_path.generic_string();
+
+  const int raw_fd =
+      ::open(path_str.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (raw_fd < 0) {
+    spill_error_ =
+        std::string{"failed to open spill file: "} + std::strerror(errno);
+    return false;
+  }
+
+  fd_.Reset(raw_fd);
+  spill_path_ = path_str;
+  materialized_ = true;
+  file_size_ = 0U;
+
+  if (!initial_content.empty()) {
+    Append(initial_content);
+  }
+  return !spill_error_.has_value();
+}
+
+void RollingSpillSink::Append(std::string_view data) {
+  if (!materialized_ || binary_ || spill_error_.has_value() || data.empty()) {
+    return;
+  }
+  if (!WriteAllToFd(fd_.Get(), data)) {
+    (void)fd_.Close();
+    materialized_ = false;
+    return;
+  }
+  file_size_ += data.size();
+  if (config_.compact_watermark_bytes > 0U &&
+      file_size_ >= config_.compact_watermark_bytes) {
+    if (!Compact()) {
+      (void)fd_.Close();
+      materialized_ = false;
+    }
+  }
+}
+
+void RollingSpillSink::MarkBinary() noexcept {
+  binary_ = true;
+  (void)fd_.Close();
+  if (spill_path_.has_value() && !spill_path_->empty()) {
+    std::error_code ec;
+    (void)fs::remove(*spill_path_, ec);
+  }
+  spill_path_.reset();
+  materialized_ = false;
+  file_size_ = 0U;
+}
+
+void RollingSpillSink::Finish() noexcept { (void)fd_.Close(); }
+
+bool RollingSpillSink::WriteAllToFd(int fd, std::string_view data) {
+  int err_no = 0;
+  if (!WriteAllFd(fd, data, err_no)) {
+    spill_error_ =
+        std::string{"failed writing spill file: "} + std::strerror(err_no);
+    return false;
+  }
+  return true;
+}
+
+bool RollingSpillSink::Compact() {
+  if (!fd_ || !spill_path_.has_value()) {
+    return false;
+  }
+  const std::string target_path = *spill_path_;
+  const std::uint64_t head_end =
+      preserved_head_end_ > 0U
+          ? std::min(preserved_head_end_, file_size_)
+          : AlignHeadEnd(fd_.Get(), config_.head_bytes, file_size_);
+  const std::uint64_t raw_tail_start = file_size_ > config_.tail_bytes
+                                           ? (file_size_ - config_.tail_bytes)
+                                           : head_end;
+  const std::uint64_t tail_start =
+      AlignTailStart(fd_.Get(), std::max(head_end, raw_tail_start), file_size_);
+  if (tail_start <= head_end) {
+    return true;
+  }
+
+  const std::uint64_t gap_bytes = tail_start - head_end;
+  const std::uint64_t elided_content_now =
+      gap_bytes > prev_marker_bytes_ ? (gap_bytes - prev_marker_bytes_) : 0U;
+  const std::uint64_t new_total_elided =
+      spill_elided_bytes_ + elided_content_now;
+  const std::string marker =
+      "[Output file truncated: " + std::to_string(new_total_elided) +
+      " bytes elided from middle]\n";
+  const std::uint64_t tail_len = file_size_ - tail_start;
+
+  std::string tmp_template = target_path + ".compact.XXXXXX";
+  const int raw_tmp = ::mkostemp(tmp_template.data(), O_CLOEXEC);
+  if (raw_tmp < 0) {
+    spill_error_ = std::string{"failed creating compaction temp file: "} +
+                   std::strerror(errno);
+    return false;
+  }
+  pike::UniqueFd tmp_fd{raw_tmp};
+  struct TempCleanupGuard {
+    explicit TempCleanupGuard(std::string p) : path(std::move(p)) {}
+    ~TempCleanupGuard() noexcept {
+      if (active && !path.empty()) {
+        std::error_code ec;
+        (void)fs::remove(path, ec);
+      }
+    }
+    TempCleanupGuard(const TempCleanupGuard&) = delete;
+    TempCleanupGuard& operator=(const TempCleanupGuard&) = delete;
+    TempCleanupGuard(TempCleanupGuard&&) = delete;
+    TempCleanupGuard& operator=(TempCleanupGuard&&) = delete;
+    std::string path{};
+    bool active{true};
+  } cleanup{tmp_template};
+
+  int copy_errno = 0;
+  if (!CopyRangeBetweenFds(fd_.Get(), 0U, tmp_fd.Get(), head_end,
+                           config_.force_copy_fallback, copy_errno)) {
+    spill_error_ = std::string{"failed compacting spill head: "} +
+                   std::strerror(copy_errno);
+    return false;
+  }
+  if (!WriteAllToFd(tmp_fd.Get(), marker)) {
+    return false;
+  }
+  if (!CopyRangeBetweenFds(fd_.Get(), tail_start, tmp_fd.Get(), tail_len,
+                           config_.force_copy_fallback, copy_errno)) {
+    spill_error_ = std::string{"failed compacting spill tail: "} +
+                   std::strerror(copy_errno);
+    return false;
+  }
+
+  if (::rename(tmp_template.c_str(), target_path.c_str()) != 0) {
+    spill_error_ = std::string{"failed swapping compacted spill file: "} +
+                   std::strerror(errno);
+    return false;
+  }
+
+  cleanup.active = false;
+  fd_ = std::move(tmp_fd);
+  file_size_ = head_end + marker.size() + tail_len;
+  spill_elided_bytes_ = new_total_elided;
+  preserved_head_end_ = head_end;
+  prev_marker_bytes_ = marker.size();
+  return true;
+}
+
+namespace {
+
+constexpr std::string_view kEmDash = "\xE2\x80\x94";
+
+std::uint64_t CeilingTokens(std::uint64_t token_quarters) noexcept {
+  return (token_quarters + 3U) / 4U;
+}
+
+// Returns the suffix of valid UTF-8 `text` whose codepoints <= `max_chars` and
+// token_quarters <= `max_quarters`, aligned cleanly to a UTF-8 codepoint.
+read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
+    std::string_view text, std::uint64_t max_chars, std::uint64_t max_quarters,
+    std::size_t& out_start_byte) noexcept {
+  out_start_byte = text.size();
+  if (text.empty() || max_chars == 0U || max_quarters == 0U) {
+    return {};
+  }
+  const read_kernel::CodepointSlice total =
+      read_kernel::MeasureUtf8Segment(text);
+  if (total.codepoints <= max_chars && total.token_quarters <= max_quarters) {
+    out_start_byte = 0U;
+    return total;
+  }
+
+  std::size_t pos = 0U;
+  std::uint64_t rem_chars = total.codepoints;
+  std::uint64_t rem_quarters = total.token_quarters;
+  while (pos < text.size() &&
+         (rem_chars > max_chars || rem_quarters > max_quarters)) {
+    const read_kernel::CodepointSlice step =
+        read_kernel::SkipUtf8Codepoints(text.substr(pos), 1U);
+    if (step.byte_len == 0U) {
+      break;
+    }
+    const read_kernel::CodepointSlice one =
+        read_kernel::MeasureUtf8Segment(text.substr(pos, step.byte_len));
+    pos += step.byte_len;
+    rem_chars = rem_chars > one.codepoints ? (rem_chars - one.codepoints) : 0U;
+    rem_quarters = rem_quarters > one.token_quarters
+                       ? (rem_quarters - one.token_quarters)
+                       : 0U;
+  }
+  out_start_byte = pos;
+  return read_kernel::CodepointSlice{
+      .byte_len = text.size() - pos,
+      .codepoints = rem_chars,
+      .token_quarters = rem_quarters,
+  };
+}
+
+std::string FormatTruncationHint(std::uint64_t kept_lines,
+                                 std::uint64_t total_lines,
+                                 std::uint64_t total_bytes,
+                                 std::uint64_t hint_offset,
+                                 std::uint64_t hint_limit,
+                                 const std::optional<std::string>& spill_path,
+                                 std::uint64_t spill_elided_bytes) {
+  std::string note;
+  if (total_lines == 1U) {
+    note = "[Output truncated: 1 line (" + FormatByteSize(total_bytes) + ").";
+  } else {
+    note = "[Output truncated: showing " + std::to_string(kept_lines) + " of " +
+           std::to_string(total_lines) + " lines (" +
+           FormatByteSize(total_bytes) + ").";
+  }
+  if (spill_path.has_value() && !spill_path->empty()) {
+    note += " Full output: " + *spill_path + " " + std::string{kEmDash} +
+            " use read(path=\"" + *spill_path +
+            "\", offset=" + std::to_string(hint_offset) +
+            ", limit=" + std::to_string(hint_limit) + ") to inspect.]";
+    if (spill_elided_bytes > 0U) {
+      note += " [Spill file compacted: " + FormatByteSize(spill_elided_bytes) +
+              " elided from middle.]";
+    }
+  } else {
+    note += "]";
+  }
+  return note;
+}
+
+}  // namespace
+
+OutputShaper::OutputShaper(BashBudget budget, RollingSpillConfig spill_config)
+    : budget_(budget), spill_(std::move(spill_config)) {
+  budget_.max_lines = std::max<std::uint64_t>(1U, budget_.max_lines);
+  budget_.max_chars = std::max<std::uint64_t>(1U, budget_.max_chars);
+  budget_.max_est_tokens = std::max<std::uint64_t>(1U, budget_.max_est_tokens);
+  budget_.per_line_cap = std::max<std::uint64_t>(1U, budget_.per_line_cap);
+
+  max_token_quarters_ = budget_.max_est_tokens * 4U;
+  head_max_lines_ =
+      budget_.max_lines > 1U
+          ? std::max<std::uint64_t>(1U, budget_.max_lines / kHeadBudgetDivisor)
+          : 0U;
+  tail_max_lines_ = budget_.max_lines - head_max_lines_;
+  head_max_chars_ =
+      budget_.max_chars > 1U
+          ? std::max<std::uint64_t>(1U, budget_.max_chars / kHeadBudgetDivisor)
+          : 0U;
+  tail_max_chars_ = budget_.max_chars - head_max_chars_;
+  head_max_quarters_ = max_token_quarters_ > 4U
+                           ? std::max<std::uint64_t>(
+                                 4U, max_token_quarters_ / kHeadBudgetDivisor)
+                           : 0U;
+  tail_max_quarters_ = max_token_quarters_ - head_max_quarters_;
+}
+
+std::string OutputShaper::FeedRaw(std::string_view raw_chunk) {
+  if (finished_) {
+    return {};
+  }
+  std::string live_delta;
+  const std::string sanitized = sanitizer_.Feed(raw_chunk, &live_delta);
+  if (sanitizer_.IsBinary()) {
+    spill_.MarkBinary();
+    in_memory_raw_.clear();
+    pre_overflow_lines_.clear();
+    head_lines_.clear();
+    tail_lines_.clear();
+    cur_line_head_.clear();
+    first_line_mega_head_.clear();
+    mega_line_tail_.clear();
+    return {};
+  }
+  if (!sanitized.empty()) {
+    ConsumeSanitized(sanitized);
+  }
+  return live_delta;
+}
+
+std::string OutputShaper::FlushLive() {
+  if (flushed_) {
+    return {};
+  }
+  flushed_ = true;
+  std::string live_delta;
+  const std::string sanitized = sanitizer_.Flush(&live_delta);
+  if (sanitizer_.IsBinary()) {
+    spill_.MarkBinary();
+    return {};
+  }
+  if (!sanitized.empty()) {
+    ConsumeSanitized(sanitized);
+  }
+  return live_delta;
+}
+
+void OutputShaper::MaterializeSpill() {
+  if (sanitizer_.IsBinary() || spill_.IsMaterialized()) {
+    return;
+  }
+  (void)spill_.Materialize(in_memory_raw_);
+  in_memory_raw_.clear();
+  in_memory_raw_.shrink_to_fit();
+}
+
+void OutputShaper::ConsumeSanitized(std::string_view sanitized) {
+  if (spill_.IsMaterialized()) {
+    spill_.Append(sanitized);
+  } else if (!overflowed_) {
+    in_memory_raw_.append(sanitized);
+  }
+
+  std::size_t pos = 0U;
+  while (pos < sanitized.size()) {
+    const std::size_t nl = sanitized.find('\n', pos);
+    if (nl == std::string_view::npos) {
+      AppendToCurrentLine(sanitized.substr(pos));
+      break;
+    }
+    AppendToCurrentLine(sanitized.substr(pos, nl - pos));
+    CommitCurrentLine(/*had_newline=*/true);
+    pos = nl + 1U;
+  }
+}
+
+void OutputShaper::AppendToCurrentLine(std::string_view seg) {
+  if (total_lines_ >= 1U && first_line_was_mega_) {
+    first_line_was_mega_ = false;
+    first_line_mega_head_.clear();
+    mega_line_tail_.clear();
+    mega_line_tail_chars_ = 0U;
+    mega_line_tail_quarters_ = 0U;
+  }
+
+  cur_line_active_ = true;
+  if (seg.empty()) {
+    return;
+  }
+
+  const read_kernel::CodepointSlice seg_m =
+      read_kernel::MeasureUtf8Segment(seg);
+  cur_line_total_chars_ += seg_m.codepoints;
+  cur_line_total_quarters_ += seg_m.token_quarters;
+
+  if (cur_line_head_chars_ < budget_.per_line_cap) {
+    const std::uint64_t room = budget_.per_line_cap - cur_line_head_chars_;
+    const read_kernel::CodepointSlice keep =
+        read_kernel::SkipUtf8Codepoints(seg, room);
+    const std::string_view kept_sv = seg.substr(0U, keep.byte_len);
+    const read_kernel::CodepointSlice kept_m =
+        read_kernel::MeasureUtf8Segment(kept_sv);
+    cur_line_head_.append(kept_sv);
+    cur_line_head_chars_ += kept_m.codepoints;
+    cur_line_head_quarters_ += kept_m.token_quarters;
+  }
+
+  // Maintain rolling tail ONLY while still on line 1 (single mega-line case).
+  if (total_lines_ == 0U) {
+    const std::uint64_t mega_cap =
+        std::min(budget_.max_chars, budget_.per_line_cap);
+    const std::size_t max_tail_bytes =
+        static_cast<std::size_t>(std::min<std::uint64_t>(
+            mega_cap * 4U + 16U,
+            static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() /
+                                       2U)));
+    std::string_view tail_in = seg;
+    if (tail_in.size() > max_tail_bytes) {
+      std::size_t start = tail_in.size() - max_tail_bytes;
+      while (start < tail_in.size() &&
+             IsUtf8Continuation(static_cast<unsigned char>(tail_in[start]))) {
+        ++start;
+      }
+      tail_in = tail_in.substr(start);
+      mega_line_tail_.clear();
+      mega_line_tail_chars_ = 0U;
+      mega_line_tail_quarters_ = 0U;
+    }
+    const read_kernel::CodepointSlice in_m =
+        read_kernel::MeasureUtf8Segment(tail_in);
+    mega_line_tail_.append(tail_in);
+    mega_line_tail_chars_ += in_m.codepoints;
+    mega_line_tail_quarters_ += in_m.token_quarters;
+    if (mega_line_tail_chars_ > mega_cap ||
+        mega_line_tail_quarters_ > max_token_quarters_) {
+      std::size_t cut = 0U;
+      const read_kernel::CodepointSlice trimmed = SliceUtf8SuffixToBudget(
+          mega_line_tail_, mega_cap, max_token_quarters_, cut);
+      if (cut > 0U) {
+        mega_line_tail_.erase(0U, cut);
+      }
+      mega_line_tail_chars_ = trimmed.codepoints;
+      mega_line_tail_quarters_ = trimmed.token_quarters;
+    }
+  }
+
+  if (!overflowed_ &&
+      (cur_line_total_chars_ > budget_.per_line_cap ||
+       pre_overflow_chars_ + cur_line_total_chars_ > budget_.max_chars ||
+       pre_overflow_quarters_ + cur_line_total_quarters_ >
+           max_token_quarters_)) {
+    TriggerOverflow();
+  }
+}
+
+void OutputShaper::CommitCurrentLine(bool had_newline) {
+  ++total_lines_;
+  const bool capped = cur_line_total_chars_ > budget_.per_line_cap;
+  if (capped) {
+    any_line_capped_ = true;
+  }
+
+  if (total_lines_ == 1U &&
+      (capped || cur_line_total_chars_ > budget_.max_chars ||
+       cur_line_total_quarters_ > max_token_quarters_)) {
+    first_line_was_mega_ = true;
+    first_line_mega_head_ = cur_line_head_;
+    first_line_total_chars_ = cur_line_total_chars_;
+    first_line_had_newline_ = had_newline;
+  } else if (total_lines_ >= 2U) {
+    first_line_was_mega_ = false;
+    first_line_mega_head_.clear();
+    mega_line_tail_.clear();
+    mega_line_tail_chars_ = 0U;
+    mega_line_tail_quarters_ = 0U;
+  }
+
+  ShapedLine line{
+      .line_number = total_lines_,
+      .text = std::move(cur_line_head_),
+      .chars = cur_line_head_chars_,
+      .token_quarters = cur_line_head_quarters_,
+      .had_newline = had_newline,
+      .line_capped = capped,
+  };
+  if (capped) {
+    line.text.append("... [line truncated]");
+  }
+  if (had_newline) {
+    line.text.push_back('\n');
+  }
+
+  cur_line_head_.clear();
+  cur_line_head_chars_ = 0U;
+  cur_line_head_quarters_ = 0U;
+  cur_line_total_chars_ = 0U;
+  cur_line_total_quarters_ = 0U;
+  cur_line_active_ = false;
+
+  if (!overflowed_ &&
+      (capped || total_lines_ > budget_.max_lines ||
+       pre_overflow_chars_ + line.chars > budget_.max_chars ||
+       pre_overflow_quarters_ + line.token_quarters > max_token_quarters_)) {
+    TriggerOverflow();
+  }
+
+  if (!overflowed_) {
+    pre_overflow_chars_ += line.chars;
+    pre_overflow_quarters_ += line.token_quarters;
+    pre_overflow_lines_.push_back(std::move(line));
+  } else {
+    PushOverflowLine(std::move(line));
+  }
+}
+
+void OutputShaper::TriggerOverflow() {
+  if (overflowed_) {
+    return;
+  }
+  overflowed_ = true;
+  if (!spill_.IsMaterialized() && !sanitizer_.IsBinary()) {
+    (void)spill_.Materialize(in_memory_raw_);
+  }
+  in_memory_raw_.clear();
+  in_memory_raw_.shrink_to_fit();
+
+  for (ShapedLine& existing : pre_overflow_lines_) {
+    PushOverflowLine(std::move(existing));
+  }
+  pre_overflow_lines_.clear();
+  pre_overflow_chars_ = 0U;
+  pre_overflow_quarters_ = 0U;
+}
+
+void OutputShaper::PushOverflowLine(ShapedLine line) {
+  if (!head_full_) {
+    if (head_lines_.size() + 1U <= head_max_lines_ &&
+        head_chars_ + line.chars <= head_max_chars_ &&
+        head_quarters_ + line.token_quarters <= head_max_quarters_) {
+      head_chars_ += line.chars;
+      head_quarters_ += line.token_quarters;
+      head_lines_.push_back(std::move(line));
+      return;
+    }
+    head_full_ = true;
+  }
+
+  tail_chars_ += line.chars;
+  tail_quarters_ += line.token_quarters;
+  tail_lines_.push_back(std::move(line));
+  TrimTailBudget();
+}
+
+void OutputShaper::TrimTailBudget() {
+  while (tail_lines_.size() > 1U && (tail_lines_.size() > tail_max_lines_ ||
+                                     tail_chars_ > tail_max_chars_ ||
+                                     tail_quarters_ > tail_max_quarters_)) {
+    tail_chars_ -= tail_lines_.front().chars;
+    tail_quarters_ -= tail_lines_.front().token_quarters;
+    tail_lines_.pop_front();
+  }
+  if (tail_lines_.size() == 1U &&
+      (tail_chars_ > tail_max_chars_ || tail_quarters_ > tail_max_quarters_)) {
+    ShapedLine& only = tail_lines_.front();
+    std::string_view payload = only.text;
+    const bool had_nl = only.had_newline && payload.ends_with('\n');
+    if (had_nl) {
+      payload.remove_suffix(1U);
+    }
+    const read_kernel::CodepointSlice slice = read_kernel::SliceUtf8ToBudget(
+        payload, tail_max_chars_, tail_max_quarters_);
+    std::string trimmed{payload.substr(0U, slice.byte_len)};
+    if (slice.byte_len < payload.size()) {
+      trimmed += "... [line truncated]";
+      only.line_capped = true;
+      any_line_capped_ = true;
+    }
+    if (had_nl) {
+      trimmed.push_back('\n');
+    }
+    only.text = std::move(trimmed);
+    only.chars = slice.codepoints;
+    only.token_quarters = slice.token_quarters;
+    tail_chars_ = only.chars;
+    tail_quarters_ = only.token_quarters;
+  }
+}
+
+BashOutputSummary OutputShaper::Snapshot() const {
+  return BuildSummary(/*include_live_pending=*/true);
+}
+
+BashOutputSummary OutputShaper::Finish() {
+  if (!flushed_) {
+    (void)FlushLive();
+  }
+  finished_ = true;
+
+  if (sanitizer_.IsBinary()) {
+    spill_.MarkBinary();
+    return BashOutputSummary{
+        .body = "[binary output suppressed: " +
+                FormatByteSize(sanitizer_.TotalBytes()) + "]",
+        .truncated = false,
+        .binary = true,
+        .lossy = sanitizer_.IsLossy(),
+        .total_bytes = sanitizer_.TotalBytes(),
+        .total_lines = 0U,
+    };
+  }
+
+  if (cur_line_active_) {
+    CommitCurrentLine(/*had_newline=*/false);
+  }
+  spill_.Finish();
+  return BuildSummary(/*include_live_pending=*/false);
+}
+
+BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
+  if (sanitizer_.IsBinary()) {
+    return BashOutputSummary{
+        .body = "[binary output suppressed: " +
+                FormatByteSize(sanitizer_.TotalBytes()) + "]",
+        .truncated = false,
+        .binary = true,
+        .lossy = sanitizer_.IsLossy(),
+        .total_bytes = sanitizer_.TotalBytes(),
+        .total_lines = 0U,
+    };
+  }
+
+  BashOutputSummary summary{
+      .truncated = overflowed_,
+      .binary = false,
+      .lossy = sanitizer_.IsLossy(),
+      .total_bytes = sanitizer_.TotalBytes(),
+      .total_lines = total_lines_,
+      .spill_elided_bytes = spill_.SpillElidedBytes(),
+      .spill_path = spill_.SpillPath(),
+      .spill_error = spill_.SpillError(),
+  };
+
+  if (!overflowed_) {
+    for (const ShapedLine& line : pre_overflow_lines_) {
+      summary.body.append(line.text);
+    }
+    std::uint64_t used_lines = total_lines_;
+    std::uint64_t used_chars = pre_overflow_chars_;
+    std::uint64_t used_quarters = pre_overflow_quarters_;
+    if (include_live_pending) {
+      std::string_view pending;
+      if (cur_line_active_ && !cur_line_head_.empty()) {
+        pending = cur_line_head_;
+      } else if (!sanitizer_.PendingLine().empty()) {
+        pending = sanitizer_.PendingLine();
+      }
+      if (!pending.empty()) {
+        const read_kernel::CodepointSlice slice =
+            read_kernel::SliceUtf8ToBudget(pending, budget_.per_line_cap,
+                                           max_token_quarters_);
+        summary.body.append(pending.substr(0U, slice.byte_len));
+        ++used_lines;
+        used_chars += slice.codepoints;
+        used_quarters += slice.token_quarters;
+      }
+    }
+    summary.budget_used = BudgetUsage{
+        .lines = used_lines,
+        .chars = used_chars,
+        .est_tokens = CeilingTokens(used_quarters),
+    };
+    return summary;
+  }
+
+  // Single mega-line fallback: codepoint-safe 1/8 Head + 7/8 Tail slicing.
+  if (total_lines_ == 1U && first_line_was_mega_) {
+    const std::uint64_t eff_chars =
+        std::min(budget_.max_chars, budget_.per_line_cap);
+    const std::uint64_t eff_q = max_token_quarters_;
+    const std::uint64_t h_chars =
+        std::max<std::uint64_t>(1U, eff_chars / kHeadBudgetDivisor);
+    const std::uint64_t h_q =
+        std::max<std::uint64_t>(4U, eff_q / kHeadBudgetDivisor);
+    const std::uint64_t t_chars =
+        eff_chars > h_chars ? (eff_chars - h_chars) : 0U;
+    const std::uint64_t t_q = eff_q > h_q ? (eff_q - h_q) : 0U;
+
+    const read_kernel::CodepointSlice head_slice =
+        read_kernel::SliceUtf8ToBudget(first_line_mega_head_, h_chars, h_q);
+    std::size_t tail_start = mega_line_tail_.size();
+    const read_kernel::CodepointSlice tail_slice =
+        SliceUtf8SuffixToBudget(mega_line_tail_, t_chars, t_q, tail_start);
+
+    const std::uint64_t kept_chars =
+        head_slice.codepoints + tail_slice.codepoints;
+    const std::uint64_t omitted_chars =
+        first_line_total_chars_ > kept_chars
+            ? (first_line_total_chars_ - kept_chars)
+            : 0U;
+
+    summary.body.append(first_line_mega_head_.substr(0U, head_slice.byte_len));
+    summary.body.append("\n[... ");
+    summary.body.append(std::to_string(omitted_chars));
+    summary.body.append(" chars omitted from line 1 ...]\n");
+    summary.body.append(mega_line_tail_.substr(tail_start));
+    if (first_line_had_newline_) {
+      summary.body.push_back('\n');
+    }
+    summary.budget_used = BudgetUsage{
+        .lines = 1U,
+        .chars = kept_chars,
+        .est_tokens = CeilingTokens(head_slice.token_quarters +
+                                    tail_slice.token_quarters),
+    };
+    summary.truncation_note = FormatTruncationHint(
+        /*kept_lines=*/1U, /*total_lines=*/1U, summary.total_bytes,
+        /*hint_offset=*/1U, /*hint_limit=*/1U, summary.spill_path,
+        summary.spill_elided_bytes);
+    return summary;
+  }
+
+  for (const ShapedLine& line : head_lines_) {
+    summary.body.append(line.text);
+  }
+
+  const std::uint64_t first_omitted =
+      head_lines_.empty() ? 1U : (head_lines_.back().line_number + 1U);
+  const std::uint64_t last_omitted =
+      tail_lines_.empty() ? total_lines_
+                          : (tail_lines_.front().line_number - 1U);
+  std::uint64_t omitted_lines = 0U;
+  if (last_omitted >= first_omitted) {
+    omitted_lines = last_omitted - first_omitted + 1U;
+    if (!summary.body.empty() && summary.body.back() != '\n') {
+      summary.body.push_back('\n');
+    }
+    summary.body.append("[... ");
+    summary.body.append(std::to_string(omitted_lines));
+    summary.body.append(omitted_lines == 1U ? " line omitted (line "
+                                            : " lines omitted (lines ");
+    summary.body.append(std::to_string(first_omitted));
+    if (omitted_lines > 1U) {
+      summary.body.push_back('-');
+      summary.body.append(std::to_string(last_omitted));
+    }
+    summary.body.append(" of ");
+    summary.body.append(std::to_string(total_lines_));
+    summary.body.append(") ...]\n");
+  }
+
+  for (const ShapedLine& line : tail_lines_) {
+    summary.body.append(line.text);
+  }
+
+  const std::uint64_t kept_lines = head_lines_.size() + tail_lines_.size();
+  summary.budget_used = BudgetUsage{
+      .lines = kept_lines,
+      .chars = head_chars_ + tail_chars_,
+      .est_tokens = CeilingTokens(head_quarters_ + tail_quarters_),
+  };
+  const std::uint64_t hint_offset = omitted_lines > 0U ? first_omitted : 1U;
+  const std::uint64_t hint_limit =
+      omitted_lines > 0U
+          ? std::min<std::uint64_t>(omitted_lines, kDefaultMaxLines)
+          : std::min<std::uint64_t>(std::max<std::uint64_t>(1U, total_lines_),
+                                    kDefaultMaxLines);
+  summary.truncation_note = FormatTruncationHint(
+      kept_lines, total_lines_, summary.total_bytes, hint_offset, hint_limit,
+      summary.spill_path, summary.spill_elided_bytes);
+  return summary;
+}
+
+}  // namespace pike::tools::bash_kernel

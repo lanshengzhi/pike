@@ -537,3 +537,81 @@ TEST_CASE(
     CHECK_FALSE(has_entry("ext_dir_link/"));
   }
 }
+
+TEST_CASE(
+    "ReadAcquire ConfinedToRoot extra_read_roots: authorizes active spill "
+    "subdir while enforcing RESOLVE_BENEATH isolation") {
+  ConfinementTempDir sandbox;
+  REQUIRE(!sandbox.path.empty());
+
+  const std::string workspace = sandbox.path + "/workspace";
+  const std::string artifacts = sandbox.path + "/artifacts";
+  const std::string sess_a = artifacts + "/sess-a";
+  const std::string sess_a2 = artifacts + "/sess-a2";
+  const std::string sess_b = artifacts + "/sess-b";
+  REQUIRE(::mkdir(workspace.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(artifacts.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(sess_a.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(sess_a2.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(sess_b.c_str(), 0755) == 0);
+
+  const std::string ws_file = workspace + "/app.txt";
+  const std::string spill_file = sess_a + "/call_1.log";
+  const std::string prefix_sibling = sess_a2 + "/other.log";
+  const std::string sibling_file = sess_b + "/secret.log";
+  WriteTextFile(ws_file, "workspace data\n");
+  WriteTextFile(spill_file, "spill line 1\nspill line 2\n");
+  WriteTextFile(prefix_sibling, "prefix-colliding secret\n");
+  WriteTextFile(sibling_file, "sibling session secret\n");
+
+  const std::string in_spill_link = sess_a + "/alias.log";
+  REQUIRE(::symlink("call_1.log", in_spill_link.c_str()) == 0);
+
+  const std::string escape_to_sibling = sess_a + "/escape_sibling.log";
+  REQUIRE(::symlink("../sess-b/secret.log", escape_to_sibling.c_str()) == 0);
+
+  const std::string abs_escape = sess_a + "/escape_abs.log";
+  REQUIRE(::symlink(sibling_file.c_str(), abs_escape.c_str()) == 0);
+
+  const PathPolicy policy = PathPolicy::ConfinedToRoot(
+      workspace, {sess_a, artifacts + "/not-created-yet"});
+
+  SUBCASE("reads workspace files and active session spill files cleanly") {
+    const auto ws_res =
+        ReadFromPath(ws_file, policy, ReadRequest{.display_path = ws_file});
+    REQUIRE(ws_res.has_value());
+    CHECK(MustRenderModelView(*ws_res, ReadRequest{.display_path = ws_file})
+              .find("workspace data") != std::string::npos);
+
+    const auto spill_res = ReadFromPath(
+        spill_file, policy,
+        ReadRequest{.display_path = spill_file, .offset = 2, .limit = 1});
+    REQUIRE(spill_res.has_value());
+    CHECK(MustRenderModelView(
+              *spill_res,
+              ReadRequest{.display_path = spill_file, .offset = 2, .limit = 1})
+              .find("2\xE2\x86\x92"
+                    "spill line 2\n") != std::string::npos);
+
+    const auto alias_res = ReadFromPath(
+        in_spill_link, policy, ReadRequest{.display_path = in_spill_link});
+    REQUIRE(alias_res.has_value());
+  }
+
+  SUBCASE(
+      "rejects sibling sessions, prefix-colliding dirs, dotdot traversal, and "
+      "symlink escapes with PathPolicyViolation") {
+    for (const std::string& bad : std::vector<std::string>{
+             sibling_file,
+             prefix_sibling,
+             sess_a + "/../sess-b/secret.log",
+             escape_to_sibling,
+             abs_escape,
+             artifacts + "/not-created-yet/missing.log",
+         }) {
+      const auto res = AcquireTarget(bad, policy);
+      REQUIRE(!res.has_value());
+      CHECK(std::holds_alternative<PathPolicyViolation>(res.error()));
+    }
+  }
+}

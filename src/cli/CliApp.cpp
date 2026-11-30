@@ -992,6 +992,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
                                       thinking_level, offline,
                                       /*async_mcp_startup=*/false);
+    plan.runtime.background_tasks_enabled = true;
     plan.runtime.prepare_exec_catalog = true;
     plan.explicit_non_interactive = true;
     plan.has_session_selection_flag = has_session_selection_flag;
@@ -1011,6 +1012,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
                                       thinking_level, offline,
                                       /*async_mcp_startup=*/true);
+    plan.runtime.background_tasks_enabled = true;
     plan.prompt_parts = std::move(opts.prompt_parts);
     plan.tui_mode = opts.tui_mode_arg.value_or("");
     plan.use_theme = opts.use_theme_arg.value_or("");
@@ -1031,6 +1033,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.runtime =
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
                          /*async_mcp_startup=*/false);
+  plan.runtime.background_tasks_enabled = false;
   plan.runtime.prepare_exec_catalog = true;
   plan.prompt_parts = std::move(opts.prompt_parts);
   plan.json_mode = json_mode;

@@ -57,7 +57,9 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
     JsonlSessionStore* store{nullptr};
     ConversationHistory history{};
 
-    Result<ConversationHistory> LoadHistory(std::string_view source);
+    Result<ConversationHistory> LoadHistory(
+        std::string_view source,
+        std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);
     Result<ConversationHistory> OpenExistingHistory(
@@ -180,6 +182,14 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // asynchronously on the EventLoop (ADR-0001).
   void StartPromptRun(std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
+  void StartSyntheticPromptRun(RuntimeContextDeltaRecord record);
+  void HandleBackgroundJobCompleted(
+      const pike::tools::BackgroundJobCompleted& completed);
+  void EnqueueSyntheticFollowUp(std::string kind, std::string text,
+                                std::string details_json);
+  void MaybeStartNextQueuedPrompt();
+  void TerminateBackgroundJobsForLeave(std::string_view reason,
+                                       bool publish_patches);
   void CancelActiveRun();
   void ShutdownActiveRun();
   void AbortActiveRetry();
@@ -202,6 +212,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitCloseSession();
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitAbortUserBash();
+  Result<void> SubmitStopBackgroundJob(const StopBackgroundJob& command);
   Result<void> SubmitNewSession(const NewSession& command);
   Result<void> SubmitResumeSession(const ResumeSession& command);
   Result<void> SubmitForkSession(const ForkSession& command);
@@ -252,6 +263,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
+  std::uint64_t next_bg_stop_id{1};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
 };
 
 }  // namespace pike::session
