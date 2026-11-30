@@ -51,6 +51,9 @@ struct RuntimeContextDeltaRecord {
   std::vector<pike::ai::ToolSchema> added_tools{};
   std::int64_t timestamp_ms{0};
   std::vector<std::string> removed_tools{};
+  // Optional strictly body-free structured JSON metadata (e.g. BashDetailsWire
+  // for background job completions).
+  std::string details_json{};
   bool operator==(const RuntimeContextDeltaRecord&) const = default;
 };
 

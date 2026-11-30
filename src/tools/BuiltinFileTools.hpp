@@ -1,10 +1,7 @@
 #pragma once
 
-#include "BashOutput.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -58,20 +55,5 @@ struct ReadExecutionOptions {
     const ToolCallRequest& request, const EditArgs& args,
     const std::string& resolved, std::size_t max_read_bytes,
     std::optional<DeviceInode> authorized_identity);
-
-void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
-                         const BashSessionEnv& env);
-
-[[nodiscard]] ToolOutcome BashOutcome(
-    const ToolCallRequest& request, const pike::ProcDriver::Outcome& final,
-    const BashOutputResult& output,
-    std::optional<pike::EventLoop::Milliseconds> timeout,
-    double wall_time_seconds);
-
-// Resolves the effective timeout for a bash call. Returns `std::nullopt` when
-// neither the call nor the pipeline config asks for one, so the child process
-// runs to completion (pi behaviour: "no default timeout").
-[[nodiscard]] std::optional<pike::EventLoop::Milliseconds> BashTimeout(
-    const BashArgs& args, const ToolPipeline::Config& config);
 
 }  // namespace pike::tools::detail

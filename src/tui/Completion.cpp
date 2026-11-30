@@ -27,6 +27,7 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/help", "list slash commands", true},
     {"/hotkeys", "show active keybindings", true},
     {"/import", "import a JSONL session file", false},
+    {"/jobs", "list or stop active background jobs", true},
     {"/login", "configure provider authentication", false},
     {"/logout", "remove stored provider authentication", false},
     {"/mcp", "inspect or manage MCP servers", false},

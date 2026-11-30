@@ -646,10 +646,18 @@ std::optional<std::string> TryEncodeMessageJson(
               removed->push_back({.name = n});
             }
           }
+          std::optional<glz::raw_json> details;
+          if (!rec.details_json.empty()) {
+            glz::generic parsed{};
+            if (!glz::read_json(parsed, rec.details_json) &&
+                parsed.is_object() && !parsed.get_object().empty()) {
+              details = glz::raw_json{WriteJson(parsed)};
+            }
+          }
           return ObjJson(
               "role", "system", "content", rec.content, "deltaKind",
               OptNonEmpty(rec.kind), "toolsAdded", added, "toolsRemoved",
-              removed, "timestamp",
+              removed, "details", details, "timestamp",
               rec.timestamp_ms != 0 ? rec.timestamp_ms : fallback_ts_ms);
         } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
           const glz::raw_json content{
@@ -846,12 +854,20 @@ std::optional<ConversationRecord> DecodeMessage(const w::MessageWire& msg,
         }
       }
     }
+    std::string details_json;
+    if (msg.details.has_value()) {
+      glz::generic parsed{};
+      if (!glz::read_json(parsed, msg.details->str) && parsed.is_object()) {
+        (void)glz::write_json(parsed, details_json);
+      }
+    }
     return ConversationRecord{RuntimeContextDeltaRecord{
         .kind = msg.deltaKind.value_or("system_delta"),
         .content = ExtractSystemSectionsText(msg),
         .added_tools = DecodeToolSchemas(msg.toolsAdded),
         .timestamp_ms = OptInt64(msg.timestamp, fallback_ts_ms),
         .removed_tools = std::move(removed_tools),
+        .details_json = std::move(details_json),
     }};
   }
   if (msg.role == "user") {

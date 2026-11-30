@@ -2,6 +2,7 @@
 
 #include "ReadKernel.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -36,6 +37,21 @@ struct CodepointSlice {
   std::size_t byte_len{0};
   std::uint64_t codepoints{0};
   std::uint64_t token_quarters{0};
+};
+
+struct DecodeState {
+  TextEncoding encoding{TextEncoding::kUtf8};
+  bool strip_leading_bom{false};
+  bool started{false};
+  bool lossy{false};
+  std::array<std::uint8_t, 4> utf8_buf{};
+  std::uint8_t utf8_len{0};
+  std::uint8_t utf8_expected{0};
+  std::uint8_t utf8_lower{0x80U};
+  std::uint8_t utf8_upper{0xBFU};
+  bool utf16_has_pending_byte{false};
+  std::uint8_t utf16_pending_byte{0};
+  std::uint16_t utf16_pending_high{0};
 };
 
 struct ProjectedImageResult {
@@ -140,9 +156,17 @@ inline bool StartsWithBytes(std::span<const std::byte> bytes, std::size_t off,
     std::string_view display_path, const ReadCapabilities& capabilities,
     const StopCheck& stop);
 
-// Stage 2 & 3 (text): UTF-8 sanitization, measurement, and text projection.
+// Stage 2 & 3 (text): UTF-8 sanitization, decoding, measurement, and text
+// projection.
+void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
+                 std::string& out);
 [[nodiscard]] std::string SanitizeUtf8(std::string_view raw);
 [[nodiscard]] CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept;
+[[nodiscard]] CodepointSlice SkipUtf8Codepoints(
+    std::string_view text, std::uint64_t max_codepoints) noexcept;
+[[nodiscard]] CodepointSlice SliceUtf8ToBudget(
+    std::string_view text, std::uint64_t max_chars,
+    std::uint64_t max_token_quarters) noexcept;
 [[nodiscard]] std::expected<TextProjection, ReadError> ProjectText(
     ByteSourceView source, const FileIdentity& initial_identity,
     std::span<const std::byte> initial_peek, const TextClass& text_class,

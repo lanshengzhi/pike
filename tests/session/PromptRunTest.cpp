@@ -4,6 +4,7 @@
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
@@ -651,4 +652,57 @@ TEST_CASE(
     CHECK(run.coordinator.Snapshot().last_outcome ==
           pike::session::RunOutcome::kAborted);
   }
+}
+
+TEST_CASE(
+    "PromptRun: ToolErrorPresentation omits Error prefix for tool-rendered "
+    "bash failures while keeping it for framework errors") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {Call("sh_fail", "bash",
+                               R"({"command":"echo oops; exit 3"})"),
+                          Call("sh_bad", "bash", R"({"command":"   "})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "handled"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-bash-err-pres"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"run bash"})
+              .has_value());
+
+  std::unordered_map<std::string, ToolExecutionRecord> tools;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec)) {
+      tools[tool->tool_call_id] = *tool;
+    }
+  }
+  REQUIRE(tools.contains("sh_fail"));
+  REQUIRE(tools.contains("sh_bad"));
+
+  const ToolExecutionRecord& fail = tools.at("sh_fail");
+  CHECK(fail.success == false);
+  CHECK(fail.content == "oops\nCommand exited with code 3");
+  CHECK(fail.content.find("Error[") == std::string::npos);
+  CHECK(fail.error_code == "SubprocessFailed");
+  CHECK(fail.details_json.find("oops") == std::string::npos);
+  glz::generic_u64 fail_det{};
+  REQUIRE(!glz::read_json(fail_det, fail.details_json));
+  CHECK_FALSE(fail_det.contains("output"));
+  CHECK(fail_det["execution_stop"].get_string() == "exited");
+  CHECK(fail_det["exit_code"].as<std::int64_t>() == 3);
+
+  const ToolExecutionRecord& bad = tools.at("sh_bad");
+  CHECK(bad.success == false);
+  CHECK(bad.content.starts_with("Error[InvalidArgument]: "));
+  CHECK(bad.error_code == "InvalidArgument");
 }

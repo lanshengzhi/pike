@@ -502,6 +502,42 @@ struct JsonEventEmitter::State {
               p.outcome == pike::session::RunOutcome::kAborted);
     }
   }
+
+  static void EmitBackgroundJobStarted(
+      const pike::session::BackgroundJobStarted& payload,
+      std::vector<std::string>& out) {
+    EmitObj(
+        out, "type", "background_job_started", "job_id", payload.job.job_id,
+        "tool_call_id", payload.job.tool_call_id, "display_command",
+        payload.job.display_command, "started_ms", payload.job.started_ms,
+        "spill_path",
+        (payload.job.spill_path.has_value() && !payload.job.spill_path->empty())
+            ? payload.job.spill_path
+            : std::nullopt,
+        "running", payload.job.running, "auto_backgrounded",
+        payload.job.auto_backgrounded);
+  }
+
+  static void EmitBackgroundJobFinished(
+      const pike::session::BackgroundJobFinished& payload,
+      std::vector<std::string>& out) {
+    EmitObj(out, "type", "background_job_finished", "job_id", payload.job_id,
+            "tool_call_id", payload.tool_call_id, "display_command",
+            payload.display_command, "execution_stop", payload.execution_stop,
+            "exit_code", payload.exit_code, "signal", payload.signal,
+            "signal_name",
+            (payload.signal_name.has_value() && !payload.signal_name->empty())
+                ? payload.signal_name
+                : std::nullopt,
+            "wall_time_ms", payload.wall_time_ms, "success", payload.success,
+            "truncated", payload.truncated, "binary", payload.binary,
+            "orphaned_processes_killed", payload.orphaned_processes_killed,
+            "stopped_by_request", payload.stopped_by_request, "spill_path",
+            (payload.spill_path.has_value() && !payload.spill_path->empty())
+                ? payload.spill_path
+                : std::nullopt,
+            "details", RawJsonOrEmptyObject(payload.details_json));
+  }
 };
 
 JsonEventEmitter::JsonEventEmitter() : state_(std::make_unique<State>()) {}
@@ -561,6 +597,12 @@ void JsonEventEmitter::OnEvent(
                   glz::obj{"content", blocks, "details", glz::raw_json{"{}"}});
         } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
           state_->HandleToolCompleted(payload, out_lines);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobStarted>) {
+          State::EmitBackgroundJobStarted(payload, out_lines);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobFinished>) {
+          State::EmitBackgroundJobFinished(payload, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
           state_->HandleRecordAppended(payload, snap, providers, out_lines);
         } else if constexpr (std::is_same_v<

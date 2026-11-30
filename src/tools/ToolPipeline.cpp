@@ -1,6 +1,9 @@
 #include "pike/tools/ToolPipeline.hpp"
 
-#include "BashOutput.hpp"
+#include "BashKernelTypes.hpp"
+#include "BashPrepare.hpp"
+#include "BashRender.hpp"
+#include "BashSpill.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
 #include "OutputSpillover.hpp"
@@ -39,6 +42,12 @@ namespace pike::tools {
 
 namespace {
 
+std::uint64_t CurrentEpochMs() noexcept {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now);
+  return ms.count() > 0 ? static_cast<std::uint64_t>(ms.count()) : 0U;
+}
+
 std::string FirstLine(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
                            text.front() == '\r' || text.front() == '\n')) {
@@ -61,6 +70,9 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
     : loop(loop_ref),
       config(std::move(cfg)),
       procs(loop_ref),
+      bg_registry(loop_ref, config.max_background_jobs,
+                  config.background_job_started_observer,
+                  config.background_job_completed_observer),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -84,6 +96,20 @@ ToolPipeline::Impl::~Impl() {
     batch->task_op.Cancel();
     batch->cancel.Cancel();
   }
+  auto bash_teardowns = std::move(active_bash_teardowns);
+  active_bash_teardowns.clear();
+  for (auto& [op, teardown] : bash_teardowns) {
+    (void)op;
+    if (teardown) {
+      teardown();
+    }
+  }
+  (void)bg_registry.TerminateAllForTeardown(/*reset_ids=*/true);
+  if (!fallback_spill_dir.empty()) {
+    std::error_code ec;
+    (void)std::filesystem::remove_all(fallback_spill_dir, ec);
+    fallback_spill_dir.clear();
+  }
 }
 
 void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
@@ -103,6 +129,18 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
     return;
   }
   config.workspace_root = resolved.data();
+}
+
+const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
+    std::string_view name) const noexcept {
+  return detail::FindTool(name, config.background_tasks_enabled);
+}
+
+std::string_view ToolPipeline::Impl::ParametersSchemaFor(
+    const detail::ToolSpec& spec) const noexcept {
+  return spec.kind == detail::ToolKind::kBash
+             ? detail::BashParametersSchema(config.background_tasks_enabled)
+             : spec.parameters_schema;
 }
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
@@ -134,7 +172,7 @@ bool ToolPipeline::Impl::IsExcludedBySelection(std::string_view name) const {
 }
 
 bool ToolPipeline::Impl::HasRegisteredTool(std::string_view name) const {
-  return detail::FindTool(name) != nullptr || FindDynamic(name) != nullptr;
+  return FindBuiltin(name) != nullptr || FindDynamic(name) != nullptr;
 }
 
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
@@ -176,7 +214,7 @@ void ToolPipeline::Impl::SyncPromotedTools(std::span<const std::string> names) {
       continue;
     }
     const DynamicTool* dyn = FindDynamic(name);
-    if (detail::FindTool(name) != nullptr ||
+    if (FindBuiltin(name) != nullptr ||
         (dyn != nullptr && dyn->exposure != ToolExposure::kHidden)) {
       active_tools.push_back(name);
       existing.insert(name);
@@ -195,13 +233,13 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
     if (existing.contains(name)) {
       continue;
     }
-    if (const detail::ToolSpec* spec = detail::FindTool(name)) {
+    if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       active_tools.push_back(name);
       existing.insert(name);
       added.push_back(pike::ai::ToolSchema{
           .name = std::string{spec->name},
           .description = std::string{spec->description},
-          .parameters_json = std::string{spec->parameters_schema},
+          .parameters_json = std::string{ParametersSchemaFor(*spec)},
       });
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
@@ -236,8 +274,12 @@ std::vector<std::string> ToolPipeline::Impl::ResolveCliToolsAllowlist(
   };
   std::vector<std::string> result;
   for (const detail::ToolSpec& spec : detail::BuiltinToolSpecs()) {
+    if (spec.requires_background_tasks && !config.background_tasks_enabled) {
+      continue;
+    }
     if (selection.no_builtin_tools &&
-        detail::IsCoreBuiltinToolName(spec.name)) {
+        detail::IsCoreBuiltinToolName(spec.name,
+                                      config.background_tasks_enabled)) {
       continue;
     }
     if (matches_any(spec.name)) {
@@ -268,9 +310,11 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
   std::vector<std::string> base;
   if (!selection.no_builtin_tools) {
     if (selection.settings_default_tools.has_value()) {
-      base = ResolveDefaultTools(*selection.settings_default_tools);
+      base = ResolveDefaultTools(*selection.settings_default_tools,
+                                 config.background_tasks_enabled);
     } else {
-      for (const std::string_view name : detail::DefaultActiveToolNames()) {
+      for (const std::string_view name :
+           detail::DefaultActiveToolNames(config.background_tasks_enabled)) {
         base.emplace_back(name);
       }
     }
@@ -335,11 +379,11 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
-    if (const detail::ToolSpec* spec = detail::FindTool(name)) {
+    if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       schemas.push_back(pike::ai::ToolSchema{
           .name = std::string{spec->name},
           .description = std::string{spec->description},
-          .parameters_json = std::string{spec->parameters_schema},
+          .parameters_json = std::string{ParametersSchemaFor(*spec)},
       });
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
@@ -355,7 +399,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
 
 pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
     const ToolCallRequest& call) const {
-  const detail::ToolSpec* spec = detail::FindTool(call.name);
+  const detail::ToolSpec* spec = FindBuiltin(call.name);
   if (spec == nullptr) {
     const DynamicTool* dynamic = FindDynamic(call.name);
     if (dynamic == nullptr) {
@@ -372,8 +416,13 @@ pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
                                  .dynamic = dynamic,
                                  .args = detail::ReadArgs{}};
   }
-  PIKE_ASSIGN_OR_RETURN(detail::ValidatedArgs args,
-                        detail::ValidateBuiltinArguments(spec->kind, call));
+  PIKE_ASSIGN_OR_RETURN(
+      detail::ValidatedArgs args,
+      detail::ValidateBuiltinArguments(
+          spec->kind, call,
+          detail::BuiltinValidationOptions{
+              .background_tasks_enabled = config.background_tasks_enabled,
+          }));
   return detail::ValidatedCall{
       .request = call, .spec = spec, .args = std::move(args)};
 }
@@ -433,6 +482,7 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
       return resolve_target(p);
     }
     case detail::ToolKind::kBash:
+    case detail::ToolKind::kBashStop:
     case detail::ToolKind::kToolSearch:
       return pike::Ok();
   }
@@ -507,6 +557,60 @@ const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
                                               : config.bash_session_env;
 }
 
+std::string ToolPipeline::Impl::ResolveNormalizedArtifactsDir() const {
+  namespace fs = std::filesystem;
+  if (config.artifacts_dir.empty()) {
+    return {};
+  }
+  fs::path base{config.artifacts_dir};
+  if (base.is_relative()) {
+    if (!config.workspace_root.empty()) {
+      base = fs::path{config.workspace_root} / base;
+    } else {
+      std::error_code ec;
+      const fs::path abs = fs::absolute(base, ec);
+      if (!ec && !abs.empty()) {
+        base = abs;
+      }
+    }
+  }
+  base = base.lexically_normal();
+  if (base.is_relative()) {
+    std::error_code ec;
+    const fs::path abs = fs::absolute(base, ec);
+    if (!ec && !abs.empty()) {
+      base = abs.lexically_normal();
+    }
+  }
+  return base.generic_string();
+}
+
+std::string ToolPipeline::Impl::ResolveBashSpillDir(
+    std::string_view session_id) {
+  namespace fs = std::filesystem;
+  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
+  if (!artifacts_root.empty()) {
+    const fs::path session_dir =
+        fs::path{artifacts_root} /
+        bash_kernel::SanitizeSpillSegment(session_id, "default");
+    return session_dir.generic_string();
+  }
+  if (!fallback_spill_dir.empty()) {
+    return fallback_spill_dir;
+  }
+  std::error_code ec;
+  fs::path tmp_base = fs::temp_directory_path(ec);
+  if (ec || tmp_base.empty()) {
+    tmp_base = "/tmp";
+  }
+  std::string tmpl = (tmp_base / "pike-bash-spill-XXXXXX").generic_string();
+  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
+    fallback_spill_dir = made;
+    return fallback_spill_dir;
+  }
+  return {};
+}
+
 namespace {
 
 using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
@@ -567,6 +671,11 @@ bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
   return call.dynamic != nullptr && call.dynamic->read_only;
 }
 
+enum class AsyncCancelMode : std::uint8_t {
+  kImmediate = 0,
+  kGracefulSettle,
+};
+
 // Reusable coroutine awaiter bridging any `pike::AsyncOp`-returning tool
 // starter (`DynamicTool::start`, `ProcDriver::Spawn`, `StartGrep`/`StartFind`)
 // with `CancelToken` propagation and RAII destructor cancellation.
@@ -574,10 +683,12 @@ template <typename StartFn>
 class AsyncToolAwaiter {
  public:
   AsyncToolAwaiter(ToolCallRequest request, StartFn start_fn,
-                   pike::CancelToken token)
+                   pike::CancelToken token,
+                   AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate)
       : request_(std::move(request)),
         start_fn_(std::move(start_fn)),
-        token_(std::move(token)) {}
+        token_(std::move(token)),
+        cancel_mode_(cancel_mode) {}
 
   AsyncToolAwaiter(const AsyncToolAwaiter&) = delete;
   AsyncToolAwaiter& operator=(const AsyncToolAwaiter&) = delete;
@@ -610,6 +721,7 @@ class AsyncToolAwaiter {
     auto state = std::make_shared<SharedState>();
     state->request = request_;
     state->awaiting = awaiting;
+    state->cancel_mode = cancel_mode_;
     state->suspending = true;
     state_ = state;
 
@@ -635,6 +747,16 @@ class AsyncToolAwaiter {
     if (token_.CanBeCancelled()) {
       cancel_reg_ = token_.OnCancel([state]() {
         if (state->done || state->detached) {
+          return;
+        }
+        if (state->cancel_mode == AsyncCancelMode::kGracefulSettle) {
+          if (state->cancel_requested) {
+            return;
+          }
+          state->cancel_requested = true;
+          pike::AsyncOp inner = std::move(state->op);
+          state->op = {};
+          inner.Cancel();
           return;
         }
         state->done = true;
@@ -674,14 +796,17 @@ class AsyncToolAwaiter {
     std::coroutine_handle<> awaiting{};
     pike::AsyncOp op{};
     std::optional<ToolOutcome> outcome{};
+    AsyncCancelMode cancel_mode{AsyncCancelMode::kImmediate};
     bool suspending{false};
     bool done{false};
     bool detached{false};
+    bool cancel_requested{false};
   };
 
   ToolCallRequest request_;
   StartFn start_fn_;
   pike::CancelToken token_;
+  AsyncCancelMode cancel_mode_{AsyncCancelMode::kImmediate};
   pike::CancelToken::Registration cancel_reg_{};
   std::shared_ptr<SharedState> state_{};
   std::optional<ToolOutcome> immediate_{};
@@ -689,9 +814,11 @@ class AsyncToolAwaiter {
 
 template <typename StartFn>
 auto AwaitAsyncTool(ToolCallRequest request, StartFn&& start_fn,
-                    pike::CancelToken token) {
+                    pike::CancelToken token,
+                    AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate) {
   return AsyncToolAwaiter<std::decay_t<StartFn>>{
-      std::move(request), std::forward<StartFn>(start_fn), std::move(token)};
+      std::move(request), std::forward<StartFn>(start_fn), std::move(token),
+      cancel_mode};
 }
 
 template <typename WorkFn>
@@ -709,6 +836,311 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
 
 }  // namespace
 
+struct ToolPipeline::Impl::BashCallState {
+  BashCallState(pike::EventLoop& loop_ref, pike::EventLoop::Deadline start_time,
+                std::uint64_t start_epoch_ms, std::string display_cmd,
+                bash_kernel::BashBudget budget,
+                bash_kernel::RollingSpillConfig spill_cfg, ToolCallRequest req,
+                SingleToolCallback cb, bool bg_requested,
+                std::optional<std::uint64_t> fg_timeout_ms,
+                std::optional<std::uint64_t> req_timeout_ms,
+                std::optional<std::uint64_t> bg_hard_timeout_ms, bool clamped)
+      : loop(loop_ref),
+        started_at(start_time),
+        started_ms(start_epoch_ms),
+        display_command(std::move(display_cmd)),
+        shaper(std::make_shared<bash_kernel::OutputShaper>(
+            budget, std::move(spill_cfg))),
+        request(std::move(req)),
+        on_complete(std::move(cb)),
+        background_requested(bg_requested),
+        foreground_timeout_ms(fg_timeout_ms),
+        requested_timeout_ms(req_timeout_ms),
+        background_hard_timeout_ms(bg_hard_timeout_ms),
+        timeout_clamped(clamped) {}
+
+  void CancelTimers() noexcept {
+    if (settle_timer_op != 0) {
+      (void)loop.CancelTimer(settle_timer_op);
+      settle_timer_op = 0;
+    }
+    if (detach_timer_op != 0) {
+      (void)loop.CancelTimer(detach_timer_op);
+      detach_timer_op = 0;
+    }
+  }
+
+  void HandleOutput(const pike::WeakHandle<Impl>& owner,
+                    pike::ProcDriver::Stream stream, std::string_view data) {
+    Impl* cur = owner.Get();
+    if (cur == nullptr) {
+      return;
+    }
+    if (detached_to_bg) {
+      cur->bg_registry.HandleOutput(bg_job_id, data);
+      return;
+    }
+    if (done) {
+      return;
+    }
+    const std::string sanitized = shaper->FeedRaw(data);
+    if (cur->config.output_observer && !sanitized.empty() &&
+        !shaper->IsBinary()) {
+      cur->config.output_observer(ToolOutputChunk{
+          .tool_call_id = request.id,
+          .tool_name = request.name,
+          .stream = stream == pike::ProcDriver::Stream::kStdout
+                        ? ToolOutputStream::kStdout
+                        : ToolOutputStream::kStderr,
+          .text = sanitized,
+      });
+    }
+  }
+
+  void HandleExit(const pike::WeakHandle<Impl>& owner,
+                  const pike::ProcDriver::Outcome& outcome) {
+    Impl* cur = owner.Get();
+    if (cur == nullptr) {
+      return;
+    }
+    if (detached_to_bg) {
+      cur->bg_registry.HandleExit(bg_job_id, outcome);
+      return;
+    }
+    if (done) {
+      return;
+    }
+    if (cap_overflow_timeout) {
+      std::string notice =
+          "[Note: could not auto-background because the maximum of " +
+          std::to_string(cap_overflow_max_jobs) +
+          " running background jobs is already reached; terminated "
+          "synchronously instead]";
+      Complete(cur,
+               bash_kernel::TimedOut{
+                   .timeout_ms = foreground_timeout_ms.value_or(0U),
+               },
+               std::move(notice));
+      return;
+    }
+    const std::optional<std::uint64_t> effective_timeout_ms =
+        background_requested ? background_hard_timeout_ms
+                             : foreground_timeout_ms;
+    bash_kernel::ExecutionStop stop =
+        bash_kernel::MapProcOutcomeToExecutionStop(
+            outcome, effective_timeout_ms,
+            /*force_timed_out=*/false,
+            /*force_aborted=*/interrupt_requested);
+    Complete(cur, std::move(stop));
+  }
+
+  static void RequestInterrupt(const pike::WeakHandle<Impl>& owner,
+                               const std::shared_ptr<BashCallState>& self,
+                               pike::OpId target_op) {
+    if (self->done || self->detached_to_bg || self->interrupt_requested) {
+      return;
+    }
+    self->interrupt_requested = true;
+    self->CancelTimers();
+    Impl* cur = owner.Get();
+    if (cur == nullptr) {
+      self->Complete(nullptr, bash_kernel::Aborted{.still_stopping = false});
+      return;
+    }
+    (void)cur->bg_registry.ProcDriver().Cancel(target_op);
+    const pike::EventLoop::Milliseconds settle_wait =
+        std::max(pike::EventLoop::Milliseconds{0},
+                 cur->config.bash_interrupt_settle_wait);
+    self->settle_timer_op = cur->loop.ScheduleTimerAfter(settle_wait, [owner,
+                                                                       self]() {
+      self->settle_timer_op = 0;
+      self->Complete(owner.Get(), bash_kernel::Aborted{.still_stopping = true});
+    });
+  }
+
+  static void HandleDetachWindowExpired(
+      const pike::WeakHandle<Impl>& owner,
+      const std::shared_ptr<BashCallState>& self) {
+    self->detach_timer_op = 0;
+    if (self->done || self->detached_to_bg || self->interrupt_requested) {
+      return;
+    }
+    Impl* cur = owner.Get();
+    if (cur == nullptr) {
+      return;
+    }
+    if (!cur->bg_registry.CanAdopt()) {
+      self->cap_overflow_max_jobs = cur->bg_registry.MaxJobs();
+      if (!self->background_requested) {
+        self->cap_overflow_timeout = true;
+        (void)cur->bg_registry.ProcDriver().Cancel(self->proc_op);
+        return;
+      }
+      (void)cur->bg_registry.ProcDriver().Cancel(self->proc_op);
+      self->done = true;
+      self->CancelTimers();
+      if (self->proc_op != 0) {
+        cur->active_bash_teardowns.erase(self->proc_op);
+      }
+      if (auto cb = std::move(self->on_complete)) {
+        cb(detail::FailOutcome(
+            self->request,
+            pike::MakeError(
+                pike::ErrorCode::kToolExecutionFailed,
+                "too many running background jobs (max " +
+                    std::to_string(self->cap_overflow_max_jobs) +
+                    "): stop one with bash_stop or wait for completion")));
+      }
+      return;
+    }
+
+    self->shaper->MaterializeSpill();
+    bash_kernel::BashOutputSummary preview = self->shaper->Snapshot();
+    const bool auto_bg = !self->background_requested;
+    detail::BackgroundJobRegistry::AdoptSpec spec{
+        .tool_call_id = self->request.id,
+        .display_command = self->display_command,
+        .proc_op = self->proc_op,
+        .started_at = self->started_at,
+        .started_ms = self->started_ms,
+        .auto_backgrounded = auto_bg,
+        .foreground_timeout_ms = self->foreground_timeout_ms,
+        .requested_timeout_ms = self->requested_timeout_ms,
+        .background_hard_timeout_ms = self->background_hard_timeout_ms,
+        .timeout_clamped = self->timeout_clamped,
+        .shaper = self->shaper,
+    };
+
+    // Set detached/done state and remove foreground teardown BEFORE calling
+    // `Adopt()`, because `Adopt()` synchronously fires
+    // `background_job_started_observer` (which may cancel active foreground
+    // batches or destroy `ToolPipeline` re-entrantly).
+    std::move_only_function<void()> saved_teardown{};
+    if (self->proc_op != 0) {
+      if (const auto it = cur->active_bash_teardowns.find(self->proc_op);
+          it != cur->active_bash_teardowns.end()) {
+        saved_teardown = std::move(it->second);
+        cur->active_bash_teardowns.erase(it);
+      }
+    }
+    self->detached_to_bg = true;
+    self->done = true;
+    self->CancelTimers();
+
+    pike::Result<std::string> adopted = cur->bg_registry.Adopt(
+        std::move(spec), /*arm_hard_timeout_timer=*/auto_bg);
+    Impl* after_cur = owner.Get();
+    if (!adopted.has_value()) {
+      self->detached_to_bg = false;
+      self->done = false;
+      if (after_cur == nullptr) {
+        return;
+      }
+      if (self->proc_op != 0 && saved_teardown) {
+        after_cur->active_bash_teardowns.emplace(self->proc_op,
+                                                 std::move(saved_teardown));
+      }
+      self->cap_overflow_timeout = true;
+      self->cap_overflow_max_jobs = after_cur->bg_registry.MaxJobs();
+      (void)after_cur->bg_registry.ProcDriver().Cancel(self->proc_op);
+      return;
+    }
+
+    self->bg_job_id = std::move(*adopted);
+    if (after_cur == nullptr) {
+      return;
+    }
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        pike::EventLoop::Now() - self->started_at);
+    const std::uint64_t wall_ms =
+        elapsed.count() > 0 ? static_cast<std::uint64_t>(elapsed.count()) : 0U;
+    const bash_kernel::BashOutcome detach_outcome{
+        .stop =
+            bash_kernel::Detached{
+                .job_id = self->bg_job_id,
+                .auto_backgrounded = auto_bg,
+            },
+        .job_id = self->bg_job_id,
+        .wall_time_ms = wall_ms,
+        .foreground_timeout_ms = self->foreground_timeout_ms,
+        .requested_timeout_ms = self->requested_timeout_ms,
+        .background_hard_timeout_ms = self->background_hard_timeout_ms,
+        .timeout_clamped = self->timeout_clamped,
+        .output = std::move(preview),
+    };
+    ToolOutcome tool =
+        bash_kernel::RenderBashToolOutcome(self->request, detach_outcome);
+    if (auto cb = std::move(self->on_complete)) {
+      cb(std::move(tool));
+    }
+  }
+
+  void Complete(Impl* cur, bash_kernel::ExecutionStop stop,
+                std::string extra_note = {}) {
+    if (done) {
+      return;
+    }
+    done = true;
+    CancelTimers();
+    if (cur != nullptr && proc_op != 0) {
+      cur->active_bash_teardowns.erase(proc_op);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        pike::EventLoop::Now() - started_at);
+    const std::uint64_t wall_ms =
+        elapsed.count() > 0 ? static_cast<std::uint64_t>(elapsed.count()) : 0U;
+    const std::string trailing = shaper->FlushLive();
+    if (cur != nullptr && cur->config.output_observer && !trailing.empty() &&
+        !shaper->IsBinary()) {
+      cur->config.output_observer(ToolOutputChunk{
+          .tool_call_id = request.id,
+          .tool_name = request.name,
+          .stream = ToolOutputStream::kStdout,
+          .text = trailing,
+      });
+    }
+    bash_kernel::BashOutputSummary summary = shaper->Finish();
+    const bash_kernel::BashOutcome bash_outcome{
+        .stop = std::move(stop),
+        .wall_time_ms = wall_ms,
+        .foreground_timeout_ms = foreground_timeout_ms,
+        .requested_timeout_ms = requested_timeout_ms,
+        .background_hard_timeout_ms = background_hard_timeout_ms,
+        .timeout_clamped = timeout_clamped,
+        .extra_note = std::move(extra_note),
+        .output = std::move(summary),
+    };
+    ToolOutcome tool =
+        bash_kernel::RenderBashToolOutcome(request, bash_outcome);
+    if (auto cb = std::move(on_complete)) {
+      cb(std::move(tool));
+    }
+  }
+
+  pike::EventLoop& loop;
+  pike::EventLoop::Deadline started_at;
+  std::uint64_t started_ms{0};
+  std::string display_command{};
+  std::shared_ptr<bash_kernel::OutputShaper> shaper;
+  ToolCallRequest request;
+  SingleToolCallback on_complete;
+  bool background_requested{false};
+  std::optional<std::uint64_t> foreground_timeout_ms{};
+  std::optional<std::uint64_t> requested_timeout_ms{};
+  std::optional<std::uint64_t> background_hard_timeout_ms{};
+  bool timeout_clamped{false};
+  pike::OpId proc_op{0};
+  pike::OpId settle_timer_op{0};
+  pike::OpId detach_timer_op{0};
+  bool interrupt_requested{false};
+  bool detached_to_bg{false};
+  std::string bg_job_id{};
+  bool cap_overflow_timeout{false};
+  std::size_t cap_overflow_max_jobs{0};
+  bool done{false};
+};
+
 pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
     const pike::WeakHandle<Impl>& owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env,
@@ -721,120 +1153,189 @@ pike::AsyncOp ToolPipeline::Impl::StartBashProcess(
     return {};
   }
   const auto& args = std::get<detail::BashArgs>(call.args);
-  const std::optional<pike::EventLoop::Milliseconds> timeout =
-      detail::BashTimeout(args, impl->config);
-  const auto started_at = pike::EventLoop::Now();
-  std::optional<pike::EventLoop::Deadline> deadline{};
-  if (timeout.has_value()) {
-    deadline = started_at + *timeout;
+  const tool_wire::BashWire wire{
+      .command = args.command,
+      .timeout = args.timeout_seconds,
+      .background = args.background,
+  };
+  bash_kernel::BashPrepareConfig prepare_cfg{
+      .workspace_root = impl->config.workspace_root,
+      .background_tasks_enabled = impl->config.background_tasks_enabled,
+      .default_foreground_timeout_ms =
+          impl->config.bash_default_timeout.count() > 0
+              ? static_cast<std::uint64_t>(
+                    impl->config.bash_default_timeout.count())
+              : 0U,
+      .max_foreground_timeout_ms =
+          impl->config.bash_max_foreground_timeout.count() > 0
+              ? static_cast<std::uint64_t>(
+                    impl->config.bash_max_foreground_timeout.count())
+              : bash_kernel::kMaxForegroundYieldMs,
+      .background_max_timeout_ms =
+          impl->config.bash_background_max_timeout.count() > 0
+              ? static_cast<std::uint64_t>(
+                    impl->config.bash_background_max_timeout.count())
+              : 0U,
+      .shell_override = impl->config.bash_shell,
+  };
+  if (impl->config.bash_execution_policy) {
+    const auto& policy = impl->config.bash_execution_policy;
+    prepare_cfg.execution_policy =
+        [&policy](const bash_kernel::BashRequest& req) {
+          const BashExecutionPolicyDecision decision =
+              policy(BashExecutionPolicyRequest{
+                  .raw_command = req.raw_command,
+                  .display_command = req.display_command,
+                  .workspace_root = req.workspace_root,
+                  .shell_executable = req.shell.executable,
+                  .background_requested = req.background_requested,
+                  .foreground_timeout_ms = req.foreground_timeout_ms,
+                  .background_hard_timeout_ms = req.background_hard_timeout_ms,
+              });
+          return bash_kernel::ExecutionPolicyDecision{
+              .allowed = decision.allowed,
+              .deny_reason = decision.deny_reason,
+          };
+        };
   }
+  pike::Result<bash_kernel::BashRequest> prepared =
+      bash_kernel::PrepareBashRequest(wire, prepare_cfg, bash_env);
+  if (!prepared.has_value()) {
+    if (on_complete) {
+      on_complete(
+          detail::FailOutcome(call.request, std::move(prepared.error())));
+    }
+    return {};
+  }
+
+  if (prepared->background_requested && !impl->bg_registry.CanAdopt()) {
+    if (on_complete) {
+      on_complete(detail::FailOutcome(
+          call.request,
+          pike::MakeError(
+              pike::ErrorCode::kToolExecutionFailed,
+              "too many running background jobs (max " +
+                  std::to_string(impl->bg_registry.MaxJobs()) +
+                  "): stop one with bash_stop or wait for completion")));
+    }
+    return {};
+  }
+
+  std::optional<std::uint64_t> effective_bg_hard_timeout_ms =
+      prepared->background_hard_timeout_ms;
+  if (!effective_bg_hard_timeout_ms.has_value() &&
+      impl->config.background_tasks_enabled &&
+      prepare_cfg.background_max_timeout_ms > 0U) {
+    effective_bg_hard_timeout_ms = prepare_cfg.background_max_timeout_ms;
+  }
+
+  const auto started_at = pike::EventLoop::Now();
+  const std::uint64_t started_ms = CurrentEpochMs();
+  std::optional<pike::EventLoop::Deadline> deadline{};
+  if (!impl->config.background_tasks_enabled) {
+    if (prepared->foreground_timeout_ms.has_value()) {
+      deadline =
+          started_at + pike::EventLoop::Milliseconds{static_cast<std::int64_t>(
+                           *prepared->foreground_timeout_ms)};
+    }
+  } else if (prepared->background_requested) {
+    if (effective_bg_hard_timeout_ms.has_value()) {
+      deadline = started_at +
+                 pike::EventLoop::Milliseconds{
+                     static_cast<std::int64_t>(*effective_bg_hard_timeout_ms)};
+    }
+  }
+
   pike::ProcDriver::SpawnConfig spawn_cfg{
       .max_output_bytes = impl->config.max_output_bytes,
       .retain_output = false,
+      .merge_stderr = true,
       .deadline = deadline,
-      .working_directory = impl->config.workspace_root,
+      .termination_grace = std::max(pike::EventLoop::Milliseconds{0},
+                                    impl->config.bash_termination_grace),
+      .orphan_pipe_drain_window = std::max(pike::EventLoop::Milliseconds{0},
+                                           impl->config.bash_orphan_pipe_drain),
+      .working_directory = prepared->workspace_root,
+      .env_set = prepared->child_env.env_set,
+      .env_unset = prepared->child_env.env_unset,
   };
-  detail::ApplyBashSessionEnv(spawn_cfg, bash_env);
 
-  struct BashCallState {
-    explicit BashCallState(detail::BashOutputLimits limits, ToolCallRequest req,
-                           SingleToolCallback cb)
-        : accumulator(limits),
-          request(std::move(req)),
-          on_complete(std::move(cb)) {}
-    detail::BashOutputAccumulator accumulator;
-    ToolCallRequest request;
-    SingleToolCallback on_complete;
-    std::string raw_capture{};
-    pike::OpId proc_op{0};
-    bool drain_killed{false};
-    bool done{false};
+  const bash_kernel::BashBudget budget{
+      .max_lines = impl->config.bash_max_output_lines,
+      .max_chars = impl->config.bash_max_output_chars,
+      .max_est_tokens = impl->config.bash_max_output_est_tokens,
+      .per_line_cap = impl->config.bash_per_line_cap,
+  };
+  const bash_kernel::RollingSpillConfig spill_cfg{
+      .spill_dir = impl->ResolveBashSpillDir(bash_env.session_id),
+      .file_stem = call.request.id,
+      .compact_watermark_bytes =
+          impl->config.bash_spill_compact_watermark_bytes,
+      .head_bytes = impl->config.bash_spill_head_bytes,
+      .tail_bytes = impl->config.bash_spill_tail_bytes,
   };
 
   auto bash = std::make_shared<BashCallState>(
-      detail::BashOutputLimits{.max_bytes = impl->config.max_output_bytes},
-      call.request, std::move(on_complete));
-  const std::string session_id_copy = bash_env.session_id;
-  auto spawned = impl->procs.Spawn(
-      {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
+      impl->loop, started_at, started_ms, prepared->display_command, budget,
+      spill_cfg, call.request, std::move(on_complete),
+      prepared->background_requested, prepared->foreground_timeout_ms,
+      prepared->requested_timeout_ms, effective_bg_hard_timeout_ms,
+      prepared->timeout_clamped);
+  auto spawned = impl->bg_registry.ProcDriver().Spawn(
+      {prepared->shell.executable, "-c", prepared->raw_command},
+      std::move(spawn_cfg),
       [owner, bash](pike::ProcDriver::Stream stream, std::string_view data) {
-        Impl* cur = owner.Get();
-        if (bash->done || cur == nullptr) {
-          return;
-        }
-        if (!cur->config.artifacts_dir.empty() &&
-            bash->raw_capture.size() < cur->config.max_output_bytes) {
-          const std::size_t room =
-              cur->config.max_output_bytes - bash->raw_capture.size();
-          bash->raw_capture.append(data.substr(0, std::min(room, data.size())));
-        }
-        bash->accumulator.Append(stream, data);
-        if (cur->config.output_observer && !bash->accumulator.IsBinary() &&
-            !bash->accumulator.DrainLimitReached()) {
-          cur->config.output_observer(ToolOutputChunk{
-              .tool_call_id = bash->request.id,
-              .tool_name = bash->request.name,
-              .stream = stream == pike::ProcDriver::Stream::kStdout
-                            ? ToolOutputStream::kStdout
-                            : ToolOutputStream::kStderr,
-              .text = std::string{data},
-          });
-        }
-        cur = owner.Get();
-        if (bash->done || cur == nullptr) {
-          return;
-        }
-        if (bash->accumulator.DrainLimitReached() && !bash->drain_killed) {
-          bash->drain_killed = true;
-          if (bash->proc_op != 0) {
-            (void)cur->procs.Cancel(bash->proc_op);
-          }
-        }
+        bash->HandleOutput(owner, stream, data);
       },
-      [owner, timeout, started_at, bash, session_id_copy](
-          pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-        Impl* cur = owner.Get();
-        if (bash->done || cur == nullptr) {
-          return;
-        }
-        bash->done = true;
-        const double wall =
-            std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
-                .count();
-        const detail::BashOutputResult governed = bash->accumulator.Finish();
-        ToolOutcome tool = detail::BashOutcome(bash->request, outcome, governed,
-                                               timeout, wall);
-        const std::string_view spill_src =
-            !bash->raw_capture.empty() ? std::string_view{bash->raw_capture}
-                                       : std::string_view{tool.content};
-        detail::MaybeSpillToolOutput(tool, spill_src, cur->config,
-                                     session_id_copy);
-        if (auto cb = std::move(bash->on_complete)) {
-          cb(std::move(tool));
-        }
+      [owner, bash](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+        bash->HandleExit(owner, outcome);
       });
   if (!spawned.has_value()) {
     bash->done = true;
+    const bash_kernel::BashOutcome failed_outcome{
+        .stop =
+            bash_kernel::SpawnFailed{
+                .err_no = static_cast<int>(spawned.error().sys_or_http_code),
+                .detail = spawned.error().message,
+            },
+        .foreground_timeout_ms = bash->foreground_timeout_ms,
+        .requested_timeout_ms = bash->requested_timeout_ms,
+        .background_hard_timeout_ms = bash->background_hard_timeout_ms,
+        .timeout_clamped = bash->timeout_clamped,
+    };
     if (auto cb = std::move(bash->on_complete)) {
-      cb(detail::FailOutcome(bash->request, std::move(spawned.error())));
+      cb(bash_kernel::RenderBashToolOutcome(bash->request, failed_outcome));
     }
     return {};
   }
   const pike::OpId proc_op = *spawned;
   bash->proc_op = proc_op;
-  if (bash->accumulator.DrainLimitReached() && !bash->done) {
-    bash->drain_killed = true;
-    (void)impl->procs.Cancel(proc_op);
+
+  if (impl->config.background_tasks_enabled) {
+    std::optional<pike::EventLoop::Milliseconds> detach_delay{};
+    if (prepared->background_requested) {
+      detach_delay = std::max(pike::EventLoop::Milliseconds{0},
+                              impl->config.bash_background_launch_window);
+    } else if (prepared->foreground_timeout_ms.has_value()) {
+      detach_delay = pike::EventLoop::Milliseconds{
+          static_cast<std::int64_t>(*prepared->foreground_timeout_ms)};
+    }
+    if (detach_delay.has_value()) {
+      bash->detach_timer_op =
+          impl->loop.ScheduleTimerAfter(*detach_delay, [owner, bash]() {
+            BashCallState::HandleDetachWindowExpired(owner, bash);
+          });
+    }
   }
+
+  impl->active_bash_teardowns.emplace(proc_op, [bash]() {
+    bash->Complete(nullptr, bash_kernel::Aborted{.still_stopping = true});
+  });
   return pike::AsyncOp{
       .op = proc_op,
       .cancel =
           [owner, bash, proc_op]() {
-            bash->done = true;
-            bash->on_complete = {};
-            if (Impl* cur = owner.Get()) {
-              (void)cur->procs.Cancel(proc_op);
-            }
+            BashCallState::RequestInterrupt(owner, bash, proc_op);
           },
   };
 }
@@ -982,7 +1483,41 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            &bash_env](SingleToolCallback done) -> pike::AsyncOp {
             return StartBashProcess(owner, call, bash_env, std::move(done));
           },
+          std::move(token), AsyncCancelMode::kGracefulSettle);
+
+    case detail::ToolKind::kBashStop: {
+      const auto& stop_args = std::get<detail::BashStopArgs>(call.args);
+      const ToolCallRequest req = call.request;
+      const std::string target_id = stop_args.id;
+      co_return co_await AwaitAsyncTool(
+          req,
+          [owner = std::move(owner), req,
+           target_id](SingleToolCallback done) -> pike::AsyncOp {
+            Impl* cur = owner.Get();
+            if (cur == nullptr) {
+              if (done) {
+                done(CancelledOutcome(req));
+              }
+              return {};
+            }
+            return cur->bg_registry.StartStopJob(
+                target_id,
+                [req, done = std::move(done)](
+                    pike::Result<detail::BackgroundJobRegistry::StopResult>
+                        res) mutable {
+                  if (!done) {
+                    return;
+                  }
+                  if (!res.has_value()) {
+                    done(detail::FailOutcome(req, std::move(res.error())));
+                    return;
+                  }
+                  done(bash_kernel::RenderBashStopToolOutcome(
+                      req, res->completed, res->already_finished));
+                });
+          },
           std::move(token));
+    }
   }
   co_return detail::FailOutcome(
       call.request,
@@ -1236,6 +1771,41 @@ void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
 }
 
+void ToolPipeline::SetBackgroundJobStartedObserver(
+    BackgroundJobStartedObserver observer) {
+  impl_->config.background_job_started_observer = observer;
+  impl_->bg_registry.SetStartedObserver(std::move(observer));
+}
+
+void ToolPipeline::SetBackgroundJobCompletedObserver(
+    BackgroundJobCompletedObserver observer) {
+  impl_->config.background_job_completed_observer = observer;
+  impl_->bg_registry.SetCompletedObserver(std::move(observer));
+}
+
+bool ToolPipeline::HasActiveBackgroundJobs() const {
+  return impl_->bg_registry.HasActiveJobs();
+}
+
+std::vector<BackgroundJobSnapshot> ToolPipeline::ActiveBackgroundJobs() const {
+  return impl_->bg_registry.ActiveSnapshots();
+}
+
+pike::Task<pike::Result<BackgroundJobCompleted>>
+ToolPipeline::StopBackgroundJob(std::string job_id) {
+  return impl_->bg_registry.StopJob(std::move(job_id));
+}
+
+pike::Task<std::vector<BackgroundJobCompleted>>
+ToolPipeline::StopAllBackgroundJobs() {
+  return impl_->bg_registry.StopAllJobs();
+}
+
+std::vector<BackgroundJobSnapshot>
+ToolPipeline::TerminateAllBackgroundJobsForTeardown(bool reset_ids) {
+  return impl_->bg_registry.TerminateAllForTeardown(reset_ids);
+}
+
 void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {
   impl_->ApplyWorkspaceRoot(std::move(workspace_root));
 }
@@ -1299,6 +1869,10 @@ std::vector<std::string> ToolPipeline::AllToolNames() const {
   std::vector<std::string> names;
   names.reserve(builtins.size() + impl_->dynamic_tools.size());
   for (const detail::ToolSpec& spec : builtins) {
+    if (spec.requires_background_tasks &&
+        !impl_->config.background_tasks_enabled) {
+      continue;
+    }
     names.emplace_back(spec.name);
   }
   for (const std::unique_ptr<DynamicTool>& entry : impl_->dynamic_tools) {
@@ -1339,7 +1913,8 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
                 "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
   }
-  if (detail::FindTool(tool.schema.name) != nullptr) {
+  if (detail::FindTool(tool.schema.name, /*background_tasks_enabled=*/true) !=
+      nullptr) {
     return Fail(ErrorCode::kAlreadyExists,
                 "dynamic tool '" + tool.schema.name +
                     "' conflicts with a built-in tool");
@@ -1439,7 +2014,7 @@ bool ToolPipeline::UpdateToolExposure(std::string_view name,
 }
 
 bool ToolPipeline::HasTool(std::string_view name) const {
-  return detail::FindTool(name) != nullptr ||
+  return impl_->FindBuiltin(name) != nullptr ||
          impl_->FindDynamic(name) != nullptr;
 }
 
@@ -1497,7 +2072,7 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
 }
 
 std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries) {
+    const std::vector<std::string>& entries, bool background_tasks_enabled) {
   auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
                            sv.front() == '\r' || sv.front() == '\n')) {
@@ -1534,7 +2109,8 @@ std::vector<std::string> ResolveDefaultTools(
       return {};
     }
     std::vector<std::string> base;
-    const auto defaults = detail::DefaultActiveToolNames();
+    const auto defaults =
+        detail::DefaultActiveToolNames(background_tasks_enabled);
     base.reserve(defaults.size());
     for (const std::string_view name : defaults) {
       base.emplace_back(name);
@@ -1545,7 +2121,8 @@ std::vector<std::string> ResolveDefaultTools(
 }
 
 std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {
-  const detail::ToolSpec* spec = detail::FindTool(name);
+  const detail::ToolSpec* spec =
+      detail::FindTool(name, /*background_tasks_enabled=*/true);
   return spec != nullptr ? spec->prompt_snippet : std::string_view{};
 }
 

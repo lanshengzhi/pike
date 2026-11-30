@@ -198,6 +198,22 @@ TEST_CASE(
     CHECK(cb.Snapshot().last_outcome == RunOutcome::kCompleted);
 
     // 2. InterruptRun cancels slow bash tool call & UserBash non-blockingly.
+    auto wait_for_idle = [&](SessionCoordinator& coord) {
+      if (!coord.HasActiveWork()) {
+        return;
+      }
+      const pike::OpId done = loop.CreateOp();
+      auto sub = coord.Subscribe([&](const ReadModelEvent&) {
+        if (!coord.HasActiveWork()) {
+          loop.Complete(done);
+        }
+      });
+      if (!coord.HasActiveWork()) {
+        loop.Complete(done);
+      }
+      (void)loop.RunUntil(done,
+                          pike::EventLoop::Now() + std::chrono::seconds{2});
+    };
     MockScript slow_script;
     slow_script.turns = {ToolTurn({BashCall("slow", "sleep 20")})};
     SessionTestFixture::Run slow_run{
@@ -211,6 +227,7 @@ TEST_CASE(
     CHECK(slow_run.coordinator.HasActiveWork());
     REQUIRE(slow_run.coordinator.Submit(SessionCommand{InterruptRun{}})
                 .has_value());
+    wait_for_idle(slow_run.coordinator);
     CHECK_FALSE(slow_run.coordinator.HasActiveWork());
     CHECK(slow_run.coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
 
@@ -220,6 +237,7 @@ TEST_CASE(
     CHECK(slow_run.coordinator.HasActiveWork());
     REQUIRE(slow_run.coordinator.Submit(SessionCommand{InterruptRun{}})
                 .has_value());
+    wait_for_idle(slow_run.coordinator);
     CHECK_FALSE(slow_run.coordinator.HasActiveWork());
   }
 }
@@ -656,4 +674,83 @@ TEST_CASE(
     CHECK_FALSE(coord.HasActiveWork());
     sub.Reset();
   }
+}
+
+TEST_CASE(
+    "SessionCoordinator: InterruptRun settles foreground bash within settle "
+    "window preserving partial output per ADR-0003") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .bash_termination_grace = std::chrono::milliseconds{500},
+       .bash_interrupt_settle_wait = std::chrono::milliseconds{150}}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{
+          .events =
+              {pike::ai::ToolCall{
+                   .index = 0,
+                   .id = "c_trap_bash",
+                   .name = "bash",
+                   .arguments =
+                       R"({"command":"trap '' TERM; echo partial-before-abort; exec sleep 60"})"},
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-bash-adr0003"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::string observed;
+  bool interrupted = false;
+  std::optional<pike::EventLoop::Deadline> interrupted_at;
+  pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+    observed += chunk.text;
+    if (!interrupted &&
+        observed.find("partial-before-abort\n") != std::string::npos) {
+      interrupted_at = pike::EventLoop::Now();
+      interrupted =
+          coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
+    }
+  });
+
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
+  REQUIRE(interrupted);
+  REQUIRE(interrupted_at.has_value());
+  const auto settle_elapsed = pike::EventLoop::Now() - *interrupted_at;
+  CHECK(settle_elapsed < std::chrono::milliseconds{450});
+  REQUIRE(!result.has_value());
+  CHECK(result.error().code == pike::ErrorCode::kCancelled);
+  CHECK(coordinator.Snapshot().last_outcome ==
+        pike::session::RunOutcome::kAborted);
+
+  bool saw_record = false;
+  for (const auto& stored : coordinator.Snapshot().records) {
+    if (const auto* tool =
+            std::get_if<pike::session::ToolExecutionRecord>(&stored.record)) {
+      if (tool->tool_call_id == "c_trap_bash") {
+        saw_record = true;
+        CHECK_FALSE(tool->success);
+        CHECK(tool->error_code == "Cancelled");
+        CHECK(tool->content.find("Error[") == std::string::npos);
+        CHECK(tool->content.find("partial-before-abort\n") !=
+              std::string::npos);
+        CHECK(tool->content.ends_with("Command aborted"));
+        CHECK(tool->details_json.find(R"("execution_stop":"aborted")") !=
+              std::string::npos);
+      }
+    }
+  }
+  CHECK(saw_record);
+
+  const pike::OpId reap_marker = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{650},
+                                [&] { loop.Complete(reap_marker); });
+  REQUIRE(loop.RunUntil(reap_marker,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
 }

@@ -20,21 +20,6 @@ namespace {
 
 // --- Streaming UTF-8 / UTF-16 Decoder ---
 
-struct DecodeState {
-  TextEncoding encoding{TextEncoding::kUtf8};
-  bool strip_leading_bom{false};
-  bool started{false};
-  bool lossy{false};
-  std::array<std::uint8_t, 4> utf8_buf{};
-  std::uint8_t utf8_len{0};
-  std::uint8_t utf8_expected{0};
-  std::uint8_t utf8_lower{0x80U};
-  std::uint8_t utf8_upper{0xBFU};
-  bool utf16_has_pending_byte{false};
-  std::uint8_t utf16_pending_byte{0};
-  std::uint16_t utf16_pending_high{0};
-};
-
 void AppendReplacement(DecodeState& st, std::string& out) {
   st.started = true;
   st.lossy = true;
@@ -147,6 +132,8 @@ constexpr std::uint16_t CombineUtf16(std::uint8_t a, std::uint8_t b,
                                          (static_cast<std::uint16_t>(b) << 8U));
 }
 
+}  // namespace
+
 void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
                  std::string& out) {
   out.clear();
@@ -183,6 +170,8 @@ void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
     }
   }
 }
+
+namespace {
 
 // --- UTF-8 Codepoint / Quarter-Token Measurement ---
 
@@ -860,6 +849,16 @@ std::string SanitizeUtf8(std::string_view raw) {
 
 CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept {
   return SliceUtf8(text, UINT64_MAX, UINT64_MAX);
+}
+
+CodepointSlice SkipUtf8Codepoints(std::string_view text,
+                                  std::uint64_t max_codepoints) noexcept {
+  return SliceUtf8(text, max_codepoints, UINT64_MAX);
+}
+
+CodepointSlice SliceUtf8ToBudget(std::string_view text, std::uint64_t max_chars,
+                                 std::uint64_t max_token_quarters) noexcept {
+  return SliceUtf8(text, max_chars, max_token_quarters);
 }
 
 std::expected<TextProjection, ReadError> ProjectText(

@@ -3,6 +3,8 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/tools/BashDetailsWire.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -158,6 +160,7 @@ struct CardRenderCtx {
   int content_w{1};
   const Theme& theme;
   bool expanded{false};
+  std::string_view workspace_root{};
 };
 
 std::string ReplaceTabs(std::string_view text) {
@@ -1168,20 +1171,70 @@ std::optional<std::string> StripPromptRunErrorPrefix(
   return msg;
 }
 
-std::optional<int> StripBashExitCodePrefix(std::string& sanitized_text) {
-  constexpr std::string_view kPrefix = "exit_code=";
-  if (!sanitized_text.starts_with(kPrefix)) {
+std::optional<pike::tools::bash_kernel::BashDetailsWire> ParseBashCardDetails(
+    std::string_view details_json) {
+  if (details_json.empty()) {
     return std::nullopt;
   }
-  const std::string_view first_line = PeekFirstLine(sanitized_text);
-  const std::optional<std::int64_t> parsed =
-      ParseInteger<std::int64_t>(first_line.substr(kPrefix.size()));
-  if (!parsed.has_value() || *parsed < std::numeric_limits<int>::min() ||
-      *parsed > std::numeric_limits<int>::max()) {
+  pike::tools::bash_kernel::BashDetailsWire parsed{};
+  const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
+      parsed, details_json);
+  if (ec) {
     return std::nullopt;
   }
-  EraseFirstLine(sanitized_text);
-  return static_cast<int>(*parsed);
+  return parsed;
+}
+
+std::string FormatBashErrorStatus(
+    const ToolCardInput& input,
+    const std::optional<pike::tools::bash_kernel::BashDetailsWire>& details,
+    const std::optional<std::string>& normalized_error) {
+  if (details.has_value() && !details->execution_stop.empty()) {
+    const std::string_view stop = details->execution_stop;
+    if (stop == "exited" && details->exit_code.has_value() &&
+        *details->exit_code != 0) {
+      return "(exit " + std::to_string(*details->exit_code) + ")";
+    }
+    if (stop == "orphaned_pipe" && details->exit_code.has_value() &&
+        *details->exit_code != 0) {
+      return "(exit " + std::to_string(*details->exit_code) +
+             ", orphaned processes killed)";
+    }
+    if (stop == "signaled") {
+      const std::string sig_name =
+          details->signal_name.has_value() && !details->signal_name->empty()
+              ? SanitizeUntrustedOneLine(*details->signal_name)
+              : (details->signal.has_value()
+                     ? pike::tools::bash_kernel::SignalName(*details->signal)
+                     : std::string{"signal"});
+      if (details->signal.has_value()) {
+        return "(signal " + sig_name + ", " +
+               std::to_string(128 + *details->signal) + ")";
+      }
+      return "(signal " + sig_name + ")";
+    }
+    if (stop == "timed_out") {
+      if (details->foreground_timeout_ms.has_value() &&
+          *details->foreground_timeout_ms > 0U) {
+        return "(timed out after " +
+               pike::tools::bash_kernel::FormatDurationSeconds(
+                   *details->foreground_timeout_ms) +
+               ")";
+      }
+      return "(timed out)";
+    }
+    if (stop == "aborted") {
+      return "(aborted)";
+    }
+  }
+  const std::string effective_err =
+      !input.error_message.empty()
+          ? SanitizeUntrustedOutput(input.error_message)
+          : normalized_error.value_or(std::string{});
+  if (!effective_err.empty()) {
+    return effective_err;
+  }
+  return "(failed)";
 }
 
 std::vector<std::string> RenderBashCard(const ToolCardInput& input,
@@ -1191,17 +1244,38 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
       args.has_value() ? GetStringArg(*args, "command") : std::nullopt;
   const std::optional<double> timeout =
       args.has_value() ? GetDoubleArg(*args, "timeout") : std::nullopt;
+  const std::optional<pike::tools::bash_kernel::BashDetailsWire> details =
+      ParseBashCardDetails(input.details_json);
 
+  std::string display_cmd;
+  if (command.has_value() && !command->empty()) {
+    display_cmd = pike::tools::StripLeadingWorkspaceCdForDisplay(
+        *command, ctx.workspace_root);
+  }
   std::string header =
-      (command.has_value() && !command->empty())
+      !display_cmd.empty()
           ? ctx.theme.Fg(
                 ThemeToken::kToolTitle,
-                ctx.theme.Bold("$ " + SanitizeUntrustedOneLine(*command)))
+                ctx.theme.Bold("$ " + SanitizeUntrustedOneLine(display_cmd)))
           : ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("$ ")) +
                 ctx.theme.Fg(ThemeToken::kToolOutput, "...");
   if (timeout.has_value() && *timeout > 0.0) {
     header += ctx.theme.Fg(ThemeToken::kMuted,
                            std::format(" (timeout {:g}s)", *timeout));
+  }
+  if (details.has_value() && details->execution_stop == "detached" &&
+      details->job_id.has_value() && !details->job_id->empty()) {
+    header += ctx.theme.Fg(
+        ThemeToken::kMuted,
+        " (bg: " + SanitizeUntrustedOneLine(*details->job_id) + ")");
+  }
+  if (details.has_value() && details->wall_time_ms > 0U) {
+    const std::string wall_str =
+        details->wall_time_ms < 1000U
+            ? (std::to_string(details->wall_time_ms) + "ms")
+            : pike::tools::bash_kernel::FormatDurationSeconds(
+                  details->wall_time_ms);
+    header += ctx.theme.Fg(ThemeToken::kMuted, " (" + wall_str + ")");
   }
 
   std::vector<std::string> out;
@@ -1212,7 +1286,6 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
   if (input.state == ToolCardState::kError) {
     normalized_error = StripPromptRunErrorPrefix(body_text);
   }
-  const std::optional<int> parsed_exit = StripBashExitCodePrefix(body_text);
   std::vector<std::string> raw_lines = SplitLines(body_text);
   TrimTrailingEmptyLines(raw_lines);
 
@@ -1244,23 +1317,40 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
     }
   }
 
-  const bool failed = input.state == ToolCardState::kError ||
-                      (parsed_exit.has_value() && *parsed_exit != 0);
-  if (failed) {
-    const std::string effective_err =
-        !input.error_message.empty()
-            ? SanitizeUntrustedOutput(input.error_message)
-            : normalized_error.value_or(std::string{});
-    std::string status;
-    if (parsed_exit.has_value() && *parsed_exit != 0 &&
-        (effective_err.empty() ||
-         effective_err.starts_with("bash: command exited with exit_code="))) {
-      status = "(exit " + std::to_string(*parsed_exit) + ")";
-    } else if (!effective_err.empty()) {
-      status = effective_err;
-    } else {
-      status = "(failed)";
+  if (details.has_value()) {
+    const bool has_spill =
+        details->spill_path.has_value() && !details->spill_path->empty();
+    if (details->truncated || has_spill) {
+      std::string meta = "(";
+      if (details->truncated) {
+        meta += "truncated";
+        if (has_spill) {
+          meta += "; ";
+        }
+      }
+      if (has_spill) {
+        meta += "log: " +
+                ShortenHomePath(SanitizeUntrustedOneLine(*details->spill_path));
+      }
+      meta += ")";
+      out.emplace_back();
+      AppendWrapped(out, ctx.theme.Fg(ThemeToken::kMuted, meta), ctx.content_w);
     }
+  }
+
+  const bool failed_from_details =
+      details.has_value() && !details->execution_stop.empty() &&
+      ((details->execution_stop == "exited" && details->exit_code.has_value() &&
+        *details->exit_code != 0) ||
+       (details->execution_stop == "orphaned_pipe" &&
+        details->exit_code.has_value() && *details->exit_code != 0) ||
+       details->execution_stop == "signaled" ||
+       details->execution_stop == "timed_out" ||
+       details->execution_stop == "aborted" ||
+       details->execution_stop == "spawn_failed");
+  if (input.state == ToolCardState::kError || failed_from_details) {
+    const std::string status =
+        FormatBashErrorStatus(input, details, normalized_error);
     out.emplace_back();
     AppendWrapped(out, ctx.theme.Fg(ThemeToken::kError, status), ctx.content_w);
   }
@@ -1487,6 +1577,7 @@ std::vector<std::string> RenderToolExecutionCard(
       .content_w = layout.content_w,
       .theme = theme,
       .expanded = options.expanded,
+      .workspace_root = options.workspace_root,
   };
 
   std::vector<std::string> content_lines;

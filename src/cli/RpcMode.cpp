@@ -65,6 +65,7 @@ struct RequestWire {
   std::optional<bool> enabled{};
   std::string command{};
   bool excludeFromContext{false};
+  std::optional<std::string> job_id{};
   std::optional<std::string> outputPath{};
   std::string sessionPath{};
   std::string entryId{};
@@ -495,6 +496,9 @@ struct RpcSessionHost::Impl {
     std::vector<std::string> follow_up;
     for (const pike::session::QueuedPrompt& qp :
          channel.Snapshot().queued_prompts) {
+      if (qp.synthetic) {
+        continue;
+      }
       (qp.delivery == pike::session::PromptDelivery::kFollowUp ? follow_up
                                                                : steering)
           .push_back(qp.text);
@@ -518,19 +522,34 @@ struct RpcSessionHost::Impl {
             ? std::optional<glz::raw_json>{detail::EncodeWireModelJson(
                   *info, channel.ProviderStatuses())}
             : std::nullopt;
-    EmitOkObj(
-        req.id, req.type, "model", model, "thinkingLevel", snap.thinking_level,
-        "isStreaming", snap.status == pike::session::SessionStatus::kRunning,
-        "isCompacting",
-        snap.recovery.phase == pike::session::RecoveryPhase::kCompacting,
-        "steeringMode", detail::FormatWireQueueMode(snap.steering_mode),
-        "followUpMode", detail::FormatWireQueueMode(snap.follow_up_mode),
-        "sessionFile",
-        snap.persisted ? OptNonEmpty(snap.session_locator) : std::nullopt,
-        "sessionId", snap.session_id, "sessionName",
-        OptNonEmpty(snap.session_name), "autoCompactionEnabled",
-        snap.auto_compaction_enabled, "messageCount", CountActiveMessages(snap),
-        "pendingMessageCount", snap.queued_prompts.size());
+    std::vector<glz::raw_json> bg_jobs;
+    bg_jobs.reserve(snap.active_background_jobs.size());
+    for (const pike::session::ActiveBackgroundJob& job :
+         snap.active_background_jobs) {
+      bg_jobs.emplace_back(ObjJson(
+          "job_id", job.job_id, "tool_call_id", job.tool_call_id,
+          "display_command", job.display_command, "started_ms", job.started_ms,
+          "spill_path",
+          (job.spill_path.has_value() && !job.spill_path->empty())
+              ? job.spill_path
+              : std::nullopt,
+          "running", job.running, "auto_backgrounded", job.auto_backgrounded));
+    }
+    EmitOkObj(req.id, req.type, "model", model, "thinkingLevel",
+              snap.thinking_level, "isStreaming",
+              snap.status == pike::session::SessionStatus::kRunning,
+              "isCompacting",
+              snap.recovery.phase == pike::session::RecoveryPhase::kCompacting,
+              "steeringMode", detail::FormatWireQueueMode(snap.steering_mode),
+              "followUpMode", detail::FormatWireQueueMode(snap.follow_up_mode),
+              "sessionFile",
+              snap.persisted ? OptNonEmpty(snap.session_locator) : std::nullopt,
+              "sessionId", snap.session_id, "sessionName",
+              OptNonEmpty(snap.session_name), "autoCompactionEnabled",
+              snap.auto_compaction_enabled, "messageCount",
+              CountActiveMessages(snap), "pendingMessageCount",
+              snap.queued_prompts.size(), "turn_settled", snap.turn_settled(),
+              "quiescent", snap.quiescent(), "active_background_jobs", bg_jobs);
   }
 
   void CmdSetModel(const rw::RequestWire& req) {
@@ -732,6 +751,12 @@ struct RpcSessionHost::Impl {
     SubmitOk(req, pike::session::AbortUserBash{});
   }
 
+  void CmdStopBackgroundJob(const rw::RequestWire& req) {
+    SubmitOk(req, pike::session::StopBackgroundJob{
+                      .job_id = req.job_id.value_or(""),
+                  });
+  }
+
   void CmdGetSessionStats(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
     const auto stats =
@@ -897,6 +922,7 @@ struct RpcSessionHost::Impl {
         {"abort_retry", &Impl::CmdAbortRetry},
         {"bash", &Impl::CmdBash},
         {"abort_bash", &Impl::CmdAbortBash},
+        {"stop_background_job", &Impl::CmdStopBackgroundJob},
         {"get_session_stats", &Impl::CmdGetSessionStats},
         {"export_html", &Impl::CmdExportHtml},
         {"switch_session", &Impl::CmdSwitchSession},

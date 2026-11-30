@@ -384,10 +384,14 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
     return;
   }
   if (config.mcp_runtime == nullptr) {
+    const auto weak = lifetime.Weak();
     active_reload_in_flight = false;
     active_reload_cancel = {};
     active_reload_cancelled.reset();
     ApplyResourceSnapshot(std::move(next));
+    if (Impl* live = weak.Get()) {
+      live->MaybeStartNextQueuedPrompt();
+    }
     return;
   }
 
@@ -418,11 +422,18 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
           });
         }
         self->ApplyResourceSnapshot(std::move(*next_ptr));
+        self = weak.Get();
+        if (self == nullptr) {
+          return;
+        }
         if (self->config.mcp_runtime != nullptr) {
           self->Publish(McpStateUpdated{
               .servers = self->config.mcp_runtime->SnapshotServers(),
               .status_message = {},
           });
+        }
+        if (Impl* live = weak.Get()) {
+          live->MaybeStartNextQueuedPrompt();
         }
       });
   if (active_reload_in_flight && !*cancelled && cancel) {
@@ -522,6 +533,7 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
             if (loaded.error().code != ErrorCode::kCancelled) {
               self->last_run_error = loaded.error();
             }
+            self->MaybeStartNextQueuedPrompt();
             return;
           }
           self->FinishReloadWithSnapshot(std::move(*loaded), cancelled);
@@ -603,6 +615,9 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
             .servers = std::move(servers),
             .status_message = std::move(msg),
         });
+        if (Impl* live = weak.Get()) {
+          live->MaybeStartNextQueuedPrompt();
+        }
       });
   if (active_mcp_in_flight && !*cancelled && cancel) {
     active_mcp_cancel = std::move(cancel);

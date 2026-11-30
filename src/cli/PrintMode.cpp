@@ -222,6 +222,8 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::ToolOutputDelta> ||
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::ToolCompleted> ||
+            std::is_same_v<T, pike::session::BackgroundJobStarted> ||
+            std::is_same_v<T, pike::session::BackgroundJobFinished> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
             std::is_same_v<T, pike::session::UserBashFinished> ||
             std::is_same_v<T, pike::session::BranchSwitched> ||

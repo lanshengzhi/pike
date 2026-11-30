@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <fcntl.h>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <span>
@@ -468,4 +469,150 @@ TEST_CASE(
     }
   }
   CHECK(checked == 4);
+}
+
+TEST_CASE(
+    "RPC mode E2E: background_tasks_enabled streams background job events, "
+    "projects get_state, and handles stop_background_job") {
+  TempDir work;
+  TempDir sse_dir;
+  TempDir state_dir;
+  REQUIRE(!work.Path().empty());
+  REQUIRE(!sse_dir.Path().empty());
+  REQUIRE(!state_dir.Path().empty());
+
+  const std::string turn0 =
+      "data: {\"id\":\"chatcmpl-bg-0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_bg_rpc\",\"type\":"
+      "\"function\","
+      "\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"echo rpc-bg-started; sleep 10\\\","
+      "\\\"background\\\":true}\"}}]},"
+      "\"finish_reason\":\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn1 =
+      "data: {\"id\":\"chatcmpl-bg-1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"Launched background job.\"},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+
+  {
+    std::ofstream f0(sse_dir.Path() + "/turn-0.sse");
+    f0 << turn0;
+    std::ofstream f1(sse_dir.Path() + "/turn-1.sse");
+    f1 << turn1;
+  }
+
+  // First verify FrontendRuntime tool exposure respects
+  // background_tasks_enabled (print mode false vs RPC mode true).
+  {
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_state{"PIKE_STATE_DIR", state_dir.Path()};
+    pike::frontend::FrontendRuntime::Options print_opts;
+    print_opts.session = pike::session::SessionOpenSpec::InMemory();
+    print_opts.session.cwd = work.Path();
+    print_opts.resources.cwd = work.Path();
+    print_opts.background_tasks_enabled = false;
+    auto print_rt =
+        pike::frontend::FrontendRuntime::Open(std::move(print_opts));
+    REQUIRE(print_rt.has_value());
+    const auto print_tools = (*print_rt)->ActiveToolNames();
+    CHECK(std::find(print_tools.begin(), print_tools.end(), "bash_stop") ==
+          print_tools.end());
+
+    pike::frontend::FrontendRuntime::Options rpc_opts;
+    rpc_opts.session = pike::session::SessionOpenSpec::InMemory();
+    rpc_opts.session.cwd = work.Path();
+    rpc_opts.resources.cwd = work.Path();
+    rpc_opts.background_tasks_enabled = true;
+    auto rpc_rt = pike::frontend::FrontendRuntime::Open(std::move(rpc_opts));
+    REQUIRE(rpc_rt.has_value());
+    const auto rpc_tools = (*rpc_rt)->ActiveToolNames();
+    CHECK(std::find(rpc_tools.begin(), rpc_tools.end(), "bash_stop") !=
+          rpc_tools.end());
+  }
+
+  RpcClient proc({"--mode", "rpc", "--no-session"},
+                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + sse_dir.Path(),
+                  "PIKE_STATE_DIR=" + state_dir.Path()},
+                 work.Path());
+
+  proc.SendLine(R"({"id":"p1","type":"prompt","message":"launch bg"})");
+  auto run_docs = proc.ReadUntil(
+      [](const glz::generic& doc) {
+        return doc.contains("type") &&
+               doc["type"].get_string() == "agent_settled";
+      },
+      10000);
+
+  bool saw_bg_started = false;
+  for (const glz::generic& doc : run_docs) {
+    if (doc.contains("type") &&
+        doc["type"].get_string() == "background_job_started") {
+      saw_bg_started = true;
+      CHECK(doc["job_id"].get_string() == "bg_1");
+      CHECK(doc["running"].get_boolean() == true);
+      CHECK(doc.contains("display_command"));
+      CHECK(doc.contains("started_ms"));
+      CHECK(doc.contains("spill_path"));
+    }
+  }
+  CHECK(saw_bg_started);
+
+  // Query state while bg_1 is running: turn_settled is true, quiescent is
+  // false, and active_background_jobs contains bg_1.
+  proc.SendLine(R"({"id":"s1","type":"get_state"})");
+  auto state_docs = proc.ReadUntil(
+      [](const glz::generic& doc) {
+        return doc.contains("type") && doc["type"].get_string() == "response" &&
+               doc.contains("id") && doc["id"].get_string() == "s1";
+      },
+      5000);
+  REQUIRE(!state_docs.empty());
+  const glz::generic& state_resp = state_docs.back();
+  REQUIRE(state_resp["success"].get_boolean());
+  CHECK(state_resp["data"]["turn_settled"].get_boolean() == true);
+  CHECK(state_resp["data"]["quiescent"].get_boolean() == false);
+  REQUIRE(state_resp["data"]["active_background_jobs"].is_array());
+  REQUIRE(state_resp["data"]["active_background_jobs"].get_array().size() ==
+          1U);
+  CHECK(
+      state_resp["data"]["active_background_jobs"][0]["job_id"].get_string() ==
+      "bg_1");
+
+  // Stop bg_1 via RPC stop_background_job command.
+  proc.SendLine(
+      R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
+  auto stop_docs = proc.ReadUntil(
+      [](const glz::generic& doc) {
+        return doc.contains("type") &&
+               doc["type"].get_string() == "background_job_finished";
+      },
+      10000);
+  REQUIRE(!stop_docs.empty());
+  const glz::generic& fin = stop_docs.back();
+  CHECK(fin["job_id"].get_string() == "bg_1");
+  CHECK(fin["stopped_by_request"].get_boolean() == true);
+  REQUIRE(fin.contains("details"));
+  REQUIRE(fin["details"].is_object());
+  CHECK(fin["details"].contains("execution_stop"));
+  CHECK_FALSE(fin["details"].contains("output"));
+
+  // State is now quiescent.
+  proc.SendLine(R"({"id":"s2","type":"get_state"})");
+  auto state2_docs = proc.ReadUntil(
+      [](const glz::generic& doc) {
+        return doc.contains("type") && doc["type"].get_string() == "response" &&
+               doc.contains("id") && doc["id"].get_string() == "s2";
+      },
+      5000);
+  REQUIRE(!state2_docs.empty());
+  CHECK(state2_docs.back()["data"]["quiescent"].get_boolean() == true);
+  CHECK(
+      state2_docs.back()["data"]["active_background_jobs"].get_array().empty());
+  auto [rc, err_text] = proc.CloseStdinAndWait();
+  INFO("stderr=" << err_text);
+  CHECK(rc == 0);
 }

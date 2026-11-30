@@ -579,3 +579,217 @@ TEST_CASE(
   }
 #endif
 }
+
+TEST_CASE(
+    "ProcDriver merge_stderr serializes stdout and stderr on one kernel pipe") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+  REQUIRE(fds_before >= 0);
+
+  ProcDriver::SpawnConfig config;
+  config.merge_stderr = true;
+
+  std::string streamed;
+  bool saw_stderr_chunk = false;
+  Captured captured;
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c",
+       "printf '1:out\\n'; printf '2:err\\n' >&2; "
+       "printf '3:out\\n'; printf '4:err\\n' >&2; "
+       "printf '5:out\\n'; printf '6:err\\n' >&2"},
+      config,
+      [&](ProcDriver::Stream stream, std::string_view data) {
+        if (stream == ProcDriver::Stream::kStderr) {
+          saw_stderr_chunk = true;
+        }
+        streamed.append(data);
+      },
+      CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK_FALSE(saw_stderr_chunk);
+  CHECK(captured.outcome.stderr_data.empty());
+  CHECK_FALSE(captured.outcome.stderr_truncated);
+  const std::string expected = "1:out\n2:err\n3:out\n4:err\n5:out\n6:err\n";
+  CHECK(captured.outcome.stdout_data == expected);
+  CHECK(streamed == expected);
+  CHECK(CountOpenFds() == fds_before);
+}
+
+TEST_CASE(
+    "ProcDriver orphan_pipe_drain_window kills pipe-holding descendants and "
+    "preserves shell exit code") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+  REQUIRE(fds_before >= 0);
+
+  SUBCASE(
+      "exit 0 with lingering background sleeper resolves as orphaned_pipe") {
+    const auto start = EventLoop::Now();
+    ProcDriver::SpawnConfig config;
+    config.merge_stderr = true;
+    config.orphan_pipe_drain_window = 200ms;
+
+    Captured captured;
+    const auto spawn =
+        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; echo ok; exit 0"},
+                    config, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - start;
+    CHECK(elapsed >= 150ms);
+    CHECK(elapsed < 1500ms);
+    REQUIRE(captured.finished);
+    CHECK(captured.exit_calls == 1);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+    CHECK(captured.outcome.exit_code == 0);
+    CHECK(captured.outcome.orphaned_pipe);
+    CHECK(captured.outcome.stdout_data.find("ok\n") != std::string::npos);
+
+    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
+
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(-1, &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  SUBCASE("non-zero exit with lingering sleeper preserves exit code 1") {
+    const auto start = EventLoop::Now();
+    ProcDriver::SpawnConfig config;
+    config.merge_stderr = true;
+    config.orphan_pipe_drain_window = 200ms;
+
+    Captured captured;
+    const auto spawn =
+        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; echo fail; exit 1"},
+                    config, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - start;
+    CHECK(elapsed >= 150ms);
+    CHECK(elapsed < 1500ms);
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+    CHECK(captured.outcome.exit_code == 1);
+    CHECK(captured.outcome.orphaned_pipe);
+    CHECK(captured.outcome.stdout_data.find("fail\n") != std::string::npos);
+
+    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  SUBCASE("clean exit with no orphan does not trigger orphaned_pipe") {
+    ProcDriver::SpawnConfig config;
+    config.merge_stderr = true;
+    config.orphan_pipe_drain_window = 200ms;
+
+    Captured captured;
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf clean; exit 0"},
+                                   config, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+    REQUIRE(st.has_value());
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+    CHECK(captured.outcome.exit_code == 0);
+    CHECK_FALSE(captured.outcome.orphaned_pipe);
+    CHECK(captured.outcome.stdout_data == "clean");
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  SUBCASE("Cancel during orphan drain window resolves as kCancelled") {
+    ProcDriver::SpawnConfig config;
+    config.merge_stderr = true;
+    config.orphan_pipe_drain_window = 2000ms;
+
+    Captured captured;
+    const auto spawn =
+        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; exit 0"}, config, {},
+                    CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    (void)loop.ScheduleTimerAfter(60ms, [&] { CHECK(procs.Cancel(*spawn)); });
+
+    const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+    REQUIRE(st.has_value());
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+    CHECK_FALSE(captured.outcome.orphaned_pipe);
+
+    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
+    CHECK(CountOpenFds() == fds_before);
+  }
+}
+
+TEST_CASE(
+    "ProcDriver graceful escalation kills entire SIGTERM-trapping process "
+    "group at grace expiry") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+  REQUIRE(fds_before >= 0);
+
+  const auto start = EventLoop::Now();
+  ProcDriver::SpawnConfig config;
+  config.merge_stderr = true;
+  config.deadline = start + 120ms;
+  config.termination_grace = 100ms;
+
+  Captured captured;
+  const auto spawn = procs.Spawn({"/bin/sh", "-c",
+                                  "trap '' TERM; "
+                                  "/bin/sh -c \"trap '' TERM; sleep 60\" & "
+                                  "printf '%s\\n%s\\n' $$ $!; wait"},
+                                 config, {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, start + 5s);
+  REQUIRE(st.has_value());
+  const auto elapsed = EventLoop::Now() - start;
+  CHECK(elapsed >= 180ms);
+  CHECK(elapsed < 2s);
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kTimeout);
+  CHECK_FALSE(captured.outcome.orphaned_pipe);
+
+  const std::string& out = captured.outcome.stdout_data;
+  const std::size_t nl1 = out.find('\n');
+  REQUIRE(nl1 != std::string::npos);
+  const std::size_t nl2 = out.find('\n', nl1 + 1);
+  REQUIRE(nl2 != std::string::npos);
+  const long leader_pid = std::atol(out.substr(0, nl1).c_str());
+  const long child_pid = std::atol(out.substr(nl1 + 1, nl2 - nl1 - 1).c_str());
+  REQUIRE(leader_pid > 1);
+  REQUIRE(child_pid > 1);
+
+  errno = 0;
+  CHECK(kill(static_cast<pid_t>(leader_pid), 0) == -1);
+  CHECK(errno == ESRCH);
+  CHECK(WaitProcessNotAlive(child_pid, 2s));
+
+  int status = 0;
+  errno = 0;
+  CHECK(waitpid(-1, &status, WNOHANG) == -1);
+  CHECK(errno == ECHILD);
+  CHECK(CountOpenFds() == fds_before);
+}

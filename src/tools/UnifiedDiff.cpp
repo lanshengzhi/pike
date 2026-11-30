@@ -1,6 +1,6 @@
 #include "UnifiedDiff.hpp"
 
-#include "BashOutput.hpp"
+#include "ReadInternal.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -542,6 +542,23 @@ void AppendRegionLinesBounded(std::string& out, char marker,
   }
 }
 
+std::string SanitizeDiffUtf8(std::string_view raw) {
+  std::string valid = read_kernel::SanitizeUtf8(raw);
+  if (valid.find('\0') == std::string::npos) {
+    return valid;
+  }
+  std::string out;
+  out.reserve(valid.size());
+  for (const char ch : valid) {
+    if (ch == '\0') {
+      out.append("\xEF\xBF\xBD");
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string MakeUnifiedDiff(std::string_view old_text,
@@ -578,7 +595,7 @@ std::string MakeUnifiedDiff(std::string_view old_text,
             : 0u;
     AppendRegionLinesBounded(out, '-', a_slice, side_budget);
     AppendRegionLinesBounded(out, '+', b_slice, side_budget);
-    return SanitizeUtf8(out);
+    return SanitizeDiffUtf8(out);
   }
 
   const DiffSide a = BuildSide(a_slice);
@@ -602,7 +619,7 @@ std::string MakeUnifiedDiff(std::string_view old_text,
   const std::vector<ChangeSpan> changes =
       CollectChanges(a.count, b.count, ctx.a_changed, ctx.b_changed);
   AppendHunks(out, a, b, changes, w.base, options.context_lines);
-  return SanitizeUtf8(out);
+  return SanitizeDiffUtf8(out);
 }
 
 }  // namespace pike::tools::detail

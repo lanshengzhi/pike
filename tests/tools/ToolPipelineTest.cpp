@@ -1,26 +1,32 @@
-#include "BashOutput.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -93,7 +99,7 @@ TEST_CASE(
     const char* args;
     const char* expected_msg;
   };
-  const std::array<InvalidCase, 14> cases{{
+  const std::array<InvalidCase, 13> cases{{
       {"unknown tool", "delete_everything", "{}", "unknown tool"},
       {"legacy tool name", "read_file", R"({"path":"keep.txt"})",
        "unknown tool"},
@@ -105,8 +111,6 @@ TEST_CASE(
       {"legacy read key", "read", R"({"path":"keep.txt","line_offset":1})",
        "line_offset"},
       {"negative read limit", "read", R"({"path":"keep.txt","limit":-5})", ""},
-      {"zero bash timeout", "bash", R"({"command":"true","timeout":0})",
-       "timeout"},
       {"legacy bash timeout_ms", "bash",
        R"({"command":"true","timeout_ms":1000})", "timeout_ms"},
       {"edit top-level snake", "edit",
@@ -128,6 +132,12 @@ TEST_CASE(
       CHECK(out.error.message.find(tc.expected_msg) != std::string::npos);
     }
   }
+  const ToolOutcome zero_timeout =
+      RunOne(loop, pipeline, "zero bash timeout", "bash",
+             R"({"command":"true","timeout":0})");
+  CHECK_FALSE(zero_timeout.success);
+  CHECK(zero_timeout.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(zero_timeout.error.message.find("timeout") != std::string::npos);
 
   // Missing required content never truncates existing file; explicit "" creates
   // empty file.
@@ -526,20 +536,22 @@ TEST_CASE(
                                     R"({"command":"printf hello; exit 3"})");
     CHECK_FALSE(fail.success);
     CHECK(fail.error.code == pike::ErrorCode::kSubprocessFailed);
-    CHECK(fail.error.message.find("exit_code=3") != std::string::npos);
-    CHECK(fail.content.find("hello") != std::string::npos);
+    CHECK(fail.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(fail.error.message == "Command exited with code 3");
+    CHECK(fail.content == "hello\nCommand exited with code 3");
 
     const ToolOutcome cwd = RunOne(loop, pipeline, "c2", "bash",
                                    R"({"command":"test -f here.txt && pwd"})");
     REQUIRE(cwd.success);
     CHECK(cwd.content.find(workspace.Path()) != std::string::npos);
 
-    const ToolOutcome streams =
-        RunOne(loop, pipeline, "c3", "bash",
-               R"({"command":"echo out; echo err 1>&2"})");
+    const ToolOutcome streams = RunOne(
+        loop, pipeline, "c3", "bash",
+        R"({"command":"printf '1:out\\n'; printf '2:err\\n' >&2; printf '3:out\\n'; printf '4:err\\n' >&2"})");
     REQUIRE(streams.success);
-    CHECK(streams.content.find("[stderr]") != std::string::npos);
-    CHECK(streams.content.find("err") != std::string::npos);
+    CHECK(streams.content == "1:out\n2:err\n3:out\n4:err\n");
+    CHECK(streams.content.find("[stderr]") == std::string::npos);
 
     const ToolOutcome timeout = RunOne(
         loop, pipeline, "c4", "bash", R"({"command":"sleep 5","timeout":0.1})");
@@ -646,24 +658,15 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "output governance: spillover, line cap, UTF-8, and binary suppression") {
-    auto extract_spill = [](std::string_view text) -> std::string {
-      constexpr std::string_view kMarker = "full output saved to ";
-      const std::size_t pos = text.find(kMarker);
-      if (pos == std::string_view::npos) return {};
-      const std::size_t end = text.find(']', pos + kMarker.size());
-      return end == std::string_view::npos
-                 ? std::string{}
-                 : std::string{text.substr(pos + kMarker.size(),
-                                           end - (pos + kMarker.size()))};
-    };
-
-    // Artifacts-dir spillover (>16 KiB).
+      "output governance: spillover, line cap, UTF-8, ANSI, binary, rolling "
+      "compaction, mega-line, and spill_error") {
+    // Artifacts-dir spillover.
     TempDir artifacts;
     ToolPipeline art_pipe{loop,
                           {.workspace_root = workspace.Path(),
+                           .bash_max_output_lines = 40U,
+                           .bash_max_output_chars = 2048U,
                            .artifacts_dir = artifacts.Path(),
-                           .spillover_threshold_bytes = 16 * 1024,
                            .bash_session_env = {.session_id = "sess-spill"}}};
     const ToolOutcome art_out = RunOne(
         loop, art_pipe, "big", "bash",
@@ -675,56 +678,127 @@ TEST_CASE(
     REQUIRE(disk_log.has_value());
     CHECK(disk_log->size() == art_out.raw_byte_size);
 
-    // Byte & line spillover to tracked temp file readable by `read`.
-    ToolPipeline capped{
-        loop, {.workspace_root = workspace.Path(), .max_output_bytes = 512}};
+    // Byte & line spillover readable by `read`.
+    ToolPipeline capped{loop,
+                        {.workspace_root = workspace.Path(),
+                         .bash_max_output_chars = 512U,
+                         .bash_max_output_est_tokens = 128U}};
     const ToolOutcome big_bytes = RunOne(
         loop, capped, "bb", "bash",
         R"({"command":"i=1; while [ $i -le 120 ]; do echo \"item-$i-abcdef\"; i=$((i+1)); done"})");
     REQUIRE(big_bytes.success);
     CHECK(big_bytes.content.find("item-1-abcdef\n") != std::string::npos);
     CHECK(big_bytes.content.find("item-120-abcdef\n") != std::string::npos);
-    const std::string spill = extract_spill(big_bytes.content);
-    REQUIRE(!spill.empty());
+    REQUIRE(big_bytes.spilled_output_path.has_value());
     CHECK(RunOne(loop, capped, "rb", "read",
-                 R"({"path":")" + spill + R"(","offset":60,"limit":1})")
-              .content.find("item-60-abcdef\n") != std::string::npos);
-    pike::tools::detail::RemoveTrackedSpillFile(spill);
+                 R"({"path":")" + *big_bytes.spilled_output_path +
+                     R"(","offset":60,"limit":1})")
+              .content.find("60\xE2\x86\x92item-60-abcdef\n") !=
+          std::string::npos);
 
     ToolPipeline def_pipe = MakePipeline(loop, workspace.Path());
     const ToolOutcome big_lines = RunOne(
         loop, def_pipe, "bl", "bash",
         R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})");
     REQUIRE(big_lines.success);
-    CHECK(big_lines.content.find("omitted 200 of 2200 lines") !=
+    CHECK(big_lines.content.find("L250\n") != std::string::npos);
+    CHECK(big_lines.content.find("200 lines omitted (lines 251-450 of 2200)") !=
           std::string::npos);
-    const std::string line_spill = extract_spill(big_lines.content);
-    if (!line_spill.empty())
-      pike::tools::detail::RemoveTrackedSpillFile(line_spill);
+    CHECK(big_lines.content.find("L451\n") != std::string::npos);
+    REQUIRE(big_lines.spilled_output_path.has_value());
 
     const ToolOutcome long_utf8 = RunOne(
         loop, def_pipe, "lu", "bash",
-        R"({"command":"printf 'head\\377'; i=0; while [ $i -lt 600 ]; do printf a; i=$((i+1)); done; printf '\\nend\\n'"})");
+        R"({"command":"python3 -c 'import sys; sys.stdout.buffer.write(b\"head\\xff\" + b\"a\" * 2100 + b\"\\nend\\n\")'"})");
     REQUIRE(long_utf8.success);
     CHECK(long_utf8.content.find("head\xEF\xBF\xBD") != std::string::npos);
     CHECK(long_utf8.content.find("... [line truncated]\nend\n") !=
           std::string::npos);
+    REQUIRE(long_utf8.structured_json.has_value());
+    CHECK(long_utf8.structured_json->find(R"("lossy":true)") !=
+          std::string::npos);
 
+    // Live output_observer receives sanitized UTF-8 without raw ANSI.
+    std::string ansi_obs;
+    ToolPipeline ansi_pipe{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .output_observer = [&](const pike::tools::ToolOutputChunk& c) {
+           ansi_obs += c.text;
+         }}};
+    const ToolOutcome ansi_out = RunOne(
+        loop, ansi_pipe, "ansi_live", "bash",
+        R"({"command":"printf '\\033[31m10%%\\r\\033[32m100%%\\033[0m\\n'"})");
+    REQUIRE(ansi_out.success);
+    CHECK(ansi_out.content == "100%\n");
+    CHECK(ansi_obs == "100%\n");
+
+    // Binary suppression preserves exit status and halts observer.
     std::string observed;
     ToolPipeline bin_pipe{
         loop,
         {.workspace_root = workspace.Path(),
-         .max_output_bytes = 256,
          .output_observer = [&](const pike::tools::ToolOutputChunk& c) {
            observed += c.text;
          }}};
     const ToolOutcome bin =
         RunOne(loop, bin_pipe, "bin", "bash",
-               R"({"command":"printf 'abc\\000def\\000ghi'"})");
-    REQUIRE(bin.success);
+               R"({"command":"printf 'abc\\000def\\000ghi'; exit 2"})");
+    CHECK_FALSE(bin.success);
     CHECK(bin.content.find("[binary output suppressed: 11B]") !=
           std::string::npos);
+    CHECK(bin.content.find("Command exited with code 2") != std::string::npos);
+    CHECK_FALSE(bin.spilled_output_path.has_value());
     CHECK(observed.empty());
+
+    // Rolling compaction watermark never kills child and records elided bytes.
+    TempDir compact_art;
+    ToolPipeline compact_pipe{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_max_output_lines = 10U,
+         .bash_max_output_chars = 512U,
+         .bash_max_output_est_tokens = 128U,
+         .bash_spill_compact_watermark_bytes = 8192U,
+         .bash_spill_head_bytes = 1024U,
+         .bash_spill_tail_bytes = 2048U,
+         .artifacts_dir = compact_art.Path(),
+         .bash_session_env = {.session_id = "sess-compact"}}};
+    const ToolOutcome compact_out = RunOne(
+        loop, compact_pipe, "verbose_build", "bash",
+        R"({"command":"python3 -c 'for i in range(1, 501): print(f\"BUILD-{i:04d}-\" + \"x\" * 40)'"})");
+    REQUIRE(compact_out.success);
+    REQUIRE(compact_out.spilled_output_path.has_value());
+    REQUIRE(compact_out.structured_json.has_value());
+    glz::generic_u64 det{};
+    REQUIRE(!glz::read_json(det, *compact_out.structured_json));
+    CHECK(det["spill_elided_bytes"].as<std::uint64_t>() > 0U);
+    const auto compact_disk =
+        pike::ReadFileToString(*compact_out.spilled_output_path);
+    REQUIRE(compact_disk.has_value());
+    CHECK(compact_disk->size() < 8192U);
+    CHECK(compact_disk->find("[Output file truncated:") != std::string::npos);
+
+    // spill_error degrades gracefully while preserving output & success.
+    const std::string blocker = JoinPath(workspace.Path(), "not_a_dir");
+    WriteFile(blocker, "blocker");
+    ToolPipeline err_pipe{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash_max_output_lines = 8U,
+                           .artifacts_dir = blocker,
+                           .bash_session_env = {.session_id = "sess-err"}}};
+    const ToolOutcome err_out = RunOne(
+        loop, err_pipe, "spill_err", "bash",
+        R"({"command":"i=1; while [ $i -le 30 ]; do echo \"line-$i\"; i=$((i+1)); done"})");
+    REQUIRE(err_out.success);
+    CHECK_FALSE(err_out.spilled_output_path.has_value());
+    CHECK(err_out.content.find("[Note: full output could not be saved:") !=
+          std::string::npos);
+    REQUIRE(err_out.structured_json.has_value());
+    glz::generic_u64 err_det{};
+    REQUIRE(!glz::read_json(err_det, *err_out.structured_json));
+    REQUIRE(err_det.contains("spill_error"));
+    CHECK(!err_det["spill_error"].get_string().empty());
   }
 }
 
@@ -1359,4 +1433,144 @@ TEST_CASE(
     CHECK(p4->CancelActive() == 1);
     CHECK(p4 == nullptr);
   }
+}
+
+namespace {
+
+bool BashTestProcessIsNotAlive(long pid) {
+  const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+  FILE* file = std::fopen(path.c_str(), "re");
+  if (file == nullptr) {
+    return true;
+  }
+  char buffer[512];
+  const std::size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+  std::fclose(file);
+  buffer[n] = '\0';
+  const char* rparen = std::strrchr(buffer, ')');
+  if (rparen == nullptr || rparen[1] == '\0' || rparen[2] == '\0') {
+    return true;
+  }
+  return rparen[2] == 'Z' || rparen[2] == 'X';
+}
+
+bool WaitBashTestProcessNotAlive(long pid, std::chrono::milliseconds grace) {
+  const auto deadline = std::chrono::steady_clock::now() + grace;
+  while (true) {
+    if (BashTestProcessIsNotAlive(pid)) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return BashTestProcessIsNotAlive(pid);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+}
+
+}  // namespace
+
+TEST_CASE(
+    "ToolPipeline bash: uniform SIGTERM->SIGKILL timeout grace and "
+    "OrphanedPipe cleanup") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE("timeout sends SIGTERM first and lets cooperative child flush") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_termination_grace = std::chrono::milliseconds{2000}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "t_coop", "bash",
+        R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait","timeout":0.15})");
+    CHECK(pike::EventLoop::Now() - started < std::chrono::milliseconds{1500});
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kTimeout);
+    CHECK(outcome.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(outcome.content.find("armed\n") != std::string::npos);
+    CHECK(outcome.content.find("cleaned\n") != std::string::npos);
+    CHECK(outcome.content.find("Command timed out after") != std::string::npos);
+  }
+
+  SUBCASE(
+      "echo fail; sleep 60 &; exit 1 resolves in ~200ms as OrphanedPipe{1}") {
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash_orphan_pipe_drain = std::chrono::milliseconds{200}}};
+    const auto started = pike::EventLoop::Now();
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "orphan_fail", "bash",
+               R"({"command":"sleep 60 & echo $!; echo fail; exit 1"})");
+    const auto elapsed = pike::EventLoop::Now() - started;
+    CHECK(elapsed >= std::chrono::milliseconds{150});
+    CHECK(elapsed < std::chrono::milliseconds{1500});
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == pike::ErrorCode::kSubprocessFailed);
+    CHECK(outcome.content.ends_with("Command exited with code 1"));
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(
+              R"("execution_stop":"orphaned_pipe")") != std::string::npos);
+    const long descendant_pid = std::atol(outcome.content.c_str());
+    REQUIRE(descendant_pid > 1);
+    CHECK(WaitBashTestProcessNotAlive(descendant_pid, std::chrono::seconds{2}));
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline bash: ADR-0003 fast Interrupt settle preserves partial "
+    "output, spill path, and async reaping") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  std::string observed;
+  bool cancel_triggered = false;
+  std::optional<pike::EventLoop::Deadline> cancel_at;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .bash_termination_grace = std::chrono::milliseconds{600},
+       .bash_interrupt_settle_wait = std::chrono::milliseconds{150},
+       .bash_max_output_chars = 256U,
+       .bash_max_output_est_tokens = 64U}};
+  pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
+    observed += chunk.text;
+    if (!cancel_triggered &&
+        observed.find("DONE_EMIT\n") != std::string::npos) {
+      cancel_triggered = true;
+      cancel_at = pike::EventLoop::Now();
+      CHECK(pipeline.CancelActive() == 1);
+    }
+  });
+
+  const ToolOutcome outcome = RunOne(
+      loop, pipeline, "int_trap", "bash",
+      R"({"command":"trap '' TERM; echo $$; i=1; while [ $i -le 40 ]; do echo \"line-$i-partial-data\"; i=$((i+1)); done; echo DONE_EMIT; exec sleep 60"})");
+  REQUIRE(cancel_triggered);
+  REQUIRE(cancel_at.has_value());
+  CHECK(pike::EventLoop::Now() - *cancel_at < std::chrono::milliseconds{500});
+  CHECK_FALSE(outcome.success);
+  CHECK(outcome.error.code == pike::ErrorCode::kCancelled);
+  CHECK(outcome.content.find("DONE_EMIT\n") != std::string::npos);
+  CHECK(outcome.content.ends_with("Command aborted"));
+  REQUIRE(outcome.spilled_output_path.has_value());
+
+  const ToolOutcome read_back =
+      RunOne(loop, pipeline, "read_aborted_spill", "read",
+             R"({"path":")" + *outcome.spilled_output_path +
+                 R"(","offset":1,"limit":5})");
+  REQUIRE(read_back.success);
+  CHECK(read_back.content.find("line-1-partial-data") != std::string::npos);
+
+  const long child_pid = std::atol(observed.c_str());
+  REQUIRE(child_pid > 1);
+  const pike::OpId reap_marker = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{750},
+                                [&] { loop.Complete(reap_marker); });
+  REQUIRE(loop.RunUntil(reap_marker,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  CHECK(WaitBashTestProcessNotAlive(child_pid, std::chrono::seconds{2}));
 }

@@ -54,6 +54,29 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+struct BashExecutionPolicyRequest {
+  std::string raw_command{};
+  std::string display_command{};
+  std::string workspace_root{};
+  std::string shell_executable{};
+  bool background_requested{false};
+  std::optional<std::uint64_t> foreground_timeout_ms{};
+  std::optional<std::uint64_t> background_hard_timeout_ms{};
+  bool operator==(const BashExecutionPolicyRequest&) const = default;
+};
+
+struct BashExecutionPolicyDecision {
+  bool allowed{true};
+  std::string deny_reason{};
+  bool operator==(const BashExecutionPolicyDecision&) const = default;
+};
+
+// Injectable pre-execution authorization and confinement seam evaluated before
+// spawning a `bash` Command Execution. Empty defaults to unrestricted workspace
+// execution.
+using BashExecutionPolicy = std::function<BashExecutionPolicyDecision(
+    const BashExecutionPolicyRequest&)>;
+
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
@@ -73,12 +96,24 @@ struct ToolSelectionOptions {
 // built-in `ToolSpec` table (expanding modifier-only lists like `["+mcp__x"]`
 // against the default-active built-in tools).
 [[nodiscard]] std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries);
+    const std::vector<std::string>& entries,
+    bool background_tasks_enabled = false);
 
 // Returns the concise system-prompt one-line summary for a built-in tool name
 // from the canonical `ToolSpec` table, or empty `string_view` if not built-in.
 [[nodiscard]] std::string_view BuiltinToolPromptSnippet(
     std::string_view name) noexcept;
+
+// Conservatively strips provably side-effect-free leading
+// `cd <workspace_root> &&` or `cd . &&` prefixes strictly for UI/log display.
+// Never mutates the command executed by `<shell> -c`.
+[[nodiscard]] std::string StripLeadingWorkspaceCdForDisplay(
+    std::string_view command, std::string_view workspace_root);
+
+enum class ToolErrorPresentation : std::uint8_t {
+  kFrameworkPrefix = 0,  // PromptRun prepends "Error[<code>]: <msg>\n".
+  kToolRenderedBody,     // Tool already rendered natural status in `content`.
+};
 
 struct ToolCallRequest {
   std::string id{};
@@ -97,6 +132,8 @@ struct ToolOutcome {
   std::optional<std::string> spilled_output_path{};
   std::size_t raw_byte_size{0};
   pike::Error error{};  // Meaningful only when success == false.
+  ToolErrorPresentation error_presentation{
+      ToolErrorPresentation::kFrameworkPrefix};
 };
 
 struct DynamicToolResult {
@@ -128,6 +165,39 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
+// Read-only snapshot of an active or terminated session-scoped Background Job.
+struct BackgroundJobSnapshot {
+  std::string job_id{};
+  std::string tool_call_id{};
+  std::string display_command{};
+  std::uint64_t started_ms{0};
+  std::optional<std::string> spill_path{};
+  bool running{true};
+  bool auto_backgrounded{false};
+  bool operator==(const BackgroundJobSnapshot&) const = default;
+};
+
+// Terminal completion payload emitted by `BackgroundJobRegistry` to the owning
+// session observer when a detached Background Job finishes or is stopped.
+struct BackgroundJobCompleted {
+  std::string job_id{};
+  std::string tool_call_id{};
+  std::string display_command{};
+  std::string execution_stop{};
+  std::optional<int> exit_code{};
+  std::optional<int> signal{};
+  std::optional<std::string> signal_name{};
+  std::uint64_t wall_time_ms{0};
+  bool success{false};
+  bool truncated{false};
+  bool binary{false};
+  bool orphaned_processes_killed{false};
+  bool stopped_by_request{false};
+  std::string rendered_output{};
+  std::optional<std::string> spill_path{};
+  std::optional<std::string> details_json{};
+};
+
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -137,13 +207,61 @@ class ToolPipeline {
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ToolsActivatedObserver =
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
+  using BackgroundJobStartedObserver =
+      std::function<void(const BackgroundJobSnapshot&)>;
+  using BackgroundJobCompletedObserver =
+      std::function<void(const BackgroundJobCompleted&)>;
 
   struct Config {
     std::string workspace_root{};
-    // Effective timeout for bash calls that pass no explicit `timeout`.
-    // Zero (the default) means "run to completion": bash calls without an
-    // explicit `timeout` argument get no deadline.
-    std::chrono::milliseconds bash_default_timeout{0};
+    // Effective foreground timeout for bash calls that pass no explicit
+    // `timeout`. Defaults to 120s; zero explicitly disables the default.
+    std::chrono::milliseconds bash_default_timeout{std::chrono::seconds{120}};
+    // Configurable upper ceiling for foreground `bash` `timeout` values;
+    // larger requests clamp silently with a disclosure notice.
+    std::chrono::milliseconds bash_max_foreground_timeout{
+        std::chrono::seconds{1800}};
+    // Uniform process-group SIGTERM -> SIGKILL grace window for `bash`
+    // timeouts and operator interrupts.
+    std::chrono::milliseconds bash_termination_grace{
+        std::chrono::milliseconds{2000}};
+    // Maximum time an operator-interrupted foreground `bash` call waits for
+    // graceful exit output before settling as `Aborted` with partial output
+    // while `ProcDriver` finishes reaping asynchronously.
+    std::chrono::milliseconds bash_interrupt_settle_wait{
+        std::chrono::milliseconds{500}};
+    // Post-`pidfd`-exit pipe drain window before killing surviving
+    // pipe-holding descendants and classifying the run as `OrphanedPipe`.
+    std::chrono::milliseconds bash_orphan_pipe_drain{
+        std::chrono::milliseconds{200}};
+    // Gates advertisement and acceptance of `bash`'s `background` parameter
+    // and the companion `bash_stop` tool.
+    bool background_tasks_enabled{false};
+    // Initial observation window for explicit `background: true` commands;
+    // processes finishing within this window return synchronously with no job.
+    std::chrono::milliseconds bash_background_launch_window{
+        std::chrono::milliseconds{2000}};
+    // Optional hard-kill deadline ceiling for detached background jobs (0 =
+    // unlimited, letting long builds run to completion).
+    std::chrono::milliseconds bash_background_max_timeout{0};
+    // Maximum concurrent running background jobs per session.
+    std::size_t max_background_jobs{32U};
+    // Optional shell executable override for `bash` (empty = auto-resolve
+    // `/bin/bash` -> `PATH` `bash` -> `/bin/sh`).
+    std::string bash_shell{};
+    // Injectable pre-execution authorization policy evaluated before spawning
+    // a `bash` subprocess. Empty defaults to unrestricted workspace execution.
+    BashExecutionPolicy bash_execution_policy{};
+    // Bash inline output budget (`Read Budget`-aligned defaults).
+    std::uint64_t bash_max_output_lines{2000U};
+    std::uint64_t bash_max_output_chars{50'000U};
+    std::uint64_t bash_max_output_est_tokens{12'500U};
+    std::uint64_t bash_per_line_cap{2000U};
+    // Disk-driven rolling spill compaction thresholds (never kills child).
+    std::uint64_t bash_spill_compact_watermark_bytes{std::uint64_t{32} * 1024U *
+                                                     1024U};
+    std::uint64_t bash_spill_head_bytes{std::uint64_t{3} * 1024U * 1024U};
+    std::uint64_t bash_spill_tail_bytes{std::uint64_t{13} * 1024U * 1024U};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};
@@ -154,6 +272,8 @@ class ToolPipeline {
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ToolsActivatedObserver tools_activated_observer{};
+    BackgroundJobStartedObserver background_job_started_observer{};
+    BackgroundJobCompletedObserver background_job_completed_observer{};
     pike::OffloadPool* offload_pool{nullptr};
   };
 
@@ -199,6 +319,21 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
+  void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
+  void SetBackgroundJobCompletedObserver(
+      BackgroundJobCompletedObserver observer);
+
+  [[nodiscard]] bool HasActiveBackgroundJobs() const;
+  [[nodiscard]] std::vector<BackgroundJobSnapshot> ActiveBackgroundJobs() const;
+  [[nodiscard]] pike::Task<pike::Result<BackgroundJobCompleted>>
+  StopBackgroundJob(std::string job_id);
+  [[nodiscard]] pike::Task<std::vector<BackgroundJobCompleted>>
+  StopAllBackgroundJobs();
+  // Immediately terminates all remaining session background jobs, suppresses
+  // late completion observers, optionally resets monotonic job IDs (`bg_1`),
+  // and returns snapshots of the jobs that were running when terminated.
+  [[nodiscard]] std::vector<BackgroundJobSnapshot>
+  TerminateAllBackgroundJobsForTeardown(bool reset_ids = true);
 
   // Re-roots the pipeline when the session's workspace changes (settings
   // reload, project trust, cross-cwd resume): re-canonicalizes

@@ -432,6 +432,7 @@ struct ProcDriver::Child {
   OpId exec_confirm_timer_op{0};
   OpId timer_op{0};
   OpId grace_timer_op{0};
+  OpId orphan_drain_timer_op{0};
   OpId deferred_finish_timer_op{0};
   SpawnConfig config{};
   OutputCallback on_output{};
@@ -448,6 +449,7 @@ struct ProcDriver::Child {
   bool err_registered{false};
   bool termination_started{false};
   bool sigkill_sent{false};
+  bool orphaned_pipe{false};
   bool stdin_write_registered{false};
   bool spawn_failed{false};
   int exec_errno{0};
@@ -475,6 +477,10 @@ ProcDriver::~ProcDriver() {
     if (child->grace_timer_op != 0) {
       (void)loop_.CancelTimer(child->grace_timer_op);
       child->grace_timer_op = 0;
+    }
+    if (child->orphan_drain_timer_op != 0) {
+      (void)loop_.CancelTimer(child->orphan_drain_timer_op);
+      child->orphan_drain_timer_op = 0;
     }
     if (child->deferred_finish_timer_op != 0) {
       (void)loop_.CancelTimer(child->deferred_finish_timer_op);
@@ -680,7 +686,9 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   OwnedPipe err_pipe;
   OwnedPipe in_pipe;
   PIKE_ASSIGN_OR_RETURN(out_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
-  PIKE_ASSIGN_OR_RETURN(err_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  if (!config.merge_stderr) {
+    PIKE_ASSIGN_OR_RETURN(err_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  }
   if (config.stdin_pipe) {
     PIKE_ASSIGN_OR_RETURN(in_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
   }
@@ -715,7 +723,9 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
 
   const pid_t pid = fork();
   if (pid == 0) {
-    ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
+    const int err_write_fd =
+        config.merge_stderr ? out_pipe.write_fd : err_pipe.write_fd;
+    ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_write_fd,
                 exec_pipe.write_fd, parent_pid, caught_signals,
                 sigmask_saved ? &saved_signals : nullptr,
                 config.working_directory, argv_ptrs.data(),
@@ -760,7 +770,12 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   child->state = ChildState::kConfirmingExec;
   child->exec_read = exec_pipe.Release().read_fd;
   child->out_read = out_pipe.Release().read_fd;
-  child->err_read = err_pipe.Release().read_fd;
+  if (config.merge_stderr) {
+    child->err_read = -1;
+    child->err_eof = true;
+  } else {
+    child->err_read = err_pipe.Release().read_fd;
+  }
   if (config.stdin_pipe) {
     child->in_write = in_pipe.Release().write_fd;
   }
@@ -1015,6 +1030,10 @@ void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
     (void)loop_.CancelTimer(child.timer_op);
     child.timer_op = 0;
   }
+  if (child.orphan_drain_timer_op != 0) {
+    (void)loop_.CancelTimer(child.orphan_drain_timer_op);
+    child.orphan_drain_timer_op = 0;
+  }
   if (child.state == ChildState::kConfirmingExec) {
     AbortConfirmingPipesAndTimers(op, child);
     if (child.reaper && child.reaper->Reaped()) {
@@ -1048,6 +1067,68 @@ void ProcDriver::OnGraceExpired(OpId op) {
     child.sigkill_sent = true;
     KillProcessGroup(child.pid);
   }
+  TryFinish(op);
+}
+
+void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
+  auto it = children_.find(op);
+  if (it == children_.end()) {
+    return;
+  }
+  it->second->orphan_drain_timer_op = 0;
+  if (it->second->termination_started || it->second->spawn_failed ||
+      (it->second->out_eof && it->second->err_eof)) {
+    TryFinish(op);
+    return;
+  }
+
+  // Perform one final non-blocking drain pass before closing the pipe(s) so
+  // any bytes buffered by the exiting shell or descendant before expiry are
+  // captured. Re-validate through `children_` after each drain because output
+  // callbacks may cancel or finalize the operation.
+  if (!it->second->out_eof && it->second->out_read >= 0) {
+    DrainStream(op, Stream::kStdout);
+    it = children_.find(op);
+    if (it == children_.end()) {
+      return;
+    }
+  }
+  if (!it->second->err_eof && it->second->err_read >= 0) {
+    DrainStream(op, Stream::kStderr);
+    it = children_.find(op);
+    if (it == children_.end()) {
+      return;
+    }
+  }
+
+  Child& child = *it->second;
+  if (child.termination_started || child.spawn_failed ||
+      (child.out_eof && child.err_eof)) {
+    TryFinish(op);
+    return;
+  }
+
+  if (!child.sigkill_sent) {
+    child.sigkill_sent = true;
+    KillProcessGroup(child.pid);
+  }
+  child.orphaned_pipe = true;
+  if (child.out_read >= 0) {
+    if (child.out_registered) {
+      (void)loop_.RemoveFd(child.out_read);
+      child.out_registered = false;
+    }
+    CloseFd(child.out_read);
+  }
+  if (child.err_read >= 0) {
+    if (child.err_registered) {
+      (void)loop_.RemoveFd(child.err_read);
+      child.err_registered = false;
+    }
+    CloseFd(child.err_read);
+  }
+  child.out_eof = true;
+  child.err_eof = true;
   TryFinish(op);
 }
 
@@ -1132,6 +1213,10 @@ void ProcDriver::AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept {
   if (child.grace_timer_op != 0) {
     (void)loop_.CancelTimer(child.grace_timer_op);
     child.grace_timer_op = 0;
+  }
+  if (child.orphan_drain_timer_op != 0) {
+    (void)loop_.CancelTimer(child.orphan_drain_timer_op);
+    child.orphan_drain_timer_op = 0;
   }
   if (child.out_read >= 0) {
     if (child.out_registered) {
@@ -1291,9 +1376,22 @@ void ProcDriver::TryFinish(OpId op) {
     return;
   }
   Child& child = *it->second;
-  if (child.state == ChildState::kRunning && child.reaper &&
-      child.reaper->Reaped() && child.out_eof && child.err_eof) {
+  if (child.state != ChildState::kRunning || !child.reaper ||
+      !child.reaper->Reaped()) {
+    return;
+  }
+  if (child.out_eof && child.err_eof) {
     Finalize(op);
+    return;
+  }
+  if (!child.termination_started && !child.spawn_failed &&
+      !child.orphaned_pipe &&
+      child.config.orphan_pipe_drain_window.has_value() &&
+      child.orphan_drain_timer_op == 0) {
+    const EventLoop::Milliseconds delay = std::max(
+        EventLoop::Milliseconds{0}, *child.config.orphan_pipe_drain_window);
+    child.orphan_drain_timer_op = loop_.ScheduleTimerAfter(
+        delay, [this, op] { OnOrphanPipeDrainExpired(op); });
   }
 }
 
@@ -1325,6 +1423,10 @@ void ProcDriver::Finalize(OpId op) {
     (void)loop.CancelTimer(child->grace_timer_op);
     child->grace_timer_op = 0;
   }
+  if (child->orphan_drain_timer_op != 0) {
+    (void)loop.CancelTimer(child->orphan_drain_timer_op);
+    child->orphan_drain_timer_op = 0;
+  }
   if (child->deferred_finish_timer_op != 0) {
     (void)loop.CancelTimer(child->deferred_finish_timer_op);
     child->deferred_finish_timer_op = 0;
@@ -1342,6 +1444,7 @@ void ProcDriver::Finalize(OpId op) {
   outcome.stderr_data = std::move(child->err_data);
   outcome.stdout_truncated = child->out_truncated;
   outcome.stderr_truncated = child->err_truncated;
+  outcome.orphaned_pipe = child->orphaned_pipe;
   // The reaper already released the pidfd when it stored the status.
   const int wait_status = child->reaper ? child->reaper->WaitStatus() : -1;
   if (child->spawn_failed) {
