@@ -295,8 +295,17 @@ class SessionCoordinator {
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 
   // True while a Prompt Run, UserBash subprocess, or manual compaction is in
-  // flight on the reactor.
+  // flight on the reactor. Detached Background Jobs do NOT make HasActiveWork()
+  // true so interactive TUI input and session commands stay unlocked.
   [[nodiscard]] bool HasActiveWork() const noexcept;
+
+  // Split session quiescence predicates (ADR-0002):
+  //  - turn_settled(): no active Prompt Run and no queued prompts.
+  //  - has_active_background_jobs(): at least one detached Background Job runs.
+  //  - quiescent(): turn_settled() && !has_active_background_jobs().
+  [[nodiscard]] bool turn_settled() const noexcept;
+  [[nodiscard]] bool has_active_background_jobs() const noexcept;
+  [[nodiscard]] bool quiescent() const noexcept;
 
   // Structured error from the most recently finished Prompt Run, if it ended
   // with an error or aborted with a preserved in-flight error. Cleared when a

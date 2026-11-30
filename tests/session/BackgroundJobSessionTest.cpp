@@ -1,0 +1,1047 @@
+#include <doctest/doctest.h>
+
+#include <glaze/glaze.hpp>
+
+#include "ConversationHistory.hpp"
+#include "JsonlSessionStore.hpp"
+#include "SessionTestHelpers.hpp"
+#include <pike/ai/MockAdapter.hpp>
+#include <pike/session/ReadModel.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
+#include <pike/support/EventLoop.hpp>
+#include <pike/support/UniqueFd.hpp>
+#include <pike/tools/ToolPipeline.hpp>
+
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+
+using pike::ai::FinishReason;
+using pike::ai::MockAdapter;
+using pike::ai::MockScript;
+using pike::ai::MockTurn;
+using pike::ai::StreamFinished;
+using pike::ai::TextDelta;
+using pike::ai::ToolCall;
+using pike::session::ActiveBackgroundJob;
+using pike::session::BackgroundJobFinished;
+using pike::session::BackgroundJobStarted;
+using pike::session::ConversationHistory;
+using pike::session::ReadModelBase;
+using pike::session::ReadModelEvent;
+using pike::session::ReadModelPatch;
+using pike::session::RunFinished;
+using pike::session::SessionCommand;
+using pike::session::SessionCoordinator;
+using pike::session::SessionStatus;
+using pike::session::SubmitPrompt;
+
+class TempWorkspace {
+ public:
+  TempWorkspace() {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    const std::string suffix =
+        std::to_string(::getpid()) + "-" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    path_ = (base / ("pike-bg-session-test-" + suffix)).string();
+    std::filesystem::create_directories(path_, ec);
+  }
+
+  ~TempWorkspace() {
+    if (!path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
+    }
+  }
+
+  TempWorkspace(const TempWorkspace&) = delete;
+  TempWorkspace& operator=(const TempWorkspace&) = delete;
+
+  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+ToolCall MakeToolCall(std::string id, std::string name, std::string args) {
+  return ToolCall{
+      .index = 0,
+      .id = std::move(id),
+      .name = std::move(name),
+      .arguments = std::move(args),
+  };
+}
+
+pike::tools::ToolPipeline::Config MakeBgPipelineConfig(
+    const std::string& workspace_root, const std::string& artifacts_dir) {
+  pike::tools::ToolPipeline::Config cfg{};
+  cfg.workspace_root = workspace_root;
+  cfg.artifacts_dir = artifacts_dir;
+  cfg.background_tasks_enabled = true;
+  cfg.bash_default_timeout = std::chrono::milliseconds{150};
+  cfg.bash_background_launch_window = std::chrono::milliseconds{60};
+  cfg.bash_termination_grace = std::chrono::milliseconds{150};
+  cfg.bash_interrupt_settle_wait = std::chrono::milliseconds{100};
+  return cfg;
+}
+
+template <typename Pred>
+bool PumpUntil(pike::EventLoop& loop, Pred pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+  const auto deadline = pike::EventLoop::Now() + timeout;
+  while (!pred() && pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{15},
+                                  [&loop, tick]() { loop.Complete(tick); });
+    (void)loop.RunUntil(tick, deadline);
+  }
+  return pred();
+}
+
+}  // namespace
+
+TEST_CASE(
+    "SessionCoordinator: split quiescence and ReadModel active_background_jobs "
+    "projection") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_bg_1", "bash",
+                              R"({"command":"echo started; sleep 1.5; echo done","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Started background build."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-quiescence"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  CHECK(coordinator.turn_settled());
+  CHECK_FALSE(coordinator.has_active_background_jobs());
+  CHECK(coordinator.quiescent());
+  CHECK(coordinator.Snapshot().turn_settled());
+  CHECK_FALSE(coordinator.Snapshot().has_active_background_jobs());
+  CHECK(coordinator.Snapshot().quiescent());
+
+  std::vector<ReadModelPatch> patches;
+  ReadModelBase initial = coordinator.Snapshot();
+  auto sub = coordinator.Subscribe(128, [&patches](const ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      patches.push_back(*p);
+    }
+  });
+
+  auto run_res = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{.prompt = "start background task"});
+  REQUIRE(run_res.has_value());
+
+  // Turn has settled, but the detached background job is still running.
+  CHECK(coordinator.Snapshot().status == SessionStatus::kIdle);
+  CHECK(coordinator.turn_settled());
+  CHECK(coordinator.has_active_background_jobs());
+  CHECK_FALSE(coordinator.quiescent());
+  CHECK_FALSE(coordinator.HasActiveWork());
+
+  CHECK(coordinator.Snapshot().turn_settled());
+  CHECK(coordinator.Snapshot().has_active_background_jobs());
+  CHECK_FALSE(coordinator.Snapshot().quiescent());
+  REQUIRE(coordinator.Snapshot().active_background_jobs.size() == 1U);
+  const ActiveBackgroundJob& active =
+      coordinator.Snapshot().active_background_jobs.front();
+  CHECK(active.job_id == "bg_1");
+  CHECK(active.running);
+  CHECK(active.started_ms > 0U);
+  CHECK(active.display_command.find("sleep 1.5") != std::string::npos);
+  REQUIRE(active.spill_path.has_value());
+  CHECK(!active.spill_path->empty());
+
+  // Idle-only commands (such as SetSessionName / SwitchModel) are still
+  // admitted because background jobs do NOT lock interactive session work.
+  auto named = coordinator.Submit(SessionCommand{
+      pike::session::SetSessionName{.name = "responsive-while-bg"}});
+  CHECK(named.has_value());
+  CHECK(coordinator.Snapshot().session_name == "responsive-while-bg");
+
+  // Patch replay matches live snapshot exactly.
+  auto replayed = pike::session::ApplyReadModelPatches(initial, patches);
+  REQUIRE(replayed.has_value());
+  CHECK(*replayed == coordinator.Snapshot());
+
+  // Verify a BackgroundJobStarted patch was emitted.
+  bool saw_started = false;
+  for (const ReadModelPatch& p : patches) {
+    if (const auto* st = std::get_if<BackgroundJobStarted>(&p.payload)) {
+      saw_started = true;
+      CHECK(st->job.job_id == "bg_1");
+      CHECK(st->job.running);
+    }
+  }
+  CHECK(saw_started);
+
+  // Stop the job cleanly so the test finishes quickly without waiting 1.5s.
+  (void)pipeline.TerminateAllBackgroundJobsForTeardown();
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: synthetic BackgroundJobCompleted wakes turn_settled "
+    "session without ExpandUserPrompt and persists body-free details") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  const std::string session_dir = ws.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+  std::filesystem::create_directories(session_dir, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_bg_wake", "bash",
+                              R"({"command":"sleep 0.15; printf '/expandme hello-bg-output\\n'","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Waiting for background job."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              // Turn 3: triggered automatically by synthetic wakeup!
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Observed bg_1 completion."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+
+  // Register a prompt template `/expandme` so any accidental ExpandUserPrompt
+  // call would rewrite `/expandme` into `SHOULD_NOT_EXPAND`.
+  pike::config::ResourceSnapshot resources{};
+  resources.prompt_templates.push_back(pike::config::PromptTemplate{
+      .name = "expandme",
+      .description = "template that must never expand synthetic wakeups",
+      .content = "SHOULD_NOT_EXPAND",
+      .file_path = ws.Path() + "/expandme.md",
+  });
+
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  cfg.initial_resources = resources;
+
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(cfg),
+      pike::session::SessionOpenSpec::New("bg-wakeup", session_dir));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+
+  std::vector<BackgroundJobFinished> finished_patches;
+  bool saw_synthetic_admitted = false;
+  int run_finished_count = 0;
+  auto sub = coordinator.Subscribe(128, [&](const ReadModelEvent& ev) {
+    const auto* p = std::get_if<ReadModelPatch>(&ev);
+    if (p == nullptr) {
+      return;
+    }
+    if (const auto* fin = std::get_if<BackgroundJobFinished>(&p->payload)) {
+      finished_patches.push_back(*fin);
+    } else if (const auto* adm =
+                   std::get_if<pike::session::PromptAdmitted>(&p->payload)) {
+      if (adm->synthetic) {
+        saw_synthetic_admitted = true;
+      }
+    } else if (std::holds_alternative<RunFinished>(p->payload)) {
+      ++run_finished_count;
+    }
+  });
+
+  auto run1 = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{.prompt = "run async job"});
+  REQUIRE(run1.has_value());
+  CHECK(run_finished_count == 1);
+  CHECK(coordinator.turn_settled());
+  CHECK(coordinator.has_active_background_jobs());
+  CHECK_FALSE(coordinator.quiescent());
+
+  // Pump reactor until the background job finishes and the wakeup Prompt Run
+  // settles.
+  REQUIRE(PumpUntil(
+      loop,
+      [&]() { return run_finished_count >= 2 && coordinator.quiescent(); },
+      std::chrono::seconds{5}));
+
+  CHECK(saw_synthetic_admitted);
+  CHECK(coordinator.turn_settled());
+  CHECK_FALSE(coordinator.has_active_background_jobs());
+  CHECK(coordinator.quiescent());
+  REQUIRE(finished_patches.size() == 1U);
+  CHECK(finished_patches[0].job_id == "bg_1");
+  CHECK(finished_patches[0].execution_stop == "exited");
+  REQUIRE(finished_patches[0].exit_code.has_value());
+  CHECK(*finished_patches[0].exit_code == 0);
+  CHECK(finished_patches[0].success);
+
+  // Verify the wakeup turn reached the model with summary, output preview,
+  // spill_path, and NO template expansion.
+  REQUIRE(adapter.Requests().size() == 3U);
+  const auto& wakeup_msgs = adapter.Requests()[2].messages;
+  REQUIRE(!wakeup_msgs.empty());
+  const std::string& last_user_text = wakeup_msgs.back().content;
+  CHECK(last_user_text.find("bg_1") != std::string::npos);
+  CHECK(last_user_text.find("hello-bg-output") != std::string::npos);
+  CHECK(last_user_text.find("/expandme") != std::string::npos);
+  CHECK(last_user_text.find("SHOULD_NOT_EXPAND") == std::string::npos);
+  REQUIRE(finished_patches[0].spill_path.has_value());
+  CHECK(last_user_text.find(*finished_patches[0].spill_path) !=
+        std::string::npos);
+
+  // Synthetic completion must be a RuntimeContextDeltaRecord, NOT a
+  // UserPromptRecord, and must stay excluded from /fork user messages.
+  const auto forkable =
+      pike::session::ListForkableUserMessages(coordinator.Snapshot());
+  REQUIRE(forkable.size() == 1U);
+  CHECK(forkable[0].text == "run async job");
+
+  const pike::session::RuntimeContextDeltaRecord* completion_delta = nullptr;
+  for (const pike::session::ReadRecord& rec : coordinator.Snapshot().records) {
+    if (const auto* d =
+            std::get_if<pike::session::RuntimeContextDeltaRecord>(&rec.record);
+        d != nullptr && d->kind == "background_job_completed") {
+      completion_delta = d;
+    }
+  }
+  REQUIRE(completion_delta != nullptr);
+  CHECK(!completion_delta->details_json.empty());
+
+  // Verify details_json is strictly body-free and round-trips through JSONL.
+  glz::generic details_doc{};
+  REQUIRE(!glz::read_json(details_doc, completion_delta->details_json));
+  REQUIRE(details_doc.is_object());
+  CHECK(details_doc.get_object().contains("execution_stop"));
+  CHECK(details_doc.get_object().contains("job_id"));
+  CHECK_FALSE(details_doc.get_object().contains("output"));
+
+  const std::string locator = coordinator.Snapshot().session_locator;
+  REQUIRE(!locator.empty());
+  auto jsonl_text = pike::ReadFileToString(locator);
+  REQUIRE(jsonl_text.has_value());
+  CHECK(jsonl_text->find("background_job_completed") != std::string::npos);
+
+  // Reload persisted JSONL and verify RuntimeContextDeltaRecord::details_json
+  // round-trips intact and body-free.
+  auto parsed =
+      pike::session::JsonlSessionStore::ParseJsonlFile(locator, ws.Path());
+  REQUIRE(parsed.has_value());
+  bool found_reloaded_delta = false;
+  for (const auto& stored : parsed->records) {
+    if (const auto* d = std::get_if<pike::session::RuntimeContextDeltaRecord>(
+            &stored.record);
+        d != nullptr && d->kind == "background_job_completed") {
+      found_reloaded_delta = true;
+      glz::generic reloaded_details{};
+      REQUIRE(!glz::read_json(reloaded_details, d->details_json));
+      REQUIRE(reloaded_details.is_object());
+      CHECK(reloaded_details.get_object().contains("job_id"));
+      CHECK_FALSE(reloaded_details.get_object().contains("output"));
+    }
+  }
+  CHECK(found_reloaded_delta);
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: BackgroundJobCompleted queues as Follow-Up during "
+    "active PromptRun without interrupting tool batches") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              // Run 1: launch bg_1 that finishes in ~180ms.
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_bg_start", "bash",
+                              R"({"command":"sleep 0.18; echo bg-finished-mid-run","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Background job started."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              // Run 2: foreground bash runs for 350ms so bg_1 finishes
+              // mid-batch!
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_fg_slow", "bash",
+                              R"({"command":"sleep 0.35; echo fg-completed-intact","timeout":5})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              // Assistant responds to foreground tool result; Run 2 then drains
+              // queued Follow-Up from bg_1 before settling.
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Foreground tool finished cleanly."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              // Follow-Up turn inside Run 2 receiving bg_1 completion.
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Acknowledged queued bg_1 follow-up."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-followup"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  auto run1 = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{.prompt = "start bg_1"});
+  REQUIRE(run1.has_value());
+  REQUIRE(coordinator.has_active_background_jobs());
+
+  bool saw_synthetic_follow_up_queued = false;
+  auto sub = coordinator.Subscribe(128, [&](const ReadModelEvent& ev) {
+    const auto* p = std::get_if<ReadModelPatch>(&ev);
+    if (p == nullptr) {
+      return;
+    }
+    if (const auto* q =
+            std::get_if<pike::session::QueuedPromptsChanged>(&p->payload)) {
+      for (const pike::session::QueuedPrompt& item : q->prompts) {
+        if (item.synthetic &&
+            item.delivery == pike::session::PromptDelivery::kFollowUp) {
+          saw_synthetic_follow_up_queued = true;
+        }
+      }
+    }
+  });
+
+  auto run2 = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{.prompt = "run foreground work"});
+  REQUIRE(run2.has_value());
+
+  CHECK(saw_synthetic_follow_up_queued);
+  CHECK(coordinator.quiescent());
+  // Foreground tool batch was NOT interrupted: its result contains
+  // "fg-completed-intact".
+  bool fg_tool_intact = false;
+  for (const pike::session::ReadRecord& rec : coordinator.Snapshot().records) {
+    if (const auto* tool =
+            std::get_if<pike::session::ToolExecutionRecord>(&rec.record);
+        tool != nullptr && tool->tool_call_id == "tc_fg_slow") {
+      CHECK(tool->success);
+      fg_tool_intact =
+          tool->content.find("fg-completed-intact") != std::string::npos;
+    }
+  }
+  CHECK(fg_tool_intact);
+
+  // All 5 turns ran in order (2 runs total: run 2 handled the follow-up before
+  // settling).
+  REQUIRE(adapter.Requests().size() == 5U);
+  CHECK(coordinator.Snapshot().prompt_runs == 2U);
+  const auto& followup_msgs = adapter.Requests()[4].messages;
+  REQUIRE(!followup_msgs.empty());
+  CHECK(followup_msgs.back().content.find("bg-finished-mid-run") !=
+        std::string::npos);
+
+  // Still only 2 user-authored forkable prompts.
+  const auto forkable =
+      pike::session::ListForkableUserMessages(coordinator.Snapshot());
+  CHECK(forkable.size() == 2U);
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: bash_stop updates ReadModel without duplicate "
+    "synthetic wakeup") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall(
+                              "tc_bg_1", "bash",
+                              R"({"command":"sleep 5","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Started bg_1."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall("tc_stop_1", "bash_stop",
+                                       R"({"id":"bg_1"})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Stopped bg_1."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-bash-stop"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{.prompt = "start bg_1"})
+              .has_value());
+  REQUIRE(coordinator.has_active_background_jobs());
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{.prompt = "stop bg_1"})
+              .has_value());
+  CHECK(coordinator.quiescent());
+  CHECK_FALSE(coordinator.has_active_background_jobs());
+  // Only 4 turns total — no redundant synthetic follow-up turn.
+  CHECK(adapter.Requests().size() == 4U);
+  CHECK(coordinator.Snapshot().prompt_runs == 2U);
+}
+
+namespace {
+
+std::optional<pid_t> ReadPidFromFile(const std::string& path) {
+  auto content = pike::ReadFileToString(path);
+  if (!content.has_value()) {
+    return std::nullopt;
+  }
+  std::string_view sv{*content};
+  while (!sv.empty() &&
+         (sv.back() == '\n' || sv.back() == '\r' || sv.back() == ' ')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  pid_t pid = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), pid);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || pid <= 1) {
+    return std::nullopt;
+  }
+  return pid;
+}
+
+bool IsProcessAlive(pid_t pid) noexcept {
+  if (pid <= 1) {
+    return false;
+  }
+  return ::kill(pid, 0) == 0 || errno == EPERM;
+}
+
+bool WaitForPidDead(pike::EventLoop& loop, pid_t pid,
+                    std::chrono::milliseconds timeout = std::chrono::seconds{
+                        4}) {
+  return PumpUntil(loop, [pid]() { return !IsProcessAlive(pid); }, timeout);
+}
+
+bool HasPersistedCleanupNote(const std::string& jsonl_path,
+                             const std::string& cwd,
+                             std::string_view expected_job_id) {
+  auto parsed =
+      pike::session::JsonlSessionStore::ParseJsonlFile(jsonl_path, cwd);
+  if (!parsed.has_value()) {
+    return false;
+  }
+  for (const auto& stored : parsed->records) {
+    if (const auto* d = std::get_if<pike::session::RuntimeContextDeltaRecord>(
+            &stored.record);
+        d != nullptr && d->kind == "background_job_cleanup") {
+      if (d->content.find(expected_job_id) != std::string::npos) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "SessionCoordinator: InterruptRun aborts foreground bash while sparing "
+    "detached Background Jobs, and StopBackgroundJob stops targeted or all "
+    "jobs") {
+  TempWorkspace ws;
+  const std::string artifacts = ws.Path() + "/artifacts";
+  std::error_code ec;
+  std::filesystem::create_directories(artifacts, ec);
+  const std::string bg1_pid_file = ws.Path() + "/bg1.pid";
+  const std::string bg2_pid_file = ws.Path() + "/bg2.pid";
+  const std::string fg_pid_file = ws.Path() + "/fg.pid";
+
+  pike::EventLoop loop;
+  MockAdapter adapter(MockScript{
+      .turns =
+          {
+              // Run 1: launch bg_1 and bg_2.
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall("tc_bg_1", "bash",
+                                       R"({"command":"echo $$ > )" +
+                                           bg1_pid_file +
+                                           R"(; sleep 10","background":true})"),
+                          MakeToolCall("tc_bg_2", "bash",
+                                       R"({"command":"echo $$ > )" +
+                                           bg2_pid_file +
+                                           R"(; sleep 10","background":true})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+              MockTurn{
+                  .events =
+                      {
+                          TextDelta{"Two background jobs running."},
+                          StreamFinished{FinishReason::kStop},
+                      },
+              },
+              // Run 2: long foreground bash to be interrupted by Ctrl-C.
+              MockTurn{
+                  .events =
+                      {
+                          MakeToolCall("tc_fg_1", "bash",
+                                       R"({"command":"echo $$ > )" +
+                                           fg_pid_file +
+                                           R"(; sleep 10","timeout":30})"),
+                          StreamFinished{FinishReason::kToolCalls},
+                      },
+              },
+          },
+  });
+
+  pike::tools::ToolPipeline pipeline(
+      loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+  ConversationHistory history{"sess-bg-operator-control"};
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  SessionCoordinator coordinator(loop, adapter, pipeline, history, cfg);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, coordinator, SubmitPrompt{.prompt = "start two bg jobs"})
+              .has_value());
+  REQUIRE(coordinator.Snapshot().active_background_jobs.size() == 2U);
+
+  std::optional<pid_t> bg1_pid;
+  std::optional<pid_t> bg2_pid;
+  REQUIRE(PumpUntil(loop, [&]() {
+    bg1_pid = ReadPidFromFile(bg1_pid_file);
+    bg2_pid = ReadPidFromFile(bg2_pid_file);
+    return bg1_pid.has_value() && bg2_pid.has_value();
+  }));
+  CHECK(IsProcessAlive(*bg1_pid));
+  CHECK(IsProcessAlive(*bg2_pid));
+
+  // Start Run 2 (foreground bash) and wait until its PID file appears.
+  std::optional<RunFinished> run2_finished;
+  auto sub = coordinator.Subscribe(64, [&](const ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      if (const auto* rf = std::get_if<RunFinished>(&p->payload)) {
+        run2_finished = *rf;
+      }
+    }
+  });
+  REQUIRE(
+      coordinator.Submit(SessionCommand{SubmitPrompt{.prompt = "run slow fg"}})
+          .has_value());
+
+  std::optional<pid_t> fg_pid;
+  REQUIRE(PumpUntil(loop, [&]() {
+    fg_pid = ReadPidFromFile(fg_pid_file);
+    return fg_pid.has_value();
+  }));
+  CHECK(IsProcessAlive(*fg_pid));
+
+  // InterruptRun (Ctrl-C) aborts foreground bash and active run, but spares
+  // detached bg_1 and bg_2.
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::InterruptRun{}})
+              .has_value());
+  REQUIRE(PumpUntil(loop, [&]() { return run2_finished.has_value(); }));
+  CHECK(run2_finished->outcome == pike::session::RunOutcome::kAborted);
+  CHECK(WaitForPidDead(loop, *fg_pid));
+  CHECK(IsProcessAlive(*bg1_pid));
+  CHECK(IsProcessAlive(*bg2_pid));
+  CHECK(coordinator.has_active_background_jobs());
+  CHECK(coordinator.Snapshot().active_background_jobs.size() == 2U);
+
+  // StopBackgroundJob rejects unknown job_id with kNotFound.
+  auto missing = coordinator.Submit(
+      SessionCommand{pike::session::StopBackgroundJob{.job_id = "bg_999"}});
+  REQUIRE_FALSE(missing.has_value());
+  CHECK(missing.error().code == pike::ErrorCode::kNotFound);
+
+  // Targeted StopBackgroundJob stops only bg_1, leaving bg_2 alive.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::StopBackgroundJob{.job_id = "bg_1"}})
+              .has_value());
+  REQUIRE(PumpUntil(loop, [&]() {
+    return coordinator.Snapshot().active_background_jobs.size() == 1U;
+  }));
+  CHECK(WaitForPidDead(loop, *bg1_pid));
+  CHECK(IsProcessAlive(*bg2_pid));
+  CHECK(coordinator.Snapshot().active_background_jobs[0].job_id == "bg_2");
+
+  // Empty job_id stops all remaining active background jobs.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::StopBackgroundJob{.job_id = ""}})
+              .has_value());
+  REQUIRE(PumpUntil(loop, [&]() { return coordinator.quiescent(); }));
+  CHECK(WaitForPidDead(loop, *bg2_pid));
+  CHECK_FALSE(coordinator.has_active_background_jobs());
+  sub.Reset();
+}
+
+TEST_CASE(
+    "SessionCoordinator: teardown across all 7 session lifecycle paths kills "
+    "background jobs and persists cleanup note") {
+  auto launch_session_with_bg =
+      [](pike::EventLoop& loop, MockAdapter& adapter,
+         pike::tools::ToolPipeline& pipeline, const std::string& session_dir,
+         const std::string& pid_file,
+         std::string name) -> std::unique_ptr<SessionCoordinator> {
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    auto opened = SessionCoordinator::Open(
+        loop, adapter, pipeline, std::move(cfg),
+        pike::session::SessionOpenSpec::New(std::move(name), session_dir));
+    REQUIRE(opened.has_value());
+    auto run_res = pike::test::SubmitPromptAndWait(
+        loop, **opened, SubmitPrompt{.prompt = "launch daemon"});
+    REQUIRE(run_res.has_value());
+    REQUIRE((*opened)->has_active_background_jobs());
+    std::optional<pid_t> pid;
+    REQUIRE(PumpUntil(loop, [&]() {
+      pid = ReadPidFromFile(pid_file);
+      return pid.has_value();
+    }));
+    REQUIRE(IsProcessAlive(*pid));
+    return std::move(*opened);
+  };
+
+  auto make_launch_script = [](const std::string& pid_file) {
+    return MockScript{
+        .turns =
+            {
+                MockTurn{
+                    .events =
+                        {
+                            MakeToolCall(
+                                "tc_bg_teardown", "bash",
+                                R"({"command":"echo $$ > )" + pid_file +
+                                    R"(; sleep 15","background":true})"),
+                            StreamFinished{FinishReason::kToolCalls},
+                        },
+                },
+                MockTurn{
+                    .events =
+                        {
+                            TextDelta{"Launched."},
+                            StreamFinished{FinishReason::kStop},
+                        },
+                },
+            },
+    };
+  };
+
+  SUBCASE("NewSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/new.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-new");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(
+        coord->Submit(SessionCommand{pike::session::NewSession{}}).has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK(coord->quiescent());
+    CHECK_FALSE(coord->has_active_background_jobs());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+  }
+
+  SUBCASE("ResumeSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/resume.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    // Create a target session B on disk first.
+    auto store = pike::session::JsonlSessionStore::Open(session_dir, ws.Path());
+    REQUIRE(store.has_value());
+    auto target_hist =
+        ConversationHistory::Create(*store, "target-b", "", "", ws.Path());
+    REQUIRE(target_hist.has_value());
+    REQUIRE(target_hist
+                ->Append(pike::session::UserPromptRecord{.text = "existing b"})
+                .has_value());
+    const std::string target_locator{target_hist->session_locator()};
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-resume");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(coord
+                ->Submit(SessionCommand{pike::session::ResumeSession{
+                    .session_path_or_id = target_locator}})
+                .has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK(coord->quiescent());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+  }
+
+  SUBCASE("ForkSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/fork.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-fork");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(coord->Submit(SessionCommand{pike::session::ForkSession{}})
+                .has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK(coord->quiescent());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+    CHECK(HasPersistedCleanupNote(coord->Snapshot().session_locator, ws.Path(),
+                                  "bg_1"));
+  }
+
+  SUBCASE("CloneSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/clone.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-clone");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(coord->Submit(SessionCommand{pike::session::CloneSession{}})
+                .has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK(coord->quiescent());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+    CHECK(HasPersistedCleanupNote(coord->Snapshot().session_locator, ws.Path(),
+                                  "bg_1"));
+  }
+
+  SUBCASE("ImportSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string import_dir = ws.Path() + "/import-src";
+    const std::string pid_file = ws.Path() + "/import.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+    std::filesystem::create_directories(import_dir, ec);
+
+    auto ext_store =
+        pike::session::JsonlSessionStore::Open(import_dir, ws.Path());
+    REQUIRE(ext_store.has_value());
+    auto ext_hist =
+        ConversationHistory::Create(*ext_store, "imported", "", "", ws.Path());
+    REQUIRE(ext_hist.has_value());
+    REQUIRE(
+        ext_hist->Append(pike::session::UserPromptRecord{.text = "from import"})
+            .has_value());
+    const std::string import_path{ext_hist->session_locator()};
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-import");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(coord
+                ->Submit(SessionCommand{
+                    pike::session::ImportSession{.input_path = import_path}})
+                .has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK(coord->quiescent());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+  }
+
+  SUBCASE("CloseSession") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/close.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                        pid_file, "outgoing-close");
+    const std::string old_locator = coord->Snapshot().session_locator;
+    const pid_t pid = *ReadPidFromFile(pid_file);
+
+    REQUIRE(coord->Submit(SessionCommand{pike::session::CloseSession{}})
+                .has_value());
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK_FALSE(coord->has_active_background_jobs());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+  }
+
+  SUBCASE("Destructor (~SessionCoordinator)") {
+    TempWorkspace ws;
+    const std::string artifacts = ws.Path() + "/artifacts";
+    const std::string session_dir = ws.Path() + "/sessions";
+    const std::string pid_file = ws.Path() + "/dtor.pid";
+    std::error_code ec;
+    std::filesystem::create_directories(artifacts, ec);
+    std::filesystem::create_directories(session_dir, ec);
+
+    pike::EventLoop loop;
+    MockAdapter adapter(make_launch_script(pid_file));
+    pike::tools::ToolPipeline pipeline(
+        loop, MakeBgPipelineConfig(ws.Path(), artifacts));
+    std::string old_locator;
+    pid_t pid = 0;
+    {
+      auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
+                                          pid_file, "outgoing-dtor");
+      old_locator = coord->Snapshot().session_locator;
+      pid = *ReadPidFromFile(pid_file);
+    }
+    CHECK(WaitForPidDead(loop, pid));
+    CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
+    CHECK(HasPersistedCleanupNote(old_locator, ws.Path(), "bg_1"));
+  }
+}

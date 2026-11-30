@@ -83,6 +83,9 @@ struct RequestWire {
   std::string command{};
   bool excludeFromContext{false};
 
+  // stop_background_job
+  std::optional<std::string> job_id{};
+
   // export_html / switch_session / fork / get_entries / set_session_name
   std::optional<std::string> outputPath{};
   std::string sessionPath{};
@@ -626,6 +629,25 @@ struct RpcSessionHost::Impl {
     state["messageCount"] = static_cast<double>(CountActiveMessages(snap));
     state["pendingMessageCount"] =
         static_cast<double>(snap.queued_prompts.size());
+    state["turn_settled"] = snap.turn_settled();
+    state["quiescent"] = snap.quiescent();
+    JsonValue::array_t bg_jobs;
+    bg_jobs.reserve(snap.active_background_jobs.size());
+    for (const pike::session::ActiveBackgroundJob& job :
+         snap.active_background_jobs) {
+      JsonValue::object_t j;
+      j["job_id"] = job.job_id;
+      j["tool_call_id"] = job.tool_call_id;
+      j["display_command"] = job.display_command;
+      j["started_ms"] = job.started_ms;
+      if (job.spill_path.has_value() && !job.spill_path->empty()) {
+        j["spill_path"] = *job.spill_path;
+      }
+      j["running"] = job.running;
+      j["auto_backgrounded"] = job.auto_backgrounded;
+      bg_jobs.emplace_back(std::move(j));
+    }
+    state["active_background_jobs"].data = std::move(bg_jobs);
     EmitOkRaw(req.id, req.type, WriteJsonObj(state));
   }
 
@@ -901,6 +923,22 @@ struct RpcSessionHost::Impl {
     EmitOk(req.id, req.type);
   }
 
+  void CmdStopBackgroundJob(const rpc_wire::RequestWire& req) {
+    const auto weak = lifetime.Weak();
+    const auto res = channel.Submit(
+        pike::session::SessionCommand{pike::session::StopBackgroundJob{
+            .job_id = req.job_id.value_or(""),
+        }});
+    if (!weak.Alive()) {
+      return;
+    }
+    if (!res.has_value()) {
+      EmitError(req.id, req.type, res.error().message);
+      return;
+    }
+    EmitOk(req.id, req.type);
+  }
+
   void CmdGetSessionStats(const rpc_wire::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
     const pike::session::SessionStats stats =
@@ -1134,6 +1172,7 @@ struct RpcSessionHost::Impl {
         {"abort_retry", &Impl::CmdAbortRetry},
         {"bash", &Impl::CmdBash},
         {"abort_bash", &Impl::CmdAbortBash},
+        {"stop_background_job", &Impl::CmdStopBackgroundJob},
         {"get_session_stats", &Impl::CmdGetSessionStats},
         {"export_html", &Impl::CmdExportHtml},
         {"switch_session", &Impl::CmdSwitchSession},

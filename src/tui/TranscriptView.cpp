@@ -691,6 +691,26 @@ std::vector<std::string> RenderCompactionRecord(
                            options);
 }
 
+std::vector<std::string> RenderBackgroundDeltaRecord(
+    const pike::session::RuntimeContextDeltaRecord& value, int width,
+    const Theme& theme, const TranscriptRenderOptions& options) {
+  if (value.kind != "background_job_completed" &&
+      value.kind != "background_job_cleanup" &&
+      value.kind != "background_job_stopped") {
+    return {};
+  }
+  const std::string safe = SanitizeUntrustedOutput(value.content);
+  const std::string_view trimmed = TrimAscii(safe);
+  if (trimmed.empty()) {
+    return {};
+  }
+  const std::size_t nl = trimmed.find('\n');
+  const std::string first_line = SanitizeUntrustedOneLine(
+      nl == std::string_view::npos ? trimmed : trimmed.substr(0, nl));
+  return RenderSummaryCard("[background]", first_line, safe, width, theme,
+                           options);
+}
+
 }  // namespace
 
 std::vector<std::string> TranscriptView::RenderRecord(
@@ -723,9 +743,11 @@ std::vector<std::string> TranscriptView::RenderRecord(
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
           return RenderCompactionRecord(value, width, theme, options);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::RuntimeContextDeltaRecord>) {
+          return RenderBackgroundDeltaRecord(value, width, theme, options);
         } else if constexpr (
             std::is_same_v<T, pike::session::SessionGenesisRecord> ||
-            std::is_same_v<T, pike::session::RuntimeContextDeltaRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||

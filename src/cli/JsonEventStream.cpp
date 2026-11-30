@@ -629,6 +629,55 @@ struct JsonEventEmitter::State {
       EmitObj(settled, out);
     }
   }
+
+  static void EmitBackgroundJobStarted(
+      const pike::session::BackgroundJobStarted& payload,
+      std::vector<std::string>& out) {
+    JsonValue::object_t ev;
+    ev["type"] = "background_job_started";
+    ev["job_id"] = payload.job.job_id;
+    ev["tool_call_id"] = payload.job.tool_call_id;
+    ev["display_command"] = payload.job.display_command;
+    ev["started_ms"] = payload.job.started_ms;
+    if (payload.job.spill_path.has_value() &&
+        !payload.job.spill_path->empty()) {
+      ev["spill_path"] = *payload.job.spill_path;
+    }
+    ev["running"] = payload.job.running;
+    ev["auto_backgrounded"] = payload.job.auto_backgrounded;
+    EmitObj(ev, out);
+  }
+
+  static void EmitBackgroundJobFinished(
+      const pike::session::BackgroundJobFinished& payload,
+      std::vector<std::string>& out) {
+    JsonValue::object_t ev;
+    ev["type"] = "background_job_finished";
+    ev["job_id"] = payload.job_id;
+    ev["tool_call_id"] = payload.tool_call_id;
+    ev["display_command"] = payload.display_command;
+    ev["execution_stop"] = payload.execution_stop;
+    if (payload.exit_code.has_value()) {
+      ev["exit_code"] = static_cast<double>(*payload.exit_code);
+    }
+    if (payload.signal.has_value()) {
+      ev["signal"] = static_cast<double>(*payload.signal);
+    }
+    if (payload.signal_name.has_value() && !payload.signal_name->empty()) {
+      ev["signal_name"] = *payload.signal_name;
+    }
+    ev["wall_time_ms"] = payload.wall_time_ms;
+    ev["success"] = payload.success;
+    ev["truncated"] = payload.truncated;
+    ev["binary"] = payload.binary;
+    ev["orphaned_processes_killed"] = payload.orphaned_processes_killed;
+    ev["stopped_by_request"] = payload.stopped_by_request;
+    if (payload.spill_path.has_value() && !payload.spill_path->empty()) {
+      ev["spill_path"] = *payload.spill_path;
+    }
+    ev["details"] = ParseJsonOrObject(payload.details_json);
+    EmitObj(ev, out);
+  }
 };
 
 JsonEventEmitter::JsonEventEmitter() : state_(std::make_unique<State>()) {}
@@ -703,6 +752,12 @@ void JsonEventEmitter::OnEvent(
           State::EmitObj(ev, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
           state_->HandleToolCompleted(payload, out_lines);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobStarted>) {
+          State::EmitBackgroundJobStarted(payload, out_lines);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BackgroundJobFinished>) {
+          State::EmitBackgroundJobFinished(payload, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
           state_->HandleRecordAppended(payload, snap, providers, out_lines);
         } else if constexpr (std::is_same_v<

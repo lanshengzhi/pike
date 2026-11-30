@@ -633,6 +633,13 @@ struct SessionCoordinator::Impl::PromptRun
         recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
         compaction(host_ref.Config().compaction) {}
 
+  PromptRun(PromptRunHost& host_ref, RuntimeContextDeltaRecord synthetic_record)
+      : host_handle(host_ref.WeakHost()),
+        user_prompt(synthetic_record.content),
+        prompt_record(ConversationRecord{std::move(synthetic_record)}),
+        recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
+        compaction(host_ref.Config().compaction) {}
+
   pike::WeakHandle<PromptRunHost> host_handle;
   std::string user_prompt;
   std::vector<pike::ai::ImageBlock> user_images{};
@@ -1127,11 +1134,22 @@ struct SessionCoordinator::Impl::PromptRun
     std::vector<ConversationRecord> batch;
     batch.reserve(queued.size());
     for (const QueuedPrompt& item : queued) {
-      batch.push_back(ConversationRecord{UserPromptRecord{
-          .text = item.text,
-          .content_blocks = BuildUserContentBlocks(item.text, item.images),
-          .timestamp_ms = detail::NowMs(),
-      }});
+      if (item.synthetic) {
+        batch.push_back(ConversationRecord{RuntimeContextDeltaRecord{
+            .kind = item.synthetic_kind.empty()
+                        ? std::string{"background_job_completed"}
+                        : item.synthetic_kind,
+            .content = item.text,
+            .timestamp_ms = detail::NowMs(),
+            .details_json = item.details_json,
+        }});
+      } else {
+        batch.push_back(ConversationRecord{UserPromptRecord{
+            .text = item.text,
+            .content_blocks = BuildUserContentBlocks(item.text, item.images),
+            .timestamp_ms = detail::NowMs(),
+        }});
+      }
     }
     out_err = FlushPendingAndAppend(host, batch);
     return true;
@@ -1606,6 +1624,14 @@ void SessionCoordinator::Impl::StartPromptRun(
     std::string_view user_prompt, std::vector<pike::ai::ImageBlock> images) {
   const std::shared_ptr<PromptRun> run = std::make_shared<PromptRun>(
       *this, std::string{user_prompt}, std::move(images));
+  active_run = run;
+  run->Start();
+}
+
+void SessionCoordinator::Impl::StartSyntheticPromptRun(
+    RuntimeContextDeltaRecord record) {
+  const std::shared_ptr<PromptRun> run =
+      std::make_shared<PromptRun>(*this, std::move(record));
   active_run = run;
   run->Start();
 }
