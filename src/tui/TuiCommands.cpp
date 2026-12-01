@@ -1398,7 +1398,7 @@ std::vector<SettingsItemSpec> TuiController::BuildSettingsItems() const {
        s.tui.fullscreen_scrollbar, "Scrollbar behavior in fullscreen mode",
        false},
       {"fullscreen_copy_on_select", "Fullscreen copy on select",
-       BoolStr(renderer_.copy_on_select()),
+       BoolStr(renderer_.viewport().copy_on_select()),
        "Automatically copy selected text in fullscreen mode", false},
       {"fullscreen_wheel_scroll_lines", "Fullscreen wheel scrolling",
        s.tui.fullscreen_wheel_scroll_lines,
@@ -1691,16 +1691,17 @@ void ApplyPatchToLocalSettings(const pike::config::UserSettingsPatch& patch,
   }
   if (patch.fullscreen_scrollbar.has_value()) {
     local.tui.fullscreen_scrollbar = *patch.fullscreen_scrollbar;
-    renderer.SetScrollbarMode(ParseScrollbarMode(*patch.fullscreen_scrollbar));
+    renderer.viewport().SetScrollbarMode(
+        ParseScrollbarMode(*patch.fullscreen_scrollbar));
   }
   if (patch.fullscreen_copy_on_select.has_value()) {
     local.tui.fullscreen_copy_on_select = *patch.fullscreen_copy_on_select;
-    renderer.SetCopyOnSelect(*patch.fullscreen_copy_on_select);
+    renderer.viewport().SetCopyOnSelect(*patch.fullscreen_copy_on_select);
   }
   if (patch.fullscreen_wheel_scroll_lines.has_value()) {
     local.tui.fullscreen_wheel_scroll_lines =
         *patch.fullscreen_wheel_scroll_lines;
-    renderer.SetWheelScrollLines(
+    renderer.viewport().SetWheelScrollLines(
         ParseWheelScrollLines(*patch.fullscreen_wheel_scroll_lines));
   }
   if (patch.markdown_mermaid.has_value())
@@ -1762,11 +1763,11 @@ void TuiController::CycleSettingItem(const std::string& key) {
     plan.next_status = status_message_;
     matched = true;
   } else {
-    matched =
-        BuildDisplayCyclePlan(key, s, renderer_.mode(),
-                              renderer_.copy_on_select(), hide_thinking_, caps_,
-                              overlays_.AutocompleteMaxVisible(), plan) ||
-        BuildBehaviorCyclePlan(key, s, base_, plan);
+    matched = BuildDisplayCyclePlan(key, s, renderer_.mode(),
+                                    renderer_.viewport().copy_on_select(),
+                                    hide_thinking_, caps_,
+                                    overlays_.AutocompleteMaxVisible(), plan) ||
+              BuildBehaviorCyclePlan(key, s, base_, plan);
   }
   if (!matched) {
     return;

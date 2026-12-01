@@ -359,3 +359,279 @@ TEST_CASE(
   // SyncSizeFromPort() picked up the resized 120x34 dimensions after resume.
   CHECK_FALSE(h.vt.Row(33).empty());
 }
+
+TEST_CASE(
+    "TuiSession: fullscreen viewport scrolling, scrollbar drag, and prompt "
+    "jumping work with flash feedback") {
+  auto make_numbered_lines = [](std::string_view prefix, int count) {
+    std::string body;
+    for (int i = 1; i <= count; ++i) {
+      if (i > 1) body += "\\n";
+      body += "- " + std::string{prefix} + "-" + (i < 10 ? "0" : "") +
+              std::to_string(i);
+    }
+    return MakeTextSse(body);
+  };
+
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{
+      {make_numbered_lines("ALPHA", 14), make_numbered_lines("OMEGA", 14)},
+      opts,
+      80,
+      16};
+
+  h.SubmitLine("first question");
+  REQUIRE(h.PumpUntil([&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("ALPHA-14");
+  }));
+
+  h.SubmitLine("second question");
+  REQUIRE(h.PumpUntil([&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("OMEGA-14");
+  }));
+
+  // Following end shows the latest lines and hides the earliest lines behind a
+  // visible scrollbar in the rightmost column.
+  CHECK(h.vt.Contains("OMEGA-14"));
+  CHECK_FALSE(h.vt.Contains("ALPHA-01"));
+  int last_scrollbar_row = -1;
+  for (int r = 0; r < h.vt.Rows(); ++r) {
+    const std::string row = h.vt.Row(r);
+    if (row.find("┃") != std::string::npos ||
+        row.find("│") != std::string::npos) {
+      last_scrollbar_row = r;
+    }
+  }
+  REQUIRE(last_scrollbar_row >= 1);
+
+  // Ctrl+Home scrolls to top (leaving bottom); Ctrl+End returns to bottom.
+  h.Type("\x1b[1;5H");
+  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+  const std::string top_screen = h.vt.ScreenText();
+
+  h.Type("\x1b[1;5F");
+  CHECK(h.vt.Contains("OMEGA-14"));
+  CHECK(h.vt.ScreenText() != top_screen);
+
+  // PageUp and mouse wheel up scroll up; PageDown returns to bottom.
+  h.Type("\x1b[5~");
+  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+  h.Type("\x1b[<64;10;4M");
+  h.Type("\x1b[6~");
+  h.Type("\x1b[6~");
+  CHECK(h.vt.Contains("OMEGA-14"));
+
+  // SGR mouse press/drag/release on the rightmost scrollbar column jumps the
+  // viewport to the top and then back to the bottom.
+  const std::string bottom_sb_row = std::to_string(last_scrollbar_row + 1);
+  h.Type("\x1b[<0;80;1M\x1b[<32;80;1M\x1b[<0;80;1m");
+  CHECK(h.vt.ScreenText() == top_screen);
+
+  h.Type("\x1b[<0;80;1M\x1b[<32;80;" + bottom_sb_row + "M\x1b[<0;80;" +
+         bottom_sb_row + "m");
+  CHECK(h.vt.Contains("OMEGA-14"));
+
+  // Ctrl+Up jumps to previous prompts and renders the transient flash overlay.
+  h.Type("\x1b[1;5A");
+  CHECK(h.vt.Contains("Prompt "));
+  CHECK(h.vt.Contains("second question"));
+  h.Type("\x1b[1;5A");
+  CHECK(h.vt.Contains("first question"));
+  h.Type("\x1b[1;5A");
+  CHECK(h.vt.Contains("No previous prompt"));
+}
+
+TEST_CASE(
+    "TuiSession: fullscreen mouse selection copies via OSC 52 and Escape "
+    "clears selection") {
+  ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "1"};
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{{MakeTextSse("SelectionTarget alpha beta")}, opts, 90, 20};
+
+  h.SubmitLine("show target");
+  REQUIRE(h.PumpUntil([&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("SelectionTarget alpha beta");
+  }));
+
+  int target_row = -1;
+  int target_col = -1;
+  int alpha_col = -1;
+  for (int r = 0; r < h.vt.Rows(); ++r) {
+    const std::string line = h.vt.Row(r);
+    const std::size_t pos = line.find("SelectionTarget");
+    if (pos != std::string::npos) {
+      target_row = r;
+      target_col = static_cast<int>(pos);
+      const std::size_t apos = line.find("alpha");
+      if (apos != std::string::npos) {
+        alpha_col = static_cast<int>(apos);
+      }
+      break;
+    }
+  }
+  REQUIRE(target_row >= 0);
+  REQUIRE(target_col >= 0);
+  REQUIRE(alpha_col >= 0);
+
+  auto sgr_mouse = [](int btn, int col_0, int row_0, char final_ch) {
+    return "\x1b[<" + std::to_string(btn) + ";" + std::to_string(col_0 + 1) +
+           ";" + std::to_string(row_0 + 1) + std::string(1, final_ch);
+  };
+  auto has_osc = [&](std::string_view expected) {
+    for (const std::string& osc : h.vt.OscPayloads()) {
+      if (osc == expected) return true;
+    }
+    return false;
+  };
+
+  // Drag-select "SelectionTarget" -> base64 "U2VsZWN0aW9uVGFyZ2V0".
+  const int end_col = target_col + 15;
+  h.Type(sgr_mouse(0, target_col, target_row, 'M') +
+         sgr_mouse(32, end_col, target_row, 'M') +
+         sgr_mouse(0, end_col, target_row, 'm'));
+  CHECK(has_osc("52;c;U2VsZWN0aW9uVGFyZ2V0"));
+  CHECK(h.vt.Contains("copied selection"));
+
+  // Double-click "alpha" -> base64 "YWxwaGE=".
+  h.Type(sgr_mouse(0, alpha_col + 1, target_row, 'M') +
+         sgr_mouse(0, alpha_col + 1, target_row, 'm') +
+         sgr_mouse(0, alpha_col + 1, target_row, 'M') +
+         sgr_mouse(0, alpha_col + 1, target_row, 'm'));
+  CHECK(has_osc("52;c;YWxwaGE="));
+
+  // Triple-click at a fresh column on the same row selects the entire line.
+  const std::size_t osc_count_before_triple = h.vt.OscPayloads().size();
+  h.Type(sgr_mouse(0, target_col, target_row, 'M') +
+         sgr_mouse(0, target_col, target_row, 'm') +
+         sgr_mouse(0, target_col, target_row, 'M') +
+         sgr_mouse(0, target_col, target_row, 'm') +
+         sgr_mouse(0, target_col, target_row, 'M') +
+         sgr_mouse(0, target_col, target_row, 'm'));
+  REQUIRE(h.vt.OscPayloads().size() > osc_count_before_triple);
+  CHECK(h.vt.OscPayloads().back().rfind("52;c;", 0) == 0);
+  CHECK(h.vt.OscPayloads().back() != "52;c;U2VsZWN0aW9uVGFyZ2V0");
+  CHECK(h.vt.OscPayloads().back() != "52;c;YWxwaGE=");
+
+  // Escape clears the active selection so a subsequent Ctrl+C falls through to
+  // exit confirmation rather than copying the previous selection again.
+  auto count_osc52 = [&]() {
+    std::size_t n = 0;
+    for (const std::string& osc : h.vt.OscPayloads()) {
+      if (osc.rfind("52;c;", 0) == 0) ++n;
+    }
+    return n;
+  };
+  const std::size_t osc52_before_escape = count_osc52();
+  h.Type("\x1b[27u");
+  h.Type("\x03");
+  CHECK(count_osc52() == osc52_before_escape);
+  CHECK(h.vt.Contains("Press Ctrl+C again to exit"));
+  CHECK_FALSE(h.session->ExitRequested());
+}
+
+TEST_CASE(
+    "TuiSession: fullscreen transcript search finds UTF-8 matches, navigates "
+    "matches, and handles resize and close cleanly") {
+  std::string body = "- CAFÉ-needle-one";
+  for (int i = 1; i <= 20; ++i) {
+    body += "\\n- filler-row-" + std::to_string(i);
+  }
+  body += "\\n- café-needle-two";
+
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{{MakeTextSse(body)}, opts, 80, 16};
+
+  h.SubmitLine("emit utf8 transcript");
+  REQUIRE(h.PumpUntil([&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("café-needle-two");
+  }));
+  CHECK_FALSE(h.vt.Contains("CAFÉ-needle-one"));
+
+  // Shift+Ctrl+F opens fullscreen search overlay.
+  h.Type("\x1b[102;6u");
+  CHECK(h.vt.Contains("Find in transcript"));
+
+  // Case-insensitive UTF-8 query matches both lines and reveals matches.
+  h.Type("café-needle");
+  CHECK(h.vt.Contains("/2"));
+
+  // Enter cycles to the other match, scrolling to reveal CAFÉ-needle-one.
+  const bool initially_showing_one = h.vt.Contains("CAFÉ-needle-one");
+  h.Type("\r");
+  if (initially_showing_one) {
+    CHECK(h.vt.Contains("café-needle-two"));
+  } else {
+    CHECK(h.vt.Contains("CAFÉ-needle-one"));
+  }
+
+  // Shift+Enter cycles back to the previous match.
+  h.Type("\x1b[13;2u");
+  if (initially_showing_one) {
+    CHECK(h.vt.Contains("CAFÉ-needle-one"));
+  } else {
+    CHECK(h.vt.Contains("café-needle-two"));
+  }
+
+  // Clicking the search box's down-arrow nav button cycles to the next match.
+  int nav_row = -1;
+  int nav_col = -1;
+  for (int r = 0; r < h.vt.Rows(); ++r) {
+    const std::string line = h.vt.Row(r);
+    const std::size_t pos = line.find("↓");
+    if (pos != std::string::npos) {
+      // Count display cells (UTF-8 codepoints in this ASCII+box-drawing row).
+      int cell = 0;
+      for (std::size_t i = 0; i < pos;) {
+        const unsigned char ch = static_cast<unsigned char>(line[i]);
+        std::size_t len = 1;
+        if ((ch & 0xE0U) == 0xC0U) {
+          len = 2;
+        } else if ((ch & 0xF0U) == 0xE0U) {
+          len = 3;
+        } else if ((ch & 0xF8U) == 0xF0U) {
+          len = 4;
+        }
+        i += len;
+        ++cell;
+      }
+      nav_row = r;
+      nav_col = cell;
+      break;
+    }
+  }
+  REQUIRE(nav_row >= 0);
+  REQUIRE(nav_col >= 0);
+  h.Type("\x1b[<0;" + std::to_string(nav_col + 1) + ";" +
+         std::to_string(nav_row + 1) + "M");
+  if (initially_showing_one) {
+    CHECK(h.vt.Contains("café-needle-two"));
+  } else {
+    CHECK(h.vt.Contains("CAFÉ-needle-one"));
+  }
+
+  // Resize while search is active keeps search box visible and valid.
+  h.vt.Resize(96, 18);
+  h.session->Resize(96, 18);
+  CHECK(h.vt.Contains("/2"));
+
+  // Escape closes the search box cleanly (wait for escape disambiguation).
+  h.Type("\x1b");
+  REQUIRE(h.PumpUntil([&] { return !h.vt.Contains("/2"); }));
+  CHECK_FALSE(h.vt.Contains("Find in transcript"));
+
+  // Switching to regular mode via /settings exits alt-screen and disables
+  // fullscreen search.
+  h.SubmitLine("/settings");
+  h.Type("TUI mode\r");
+  CHECK_FALSE(h.vt.AltScreen());
+  // First Escape clears the settings filter; second Escape closes Settings.
+  h.Type("\x1b[27u\x1b[27u");
+  CHECK_FALSE(h.vt.Contains("Type to filter"));
+  h.Type("\x1b[102;6u");
+  CHECK_FALSE(h.vt.Contains("Find in transcript"));
+}

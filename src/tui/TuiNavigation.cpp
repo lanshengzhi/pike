@@ -115,50 +115,51 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   if (renderer_.mode() != TuiMode::kFullscreen) {
     return;
   }
+  FullscreenViewport& viewport = renderer_.viewport();
   if (m.kind == MouseEventKind::kWheel) {
     prompt_jump_cursor_.reset();
     const int mult = m.alt ? 5 : 1;
-    renderer_.ScrollBy(m.wheel_delta * renderer_.wheel_step() * mult);
+    viewport.ScrollBy(m.wheel_delta * viewport.wheel_step() * mult);
     Render();
     return;
   }
   if (overlays_.IsModalOpen()) {
     return;
   }
-  if (renderer_.scrollbar_dragging()) {
+  if (viewport.scrollbar_dragging()) {
     prompt_jump_cursor_.reset();
     if (m.kind == MouseEventKind::kDrag) {
-      renderer_.UpdateScrollbarDrag(m.y);
+      viewport.UpdateScrollbarDrag(m.y);
       Render();
     } else if (m.kind == MouseEventKind::kRelease) {
-      renderer_.EndScrollbarDrag();
+      viewport.EndScrollbarDrag();
       Render();
     }
     return;
   }
-  if (renderer_.search_active() && m.kind == MouseEventKind::kPress &&
+  if (viewport.search_active() && m.kind == MouseEventKind::kPress &&
       m.button == 0) {
-    const int nav = renderer_.SearchNavDirectionAt(m.x, m.y);
+    const int nav = viewport.SearchNavDirectionAt(m.x, m.y);
     if (nav != 0) {
       last_left_click_.reset();
       left_press_.Reset();
       prompt_jump_cursor_.reset();
       if (nav < 0) {
-        renderer_.PreviousSearchMatch();
+        viewport.PreviousSearchMatch();
       } else {
-        renderer_.NextSearchMatch();
+        viewport.NextSearchMatch();
       }
       Render();
       return;
     }
-    if (renderer_.IsPointInSearchBox(m.x, m.y)) {
+    if (viewport.IsPointInSearchBox(m.x, m.y)) {
       last_left_click_.reset();
       left_press_.Reset();
       return;
     }
   }
   if (m.kind == MouseEventKind::kPress && m.button == 0) {
-    if (renderer_.BeginScrollbarDrag(m.x, m.y)) {
+    if (viewport.BeginScrollbarDrag(m.x, m.y)) {
       last_left_click_.reset();
       left_press_.Reset();
       prompt_jump_cursor_.reset();
@@ -183,11 +184,11 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     };
 
     if (click_count == 1) {
-      renderer_.BeginSelection(m.x, m.y);
+      viewport.BeginSelection(m.x, m.y);
     } else if (click_count == 2) {
-      (void)renderer_.SelectWordAt(m.x, m.y);
+      (void)viewport.SelectWordAt(m.x, m.y);
     } else {
-      (void)renderer_.SelectLineAt(m.y);
+      (void)viewport.SelectLineAt(m.y);
     }
     Render();
   } else if (m.kind == MouseEventKind::kDrag && m.button == 0) {
@@ -199,7 +200,7 @@ void TuiController::HandleMouse(const MouseEvent& m) {
       last_left_click_.reset();
     }
     if (left_press_.click_count == 1) {
-      renderer_.UpdateSelection(m.x, m.y);
+      viewport.UpdateSelection(m.x, m.y);
       Render();
     }
   } else if (m.kind == MouseEventKind::kRelease && m.button == 0) {
@@ -211,7 +212,7 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     const bool single_clean_click = (press.click_count == 1 && !press.dragged &&
                                      m.x == press.x && m.y == press.y);
     if (single_clean_click) {
-      renderer_.ClearSelection();
+      viewport.ClearSelection();
       if (TryToggleCardAt(m.x, m.y)) {
         last_left_click_.reset();
       }
@@ -224,9 +225,9 @@ void TuiController::HandleMouse(const MouseEvent& m) {
 }
 
 void TuiController::CopySelectedTextIfEnabled() {
-  const auto selected = renderer_.FinishSelection();
-  if (selected.has_value() && !selected->empty() &&
-      renderer_.copy_on_select()) {
+  FullscreenViewport& viewport = renderer_.viewport();
+  const auto selected = viewport.FinishSelection();
+  if (selected.has_value() && !selected->empty() && viewport.copy_on_select()) {
     auto copied = CopyToClipboard(*selected);
     status_message_ = copied.has_value()
                           ? "copied selection (" +
@@ -236,11 +237,12 @@ void TuiController::CopySelectedTextIfEnabled() {
 }
 
 bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
-  if (renderer_.IsOnScrollbar(screen_x, screen_y) ||
-      renderer_.IsPointInSearchBox(screen_x, screen_y)) {
+  const FullscreenViewport& viewport = renderer_.viewport();
+  if (viewport.IsOnScrollbar(screen_x, screen_y) ||
+      viewport.IsPointInSearchBox(screen_x, screen_y)) {
     return false;
   }
-  const std::optional<int> doc_row = renderer_.DocumentRowAt(screen_y);
+  const std::optional<int> doc_row = viewport.DocumentRowAt(screen_y);
   if (!doc_row.has_value()) {
     return false;
   }
@@ -256,27 +258,28 @@ bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
 void TuiController::OpenFullscreenSearch() {
   overlays_.CloseCompletion();
   prompt_jump_cursor_.reset();
-  renderer_.OpenSearch(
+  renderer_.viewport().OpenSearch(
       FormatSearchHintKey(keybindings_, "tui.alt_screen.search_previous"),
       FormatSearchHintKey(keybindings_, "tui.alt_screen.search_next"));
 }
 
 bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
+  FullscreenViewport& viewport = renderer_.viewport();
   if (keybindings_.Matches(event, "tui.alt_screen.search_next")) {
     prompt_jump_cursor_.reset();
-    renderer_.NextSearchMatch();
+    viewport.NextSearchMatch();
     Render();
     return true;
   }
   if (keybindings_.Matches(event, "tui.alt_screen.search_previous")) {
     prompt_jump_cursor_.reset();
-    renderer_.PreviousSearchMatch();
+    viewport.PreviousSearchMatch();
     Render();
     return true;
   }
   if (keybindings_.Matches(event, "tui.alt_screen.search_close")) {
     last_escape_at_.reset();
-    renderer_.CloseSearch();
+    viewport.CloseSearch();
     Render();
     return true;
   }
@@ -285,36 +288,36 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
   }
   if (event.key == Key::kBackspace && !event.ctrl && !event.alt &&
       !event.super) {
-    const std::string& query = renderer_.search_query();
+    const std::string& query = viewport.search_query();
     const std::size_t prev = PreviousCodepoint(query, query.size());
     prompt_jump_cursor_.reset();
-    renderer_.SetSearchQuery(query.substr(0, prev));
+    viewport.SetSearchQuery(query.substr(0, prev));
     Render();
     return true;
   }
   if (keybindings_.Matches(event, "tui.editor.delete_to_line_start") ||
       event.key == Key::kCtrlU) {
     prompt_jump_cursor_.reset();
-    renderer_.SetSearchQuery({});
+    viewport.SetSearchQuery({});
     Render();
     return true;
   }
   if (keybindings_.Matches(event, "tui.editor.delete_word_backward") ||
       event.key == Key::kCtrlW) {
     prompt_jump_cursor_.reset();
-    renderer_.SetSearchQuery(EraseLastSearchWord(renderer_.search_query()));
+    viewport.SetSearchQuery(EraseLastSearchWord(viewport.search_query()));
     Render();
     return true;
   }
   if (event.key == Key::kText && !event.text.empty()) {
     prompt_jump_cursor_.reset();
-    renderer_.SetSearchQuery(renderer_.search_query() + event.text);
+    viewport.SetSearchQuery(viewport.search_query() + event.text);
     Render();
     return true;
   }
   if (event.key == Key::kPaste && !event.text.empty()) {
     prompt_jump_cursor_.reset();
-    renderer_.SetSearchQuery(renderer_.search_query() + OneLine(event.text));
+    viewport.SetSearchQuery(viewport.search_query() + OneLine(event.text));
     Render();
     return true;
   }
@@ -328,8 +331,9 @@ void TuiController::JumpToPrompt(int direction) {
     ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
     return;
   }
-  const int cur = renderer_.scroll_top();
-  const int max_top = renderer_.max_scroll_top();
+  FullscreenViewport& viewport = renderer_.viewport();
+  const int cur = viewport.scroll_top();
+  const int max_top = viewport.max_scroll_top();
   int found_idx = -1;
   if (prompt_jump_cursor_.has_value() &&
       prompt_jump_cursor_->scroll_top == cur &&
@@ -366,9 +370,9 @@ void TuiController::JumpToPrompt(int direction) {
     return;
   }
   const int target_row = rows[static_cast<std::size_t>(found_idx)];
-  renderer_.ScrollTo(target_row);
+  viewport.ScrollTo(target_row);
   prompt_jump_cursor_ = PromptJumpCursor{
-      .scroll_top = renderer_.scroll_top(),
+      .scroll_top = viewport.scroll_top(),
       .prompt_index = static_cast<std::size_t>(found_idx),
       .prompt_count = rows.size(),
       .target_row = target_row,
@@ -379,7 +383,7 @@ void TuiController::JumpToPrompt(int direction) {
 
 void TuiController::ShowFlash(std::string message) {
   CancelFlashTimer();
-  renderer_.SetFlashMessage(std::move(message));
+  renderer_.viewport().SetFlashMessage(std::move(message));
   const std::uint64_t generation = flash_generation_;
   const auto weak = lifetime_.Weak();
   flash_timer_id_ =
@@ -389,7 +393,7 @@ void TuiController::ShowFlash(std::string message) {
           return;
         }
         self->flash_timer_id_ = 0;
-        self->renderer_.ClearFlashMessage();
+        self->renderer_.viewport().ClearFlashMessage();
         if (!self->exit_requested_) {
           self->Render();
         }
@@ -402,23 +406,24 @@ void TuiController::CancelFlashTimer() {
     (void)channel_.Loop().CancelTimer(flash_timer_id_);
     flash_timer_id_ = 0;
   }
-  renderer_.ClearFlashMessage();
+  renderer_.viewport().ClearFlashMessage();
 }
 
 bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
   if (renderer_.mode() != TuiMode::kFullscreen || overlays_.IsModalOpen()) {
     return false;
   }
+  FullscreenViewport& viewport = renderer_.viewport();
   if (keybindings_.Matches(event, "tui.alt_screen.search")) {
-    if (renderer_.search_active()) {
-      renderer_.CloseSearch();
+    if (viewport.search_active()) {
+      viewport.CloseSearch();
     } else {
       OpenFullscreenSearch();
     }
     Render();
     return true;
   }
-  if (renderer_.search_active() && HandleFullscreenSearchKey(event)) {
+  if (viewport.search_active() && HandleFullscreenSearchKey(event)) {
     return true;
   }
   const std::optional<FullscreenScrollAction> action =
@@ -429,35 +434,35 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
   switch (*action) {
     case FullscreenScrollAction::kPageUp:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollPage(-1);
+      viewport.ScrollPage(-1);
       break;
     case FullscreenScrollAction::kPageDown:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollPage(1);
+      viewport.ScrollPage(1);
       break;
     case FullscreenScrollAction::kHalfPageUp:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollHalfPage(-1);
+      viewport.ScrollHalfPage(-1);
       break;
     case FullscreenScrollAction::kHalfPageDown:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollHalfPage(1);
+      viewport.ScrollHalfPage(1);
       break;
     case FullscreenScrollAction::kLineUp:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollBy(-1);
+      viewport.ScrollBy(-1);
       break;
     case FullscreenScrollAction::kLineDown:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollBy(1);
+      viewport.ScrollBy(1);
       break;
     case FullscreenScrollAction::kTop:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollToTop();
+      viewport.ScrollToTop();
       break;
     case FullscreenScrollAction::kBottom:
       prompt_jump_cursor_.reset();
-      renderer_.ScrollToBottom();
+      viewport.ScrollToBottom();
       break;
     case FullscreenScrollAction::kPreviousPrompt:
       JumpToPrompt(-1);

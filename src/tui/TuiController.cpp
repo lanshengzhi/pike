@@ -318,8 +318,7 @@ void TuiController::Stop() {
   port_.SetKeepAwake(false);
   catalog_subscription_ = {};
   subscription_ = {};
-  renderer_.CloseSearch();
-  renderer_.EndScrollbarDrag();
+  renderer_.viewport().ResetInteraction();
   last_left_click_.reset();
   left_press_.Reset();
   prompt_jump_cursor_.reset();
@@ -366,9 +365,10 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
     renderer_.SetProgramStatusOverride(caps_.program_status_override);
   }
   renderer_.SetExitOutput(ParseExitOutput(s.tui.fullscreen_exit_output));
-  renderer_.SetScrollbarMode(ParseScrollbarMode(s.tui.fullscreen_scrollbar));
-  renderer_.SetCopyOnSelect(s.tui.fullscreen_copy_on_select);
-  renderer_.SetWheelScrollLines(
+  FullscreenViewport& viewport = renderer_.viewport();
+  viewport.SetScrollbarMode(ParseScrollbarMode(s.tui.fullscreen_scrollbar));
+  viewport.SetCopyOnSelect(s.tui.fullscreen_copy_on_select);
+  viewport.SetWheelScrollLines(
       ParseWheelScrollLines(s.tui.fullscreen_wheel_scroll_lines));
   overlays_.SetAutocompleteMaxVisible(static_cast<int>(
       std::clamp<std::uint32_t>(s.tui.autocomplete_max_visible, 1u, 100u)));
@@ -540,9 +540,7 @@ void TuiController::HandleSessionReplaced(
   transcript_.ClearRecordOverrides();
   transcript_.InvalidateAll();
   RefreshStartupHeader();
-  renderer_.CloseSearch();
-  renderer_.EndScrollbarDrag();
-  renderer_.ClearSelection();
+  renderer_.viewport().ResetInteraction();
   renderer_.RequestFullRedraw();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -674,7 +672,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleRecordAppended(payload);
         } else if constexpr (std::is_same_v<T, pike::session::BranchSwitched>) {
           ClearOAuthBlocked();
-          renderer_.CloseSearch();
+          renderer_.viewport().CloseSearch();
           transcript_.ClearNotices();
           transcript_.ClearRecordOverrides();
           transcript_.InvalidateAll();
@@ -1196,12 +1194,12 @@ void TuiController::OnKey(const InputEvent& event) {
 
   if (!overlays_.IsModalOpen() &&
       keybindings_.Matches(event, "tui.input.copy")) {
-    if (const auto sel = renderer_.SelectedText();
+    if (const auto sel = renderer_.viewport().SelectedText();
         sel.has_value() && !sel->empty()) {
       last_ctrl_c_at_.reset();
       last_escape_at_.reset();
       auto res = CopyToClipboard(*sel);
-      renderer_.ClearSelection();
+      renderer_.viewport().ClearSelection();
       status_message_ =
           res.has_value()
               ? "copied selection (" + std::to_string(sel->size()) + " bytes)"
@@ -1416,7 +1414,7 @@ void TuiController::ResumeFromTerminalHandoff() {
 }
 
 void TuiController::CopySelectionOrLastAssistant() {
-  if (const auto sel = renderer_.SelectedText();
+  if (const auto sel = renderer_.viewport().SelectedText();
       sel.has_value() && !sel->empty()) {
     auto res = CopyToClipboard(*sel);
     status_message_ =
@@ -1646,9 +1644,9 @@ void TuiController::HandleEscape() {
     InterruptRun();
     return;
   }
-  if (renderer_.SelectedText().has_value()) {
+  if (renderer_.viewport().SelectedText().has_value()) {
     last_escape_at_.reset();
-    renderer_.ClearSelection();
+    renderer_.viewport().ClearSelection();
     Render();
     return;
   }
