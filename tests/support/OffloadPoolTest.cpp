@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/CancelToken.hpp"
@@ -64,9 +66,7 @@ void RunVoidTaskSync(EventLoop& loop, Task<void> task,
 
 }  // namespace
 
-TEST_CASE(
-    "OffloadPool: worker threads execute value closures off-reactor and resume "
-    "coroutines on EventLoop thread") {
+TEST_CASE("OffloadPool executes work and delivers completion on the reactor") {
   EventLoop loop;
   auto pool_res = OffloadPool::Create(loop, 2);
   REQUIRE(pool_res.has_value());
@@ -74,43 +74,47 @@ TEST_CASE(
   CHECK_FALSE(pool->IsInline());
   CHECK(pool->ThreadCount() == 2);
 
-  const std::thread::id reactor_tid = std::this_thread::get_id();
+  SUBCASE("value work runs off the reactor and completion resumes on it") {
+    const std::thread::id reactor_tid = std::this_thread::get_id();
 
-  auto check_thread_hop = [](OffloadPool& p)
-      -> Task<std::tuple<std::thread::id, std::thread::id, int>> {
-    const auto [worker_tid, sum] = co_await p.Run([]() {
-      return std::pair<std::thread::id, int>{std::this_thread::get_id(),
-                                             40 + 2};
-    });
-    const std::thread::id resumed_tid = std::this_thread::get_id();
-    co_return std::tuple{worker_tid, resumed_tid, sum};
-  };
+    auto check_thread_hop = [](OffloadPool& p)
+        -> Task<std::tuple<std::thread::id, std::thread::id, int>> {
+      const auto [worker_tid, sum] = co_await p.Run([]() {
+        return std::pair<std::thread::id, int>{std::this_thread::get_id(),
+                                               40 + 2};
+      });
+      const std::thread::id resumed_tid = std::this_thread::get_id();
+      co_return std::tuple{worker_tid, resumed_tid, sum};
+    };
 
-  const auto [worker_tid, resumed_tid, sum] =
-      RunTaskSync(loop, check_thread_hop(*pool));
-  CHECK(worker_tid != reactor_tid);
-  CHECK(resumed_tid == reactor_tid);
-  CHECK(sum == 42);
-
-  // Concurrent fan-out over 16 offloaded computations.
-  std::vector<Task<int>> fanout;
-  fanout.reserve(16);
-  for (int i = 0; i < 16; ++i) {
-    fanout.push_back(pool->Run([i]() { return i * i; }));
-  }
-  const std::vector<int> squares =
-      RunTaskSync(loop, pike::WhenAll(std::move(fanout)));
-  REQUIRE(squares.size() == 16);
-  for (int i = 0; i < 16; ++i) {
-    CHECK(squares[static_cast<std::size_t>(i)] == i * i);
+    const auto [worker_tid, resumed_tid, sum] =
+        RunTaskSync(loop, check_thread_hop(*pool));
+    CHECK(worker_tid != reactor_tid);
+    CHECK(resumed_tid == reactor_tid);
+    CHECK(sum == 42);
   }
 
-  // Void closure support.
-  std::atomic<int> void_runs{0};
-  RunVoidTaskSync(loop, pool->Run([&void_runs]() {
-    void_runs.fetch_add(1, std::memory_order_relaxed);
-  }));
-  CHECK(void_runs.load(std::memory_order_relaxed) == 1);
+  SUBCASE("concurrent computations return results in submission order") {
+    std::vector<Task<int>> fanout;
+    fanout.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+      fanout.push_back(pool->Run([i]() { return i * i; }));
+    }
+    const std::vector<int> squares =
+        RunTaskSync(loop, pike::WhenAll(std::move(fanout)));
+    REQUIRE(squares.size() == 16);
+    for (int i = 0; i < 16; ++i) {
+      CHECK(squares[static_cast<std::size_t>(i)] == i * i);
+    }
+  }
+
+  SUBCASE("work without a result still completes") {
+    std::atomic<int> void_runs{0};
+    RunVoidTaskSync(loop, pool->Run([&void_runs]() {
+      void_runs.fetch_add(1, std::memory_order_relaxed);
+    }));
+    CHECK(void_runs.load(std::memory_order_relaxed) == 1);
+  }
 }
 
 TEST_CASE(
@@ -206,22 +210,29 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "OffloadPool: destroying unfinished Run task or pool tears down cleanly") {
+TEST_CASE("OffloadPool discards unfinished work when destroyed") {
   EventLoop loop;
-  auto pool_res = OffloadPool::Create(loop, 2);
+  auto pool_res = OffloadPool::CreateInline(loop);
   REQUIRE(pool_res.has_value());
-  std::unique_ptr<OffloadPool> pool = std::move(*pool_res);
+  auto pool = std::move(*pool_res);
 
+  bool ran = false;
   bool completed = false;
-  pike::AsyncOp op = pike::StartTask(loop, pool->Run([]() { return 123; }),
-                                     [&completed](int) { completed = true; });
-  op.Cancel();
-  CHECK_FALSE(completed);
-
+  auto op = pike::StartTask(loop, pool->Run([&] { ran = true; }),
+                            [&] { completed = true; });
+  const auto task_id = op.op;
+  CHECK_FALSE(loop.IsComplete(task_id));
   pool.reset();
-  CHECK(loop.DescribePending().starts_with(
-      "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+
+  const auto pumped = pike::test::PumpTick(loop, EventLoop::Now() + 1s, 0ms);
+  CHECK_FALSE(ran);
+  CHECK_FALSE(completed);
+  CHECK_FALSE(loop.IsComplete(task_id));
+  // The caller still owns the suspended operation after the pool discards it.
+  op.Cancel();
+  CHECK(pumped.has_value());
+  CHECK(loop.IsComplete(task_id));
+  CHECK(pike::test::IsEventLoopIdle(loop));
 }
 
 TEST_CASE(

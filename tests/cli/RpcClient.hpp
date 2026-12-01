@@ -4,6 +4,8 @@
 #include "PikeE2ERunner.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <doctest/doctest.h>
+
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>

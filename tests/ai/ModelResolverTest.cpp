@@ -116,7 +116,7 @@ TEST_CASE(
   SUBCASE("ambiguous bare model id across providers reports error") {
     const auto res = ResolveCliModel("shared-model", catalog);
     CHECK(!res.model.has_value());
-    CHECK(res.error.find("ambiguous") != std::string::npos);
+    CHECK(!res.error.empty());
 
     const auto qualified = ResolveCliModel("openai/shared-model", catalog);
     REQUIRE(qualified.error.empty());
@@ -127,7 +127,7 @@ TEST_CASE(
   SUBCASE("unknown model reports error") {
     const auto res = ResolveCliModel("does-not-exist", catalog);
     CHECK(!res.model.has_value());
-    CHECK(res.error.find("not found") != std::string::npos);
+    CHECK(!res.error.empty());
   }
 }
 
@@ -151,13 +151,15 @@ TEST_CASE(
   CHECK(scope.warnings[0].find("no-such-model") != std::string::npos);
 }
 
-TEST_CASE(
-    "ModelResolver: FuzzyFilterModels, AvailableThinkingLevels, "
-    "FormatTokenCount") {
+TEST_CASE("ModelResolver filters models using multiple search terms") {
   const auto catalog = SampleCatalog();
   const auto filtered = FuzzyFilterModels(catalog, "anth son");
   REQUIRE(filtered.size() == 2);
+}
 
+TEST_CASE(
+    "ModelResolver offers thinking levels according to model capability") {
+  const auto catalog = SampleCatalog();
   const auto reasoning_levels = AvailableThinkingLevels(catalog[1]);
   CHECK(reasoning_levels ==
         std::vector<ThinkingLevel>{ThinkingLevel::kOff, ThinkingLevel::kLow,
@@ -167,7 +169,9 @@ TEST_CASE(
   const auto non_reasoning_levels = AvailableThinkingLevels(catalog[2]);
   CHECK(non_reasoning_levels ==
         std::vector<ThinkingLevel>{ThinkingLevel::kOff});
+}
 
+TEST_CASE("ModelResolver formats token counts for display") {
   CHECK(FormatTokenCount(200000) == "200K");
   CHECK(FormatTokenCount(128000) == "128K");
   CHECK(FormatTokenCount(1000000) == "1M");

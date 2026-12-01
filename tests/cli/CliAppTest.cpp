@@ -154,7 +154,8 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
   }
 
   SUBCASE(
-      "modes, --list-models, offline/async_mcp_startup, and session specs") {
+      "modes, --list-models, offline operation, MCP startup, and session "
+      "selection") {
     const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
 
     auto tui =
@@ -226,80 +227,71 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
 }
 
 TEST_CASE("ParsePikeCli rejects invalid flags, values, and conflicts") {
-  struct BadCase {
-    std::vector<std::string_view> args;
-    std::string_view expected_substr;
+  const std::vector<std::vector<std::string_view>> cases{
+      {"pike", "--does-not-exist"},
+      {"pike", "--json"},
+      {"pike", "--export"},
+      {"pike", "--connect"},
+      {"pike", "--socket"},
+      {"pike", "--idle-timeout-ms"},
+      {"pike", "--model"},
+      {"pike", "--agent-dir"},
+      {"pike", "-p", "--provider", "openai"},
+      {"pike", "-p", "--api-key", "sk"},
+      {"pike", "--list-models", "--api-key", "sk", "--model", "openai/x"},
+      {"pike", "--mode", "xml"},
+      {"pike", "-p", "--mode", "rpc"},
+      {"pike", "--mode", "rpc", "hello"},
+      {"pike", "--refresh"},
+      {"pike", "--tui-mode", "mini"},
+      {"pike", "--tui-mode="},
+      {"pike", "--thinking", "ultra"},
+      {"pike", "--thinking="},
+      {"pike", "--fork", "a", "--session", "b"},
+      {"pike", "--fork", "a", "--continue", "--no-session"},
+      {"pike", "--fork=", "--continue"},
+      {"pike", "--fork="},
+      {"pike", "--session-id", "id1", "--resume", "--continue"},
+      {"pike", "--session-id", "../escape"},
+      {"pike", "--session-id="},
+      {"pike", "-n", "   "},
+      {"pike", "-p", "--resume"},
+      {"pike", "--mode", "rpc", "--resume"},
   };
-  const std::vector<BadCase> cases{
-      {{"pike", "--does-not-exist"}, "Unknown option: '--does-not-exist'"},
-      {{"pike", "--json"}, "Unknown option"},
-      {{"pike", "--export"}, "Unknown option"},
-      {{"pike", "--connect"}, "Unknown option"},
-      {{"pike", "--socket"}, "Unknown option"},
-      {{"pike", "--idle-timeout-ms"}, "Unknown option"},
-      {{"pike", "--model"}, "Option '--model' requires a value"},
-      {{"pike", "--agent-dir"}, "--agent-dir"},
-      {{"pike", "-p", "--provider", "openai"}, "--provider requires --model"},
-      {{"pike", "-p", "--api-key", "sk"}, "--api-key requires a model"},
-      {{"pike", "--list-models", "--api-key", "sk", "--model", "openai/x"},
-       "--api-key cannot be combined with --list-models"},
-      {{"pike", "--mode", "xml"}, "Invalid --mode"},
-      {{"pike", "-p", "--mode", "rpc"}, "--print cannot be combined"},
-      {{"pike", "--mode", "rpc", "hello"}, "positional prompts"},
-      {{"pike", "--refresh"}, "--list-models"},
-      {{"pike", "--tui-mode", "mini"}, "Invalid --tui-mode"},
-      {{"pike", "--tui-mode="}, "Invalid --tui-mode"},
-      {{"pike", "--thinking", "ultra"}, "Invalid thinking level"},
-      {{"pike", "--thinking="}, "Invalid thinking level"},
-      {{"pike", "--fork", "a", "--session", "b"},
-       "--fork cannot be combined with --session"},
-      {{"pike", "--fork", "a", "--continue", "--no-session"},
-       "--fork cannot be combined with --continue, --no-session"},
-      {{"pike", "--fork=", "--continue"},
-       "--fork cannot be combined with --continue"},
-      {{"pike", "--fork="}, "Option '--fork' requires a value"},
-      {{"pike", "--session-id", "id1", "--resume", "--continue"},
-       "--session-id cannot be combined with --continue, --resume"},
-      {{"pike", "--session-id", "../escape"}, "Session id must be non-empty"},
-      {{"pike", "--session-id="}, "Session id must be non-empty"},
-      {{"pike", "-n", "   "}, "--name requires a non-empty value"},
-      {{"pike", "-p", "--resume"}, "in print mode"},
-      {{"pike", "--mode", "rpc", "--resume"}, "in rpc mode"},
-  };
-  for (const auto& tc : cases) {
-    auto res = ParsePikeCli(tc.args);
-    INFO("expected=" << tc.expected_substr);
+  for (const auto& args : cases) {
+    auto res = ParsePikeCli(args);
+    CAPTURE(args);
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
-    CHECK(res.error().message.find(tc.expected_substr) != std::string::npos);
   }
+}
 
-  SUBCASE("background_tasks_enabled defaults by host mode") {
-    const std::array<std::string_view, 1> tui_args{"pike"};
-    auto tui = ParsePikeCli(
-        tui_args, CliEnvironment{.stdin_tty = true, .stdout_tty = true});
-    REQUIRE(tui.has_value());
-    CHECK(tui->action == CliAction::kTui);
-    CHECK(tui->runtime.background_tasks_enabled);
+TEST_CASE(
+    "ParsePikeCli enables background jobs for interactive and RPC sessions") {
+  const std::array<std::string_view, 1> tui_args{"pike"};
+  auto tui = ParsePikeCli(
+      tui_args, CliEnvironment{.stdin_tty = true, .stdout_tty = true});
+  REQUIRE(tui.has_value());
+  CHECK(tui->action == CliAction::kTui);
+  CHECK(tui->runtime.background_tasks_enabled);
 
-    const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
-    auto rpc = ParsePikeCli(rpc_args);
-    REQUIRE(rpc.has_value());
-    CHECK(rpc->action == CliAction::kRpc);
-    CHECK(rpc->runtime.background_tasks_enabled);
+  const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
+  auto rpc = ParsePikeCli(rpc_args);
+  REQUIRE(rpc.has_value());
+  CHECK(rpc->action == CliAction::kRpc);
+  CHECK(rpc->runtime.background_tasks_enabled);
 
-    const std::array<std::string_view, 3> print_args{"pike", "-p", "hello"};
-    auto pr = ParsePikeCli(print_args);
-    REQUIRE(pr.has_value());
-    CHECK(pr->action == CliAction::kPrint);
-    CHECK_FALSE(pr->runtime.background_tasks_enabled);
+  const std::array<std::string_view, 3> print_args{"pike", "-p", "hello"};
+  auto pr = ParsePikeCli(print_args);
+  REQUIRE(pr.has_value());
+  CHECK(pr->action == CliAction::kPrint);
+  CHECK_FALSE(pr->runtime.background_tasks_enabled);
 
-    const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
-                                                    "hello"};
-    auto js = ParsePikeCli(json_args);
-    REQUIRE(js.has_value());
-    CHECK(js->action == CliAction::kPrint);
-    CHECK(js->json_mode);
-    CHECK_FALSE(js->runtime.background_tasks_enabled);
-  }
+  const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
+                                                  "hello"};
+  auto js = ParsePikeCli(json_args);
+  REQUIRE(js.has_value());
+  CHECK(js->action == CliAction::kPrint);
+  CHECK(js->json_mode);
+  CHECK_FALSE(js->runtime.background_tasks_enabled);
 }

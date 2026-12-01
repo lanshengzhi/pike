@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/CancelToken.hpp"
@@ -66,7 +68,7 @@ Task<Result<int>> ComputeChecked(bool ok, int v) {
   co_return doubled;
 }
 
-Task<std::size_t> DeepSymmetricChain(std::size_t hops) {
+Task<std::size_t> DeepImmediateChain(std::size_t hops) {
   std::size_t total = 0;
   for (std::size_t i = 0; i < hops; ++i) {
     total += static_cast<std::size_t>(co_await ImmediateAdd(1, 0));
@@ -104,9 +106,7 @@ Task<void> DelayedVoid(EventLoop& loop, EventLoop::Milliseconds delay,
 
 }  // namespace
 
-TEST_CASE(
-    "CancelToken: immediate callback on pre-cancelled source, live fire, and "
-    "RAII unregistration") {
+TEST_CASE("CancelToken defaults to a token that cannot be cancelled") {
   CancelToken inert;
   CHECK_FALSE(inert.CanBeCancelled());
   CHECK_FALSE(inert.IsCancelled());
@@ -116,7 +116,9 @@ TEST_CASE(
     CHECK_FALSE(static_cast<bool>(reg));
   }
   CHECK(inert_calls == 0);
+}
 
+TEST_CASE("CancelToken invokes only active callbacks once") {
   CancelSource source;
   CancelToken token = source.Token();
   CHECK(token.CanBeCancelled());
@@ -143,15 +145,19 @@ TEST_CASE(
   CHECK(first_calls == 1);
   CHECK(dropped_calls == 0);
   CHECK(reset_calls == 0);
+}
 
-  // Registering on an already-cancelled token invokes immediately inline.
+TEST_CASE("CancelToken invokes new callbacks immediately after cancellation") {
+  CancelSource source;
+  const auto token = source.Token();
+  source.Cancel();
   int late_calls = 0;
   auto late_reg = token.OnCancel([&late_calls]() { ++late_calls; });
   CHECK_FALSE(static_cast<bool>(late_reg));
   CHECK(late_calls == 1);
 }
 
-TEST_CASE("Task: value, move-only, void, and Result propagation") {
+TEST_CASE("Task composes values including move-only results") {
   EventLoop loop;
 
   auto composed = []() -> Task<Result<int>> {
@@ -165,11 +171,17 @@ TEST_CASE("Task: value, move-only, void, and Result propagation") {
   const Result<int> ok_res = RunTaskSync(loop, composed());
   REQUIRE(ok_res.has_value());
   CHECK(*ok_res == 43);
+}
 
+TEST_CASE("Task returns a structured error") {
+  EventLoop loop;
   const Result<int> err_res = RunTaskSync(loop, ComputeChecked(false, 5));
   REQUIRE_FALSE(err_res.has_value());
   CHECK(err_res.error().code == ErrorCode::kInvalidArgument);
+}
 
+TEST_CASE("Task completes without a return value") {
+  EventLoop loop;
   int side_effect = 0;
   auto assign_coro = [](int& dst) -> Task<void> {
     dst = co_await ImmediateAdd(10, 32);
@@ -180,12 +192,11 @@ TEST_CASE("Task: value, move-only, void, and Result propagation") {
 }
 
 TEST_CASE(
-    "Task: 5000 sequential co_await hops execute in constant stack via "
-    "symmetric transfer") {
+    "Task completes deep coroutine chains without overflowing the stack") {
   EventLoop loop;
   constexpr std::size_t kHops = 5000;
 
-  CHECK(RunTaskSync(loop, DeepSymmetricChain(kHops)) == kHops);
+  CHECK(RunTaskSync(loop, DeepImmediateChain(kHops)) == kHops);
   CHECK(RunTaskSync(loop, DeepScheduledChain(loop, 1000)) == 1000);
 }
 
@@ -197,8 +208,7 @@ TEST_CASE(
   SUBCASE("normal timer completion") {
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 5ms));
     CHECK(st.has_value());
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
   SUBCASE("pre-cancelled token completes immediately without arming timer") {
@@ -207,8 +217,7 @@ TEST_CASE(
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
     REQUIRE_FALSE(st.has_value());
     CHECK(st.error().code == ErrorCode::kCancelled);
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
   SUBCASE("mid-sleep CancelSource::Cancel aborts early with kCancelled") {
@@ -217,8 +226,7 @@ TEST_CASE(
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
     REQUIRE_FALSE(st.has_value());
     CHECK(st.error().code == ErrorCode::kCancelled);
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
   SUBCASE(
@@ -227,12 +235,10 @@ TEST_CASE(
     pike::AsyncOp op = pike::StartTask(
         loop, pike::Sleep(loop, 30s),
         [&callback_invoked](Status) { callback_invoked = true; });
-    CHECK_FALSE(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK_FALSE(pike::test::IsEventLoopIdle(loop));
     op.Cancel();
     CHECK_FALSE(callback_invoked);
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 }
 
@@ -255,8 +261,7 @@ TEST_CASE(
     CHECK(a == 100);
     CHECK(b == 200);
     CHECK(completion_order == std::vector<int>{200, 300, 100});
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
   SUBCASE("vector WhenAll handles non-empty, empty, and void task vectors") {
@@ -293,13 +298,11 @@ TEST_CASE(
     pike::AsyncOp op =
         pike::StartTask(loop, all(loop, order),
                         [&called](std::tuple<int, int>) { called = true; });
-    CHECK_FALSE(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK_FALSE(pike::test::IsEventLoopIdle(loop));
     op.Cancel();
     CHECK_FALSE(called);
     CHECK(order.empty());
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 }
 
@@ -336,8 +339,7 @@ TEST_CASE(
     REQUIRE(pumped.has_value());
     CHECK(ran_after_self_cancel);
     CHECK_FALSE(on_complete_invoked);
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
   SUBCASE(
@@ -375,7 +377,6 @@ TEST_CASE(
     CHECK(woke_once);
     CHECK_FALSE(woke_second_sleep);
     CHECK_FALSE(on_complete_invoked);
-    CHECK(loop.DescribePending().starts_with(
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 }

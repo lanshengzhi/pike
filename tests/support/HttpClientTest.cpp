@@ -10,12 +10,9 @@
 #include "pike/support/HttpClient.hpp"
 
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -33,11 +30,6 @@ using pike::ai::StreamEvent;
 using pike::test::ScopedEnv;
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
-
-std::string TempTracePath(std::string_view suffix) {
-  return "/tmp/pike_http_client_" + std::to_string(::getpid()) + "_" +
-         std::string{suffix} + ".sse";
-}
 
 pike::Result<pike::HttpResponse> RunBufferedSync(pike::EventLoop& loop,
                                                  HttpClient& client,
@@ -60,15 +52,16 @@ pike::Result<pike::HttpResponse> RunBufferedSync(pike::EventLoop& loop,
 
 }  // namespace
 
-TEST_CASE(
-    "HttpClient: header lookup, StartBuffered truncation, and CreateUntraced") {
+TEST_CASE("HttpClient finds headers without regard to case") {
   const std::vector<HttpHeader> hdrs{{"Content-Type", "application/json"},
                                      {"Mcp-Session-Id", "s42"}};
   CHECK(FindHttpHeader(hdrs, "content-type") == "application/json");
   CHECK(FindHttpHeader(hdrs, "MCP-SESSION-ID") == "s42");
   CHECK_FALSE(FindHttpHeader(hdrs, "x-missing").has_value());
+}
 
-  ScopedEnv guard("PIKE_TRACE");
+TEST_CASE("HttpClient buffers responses up to the requested byte limit") {
+  const ScopedEnv trace("PIKE_TRACE");
   pike::EventLoop loop;
   LoopbackHttpServer server{loop, [](std::string_view) {
                               return HttpResponseScript{
@@ -81,24 +74,35 @@ TEST_CASE(
   REQUIRE(client.has_value());
   CHECK_FALSE(client->Tracing());
 
-  const auto full = RunBufferedSync(
-      loop, *client, {.method = "GET", .url = server.BaseUrl() + "/full"});
-  REQUIRE(full.has_value());
-  CHECK(full->http_status == 200);
-  CHECK_FALSE(full->truncated);
-  CHECK(full->body == "hello buffered world");
-  CHECK(FindHttpHeader(full->headers, "x-custom") == "v1");
+  SUBCASE("complete response includes body, status, and headers") {
+    const auto full = RunBufferedSync(
+        loop, *client, {.method = "GET", .url = server.BaseUrl() + "/full"});
+    REQUIRE(full.has_value());
+    CHECK(full->http_status == 200);
+    CHECK_FALSE(full->truncated);
+    CHECK(full->body == "hello buffered world");
+    CHECK(FindHttpHeader(full->headers, "x-custom") == "v1");
+  }
 
-  const auto capped = RunBufferedSync(
-      loop, *client, {.method = "GET", .url = server.BaseUrl() + "/cap"}, 8);
-  REQUIRE(capped.has_value());
-  CHECK(capped->truncated);
-  CHECK(capped->body == "hello bu");
+  SUBCASE("oversized response returns a truncated prefix") {
+    const auto capped = RunBufferedSync(
+        loop, *client, {.method = "GET", .url = server.BaseUrl() + "/cap"}, 8);
+    REQUIRE(capped.has_value());
+    CHECK(capped->truncated);
+    CHECK(capped->body == "hello bu");
+  }
+}
 
-  // CreateUntraced ignores PIKE_TRACE and creates no trace file.
-  const std::string untraced_path = TempTracePath("untraced");
-  std::remove(untraced_path.c_str());
-  ::setenv("PIKE_TRACE", untraced_path.c_str(), 1);
+TEST_CASE("HttpClient can opt out of configured tracing") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string untraced_path = dir.Path() + "/untraced.sse";
+  const ScopedEnv trace("PIKE_TRACE", untraced_path);
+  pike::EventLoop loop;
+  LoopbackHttpServer server{loop, [](std::string_view) {
+                              return HttpResponseScript{.chunks = {"response"}};
+                            }};
+  REQUIRE(server.ok());
   HttpClient untraced = HttpClient::CreateUntraced(loop);
   CHECK_FALSE(untraced.Tracing());
   REQUIRE(RunBufferedSync(loop, untraced,
@@ -109,23 +113,38 @@ TEST_CASE(
   CHECK_FALSE(ReadFileToString(untraced_path).has_value());
 }
 
-TEST_CASE(
-    "HttpClient: PIKE_TRACE redaction, MockAdapter replay, collision, and "
-    "unwritable path") {
-  ScopedEnv guard("PIKE_TRACE");
+TEST_CASE("HttpClient reports a trace path it cannot open") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const ScopedEnv trace("PIKE_TRACE", dir.Path() + "/missing/trace.sse");
   pike::EventLoop loop;
+  auto client = HttpClient::Create(loop);
+  REQUIRE_FALSE(client.has_value());
+  CHECK(client.error().code == pike::ErrorCode::kIoError);
+}
 
-  // Unwritable trace path fails Create with kIoError.
-  ::setenv("PIKE_TRACE", "/nonexistent-dir/pike/trace.sse", 1);
-  auto bad = HttpClient::Create(loop);
-  REQUIRE_FALSE(bad.has_value());
-  CHECK(bad.error().code == pike::ErrorCode::kIoError);
+TEST_CASE("HttpClient gives each active trace path a single owner") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const ScopedEnv trace("PIKE_TRACE", dir.Path() + "/trace.sse");
+  pike::EventLoop loop;
+  {
+    auto client = HttpClient::Create(loop);
+    REQUIRE(client.has_value());
+    CHECK(client->Tracing());
+    auto duplicate = HttpClient::Create(loop);
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error().code == pike::ErrorCode::kAlreadyExists);
+  }
+  CHECK(HttpClient::Create(loop).has_value());
+}
 
-  // Live trace redacts request/response secrets, rejects duplicate client, and
-  // replays via MockAdapter.
-  const std::string path = TempTracePath("replay");
-  std::remove(path.c_str());
-  ::setenv("PIKE_TRACE", path.c_str(), 1);
+TEST_CASE("HttpClient records replayable traces with credentials redacted") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string path = dir.Path() + "/trace.sse";
+  const ScopedEnv trace("PIKE_TRACE", path);
+  pike::EventLoop loop;
 
   const std::string payload =
       "data: "
@@ -154,11 +173,6 @@ TEST_CASE(
     auto client = HttpClient::Create(loop);
     REQUIRE(client.has_value());
     CHECK(client->Tracing());
-
-    // Second live client on same path fails with kAlreadyExists.
-    auto dup = HttpClient::Create(loop);
-    REQUIRE_FALSE(dup.has_value());
-    CHECK(dup.error().code == pike::ErrorCode::kAlreadyExists);
 
     HttpRequest req{.method = "POST",
                     .url = server.BaseUrl() + "/v1/chat/completions"};
@@ -199,8 +213,4 @@ TEST_CASE(
           }).has_value());
   CHECK(replayed_text == "trace ok");
   CHECK(saw_stop);
-
-  // Path becomes claimable again after first client teardown.
-  CHECK(HttpClient::Create(loop).has_value());
-  std::remove(path.c_str());
 }

@@ -194,6 +194,17 @@ std::size_t CountPatches(const std::vector<session::ReadModelPatch>& patches) {
       }));
 }
 
+template <typename Record, typename Predicate>
+const session::ReadRecord* FindRecord(const session::ReadModelBase& snapshot,
+                                      Predicate matches) {
+  const auto entry =
+      std::ranges::find_if(snapshot.records, [&](const auto& item) {
+        const auto* record = std::get_if<Record>(&item.record);
+        return record != nullptr && matches(*record);
+      });
+  return entry == snapshot.records.end() ? nullptr : &*entry;
+}
+
 inline std::string LastAssistantText(const session::ReadModelBase& snapshot) {
   for (std::size_t i = snapshot.records.size(); i > 0; --i) {
     if (const auto* assistant = std::get_if<session::AssistantTurnRecord>(

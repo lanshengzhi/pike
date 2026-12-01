@@ -93,24 +93,9 @@ TEST_CASE(
     "ReadModel: patch algebra, validation, branch switch, recovery, queues, "
     "and terminal transitions") {
   SUBCASE(
-      "ordered patches, branch switch, labels, settings, and in-place tail "
-      "cap") {
+      "streams assistant and tool activity until the tool result is "
+      "committed") {
     ReadModelBase base;
-    base.session_id = "s-alg";
-    base.provider = "anthropic";
-    base.model = "claude-sonnet";
-
-    pike::config::Settings updated;
-    updated.tui.hide_thinking_block = true;
-    updated.tui.fullscreen_scrollbar = "always";
-    updated.steering_mode = pike::config::QueueDeliveryMode::kAll;
-    updated.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
-    updated.compaction.enabled = false;
-    updated.retry.enabled = false;
-    pike::session::ReadResources reloaded;
-    reloaded.reload_generation = 2;
-    reloaded.settings = updated;
-
     const std::vector<ReadModelPatch> patches{
         {.revision = 1, .payload = PromptAdmitted{.prompt = "hello"}},
         {.revision = 2,
@@ -138,6 +123,36 @@ TEST_CASE(
                                                          .success = true,
                                                          .content = "out\n"},
                            .timestamp = "2026-03-01T10:00:02.000Z"}},
+    };
+    const auto live = ApplyReadModelPatches(base, std::span{patches}.first(6));
+    REQUIRE(live.has_value());
+    CHECK(live->status == SessionStatus::kRunning);
+    CHECK(live->streaming_reasoning == "think");
+    CHECK(live->streaming_text == "hi");
+    REQUIRE(live->active_tools.size() == 1);
+    CHECK(live->active_tools.front().tool_call_id == "t1");
+    CHECK(live->active_tools.front().stdout_tail == "out\n");
+    const auto applied = ApplyReadModelPatches(base, patches);
+    REQUIRE(applied.has_value());
+    CHECK(applied->active_cursor == "r2");
+    CHECK(applied->streaming_text == "hi");
+    CHECK(applied->active_tools.empty());
+    REQUIRE_FALSE(applied->records.empty());
+    const auto* tool =
+        std::get_if<ToolExecutionRecord>(&applied->records.back().record);
+    REQUIRE(tool != nullptr);
+    CHECK(tool->success);
+    CHECK(tool->content == "out\n");
+  }
+
+  SUBCASE(
+      "finishing a run clears transient activity and leaves queued work "
+      "visible") {
+    ReadModelBase base;
+    base.revision = 7;
+    base.status = SessionStatus::kRunning;
+    base.streaming_text = "hi";
+    const std::vector<ReadModelPatch> patches{
         {.revision = 8,
          .payload = RecoveryRetryScheduled{.attempt = 1,
                                            .budget = 2,
@@ -155,6 +170,50 @@ TEST_CASE(
                                              .text = "steer"}}}},
         {.revision = 13,
          .payload = RunFinished{.outcome = RunOutcome::kCompleted}},
+    };
+    const auto backoff =
+        ApplyReadModelPatches(base, std::span{patches}.first(2));
+    REQUIRE(backoff.has_value());
+    CHECK(backoff->recovery.phase ==
+          pike::session::RecoveryPhase::kRetryScheduled);
+    CHECK(backoff->recovery.retry_attempt == 1);
+    CHECK(backoff->recovery.retry_remaining_ms == 25);
+    CHECK(backoff->streaming_text.empty());
+    const auto retry = ApplyReadModelPatch(*backoff, patches[2]);
+    CHECK(retry.recovery.phase == pike::session::RecoveryPhase::kIdle);
+    const auto compacting = ApplyReadModelPatch(retry, patches[3]);
+    CHECK(compacting.recovery.phase ==
+          pike::session::RecoveryPhase::kCompacting);
+    const auto applied = ApplyReadModelPatches(base, patches);
+    REQUIRE(applied.has_value());
+    CHECK(applied->revision == patches.back().revision);
+    CHECK(applied->streaming_text.empty());
+    CHECK(applied->active_tools.empty());
+    CHECK(applied->recovery.phase == pike::session::RecoveryPhase::kIdle);
+    CHECK_FALSE(applied->settled());
+    REQUIRE(applied->queued_prompts.size() == 1);
+    CHECK(applied->queued_prompts.front().text == "steer");
+  }
+
+  SUBCASE(
+      "switches branch, labels a record, and applies model and resource "
+      "settings") {
+    ReadModelBase base;
+    base.revision = 13;
+    base.records.push_back(
+        {.id = "r1", .record = UserPromptRecord{.text = "hello"}});
+    pike::config::Settings updated;
+    updated.tui.hide_thinking_block = true;
+    updated.tui.fullscreen_scrollbar = "always";
+    updated.steering_mode = pike::config::QueueDeliveryMode::kAll;
+    updated.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
+    updated.compaction.enabled = false;
+    updated.retry.enabled = false;
+    pike::session::ReadResources reloaded;
+    reloaded.reload_generation = 2;
+    reloaded.settings = updated;
+
+    const std::vector<ReadModelPatch> patches{
         {.revision = 14,
          .payload = BranchSwitched{.active_cursor = "r1", .lineage = {"r1"}}},
         {.revision = 15,
@@ -179,10 +238,9 @@ TEST_CASE(
          .payload = pike::session::ResourcesReloaded{.resources = reloaded,
                                                      .thinking_level = "high"}},
     };
-
     const auto applied = ApplyReadModelPatches(base, patches);
     REQUIRE(applied.has_value());
-    CHECK(applied->revision == 18);
+    CHECK(applied->revision == patches.back().revision);
     CHECK(applied->active_cursor == "m1");
     CHECK(applied->provider == "openai");
     CHECK(applied->model == "gpt-5");
@@ -194,10 +252,6 @@ TEST_CASE(
     CHECK_FALSE(applied->auto_retry_enabled);
     REQUIRE(applied->labels.size() == 1);
     CHECK(applied->labels[0].label == "v1");
-    CHECK(applied->streaming_text.empty());
-    CHECK(applied->active_tools.empty());
-    CHECK_FALSE(applied->settled());  // Still has queued prompt 1.
-
     // Clearing a label removes it.
     const ReadModelBase cleared = ApplyReadModelPatch(
         *applied, {.revision = 19,
@@ -207,8 +261,14 @@ TEST_CASE(
                        .record = pike::session::LabelRecord{
                            .target_id = "r1", .label = std::nullopt}}});
     CHECK(cleared.labels.empty());
+  }
 
-    // Rejects gaps, duplicates, zero revision, and stale base.
+  SUBCASE("rejects zero, duplicate, gapped, and stale revisions") {
+    ReadModelBase base;
+    const ReadModelPatch first{.revision = 1,
+                               .payload = AssistantTextDelta{.text = "first"}};
+    const ReadModelPatch duplicate[]{first, first};
+    CHECK_FALSE(ApplyReadModelPatches(base, duplicate).has_value());
     CHECK_FALSE(
         ApplyReadModelPatches(
             base,
@@ -223,9 +283,12 @@ TEST_CASE(
             .has_value());
     ReadModelBase ahead = base;
     ahead.revision = 5;
-    CHECK_FALSE(ApplyReadModelPatches(ahead, patches).has_value());
+    CHECK_FALSE(ApplyReadModelPatches(ahead, std::span{&first, 1}).has_value());
+  }
 
-    // In-place patch avoids copying records and bounds tool tail.
+  SUBCASE(
+      "in-place output updates retain history storage and cap the visible tool "
+      "tail") {
     ReadModelBase inplace;
     inplace.records.push_back(
         {.id = "r0", .record = UserPromptRecord{.text = "hi"}});
@@ -250,6 +313,7 @@ TEST_CASE(
                                              .stream = ReadToolStream::kStdout,
                                              .text = "+END"}});
     CHECK(inplace.records.data() == ptr);
+    REQUIRE(inplace.active_tools.size() == 1);
     CHECK(inplace.active_tools[0].stdout_tail.size() ==
           pike::session::kToolTailBytes);
     CHECK(inplace.active_tools[0].stdout_tail.ends_with("TAIL+END"));

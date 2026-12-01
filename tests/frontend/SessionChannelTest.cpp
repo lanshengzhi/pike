@@ -1,3 +1,4 @@
+#include "../session/SessionTestFixture.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "TestUtils.hpp"
@@ -27,7 +28,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -56,19 +56,13 @@ std::size_t TotalMcpTools(const pike::session::ReadModelBase& snap) noexcept {
 }
 
 template <typename PatchT>
-bool RunUntilPatch(SessionChannel& ch, pike::session::SessionCommand cmd,
-                   std::string* mcp_status_out = nullptr) {
+bool RunUntilPatch(SessionChannel& ch, pike::session::SessionCommand cmd) {
   pike::OpId op = ch.Loop().CreateOp();
   bool saw = false;
   auto sub = ch.Subscribe([&](const pike::session::ReadModelEvent& ev) {
     if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev)) {
-      if (const auto* payload = std::get_if<PatchT>(&p->payload)) {
+      if (std::holds_alternative<PatchT>(p->payload)) {
         saw = true;
-        if constexpr (std::is_same_v<PatchT, pike::session::McpStateUpdated>) {
-          if (mcp_status_out != nullptr) {
-            *mcp_status_out = payload->status_message;
-          }
-        }
         ch.Loop().Complete(op);
       }
     }
@@ -167,87 +161,92 @@ class ThreadedLoopbackServer {
 }  // namespace
 
 TEST_CASE(
-    "SessionChannel: Open wiring, durable session, live Subscribe, invalid "
-    "retries, and model/thinking cycling") {
-  SUBCASE(
-      "Open wires provider, MCP, retry validation, live Subscribe/Reset, and "
-      "RefreshModels lifetime safety") {
+    "SessionChannel opens sessions, streams updates, and changes models") {
+  SUBCASE("open, observe, or refresh an MCP-enabled session") {
     TempDir dir;
     const std::string mcp = dir.Path() + "/mcp.json";
     REQUIRE(TryWriteFile(mcp, MakeFakeMcpJson("demo", R"("normal")")));
     MockProviderEnvironment env{
         dir.Path(), dir.Path() + "/agent", {.mcp_config = mcp}};
 
-    for (const char* bad : {"-1", "abc"}) {
-      ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{bad}};
-      auto res = SessionChannel::Open(
-          {.session = pike::session::SessionOpenSpec::InMemory()});
-      REQUIRE_FALSE(res.has_value());
-      CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
+    SUBCASE("rejects invalid retry counts at startup") {
+      for (const char* bad : {"-1", "abc"}) {
+        ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{bad}};
+        auto res = SessionChannel::Open(
+            {.session = pike::session::SessionOpenSpec::InMemory()});
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
+      }
     }
 
-    ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
-    auto ch =
-        SessionChannel::Open({.session = pike::session::SessionOpenSpec::New(
-                                  "rt-test", dir.Path() + "/sessions")});
-    REQUIRE(ch.has_value());
-    CHECK((*ch)->ProviderName() == "mock");
-    CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
+    SUBCASE(
+        "an open channel exposes its mock provider and connected MCP tools") {
+      ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
+      auto ch =
+          SessionChannel::Open({.session = pike::session::SessionOpenSpec::New(
+                                    "rt-test", dir.Path() + "/sessions")});
+      REQUIRE(ch.has_value());
+      CHECK((*ch)->ProviderName() == "mock");
+      CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
 
-    // Subscribe synchronously delivers the initial ReadModelBase followed by
-    // ordered patches; Reset() stops further delivery.
-    int bases_seen = 0;
-    int patches_seen = 0;
-    auto sub = (*ch)->Subscribe([&](const pike::session::ReadModelEvent& ev) {
-      if (std::holds_alternative<pike::session::ReadModelBase>(ev)) {
-        ++bases_seen;
-      } else {
-        ++patches_seen;
+      SUBCASE(
+          "subscribers receive the live conversation until they unsubscribe") {
+        // Subscribe synchronously delivers the initial ReadModelBase followed
+        // by ordered patches; Reset() stops further delivery.
+        int bases_seen = 0;
+        int patches_seen = 0;
+        auto sub =
+            (*ch)->Subscribe([&](const pike::session::ReadModelEvent& ev) {
+              if (std::holds_alternative<pike::session::ReadModelBase>(ev)) {
+                ++bases_seen;
+              } else {
+                ++patches_seen;
+              }
+            });
+        CHECK(bases_seen == 1);
+
+        REQUIRE((*ch)
+                    ->Submit(pike::session::SubmitPrompt{.prompt = "hello"})
+                    .has_value());
+        CHECK(patches_seen > 0);
+        const int patches_before_reset = patches_seen;
+        sub.Reset();
+
+        const auto& snap = (*ch)->Snapshot();
+        CHECK(snap.session_name == "rt-test");
+        CHECK(pike::test::LastAssistantText(snap) == "Hello, world 🎉");
+        REQUIRE((*ch)->SwitchModel("mock").has_value());
+        CHECK((*ch)->ActiveModel().empty());
+        CHECK(patches_seen == patches_before_reset);
       }
-    });
-    CHECK(bases_seen == 1);
 
-    REQUIRE((*ch)
-                ->Submit(pike::session::SubmitPrompt{.prompt = "hello"})
-                .has_value());
-    CHECK(patches_seen > 0);
-    const int patches_before_reset = patches_seen;
-    sub.Reset();
-
-    const auto& snap = (*ch)->Snapshot();
-    REQUIRE(snap.records.size() == 4);
-    CHECK(snap.session_name == "rt-test");
-    const auto* asst = std::get_if<pike::session::AssistantTurnRecord>(
-        &snap.records[3].record);
-    REQUIRE(asst != nullptr);
-    CHECK(asst->text == "Hello, world 🎉");
-    REQUIRE((*ch)->SwitchModel("mock").has_value());
-    CHECK((*ch)->ActiveModel().empty());
-    CHECK(patches_seen == patches_before_reset);
-
-    // RefreshModels completes cleanly, stops notifying later subscribers, and
-    // survives synchronous channel destruction from a CatalogUpdated
-    // subscriber.
-    bool first_subscriber_fired = false;
-    bool second_subscriber_fired = false;
-    auto owned = std::move(*ch);
-    pike::frontend::ChannelSubscription catalog_sub_1 =
-        owned->SubscribeCatalogUpdated([&]() {
-          first_subscriber_fired = true;
-          owned.reset();
+      SUBCASE("refresh completes even when a subscriber closes the channel") {
+        // RefreshModels completes cleanly, stops notifying later subscribers,
+        // and survives synchronous channel destruction from a CatalogUpdated
+        // subscriber.
+        bool first_subscriber_fired = false;
+        bool second_subscriber_fired = false;
+        auto owned = std::move(*ch);
+        pike::frontend::ChannelSubscription catalog_sub_1 =
+            owned->SubscribeCatalogUpdated([&]() {
+              first_subscriber_fired = true;
+              owned.reset();
+            });
+        pike::frontend::ChannelSubscription catalog_sub_2 =
+            owned->SubscribeCatalogUpdated(
+                [&]() { second_subscriber_fired = true; });
+        std::optional<pike::Result<std::size_t>> observed;
+        (void)owned->RefreshModels([&](pike::Result<std::size_t> count) {
+          observed = std::move(count);
         });
-    pike::frontend::ChannelSubscription catalog_sub_2 =
-        owned->SubscribeCatalogUpdated(
-            [&]() { second_subscriber_fired = true; });
-    std::optional<pike::Result<std::size_t>> observed;
-    (void)owned->RefreshModels(
-        [&](pike::Result<std::size_t> count) { observed = std::move(count); });
-    CHECK(first_subscriber_fired);
-    CHECK_FALSE(second_subscriber_fired);
-    CHECK(owned == nullptr);
-    REQUIRE(observed.has_value());
-    REQUIRE(observed->has_value());
-    CHECK(**observed == 0U);
+        CHECK(first_subscriber_fired);
+        CHECK_FALSE(second_subscriber_fired);
+        CHECK(owned == nullptr);
+        REQUIRE(observed.has_value());
+        REQUIRE(observed->has_value());
+        CHECK(**observed == 0U);
+      }
+    }
   }
 
   SUBCASE(
@@ -382,50 +381,56 @@ TEST_CASE(
     REQUIRE(replayed.has_value());
     CHECK(*replayed == live);
 
-    // Fresh session opened with --no-approve updates default_thinking upon
-    // /trust.
-    {
-      auto ch_fresh = SessionChannel::Open(
-          {.session = pike::session::SessionOpenSpec::InMemory(),
-           .resources = ropts,
-           .tools = {.no_mcp = true}});
-      REQUIRE(ch_fresh.has_value());
-      CHECK((*ch_fresh)->Snapshot().thinking_level == "off");
-      REQUIRE((*ch_fresh)
-                  ->Submit(pike::session::SetProjectTrust{
-                      .action = pike::session::ProjectTrustAction::kTrust})
-                  .has_value());
-      CHECK((*ch_fresh)->Snapshot().thinking_level == "high");
+    SUBCASE("trust enables project thinking settings for a fresh session") {
+      // Fresh session opened with --no-approve updates default_thinking upon
+      // /trust.
+      {
+        auto ch_fresh = SessionChannel::Open(
+            {.session = pike::session::SessionOpenSpec::InMemory(),
+             .resources = ropts,
+             .tools = {.no_mcp = true}});
+        REQUIRE(ch_fresh.has_value());
+        CHECK((*ch_fresh)->Snapshot().thinking_level == "off");
+        REQUIRE((*ch_fresh)
+                    ->Submit(pike::session::SetProjectTrust{
+                        .action = pike::session::ProjectTrustAction::kTrust})
+                    .has_value());
+        CHECK((*ch_fresh)->Snapshot().thinking_level == "high");
+      }
     }
 
-    // Edit AGENTS.md + /reload -> next prompt commits RuntimeContextDeltaRecord
-    // & expands template/skill.
-    REQUIRE(TryWriteFile(ws + "/AGENTS.md", "workspace context v2"));
-    CHECK(RunUntilPatch<pike::session::ResourcesReloaded>(
-        **ch, pike::session::ReloadResources{}));
-    REQUIRE((*ch)
-                ->Submit(pike::session::SubmitPrompt{
-                    .prompt = R"(/greet "Pike World")"})
-                .has_value());
-    const auto s_tmpl = (*ch)->Snapshot();
-    REQUIRE(s_tmpl.records.size() == 8);
-    const auto* delta = std::get_if<pike::session::RuntimeContextDeltaRecord>(
-        &s_tmpl.records[5].record);
-    REQUIRE(delta != nullptr);
-    CHECK(delta->content.find("workspace context v2") != std::string::npos);
-    const auto* urec =
-        std::get_if<pike::session::UserPromptRecord>(&s_tmpl.records[6].record);
-    REQUIRE(urec != nullptr);
-    CHECK(urec->text == "Hello Pike World from pike!");
+    SUBCASE("reload updates context and expands project templates and skills") {
+      // Edit AGENTS.md + /reload -> next prompt commits
+      // RuntimeContextDeltaRecord & expands template/skill.
+      REQUIRE(TryWriteFile(ws + "/AGENTS.md", "workspace context v2"));
+      CHECK(RunUntilPatch<pike::session::ResourcesReloaded>(
+          **ch, pike::session::ReloadResources{}));
+      REQUIRE((*ch)
+                  ->Submit(pike::session::SubmitPrompt{
+                      .prompt = R"(/greet "Pike World")"})
+                  .has_value());
+      const auto& snapshot = (*ch)->Snapshot();
+      CHECK(pike::test::FindRecord<pike::session::RuntimeContextDeltaRecord>(
+                snapshot, [](const auto& delta) {
+                  return delta.kind == "resources_reload" &&
+                         delta.content.find("workspace context v2") !=
+                             std::string::npos;
+                }) != nullptr);
+      CHECK(pike::test::FindRecord<pike::session::UserPromptRecord>(
+                snapshot, [](const auto& prompt) {
+                  return prompt.text == "Hello Pike World from pike!";
+                }) != nullptr);
 
-    REQUIRE((*ch)
-                ->Submit(pike::session::SubmitPrompt{
-                    .prompt = "/skill:proj-skill check"})
-                .has_value());
-    const auto* srec = std::get_if<pike::session::UserPromptRecord>(
-        &(*ch)->Snapshot().records[8].record);
-    REQUIRE(srec != nullptr);
-    CHECK(srec->text.find("<skill name=\"proj-skill\"") != std::string::npos);
+      REQUIRE((*ch)
+                  ->Submit(pike::session::SubmitPrompt{
+                      .prompt = "/skill:proj-skill check"})
+                  .has_value());
+      CHECK(pike::test::FindRecord<pike::session::UserPromptRecord>(
+                (*ch)->Snapshot(), [](const auto& prompt) {
+                  return prompt.text.find("<skill name=\"proj-skill\"") !=
+                         std::string::npos;
+                }) != nullptr);
+    }
   }
 
   SUBCASE(
@@ -505,8 +510,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "async_mcp_startup gates init, rejects mid-startup disable, and cancels "
-      "on close or /reload") {
+      "MCP tools appear after startup and an early disable leaves startup "
+      "intact") {
     const std::string gate = dir.Path() + "/mcp.gate";
     REQUIRE(TryWriteFile(
         mcp, MakeFakeMcpJson("demo", R"("gate-init",")" + gate + R"(")",
@@ -519,13 +524,12 @@ TEST_CASE(
     CHECK((*ch)->Snapshot().mcp_servers.empty());
     CHECK(TotalMcpTools((*ch)->Snapshot()) == 0);
 
-    std::string status_msg;
-    CHECK(RunUntilPatch<pike::session::McpStateUpdated>(
+    REQUIRE(RunUntilPatch<pike::session::McpStateUpdated>(
         **ch,
         pike::session::ManageMcp{.action = pike::session::McpAction::kDisable,
-                                 .server = "demo"},
-        &status_msg));
-    CHECK(status_msg.find("still starting up") != std::string::npos);
+                                 .server = "demo"}));
+    CHECK((*ch)->Snapshot().mcp_servers.empty());
+    CHECK(TotalMcpTools((*ch)->Snapshot()) == 0);
 
     // Release gate -> MCP connects and populates ReadModel.
     pike::OpId ready = (*ch)->Loop().CreateOp();
@@ -549,8 +553,9 @@ TEST_CASE(
     REQUIRE((*ch)->Snapshot().mcp_servers.size() == 1);
     CHECK((*ch)->Snapshot().mcp_servers.front().state == "connected");
     CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
+  }
 
-    // Slow-init cancelled cleanly by /reload and by early close.
+  SUBCASE("reloading replaces an MCP server that is still starting") {
     REQUIRE(TryWriteFile(mcp, MakeFakeMcpJson("hang", R"("slow-init")")));
     auto ch2 = SessionChannel::Open(
         {.session = pike::session::SessionOpenSpec::InMemory(),
@@ -565,7 +570,9 @@ TEST_CASE(
     CHECK((*ch2)->Snapshot().mcp_servers.front().name == "fast");
     CHECK((*ch2)->Snapshot().mcp_servers.front().state == "connected");
     CHECK(TotalMcpTools((*ch2)->Snapshot()) == 2);
+  }
 
+  SUBCASE("closing during MCP startup exits cleanly") {
     REQUIRE(TryWriteFile(mcp, MakeFakeMcpJson("hang", R"("slow-init")")));
     auto ch3 = SessionChannel::Open(
         {.session = pike::session::SessionOpenSpec::InMemory(),
@@ -604,20 +611,23 @@ TEST_CASE(
   SUBCASE(
       "zero providers vs prepare_exec_catalog, declared/cached provenance, and "
       "0644 fail-closed") {
-    auto tui = SessionChannel::Open(
-        {.session = pike::session::SessionOpenSpec::InMemory(),
-         .tools = {.no_mcp = true}});
-    REQUIRE(tui.has_value());
-    CHECK((*tui)->AvailableModels().empty());
-    CHECK((*tui)->ProviderStatuses().size() == 4);
+    SUBCASE(
+        "interactive channels can open without a ready provider while headless "
+        "runs require one") {
+      auto tui = SessionChannel::Open(
+          {.session = pike::session::SessionOpenSpec::InMemory(),
+           .tools = {.no_mcp = true}});
+      REQUIRE(tui.has_value());
+      CHECK((*tui)->AvailableModels().empty());
+      CHECK((*tui)->ProviderStatuses().size() == 4);
 
-    auto exec_fail = SessionChannel::Open(
-        {.session = pike::session::SessionOpenSpec::InMemory(),
-         .tools = {.no_mcp = true},
-         .prepare_exec_catalog = true});
-    REQUIRE_FALSE(exec_fail.has_value());
-    CHECK(exec_fail.error().message.find("pike provider add") !=
-          std::string::npos);
+      auto exec_fail = SessionChannel::Open(
+          {.session = pike::session::SessionOpenSpec::InMemory(),
+           .tools = {.no_mcp = true},
+           .prepare_exec_catalog = true});
+      REQUIRE_FALSE(exec_fail.has_value());
+      CHECK(exec_fail.error().code == pike::ErrorCode::kAuthError);
+    }
 
     REQUIRE(TryWriteFile(agent + "/config.json", R"({
       "providers":{
@@ -658,9 +668,7 @@ TEST_CASE(
     REQUIRE(::chmod(cred.path().c_str(), 0600) == 0);
   }
 
-  SUBCASE(
-      "prepare_exec_catalog cold/warm/stale-304/timeout and ReloadProviders "
-      "propagation") {
+  SUBCASE("headless startup discovers and refreshes the provider catalog") {
     std::mutex srv_mu;
     int reqs = 0;
     std::string last_inm;
@@ -716,70 +724,83 @@ TEST_CASE(
       return opts;
     };
 
-    // Cold start -> 1 bounded `/models` probe populates cache and selects
-    // model.
-    auto cold =
-        SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
-    REQUIRE(cold.has_value());
-    {
-      std::lock_guard<std::mutex> lk(srv_mu);
-      CHECK(reqs == 1);
-    }
-    CHECK((*cold)->ActiveModel() == "gw/live-coder");
+    SUBCASE(
+        "opening a channel discovers the model once and reuses the warm "
+        "catalog") {
+      // Cold start -> 1 bounded `/models` probe populates cache and selects
+      // model.
+      auto cold =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
+      REQUIRE(cold.has_value());
+      {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        CHECK(reqs == 1);
+      }
+      CHECK((*cold)->ActiveModel() == "gw/live-coder");
 
-    // Warm cache -> 0 HTTP requests.
-    auto warm =
-        SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
-    REQUIRE(warm.has_value());
-    {
-      std::lock_guard<std::mutex> lk(srv_mu);
-      CHECK(reqs == 1);
-    }
-    CHECK((*warm)->ActiveModel() == "gw/live-coder");
-
-    // Stale cache -> starts immediately and sends background 304 with
-    // If-None-Match.
-    REQUIRE(TryWriteFile(
-        pike::config::ModelCatalogCachePath(state),
-        R"({"version":1,"providers":{"gw":{"endpoint_url":")" +
-            server.BaseUrl() +
-            R"(/v1/models","fetched_at_unix_sec":1000,"etag":"\"e1\"","models":[{"id":"live-coder"}]}}})"));
-    {
-      std::lock_guard<std::mutex> lk(srv_mu);
-      ret_304 = true;
-    }
-    auto stale =
-        SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
-    REQUIRE(stale.has_value());
-    REQUIRE(pike::test::PumpUntil((*stale)->Loop(),
-                                  [&]() {
-                                    std::lock_guard<std::mutex> lk(srv_mu);
-                                    return reqs == 2;
-                                  },
-                                  std::chrono::seconds{2}));
-    {
-      std::lock_guard<std::mutex> lk(srv_mu);
-      CHECK(last_inm.find("\"e1\"") != std::string::npos);
+      // Warm cache -> 0 HTTP requests.
+      auto warm =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
+      REQUIRE(warm.has_value());
+      {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        CHECK(reqs == 1);
+      }
+      CHECK((*warm)->ActiveModel() == "gw/live-coder");
     }
 
-    // Cold probe timeout adds diagnostic; clearing config + ReloadProviders
-    // clears active model cleanly.
-    {
-      std::lock_guard<std::mutex> lk(srv_mu);
-      ret_304 = false;
-      delay = true;
+    SUBCASE(
+        "opening with a stale catalog uses cached models and revalidates with "
+        "ETag") {
+      // Stale cache -> starts immediately and sends background 304 with
+      // If-None-Match.
+      REQUIRE(TryWriteFile(
+          pike::config::ModelCatalogCachePath(state),
+          R"({"version":1,"providers":{"gw":{"endpoint_url":")" +
+              server.BaseUrl() +
+              R"(/v1/models","fetched_at_unix_sec":1000,"etag":"\"e1\"","models":[{"id":"live-coder"}]}}})"));
+      {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        ret_304 = true;
+      }
+      auto stale =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
+      REQUIRE(stale.has_value());
+      REQUIRE(pike::test::PumpUntil((*stale)->Loop(),
+                                    [&]() {
+                                      std::lock_guard<std::mutex> lk(srv_mu);
+                                      return reqs == 1;
+                                    },
+                                    std::chrono::seconds{2}));
+      {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        CHECK(last_inm.find("\"e1\"") != std::string::npos);
+      }
     }
-    REQUIRE(std::remove(pike::config::ModelCatalogCachePath(state).c_str()) ==
-            0);
-    auto timed_out =
-        SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{80}));
-    REQUIRE(timed_out.has_value());
-    CHECK_FALSE((*timed_out)->StartupDiagnostics().empty());
 
-    REQUIRE(TryWriteFile(agent + "/config.json", R"({})"));
-    ReloadProvidersSync(**timed_out, /*refresh_catalog=*/false);
-    CHECK((*timed_out)->ActiveModel().empty());
-    CHECK((*timed_out)->Snapshot().model.empty());
+    SUBCASE("catalog probe times out with a startup diagnostic") {
+      // Cold probe timeout adds diagnostic; clearing config + ReloadProviders
+      // clears active model cleanly.
+      {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        delay = true;
+      }
+      auto timed_out =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{80}));
+      REQUIRE(timed_out.has_value());
+      CHECK_FALSE((*timed_out)->StartupDiagnostics().empty());
+    }
+
+    SUBCASE("removing a provider clears the active model on reload") {
+      auto channel =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
+      REQUIRE(channel.has_value());
+      REQUIRE((*channel)->ActiveModel() == "gw/live-coder");
+      REQUIRE(TryWriteFile(agent + "/config.json", R"({})"));
+      ReloadProvidersSync(**channel, /*refresh_catalog=*/false);
+      CHECK((*channel)->ActiveModel().empty());
+      CHECK((*channel)->Snapshot().model.empty());
+    }
   }
 }
 

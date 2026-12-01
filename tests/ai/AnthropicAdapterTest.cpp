@@ -299,7 +299,8 @@ TEST_CASE(
     CHECK(stream.usage->cache_write == 200);
     CHECK(stream.usage->output == 40);
     REQUIRE(stream.usage->cost.has_value());
-    CHECK(stream.usage->cost->total > 0.0);
+    // 100 input, 40 output, 500 cached reads, and 200 cached writes.
+    CHECK(stream.usage->cost->total == doctest::Approx(0.0018));
     CHECK(stream.finish == FinishReason::kToolCalls);
   }
 
@@ -374,8 +375,7 @@ TEST_CASE(
     CHECK(st.error().partial_output_emitted);
   }
 
-  SUBCASE(
-      "Stream coroutine cancels hanging transfer via CancelToken and RAII") {
+  SUBCASE("a stalled stream can be cancelled") {
     next_script =
         pike::testing::HttpResponseScript{.status = 200, .hang = true};
     pike::CancelSource cancel_src;

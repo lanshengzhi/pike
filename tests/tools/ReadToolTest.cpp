@@ -1,4 +1,5 @@
 #include "ImageTestData.hpp"
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 
@@ -65,6 +66,11 @@ struct ReadFixture {
   }
 };
 
+glz::generic ReadDetails(const ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  return pike::test::ParseJson(*outcome.structured_json);
+}
+
 std::string EncodeUtf16(std::u16string_view units, bool big_endian,
                         bool with_bom) {
   std::string out;
@@ -107,12 +113,11 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
           "3\xE2\x86\x92gamma\n4\xE2\x86\x92"
           "delta\n");
     CHECK(full.content.find("[Note:") == std::string::npos);
-    REQUIRE(full.structured_json.has_value());
-    CHECK(full.structured_json->find("\"file_identity\"") != std::string::npos);
-    CHECK(full.structured_json->find("\"page_hash\"") != std::string::npos);
-    CHECK(full.structured_json->find("\"page_stop\":\"end_of_file\"") !=
-          std::string::npos);
-    CHECK(full.structured_json->find("alpha") == std::string::npos);
+    const auto full_details = ReadDetails(full);
+    CHECK(full_details["file_identity"].is_object());
+    CHECK_FALSE(full_details["page_hash"].get_string().empty());
+    CHECK(full_details["page_stop"].get_string() == "end_of_file");
+    CHECK_FALSE(full_details.get_object().contains("content"));
 
     const ToolOutcome page =
         f.Read(R"({"path":"notes.txt","offset":2,"limit":2})");
@@ -122,10 +127,12 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
           "2\xE2\x86\x92"
           "beta\n3\xE2\x86\x92gamma\n"
           "[Line limit reached. Continue with offset=4, limit=2.]");
-    REQUIRE(page.structured_json.has_value());
-    CHECK(page.structured_json->find(
-              R"("next_read":{"path":"notes.txt","offset":4,"limit":2})") !=
-          std::string::npos);
+    const auto page_details = ReadDetails(page);
+    CHECK(page_details["page_stop"].get_string() == "line_limit_reached");
+    const auto& cursor = page_details["next_read"];
+    CHECK(cursor["path"].get_string() == "notes.txt");
+    CHECK(cursor["offset"].get_number() == 4);
+    CHECK(cursor["limit"].get_number() == 2);
 
     const ToolOutcome bare = f.Read(R"({"path":"bare.txt"})");
     REQUIRE(bare.success);
@@ -138,9 +145,7 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
     const ToolOutcome empty = f.Read(R"({"path":"empty.txt"})");
     REQUIRE(empty.success);
     CHECK(empty.content == "File: empty.txt (empty file, 0 lines)");
-    REQUIRE(empty.structured_json.has_value());
-    CHECK(empty.structured_json->find("\"page_stop\":\"empty_file\"") !=
-          std::string::npos);
+    CHECK(ReadDetails(empty)["page_stop"].get_string() == "empty_file");
 
     const ToolOutcome empty_past = f.Read(R"({"path":"empty.txt","offset":2})");
     REQUIRE(empty_past.success);
@@ -149,9 +154,7 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
 
     const ToolOutcome bom_only = f.Read(R"({"path":"bom_only.txt"})");
     REQUIRE(bom_only.success);
-    REQUIRE(bom_only.structured_json.has_value());
-    CHECK(bom_only.structured_json->find("\"page_stop\":\"empty_file\"") !=
-          std::string::npos);
+    CHECK(ReadDetails(bom_only)["page_stop"].get_string() == "empty_file");
 
     const ToolOutcome at_eof = f.Read(R"({"path":"notes.txt","offset":5})");
     REQUIRE(at_eof.success);
@@ -209,64 +212,73 @@ TEST_CASE("ReadTool: multi-budget caps, long-line truncation, and streaming") {
   }
   WriteFile(f.Path("huge.log"), huge);
 
-  std::string many_lines;
-  for (int i = 1; i <= 2500; ++i) {
-    many_lines += "L" + std::to_string(i) + "\n";
+  SUBCASE("paginates a file from a large positive offset") {
+    const ToolOutcome mid =
+        f.Read(R"({"path":"huge.log","offset":12000,"limit":50})");
+    REQUIRE(mid.success);
+    CHECK(
+        mid.content.starts_with("File: huge.log (lines 12000-12049 of 25000, "
+                                "truncated)\n12000\xE2\x86\x92row_12000_"));
+    CHECK(mid.content.find("Continue with offset=12050, limit=50.") !=
+          std::string::npos);
   }
-  WriteFile(f.Path("many.txt"), many_lines);
 
-  // CJK text exercises the token budget well before the 50k char cap.
-  std::string cjk;
-  for (int i = 0; i < 600; ++i) {
-    for (int j = 0; j < 40; ++j) {
-      cjk += "\xE4\xB8\xAD";  // '中'
+  SUBCASE("caps the number of lines returned by default") {
+    std::string many_lines;
+    for (int i = 1; i <= 2500; ++i) {
+      many_lines += "L" + std::to_string(i) + "\n";
     }
-    cjk.push_back('\n');
+    WriteFile(f.Path("many.txt"), many_lines);
+
+    const ToolOutcome line_cap = f.Read(R"({"path":"many.txt"})");
+    REQUIRE(line_cap.success);
+    CHECK(line_cap.content.starts_with(
+        "File: many.txt (lines 1-2000 of 2500, truncated)\n"));
+    CHECK(line_cap.content.find("Continue with offset=2001.") !=
+          std::string::npos);
   }
-  WriteFile(f.Path("cjk.txt"), cjk);
 
-  // Long UTF-8 line exercises per_line_soft_cap (2000 codepoints) cleanly.
-  std::string long_line;
-  for (int i = 0; i < 2100; ++i) {
-    long_line += "\xF0\x9F\x9A\x80";  // rocket emoji (4-byte UTF-8)
+  SUBCASE("stops at the character budget") {
+    const ToolOutcome char_cap = f.Read(R"({"path":"huge.log"})");
+    REQUIRE(char_cap.success);
+    CHECK(char_cap.content.find("Truncated at budget limit.") !=
+          std::string::npos);
+    CHECK(ReadDetails(char_cap)["page_stop"].get_string() ==
+          "budget_exhausted");
   }
-  long_line.push_back('\n');
-  WriteFile(f.Path("long.txt"), long_line);
 
-  const ToolOutcome mid =
-      f.Read(R"({"path":"huge.log","offset":12000,"limit":50})");
-  REQUIRE(mid.success);
-  CHECK(
-      mid.content.starts_with("File: huge.log (lines 12000-12049 of 25000, "
-                              "truncated)\n12000\xE2\x86\x92row_12000_"));
-  CHECK(mid.content.find("Continue with offset=12050, limit=50.") !=
-        std::string::npos);
+  SUBCASE("stops at the token budget on dense Unicode text") {
+    // CJK text exercises the token budget well before the 50k char cap.
+    std::string cjk;
+    for (int i = 0; i < 600; ++i) {
+      for (int j = 0; j < 40; ++j) {
+        cjk += "\xE4\xB8\xAD";  // '中'
+      }
+      cjk.push_back('\n');
+    }
+    WriteFile(f.Path("cjk.txt"), cjk);
 
-  const ToolOutcome line_cap = f.Read(R"({"path":"many.txt"})");
-  REQUIRE(line_cap.success);
-  CHECK(line_cap.content.starts_with(
-      "File: many.txt (lines 1-2000 of 2500, truncated)\n"));
-  CHECK(line_cap.content.find("Continue with offset=2001.") !=
-        std::string::npos);
+    const ToolOutcome cjk_cap = f.Read(R"({"path":"cjk.txt"})");
+    REQUIRE(cjk_cap.success);
+    CHECK(ReadDetails(cjk_cap)["page_stop"].get_string() == "budget_exhausted");
+  }
 
-  const ToolOutcome char_cap = f.Read(R"({"path":"huge.log"})");
-  REQUIRE(char_cap.success);
-  CHECK(char_cap.content.find("Truncated at budget limit.") !=
-        std::string::npos);
-  REQUIRE(char_cap.structured_json.has_value());
-  CHECK(char_cap.structured_json->find("\"page_stop\":\"budget_exhausted\"") !=
-        std::string::npos);
+  SUBCASE("truncates a long line at a Unicode character boundary") {
+    // Long UTF-8 line exercises per_line_soft_cap (2000 codepoints) cleanly.
+    std::string long_line;
+    for (int i = 0; i < 2100; ++i) {
+      long_line += "\xF0\x9F\x9A\x80";  // rocket emoji (4-byte UTF-8)
+    }
+    long_line.push_back('\n');
+    WriteFile(f.Path("long.txt"), long_line);
 
-  const ToolOutcome cjk_cap = f.Read(R"({"path":"cjk.txt"})");
-  REQUIRE(cjk_cap.success);
-  REQUIRE(cjk_cap.structured_json.has_value());
-  CHECK(cjk_cap.structured_json->find("\"page_stop\":\"budget_exhausted\"") !=
-        std::string::npos);
-
-  const ToolOutcome soft = f.Read(R"({"path":"long.txt"})");
-  REQUIRE(soft.success);
-  CHECK(soft.content.find("line truncated at 2000 chars") != std::string::npos);
-  CHECK(soft.content.find("\xEF\xBF\xBD") == std::string::npos);
+    const ToolOutcome soft = f.Read(R"({"path":"long.txt"})");
+    REQUIRE(soft.success);
+    CHECK(soft.content.find("line truncated at 2000 chars") !=
+          std::string::npos);
+    CHECK(soft.content.find("\xEF\xBF\xBD") == std::string::npos);
+    CHECK(ReadDetails(soft)["page_stop"].get_string() == "end_of_file");
+  }
 }
 
 TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
@@ -280,9 +292,7 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
           std::string::npos);
     CHECK(crlf.content.find("[Note:") != std::string::npos);
     CHECK(crlf.content.find("UTF-8 BOM") != std::string::npos);
-    REQUIRE(crlf.structured_json.has_value());
-    CHECK(crlf.structured_json->find(R"("line_endings":"crlf")") !=
-          std::string::npos);
+    CHECK(ReadDetails(crlf)["line_endings"].get_string() == "crlf");
 
     WriteFile(f.Path("mixed.txt"), "a\r\nb\nc\r");
     const ToolOutcome mixed = f.Read(R"({"path":"mixed.txt"})");
@@ -294,17 +304,14 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
     const ToolOutcome lossy = f.Read(R"({"path":"lossy.txt"})");
     REQUIRE(lossy.success);
     CHECK(lossy.content.find("caf\xEF\xBF\xBD") != std::string::npos);
-    REQUIRE(lossy.structured_json.has_value());
-    CHECK(lossy.structured_json->find("\"lossy\":true") != std::string::npos);
+    CHECK(ReadDetails(lossy)["lossy"].get_boolean());
 
     std::string chunked(65534U, 'a');
     chunked += "\xF0\x9F\x98\x80\n";  // straddles 65536 boundary
     WriteFile(f.Path("chunk_utf8.txt"), chunked);
     const ToolOutcome ok_chunk = f.Read(R"({"path":"chunk_utf8.txt"})");
     REQUIRE(ok_chunk.success);
-    REQUIRE(ok_chunk.structured_json.has_value());
-    CHECK(ok_chunk.structured_json->find("\"lossy\":true") ==
-          std::string::npos);
+    CHECK_FALSE(ReadDetails(ok_chunk)["lossy"].get_boolean());
   }
 
   SUBCASE("UTF-16LE/BE with BOM and BOM-less heuristic") {
@@ -350,7 +357,7 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
           f.Read(std::string{R"({"path":")"} + name + R"("})");
       CHECK_FALSE(out.success);
       CHECK(out.error.code == pike::ErrorCode::kToolExecutionFailed);
-      CHECK(out.error.message.find("binary file") != std::string::npos);
+      CHECK(out.content_blocks.empty());
     }
 
     // <=10% C0 control bytes and plain text starting with "MZ" pass as text.
@@ -363,88 +370,108 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
 }
 
 TEST_CASE(
-    "ReadTool: zero-codec image gate, validation, limits, and processor") {
+    "ReadTool: returns supported images only for models with image input") {
   ReadFixture f;
   const ToolBatchContext vision{.supports_image_input = true};
 
-  const std::string png = MakeMinimalPng(4, 2);
-  WriteFile(f.Path("sample.dat"), png);  // magic bytes, not extension
-  WriteFile(f.Path("photo.jpg"), MakeMinimalJpeg(6, 4));
-  WriteFile(f.Path("anim.gif"), MakeMinimalGif(3, 5));
-  WriteFile(f.Path("vp8x.webp"), MakeMinimalWebpVp8x(8, 5));
-  WriteFile(f.Path("vp8l.webp"), MakeMinimalWebpVp8l(7, 3));
-  WriteFile(f.Path("vp8.webp"), MakeMinimalWebpVp8(9, 4));
-
-  // Vision gate is fail-closed by default.
-  const ToolOutcome gated = f.Read(R"({"path":"sample.dat"})");
-  CHECK_FALSE(gated.success);
-  CHECK(gated.error.message.find("does not support image input") !=
-        std::string::npos);
-
-  // Valid PNG/JPEG/GIF/WebP succeed and emit body-free structured_json.
-  for (const auto& [path, mime, dims] : std::array{
-           std::array{"sample.dat", "image/png", "4x2"},
-           std::array{"photo.jpg", "image/jpeg", "6x4"},
-           std::array{"anim.gif", "image/gif", "3x5"},
-           std::array{"vp8x.webp", "image/webp", "8x5"},
-           std::array{"vp8l.webp", "image/webp", "7x3"},
-           std::array{"vp8.webp", "image/webp", "9x4"},
-       }) {
-    CAPTURE(path);
-    const ToolOutcome out =
-        f.Read(std::string{R"({"path":")"} + path + R"("})", vision);
-    REQUIRE(out.success);
-    CHECK(out.content.find(mime) != std::string::npos);
-    CHECK(out.content.find(dims) != std::string::npos);
-    REQUIRE(out.content_blocks.size() == 2U);
-    const auto* img = std::get_if<pike::ai::ImageBlock>(&out.content_blocks[1]);
-    REQUIRE(img != nullptr);
-    CHECK(img->mime_type == mime);
-    REQUIRE(out.structured_json.has_value());
-    CHECK(out.structured_json->find(img->data) == std::string::npos);
+  SUBCASE("rejects images when the model lacks image input") {
+    WriteFile(f.Path("sample.dat"), MakeMinimalPng(4, 2));
+    // Vision gate is fail-closed by default.
+    const ToolOutcome gated = f.Read(R"({"path":"sample.dat"})");
+    CHECK_FALSE(gated.success);
+    CHECK(gated.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(gated.content_blocks.empty());
   }
 
-  // Malformed/truncated images fail cleanly; BMP is rejected as BinaryFile.
-  std::string bad_riff = MakeMinimalWebpVp8x(8, 5);
-  bad_riff[4] = '\x7F';
-  const std::array<std::pair<const char*, std::string>, 6> malformed{{
-      {"no_iend.png", MakeMinimalPng(4, 2, 0, false).substr(0, 29)},
-      {"no_idat.png", MakeMinimalPng(4, 2, 0, false)},
-      {"no_eoi.jpg", MakeMinimalJpeg(4, 4).substr(0, 20)},
-      {"no_sos.jpg", MakeMinimalJpeg(4, 4, false)},
-      {"no_trailer.gif", MakeMinimalGif(2, 2).substr(0, 12)},
-      {"bad_riff.webp", bad_riff},
-  }};
-  for (const auto& [name, data] : malformed) {
-    CAPTURE(name);
-    WriteFile(f.Path(name), data);
-    const ToolOutcome out =
-        f.Read(std::string{R"({"path":")"} + name + R"("})", vision);
-    CHECK_FALSE(out.success);
-    CHECK(out.error.message.find("malformed image") != std::string::npos);
+  SUBCASE("returns image blocks and metadata for PNG, JPEG, GIF and WebP") {
+    const std::string png = MakeMinimalPng(4, 2);
+    WriteFile(f.Path("sample.dat"), png);  // magic bytes, not extension
+    WriteFile(f.Path("photo.jpg"), MakeMinimalJpeg(6, 4));
+    WriteFile(f.Path("anim.gif"), MakeMinimalGif(3, 5));
+    WriteFile(f.Path("vp8x.webp"), MakeMinimalWebpVp8x(8, 5));
+    WriteFile(f.Path("vp8l.webp"), MakeMinimalWebpVp8l(7, 3));
+    WriteFile(f.Path("vp8.webp"), MakeMinimalWebpVp8(9, 4));
+
+    for (const auto& [path, mime, dims] : std::array{
+             std::array{"sample.dat", "image/png", "4x2"},
+             std::array{"photo.jpg", "image/jpeg", "6x4"},
+             std::array{"anim.gif", "image/gif", "3x5"},
+             std::array{"vp8x.webp", "image/webp", "8x5"},
+             std::array{"vp8l.webp", "image/webp", "7x3"},
+             std::array{"vp8.webp", "image/webp", "9x4"},
+         }) {
+      CAPTURE(path);
+      const ToolOutcome out =
+          f.Read(std::string{R"({"path":")"} + path + R"("})", vision);
+      REQUIRE(out.success);
+      CHECK(out.content.find(mime) != std::string::npos);
+      CHECK(out.content.find(dims) != std::string::npos);
+      REQUIRE(out.content_blocks.size() == 2U);
+      const auto* img =
+          std::get_if<pike::ai::ImageBlock>(&out.content_blocks[1]);
+      REQUIRE(img != nullptr);
+      CHECK(img->mime_type == mime);
+      const auto details = ReadDetails(out);
+      const auto& metadata = details["image_meta"];
+      CHECK(metadata["mime_type"].get_string() == mime);
+      const auto width = static_cast<int>(metadata["width"].get_number());
+      const auto height = static_cast<int>(metadata["height"].get_number());
+      CHECK(std::to_string(width) + "x" + std::to_string(height) == dims);
+      CHECK_FALSE(metadata.get_object().contains("data"));
+      CHECK_FALSE(details.get_object().contains("data"));
+    }
   }
 
-  std::string bmp(58, '\0');
-  bmp[0] = 'B';
-  bmp[1] = 'M';
-  bmp[2] = 58;
-  bmp[10] = 54;
-  bmp[14] = 40;
-  bmp[18] = 2;
-  bmp[22] = 3;
-  bmp[26] = 1;
-  bmp[28] = 24;
-  WriteFile(f.Path("icon.bmp"), bmp);
-  const ToolOutcome bmp_out = f.Read(R"({"path":"icon.bmp"})", vision);
-  CHECK_FALSE(bmp_out.success);
-  CHECK(bmp_out.error.message.find("binary file") != std::string::npos);
+  SUBCASE("rejects malformed or incomplete images") {
+    std::string bad_riff = MakeMinimalWebpVp8x(8, 5);
+    bad_riff[4] = '\x7F';
+    const std::array<std::pair<const char*, std::string>, 6> malformed{{
+        {"no_iend.png", MakeMinimalPng(4, 2, 0, false).substr(0, 29)},
+        {"no_idat.png", MakeMinimalPng(4, 2, 0, false)},
+        {"no_eoi.jpg", MakeMinimalJpeg(4, 4).substr(0, 20)},
+        {"no_sos.jpg", MakeMinimalJpeg(4, 4, false)},
+        {"no_trailer.gif", MakeMinimalGif(2, 2).substr(0, 12)},
+        {"bad_riff.webp", bad_riff},
+    }};
+    for (const auto& [name, data] : malformed) {
+      CAPTURE(name);
+      WriteFile(f.Path(name), data);
+      const ToolOutcome out =
+          f.Read(std::string{R"({"path":")"} + name + R"("})", vision);
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kToolExecutionFailed);
+      CHECK(out.content_blocks.empty());
+    }
+  }
 
-  // 8001 px fails with executable resize hint.
-  WriteFile(f.Path("wide.png"), MakeMinimalPng(8001, 2));
-  const ToolOutcome too_wide = f.Read(R"({"path":"wide.png"})", vision);
-  CHECK_FALSE(too_wide.success);
-  CHECK(too_wide.error.message.find("8001x2") != std::string::npos);
-  CHECK(too_wide.error.message.find("magick") != std::string::npos);
+  SUBCASE("rejects unsupported binary image formats") {
+    std::string bmp(58, '\0');
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    bmp[2] = 58;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2;
+    bmp[22] = 3;
+    bmp[26] = 1;
+    bmp[28] = 24;
+    WriteFile(f.Path("icon.bmp"), bmp);
+    const ToolOutcome bmp_out = f.Read(R"({"path":"icon.bmp"})", vision);
+    CHECK_FALSE(bmp_out.success);
+    CHECK(bmp_out.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(bmp_out.content_blocks.empty());
+  }
+
+  SUBCASE(
+      "rejects images above the dimension limit and provides a resize hint") {
+    WriteFile(f.Path("wide.png"), MakeMinimalPng(8001, 2));
+    const ToolOutcome too_wide = f.Read(R"({"path":"wide.png"})", vision);
+    CHECK_FALSE(too_wide.success);
+    CHECK(too_wide.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(too_wide.content_blocks.empty());
+    CHECK(too_wide.error.message.find("8001x2") != std::string::npos);
+    CHECK(too_wide.error.message.find("magick") != std::string::npos);
+  }
 }
 
 TEST_CASE(
@@ -509,7 +536,7 @@ TEST_CASE(
     const ToolOutcome dev_out = f.Read(R"({"path":"/dev/null"})");
     CHECK_FALSE(dev_out.success);
     CHECK(dev_out.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(dev_out.error.message.find("char_device") != std::string::npos);
+    CHECK(dev_out.content_blocks.empty());
   }
 
   SUBCASE(

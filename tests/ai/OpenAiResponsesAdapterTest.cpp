@@ -224,7 +224,8 @@ TEST_CASE(
     CHECK(stream.usage->output == 120);
     CHECK(stream.usage->reasoning == 50);
     REQUIRE(stream.usage->cost.has_value());
-    CHECK(stream.usage->cost->total > 0.0);
+    // 200 uncached input, 800 cached input, and 120 output tokens.
+    CHECK(stream.usage->cost->total == doctest::Approx(0.00217));
     CHECK(stream.finish == FinishReason::kToolCalls);
   }
 
@@ -252,6 +253,19 @@ TEST_CASE(
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kRateLimited);
     CHECK(st.error().retry_after_ms == 750);
+  }
+
+  SUBCASE("a stalled stream can be cancelled") {
+    next_script = pike::testing::HttpResponseScript{.hang = true};
+    pike::CancelSource cancellation;
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30},
+                                  [&] { cancellation.Cancel(); });
+    const auto result =
+        PumpStream(loop, adapter.Stream(req, {}, cancellation.Token()),
+                   std::chrono::seconds{2});
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code == pike::ErrorCode::kCancelled);
+    CHECK_FALSE(last_req.empty());
   }
 }
 

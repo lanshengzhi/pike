@@ -1,3 +1,4 @@
+#include "../session/SessionTestFixture.hpp"
 #include "TestUtils.hpp"
 #include "VirtualTerminal.hpp"
 
@@ -6,12 +7,12 @@
 #include <pike/frontend/SessionChannel.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/ImageUtils.hpp>
 #include <pike/tui/TuiApp.hpp>
 #include <pike/tui/TuiSession.hpp>
 
 #include <chrono>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -149,20 +150,6 @@ struct TuiHarness {
     }
   }
 
-  bool PumpUntil(const std::function<bool()>& pred,
-                 std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
-    if (pred()) return true;
-    const auto deadline = pike::EventLoop::Now() + timeout;
-    while (!pred() && pike::EventLoop::Now() < deadline) {
-      const pike::OpId tick = channel->Loop().CreateOp();
-      (void)channel->Loop().ScheduleTimerAfter(
-          std::chrono::milliseconds{10},
-          [this, tick]() { channel->Loop().Complete(tick); });
-      (void)channel->Loop().RunUntil(tick, deadline);
-    }
-    return pred();
-  }
-
   void Type(std::string_view bytes) { session->SendInputBytes(bytes); }
   void SubmitLine(std::string_view line) {
     Type(line);
@@ -213,7 +200,7 @@ TEST_CASE(
 
 TEST_CASE(
     "TuiSession: prompt editing, bracketed paste, history recall, external "
-    "editor, and clipboard paste work through TerminalPort") {
+    "editor, and clipboard paste") {
   TuiHarness h{{MakeTextSse("first answer"), MakeTextSse("second answer")}};
 
   // Typing, backspace, and bracketed paste edit visible input buffer.
@@ -224,7 +211,7 @@ TEST_CASE(
 
   // Submit first prompt and wait for streamed reply.
   h.Type("\r");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
   }));
   CHECK(h.vt.Contains("hello world"));
@@ -233,45 +220,50 @@ TEST_CASE(
   CHECK(h.vt.KeepAwakeHistory().front() == true);
   CHECK(h.vt.KeepAwakeHistory().back() == false);
 
-  // Up arrow recalls previous prompt from input history.
-  h.Type("\x1b[A");
-  CHECK(h.vt.Contains("hello world"));
+  SUBCASE("up recalls the previous prompt") {
+    // Up arrow recalls previous prompt from input history.
+    h.Type("\x1b[A");
+    CHECK(h.vt.Contains("hello world"));
+  }
 
-  // External editor (Ctrl+G) suspends alt-screen, delegates to
-  // TerminalPort::EditExternally, picks up resize via QuerySize(), and
-  // re-enters alt-screen.
-  ScopedEnv env_editor{"EDITOR", "vi"};
-  h.vt.SetEditResult(std::string{"edited externally"});
-  h.vt.SetOnEdit([&] { h.vt.Resize(112, 32); });
-  h.Type("\x07");
-  CHECK(h.vt.AltScreenDuringEdit() == false);
-  CHECK(h.vt.AltScreen());
-  CHECK(h.vt.LastEditorInitial() == "hello world");
-  CHECK(h.vt.Contains("edited externally"));
-  // Initial viewport was 100x30; row 31 (32nd row) is only populated if
-  // SyncSizeFromPort() picked up the resized 112x32 dimensions on return.
-  CHECK_FALSE(h.vt.Row(31).empty());
+  SUBCASE("the external editor returns edited text and updates the viewport") {
+    // Ctrl+G opens the editor and returns to the resized viewport.
+    h.Type("\x1b[A");
+    ScopedEnv env_editor{"EDITOR", "vi"};
+    h.vt.SetEditResult(std::string{"edited externally"});
+    h.vt.SetOnEdit([&] { h.vt.Resize(112, 32); });
+    h.Type("\x07");
+    CHECK(h.vt.AltScreenDuringEdit() == false);
+    CHECK(h.vt.AltScreen());
+    CHECK(h.vt.LastEditorInitial() == "hello world");
+    CHECK(h.vt.Contains("edited externally"));
+    // Initial viewport was 100x30; row 31 (32nd row) is only populated if
+    // the editor returns to the resized viewport.
+    CHECK_FALSE(h.vt.Row(31).empty());
+  }
 
-  // Clipboard paste via Ctrl+V delegates to TerminalPort::ReadClipboardAsync.
-  h.Type("\x15");
-  h.vt.SetNextPaste(ClipboardPaste{
-      .kind = ClipboardPaste::Kind::kText,
-      .text = "pasted snippet",
-  });
-  h.Type("\x16");
-  CHECK(h.vt.ClipboardReads() >= 1);
-  CHECK(h.vt.Contains("pasted snippet"));
+  SUBCASE("clipboard paste inserts text") {
+    // Ctrl+V inserts clipboard text into the prompt.
+    h.Type("\x15");
+    h.vt.SetNextPaste(ClipboardPaste{
+        .kind = ClipboardPaste::Kind::kText,
+        .text = "pasted snippet",
+    });
+    h.Type("\x16");
+    CHECK(h.vt.ClipboardReads() >= 1);
+    CHECK(h.vt.Contains("pasted snippet"));
+  }
 }
 
 TEST_CASE(
-    "TuiSession: OSC 52 clipboard copy emits through WriteOutput and honors "
+    "TuiSession: clipboard copying honors "
     "PIKE_CLIPBOARD_OSC52") {
   SUBCASE("enabled OSC 52 emits base64 payload on /copy") {
     ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "1"};
     TuiHarness h{{MakeTextSse("first answer")}};
 
     h.SubmitLine("say hi");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
     }));
 
@@ -291,7 +283,7 @@ TEST_CASE(
     TuiHarness h{{MakeTextSse("first answer")}};
 
     h.SubmitLine("say hi");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
     }));
 
@@ -316,7 +308,7 @@ TEST_CASE(
     }};
 
     h.SubmitLine("run tool");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().quiescent() &&
              h.vt.Contains("tool finished");
     }));
@@ -335,7 +327,7 @@ TEST_CASE(
     }};
 
     h.SubmitLine("launch bg");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().turn_settled() &&
              h.channel->Snapshot().has_active_background_jobs();
     }));
@@ -347,8 +339,9 @@ TEST_CASE(
     // Clear buffer and stop active background jobs via `/jobs stop all`.
     h.Type("\x15");
     h.SubmitLine("/jobs stop all");
-    REQUIRE(h.PumpUntil(
-        [&] { return !h.channel->Snapshot().has_active_background_jobs(); }));
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return !h.channel->Snapshot().has_active_background_jobs();
+    }));
     CHECK(h.channel->Snapshot().quiescent());
   }
 }
@@ -358,61 +351,74 @@ TEST_CASE(
     "suspend/resume round-trip cleanly") {
   TuiHarness h{{MakeTextSse("overlay test reply")}};
 
-  // Tab completion expands `/he` to `/help`.
-  h.Type("/he\t");
-  CHECK(h.vt.Contains("/help"));
-  h.Type("\x15");
+  SUBCASE("tab completes slash commands") {
+    // Tab completion expands `/he` to `/help`.
+    h.Type("/he\t");
+    CHECK(h.vt.Contains("/help"));
+    h.Type("\x15");
+  }
 
-  constexpr std::pair<std::string_view, std::string_view> kOverlays[] = {
-      {"/settings", "Settings"},  {"/model", "Select model"},
-      {"/tree", "Session tree"},  {"/resume", "Select session"},
-      {"/provider", "Providers"},
-  };
-  for (const auto& [command, title] : kOverlays) {
-    CAPTURE(command);
-    REQUIRE_FALSE(h.vt.Contains(title));
-    h.SubmitLine(command);
-    REQUIRE(h.vt.Contains(title));
+  SUBCASE("Escape closes command overlays without exiting") {
+    constexpr std::pair<std::string_view, std::string_view> kOverlays[] = {
+        {"/settings", "Settings"},  {"/model", "Select model"},
+        {"/tree", "Session tree"},  {"/resume", "Select session"},
+        {"/provider", "Providers"},
+    };
+    for (const auto& [command, title] : kOverlays) {
+      CAPTURE(command);
+      REQUIRE_FALSE(h.vt.Contains(title));
+      h.SubmitLine(command);
+      REQUIRE(h.vt.Contains(title));
+      h.Type("\x1b");
+      REQUIRE(pike::test::PumpUntil(h.channel->Loop(),
+                                    [&] { return !h.vt.Contains(title); }));
+      CHECK_FALSE(h.session->ExitRequested());
+    }
+  }
+
+  SUBCASE("Escape returns from the theme picker to Settings") {
+    h.SubmitLine("/settings");
+    REQUIRE(h.vt.Contains("Color theme for the interface"));
+    h.Type("\r");
+    REQUIRE(h.vt.Contains("Settings › Theme"));
     h.Type("\x1b");
-    REQUIRE(h.PumpUntil([&] { return !h.vt.Contains(title); }));
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return !h.vt.Contains("Settings › Theme") &&
+             h.vt.Contains("Color theme for the interface");
+    }));
+    h.Type("\x1b");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(),
+                                  [&] { return !h.vt.Contains("Settings"); }));
     CHECK_FALSE(h.session->ExitRequested());
   }
 
-  h.SubmitLine("/settings");
-  REQUIRE(h.vt.Contains("Color theme for the interface"));
-  h.Type("\r");
-  REQUIRE(h.vt.Contains("Settings › Theme"));
-  h.Type("\x1b");
-  REQUIRE(h.PumpUntil([&] {
-    return !h.vt.Contains("Settings › Theme") &&
-           h.vt.Contains("Color theme for the interface");
-  }));
-  h.Type("\x1b");
-  REQUIRE(h.PumpUntil([&] { return !h.vt.Contains("Settings"); }));
-  CHECK_FALSE(h.session->ExitRequested());
+  SUBCASE("slash commands name the session and start a fresh session") {
+    // `/name` renames session and `/new` starts a fresh session.
+    h.SubmitLine("/name spec-renamed");
+    CHECK(h.channel->Snapshot().session_name == "spec-renamed");
 
-  // `/name` renames session and `/new` starts a fresh session.
-  h.SubmitLine("/name spec-renamed");
-  CHECK(h.channel->Snapshot().session_name == "spec-renamed");
+    const std::string before_id = h.channel->Snapshot().session_id;
+    h.SubmitLine("/new");
+    CHECK(h.channel->Snapshot().session_id != before_id);
+  }
 
-  const std::string before_id = h.channel->Snapshot().session_id;
-  h.SubmitLine("/new");
-  CHECK(h.channel->Snapshot().session_id != before_id);
+  SUBCASE("the OAuth authorization URL is visible") {
+    // OAuth prompt surfaces visibly without crashing.
+    h.session->ShowOAuthPrompt("demo-mcp", "https://example.test/oauth");
+    CHECK(h.vt.Contains("https://example.test/oauth"));
+  }
 
-  // OAuth prompt surfaces visibly without crashing.
-  h.session->ShowOAuthPrompt("demo-mcp", "https://example.test/oauth");
-  CHECK(h.vt.Contains("https://example.test/oauth"));
-
-  // Suspend exits alt-screen around TerminalPort::SuspendProcess, queries the
-  // post-resume dimensions via QuerySize(), and re-enters alt-screen cleanly.
-  h.vt.SetOnSuspend([&] { h.vt.Resize(120, 34); });
-  h.session->HandleSuspendSignal();
-  CHECK(h.vt.SuspendCount() == 1);
-  CHECK(h.vt.AltScreenDuringSuspend() == false);
-  CHECK(h.vt.AltScreen());
-  // Initial viewport was 100x30; row 33 (34th row) is only populated if
-  // SyncSizeFromPort() picked up the resized 120x34 dimensions after resume.
-  CHECK_FALSE(h.vt.Row(33).empty());
+  SUBCASE("resuming restores the fullscreen layout at the new size") {
+    // Suspend restores the main screen until the session resumes.
+    h.vt.SetOnSuspend([&] { h.vt.Resize(120, 34); });
+    h.session->HandleSuspendSignal();
+    CHECK(h.vt.SuspendCount() == 1);
+    CHECK(h.vt.AltScreenDuringSuspend() == false);
+    CHECK(h.vt.AltScreen());
+    // Initial viewport was 100x30; row 33 (34th row) is only populated if
+    // the session resumes at the new size.
+    CHECK_FALSE(h.vt.Row(33).empty());
+  }
 }
 
 TEST_CASE(
@@ -437,12 +443,12 @@ TEST_CASE(
       16};
 
   h.SubmitLine("first question");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() && h.vt.Contains("ALPHA-14");
   }));
 
   h.SubmitLine("second question");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() && h.vt.Contains("OMEGA-14");
   }));
 
@@ -460,45 +466,59 @@ TEST_CASE(
   }
   REQUIRE(last_scrollbar_row >= 1);
 
-  // Ctrl+Home scrolls to top (leaving bottom); Ctrl+End returns to bottom.
-  h.Type("\x1b[1;5H");
-  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
-  const std::string top_screen = h.vt.ScreenText();
+  SUBCASE("Ctrl+Home and Ctrl+End move to transcript boundaries") {
+    // Ctrl+Home scrolls to top (leaving bottom); Ctrl+End returns to bottom.
+    h.Type("\x1b[1;5H");
+    CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+    const std::string top_screen = h.vt.ScreenText();
 
-  h.Type("\x1b[1;5F");
-  CHECK(h.vt.Contains("OMEGA-14"));
-  CHECK(h.vt.ScreenText() != top_screen);
+    h.Type("\x1b[1;5F");
+    CHECK(h.vt.Contains("OMEGA-14"));
+    CHECK(h.vt.ScreenText() != top_screen);
+  }
 
-  // Wheel up hides the last transcript line and wheel down brings it back.
-  h.Type("\x1b[<64;10;4M");
-  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
-  h.Type("\x1b[<65;10;4M");
-  CHECK(h.vt.Contains("OMEGA-14"));
+  SUBCASE("the mouse wheel scrolls the transcript") {
+    // Wheel up hides the last transcript line and wheel down brings it back.
+    h.Type("\x1b[<64;10;4M");
+    CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+    h.Type("\x1b[<65;10;4M");
+    CHECK(h.vt.Contains("OMEGA-14"));
+  }
 
-  // PageUp and PageDown move the viewport independently of mouse input.
-  h.Type("\x1b[5~");
-  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
-  h.Type("\x1b[6~");
-  CHECK(h.vt.Contains("OMEGA-14"));
+  SUBCASE("page keys scroll the transcript") {
+    // PageUp and PageDown move the viewport independently of mouse input.
+    h.Type("\x1b[5~");
+    CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+    h.Type("\x1b[6~");
+    CHECK(h.vt.Contains("OMEGA-14"));
+  }
 
-  // SGR mouse press/drag/release on the rightmost scrollbar column jumps the
-  // viewport to the top and then back to the bottom.
-  const std::string bottom_sb_row = std::to_string(last_scrollbar_row + 1);
-  h.Type("\x1b[<0;80;1M\x1b[<32;80;1M\x1b[<0;80;1m");
-  CHECK(h.vt.ScreenText() == top_screen);
+  SUBCASE("dragging the scrollbar moves the viewport") {
+    // SGR mouse press/drag/release on the rightmost scrollbar column jumps the
+    // viewport to the top and then back to the bottom.
+    h.Type("\x1b[1;5H");
+    const std::string top_screen = h.vt.ScreenText();
+    h.Type("\x1b[1;5F");
+    const std::string bottom_sb_row = std::to_string(last_scrollbar_row + 1);
+    h.Type("\x1b[<0;80;1M\x1b[<32;80;1M\x1b[<0;80;1m");
+    CHECK(h.vt.ScreenText() == top_screen);
 
-  h.Type("\x1b[<0;80;1M\x1b[<32;80;" + bottom_sb_row + "M\x1b[<0;80;" +
-         bottom_sb_row + "m");
-  CHECK(h.vt.Contains("OMEGA-14"));
+    h.Type("\x1b[<0;80;1M\x1b[<32;80;" + bottom_sb_row + "M\x1b[<0;80;" +
+           bottom_sb_row + "m");
+    CHECK(h.vt.Contains("OMEGA-14"));
+  }
 
-  // Ctrl+Up jumps to previous prompts and renders the transient flash overlay.
-  h.Type("\x1b[1;5A");
-  CHECK(h.vt.Contains("Prompt "));
-  CHECK(h.vt.Contains("second question"));
-  h.Type("\x1b[1;5A");
-  CHECK(h.vt.Contains("first question"));
-  h.Type("\x1b[1;5A");
-  CHECK(h.vt.Contains("No previous prompt"));
+  SUBCASE("previous prompt navigation flashes its destination") {
+    // Ctrl+Up jumps to previous prompts and renders the transient flash
+    // overlay.
+    h.Type("\x1b[1;5A");
+    CHECK(h.vt.Contains("Prompt "));
+    CHECK(h.vt.Contains("second question"));
+    h.Type("\x1b[1;5A");
+    CHECK(h.vt.Contains("first question"));
+    h.Type("\x1b[1;5A");
+    CHECK(h.vt.Contains("No previous prompt"));
+  }
 }
 
 TEST_CASE(
@@ -510,7 +530,7 @@ TEST_CASE(
   TuiHarness h{{MakeTextSse("SelectionTarget alpha beta")}, opts, 90, 20};
 
   h.SubmitLine("show target");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() &&
            h.vt.Contains("SelectionTarget alpha beta");
   }));
@@ -546,49 +566,59 @@ TEST_CASE(
     return false;
   };
 
-  // Drag-select "SelectionTarget" -> base64 "U2VsZWN0aW9uVGFyZ2V0".
-  const int end_col = target_col + 15;
-  h.Type(sgr_mouse(0, target_col, target_row, 'M') +
-         sgr_mouse(32, end_col, target_row, 'M') +
-         sgr_mouse(0, end_col, target_row, 'm'));
-  CHECK(has_osc("52;c;U2VsZWN0aW9uVGFyZ2V0"));
-  CHECK(h.vt.Contains("copied selection"));
+  SUBCASE("dragging copies the selected text") {
+    // Drag-select "SelectionTarget" -> base64 "U2VsZWN0aW9uVGFyZ2V0".
+    const int end_col = target_col + 15;
+    h.Type(sgr_mouse(0, target_col, target_row, 'M') +
+           sgr_mouse(32, end_col, target_row, 'M') +
+           sgr_mouse(0, end_col, target_row, 'm'));
+    CHECK(has_osc("52;c;U2VsZWN0aW9uVGFyZ2V0"));
+    CHECK(h.vt.Contains("copied selection"));
+  }
 
-  // Double-click "alpha" -> base64 "YWxwaGE=".
-  h.Type(sgr_mouse(0, alpha_col + 1, target_row, 'M') +
-         sgr_mouse(0, alpha_col + 1, target_row, 'm') +
-         sgr_mouse(0, alpha_col + 1, target_row, 'M') +
-         sgr_mouse(0, alpha_col + 1, target_row, 'm'));
-  CHECK(has_osc("52;c;YWxwaGE="));
+  SUBCASE("double-click copies the selected word") {
+    // Double-click "alpha" -> base64 "YWxwaGE=".
+    h.Type(sgr_mouse(0, alpha_col + 1, target_row, 'M') +
+           sgr_mouse(0, alpha_col + 1, target_row, 'm') +
+           sgr_mouse(0, alpha_col + 1, target_row, 'M') +
+           sgr_mouse(0, alpha_col + 1, target_row, 'm'));
+    CHECK(has_osc("52;c;YWxwaGE="));
+  }
 
-  // Triple-click at a fresh column on the same row selects the entire line.
-  const std::size_t osc_count_before_triple = h.vt.OscPayloads().size();
-  h.Type(sgr_mouse(0, target_col, target_row, 'M') +
-         sgr_mouse(0, target_col, target_row, 'm') +
-         sgr_mouse(0, target_col, target_row, 'M') +
-         sgr_mouse(0, target_col, target_row, 'm') +
-         sgr_mouse(0, target_col, target_row, 'M') +
-         sgr_mouse(0, target_col, target_row, 'm'));
-  REQUIRE(h.vt.OscPayloads().size() > osc_count_before_triple);
-  CHECK(h.vt.OscPayloads().back().rfind("52;c;", 0) == 0);
-  CHECK(h.vt.OscPayloads().back() != "52;c;U2VsZWN0aW9uVGFyZ2V0");
-  CHECK(h.vt.OscPayloads().back() != "52;c;YWxwaGE=");
+  SUBCASE(
+      "triple-click copies the complete line and Escape clears the selection") {
+    // Triple-click at a fresh column on the same row selects the entire line.
+    const std::size_t osc_count_before_triple = h.vt.OscPayloads().size();
+    h.Type(sgr_mouse(0, target_col, target_row, 'M') +
+           sgr_mouse(0, target_col, target_row, 'm') +
+           sgr_mouse(0, target_col, target_row, 'M') +
+           sgr_mouse(0, target_col, target_row, 'm') +
+           sgr_mouse(0, target_col, target_row, 'M') +
+           sgr_mouse(0, target_col, target_row, 'm'));
+    REQUIRE(h.vt.OscPayloads().size() > osc_count_before_triple);
+    const std::string full_line =
+        std::string(static_cast<std::size_t>(target_col), ' ') +
+        "SelectionTarget alpha beta";
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(full_line.data());
+    CHECK(h.vt.OscPayloads().back() ==
+          "52;c;" + pike::Base64Encode(std::span{bytes, full_line.size()}));
 
-  // Escape clears the active selection so a subsequent Ctrl+C falls through to
-  // exit confirmation rather than copying the previous selection again.
-  auto count_osc52 = [&]() {
-    std::size_t n = 0;
-    for (const std::string& osc : h.vt.OscPayloads()) {
-      if (osc.rfind("52;c;", 0) == 0) ++n;
-    }
-    return n;
-  };
-  const std::size_t osc52_before_escape = count_osc52();
-  h.Type("\x1b[27u");
-  h.Type("\x03");
-  CHECK(count_osc52() == osc52_before_escape);
-  CHECK(h.vt.Contains("Press Ctrl+C again to exit"));
-  CHECK_FALSE(h.session->ExitRequested());
+    // Escape clears the active selection so a subsequent Ctrl+C falls through
+    // to exit confirmation rather than copying the previous selection again.
+    auto count_osc52 = [&]() {
+      std::size_t n = 0;
+      for (const std::string& osc : h.vt.OscPayloads()) {
+        if (osc.rfind("52;c;", 0) == 0) ++n;
+      }
+      return n;
+    };
+    const std::size_t osc52_before_escape = count_osc52();
+    h.Type("\x1b[27u");
+    h.Type("\x03");
+    CHECK(count_osc52() == osc52_before_escape);
+    CHECK(h.vt.Contains("Press Ctrl+C again to exit"));
+    CHECK_FALSE(h.session->ExitRequested());
+  }
 }
 
 TEST_CASE(
@@ -605,7 +635,7 @@ TEST_CASE(
   TuiHarness h{{MakeTextSse(body)}, opts, 80, 16};
 
   h.SubmitLine("emit utf8 transcript");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() &&
            h.vt.Contains("café-needle-two");
   }));
@@ -619,80 +649,88 @@ TEST_CASE(
   h.Type("café-needle");
   CHECK(h.vt.Contains("/2"));
 
-  // Enter cycles to the other match, scrolling to reveal CAFÉ-needle-one.
-  const bool initially_showing_one = h.vt.Contains("CAFÉ-needle-one");
-  h.Type("\r");
-  if (initially_showing_one) {
-    CHECK(h.vt.Contains("café-needle-two"));
-  } else {
-    CHECK(h.vt.Contains("CAFÉ-needle-one"));
-  }
+  SUBCASE("keyboard and mouse cycle between UTF-8 matches") {
+    // Enter cycles to the other match, scrolling to reveal CAFÉ-needle-one.
+    const bool initially_showing_one = h.vt.Contains("CAFÉ-needle-one");
+    h.Type("\r");
+    if (initially_showing_one) {
+      CHECK(h.vt.Contains("café-needle-two"));
+    } else {
+      CHECK(h.vt.Contains("CAFÉ-needle-one"));
+    }
 
-  // Shift+Enter cycles back to the previous match.
-  h.Type("\x1b[13;2u");
-  if (initially_showing_one) {
-    CHECK(h.vt.Contains("CAFÉ-needle-one"));
-  } else {
-    CHECK(h.vt.Contains("café-needle-two"));
-  }
+    // Shift+Enter cycles back to the previous match.
+    h.Type("\x1b[13;2u");
+    if (initially_showing_one) {
+      CHECK(h.vt.Contains("CAFÉ-needle-one"));
+    } else {
+      CHECK(h.vt.Contains("café-needle-two"));
+    }
 
-  // Clicking the search box's down-arrow nav button cycles to the next match.
-  int nav_row = -1;
-  int nav_col = -1;
-  for (int r = 0; r < h.vt.Rows(); ++r) {
-    const std::string line = h.vt.Row(r);
-    const std::size_t pos = line.find("↓");
-    if (pos != std::string::npos) {
-      // Count display cells (UTF-8 codepoints in this ASCII+box-drawing row).
-      int cell = 0;
-      for (std::size_t i = 0; i < pos;) {
-        const unsigned char ch = static_cast<unsigned char>(line[i]);
-        std::size_t len = 1;
-        if ((ch & 0xE0U) == 0xC0U) {
-          len = 2;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-          len = 3;
-        } else if ((ch & 0xF8U) == 0xF0U) {
-          len = 4;
+    // Clicking the search box's down-arrow nav button cycles to the next match.
+    int nav_row = -1;
+    int nav_col = -1;
+    for (int r = 0; r < h.vt.Rows(); ++r) {
+      const std::string line = h.vt.Row(r);
+      const std::size_t pos = line.find("↓");
+      if (pos != std::string::npos) {
+        // Count display cells (UTF-8 codepoints in this ASCII+box-drawing row).
+        int cell = 0;
+        for (std::size_t i = 0; i < pos;) {
+          const unsigned char ch = static_cast<unsigned char>(line[i]);
+          std::size_t len = 1;
+          if ((ch & 0xE0U) == 0xC0U) {
+            len = 2;
+          } else if ((ch & 0xF0U) == 0xE0U) {
+            len = 3;
+          } else if ((ch & 0xF8U) == 0xF0U) {
+            len = 4;
+          }
+          i += len;
+          ++cell;
         }
-        i += len;
-        ++cell;
+        nav_row = r;
+        nav_col = cell;
+        break;
       }
-      nav_row = r;
-      nav_col = cell;
-      break;
+    }
+    REQUIRE(nav_row >= 0);
+    REQUIRE(nav_col >= 0);
+    h.Type("\x1b[<0;" + std::to_string(nav_col + 1) + ";" +
+           std::to_string(nav_row + 1) + "M");
+    if (initially_showing_one) {
+      CHECK(h.vt.Contains("café-needle-two"));
+    } else {
+      CHECK(h.vt.Contains("CAFÉ-needle-one"));
     }
   }
-  REQUIRE(nav_row >= 0);
-  REQUIRE(nav_col >= 0);
-  h.Type("\x1b[<0;" + std::to_string(nav_col + 1) + ";" +
-         std::to_string(nav_row + 1) + "M");
-  if (initially_showing_one) {
-    CHECK(h.vt.Contains("café-needle-two"));
-  } else {
-    CHECK(h.vt.Contains("CAFÉ-needle-one"));
+
+  SUBCASE("search survives resize and closes with Escape") {
+    // Resize while search is active keeps search box visible and valid.
+    h.vt.Resize(96, 18);
+    h.session->Resize(96, 18);
+    CHECK(h.vt.Contains("/2"));
+
+    // Escape closes the search box cleanly (wait for escape disambiguation).
+    h.Type("\x1b");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(),
+                                  [&] { return !h.vt.Contains("/2"); }));
+    CHECK_FALSE(h.vt.Contains("Find in transcript"));
   }
 
-  // Resize while search is active keeps search box visible and valid.
-  h.vt.Resize(96, 18);
-  h.session->Resize(96, 18);
-  CHECK(h.vt.Contains("/2"));
-
-  // Escape closes the search box cleanly (wait for escape disambiguation).
-  h.Type("\x1b");
-  REQUIRE(h.PumpUntil([&] { return !h.vt.Contains("/2"); }));
-  CHECK_FALSE(h.vt.Contains("Find in transcript"));
-
-  // Switching to regular mode via /settings exits alt-screen and disables
-  // fullscreen search.
-  h.SubmitLine("/settings");
-  h.Type("TUI mode\r");
-  CHECK_FALSE(h.vt.AltScreen());
-  // First Escape clears the settings filter; second Escape closes Settings.
-  h.Type("\x1b[27u\x1b[27u");
-  CHECK_FALSE(h.vt.Contains("Type to filter"));
-  h.Type("\x1b[102;6u");
-  CHECK_FALSE(h.vt.Contains("Find in transcript"));
+  SUBCASE("regular mode disables fullscreen transcript search") {
+    h.Type("\x1b[27u");
+    // Switching to regular mode via /settings exits alt-screen and disables
+    // fullscreen search.
+    h.SubmitLine("/settings");
+    h.Type("TUI mode\r");
+    CHECK_FALSE(h.vt.AltScreen());
+    // First Escape clears the settings filter; second Escape closes Settings.
+    h.Type("\x1b[27u\x1b[27u");
+    CHECK_FALSE(h.vt.Contains("Type to filter"));
+    h.Type("\x1b[102;6u");
+    CHECK_FALSE(h.vt.Contains("Find in transcript"));
+  }
 }
 
 TEST_CASE(
@@ -721,21 +759,31 @@ TEST_CASE(
   };
 
   h.SubmitLine("check bash errors");
-  REQUIRE(h.PumpUntil([&] {
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
     return h.channel->Snapshot().quiescent() &&
            h.vt.Contains("bash errors done");
   }));
 
-  // Tool-rendered body (`kToolRenderedBody`): stdout starting with
+  // Shell output starting with
   // `Error[...]: ` is preserved verbatim alongside the typed `(exit 3)` status.
   CHECK(h.vt.Contains("Error[lint]: bad-body-token"));
   CHECK(h.vt.Contains("(exit 3)"));
 
-  // Framework validation errors (`kFrameworkPrefix`): render structured
+  // The validation card displays the structured
   // `error_message` without leaking `Error[...]: ` prefixes, and tolerant
   // argument decoding preserves valid sibling fields (`command`) when another
   // field (`timeout`) fails type validation.
-  CHECK(h.vt.Contains("bash: command must be a non-empty string"));
+  const auto* validation =
+      pike::test::FindRecord<pike::session::ToolExecutionRecord>(
+          h.channel->Snapshot(),
+          [](const auto& tool) { return tool.tool_call_id == "sh_bad"; });
+  REQUIRE(validation != nullptr);
+  const auto& error =
+      std::get<pike::session::ToolExecutionRecord>(validation->record);
+  CHECK_FALSE(error.success);
+  CHECK(error.error_code == "InvalidArgument");
+  REQUIRE_FALSE(error.error_message.empty());
+  CHECK(h.vt.Contains(error.error_message));
   CHECK(h.vt.Contains("$ echo tolerant-cmd"));
   CHECK_FALSE(h.vt.Contains("Error[InvalidArgument]:"));
   CHECK_FALSE(h.vt.Contains("Error[ToolValidationFailed]:"));
@@ -765,7 +813,7 @@ TEST_CASE(
 
   CHECK(vt2.Contains("Error[lint]: bad-body-token"));
   CHECK(vt2.Contains("(exit 3)"));
-  CHECK(vt2.Contains("bash: command must be a non-empty string"));
+  CHECK(vt2.Contains(error.error_message));
   CHECK(vt2.Contains("$ echo tolerant-cmd"));
   CHECK_FALSE(vt2.Contains("Error[InvalidArgument]:"));
   CHECK_FALSE(vt2.Contains("Error[ToolValidationFailed]:"));
@@ -827,7 +875,7 @@ TEST_CASE(
     };
 
     h.SubmitLine("exercise built-in tools");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().quiescent() &&
              h.vt.Contains("all tools rendered");
     }));
@@ -878,7 +926,7 @@ TEST_CASE(
     };
 
     h.SubmitLine("start and stop bg job");
-    REQUIRE(h.PumpUntil([&] {
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().quiescent() && h.vt.Contains("stopped job");
     }));
 

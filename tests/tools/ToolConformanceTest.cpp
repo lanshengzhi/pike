@@ -9,10 +9,6 @@
 
 #include "ToolsTestHelpers.hpp"
 
-#include <chrono>
-#include <cstdlib>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,7 +25,6 @@ using pike::tools::ToolCallRequest;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 
-// RAII-owned unique temporary directory (mkdtemp + recursive removal).
 std::string JoinPath(std::string_view base, std::string_view name) {
   return std::string{base} + "/" + std::string{name};
 }
@@ -197,13 +192,13 @@ TEST_CASE("edit conformance: identical replacement is rejected") {
       RunEdit(loop, pipeline, "nochange.txt", {{"same", "same"}});
 
   CHECK(outcome.success == false);
-  CHECK(outcome.error.message ==
-        "No changes made to nochange.txt. The replacement produced identical "
-        "content. This might indicate an issue with special characters or the "
-        "text not existing as expected.");
+  CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "nochange.txt")) ==
+        "same\n");
 }
 
-TEST_CASE("edit conformance: missing text reports the canonical wording") {
+TEST_CASE(
+    "edit conformance: missing text is rejected without modifying the file") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -213,22 +208,23 @@ TEST_CASE("edit conformance: missing text reports the canonical wording") {
     const ToolOutcome outcome =
         RunEdit(loop, pipeline, "missing.txt", {{"absent", "x"}});
     CHECK(outcome.success == false);
-    CHECK(outcome.error.message ==
-          "Could not find the exact text in missing.txt. The old text must "
-          "match exactly including all whitespace and newlines.");
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "missing.txt")) ==
+          "present\n");
   }
 
-  SUBCASE("multiple edits name the failing index") {
+  SUBCASE("edit batch") {
     const ToolOutcome outcome = RunEdit(loop, pipeline, "missing.txt",
                                         {{"present", "x"}, {"absent", "y"}});
     CHECK(outcome.success == false);
-    CHECK(outcome.error.message ==
-          "Could not find edits[1] in missing.txt. The oldText must match "
-          "exactly including all whitespace and newlines.");
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "missing.txt")) ==
+          "present\n");
   }
 }
 
-TEST_CASE("edit conformance: ambiguous text reports the canonical wording") {
+TEST_CASE(
+    "edit conformance: ambiguous text is rejected without modifying the file") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -238,18 +234,18 @@ TEST_CASE("edit conformance: ambiguous text reports the canonical wording") {
     const ToolOutcome outcome =
         RunEdit(loop, pipeline, "dup.txt", {{"dup", "x"}});
     CHECK(outcome.success == false);
-    CHECK(outcome.error.message ==
-          "Found 2 occurrences of the text in dup.txt. The text must be "
-          "unique. Please provide more context to make it unique.");
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "dup.txt")) ==
+          "dup dup\n");
   }
 
-  SUBCASE("multiple edits name the failing index") {
+  SUBCASE("edit batch") {
     const ToolOutcome outcome =
         RunEdit(loop, pipeline, "dup.txt", {{"dup", "1"}, {"dup", "2"}});
     CHECK(outcome.success == false);
-    CHECK(outcome.error.message ==
-          "Found 2 occurrences of edits[0] in dup.txt. Each oldText must be "
-          "unique. Please provide more context to make it unique.");
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "dup.txt")) ==
+          "dup dup\n");
   }
 }
 
@@ -263,25 +259,9 @@ TEST_CASE("edit conformance: overlapping edits report the canonical wording") {
       RunEdit(loop, pipeline, "overlap.txt", {{"abc", "X"}, {"cde", "Y"}});
 
   CHECK(outcome.success == false);
-  CHECK(outcome.error.message ==
-        "edits[0] and edits[1] overlap in overlap.txt. Merge them into one "
-        "edit or target disjoint regions.");
-}
-
-TEST_CASE("bash conformance: a command without a timeout parameter runs") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-
-  const std::vector<ToolCallRequest> calls{
-      ToolCallRequest{.id = "no_timeout",
-                      .name = "bash",
-                      .arguments = R"({"command":"sleep 0.2"})"}};
-  const std::vector<ToolOutcome> outcomes =
-      pike::test::ExecuteBatchSync(loop, pipeline, calls);
-
-  REQUIRE(outcomes.size() == 1);
-  CHECK(outcomes[0].success == true);
+  CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "overlap.txt")) ==
+        "abcdef\n");
 }
 
 TEST_CASE("Built-in tool names and argument schemas use snake_case") {

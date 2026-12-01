@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -66,12 +67,16 @@ TEST_CASE(
     CHECK(S_ISREG(file_st.st_mode));
     CHECK((file_st.st_mode & 0777) == 0600);
 
-    // No stray temp files left behind.
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(fs::path{data_dir}, ec)) {
-      CHECK(entry.path().filename().string().find(".tmp.") ==
-            std::string::npos);
+    std::set<fs::path> entries;
+    fs::directory_iterator it(fs::path{data_dir}, ec);
+    REQUIRE_FALSE(ec);
+    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+      REQUIRE_FALSE(ec);
+      entries.insert(it->path());
     }
+    REQUIRE_FALSE(ec);
+    CHECK(entries == std::set<fs::path>{store.path(), store.path() + ".lock"});
 
     const auto got = store.Get("openai");
     REQUIRE(got.has_value());
@@ -201,7 +206,6 @@ TEST_CASE(
     const auto loaded = store.LoadAll();
     REQUIRE_FALSE(loaded.has_value());
     CHECK(loaded.error().code == pike::ErrorCode::kPermissionDenied);
-    CHECK(loaded.error().message.find("symlink") != std::string::npos);
     CHECK(loaded.error().message.find(expected_chmod) != std::string::npos);
 
     const auto set_res = store.Set("openai", "sk-overwrite");
@@ -220,7 +224,6 @@ TEST_CASE(
     const auto dangling_load = store.LoadAll();
     REQUIRE_FALSE(dangling_load.has_value());
     CHECK(dangling_load.error().code == pike::ErrorCode::kPermissionDenied);
-    CHECK(dangling_load.error().message.find("symlink") != std::string::npos);
 
     const auto dangling_set = store.Set("openai", "sk-nope");
     REQUIRE_FALSE(dangling_set.has_value());

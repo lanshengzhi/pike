@@ -18,8 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -60,6 +60,7 @@ using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CountPatches;
+using pike::test::FindRecord;
 using pike::test::LastAssistantText;
 using pike::test::MakeMinimalPng;
 using pike::test::ReadFile;
@@ -180,7 +181,7 @@ TEST_CASE(
         loop, bound_run.coordinator, SubmitPrompt{"loop"});
     REQUIRE_FALSE(bound_res.has_value());
     CHECK(bound_res.error().code == pike::ErrorCode::kInternal);
-    CHECK(bound_res.error().message.find("max_turns") != std::string::npos);
+    CHECK(bound_run.adapter.Requests().size() == 2);
   }
 }
 
@@ -240,14 +241,12 @@ TEST_CASE(
 
 TEST_CASE(
     "PromptRun: interleaved thinking/text/tool_use blocks, vision gate, and "
-    "user bash env") {
+    "shell environment") {
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
   WriteFile(workspace.Path() + "/pic.png", MakeMinimalPng(2, 2));
 
-  SUBCASE(
-      "preserves interleaved blocks, thought signatures, and active branch "
-      "lineage") {
+  SUBCASE("preserves interleaved blocks and thought signatures") {
     MockScript script;
     script.turns = {
         ToolTurn(
@@ -292,9 +291,17 @@ TEST_CASE(
     CHECK(run.adapter.Requests()[1].messages[1].blocks == first->blocks);
   }
 
+  const auto has_image = [](const pike::ai::InferenceRequest& request) {
+    return std::ranges::any_of(request.messages, [](const auto& message) {
+      return std::ranges::any_of(message.content_blocks, [](const auto& block) {
+        return std::holds_alternative<pike::ai::ImageBlock>(block);
+      });
+    });
+  };
+
   SUBCASE(
-      "vision gate fails closed on text-only/unknown models, allows vision, "
-      "strips user bash env") {
+      "text-only models and models with unknown capabilities receive no "
+      "images") {
     for (const bool known_text_only : {true, false}) {
       MockScript script;
       if (known_text_only) {
@@ -314,85 +321,82 @@ TEST_CASE(
       REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                               SubmitPrompt{"see"})
                   .has_value());
-      CHECK(run.adapter.Requests()[1].messages[2].content.find(
-                "does not support image input") != std::string::npos);
+      const auto* entry = FindRecord<ToolExecutionRecord>(
+          run.coordinator.Snapshot(),
+          [](const auto& tool) { return tool.tool_call_id == "img"; });
+      REQUIRE(entry != nullptr);
+      CHECK_FALSE(std::get<ToolExecutionRecord>(entry->record).success);
+      REQUIRE(run.adapter.Requests().size() == 2);
+      CHECK_FALSE(has_image(run.adapter.Requests().back()));
     }
+  }
 
+  SUBCASE("models with vision receive images from read") {
     MockScript vision;
     vision.models = {{.id = "vis",
                       .provider = "mock",
                       .input_modalities = {pike::ai::InputModality::kText,
                                            pike::ai::InputModality::kImage}}};
-    vision.turns = {
-        ToolTurn(
-            {Call("img", "read", R"({"path":"pic.png"})"),
-             Call(
-                 "env", "bash",
-                 R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
-        TextTurn("ok"),
-    };
+    vision.turns = {ToolTurn({Call("img", "read", R"({"path":"pic.png"})")}),
+                    TextTurn("ok")};
     SessionTestFixture::Run run{
-        loop,
-        pipeline,
-        std::move(vision),
-        "s-vis",
-        {.model = "vis", .user_bash_working_directory = workspace.Path()}};
+        loop, pipeline, std::move(vision), "s-vis", {.model = "vis"}};
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                             SubmitPrompt{"see"})
                 .has_value());
-    const auto& msgs = run.adapter.Requests()[1].messages;
-    REQUIRE(msgs.size() >= 4);
-    bool has_img = false;
-    for (const auto& b : msgs[2].content_blocks) {
-      if (std::holds_alternative<pike::ai::ImageBlock>(b)) has_img = true;
-    }
-    CHECK(has_img);
-    CHECK(msgs[3].content.find("s-vis|vis") != std::string::npos);
+    REQUIRE(run.adapter.Requests().size() == 2);
+    CHECK(has_image(run.adapter.Requests().back()));
+  }
 
-    // Operator `!` bash must strip PIKE_SESSION_ID / PIKE_MODEL even if set in
-    // env.
-    ::setenv("PIKE_SESSION_ID", "leaked", 1);
-    ::setenv("PIKE_MODEL", "leaked", 1);
-    const pike::OpId done = loop.CreateOp();
-    std::string ub_out;
-    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* a =
-                std::get_if<pike::session::RecordAppended>(&p->payload)) {
-          if (const auto* ub =
-                  std::get_if<pike::session::UserBashRecord>(&a->record)) {
-            ub_out = ub->output;
-            loop.Complete(done);
-          }
-        }
-      }
-    });
-    REQUIRE(run.coordinator
-                .Submit(SessionCommand{RunUserBash{
+  SUBCASE("model-invoked bash receives the session ID and model") {
+    MockScript script{
+        .turns = {
+            ToolTurn({Call(
+                "env", "bash",
+                R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
+            TextTurn("ok")}};
+    SessionTestFixture::Run run{
+        loop, pipeline, std::move(script), "s-env", {.model = "mock-model"}};
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
+                                            SubmitPrompt{"check env"})
+                .has_value());
+    const auto* entry = FindRecord<ToolExecutionRecord>(
+        run.coordinator.Snapshot(),
+        [](const auto& tool) { return tool.tool_call_id == "env"; });
+    REQUIRE(entry != nullptr);
+    CHECK(std::get<ToolExecutionRecord>(entry->record).content ==
+          "s-env|mock-model");
+  }
+
+  SUBCASE("operator shell commands do not inherit the session ID or model") {
+    const pike::test::ScopedEnv session_id_env{"PIKE_SESSION_ID", "leaked"};
+    const pike::test::ScopedEnv model_env{"PIKE_MODEL", "leaked"};
+    SessionTestFixture::Run run{
+        loop,
+        pipeline,
+        MockScript{},
+        "s-user-bash",
+        {.model = "mock-model",
+         .user_bash_working_directory = workspace.Path()}};
+    REQUIRE(pike::test::SubmitUserBashAndWait(
+                loop, run.coordinator,
+                RunUserBash{
                     .command =
                         R"(printf '[%s|%s]' "$PIKE_SESSION_ID" "$PIKE_MODEL")",
-                    .exclude_from_context = true}})
+                    .exclude_from_context = true})
                 .has_value());
-    REQUIRE(
-        loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
-            .has_value());
-    sub.Reset();
-    ::unsetenv("PIKE_SESSION_ID");
-    ::unsetenv("PIKE_MODEL");
-    CHECK(ub_out == "[|]");
+    CHECK(FindRecord<pike::session::UserBashRecord>(
+              run.coordinator.Snapshot(), [](const auto& command) {
+                return command.output == "[|]";
+              }) != nullptr);
   }
 }
 
 TEST_CASE(
-    "PromptRun: tool_search promotion, branch scoping, and compact reload "
-    "section diffs") {
+    "PromptRun: tools promoted by search are visible on their branch and after "
+    "resume") {
   pike::EventLoop loop;
   TempDir workspace;
-  TempDir config_dir;
-  REQUIRE(::mkdir((workspace.Path() + "/.pike").c_str(), 0755) == 0);
-  WriteFile(workspace.Path() + "/AGENTS.md", "STABLE_RULES_DO_NOT_REDUMP\n");
-  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V1\n");
-
   auto make_order_tool = []() {
     return pike::tools::DynamicTool{
         .schema = {.name = "mcp__crm__lookup_order",
@@ -425,19 +429,15 @@ TEST_CASE(
       ToolTurn({Call("ts", "tool_search", R"({"query":"customer order"})")}),
       ToolTurn({Call("ord", "mcp__crm__lookup_order", "{}")}),
       TextTurn("done 1"),
-      TextTurn("done 2"),
-      TextTurn("done 3"),
   };
-  pike::test::TempSessionDir db;
+  pike::test::TempSessionDir session_dir;
   MockAdapter adapter{std::move(script)};
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
-  cfg.resources = {.cwd = workspace.Path(),
-                   .config_dir = config_dir.Path(),
-                   .project_trust_override = true};
   auto owned_coord = pike::test::OpenDurableSession(
       loop, adapter, pipeline,
-      pike::session::SessionOpenSpec::New("ctx-delta", db.path()), cfg);
+      pike::session::SessionOpenSpec::New("ctx-delta", session_dir.path()),
+      cfg);
   auto& coord = *owned_coord;
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"find"})
@@ -445,37 +445,6 @@ TEST_CASE(
   CHECK_FALSE(has_tool(adapter.Requests()[0].tools, "mcp__crm__lookup_order"));
   CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
   const std::string promoted_tip = coord.Snapshot().active_cursor;
-
-  // ReloadResources emits compact diff without re-dumping unchanged AGENTS.md.
-  pipeline.SetActiveTools({"read", "bash"});
-  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V2\n");
-  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t2"})
-              .has_value());
-
-  REQUIRE(::unlink((workspace.Path() + "/.pike/APPEND_SYSTEM.md").c_str()) ==
-          0);
-  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t3"})
-              .has_value());
-
-  bool saw_v2 = false;
-  bool saw_removed_section = false;
-  for (const auto& entry : coord.Snapshot().records) {
-    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(&entry.record);
-        d != nullptr && d->kind == "resources_reload") {
-      CHECK(d->content.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
-      if (d->content.find("APPEND_V2") != std::string::npos) saw_v2 = true;
-      if (d->content.find("Removed system prompt sections:") !=
-          std::string::npos) {
-        saw_removed_section = true;
-      }
-    }
-  }
-  CHECK(saw_v2);
-  CHECK(saw_removed_section);
 
   // A fresh pipeline restores promoted tools on resume and branch switches.
   const std::string locator = coord.Snapshot().session_locator;
@@ -487,7 +456,8 @@ TEST_CASE(
       .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}}};
   auto resumed_coord = pike::test::OpenDurableSession(
       loop, resumed_adapter, resumed_pipe,
-      pike::session::SessionOpenSpec::Open(locator, db.path(), promoted_tip));
+      pike::session::SessionOpenSpec::Open(locator, session_dir.path(),
+                                           promoted_tip));
   REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
                                           SubmitPrompt{"on the resumed branch"})
               .has_value());
@@ -511,7 +481,58 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "PromptRun recovery: retry backoff, transient codes, overflow, and backoff "
+    "PromptRun: resource reload records changed and removed system prompt "
+    "sections") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  TempDir config_dir;
+  REQUIRE(::mkdir((workspace.Path() + "/.pike").c_str(), 0755) == 0);
+  WriteFile(workspace.Path() + "/AGENTS.md", "STABLE_RULES_DO_NOT_REDUMP\n");
+  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V1\n");
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.resources = {.cwd = workspace.Path(),
+                   .config_dir = config_dir.Path(),
+                   .project_trust_override = true};
+  SessionTestFixture::Run run{
+      loop, pipeline,
+      MockScript{.turns = {TextTurn("initial"), TextTurn("updated"),
+                           TextTurn("removed")}},
+      "s-resource-reload", cfg};
+  auto& coord = run.coordinator;
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"initial"})
+              .has_value());
+  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V2\n");
+  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t2"})
+              .has_value());
+
+  REQUIRE(::unlink((workspace.Path() + "/.pike/APPEND_SYSTEM.md").c_str()) ==
+          0);
+  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t3"})
+              .has_value());
+
+  std::vector<std::string> deltas;
+  for (const auto& entry : coord.Snapshot().records) {
+    if (const auto* delta =
+            std::get_if<RuntimeContextDeltaRecord>(&entry.record);
+        delta != nullptr && delta->kind == "resources_reload") {
+      CHECK(delta->content.find("STABLE_RULES_DO_NOT_REDUMP") ==
+            std::string::npos);
+      deltas.push_back(delta->content);
+    }
+  }
+  REQUIRE(deltas.size() == 2);
+  CHECK(deltas.front().find("APPEND_V2") != std::string::npos);
+  CHECK(deltas.back().ends_with("addendum"));
+}
+
+TEST_CASE(
+    "PromptRun recovery: retry backoff, transient codes and backoff "
     "interrupt") {
   SUBCASE(
       "rate-limit retry does not rerun tools and projects countdown; partial "

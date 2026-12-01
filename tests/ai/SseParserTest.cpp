@@ -51,58 +51,64 @@ void CheckSplitInvariant(std::string_view doc,
 TEST_CASE(
     "SseParser: chunk-boundary invariance, CRLF/LF/CR, UTF-8, and field "
     "syntax") {
-  // Multi-line data, comments, event name reset, CRLF, multi-byte UTF-8.
-  CheckSplitInvariant(
-      ": keepalive\r\n\r\nevent: custom\r\ndata: h\xc3\xa9llo\r\ndata: "
-      "\xf0\x9f\x8e\x89\r\n\r\n"
-      "data: next\r\n\r\n",
-      {{"custom", "h\xc3\xa9llo\n\xf0\x9f\x8e\x89"}, {"message", "next"}});
-
-  // LF-only, CR-only, and split CRLF.
-  CheckSplitInvariant("data: one\n\ndata: two\n\n",
-                      {{"message", "one"}, {"message", "two"}});
-  CheckSplitInvariant("data: one\r\rdata: two\r\r",
-                      {{"message", "one"}, {"message", "two"}});
-
-  // Trailing event flushed on Complete; Complete is idempotent and empty-safe.
-  CheckSplitInvariant("data: first\r\n\r\nevent: tail\r\ndata: a\r\ndata: b",
-                      {{"message", "first"}, {"tail", "a\nb"}});
-  CheckSplitInvariant("data: a\r\rdata: b\r",
-                      {{"message", "a"}, {"message", "b"}});
-  {
-    std::vector<Ev> out;
-    auto cb = [&](const SseParser::Event& e) {
-      out.push_back({e.name, e.data});
-    };
-    SseParser p1{cb};
-    p1.Feed(": comment\r\nevent: x\r\n");
-    p1.Complete();
-    CHECK(out.empty());
-    SseParser p2{cb};
-    p2.Feed("data: ok");
-    p2.Complete();
-    p2.Complete();
-    CHECK(out == std::vector<Ev>{{"message", "ok"}});
+  SUBCASE("joins multiline UTF-8 data and resets event names") {
+    CheckSplitInvariant(
+        ": keepalive\r\n\r\nevent: custom\r\ndata: h\xc3\xa9llo\r\ndata: "
+        "\xf0\x9f\x8e\x89\r\n\r\n"
+        "data: next\r\n\r\n",
+        {{"custom", "h\xc3\xa9llo\n\xf0\x9f\x8e\x89"}, {"message", "next"}});
   }
 
-  // Field syntax: no-colon empty value, single leading space strip, case
-  // sensitivity, unknown/comment fields, empty event name, blank line clears
-  // unused event name.
-  CheckSplitInvariant("data\n\nretry\ndata:x\n\ndata:  x\n\ndata: x \n\n",
-                      {{"message", ""},
-                       {"message", "x"},
-                       {"message", " x"},
-                       {"message", "x "}});
-  CheckSplitInvariant(
-      "Data: no\ndatax: no\nid: 7\n:ping\nevent:\ndata: kept\n\n"
-      "event: dropped\n\ndata: def\n\n",
-      {{"message", "kept"}, {"message", "def"}});
+  SUBCASE("accepts LF and CR line endings") {
+    CheckSplitInvariant("data: one\n\ndata: two\n\n",
+                        {{"message", "one"}, {"message", "two"}});
+    CheckSplitInvariant("data: one\r\rdata: two\r\r",
+                        {{"message", "one"}, {"message", "two"}});
+  }
 
-  // Malformed payloads & mid-stream error events forward verbatim without
-  // truncating stream.
-  CheckSplitInvariant(
-      "data: {broken\n\nevent: error\ndata: {\"err\":1}\n\ndata: after\n\n",
-      {{"message", "{broken"}, {"error", "{\"err\":1}"}, {"message", "after"}});
+  SUBCASE("flushes trailing events without duplicating them") {
+    CheckSplitInvariant("data: first\r\n\r\nevent: tail\r\ndata: a\r\ndata: b",
+                        {{"message", "first"}, {"tail", "a\nb"}});
+    CheckSplitInvariant("data: a\r\rdata: b\r",
+                        {{"message", "a"}, {"message", "b"}});
+    {
+      std::vector<Ev> out;
+      auto cb = [&](const SseParser::Event& e) {
+        out.push_back({e.name, e.data});
+      };
+      SseParser p1{cb};
+      p1.Feed(": comment\r\nevent: x\r\n");
+      p1.Complete();
+      CHECK(out.empty());
+      SseParser p2{cb};
+      p2.Feed("data: ok");
+      p2.Complete();
+      p2.Complete();
+      CHECK(out == std::vector<Ev>{{"message", "ok"}});
+    }
+  }
+
+  SUBCASE("recognizes fields and strips one leading space from each value") {
+    CheckSplitInvariant("data\n\nretry\ndata:x\n\ndata:  x\n\ndata: x \n\n",
+                        {{"message", ""},
+                         {"message", "x"},
+                         {"message", " x"},
+                         {"message", "x "}});
+    CheckSplitInvariant(
+        "Data: no\ndatax: no\nid: 7\n:ping\nevent:\ndata: kept\n\n"
+        "event: dropped\n\ndata: def\n\n",
+        {{"message", "kept"}, {"message", "def"}});
+  }
+
+  SUBCASE(
+      "forwards malformed payloads and error events without dropping later "
+      "events") {
+    CheckSplitInvariant(
+        "data: {broken\n\nevent: error\ndata: {\"err\":1}\n\ndata: after\n\n",
+        {{"message", "{broken"},
+         {"error", "{\"err\":1}"},
+         {"message", "after"}});
+  }
 }
 
 TEST_CASE(

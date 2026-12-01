@@ -68,15 +68,15 @@ TEST_CASE(
     "fail_fast=false") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  const std::size_t base = pipeline.ToolSchemas().size();
 
-  // Empty config starts cleanly.
-  auto empty = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
-  REQUIRE(empty.has_value());
-  CHECK_FALSE(empty->HasTools());
+  SUBCASE("empty configuration starts without tools") {
+    auto empty = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
+    REQUIRE(empty.has_value());
+    CHECK_FALSE(empty->HasTools());
+  }
 
-  // Stdio + HTTP tools execute and unregister cleanly on Stop/destruction.
-  {
+  SUBCASE("stdio and HTTP tools execute and unregister when the host stops") {
+    const auto base = pipeline.ToolSchemas().size();
     FakeMcpHttpServer srv{loop};
     McpConfig cfg;
     cfg.servers.push_back(StdioServer("demo", "normal"));
@@ -98,11 +98,10 @@ TEST_CASE(
     CHECK(out[1].content.find("http") != std::string::npos);
     host->Stop();
     host->Stop();
+    CHECK(pipeline.ToolSchemas().size() == base);
   }
-  CHECK(pipeline.ToolSchemas().size() == base);
 
-  // Conflict on second server rolls back first server's tools.
-  {
+  SUBCASE("a registration conflict rolls back tools from earlier servers") {
     ToolPipeline p2{loop, {.workspace_root = "/tmp"}};
     DynamicTool pre;
     pre.schema = {.name = "mcp__second__echo",
@@ -122,9 +121,7 @@ TEST_CASE(
     CHECK(p2.HasTool("mcp__second__echo"));
   }
 
-  // fail_fast=false tolerates synchronous validation failure; bad
-  // StartAuthenticateHttpServer fails sync.
-  {
+  SUBCASE("permissive startup retains healthy servers after validation fails") {
     McpServerDefinition broken;
     broken.transport = McpTransport::kStdio;
     broken.stdio.name = "broken";
@@ -138,12 +135,16 @@ TEST_CASE(
     if (!res.has_value()) {
       REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + 10s).has_value());
     }
+    REQUIRE(res.has_value());
     REQUIRE(res->has_value());
     CHECK((*res)->ServerCount() == 1);
     CHECK((*res)->ServerSnapshots()[0].state == McpServerState::kFailed);
     (*res)->Stop();
+  }
 
+  SUBCASE("authentication rejects an invalid URL before starting") {
     auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
     std::optional<pike::Status> auth_st;
     auto aop = McpHost::StartAuthenticateHttpServer(
         loop, *http, {.name = "bad", .url = ""},
@@ -180,33 +181,43 @@ TEST_CASE(
   CHECK(sec.find("Fake MCP server with resources") != std::string::npos);
   CHECK(sec.find("Second line ignored") == std::string::npos);
 
-  const std::vector<ToolCallRequest> rcalls{
-      {.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
-      {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
-      {.id = "r3",
-       .name = "read_mcp_resource",
-       .arguments = R"({"server":"cm","uri":"file:///docs/readme.txt"})"},
-      {.id = "r4",
-       .name = "read_mcp_resource",
-       .arguments = R"({"server":"cm","uri":"ui://widget/panel"})"},
-      {.id = "ts",
-       .name = "tool_search",
-       .arguments = R"({"query":"mcp__cm__echo"})"},
-  };
-  const auto ro = pike::test::ExecuteBatchSync(loop, pipeline, rcalls);
-  REQUIRE(ro.size() == 5);
-  CHECK(ro[0].content.find("file:///docs/readme.txt") != std::string::npos);
-  CHECK(ro[0].content.find("ui://widget/panel") == std::string::npos);
-  CHECK(ro[1].content.find("file:///docs/{name}") != std::string::npos);
-  CHECK(ro[2].content.find("Hello from MCP resource!") != std::string::npos);
-  CHECK_FALSE(ro[3].success);
-  CHECK(ro[4].success);
-  CHECK(HasActiveSchema(pipeline, "mcp__cm__echo"));
+  SUBCASE("lists and reads text resources while hiding UI resources") {
+    const std::vector<ToolCallRequest> rcalls{
+        {.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
+        {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
+        {.id = "r3",
+         .name = "read_mcp_resource",
+         .arguments = R"({"server":"cm","uri":"file:///docs/readme.txt"})"},
+        {.id = "r4",
+         .name = "read_mcp_resource",
+         .arguments = R"({"server":"cm","uri":"ui://widget/panel"})"},
+    };
+    const auto ro = pike::test::ExecuteBatchSync(loop, pipeline, rcalls);
+    REQUIRE(ro.size() == 4);
+    CHECK(ro[0].content.find("file:///docs/readme.txt") != std::string::npos);
+    CHECK(ro[0].content.find("ui://widget/panel") == std::string::npos);
+    CHECK(ro[1].content.find("file:///docs/{name}") != std::string::npos);
+    CHECK(ro[2].content.find("Hello from MCP resource!") != std::string::npos);
+    CHECK_FALSE(ro[3].success);
+  }
 
-  REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());
-  CHECK(HasActiveSchema(pipeline, "mcp__def__echo"));
-  REQUIRE(host->DisableServer("def").has_value());
-  CHECK_FALSE(pipeline.HasTool("mcp__def__echo"));
+  SUBCASE("tool search exposes a matching deferred tool") {
+    const std::vector<ToolCallRequest> calls{
+        {.id = "ts",
+         .name = "tool_search",
+         .arguments = R"({"query":"mcp__cm__echo"})"}};
+    const auto outcomes = pike::test::ExecuteBatchSync(loop, pipeline, calls);
+    REQUIRE(outcomes.size() == 1);
+    CHECK(outcomes[0].success);
+    CHECK(HasActiveSchema(pipeline, "mcp__cm__echo"));
+  }
+
+  SUBCASE("changing exposure or disabling a server updates tool availability") {
+    REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());
+    CHECK(HasActiveSchema(pipeline, "mcp__def__echo"));
+    REQUIRE(host->DisableServer("def").has_value());
+    CHECK_FALSE(pipeline.HasTool("mcp__def__echo"));
+  }
 }
 
 TEST_CASE(
@@ -276,7 +287,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "McpHost: stdio paged discovery, tool RPC errors, and server crashes fail "
+    "McpHost: stdio paged discovery and server crashes fail "
     "cleanly") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};

@@ -77,7 +77,7 @@ using pike::test::PumpUntil;
 }  // namespace
 
 TEST_CASE(
-    "CurlDriver streams response headers and body incrementally over the "
+    "HttpClient streams response headers and body incrementally over the "
     "reactor") {
   EventLoop loop;
   const auto main_thread = std::this_thread::get_id();
@@ -133,7 +133,7 @@ TEST_CASE(
   CHECK(callback_thread == main_thread);
 }
 
-TEST_CASE("CurlDriver retains POST body until the transfer completes") {
+TEST_CASE("HttpClient retains POST body until the transfer completes") {
   EventLoop loop;
   std::string received;
   LoopbackHttpServer server{loop, [&](std::string_view request) {
@@ -156,7 +156,7 @@ TEST_CASE("CurlDriver retains POST body until the transfer completes") {
   CHECK(received.ends_with(body));
 }
 
-TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
+TEST_CASE("HttpClient multiplexes concurrent transfers on one reactor") {
   EventLoop loop;
   std::vector<std::string> arrival;
   LoopbackHttpServer server{loop, [&](std::string_view request) {
@@ -227,7 +227,7 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
 }
 
 TEST_CASE(
-    "CurlDriver reports final headers when the server sends an interim 100 "
+    "HttpClient reports final headers when the server sends an interim 100 "
     "Continue") {
   EventLoop loop;
   LoopbackHttpServer server{
@@ -276,7 +276,7 @@ TEST_CASE(
   CHECK(JoinChunks(log.chunks) == "data: after-continue\r\n\r\n");
 }
 
-TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
+TEST_CASE("HttpClient per-request timeout aborts promptly and cleans up") {
   EventLoop loop;
   bool handler_called = false;
   LoopbackHttpServer server{
@@ -328,7 +328,7 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
 }
 
 TEST_CASE(
-    "CurlDriver destruction delivers on_complete exactly once for every "
+    "HttpClient destruction delivers on_complete exactly once for every "
     "in-flight transfer") {
   EventLoop loop;
   LoopbackHttpServer server{
@@ -399,7 +399,7 @@ TEST_CASE(
   REQUIRE(loop.RunUntil(op_b, EventLoop::Now() + 1s).has_value());
 }
 
-TEST_CASE("CurlDriver explicit cancellation aborts an in-flight transfer") {
+TEST_CASE("HttpClient explicit cancellation aborts an in-flight transfer") {
   EventLoop loop;
   LoopbackHttpServer server{
       loop, [](std::string_view) {
@@ -511,7 +511,7 @@ TEST_CASE(
   CHECK(response.find("split-ok") != std::string::npos);
 }
 
-TEST_CASE("CurlDriver aborts cleanly when response headers exceed 64 KiB") {
+TEST_CASE("HttpClient aborts cleanly when response headers exceed 64 KiB") {
   EventLoop loop;
   LoopbackHttpServer server{loop, [](std::string_view) {
                               HttpResponseScript script;

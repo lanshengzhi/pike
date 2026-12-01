@@ -9,7 +9,9 @@
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/ImageUtils.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
@@ -78,79 +80,191 @@ std::vector<glz::generic_u64> ReadU64Until(
 
 }  // namespace
 
-TEST_CASE(
-    "RPC mode E2E: protocol commands, settings, prompt stream, and clean EOF") {
+TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
   TempDir tmp;
   REQUIRE_FALSE(tmp.Path().empty());
+  const std::string prompt_path = tmp.Path() + "/prompts/greet.md";
+  REQUIRE(pike::test::TryWriteFileWithParents(
+      prompt_path, "---\ndescription: Greeting\n---\nHello $1"));
+  RpcClient proc(
+      {"--mode", "rpc", "--no-session", "--no-mcp"},
+      {"PIKE_PROVIDER=mock", "PIKE_CONFIG_DIR=" + tmp.Path(),
+       R"(PIKE_MOCK_MODELS=[{"id":"demo","provider":"mock","context_window":128000,"reasoning_levels":["low","medium","high"]}])",
+       "HOME=" + tmp.Path()},
+      tmp.Path());
+
+  const auto read_through = [&](std::string_view id) {
+    auto events = proc.ReadUntil(
+        [&](const glz::generic& event) { return IsResponseWithId(event, id); });
+    REQUIRE_FALSE(events.empty());
+    REQUIRE(IsResponseWithId(events.back(), id));
+    return events;
+  };
+
+  SUBCASE("session settings change independently and appear in get_state") {
+    proc.SendLine(R"({"id":"initial","type":"get_state"})");
+    const auto initial = read_through("initial");
+    const auto& state = initial.back();
+    CHECK(state["command"].get_string() == "get_state");
+    CHECK(state["success"].get_boolean());
+    CHECK_FALSE(state["data"]["isStreaming"].get_boolean());
+    CHECK(state["data"]["pendingMessageCount"].get_number() == 0.0);
+    CHECK(state["data"]["steeringMode"].get_string() == "one-at-a-time");
+    CHECK(state["data"]["followUpMode"].get_string() == "one-at-a-time");
+    CHECK(state["data"]["autoCompactionEnabled"].get_boolean());
+
+    for (const char* request :
+         {R"({"id":"name","type":"set_session_name","name":"RPC Test"})",
+          R"({"id":"thinking","type":"set_thinking_level","level":"medium"})",
+          R"({"id":"steer","type":"set_steering_mode","mode":"all"})",
+          R"({"id":"compact","type":"set_auto_compaction","enabled":false})",
+          R"({"id":"settings","type":"get_state"})"}) {
+      proc.SendLine(request);
+    }
+    const auto updates = read_through("settings");
+    for (const char* id : {"name", "thinking", "steer", "compact"}) {
+      const auto* response = FindResp(updates, id);
+      REQUIRE(response != nullptr);
+      CHECK((*response)["success"].get_boolean());
+    }
+    const auto& data = updates.back()["data"];
+    CHECK(data["sessionName"].get_string() == "RPC Test");
+    CHECK(data["thinkingLevel"].get_string() == "medium");
+    CHECK(data["steeringMode"].get_string() == "all");
+    CHECK(data["followUpMode"].get_string() == "one-at-a-time");
+    CHECK_FALSE(data["autoCompactionEnabled"].get_boolean());
+    for (const std::string_view type :
+         {"session_info_changed", "thinking_level_changed"}) {
+      CHECK(std::ranges::any_of(updates, [&](const auto& event) {
+        return event["type"].get_string() == type;
+      }));
+    }
+
+    proc.SendLine(
+        R"({"id":"follow","type":"set_follow_up_mode","mode":"all"})");
+    CHECK(read_through("follow").back()["success"].get_boolean());
+    proc.SendLine(R"({"id":"follow_state","type":"get_state"})");
+    CHECK(read_through("follow_state")
+              .back()["data"]["followUpMode"]
+              .get_string() == "all");
+    proc.SendLine(
+        R"({"id":"reset_follow","type":"set_follow_up_mode","mode":"one-at-a-time"})");
+    CHECK(read_through("reset_follow").back()["success"].get_boolean());
+    proc.SendLine(R"({"id":"reset_state","type":"get_state"})");
+    const auto reset = read_through("reset_state");
+    CHECK(reset.back()["data"]["steeringMode"].get_string() == "all");
+    CHECK(reset.back()["data"]["followUpMode"].get_string() == "one-at-a-time");
+  }
+
+  SUBCASE("lists the available models, thinking levels, and prompt commands") {
+    proc.SendLine(R"({"id":"models","type":"get_available_models"})");
+    const auto models = read_through("models");
+    CHECK(models.back()["success"].get_boolean());
+    const auto& available = models.back()["data"]["models"].get_array();
+    REQUIRE(available.size() == 1);
+    CHECK(available.front()["contextWindow"].get_number() == 128000);
+    CHECK_FALSE(available.front().contains("cost"));
+
+    proc.SendLine(
+        R"({"id":"thinking","type":"get_available_thinking_levels"})");
+    const auto thinking = read_through("thinking");
+    CHECK(thinking.back()["success"].get_boolean());
+    std::vector<std::string> levels;
+    for (const auto& level : thinking.back()["data"]["levels"].get_array()) {
+      levels.push_back(level.get_string());
+    }
+    CHECK(levels == std::vector<std::string>{"off", "low", "medium", "high"});
+
+    proc.SendLine(R"({"id":"commands","type":"get_commands"})");
+    const auto commands = read_through("commands");
+    CHECK(commands.back()["success"].get_boolean());
+    CHECK(std::ranges::any_of(
+        commands.back()["data"]["commands"].get_array(),
+        [&](const auto& command) {
+          return command["name"].get_string() == "greet" &&
+                 command["description"].get_string() == "Greeting" &&
+                 command["source"].get_string() == "prompt" &&
+                 command["sourceInfo"]["path"].get_string() == prompt_path;
+        }));
+  }
+
+  SUBCASE("rejects invalid requests without echoing malformed input") {
+    for (
+        const char* request :
+        {R"({"id":"abbreviated","type":"set_thinking_level","level":"med"})",
+         R"({"id":"uppercase","type":"set_thinking_level","level":"HIGH"})",
+         R"({"id":"bad_queue","type":"set_follow_up_mode","mode":"one_at_a_time"})",
+         R"({"id":"unknown","type":"unknown_op"})",
+         R"({"type":"extension_ui_response","id":"ui-1","confirmed":true})",
+         "not valid json secret-token-xyz",
+         R"({"id":"unsupported","type":"export_html"})"}) {
+      proc.SendLine(request);
+    }
+    const auto responses = read_through("unsupported");
+    for (const char* id :
+         {"abbreviated", "uppercase", "bad_queue", "unknown", "unsupported"}) {
+      const auto* response = FindResp(responses, id);
+      REQUIRE(response != nullptr);
+      CHECK_FALSE((*response)["success"].get_boolean());
+    }
+    const auto parse = std::ranges::find_if(responses, [](const auto& event) {
+      return event["type"].get_string() == "response" &&
+             event["command"].get_string() == "parse";
+    });
+    REQUIRE(parse != responses.end());
+    CHECK_FALSE((*parse)["success"].get_boolean());
+    CHECK((*parse)["error"].get_string().find("secret-token-xyz") ==
+          std::string::npos);
+  }
+
+  const auto [code, err] = proc.CloseStdinAndWait();
+  CHECK(code == 0);
+  CHECK(err.empty());
+}
+
+TEST_CASE(
+    "RPC mode E2E: automatic retry controls whether transient failures are "
+    "retried") {
+  TempDir tmp;
+  RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
+                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:try again",
+                  "PIKE_RECOVERY_MAX_RETRIES=1",
+                  "PIKE_MOCK_CAPTURE_DIR=" + tmp.Path(), "HOME=" + tmp.Path()},
+                 tmp.Path());
+
+  const auto prompt = [&](std::string_view setting) {
+    proc.SendLine(setting);
+    const auto configured = proc.ReadUntil([](const glz::generic& event) {
+      return IsResponseWithId(event, "retry");
+    });
+    REQUIRE_FALSE(configured.empty());
+    REQUIRE(configured.back()["success"].get_boolean());
+    proc.SendLine(R"({"id":"prompt","type":"prompt","message":"try once"})");
+    const auto events = proc.ReadUntil([](const glz::generic& event) {
+      return event["type"].get_string() == "agent_settled";
+    });
+    REQUIRE_FALSE(events.empty());
+    CHECK(events.back()["type"].get_string() == "agent_settled");
+  };
+  prompt(R"({"id":"retry","type":"set_auto_retry","enabled":false})");
+  std::error_code ec;
+  CHECK(std::filesystem::is_regular_file(tmp.Path() + "/request-0.json", ec));
+  CHECK_FALSE(std::filesystem::exists(tmp.Path() + "/request-1.json", ec));
+  prompt(R"({"id":"retry","type":"set_auto_retry","enabled":true})");
+  CHECK(std::filesystem::is_regular_file(tmp.Path() + "/request-2.json", ec));
+  const auto [code, err] = proc.CloseStdinAndWait();
+  CHECK(code == 0);
+  CHECK(err.empty());
+}
+
+TEST_CASE(
+    "RPC mode E2E: prompts stream events, appear in history, and exit cleanly "
+    "at EOF") {
+  TempDir tmp;
   RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
                  {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
                   "HOME=" + tmp.Path()},
                  tmp.Path());
-
-  proc.SendLine(R"({"id":"r1","type":"get_state"})");
-  auto r1 = proc.ReadNextJson();
-  REQUIRE(r1.has_value());
-  CHECK((*r1)["type"].get_string() == "response");
-  CHECK((*r1)["command"].get_string() == "get_state");
-  CHECK((*r1)["success"].get_boolean());
-  CHECK_FALSE((*r1)["data"]["isStreaming"].get_boolean());
-  CHECK((*r1)["data"]["pendingMessageCount"].get_number() == 0.0);
-
-  for (
-      const char* cmd : {
-          R"({"id":"r2","type":"set_session_name","name":"RPC Test"})",
-          R"({"id":"r3","type":"set_thinking_level","level":"medium"})",
-          R"({"id":"r3_bad","type":"set_thinking_level","level":"med"})",
-          R"({"id":"r3_case","type":"set_thinking_level","level":"HIGH"})",
-          R"({"id":"r4","type":"set_steering_mode","mode":"all"})",
-          R"({"id":"r5","type":"set_follow_up_mode","mode":"one-at-a-time"})",
-          R"({"id":"r5_bad","type":"set_follow_up_mode","mode":"one_at_a_time"})",
-          R"({"id":"r6","type":"set_auto_compaction","enabled":false})",
-          R"({"id":"r7","type":"set_auto_retry","enabled":false})",
-          R"({"id":"r8","type":"get_available_models"})",
-          R"({"id":"r9","type":"get_available_thinking_levels"})",
-          R"({"id":"r10","type":"get_commands"})",
-          R"({"id":"r11","type":"unknown_op"})",
-          R"({"type":"extension_ui_response","id":"ui-1","confirmed":true})",
-          "not valid json secret-token-xyz",
-          R"({"id":"r12","type":"export_html"})",
-      }) {
-    proc.SendLine(cmd);
-  }
-  const auto batch = proc.ReadUntil(
-      [](const glz::generic& d) { return IsResponseWithId(d, "r12"); });
-
-  for (const char* ok :
-       {"r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"}) {
-    const auto* r = FindResp(batch, ok);
-    REQUIRE(r != nullptr);
-    CHECK((*r)["success"].get_boolean());
-  }
-  for (const char* bad : {"r3_bad", "r3_case", "r5_bad", "r11", "r12"}) {
-    const auto* r = FindResp(batch, bad);
-    REQUIRE(r != nullptr);
-    CHECK_FALSE((*r)["success"].get_boolean());
-  }
-  const auto& m0 =
-      (*FindResp(batch, "r8"))["data"]["models"].get_array()[0].get_object();
-  CHECK(m0.contains("contextWindow"));
-  CHECK_FALSE(m0.contains("cost"));
-
-  bool saw_parse_err = false, saw_info = false, saw_think = false;
-  for (const auto& doc : batch) {
-    const std::string& t = doc["type"].get_string();
-    if (t == "response" && doc["command"].get_string() == "parse" &&
-        !doc["success"].get_boolean()) {
-      saw_parse_err = true;
-      CHECK(doc["error"].get_string().find("secret-token-xyz") ==
-            std::string::npos);
-    }
-    saw_info = saw_info || t == "session_info_changed";
-    saw_think = saw_think || t == "thinking_level_changed";
-  }
-  CHECK(saw_parse_err);
-  CHECK(saw_info);
-  CHECK(saw_think);
 
   // Prompt emits preflight response first, then full event stream +
   // agent_settled.
@@ -191,13 +305,14 @@ TEST_CASE(
   proc.SendLine(R"({"id":"p4","type":"get_state"})");
   const auto q = proc.ReadUntil(
       [](const glz::generic& d) { return IsResponseWithId(d, "p4"); });
-  CHECK((*FindResp(q, "p2"))["data"]["text"].get_string().find(
-            "Hello, world") != std::string::npos);
+  const auto* last_text = FindResp(q, "p2");
+  REQUIRE(last_text != nullptr);
+  CHECK((*last_text)["data"]["text"].get_string().find("Hello, world") !=
+        std::string::npos);
   const auto* messages = FindResp(q, "p3");
   REQUIRE(messages != nullptr);
   const auto* state = FindResp(q, "p4");
   REQUIRE(state != nullptr);
-  if (messages == nullptr || state == nullptr) return;
 
   // The first prompt adds a system message for Session Genesis.
   const auto& history = (*messages)["data"]["messages"].get_array();
@@ -483,8 +598,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "RPC mode E2E: background_tasks_enabled streams background job events, "
-    "projects get_state, and handles stop_background_job") {
+    "RPC mode E2E: clients can observe and stop background jobs "
+    "while the session accepts commands") {
   TempDir work;
   TempDir sse_dir;
   TempDir state_dir;
@@ -529,71 +644,83 @@ TEST_CASE(
       },
       10000);
 
-  bool saw_bg_started = false;
-  for (const glz::generic& doc : run_docs) {
-    if (doc.contains("type") &&
-        doc["type"].get_string() == "background_job_started") {
-      saw_bg_started = true;
-      CHECK(doc["job_id"].get_string() == "bg_1");
-      CHECK(doc["running"].get_boolean() == true);
-      CHECK(doc.contains("display_command"));
-      CHECK(doc.contains("started_ms"));
-      CHECK(doc.contains("spill_path"));
+  REQUIRE_FALSE(run_docs.empty());
+  REQUIRE(run_docs.back()["type"].get_string() == "agent_settled");
+
+  SUBCASE("a detached job is reported while the prompt run is settled") {
+    bool saw_bg_started = false;
+    for (const glz::generic& doc : run_docs) {
+      if (doc.contains("type") &&
+          doc["type"].get_string() == "background_job_started") {
+        saw_bg_started = true;
+        CHECK(doc["job_id"].get_string() == "bg_1");
+        CHECK(doc["running"].get_boolean() == true);
+        CHECK(doc.contains("display_command"));
+        CHECK(doc.contains("started_ms"));
+        CHECK(doc.contains("spill_path"));
+      }
     }
+    CHECK(saw_bg_started);
+
+    // Query state while bg_1 is running: turn_settled is true, quiescent is
+    // false, and active_background_jobs contains bg_1.
+    proc.SendLine(R"({"id":"s1","type":"get_state"})");
+    auto state_docs = proc.ReadUntil(
+        [](const glz::generic& doc) {
+          return doc.contains("type") &&
+                 doc["type"].get_string() == "response" && doc.contains("id") &&
+                 doc["id"].get_string() == "s1";
+        },
+        5000);
+    REQUIRE(!state_docs.empty());
+    const glz::generic& state_resp = state_docs.back();
+    REQUIRE(state_resp["success"].get_boolean());
+    CHECK(state_resp["data"]["turn_settled"].get_boolean() == true);
+    CHECK(state_resp["data"]["quiescent"].get_boolean() == false);
+    REQUIRE(state_resp["data"]["active_background_jobs"].is_array());
+    REQUIRE(state_resp["data"]["active_background_jobs"].get_array().size() ==
+            1U);
+    CHECK(state_resp["data"]["active_background_jobs"][0]["job_id"]
+              .get_string() == "bg_1");
   }
-  CHECK(saw_bg_started);
 
-  // Query state while bg_1 is running: turn_settled is true, quiescent is
-  // false, and active_background_jobs contains bg_1.
-  proc.SendLine(R"({"id":"s1","type":"get_state"})");
-  auto state_docs = proc.ReadUntil(
-      [](const glz::generic& doc) {
-        return doc.contains("type") && doc["type"].get_string() == "response" &&
-               doc.contains("id") && doc["id"].get_string() == "s1";
-      },
-      5000);
-  REQUIRE(!state_docs.empty());
-  const glz::generic& state_resp = state_docs.back();
-  REQUIRE(state_resp["success"].get_boolean());
-  CHECK(state_resp["data"]["turn_settled"].get_boolean() == true);
-  CHECK(state_resp["data"]["quiescent"].get_boolean() == false);
-  REQUIRE(state_resp["data"]["active_background_jobs"].is_array());
-  REQUIRE(state_resp["data"]["active_background_jobs"].get_array().size() ==
-          1U);
-  CHECK(
-      state_resp["data"]["active_background_jobs"][0]["job_id"].get_string() ==
-      "bg_1");
+  SUBCASE(
+      "stopping a job emits a completion event and makes the session "
+      "quiescent") {
+    // Stop bg_1 via RPC stop_background_job command.
+    proc.SendLine(
+        R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
+    auto stop_docs = proc.ReadUntil(
+        [](const glz::generic& doc) {
+          return doc.contains("type") &&
+                 doc["type"].get_string() == "background_job_finished";
+        },
+        10000);
+    REQUIRE(!stop_docs.empty());
+    const glz::generic& fin = stop_docs.back();
+    CHECK(fin["job_id"].get_string() == "bg_1");
+    CHECK(fin["stopped_by_request"].get_boolean() == true);
+    REQUIRE(fin.contains("details"));
+    REQUIRE(fin["details"].is_object());
+    CHECK(fin["details"].contains("execution_stop"));
+    CHECK_FALSE(fin["details"].contains("output"));
 
-  // Stop bg_1 via RPC stop_background_job command.
-  proc.SendLine(
-      R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
-  auto stop_docs = proc.ReadUntil(
-      [](const glz::generic& doc) {
-        return doc.contains("type") &&
-               doc["type"].get_string() == "background_job_finished";
-      },
-      10000);
-  REQUIRE(!stop_docs.empty());
-  const glz::generic& fin = stop_docs.back();
-  CHECK(fin["job_id"].get_string() == "bg_1");
-  CHECK(fin["stopped_by_request"].get_boolean() == true);
-  REQUIRE(fin.contains("details"));
-  REQUIRE(fin["details"].is_object());
-  CHECK(fin["details"].contains("execution_stop"));
-  CHECK_FALSE(fin["details"].contains("output"));
+    // State is now quiescent.
+    proc.SendLine(R"({"id":"s2","type":"get_state"})");
+    auto state2_docs = proc.ReadUntil(
+        [](const glz::generic& doc) {
+          return doc.contains("type") &&
+                 doc["type"].get_string() == "response" && doc.contains("id") &&
+                 doc["id"].get_string() == "s2";
+        },
+        5000);
+    REQUIRE(!state2_docs.empty());
+    CHECK(state2_docs.back()["data"]["quiescent"].get_boolean() == true);
+    CHECK(state2_docs.back()["data"]["active_background_jobs"]
+              .get_array()
+              .empty());
+  }
 
-  // State is now quiescent.
-  proc.SendLine(R"({"id":"s2","type":"get_state"})");
-  auto state2_docs = proc.ReadUntil(
-      [](const glz::generic& doc) {
-        return doc.contains("type") && doc["type"].get_string() == "response" &&
-               doc.contains("id") && doc["id"].get_string() == "s2";
-      },
-      5000);
-  REQUIRE(!state2_docs.empty());
-  CHECK(state2_docs.back()["data"]["quiescent"].get_boolean() == true);
-  CHECK(
-      state2_docs.back()["data"]["active_background_jobs"].get_array().empty());
   auto [rc, err_text] = proc.CloseStdinAndWait();
   INFO("stderr=" << err_text);
   CHECK(rc == 0);

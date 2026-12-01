@@ -29,12 +29,31 @@ using pike::test::TempDir;
 
 using pike::test::RunPikeOnLoop;
 
+glz::generic ListProviders(pike::EventLoop& loop,
+                           const std::vector<std::string>& env,
+                           const std::string& cwd) {
+  const auto listed =
+      RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, cwd);
+  REQUIRE(listed.exit_code == 0);
+  CHECK(listed.stderr_text.empty());
+  glz::generic doc;
+  REQUIRE_FALSE(glz::read_json(doc, listed.stdout_text));
+  REQUIRE(doc["providers"].is_array());
+  return doc;
+}
+
+const glz::generic* FindProvider(const glz::generic& listing,
+                                 std::string_view name) {
+  const auto& providers = listing["providers"].get_array();
+  const auto found = std::ranges::find_if(providers, [&](const auto& row) {
+    return row["name"].get_string() == name;
+  });
+  return found == providers.end() ? nullptr : &*found;
+}
+
 }  // namespace
 
-TEST_CASE(
-    "ProviderCommand E2E: pike provider list, add (--api-key-stdin, "
-    "--allow-insecure-http, --api-key rejection), test, login, logout, and "
-    "remove against LoopbackHttpServer") {
+TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
   const std::string cfg_dir = dir.Path() + "/config";
@@ -47,22 +66,14 @@ TEST_CASE(
   };
 
   pike::EventLoop loop;
-  std::string last_auth;
+  pike::testing::RecordedHttpRequest probe;
+  int probe_count = 0;
   bool fail_probe = false;
 
   pike::testing::LoopbackHttpServer server{
       loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
-        last_auth.clear();
-        const std::string req_str{req};
-        std::string lower = req_str;
-        std::transform(
-            lower.begin(), lower.end(), lower.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (const auto pos = lower.find("authorization:");
-            pos != std::string::npos) {
-          const auto end = req_str.find("\r\n", pos);
-          last_auth = req_str.substr(pos + 14, end - (pos + 14));
-        }
+        probe = pike::testing::ParseRecordedRequest(req);
+        ++probe_count;
         if (fail_probe) {
           return pike::testing::HttpResponseScript{
               .status = 401,
@@ -84,183 +95,192 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  // 1. Initial `pike provider list` shows zero ready providers + inactive
-  //    Provider Presets with missing-credential reasons.
-  const auto initial_list =
-      RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
-  CHECK(initial_list.exit_code == 0);
-  CHECK(initial_list.stdout_text.find("No ready providers configured") !=
-        std::string::npos);
-  CHECK(initial_list.stdout_text.find("anthropic") != std::string::npos);
-  CHECK(initial_list.stdout_text.find("openai") != std::string::npos);
-  CHECK(initial_list.stdout_text.find("gemini") != std::string::npos);
-  CHECK(initial_list.stdout_text.find("openrouter") != std::string::npos);
-  CHECK(initial_list.stdout_text.find("missing") != std::string::npos);
+  const auto list = [&] { return ListProviders(loop, env, dir.Path()); };
 
-  // 2. Plaintext `--api-key <secret>` MUST be rejected explicitly.
-  const auto rejected_key =
-      RunPikeOnLoop(loop,
-                    {"provider", "add", "bad_gw", "--url",
-                     server.BaseUrl() + "/v1", "--api-key", "sk-leak"},
-                    env, dir.Path());
-  CHECK(rejected_key.exit_code == 2);
-  CHECK(rejected_key.stderr_text.find("--api-key-stdin") != std::string::npos);
+  SUBCASE("lists inactive built-in presets without credentials") {
+    const auto initial = list();
+    REQUIRE(initial["providers"].get_array().size() == 4);
+    for (const char* name : {"anthropic", "openai", "gemini", "openrouter"}) {
+      const auto* row = FindProvider(initial, name);
+      REQUIRE(row != nullptr);
+      CHECK((*row)["is_preset"].get_boolean());
+      CHECK_FALSE((*row)["ready"].get_boolean());
+      CHECK((*row)["auth_source"].get_string() == "missing");
+    }
+  }
 
-  // 3. Non-loopback plaintext `http://` rejected without --allow-insecure-http,
-  //    and accepted with --allow-insecure-http + --api-key-env.
-  const auto rejected_http = RunPikeOnLoop(
-      loop,
-      {"provider", "add", "lan_gw", "--url", "http://192.0.2.10:4000/v1",
-       "--api-key-env", "LAN_GW_KEY"},
-      env, dir.Path());
-  CHECK(rejected_http.exit_code == 2);
-  CHECK(rejected_http.stderr_text.find("--allow-insecure-http") !=
-        std::string::npos);
+  SUBCASE("rejects an API key passed as a command-line argument") {
+    const auto rejected =
+        RunPikeOnLoop(loop,
+                      {"provider", "add", "bad_gw", "--url",
+                       server.BaseUrl() + "/v1", "--api-key", "sk-leak"},
+                      env, dir.Path());
+    CHECK(rejected.exit_code == 2);
+    CHECK_FALSE(rejected.stderr_text.empty());
+    CHECK(probe_count == 0);
+    const auto listing = list();
+    CHECK(FindProvider(listing, "bad_gw") == nullptr);
+  }
 
-  const auto allowed_http = RunPikeOnLoop(
-      loop,
-      {"provider", "add", "lan_gw", "--url", "http://192.0.2.10:4000/v1",
-       "--api-key-env", "LAN_GW_KEY", "--allow-insecure-http"},
-      env, dir.Path());
-  CHECK(allowed_http.exit_code == 0);
-  CHECK(allowed_http.stdout_text.find("Saved provider 'lan_gw'") !=
-        std::string::npos);
+  SUBCASE("requires explicit opt-in for plaintext HTTP outside loopback") {
+    const auto add_http = [&](bool allow) {
+      std::vector<std::string> args{"provider",
+                                    "add",
+                                    "lan_gw",
+                                    "--url",
+                                    "http://192.0.2.10:4000/v1",
+                                    "--api-key-env",
+                                    "LAN_GW_KEY"};
+      if (allow) args.push_back("--allow-insecure-http");
+      return RunPikeOnLoop(loop, args, env, dir.Path());
+    };
+    CHECK(add_http(false).exit_code == 2);
+    const auto rejected = list();
+    CHECK(FindProvider(rejected, "lan_gw") == nullptr);
+    CHECK(add_http(true).exit_code == 0);
+    const auto allowed = list();
+    const auto* gateway = FindProvider(allowed, "lan_gw");
+    REQUIRE(gateway != nullptr);
+    CHECK((*gateway)["configured"].get_boolean());
+    CHECK((*gateway)["base_url"].get_string() == "http://192.0.2.10:4000/v1");
+  }
 
-  // 4. Add custom gateway with `--api-key-stdin` and `--default-model`: probes
-  //    `/models` live, saves route to config.json (secret-free), saves key to
-  //    0600 Provider Credential Store, and caches discovered models.
-  const std::string secret = "sk-e2e-live-secret-42";
-  const auto added = RunPikeOnLoop(
-      loop,
-      {"provider", "add", "local_gw", "--url", server.BaseUrl() + "/v1/",
-       "--protocol", "openai_chat_completions", "--api-key-stdin",
-       "--default-model", "gw-alpha"},
-      env, dir.Path(), secret + "\n");
-  CHECK(added.exit_code == 0);
-  CHECK(added.stdout_text.find("HTTP 200") != std::string::npos);
-  CHECK(added.stdout_text.find("gw-alpha") != std::string::npos);
-  CHECK(added.stdout_text.find(secret) == std::string::npos);
-  CHECK(last_auth.find("Bearer " + secret) != std::string::npos);
+  SUBCASE("a configured gateway can be used across CLI invocations") {
+    const std::string secret = "sk-e2e-live-secret-42";
+    const auto added = RunPikeOnLoop(
+        loop,
+        {"provider", "add", "local_gw", "--url", server.BaseUrl() + "/v1/",
+         "--protocol", "openai_chat_completions", "--api-key-stdin",
+         "--default-model", "gw-alpha"},
+        env, dir.Path(), secret + "\n");
+    REQUIRE(added.exit_code == 0);
+    CHECK(added.stdout_text.find(secret) == std::string::npos);
+    CHECK(added.stderr_text.find(secret) == std::string::npos);
+    CHECK(probe.method == "GET");
+    CHECK(probe.target == "/v1/models");
+    CHECK(probe.Header("Authorization") == "Bearer " + secret);
 
-  const std::string cfg_text = ReadFileOrEmpty(cfg_dir + "/config.json");
-  CHECK(cfg_text.find("local_gw") != std::string::npos);
-  CHECK(cfg_text.find("local_gw/gw-alpha") != std::string::npos);
-  CHECK(cfg_text.find(secret) == std::string::npos);
+    SUBCASE(
+        "adding a gateway keeps the key private and makes discovered models "
+        "available offline") {
+      const auto listing = list();
+      CHECK(listing["default_model"].get_string() == "local_gw/gw-alpha");
+      const auto* gateway = FindProvider(listing, "local_gw");
+      REQUIRE(gateway != nullptr);
+      CHECK((*gateway)["ready"].get_boolean());
+      CHECK_FALSE((*gateway)["is_preset"].get_boolean());
+      CHECK((*gateway)["auth_source"].get_string() == "stored");
 
-  const std::string creds_path =
-      pike::config::ProviderCredentialsPath(data_dir);
-  struct stat st{};
-  REQUIRE(::stat(creds_path.c_str(), &st) == 0);
-  CHECK((st.st_mode & 0777) == 0600);
-  CHECK(ReadFileOrEmpty(creds_path).find(secret) != std::string::npos);
+      CHECK(ReadFileOrEmpty(cfg_dir + "/config.json").find(secret) ==
+            std::string::npos);
+      const std::string path = pike::config::ProviderCredentialsPath(data_dir);
+      struct stat st{};
+      REQUIRE(::stat(path.c_str(), &st) == 0);
+      CHECK((st.st_mode & 0777) == 0600);
 
-  // 5. `pike provider list` shows `local_gw` ready with `stored` auth, and
-  //    `pike --list-models --offline` sees the newly probed models immediately!
-  const auto list_ready =
-      RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
-  CHECK(list_ready.exit_code == 0);
-  CHECK(list_ready.stdout_text.find("local_gw") != std::string::npos);
-  CHECK(list_ready.stdout_text.find("ready") != std::string::npos);
-  CHECK(list_ready.stdout_text.find("stored") != std::string::npos);
+      const int before = probe_count;
+      const auto offline =
+          RunPikeOnLoop(loop, {"--list-models", "--offline"}, env, dir.Path());
+      CHECK(offline.exit_code == 0);
+      CHECK(offline.stdout_text.find("gw-alpha") != std::string::npos);
+      CHECK(offline.stdout_text.find("gw-beta") != std::string::npos);
+      CHECK(probe_count == before);
+    }
 
-  const auto offline_models =
-      RunPikeOnLoop(loop, {"--list-models", "--offline"}, env, dir.Path());
-  CHECK(offline_models.exit_code == 0);
-  CHECK(offline_models.stdout_text.find("gw-alpha") != std::string::npos);
-  CHECK(offline_models.stdout_text.find("gw-beta") != std::string::npos);
+    SUBCASE(
+        "testing a saved gateway sends its key and reports gateway rejection") {
+      const auto accepted = RunPikeOnLoop(
+          loop, {"provider", "test", "local_gw"}, env, dir.Path());
+      CHECK(accepted.exit_code == 0);
+      CHECK(accepted.stdout_text.find("http_status: 200") != std::string::npos);
+      CHECK(accepted.stdout_text.find("latency:") != std::string::npos);
+      CHECK(accepted.stdout_text.find("models: 2") != std::string::npos);
+      CHECK(accepted.stdout_text.find("gw-alpha") != std::string::npos);
+      CHECK(probe.Header("Authorization") == "Bearer " + secret);
+      fail_probe = true;
+      const auto rejected = RunPikeOnLoop(
+          loop, {"provider", "test", "local_gw"}, env, dir.Path());
+      CHECK(rejected.exit_code == 1);
+      CHECK(rejected.stderr_text.find("401") != std::string::npos);
+    }
 
-  // 6. `pike provider test local_gw` reports HTTP 200, latency, count, samples;
-  //    fails cleanly on HTTP 401.
-  const auto test_ok =
-      RunPikeOnLoop(loop, {"provider", "test", "local_gw"}, env, dir.Path());
-  CHECK(test_ok.exit_code == 0);
-  CHECK(test_ok.stdout_text.find("http_status: 200") != std::string::npos);
-  CHECK(test_ok.stdout_text.find("latency:") != std::string::npos);
-  CHECK(test_ok.stdout_text.find("models: 2") != std::string::npos);
-  CHECK(test_ok.stdout_text.find("gw-alpha") != std::string::npos);
+    SUBCASE("removing the gateway clears its route, default model, and key") {
+      CHECK(RunPikeOnLoop(loop, {"provider", "remove", "local_gw"}, env,
+                          dir.Path())
+                .exit_code == 0);
+      const auto listing = list();
+      CHECK(FindProvider(listing, "local_gw") == nullptr);
+      CHECK_FALSE((listing.contains("default_model") &&
+                   !listing["default_model"].is_null()));
+      CHECK(
+          RunPikeOnLoop(loop, {"provider", "test", "local_gw"}, env, dir.Path())
+              .exit_code == 1);
+      CHECK(RunPikeOnLoop(loop, {"provider", "remove", "local_gw"}, env,
+                          dir.Path())
+                .exit_code == 1);
+    }
+  }
 
-  fail_probe = true;
-  const auto test_fail =
-      RunPikeOnLoop(loop, {"provider", "test", "local_gw"}, env, dir.Path());
-  CHECK(test_fail.exit_code == 1);
-  CHECK(test_fail.stderr_text.find("401") != std::string::npos);
-  fail_probe = false;
+  SUBCASE(
+      "logging in activates a preset and logging out returns it to missing "
+      "credentials") {
+    const std::string secret = "sk-openai-preset-token";
+    const auto login =
+        RunPikeOnLoop(loop, {"provider", "login", "openai", "--api-key-stdin"},
+                      env, dir.Path(), secret + "\n");
+    REQUIRE(login.exit_code == 0);
+    CHECK(login.stdout_text.find(secret) == std::string::npos);
+    const auto logged_in = list();
+    const auto* active = FindProvider(logged_in, "openai");
+    REQUIRE(active != nullptr);
+    CHECK((*active)["ready"].get_boolean());
+    CHECK((*active)["auth_source"].get_string() == "stored");
 
-  // 7. `pike provider login` & `logout` work for a built-in Provider Preset.
-  const auto preset_login =
-      RunPikeOnLoop(loop, {"provider", "login", "openai", "--api-key-stdin"},
-                    env, dir.Path(), "sk-openai-preset-token\n");
-  CHECK(preset_login.exit_code == 0);
-  CHECK(preset_login.stdout_text.find("sk-openai-preset-token") ==
-        std::string::npos);
+    CHECK(RunPikeOnLoop(loop, {"provider", "logout", "openai"}, env, dir.Path())
+              .exit_code == 0);
+    const auto logged_out = list();
+    const auto* inactive = FindProvider(logged_out, "openai");
+    REQUIRE(inactive != nullptr);
+    CHECK_FALSE((*inactive)["ready"].get_boolean());
+    CHECK((*inactive)["auth_source"].get_string() == "missing");
+  }
 
-  const auto list_with_openai =
-      RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
-  CHECK(list_with_openai.exit_code == 0);
-  CHECK(list_with_openai.stdout_text.find("openai") != std::string::npos);
+  SUBCASE("rejects the unsupported skip-probe switch") {
+    const auto rejected = RunPikeOnLoop(
+        loop,
+        {"provider", "add", "openrouter", "--api-key-stdin", "--skip-probe"},
+        env, dir.Path(), "sk-or-preset-key\n");
+    CHECK(rejected.exit_code == 2);
+    CHECK_FALSE(rejected.stderr_text.empty());
+  }
 
-  const auto preset_logout =
-      RunPikeOnLoop(loop, {"provider", "logout", "openai"}, env, dir.Path());
-  CHECK(preset_logout.exit_code == 0);
-  CHECK(preset_logout.stdout_text.find("Removed stored API key") !=
-        std::string::npos);
+  SUBCASE(
+      "adding a preset uses its default route and removing it leaves the "
+      "preset available") {
+    auto offline_env = env;
+    offline_env.push_back("PIKE_OFFLINE=1");
+    const auto added = RunPikeOnLoop(
+        loop, {"provider", "add", "openrouter", "--api-key-stdin"}, offline_env,
+        dir.Path(), "sk-or-preset-key\n");
+    REQUIRE(added.exit_code == 0);
+    CHECK(added.stdout_text.find("sk-or-preset-key") == std::string::npos);
+    const auto configured = list();
+    const auto* route = FindProvider(configured, "openrouter");
+    REQUIRE(route != nullptr);
+    CHECK((*route)["configured"].get_boolean());
+    CHECK((*route)["base_url"].get_string() == "https://openrouter.ai/api/v1");
+    CHECK((*route)["protocol"].get_string() == "openai_chat_completions");
 
-  // 8. `pike provider list --json` emits valid snake_case JSON, and preset
-  //    `add <preset> --api-key-stdin` defaults URL/protocol cleanly.
-  const auto list_json =
-      RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, dir.Path());
-  REQUIRE(list_json.exit_code == 0);
-  glz::generic listing;
-  REQUIRE_FALSE(glz::read_json(listing, list_json.stdout_text));
-  REQUIRE(listing.contains("providers"));
-  if (!listing.contains("providers")) return;
-  const auto* providers = listing["providers"].get_if<glz::generic::array_t>();
-  REQUIRE(providers != nullptr);
-  if (providers == nullptr) return;
-  const auto local_gw = std::ranges::find_if(*providers, [](const auto& row) {
-    return row.contains("name") && row["name"].is_string() &&
-           row["name"].get_string() == "local_gw";
-  });
-  REQUIRE(local_gw != providers->end());
-  if (local_gw == providers->end()) return;
-  const auto& auth_source = (*local_gw)["auth_source"];
-  CHECK((auth_source.is_string() && auth_source.get_string() == "stored"));
-  const auto& is_preset = (*local_gw)["is_preset"];
-  CHECK((is_preset.is_boolean() && !is_preset.get_boolean()));
-
-  // Undocumented --skip-probe flag is rejected cleanly as an unknown option.
-  const auto rejected_skip = RunPikeOnLoop(
-      loop,
-      {"provider", "add", "openrouter", "--api-key-stdin", "--skip-probe"}, env,
-      dir.Path(), "sk-or-preset-key\n");
-  CHECK(rejected_skip.exit_code == 2);
-  CHECK(rejected_skip.stderr_text.find("unknown option '--skip-probe'") !=
-        std::string::npos);
-
-  auto offline_env = env;
-  offline_env.push_back("PIKE_OFFLINE=1");
-  const auto preset_add =
-      RunPikeOnLoop(loop, {"provider", "add", "openrouter", "--api-key-stdin"},
-                    offline_env, dir.Path(), "sk-or-preset-key\n");
-  CHECK(preset_add.exit_code == 0);
-  CHECK(preset_add.stdout_text.find("https://openrouter.ai/api/v1") !=
-        std::string::npos);
-  CHECK(preset_add.stdout_text.find("sk-or-preset-key") == std::string::npos);
-
-  const auto preset_removed = RunPikeOnLoop(
-      loop, {"provider", "remove", "openrouter"}, env, dir.Path());
-  CHECK(preset_removed.exit_code == 0);
-  CHECK(preset_removed.stdout_text.find("built-in preset remains available") !=
-        std::string::npos);
-
-  // 9. `pike provider remove` removes config entry and stored credential.
-  const auto removed =
-      RunPikeOnLoop(loop, {"provider", "remove", "local_gw"}, env, dir.Path());
-  CHECK(removed.exit_code == 0);
-  CHECK(removed.stdout_text.find("Removed provider 'local_gw'") !=
-        std::string::npos);
-  CHECK(ReadFileOrEmpty(cfg_dir + "/config.json").find("local_gw") ==
-        std::string::npos);
+    CHECK(RunPikeOnLoop(loop, {"provider", "remove", "openrouter"}, env,
+                        dir.Path())
+              .exit_code == 0);
+    const auto removed = list();
+    const auto* preset = FindProvider(removed, "openrouter");
+    REQUIRE(preset != nullptr);
+    CHECK((*preset)["is_preset"].get_boolean());
+    CHECK_FALSE((*preset)["configured"].get_boolean());
+    CHECK_FALSE((*preset)["ready"].get_boolean());
+  }
 }
 
 TEST_CASE(
@@ -294,39 +314,45 @@ TEST_CASE(
   const std::vector<std::string> args{"provider", "add"};
   constexpr int kTimeoutMs = 5'000;
 
-  auto wizard = pike::test::OpenPtySession(args, env, dir.Path());
-  // Scripted input must never be echoed by the PTY line discipline.
-  REQUIRE(wizard.DisableEcho());
-  REQUIRE(
-      wizard.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
-  REQUIRE(wizard.Write("5\nwiz_gw\n" + server.BaseUrl() + "/v1\n\n2\n"));
-  REQUIRE(wizard.WaitFor("API key (masked)", kTimeoutMs));
-  REQUIRE(wizard.Write("sk-wiz-secret\n"));
-  REQUIRE(
-      wizard.WaitForOnLoop(loop, "Default model [Enter to skip]",
-                           pike::EventLoop::Now() + std::chrono::seconds{5}));
-  CHECK(probe.method == "GET");
-  CHECK(probe.target == "/v1/models");
-  CHECK(probe.Header("Authorization") == "Bearer sk-wiz-secret");
-  REQUIRE(wizard.Write("2\n"));
-  REQUIRE(wizard.WaitExit(kTimeoutMs));
-  INFO(wizard.output());
-  CHECK(wizard.exit_code() == 0);
-  CHECK(wizard.output().find("HTTP 200") != std::string::npos);
-  CHECK(wizard.output().find("wiz_gw/wizard-model-2") != std::string::npos);
-  CHECK(wizard.output().find("sk-wiz-secret") == std::string::npos);
-  CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("sk-wiz-secret") ==
-        std::string::npos);
+  SUBCASE(
+      "probes a custom gateway without exposing the key and saves the selected "
+      "model") {
+    auto wizard = pike::test::OpenPtySession(args, env, dir.Path());
+    // Scripted input must never be echoed by the PTY line discipline.
+    REQUIRE(wizard.DisableEcho());
+    REQUIRE(
+        wizard.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
+    REQUIRE(wizard.Write("5\nwiz_gw\n" + server.BaseUrl() + "/v1\n\n2\n"));
+    REQUIRE(wizard.WaitFor("API key (masked)", kTimeoutMs));
+    REQUIRE(wizard.Write("sk-wiz-secret\n"));
+    REQUIRE(
+        wizard.WaitForOnLoop(loop, "Default model [Enter to skip]",
+                             pike::EventLoop::Now() + std::chrono::seconds{5}));
+    CHECK(probe.method == "GET");
+    CHECK(probe.target == "/v1/models");
+    CHECK(probe.Header("Authorization") == "Bearer sk-wiz-secret");
+    REQUIRE(wizard.Write("2\n"));
+    REQUIRE(wizard.WaitExit(kTimeoutMs));
+    INFO(wizard.output());
+    CHECK(wizard.exit_code() == 0);
+    CHECK(wizard.output().find("HTTP 200") != std::string::npos);
+    const auto configured = ListProviders(loop, env, dir.Path());
+    CHECK(configured["default_model"].get_string() == "wiz_gw/wizard-model-2");
+    CHECK(wizard.output().find("sk-wiz-secret") == std::string::npos);
+    CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("sk-wiz-secret") ==
+          std::string::npos);
+  }
 
-  auto declined = pike::test::OpenPtySession(args, env, dir.Path());
-  REQUIRE(
-      declined.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
-  REQUIRE(declined.Write("5\nbad_remote\nhttp://198.51.100.9:4000/v1\n"));
-  REQUIRE(declined.WaitFor("Allow insecure plaintext HTTP?", kTimeoutMs));
-  REQUIRE(declined.Write("n\n"));
-  REQUIRE(declined.WaitExit(kTimeoutMs));
-  CHECK(declined.exit_code() == 1);
-  CHECK(declined.output().find("aborted insecure HTTP") != std::string::npos);
-  CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("bad_remote") ==
-        std::string::npos);
+  SUBCASE("declining insecure HTTP leaves the gateway unconfigured") {
+    auto declined = pike::test::OpenPtySession(args, env, dir.Path());
+    REQUIRE(declined.WaitFor("Select provider preset or custom gateway",
+                             kTimeoutMs));
+    REQUIRE(declined.Write("5\nbad_remote\nhttp://198.51.100.9:4000/v1\n"));
+    REQUIRE(declined.WaitFor("Allow insecure plaintext HTTP?", kTimeoutMs));
+    REQUIRE(declined.Write("n\n"));
+    REQUIRE(declined.WaitExit(kTimeoutMs));
+    CHECK(declined.exit_code() == 1);
+    const auto listing = ListProviders(loop, env, dir.Path());
+    CHECK(FindProvider(listing, "bad_remote") == nullptr);
+  }
 }

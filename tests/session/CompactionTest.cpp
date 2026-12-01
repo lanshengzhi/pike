@@ -95,23 +95,25 @@ SeededSession SeedTwoTurnSession(pike::EventLoop& loop,
 
 }  // namespace
 
-TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
+TEST_CASE(
+    "Compaction can be interrupted, restarted, or closed while observers are "
+    "notified") {
   pike::EventLoop loop;
   pike::test::TempDir ws;
-  pike::test::TempSessionDir db;
+  pike::test::TempSessionDir session_dir;
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = ws.Path()}};
-  const SeededSession seeded = SeedTwoTurnSession(loop, pipeline, db.path());
+  const SeededSession seeded =
+      SeedTwoTurnSession(loop, pipeline, session_dir.path());
 
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
   cfg.compaction.keep_recent_tokens = 10;
 
-  SUBCASE(
-      "in-flight Compact and SwitchBranch(generate_summary) cancel cleanly") {
+  SUBCASE("interrupting compaction aborts it and releases the session") {
     ManualStreamAdapter adapter;
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
-        SessionOpenSpec::Open(seeded.locator, db.path()), cfg);
+        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     std::vector<CompactionFinished> finishes;
     auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
@@ -127,7 +129,13 @@ TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
     CHECK_FALSE(coord->HasActiveWork());
     REQUIRE(finishes.size() == 1);
     CHECK(finishes[0].aborted);
+  }
 
+  SUBCASE("interrupting branch summarization keeps the current branch active") {
+    ManualStreamAdapter adapter;
+    auto coord = OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     REQUIRE(
         coord
             ->Submit(SessionCommand{SwitchBranch{
@@ -136,38 +144,35 @@ TEST_CASE("Compaction cancellation, teardown, and re-entrant observer safety") {
     REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
     CHECK(coord->Snapshot().active_cursor == seeded.leaf_id);
     CHECK_FALSE(coord->LastRunError().has_value());
-    sub.Reset();
   }
 
-  SUBCASE(
-      "re-entrant observer relaunching compact or destroying coordinator is "
-      "safe") {
-    {
-      ManualStreamAdapter adapter;
-      auto coord = OpenDurableSession(
-          loop, adapter, pipeline,
-          SessionOpenSpec::Open(seeded.locator, db.path()), cfg);
-      bool relaunched = false;
-      auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-        if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-          if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
-              f != nullptr && f->aborted && !relaunched) {
-            relaunched = true;
-            CHECK(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-          }
-        }
-      });
-      REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-      REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-      CHECK(relaunched);
-      CHECK(coord->HasActiveWork());
-      sub.Reset();
-    }
-
+  SUBCASE("an observer can start compaction again after it is aborted") {
     ManualStreamAdapter adapter;
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
-        SessionOpenSpec::Open(seeded.locator, db.path()), cfg);
+        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
+    bool relaunched = false;
+    auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+        if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
+            f != nullptr && f->aborted && !relaunched) {
+          relaunched = true;
+          CHECK(coord->Submit(SessionCommand{CompactSession{}}).has_value());
+        }
+      }
+    });
+    REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
+    REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
+    CHECK(relaunched);
+    CHECK(coord->HasActiveWork());
+    sub.Reset();
+  }
+
+  SUBCASE("an observer can close the session after compaction is aborted") {
+    ManualStreamAdapter adapter;
+    auto coord = OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     pike::session::ReadModelSubscription sub;
     sub = coord->Subscribe([&](const ReadModelEvent& ev) {
       if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
@@ -190,7 +195,7 @@ TEST_CASE(
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
 
-  SUBCASE("manual compaction, repeated update, and unknown-window diagnostic") {
+  SUBCASE("compacts with an unknown context window") {
     MockScript script;
     script.models = {
         {.id = "opaque", .provider = "gw", .context_window = 0},
@@ -223,35 +228,41 @@ TEST_CASE(
     };
     CHECK(count_diags() == 1);
 
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 1"}).has_value());
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 2"}).has_value());
+    SUBCASE(
+        "selecting a model with a known context window clears the diagnostic") {
+      REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "known"}})
+                  .has_value());
+      CHECK(count_diags() == 0);
+    }
 
-    // Manual compact #1 & #2 (updates previous summary).
-    REQUIRE(
-        coord->Submit(SessionCommand{CompactSession{.instructions = "focus"}})
-            .has_value());
-    REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
-    CHECK(Boundaries(coord->Snapshot())[0].summary == "SUM-1");
+    SUBCASE(
+        "manual summaries can be updated and reused during overflow recovery") {
+      REQUIRE(
+          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 1"}).has_value());
+      REQUIRE(
+          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 2"}).has_value());
 
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 3"}).has_value());
-    REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-    REQUIRE(Boundaries(coord->Snapshot()).size() == 2);
-    CHECK(adapter.Requests()[4].messages[0].content.find("SUM-1") !=
-          std::string::npos);
+      // Manual compact #1 & #2 (updates previous summary).
+      REQUIRE(
+          coord->Submit(SessionCommand{CompactSession{.instructions = "focus"}})
+              .has_value());
+      REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
+      CHECK(Boundaries(coord->Snapshot())[0].summary == "SUM-1");
 
-    // Reactive overflow still runs even with unknown context_window.
-    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"go"}).has_value());
-    REQUIRE(Boundaries(coord->Snapshot()).size() == 3);
-    CHECK(Boundaries(coord->Snapshot())[2].summary == "REACTIVE-SUM");
-    CHECK(count_diags() == 1);
+      REQUIRE(
+          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 3"}).has_value());
+      REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
+      REQUIRE(Boundaries(coord->Snapshot()).size() == 2);
+      CHECK(adapter.Requests()[4].messages[0].content.find("SUM-1") !=
+            std::string::npos);
 
-    // Switching to known context_window clears the diagnostic.
-    REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "known"}})
-                .has_value());
-    CHECK(count_diags() == 0);
+      // Reactive overflow still runs even with unknown context_window.
+      REQUIRE(
+          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"go"}).has_value());
+      REQUIRE(Boundaries(coord->Snapshot()).size() == 3);
+      CHECK(Boundaries(coord->Snapshot())[2].summary == "REACTIVE-SUM");
+      CHECK(count_diags() == 1);
+    }
   }
 
   SUBCASE("disabled auto-compaction leaves overflow terminal") {
@@ -275,7 +286,7 @@ TEST_CASE(
 TEST_CASE(
     "SessionCoordinator: proactive compaction preserves steering across JSONL "
     "resume and observation masking shrinks stale tool output") {
-  pike::test::TempSessionDir db;
+  pike::test::TempSessionDir session_dir;
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
 
@@ -312,8 +323,9 @@ TEST_CASE(
       cfg.compaction.reserve_tokens = 50;
       cfg.compaction.keep_recent_tokens = 250;
 
-      auto coord = OpenDurableSession(loop, adapter, pipeline,
-                                      SessionOpenSpec::New("", db.path()), cfg);
+      auto coord =
+          OpenDurableSession(loop, adapter, pipeline,
+                             SessionOpenSpec::New("", session_dir.path()), cfg);
       session_id = coord->Snapshot().session_id;
 
       bool steered = false;
@@ -350,51 +362,10 @@ TEST_CASE(
     MockAdapter resume_adapter{MockScript{}};
     auto reopened = OpenDurableSession(
         loop, resume_adapter, pipeline,
-        SessionOpenSpec::WithSessionId(session_id, db.path()),
+        SessionOpenSpec::WithSessionId(session_id, session_dir.path()),
         {.model = "mock-model"});
     REQUIRE(Boundaries(reopened->Snapshot()).size() == 1);
     CHECK(Boundaries(reopened->Snapshot())[0].summary == "PROACTIVE SUMMARY");
-  }
-
-  SUBCASE(
-      "aborting during retry backoff preserves queued prompts for next run") {
-    MockScript script;
-    MockTurn rate_limit;
-    rate_limit.terminal_error =
-        pike::MakeError(pike::ErrorCode::kRateLimited, "429");
-    script.turns = {std::move(rate_limit), TextTurn("later ok")};
-    MockAdapter adapter{std::move(script)};
-
-    SessionCoordinator::Config cfg;
-    cfg.model = "mock-model";
-    cfg.recovery.max_retries = 2;
-    cfg.recovery.base_retry_delay = std::chrono::milliseconds{500};
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-retry-queue", cfg);
-
-    bool interrupted = false;
-    auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-      if (interrupted) return;
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
-          interrupted = true;
-          CHECK(coord
-                    ->Submit(SessionCommand{
-                        SubmitPrompt{.prompt = "queued steer",
-                                     .delivery = PromptDelivery::kSteer}})
-                    .has_value());
-          CHECK(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-        }
-      }
-    });
-
-    (void)SubmitPromptAndWait(loop, *coord, SubmitPrompt{"first"});
-    sub.Reset();
-    REQUIRE(interrupted);
-    CHECK(coord->Snapshot().last_outcome ==
-          pike::session::RunOutcome::kAborted);
-    REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-    CHECK(coord->Snapshot().queued_prompts[0].text == "queued steer");
   }
 
   SUBCASE("stale large tool outputs are masked in later InferenceRequests") {
@@ -434,4 +405,47 @@ TEST_CASE(
     }
     CHECK(saw_masked_tool);
   }
+}
+
+TEST_CASE(
+    "PromptQueue retains pending prompts when an Interrupt aborts retry "
+    "backoff") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockScript script;
+  MockTurn rate_limit;
+  rate_limit.terminal_error =
+      pike::MakeError(pike::ErrorCode::kRateLimited, "429");
+  script.turns = {std::move(rate_limit), TextTurn("later ok")};
+  MockAdapter adapter{std::move(script)};
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.recovery.max_retries = 2;
+  cfg.recovery.base_retry_delay = std::chrono::milliseconds{500};
+  auto coord =
+      OpenInMemorySession(loop, adapter, pipeline, "s-retry-queue", cfg);
+
+  bool interrupted = false;
+  auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
+    if (interrupted) return;
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
+        interrupted = true;
+        CHECK(coord
+                  ->Submit(SessionCommand{
+                      SubmitPrompt{.prompt = "queued steer",
+                                   .delivery = PromptDelivery::kSteer}})
+                  .has_value());
+        CHECK(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
+      }
+    }
+  });
+
+  (void)SubmitPromptAndWait(loop, *coord, SubmitPrompt{"first"});
+  sub.Reset();
+  REQUIRE(interrupted);
+  CHECK(coord->Snapshot().last_outcome == pike::session::RunOutcome::kAborted);
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts.front().text == "queued steer");
 }

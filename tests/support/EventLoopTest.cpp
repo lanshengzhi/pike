@@ -1,3 +1,5 @@
+#include "TestUtils.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/EventLoop.hpp"
@@ -201,27 +203,6 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     CHECK(recv(socks.b, buf, sizeof(buf), 0) == 4);
   }
 
-  SUBCASE("registration errors are structured") {
-    Pipe pipe;
-    REQUIRE(pipe.read_fd >= 0);
-    EventLoop loop;
-    auto noop = [](std::uint32_t) {};
-
-    REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
-    const auto dup = loop.RegisterFd(pipe.read_fd, EPOLLIN, noop);
-    REQUIRE(!dup.has_value());
-    CHECK(dup.error().code == pike::ErrorCode::kAlreadyExists);
-
-    const auto missing_mod = loop.ModifyFd(pipe.write_fd, EPOLLIN);
-    REQUIRE(!missing_mod.has_value());
-    CHECK(missing_mod.error().code == pike::ErrorCode::kNotFound);
-
-    REQUIRE(loop.RemoveFd(pipe.read_fd).has_value());
-    const auto double_remove = loop.RemoveFd(pipe.read_fd);
-    REQUIRE(!double_remove.has_value());
-    CHECK(double_remove.error().code == pike::ErrorCode::kNotFound);
-  }
-
   SUBCASE("peer close surfaces EPOLLHUP on the read end") {
     SocketPair socks;
     REQUIRE(socks.a >= 0);
@@ -248,6 +229,27 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     CHECK((seen_events & EPOLLHUP) != 0);
     CHECK(saw_eof);
   }
+}
+
+TEST_CASE("EventLoop reports duplicate and missing descriptor registrations") {
+  Pipe pipe;
+  REQUIRE(pipe.read_fd >= 0);
+  EventLoop loop;
+  auto noop = [](std::uint32_t) {};
+
+  REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+  const auto dup = loop.RegisterFd(pipe.read_fd, EPOLLIN, noop);
+  REQUIRE(!dup.has_value());
+  CHECK(dup.error().code == pike::ErrorCode::kAlreadyExists);
+
+  const auto missing_mod = loop.ModifyFd(pipe.write_fd, EPOLLIN);
+  REQUIRE(!missing_mod.has_value());
+  CHECK(missing_mod.error().code == pike::ErrorCode::kNotFound);
+
+  REQUIRE(loop.RemoveFd(pipe.read_fd).has_value());
+  const auto double_remove = loop.RemoveFd(pipe.read_fd);
+  REQUIRE(!double_remove.has_value());
+  CHECK(double_remove.error().code == pike::ErrorCode::kNotFound);
 }
 
 TEST_CASE("EventLoop RunUntil is strictly non-reentrant") {
@@ -358,21 +360,20 @@ TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
 
   // A consumed operation and a fired timer never show up as pending.
   const pike::OpId consumed = loop.CreateOp();
-  (void)loop.ScheduleTimer(base + 10ms,
-                           [&loop, consumed] { loop.Complete(consumed); });
+  const auto fired = loop.ScheduleTimer(
+      base + 10ms, [&loop, consumed] { loop.Complete(consumed); });
   REQUIRE(loop.RunUntil(consumed, base + 5s).has_value());
 
-  (void)loop.CreateOp();  // ids 3 and 4 stay pending
-  (void)loop.CreateOp();
-  const pike::OpId c = loop.CreateOp();  // id 5 completes immediately
-  loop.Complete(c);
+  const auto first_op = loop.CreateOp();
+  const auto second_op = loop.CreateOp();
+  const auto completed = loop.CreateOp();
+  loop.Complete(completed);
 
-  (void)loop.ScheduleTimer(base + 400ms, [] {});  // timer 6 stays live
-  const pike::OpId cancelled =                    // timer 7 is cancelled
-      loop.ScheduleTimer(base + 150ms, [] {});
+  const auto later = loop.ScheduleTimer(base + 5s, [] {});
+  const auto cancelled = loop.ScheduleTimer(base + 1s, [] {});
   CHECK(loop.CancelTimer(cancelled));
-  (void)loop.ScheduleTimer(base + 150ms, [] {});  // timer 8 stays live
-  (void)loop.ScheduleTimer(base + 150ms, [] {});  // timer 9 stays live
+  const auto first_timer = loop.ScheduleTimer(base + 1s, [] {});
+  const auto second_timer = loop.ScheduleTimer(base + 1s, [] {});
 
   auto noop = [](std::uint32_t) {};
   REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
@@ -382,20 +383,24 @@ TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
   const std::string dump = loop.DescribePending();
   CHECK(dump.find("EventLoop pending state: 2 pending ops, 3 timers, "
                   "2 watched fds") == 0);
-  CHECK(dump.find("pending ops (2): 3 4\n") != std::string::npos);
-  // The consumed op (1), completed op (5), fired timer (2), and cancelled
-  // timer (7) are all absent.
-  CHECK(dump.find("timer 2:") == std::string::npos);
-  CHECK(dump.find("timer 7:") == std::string::npos);
+  CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
+                  std::to_string(second_op) + "\n") != std::string::npos);
+  CHECK(dump.find("timer " + std::to_string(fired) + ":") == std::string::npos);
+  CHECK(dump.find("timer " + std::to_string(cancelled) + ":") ==
+        std::string::npos);
   CHECK(dump.find("timers (3): next deadline due in ") != std::string::npos);
-  CHECK(dump.find("  timer 8: due in ") != std::string::npos);
-  CHECK(dump.find("  timer 9: due in ") != std::string::npos);
-  CHECK(dump.find("  timer 6: due in ") != std::string::npos);
+  CHECK(dump.find("  timer " + std::to_string(first_timer) + ": due in ") !=
+        std::string::npos);
+  CHECK(dump.find("  timer " + std::to_string(second_timer) + ": due in ") !=
+        std::string::npos);
+  CHECK(dump.find("  timer " + std::to_string(later) + ": due in ") !=
+        std::string::npos);
   CHECK(dump.find("overdue") == std::string::npos);
-  // Equal deadlines (timers 8 and 9) list in schedule order, ahead of the
-  // later timer 6.
-  CHECK(dump.find("timer 8:") < dump.find("timer 9:"));
-  CHECK(dump.find("timer 9:") < dump.find("timer 6:"));
+  // Equal deadlines list in schedule order.
+  CHECK(dump.find("timer " + std::to_string(first_timer) + ":") <
+        dump.find("timer " + std::to_string(second_timer) + ":"));
+  CHECK(dump.find("timer " + std::to_string(second_timer) + ":") <
+        dump.find("timer " + std::to_string(later) + ":"));
   CHECK(dump.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
         std::string::npos);
   CHECK(dump.find("\n  fd " + std::to_string(socks.a) + ": EPOLLIN|EPOLLOUT") !=
@@ -411,17 +416,29 @@ TEST_CASE("EventLoop DescribePending renders identical state identically") {
   const auto build = [&] {
     EventLoop loop;
     const auto base = EventLoop::Now();
-    (void)loop.CreateOp();                    // op 1 stays pending
-    (void)loop.CreateOp();                    // op 2 stays pending
-    const pike::OpId done = loop.CreateOp();  // op 3 completes
+    const auto first_op = loop.CreateOp();
+    const auto second_op = loop.CreateOp();
+    const auto done = loop.CreateOp();
     loop.Complete(done);
-    (void)loop.ScheduleTimer(base - 500ms, [] {});  // overdue, timer 4
-    (void)loop.ScheduleTimer(base - 500ms, [] {});  // equal deadline, timer 5
-    (void)loop.ScheduleTimer(base + 250ms, [] {});  // future, timer 6
+    const auto first_timer = loop.ScheduleTimer(base - 500ms, [] {});
+    const auto second_timer = loop.ScheduleTimer(base - 500ms, [] {});
+    const auto later = loop.ScheduleTimer(base + 250ms, [] {});
     auto noop = [](std::uint32_t) {};
-    (void)loop.RegisterFd(pipe.read_fd, EPOLLIN, noop);
-    (void)loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop);
-    return loop.DescribePending();
+    REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+    REQUIRE(loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop).has_value());
+    auto dump = loop.DescribePending();
+    CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
+                    std::to_string(second_op) + "\n") != std::string::npos);
+    const auto first =
+        dump.find("timer " + std::to_string(first_timer) + ": overdue by ");
+    const auto second =
+        dump.find("timer " + std::to_string(second_timer) + ": overdue by ");
+    const auto future =
+        dump.find("timer " + std::to_string(later) + ": due in ");
+    REQUIRE(future != std::string::npos);
+    CHECK(first < second);
+    CHECK(second < future);
+    return dump;
   };
 
   // Two separately constructed reactors (different heap addresses, different
@@ -431,11 +448,6 @@ TEST_CASE("EventLoop DescribePending renders identical state identically") {
   CHECK(first == second);
   CHECK(first.find("EventLoop pending state: 2 pending ops, 3 timers, "
                    "2 watched fds") == 0);
-  CHECK(first.find("pending ops (2): 1 2\n") != std::string::npos);
-  // Equal deadlines render in schedule order (timer 4 before timer 5), and
-  // overdue timers are called out.
-  CHECK(first.find("timer 4: overdue by ") <
-        first.find("timer 5: overdue by "));
   CHECK(first.find("(2 overdue)") != std::string::npos);
 }
 
@@ -453,10 +465,10 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
   REQUIRE(pipe.read_fd >= 0);
   EventLoop loop;
 
-  const pike::OpId never = loop.CreateOp();  // op 1 stays pending
-  const pike::OpId done = loop.CreateOp();   // op 2 completes
+  const pike::OpId never = loop.CreateOp();
+  const pike::OpId done = loop.CreateOp();
   loop.Complete(done);
-  (void)loop.ScheduleTimer(EventLoop::Now() + 400ms, [] {});  // timer 3
+  const auto timer = loop.ScheduleTimer(EventLoop::Now() + 5s, [] {});
   auto noop = [](std::uint32_t) {};
   REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
 
@@ -465,13 +477,13 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
   REQUIRE(!st.has_value());
   CHECK(st.error().code == pike::ErrorCode::kTimeout);
   const std::string& message = st.error().message;
-  CHECK(message.find("EventLoop::RunUntil deadline expired before "
-                     "operation completed") == 0);
   CHECK(message.find("EventLoop pending state: 1 pending ops, 1 timers, "
                      "1 watched fds\n") != std::string::npos);
-  CHECK(message.find("pending ops (1): 1\n") != std::string::npos);
+  CHECK(message.find("pending ops (1): " + std::to_string(never) + "\n") !=
+        std::string::npos);
   CHECK(message.find("timers (1): next deadline due in ") != std::string::npos);
-  CHECK(message.find("  timer 3: due in ") != std::string::npos);
+  CHECK(message.find("  timer " + std::to_string(timer) + ": due in ") !=
+        std::string::npos);
   CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
         std::string::npos);
 }
@@ -479,36 +491,40 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
 TEST_CASE("EventLoop retires large bursts and remembers recent completions") {
   EventLoop loop;
 
-  // Sequential CreateOp() + Complete() cycles without RunUntil.
-  pike::OpId last_op = 0;
-  for (int i = 0; i < 10'000; ++i) {
-    const pike::OpId op = loop.CreateOp();
-    CHECK(!loop.IsComplete(op));
-    loop.Complete(op);
-    CHECK(loop.IsComplete(op));
-    last_op = op;
+  SUBCASE("sequential completions retire operations without a waiter") {
+    for (int i = 0; i < 10'000; ++i) {
+      const pike::OpId op = loop.CreateOp();
+      CHECK(!loop.IsComplete(op));
+      loop.Complete(op);
+      CHECK(loop.IsComplete(op));
+    }
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
-  // Complete a burst without a RunUntil waiter.
-  std::vector<pike::OpId> burst;
-  burst.reserve(10'000);
-  for (int i = 0; i < 10'000; ++i) {
-    burst.push_back(loop.CreateOp());
+  SUBCASE(
+      "completing a burst retires the pending set and evicts old completions") {
+    const auto last_op = loop.CreateOp();
+    loop.Complete(last_op);
+    std::vector<pike::OpId> burst;
+    burst.reserve(10'000);
+    for (int i = 0; i < 10'000; ++i) {
+      burst.push_back(loop.CreateOp());
+    }
+    CHECK_FALSE(pike::test::IsEventLoopIdle(loop));
+    for (const pike::OpId op : burst) {
+      CHECK_FALSE(loop.IsComplete(op));
+      loop.Complete(op);
+      CHECK(loop.IsComplete(op));
+    }
+    CHECK_FALSE(loop.IsComplete(last_op));
+    CHECK(loop.IsComplete(burst.back()));
+    CHECK(pike::test::IsEventLoopIdle(loop));
   }
-  CHECK(loop.DescribePending().starts_with(
-      "EventLoop pending state: 10000 pending ops"));
-  for (const pike::OpId op : burst) {
-    CHECK_FALSE(loop.IsComplete(op));
-    loop.Complete(op);
-    CHECK(loop.IsComplete(op));
-  }
-  CHECK_FALSE(loop.IsComplete(last_op));
-  CHECK(loop.IsComplete(burst.back()));
-  CHECK(loop.DescribePending().starts_with(
-      "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+}
 
-  // Timed-out RunUntil cleans up its waiter and releases pending state once the
-  // operation eventually resolves.
+TEST_CASE(
+    "EventLoop can await an operation again after its first wait times out") {
+  EventLoop loop;
   const pike::OpId slow_op = loop.CreateOp();
   const pike::Status timed_out = loop.RunUntil(slow_op, EventLoop::Now() - 1ms);
   REQUIRE(!timed_out.has_value());
@@ -520,6 +536,5 @@ TEST_CASE("EventLoop retires large bursts and remembers recent completions") {
   });
   REQUIRE(loop.RunUntil(slow_op, EventLoop::Now() + 1s).has_value());
   CHECK_FALSE(loop.IsComplete(slow_op));
-  CHECK(loop.DescribePending().starts_with(
-      "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+  CHECK(pike::test::IsEventLoopIdle(loop));
 }

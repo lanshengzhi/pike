@@ -87,11 +87,9 @@ pike::testing::HttpResponseScript OpenAiReply(std::string_view text) {
 }  // namespace
 
 TEST_CASE(
-    "SessionCoordinator: patch stream, overflow Base recovery, interrupts, and "
+    "SessionCoordinator: patch stream, interrupts, and "
     "shared adapter isolation") {
-  SUBCASE(
-      "patch stream convergence, queue overflow recovery, UserBash, and "
-      "Close") {
+  SUBCASE("patches replay operator shell output and session close") {
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
     MockScript script;
@@ -122,7 +120,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "InterruptRun cancels in-flight bash tool, UserBash, and isolates shared "
+      "Interrupt stops model and operator shell commands and isolates sessions "
+      "sharing a "
       "ProviderAdapter") {
     pike::EventLoop loop;
     TempDir ws_a;
@@ -130,7 +129,7 @@ TEST_CASE(
     pike::tools::ToolPipeline pipe_a{loop, {.workspace_root = ws_a.Path()}};
     pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
 
-    // 1. Shared ProviderAdapter cancels only session A's OpId.
+    // 1. Interrupting session A leaves the other stream active.
     ManualStreamAdapter shared{101};
     auto ca_owned = pike::test::OpenInMemorySession(
         loop, shared, pipe_a, "sess-a", {.model = "mock-model"});
@@ -149,7 +148,7 @@ TEST_CASE(
     shared.CompleteStream(op_b, "b survived");
     CHECK(cb.Snapshot().last_outcome == RunOutcome::kCompleted);
 
-    // 2. InterruptRun cancels slow bash tool call & UserBash non-blockingly.
+    // 2. Interrupt stops the slow model and operator shell commands promptly.
     auto wait_for_idle = [&](SessionCoordinator& coord) {
       if (!coord.HasActiveWork()) {
         return;
@@ -195,8 +194,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: ModelRouter affinity, SwitchModel, and thinking "
-    "level") {
+    "SessionCoordinator: inference keeps session affinity when switching "
+    "models") {
   pike::EventLoop loop;
   TempDir workspace;
   std::vector<std::string> requests;
@@ -252,7 +251,7 @@ TEST_CASE(
   SUBCASE(
       "Open modes: kInMemory, kSessionId (exact, no prefix), kContinue, kFork, "
       "and errors") {
-    pike::test::TempSessionDir db;
+    pike::test::TempSessionDir session_dir;
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
     auto mk = [] { return MockAdapter{MockScript{.turns = {TextTurn("ok")}}}; };
@@ -267,13 +266,13 @@ TEST_CASE(
       REQUIRE(
           pike::test::SubmitPromptAndWait(loop, **mem, SubmitPrompt{"ephem"})
               .has_value());
-      CHECK(pike::session::ListPersistedSessions(db.path())->empty());
+      CHECK(pike::session::ListPersistedSessions(session_dir.path())->empty());
     }
     {
       auto a = mk();
       auto s = SessionCoordinator::Open(
           loop, a, pipeline, {.model = "mock-model"},
-          SessionOpenSpec::WithSessionId("prefixXabc", db.path()));
+          SessionOpenSpec::WithSessionId("prefixXabc", session_dir.path()));
       REQUIRE(s.has_value());
       REQUIRE(pike::test::SubmitPromptAndWait(loop, **s, SubmitPrompt{"first"})
                   .has_value());
@@ -283,22 +282,22 @@ TEST_CASE(
       auto a = mk();
       auto distinct = SessionCoordinator::Open(
           loop, a, pipeline, {.model = "mock-model"},
-          SessionOpenSpec::WithSessionId("prefix_ab", db.path()));
+          SessionOpenSpec::WithSessionId("prefix_ab", session_dir.path()));
       REQUIRE(distinct.has_value());
       CHECK((*distinct)->Snapshot().records.empty());
     }
     // kContinue resumes most recent; kFork points parentSession to source.
     {
       auto a = mk();
-      auto cont =
-          SessionCoordinator::Open(loop, a, pipeline, {.model = "mock-model"},
-                                   SessionOpenSpec::Continue(db.path()));
+      auto cont = SessionCoordinator::Open(
+          loop, a, pipeline, {.model = "mock-model"},
+          SessionOpenSpec::Continue(session_dir.path()));
       REQUIRE(cont.has_value());
       CHECK((*cont)->Snapshot().session_id == "prefixXabc");
 
       auto forked = SessionCoordinator::Open(
           loop, a, pipeline, {.model = "mock-model"},
-          SessionOpenSpec::Fork("prefixXabc", db.path()));
+          SessionOpenSpec::Fork("prefixXabc", session_dir.path()));
       REQUIRE(forked.has_value());
       CHECK((*forked)->Snapshot().session_id != "prefixXabc");
       CHECK((*forked)->Snapshot().parent_session.find("prefixXabc") !=
@@ -306,84 +305,113 @@ TEST_CASE(
 
       auto bad_fork = SessionCoordinator::Open(
           loop, a, pipeline, {.model = "mock-model"},
-          SessionOpenSpec::Open("prefixXabc", db.path(), "r-missing"));
+          SessionOpenSpec::Open("prefixXabc", session_dir.path(), "r-missing"));
       REQUIRE_FALSE(bad_fork.has_value());
       CHECK(bad_fork.error().code == pike::ErrorCode::kNotFound);
     }
   }
 
   SUBCASE(
-      "lifecycle commands (/new, /resume, /name, /tree, /fork, /clone, "
-      "/import, /export, label)") {
-    pike::test::TempSessionDir db;
+      "session commands preserve a replayable view of conversation history") {
+    pike::test::TempSessionDir session_dir;
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
     MockAdapter adapter{MockScript{.turns = {TextTurn("r1"), TextTurn("r2")}}};
 
-    auto opened = SessionCoordinator::Open(loop, adapter, pipeline,
-                                           {.model = "mock-model"},
-                                           SessionOpenSpec::New("", db.path()));
+    auto opened = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        SessionOpenSpec::New("", session_dir.path()));
     REQUIRE(opened.has_value());
     SessionCoordinator& coord = **opened;
     StreamRecorder stream{coord};
 
+    const auto before_prompt =
+        pike::session::ListPersistedSessions(session_dir.path());
+    REQUIRE(before_prompt.has_value());
+    CHECK(before_prompt->empty());
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t1"})
                 .has_value());
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t2"})
                 .has_value());
     const std::string first_id = coord.Snapshot().session_id;
     const std::string first_file = coord.Snapshot().session_locator;
-    const std::string second_user_id = coord.Snapshot().records[3].id;
+    REQUIRE_FALSE(first_file.empty());
 
-    REQUIRE(coord
-                .Submit(SessionCommand{
-                    pike::session::SetSessionName{.name = "Sprint 3"}})
-                .has_value());
-    CHECK(coord.Snapshot().session_name == "Sprint 3");
-    REQUIRE(coord
-                .Submit(SessionCommand{pike::session::SetEntryLabel{
-                    .target_id = second_user_id, .label = "ckpt"}})
-                .has_value());
-    CHECK(coord.Snapshot().labels.size() == 1);
+    SUBCASE("names the session") {
+      REQUIRE(coord
+                  .Submit(SessionCommand{
+                      pike::session::SetSessionName{.name = "Sprint 3"}})
+                  .has_value());
+      CHECK(coord.Snapshot().session_name == "Sprint 3");
+    }
 
-    const std::string export_path = workspace.Path() + "/export.jsonl";
-    REQUIRE(coord
-                .Submit(SessionCommand{
-                    pike::session::ExportSession{.output_path = export_path}})
-                .has_value());
-    CHECK(ReadFile(export_path).find("\"version\":3") != std::string::npos);
+    SUBCASE("labels a prompt or forks from it") {
+      const auto* entry = pike::test::FindRecord<UserPromptRecord>(
+          coord.Snapshot(),
+          [](const auto& prompt) { return prompt.text == "t2"; });
+      REQUIRE(entry != nullptr);
+      const auto prompt_id = entry->id;
+      SUBCASE("labels the prompt") {
+        REQUIRE(coord
+                    .Submit(SessionCommand{pike::session::SetEntryLabel{
+                        .target_id = prompt_id, .label = "ckpt"}})
+                    .has_value());
+        REQUIRE(coord.Snapshot().labels.size() == 1);
+        CHECK(coord.Snapshot().labels.front().target_id == prompt_id);
+        CHECK(coord.Snapshot().labels.front().label == "ckpt");
+      }
+      SUBCASE("forking a prompt restores its text in the editor") {
+        REQUIRE(coord
+                    .Submit(SessionCommand{pike::session::ForkSession{
+                        .entry_id = prompt_id, .at_entry = false}})
+                    .has_value());
+        CHECK(coord.Snapshot().parent_session == first_file);
+        CHECK(coord.Snapshot().forked_editor_text == "t2");
+      }
+    }
 
-    REQUIRE(coord
-                .Submit(SessionCommand{pike::session::ForkSession{
-                    .entry_id = second_user_id, .at_entry = false}})
-                .has_value());
-    CHECK(coord.Snapshot().parent_session == first_file);
-    CHECK(coord.Snapshot().forked_editor_text == "t2");
+    SUBCASE("cloning preserves conversation under a new session ID") {
+      REQUIRE(coord.Submit(SessionCommand{pike::session::CloneSession{}})
+                  .has_value());
+      CHECK(coord.Snapshot().session_id != first_id);
+      CHECK(pike::test::LastAssistantText(coord.Snapshot()) == "r2");
+    }
 
-    REQUIRE(coord.Submit(SessionCommand{pike::session::CloneSession{}})
-                .has_value());
-    REQUIRE(
-        coord.Submit(SessionCommand{pike::session::NewSession{}}).has_value());
-    CHECK(coord.Snapshot().records.empty());
+    SUBCASE("starting fresh clears history and resuming restores it") {
+      REQUIRE(coord.Submit(SessionCommand{pike::session::NewSession{}})
+                  .has_value());
+      CHECK(coord.Snapshot().records.empty());
+      REQUIRE(coord
+                  .Submit(SessionCommand{pike::session::ResumeSession{
+                      .session_path_or_id = first_id}})
+                  .has_value());
+      CHECK(coord.Snapshot().session_id == first_id);
+      CHECK(pike::test::LastAssistantText(coord.Snapshot()) == "r2");
+    }
 
-    REQUIRE(coord
-                .Submit(SessionCommand{pike::session::ResumeSession{
-                    .session_path_or_id = first_id}})
-                .has_value());
-    CHECK(coord.Snapshot().session_id == first_id);
+    SUBCASE("switching branches records the supplied summary") {
+      REQUIRE(coord
+                  .Submit(SessionCommand{
+                      SwitchBranch{.record_id = "", .summary = "reset"}})
+                  .has_value());
+      CHECK(std::holds_alternative<BranchSummaryRecord>(
+          coord.Snapshot().records.back().record));
+    }
 
-    REQUIRE(coord
-                .Submit(SessionCommand{
-                    SwitchBranch{.record_id = "", .summary = "reset"}})
-                .has_value());
-    CHECK(std::holds_alternative<BranchSummaryRecord>(
-        coord.Snapshot().records.back().record));
-
-    REQUIRE(coord
-                .Submit(SessionCommand{
-                    pike::session::ImportSession{.input_path = export_path}})
-                .has_value());
-    CHECK(coord.Snapshot().session_id != first_id);
+    SUBCASE("imports an exported conversation under a new session ID") {
+      const std::string export_path = workspace.Path() + "/export.jsonl";
+      REQUIRE(coord
+                  .Submit(SessionCommand{
+                      pike::session::ExportSession{.output_path = export_path}})
+                  .has_value());
+      CHECK(ReadFile(export_path).find("\"version\":3") != std::string::npos);
+      REQUIRE(coord
+                  .Submit(SessionCommand{
+                      pike::session::ImportSession{.input_path = export_path}})
+                  .has_value());
+      CHECK(coord.Snapshot().session_id != first_id);
+      CHECK(pike::test::LastAssistantText(coord.Snapshot()) == "r2");
+    }
 
     const CapturedStream& cap = stream.Captured();
     const auto replayed = ApplyReadModelPatches(cap.initial, cap.patches);
@@ -394,7 +422,7 @@ TEST_CASE(
   SUBCASE(
       "cwd re-rooting on resume, fail-closed on empty cwd, and failed external "
       "resume rollback") {
-    pike::test::TempSessionDir db;
+    pike::test::TempSessionDir session_dir;
     pike::test::TempSessionDir ext_a;
     pike::test::TempSessionDir ext_b;
     pike::EventLoop loop;
@@ -415,12 +443,13 @@ TEST_CASE(
                   .has_value());
       return c->Snapshot().session_locator;
     };
-    (void)seed(db.path(), ws_a.Path(), "cwd-a", "A", "a");
-    (void)seed(db.path(), ws_b.Path(), "cwd-b", "B", "b");
+    (void)seed(session_dir.path(), ws_a.Path(), "cwd-a", "A", "a");
+    (void)seed(session_dir.path(), ws_b.Path(), "cwd-b", "B", "b");
 
     MockAdapter adapter{MockScript{.turns = {TextTurn("alive")}}};
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = ws_b.Path()}};
-    auto open_b_spec = SessionOpenSpec::WithSessionId("cwd-b", db.path());
+    auto open_b_spec =
+        SessionOpenSpec::WithSessionId("cwd-b", session_dir.path());
     open_b_spec.cwd = ws_b.Path();
     auto opened = SessionCoordinator::Open(
         loop, adapter, pipe,
@@ -490,7 +519,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator applies settings and cancels asynchronous resource "
+    "SessionCoordinator applies settings and interrupts asynchronous resource "
     "changes") {
   SUBCASE("MCP updates through a session attachment") {
     using pike::session::ManageMcp;
@@ -626,7 +655,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "ReloadResources offloads onto threaded OffloadPool and cancels "
+      "Reloading resources leaves the session responsive to Interrupt and "
+      "stops "
       "cleanly") {
     pike::EventLoop loop;
     auto pool = pike::OffloadPool::Create(loop, 1);

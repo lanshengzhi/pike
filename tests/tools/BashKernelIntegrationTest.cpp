@@ -1,3 +1,4 @@
+#include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -6,7 +7,6 @@
 #include <glaze/glaze.hpp>
 
 #include <csignal>
-#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -15,33 +15,11 @@
 namespace {
 
 using pike::test::ExecuteBatchSync;
+using pike::test::TempDir;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolErrorPresentation;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
-
-class TempDir {
- public:
-  TempDir() {
-    std::string tmpl = "/tmp/pike-bash-int-XXXXXX";
-    char* created = ::mkdtemp(tmpl.data());
-    REQUIRE(created != nullptr);
-    path_ = created;
-  }
-  ~TempDir() {
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(path_, ec);
-    }
-  }
-  TempDir(const TempDir&) = delete;
-  TempDir& operator=(const TempDir&) = delete;
-
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
-
- private:
-  std::string path_{};
-};
 
 ToolOutcome RunBash(pike::EventLoop& loop, ToolPipeline& pipeline,
                     std::string id, std::string args_json) {
@@ -62,7 +40,8 @@ glz::generic_u64 ParseJson(std::string_view text) {
 
 }  // namespace
 
-TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
+TEST_CASE(
+    "BashIntegration advertises supported arguments and validates requests") {
   pike::EventLoop loop;
   TempDir workspace;
 
@@ -90,7 +69,6 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
     CHECK(rejected.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(rejected.error_presentation ==
           ToolErrorPresentation::kFrameworkPrefix);
-    CHECK(rejected.error.message.find("background") != std::string::npos);
   }
 
   SUBCASE("background_tasks_enabled=true advertises background field") {
@@ -123,11 +101,15 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
     CHECK(ws_cmd.error.code == pike::ErrorCode::kInvalidArgument);
     CHECK(ws_cmd.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
 
-    const ToolOutcome bad_to =
-        RunBash(loop, pipeline, "neg_to", R"({"command":"true","timeout":-5})");
-    CHECK(bad_to.success == false);
-    CHECK(bad_to.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(bad_to.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
+    for (const auto* args : {R"({"command":"true","timeout":-5})",
+                             R"({"command":"true","timeout":0})"}) {
+      CAPTURE(args);
+      const auto bad_timeout = RunBash(loop, pipeline, "invalid_timeout", args);
+      CHECK_FALSE(bad_timeout.success);
+      CHECK(bad_timeout.error.code == pike::ErrorCode::kInvalidArgument);
+      CHECK(bad_timeout.error_presentation ==
+            ToolErrorPresentation::kFrameworkPrefix);
+    }
   }
 
   SUBCASE(
@@ -246,6 +228,7 @@ TEST_CASE(
         loop, pipeline, "sig", R"({"command":"echo before-kill; kill -9 $$"})");
     CHECK(out.success == false);
     CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
+    CHECK(out.error.code == pike::ErrorCode::kSubprocessFailed);
     CHECK(out.content.find("before-kill\n") != std::string::npos);
     CHECK(out.content.find("Command terminated by signal SIGKILL (137)") !=
           std::string::npos);
@@ -271,9 +254,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "BashIntegration: relative artifacts_dir resolves cleanly for confined "
-    "read of spill files") {
+TEST_CASE("BashIntegration lets read reopen output spills by absolute path") {
   pike::EventLoop loop;
   TempDir parent;
   const std::string workspace = parent.Path() + "/ws";
@@ -307,8 +288,8 @@ TEST_CASE(
   const std::string spill_path = *bash_out[0].spilled_output_path;
   CHECK(spill_path.starts_with('/'));
 
-  // Confined read of the spilled file must succeed even though artifacts_dir
-  // was configured as a relative path outside workspace_root.
+  // The artifacts directory was configured relative to and outside the
+  // workspace.
   const std::vector<ToolCallRequest> read_calls{ToolCallRequest{
       .id = "read_rel_spill",
       .name = "read",

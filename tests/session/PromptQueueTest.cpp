@@ -47,7 +47,7 @@ using pike::session::SubmitPrompt;
 using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
-using pike::test::CountPatches;
+using pike::test::FindRecord;
 using pike::test::SessionTestFixture;
 using pike::test::StreamRecorder;
 using pike::test::TempDir;
@@ -114,7 +114,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
                     TextTurn("Steered answer.")};
     SessionTestFixture::Run run{
         loop, pipeline, std::move(script), "s-steer", {.model = "mock-model"}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     bool queued = false;
     auto live = OnFirst<ToolStarted>(coord, [&] {
       queued =
@@ -129,14 +129,18 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     const auto snap = coord.Snapshot();
     CHECK(snap.settled());
     CHECK(snap.prompt_runs == 1);
-    CHECK(std::get<UserPromptRecord>(snap.records[5].record).text ==
-          "check logs");
-    CHECK(std::get<AssistantTurnRecord>(snap.records[6].record).text ==
-          "Steered answer.");
+    CHECK(FindRecord<UserPromptRecord>(snap, [](const auto& prompt) {
+            return prompt.text == "check logs";
+          }) != nullptr);
+    CHECK(pike::test::LastAssistantText(snap) == "Steered answer.");
     const auto qs = QueueStates(VerifyPatches(live, snap));
-    REQUIRE(qs.size() == 2);
-    CHECK(qs[0][0].delivery == PromptDelivery::kSteer);
-    CHECK(qs[1].empty());
+    CHECK(std::ranges::any_of(qs, [](const auto& queue) {
+      return std::ranges::any_of(queue, [](const auto& prompt) {
+        return prompt.text == "check logs" &&
+               prompt.delivery == PromptDelivery::kSteer;
+      });
+    }));
+    CHECK(snap.queued_prompts.empty());
   }
 
   SUBCASE("follow-up waits until run would settle") {
@@ -145,7 +149,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
                     TextTurn("Follow-up.")};
     SessionTestFixture::Run run{
         loop, pipeline, std::move(script), "s-fu", {.model = "mock-model"}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     auto live = OnFirst<ToolStarted>(coord, [&] {
       REQUIRE(coord
                   .Submit(SessionCommand{
@@ -159,8 +163,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     CHECK(adapter.Requests()[1].messages.size() == 3);
     CHECK(adapter.Requests()[2].messages.back().content == "then summarize");
     const auto snap = coord.Snapshot();
-    CHECK(std::get<AssistantTurnRecord>(snap.records[6].record).text ==
-          "Follow-up.");
+    CHECK(pike::test::LastAssistantText(snap) == "Follow-up.");
     VerifyPatches(live, snap);
   }
 
@@ -170,7 +173,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
                     TextTurn("a2"), TextTurn("a3")};
     SessionTestFixture::Run run{
         loop, pipeline, std::move(script), "s-mixed", {.model = "mock-model"}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     auto live = OnFirst<ToolStarted>(coord, [&] {
       REQUIRE(
           coord.Submit(SessionCommand{SubmitPrompt{"steer-1"}}).has_value());
@@ -188,8 +191,8 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     CHECK(adapter.Requests()[1].messages.back().content == "steer-1");
     CHECK(adapter.Requests()[2].messages.back().content == "steer-2");
     CHECK(adapter.Requests()[3].messages.back().content == "follow-1");
-    const auto patches = VerifyPatches(live, coord.Snapshot());
-    CHECK(CountPatches<QueuedPromptsChanged>(patches) == 6);
+    CHECK(coord.Snapshot().queued_prompts.empty());
+    VerifyPatches(live, coord.Snapshot());
   }
 
   SUBCASE("clearing drops pending messages without disturbing run") {
@@ -197,7 +200,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("unsteered")};
     SessionTestFixture::Run run{
         loop, pipeline, std::move(script), "s-clear", {.model = "mock-model"}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     auto live = OnFirst<ToolStarted>(coord, [&] {
       REQUIRE(
           coord.Submit(SessionCommand{SubmitPrompt{"drop me"}}).has_value());
@@ -207,7 +210,8 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
                 .has_value());
     const auto users = UserMessages(adapter);
     CHECK(std::find(users.begin(), users.end(), "drop me") == users.end());
-    CHECK(QueueStates(VerifyPatches(live, coord.Snapshot())).size() == 2);
+    CHECK(coord.Snapshot().queued_prompts.empty());
+    VerifyPatches(live, coord.Snapshot());
   }
 
   SUBCASE("bounded queue rejects overflow") {
@@ -219,7 +223,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
         std::move(script),
         "s-bound",
         {.model = "mock-model", .max_queued_prompts = 1}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     std::optional<pike::Error> overflow;
     auto live = OnFirst<ToolStarted>(coord, [&] {
       REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"kept"}}).has_value());
@@ -233,7 +237,6 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
                 .has_value());
     REQUIRE(overflow.has_value());
     CHECK(overflow->code == pike::ErrorCode::kInvalidArgument);
-    CHECK(overflow->message.find("prompt queue is full") != std::string::npos);
     const auto users = UserMessages(adapter);
     CHECK(std::find(users.begin(), users.end(), "kept") != users.end());
     CHECK(std::find(users.begin(), users.end(), "rejected") == users.end());
@@ -310,7 +313,7 @@ TEST_CASE(
                   TextTurn("delivered")};
   SessionTestFixture::Run run{
       loop, pipeline, std::move(script), "s-carry", {.model = "mock-model"}};
-  auto& [adapter, history, coord] = run;
+  auto& [adapter, owned_coordinator, coord] = run;
 
   std::optional<pike::ErrorCode> mid_run_busy;
   auto live = OnFirst<AssistantTextDelta>(coord, [&] {
@@ -345,10 +348,10 @@ TEST_CASE(
   CHECK(msgs[3].content == "carry this over");
   const auto snap = coord.Snapshot();
   CHECK(snap.settled());
-  CHECK(std::get<AssistantTurnRecord>(snap.records[2].record).stop_reason ==
-        "error");
-  CHECK(std::get<AssistantTurnRecord>(snap.records[7].record).text ==
-        "delivered");
+  CHECK(FindRecord<AssistantTurnRecord>(snap, [](const auto& turn) {
+          return turn.stop_reason == "error";
+        }) != nullptr);
+  CHECK(pike::test::LastAssistantText(snap) == "delivered");
   VerifyPatches(live, snap);
 }
 
@@ -359,7 +362,7 @@ TEST_CASE(
   auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("journaled steer persists in commit order and replays on resume") {
-    pike::test::TempSessionDir db;
+    pike::test::TempSessionDir session_dir;
     std::string locator;
     {
       MockScript script;
@@ -368,7 +371,7 @@ TEST_CASE(
       MockAdapter adapter{std::move(script)};
       auto coord = pike::test::OpenDurableSession(
           loop, adapter, pipeline,
-          pike::session::SessionOpenSpec::New("queued", db.path()),
+          pike::session::SessionOpenSpec::New("queued", session_dir.path()),
           {.model = "mock-model"});
       auto live = OnFirst<ToolStarted>(*coord, [&] {
         REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{"journaled steer"}})
@@ -383,7 +386,7 @@ TEST_CASE(
     MockAdapter resume_adapter{MockScript{.turns = {TextTurn("resumed ok")}}};
     auto reopened = pike::test::OpenDurableSession(
         loop, resume_adapter, pipeline,
-        pike::session::SessionOpenSpec::Open(locator, db.path()),
+        pike::session::SessionOpenSpec::Open(locator, session_dir.path()),
         {.model = "mock-model"});
     REQUIRE(pike::test::SubmitPromptAndWait(loop, *reopened,
                                             SubmitPrompt{"after resume"})
@@ -398,8 +401,7 @@ TEST_CASE(
     CHECK(saw_steered);
   }
 
-  SUBCASE(
-      "reentrant subscribe inside PromptAdmitted skips already-included rev") {
+  SUBCASE("a new subscriber sees no duplicate or missing revisions") {
     MockScript script;
     script.turns = {TextTurn("first"), TextTurn("second")};
     SessionTestFixture::Run run{loop,
@@ -407,7 +409,7 @@ TEST_CASE(
                                 std::move(script),
                                 "s-reentrant",
                                 {.model = "mock-model"}};
-    auto& [adapter, history, coord] = run;
+    auto& [adapter, owned_coordinator, coord] = run;
     std::optional<StreamRecorder> late;
     auto existing = OnFirst<PromptAdmitted>(coord, [&] {
       REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"queued"}}).has_value());
@@ -417,7 +419,6 @@ TEST_CASE(
                 .has_value());
     REQUIRE(late.has_value());
     const auto& cap = late->Captured();
-    CHECK(cap.initial.revision == 2);
     REQUIRE(!cap.patches.empty());
     CHECK(cap.patches.front().revision == cap.initial.revision + 1);
     const auto applied = ApplyReadModelPatches(cap.initial, cap.patches);

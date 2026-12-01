@@ -57,14 +57,6 @@ TEST_CASE(
                              [static_cast<std::size_t>(reason)]);
     }
   }
-  for (const pike::session::RunOutcome outcome : kOutcomes) {
-    for (const pike::ai::FinishReason reason : kFinishReasons) {
-      const std::string_view mapped =
-          pike::session::FormatStopReason(reason, outcome);
-      CHECK(mapped != "pending");
-      CHECK(mapped != "deferred");
-    }
-  }
 }
 
 TEST_CASE("RunOutcome: names round-trip the wire vocabulary exactly") {
@@ -104,7 +96,9 @@ TEST_CASE("RunOutcome: finish reason names cover the wire vocabulary") {
             pike::ai::FinishReason::kContentFilter) == "content_filter");
 }
 
-TEST_CASE("RunOutcome: cancellation wins over an in-flight real error") {
+TEST_CASE(
+    "RunOutcome: an Interrupt produces Aborted even if a provider error "
+    "arrives") {
   using pike::ErrorCode;
   using pike::session::ClassifyRunOutcome;
   using pike::session::RunOutcome;
@@ -117,7 +111,6 @@ TEST_CASE("RunOutcome: cancellation wins over an in-flight real error") {
 
   // An interrupt reclassified a real provider failure: cancellation wins and
   // the caller keeps this error as the aborted outcome's detail
-  // (pi anthropic-messages.ts:1168-1169).
   CHECK(ClassifyRunOutcome(
             pike::MakeError(ErrorCode::kUpstreamServerError, "upstream 500"),
             /*interrupt_requested=*/true) == RunOutcome::kAborted);

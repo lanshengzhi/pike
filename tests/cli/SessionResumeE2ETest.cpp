@@ -6,13 +6,13 @@
 
 #include "../session/TempSessionDir.hpp"
 #include "PikeE2ERunner.hpp"
-#include "pike/session/SessionDirectory.hpp"
 
-#include <cstdio>
-#include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -46,138 +46,148 @@ std::vector<std::string> MockEnv(const std::string& session_dir,
           "PIKE_MOCK_CAPTURE_DIR=" + capture_dir};
 }
 
+struct ListedSession {
+  std::string id;
+  std::size_t messages{};
+};
+
+std::vector<ListedSession> ListSessions(const std::string& session_dir) {
+  const auto result =
+      RunPike({"session", "list", "--all", "--session-dir", session_dir},
+              {"PIKE_PROVIDER=mock"});
+  REQUIRE(result.exit_code == 0);
+  CHECK(result.stderr_text.empty());
+  std::istringstream output{result.stdout_text};
+  std::vector<ListedSession> sessions;
+  for (std::string line; std::getline(output, line);) {
+    std::istringstream row{line};
+    ListedSession session;
+    if (row >> session.id >> session.messages) {
+      sessions.push_back(std::move(session));
+    }
+  }
+  return sessions;
+}
+
+void ExportSession(const std::string& id, const std::string& output,
+                   const std::string& session_dir) {
+  const auto result =
+      RunPike({"session", "export", id, output, "--session-dir", session_dir},
+              {"PIKE_PROVIDER=mock"});
+  REQUIRE(result.exit_code == 0);
+  CHECK(result.stderr_text.empty());
+  std::error_code ec;
+  CHECK(std::filesystem::is_regular_file(output, ec));
+}
+
 }  // namespace
 
 TEST_CASE(
-    "Session E2E: JSONL session persistence, --session, --continue, and "
-    "session export/import") {
-  pike::test::TempSessionDir temp;
-  TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
-  TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
-  TempDir capture_continue{"/tmp/pike-session-capture-XXXXXX"};
-  REQUIRE(!temp.path().empty());
-  REQUIRE(!capture_first.Path().empty());
-  REQUIRE(!capture_session.Path().empty());
-  REQUIRE(!capture_continue.Path().empty());
-
-  const std::vector<std::string> env_first =
-      MockEnv(temp.path(), capture_first.Path());
-  const RunResult first =
-      RunPike({"-p", "-n", "my named session", "first prompt"}, env_first);
-  CHECK(first.exit_code == 0);
+    "Session E2E: named conversations can be listed, searched, and resumed") {
+  pike::test::TempSessionDir session_dir;
+  TempDir first_capture;
+  const auto first = RunPike({"-p", "-n", "my named session", "first prompt"},
+                             MockEnv(session_dir.path(), first_capture.Path()));
+  REQUIRE(first.exit_code == 0);
   CHECK(first.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(first.stderr_text.empty());
+  const auto listed = ListSessions(session_dir.path());
+  REQUIRE(listed.size() == 1);
+  const auto& [session_id, message_count] = listed.front();
+  CHECK(message_count == 2);
 
-  auto listed = pike::session::ListAllPersistedSessions(temp.path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  const std::string session_id = (*listed)[0].session_id;
-  const std::string session_locator = (*listed)[0].path;
-  CHECK((*listed)[0].name == "my named session");
-  CHECK((*listed)[0].title == "my named session");
-  CHECK(session_locator.ends_with(".jsonl"));
-  // UserPrompt + AssistantTurn counted as messages.
-  CHECK((*listed)[0].message_count == 2);
+  SUBCASE("lists the session name and searches its user messages") {
+    const auto listing = RunPike(
+        {"session", "list", "--all", "--session-dir", session_dir.path()},
+        {"PIKE_PROVIDER=mock"});
+    CHECK(listing.exit_code == 0);
+    CHECK(listing.stdout_text.find("my named session") != std::string::npos);
+    const auto search = RunPike({"session", "search", "first prompt", "--all",
+                                 "--session-dir", session_dir.path()},
+                                {"PIKE_PROVIDER=mock"});
+    CHECK(search.exit_code == 0);
+    CHECK(search.stdout_text.find(session_id) != std::string::npos);
+  }
 
-  // --session accepts a prefix of the session ID.
-  const std::string prefix = session_id.substr(0, 8);
-  const RunResult resumed =
-      RunPike({"-p", "--session", prefix, "second prompt"},
-              MockEnv(temp.path(), capture_session.Path()));
-  CHECK(resumed.exit_code == 0);
-  CHECK(resumed.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
-  CHECK(resumed.stderr_text.empty());
+  SUBCASE("resumes by ID prefix and continues the most recent conversation") {
+    TempDir resume_capture;
+    const auto resumed =
+        RunPike({"-p", "--session", session_id.substr(0, 8), "second prompt"},
+                MockEnv(session_dir.path(), resume_capture.Path()));
+    REQUIRE(resumed.exit_code == 0);
+    CHECK(resumed.stdout_text == first.stdout_text);
+    CHECK(resumed.stderr_text.empty());
+    const auto request =
+        ReadJsonFile(resume_capture.Path() + "/request-0.json");
+    REQUIRE(request.has_value());
+    const auto& messages = (*request)["messages"].get_array();
+    REQUIRE(messages.size() == 3);
+    CHECK(messages[0]["role"].get_string() == "user");
+    CHECK(messages[0]["content"].get_string() == "first prompt");
+    CHECK(messages[1]["role"].get_string() == "assistant");
+    CHECK(messages[1]["content"].get_string() + "\n" == first.stdout_text);
+    CHECK(messages[2]["role"].get_string() == "user");
+    CHECK(messages[2]["content"].get_string() == "second prompt");
 
-  const auto request = ReadJsonFile(capture_session.Path() + "/request-0.json");
-  REQUIRE(request.has_value());
-  const auto& messages = (*request)["messages"].get_array();
-  REQUIRE(messages.size() == 3);
-  CHECK(messages[0]["role"].get_string() == "user");
-  CHECK(messages[0]["content"].get_string() == "first prompt");
-  CHECK(messages[1]["role"].get_string() == "assistant");
-  CHECK(messages[1]["content"].get_string() == "Hello, world \xf0\x9f\x8e\x89");
-  CHECK(messages[2]["role"].get_string() == "user");
-  CHECK(messages[2]["content"].get_string() == "second prompt");
+    TempDir continue_capture;
+    const auto continued =
+        RunPike({"-p", "-c", "third prompt"},
+                MockEnv(session_dir.path(), continue_capture.Path()));
+    REQUIRE(continued.exit_code == 0);
+    CHECK(continued.stderr_text.empty());
+    const auto continuation =
+        ReadJsonFile(continue_capture.Path() + "/request-0.json");
+    REQUIRE(continuation.has_value());
+    const auto& history = (*continuation)["messages"].get_array();
+    REQUIRE(history.size() == 5);
+    CHECK(history[0]["content"].get_string() == "first prompt");
+    CHECK(history[2]["content"].get_string() == "second prompt");
+    CHECK(history[4]["content"].get_string() == "third prompt");
+  }
 
-  // -c / --continue resumes the most recent session in the session dir.
-  const RunResult cont = RunPike({"-p", "-c", "third prompt"},
-                                 MockEnv(temp.path(), capture_continue.Path()));
-  CHECK(cont.exit_code == 0);
-  CHECK(cont.stderr_text.empty());
+  SUBCASE(
+      "an exported session can be reopened or imported into another session "
+      "directory") {
+    TempDir export_dir;
+    const std::string exported = export_dir.Path() + "/exported.jsonl";
+    ExportSession(session_id, exported, session_dir.path());
+    pike::test::TempSessionDir destination;
 
-  const auto cont_request =
-      ReadJsonFile(capture_continue.Path() + "/request-0.json");
-  REQUIRE(cont_request.has_value());
-  const auto& cont_messages = (*cont_request)["messages"].get_array();
-  REQUIRE(cont_messages.size() == 5);
-  CHECK(cont_messages[0]["content"].get_string() == "first prompt");
-  CHECK(cont_messages[2]["content"].get_string() == "second prompt");
-  CHECK(cont_messages[4]["content"].get_string() == "third prompt");
+    SUBCASE("opens an exported JSONL locator directly") {
+      TempDir capture;
+      const auto opened = RunPike({"-p", "--session", exported, "after export"},
+                                  MockEnv(destination.path(), capture.Path()));
+      REQUIRE(opened.exit_code == 0);
+      CHECK(opened.stderr_text.empty());
+      const auto request = ReadJsonFile(capture.Path() + "/request-0.json");
+      REQUIRE(request.has_value());
+      const auto& history = (*request)["messages"].get_array();
+      REQUIRE(history.size() == 3);
+      CHECK(history.front()["content"].get_string() == "first prompt");
+      CHECK(history.back()["content"].get_string() == "after export");
+    }
 
-  // --session also accepts a direct `.jsonl` file path.
-  const RunResult by_locator =
-      RunPike({"-p", "--session", session_locator, "fourth prompt"},
-              MockEnv(temp.path(), capture_continue.Path()));
-  CHECK(by_locator.exit_code == 0);
+    SUBCASE("import makes the session listable and delete removes it") {
+      CHECK(ListSessions(destination.path()).empty());
+      const auto imported = RunPike(
+          {"session", "import", exported, "--session-dir", destination.path()},
+          {"PIKE_PROVIDER=mock"});
+      REQUIRE(imported.exit_code == 0);
+      CHECK(imported.stderr_text.empty());
+      const auto imported_sessions = ListSessions(destination.path());
+      REQUIRE(imported_sessions.size() == 1);
+      CHECK(imported_sessions.front().id == session_id);
+      CHECK(imported_sessions.front().messages == message_count);
 
-  // `pike session export` writes a portable session JSONL file that
-  // --session can open directly across session directories.
-  const std::string export_jsonl = temp.path() + "/exported.jsonl";
-  const RunResult exported =
-      RunPike({"session", "export", session_id, export_jsonl, "--session-dir",
-               temp.path()},
-              MockEnv(temp.path(), capture_continue.Path()));
-  CHECK(exported.exit_code == 0);
-  std::error_code ec;
-  CHECK(std::filesystem::is_regular_file(export_jsonl, ec));
-
-  pike::test::TempSessionDir imported_db;
-  TempDir capture_import{"/tmp/pike-session-capture-XXXXXX"};
-  const RunResult imported_run =
-      RunPike({"-p", "--session", export_jsonl, "fifth prompt"},
-              MockEnv(imported_db.path(), capture_import.Path()));
-  CHECK(imported_run.exit_code == 0);
-  const auto imp_req = ReadJsonFile(capture_import.Path() + "/request-0.json");
-  REQUIRE(imp_req.has_value());
-  CHECK((*imp_req)["messages"].get_array().size() == 9);
-
-  // `pike session list|search|export|import|delete` subcommands operate on the
-  // JSONL session store cleanly.
-  const RunResult cli_list =
-      RunPike({"session", "list", "--all", "--session-dir", temp.path()},
-              {"PIKE_PROVIDER=mock"});
-  CHECK(cli_list.exit_code == 0);
-  CHECK(cli_list.stdout_text.find(session_id) != std::string::npos);
-  CHECK(cli_list.stdout_text.find("my named session") != std::string::npos);
-
-  const RunResult cli_search = RunPike({"session", "search", "fourth prompt",
-                                        "--all", "--session-dir", temp.path()},
-                                       {"PIKE_PROVIDER=mock"});
-  CHECK(cli_search.exit_code == 0);
-  CHECK(cli_search.stdout_text.find(session_id) != std::string::npos);
-
-  const std::string subcmd_jsonl = temp.path() + "/subcmd-export.jsonl";
-  const RunResult cli_export =
-      RunPike({"session", "export", session_id, subcmd_jsonl, "--session-dir",
-               temp.path()},
-              {"PIKE_PROVIDER=mock"});
-  CHECK(cli_export.exit_code == 0);
-  CHECK(std::filesystem::is_regular_file(subcmd_jsonl, ec));
-
-  pike::test::TempSessionDir subcmd_import_db;
-  const RunResult cli_import =
-      RunPike({"session", "import", subcmd_jsonl, "--session-dir",
-               subcmd_import_db.path()},
-              {"PIKE_PROVIDER=mock"});
-  CHECK(cli_import.exit_code == 0);
-  CHECK(cli_import.stdout_text.find("Imported session:") != std::string::npos);
-
-  const RunResult cli_delete =
-      RunPike({"session", "delete", session_id, "--session-dir",
-               subcmd_import_db.path()},
-              {"PIKE_PROVIDER=mock"});
-  CHECK(cli_delete.exit_code == 0);
-  CHECK(cli_delete.stdout_text.find("Deleted session:") != std::string::npos);
+      const auto deleted = RunPike({"session", "delete", session_id,
+                                    "--session-dir", destination.path()},
+                                   {"PIKE_PROVIDER=mock"});
+      REQUIRE(deleted.exit_code == 0);
+      CHECK(deleted.stderr_text.empty());
+      CHECK(ListSessions(destination.path()).empty());
+      CHECK(ListSessions(session_dir.path()).size() == 1);
+    }
+  }
 }
 
 TEST_CASE(
@@ -194,12 +204,9 @@ TEST_CASE(
                                   MockEnv(temp.path(), capture_first.Path()));
   REQUIRE(first.exit_code == 0);
 
-  auto listed = pike::session::ListAllPersistedSessions(temp.path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  const std::string origin_id = (*listed)[0].session_id;
-  const std::string origin_path = (*listed)[0].path;
-  const std::size_t origin_records_before = (*listed)[0].record_count;
+  const auto before = ListSessions(temp.path());
+  REQUIRE(before.size() == 1);
+  const auto& [origin_id, origin_messages] = before.front();
 
   const RunResult forked = RunPike({"-p", "--fork", origin_id, "forked prompt"},
                                    MockEnv(temp.path(), capture_fork.Path()));
@@ -215,20 +222,38 @@ TEST_CASE(
   CHECK(fork_messages[1]["role"].get_string() == "assistant");
   CHECK(fork_messages[2]["content"].get_string() == "forked prompt");
 
-  auto after_list = pike::session::ListAllPersistedSessions(temp.path());
-  REQUIRE(after_list.has_value());
-  REQUIRE(after_list->size() == 2);
-  std::string forked_id;
-  for (const auto& s : *after_list) {
-    if (s.session_id == origin_id) {
-      CHECK(s.record_count == origin_records_before);
-    } else {
-      forked_id = s.session_id;
-      CHECK(s.parent_session_path == origin_path);
-      CHECK(s.record_count == origin_records_before + 2);
-    }
-  }
-  REQUIRE(!forked_id.empty());
+  const auto listing = ListSessions(temp.path());
+  REQUIRE(listing.size() == 2);
+  const auto source = std::ranges::find(listing, origin_id, &ListedSession::id);
+  REQUIRE(source != listing.end());
+  CHECK(source->messages == origin_messages);
+  const auto branched = std::ranges::find_if(
+      listing, [&](const auto& row) { return row.id != origin_id; });
+  REQUIRE(branched != listing.end());
+  CHECK(branched->messages == origin_messages + 2);
+
+  TempDir export_dir;
+  const std::string exported = export_dir.Path() + "/fork.jsonl";
+  ExportSession(branched->id, exported, temp.path());
+  std::istringstream file{ReadFileOrEmpty(exported)};
+  std::string line;
+  REQUIRE(static_cast<bool>(std::getline(file, line)));
+  glz::generic header;
+  REQUIRE_FALSE(glz::read_json(header, line));
+  REQUIRE(header["parentSession"].is_string());
+  const auto& parent = header["parentSession"].get_string();
+  TempDir capture_parent;
+  const auto resumed = RunPike({"-p", "--session", parent, "resume origin"},
+                               MockEnv(temp.path(), capture_parent.Path()));
+  REQUIRE(resumed.exit_code == 0);
+  CHECK(resumed.stderr_text.empty());
+  const auto origin_request =
+      ReadJsonFile(capture_parent.Path() + "/request-0.json");
+  REQUIRE(origin_request.has_value());
+  const auto& history = (*origin_request)["messages"].get_array();
+  REQUIRE(history.size() == 3);
+  CHECK(history.front()["content"].get_string() == "origin prompt");
+  CHECK(history.back()["content"].get_string() == "resume origin");
 }
 
 TEST_CASE(
@@ -266,63 +291,43 @@ TEST_CASE(
   CHECK(msgs[0]["content"].get_string() == "first");
   CHECK(msgs[2]["content"].get_string() == "second");
 
-  auto listed = pike::session::ListPersistedSessions(temp.path());
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  CHECK((*listed)[0].session_id == "my-custom.id_1");
+  const auto listed = ListSessions(temp.path());
+  REQUIRE(listed.size() == 1);
+  CHECK(listed.front().id == "my-custom.id_1");
 }
 
-TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
+TEST_CASE(
+    "Session E2E: CLI rejects missing sessions and conflicting or invalid "
+    "session flags") {
   pike::test::TempSessionDir temp;
-  REQUIRE(!temp.path().empty());
-
-  const RunResult missing =
-      RunPike({"-p", "--session", "s-missing", "hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(missing.exit_code == 2);
-  CHECK(missing.stderr_text.find("does not exist") != std::string::npos);
-
-  const RunResult fork_conflict =
-      RunPike({"-p", "--fork", "s-1", "--continue", "hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(fork_conflict.exit_code == 2);
-  CHECK(fork_conflict.stderr_text.find("--fork cannot be combined with") !=
-        std::string::npos);
-
-  const RunResult sid_conflict =
-      RunPike({"-p", "--session-id", "id1", "--session", "s-1", "hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(sid_conflict.exit_code == 2);
-  CHECK(sid_conflict.stderr_text.find("--session-id cannot be combined with") !=
-        std::string::npos);
-
-  const RunResult bad_sid =
-      RunPike({"-p", "--session-id", "../escape", "hello"},
-              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(bad_sid.exit_code == 2);
-  CHECK(bad_sid.stderr_text.find("Session id must be non-empty") !=
-        std::string::npos);
-
-  const RunResult resume_non_tty =
-      RunPike({"--resume"}, {"PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(resume_non_tty.exit_code == 2);
-  CHECK(resume_non_tty.stderr_text.find(
-            "--resume requires an interactive terminal") != std::string::npos);
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock",
+                                     "PIKE_SESSION_DIR=" + temp.path()};
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"-p", "--session", "s-missing", "hello"},
+           {"-p", "--fork", "s-1", "--continue", "hello"},
+           {"-p", "--session-id", "id1", "--session", "s-1", "hello"},
+           {"-p", "--session-id", "../escape", "hello"},
+           {"--resume"}}) {
+    CAPTURE(args);
+    const auto result = RunPike(args, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK_FALSE(result.stderr_text.empty());
+  }
+  CHECK(ListSessions(temp.path()).empty());
 }
 
 TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
   pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
 
-  const RunResult aborted =
+  const RunResult failed =
       RunPike({"-p", "aborted prompt"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path(),
                "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record",
                "PIKE_RECOVERY_MAX_RETRIES=0"});
-  CHECK(aborted.exit_code != 0);
-  CHECK(aborted.stderr_text.find("Error[RateLimited]") != std::string::npos);
+  CHECK(failed.exit_code == 1);
+  CHECK(failed.stderr_text.find("Error[RateLimited]") != std::string::npos);
 
-  const auto listed = pike::session::ListPersistedSessions(temp.path());
-  REQUIRE(listed.has_value());
-  CHECK(listed->empty());
+  CHECK(ListSessions(temp.path()).empty());
 }

@@ -1,3 +1,4 @@
+#include "HttpTestRequest.hpp"
 #include "JsonContractChecks.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "TestUtils.hpp"
@@ -9,6 +10,7 @@
 #include "pike/support/HttpClient.hpp"
 
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -36,11 +38,38 @@ using pike::test::WriteFileWithParents;
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
 
+struct PresetCredentialsUnset {
+  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+};
+
+pike::Result<CatalogRefreshReport> Refresh(
+    pike::EventLoop& loop, ModelCatalog& catalog,
+    CatalogRefreshOptions options = {},
+    std::optional<std::string_view> provider = std::nullopt) {
+  std::optional<pike::Result<CatalogRefreshReport>> result;
+  auto complete = [&](auto report) { result = std::move(report); };
+  auto op = provider
+                ? catalog.StartRefreshProvider(*provider, complete, options)
+                : catalog.StartRefreshAll(complete, options);
+  if (op.op != 0) {
+    const auto status =
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5});
+    if (!status) {
+      op.Cancel();
+      return std::unexpected(status.error());
+    }
+  }
+  REQUIRE(result.has_value());
+  return std::move(*result);
+}
+
 }  // namespace
 
-TEST_CASE(
-    "ModelCatalog: provenance, presets, readiness, and family heuristics") {
-  // 1. MetadataProvenance round-trip.
+TEST_CASE("ModelCatalog round-trips metadata provenance names") {
   for (const auto& [p, name] :
        std::vector<std::pair<MetadataProvenance, std::string_view>>{
            {MetadataProvenance::kUnknown, "unknown"},
@@ -54,13 +83,10 @@ TEST_CASE(
               p == MetadataProvenance::kDiscovered ? "DISCOVERED" : name) == p);
   }
   CHECK_FALSE(pike::ai::ParseMetadataProvenance("bogus").has_value());
+}
 
-  // 2. Presets table & readiness reporting.
-  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+TEST_CASE("ModelCatalog exposes provider presets and readiness") {
+  const PresetCredentialsUnset credentials;
   REQUIRE(pike::ai::ProviderPresets().size() == 4);
   CHECK(pike::ai::FindProviderPreset("anthropic")->protocol ==
         ProviderProtocol::kAnthropicMessages);
@@ -101,8 +127,12 @@ TEST_CASE(
           ProviderAuthSource::kLoopback);
     CHECK_FALSE(cat.FindProviderStatus("remote")->ready);
   }
+}
 
-  // 3. Resolving undeclared models uses known family limits.
+TEST_CASE("ModelCatalog infers limits for recognizable model families") {
+  const PresetCredentialsUnset credentials;
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
   ModelCatalog catalog{http, {}};
   for (const auto& [id, ctx, max_out, max_lvl] :
        std::vector<std::tuple<std::string_view, std::int64_t, std::int64_t,
@@ -133,13 +163,27 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ModelCatalog: four-tier precedence, disk cache TTL/corruption, and "
-    "invalidation") {
-  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+    "ModelCatalog handles missing, malformed and unsupported cache files") {
+  const PresetCredentialsUnset credentials;
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
+  TempDir tmp;
+  REQUIRE_FALSE(tmp.Path().empty());
+  const auto cache_file = std::filesystem::path{tmp.Path()} / "cache.json";
+  ModelCatalog cat(http, {.cache_path = cache_file.string()});
+  SUBCASE("missing cache") { CHECK(cat.LoadCache().missing); }
+  SUBCASE("malformed cache") {
+    WriteFileWithParents(cache_file, "{bad json");
+    CHECK(cat.LoadCache().corrupted);
+  }
+  SUBCASE("unsupported version") {
+    WriteFileWithParents(cache_file, R"({"version":999,"providers":{}})");
+    CHECK(cat.LoadCache().corrupted);
+  }
+}
+
+TEST_CASE("ModelCatalog merges declared, cached and inferred metadata") {
+  const PresetCredentialsUnset credentials;
   ScopedEnv c6{"UNREADY_GW_KEY", std::nullopt};
 
   pike::EventLoop loop;
@@ -148,14 +192,23 @@ TEST_CASE(
   const auto cache_file =
       std::filesystem::path{tmp.Path()} / "state" / "cache.json";
 
-  std::int64_t now_sec = 10000 + 3599;
+  std::int64_t now_sec = 10'000;
+  LoopbackHttpServer gateway(loop, [](std::string_view) -> HttpResponseScript {
+    return {
+        .headers = {{"Content-Type", "application/json"}, {"ETag", "\"v1\""}},
+        .chunks = {R"({"data":[
+             {"id":"claude-sonnet-4-5","name":"Cached Sonnet","input_modalities":["text","image"],"context_window":200000,"max_output_tokens":64000,"pricing":{"input_per_million":3.0,"output_per_million":15.0}},
+             {"id":"gpt-5-plain","input_modalities":["text"],"reasoning_levels":[]}
+            ]})"}};
+  });
+  REQUIRE(gateway.ok());
   ModelCatalog::Config cfg{};
   cfg.cache_path = cache_file.string();
   cfg.cache_ttl = std::chrono::seconds{3600};
   cfg.clock = [&]() { return now_sec; };
   cfg.providers["local_gw"] = {
       .protocol = ProviderProtocol::kOpenAiChatCompletions,
-      .base_url = "http://127.0.0.1:4200/v1"};
+      .base_url = gateway.BaseUrl() + "/v1"};
   cfg.providers["unready_gw"] = {
       .protocol = ProviderProtocol::kOpenAiChatCompletions,
       .base_url = "https://remote.example/v1",
@@ -171,82 +224,72 @@ TEST_CASE(
   cfg.declared_models["unready_gw"] = {
       {.id = "hidden", .context_window = 64'000}};
 
-  // Missing, corrupted JSON, and wrong version degrade gracefully.
+  {
+    ModelCatalog fresh(http, cfg);
+    REQUIRE(Refresh(loop, fresh, {}, "local_gw").has_value());
+    REQUIRE(fresh.HasProviderCache("local_gw"));
+    REQUIRE(fresh.SaveCache().has_value());
+  }
+  now_sec += 3599;
   ModelCatalog cat(http, cfg);
-  CHECK(cat.LoadCache().missing);
-  WriteFileWithParents(cache_file, "{bad json");
-  CHECK(cat.LoadCache().corrupted);
-  WriteFileWithParents(cache_file, R"({"version":999,"providers":{}})");
-  CHECK(cat.LoadCache().corrupted);
-
-  // Valid cache merges with declared overrides and heuristic gap-fill.
-  WriteFileWithParents(cache_file, R"({
-    "version":1,"providers":{"local_gw":{
-      "endpoint_url":"http://127.0.0.1:4200/v1/models","fetched_at_unix_sec":10000,"etag":"\"v1\"",
-      "models":[
-        {"id":"claude-sonnet-4-5","name":"Cached Sonnet","input_modalities":["text","image"],"has_explicit_modalities":true,"reasoning_levels":[],"has_explicit_reasoning":false,"context_window":200000,"max_output_tokens":64000,"pricing":{"input_per_million":3.0,"output_per_million":15.0}},
-        {"id":"gpt-5-plain","input_modalities":["text"],"has_explicit_modalities":true,"reasoning_levels":[],"has_explicit_reasoning":true,"context_window":0,"max_output_tokens":0}
-      ]}}})");
   REQUIRE(cat.LoadCache().loaded);
   CHECK(cat.HasProviderCache("local_gw"));
   CHECK_FALSE(cat.IsProviderCacheStale("local_gw"));
   now_sec = 10000 + 3600;
   CHECK(cat.IsProviderCacheStale("local_gw"));
 
-  // Precedence checks: declared > cached > heuristic > unknown.
-  const auto claude = cat.ResolveModel("local_gw", "claude-sonnet-4-5");
-  REQUIRE(claude.has_value());
-  CHECK(claude->context_window == 1'000'000);
-  CHECK(claude->context_window_provenance == MetadataProvenance::kDeclared);
-  CHECK(claude->pricing_provenance == MetadataProvenance::kCached);
-  CHECK(claude->reasoning_provenance == MetadataProvenance::kHeuristic);
+  SUBCASE("declared values override cache and heuristics fill metadata gaps") {
+    const auto claude = cat.ResolveModel("local_gw", "claude-sonnet-4-5");
+    REQUIRE(claude.has_value());
+    CHECK(claude->context_window == 1'000'000);
+    CHECK(claude->context_window_provenance == MetadataProvenance::kDeclared);
+    CHECK(claude->pricing_provenance == MetadataProvenance::kCached);
+    CHECK(claude->reasoning_provenance == MetadataProvenance::kHeuristic);
 
-  const auto no_think = cat.ResolveModel("local_gw", "gpt-5-no-think");
-  CHECK(no_think->reasoning_levels.empty());
-  CHECK(no_think->reasoning_provenance == MetadataProvenance::kDeclared);
-  CHECK(no_think->pricing->IsFree());
+    const auto no_think = cat.ResolveModel("local_gw", "gpt-5-no-think");
+    CHECK(no_think->reasoning_levels.empty());
+    CHECK(no_think->reasoning_provenance == MetadataProvenance::kDeclared);
+    CHECK(no_think->pricing->IsFree());
 
-  const auto plain = cat.ResolveModel("local_gw", "gpt-5-plain");
-  CHECK(plain->provenance == MetadataProvenance::kCached);
-  CHECK(plain->reasoning_levels.empty());
-  CHECK(plain->context_window == 400'000);
+    const auto plain = cat.ResolveModel("local_gw", "gpt-5-plain");
+    CHECK(plain->provenance == MetadataProvenance::kCached);
+    CHECK(plain->reasoning_levels.empty());
+    CHECK(plain->context_window == 400'000);
 
-  const auto bare = cat.ResolveModel("local_gw", "my-local");
-  CHECK(bare->context_window_provenance == MetadataProvenance::kUnknown);
-  CHECK_FALSE(bare->pricing.has_value());
+    const auto bare = cat.ResolveModel("local_gw", "my-local");
+    CHECK(bare->context_window_provenance == MetadataProvenance::kUnknown);
+    CHECK_FALSE(bare->pricing.has_value());
 
-  CHECK(cat.ModelsForProvider("unready_gw").empty());
-  CHECK(cat.ModelsForProvider("unready_gw", true).size() == 1);
-  CHECK(cat.ResolveModelWithHeuristics("local_gw", "gemini-2.5-flash")
-            .provenance == MetadataProvenance::kHeuristic);
-  CHECK(cat.ResolveModelWithHeuristics("local_gw", "custom-1b").provenance ==
-        MetadataProvenance::kUnknown);
-
-  // Atomic SaveCache leaves 1 file; endpoint_url change invalidates cache.
-  REQUIRE(cat.SaveCache().has_value());
-  std::size_t files = 0;
-  for (const auto& _ :
-       std::filesystem::directory_iterator(cache_file.parent_path())) {
-    (void)_;
-    ++files;
+    CHECK(cat.ModelsForProvider("unready_gw").empty());
+    CHECK(cat.ModelsForProvider("unready_gw", true).size() == 1);
+    CHECK(cat.ResolveModelWithHeuristics("local_gw", "gemini-2.5-flash")
+              .provenance == MetadataProvenance::kHeuristic);
+    CHECK(cat.ResolveModelWithHeuristics("local_gw", "custom-1b").provenance ==
+          MetadataProvenance::kUnknown);
   }
-  CHECK(files == 1);
 
-  cfg.providers["local_gw"].base_url = "http://127.0.0.1:4300/v1";
-  cat.UpdateConfig(cfg);
-  CHECK_FALSE(cat.HasProviderCache("local_gw"));
-  CHECK(cat.ResolveModel("local_gw", "claude-sonnet-4-5").has_value());
-  CHECK_FALSE(cat.ResolveModel("local_gw", "gpt-5-plain").has_value());
+  SUBCASE("saving cache leaves only the published file") {
+    REQUIRE(cat.SaveCache().has_value());
+    std::size_t files = 0;
+    for (const auto& _ :
+         std::filesystem::directory_iterator(cache_file.parent_path())) {
+      (void)_;
+      ++files;
+    }
+    CHECK(files == 1);
+  }
+
+  SUBCASE("changing a provider endpoint invalidates its cache") {
+    cfg.providers["local_gw"].base_url = "http://127.0.0.1:4300/v1";
+    cat.UpdateConfig(cfg);
+    CHECK_FALSE(cat.HasProviderCache("local_gw"));
+    CHECK(cat.ResolveModel("local_gw", "claude-sonnet-4-5").has_value());
+    CHECK_FALSE(cat.ResolveModel("local_gw", "gpt-5-plain").has_value());
+  }
 }
 
-TEST_CASE(
-    "ModelCatalog: conditional HTTP ETag 304, replacement, timeout, cancel, "
-    "and concurrent refresh") {
-  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+TEST_CASE("ModelCatalog refreshes provider caches independently") {
+  const PresetCredentialsUnset credentials;
 
   pike::EventLoop loop;
   pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
@@ -254,35 +297,19 @@ TEST_CASE(
   const auto cache_file = std::filesystem::path{tmp.Path()} / "cache.json";
 
   std::vector<std::string> seen;
-  int mode = 0;
-  LoopbackHttpServer srv_a(loop, [&](std::string_view req) -> HttpResponseScript {
-    seen.emplace_back(req);
-    if (mode == 0) {
-      return {
-          .status = 200,
-          .headers = {{"Content-Type", "application/json"}, {"ETag", "\"e1\""}},
-          .chunks = {
-              R"({"data":[{"id":"alpha","context_window":128000},{"id":"removed"}]})"}};
-    }
-    if (mode == 1) {
-      return {.status = 304,
-              .status_text = "Not Modified",
-              .headers = {{"ETag", "\"e1\""}}};
-    }
-    if (mode == 2) {
-      return {
-          .status = 200,
-          .headers = {{"Content-Type", "application/json"}, {"ETag", "\"e2\""}},
-          .chunks = {
-              R"({"data":[{"id":"alpha","name":"Alpha v2","context_window":256000},{"id":"added","context_window":64000}]})"}};
-    }
-    if (mode == 3) {
-      return {.status = 500,
-              .headers = {{"Content-Type", "application/json"}},
-              .chunks = {"{}"}};
-    }
-    return {.hang = true};
-  });
+  std::deque<HttpResponseScript> replies{
+      {.status = 200,
+       .headers = {{"Content-Type", "application/json"}, {"ETag", "\"e1\""}},
+       .chunks = {
+           R"({"data":[{"id":"alpha","context_window":128000},{"id":"removed"}]})"}}};
+  LoopbackHttpServer srv_a(loop,
+                           [&](std::string_view req) -> HttpResponseScript {
+                             seen.emplace_back(req);
+                             REQUIRE_FALSE(replies.empty());
+                             auto reply = std::move(replies.front());
+                             replies.pop_front();
+                             return reply;
+                           });
   int hits_b = 0;
   LoopbackHttpServer srv_b(loop, [&](std::string_view) -> HttpResponseScript {
     ++hits_b;
@@ -305,88 +332,96 @@ TEST_CASE(
                            .base_url = srv_b.BaseUrl() + "/v1"};
   cfg.declared_models["gw_a"] = {{.id = "alpha", .context_window = 500'000}};
 
-  auto run = [&](ModelCatalog& cat, CatalogRefreshOptions opts = {},
-                 std::optional<std::string_view> single = std::nullopt) {
-    std::optional<pike::Result<CatalogRefreshReport>> out;
-    auto op =
-        single ? cat.StartRefreshProvider(
-                     *single, [&](auto r) { out = std::move(r); }, opts)
-               : cat.StartRefreshAll([&](auto r) { out = std::move(r); }, opts);
-    if (op.op != 0) {
-      REQUIRE(
-          loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
-    }
-    REQUIRE(out.has_value());
-    return std::move(*out);
-  };
-
   ModelCatalog cat(http, cfg);
   // 1. Concurrent cold refresh hits both gw_a and gw_b, skips unready presets.
-  auto r1 = run(cat);
+  auto r1 = Refresh(loop, cat);
   REQUIRE(r1.has_value());
   CHECK(seen.size() == 1);
   CHECK(hits_b == 1);
   CHECK(cat.ResolveModel("gw_a", "alpha")->context_window == 500'000);
   CHECK(cat.ResolveModel("gw_b", "beta")->context_window == 200'000);
 
-  // 2. Within TTL skips HTTP.
-  auto r_fresh = run(cat);
-  CHECK(seen.size() == 1);
-  CHECK(r_fresh->providers[0].outcome == ProviderRefreshOutcome::kSkippedFresh);
+  SUBCASE("fresh cache skips another request") {
+    auto r_fresh = Refresh(loop, cat);
+    CHECK(seen.size() == 1);
+    CHECK(r_fresh->providers[0].outcome ==
+          ProviderRefreshOutcome::kSkippedFresh);
+  }
 
-  // 3. Expired TTL sends If-None-Match -> 304 refreshes timestamp and keeps
-  // models.
-  now_sec += 3600;
-  mode = 1;
-  auto r304 = run(cat, {}, std::string_view{"gw_a"});
-  CHECK(r304->providers[0].outcome == ProviderRefreshOutcome::kNotModified);
-  CHECK((seen.back().find("If-None-Match: \"e1\"") != std::string::npos ||
-         seen.back().find("if-none-match: \"e1\"") != std::string::npos));
-  CHECK_FALSE(cat.IsProviderCacheStale("gw_a"));
-  CHECK(cat.ResolveModel("gw_a", "removed").has_value());
+  SUBCASE("expired cache revalidates its ETag and retains models on 304") {
+    now_sec += 3600;
+    replies.push_back({.status = 304,
+                       .status_text = "Not Modified",
+                       .headers = {{"ETag", "\"e1\""}}});
+    auto r304 = Refresh(loop, cat, {}, std::string_view{"gw_a"});
+    CHECK(r304->providers[0].outcome == ProviderRefreshOutcome::kNotModified);
+    CHECK(pike::testing::ParseRecordedRequest(seen.back())
+              .Header("If-None-Match") == "\"e1\"");
+    CHECK_FALSE(cat.IsProviderCacheStale("gw_a"));
+    CHECK(cat.ResolveModel("gw_a", "removed").has_value());
+  }
 
-  // 4. force_refresh 200 replaces gw_a without touching gw_b; 500 & timeout
-  // preserve cache.
-  mode = 2;
-  auto r2 = run(cat, {.force_refresh = true}, std::string_view{"gw_a"});
-  CHECK(r2->providers[0].outcome == ProviderRefreshOutcome::kUpdated);
-  CHECK(hits_b == 1);
-  CHECK_FALSE(cat.ResolveModel("gw_a", "removed").has_value());
-  CHECK(cat.ResolveModel("gw_a", "added").has_value());
+  SUBCASE("forced refresh replaces one provider and persists both caches") {
+    replies.push_back(
+        {.status = 200,
+         .headers = {{"Content-Type", "application/json"}, {"ETag", "\"e2\""}},
+         .chunks = {
+             R"({"data":[{"id":"alpha","name":"Alpha v2","context_window":256000},{"id":"added","context_window":64000}]})"}});
+    auto r2 =
+        Refresh(loop, cat, {.force_refresh = true}, std::string_view{"gw_a"});
+    CHECK(r2->providers[0].outcome == ProviderRefreshOutcome::kUpdated);
+    CHECK(hits_b == 1);
+    CHECK_FALSE(cat.ResolveModel("gw_a", "removed").has_value());
+    CHECK(cat.ResolveModel("gw_a", "added").has_value());
 
-  mode = 3;
-  CHECK(run(cat, {.force_refresh = true}, std::string_view{"gw_a"})
-            ->providers[0]
-            .outcome == ProviderRefreshOutcome::kFailed);
-  CHECK(cat.ResolveModel("gw_a", "added").has_value());
+    // Fresh instance reloads both gw_a and gw_b from disk cache.
+    ModelCatalog reloaded(http, cfg);
+    REQUIRE(reloaded.LoadCache().provider_count == 2);
+    CHECK(reloaded.ResolveModel("gw_a", "added").has_value());
+    CHECK(reloaded.ResolveModel("gw_b", "beta").has_value());
+  }
 
-  mode = 4;
-  CHECK(run(cat,
-            {.force_refresh = true,
-             .total_timeout = std::chrono::milliseconds{100}},
-            std::string_view{"gw_a"})
-            ->providers[0]
-            .outcome == ProviderRefreshOutcome::kFailed);
+  SUBCASE("HTTP failure retains cached models") {
+    replies.push_back({.status = 500,
+                       .headers = {{"Content-Type", "application/json"}},
+                       .chunks = {"{}"}});
+    CHECK(Refresh(loop, cat, {.force_refresh = true}, std::string_view{"gw_a"})
+              ->providers[0]
+              .outcome == ProviderRefreshOutcome::kFailed);
+    CHECK(cat.ResolveModel("gw_a", "removed").has_value());
+  }
 
-  // Unready preset skips without I/O; explicit cancel delivers kCancelled.
-  CHECK(run(cat, {.force_refresh = true}, std::string_view{"anthropic"})
-            ->providers[0]
-            .outcome == ProviderRefreshOutcome::kSkippedNotReady);
+  SUBCASE("timeout retains cached models") {
+    replies.push_back({.hang = true});
+    CHECK(Refresh(loop, cat,
+                  {.force_refresh = true,
+                   .total_timeout = std::chrono::milliseconds{100}},
+                  std::string_view{"gw_a"})
+              ->providers[0]
+              .outcome == ProviderRefreshOutcome::kFailed);
 
-  std::optional<pike::Result<CatalogRefreshReport>> cancel_out;
-  auto cancel_op = cat.StartRefreshProvider(
-      "gw_a", [&](auto r) { cancel_out = std::move(r); },
-      {.force_refresh = true, .total_timeout = std::chrono::seconds{5}});
-  cancel_op.cancel();
-  REQUIRE(cancel_out.has_value());
-  CHECK(cancel_out->error().code == pike::ErrorCode::kCancelled);
+    CHECK(cat.ResolveModel("gw_a", "removed").has_value());
+  }
 
-  // Fresh instance reloads both gw_a and gw_b from disk cache.
-  ModelCatalog reloaded(http, cfg);
-  REQUIRE(reloaded.LoadCache().provider_count == 2);
-  CHECK(reloaded.ResolveModel("gw_a", "added").has_value());
-  CHECK(reloaded.ResolveModel("gw_b", "beta").has_value());
+  SUBCASE("an unready provider skips refresh") {
+    CHECK(Refresh(loop, cat, {.force_refresh = true},
+                  std::string_view{"anthropic"})
+              ->providers[0]
+              .outcome == ProviderRefreshOutcome::kSkippedNotReady);
+  }
+
+  SUBCASE("cancelling a refresh delivers a cancellation outcome") {
+    replies.push_back({.hang = true});
+    std::optional<pike::Result<CatalogRefreshReport>> cancel_out;
+    auto cancel_op = cat.StartRefreshProvider(
+        "gw_a", [&](auto r) { cancel_out = std::move(r); },
+        {.force_refresh = true, .total_timeout = std::chrono::seconds{5}});
+    REQUIRE(static_cast<bool>(cancel_op.cancel));
+    cancel_op.Cancel();
+    REQUIRE(cancel_out.has_value());
+    REQUIRE_FALSE(cancel_out->has_value());
+    CHECK(cancel_out->error().code == pike::ErrorCode::kCancelled);
+  }
 }
 
 TEST_CASE("ModelCatalog round-trips the snake_case cache contract") {

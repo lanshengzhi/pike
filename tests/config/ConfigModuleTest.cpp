@@ -1,4 +1,5 @@
 #include "JsonContractChecks.hpp"
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -12,9 +13,12 @@
 #include "pike/config/Skills.hpp"
 #include "pike/support/FileLock.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
@@ -25,6 +29,19 @@ using pike::test::ScopedEnv;
 using pike::test::TempDir;
 using pike::test::WriteFileWithParents;
 namespace fs = std::filesystem;
+
+void CreateDirectories(const fs::path& path) {
+  std::error_code ec;
+  fs::create_directories(path, ec);
+  REQUIRE_FALSE(ec);
+}
+
+std::string CanonicalPath(const fs::path& path) {
+  std::error_code ec;
+  auto resolved = fs::canonical(path, ec);
+  REQUIRE_FALSE(ec);
+  return resolved.string();
+}
 
 }  // namespace
 
@@ -76,14 +93,14 @@ TEST_CASE(
     const std::string home = tmp.Path() + "/home";
     const std::string ws = tmp.Path() + "/ws";
     const std::string out = tmp.Path() + "/out";
-    fs::create_directories(home + "/.ssh");
-    fs::create_directories(ws + "/.git/hooks");
-    fs::create_directories(ws + "/spaced dir");
-    fs::create_directories(out);
+    CreateDirectories(home + "/.ssh");
+    CreateDirectories(ws + "/.git/hooks");
+    CreateDirectories(ws + "/spaced dir");
+    CreateDirectories(out);
     ScopedEnv home_e{"HOME", home};
-    const std::string ch = pike::config::CanonicalizePath(home);
-    const std::string cw = pike::config::CanonicalizePath(ws);
-    const std::string co = pike::config::CanonicalizePath(out);
+    const std::string ch = CanonicalPath(home);
+    const std::string cw = CanonicalPath(ws);
+    const std::string co = CanonicalPath(out);
 
     CHECK(pike::config::ResolveWorkspaceCandidatePath(
               "\xC2\xA0@~/.ssh/id_rsa\xE3\x80\x80", ws) == ch + "/.ssh/id_rsa");
@@ -170,12 +187,28 @@ TEST_CASE(
     })");
     const auto w = pike::config::LoadSettings(pdir, cdir, false);
     CHECK(w.merged.default_model == std::optional<std::string>{"gpt-5"});
-    CHECK(w.diagnostics.size() == 5);
+    REQUIRE(w.diagnostics.size() == 5);
+    for (const auto& diagnostic : w.diagnostics) {
+      CHECK(diagnostic.severity == pike::config::DiagnosticSeverity::kWarning);
+      CHECK(diagnostic.scope == "config");
+      CHECK(diagnostic.path == cdir + "/config.json");
+    }
+    for (const std::string_view field :
+         {"defaultModle", "compaction.reserve_toknes", "tui.editor_padding_x",
+          "providers.g.models[0].contextWindow",
+          "providers.g.models[0].pricing.inputPerMillion"}) {
+      CAPTURE(field);
+      CHECK(std::ranges::any_of(w.diagnostics, [field](const auto& diagnostic) {
+        return diagnostic.message.find(field) != std::string::npos;
+      }));
+    }
     WriteFileWithParents(cdir + "/config.json", "{ broken");
     const auto bad = pike::config::LoadSettings(pdir, cdir, false);
     REQUIRE(bad.diagnostics.size() == 1);
     CHECK(bad.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kError);
+    CHECK(bad.diagnostics[0].scope == "config");
+    CHECK(bad.diagnostics[0].path == cdir + "/config.json");
   }
 
   SUBCASE(
@@ -223,9 +256,12 @@ TEST_CASE(
     CHECK(loaded.merged.providers.at("local_gw")
               .models[2]
               .reasoning_levels->empty());
-    const std::string raw = ReadFileOrEmpty(cdir + "/config.json");
-    CHECK(raw.find("\"custom_note\"") != std::string::npos);
-    CHECK(raw.find("\"api_key\"") == std::string::npos);
+    const auto document =
+        pike::test::ParseJson(pike::test::ReadFile(cdir + "/config.json"));
+    CHECK(document["custom_note"].get_string() == "keep");
+    CHECK(document["providers"].get_object().contains("keep"));
+    CHECK_FALSE(
+        document["providers"]["local_gw"].get_object().contains("api_key"));
 
     pike::config::UserSettingsPatch rm;
     rm.providers["local_gw"] = std::nullopt;
@@ -239,177 +275,199 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Config ProjectTrust, ContextFiles, Skills, PromptTemplates, and "
-    "ResourceLoader") {
-  SUBCASE("ProjectTrust precedence, ancestor lookup, and lock contention") {
-    TempDir tmp;
-    ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-    const std::string cdir = tmp.Path() + "/cfg";
-    const std::string parent = tmp.Path() + "/repos";
-    const std::string proj = parent + "/app";
-    fs::create_directories(proj);
+    "ProjectTrust resolves ancestor decisions and detects lock contention") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string parent = tmp.Path() + "/repos";
+  const std::string proj = parent + "/app";
+  CreateDirectories(proj);
 
-    CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(proj));
-    WriteFileWithParents(tmp.Path() + "/home/.agents/skills/u/SKILL.md",
-                         "---\ndescription: u\n---\nb");
-    CHECK_FALSE(
-        pike::config::HasTrustRequiringProjectResources(tmp.Path() + "/home"));
+  CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(proj));
+  WriteFileWithParents(tmp.Path() + "/home/.agents/skills/u/SKILL.md",
+                       "---\ndescription: u\n---\nb");
+  CHECK_FALSE(
+      pike::config::HasTrustRequiringProjectResources(tmp.Path() + "/home"));
 
-    WriteFileWithParents(proj + "/.pike/config.json",
-                         R"({"default_model":"gpt-5"})");
-    CHECK(pike::config::HasTrustRequiringProjectResources(proj));
-    CHECK_FALSE(pike::config::ResolveProjectTrust(
-                    {.cwd = proj, .config_dir = cdir, .has_ui = false})
-                    .trusted);
-    CHECK(pike::config::ResolveProjectTrust(
-              {.cwd = proj,
-               .config_dir = cdir,
-               .default_project_trust =
-                   pike::config::DefaultProjectTrust::kAlways})
-              .trusted);
-    CHECK(pike::config::ResolveProjectTrust(
-              {.cwd = proj,
-               .config_dir = cdir,
-               .trust_override = true,
-               .default_project_trust =
-                   pike::config::DefaultProjectTrust::kNever})
-              .trusted);
-    CHECK_FALSE(pike::config::ResolveProjectTrust(
-                    {.cwd = proj,
-                     .config_dir = cdir,
-                     .trust_override = false,
-                     .default_project_trust =
-                         pike::config::DefaultProjectTrust::kAlways})
-                    .trusted);
+  WriteFileWithParents(proj + "/.pike/config.json",
+                       R"({"default_model":"gpt-5"})");
+  CHECK(pike::config::HasTrustRequiringProjectResources(proj));
+  CHECK_FALSE(pike::config::ResolveProjectTrust(
+                  {.cwd = proj, .config_dir = cdir, .has_ui = false})
+                  .trusted);
+  CHECK(
+      pike::config::ResolveProjectTrust(
+          {.cwd = proj,
+           .config_dir = cdir,
+           .default_project_trust = pike::config::DefaultProjectTrust::kAlways})
+          .trusted);
+  CHECK(
+      pike::config::ResolveProjectTrust(
+          {.cwd = proj,
+           .config_dir = cdir,
+           .trust_override = true,
+           .default_project_trust = pike::config::DefaultProjectTrust::kNever})
+          .trusted);
+  CHECK_FALSE(
+      pike::config::ResolveProjectTrust(
+          {.cwd = proj,
+           .config_dir = cdir,
+           .trust_override = false,
+           .default_project_trust = pike::config::DefaultProjectTrust::kAlways})
+          .trusted);
 
-    pike::config::ProjectTrustStore store{cdir};
-    REQUIRE(
-        store.Set(parent, pike::config::TrustDecision::kTrusted).has_value());
-    CHECK(pike::config::ResolveProjectTrust(
-              {.cwd = proj,
-               .config_dir = cdir,
-               .default_project_trust =
-                   pike::config::DefaultProjectTrust::kNever})
-              .trusted);
-    REQUIRE(
-        store.Set(proj, pike::config::TrustDecision::kUntrusted).has_value());
-    CHECK_FALSE(pike::config::ResolveProjectTrust(
-                    {.cwd = proj,
-                     .config_dir = cdir,
-                     .default_project_trust =
-                         pike::config::DefaultProjectTrust::kAlways})
-                    .trusted);
-    REQUIRE(
-        store.Set(proj, pike::config::TrustDecision::kUndecided).has_value());
-    CHECK(pike::config::ResolveProjectTrust({.cwd = proj, .config_dir = cdir})
-              .trusted);
+  pike::config::ProjectTrustStore store{cdir};
+  REQUIRE(store.Set(parent, pike::config::TrustDecision::kTrusted).has_value());
+  CHECK(
+      pike::config::ResolveProjectTrust(
+          {.cwd = proj,
+           .config_dir = cdir,
+           .default_project_trust = pike::config::DefaultProjectTrust::kNever})
+          .trusted);
+  REQUIRE(store.Set(proj, pike::config::TrustDecision::kUntrusted).has_value());
+  CHECK_FALSE(
+      pike::config::ResolveProjectTrust(
+          {.cwd = proj,
+           .config_dir = cdir,
+           .default_project_trust = pike::config::DefaultProjectTrust::kAlways})
+          .trusted);
+  REQUIRE(store.Set(proj, pike::config::TrustDecision::kUndecided).has_value());
+  CHECK(pike::config::ResolveProjectTrust({.cwd = proj, .config_dir = cdir})
+            .trusted);
 
-    auto held = pike::AdvisoryFileLock::Acquire(cdir + "/trust.json.lock",
-                                                {.exclusive = true});
-    REQUIRE(held.has_value());
-    CHECK(store.Set(proj, pike::config::TrustDecision::kTrusted).error().code ==
-          pike::ErrorCode::kIoError);
+  auto held = pike::AdvisoryFileLock::Acquire(cdir + "/trust.json.lock",
+                                              {.exclusive = true});
+  REQUIRE(held.has_value());
+  CHECK(store.Set(proj, pike::config::TrustDecision::kTrusted).error().code ==
+        pike::ErrorCode::kIoError);
+}
+
+TEST_CASE(
+    "ContextFiles chooses the nearest override and tracks system prompt "
+    "changes") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string repo = tmp.Path() + "/repo";
+  const std::string sub = repo + "/pkg";
+  CreateDirectories(repo + "/.git");
+
+  WriteFileWithParents(cdir + "/AGENTS.md", "global");
+  WriteFileWithParents(repo + "/CLAUDE.md", "claude");
+  WriteFileWithParents(repo + "/AGENTS.md", "root");
+  WriteFileWithParents(sub + "/AGENTS.md", "sub");
+  WriteFileWithParents(sub + "/AGENTS.override.md", "sub-override");
+  const auto files = pike::config::DiscoverContextFiles(sub, cdir);
+  REQUIRE(files.size() == 3);
+  CHECK(files[0].content == "global");
+  CHECK(files[1].content == "root");
+  CHECK(files[2].content == "sub-override");
+
+  const auto d = pike::config::DiffSystemPromptSections(
+      pike::config::BuildSystemPromptSections(
+          {.append_system_prompt = "v1", .cwd = sub, .context_files = files}),
+      pike::config::BuildSystemPromptSections(
+          {.append_system_prompt = "v2", .cwd = sub, .context_files = files}));
+  REQUIRE(d.size() == 1);
+  CHECK(d[0].name == "addendum");
+}
+
+TEST_CASE("Skills obey project trust and expand commands") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string repo = tmp.Path() + "/repo";
+  const std::string sub = repo + "/pkg";
+  CreateDirectories(repo + "/.git");
+
+  WriteFileWithParents(cdir + "/skills/u/SKILL.md",
+                       "---\nname: u\ndescription: U\n---\nUB");
+  WriteFileWithParents(cdir + "/skills/hidden-skill/SKILL.md",
+                       "---\nname: hidden-skill\ndescription: "
+                       "H\ndisable-model-invocation: true\n---\nHB");
+  WriteFileWithParents(sub + "/.pike/skills/p/SKILL.md",
+                       "---\nname: p\ndescription: P\n---\nPB");
+  WriteFileWithParents(repo + "/.agents/skills/a/SKILL.md",
+                       "---\nname: a\ndescription: A\n---\nAB");
+  const auto u_skills = pike::config::LoadSkills({.cwd = sub,
+                                                  .config_dir = cdir,
+                                                  .project_trusted = false,
+                                                  .include_defaults = true});
+  CHECK(u_skills.skills.size() == 2);
+  CHECK(pike::config::FormatSkillsForPrompt(u_skills.skills)
+            .find("hidden-skill") == std::string::npos);
+
+  const auto t_skills = pike::config::LoadSkills({.cwd = sub,
+                                                  .config_dir = cdir,
+                                                  .project_trusted = true,
+                                                  .include_defaults = true});
+  CHECK(t_skills.skills.size() == 4);
+  CHECK(pike::config::ExpandSkillCommand("/skill:p run", t_skills.skills)
+            .find("PB") != std::string::npos);
+}
+
+TEST_CASE(
+    "PromptTemplates discover trusted project templates and expand arguments") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string repo = tmp.Path() + "/repo";
+  const std::string sub = repo + "/pkg";
+
+  WriteFileWithParents(
+      cdir + "/prompts/rev.md",
+      "---\ndescription: R\n---\nReview $1 ${2:-ok} $ARGUMENTS ${@:2}");
+  WriteFileWithParents(sub + "/.pike/prompts/dep.md", "Deploy $1");
+  const auto tmpls =
+      pike::config::LoadPromptTemplates({.cwd = sub,
+                                         .config_dir = cdir,
+                                         .project_trusted = true,
+                                         .include_defaults = true});
+  REQUIRE(tmpls.templates.size() == 2);
+  CHECK(pike::config::ExpandPromptTemplate(
+            R"(/rev "$2" sec)", tmpls.templates) == "Review $2 sec $2 sec sec");
+}
+
+TEST_CASE(
+    "ResourceLoader reloads project settings and configured skill directories "
+    "after trust changes") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string repo = tmp.Path() + "/repo";
+  const std::string sub = repo + "/pkg";
+
+  WriteFileWithParents(cdir + "/extra-skills/ue/SKILL.md",
+                       "---\ndescription: UE\n---\nb");
+  WriteFileWithParents(sub + "/.pike/extra-skills/pe/SKILL.md",
+                       "---\ndescription: PE\n---\nb");
+  WriteFileWithParents(cdir + "/config.json",
+                       R"({"skill_dirs":["extra-skills"]})");
+  WriteFileWithParents(
+      sub + "/.pike/config.json",
+      R"({"default_model":"proj-m","skill_dirs":["extra-skills"]})");
+
+  pike::config::ResourceLoader loader({.cwd = sub, .config_dir = cdir});
+  auto s1 = loader.Reload();
+  REQUIRE(s1.has_value());
+  CHECK_FALSE(s1->trust.trusted);
+  CHECK_FALSE(s1->settings.merged.default_model.has_value());
+
+  REQUIRE(pike::config::ProjectTrustStore{cdir}
+              .Set(sub, pike::config::TrustDecision::kTrusted)
+              .has_value());
+  auto s2 = loader.Reload();
+  REQUIRE(s2.has_value());
+  CHECK(s2->trust.trusted);
+  CHECK(s2->settings.merged.default_model ==
+        std::optional<std::string>{"proj-m"});
+  bool saw_ue = false, saw_pe = false;
+  for (const auto& sk : s2->skills) {
+    saw_ue = saw_ue || sk.name == "ue";
+    saw_pe = saw_pe || sk.name == "pe";
   }
-
-  SUBCASE(
-      "ContextFiles, SystemPrompt deltas, Skills, PromptTemplates, and "
-      "ResourceLoader reload") {
-    TempDir tmp;
-    ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-    const std::string cdir = tmp.Path() + "/cfg";
-    const std::string repo = tmp.Path() + "/repo";
-    const std::string sub = repo + "/pkg";
-    fs::create_directories(repo + "/.git");
-
-    WriteFileWithParents(cdir + "/AGENTS.md", "global");
-    WriteFileWithParents(repo + "/CLAUDE.md", "claude");
-    WriteFileWithParents(repo + "/AGENTS.md", "root");
-    WriteFileWithParents(sub + "/AGENTS.md", "sub");
-    WriteFileWithParents(sub + "/AGENTS.override.md", "sub-override");
-    const auto files = pike::config::DiscoverContextFiles(sub, cdir);
-    REQUIRE(files.size() == 3);
-    CHECK(files[2].content == "sub-override");
-
-    const auto d = pike::config::DiffSystemPromptSections(
-        pike::config::BuildSystemPromptSections(
-            {.append_system_prompt = "v1", .cwd = sub, .context_files = files}),
-        pike::config::BuildSystemPromptSections({.append_system_prompt = "v2",
-                                                 .cwd = sub,
-                                                 .context_files = files}));
-    REQUIRE(d.size() == 1);
-    CHECK(d[0].name == "addendum");
-
-    WriteFileWithParents(cdir + "/skills/u/SKILL.md",
-                         "---\nname: u\ndescription: U\n---\nUB");
-    WriteFileWithParents(cdir + "/skills/hidden-skill/SKILL.md",
-                         "---\nname: hidden-skill\ndescription: "
-                         "H\ndisable-model-invocation: true\n---\nHB");
-    WriteFileWithParents(sub + "/.pike/skills/p/SKILL.md",
-                         "---\nname: p\ndescription: P\n---\nPB");
-    WriteFileWithParents(repo + "/.agents/skills/a/SKILL.md",
-                         "---\nname: a\ndescription: A\n---\nAB");
-    WriteFileWithParents(
-        cdir + "/prompts/rev.md",
-        "---\ndescription: R\n---\nReview $1 ${2:-ok} $ARGUMENTS ${@:2}");
-    WriteFileWithParents(sub + "/.pike/prompts/dep.md", "Deploy $1");
-    WriteFileWithParents(cdir + "/extra-skills/ue/SKILL.md",
-                         "---\ndescription: UE\n---\nb");
-    WriteFileWithParents(sub + "/.pike/extra-skills/pe/SKILL.md",
-                         "---\ndescription: PE\n---\nb");
-    WriteFileWithParents(cdir + "/config.json",
-                         R"({"skill_dirs":["extra-skills"]})");
-    WriteFileWithParents(
-        sub + "/.pike/config.json",
-        R"({"default_model":"proj-m","skill_dirs":["extra-skills"]})");
-
-    const auto u_skills = pike::config::LoadSkills({.cwd = sub,
-                                                    .config_dir = cdir,
-                                                    .project_trusted = false,
-                                                    .include_defaults = true});
-    CHECK(u_skills.skills.size() == 2);
-    CHECK(pike::config::FormatSkillsForPrompt(u_skills.skills)
-              .find("hidden-skill") == std::string::npos);
-
-    const auto t_skills = pike::config::LoadSkills({.cwd = sub,
-                                                    .config_dir = cdir,
-                                                    .project_trusted = true,
-                                                    .include_defaults = true});
-    CHECK(t_skills.skills.size() == 4);
-    CHECK(pike::config::ExpandSkillCommand("/skill:p run", t_skills.skills)
-              .find("PB") != std::string::npos);
-
-    const auto tmpls =
-        pike::config::LoadPromptTemplates({.cwd = sub,
-                                           .config_dir = cdir,
-                                           .project_trusted = true,
-                                           .include_defaults = true});
-    REQUIRE(tmpls.templates.size() == 2);
-    CHECK(pike::config::ExpandPromptTemplate(R"(/rev "$2" sec)",
-                                             tmpls.templates) ==
-          "Review $2 sec $2 sec sec");
-
-    pike::config::ResourceLoader loader({.cwd = sub, .config_dir = cdir});
-    auto s1 = loader.Reload();
-    REQUIRE(s1.has_value());
-    CHECK_FALSE(s1->trust.trusted);
-    CHECK_FALSE(s1->settings.merged.default_model.has_value());
-
-    REQUIRE(pike::config::ProjectTrustStore{cdir}
-                .Set(sub, pike::config::TrustDecision::kTrusted)
-                .has_value());
-    auto s2 = loader.Reload();
-    REQUIRE(s2.has_value());
-    CHECK(s2->trust.trusted);
-    CHECK(s2->settings.merged.default_model ==
-          std::optional<std::string>{"proj-m"});
-    bool saw_ue = false, saw_pe = false;
-    for (const auto& sk : s2->skills) {
-      saw_ue = saw_ue || sk.name == "ue";
-      saw_pe = saw_pe || sk.name == "pe";
-    }
-    CHECK(saw_ue);
-    CHECK(saw_pe);
-  }
+  CHECK(saw_ue);
+  CHECK(saw_pe);
 }
 
 TEST_CASE("Settings persist the snake_case configuration contract") {

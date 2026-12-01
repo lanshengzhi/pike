@@ -119,6 +119,11 @@ inline std::string ReadFileOrEmpty(const std::string& path) {
   return pike::ReadFileToString(path).value_or(std::string{});
 }
 
+inline bool IsEventLoopIdle(const EventLoop& loop) {
+  const EventLoop idle;
+  return loop.DescribePending() == idle.DescribePending();
+}
+
 inline Status PumpTick(EventLoop& loop, EventLoop::Deadline deadline,
                        std::chrono::milliseconds tick_interval) {
   const OpId tick = loop.CreateOp();

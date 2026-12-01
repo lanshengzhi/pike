@@ -7,6 +7,7 @@
 #include "pike/support/UniqueFd.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
@@ -46,25 +47,33 @@ TEST_CASE("UniqueFd manages descriptor ownership and move semantics") {
   const int released = write_fd.Release();
   CHECK(!write_fd.Valid());
   CHECK(released >= 0);
-  pike::UniqueFd reowned{released};
-  CHECK(reowned.Close() == 0);
+  {
+    pike::UniqueFd reowned{released};
+    REQUIRE(::fcntl(released, F_GETFD) != -1);
+  }
+  CHECK(::fcntl(released, F_GETFD) == -1);
+  CHECK(errno == EBADF);
 }
 
-TEST_CASE("UniqueFile opens, writes, closes, and guards early exit") {
+TEST_CASE("UniqueFile flushes and closes on scope exit") {
   TempDir tmp;
   REQUIRE(!tmp.Path().empty());
   const std::string file_path =
       (std::filesystem::path{tmp.Path()} / "sample.txt").string();
 
+  int descriptor = -1;
   {
     pike::UniqueFile out = pike::OpenFile(file_path.c_str(), "wb");
     REQUIRE(out != nullptr);
+    descriptor = ::fileno(out.get());
+    REQUIRE(descriptor >= 0);
     constexpr std::string_view kPayload = "pike-raii";
     CHECK(std::fwrite(kPayload.data(), 1, kPayload.size(), out.get()) ==
           kPayload.size());
-    CHECK(pike::CloseFile(out) == 0);
-    CHECK(out == nullptr);
   }
+
+  CHECK(::fcntl(descriptor, F_GETFD) == -1);
+  CHECK(errno == EBADF);
 
   {
     const auto read_back = pike::ReadFileToString(file_path);
