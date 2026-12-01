@@ -755,8 +755,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
         } else if constexpr (std::is_same_v<
                                  T, pike::session::BackgroundJobFinished>) {
           status_message_ =
-              "background job " + payload.job_id +
-              (payload.stopped_by_request ? " stopped" : " finished");
+              "background job " + payload.job.job_id +
+              (payload.job.stopped_by_request ? " stopped" : " finished");
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||

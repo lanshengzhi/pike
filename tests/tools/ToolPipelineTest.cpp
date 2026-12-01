@@ -662,12 +662,12 @@ TEST_CASE(
       "compaction, mega-line, and spill_error") {
     // Artifacts-dir spillover.
     TempDir artifacts;
-    ToolPipeline art_pipe{loop,
-                          {.workspace_root = workspace.Path(),
-                           .bash_max_output_lines = 40U,
-                           .bash_max_output_chars = 2048U,
-                           .artifacts_dir = artifacts.Path(),
-                           .bash_session_env = {.session_id = "sess-spill"}}};
+    ToolPipeline art_pipe{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash = {.max_output_lines = 40U, .max_output_chars = 2048U},
+         .artifacts_dir = artifacts.Path(),
+         .bash_session_env = {.session_id = "sess-spill"}}};
     const ToolOutcome art_out = RunOne(
         loop, art_pipe, "big", "bash",
         R"({"command":"python3 -c 'for i in range(600): print(f\"LINE_{i:04d}_\" + \"x\" * 40)'"})");
@@ -679,10 +679,10 @@ TEST_CASE(
     CHECK(disk_log->size() == art_out.raw_byte_size);
 
     // Byte & line spillover readable by `read`.
-    ToolPipeline capped{loop,
-                        {.workspace_root = workspace.Path(),
-                         .bash_max_output_chars = 512U,
-                         .bash_max_output_est_tokens = 128U}};
+    ToolPipeline capped{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .bash = {.max_output_chars = 512U, .max_output_est_tokens = 128U}}};
     const ToolOutcome big_bytes = RunOne(
         loop, capped, "bb", "bash",
         R"({"command":"i=1; while [ $i -le 120 ]; do echo \"item-$i-abcdef\"; i=$((i+1)); done"})");
@@ -756,12 +756,15 @@ TEST_CASE(
     ToolPipeline compact_pipe{
         loop,
         {.workspace_root = workspace.Path(),
-         .bash_max_output_lines = 10U,
-         .bash_max_output_chars = 512U,
-         .bash_max_output_est_tokens = 128U,
-         .bash_spill_compact_watermark_bytes = 8192U,
-         .bash_spill_head_bytes = 1024U,
-         .bash_spill_tail_bytes = 2048U,
+         .bash =
+             {
+                 .max_output_lines = 10U,
+                 .max_output_chars = 512U,
+                 .max_output_est_tokens = 128U,
+                 .spill_compact_watermark_bytes = 8192U,
+                 .spill_head_bytes = 1024U,
+                 .spill_tail_bytes = 2048U,
+             },
          .artifacts_dir = compact_art.Path(),
          .bash_session_env = {.session_id = "sess-compact"}}};
     const ToolOutcome compact_out = RunOne(
@@ -784,7 +787,7 @@ TEST_CASE(
     WriteFile(blocker, "blocker");
     ToolPipeline err_pipe{loop,
                           {.workspace_root = workspace.Path(),
-                           .bash_max_output_lines = 8U,
+                           .bash = {.max_output_lines = 8U},
                            .artifacts_dir = blocker,
                            .bash_session_env = {.session_id = "sess-err"}}};
     const ToolOutcome err_out = RunOne(
@@ -1476,10 +1479,7 @@ TEST_CASE(
   TempDir workspace;
 
   SUBCASE("timeout sends SIGTERM first and lets cooperative child flush") {
-    ToolPipeline pipeline{
-        loop,
-        {.workspace_root = workspace.Path(),
-         .bash_termination_grace = std::chrono::milliseconds{2000}}};
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
     const auto started = pike::EventLoop::Now();
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "t_coop", "bash",
@@ -1496,10 +1496,7 @@ TEST_CASE(
 
   SUBCASE(
       "echo fail; sleep 60 &; exit 1 resolves in ~200ms as OrphanedPipe{1}") {
-    ToolPipeline pipeline{
-        loop,
-        {.workspace_root = workspace.Path(),
-         .bash_orphan_pipe_drain = std::chrono::milliseconds{200}}};
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
     const auto started = pike::EventLoop::Now();
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "orphan_fail", "bash",
@@ -1531,10 +1528,10 @@ TEST_CASE(
   ToolPipeline pipeline{
       loop,
       {.workspace_root = workspace.Path(),
-       .bash_termination_grace = std::chrono::milliseconds{600},
-       .bash_interrupt_settle_wait = std::chrono::milliseconds{150},
-       .bash_max_output_chars = 256U,
-       .bash_max_output_est_tokens = 64U}};
+       .bash = {.termination_grace = std::chrono::milliseconds{600},
+                .interrupt_settle_wait = std::chrono::milliseconds{150},
+                .max_output_chars = 256U,
+                .max_output_est_tokens = 64U}}};
   pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
     observed += chunk.text;
     if (!cancel_triggered &&

@@ -6,6 +6,7 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -134,9 +135,9 @@ TEST_CASE("BashBackground: bash_stop tool exposure and schema gating") {
   }
 
   SUBCASE("background_tasks_enabled=true exposes bash_stop with valid schema") {
-    ToolPipeline pipeline{
-        loop,
-        {.workspace_root = workspace.Path(), .background_tasks_enabled = true}};
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash = {.background_tasks_enabled = true}}};
     CHECK(pipeline.HasTool("bash_stop"));
     CHECK(ContainsName(pipeline.AllToolNames(), "bash_stop"));
     CHECK(ContainsName(pipeline.ActiveToolNames(), "bash_stop"));
@@ -184,8 +185,11 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{120},
-            .background_tasks_enabled = true,
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .default_timeout = std::chrono::milliseconds{120},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_started_observer =
                 [&started](const BackgroundJobSnapshot& snap) {
@@ -234,24 +238,24 @@ TEST_CASE(
     CHECK(pipeline.ActiveBackgroundJobs().empty());
 
     REQUIRE(completed.size() == 1U);
-    CHECK(completed[0].job_id == "bg_1");
-    CHECK(completed[0].tool_call_id == "call_auto_1");
-    CHECK(completed[0].execution_stop == "exited");
-    REQUIRE(completed[0].exit_code.has_value());
-    CHECK(*completed[0].exit_code == 0);
-    CHECK(completed[0].success == true);
-    CHECK(completed[0].stopped_by_request == false);
+    CHECK(completed[0].summary.job_id == "bg_1");
+    CHECK(completed[0].summary.tool_call_id == "call_auto_1");
+    CHECK(completed[0].summary.execution_stop == "exited");
+    REQUIRE(completed[0].summary.exit_code.has_value());
+    CHECK(*completed[0].summary.exit_code == 0);
+    CHECK(completed[0].summary.success == true);
+    CHECK(completed[0].summary.stopped_by_request == false);
     CHECK(completed[0].rendered_output.find("before-detach") !=
           std::string::npos);
     CHECK(completed[0].rendered_output.find("after-detach") !=
           std::string::npos);
-    REQUIRE(completed[0].spill_path.has_value());
-    const std::string spill_text = ReadFile(*completed[0].spill_path);
+    REQUIRE(completed[0].summary.spill_path.has_value());
+    const std::string spill_text = ReadFile(*completed[0].summary.spill_path);
     CHECK(spill_text.find("before-detach\n") != std::string::npos);
     CHECK(spill_text.find("after-detach\n") != std::string::npos);
 
-    REQUIRE(completed[0].details_json.has_value());
-    const auto done_det = ParseJson(*completed[0].details_json);
+    REQUIRE(!completed[0].summary.details_json.empty());
+    const auto done_det = ParseJson(completed[0].summary.details_json);
     CHECK_FALSE(done_det.contains("output"));
     CHECK(done_det["execution_stop"].get_string() == "exited");
     CHECK(done_det["job_id"].get_string() == "bg_1");
@@ -266,10 +270,13 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{100},
-            .bash_termination_grace = std::chrono::milliseconds{150},
-            .bash_interrupt_settle_wait = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .default_timeout = std::chrono::milliseconds{100},
+                    .termination_grace = std::chrono::milliseconds{150},
+                    .interrupt_settle_wait = std::chrono::milliseconds{100},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& done) {
@@ -312,10 +319,10 @@ TEST_CASE(
     // bg_1 MUST STILL be running and finish naturally with exit_code 0!
     REQUIRE(PumpUntil(loop, [&] { return !completed.empty(); }));
     REQUIRE(completed.size() == 1U);
-    CHECK(completed[0].job_id == "bg_1");
-    CHECK(completed[0].execution_stop == "exited");
-    REQUIRE(completed[0].exit_code.has_value());
-    CHECK(*completed[0].exit_code == 0);
+    CHECK(completed[0].summary.job_id == "bg_1");
+    CHECK(completed[0].summary.execution_stop == "exited");
+    REQUIRE(completed[0].summary.exit_code.has_value());
+    CHECK(*completed[0].summary.exit_code == 0);
     CHECK(completed[0].rendered_output.find("bg1-done") != std::string::npos);
   }
 }
@@ -336,8 +343,11 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{300},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .background_launch_window = std::chrono::milliseconds{300},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_started_observer =
                 [&started](const BackgroundJobSnapshot& s) {
@@ -390,8 +400,11 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{120},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .background_launch_window = std::chrono::milliseconds{120},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -434,25 +447,25 @@ TEST_CASE(
     REQUIRE(PumpUntil(loop, [&] { return completed.size() == 2U; }));
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
     for (const auto& c : completed) {
-      CHECK(c.execution_stop == "exited");
-      REQUIRE(c.exit_code.has_value());
-      CHECK(*c.exit_code == 0);
-      CHECK(c.success == true);
+      CHECK(c.summary.execution_stop == "exited");
+      REQUIRE(c.summary.exit_code.has_value());
+      CHECK(*c.summary.exit_code == 0);
+      CHECK(c.summary.success == true);
     }
   }
 
-  SUBCASE(
-      "explicit timeout with background=true enforces hard deadline and "
-      "clamps to bash_background_max_timeout") {
+  SUBCASE("explicit timeout with background=true enforces hard deadline") {
     std::vector<BackgroundJobCompleted> completed;
     ToolPipeline pipeline{
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{80},
-            .bash_background_max_timeout = std::chrono::milliseconds{250},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .termination_grace = std::chrono::milliseconds{100},
+                    .background_launch_window = std::chrono::milliseconds{80},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -461,58 +474,37 @@ TEST_CASE(
         }};
 
     const ToolOutcome detached = RunTool(
-        loop, pipeline, "bg_clamped_to", "bash",
-        R"({"command":"echo running; sleep 30","background":true,"timeout":5})");
+        loop, pipeline, "bg_hard_to", "bash",
+        R"({"command":"echo running; sleep 30","background":true,"timeout":0.25})");
     REQUIRE(detached.success == true);
-    CHECK(detached.content.find("[timeout clamped: 5s \xE2\x86\x92 0.25s]") !=
-          std::string::npos);
     CHECK(detached.content.find("[Detached as background job bg_1;") !=
           std::string::npos);
 
     REQUIRE(PumpUntil(loop, [&] { return !completed.empty(); }));
     REQUIRE(completed.size() == 1U);
-    CHECK(completed[0].job_id == "bg_1");
-    CHECK(completed[0].execution_stop == "timed_out");
-    CHECK(completed[0].success == false);
-    CHECK(completed[0].stopped_by_request == false);
+    CHECK(completed[0].summary.job_id == "bg_1");
+    CHECK(completed[0].summary.execution_stop == "timed_out");
+    CHECK(completed[0].summary.success == false);
+    CHECK(completed[0].summary.stopped_by_request == false);
     CHECK(completed[0].rendered_output.find("Command timed out after 0.25s") !=
           std::string::npos);
-    REQUIRE(completed[0].details_json.has_value());
-    const auto det = ParseJson(*completed[0].details_json);
+    REQUIRE(!completed[0].summary.details_json.empty());
+    const auto det = ParseJson(completed[0].summary.details_json);
     CHECK_FALSE(det.contains("output"));
     CHECK(det["execution_stop"].get_string() == "timed_out");
     CHECK(det["job_id"].get_string() == "bg_1");
-  }
 
-  SUBCASE("bash_background_max_timeout bounds auto-detached jobs when set") {
-    std::vector<BackgroundJobCompleted> completed;
-    ToolPipeline pipeline{
-        loop,
-        {
-            .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{80},
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
-            .bash_background_max_timeout = std::chrono::milliseconds{180},
-            .artifacts_dir = artifacts.Path(),
-            .background_job_completed_observer =
-                [&completed](const BackgroundJobCompleted& c) {
-                  completed.push_back(c);
-                },
-        }};
-
-    const ToolOutcome detached =
-        RunTool(loop, pipeline, "auto_bg_max_to", "bash",
-                R"({"command":"echo auto-bound; sleep 30"})");
-    REQUIRE(detached.success == true);
-    CHECK(detached.content.find("[Detached as background job bg_1 after ") !=
+    // Explicit timeout shorter than launch window times out synchronously
+    // without creating a detached background job.
+    const ToolOutcome fast_to =
+        RunTool(loop, pipeline, "bg_fast_to", "bash",
+                R"({"command":"sleep 30","background":true,"timeout":0.03})");
+    CHECK_FALSE(fast_to.success);
+    CHECK(fast_to.error.code == pike::ErrorCode::kTimeout);
+    CHECK(fast_to.content.find("Command timed out after 0.03s") !=
           std::string::npos);
-
-    REQUIRE(PumpUntil(loop, [&] { return !completed.empty(); }));
-    REQUIRE(completed.size() == 1U);
-    CHECK(completed[0].execution_stop == "timed_out");
-    CHECK(completed[0].success == false);
-    CHECK(completed[0].stopped_by_request == false);
+    CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
+    CHECK(completed.size() == 1U);
   }
 }
 
@@ -531,9 +523,12 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_termination_grace = std::chrono::milliseconds{200},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{100},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .termination_grace = std::chrono::milliseconds{200},
+                    .background_launch_window = std::chrono::milliseconds{100},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -562,7 +557,7 @@ TEST_CASE(
     CHECK(det1["execution_stop"].get_string() == "aborted");
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
     REQUIRE(completed.size() == 1U);
-    CHECK(completed[0].stopped_by_request == true);
+    CHECK(completed[0].summary.stopped_by_request == true);
 
     // Job 2 ignores SIGTERM; must escalate to SIGKILL after grace window.
     const ToolOutcome bg2 = RunTool(
@@ -592,8 +587,11 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{80},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .background_launch_window = std::chrono::milliseconds{80},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -630,9 +628,12 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_orphan_pipe_drain = std::chrono::milliseconds{150},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{80},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .orphan_pipe_drain = std::chrono::milliseconds{150},
+                    .background_launch_window = std::chrono::milliseconds{80},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -650,16 +651,16 @@ TEST_CASE(
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         pike::EventLoop::Now() - start);
     CHECK(elapsed.count() < 2500);
-    CHECK(completed[0].job_id == "bg_1");
-    CHECK(completed[0].execution_stop == "orphaned_pipe");
-    REQUIRE(completed[0].exit_code.has_value());
-    CHECK(*completed[0].exit_code == 0);
-    CHECK(completed[0].orphaned_processes_killed == true);
-    CHECK(completed[0].success == true);
+    CHECK(completed[0].summary.job_id == "bg_1");
+    CHECK(completed[0].summary.execution_stop == "orphaned_pipe");
+    REQUIRE(completed[0].summary.exit_code.has_value());
+    CHECK(*completed[0].summary.exit_code == 0);
+    CHECK(completed[0].summary.orphaned_processes_killed == true);
+    CHECK(completed[0].summary.success == true);
     CHECK(completed[0].rendered_output.find("bg-orphan-ok") !=
           std::string::npos);
-    REQUIRE(completed[0].details_json.has_value());
-    const auto det1 = ParseJson(*completed[0].details_json);
+    REQUIRE(!completed[0].summary.details_json.empty());
+    const auto det1 = ParseJson(completed[0].summary.details_json);
     CHECK(det1["execution_stop"].get_string() == "orphaned_pipe");
     CHECK(det1["orphaned_processes_killed"].get_boolean() == true);
 
@@ -670,12 +671,12 @@ TEST_CASE(
     REQUIRE(bg2.success == true);
     REQUIRE(PumpUntil(
         loop, [&] { return completed.size() == 2U; }, std::chrono::seconds{3}));
-    CHECK(completed[1].job_id == "bg_2");
-    CHECK(completed[1].execution_stop == "orphaned_pipe");
-    REQUIRE(completed[1].exit_code.has_value());
-    CHECK(*completed[1].exit_code == 2);
-    CHECK(completed[1].orphaned_processes_killed == true);
-    CHECK(completed[1].success == false);
+    CHECK(completed[1].summary.job_id == "bg_2");
+    CHECK(completed[1].summary.execution_stop == "orphaned_pipe");
+    REQUIRE(completed[1].summary.exit_code.has_value());
+    CHECK(*completed[1].summary.exit_code == 2);
+    CHECK(completed[1].summary.orphaned_processes_killed == true);
+    CHECK(completed[1].summary.success == false);
   }
 
   SUBCASE(
@@ -686,9 +687,12 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{60},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .termination_grace = std::chrono::milliseconds{100},
+                    .background_launch_window = std::chrono::milliseconds{60},
+                },
             .artifacts_dir = artifacts.Path(),
             .background_job_completed_observer =
                 [&completed](const BackgroundJobCompleted& c) {
@@ -757,8 +761,8 @@ TEST_CASE(
     }
     REQUIRE(single_stop.has_value());
     REQUIRE(single_stop->has_value());
-    CHECK((*single_stop)->job_id == "bg_1");
-    CHECK((*single_stop)->stopped_by_request == true);
+    CHECK((*single_stop)->summary.job_id == "bg_1");
+    CHECK((*single_stop)->summary.stopped_by_request == true);
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
   }
 }
@@ -770,12 +774,6 @@ TEST_CASE(
   TempDir workspace;
   TempDir artifacts;
 
-  SUBCASE("default max_background_jobs is 32") {
-    const ToolPipeline::Config defaults{};
-    CHECK(defaults.max_background_jobs == 32U);
-    CHECK(defaults.background_tasks_enabled == false);
-  }
-
   SUBCASE(
       "enforces cap pre-spawn on background=true and falls back "
       "synchronously on auto-detach overflow") {
@@ -783,11 +781,14 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{100},
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{60},
-            .max_background_jobs = 2U,
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .default_timeout = std::chrono::milliseconds{100},
+                    .termination_grace = std::chrono::milliseconds{100},
+                    .background_launch_window = std::chrono::milliseconds{60},
+                    .max_background_jobs = 2U,
+                },
             .artifacts_dir = artifacts.Path(),
         }};
 
@@ -859,10 +860,13 @@ TEST_CASE(
         loop,
         {
             .workspace_root = workspace.Path(),
-            .bash_default_timeout = std::chrono::milliseconds{150},
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = false,
-            .bash_max_output_lines = 4U,
+            .bash =
+                {
+                    .background_tasks_enabled = false,
+                    .default_timeout = std::chrono::milliseconds{150},
+                    .termination_grace = std::chrono::milliseconds{100},
+                    .max_output_lines = 4U,
+                },
             .artifacts_dir = artifacts.Path(),
             .bash_session_env = {.session_id = "sess-sync-to"},
         }};
@@ -891,14 +895,17 @@ TEST_CASE(
       "jobs") {
     const std::string pid_file = workspace.Path() + "/bg.pid";
     {
-      ToolPipeline pipeline{
-          loop,
-          {
-              .workspace_root = workspace.Path(),
-              .background_tasks_enabled = true,
-              .bash_background_launch_window = std::chrono::milliseconds{100},
-              .artifacts_dir = artifacts.Path(),
-          }};
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .bash =
+                                    {
+                                        .background_tasks_enabled = true,
+                                        .background_launch_window =
+                                            std::chrono::milliseconds{100},
+                                    },
+                                .artifacts_dir = artifacts.Path(),
+                            }};
       const ToolOutcome bg = RunTool(loop, pipeline, "dtor_bg", "bash",
                                      "{\"command\":\"echo $$ > '" + pid_file +
                                          "'; sleep 30\",\"background\":true}");
@@ -922,22 +929,23 @@ TEST_CASE(
   SUBCASE(
       "Re-entrancy: destroying or cancelling ToolPipeline inside "
       "background_job_started_observer during detach is safe") {
-    // Case A: observer cancels active foreground ops synchronously during
-    // Adopt(); the newly detached background job must NOT be torn down by
-    // active_bash_teardowns.
+    // Case A: observer cancels active foreground ops synchronously when the
+    // job detaches; the newly detached background job must stay alive.
     {
       std::unique_ptr<ToolPipeline> pipeline;
-      std::size_t cancel_count = 0;
       pipeline = std::make_unique<ToolPipeline>(
           loop,
           ToolPipeline::Config{
               .workspace_root = workspace.Path(),
-              .background_tasks_enabled = true,
-              .bash_background_launch_window = std::chrono::milliseconds{60},
+              .bash =
+                  {
+                      .background_tasks_enabled = true,
+                      .background_launch_window = std::chrono::milliseconds{60},
+                  },
               .artifacts_dir = artifacts.Path(),
               .background_job_started_observer =
                   [&](const BackgroundJobSnapshot&) {
-                    cancel_count = pipeline->CancelActive();
+                    (void)pipeline->CancelActive();
                   },
           });
       const ToolOutcome bg =
@@ -947,43 +955,97 @@ TEST_CASE(
       CHECK(bg.content.find("Detached as background job bg_1") !=
             std::string::npos);
       CHECK(pipeline->HasActiveBackgroundJobs());
-      (void)cancel_count;
       (void)pipeline->TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
     }
 
-    // Case B: observer destroys ToolPipeline synchronously during Adopt();
-    // HandleDetachWindowExpired must not touch destroyed Impl afterwards.
+    // Case B: observer destroys ToolPipeline synchronously on detach (both
+    // `StartBatch` and `ExecuteBatch`, touching non-SBO captured state after
+    // `pipeline.reset()`).
     {
       std::unique_ptr<ToolPipeline> pipeline;
       bool started_seen = false;
-      bool batch_completed = false;
+      std::string post_reset_tag = "survives-reset-across-heap-capture";
       pipeline = std::make_unique<ToolPipeline>(
           loop,
           ToolPipeline::Config{
               .workspace_root = workspace.Path(),
-              .background_tasks_enabled = true,
-              .bash_background_launch_window = std::chrono::milliseconds{60},
+              .bash =
+                  {
+                      .background_tasks_enabled = true,
+                      .background_launch_window = std::chrono::milliseconds{60},
+                  },
               .artifacts_dir = artifacts.Path(),
               .background_job_started_observer =
-                  [&](const BackgroundJobSnapshot&) {
-                    started_seen = true;
+                  [&pipeline, &started_seen, tag = post_reset_tag,
+                   pad = std::array<std::uint64_t, 8>{}](
+                      const BackgroundJobSnapshot&) {
+                    (void)pad;
                     pipeline.reset();
+                    started_seen = !tag.empty();
                   },
           });
       const std::vector<ToolCallRequest> calls{
           ToolCallRequest{
-              .id = "reent_dtor",
+              .id = "reent_dtor_start",
               .name = "bash",
               .arguments = R"({"command":"sleep 30","background":true})",
           },
       };
-      (void)pipeline->StartBatch(
-          calls, [&](std::vector<ToolOutcome>) { batch_completed = true; });
+      (void)pipeline->StartBatch(calls, [](std::vector<ToolOutcome>) {});
       REQUIRE(PumpUntil(
           loop, [&] { return started_seen && pipeline == nullptr; },
           std::chrono::seconds{3}));
       PumpFor(loop, pike::EventLoop::Milliseconds{50});
-      (void)batch_completed;
+    }
+
+    {
+      std::unique_ptr<ToolPipeline> pipeline;
+      bool started_seen = false;
+      std::optional<std::vector<ToolOutcome>> exec_outcomes;
+      pipeline = std::make_unique<ToolPipeline>(
+          loop,
+          ToolPipeline::Config{
+              .workspace_root = workspace.Path(),
+              .bash =
+                  {
+                      .background_tasks_enabled = true,
+                      .background_launch_window = std::chrono::milliseconds{60},
+                  },
+              .artifacts_dir = artifacts.Path(),
+              .background_job_started_observer =
+                  [&pipeline, &started_seen,
+                   tag = std::string{"survives-execute-batch-reset"},
+                   pad = std::array<std::uint64_t, 8>{}](
+                      const BackgroundJobSnapshot&) {
+                    (void)pad;
+                    pipeline.reset();
+                    started_seen = !tag.empty();
+                  },
+          });
+      const std::vector<ToolCallRequest> calls{
+          ToolCallRequest{
+              .id = "reent_dtor_exec",
+              .name = "bash",
+              .arguments = R"({"command":"sleep 30","background":true})",
+          },
+      };
+      const pike::AsyncOp op =
+          pike::StartTask(loop, pipeline->ExecuteBatch(calls),
+                          [&](std::vector<ToolOutcome> out) {
+                            exec_outcomes = std::move(out);
+                          });
+      (void)op;
+      REQUIRE(PumpUntil(
+          loop,
+          [&] {
+            return started_seen && pipeline == nullptr &&
+                   exec_outcomes.has_value();
+          },
+          std::chrono::seconds{3}));
+      REQUIRE(exec_outcomes->size() == 1U);
+      CHECK_FALSE((*exec_outcomes)[0].success);
+      CHECK((*exec_outcomes)[0].error.code == pike::ErrorCode::kCancelled);
+      PumpFor(loop, pike::EventLoop::Milliseconds{50});
     }
   }
 
@@ -994,9 +1056,12 @@ TEST_CASE(
         loop,
         ToolPipeline::Config{
             .workspace_root = workspace.Path(),
-            .bash_termination_grace = std::chrono::milliseconds{100},
-            .background_tasks_enabled = true,
-            .bash_background_launch_window = std::chrono::milliseconds{60},
+            .bash =
+                {
+                    .background_tasks_enabled = true,
+                    .termination_grace = std::chrono::milliseconds{100},
+                    .background_launch_window = std::chrono::milliseconds{60},
+                },
             .artifacts_dir = artifacts.Path(),
         });
     REQUIRE(RunTool(loop, *pipeline, "td_bg1", "bash",

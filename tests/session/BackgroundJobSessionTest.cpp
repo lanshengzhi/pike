@@ -90,11 +90,11 @@ pike::tools::ToolPipeline::Config MakeBgPipelineConfig(
   pike::tools::ToolPipeline::Config cfg{};
   cfg.workspace_root = workspace_root;
   cfg.artifacts_dir = artifacts_dir;
-  cfg.background_tasks_enabled = true;
-  cfg.bash_default_timeout = std::chrono::milliseconds{150};
-  cfg.bash_background_launch_window = std::chrono::milliseconds{60};
-  cfg.bash_termination_grace = std::chrono::milliseconds{150};
-  cfg.bash_interrupt_settle_wait = std::chrono::milliseconds{100};
+  cfg.bash.background_tasks_enabled = true;
+  cfg.bash.default_timeout = std::chrono::milliseconds{150};
+  cfg.bash.background_launch_window = std::chrono::milliseconds{60};
+  cfg.bash.termination_grace = std::chrono::milliseconds{150};
+  cfg.bash.interrupt_settle_wait = std::chrono::milliseconds{100};
   return cfg;
 }
 
@@ -323,11 +323,11 @@ TEST_CASE(
   CHECK_FALSE(coordinator.has_active_background_jobs());
   CHECK(coordinator.quiescent());
   REQUIRE(finished_patches.size() == 1U);
-  CHECK(finished_patches[0].job_id == "bg_1");
-  CHECK(finished_patches[0].execution_stop == "exited");
-  REQUIRE(finished_patches[0].exit_code.has_value());
-  CHECK(*finished_patches[0].exit_code == 0);
-  CHECK(finished_patches[0].success);
+  CHECK(finished_patches[0].job.job_id == "bg_1");
+  CHECK(finished_patches[0].job.execution_stop == "exited");
+  REQUIRE(finished_patches[0].job.exit_code.has_value());
+  CHECK(*finished_patches[0].job.exit_code == 0);
+  CHECK(finished_patches[0].job.success);
 
   // Verify the wakeup turn reached the model with summary, output preview,
   // spill_path, and NO template expansion.
@@ -339,8 +339,8 @@ TEST_CASE(
   CHECK(last_user_text.find("hello-bg-output") != std::string::npos);
   CHECK(last_user_text.find("/expandme") != std::string::npos);
   CHECK(last_user_text.find("SHOULD_NOT_EXPAND") == std::string::npos);
-  REQUIRE(finished_patches[0].spill_path.has_value());
-  CHECK(last_user_text.find(*finished_patches[0].spill_path) !=
+  REQUIRE(finished_patches[0].job.spill_path.has_value());
+  CHECK(last_user_text.find(*finished_patches[0].job.spill_path) !=
         std::string::npos);
 
   // Synthetic completion must be a RuntimeContextDeltaRecord, NOT a
@@ -1112,7 +1112,7 @@ TEST_CASE(
   });
 
   auto pipe_cfg = MakeBgPipelineConfig(ws.Path(), artifacts);
-  pipe_cfg.bash_default_timeout = std::chrono::milliseconds{100};
+  pipe_cfg.bash.default_timeout = std::chrono::milliseconds{100};
   pike::tools::ToolPipeline pipeline(loop, std::move(pipe_cfg));
   SessionCoordinator::Config cfg{};
   cfg.model = "mock-model";

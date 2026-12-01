@@ -96,21 +96,21 @@ std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
 
 std::string FormatBackgroundJobCompletedMessage(
     const pike::tools::BackgroundJobCompleted& completed) {
+  const pike::tools::BackgroundJobSummary& summary = completed.summary;
   const std::optional<std::string_view> sig_name =
-      completed.signal_name.has_value()
-          ? std::optional<std::string_view>{*completed.signal_name}
+      summary.signal_name.has_value()
+          ? std::optional<std::string_view>{*summary.signal_name}
           : std::nullopt;
-  std::string out = "Background job " + completed.job_id + " finished (" +
-                    pike::tools::bash_kernel::DescribeBashStopStatus(
-                        completed.execution_stop, completed.exit_code,
-                        completed.signal, sig_name) +
-                    "; wall_time_ms=" + std::to_string(completed.wall_time_ms) +
-                    ").\n";
-  if (!completed.display_command.empty()) {
-    out += "Command: " + completed.display_command + "\n";
+  std::string out =
+      "Background job " + summary.job_id + " finished (" +
+      pike::tools::bash_kernel::DescribeBashStopStatus(
+          summary.execution_stop, summary.exit_code, summary.signal, sig_name) +
+      "; wall_time_ms=" + std::to_string(summary.wall_time_ms) + ").\n";
+  if (!summary.display_command.empty()) {
+    out += "Command: " + summary.display_command + "\n";
   }
-  if (completed.spill_path.has_value() && !completed.spill_path->empty()) {
-    out += "Output log: " + *completed.spill_path + "\n";
+  if (summary.spill_path.has_value() && !summary.spill_path->empty()) {
+    out += "Output log: " + *summary.spill_path + "\n";
   }
   if (!completed.rendered_output.empty()) {
     out += "\n";
@@ -204,18 +204,7 @@ ReadModelBase BuildInitialReadModel(
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
-  for (const pike::tools::BackgroundJobSnapshot& snap :
-       pipeline.ActiveBackgroundJobs()) {
-    base.active_background_jobs.push_back(ActiveBackgroundJob{
-        .job_id = snap.job_id,
-        .tool_call_id = snap.tool_call_id,
-        .display_command = snap.display_command,
-        .started_ms = snap.started_ms,
-        .spill_path = snap.spill_path,
-        .running = snap.running,
-        .auto_backgrounded = snap.auto_backgrounded,
-    });
-  }
+  base.active_background_jobs = pipeline.ActiveBackgroundJobs();
   return base;
 }
 
@@ -394,18 +383,7 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
             self->broker.State().status == SessionStatus::kClosed) {
           return;
         }
-        self->Publish(BackgroundJobStarted{
-            .job =
-                ActiveBackgroundJob{
-                    .job_id = snap.job_id,
-                    .tool_call_id = snap.tool_call_id,
-                    .display_command = snap.display_command,
-                    .started_ms = snap.started_ms,
-                    .spill_path = snap.spill_path,
-                    .running = snap.running,
-                    .auto_backgrounded = snap.auto_backgrounded,
-                },
-        });
+        self->Publish(BackgroundJobStarted{.job = snap});
       });
   pipeline.SetBackgroundJobCompletedObserver(
       [weak](const pike::tools::BackgroundJobCompleted& completed) {
@@ -435,32 +413,15 @@ void SessionCoordinator::Impl::EnqueueSyntheticFollowUp(
 void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
     const pike::tools::BackgroundJobCompleted& completed) {
   const auto weak = lifetime.Weak();
-  const std::string details_json =
-      completed.details_json.value_or(std::string{});
-  Publish(BackgroundJobFinished{
-      .job_id = completed.job_id,
-      .tool_call_id = completed.tool_call_id,
-      .display_command = completed.display_command,
-      .execution_stop = completed.execution_stop,
-      .exit_code = completed.exit_code,
-      .signal = completed.signal,
-      .signal_name = completed.signal_name,
-      .wall_time_ms = completed.wall_time_ms,
-      .success = completed.success,
-      .truncated = completed.truncated,
-      .binary = completed.binary,
-      .orphaned_processes_killed = completed.orphaned_processes_killed,
-      .stopped_by_request = completed.stopped_by_request,
-      .spill_path = completed.spill_path,
-      .details_json = details_json,
-  });
+  const pike::tools::BackgroundJobSummary& summary = completed.summary;
+  Publish(BackgroundJobFinished{.job = summary});
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
     return;
   }
   // Explicit stop requests (via `bash_stop` tool or operator
   // `StopBackgroundJob`) already report their terminal status directly and do
   // not trigger an automatic synthetic wakeup turn.
-  if (completed.stopped_by_request) {
+  if (summary.stopped_by_request) {
     return;
   }
 
@@ -470,7 +431,7 @@ void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
   if (broker.State().turn_settled() && !HasActiveWork()) {
     last_run_error.reset();
     const std::string label =
-        "[background job " + completed.job_id + " completed]";
+        "[background job " + summary.job_id + " completed]";
     Publish(PromptAdmitted{.prompt = label, .synthetic = true});
     if (!weak.Alive()) {
       return;
@@ -479,13 +440,13 @@ void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
         .kind = "background_job_completed",
         .content = std::move(body),
         .timestamp_ms = detail::NowMs(),
-        .details_json = details_json,
+        .details_json = summary.details_json,
     });
     return;
   }
 
   EnqueueSyntheticFollowUp("background_job_completed", std::move(body),
-                           details_json);
+                           summary.details_json);
 }
 
 void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
@@ -935,13 +896,16 @@ void SessionCoordinator::Impl::TerminateBackgroundJobsForLeave(
   if (publish_patches) {
     for (const pike::tools::BackgroundJobSnapshot& job : terminated) {
       Publish(BackgroundJobFinished{
-          .job_id = job.job_id,
-          .tool_call_id = job.tool_call_id,
-          .display_command = job.display_command,
-          .execution_stop = "aborted",
-          .success = false,
-          .stopped_by_request = true,
-          .spill_path = job.spill_path,
+          .job =
+              pike::tools::BackgroundJobSummary{
+                  .job_id = job.job_id,
+                  .tool_call_id = job.tool_call_id,
+                  .display_command = job.display_command,
+                  .execution_stop = "aborted",
+                  .success = false,
+                  .stopped_by_request = true,
+                  .spill_path = job.spill_path,
+              },
       });
       if (!weak.Alive()) {
         return;

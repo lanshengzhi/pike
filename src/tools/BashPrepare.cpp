@@ -105,16 +105,6 @@ void AppendUnique(std::vector<std::string>& keys, std::string_view key) {
   keys.emplace_back(key);
 }
 
-ShellKind ClassifyShellPath(std::string_view path) noexcept {
-  if (path == "/bin/sh" || path == "sh" || path.ends_with("/sh")) {
-    return ShellKind::kPosixSh;
-  }
-  if (path == "bash" || path.ends_with("/bash")) {
-    return ShellKind::kBash;
-  }
-  return ShellKind::kCustom;
-}
-
 std::string_view NormalizeLexicalPath(std::string_view path) noexcept {
   while (path.size() > 1U && path.back() == '/') {
     path.remove_suffix(1U);
@@ -266,44 +256,8 @@ bool TargetMatchesWorkspaceNoOp(std::string_view target,
   return norm_target == NormalizeLexicalPath(workspace_root);
 }
 
-}  // namespace
-
-pike::Status ValidateBashWireSemantics(const tool_wire::BashWire& wire) {
-  if (!wire.command.has_value() || !HasNonWhitespace(*wire.command)) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "bash: command must be a non-empty string");
-  }
-  if (wire.timeout.has_value()) {
-    const double secs = *wire.timeout;
-    if (!std::isfinite(secs) || secs <= 0.0) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "bash: timeout must be a finite positive number of seconds");
-    }
-  }
-  return pike::Ok();
-}
-
-pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override,
-                                         std::string_view path_env) {
-  auto probe = [](std::string_view candidate) -> bool {
-    return DefaultIsExecutable(candidate);
-  };
-
-  if (!configured_override.empty()) {
-    if (!probe(configured_override)) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "bash: configured shell override '" +
-                            std::string{configured_override} +
-                            "' is missing or not executable");
-    }
-    return ShellSpec{
-        .executable = std::string{configured_override},
-        .kind = ClassifyShellPath(configured_override),
-    };
-  }
-
-  if (probe("/bin/bash")) {
+pike::Result<ShellSpec> ResolveBashShell(std::string_view path_env) {
+  if (DefaultIsExecutable("/bin/bash")) {
     return ShellSpec{.executable = "/bin/bash", .kind = ShellKind::kBash};
   }
 
@@ -319,7 +273,7 @@ pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override,
         candidate.push_back('/');
       }
       candidate += "bash";
-      if (probe(candidate)) {
+      if (DefaultIsExecutable(candidate)) {
         return ShellSpec{
             .executable = std::move(candidate),
             .kind = ShellKind::kBash,
@@ -332,7 +286,7 @@ pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override,
     start = colon + 1U;
   }
 
-  if (probe("/bin/sh")) {
+  if (DefaultIsExecutable("/bin/sh")) {
     return ShellSpec{.executable = "/bin/sh", .kind = ShellKind::kPosixSh};
   }
 
@@ -341,27 +295,19 @@ pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override,
       "bash: no executable shell found (/bin/bash, PATH bash, or /bin/sh)");
 }
 
-pike::Result<ShellSpec> ResolveBashShell(std::string_view configured_override) {
+pike::Result<ShellSpec> ResolveBashShell() {
   const char* raw_path = std::getenv("PATH");
-  return ResolveBashShell(configured_override, raw_path != nullptr
-                                                   ? std::string_view{raw_path}
-                                                   : std::string_view{});
+  return ResolveBashShell(raw_path != nullptr ? std::string_view{raw_path}
+                                              : std::string_view{});
 }
 
-ChildEnv BuildChildEnv(const BashSessionEnv& session_env,
-                       const ChildEnvPolicy& policy) {
+ChildEnv BuildChildEnv(const BashSessionEnv& session_env) {
   ChildEnv env{};
   for (const std::string_view key : kSessionEnvKeys) {
     AppendUnique(env.env_unset, key);
   }
-  for (const std::string& key : policy.extra_unset) {
-    AppendUnique(env.env_unset, key);
-  }
-
-  if (policy.harden_non_interactive) {
-    for (const auto& [key, val] : kHardenedEnvDefaults) {
-      UpsertEnv(env.env_set, key, val);
-    }
+  for (const auto& [key, val] : kHardenedEnvDefaults) {
+    UpsertEnv(env.env_set, key, val);
   }
 
   if (!session_env.session_id.empty()) {
@@ -379,11 +325,25 @@ ChildEnv BuildChildEnv(const BashSessionEnv& session_env,
   if (!session_env.provider.empty()) {
     UpsertEnv(env.env_set, "PIKE_PROVIDER", session_env.provider);
   }
-
-  for (const auto& [key, val] : policy.extra_set) {
-    UpsertEnv(env.env_set, key, val);
-  }
   return env;
+}
+
+}  // namespace
+
+pike::Status ValidateBashWireSemantics(const tool_wire::BashWire& wire) {
+  if (!wire.command.has_value() || !HasNonWhitespace(*wire.command)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "bash: command must be a non-empty string");
+  }
+  if (wire.timeout.has_value()) {
+    const double secs = *wire.timeout;
+    if (!std::isfinite(secs) || secs <= 0.0) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "bash: timeout must be a finite positive number of seconds");
+    }
+  }
+  return pike::Ok();
 }
 
 std::string StripLeadingWorkspaceCdForDisplay(std::string_view command,
@@ -413,14 +373,7 @@ pike::Result<BashRequest> PrepareBashRequest(
   }
   const std::string& raw_cmd = *wire.command;
 
-  const char* env_path = std::getenv("PATH");
-  const std::string_view path_env =
-      config.path_env_override.has_value()
-          ? std::string_view{*config.path_env_override}
-          : (env_path != nullptr ? std::string_view{env_path}
-                                 : std::string_view{});
-  PIKE_ASSIGN_OR_RETURN(ShellSpec shell,
-                        ResolveBashShell(config.shell_override, path_env));
+  PIKE_ASSIGN_OR_RETURN(ShellSpec shell, ResolveBashShell());
 
   BashRequest request{
       .raw_command = raw_cmd,
@@ -428,49 +381,27 @@ pike::Result<BashRequest> PrepareBashRequest(
           StripLeadingWorkspaceCdForDisplay(raw_cmd, config.workspace_root),
       .workspace_root = config.workspace_root,
       .shell = std::move(shell),
-      .child_env = BuildChildEnv(session_env, config.env_policy),
+      .child_env = BuildChildEnv(session_env),
       .background_requested = wire.background.value_or(false),
   };
 
   if (request.background_requested) {
     if (wire.timeout.has_value()) {
-      const std::uint64_t req_ms = SecondsToClampedMs(*wire.timeout);
-      if (config.background_max_timeout_ms > 0U &&
-          req_ms > config.background_max_timeout_ms) {
-        request.background_hard_timeout_ms = config.background_max_timeout_ms;
-        request.requested_timeout_ms = req_ms;
-        request.timeout_clamped = true;
-      } else {
-        request.background_hard_timeout_ms = req_ms;
-      }
+      request.background_hard_timeout_ms = SecondsToClampedMs(*wire.timeout);
     }
   } else {
-    const std::uint64_t ceiling = config.max_foreground_timeout_ms;
     if (wire.timeout.has_value()) {
       const std::uint64_t req_ms = SecondsToClampedMs(*wire.timeout);
-      if (ceiling > 0U && req_ms > ceiling) {
-        request.foreground_timeout_ms = ceiling;
+      if (req_ms > kMaxForegroundYieldMs) {
+        request.foreground_timeout_ms = kMaxForegroundYieldMs;
         request.requested_timeout_ms = req_ms;
         request.timeout_clamped = true;
       } else {
         request.foreground_timeout_ms = req_ms;
       }
     } else if (config.default_foreground_timeout_ms > 0U) {
-      std::uint64_t effective = config.default_foreground_timeout_ms;
-      if (ceiling > 0U && effective > ceiling) {
-        effective = ceiling;
-      }
-      request.foreground_timeout_ms = effective;
-    }
-  }
-
-  if (config.execution_policy) {
-    const ExecutionPolicyDecision decision = config.execution_policy(request);
-    if (!decision.allowed) {
-      return pike::Fail(pike::ErrorCode::kPermissionDenied,
-                        decision.deny_reason.empty()
-                            ? std::string{"bash: execution denied by policy"}
-                            : "bash: " + decision.deny_reason);
+      request.foreground_timeout_ms =
+          std::min(config.default_foreground_timeout_ms, kMaxForegroundYieldMs);
     }
   }
 

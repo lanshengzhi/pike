@@ -1,6 +1,6 @@
 #pragma once
 
-#include "BackgroundJobRegistry.hpp"
+#include "BashExecutor.hpp"
 #include "BuiltinFileTools.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -30,8 +30,6 @@ struct ToolPipeline::Impl {
     pike::AsyncOp task_op{};
     bool cancelled{false};
   };
-
-  struct BashCallState;
 
   enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
 
@@ -78,14 +76,8 @@ struct ToolPipeline::Impl {
       const ToolCallRequest& request, const detail::ToolSearchArgs& args);
   [[nodiscard]] const BashSessionEnv& ResolveBashSessionEnv(
       const ToolBatchContext& context) const noexcept;
-  [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
-  [[nodiscard]] std::string ResolveBashSpillDir(std::string_view session_id);
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
-  [[nodiscard]] static pike::AsyncOp StartBashProcess(
-      const pike::WeakHandle<Impl>& owner, const detail::ValidatedCall& call,
-      const BashSessionEnv& bash_env,
-      std::move_only_function<void(ToolOutcome)> on_complete);
   [[nodiscard]] static pike::Task<ToolOutcome> RunDynamicTool(
       Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
@@ -120,16 +112,13 @@ struct ToolPipeline::Impl {
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
-  detail::BackgroundJobRegistry bg_registry;
+  detail::BashExecutor bash_executor;
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
   std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
-  std::string fallback_spill_dir{};
-  std::unordered_map<pike::OpId, std::move_only_function<void()>>
-      active_bash_teardowns{};
   pike::LifetimeOwner<Impl> lifetime{this};
 };
 

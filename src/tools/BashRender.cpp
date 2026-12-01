@@ -50,8 +50,6 @@ std::string FormatDetachFooter(const Detached& detached,
   return footer;
 }
 
-}  // namespace
-
 std::string_view ExecutionStopName(const ExecutionStop& stop) noexcept {
   return std::visit(
       [](const auto& s) -> std::string_view {
@@ -76,6 +74,66 @@ std::string_view ExecutionStopName(const ExecutionStop& stop) noexcept {
       },
       stop);
 }
+
+BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
+  BashDetailsWire wire{
+      .execution_stop = std::string{ExecutionStopName(outcome.stop)},
+      .job_id = outcome.job_id,
+      .wall_time_ms = outcome.wall_time_ms,
+      .foreground_timeout_ms = outcome.foreground_timeout_ms,
+      .requested_timeout_ms = outcome.requested_timeout_ms,
+      .truncated = outcome.output.truncated,
+      .binary = outcome.output.binary,
+      .lossy = outcome.output.lossy,
+      .total_bytes = outcome.output.total_bytes,
+      .total_lines = outcome.output.total_lines,
+      .spill_elided_bytes = outcome.output.spill_elided_bytes,
+      .budget_used = outcome.output.budget_used,
+      .spill_path = outcome.output.spill_path,
+      .spill_error = outcome.output.spill_error,
+  };
+
+  std::visit(
+      [&wire](const auto& s) {
+        using T = std::decay_t<decltype(s)>;
+        if constexpr (std::same_as<T, Exited>) {
+          wire.exit_code = s.exit_code;
+        } else if constexpr (std::same_as<T, Signaled>) {
+          wire.signal = s.signal;
+          wire.signal_name =
+              !s.signal_name.empty() ? s.signal_name : SignalName(s.signal);
+        } else if constexpr (std::same_as<T, TimedOut>) {
+          if (!wire.foreground_timeout_ms.has_value() && s.timeout_ms > 0U) {
+            wire.foreground_timeout_ms = s.timeout_ms;
+          }
+        } else if constexpr (std::same_as<T, OrphanedPipe>) {
+          wire.exit_code = s.shell_exit_code;
+          wire.orphaned_processes_killed = true;
+        } else if constexpr (std::same_as<T, Detached>) {
+          wire.job_id = s.job_id;
+        } else if constexpr (std::same_as<T, Aborted> ||
+                             std::same_as<T, SpawnFailed>) {
+          // No additional stop-specific fields.
+        } else {
+          static_assert(false, "unhandled ExecutionStop alternative");
+        }
+      },
+      outcome.stop);
+
+  return wire;
+}
+
+pike::Result<std::string> SerializeDetailsWireJson(
+    const BashDetailsWire& wire) {
+  std::string json;
+  if (const auto ec = glz::write_json(wire, json); ec) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "bash: failed to serialize details JSON");
+  }
+  return json;
+}
+
+}  // namespace
 
 std::string SignalName(int sig) {
   switch (sig) {
@@ -199,78 +257,17 @@ ExecutionStop MapProcOutcomeToExecutionStop(
   return SpawnFailed{.detail = "bash: unreachable exit reason"};
 }
 
-BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
-  BashDetailsWire wire{
-      .execution_stop = std::string{ExecutionStopName(outcome.stop)},
-      .job_id = outcome.job_id,
-      .wall_time_ms = outcome.wall_time_ms,
-      .foreground_timeout_ms = outcome.foreground_timeout_ms,
-      .requested_timeout_ms = outcome.requested_timeout_ms,
-      .truncated = outcome.output.truncated,
-      .binary = outcome.output.binary,
-      .lossy = outcome.output.lossy,
-      .total_bytes = outcome.output.total_bytes,
-      .total_lines = outcome.output.total_lines,
-      .spill_elided_bytes = outcome.output.spill_elided_bytes,
-      .budget_used = outcome.output.budget_used,
-      .spill_path = outcome.output.spill_path,
-      .spill_error = outcome.output.spill_error,
-  };
-
-  std::visit(
-      [&wire](const auto& s) {
-        using T = std::decay_t<decltype(s)>;
-        if constexpr (std::same_as<T, Exited>) {
-          wire.exit_code = s.exit_code;
-        } else if constexpr (std::same_as<T, Signaled>) {
-          wire.signal = s.signal;
-          wire.signal_name =
-              !s.signal_name.empty() ? s.signal_name : SignalName(s.signal);
-        } else if constexpr (std::same_as<T, TimedOut>) {
-          if (!wire.foreground_timeout_ms.has_value() && s.timeout_ms > 0U) {
-            wire.foreground_timeout_ms = s.timeout_ms;
-          }
-        } else if constexpr (std::same_as<T, OrphanedPipe>) {
-          wire.exit_code = s.shell_exit_code;
-          wire.orphaned_processes_killed = true;
-        } else if constexpr (std::same_as<T, Detached>) {
-          wire.job_id = s.job_id;
-        } else if constexpr (std::same_as<T, Aborted> ||
-                             std::same_as<T, SpawnFailed>) {
-          // No additional stop-specific fields.
-        } else {
-          static_assert(false, "unhandled ExecutionStop alternative");
-        }
-      },
-      outcome.stop);
-
-  return wire;
-}
-
-pike::Result<std::string> RenderStructuredJson(const BashOutcome& outcome) {
-  const BashDetailsWire wire = BuildDetailsWire(outcome);
-  std::string json;
-  if (const auto ec = glz::write_json(wire, json); ec) {
-    return pike::Fail(pike::ErrorCode::kInternal,
-                      "bash: failed to serialize details JSON");
-  }
-  return json;
-}
-
-ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
-                                  const BashOutcome& outcome) {
+RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
+                                                 const BashOutcome& outcome) {
   std::string body = outcome.output.body;
   AppendLine(body, outcome.output.truncation_note);
-  const std::optional<std::uint64_t> effective_clamped_ms =
-      outcome.foreground_timeout_ms.has_value()
-          ? outcome.foreground_timeout_ms
-          : outcome.background_hard_timeout_ms;
   if (outcome.timeout_clamped && outcome.requested_timeout_ms.has_value() &&
-      effective_clamped_ms.has_value()) {
+      outcome.foreground_timeout_ms.has_value()) {
     AppendLine(body, "[timeout clamped: " +
                          FormatDurationSeconds(*outcome.requested_timeout_ms) +
                          " " + std::string{kRightArrow} + " " +
-                         FormatDurationSeconds(*effective_clamped_ms) + "]");
+                         FormatDurationSeconds(*outcome.foreground_timeout_ms) +
+                         "]");
   }
   if (outcome.output.spill_error.has_value() &&
       !outcome.output.spill_error->empty()) {
@@ -279,14 +276,16 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
   }
   AppendLine(body, outcome.extra_note);
 
+  BashDetailsWire details = BuildDetailsWire(outcome);
   ToolOutcome res{
       .tool_call_id = request.id,
       .name = request.name,
       .spilled_output_path = outcome.output.spill_path,
       .raw_byte_size = static_cast<std::size_t>(outcome.output.total_bytes),
   };
-  if (auto details = RenderStructuredJson(outcome); details.has_value()) {
-    res.structured_json = std::move(*details);
+  if (auto details_json = SerializeDetailsWireJson(details);
+      details_json.has_value()) {
+    res.structured_json = std::move(*details_json);
   }
 
   std::visit(
@@ -377,41 +376,52 @@ ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
       },
       outcome.stop);
 
-  return res;
+  return RenderedBashOutcome{
+      .tool = std::move(res),
+      .details = std::move(details),
+  };
+}
+
+ToolOutcome RenderBashToolOutcome(const ToolCallRequest& request,
+                                  const BashOutcome& outcome) {
+  return RenderBashOutcomeWithDetails(request, outcome).tool;
 }
 
 ToolOutcome RenderBashStopToolOutcome(const ToolCallRequest& request,
                                       const BackgroundJobCompleted& completed,
                                       bool already_finished) {
+  const BackgroundJobSummary& summary = completed.summary;
   ToolOutcome res{
       .tool_call_id = request.id,
       .name = request.name,
       .success = true,
-      .structured_json = completed.details_json,
-      .spilled_output_path = completed.spill_path,
+      .structured_json = summary.details_json.empty()
+                             ? std::nullopt
+                             : std::optional<std::string>{summary.details_json},
+      .spilled_output_path = summary.spill_path,
   };
 
   if (already_finished) {
     const std::optional<std::string_view> sig_name =
-        completed.signal_name.has_value()
-            ? std::optional<std::string_view>{*completed.signal_name}
+        summary.signal_name.has_value()
+            ? std::optional<std::string_view>{*summary.signal_name}
             : std::nullopt;
-    std::string summary =
-        "Background job " + completed.job_id + " already finished (" +
-        DescribeBashStopStatus(completed.execution_stop, completed.exit_code,
-                               completed.signal, sig_name) +
-        "; wall time " + FormatDurationSeconds(completed.wall_time_ms);
-    if (completed.spill_path.has_value() && !completed.spill_path->empty()) {
-      summary += "; output: " + *completed.spill_path;
+    std::string text =
+        "Background job " + summary.job_id + " already finished (" +
+        DescribeBashStopStatus(summary.execution_stop, summary.exit_code,
+                               summary.signal, sig_name) +
+        "; wall time " + FormatDurationSeconds(summary.wall_time_ms);
+    if (summary.spill_path.has_value() && !summary.spill_path->empty()) {
+      text += "; output: " + *summary.spill_path;
     }
-    summary += ")";
-    res.content = std::move(summary);
+    text += ")";
+    res.content = std::move(text);
     return res;
   }
 
   if (completed.rendered_output.empty() &&
-      completed.execution_stop == "aborted") {
-    res.content = "Background job " + completed.job_id + " stopped";
+      summary.execution_stop == "aborted") {
+    res.content = "Background job " + summary.job_id + " stopped";
   } else {
     res.content = completed.rendered_output;
   }

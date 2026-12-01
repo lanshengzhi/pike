@@ -680,8 +680,8 @@ TEST_CASE(
   pike::tools::ToolPipeline pipeline{
       loop,
       {.workspace_root = workspace.Path(),
-       .bash_termination_grace = std::chrono::milliseconds{500},
-       .bash_interrupt_settle_wait = std::chrono::milliseconds{150}}};
+       .bash = {.termination_grace = std::chrono::milliseconds{500},
+                .interrupt_settle_wait = std::chrono::milliseconds{150}}}};
 
   MockScript script;
   script.turns = {

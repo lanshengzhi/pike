@@ -521,22 +521,22 @@ struct JsonEventEmitter::State {
   static void EmitBackgroundJobFinished(
       const pike::session::BackgroundJobFinished& payload,
       std::vector<std::string>& out) {
-    EmitObj(out, "type", "background_job_finished", "job_id", payload.job_id,
-            "tool_call_id", payload.tool_call_id, "display_command",
-            payload.display_command, "execution_stop", payload.execution_stop,
-            "exit_code", payload.exit_code, "signal", payload.signal,
-            "signal_name",
-            (payload.signal_name.has_value() && !payload.signal_name->empty())
-                ? payload.signal_name
+    const pike::tools::BackgroundJobSummary& job = payload.job;
+    EmitObj(out, "type", "background_job_finished", "job_id", job.job_id,
+            "tool_call_id", job.tool_call_id, "display_command",
+            job.display_command, "execution_stop", job.execution_stop,
+            "exit_code", job.exit_code, "signal", job.signal, "signal_name",
+            (job.signal_name.has_value() && !job.signal_name->empty())
+                ? job.signal_name
                 : std::nullopt,
-            "wall_time_ms", payload.wall_time_ms, "success", payload.success,
-            "truncated", payload.truncated, "binary", payload.binary,
-            "orphaned_processes_killed", payload.orphaned_processes_killed,
-            "stopped_by_request", payload.stopped_by_request, "spill_path",
-            (payload.spill_path.has_value() && !payload.spill_path->empty())
-                ? payload.spill_path
+            "wall_time_ms", job.wall_time_ms, "success", job.success,
+            "truncated", job.truncated, "binary", job.binary,
+            "orphaned_processes_killed", job.orphaned_processes_killed,
+            "stopped_by_request", job.stopped_by_request, "spill_path",
+            (job.spill_path.has_value() && !job.spill_path->empty())
+                ? job.spill_path
                 : std::nullopt,
-            "details", RawJsonOrEmptyObject(payload.details_json));
+            "details", RawJsonOrEmptyObject(job.details_json));
   }
 };
 

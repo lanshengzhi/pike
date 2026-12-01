@@ -7,6 +7,7 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/BackgroundJob.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -137,16 +138,7 @@ struct ActiveToolExecution {
 };
 
 // Projected state of one session-scoped detached Background Job.
-struct ActiveBackgroundJob {
-  std::string job_id{};
-  std::string tool_call_id{};
-  std::string display_command{};
-  std::uint64_t started_ms{0};
-  std::optional<std::string> spill_path{};
-  bool running{true};
-  bool auto_backgrounded{false};
-  bool operator==(const ActiveBackgroundJob&) const = default;
-};
+using ActiveBackgroundJob = pike::tools::BackgroundJobSnapshot;
 
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
@@ -336,22 +328,7 @@ struct BackgroundJobStarted {
 
 struct BackgroundJobFinished {
   static constexpr std::string_view kKind = "background_job_finished";
-  std::string job_id{};
-  std::string tool_call_id{};
-  std::string display_command{};
-  std::string execution_stop{};
-  std::optional<int> exit_code{};
-  std::optional<int> signal{};
-  std::optional<std::string> signal_name{};
-  std::uint64_t wall_time_ms{0};
-  bool success{false};
-  bool truncated{false};
-  bool binary{false};
-  bool orphaned_processes_killed{false};
-  bool stopped_by_request{false};
-  std::optional<std::string> spill_path{};
-  // Strictly body-free BashDetailsWire JSON object.
-  std::string details_json{};
+  pike::tools::BackgroundJobSummary job{};
   bool operator==(const BackgroundJobFinished&) const = default;
 };
 

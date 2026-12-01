@@ -4,7 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,10 +33,6 @@ namespace pike::tools::bash_kernel {
 
 constexpr std::uint64_t kDefaultForegroundYieldMs = 120'000U;
 constexpr std::uint64_t kMaxForegroundYieldMs = 1'800'000U;
-constexpr std::uint64_t kBackgroundLaunchWindowMs = 2'000U;
-constexpr std::uint64_t kDefaultTerminationGraceMs = 2'000U;
-constexpr std::uint64_t kInterruptSettleWaitMs = 500U;
-constexpr std::uint64_t kOrphanPipeDrainMs = 200U;
 constexpr std::size_t kDefaultMaxBackgroundJobs = 32U;
 
 constexpr std::uint64_t kDefaultMaxLines = 2'000U;
@@ -92,7 +87,6 @@ using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
 enum class ShellKind : std::uint8_t {
   kBash = 0,
   kPosixSh,
-  kCustom,
 };
 
 struct ShellSpec {
@@ -101,22 +95,10 @@ struct ShellSpec {
   bool operator==(const ShellSpec&) const = default;
 };
 
-struct ChildEnvPolicy {
-  bool harden_non_interactive{true};
-  std::vector<std::pair<std::string, std::string>> extra_set{};
-  std::vector<std::string> extra_unset{};
-};
-
 struct ChildEnv {
   std::vector<std::pair<std::string, std::string>> env_set{};
   std::vector<std::string> env_unset{};
   bool operator==(const ChildEnv&) const = default;
-};
-
-struct ExecutionPolicyDecision {
-  bool allowed{true};
-  std::string deny_reason{};
-  bool operator==(const ExecutionPolicyDecision&) const = default;
 };
 
 struct BashRequest {
@@ -133,12 +115,6 @@ struct BashRequest {
   bool timeout_clamped{false};
   std::optional<std::uint64_t> background_hard_timeout_ms{};
 };
-
-// Injectable pre-execution authorization and confinement seam evaluated before
-// spawning a Command Execution. Empty defaults to unrestricted workspace
-// execution.
-using ExecutionPolicy =
-    std::function<ExecutionPolicyDecision(const BashRequest&)>;
 
 // Seam separating stream capture / sanitization / shaping / spill from final
 // projection (`BashRender`).
@@ -162,7 +138,6 @@ struct BashOutcome {
   std::uint64_t wall_time_ms{0};
   std::optional<std::uint64_t> foreground_timeout_ms{};
   std::optional<std::uint64_t> requested_timeout_ms{};
-  std::optional<std::uint64_t> background_hard_timeout_ms{};
   bool timeout_clamped{false};
   std::string extra_note{};
   BashOutputSummary output{};

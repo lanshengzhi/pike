@@ -94,9 +94,9 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
   }
 
   SUBCASE("background_tasks_enabled=true advertises background field") {
-    ToolPipeline pipeline{
-        loop,
-        {.workspace_root = workspace.Path(), .background_tasks_enabled = true}};
+    ToolPipeline pipeline{loop,
+                          {.workspace_root = workspace.Path(),
+                           .bash = {.background_tasks_enabled = true}}};
     std::string bash_schema;
     for (const auto& s : pipeline.ToolSchemas()) {
       if (s.name == "bash") {
@@ -130,35 +130,19 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
     CHECK(bad_to.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
   }
 
-  SUBCASE("foreground timeout above ceiling clamps silently with notice") {
-    ToolPipeline pipeline{
-        loop,
-        {.workspace_root = workspace.Path(),
-         .bash_max_foreground_timeout = std::chrono::seconds{60}}};
-    const ToolOutcome clamped = RunBash(
-        loop, pipeline, "clamp", R"({"command":"echo ok","timeout":120})");
+  SUBCASE(
+      "foreground timeout above 1800s ceiling clamps silently with notice") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+    const ToolOutcome clamped =
+        RunBash(loop, pipeline, "clamp_1800",
+                R"({"command":"echo ok","timeout":3600})");
     REQUIRE(clamped.success == true);
-    CHECK(clamped.content == "ok\n[timeout clamped: 120s \xE2\x86\x92 60s]");
+    CHECK(clamped.content == "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
     REQUIRE(clamped.structured_json.has_value());
     const auto det = ParseJson(*clamped.structured_json);
     CHECK_FALSE(det.contains("output"));
-    CHECK(det["foreground_timeout_ms"].as<std::uint64_t>() == 60'000U);
-    CHECK(det["requested_timeout_ms"].as<std::uint64_t>() == 120'000U);
-
-    // Default 1800s ceiling clamps >1800s silently with [timeout clamped].
-    ToolPipeline default_pipeline{loop, {.workspace_root = workspace.Path()}};
-    const ToolOutcome default_clamped =
-        RunBash(loop, default_pipeline, "clamp_1800",
-                R"({"command":"echo ok","timeout":3600})");
-    REQUIRE(default_clamped.success == true);
-    CHECK(default_clamped.content ==
-          "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
-    REQUIRE(default_clamped.structured_json.has_value());
-    const auto default_det = ParseJson(*default_clamped.structured_json);
-    CHECK(default_det["foreground_timeout_ms"].as<std::uint64_t>() ==
-          1'800'000U);
-    CHECK(default_det["requested_timeout_ms"].as<std::uint64_t>() ==
-          3'600'000U);
+    CHECK(det["foreground_timeout_ms"].as<std::uint64_t>() == 1'800'000U);
+    CHECK(det["requested_timeout_ms"].as<std::uint64_t>() == 3'600'000U);
   }
 
   SUBCASE(
@@ -186,8 +170,7 @@ TEST_CASE("BashIntegration: 3-field BashWire schema gating and validation") {
   }
 }
 
-TEST_CASE(
-    "BashIntegration: real bash execution, hardened env, and sh fallback") {
+TEST_CASE("BashIntegration: real bash execution and hardened env") {
   pike::EventLoop loop;
   TempDir workspace;
 
@@ -223,15 +206,6 @@ TEST_CASE(
     CHECK(out.content.find("PYTHONUNBUFFERED=1\n") != std::string::npos);
     CHECK(out.content.find("TQDM_DISABLE=1\n") != std::string::npos);
     CHECK(out.content.find("AI_AGENT=pike\n") != std::string::npos);
-  }
-
-  SUBCASE("explicit /bin/sh shell override executes cleanly") {
-    ToolPipeline pipeline{
-        loop, {.workspace_root = workspace.Path(), .bash_shell = "/bin/sh"}};
-    const ToolOutcome out =
-        RunBash(loop, pipeline, "sh1", R"({"command":"echo via-sh"})");
-    REQUIRE(out.success == true);
-    CHECK(out.content == "via-sh\n");
   }
 }
 
@@ -309,7 +283,7 @@ TEST_CASE(
   ToolPipeline pipeline{loop,
                         {
                             .workspace_root = workspace,
-                            .bash_max_output_lines = 4U,
+                            .bash = {.max_output_lines = 4U},
                             .artifacts_dir = "../rel-artifacts",
                             .bash_session_env = {.session_id = "sess-rel-art"},
                         }};
@@ -346,52 +320,4 @@ TEST_CASE(
   REQUIRE(read_out.size() == 1U);
   CHECK(read_out[0].success);
   CHECK(read_out[0].content.find("rel-line-10") != std::string::npos);
-}
-
-TEST_CASE(
-    "BashIntegration: injectable ExecutionPolicy seam on ToolPipeline::Config "
-    "allows and denies before spawn") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  const std::string side_effect_file = workspace.Path() + "/should-not-exist";
-
-  std::vector<pike::tools::BashExecutionPolicyRequest> observed;
-  ToolPipeline pipeline{
-      loop,
-      {
-          .workspace_root = workspace.Path(),
-          .bash_execution_policy =
-              [&observed](const pike::tools::BashExecutionPolicyRequest& req) {
-                observed.push_back(req);
-                if (req.raw_command.find("blocked_cmd") != std::string::npos) {
-                  return pike::tools::BashExecutionPolicyDecision{
-                      .allowed = false,
-                      .deny_reason = "denied by host execution policy",
-                  };
-                }
-                return pike::tools::BashExecutionPolicyDecision{.allowed =
-                                                                    true};
-              },
-      }};
-
-  const ToolOutcome ok =
-      RunBash(loop, pipeline, "pol_ok", R"({"command":"echo policy-allowed"})");
-  REQUIRE(ok.success);
-  CHECK(ok.content == "policy-allowed\n");
-  REQUIRE(observed.size() == 1U);
-  CHECK(observed[0].raw_command == "echo policy-allowed");
-  CHECK(observed[0].workspace_root == pipeline.WorkspaceRoot());
-  CHECK(!observed[0].shell_executable.empty());
-
-  const ToolOutcome denied = RunBash(
-      loop, pipeline, "pol_deny",
-      "{\"command\":\"touch '" + side_effect_file + "' && blocked_cmd\"}");
-  CHECK_FALSE(denied.success);
-  CHECK(denied.error.code == pike::ErrorCode::kPermissionDenied);
-  CHECK(denied.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
-  CHECK(denied.error.message.find("denied by host execution policy") !=
-        std::string::npos);
-  REQUIRE(observed.size() == 2U);
-  std::error_code ec;
-  CHECK_FALSE(std::filesystem::exists(side_effect_file, ec));
 }

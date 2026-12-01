@@ -299,7 +299,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           RemoveActiveBackgroundJob(next, value.job.job_id);
           next.active_background_jobs.push_back(value.job);
         } else if constexpr (std::is_same_v<T, BackgroundJobFinished>) {
-          RemoveActiveBackgroundJob(next, value.job_id);
+          RemoveActiveBackgroundJob(next, value.job.job_id);
         } else if constexpr (std::is_same_v<T, UserBashOutputDelta> ||
                              std::is_same_v<T, UserBashFinished>) {
           // Transient output/completion signal streamed to live observers;

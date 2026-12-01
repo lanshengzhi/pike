@@ -198,10 +198,6 @@ _Avoid_: zombie hang, lingering pipe timeout
 The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution overflows its inline budget or detaches into a Background Job, atomically compacted via a sibling file above its watermark without killing the command for `read` continuation.
 _Avoid_: double spillover, leaked temporary log, in-memory tail ring
 
-**Execution Policy**:
-The injectable pre-execution authorization and confinement seam evaluated before spawning a Command Execution, defaulting to unrestricted workspace execution.
-_Avoid_: hardcoded regex blacklist, inline approval UI
-
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor
