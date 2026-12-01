@@ -23,14 +23,13 @@ CMAKE_BASE = '\n'.join((
 
 RULE_CASES = (
     ('header_hygiene', (
-        ('public header with stdlib (<coroutine>), POSIX, pike, and allowlisted public third-party headers', 'include/pike/support/Task.hpp',
+        ('public header with stdlib (<coroutine>), POSIX, and pike headers', 'include/pike/support/Task.hpp',
          '#pragma once\n'
          '// #include <curl/curl.h>\n'
          '#include <coroutine>\n'
          '#include <string>\n'
          '#include <sys/eventfd.h>\n'
          '#include <sys/types.h>\n'
-         '#include <absl/container/inlined_vector.h>\n'
          '#include "pike/support/Result.hpp"\n', None),
         ('cpp file may include private third-party header', 'src/support/CurlDriver.cpp',
          '#include <curl/curl.h>\n#include <md4c.h>\n#include <utf8proc.h>\n', None),

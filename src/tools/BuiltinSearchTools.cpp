@@ -17,7 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <fstream>
 #include <memory>
 #include <string>
@@ -716,10 +717,10 @@ std::string FormatSize(std::size_t bytes) {
     return std::to_string(bytes) + "B";
   }
   if (bytes < std::size_t{1024} * 1024) {
-    return std::format("{:.1f}KB", static_cast<double>(bytes) / 1024.0);
+    return pike::FormatFixed1(static_cast<double>(bytes) / 1024.0) + "KB";
   }
-  return std::format("{:.1f}MB",
-                     static_cast<double>(bytes) / (1024.0 * 1024.0));
+  return pike::FormatFixed1(static_cast<double>(bytes) / (1024.0 * 1024.0)) +
+         "MB";
 }
 
 TruncationResult TruncateHead(std::string_view content, std::size_t max_lines,

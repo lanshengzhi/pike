@@ -63,9 +63,6 @@ TEST_CASE(
   req.session_id = "sess-openai-42";
   req.thinking = ThinkingLevel::kHigh;
   req.sampling.max_tokens = 4096;
-  // Assign the member rather than a whole CachePlan: move-assigning the
-  // empty InlinedVector in a temporary trips GCC's -Wuninitialized on
-  // absl's union storage copy (false positive) under -O3.
   req.cache.retention = CacheRetention::kShort;
   req.tools = {
       ToolSchema{.name = "read",

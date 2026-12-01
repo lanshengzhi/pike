@@ -1,6 +1,6 @@
 #include "TextLayout.hpp"
 
-#include <utf8proc.h>
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,15 +58,15 @@ std::size_t MatchAnsiSequence(std::string_view text, std::size_t pos) {
 
 namespace {
 
-bool IsEmojiModifierOrPresentation(utf8proc_int32_t cp) {
+bool IsEmojiModifierOrPresentation(std::int32_t cp) {
   return cp == 0xFE0F || (cp >= 0x1F3FB && cp <= 0x1F3FF);
 }
 
-bool IsRegionalIndicator(utf8proc_int32_t cp) {
+bool IsRegionalIndicator(std::int32_t cp) {
   return cp >= 0x1F1E6 && cp <= 0x1F1FF;
 }
 
-bool IsLikelyEmojiBase(utf8proc_int32_t cp) {
+bool IsLikelyEmojiBase(std::int32_t cp) {
   return (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF);
 }
 
@@ -77,26 +77,24 @@ struct Grapheme {
 };
 
 // Reads the next grapheme cluster starting at `pos` (assuming `text[pos]` is
-// not an ESC byte). Uses utf8proc grapheme boundary rules and computes terminal
+// not an ESC byte). Uses UAX #29 grapheme boundary rules and computes terminal
 // display width.
 Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
   Grapheme g{.begin = pos, .end = pos, .width = 0};
   if (pos >= text.size()) {
     return g;
   }
-  utf8proc_int32_t first_cp = -1;
-  utf8proc_ssize_t len = utf8proc_iterate(
-      reinterpret_cast<const utf8proc_uint8_t*>(text.data() + pos),
-      static_cast<utf8proc_ssize_t>(text.size() - pos), &first_cp);
-  if (len <= 0 || first_cp < 0) {
+  const Utf8Decoded first = DecodeUtf8(text.substr(pos));
+  if (first.bytes == 0 || first.codepoint < 0) {
     g.end = pos + 1;
     g.width = 1;
     return g;
   }
+  const std::int32_t first_cp = first.codepoint;
 
-  std::size_t cur = pos + static_cast<std::size_t>(len);
-  utf8proc_int32_t prev_cp = first_cp;
-  utf8proc_int32_t state = 0;
+  std::size_t cur = pos + first.bytes;
+  std::int32_t prev_cp = first_cp;
+  std::int32_t state = 0;
 
   int width = 0;
   if (first_cp == '\t') {
@@ -104,7 +102,7 @@ Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
   } else if (first_cp < 0x20 || first_cp == 0x7F) {
     width = 0;
   } else {
-    width = utf8proc_charwidth(first_cp);
+    width = CharWidth(first_cp);
     if (width < 0) {
       width = 0;
     }
@@ -116,14 +114,12 @@ Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
 
   while (cur < text.size() && text[cur] != '\x1b' && text[cur] != '\n' &&
          text[cur] != '\r') {
-    utf8proc_int32_t next_cp = -1;
-    const utf8proc_ssize_t next_len = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + cur),
-        static_cast<utf8proc_ssize_t>(text.size() - cur), &next_cp);
-    if (next_len <= 0 || next_cp < 0) {
+    const Utf8Decoded next = DecodeUtf8(text.substr(cur));
+    if (next.bytes == 0 || next.codepoint < 0) {
       break;
     }
-    if (utf8proc_grapheme_break_stateful(prev_cp, next_cp, &state)) {
+    const std::int32_t next_cp = next.codepoint;
+    if (GraphemeBreakStateful(prev_cp, next_cp, state)) {
       break;
     }
     if (next_cp == 0xFE0F) {
@@ -133,7 +129,7 @@ Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
     } else if (IsEmojiModifierOrPresentation(next_cp)) {
       width = std::max(width, 2);
     }
-    cur += static_cast<std::size_t>(next_len);
+    cur += next.bytes;
     prev_cp = next_cp;
   }
 
@@ -141,7 +137,7 @@ Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
        (IsLikelyEmojiBase(first_cp) || first_cp == 0x203C ||
         first_cp == 0x2049 || first_cp == 0x2122 || first_cp == 0x2139 ||
         (first_cp >= 0x2194 && first_cp <= 0x21AA))) ||
-      has_zwj || (is_ri && cur > pos + static_cast<std::size_t>(len))) {
+      has_zwj || (is_ri && cur > pos + first.bytes)) {
     width = std::max(width, 2);
   }
 

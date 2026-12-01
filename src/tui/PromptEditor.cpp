@@ -1,8 +1,7 @@
 #include "PromptEditor.hpp"
 
 #include "TextLayout.hpp"
-
-#include <utf8proc.h>
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -54,26 +53,23 @@ WordCharClass ClassifyCodepointAt(std::string_view text, std::size_t index,
     }
     return WordCharClass::kWord;
   }
-  utf8proc_int32_t cp = -1;
-  const utf8proc_ssize_t decoded = utf8proc_iterate(
-      reinterpret_cast<const utf8proc_uint8_t*>(text.data() + index),
-      static_cast<utf8proc_ssize_t>(len), &cp);
-  if (decoded <= 0 || cp < 0) {
+  const Utf8Decoded decoded = DecodeUtf8(text.substr(index, len));
+  if (decoded.bytes == 0 || decoded.codepoint < 0) {
     return WordCharClass::kWord;
   }
-  switch (utf8proc_category(cp)) {
-    case UTF8PROC_CATEGORY_ZS:
+  switch (Category(decoded.codepoint)) {
+    case UnicodeCategory::kZs:
       return WordCharClass::kWhitespace;
-    case UTF8PROC_CATEGORY_PD:
-    case UTF8PROC_CATEGORY_PS:
-    case UTF8PROC_CATEGORY_PE:
-    case UTF8PROC_CATEGORY_PI:
-    case UTF8PROC_CATEGORY_PF:
-    case UTF8PROC_CATEGORY_PO:
-    case UTF8PROC_CATEGORY_SM:
-    case UTF8PROC_CATEGORY_SC:
-    case UTF8PROC_CATEGORY_SK:
-    case UTF8PROC_CATEGORY_SO:
+    case UnicodeCategory::kPd:
+    case UnicodeCategory::kPs:
+    case UnicodeCategory::kPe:
+    case UnicodeCategory::kPi:
+    case UnicodeCategory::kPf:
+    case UnicodeCategory::kPo:
+    case UnicodeCategory::kSm:
+    case UnicodeCategory::kSc:
+    case UnicodeCategory::kSk:
+    case UnicodeCategory::kSo:
       return WordCharClass::kPunctuation;
     default:
       return WordCharClass::kWord;

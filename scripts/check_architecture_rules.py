@@ -27,9 +27,7 @@ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 # library headers (no '.' or '/'), standard C/POSIX system headers below, or an
 # explicitly allowlisted public third-party type header. Every other third-party
 # header (libcurl, utf8proc, md4c, glaze, etc.) stays in .cpp.
-ALLOWED_PUBLIC_THIRD_PARTY_HEADERS = frozenset({
-    'absl/container/inlined_vector.h',
-})
+ALLOWED_PUBLIC_THIRD_PARTY_HEADERS = frozenset()
 
 ALLOWED_PUBLIC_SYSTEM_HEADERS = frozenset({
     'arpa/inet.h',

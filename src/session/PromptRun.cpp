@@ -1371,17 +1371,15 @@ struct SessionCoordinator::Impl::PromptRun
 
     for (std::size_t i = 0; i < batch.size(); ++i) {
       const pike::tools::ToolOutcome outcome =
-          i < executed.size() ? std::move(executed[i])
-                              : pike::tools::ToolOutcome{
-                                    .tool_call_id = batch[i].id,
-                                    .name = batch[i].name,
-                                    .success = false,
-                                    .error =
-                                        pike::Error{
-                                            .code = pike::ErrorCode::kInternal,
-                                            .message = "missing tool outcome",
-                                        },
-                                };
+          i < executed.size()
+              ? std::move(executed[i])
+              : pike::tools::ToolOutcome{
+                    .tool_call_id = batch[i].id,
+                    .name = batch[i].name,
+                    .success = false,
+                    .error = pike::MakeError(pike::ErrorCode::kInternal,
+                                             "missing tool outcome"),
+                };
       const std::string normalized = NormalizeOutcome(outcome);
       ToolExecutionRecord record{
           .tool_call_id = outcome.tool_call_id,

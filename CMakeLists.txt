@@ -40,7 +40,7 @@ file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sr
 add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pike_support
-  PUBLIC absl::inlined_vector pike_compile_options
+  PUBLIC pike_compile_options
   PRIVATE CURL::libcurl
 )
 
@@ -97,12 +97,15 @@ add_library(pike_tui STATIC ${PIKE_TUI_SOURCES})
 target_include_directories(pike_tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tui)
 target_link_libraries(pike_tui
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
-  PRIVATE glaze::glaze md4c utf8proc
+  PRIVATE glaze::glaze md4c
 )
 
 add_executable(pike src/app/main.cpp)
 target_link_libraries(pike
   PRIVATE pike_cli pike_tui pike_support pike_compile_options
+)
+target_link_options(pike
+  PRIVATE $<$<CONFIG:Release,MinSizeRel>:-Wl,--strip-all>
 )
 
 include(GNUInstallDirs)

@@ -19,7 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <span>
 #include <string>
 #include <string_view>
@@ -144,7 +145,8 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
       first_prompt += "\">";
       if (dims.has_value()) {
         first_prompt +=
-            std::format("[Image dimensions: {}x{}]", dims->width, dims->height);
+            pike::StrCat({"[Image dimensions: ", std::to_string(dims->width),
+                          "x", std::to_string(dims->height), "]"});
       }
       first_prompt += "</file>\n";
       continue;

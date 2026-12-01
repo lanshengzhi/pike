@@ -7,9 +7,68 @@ add_compile_options(
   $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
 )
 
-find_program(PIKE_LLD_PROGRAM ld.lld)
-if(PIKE_LLD_PROGRAM)
-  add_link_options(-fuse-ld=lld)
+# Prefer a version-matched ld.lld for Clang (required for ThinLTO bitcode
+# compatibility when e.g. clang-19 runs alongside system lld-18).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  string(REGEX MATCH "^[0-9]+" _pike_clang_major "${CMAKE_CXX_COMPILER_VERSION}")
+  find_program(PIKE_LLD_PROGRAM NAMES "ld.lld-${_pike_clang_major}" ld.lld)
+  if(PIKE_LLD_PROGRAM)
+    add_link_options("--ld-path=${PIKE_LLD_PROGRAM}")
+  endif()
+else()
+  find_program(PIKE_LLD_PROGRAM ld.lld)
+  if(PIKE_LLD_PROGRAM)
+    add_link_options(-fuse-ld=lld)
+  endif()
+endif()
+
+# ---- Release / MinSizeRel binary-size optimization ----
+# Pike is I/O- and network-bound; optimize Release builds for minimal executable
+# size and compact I-cache footprint. Apply globally so third-party static
+# libraries inherit section splitting, unwind-table removal, and path stripping.
+# Exceptions are disabled globally (-fno-exceptions), so .eh_frame tables are
+# unused at runtime.
+add_compile_options(
+  $<$<CONFIG:Release,MinSizeRel>:-ffunction-sections>
+  $<$<CONFIG:Release,MinSizeRel>:-fdata-sections>
+  $<$<CONFIG:Release,MinSizeRel>:-fno-unwind-tables>
+  $<$<CONFIG:Release,MinSizeRel>:-fno-asynchronous-unwind-tables>
+  $<$<CONFIG:Release,MinSizeRel>:-fvisibility=hidden>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,MinSizeRel>>:-fvisibility-inlines-hidden>
+  $<$<CONFIG:Release,MinSizeRel>:-fno-jump-tables>
+  $<$<CONFIG:Release,MinSizeRel>:-fmerge-all-constants>
+  $<$<CONFIG:Release,MinSizeRel>:-fomit-frame-pointer>
+  $<$<CONFIG:Release,MinSizeRel>:-fno-ident>
+  $<$<CONFIG:Release,MinSizeRel>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=>
+)
+add_link_options(
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,--as-needed>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,-O2>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,--build-id=none>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,--hash-style=gnu>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,-z,pack-relative-relocs>
+  $<$<CONFIG:Release,MinSizeRel>:-Wl,-z,noseparate-code>
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options($<$<CONFIG:Release,MinSizeRel>:-Oz>)
+  if(PIKE_LLD_PROGRAM)
+    add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=full>)
+    add_link_options(
+      $<$<CONFIG:Release,MinSizeRel>:-flto=full>
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-enable-merge-functions>
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-mergefunc-use-aliases>
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-enable-machine-outliner=always>
+      $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-inline-threshold=0>
+    )
+  endif()
+else()
+  # GCC GIMPLE LTO is incompatible with ld.lld; keep -Os + --gc-sections + lld.
+  add_compile_options($<$<CONFIG:Release,MinSizeRel>:-Os>)
+  if(PIKE_LLD_PROGRAM)
+    add_link_options($<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>)
+  endif()
 endif()
 
 # ---- Sanitizer builds (opt-in; CI 'sanitize' job runs ASan + UBSan) ----
@@ -65,5 +124,8 @@ target_compile_options(pike_compile_options
 target_compile_definitions(pike_compile_options
   INTERFACE
     PIKE_VERSION_STRING="${PROJECT_VERSION}"
-    _GLIBCXX_ASSERTIONS
+    $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
+    $<$<CONFIG:Release,MinSizeRel>:GLZ_DEFAULT_OPTIMIZATION_SIZE>
+    $<$<CONFIG:Release,MinSizeRel>:GLZ_DISABLE_ALWAYS_INLINE>
+    $<$<CONFIG:Release,MinSizeRel>:GLZ_DISABLE_SIMD>
 )

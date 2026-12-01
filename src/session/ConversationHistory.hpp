@@ -4,8 +4,6 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
-#include <absl/container/inlined_vector.h>
-
 #include <functional>
 #include <optional>
 #include <span>
@@ -17,7 +15,7 @@
 
 namespace pike::session {
 
-using Lineage = absl::InlinedVector<RecordId, 1>;
+using Lineage = std::vector<RecordId>;
 
 struct HistoryEntry {
   std::string id{};

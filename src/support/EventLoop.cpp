@@ -7,7 +7,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <string>
 #include <string_view>
 #include <utility>
@@ -59,7 +60,7 @@ std::string DescribeEpollEvents(std::uint32_t events) {
     if (!mask.empty()) {
       mask += '|';
     }
-    mask += std::format("{:#x}", unnamed);
+    mask += FormatHexPrefix(unnamed);
   }
   if (mask.empty()) {
     mask = "0x0";
@@ -75,9 +76,9 @@ std::string DescribeDeadlineDistance(EventLoop::Deadline at,
   const auto delta =
       std::chrono::duration_cast<EventLoop::Milliseconds>(at - now);
   if (at <= now) {
-    return std::format("overdue by {}ms", -delta.count());
+    return StrCat({"overdue by ", std::to_string(-delta.count()), "ms"});
   }
-  return std::format("due in {}ms", delta.count());
+  return StrCat({"due in ", std::to_string(delta.count()), "ms"});
 }
 
 }  // namespace
@@ -330,10 +331,11 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
 
   while (!active_target_completed_) {
     if (Now() >= deadline) {
-      return Fail(ErrorCode::kTimeout,
-                  std::format("EventLoop::RunUntil deadline expired before "
-                              "operation completed\n{}",
-                              DescribePending()));
+      return Fail(
+          ErrorCode::kTimeout,
+          StrCat({"EventLoop::RunUntil deadline expired before operation "
+                  "completed\n",
+                  DescribePending()}));
     }
     std::array<epoll_event, 64> events{};
     const int n =
@@ -386,37 +388,38 @@ std::string EventLoop::DescribePending() const {
     }
   }
 
-  std::string out = std::format(
-      "EventLoop pending state: {} pending ops, {} timers, {} watched fds",
-      pending_ops.size(), timers_.size(), watched.size());
+  std::string out =
+      StrCat({"EventLoop pending state: ", std::to_string(pending_ops.size()),
+              " pending ops, ", std::to_string(timers_.size()), " timers, ",
+              std::to_string(watched.size()), " watched fds"});
 
-  out += std::format("\npending ops ({})", pending_ops.size());
+  StrAppend(out, {"\npending ops (", std::to_string(pending_ops.size()), ")"});
   if (!pending_ops.empty()) {
     out += ':';
   }
   for (const OpId op : pending_ops) {
-    out += std::format(" {}", op);
+    StrAppend(out, {" ", std::to_string(op)});
   }
 
-  out += std::format("\ntimers ({})", timers_.size());
+  StrAppend(out, {"\ntimers (", std::to_string(timers_.size()), ")"});
   if (!timers_.empty()) {
     out += ": next deadline ";
     out += DescribeDeadlineDistance(timers_.begin()->deadline, now);
     if (overdue > 0) {
-      out += std::format(" ({} overdue)", overdue);
+      StrAppend(out, {" (", std::to_string(overdue), " overdue)"});
     }
     // timers_ is ordered by (deadline, seq): equal deadlines list in
     // schedule order.
     for (const TimerEntry& timer : timers_) {
-      out += std::format("\n  timer {}: ", timer.id);
-      out += DescribeDeadlineDistance(timer.deadline, now);
+      StrAppend(out, {"\n  timer ", std::to_string(timer.id), ": ",
+                      DescribeDeadlineDistance(timer.deadline, now)});
     }
   }
 
-  out += std::format("\nwatched fds ({})", watched.size());
+  StrAppend(out, {"\nwatched fds (", std::to_string(watched.size()), ")"});
   for (const auto& [fd, events] : watched) {
-    out += std::format("\n  fd {}: ", fd);
-    out += DescribeEpollEvents(events);
+    StrAppend(out, {"\n  fd ", std::to_string(fd), ": ",
+                    DescribeEpollEvents(events)});
   }
 
   return out;

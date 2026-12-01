@@ -90,11 +90,8 @@ std::optional<std::string> OptNonEmpty(std::string_view sv) {
 }
 
 glz::raw_json RawJsonOrEmptyObject(std::string_view raw) {
-  if (!raw.empty()) {
-    glz::generic_u64 probe{};
-    if (!glz::read_json(probe, raw)) {
-      return glz::raw_json{std::string{raw}};
-    }
+  if (!raw.empty() && !glz::validate_json(raw)) {
+    return glz::raw_json{std::string{raw}};
   }
   return glz::raw_json{"{}"};
 }

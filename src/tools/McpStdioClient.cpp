@@ -7,7 +7,8 @@
 
 #include <algorithm>
 #include <charconv>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -113,8 +114,8 @@ struct McpStdioClient::Impl {
       self->ResolvePending(
           req, std::unexpected(self->peer.Error(
                    McpErrorKind::kTimeout,
-                   std::format("request '{}' timed out after {}ms", req->method,
-                               timeout.count()))));
+                   pike::StrCat({"request '", req->method, "' timed out after ",
+                                 std::to_string(timeout.count()), "ms"}))));
     });
     pending_requests.emplace(id, req);
     if (!QueueOutbound(frame)) return pike::AsyncOp{.op = op};

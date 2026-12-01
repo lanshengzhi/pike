@@ -4,7 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <optional>
 #include <span>
 #include <string>
@@ -364,14 +365,16 @@ std::string FormatImageReadNote(std::string_view mime_type,
     if (auto_resize_hint &&
         (dims->width > kMaxInlineDim || dims->height > kMaxInlineDim ||
          byte_size > kMaxInlineBytes)) {
-      note += std::format(
-          "\n[Image dimensions: {}x{} ({} bytes); exceeds {}px/{:.1f}MB "
-          "resize hint threshold]",
-          dims->width, dims->height, byte_size, kMaxInlineDim,
-          static_cast<double>(kMaxInlineBytes) / (1024.0 * 1024.0));
+      StrAppend(note,
+                {"\n[Image dimensions: ", std::to_string(dims->width), "x",
+                 std::to_string(dims->height), " (", std::to_string(byte_size),
+                 " bytes); exceeds ", std::to_string(kMaxInlineDim), "px/",
+                 FormatFixed1(static_cast<double>(kMaxInlineBytes) /
+                              (1024.0 * 1024.0)),
+                 "MB resize hint threshold]"});
     } else {
-      note +=
-          std::format("\n[Image dimensions: {}x{}]", dims->width, dims->height);
+      StrAppend(note, {"\n[Image dimensions: ", std::to_string(dims->width),
+                       "x", std::to_string(dims->height), "]"});
     }
   }
   return note;

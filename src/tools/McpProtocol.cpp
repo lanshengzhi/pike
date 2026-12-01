@@ -8,7 +8,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <limits>
 #include <map>
 #include <optional>
@@ -568,9 +569,9 @@ McpResult<void> McpFrameDecoder::Feed(std::string_view bytes,
   }
   if (buffer_.size() > max_frame_bytes_) {
     buffer_.clear();
-    return std::unexpected(ProtocolError(std::format(
-        "JSON-RPC frame exceeded {} bytes without a newline terminator",
-        max_frame_bytes_)));
+    return std::unexpected(ProtocolError(pike::StrCat(
+        {"JSON-RPC frame exceeded ", std::to_string(max_frame_bytes_),
+         " bytes without a newline terminator"})));
   }
   return {};
 }

@@ -10,7 +10,7 @@ Pike's interactive TUI requires both `fullscreen` (alternate-screen scrollable v
 
 Implement `pike_tui` on an exception-free C++23 **line-buffered differential terminal renderer**:
 
-- **Cached width-bounded line views:** Concrete views (such as `TranscriptView`) render width-bounded ANSI lines (`std::vector<std::string>`) with per-record width/generation caching directly into `DifferentialRenderer`, using `utf8proc` for grapheme width/slicing and `md4c` for Markdown rendering.
+- **Cached width-bounded line views:** Concrete views (such as `TranscriptView`) render width-bounded ANSI lines (`std::vector<std::string>`) with per-record width/generation caching directly into `DifferentialRenderer`, using compact generated Unicode 18.0.0 property tables (`src/tui/Unicode.hpp`, ~24 KiB) for UAX #29 grapheme width/slicing and `md4c` for Markdown rendering.
 - **Synchronized differential writes:** Frames emit minimal line diffs wrapped in Synchronized Output Mode.
 - **Dual screen modes & declarative customization:** Supports `fullscreen` (default alternate-screen viewport with scrollbar, mouse selection, and transcript search) and `regular` (primary-screen native scrollback with state-driven clear-and-replay), declarative `snake_case` themes (including `system` OSC 10/11/4 adaptation) and keybindings, plus Kitty/iTerm2 image clipping under floating overlays.
 - **Preserved reactor & layering boundaries:** Terminal input, timers, and `signalfd` (`SIGWINCH`, `SIGTSTP`) run on the single-threaded `EventLoop` ([ADR-0001](./0001-single-threaded-epoll-coroutines-and-offload-pool.md)), and `pike_tui` communicates with `pike_session` solely via `SessionChannel` ([ADR-0002](./0002-three-stage-message-model-and-single-read-model.md)).
@@ -22,4 +22,4 @@ Implement `pike_tui` on an exception-free C++23 **line-buffered differential ter
 
 ## Consequences
 
-`md4c` and `utf8proc` stay confined strictly to `pike_tui` (enforced by `scripts/check_architecture_rules.py` and `cmake/ArchitectureBoundary.cmake`), and `DifferentialRenderer` remains testable deterministically against virtual terminal buffers without a live TTY.
+`md4c` and the generated Unicode layout tables stay confined strictly to `pike_tui` (enforced by `scripts/check_architecture_rules.py` and `cmake/ArchitectureBoundary.cmake`), and `DifferentialRenderer` remains testable deterministically against virtual terminal buffers without a live TTY.

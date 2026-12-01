@@ -6,7 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <limits>
 #include <optional>
 #include <span>
@@ -467,15 +468,16 @@ std::string BuildResizeHint(std::string_view display_path, ImageMime mime) {
                                                            "webp"};
   const std::string_view in = display_path.empty() ? "image" : display_path;
   const std::string out =
-      std::format("{}-resized.{}", in, kExt[static_cast<std::size_t>(mime)]);
+      pike::StrCat({in, "-resized.", kExt[static_cast<std::size_t>(mime)]});
   const std::string qi = ShellQuoteSingle(in);
   const std::string qo = ShellQuoteSingle(out);
-  return std::format(
-      "resize to <=8000px and <=3.75 MiB before re-reading, e.g.: "
-      "magick {} -resize '2000x2000>' {} (or ffmpeg -i {} -vf "
-      "\"scale='min(2000,iw)':'min(2000,ih)':force_original_aspect_ratio="
-      "decrease\" {})",
-      qi, qo, qi, qo);
+  constexpr std::string_view kFfmpegFilter =
+      " -vf \"scale='min(2000,iw)':'min(2000,ih)':"
+      "force_original_aspect_ratio=decrease\" ";
+  return pike::StrCat(
+      {"resize to <=8000px and <=3.75 MiB before re-reading, e.g.: magick ", qi,
+       " -resize '2000x2000>' ", qo, " (or ffmpeg -i ", qi, kFfmpegFilter, qo,
+       ")"});
 }
 
 std::expected<std::vector<std::byte>, ReadError> ReadAllBytes(

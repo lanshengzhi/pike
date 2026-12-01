@@ -242,11 +242,8 @@ std::string ResolveTimestamp(std::string_view timestamp) {
 }
 
 glz::raw_json RawJsonOrEmptyObject(std::string_view raw) {
-  if (!raw.empty()) {
-    glz::generic_u64 probe{};
-    if (!glz::read_json(probe, raw)) {
-      return glz::raw_json{std::string{raw}};
-    }
+  if (!raw.empty() && !glz::validate_json(raw)) {
+    return glz::raw_json{std::string{raw}};
   }
   return glz::raw_json{"{}"};
 }
@@ -293,8 +290,7 @@ std::optional<glz::raw_json> EncodeDetailsWithPikeMeta(
     return std::nullopt;
   }
   if (!has_meta) {
-    glz::generic_u64 probe{};
-    return glz::raw_json{!glz::read_json(probe, details_json)
+    return glz::raw_json{!glz::validate_json(details_json)
                              ? std::string{details_json}
                              : WriteJson(details_json)};
   }
@@ -302,10 +298,9 @@ std::optional<glz::raw_json> EncodeDetailsWithPikeMeta(
   std::map<std::string, glz::raw_json> det_obj;
   if (!details_json.empty() && glz::read_json(det_obj, details_json)) {
     det_obj.clear();
-    glz::generic_u64 probe{};
     det_obj[std::string{kRawDetailsKey}] = glz::raw_json{
-        !glz::read_json(probe, details_json) ? std::string{details_json}
-                                             : WriteJson(details_json)};
+        !glz::validate_json(details_json) ? std::string{details_json}
+                                          : WriteJson(details_json)};
   }
   det_obj[std::string{kPikeDetailsKey}] = glz::raw_json{WriteJson(meta)};
   return glz::raw_json{WriteJson(det_obj)};

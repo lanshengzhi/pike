@@ -13,7 +13,7 @@ namespace pike::tui {
                                             std::size_t pos);
 
 // Terminal column width of `text` ignoring ANSI CSI, OSC, APC, and DCS
-// sequences, measured via utf8proc grapheme clusters and character widths.
+// sequences, measured via UAX #29 grapheme clusters and Unicode display widths.
 [[nodiscard]] int VisibleWidth(std::string_view text);
 
 // Removes ANSI CSI, OSC, APC, and DCS escape sequences from `text`.

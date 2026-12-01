@@ -263,21 +263,7 @@ endfunction()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-# ---- Core & Test Dependencies ----
-
-# abseil-cpp (for absl::InlinedVector)
-set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
-set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(ABSL_USE_SYSTEM_INCLUDES ON CACHE BOOL "" FORCE)
-set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-pike_declare_dependency(
-  abseil-cpp
-  GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
-  GIT_TAG        20260817.0
-  GIT_SHALLOW    TRUE
-  SYSTEM
-  EXCLUDE_FROM_ALL
-)
+# ---- Test Dependencies ----
 
 # doctest (single test binary runner)
 set(DOCTEST_WITH_TESTS OFF CACHE BOOL "" FORCE)
@@ -296,7 +282,7 @@ pike_declare_dependency(
 # -fno-exceptions. Per AGENTS.md ("All targets compile with -fno-exceptions -fno-rtti"),
 # pike implements a zero-exception CliApp parser returning pike::Result<T>.
 
-FetchContent_MakeAvailable(abseil-cpp doctest)
+FetchContent_MakeAvailable(doctest)
 
 # ---- Serialization & Transport Dependencies ----
 
@@ -317,19 +303,6 @@ find_package(CURL REQUIRED)
 
 # ---- TUI Rendering Dependencies (ADR-0004) ----
 
-# utf8proc (grapheme/display-width measurement for the line-buffered TUI).
-# Linked PRIVATE into pike_tui; <utf8proc.h> never enters include/.
-set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
-set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
-pike_declare_dependency(
-  utf8proc
-  GIT_REPOSITORY https://github.com/JuliaStrings/utf8proc.git
-  GIT_TAG        v2.12.0
-  GIT_SHALLOW    TRUE
-  SYSTEM
-  EXCLUDE_FROM_ALL
-)
-
 # md4c (CommonMark / GFM Markdown parser for the line-buffered TUI).
 # Linked PRIVATE into pike_tui; <md4c.h> never enters include/.
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
@@ -341,4 +314,4 @@ pike_declare_dependency(
   SYSTEM
   EXCLUDE_FROM_ALL
 )
-FetchContent_MakeAvailable(utf8proc md4c)
+FetchContent_MakeAvailable(md4c)

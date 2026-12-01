@@ -6,7 +6,8 @@
 
 #include <csignal>
 #include <cstdint>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -189,7 +190,7 @@ std::string FormatDurationSeconds(std::uint64_t ms) {
     return std::to_string(ms / 1000U) + "s";
   }
   const double secs = static_cast<double>(ms) / 1000.0;
-  return std::format("{:.3g}s", secs);
+  return pike::FormatGeneral3(secs) + "s";
 }
 
 std::string DescribeBashStopStatus(

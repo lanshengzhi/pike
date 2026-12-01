@@ -3,8 +3,6 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 
-#include <absl/container/inlined_vector.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -56,7 +54,7 @@ struct CachePlan {
   CacheRetention retention{CacheRetention::kShort};
   bool cache_system{true};
   bool cache_tools{true};
-  absl::InlinedVector<std::size_t, 2> message_breakpoints{};
+  std::vector<std::size_t> message_breakpoints{};
 
   bool operator==(const CachePlan&) const = default;
 };

@@ -1,9 +1,15 @@
 #include "pike/support/Result.hpp"
 
-#include <format>
 #include <utility>
 
 namespace pike {
+
+Error::Error() noexcept = default;
+Error::~Error() = default;
+Error::Error(const Error&) = default;
+Error& Error::operator=(const Error&) = default;
+Error::Error(Error&&) noexcept = default;
+Error& Error::operator=(Error&&) noexcept = default;
 
 Error& Error::WithSysOrHttpCode(std::int64_t code_val) & noexcept {
   sys_or_http_code = code_val;
@@ -32,26 +38,44 @@ Error&& Error::WithPartialOutputEmitted(bool emitted) && noexcept {
   return std::move(*this);
 }
 
-Error& Error::PushFrame(std::source_location loc, std::string ctx) & {
+Error& Error::PushFrame(SourceLoc loc) & {
   frames.push_back(ErrorFrame{
-      .file = loc.file_name(),
-      .line = loc.line(),
-      .function = loc.function_name(),
+      .file = loc.file != nullptr ? loc.file : "",
+      .line = loc.line,
+      .function = loc.FunctionName(),
+      .context = {},
+  });
+  return *this;
+}
+
+Error&& Error::PushFrame(SourceLoc loc) && {
+  PushFrame(loc);
+  return std::move(*this);
+}
+
+Error& Error::PushFrame(SourceLoc loc, std::string ctx) & {
+  frames.push_back(ErrorFrame{
+      .file = loc.file != nullptr ? loc.file : "",
+      .line = loc.line,
+      .function = loc.FunctionName(),
       .context = std::move(ctx),
   });
   return *this;
 }
 
-Error&& Error::PushFrame(std::source_location loc, std::string ctx) && {
+Error&& Error::PushFrame(SourceLoc loc, std::string ctx) && {
   PushFrame(loc, std::move(ctx));
   return std::move(*this);
 }
 
 std::string Error::Format() const {
-  std::string out = std::format("Error[{}] (sys_or_http={}",
-                                ErrorCodeName(code), sys_or_http_code);
+  std::string out = "Error[";
+  out += ErrorCodeName(code);
+  out += "] (sys_or_http=";
+  out += std::to_string(sys_or_http_code);
   if (retry_after_ms > 0) {
-    out += std::format(", retry_after_ms={}", retry_after_ms);
+    out += ", retry_after_ms=";
+    out += std::to_string(retry_after_ms);
   }
   if (partial_output_emitted) {
     out += ", partial_output=true";
@@ -61,7 +85,17 @@ std::string Error::Format() const {
 
   for (std::size_t i = 0; i < frames.size(); ++i) {
     const auto& f = frames[i];
-    out += std::format("\n  #{} {}:{} ({})", i, f.file, f.line, f.function);
+    out += "\n  #";
+    out += std::to_string(i);
+    out += ' ';
+    out += f.file;
+    out += ':';
+    out += std::to_string(f.line);
+    if (!f.function.empty()) {
+      out += " (";
+      out += f.function;
+      out += ')';
+    }
     if (!f.context.empty()) {
       out += ": ";
       out += f.context;
@@ -70,7 +104,48 @@ std::string Error::Format() const {
   return out;
 }
 
-Error MakeError(ErrorCode code, std::string message, std::source_location loc) {
+ErrorBuilder::ErrorBuilder(Error err) noexcept : err_(std::move(err)) {}
+ErrorBuilder::~ErrorBuilder() = default;
+ErrorBuilder::ErrorBuilder(ErrorBuilder&&) noexcept = default;
+ErrorBuilder& ErrorBuilder::operator=(ErrorBuilder&&) noexcept = default;
+
+ErrorBuilder& ErrorBuilder::WithSysOrHttpCode(
+    std::int64_t code_val) & noexcept {
+  err_.sys_or_http_code = code_val;
+  return *this;
+}
+ErrorBuilder&& ErrorBuilder::WithSysOrHttpCode(
+    std::int64_t code_val) && noexcept {
+  err_.sys_or_http_code = code_val;
+  return std::move(*this);
+}
+
+ErrorBuilder& ErrorBuilder::WithRetryAfterMs(std::uint64_t ms) & noexcept {
+  err_.retry_after_ms = ms;
+  return *this;
+}
+ErrorBuilder&& ErrorBuilder::WithRetryAfterMs(std::uint64_t ms) && noexcept {
+  err_.retry_after_ms = ms;
+  return std::move(*this);
+}
+
+ErrorBuilder& ErrorBuilder::WithPartialOutputEmitted(bool emitted) & noexcept {
+  err_.partial_output_emitted = emitted;
+  return *this;
+}
+ErrorBuilder&& ErrorBuilder::WithPartialOutputEmitted(
+    bool emitted) && noexcept {
+  err_.partial_output_emitted = emitted;
+  return std::move(*this);
+}
+
+ErrorBuilder::operator std::unexpected<Error>() && noexcept {
+  return std::unexpected<Error>(std::move(err_));
+}
+
+ErrorBuilder::operator Error() && noexcept { return std::move(err_); }
+
+Error MakeError(ErrorCode code, std::string message, SourceLoc loc) {
   Error err;
   err.code = code;
   err.message = std::move(message);
@@ -78,9 +153,16 @@ Error MakeError(ErrorCode code, std::string message, std::source_location loc) {
   return err;
 }
 
-ErrorBuilder Fail(ErrorCode code, std::string message,
-                  std::source_location loc) {
+Error MakeError(ErrorCode code, const char* message, SourceLoc loc) {
+  return MakeError(code, std::string(message != nullptr ? message : ""), loc);
+}
+
+ErrorBuilder Fail(ErrorCode code, std::string message, SourceLoc loc) {
   return ErrorBuilder(MakeError(code, std::move(message), loc));
+}
+
+ErrorBuilder Fail(ErrorCode code, const char* message, SourceLoc loc) {
+  return ErrorBuilder(MakeError(code, message, loc));
 }
 
 std::string_view ErrorCodeName(ErrorCode code) noexcept {

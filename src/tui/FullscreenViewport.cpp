@@ -3,8 +3,7 @@
 #include "DifferentialRenderer.hpp"
 #include "InlineImage.hpp"
 #include "TextLayout.hpp"
-
-#include <utf8proc.h>
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +24,7 @@ struct DisplayGrapheme {
   std::size_t begin{0};
   std::size_t end{0};
   int width{0};
-  utf8proc_int32_t first_cp{-1};
+  std::int32_t first_cp{-1};
 };
 
 DisplayGrapheme NextDisplayGrapheme(std::string_view text, std::size_t pos) {
@@ -33,30 +32,26 @@ DisplayGrapheme NextDisplayGrapheme(std::string_view text, std::size_t pos) {
   if (pos >= text.size()) {
     return g;
   }
-  const utf8proc_ssize_t len = utf8proc_iterate(
-      reinterpret_cast<const utf8proc_uint8_t*>(text.data() + pos),
-      static_cast<utf8proc_ssize_t>(text.size() - pos), &g.first_cp);
-  if (len <= 0 || g.first_cp < 0) {
+  const Utf8Decoded first = DecodeUtf8(text.substr(pos));
+  if (first.bytes == 0 || first.codepoint < 0) {
     return {.begin = pos,
             .end = pos + 1,
             .width = 1,
             .first_cp = static_cast<unsigned char>(text[pos])};
   }
-  std::size_t cur = pos + static_cast<std::size_t>(len);
-  utf8proc_int32_t prev_cp = g.first_cp;
-  utf8proc_int32_t state = 0;
+  g.first_cp = first.codepoint;
+  std::size_t cur = pos + first.bytes;
+  std::int32_t prev_cp = g.first_cp;
+  std::int32_t state = 0;
   while (cur < text.size() && text[cur] != '\x1b' && text[cur] != '\n' &&
          text[cur] != '\r') {
-    utf8proc_int32_t next_cp = -1;
-    const utf8proc_ssize_t next_len = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + cur),
-        static_cast<utf8proc_ssize_t>(text.size() - cur), &next_cp);
-    if (next_len <= 0 || next_cp < 0 ||
-        utf8proc_grapheme_break_stateful(prev_cp, next_cp, &state)) {
+    const Utf8Decoded next = DecodeUtf8(text.substr(cur));
+    if (next.bytes == 0 || next.codepoint < 0 ||
+        GraphemeBreakStateful(prev_cp, next.codepoint, state)) {
       break;
     }
-    cur += static_cast<std::size_t>(next_len);
-    prev_cp = next_cp;
+    cur += next.bytes;
+    prev_cp = next.codepoint;
   }
   g.end = cur;
   g.width = VisibleWidth(text.substr(g.begin, g.end - g.begin));
@@ -69,17 +64,17 @@ enum class WordCellClass : std::uint8_t {
   kPunct,
 };
 
-bool IsUtf8SpaceCodepoint(utf8proc_int32_t cp) {
+bool IsUtf8SpaceCodepoint(std::int32_t cp) {
   if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' ||
       cp == '\f') {
     return true;
   }
-  const utf8proc_category_t cat = utf8proc_category(cp);
-  return cat == UTF8PROC_CATEGORY_ZS || cat == UTF8PROC_CATEGORY_ZL ||
-         cat == UTF8PROC_CATEGORY_ZP;
+  const UnicodeCategory cat = Category(cp);
+  return cat == UnicodeCategory::kZs || cat == UnicodeCategory::kZl ||
+         cat == UnicodeCategory::kZp;
 }
 
-WordCellClass ClassifyGrapheme(std::string_view grapheme, utf8proc_int32_t cp) {
+WordCellClass ClassifyGrapheme(std::string_view grapheme, std::int32_t cp) {
   if (grapheme.size() == 1) {
     const unsigned char c = static_cast<unsigned char>(grapheme[0]);
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
@@ -94,12 +89,12 @@ WordCellClass ClassifyGrapheme(std::string_view grapheme, utf8proc_int32_t cp) {
   if (IsUtf8SpaceCodepoint(cp)) {
     return WordCellClass::kSpace;
   }
-  const utf8proc_category_t cat = utf8proc_category(cp);
-  if (cat == UTF8PROC_CATEGORY_LU || cat == UTF8PROC_CATEGORY_LL ||
-      cat == UTF8PROC_CATEGORY_LT || cat == UTF8PROC_CATEGORY_LM ||
-      cat == UTF8PROC_CATEGORY_LO || cat == UTF8PROC_CATEGORY_ND ||
-      cat == UTF8PROC_CATEGORY_NL || cat == UTF8PROC_CATEGORY_NO ||
-      cat == UTF8PROC_CATEGORY_PC) {
+  const UnicodeCategory cat = Category(cp);
+  if (cat == UnicodeCategory::kLu || cat == UnicodeCategory::kLl ||
+      cat == UnicodeCategory::kLt || cat == UnicodeCategory::kLm ||
+      cat == UnicodeCategory::kLo || cat == UnicodeCategory::kNd ||
+      cat == UnicodeCategory::kNl || cat == UnicodeCategory::kNo ||
+      cat == UnicodeCategory::kPc) {
     return WordCellClass::kWord;
   }
   return WordCellClass::kPunct;
@@ -114,24 +109,20 @@ void AppendLowercaseUtf8(std::string_view text, std::string& out) {
       ++pos;
       continue;
     }
-    utf8proc_int32_t cp = -1;
-    const utf8proc_ssize_t len = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + pos),
-        static_cast<utf8proc_ssize_t>(text.size() - pos), &cp);
-    if (len <= 0 || cp < 0) {
+    const Utf8Decoded decoded = DecodeUtf8(text.substr(pos));
+    if (decoded.bytes == 0 || decoded.codepoint < 0) {
       out.push_back(text[pos++]);
       continue;
     }
-    std::array<utf8proc_uint8_t, 4> buf{};
-    const utf8proc_ssize_t enc_len =
-        utf8proc_encode_char(utf8proc_tolower(cp), buf.data());
+    std::array<char, 4> buf{};
+    const std::size_t enc_len =
+        EncodeUtf8(ToLower(decoded.codepoint), buf.data());
     if (enc_len > 0) {
-      out.append(reinterpret_cast<const char*>(buf.data()),
-                 static_cast<std::size_t>(enc_len));
+      out.append(buf.data(), enc_len);
     } else {
-      out.append(text.substr(pos, static_cast<std::size_t>(len)));
+      out.append(text.substr(pos, decoded.bytes));
     }
-    pos += static_cast<std::size_t>(len);
+    pos += decoded.bytes;
   }
 }
 

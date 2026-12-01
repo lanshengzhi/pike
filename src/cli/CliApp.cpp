@@ -9,7 +9,8 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <functional>
 #include <optional>
 #include <span>
@@ -351,7 +352,7 @@ Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
       }
       if (index + 1 >= args.size()) {
         return Fail(ErrorCode::kInvalidArgument,
-                    std::format("Error: Option '{}' requires a value", arg));
+                    StrCat({"Error: Option '", arg, "' requires a value"}));
       }
       if (opt.target != nullptr) {
         *opt.target = std::string(args[index + 1]);
@@ -417,19 +418,18 @@ Result<std::uint64_t> ParseNonNegativeUint64(std::string_view raw,
                                              std::string_view option_name) {
   if (raw.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
-                std::format("Error: Option '{}' requires a non-negative "
-                            "integer",
-                            option_name));
+                StrCat({"Error: Option '", option_name,
+                        "' requires a non-negative integer"}));
   }
   std::uint64_t val = 0;
   const char* begin = raw.data();
   const char* end = raw.data() + raw.size();
   const auto [ptr, ec] = std::from_chars(begin, end, val);
   if (ec != std::errc{} || ptr != end) {
-    return Fail(ErrorCode::kInvalidArgument,
-                std::format("Error: Option '{}' requires a non-negative "
-                            "integer (got '{}')",
-                            option_name, raw));
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        StrCat({"Error: Option '", option_name,
+                "' requires a non-negative integer (got '", raw, "')"}));
   }
   return val;
 }
@@ -498,10 +498,11 @@ std::vector<std::string_view> CollectSessionConflicts(const RawCliOptions& opts,
 }
 
 std::unexpected<Error> FailResumeNonInteractive(std::string_view mode_label) {
-  return Fail(ErrorCode::kInvalidArgument,
-              std::format("Error: --resume requires an interactive terminal; "
-                          "use --session <path|id> or --continue in {} mode",
-                          mode_label));
+  return Fail(
+      ErrorCode::kInvalidArgument,
+      StrCat({"Error: --resume requires an interactive terminal; use --session "
+              "<path|id> or --continue in ",
+              mode_label, " mode"}));
 }
 
 Status ValidateModeAndOptions(
@@ -514,9 +515,8 @@ Status ValidateModeAndOptions(
   if (opts.mode_arg.has_value() && *opts.mode_arg != "text" &&
       *opts.mode_arg != "json" && *opts.mode_arg != "rpc") {
     return Fail(ErrorCode::kInvalidArgument,
-                std::format("Error: Invalid --mode \"{}\". Valid values: "
-                            "text, json, rpc",
-                            *opts.mode_arg));
+                StrCat({"Error: Invalid --mode \"", *opts.mode_arg,
+                        "\". Valid values: text, json, rpc"}));
   }
   if (opts.print_flag && opts.mode_arg.has_value() && *opts.mode_arg == "rpc") {
     return Fail(ErrorCode::kInvalidArgument,
@@ -544,18 +544,17 @@ Status ValidateModeAndOptions(
   if (opts.tui_mode_arg.has_value() && *opts.tui_mode_arg != "fullscreen" &&
       *opts.tui_mode_arg != "regular") {
     return Fail(ErrorCode::kInvalidArgument,
-                std::format("Error: Invalid --tui-mode \"{}\". Valid values: "
-                            "fullscreen, regular",
-                            *opts.tui_mode_arg));
+                StrCat({"Error: Invalid --tui-mode \"", *opts.tui_mode_arg,
+                        "\". Valid values: fullscreen, regular"}));
   }
   if (opts.thinking_arg.has_value()) {
     thinking_level = pike::ai::ParseThinkingLevel(*opts.thinking_arg);
     if (!thinking_level.has_value()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  std::format("Error: Invalid thinking level \"{}\". Valid "
-                              "values: off, minimal, low, medium, high, xhigh, "
-                              "max",
-                              *opts.thinking_arg));
+      return Fail(
+          ErrorCode::kInvalidArgument,
+          StrCat({"Error: Invalid thinking level \"", *opts.thinking_arg,
+                  "\". Valid values: off, minimal, low, medium, high, xhigh, "
+                  "max"}));
     }
   }
   if ((opts.list_models_refresh || opts.list_models_all) &&
@@ -689,9 +688,8 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
   } else {
     return Fail(
         ErrorCode::kInvalidArgument,
-        std::format("Error: Unknown 'pike session' subcommand '{}' (expected "
-                    "list, search, export, import, or delete)",
-                    sub));
+        StrCat({"Error: Unknown 'pike session' subcommand '", sub,
+                "' (expected list, search, export, import, or delete)"}));
   }
 
   std::vector<std::string> positionals;
@@ -738,7 +736,7 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
     }
     if (arg.starts_with('-')) {
       return Fail(ErrorCode::kInvalidArgument,
-                  std::format("Error: Unknown option: '{}'", arg));
+                  StrCat({"Error: Unknown option: '", arg, "'"}));
     }
     positionals.emplace_back(arg);
   }
@@ -798,10 +796,22 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
   return plan;
 }
 
+void AppendHelpRow(std::string& out, std::string_view left,
+                   std::string_view desc) {
+  out += "  ";
+  out += left;
+  if (left.size() < 26) {
+    out.append(26 - left.size(), ' ');
+  }
+  out += ' ';
+  out += desc;
+  out += '\n';
+}
+
 }  // namespace
 
 std::string FormatPikeVersion() {
-  return std::format("{} {}", kAppName, pike::kVersion);
+  return StrCat({kAppName, " ", pike::kVersion});
 }
 
 std::string FormatPikeHelp() {
@@ -824,9 +834,8 @@ std::string FormatPikeHelp() {
   out += "  -v, --version              Print version and exit\n";
 
   for (const FlagDef& flag : grammar.flags) {
-    out += std::format("  {:<26} {}\n",
-                       FormatOptionNames(flag.short_name, flag.long_name),
-                       flag.description);
+    AppendHelpRow(out, FormatOptionNames(flag.short_name, flag.long_name),
+                  flag.description);
   }
 
   for (const OptionDef& opt : grammar.options) {
@@ -834,18 +843,18 @@ std::string FormatPikeHelp() {
     names += opt.optional_value ? " [" : " <";
     names += opt.value_name;
     names += opt.optional_value ? "]" : ">";
-    out += std::format("  {:<26} {}\n", names, opt.description);
+    AppendHelpRow(out, names, opt.description);
   }
 
   out += "\nSubcommands:\n";
-  out += std::format("  {:<26} {}\n", "session",
-                     "Manage persisted sessions (list|search|export|import|"
-                     "delete)");
-  out += std::format("  {:<26} {}\n", "provider",
-                     "Manage LLM providers and credentials "
-                     "(list|add|remove|login|logout|test)");
-  out += std::format("  {:<26} {}\n", "mcp",
-                     "Manage MCP servers (add|remove|list|login|logout)");
+  AppendHelpRow(out, "session",
+                "Manage persisted sessions (list|search|export|import|delete)");
+  AppendHelpRow(
+      out, "provider",
+      "Manage LLM providers and credentials (list|add|remove|login|logout|"
+      "test)");
+  AppendHelpRow(out, "mcp",
+                "Manage MCP servers (add|remove|list|login|logout)");
   return out;
 }
 
@@ -901,7 +910,7 @@ Result<std::optional<CliPlan>> ParseTopLevelOptions(
         continue;
       }
       return Fail(ErrorCode::kInvalidArgument,
-                  std::format("Error: Unknown option: '{}'", arg));
+                  StrCat({"Error: Unknown option: '", arg, "'"}));
     }
     opts.prompt_parts.emplace_back(arg);
   }

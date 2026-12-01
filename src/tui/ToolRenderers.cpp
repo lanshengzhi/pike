@@ -16,7 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <functional>
 #include <map>
 #include <optional>
@@ -1159,8 +1160,9 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
           : ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("$ ")) +
                 ctx.theme.Fg(ThemeToken::kToolOutput, "...");
   if (call.timeout.has_value() && *call.timeout > 0.0) {
-    header += ctx.theme.Fg(ThemeToken::kMuted,
-                           std::format(" (timeout {:g}s)", *call.timeout));
+    header += ctx.theme.Fg(
+        ThemeToken::kMuted,
+        pike::StrCat({" (timeout ", pike::FormatGeneral(*call.timeout), "s)"}));
   }
   if (details.has_value() && details->execution_stop == "detached" &&
       details->job_id.has_value() && !details->job_id->empty()) {

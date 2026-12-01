@@ -4,7 +4,6 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdio>
-#include <format>
 #include <string>
 #include <string_view>
 
@@ -132,7 +131,7 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
       return 0;
     }
   }
-  return std::format("{}", 0).empty() ? 1 : 0;
+  return 0;
 }
 
 }  // namespace pike::cli

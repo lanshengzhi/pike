@@ -4,7 +4,8 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <format>
+#include "pike/support/StrFormat.hpp"
+
 #include <optional>
 #include <set>
 #include <span>
@@ -338,9 +339,9 @@ RefMatch ResolveReferenceImpl(std::string_view text,
     return inner;
   }
   inner.thinking_level.reset();
-  inner.warning = std::format(
-      "Invalid thinking level \"{}\" in pattern \"{}\". Using default instead.",
-      suffix, text);
+  inner.warning =
+      pike::StrCat({"Invalid thinking level \"", suffix, "\" in pattern \"",
+                    text, "\". Using default instead."});
   return inner;
 }
 
@@ -423,16 +424,15 @@ CliModelResolution ResolveCliModel(
       if (i > 0) joined += ", ";
       joined += names[i];
     }
-    out.error = std::format(
-        "Model \"{}\" is ambiguous across providers: {}. Use provider/model.",
-        trimmed, joined);
+    out.error = pike::StrCat({"Model \"", trimmed,
+                              "\" is ambiguous across providers: ", joined,
+                              ". Use provider/model."});
     return out;
   }
 
-  out.error = std::format(
-      "Model \"{}\" not found. Use 'pike --list-models' to see available "
-      "models.",
-      trimmed);
+  out.error = pike::StrCat(
+      {"Model \"", trimmed,
+       "\" not found. Use 'pike --list-models' to see available models."});
   return out;
 }
 
@@ -473,7 +473,7 @@ void ResolveGlobScopePattern(std::string_view pattern,
   }
   if (matches.empty()) {
     out.warnings.push_back(
-        std::format("No models match pattern \"{}\"", pattern));
+        pike::StrCat({"No models match pattern \"", pattern, "\""}));
   }
   for (const ModelInfo* m : matches) {
     AddScopedModelUnique(out, *m, level);
@@ -502,7 +502,7 @@ ModelScopeResolution ResolveModelScope(std::span<const std::string> patterns,
         pattern, models, /*fuzzy=*/true, /*lenient_thinking=*/true);
     if (matched.status == RefStatus::kNotFound) {
       out.warnings.push_back(
-          std::format("No models match pattern \"{}\"", pattern));
+          pike::StrCat({"No models match pattern \"", pattern, "\""}));
       continue;
     }
     if (!matched.warning.empty()) {
@@ -518,10 +518,9 @@ ModelScopeResolution ResolveModelScope(std::span<const std::string> patterns,
         if (!joined.empty()) joined += ", ";
         joined += p;
       }
-      out.warnings.push_back(std::format(
-          "Pattern \"{}\" matches several providers: {}. Use provider/id to "
-          "choose one.",
-          pattern, joined));
+      out.warnings.push_back(pike::StrCat(
+          {"Pattern \"", pattern, "\" matches several providers: ", joined,
+           ". Use provider/id to choose one."}));
     }
     for (const ModelInfo* m : matched.candidates) {
       AddScopedModelUnique(out, *m, matched.thinking_level);
@@ -573,15 +572,15 @@ std::string FormatTokenCount(std::int64_t count) {
   }
   if (count >= 1'000'000) {
     if (count % 1'000'000 == 0) {
-      return std::format("{}M", count / 1'000'000);
+      return std::to_string(count / 1'000'000) + "M";
     }
-    return std::format("{:.1f}M", static_cast<double>(count) / 1'000'000.0);
+    return pike::FormatFixed1(static_cast<double>(count) / 1'000'000.0) + "M";
   }
   if (count >= 1'000) {
     if (count % 1'000 == 0) {
-      return std::format("{}K", count / 1'000);
+      return std::to_string(count / 1'000) + "K";
     }
-    return std::format("{:.1f}K", static_cast<double>(count) / 1'000.0);
+    return pike::FormatFixed1(static_cast<double>(count) / 1'000.0) + "K";
   }
   return std::to_string(count);
 }

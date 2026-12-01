@@ -1,6 +1,6 @@
 #include "TerminalSanitize.hpp"
 
-#include <utf8proc.h>
+#include "Unicode.hpp"
 
 #include <cstddef>
 #include <string>
@@ -43,7 +43,7 @@ constexpr bool IsCsiFinal(unsigned char byte) noexcept {
 // Terminal format controls and C1 controls can hide, reorder, or corrupt
 // content even when assigned zero display width. Variation selectors remain
 // available for emoji presentation.
-bool CodepointRequiresSubstitution(utf8proc_int32_t cp) noexcept {
+bool CodepointRequiresSubstitution(std::int32_t cp) noexcept {
   if (cp >= 0x0080 && cp <= 0x009F) {
     return true;  // C1 controls
   }
@@ -71,8 +71,8 @@ bool CodepointRequiresSubstitution(utf8proc_int32_t cp) noexcept {
   if (cp >= 0xE0000 && cp <= 0xE007F) {
     return true;  // language tags
   }
-  const utf8proc_category_t category = utf8proc_category(cp);
-  return category == UTF8PROC_CATEGORY_CC || category == UTF8PROC_CATEGORY_CS;
+  const UnicodeCategory category = Category(cp);
+  return category == UnicodeCategory::kCc || category == UnicodeCategory::kCs;
 }
 
 }  // namespace
@@ -243,11 +243,8 @@ std::string SanitizeDisplayImpl(std::string_view text, bool flatten) {
       continue;
     }
 
-    utf8proc_int32_t cp = -1;
-    const utf8proc_ssize_t decoded = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
-        static_cast<utf8proc_ssize_t>(text.size() - offset), &cp);
-    if (decoded <= 0 || cp < 0) {
+    const Utf8Decoded decoded = DecodeUtf8(text.substr(offset));
+    if (decoded.bytes == 0 || decoded.codepoint < 0) {
       out.push_back('?');
       zero_width_run = 0;
       previous_was_space = false;
@@ -255,13 +252,14 @@ std::string SanitizeDisplayImpl(std::string_view text, bool flatten) {
       continue;
     }
 
-    const auto cp_len = static_cast<std::size_t>(decoded);
+    const std::int32_t cp = decoded.codepoint;
+    const std::size_t cp_len = decoded.bytes;
     if (CodepointRequiresSubstitution(cp)) {
       out.push_back('?');
       zero_width_run = 0;
       previous_was_space = false;
     } else {
-      const int cells = utf8proc_charwidth(cp);
+      const int cells = CharWidth(cp);
       if (cells <= 0) {
         if (zero_width_run < kMaxZeroWidthPerBase) {
           out.append(text.data() + offset, cp_len);
