@@ -663,13 +663,16 @@ class FakeMcpHttpServer {
                         R"(,"nextCursor":"page-2"}})",
                     "OK");
       }
-      tools =
-          R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}})";
-      if (!config_.paged_tools) {
-        tools +=
-            R"(,{"name":"fail_tool","description":"Always reports a tool error.","inputSchema":{"type":"object"}})";
+      if (config_.paged_tools) {
+        if (cursor != "page-2") {
+          return Empty(400, "Bad Request");
+        }
+        tools =
+            R"([{"name":"echo_page2","description":"Echo from the second page.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}])";
+      } else {
+        tools =
+            R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}},{"name":"fail_tool","description":"Always reports a tool error.","inputSchema":{"type":"object"}}])";
       }
-      tools += "]";
       return Json(200,
                   R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{"tools":)" +
                       tools + "}}",
@@ -694,7 +697,7 @@ class FakeMcpHttpServer {
           }
         }
         result = R"({"content":[{"type":"text","text":")" +
-                 JsonEscape("echo:" + arguments) + R"("}],"isError":false})";
+                 JsonEscape(tool + ":" + arguments) + R"("}],"isError":false})";
       }
       const std::string response =
           R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":)" + result + "}";

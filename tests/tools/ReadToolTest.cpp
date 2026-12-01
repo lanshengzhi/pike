@@ -176,16 +176,26 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
 
     std::string huge;
     huge.reserve(4U * 1024U * 1024U + 8192U);
-    for (int i = 1; huge.size() < 4U * 1024U * 1024U + 4096U; ++i) {
-      huge +=
-          "tail_row_" + std::to_string(i) + "_" + std::string(48, 'z') + "\n";
+    int line_count = 0;
+    while (huge.size() < 4U * 1024U * 1024U + 4096U) {
+      ++line_count;
+      huge += "tail_row_" + std::to_string(line_count) + "_" +
+              std::string(48, 'z') + "\n";
     }
     WriteFile(f.Path("big_tail.log"), huge);
     const ToolOutcome big_tail =
         f.Read(R"({"path":"big_tail.log","offset":-3})");
     REQUIRE(big_tail.success);
     CHECK(big_tail.content.find("line numbers omitted") != std::string::npos);
-    CHECK(big_tail.content.find("tail_row_") != std::string::npos);
+    for (int line = line_count - 2; line <= line_count; ++line) {
+      const std::string marker = "tail_row_" + std::to_string(line) + "_";
+      CAPTURE(marker);
+      CHECK(big_tail.content.find(marker) != std::string::npos);
+    }
+    CHECK(big_tail.content.find("tail_row_1_") == std::string::npos);
+    const std::string before_tail =
+        "tail_row_" + std::to_string(line_count - 3) + "_";
+    CHECK(big_tail.content.find(before_tail) == std::string::npos);
   }
 }
 

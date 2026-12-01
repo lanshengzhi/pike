@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -124,7 +125,7 @@ TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
   SUBCASE(
       "every ErrorCode round-trips through ErrorCodeName and "
       "ErrorCodeFromName") {
-    constexpr std::array<pike::ErrorCode, 25> kAllCodes = {
+    constexpr auto kAllCodes = std::to_array<pike::ErrorCode>({
         pike::ErrorCode::kUnknown,
         pike::ErrorCode::kInvalidArgument,
         pike::ErrorCode::kNotFound,
@@ -148,17 +149,19 @@ TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
         pike::ErrorCode::kDatabaseError,
         pike::ErrorCode::kRecursionLimitExceeded,
         pike::ErrorCode::kBusy,
-    };
+    });
 
+    std::set<std::string_view> names;
     for (const pike::ErrorCode code : kAllCodes) {
       const std::string_view name = pike::ErrorCodeName(code);
       CAPTURE(name);
-      CHECK(!name.empty());
-      if (code != pike::ErrorCode::kUnknown) {
-        CHECK(name != "Unknown");
-      }
+      CHECK_FALSE(name.empty());
+      CHECK(names.insert(name).second);
       CHECK(pike::ErrorCodeFromName(name) == code);
     }
+    CHECK(pike::ErrorCodeName(pike::ErrorCode::kUnknown) == "Unknown");
+    CHECK(pike::ErrorCodeName(pike::ErrorCode::kIoError) == "IoError");
+    CHECK(pike::ErrorCodeName(pike::ErrorCode::kBusy) == "Busy");
     CHECK(pike::ErrorCodeName(pike::ErrorCode::kRecursionLimitExceeded) ==
           "RecursionLimitExceeded");
     CHECK(pike::ErrorCodeFromName("RecursionLimitExceeded") ==

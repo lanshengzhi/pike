@@ -99,6 +99,19 @@ void CollectNonSnakeCaseKeys(const glz::generic& value, const std::string& path,
   }
 }
 
+// Compare the full JSON documents independently of formatting and key order.
+void CheckPersistedJson(std::string_view actual, std::string_view expected) {
+  glz::generic_sorted actual_doc;
+  glz::generic_sorted expected_doc;
+  REQUIRE_FALSE(glz::read_json(actual_doc, actual));
+  REQUIRE_FALSE(glz::read_json(expected_doc, expected));
+  const auto actual_canonical = actual_doc.dump();
+  const auto expected_canonical = expected_doc.dump();
+  REQUIRE(actual_canonical.has_value());
+  REQUIRE(expected_canonical.has_value());
+  CHECK(*actual_canonical == *expected_canonical);
+}
+
 void AssertJsonSnakeCase(std::string_view label, std::string_view json,
                          bool allow_json_schema_keywords = false) {
   glz::generic doc{};
@@ -226,7 +239,69 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     REQUIRE(ifs.good());
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    AssertJsonSnakeCase("config.json", oss.str());
+    const std::string saved = oss.str();
+    CheckPersistedJson(saved, R"({
+      "default_model": "anthropic/claude-sonnet-4-5",
+      "default_thinking": "medium",
+      "http_idle_timeout_ms": 60000,
+      "default_project_trust": "ask",
+      "steering_mode": "one_at_a_time",
+      "follow_up_mode": "all",
+      "compaction": {"enabled": true},
+      "retry": {"enabled": true},
+      "enabled_models": ["anthropic/claude-sonnet-4-5"],
+      "tui": {
+        "default_provider": "anthropic",
+        "theme": "dark",
+        "show_cache_miss_notices": true,
+        "quiet_startup": "header",
+        "double_escape_action": "tree",
+        "tree_filter_mode": "default",
+        "enable_skill_commands": true,
+        "mode": "fullscreen",
+        "fullscreen_exit_output": "transcript",
+        "fullscreen_scrollbar": "auto",
+        "fullscreen_copy_on_select": true,
+        "fullscreen_wheel_scroll_lines": 3,
+        "hide_thinking_block": false,
+        "editor_padding_x": 1,
+        "output_pad": 1,
+        "autocomplete_max_visible": 5,
+        "show_hardware_cursor": false,
+        "terminal": {
+          "show_images": true,
+          "image_width_cells": 60,
+          "clear_on_shrink": false,
+          "show_terminal_progress": true
+        },
+        "images": {"auto_resize": true, "block_images": false},
+        "markdown": {"mermaid": "streaming"}
+      },
+      "providers": {
+        "local_gateway": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:4000/v1",
+          "api_key_env": "LOCAL_GATEWAY_KEY",
+          "extra_headers": {"x_custom_header": "value"},
+          "models": [{
+            "id": "gw-pro",
+            "name": "Gateway Pro",
+            "context_window": 200000,
+            "max_output_tokens": 16384,
+            "input_modalities": ["text", "image"],
+            "reasoning_levels": ["low", "high", "xhigh"],
+            "pricing": {
+              "input_per_million": 3.0,
+              "output_per_million": 15.0,
+              "cache_read_per_million": 0.3,
+              "cache_write_per_million": 3.75,
+              "cache_write_1h_per_million": 6.0
+            }
+          }]
+        }
+      }
+    })");
+    AssertJsonSnakeCase("config.json", saved);
 
     fs::remove_all(tmp_dir, ec);
   }
@@ -264,10 +339,7 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     REQUIRE(!ec);
 
     const fs::path cache_path = tmp_dir / "model-catalog-cache.json";
-    {
-      std::ofstream seed(cache_path, std::ios::binary | std::ios::trunc);
-      REQUIRE(seed.good());
-      seed << R"({
+    constexpr std::string_view kSeed = R"({
         "version": 1,
         "providers": {
           "local_gateway": {
@@ -301,21 +373,58 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
           }
         }
       })";
+    {
+      std::ofstream seed(cache_path, std::ios::binary | std::ios::trunc);
+      REQUIRE(seed.good());
+      seed << kSeed;
+      REQUIRE(seed.good());
     }
 
     pike::EventLoop loop;
     pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
     pike::ai::ModelCatalog::Config cfg{};
     cfg.cache_path = cache_path.string();
+    cfg.providers["local_gateway"].base_url = "http://127.0.0.1:4000/v1";
     pike::ai::ModelCatalog catalog(http, std::move(cfg));
-    REQUIRE(catalog.LoadCache().loaded);
+    const auto report = catalog.LoadCache();
+    REQUIRE(report.loaded);
+    REQUIRE(report.provider_count == 1);
+    const auto model = catalog.ResolveModel("local_gateway", "gw-pro");
+    REQUIRE(model.has_value());
+    if (!model.has_value()) return;
+    CHECK(model->id == "gw-pro");
+    CHECK(model->name == "Gateway Pro");
+    CHECK(model->kind == pike::ai::ModelKind::kChat);
+    CHECK(model->context_window == 200000);
+    CHECK(model->max_output_tokens == 16384);
+    CHECK(model->provenance == pike::ai::MetadataProvenance::kCached);
+    CHECK(model->input_modalities ==
+          std::vector<pike::ai::InputModality>{
+              pike::ai::InputModality::kText, pike::ai::InputModality::kImage});
+    CHECK(model->reasoning_levels == std::vector<pike::ai::ThinkingLevel>{
+                                         pike::ai::ThinkingLevel::kLow,
+                                         pike::ai::ThinkingLevel::kHigh,
+                                         pike::ai::ThinkingLevel::kXHigh});
+    const pike::ai::ModelPricing pricing{.input_per_million = 3.0,
+                                         .output_per_million = 15.0,
+                                         .cache_read_per_million = 0.3,
+                                         .cache_write_per_million = 3.75,
+                                         .cache_write_1h_per_million = 6.0};
+    CHECK(model->pricing == pricing);
+    const pike::ai::PromptCacheMetadata prompt_cache{.short_ttl_seconds = 300,
+                                                     .long_ttl_seconds = 3600};
+    CHECK(model->prompt_cache == prompt_cache);
+    REQUIRE(fs::remove(cache_path, ec));
+    REQUIRE_FALSE(ec);
     REQUIRE(catalog.SaveCache().has_value());
 
     std::ifstream ifs(cache_path);
     REQUIRE(ifs.good());
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    AssertJsonSnakeCase("model-catalog-cache.json", oss.str());
+    const std::string saved = oss.str();
+    CheckPersistedJson(saved, kSeed);
+    AssertJsonSnakeCase("model-catalog-cache.json", saved);
 
     fs::remove_all(tmp_dir, ec);
   }

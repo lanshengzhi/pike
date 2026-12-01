@@ -2,7 +2,6 @@
 
 #include <doctest/doctest.h>
 
-#include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 
 #include <cstdlib>
@@ -28,7 +27,7 @@ TEST_CASE(
   TempDir tmp;
   const std::string data_dir = tmp.Path() + "/nested/data";
   const pike::config::ProviderCredentialStore store{data_dir};
-  CHECK(store.path() == pike::config::ProviderCredentialsPath(data_dir));
+  CHECK(store.path() == data_dir + "/provider-credentials.json");
 
   SUBCASE("missing file returns empty without creating directory or file") {
     const auto all = store.LoadAll();

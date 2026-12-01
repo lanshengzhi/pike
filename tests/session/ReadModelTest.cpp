@@ -292,31 +292,51 @@ TEST_CASE(
     ReadModelBase base;
     base.session_id = "s-seed";
     std::vector<ReadModelPatch> patches;
-    ReadModelBase stepwise = base;
+    ReadModelBase expected = base;
     for (std::uint64_t rev = 1; rev <= 60; ++rev) {
-      ReadModelPatch p{.revision = rev,
-                       .payload = AssistantTextDelta{.text = "x"}};
-      switch (rng() % 4) {
+      ReadModelPatch patch{.revision = rev};
+      switch (rng() % 5) {
         case 0:
-          p.payload = AssistantTextDelta{.text = "t"};
+          patch.payload = AssistantTextDelta{.text = "t"};
+          expected.streaming_text += 't';
           break;
         case 1:
-          p.payload = AssistantReasoningDelta{.text = "r"};
+          patch.payload = AssistantReasoningDelta{.text = "r"};
+          expected.streaming_reasoning += 'r';
           break;
         case 2:
-          p.payload = QueuedPromptsChanged{
+          patch.payload = QueuedPromptsChanged{
               .prompts = {QueuedPrompt{.id = rev, .text = "m"}}};
+          expected.queued_prompts = {{.id = rev, .text = "m"}};
+          break;
+        case 3:
+          patch.payload = PromptAdmitted{.prompt = "next"};
+          expected.status = SessionStatus::kRunning;
+          expected.streaming_text.clear();
+          expected.streaming_reasoning.clear();
           break;
         default:
-          p.payload = RunFinished{.outcome = RunOutcome::kCompleted};
+          patch.payload = RunFinished{.outcome = RunOutcome::kCompleted};
+          expected.status = SessionStatus::kIdle;
+          expected.streaming_text.clear();
+          expected.streaming_reasoning.clear();
           break;
       }
-      stepwise = ApplyReadModelPatch(stepwise, p);
-      patches.push_back(std::move(p));
+      ++expected.revision;
+      patches.push_back(std::move(patch));
+
+      // Check every prefix so a later run or queue change cannot mask a bad
+      // intermediate state.
+      CAPTURE(rev);
+      const auto replayed = ApplyReadModelPatches(base, patches);
+      REQUIRE(replayed.has_value());
+      if (!replayed.has_value()) break;
+      CHECK(replayed->revision == expected.revision);
+      CHECK(replayed->streaming_text == expected.streaming_text);
+      CHECK(replayed->streaming_reasoning == expected.streaming_reasoning);
+      CHECK(replayed->queued_prompts == expected.queued_prompts);
+      CHECK(replayed->status == expected.status);
     }
-    const auto replayed = ApplyReadModelPatches(base, patches);
-    REQUIRE(replayed.has_value());
-    CHECK(*replayed == stepwise);
   }
 }
 
@@ -362,8 +382,20 @@ TEST_CASE(
           coord.Subscribe([&](const ReadModelEvent&) { ++scoped_hits; });
       CHECK(scoped_hits == 1);
     }
-    outliving = coord.Subscribe({});
+    MirroredStream live_mirror;
+    auto live = coord.Subscribe(
+        [&](const ReadModelEvent& ev) { live_mirror.Ingest({ev}); });
+    const auto before_rename = live_mirror.state.revision;
+    REQUIRE(coord
+                .Submit(SessionCommand{pike::session::SetSessionName{
+                    .name = "renamed after unsubscribe"}})
+                .has_value());
+    CHECK(live_mirror.failure.empty());
+    CHECK(live_mirror.state.revision > before_rename);
+    CHECK(live_mirror.state.session_name == "renamed after unsubscribe");
     CHECK(scoped_hits == 1);
+
+    outliving = coord.Subscribe({});
   }
   outliving.Reset();
 }

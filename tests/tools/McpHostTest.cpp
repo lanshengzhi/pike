@@ -228,14 +228,18 @@ TEST_CASE(
     auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
     REQUIRE(host.has_value());
     CHECK(pipeline.HasTool("mcp__sse__echo"));
-    CHECK(host->ToolCount() >= 1);
+    REQUIRE(pipeline.HasTool("mcp__sse__echo_page2"));
+    CHECK(host->ToolCount() >= 2);
 
     const std::vector<ToolCallRequest> call1{
-        {.id = "c1", .name = "mcp__sse__echo", .arguments = R"({"k":"v"})"}};
+        {.id = "c1",
+         .name = "mcp__sse__echo_page2",
+         .arguments = R"({"text":"page-two payload"})"}};
     const auto out = pike::test::ExecuteBatchSync(loop, pipeline, call1);
     REQUIRE(out.size() == 1);
     CHECK(out[0].success);
-    CHECK(out[0].content.find("v") != std::string::npos);
+    CHECK(out[0].content.find("echo_page2:") != std::string::npos);
+    CHECK(out[0].content.find("page-two payload") != std::string::npos);
 
     // Expiring the HTTP session recovers transparently on the next tool call.
     srv.ExpireSession();

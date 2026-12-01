@@ -1,6 +1,7 @@
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include "LoopbackHttpServer.hpp"
 #include "PikeE2ERunner.hpp"
@@ -213,10 +214,24 @@ TEST_CASE(
   //    `add <preset> --api-key-stdin` defaults URL/protocol cleanly.
   const auto list_json =
       RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, dir.Path());
-  CHECK(list_json.exit_code == 0);
-  CHECK(list_json.stdout_text.find("\"auth_source\"") != std::string::npos);
-  CHECK(list_json.stdout_text.find("\"is_preset\"") != std::string::npos);
-  CHECK(list_json.stdout_text.find("\"local_gw\"") != std::string::npos);
+  REQUIRE(list_json.exit_code == 0);
+  glz::generic listing;
+  REQUIRE_FALSE(glz::read_json(listing, list_json.stdout_text));
+  REQUIRE(listing.contains("providers"));
+  if (!listing.contains("providers")) return;
+  const auto* providers = listing["providers"].get_if<glz::generic::array_t>();
+  REQUIRE(providers != nullptr);
+  if (providers == nullptr) return;
+  const auto local_gw = std::ranges::find_if(*providers, [](const auto& row) {
+    return row.contains("name") && row["name"].is_string() &&
+           row["name"].get_string() == "local_gw";
+  });
+  REQUIRE(local_gw != providers->end());
+  if (local_gw == providers->end()) return;
+  const auto& auth_source = (*local_gw)["auth_source"];
+  CHECK((auth_source.is_string() && auth_source.get_string() == "stored"));
+  const auto& is_preset = (*local_gw)["is_preset"];
+  CHECK((is_preset.is_boolean() && !is_preset.get_boolean()));
 
   // Undocumented --skip-probe flag is rejected cleanly as an unknown option.
   const auto rejected_skip = RunPikeOnLoop(

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace {
@@ -33,36 +34,29 @@ TEST_SUITE("PathUtils") {
   }
 
   TEST_CASE("ResolvePathToCwd resolves relative, absolute, and tilde paths") {
-    std::error_code ec;
-    const fs::path tmp_root = fs::temp_directory_path(ec);
-    REQUIRE(!ec);
-    const fs::path base = tmp_root / "pike_path_utils_test";
-    const std::string base_str = base.lexically_normal().generic_string();
+    constexpr std::string_view kBase = "/tmp/pike_path_utils_test";
 
-    auto rel = pike::ResolvePathToCwd("sub/../file.txt", base_str);
+    auto rel = pike::ResolvePathToCwd("sub/../file.txt", kBase);
     REQUIRE(rel.has_value());
-    CHECK(*rel == (base / "file.txt").lexically_normal().generic_string());
+    CHECK(*rel == "/tmp/pike_path_utils_test/file.txt");
 
-    auto at_prefixed = pike::ResolvePathToCwd("@dir/item.cpp", base_str);
+    auto at_prefixed = pike::ResolvePathToCwd("@dir/item.cpp", kBase);
     REQUIRE(at_prefixed.has_value());
-    CHECK(*at_prefixed ==
-          (base / "dir" / "item.cpp").lexically_normal().generic_string());
+    CHECK(*at_prefixed == "/tmp/pike_path_utils_test/dir/item.cpp");
 
-    auto abs = pike::ResolvePathToCwd("/tmp/example/../out.txt", base_str);
+    auto abs = pike::ResolvePathToCwd("/tmp/example/../out.txt", kBase);
     REQUIRE(abs.has_value());
     CHECK(*abs == "/tmp/out.txt");
 
-    const std::string fake_home =
-        (base / "fake_home").lexically_normal().generic_string();
-    ScopedEnv home_env{"HOME", fake_home};
+    ScopedEnv home_env{"HOME", "/tmp/pike_fake_home"};
 
-    auto home_only = pike::ResolvePathToCwd("~", base_str);
+    auto home_only = pike::ResolvePathToCwd("~", kBase);
     REQUIRE(home_only.has_value());
-    CHECK(*home_only == fake_home);
+    CHECK(*home_only == "/tmp/pike_fake_home");
 
-    auto home_child = pike::ResolvePathToCwd("~/notes.md", base_str);
+    auto home_child = pike::ResolvePathToCwd("~/notes.md", kBase);
     REQUIRE(home_child.has_value());
-    CHECK(*home_child == fake_home + "/notes.md");
+    CHECK(*home_child == "/tmp/pike_fake_home/notes.md");
   }
 
   TEST_CASE("ResolvePathToCwd stays purely lexical across symlinks") {

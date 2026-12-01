@@ -193,9 +193,21 @@ TEST_CASE(
       [](const glz::generic& d) { return IsResponseWithId(d, "p4"); });
   CHECK((*FindResp(q, "p2"))["data"]["text"].get_string().find(
             "Hello, world") != std::string::npos);
-  CHECK((*FindResp(q, "p3"))["data"]["messages"].get_array().size() ==
-        static_cast<std::size_t>(
-            (*FindResp(q, "p4"))["data"]["messageCount"].get_number()));
+  const auto* messages = FindResp(q, "p3");
+  REQUIRE(messages != nullptr);
+  const auto* state = FindResp(q, "p4");
+  REQUIRE(state != nullptr);
+  if (messages == nullptr || state == nullptr) return;
+
+  // The first prompt adds a system message for Session Genesis.
+  const auto& history = (*messages)["data"]["messages"].get_array();
+  CHECK(history.size() == 3);
+  CHECK((*state)["data"]["messageCount"].get_number() == 3);
+  if (history.size() == 3) {
+    CHECK(history[0]["role"].get_string() == "system");
+    CHECK(history[1]["role"].get_string() == "user");
+    CHECK(history[2]["role"].get_string() == "assistant");
+  }
 
   const auto [code, err] = proc.CloseStdinAndWait();
   CHECK(code == 0);

@@ -363,13 +363,33 @@ TEST_CASE(
   CHECK(h.vt.Contains("/help"));
   h.Type("\x15");
 
-  // Interactive overlays open and dismiss cleanly on Escape.
-  for (std::string_view cmd :
-       {"/settings", "/model", "/tree", "/resume", "/provider", "/theme"}) {
-    h.SubmitLine(cmd);
+  constexpr std::pair<std::string_view, std::string_view> kOverlays[] = {
+      {"/settings", "Settings"},  {"/model", "Select model"},
+      {"/tree", "Session tree"},  {"/resume", "Select session"},
+      {"/provider", "Providers"},
+  };
+  for (const auto& [command, title] : kOverlays) {
+    CAPTURE(command);
+    REQUIRE_FALSE(h.vt.Contains(title));
+    h.SubmitLine(command);
+    REQUIRE(h.vt.Contains(title));
     h.Type("\x1b");
+    REQUIRE(h.PumpUntil([&] { return !h.vt.Contains(title); }));
     CHECK_FALSE(h.session->ExitRequested());
   }
+
+  h.SubmitLine("/settings");
+  REQUIRE(h.vt.Contains("Color theme for the interface"));
+  h.Type("\r");
+  REQUIRE(h.vt.Contains("Settings › Theme"));
+  h.Type("\x1b");
+  REQUIRE(h.PumpUntil([&] {
+    return !h.vt.Contains("Settings › Theme") &&
+           h.vt.Contains("Color theme for the interface");
+  }));
+  h.Type("\x1b");
+  REQUIRE(h.PumpUntil([&] { return !h.vt.Contains("Settings"); }));
+  CHECK_FALSE(h.session->ExitRequested());
 
   // `/name` renames session and `/new` starts a fresh session.
   h.SubmitLine("/name spec-renamed");
@@ -449,11 +469,15 @@ TEST_CASE(
   CHECK(h.vt.Contains("OMEGA-14"));
   CHECK(h.vt.ScreenText() != top_screen);
 
-  // PageUp and mouse wheel up scroll up; PageDown returns to bottom.
+  // Wheel up hides the last transcript line and wheel down brings it back.
+  h.Type("\x1b[<64;10;4M");
+  CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+  h.Type("\x1b[<65;10;4M");
+  CHECK(h.vt.Contains("OMEGA-14"));
+
+  // PageUp and PageDown move the viewport independently of mouse input.
   h.Type("\x1b[5~");
   CHECK_FALSE(h.vt.Contains("OMEGA-14"));
-  h.Type("\x1b[<64;10;4M");
-  h.Type("\x1b[6~");
   h.Type("\x1b[6~");
   CHECK(h.vt.Contains("OMEGA-14"));
 
