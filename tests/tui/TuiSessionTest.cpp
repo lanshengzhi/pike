@@ -202,12 +202,20 @@ TEST_CASE(
   h.Type("\x1b[A");
   CHECK(h.vt.Contains("hello world"));
 
-  // External editor (Ctrl+G) delegates to TerminalPort::EditExternally.
+  // External editor (Ctrl+G) suspends alt-screen, delegates to
+  // TerminalPort::EditExternally, picks up resize via QuerySize(), and
+  // re-enters alt-screen.
   ScopedEnv env_editor{"EDITOR", "vi"};
   h.vt.SetEditResult(std::string{"edited externally"});
+  h.vt.SetOnEdit([&] { h.vt.Resize(112, 32); });
   h.Type("\x07");
+  CHECK(h.vt.AltScreenDuringEdit() == false);
+  CHECK(h.vt.AltScreen());
   CHECK(h.vt.LastEditorInitial() == "hello world");
   CHECK(h.vt.Contains("edited externally"));
+  // Initial viewport was 100x30; row 31 (32nd row) is only populated if
+  // SyncSizeFromPort() picked up the resized 112x32 dimensions on return.
+  CHECK_FALSE(h.vt.Row(31).empty());
 
   // Clipboard paste via Ctrl+V delegates to TerminalPort::ReadClipboardAsync.
   h.Type("\x15");
@@ -218,6 +226,47 @@ TEST_CASE(
   h.Type("\x16");
   CHECK(h.vt.ClipboardReads() >= 1);
   CHECK(h.vt.Contains("pasted snippet"));
+}
+
+TEST_CASE(
+    "TuiSession: OSC 52 clipboard copy emits through WriteOutput and honors "
+    "PIKE_CLIPBOARD_OSC52") {
+  SUBCASE("enabled OSC 52 emits base64 payload on /copy") {
+    ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "1"};
+    TuiHarness h{{MakeTextSse("first answer")}};
+
+    h.SubmitLine("say hi");
+    REQUIRE(h.PumpUntil([&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
+    }));
+
+    h.SubmitLine("/copy");
+    bool saw_osc52 = false;
+    for (const std::string& osc : h.vt.OscPayloads()) {
+      if (osc == "52;c;Zmlyc3QgYW5zd2Vy") {
+        saw_osc52 = true;
+      }
+    }
+    CHECK(saw_osc52);
+    CHECK(h.vt.Contains("copied last assistant message"));
+  }
+
+  SUBCASE("disabled OSC 52 rejects /copy without emitting OSC 52 bytes") {
+    ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "0"};
+    TuiHarness h{{MakeTextSse("first answer")}};
+
+    h.SubmitLine("say hi");
+    REQUIRE(h.PumpUntil([&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
+    }));
+
+    h.SubmitLine("/copy");
+    for (const std::string& osc : h.vt.OscPayloads()) {
+      CHECK(osc.rfind("52;c;", 0) != 0);
+    }
+    CHECK_FALSE(h.vt.Contains("copied last assistant message"));
+    CHECK(h.vt.Contains("PIKE_CLIPBOARD_OSC52=0"));
+  }
 }
 
 TEST_CASE(
@@ -299,10 +348,14 @@ TEST_CASE(
   h.session->ShowOAuthPrompt("demo-mcp", "https://example.test/oauth");
   CHECK(h.vt.Contains("https://example.test/oauth"));
 
-  // Suspend and resume redraw cleanly.
+  // Suspend exits alt-screen around TerminalPort::SuspendProcess, queries the
+  // post-resume dimensions via QuerySize(), and re-enters alt-screen cleanly.
+  h.vt.SetOnSuspend([&] { h.vt.Resize(120, 34); });
   h.session->HandleSuspendSignal();
   CHECK(h.vt.SuspendCount() == 1);
-  h.vt.Resize(100, 30);
-  h.session->HandleResumeAfterSuspend(100, 30);
+  CHECK(h.vt.AltScreenDuringSuspend() == false);
   CHECK(h.vt.AltScreen());
+  // Initial viewport was 100x30; row 33 (34th row) is only populated if
+  // SyncSizeFromPort() picked up the resized 120x34 dimensions after resume.
+  CHECK_FALSE(h.vt.Row(33).empty());
 }

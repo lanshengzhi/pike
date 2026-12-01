@@ -7,11 +7,18 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace pike::tui {
+
+// Terminal viewport dimensions reported across TerminalPort.
+struct TerminalSize {
+  int columns{0};
+  int rows{0};
+};
 
 // Result of an asynchronous clipboard read across TerminalPort.
 struct ClipboardPaste {
@@ -36,10 +43,15 @@ class TerminalPort {
  public:
   virtual ~TerminalPort() = default;
 
-  // Emits raw ANSI/terminal output bytes produced by the TUI renderer.
+  // Emits raw ANSI/terminal output bytes produced by the TUI renderer
+  // (including OSC 52 clipboard sequences).
   virtual void WriteOutput(std::string_view bytes) = 0;
 
-  [[nodiscard]] virtual pike::Status CopyToClipboard(std::string_view text) = 0;
+  // Optional current viewport dimensions queried after returning from
+  // EditExternally() or SuspendProcess().
+  [[nodiscard]] virtual std::optional<TerminalSize> QuerySize() const {
+    return std::nullopt;
+  }
 
   virtual void ReadClipboardAsync(
       std::function<void(ClipboardPaste)> callback) {
@@ -82,7 +94,6 @@ class TuiSession {
   void Resize(int columns, int rows);
   void HandleEof(int exit_code = 0);
   void HandleSuspendSignal();
-  void HandleResumeAfterSuspend(int columns, int rows);
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
 
   [[nodiscard]] bool ExitRequested() const noexcept;

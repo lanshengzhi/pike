@@ -8,14 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
-#include <cstdlib>
 #include <set>
 #include <string>
 #include <string_view>
-#include <sys/ioctl.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -40,18 +36,6 @@ constexpr std::string_view kPopKittyKeyboard = "\x1b[<u";
 constexpr std::string_view kDeviceAttributesQuery = "\x1b[c";
 constexpr std::string_view kEnableModifyOtherKeys = "\x1b[>4;2m";
 constexpr std::string_view kDisableModifyOtherKeys = "\x1b[>4;0m";
-
-int ParsePositiveEnvInt(const char* value) {
-  if (value == nullptr || value[0] == '\0') {
-    return 0;
-  }
-  char* end = nullptr;
-  const long parsed = std::strtol(value, &end, 10);
-  if (end == value || *end != '\0' || parsed <= 0 || parsed > 10000) {
-    return 0;
-  }
-  return static_cast<int>(parsed);
-}
 
 std::string MoveCursorVertical(int delta) {
   if (delta < 0) {
@@ -361,34 +345,8 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
   }
 }
 
-int TerminalColumns(int fd) {
-  winsize size{};
-  if (::ioctl(fd, TIOCGWINSZ, &size) == 0 && size.ws_col > 0) {
-    return std::clamp(static_cast<int>(size.ws_col), kMinimumWidth,
-                      kMaximumWidth);
-  }
-  if (const int parsed = ParsePositiveEnvInt(std::getenv("COLUMNS"));
-      parsed > 0) {
-    return std::clamp(parsed, kMinimumWidth, kMaximumWidth);
-  }
-  return 80;
-}
-
-int TerminalRows(int fd) {
-  winsize size{};
-  if (::ioctl(fd, TIOCGWINSZ, &size) == 0 && size.ws_row > 0) {
-    return std::clamp(static_cast<int>(size.ws_row), 6, 200);
-  }
-  if (const int parsed = ParsePositiveEnvInt(std::getenv("LINES"));
-      parsed > 0) {
-    return std::clamp(parsed, 6, 200);
-  }
-  return 24;
-}
-
-DifferentialRenderer::DifferentialRenderer(int out_fd, TuiMode mode,
-                                           OutputSink custom_sink)
-    : out_fd_(out_fd), custom_sink_(std::move(custom_sink)), mode_(mode) {}
+DifferentialRenderer::DifferentialRenderer(OutputSink output_sink, TuiMode mode)
+    : output_sink_(std::move(output_sink)), mode_(mode) {}
 
 void DifferentialRenderer::SetMode(TuiMode mode) {
   if (mode_ == mode) {
@@ -429,26 +387,10 @@ void DifferentialRenderer::SetSize(int columns, int rows) {
 }
 
 void DifferentialRenderer::Write(std::string_view text) {
-  if (text.empty()) {
+  if (text.empty() || !output_sink_) {
     return;
   }
-  if (custom_sink_) {
-    custom_sink_(text);
-    return;
-  }
-  if (out_fd_ < 0) {
-    return;
-  }
-  std::size_t written = 0;
-  while (written < text.size()) {
-    const ssize_t chunk =
-        ::write(out_fd_, text.data() + written, text.size() - written);
-    if (chunk < 0) {
-      if (errno == EINTR) continue;
-      return;
-    }
-    written += static_cast<std::size_t>(chunk);
-  }
+  output_sink_(text);
 }
 
 void DifferentialRenderer::WriteRaw(std::string_view bytes) { Write(bytes); }

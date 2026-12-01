@@ -4,13 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 
 namespace pike::tui {
 namespace {
@@ -253,21 +251,6 @@ std::optional<ImageProtocol> ParseImageOverride(
     return ImageProtocol::kNone;
   }
   return std::nullopt;
-}
-
-void WriteAll(int fd, std::string_view text) {
-  std::size_t written = 0;
-  while (written < text.size()) {
-    const ssize_t chunk =
-        ::write(fd, text.data() + written, text.size() - written);
-    if (chunk < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return;
-    }
-    written += static_cast<std::size_t>(chunk);
-  }
 }
 
 bool IsKittyCapableTerminal(const EnvLookup& env_lookup,
@@ -532,20 +515,6 @@ pike::Result<std::string> FormatOsc52Clipboard(std::string_view text) {
                       "Clipboard unavailable: text exceeds OSC 52 size limit");
   }
   return "\x1b]52;c;" + encoded + "\x07";
-}
-
-pike::Status CopyToClipboard(std::string_view text,
-                             const TerminalCapabilities& caps, int out_fd,
-                             EnvLookup /*env_lookup*/) {
-  if (!caps.clipboard_osc52) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "Clipboard disabled (PIKE_CLIPBOARD_OSC52=0)");
-  }
-  PIKE_ASSIGN_OR_RETURN(std::string seq, FormatOsc52Clipboard(text));
-  if (out_fd >= 0) {
-    WriteAll(out_fd, seq);
-  }
-  return pike::Ok();
 }
 
 std::string FormatCompletionNotification(bool is_tty, EnvLookup env_lookup) {

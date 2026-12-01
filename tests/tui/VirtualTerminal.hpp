@@ -40,9 +40,9 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
     Feed(bytes);
   }
 
-  pike::Status CopyToClipboard(std::string_view text) override {
-    copied_texts_.emplace_back(text);
-    return pike::Ok();
+  [[nodiscard]] std::optional<pike::tui::TerminalSize> QuerySize()
+      const override {
+    return pike::tui::TerminalSize{.columns = cols_, .rows = rows_};
   }
 
   void ReadClipboardAsync(
@@ -55,8 +55,12 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
 
   pike::Result<std::string> EditExternally(
       std::string_view editor_cmd, std::string_view initial_text) override {
+    alt_screen_during_edit_ = alt_screen_;
     last_editor_cmd_ = std::string{editor_cmd};
     last_editor_initial_ = std::string{initial_text};
+    if (on_edit_) {
+      on_edit_();
+    }
     if (edit_result_.has_value()) {
       return *edit_result_;
     }
@@ -67,7 +71,13 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
     keep_awake_history_.push_back(active);
   }
   void NotifyTurnComplete() override { ++notify_count_; }
-  void SuspendProcess() override { ++suspend_count_; }
+  void SuspendProcess() override {
+    alt_screen_during_suspend_ = alt_screen_;
+    ++suspend_count_;
+    if (on_suspend_) {
+      on_suspend_();
+    }
+  }
   void RequestExit(int code) override { exit_code_ = code; }
 
   // ---- Test configuration -----------------------------------------------
@@ -77,12 +87,22 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
   void SetEditResult(pike::Result<std::string> result) {
     edit_result_ = std::move(result);
   }
+  void SetOnEdit(std::function<void()> hook) { on_edit_ = std::move(hook); }
+  void SetOnSuspend(std::function<void()> hook) {
+    on_suspend_ = std::move(hook);
+  }
   void ClearRawOutput() { raw_output_.clear(); }
 
   // ---- Observable screen & host state -----------------------------------
   [[nodiscard]] int Columns() const noexcept { return cols_; }
   [[nodiscard]] int Rows() const noexcept { return rows_; }
   [[nodiscard]] bool AltScreen() const noexcept { return alt_screen_; }
+  [[nodiscard]] std::optional<bool> AltScreenDuringEdit() const noexcept {
+    return alt_screen_during_edit_;
+  }
+  [[nodiscard]] std::optional<bool> AltScreenDuringSuspend() const noexcept {
+    return alt_screen_during_suspend_;
+  }
   [[nodiscard]] bool CursorVisible() const noexcept { return cursor_visible_; }
   [[nodiscard]] int CursorRow() const noexcept { return row_; }
   [[nodiscard]] int CursorCol() const noexcept { return col_; }
@@ -91,9 +111,6 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
   }
   [[nodiscard]] const std::vector<std::string>& OscPayloads() const noexcept {
     return osc_payloads_;
-  }
-  [[nodiscard]] const std::vector<std::string>& CopiedTexts() const noexcept {
-    return copied_texts_;
   }
   [[nodiscard]] const std::vector<bool>& KeepAwakeHistory() const noexcept {
     return keep_awake_history_;
@@ -404,10 +421,13 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
   std::string raw_output_{};
   std::string plain_stream_{};
   std::vector<std::string> osc_payloads_{};
-  std::vector<std::string> copied_texts_{};
   std::vector<bool> keep_awake_history_{};
   pike::tui::ClipboardPaste next_paste_{};
   std::optional<pike::Result<std::string>> edit_result_{};
+  std::function<void()> on_edit_{};
+  std::function<void()> on_suspend_{};
+  std::optional<bool> alt_screen_during_edit_{};
+  std::optional<bool> alt_screen_during_suspend_{};
   std::string last_editor_cmd_{};
   std::string last_editor_initial_{};
   int notify_count_{0};

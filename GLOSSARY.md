@@ -249,8 +249,8 @@ The single in-process frontend seam owning the session runtime lifecycle through
 _Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
 
 **Terminal Port**:
-The narrow terminal and OS host seam beneath an interactive TUI session that emits rendered terminal byte streams and delegates clipboard, external editor, keep-awake, notification, and exit operations without exposing POSIX TTY mechanics to headless TUI logic.
-_Avoid_: Direct TTY handle, UI test hook, renderer callback bag
+The single terminal and OS host seam beneath an interactive TUI session—shared by both the live TTY runtime and the virtual test terminal—that emits rendered terminal byte streams, reports terminal dimensions, and delegates clipboard reading, external editor, keep-awake, notification, process suspension, and exit operations without exposing POSIX TTY mechanics to headless TUI logic.
+_Avoid_: Direct TTY handle, UI test hook, renderer callback bag, duplicate TerminalHost
 
 ### Repository Engineering
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/tui/TuiSession.hpp"
 
 #include <termios.h>
 
@@ -33,5 +34,9 @@ class RawTerminal {
   bool has_original_{false};
   bool active_{false};
 };
+
+// Current terminal dimensions from TIOCGWINSZ, with COLUMNS/LINES and 80x24
+// fallback. Viewport clamping stays owned by DifferentialRenderer::SetSize.
+[[nodiscard]] TerminalSize QueryTerminalSize(int fd = 1);
 
 }  // namespace pike::tui

@@ -91,9 +91,8 @@ class DifferentialRenderer {
   using TranscriptRenderCallback =
       std::function<std::vector<std::string>(int width)>;
 
-  explicit DifferentialRenderer(int out_fd = 1,
-                                TuiMode mode = TuiMode::kFullscreen,
-                                OutputSink custom_sink = {});
+  explicit DifferentialRenderer(OutputSink output_sink,
+                                TuiMode mode = TuiMode::kFullscreen);
 
   void SetMode(TuiMode mode);
   [[nodiscard]] TuiMode mode() const noexcept { return mode_; }
@@ -345,8 +344,7 @@ class DifferentialRenderer {
   static std::vector<SearchMatch> FindCorpusMatches(
       const SearchCorpus& corpus, std::string_view norm_query);
 
-  int out_fd_{-1};
-  OutputSink custom_sink_{};
+  OutputSink output_sink_{};
   TuiMode mode_{TuiMode::kFullscreen};
   TerminalCapabilities caps_{};
   ScrollbarMode scrollbar_mode_{ScrollbarMode::kAuto};
@@ -389,11 +387,5 @@ class DifferentialRenderer {
   std::string flash_message_{};
   SearchState search_{};
 };
-
-// Current terminal column count from TIOCGWINSZ, with COLUMNS / 80 fallback.
-[[nodiscard]] int TerminalColumns(int fd = 1);
-
-// Current terminal row count from TIOCGWINSZ, with LINES / 24 fallback.
-[[nodiscard]] int TerminalRows(int fd = 1);
 
 }  // namespace pike::tui

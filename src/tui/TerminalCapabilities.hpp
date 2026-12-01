@@ -101,14 +101,6 @@ using EnvLookup = std::function<std::optional<std::string>(std::string_view)>;
 [[nodiscard]] pike::Result<std::string> FormatOsc52Clipboard(
     std::string_view text);
 
-// Copies `text` to the clipboard: uses OSC 52 when `caps.clipboard_osc52` is
-// enabled or headless, and also attempts Linux clipboard tools (`wl-copy`,
-// `xclip`, `xsel`) when a display is present.
-[[nodiscard]] pike::Status CopyToClipboard(std::string_view text,
-                                           const TerminalCapabilities& caps,
-                                           int out_fd,
-                                           EnvLookup env_lookup = {});
-
 // Builds the terminal completion notification sequence (`\x07`, OSC 9, or
 // tmux DCS-wrapped OSC 9), or an empty string when notifications are disabled
 // (non-TTY, `TERM=dumb`, or `PIKE_NOTIFY=off`). Honors `PIKE_NOTIFY` (`auto`,

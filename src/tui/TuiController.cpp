@@ -151,11 +151,11 @@ bool HasTrailingTerminalAssistantRecord(
 // ---- TuiController lifecycle, settings & ReadModel -----------------------
 
 TuiController::TuiController(pike::frontend::SessionChannel& channel,
-                             DifferentialRenderer& renderer, TerminalHost& host,
+                             DifferentialRenderer& renderer, TerminalPort& port,
                              const TuiOptions& options)
     : channel_(channel),
       renderer_(renderer),
-      host_(host),
+      port_(port),
       cli_tui_mode_(options.tui_mode),
       cli_use_theme_(options.use_theme),
       open_resume_picker_(options.open_resume_picker),
@@ -315,7 +315,7 @@ void TuiController::Stop() {
   ++clipboard_paste_generation_;
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
-  host_.SetKeepAwake(false);
+  port_.SetKeepAwake(false);
   catalog_subscription_ = {};
   subscription_ = {};
   renderer_.CloseSearch();
@@ -477,7 +477,7 @@ void TuiController::HandleRecordAppended(
 
 void TuiController::HandleRunFinished(
     const pike::session::RunFinished& payload) {
-  host_.SetKeepAwake(false);
+  port_.SetKeepAwake(false);
   interrupt_retries_ = 0;
   switch (payload.outcome) {
     case pike::session::RunOutcome::kCompleted:
@@ -515,13 +515,13 @@ void TuiController::HandleRunFinished(
   SyncTerminalProgress();
   UpdateProgramStatus();
   if (!exit_requested_) {
-    host_.NotifyTurnComplete();
+    port_.NotifyTurnComplete();
   }
 }
 
 void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& payload) {
-  host_.SetKeepAwake(false);
+  port_.SetKeepAwake(false);
   pending_prompt_.clear();
   ClearPendingImages();
   clipboard_read_in_flight_ = false;
@@ -631,7 +631,7 @@ void TuiController::HandleCompactionFinished(
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
-    host_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
+    port_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
     UpdateWindowTitle();
@@ -694,7 +694,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             pending_prompt_ = payload.prompt;
             status_message_ = "running";
           }
-          host_.SetKeepAwake(true);
+          port_.SetKeepAwake(true);
           SyncTerminalProgress();
           UpdateProgramStatus();
         } else if constexpr (std::is_same_v<
@@ -733,7 +733,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                                  T, pike::session::SessionSettingsChanged>) {
           HandleSessionSettingsChanged(payload);
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
-          host_.SetKeepAwake(false);
+          port_.SetKeepAwake(false);
           ClearOAuthBlocked();
           resting_program_status_ =
               ProgramStatus{.state = ProgramStatusState::kIdle};
@@ -790,9 +790,14 @@ void TuiController::HandleResize(int columns, int rows) {
 }
 
 void TuiController::HandleSuspendSignal() {
-  host_.SuspendProcess();
-  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
-  SyncTerminalProgress();
+  if (suspending_) {
+    return;
+  }
+  suspending_ = true;
+  renderer_.Suspend();
+  port_.SuspendProcess();
+  suspending_ = false;
+  ResumeFromTerminalHandoff();
   Render();
 }
 
@@ -1195,7 +1200,7 @@ void TuiController::OnKey(const InputEvent& event) {
         sel.has_value() && !sel->empty()) {
       last_ctrl_c_at_.reset();
       last_escape_at_.reset();
-      auto res = host_.CopyToClipboard(*sel, caps_);
+      auto res = CopyToClipboard(*sel);
       renderer_.ClearSelection();
       status_message_ =
           res.has_value()
@@ -1288,7 +1293,7 @@ void TuiController::StartClipboardPaste() {
   clipboard_read_in_flight_ = true;
   const std::uint64_t generation = clipboard_paste_generation_;
   const auto weak = lifetime_.Weak();
-  host_.ReadClipboardAsync([weak, generation](ClipboardReadResult result) {
+  port_.ReadClipboardAsync([weak, generation](ClipboardPaste result) {
     TuiController* self = weak.Get();
     if (self == nullptr || self->exit_requested_ ||
         generation != self->clipboard_paste_generation_) {
@@ -1302,10 +1307,10 @@ void TuiController::StartClipboardPaste() {
   }
 }
 
-void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
+void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
   const pike::config::Settings& eff = EffectiveSettings();
   switch (result.kind) {
-    case ClipboardReadResult::Kind::kImage: {
+    case ClipboardPaste::Kind::kImage: {
       if (eff.tui.images.block_images) {
         status_message_ =
             "clipboard image blocked by settings "
@@ -1345,7 +1350,7 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
       Render();
       return;
     }
-    case ClipboardReadResult::Kind::kText: {
+    case ClipboardPaste::Kind::kText: {
       if (result.text.empty()) {
         status_message_ = "clipboard is empty";
         Render();
@@ -1355,17 +1360,17 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
       AfterEditorEdit();
       return;
     }
-    case ClipboardReadResult::Kind::kEmpty:
+    case ClipboardPaste::Kind::kEmpty:
       status_message_ = "clipboard is empty";
       Render();
       return;
-    case ClipboardReadResult::Kind::kUnavailable:
+    case ClipboardPaste::Kind::kUnavailable:
       status_message_ = result.error_message.empty()
                             ? std::string{"clipboard unavailable"}
                             : std::move(result.error_message);
       Render();
       return;
-    case ClipboardReadResult::Kind::kError:
+    case ClipboardPaste::Kind::kError:
       status_message_ =
           result.error_message.empty()
               ? std::string{"failed to read clipboard"}
@@ -1377,10 +1382,43 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
 
 // ---- Clipboard, External Editor & Exit -----------------------------------
 
+pike::Status TuiController::CopyToClipboard(std::string_view text) {
+  if (!caps_.clipboard_osc52) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "Clipboard disabled (PIKE_CLIPBOARD_OSC52=0)");
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string seq, FormatOsc52Clipboard(text));
+  renderer_.WriteRaw(seq);
+  return pike::Ok();
+}
+
+void TuiController::SyncSizeFromPort() {
+  const std::optional<TerminalSize> size = port_.QuerySize();
+  if (!size.has_value() || size->columns <= 0 || size->rows <= 0) {
+    return;
+  }
+  const int prev_cols = renderer_.columns();
+  const int prev_rows = renderer_.rows();
+  renderer_.SetSize(size->columns, size->rows);
+  if (renderer_.columns() == prev_cols && renderer_.rows() == prev_rows) {
+    return;
+  }
+  transcript_.InvalidateAll();
+  RefreshStartupHeader();
+}
+
+void TuiController::ResumeFromTerminalHandoff() {
+  renderer_.Resume();
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
+  UpdateWindowTitle();
+  SyncTerminalProgress();
+  SyncSizeFromPort();
+}
+
 void TuiController::CopySelectionOrLastAssistant() {
   if (const auto sel = renderer_.SelectedText();
       sel.has_value() && !sel->empty()) {
-    auto res = host_.CopyToClipboard(*sel, caps_);
+    auto res = CopyToClipboard(*sel);
     status_message_ =
         res.has_value()
             ? "copied selection (" + std::to_string(sel->size()) + " bytes)"
@@ -1399,7 +1437,7 @@ void TuiController::CopyLastAssistantMessage() {
     Render();
     return;
   }
-  auto res = host_.CopyToClipboard(*last_text, caps_);
+  auto res = CopyToClipboard(*last_text);
   status_message_ = res.has_value()
                         ? "copied last assistant message (" +
                               std::to_string(last_text->size()) + " bytes)"
@@ -1425,8 +1463,9 @@ void TuiController::OpenExternalEditor() {
     return;
   }
 
-  auto edited = host_.EditExternally(editor_cmd, editor_.ExpandedText());
-  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
+  renderer_.Suspend();
+  auto edited = port_.EditExternally(editor_cmd, editor_.ExpandedText());
+  ResumeFromTerminalHandoff();
   if (!edited.has_value()) {
     status_message_ = ResultMessage(edited.error());
   } else {
@@ -1441,18 +1480,11 @@ void TuiController::RequestExit(int code) {
   exit_requested_ = true;
   exit_code_ = code;
   SyncTerminalProgress();
-  host_.SetKeepAwake(false);
-  host_.RequestExit(code);
+  port_.SetKeepAwake(false);
+  port_.RequestExit(code);
 }
 
 // ---- Terminal status protocols & suspend/exit controls -------------------
-
-void TuiController::HandleResumeAfterSuspend(int columns, int rows) {
-  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
-  UpdateWindowTitle();
-  SyncTerminalProgress();
-  HandleResize(columns, rows);
-}
 
 void TuiController::SetClockForTest(
     std::function<pike::EventLoop::Deadline()> clock) {
@@ -1683,7 +1715,7 @@ void TuiController::OnCopyTreeNode(const std::string& text) {
     Render();
     return;
   }
-  auto res = host_.CopyToClipboard(text, caps_);
+  auto res = CopyToClipboard(text);
   status_message_ =
       res.has_value()
           ? "copied tree entry (" + std::to_string(text.size()) + " bytes)"

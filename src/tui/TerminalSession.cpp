@@ -1,10 +1,51 @@
 #include "TerminalSession.hpp"
 
 #include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace pike::tui {
+namespace {
+
+int ParsePositiveEnvInt(const char* value) noexcept {
+  if (value == nullptr || value[0] == '\0') {
+    return 0;
+  }
+  const std::string_view sv{value};
+  int parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || parsed <= 0 ||
+      parsed > 10000) {
+    return 0;
+  }
+  return parsed;
+}
+
+}  // namespace
+
+TerminalSize QueryTerminalSize(int fd) {
+  TerminalSize out{.columns = 80, .rows = 24};
+  winsize size{};
+  const bool has_winsize = (::ioctl(fd, TIOCGWINSZ, &size) == 0);
+  if (has_winsize && size.ws_col > 0) {
+    out.columns = static_cast<int>(size.ws_col);
+  } else if (const int parsed = ParsePositiveEnvInt(std::getenv("COLUMNS"));
+             parsed > 0) {
+    out.columns = parsed;
+  }
+  if (has_winsize && size.ws_row > 0) {
+    out.rows = static_cast<int>(size.ws_row);
+  } else if (const int parsed = ParsePositiveEnvInt(std::getenv("LINES"));
+             parsed > 0) {
+    out.rows = parsed;
+  }
+  return out;
+}
 
 pike::Result<RawTerminal> RawTerminal::Enable() {
   RawTerminal terminal;

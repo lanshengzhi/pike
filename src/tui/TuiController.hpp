@@ -8,7 +8,6 @@
 #include "OverlayController.hpp"
 #include "PromptEditor.hpp"
 #include "TerminalCapabilities.hpp"
-#include "TerminalHost.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
 #include "TranscriptView.hpp"
@@ -28,6 +27,7 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
+#include "pike/tui/TuiSession.hpp"
 
 #include <array>
 #include <cstdint>
@@ -56,11 +56,11 @@ ParseProjectTrustAction(std::string_view arg);
 
 // Headless interactive TUI controller (zero POSIX/TTY dependency). Drives
 // PromptEditor, OverlayController, TranscriptView, and DifferentialRenderer
-// exclusively through SessionCommand + ReadModel and TerminalHost.
+// exclusively through SessionCommand + ReadModel and TerminalPort.
 class TuiController final : public OverlayHost {
  public:
   TuiController(pike::frontend::SessionChannel& channel,
-                DifferentialRenderer& renderer, TerminalHost& host,
+                DifferentialRenderer& renderer, TerminalPort& port,
                 const TuiOptions& options);
   ~TuiController() override;
 
@@ -85,10 +85,7 @@ class TuiController final : public OverlayHost {
   // Handles terminal size updates.
   void HandleResize(int columns, int rows);
 
-  // Re-syncs terminal state and redraws after returning from SIGTSTP suspend.
-  void HandleResumeAfterSuspend(int columns, int rows);
-
-  // Handles SIGTSTP / Ctrl+Z by suspending the TUI process.
+  // Handles SIGTSTP / Ctrl+Z by suspending and resuming the TUI process.
   void HandleSuspendSignal();
 
   // Handles EOF or fatal input error on input stream.
@@ -222,10 +219,13 @@ class TuiController final : public OverlayHost {
   void AfterEditorEdit();
   void ClearEditor();
 
+  [[nodiscard]] pike::Status CopyToClipboard(std::string_view text);
+  void SyncSizeFromPort();
+  void ResumeFromTerminalHandoff();
   void CopySelectionOrLastAssistant();
   void CopyLastAssistantMessage();
   void StartClipboardPaste();
-  void HandleClipboardReadResult(ClipboardReadResult result);
+  void HandleClipboardReadResult(ClipboardPaste result);
   void OpenExternalEditor();
   void RequestExit(int code);
 
@@ -350,7 +350,7 @@ class TuiController final : public OverlayHost {
 
   pike::frontend::SessionChannel& channel_;
   DifferentialRenderer& renderer_;
-  TerminalHost& host_;
+  TerminalPort& port_;
   pike::session::ReadModelSubscription subscription_{};
   pike::frontend::ChannelSubscription catalog_subscription_{};
   FileSearchLimits completion_limits_{};
@@ -387,6 +387,7 @@ class TuiController final : public OverlayHost {
   bool prompt_project_trust_on_startup_{false};
   bool has_cli_trust_override_{false};
   bool exit_requested_{false};
+  bool suspending_{false};
   bool pending_model_refresh_after_reload_{false};
   pike::LifetimeOwner<TuiController> lifetime_{this};
   pike::AsyncOp active_model_refresh_op_{};
