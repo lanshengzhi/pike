@@ -38,7 +38,7 @@ using pike::session::SessionMcpMode;
 using pike::session::SessionMcpOptions;
 using pike::session::SessionOpenSpec;
 
-// Mirrors FrontendRuntime's RAII ownership order:
+// Mirrors SessionChannel's RAII ownership order:
 //   coordinator -> mcp -> pipeline -> pool -> adapter -> loop.
 struct McpSessionHarness {
   pike::EventLoop loop{};

@@ -172,7 +172,7 @@ struct RecoveryConfig {
   std::chrono::milliseconds countdown_tick{100};
 };
 
-// Optional runtime port wired by FrontendRuntime (or a lightweight fake in
+// Optional runtime port wired by SessionChannel (or a lightweight fake in
 // unit tests) so SessionCoordinator can project `/mcp` state, render the
 // `<mcp_servers>` system-prompt section, and execute cancellable MCP reloads
 // and management commands without owning McpHost or HttpClient directly
@@ -245,9 +245,9 @@ class SessionCoordinator {
     // `/skill:<name>`, and prompt template expansion inside the coordinator.
     std::optional<pike::config::ResourceLoaderOptions> resources{};
     // Optional pre-loaded initial resource snapshot (avoids duplicate startup
-    // disk reads when FrontendRuntime resolves resources before Open()).
+    // disk reads when SessionChannel resolves resources before Open()).
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
-    // Optional non-owning MCP runtime port wired by FrontendRuntime (or a fake
+    // Optional non-owning MCP runtime port wired by SessionChannel (or a fake
     // in session unit tests). Must outlive the SessionCoordinator.
     McpRuntimePort* mcp_runtime{nullptr};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
@@ -266,7 +266,7 @@ class SessionCoordinator {
 
   // Opens the durable or in-memory session described by `spec` and returns a
   // coordinator that owns the session store handle and conversation history.
-  // Session lifecycle entrypoint used by FrontendRuntime and tests (ADR-0002).
+  // Session lifecycle entrypoint used by SessionChannel and tests (ADR-0002).
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
       pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);

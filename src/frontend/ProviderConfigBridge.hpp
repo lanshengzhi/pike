@@ -22,4 +22,8 @@ namespace pike::frontend::detail {
 [[nodiscard]] pike::Result<std::map<std::string, std::string>>
 LoadStoredApiKeys(std::string_view data_dir);
 
+// Returns true when `PIKE_OFFLINE` is set to a truthy flag (`1`, `true`, `yes`,
+// `on`, ASCII case-insensitive, trimmed).
+[[nodiscard]] bool IsOfflineEnv() noexcept;
+
 }  // namespace pike::frontend::detail

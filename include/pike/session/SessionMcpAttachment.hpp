@@ -41,7 +41,7 @@ struct SessionMcpOptions {
 };
 
 // Session-scoped MCP host and `McpRuntimePort` attachment owned by
-// `FrontendRuntime` alongside `ToolPipeline` and `SessionCoordinator`.
+// `SessionChannel` alongside `ToolPipeline` and `SessionCoordinator`.
 //
 // Member order (`pipeline`, `mcp`, `coordinator`) guarantees RAII destruction
 // in exact reverse order:

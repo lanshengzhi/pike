@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
@@ -184,14 +184,14 @@ class ReactorLineWriter {
 
 // Shared startup helper for headless CLI modes (`-p`, `--mode json`,
 // `--mode rpc`): exports agent environment markers, prepares the model catalog,
-// opens `FrontendRuntime`, and routes OAuth/startup errors to stderr.
-inline pike::Result<std::unique_ptr<pike::frontend::FrontendRuntime>>
-OpenHeadlessRuntime(pike::frontend::FrontendRuntime::Options options) {
+// opens `SessionChannel`, and routes OAuth/startup errors to stderr.
+inline pike::Result<std::unique_ptr<pike::frontend::SessionChannel>>
+OpenHeadlessRuntime(pike::frontend::SessionChannel::Options options) {
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 
   options.prepare_exec_catalog = true;
-  return pike::frontend::FrontendRuntime::Open(
+  return pike::frontend::SessionChannel::Open(
       std::move(options),
       [](std::string_view server_name, std::string_view url) {
         WriteStderrLine("MCP server '" + std::string{server_name} +

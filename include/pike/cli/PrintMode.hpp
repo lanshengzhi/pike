@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -32,7 +32,7 @@ struct PrintOptions {
   // Image attachments from `@image` arguments attached to `prompts[0]`.
   std::vector<pike::ai::ImageBlock> initial_images{};
   // Shared runtime/session/resource/model CLI options.
-  pike::frontend::FrontendRuntime::Options runtime{};
+  pike::frontend::SessionChannel::Options runtime{};
 };
 
 // Reads piped stdin to EOF. main calls this only when stdin is not a TTY so

@@ -1083,12 +1083,12 @@ int RunTuiChannelLoop(
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
-  // Block SIGWINCH/SIGTSTP before FrontendRuntime::Open() spawns OffloadPool
+  // Block SIGWINCH/SIGTSTP before SessionChannel::Open() spawns OffloadPool
   // or library helper threads so every thread inherits the blocked mask.
   const ScopedTerminalSignalMask early_signal_mask;
   auto needs_trust_prompt = std::make_shared<bool>(false);
   auto startup_trust_check = std::make_shared<bool>(true);
-  pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;
+  pike::frontend::SessionChannel::Options runtime_options = options.runtime;
   runtime_options.resources.has_ui = true;
   runtime_options.async_mcp_startup = true;
   if (!runtime_options.resources.trust_prompt) {
@@ -1104,7 +1104,7 @@ int RunTui(const TuiOptions& options) {
     };
   }
   auto active_controller = std::make_shared<detail::TuiController*>(nullptr);
-  auto runtime = pike::frontend::FrontendRuntime::Open(
+  auto channel = pike::frontend::SessionChannel::Open(
       std::move(runtime_options),
       [active_controller](std::string_view server_name, std::string_view url) {
         if (*active_controller != nullptr) {
@@ -1118,8 +1118,8 @@ int RunTui(const TuiOptions& options) {
                      static_cast<int>(url.size()), url.data());
       });
   *startup_trust_check = false;
-  if (!runtime.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
+  if (!channel.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(channel.error()).c_str());
     return 2;
   }
 
@@ -1127,8 +1127,7 @@ int RunTui(const TuiOptions& options) {
   if (*needs_trust_prompt) {
     controller_options.prompt_project_trust_on_startup = true;
   }
-  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime);
-  return RunTuiChannelLoop(*channel, controller_options, active_controller);
+  return RunTuiChannelLoop(**channel, controller_options, active_controller);
 }
 
 }  // namespace pike::tui

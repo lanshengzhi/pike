@@ -170,27 +170,6 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
   }
 }
 
-TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
-                             DifferentialRenderer& renderer, TerminalHost& host,
-                             const TuiOptions& options)
-    : owned_channel_(pike::frontend::SessionChannel::CreateInProcess(runtime)),
-      channel_(*owned_channel_),
-      renderer_(renderer),
-      host_(host),
-      cli_tui_mode_(options.tui_mode),
-      cli_use_theme_(options.use_theme),
-      open_resume_picker_(options.open_resume_picker),
-      verbose_startup_(options.verbose),
-      prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
-      has_cli_trust_override_(
-          options.runtime.resources.project_trust_override.has_value()),
-      session_trash_procs_(channel_.Loop()) {
-  if (!options.initial_prompt.empty()) {
-    editor_.SetText(options.initial_prompt, kEditorEnd);
-    ResetHistoryCursor(history_cursor_, history_);
-  }
-}
-
 TuiController::~TuiController() {
   OnLiveStateStop();
   lifetime_.Invalidate();
@@ -276,7 +255,16 @@ void TuiController::Start() {
   }
 
   subscription_ = channel_.Subscribe(
-      [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
+      [this, ignore_initial_base =
+                 true](const pike::session::ReadModelEvent& event) mutable {
+        if (ignore_initial_base) {
+          ignore_initial_base = false;
+          if (std::holds_alternative<pike::session::ReadModelBase>(event)) {
+            return;
+          }
+        }
+        OnEvent(event);
+      });
   catalog_subscription_ =
       channel_.SubscribeCatalogUpdated([this]() { OnCatalogUpdated(); });
 

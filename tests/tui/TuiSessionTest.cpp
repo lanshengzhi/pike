@@ -3,10 +3,8 @@
 
 #include <doctest/doctest.h>
 
-#include <pike/frontend/FrontendRuntime.hpp>
 #include <pike/frontend/SessionChannel.hpp>
 #include <pike/session/ReadModel.hpp>
-#include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tui/TuiApp.hpp>
 #include <pike/tui/TuiSession.hpp>
@@ -23,7 +21,7 @@
 
 namespace {
 
-using pike::frontend::FrontendRuntime;
+using pike::frontend::SessionChannel;
 using pike::session::SessionOpenSpec;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
@@ -71,7 +69,7 @@ struct TuiHarness {
   ScopedEnv env_clear_sse_dir{"PIKE_MOCK_SSE_DIR", std::nullopt};
   std::optional<ScopedEnv> env_sse{};
   VirtualTerminal vt;
-  std::unique_ptr<FrontendRuntime> runtime;
+  std::unique_ptr<SessionChannel> channel;
   std::unique_ptr<TuiSession> session;
 
   explicit TuiHarness(const std::vector<std::string>& sse_turns = {},
@@ -103,10 +101,10 @@ struct TuiHarness {
     options.runtime.offline = true;
     options.runtime.background_tasks_enabled = true;
 
-    auto opened = FrontendRuntime::Open(options.runtime);
+    auto opened = SessionChannel::Open(options.runtime);
     REQUIRE(opened.has_value());
-    runtime = std::move(*opened);
-    session = std::make_unique<TuiSession>(*runtime, vt, options, cols, rows);
+    channel = std::move(*opened);
+    session = std::make_unique<TuiSession>(*channel, vt, options, cols, rows);
     session->Start();
   }
 
@@ -121,11 +119,11 @@ struct TuiHarness {
     if (pred()) return true;
     const auto deadline = pike::EventLoop::Now() + timeout;
     while (!pred() && pike::EventLoop::Now() < deadline) {
-      const pike::OpId tick = runtime->Loop().CreateOp();
-      (void)runtime->Loop().ScheduleTimerAfter(
+      const pike::OpId tick = channel->Loop().CreateOp();
+      (void)channel->Loop().ScheduleTimerAfter(
           std::chrono::milliseconds{10},
-          [this, tick]() { runtime->Loop().Complete(tick); });
-      (void)runtime->Loop().RunUntil(tick, deadline);
+          [this, tick]() { channel->Loop().Complete(tick); });
+      (void)channel->Loop().RunUntil(tick, deadline);
     }
     return pred();
   }
@@ -192,7 +190,7 @@ TEST_CASE(
   // Submit first prompt and wait for streamed reply.
   h.Type("\r");
   REQUIRE(h.PumpUntil([&] {
-    return h.runtime->Session().quiescent() && h.vt.Contains("first answer");
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
   }));
   CHECK(h.vt.Contains("hello world"));
   CHECK(h.vt.NotifyCount() >= 1);
@@ -235,7 +233,8 @@ TEST_CASE(
 
     h.SubmitLine("run tool");
     REQUIRE(h.PumpUntil([&] {
-      return h.runtime->Session().quiescent() && h.vt.Contains("tool finished");
+      return h.channel->Snapshot().quiescent() &&
+             h.vt.Contains("tool finished");
     }));
     CHECK(h.vt.Contains("safe-line"));
     for (const std::string& osc : h.vt.OscPayloads()) {
@@ -253,8 +252,8 @@ TEST_CASE(
 
     h.SubmitLine("launch bg");
     REQUIRE(h.PumpUntil([&] {
-      return h.runtime->Session().turn_settled() &&
-             h.runtime->Session().has_active_background_jobs();
+      return h.channel->Snapshot().turn_settled() &&
+             h.channel->Snapshot().has_active_background_jobs();
     }));
 
     // Interactive input stays unlocked while background job runs.
@@ -265,8 +264,8 @@ TEST_CASE(
     h.Type("\x15");
     h.SubmitLine("/jobs stop all");
     REQUIRE(h.PumpUntil(
-        [&] { return !h.runtime->Session().has_active_background_jobs(); }));
-    CHECK(h.runtime->Session().quiescent());
+        [&] { return !h.channel->Snapshot().has_active_background_jobs(); }));
+    CHECK(h.channel->Snapshot().quiescent());
   }
 }
 
@@ -290,11 +289,11 @@ TEST_CASE(
 
   // `/name` renames session and `/new` starts a fresh session.
   h.SubmitLine("/name spec-renamed");
-  CHECK(h.runtime->Session().Snapshot().session_name == "spec-renamed");
+  CHECK(h.channel->Snapshot().session_name == "spec-renamed");
 
-  const std::string before_id = h.runtime->Session().Snapshot().session_id;
+  const std::string before_id = h.channel->Snapshot().session_id;
   h.SubmitLine("/new");
-  CHECK(h.runtime->Session().Snapshot().session_id != before_id);
+  CHECK(h.channel->Snapshot().session_id != before_id);
 
   // OAuth prompt surfaces visibly without crashing.
   h.session->ShowOAuthPrompt("demo-mcp", "https://example.test/oauth");

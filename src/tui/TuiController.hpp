@@ -15,7 +15,6 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -61,9 +60,6 @@ ParseProjectTrustAction(std::string_view arg);
 class TuiController final : public OverlayHost {
  public:
   TuiController(pike::frontend::SessionChannel& channel,
-                DifferentialRenderer& renderer, TerminalHost& host,
-                const TuiOptions& options);
-  TuiController(pike::frontend::FrontendRuntime& runtime,
                 DifferentialRenderer& renderer, TerminalHost& host,
                 const TuiOptions& options);
   ~TuiController() override;
@@ -352,11 +348,10 @@ class TuiController final : public OverlayHost {
     kBackward,
   };
 
-  std::unique_ptr<pike::frontend::SessionChannel> owned_channel_{};
   pike::frontend::SessionChannel& channel_;
   DifferentialRenderer& renderer_;
   TerminalHost& host_;
-  pike::frontend::ChannelSubscription subscription_{};
+  pike::session::ReadModelSubscription subscription_{};
   pike::frontend::ChannelSubscription catalog_subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};

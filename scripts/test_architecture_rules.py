@@ -113,13 +113,13 @@ RULE_CASES = (
          '#include "pike/session/ReadModel.hpp"\n'
          '#include "pike/session/SessionDirectory.hpp"\n'
          '#include "pike/session/ConversationRecord.hpp"\n', None),
-        ('FrontendRuntime composition root may include SessionMcpAttachment', 'src/frontend/FrontendRuntime.cpp',
+        ('SessionChannel composition root may include SessionMcpAttachment', 'src/frontend/SessionChannel.cpp',
          '#include "pike/session/SessionMcpAttachment.hpp"\n', None),
-        ('frontend header must not include non-existent session header', 'include/pike/frontend/FrontendRuntime.hpp',
+        ('frontend header must not include non-existent session header', 'include/pike/frontend/SessionChannel.hpp',
          '#include "pike/session/NonExistentHeader.hpp"\n', 'NonExistentHeader.hpp'),
         ('frontend must not include session-internal ContextCompaction or ContextCompiler', 'src/cli/PrintMode.cpp',
          '#include "pike/session/ContextCompaction.hpp"\n#include "pike/session/ContextCompiler.hpp"\n', 'ContextCompaction.hpp'),
-        ('pike_frontend must not include pike/cli or pike/tui', 'src/frontend/FrontendRuntime.cpp',
+        ('pike_frontend must not include pike/cli or pike/tui', 'src/frontend/SessionChannel.cpp',
          '#include "pike/cli/CliApp.hpp"\n', 'pike_frontend must not include'),
         ('pike_cli must not include pike/tui or md4c', 'src/cli/PrintMode.cpp',
          '#include "pike/tui/TuiApp.hpp"\n', 'pike_cli must not include'),
@@ -262,9 +262,9 @@ RULE_CASES = (
          'const char* v = PIKE_VERSION_STRING;\n', 'PIKE_VERSION_STRING'),
     )),
     ('source_layering', (
-        ('parent path traversal in #include is rejected', 'src/frontend/FrontendRuntime.cpp',
+        ('parent path traversal in #include is rejected', 'src/frontend/SessionChannel.cpp',
          '#include "../session/JsonlSessionStore.hpp"\n', 'forbidden parent/src traversal'),
-        ('cross-directory private header in #include is rejected', 'src/frontend/FrontendRuntime.cpp',
+        ('cross-directory private header in #include is rejected', 'src/frontend/SessionChannel.cpp',
          '#include "JsonlSessionStore.hpp"\n', 'private header'),
     )),
     ('adr_references', (
@@ -370,7 +370,7 @@ RULE_CASES = (
         ], None),
         ('rejects orphan public header with zero production includes', [
             ('include/pike/frontend/DeadCodec.hpp', '#pragma once\n'),
-            ('src/frontend/FrontendRuntime.cpp', '#include "pike/frontend/FrontendRuntime.hpp"\n'),
+            ('src/frontend/SessionChannel.cpp', '#include "pike/frontend/SessionChannel.hpp"\n'),
         ], 'orphan public header'),
     )),
     ('legacy_debt_tokens', (

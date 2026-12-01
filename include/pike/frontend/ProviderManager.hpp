@@ -124,6 +124,18 @@ struct RemoveProviderResult {
   bool is_preset{false};
 };
 
+struct ModelDiscoveryOptions {
+  bool offline{false};
+  bool force_refresh{false};
+};
+
+struct ModelDiscoveryReport {
+  std::vector<pike::ai::ModelInfo> models{};
+  std::vector<pike::ai::ProviderStatus> provider_statuses{};
+  std::vector<std::string> warnings{};
+  bool using_mock_adapter{false};
+};
+
 // Shared deep provider-onboarding and credential-management engine backing
 // `pike provider` CLI and TUI `/provider` (ADR-0008).
 class ProviderManager {
@@ -156,6 +168,14 @@ class ProviderManager {
   // authoritative protocol, endpoint, auth_source, readiness, model_count,
   // and missing_reason.
   [[nodiscard]] pike::Result<ProviderListReport> ListProviders() const;
+
+  // Discovers available chat models and authoritative provider readiness
+  // statuses through `ModelCatalog` (or `MockAdapter` when
+  // `PIKE_PROVIDER=mock`). When `external_loop` is provided, runs HTTP
+  // transfers on that EventLoop instead of creating a local one.
+  [[nodiscard]] pike::Result<ModelDiscoveryReport> DiscoverCatalog(
+      ModelDiscoveryOptions options = {},
+      pike::EventLoop* external_loop = nullptr) const;
 
   // Resolves effective route & credential parameters to probe an existing
   // configured provider or built-in Provider Preset.

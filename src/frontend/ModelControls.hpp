@@ -22,9 +22,8 @@ struct ModelCyclePlan {
   bool is_scoped{false};
 };
 
-// Shared pure model-catalog, scoped-model, and model/thinking cycling logic
-// reused by both `FrontendRuntime` and `SessionChannel` so model controls
-// never drift.
+// Pure model-catalog, scoped-model, and model/thinking cycling logic owned by
+// `SessionChannel`.
 class ModelControls {
  public:
   static bool MatchesModelInfo(const pike::ai::ModelInfo& candidate,

@@ -1,9 +1,11 @@
 #include "ProviderConfigBridge.hpp"
 
 #include "pike/config/ProviderCredentialStore.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -67,6 +69,15 @@ pike::Result<std::map<std::string, std::string>> LoadStoredApiKeys(
     }
   }
   return out;
+}
+
+bool IsOfflineEnv() noexcept {
+  const char* raw = std::getenv("PIKE_OFFLINE");
+  if (raw == nullptr || *raw == '\0') {
+    return false;
+  }
+  const std::string lower = pike::ToLowerAscii(pike::TrimAscii(raw));
+  return lower == "1" || lower == "true" || lower == "yes" || lower == "on";
 }
 
 }  // namespace pike::frontend::detail

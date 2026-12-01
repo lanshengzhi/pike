@@ -71,7 +71,7 @@ struct RawCliOptions {
   std::optional<std::string> session_name{};
   std::optional<std::string> system_prompt_arg{};
   pike::config::ResourceLoaderOptions resources{};
-  pike::frontend::FrontendRuntime::ToolFlags tool_flags{};
+  pike::frontend::SessionChannel::ToolFlags tool_flags{};
   std::vector<std::string> prompt_parts{};
 };
 
@@ -642,14 +642,14 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& opts) {
   return spec;
 }
 
-pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
+pike::frontend::SessionChannel::Options MakeRuntimeOptions(
     RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
     std::optional<pike::ai::ThinkingLevel> thinking_level, bool offline,
     bool async_mcp_startup) {
   if (opts.system_prompt_arg.has_value()) {
     opts.resources.system_prompt = std::move(*opts.system_prompt_arg);
   }
-  return pike::frontend::FrontendRuntime::Options{
+  return pike::frontend::SessionChannel::Options{
       .session = std::move(session_spec),
       .resources = std::move(opts.resources),
       .tools = std::move(opts.tool_flags),

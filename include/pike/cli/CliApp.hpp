@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pike/cli/SessionCliCommand.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -61,7 +61,7 @@ struct CliPlan {
   bool list_models_all{false};
 
   // kTui / kPrint / kRpc: validated runtime and session configuration.
-  pike::frontend::FrontendRuntime::Options runtime{};
+  pike::frontend::SessionChannel::Options runtime{};
 
   // kTui / kPrint: positional prompt tokens (including `@path` arguments).
   std::vector<std::string> prompt_parts{};

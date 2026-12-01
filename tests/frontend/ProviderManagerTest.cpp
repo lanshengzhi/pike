@@ -9,7 +9,6 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -29,7 +28,6 @@ namespace {
 using pike::ai::ProviderAuthSource;
 using pike::ai::ProviderProtocol;
 using pike::frontend::AddProviderRequest;
-using pike::frontend::FrontendRuntime;
 using pike::frontend::ProviderAuthMode;
 using pike::frontend::ProviderManager;
 using pike::frontend::ProviderManagerPaths;
@@ -234,7 +232,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProviderManager: live /models probe, 401 handling, and FrontendRuntime "
+    "ProviderManager: live /models probe, 401 handling, and SessionChannel "
     "hot-reload") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
@@ -249,15 +247,16 @@ TEST_CASE(
   ScopedEnv e8{"PIKE_DATA_DIR", paths.data_dir};
   ScopedEnv e9{"PIKE_STATE_DIR", paths.state_dir};
 
-  FrontendRuntime::Options rt_opts{};
+  SessionChannel::Options rt_opts{};
   rt_opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
   rt_opts.session.cwd = dir.Path();
   rt_opts.resources.cwd = dir.Path();
   rt_opts.resources.config_dir = paths.config_dir;
   rt_opts.tools.no_mcp = true;
-  auto runtime = FrontendRuntime::Open(std::move(rt_opts));
-  REQUIRE(runtime.has_value());
-  pike::EventLoop& loop = (*runtime)->Loop();
+  auto ch_res = SessionChannel::Open(std::move(rt_opts));
+  REQUIRE(ch_res.has_value());
+  auto ch = std::move(*ch_res);
+  pike::EventLoop& loop = ch->Loop();
 
   std::string last_auth;
   bool return_401 = false;
@@ -320,7 +319,6 @@ TEST_CASE(
   return_401 = false;
 
   // Hot-reload add & remove through SessionChannel.
-  auto ch = SessionChannel::CreateInProcess(**runtime);
   int cat_notifs = 0;
   auto cat_sub = ch->SubscribeCatalogUpdated([&]() { ++cat_notifs; });
   auto reload = [&](bool refresh) {

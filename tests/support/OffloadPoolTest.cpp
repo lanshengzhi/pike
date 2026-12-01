@@ -229,7 +229,7 @@ TEST_CASE(
     "signalfd receives process-directed SIGWINCH") {
   EventLoop loop;
   // Spawn worker threads BEFORE blocking SIGWINCH on the reactor thread,
-  // matching FrontendRuntime::Open() followed by TerminalSignalWatcher.
+  // matching SessionChannel::Open() followed by TerminalSignalWatcher.
   auto pool_res = OffloadPool::Create(loop, 2);
   REQUIRE(pool_res.has_value());
   std::unique_ptr<OffloadPool> pool = std::move(*pool_res);

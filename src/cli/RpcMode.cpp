@@ -6,7 +6,6 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
@@ -184,7 +183,7 @@ struct RpcSessionHost::Impl {
   pike::frontend::SessionChannel& channel;
   OutputLineFn write_line;
   pike::LifetimeOwner<Impl> lifetime{this};
-  pike::frontend::ChannelSubscription subscription{};
+  pike::session::ReadModelSubscription subscription{};
   detail::JsonEventEmitter emitter{};
   std::optional<PendingPromptAck> pending_prompt_ack{};
   std::optional<PendingRequest> pending_compaction{};
@@ -1249,14 +1248,13 @@ int RunRpcOverChannel(pike::frontend::SessionChannel& channel) {
 }  // namespace
 
 int RunRpcMode(const RpcOptions& options) {
-  auto runtime = detail::OpenHeadlessRuntime(options.runtime);
-  if (!runtime.has_value()) {
-    detail::WriteStderrLine(pike::FormatError(runtime.error()));
+  auto channel = detail::OpenHeadlessRuntime(options.runtime);
+  if (!channel.has_value()) {
+    detail::WriteStderrLine(pike::FormatError(channel.error()));
     return 2;
   }
 
-  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime);
-  return RunRpcOverChannel(*channel);
+  return RunRpcOverChannel(**channel);
 }
 
 }  // namespace pike::cli

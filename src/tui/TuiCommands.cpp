@@ -236,7 +236,7 @@ void TuiController::CycleModel(int delta) {
     Render();
     return;
   }
-  const pike::frontend::FrontendRuntime::ModelCycleResult& res = **cycled;
+  const pike::frontend::SessionChannel::ModelCycleResult& res = **cycled;
   status_message_ = "model=" + res.model.id;
   if (res.model.SupportsReasoning() &&
       res.thinking_level != pike::ai::ThinkingLevel::kOff) {

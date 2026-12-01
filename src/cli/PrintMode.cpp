@@ -3,7 +3,6 @@
 #include "HeadlessRuntime.hpp"
 #include "JsonEventStream.hpp"
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -418,14 +417,13 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  auto runtime = detail::OpenHeadlessRuntime(options.runtime);
-  if (!runtime.has_value()) {
-    detail::WriteStderrLine(pike::FormatError(runtime.error()));
+  auto channel = detail::OpenHeadlessRuntime(options.runtime);
+  if (!channel.has_value()) {
+    detail::WriteStderrLine(pike::FormatError(channel.error()));
     return 2;
   }
 
-  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime);
-  return RunPrintOverChannel(*channel, options);
+  return RunPrintOverChannel(**channel, options);
 }
 
 }  // namespace pike::cli

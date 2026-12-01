@@ -1,9 +1,12 @@
 #include "pike/frontend/ProviderManager.hpp"
 
 #include "ProviderConfigBridge.hpp"
+#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/support/StringUtils.hpp"
 
@@ -11,6 +14,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <limits.h>
 #include <memory>
@@ -778,6 +782,199 @@ pike::Result<RemoveProviderResult> ProviderManager::RemoveProvider(
       .removed_credential = removed_cred,
       .is_preset = is_preset,
   };
+}
+
+namespace {
+
+pike::Result<ModelDiscoveryReport> DiscoverMockCatalog() {
+  ModelDiscoveryReport report{};
+  PIKE_ASSIGN_OR_RETURN(pike::ai::MockScript script,
+                        pike::ai::MockScriptFromEnv());
+  report.using_mock_adapter = true;
+  for (const pike::ai::ModelInfo& m : script.models) {
+    if (m.kind == pike::ai::ModelKind::kChat) {
+      report.models.push_back(m);
+    }
+  }
+  if (report.models.empty()) {
+    report.models.push_back(pike::ai::ModelInfo{
+        .id = "mock",
+        .name = "Mock Model",
+        .provider = "mock",
+        .kind = pike::ai::ModelKind::kChat,
+        .input_modalities = {pike::ai::InputModality::kText,
+                             pike::ai::InputModality::kImage},
+        .reasoning_levels =
+            pike::ai::ThinkingLevelsUpTo(pike::ai::ThinkingLevel::kMax),
+        .context_window = 200000,
+        .max_output_tokens = 16384,
+    });
+  }
+  return report;
+}
+
+void RefreshDiscoveryCatalogOnline(pike::EventLoop& loop,
+                                   pike::ai::ModelCatalog& catalog,
+                                   std::string_view provider_filter,
+                                   bool force_refresh,
+                                   std::vector<std::string>& warnings) {
+  std::optional<pike::Result<pike::ai::CatalogRefreshReport>> refresh_res;
+  const pike::ai::CatalogRefreshOptions refresh_opts{
+      .force_refresh = force_refresh,
+      .save_cache = true,
+  };
+  auto on_done =
+      [&refresh_res](pike::Result<pike::ai::CatalogRefreshReport> r) {
+        refresh_res = std::move(r);
+      };
+  pike::AsyncOp op =
+      provider_filter.empty()
+          ? catalog.StartRefreshAll(std::move(on_done), refresh_opts)
+          : catalog.StartRefreshProvider(provider_filter, std::move(on_done),
+                                         refresh_opts);
+  if (!refresh_res.has_value() && op.op != 0) {
+    const pike::Status pumped =
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{15});
+    if (!pumped.has_value()) {
+      op.Cancel();
+      warnings.push_back(
+          "Timed out refreshing remote /models catalog; falling back to "
+          "cached/declared models");
+      return;
+    }
+  }
+  if (!refresh_res.has_value()) {
+    return;
+  }
+  if (!refresh_res->has_value()) {
+    warnings.push_back("Failed refreshing remote /models catalog: " +
+                       refresh_res->error().message +
+                       "; falling back to cached/declared models");
+    return;
+  }
+  for (const pike::ai::ProviderRefreshResult& pr : (*refresh_res)->providers) {
+    if (pr.outcome != pike::ai::ProviderRefreshOutcome::kFailed) {
+      continue;
+    }
+    std::string msg = "Failed refreshing models from '" + pr.provider +
+                      "': " + pr.error_message;
+    if (!catalog.ModelsForProvider(pr.provider).empty()) {
+      msg += " (using cached/declared catalog)";
+    }
+    warnings.push_back(std::move(msg));
+  }
+  if (!(*refresh_res)->cache_save_error.empty()) {
+    warnings.push_back("Could not save model catalog cache: " +
+                       (*refresh_res)->cache_save_error);
+  }
+}
+
+pike::config::Settings LoadSettingsForDiscovery(
+    const ProviderManagerPaths& paths) {
+  std::string cwd = paths.cwd;
+  if (cwd.empty()) {
+    if (const char* env = std::getenv("PIKE_WORKSPACE");
+        env != nullptr && env[0] != '\0') {
+      cwd = env;
+    } else {
+      std::array<char, PATH_MAX> buf{};
+      if (::getcwd(buf.data(), buf.size()) != nullptr) {
+        cwd = buf.data();
+      }
+    }
+  }
+  if (cwd.empty() && paths.config_dir.empty()) {
+    return {};
+  }
+  pike::config::ResourceLoaderOptions loader_opts{};
+  loader_opts.cwd = std::move(cwd);
+  loader_opts.config_dir = paths.config_dir;
+  pike::config::ResourceLoader loader{std::move(loader_opts)};
+  if (auto snap = loader.Reload(); snap.has_value()) {
+    return std::move(snap->settings.merged);
+  }
+  return {};
+}
+
+}  // namespace
+
+pike::Result<ModelDiscoveryReport> ProviderManager::DiscoverCatalog(
+    ModelDiscoveryOptions options, pike::EventLoop* external_loop) const {
+  const bool offline = options.offline || detail::IsOfflineEnv();
+  const char* provider_env = std::getenv("PIKE_PROVIDER");
+  if (provider_env != nullptr && std::string_view{provider_env} == "mock") {
+    return DiscoverMockCatalog();
+  }
+
+  const pike::config::Settings merged = LoadSettingsForDiscovery(paths_);
+  std::string data_dir = paths_.data_dir;
+  if (data_dir.empty()) {
+    if (auto resolved = pike::config::ResolveDataDir(); resolved.has_value()) {
+      data_dir = std::move(*resolved);
+    }
+  }
+  std::string state_dir = paths_.state_dir;
+  if (state_dir.empty()) {
+    if (auto resolved = pike::config::ResolveStateDir(); resolved.has_value()) {
+      state_dir = std::move(*resolved);
+    }
+  }
+
+  PIKE_ASSIGN_OR_RETURN(auto stored_keys, detail::LoadStoredApiKeys(data_dir));
+  const std::string cache_path =
+      state_dir.empty() ? std::string{}
+                        : pike::config::ModelCatalogCachePath(state_dir);
+
+  ModelDiscoveryReport report{};
+  pike::ai::ModelCatalog::Config cat_cfg = BuildCatalogConfig(
+      merged, std::move(stored_keys), cache_path, report.warnings);
+
+  std::string provider_filter;
+  if (provider_env != nullptr && *provider_env != '\0') {
+    const std::string_view penv{provider_env};
+    if (pike::ai::FindProviderPreset(penv) == nullptr &&
+        !cat_cfg.providers.contains(std::string{penv})) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "Unknown PIKE_PROVIDER '" + std::string{penv} +
+              "': expected mock, anthropic, openai, gemini, openrouter, or "
+              "a provider configured in config.json");
+    }
+    provider_filter = std::string{penv};
+  }
+
+  std::unique_ptr<pike::EventLoop> owned_loop;
+  pike::EventLoop* loop_ptr = external_loop;
+  if (loop_ptr == nullptr) {
+    owned_loop = std::make_unique<pike::EventLoop>();
+    loop_ptr = owned_loop.get();
+  }
+  PIKE_ASSIGN_OR_RETURN(pike::HttpClient http,
+                        pike::HttpClient::Create(*loop_ptr));
+
+  pike::ai::ModelCatalog catalog{http, std::move(cat_cfg)};
+  if (const auto load_rep = catalog.LoadCache();
+      load_rep.corrupted && !load_rep.warning.empty()) {
+    report.warnings.push_back(load_rep.warning);
+  }
+
+  if (!offline) {
+    RefreshDiscoveryCatalogOnline(*loop_ptr, catalog, provider_filter,
+                                  options.force_refresh, report.warnings);
+  }
+
+  for (const pike::ai::ModelInfo& m : catalog.ReadyModels()) {
+    if (m.kind == pike::ai::ModelKind::kChat &&
+        (provider_filter.empty() || m.provider == provider_filter)) {
+      report.models.push_back(m);
+    }
+  }
+  for (const pike::ai::ProviderStatus& st : catalog.ProviderStatuses()) {
+    if (provider_filter.empty() || st.name == provider_filter) {
+      report.provider_statuses.push_back(st);
+    }
+  }
+  return report;
 }
 
 }  // namespace pike::frontend

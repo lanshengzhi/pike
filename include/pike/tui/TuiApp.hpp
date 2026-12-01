@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 
 #include <string>
 
@@ -12,7 +12,7 @@ namespace pike::tui {
 // `ReadModel` stream, ADR-0002).
 struct TuiOptions {
   // Shared runtime/session/resource/model CLI options.
-  pike::frontend::FrontendRuntime::Options runtime{};
+  pike::frontend::SessionChannel::Options runtime{};
   // Interactive presentation overrides (`--tui-mode`, `--use-theme`).
   std::string tui_mode{};
   std::string use_theme{};

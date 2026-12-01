@@ -6,7 +6,6 @@
 #include <glaze/glaze.hpp>
 
 #include "pike/cli/RpcMode.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/ImageUtils.hpp"
 
@@ -277,13 +276,13 @@ TEST_CASE(
   SUBCASE("compact error and re-entrant destruction safety") {
     ScopedEnv prov("PIKE_PROVIDER", "mock");
     ScopedEnv sse("PIKE_MOCK_SSE", HelloFixturePath());
-    pike::frontend::FrontendRuntime::Options opts;
+    pike::frontend::SessionChannel::Options opts;
     opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
     opts.tools.no_mcp = true;
     opts.offline = true;
-    auto rt = pike::frontend::FrontendRuntime::Open(std::move(opts));
-    REQUIRE(rt.has_value());
-    auto ch = pike::frontend::SessionChannel::CreateInProcess(**rt);
+    auto ch_res = pike::frontend::SessionChannel::Open(std::move(opts));
+    REQUIRE(ch_res.has_value());
+    auto ch = std::move(*ch_res);
 
     std::vector<glz::generic> emitted;
     pike::cli::RpcSessionHost host(*ch, [&](std::string_view line) {
@@ -336,13 +335,13 @@ TEST_CASE(
     ScopedEnv prov("PIKE_PROVIDER", "mock");
     ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR", script_dir.Path());
 
-    pike::frontend::FrontendRuntime::Options opts;
+    pike::frontend::SessionChannel::Options opts;
     opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
     opts.tools.no_mcp = true;
     opts.offline = true;
-    auto rt = pike::frontend::FrontendRuntime::Open(std::move(opts));
-    REQUIRE(rt.has_value());
-    auto ch = pike::frontend::SessionChannel::CreateInProcess(**rt);
+    auto ch_res = pike::frontend::SessionChannel::Open(std::move(opts));
+    REQUIRE(ch_res.has_value());
+    auto ch = std::move(*ch_res);
 
     std::vector<glz::generic> emitted;
     const pike::OpId done_op = ch->Loop().CreateOp();
@@ -505,31 +504,30 @@ TEST_CASE(
     f1 << turn1;
   }
 
-  // First verify FrontendRuntime tool exposure respects
+  // First verify SessionChannel tool exposure respects
   // background_tasks_enabled (print mode false vs RPC mode true).
   {
     ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
     ScopedEnv env_state{"PIKE_STATE_DIR", state_dir.Path()};
-    pike::frontend::FrontendRuntime::Options print_opts;
+    pike::frontend::SessionChannel::Options print_opts;
     print_opts.session = pike::session::SessionOpenSpec::InMemory();
     print_opts.session.cwd = work.Path();
     print_opts.resources.cwd = work.Path();
     print_opts.background_tasks_enabled = false;
-    auto print_rt =
-        pike::frontend::FrontendRuntime::Open(std::move(print_opts));
-    REQUIRE(print_rt.has_value());
-    const auto print_tools = (*print_rt)->ActiveToolNames();
+    auto print_ch = pike::frontend::SessionChannel::Open(std::move(print_opts));
+    REQUIRE(print_ch.has_value());
+    const auto print_tools = (*print_ch)->ActiveToolNames();
     CHECK(std::find(print_tools.begin(), print_tools.end(), "bash_stop") ==
           print_tools.end());
 
-    pike::frontend::FrontendRuntime::Options rpc_opts;
+    pike::frontend::SessionChannel::Options rpc_opts;
     rpc_opts.session = pike::session::SessionOpenSpec::InMemory();
     rpc_opts.session.cwd = work.Path();
     rpc_opts.resources.cwd = work.Path();
     rpc_opts.background_tasks_enabled = true;
-    auto rpc_rt = pike::frontend::FrontendRuntime::Open(std::move(rpc_opts));
-    REQUIRE(rpc_rt.has_value());
-    const auto rpc_tools = (*rpc_rt)->ActiveToolNames();
+    auto rpc_ch = pike::frontend::SessionChannel::Open(std::move(rpc_opts));
+    REQUIRE(rpc_ch.has_value());
+    const auto rpc_tools = (*rpc_ch)->ActiveToolNames();
     CHECK(std::find(rpc_tools.begin(), rpc_tools.end(), "bash_stop") !=
           rpc_tools.end());
   }

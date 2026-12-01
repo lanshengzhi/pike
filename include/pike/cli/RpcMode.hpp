@@ -1,6 +1,5 @@
 #pragma once
 
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
 
@@ -11,7 +10,7 @@
 namespace pike::cli {
 
 struct RpcOptions {
-  pike::frontend::FrontendRuntime::Options runtime{};
+  pike::frontend::SessionChannel::Options runtime{};
 };
 
 // Headless JSONL RPC session host over a `SessionChannel`.
@@ -51,7 +50,7 @@ class RpcSessionHost {
   std::unique_ptr<Impl> impl_;
 };
 
-// Headless `--mode rpc` runner: opens `FrontendRuntime`, monitors stdin and
+// Headless `--mode rpc` runner: opens `SessionChannel`, monitors stdin and
 // stdout non-blockingly on `EventLoop`, streams protocol responses and session
 // events on stdout, and performs orderly shutdown on stdin EOF or I/O error.
 int RunRpcMode(const RpcOptions& options);

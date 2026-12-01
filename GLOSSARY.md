@@ -249,12 +249,8 @@ The complete, self-sufficient, frontend-independent projection of session state,
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Channel**:
-The client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands against an in-process runtime.
-_Avoid_: Direct coordinator reference in UI, transport-specific TUI code
-
-**Session Transport**:
-The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, and model catalog refreshes between the runtime (or test doubles) and Session Channel without duplicating channel policy.
-_Avoid_: Channel subclass, duplicated client facade
+The single in-process frontend seam owning the session runtime lifecycle through which interactive and headless frontends observe the Read Model, submit Session Commands, and manage active model selection.
+_Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
 
 **Terminal Port**:
 The narrow terminal and OS host seam beneath an interactive TUI session that emits rendered terminal byte streams and delegates clipboard, external editor, keep-awake, notification, and exit operations without exposing POSIX TTY mechanics to headless TUI logic.

@@ -4,7 +4,7 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/ProviderTypes.hpp"
-#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/ProviderManager.hpp"
 #include "pike/support/Result.hpp"
 
 #include <algorithm>
@@ -105,8 +105,9 @@ void PrintInactiveProviders(
 
 int RunListModels(const ListModelsOptions& options, std::string* out,
                   std::string* err, pike::EventLoop* external_loop) {
-  auto discovered = pike::frontend::FrontendRuntime::DiscoverCatalog(
-      pike::frontend::FrontendRuntime::ModelDiscoveryOptions{
+  const pike::frontend::ProviderManager manager{};
+  auto discovered = manager.DiscoverCatalog(
+      pike::frontend::ModelDiscoveryOptions{
           .offline = options.offline,
           .force_refresh = options.refresh,
       },

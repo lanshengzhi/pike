@@ -87,26 +87,12 @@ struct TuiSession::Impl {
         controller(channel, renderer, host, options) {
     renderer.SetSize(columns, rows);
   }
-
-  Impl(pike::frontend::FrontendRuntime& runtime, TerminalPort& port,
-       const TuiOptions& options, int columns, int rows)
-      : host(port),
-        renderer(-1, TuiMode::kFullscreen,
-                 [&port](std::string_view bytes) { port.WriteOutput(bytes); }),
-        controller(runtime, renderer, host, options) {
-    renderer.SetSize(columns, rows);
-  }
 };
 
 TuiSession::TuiSession(pike::frontend::SessionChannel& channel,
                        TerminalPort& port, const TuiOptions& options,
                        int columns, int rows)
     : impl_(std::make_unique<Impl>(channel, port, options, columns, rows)) {}
-
-TuiSession::TuiSession(pike::frontend::FrontendRuntime& runtime,
-                       TerminalPort& port, const TuiOptions& options,
-                       int columns, int rows)
-    : impl_(std::make_unique<Impl>(runtime, port, options, columns, rows)) {}
 
 TuiSession::~TuiSession() = default;
 

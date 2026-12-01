@@ -1,6 +1,5 @@
 #pragma once
 
-#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -63,13 +62,11 @@ class TerminalPort {
 
 // Public headless interactive TUI session seam (ADR-0011). Drives the TUI
 // state machine, overlays, editor, and differential renderer over an injected
-// TerminalPort and SessionChannel/FrontendRuntime without exposing POSIX TTY
-// mechanics or internal TUI headers.
+// TerminalPort and SessionChannel without exposing POSIX TTY mechanics or
+// internal TUI headers.
 class TuiSession {
  public:
   TuiSession(pike::frontend::SessionChannel& channel, TerminalPort& port,
-             const TuiOptions& options, int columns = 80, int rows = 24);
-  TuiSession(pike::frontend::FrontendRuntime& runtime, TerminalPort& port,
              const TuiOptions& options, int columns = 80, int rows = 24);
   ~TuiSession();
 
