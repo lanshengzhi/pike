@@ -557,7 +557,8 @@ TEST_CASE(
                               if (seen.find('\n') != std::string::npos) {
                                 pid_t cpid =
                                     static_cast<pid_t>(std::atol(seen.c_str()));
-                                (void)::write(pp[1], &cpid, sizeof(cpid));
+                                [[maybe_unused]] const ssize_t sent =
+                                    ::write(pp[1], &cpid, sizeof(cpid));
                                 ::close(pp[1]);
                                 _exit(0);
                               }

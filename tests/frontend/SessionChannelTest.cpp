@@ -115,7 +115,8 @@ class ThreadedLoopbackServer {
       (void)loop.RegisterFd(wake_fd_.Get(), EPOLLIN,
                             [this, &loop, stop_op](std::uint32_t) {
                               std::uint64_t val = 0;
-                              (void)::read(wake_fd_.Get(), &val, sizeof(val));
+                              [[maybe_unused]] const ssize_t drained =
+                                  ::read(wake_fd_.Get(), &val, sizeof(val));
                               loop.Complete(stop_op);
                             });
       {
@@ -138,7 +139,8 @@ class ThreadedLoopbackServer {
   ~ThreadedLoopbackServer() {
     if (wake_fd_.Valid()) {
       const std::uint64_t one = 1;
-      (void)::write(wake_fd_.Get(), &one, sizeof(one));
+      [[maybe_unused]] const ssize_t woken =
+          ::write(wake_fd_.Get(), &one, sizeof(one));
     }
     if (thread_.joinable()) {
       thread_.join();
