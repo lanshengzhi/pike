@@ -51,6 +51,7 @@ struct ToolCardInput {
   std::string_view tool_name{};
   std::string_view arguments_json{};
   std::string_view content{};
+  std::string_view error_code{};
   std::string_view error_message{};
   std::string_view details_json{};
   ToolCardState state{ToolCardState::kSuccess};
@@ -62,13 +63,6 @@ struct ToolCardOptions {
   int output_pad{1};
   std::string_view workspace_root{};
 };
-
-// Formats the compact `:line[:col][-end|..end]` range suffix for `read`
-// arguments JSON (used by both `read` tool cards and the session tree overlay),
-// isolating read-only historical JSONL `offset` display compatibility in one
-// place.
-[[nodiscard]] std::string FormatReadRangeFromArgsJson(
-    std::string_view arguments_json);
 
 // Renders a Pi-aligned, full-width themed tool card for built-in and
 // MCP/generic tools, including word-level intra-line diff highlighting for

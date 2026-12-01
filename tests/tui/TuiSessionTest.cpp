@@ -40,20 +40,45 @@ std::string MakeTextSse(std::string_view text) {
          "data: [DONE]\n\n";
 }
 
-std::string MakeBashToolSse(std::string_view id, std::string_view args_json) {
+struct MockToolCall {
+  std::string_view id{};
+  std::string_view name{};
+  std::string_view args_json{};
+};
+
+std::string EscapeJsonString(std::string_view raw) {
   std::string escaped;
-  for (const char ch : args_json) {
-    if (ch == '"' || ch == '\\') escaped.push_back('\\');
+  escaped.reserve(raw.size() + 8);
+  for (const char ch : raw) {
+    if (ch == '"' || ch == '\\') {
+      escaped.push_back('\\');
+    }
     escaped.push_back(ch);
   }
-  return "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{"
-         "\"index\":0,\"id\":\"" +
-         std::string{id} +
-         "\",\"type\":\"function\",\"function\":{\"name\":\"bash\","
-         "\"arguments\":\"" +
-         escaped +
-         "\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
-         "data: [DONE]\n\n";
+  return escaped;
+}
+
+std::string MakeToolCallsSse(const std::vector<MockToolCall>& calls) {
+  std::string out =
+      "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[";
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out += "{\"index\":" + std::to_string(i) + ",\"id\":\"" +
+           std::string{calls[i].id} +
+           "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+           std::string{calls[i].name} + "\",\"arguments\":\"" +
+           EscapeJsonString(calls[i].args_json) + "\"}}";
+  }
+  out +=
+      "]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  return out;
+}
+
+std::string MakeBashToolSse(std::string_view id, std::string_view args_json) {
+  return MakeToolCallsSse({{.id = id, .name = "bash", .args_json = args_json}});
 }
 
 struct TuiHarness {
@@ -91,10 +116,20 @@ struct TuiHarness {
       env_sse.emplace("PIKE_MOCK_SSE_DIR", sse_dir.Path());
     }
 
-    options.runtime.session = SessionOpenSpec::New("tui-spec");
-    options.runtime.session.cwd = workspace.Path();
-    options.runtime.resources.cwd = workspace.Path();
-    options.runtime.resources.config_dir = config_dir.Path();
+    if (options.runtime.session.mode == SessionOpenSpec::Mode::kNew &&
+        options.runtime.session.name.empty() &&
+        options.runtime.session.session_arg.empty()) {
+      options.runtime.session = SessionOpenSpec::New("tui-spec");
+    }
+    if (options.runtime.session.cwd.empty()) {
+      options.runtime.session.cwd = workspace.Path();
+    }
+    if (options.runtime.resources.cwd.empty()) {
+      options.runtime.resources.cwd = workspace.Path();
+    }
+    if (options.runtime.resources.config_dir.empty()) {
+      options.runtime.resources.config_dir = config_dir.Path();
+    }
     options.runtime.resources.project_trust_override = true;
     options.runtime.resources.has_ui = true;
     options.runtime.tools.no_mcp = true;
@@ -634,4 +669,202 @@ TEST_CASE(
   CHECK_FALSE(h.vt.Contains("Type to filter"));
   h.Type("\x1b[102;6u");
   CHECK_FALSE(h.vt.Contains("Find in transcript"));
+}
+
+TEST_CASE(
+    "TuiSession: bash error cards distinguish tool-rendered failure output "
+    "from framework validation errors live and after JSONL reload") {
+  TuiHarness h{
+      {
+          MakeToolCallsSse({
+              {.id = "sh_body",
+               .name = "bash",
+               .args_json =
+                   R"({"command":"printf 'Error[%s]: %s\\n' lint bad-body-token; exit 3"})"},
+              {.id = "sh_bad",
+               .name = "bash",
+               .args_json = R"({"command":"   "})"},
+              {.id = "sh_bad_timeout",
+               .name = "bash",
+               .args_json =
+                   R"({"timeout":"bad","command":"echo tolerant-cmd"})"},
+          }),
+          MakeTextSse("bash errors done"),
+      },
+      {},
+      120,
+      50,
+  };
+
+  h.SubmitLine("check bash errors");
+  REQUIRE(h.PumpUntil([&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("bash errors done");
+  }));
+
+  // Tool-rendered body (`kToolRenderedBody`): stdout starting with
+  // `Error[...]: ` is preserved verbatim alongside the typed `(exit 3)` status.
+  CHECK(h.vt.Contains("Error[lint]: bad-body-token"));
+  CHECK(h.vt.Contains("(exit 3)"));
+
+  // Framework validation errors (`kFrameworkPrefix`): render structured
+  // `error_message` without leaking `Error[...]: ` prefixes, and tolerant
+  // argument decoding preserves valid sibling fields (`command`) when another
+  // field (`timeout`) fails type validation.
+  CHECK(h.vt.Contains("bash: command must be a non-empty string"));
+  CHECK(h.vt.Contains("$ echo tolerant-cmd"));
+  CHECK_FALSE(h.vt.Contains("Error[InvalidArgument]:"));
+  CHECK_FALSE(h.vt.Contains("Error[ToolValidationFailed]:"));
+
+  const std::string saved_locator = h.channel->Snapshot().session_locator;
+  REQUIRE_FALSE(saved_locator.empty());
+
+  // Reopen the persisted JSONL session in a fresh TuiSession and verify the
+  // exact same error card rendering after reload.
+  TuiOptions reload_opts;
+  reload_opts.runtime.session.mode = SessionOpenSpec::Mode::kOpen;
+  reload_opts.runtime.session.session_arg = saved_locator;
+  reload_opts.runtime.session.cwd = h.workspace.Path();
+  reload_opts.runtime.resources.cwd = h.workspace.Path();
+  reload_opts.runtime.resources.config_dir = h.config_dir.Path();
+  reload_opts.runtime.resources.project_trust_override = true;
+  reload_opts.runtime.resources.has_ui = true;
+  reload_opts.runtime.tools.no_mcp = true;
+  reload_opts.runtime.offline = true;
+  reload_opts.runtime.background_tasks_enabled = true;
+
+  auto reopened = SessionChannel::Open(reload_opts.runtime);
+  REQUIRE(reopened.has_value());
+  VirtualTerminal vt2{120, 50};
+  TuiSession reloaded_session{**reopened, vt2, reload_opts, 120, 50};
+  reloaded_session.Start();
+
+  CHECK(vt2.Contains("Error[lint]: bad-body-token"));
+  CHECK(vt2.Contains("(exit 3)"));
+  CHECK(vt2.Contains("bash: command must be a non-empty string"));
+  CHECK(vt2.Contains("$ echo tolerant-cmd"));
+  CHECK_FALSE(vt2.Contains("Error[InvalidArgument]:"));
+  CHECK_FALSE(vt2.Contains("Error[ToolValidationFailed]:"));
+  reloaded_session.Stop();
+}
+
+TEST_CASE(
+    "TuiSession: built-in tool cards and /tree overlay share consistent "
+    "rendering for read ranges, bash_stop, tool_search, file, search, and "
+    "unknown tools") {
+  SUBCASE("read ranges, write, edit, grep, find, ls, tool_search, unknown") {
+    TuiOptions opts;
+    opts.runtime.tools.tools = {"read", "write",     "edit",
+                                "bash", "bash_stop", "grep",
+                                "find", "ls",        "tool_search"};
+    TuiHarness h{
+        {
+            MakeToolCallsSse({
+                {.id = "w1",
+                 .name = "write",
+                 .args_json =
+                     R"({"path":"sample.txt","content":"a\nb\nc\nd\ne\n"})"},
+                {.id = "r1",
+                 .name = "read",
+                 .args_json = R"({"path":"sample.txt","offset":2,"limit":3})"},
+                {.id = "r2",
+                 .name = "read",
+                 .args_json = R"({"path":"sample.txt","offset":-2})"},
+                {.id = "r3",
+                 .name = "read",
+                 .args_json =
+                     R"({"file_path":"legacy.txt","offset":"10","limit":"5"})"},
+                {.id = "e1",
+                 .name = "edit",
+                 .args_json =
+                     R"({"path":"sample.txt","edits":[{"old_text":"b","new_text":"B"}]})"},
+                {.id = "g1",
+                 .name = "grep",
+                 .args_json =
+                     R"({"pattern":"B","path":"sample.txt","limit":5})"},
+                {.id = "f1",
+                 .name = "find",
+                 .args_json = R"({"pattern":"*.txt","path":".","limit":5})"},
+                {.id = "l1",
+                 .name = "ls",
+                 .args_json = R"({"path":".","limit":10})"},
+                {.id = "ts1",
+                 .name = "tool_search",
+                 .args_json = R"({"query":"github issues","limit":4})"},
+                {.id = "u1",
+                 .name = "mcp__demo__ping",
+                 .args_json = R"({"target":"alpha"})"},
+            }),
+            MakeTextSse("all tools rendered"),
+        },
+        opts,
+        120,
+        110,
+    };
+
+    h.SubmitLine("exercise built-in tools");
+    REQUIRE(h.PumpUntil([&] {
+      return h.channel->Snapshot().quiescent() &&
+             h.vt.Contains("all tools rendered");
+    }));
+
+    // Verify transcript cards for key built-in tools and generic fallback.
+    CHECK(h.vt.Contains("read sample.txt:2-4"));
+    CHECK(h.vt.Contains("read sample.txt:-2"));
+    CHECK(h.vt.Contains("read legacy.txt:10-14"));
+    CHECK(h.vt.Contains("grep /B/ in sample.txt limit 5"));
+    CHECK(h.vt.Contains("find *.txt in . (limit 5)"));
+    CHECK(h.vt.Contains("ls . (limit 10)"));
+    CHECK(h.vt.Contains("tool_search github issues (limit 4)"));
+    CHECK(h.vt.Contains("mcp__demo__ping target=\"alpha\""));
+
+    // Open `/tree` overlay and verify unified built-in tool call previews.
+    h.SubmitLine("/tree");
+    CHECK(h.vt.Contains("[write: sample.txt]"));
+    CHECK(h.vt.Contains("[read: sample.txt:2-4]"));
+    CHECK(h.vt.Contains("[read: sample.txt:-2]"));
+    CHECK(h.vt.Contains("[read: legacy.txt:10-14]"));
+    CHECK(h.vt.Contains("[edit: sample.txt]"));
+    CHECK(h.vt.Contains("[grep: /B/ in sample.txt]"));
+    CHECK(h.vt.Contains("[find: *.txt in .]"));
+    CHECK(h.vt.Contains("[ls: .]"));
+    CHECK(h.vt.Contains("[tool_search: github issues]"));
+    CHECK(h.vt.Contains("[mcp__demo__ping:"));
+    h.Type("\x1b");
+  }
+
+  SUBCASE("bash_stop renders dedicated card and /tree preview") {
+    TuiHarness h{
+        {
+            MakeToolCallsSse({
+                {.id = "bg_start",
+                 .name = "bash",
+                 .args_json = R"({"command":"sleep 30","background":true})"},
+            }),
+            MakeToolCallsSse({
+                {.id = "bg_stop",
+                 .name = "bash_stop",
+                 .args_json = R"({"id":"bg_1"})"},
+            }),
+            MakeTextSse("stopped job"),
+        },
+        {},
+        120,
+        40,
+    };
+
+    h.SubmitLine("start and stop bg job");
+    REQUIRE(h.PumpUntil([&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("stopped job");
+    }));
+
+    // Dedicated `bash_stop` card renders `bash_stop bg_1` (not generic `id=`).
+    CHECK(h.vt.Contains("bash_stop bg_1"));
+    CHECK_FALSE(h.vt.Contains("id=\"bg_1\""));
+
+    // `/tree` renders structured `[bash_stop: bg_1]` preview.
+    h.SubmitLine("/tree");
+    CHECK(h.vt.Contains("[bash_stop: bg_1]"));
+    h.Type("\x1b");
+  }
 }

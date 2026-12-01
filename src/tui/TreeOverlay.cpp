@@ -1,13 +1,12 @@
 #include "OverlayController.hpp"
 
+#include "BuiltinToolCall.hpp"
 #include "Completion.hpp"
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
-#include "ToolRenderers.hpp"
+#include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
@@ -29,19 +28,6 @@
 #include <vector>
 
 namespace pike::tui::detail {
-namespace tree_overlay_wire {
-
-struct ToolArgsWire {
-  std::optional<std::string> path{};
-  std::optional<std::string> file_path{};
-  std::optional<std::string> command{};
-  std::optional<std::string> pattern{};
-};
-
-constexpr glz::opts kToolArgsReadOpts{.error_on_unknown_keys = false};
-
-}  // namespace tree_overlay_wire
-
 namespace {
 
 constexpr int kTreeGutterWidth = 2;
@@ -93,58 +79,87 @@ bool HasImageContentBlock(const std::vector<pike::ai::ContentBlock>& blocks) {
   return false;
 }
 
+std::string FormatPreviewTargetPath(const std::optional<std::string>& raw_path,
+                                    std::string_view empty_fallback = {}) {
+  if (raw_path.has_value() && !raw_path->empty()) {
+    return SanitizeUntrustedOneLine(*raw_path);
+  }
+  return std::string{empty_fallback};
+}
+
+std::string FormatBoundedPreviewText(std::string_view raw,
+                                     std::size_t max_bytes) {
+  const std::string clean = SanitizeUntrustedOneLine(raw);
+  if (clean.size() > max_bytes) {
+    return BoundedUtf8Prefix(clean, max_bytes) + "...";
+  }
+  return clean;
+}
+
 std::string FormatToolCallPreview(std::string_view tool_name,
                                   std::string_view arguments_json) {
-  tree_overlay_wire::ToolArgsWire args{};
-  if (!arguments_json.empty()) {
-    (void)glz::read<tree_overlay_wire::kToolArgsReadOpts>(args, arguments_json);
-  }
-  const std::string path = SanitizeUntrustedOneLine(
-      args.path.value_or(args.file_path.value_or(std::string{})));
-  if (tool_name == "read") {
-    return "[read: " + path + FormatReadRangeFromArgsJson(arguments_json) + "]";
-  }
-  if (tool_name == "write") {
-    return "[write: " + path + "]";
-  }
-  if (tool_name == "edit") {
-    return "[edit: " + path + "]";
-  }
-  if (tool_name == "bash") {
-    const std::string raw =
-        SanitizeUntrustedOneLine(args.command.value_or(std::string{}));
-    if (raw.size() > 50) {
-      return "[bash: " + BoundedUtf8Prefix(raw, 50) + "...]";
-    }
-    return "[bash: " + raw + "]";
-  }
-  if (tool_name == "grep") {
-    const std::string pat =
-        SanitizeUntrustedOneLine(args.pattern.value_or(std::string{}));
-    const std::string target = path.empty() ? std::string{"."} : path;
-    return "[grep: /" + pat + "/ in " + target + "]";
-  }
-  if (tool_name == "find") {
-    const std::string pat =
-        SanitizeUntrustedOneLine(args.pattern.value_or(std::string{}));
-    const std::string target = path.empty() ? std::string{"."} : path;
-    return "[find: " + pat + " in " + target + "]";
-  }
-  if (tool_name == "ls") {
-    const std::string target = path.empty() ? std::string{"."} : path;
-    return "[ls: " + target + "]";
-  }
-  const std::string name_clean = tool_name.empty()
-                                     ? std::string{"tool"}
-                                     : SanitizeUntrustedOneLine(tool_name);
-  if (arguments_json.empty()) {
-    return "[" + name_clean + "]";
-  }
-  const std::string args_clean = SanitizeUntrustedOneLine(arguments_json);
-  if (args_clean.size() > 40) {
-    return "[" + name_clean + ": " + BoundedUtf8Prefix(args_clean, 40) + "...]";
-  }
-  return "[" + name_clean + ": " + args_clean + "]";
+  const DecodedToolCall decoded =
+      DecodeBuiltinToolCall(tool_name, arguments_json);
+  return std::visit(
+      pike::Overloaded{
+          [](const ReadToolCall& call) -> std::string {
+            return "[read: " + FormatPreviewTargetPath(call.path) +
+                   FormatReadRange(call) + "]";
+          },
+          [](const WriteToolCall& call) -> std::string {
+            return "[write: " + FormatPreviewTargetPath(call.path) + "]";
+          },
+          [](const EditToolCall& call) -> std::string {
+            return "[edit: " + FormatPreviewTargetPath(call.path) + "]";
+          },
+          [](const BashToolCall& call) -> std::string {
+            return "[bash: " +
+                   FormatBoundedPreviewText(call.command.value_or(""), 50) +
+                   "]";
+          },
+          [](const BashStopToolCall& call) -> std::string {
+            const std::string id =
+                SanitizeUntrustedOneLine(call.id.value_or(""));
+            if (id.empty()) {
+              return "[bash_stop]";
+            }
+            return "[bash_stop: " + id + "]";
+          },
+          [](const GrepToolCall& call) -> std::string {
+            const std::string pat =
+                SanitizeUntrustedOneLine(call.pattern.value_or(""));
+            return "[grep: /" + pat + "/ in " +
+                   FormatPreviewTargetPath(call.path, ".") + "]";
+          },
+          [](const FindToolCall& call) -> std::string {
+            const std::string pat =
+                SanitizeUntrustedOneLine(call.pattern.value_or(""));
+            return "[find: " + pat + " in " +
+                   FormatPreviewTargetPath(call.path, ".") + "]";
+          },
+          [](const LsToolCall& call) -> std::string {
+            return "[ls: " + FormatPreviewTargetPath(call.path, ".") + "]";
+          },
+          [](const ToolSearchToolCall& call) -> std::string {
+            const std::string query =
+                FormatBoundedPreviewText(call.query.value_or(""), 50);
+            if (query.empty()) {
+              return "[tool_search]";
+            }
+            return "[tool_search: " + query + "]";
+          },
+          [tool_name, arguments_json](const GenericToolCall&) -> std::string {
+            const std::string name_clean =
+                tool_name.empty() ? std::string{"tool"}
+                                  : SanitizeUntrustedOneLine(tool_name);
+            if (arguments_json.empty()) {
+              return "[" + name_clean + "]";
+            }
+            return "[" + name_clean + ": " +
+                   FormatBoundedPreviewText(arguments_json, 40) + "]";
+          },
+      },
+      decoded);
 }
 
 std::string MakeSearchableText(const TreeNode& node) {

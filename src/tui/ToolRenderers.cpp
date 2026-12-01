@@ -1,7 +1,9 @@
 #include "ToolRenderers.hpp"
 
+#include "BuiltinToolCall.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -11,19 +13,17 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
 #include <functional>
-#include <limits>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::tui {
@@ -139,6 +139,15 @@ std::vector<std::string> RenderBoxedLines(
   return out;
 }
 
+namespace detail::edit_details_wire {
+
+struct EditDetailsWire {
+  std::optional<glz::raw_json> diff{};
+  std::optional<glz::raw_json> first_changed_line{};
+};
+
+}  // namespace detail::edit_details_wire
+
 namespace {
 
 constexpr std::size_t kReadPreviewLines = 10;
@@ -221,62 +230,6 @@ std::optional<JsonObject> ParseJsonObject(std::string_view json) {
     return std::nullopt;
   }
   return obj;
-}
-
-std::optional<std::string> GetStringArg(const JsonObject& obj,
-                                        std::string_view key) {
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return std::nullopt;
-  }
-  std::string value;
-  if (glz::read_json(value, it->second.str)) {
-    return std::nullopt;
-  }
-  return value;
-}
-
-std::optional<std::string> GetPathArg(const JsonObject& obj) {
-  if (auto p = GetStringArg(obj, "path"); p.has_value()) {
-    return p;
-  }
-  return GetStringArg(obj, "file_path");
-}
-
-std::optional<std::int64_t> GetIntArg(const JsonObject& obj,
-                                      std::string_view key) {
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return std::nullopt;
-  }
-  std::int64_t int_val = 0;
-  if (!glz::read_json(int_val, it->second.str)) {
-    return int_val;
-  }
-  double dbl_val = 0.0;
-  if (!glz::read_json(dbl_val, it->second.str) && std::isfinite(dbl_val) &&
-      dbl_val >= -0x1p63 && dbl_val < 0x1p63 &&
-      std::trunc(dbl_val) == dbl_val) {
-    return static_cast<std::int64_t>(dbl_val);
-  }
-  std::string str_val;
-  if (!glz::read_json(str_val, it->second.str)) {
-    return ParseInteger<std::int64_t>(TrimAscii(str_val));
-  }
-  return std::nullopt;
-}
-
-std::optional<double> GetDoubleArg(const JsonObject& obj,
-                                   std::string_view key) {
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return std::nullopt;
-  }
-  double value = 0.0;
-  if (glz::read_json(value, it->second.str) || !std::isfinite(value)) {
-    return std::nullopt;
-  }
-  return value;
 }
 
 std::string FormatSafePath(const std::optional<std::string>& raw_path,
@@ -999,57 +952,13 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
 
 // ---- Per-tool renderers ----------------------------------------------------
 
-std::string FormatReadRangeSuffix(const std::optional<std::int64_t>& offset,
-                                  const std::optional<std::int64_t>& limit) {
-  const bool has_offset = offset.has_value() && *offset != 0;
-  const bool has_limit = limit.has_value() && *limit > 0;
-  if (!has_offset && !has_limit) {
-    return {};
-  }
-  if (limit.has_value() && *limit < 0) {
-    return {};
-  }
-  const std::int64_t start = has_offset ? *offset : 1;
-  if (start < 0) {
-    if (!has_limit || *limit == 1) {
-      return ":" + std::to_string(start);
-    }
-    const std::uint64_t mag =
-        std::uint64_t{0} - static_cast<std::uint64_t>(start);
-    const auto lim = static_cast<std::uint64_t>(*limit);
-    const std::int64_t end =
-        (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
-    if (end == start) {
-      return ":" + std::to_string(start);
-    }
-    return ":" + std::to_string(start) + ".." + std::to_string(end);
-  }
-  std::string out = ":" + std::to_string(start);
-  if (!has_limit) {
-    return out;
-  }
-  if (*limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
-    return out;
-  }
-  const std::int64_t end = start + (*limit - 1);
-  return out + "-" + std::to_string(end);
-}
-
-std::string FormatReadLineRange(const JsonObject& args) {
-  return FormatReadRangeSuffix(GetIntArg(args, "offset"),
-                               GetIntArg(args, "limit"));
-}
-
 std::vector<std::string> RenderReadCard(const ToolCardInput& input,
-                                        const std::optional<JsonObject>& args,
+                                        const ReadToolCall& call,
                                         const CardRenderCtx& ctx) {
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
-  const std::string range =
-      args.has_value() ? FormatReadLineRange(*args) : std::string{};
+  const std::string range = FormatReadRange(call);
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("read")) + " " +
-      FormatToolPath(path, ctx.theme);
+      FormatToolPath(call.path, ctx.theme);
   if (!range.empty()) {
     header += ctx.theme.Fg(ThemeToken::kWarning, range);
   }
@@ -1060,24 +969,43 @@ std::vector<std::string> RenderReadCard(const ToolCardInput& input,
   return out;
 }
 
-std::vector<std::string> RenderEditCard(const ToolCardInput& input,
-                                        const std::optional<JsonObject>& args,
-                                        const CardRenderCtx& ctx) {
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
+struct DecodedEditDetails {
+  std::string diff{};
+  std::optional<std::int64_t> first_changed_line{};
+};
 
+DecodedEditDetails DecodeEditDetails(std::string_view details_json) {
+  DecodedEditDetails out{};
+  if (TrimAscii(details_json).empty()) {
+    return out;
+  }
+  detail::edit_details_wire::EditDetailsWire wire{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(wire,
+                                                           details_json)) {
+    return out;
+  }
+  if (wire.diff.has_value()) {
+    std::string diff;
+    if (!glz::read_json(diff, wire.diff->str)) {
+      out.diff = std::move(diff);
+    }
+  }
+  if (wire.first_changed_line.has_value()) {
+    std::int64_t line_num = 0;
+    if (!glz::read_json(line_num, wire.first_changed_line->str)) {
+      out.first_changed_line = line_num;
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> RenderEditCard(const ToolCardInput& input,
+                                        const EditToolCall& call,
+                                        const CardRenderCtx& ctx) {
   ParsedDiff parsed;
   if (input.state != ToolCardState::kError) {
-    std::string diff_source;
-    std::optional<std::int64_t> details_first_line;
-    if (const auto details = ParseJsonObject(input.details_json);
-        details.has_value()) {
-      if (auto d = GetStringArg(*details, "diff");
-          d.has_value() && !d->empty()) {
-        diff_source = std::move(*d);
-      }
-      details_first_line = GetIntArg(*details, "first_changed_line");
-    }
+    const DecodedEditDetails details = DecodeEditDetails(input.details_json);
+    std::string diff_source = details.diff;
     if (diff_source.empty() && !input.content.empty()) {
       diff_source = std::string{input.content};
     }
@@ -1085,14 +1013,16 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
       parsed = ParseDiffContent(diff_source);
     }
     if (!parsed.first_changed_line.has_value() &&
-        details_first_line.has_value() && *details_first_line > 0) {
-      parsed.first_changed_line = static_cast<std::size_t>(*details_first_line);
+        details.first_changed_line.has_value() &&
+        *details.first_changed_line > 0) {
+      parsed.first_changed_line =
+          static_cast<std::size_t>(*details.first_changed_line);
     }
   }
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("edit")) + " " +
-      FormatToolPath(path, ctx.theme);
+      FormatToolPath(call.path, ctx.theme);
   if (parsed.first_changed_line.has_value()) {
     header += ctx.theme.Fg(ThemeToken::kWarning,
                            ":" + std::to_string(*parsed.first_changed_line));
@@ -1112,22 +1042,17 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
 }
 
 std::vector<std::string> RenderWriteCard(const ToolCardInput& input,
-                                         const std::optional<JsonObject>& args,
+                                         const WriteToolCall& call,
                                          const CardRenderCtx& ctx) {
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
-  const std::optional<std::string> arg_content =
-      args.has_value() ? GetStringArg(*args, "content") : std::nullopt;
-
   const std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("write")) + " " +
-      FormatToolPath(path, ctx.theme);
+      FormatToolPath(call.path, ctx.theme);
   std::vector<std::string> out;
   AppendWrapped(out, header, ctx.content_w);
 
   std::vector<std::string> preview;
-  if (arg_content.has_value() && !arg_content->empty()) {
-    preview = PrepareOutputLines(*arg_content);
+  if (call.content.has_value() && !call.content->empty()) {
+    preview = PrepareOutputLines(*call.content);
   } else if (input.state != ToolCardState::kError && !input.content.empty()) {
     preview = PrepareOutputLines(input.content);
   }
@@ -1138,37 +1063,6 @@ std::vector<std::string> RenderWriteCard(const ToolCardInput& input,
     AppendErrorBody(out, input, ctx);
   }
   return out;
-}
-
-std::string_view PeekFirstLine(std::string_view text) noexcept {
-  const std::size_t nl = text.find('\n');
-  return nl == std::string_view::npos ? text : text.substr(0, nl);
-}
-
-void EraseFirstLine(std::string& text) {
-  const std::size_t nl = text.find('\n');
-  if (nl == std::string_view::npos) {
-    text.clear();
-  } else {
-    text.erase(0, nl + 1);
-  }
-}
-
-// Strips PromptRun's leading `"Error[...]: <msg>\n"` line (when present) and
-// returns the embedded error message if any.
-std::optional<std::string> StripPromptRunErrorPrefix(
-    std::string& sanitized_text) {
-  if (!sanitized_text.starts_with("Error[")) {
-    return std::nullopt;
-  }
-  const std::string_view first_line = PeekFirstLine(sanitized_text);
-  const std::size_t marker = first_line.find("]: ");
-  if (marker == std::string_view::npos) {
-    return std::nullopt;
-  }
-  std::string msg{first_line.substr(marker + 3)};
-  EraseFirstLine(sanitized_text);
-  return msg;
 }
 
 std::optional<pike::tools::bash_kernel::BashDetailsWire> ParseBashCardDetails(
@@ -1185,10 +1079,20 @@ std::optional<pike::tools::bash_kernel::BashDetailsWire> ParseBashCardDetails(
   return parsed;
 }
 
+bool HasSubprocessExecutionStop(
+    const std::optional<pike::tools::bash_kernel::BashDetailsWire>&
+        details) noexcept {
+  if (!details.has_value() || details->execution_stop.empty()) {
+    return false;
+  }
+  const std::string_view stop = details->execution_stop;
+  return stop == "exited" || stop == "orphaned_pipe" || stop == "signaled" ||
+         stop == "timed_out" || stop == "aborted" || stop == "detached";
+}
+
 std::string FormatBashErrorStatus(
     const ToolCardInput& input,
-    const std::optional<pike::tools::bash_kernel::BashDetailsWire>& details,
-    const std::optional<std::string>& normalized_error) {
+    const std::optional<pike::tools::bash_kernel::BashDetailsWire>& details) {
   if (details.has_value() && !details->execution_stop.empty()) {
     const std::string_view stop = details->execution_stop;
     if (stop == "exited" && details->exit_code.has_value() &&
@@ -1227,30 +1131,25 @@ std::string FormatBashErrorStatus(
       return "(aborted)";
     }
   }
-  const std::string effective_err =
-      !input.error_message.empty()
-          ? SanitizeUntrustedOutput(input.error_message)
-          : normalized_error.value_or(std::string{});
-  if (!effective_err.empty()) {
-    return effective_err;
+  if (!input.error_message.empty()) {
+    return SanitizeUntrustedOutput(input.error_message);
+  }
+  if (!input.error_code.empty()) {
+    return "(" + SanitizeUntrustedOneLine(input.error_code) + ")";
   }
   return "(failed)";
 }
 
 std::vector<std::string> RenderBashCard(const ToolCardInput& input,
-                                        const std::optional<JsonObject>& args,
+                                        const BashToolCall& call,
                                         const CardRenderCtx& ctx) {
-  const std::optional<std::string> command =
-      args.has_value() ? GetStringArg(*args, "command") : std::nullopt;
-  const std::optional<double> timeout =
-      args.has_value() ? GetDoubleArg(*args, "timeout") : std::nullopt;
   const std::optional<pike::tools::bash_kernel::BashDetailsWire> details =
       ParseBashCardDetails(input.details_json);
 
   std::string display_cmd;
-  if (command.has_value() && !command->empty()) {
+  if (call.command.has_value() && !call.command->empty()) {
     display_cmd = pike::tools::StripLeadingWorkspaceCdForDisplay(
-        *command, ctx.workspace_root);
+        *call.command, ctx.workspace_root);
   }
   std::string header =
       !display_cmd.empty()
@@ -1259,9 +1158,9 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
                 ctx.theme.Bold("$ " + SanitizeUntrustedOneLine(display_cmd)))
           : ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("$ ")) +
                 ctx.theme.Fg(ThemeToken::kToolOutput, "...");
-  if (timeout.has_value() && *timeout > 0.0) {
+  if (call.timeout.has_value() && *call.timeout > 0.0) {
     header += ctx.theme.Fg(ThemeToken::kMuted,
-                           std::format(" (timeout {:g}s)", *timeout));
+                           std::format(" (timeout {:g}s)", *call.timeout));
   }
   if (details.has_value() && details->execution_stop == "detached" &&
       details->job_id.has_value() && !details->job_id->empty()) {
@@ -1281,38 +1180,44 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
   std::vector<std::string> out;
   AppendWrapped(out, header, ctx.content_w);
 
-  std::string body_text = ReplaceTabs(SanitizeUntrustedOutput(input.content));
-  std::optional<std::string> normalized_error;
-  if (input.state == ToolCardState::kError) {
-    normalized_error = StripPromptRunErrorPrefix(body_text);
-  }
-  std::vector<std::string> raw_lines = SplitLines(body_text);
-  TrimTrailingEmptyLines(raw_lines);
-
-  if (!raw_lines.empty()) {
-    std::vector<std::string> visual_lines;
-    visual_lines.reserve(raw_lines.size());
-    for (const std::string& raw : raw_lines) {
-      std::vector<std::string> wrapped =
-          WrapAnsiText(raw.empty() ? std::string{}
-                                   : ctx.theme.Fg(ThemeToken::kToolOutput, raw),
-                       ctx.content_w);
-      visual_lines.insert(visual_lines.end(),
-                          std::make_move_iterator(wrapped.begin()),
-                          std::make_move_iterator(wrapped.end()));
-    }
-
-    out.emplace_back();
-    if (!ctx.expanded && visual_lines.size() > kBashPreviewLines) {
-      const std::size_t hidden = visual_lines.size() - kBashPreviewLines;
-      out.push_back(TruncateToWidth(
-          FormatExpandHint(hidden, "earlier lines", ctx.theme), ctx.content_w));
-      for (std::size_t i = hidden; i < visual_lines.size(); ++i) {
-        out.push_back(std::move(visual_lines[i]));
+  // Framework/pre-execution failures (`kFrameworkPrefix`: validation failure,
+  // invalid argument, max-jobs cap, or `spawn_failed`) carry their structured
+  // error in `error_message` / `error_code` and have no subprocess stdout to
+  // display; only subprocess outcomes (or legacy records without structured
+  // error fields) render `input.content` as tool output.
+  const bool is_framework_error =
+      input.state == ToolCardState::kError &&
+      !HasSubprocessExecutionStop(details) &&
+      (!input.error_message.empty() || !input.error_code.empty());
+  if (!is_framework_error) {
+    const std::vector<std::string> raw_lines =
+        PrepareOutputLines(input.content);
+    if (!raw_lines.empty()) {
+      std::vector<std::string> visual_lines;
+      visual_lines.reserve(raw_lines.size());
+      for (const std::string& raw : raw_lines) {
+        std::vector<std::string> wrapped = WrapAnsiText(
+            raw.empty() ? std::string{}
+                        : ctx.theme.Fg(ThemeToken::kToolOutput, raw),
+            ctx.content_w);
+        visual_lines.insert(visual_lines.end(),
+                            std::make_move_iterator(wrapped.begin()),
+                            std::make_move_iterator(wrapped.end()));
       }
-    } else {
-      for (std::string& vline : visual_lines) {
-        out.push_back(std::move(vline));
+
+      out.emplace_back();
+      if (!ctx.expanded && visual_lines.size() > kBashPreviewLines) {
+        const std::size_t hidden = visual_lines.size() - kBashPreviewLines;
+        out.push_back(TruncateToWidth(
+            FormatExpandHint(hidden, "earlier lines", ctx.theme),
+            ctx.content_w));
+        for (std::size_t i = hidden; i < visual_lines.size(); ++i) {
+          out.push_back(std::move(visual_lines[i]));
+        }
+      } else {
+        for (std::string& vline : visual_lines) {
+          out.push_back(std::move(vline));
+        }
       }
     }
   }
@@ -1349,41 +1254,50 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
        details->execution_stop == "aborted" ||
        details->execution_stop == "spawn_failed");
   if (input.state == ToolCardState::kError || failed_from_details) {
-    const std::string status =
-        FormatBashErrorStatus(input, details, normalized_error);
+    const std::string status = FormatBashErrorStatus(input, details);
     out.emplace_back();
     AppendWrapped(out, ctx.theme.Fg(ThemeToken::kError, status), ctx.content_w);
   }
   return out;
 }
 
-std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
-                                        const std::optional<JsonObject>& args,
-                                        const CardRenderCtx& ctx) {
-  const std::optional<std::string> pattern =
-      args.has_value() ? GetStringArg(*args, "pattern") : std::nullopt;
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
-  const std::optional<std::string> glob =
-      args.has_value() ? GetStringArg(*args, "glob") : std::nullopt;
-  const std::optional<std::int64_t> limit =
-      args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
+std::vector<std::string> RenderBashStopCard(const ToolCardInput& input,
+                                            const BashStopToolCall& call,
+                                            const CardRenderCtx& ctx) {
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("bash_stop"));
+  if (call.id.has_value() && !call.id->empty()) {
+    header += " " + ctx.theme.Fg(ThemeToken::kAccent,
+                                 SanitizeUntrustedOneLine(*call.id));
+  } else {
+    header += " " + ctx.theme.Fg(ThemeToken::kToolOutput, "...");
+  }
 
-  const std::string safe_pattern =
-      pattern.has_value() ? SanitizeUntrustedOneLine(*pattern) : std::string{};
-  const std::string safe_path = FormatSafePath(path, ".");
+  std::vector<std::string> out;
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kFallbackPreviewLines, ctx);
+  return out;
+}
+
+std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
+                                        const GrepToolCall& call,
+                                        const CardRenderCtx& ctx) {
+  const std::string safe_pattern = call.pattern.has_value()
+                                       ? SanitizeUntrustedOneLine(*call.pattern)
+                                       : std::string{};
+  const std::string safe_path = FormatSafePath(call.path, ".");
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("grep")) + " " +
       ctx.theme.Fg(ThemeToken::kAccent, "/" + safe_pattern + "/") +
       ctx.theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
-  if (glob.has_value() && !glob->empty()) {
+  if (call.glob.has_value() && !call.glob->empty()) {
     header += ctx.theme.Fg(ThemeToken::kToolOutput,
-                           " (" + SanitizeUntrustedOneLine(*glob) + ")");
+                           " (" + SanitizeUntrustedOneLine(*call.glob) + ")");
   }
-  if (limit.has_value()) {
+  if (call.limit.has_value()) {
     header += ctx.theme.Fg(ThemeToken::kToolOutput,
-                           " limit " + std::to_string(*limit));
+                           " limit " + std::to_string(*call.limit));
   }
 
   std::vector<std::string> out;
@@ -1393,26 +1307,20 @@ std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
 }
 
 std::vector<std::string> RenderFindCard(const ToolCardInput& input,
-                                        const std::optional<JsonObject>& args,
+                                        const FindToolCall& call,
                                         const CardRenderCtx& ctx) {
-  const std::optional<std::string> pattern =
-      args.has_value() ? GetStringArg(*args, "pattern") : std::nullopt;
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
-  const std::optional<std::int64_t> limit =
-      args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
-
-  const std::string safe_pattern =
-      pattern.has_value() ? SanitizeUntrustedOneLine(*pattern) : std::string{};
-  const std::string safe_path = FormatSafePath(path, ".");
+  const std::string safe_pattern = call.pattern.has_value()
+                                       ? SanitizeUntrustedOneLine(*call.pattern)
+                                       : std::string{};
+  const std::string safe_path = FormatSafePath(call.path, ".");
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("find")) + " " +
       ctx.theme.Fg(ThemeToken::kAccent, safe_pattern) +
       ctx.theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
-  if (limit.has_value()) {
+  if (call.limit.has_value()) {
     header += ctx.theme.Fg(ThemeToken::kToolOutput,
-                           " (limit " + std::to_string(*limit) + ")");
+                           " (limit " + std::to_string(*call.limit) + ")");
   }
 
   std::vector<std::string> out;
@@ -1422,19 +1330,14 @@ std::vector<std::string> RenderFindCard(const ToolCardInput& input,
 }
 
 std::vector<std::string> RenderLsCard(const ToolCardInput& input,
-                                      const std::optional<JsonObject>& args,
+                                      const LsToolCall& call,
                                       const CardRenderCtx& ctx) {
-  const std::optional<std::string> path =
-      args.has_value() ? GetPathArg(*args) : std::nullopt;
-  const std::optional<std::int64_t> limit =
-      args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
-
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("ls")) + " " +
-      FormatToolPath(path, ctx.theme, ".");
-  if (limit.has_value()) {
+      FormatToolPath(call.path, ctx.theme, ".");
+  if (call.limit.has_value()) {
     header += ctx.theme.Fg(ThemeToken::kToolOutput,
-                           " (limit " + std::to_string(*limit) + ")");
+                           " (limit " + std::to_string(*call.limit) + ")");
   }
 
   std::vector<std::string> out;
@@ -1443,23 +1346,18 @@ std::vector<std::string> RenderLsCard(const ToolCardInput& input,
   return out;
 }
 
-std::vector<std::string> RenderToolSearchCard(
-    const ToolCardInput& input, const std::optional<JsonObject>& args,
-    const CardRenderCtx& ctx) {
-  const std::optional<std::string> query =
-      args.has_value() ? GetStringArg(*args, "query") : std::nullopt;
-  const std::optional<std::int64_t> limit =
-      args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
-
+std::vector<std::string> RenderToolSearchCard(const ToolCardInput& input,
+                                              const ToolSearchToolCall& call,
+                                              const CardRenderCtx& ctx) {
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("tool_search"));
-  if (query.has_value() && !query->empty()) {
+  if (call.query.has_value() && !call.query->empty()) {
     header += " " + ctx.theme.Fg(ThemeToken::kAccent,
-                                 SanitizeUntrustedOneLine(*query));
+                                 SanitizeUntrustedOneLine(*call.query));
   }
-  if (limit.has_value()) {
+  if (call.limit.has_value()) {
     header += ctx.theme.Fg(ThemeToken::kToolOutput,
-                           " (limit " + std::to_string(*limit) + ")");
+                           " (limit " + std::to_string(*call.limit) + ")");
   }
 
   std::vector<std::string> out;
@@ -1468,9 +1366,9 @@ std::vector<std::string> RenderToolSearchCard(
   return out;
 }
 
-std::vector<std::string> RenderGenericToolCard(
-    const ToolCardInput& input, const std::optional<JsonObject>& args,
-    const CardRenderCtx& ctx) {
+std::vector<std::string> RenderGenericToolCard(const ToolCardInput& input,
+                                               const CardRenderCtx& ctx) {
+  const std::optional<JsonObject> args = ParseJsonObject(input.arguments_json);
   const std::string safe_name = SanitizeUntrustedOneLine(input.tool_name);
   std::string header = ctx.theme.Fg(
       ThemeToken::kToolTitle,
@@ -1557,14 +1455,6 @@ ThemeToken BackgroundTokenForState(ToolCardState state) noexcept {
 
 }  // namespace
 
-std::string FormatReadRangeFromArgsJson(std::string_view arguments_json) {
-  const std::optional<JsonObject> parsed = ParseJsonObject(arguments_json);
-  if (!parsed.has_value()) {
-    return {};
-  }
-  return FormatReadLineRange(*parsed);
-}
-
 std::vector<std::string> RenderToolExecutionCard(
     const ToolCardInput& input, int width, const Theme& theme,
     const ToolCardOptions& options) {
@@ -1572,7 +1462,6 @@ std::vector<std::string> RenderToolExecutionCard(
     width = 1;
   }
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
-  const std::optional<JsonObject> args = ParseJsonObject(input.arguments_json);
   const CardRenderCtx ctx{
       .content_w = layout.content_w,
       .theme = theme,
@@ -1580,26 +1469,42 @@ std::vector<std::string> RenderToolExecutionCard(
       .workspace_root = options.workspace_root,
   };
 
-  std::vector<std::string> content_lines;
-  if (input.tool_name == "read") {
-    content_lines = RenderReadCard(input, args, ctx);
-  } else if (input.tool_name == "edit") {
-    content_lines = RenderEditCard(input, args, ctx);
-  } else if (input.tool_name == "write") {
-    content_lines = RenderWriteCard(input, args, ctx);
-  } else if (input.tool_name == "bash") {
-    content_lines = RenderBashCard(input, args, ctx);
-  } else if (input.tool_name == "grep") {
-    content_lines = RenderGrepCard(input, args, ctx);
-  } else if (input.tool_name == "find") {
-    content_lines = RenderFindCard(input, args, ctx);
-  } else if (input.tool_name == "ls") {
-    content_lines = RenderLsCard(input, args, ctx);
-  } else if (input.tool_name == "tool_search") {
-    content_lines = RenderToolSearchCard(input, args, ctx);
-  } else {
-    content_lines = RenderGenericToolCard(input, args, ctx);
-  }
+  const DecodedToolCall decoded =
+      DecodeBuiltinToolCall(input.tool_name, input.arguments_json);
+  std::vector<std::string> content_lines =
+      std::visit(pike::Overloaded{
+                     [&](const ReadToolCall& call) {
+                       return RenderReadCard(input, call, ctx);
+                     },
+                     [&](const EditToolCall& call) {
+                       return RenderEditCard(input, call, ctx);
+                     },
+                     [&](const WriteToolCall& call) {
+                       return RenderWriteCard(input, call, ctx);
+                     },
+                     [&](const BashToolCall& call) {
+                       return RenderBashCard(input, call, ctx);
+                     },
+                     [&](const BashStopToolCall& call) {
+                       return RenderBashStopCard(input, call, ctx);
+                     },
+                     [&](const GrepToolCall& call) {
+                       return RenderGrepCard(input, call, ctx);
+                     },
+                     [&](const FindToolCall& call) {
+                       return RenderFindCard(input, call, ctx);
+                     },
+                     [&](const LsToolCall& call) {
+                       return RenderLsCard(input, call, ctx);
+                     },
+                     [&](const ToolSearchToolCall& call) {
+                       return RenderToolSearchCard(input, call, ctx);
+                     },
+                     [&](const GenericToolCall&) {
+                       return RenderGenericToolCard(input, ctx);
+                     },
+                 },
+                 decoded);
 
   return RenderBoxedLines(content_lines, width, layout.pad,
                           BackgroundTokenForState(input.state),

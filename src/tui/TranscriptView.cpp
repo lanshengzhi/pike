@@ -424,6 +424,7 @@ std::vector<std::string> RenderToolRecord(
       .tool_name = value.tool_name,
       .arguments_json = value.arguments_json,
       .content = value.content,
+      .error_code = value.error_code,
       .error_message = value.error_message,
       .details_json = value.details_json,
       .state = value.success ? ToolCardState::kSuccess : ToolCardState::kError,
