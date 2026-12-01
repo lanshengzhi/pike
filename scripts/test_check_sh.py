@@ -50,6 +50,15 @@ if [[ $1 == --build ]]; then
     fi
   done
   install "$TEST_CHECK_SUITE" "$2/pike_tests"
+else
+  while [[ $# -gt 1 ]]; do
+    if [[ $1 == -B ]]; then
+      mkdir -p "$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
 fi
 ''')
 
@@ -134,6 +143,22 @@ fi
         self.assertEqual(result.returncode, 7)
         self.assertIn('FAIL: pike_tests failed on repeat 1/2', result.stderr)
         self.assertIn('fixture test failure', result.stderr)
+
+    def test_sanitize_flag_configures_and_runs_isolated_build(self):
+        sanitize_build = self.repo / 'build' / 'sanitize'
+        (self.repo / 'compile_commands.json').write_text('dev-db', encoding='utf-8')
+        result, calls = self.run_check(
+            '--sanitize', '*Bash*', PIKE_BUILD_DIR='', PIKE_SKIP_LINT='0',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[sanitize]', result.stdout)
+        self.assertIn('[filter: *Bash*]', result.stdout)
+        self.assertIn(f'-B {sanitize_build}', calls[0])
+        self.assertIn('-DPIKE_SANITIZE_ADDRESS=ON', calls[0])
+        self.assertIn('-DPIKE_SANITIZE_UNDEFINED=ON', calls[0])
+        self.assertEqual(calls[1], f'cmake:--build {sanitize_build} --target pike_tests {RUNTIME_TARGETS}')
+        self.assertEqual(calls[2], 'pike_tests:-tc=*Bash*')
+        self.assertEqual((self.repo / 'compile_commands.json').read_text(encoding='utf-8'), 'dev-db')
 
 
 if __name__ == '__main__':

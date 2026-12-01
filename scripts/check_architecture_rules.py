@@ -489,6 +489,37 @@ def check_no_orphan_public_headers(source_entries):
     return errors
 
 
+def check_no_orphan_private_headers(source_entries):
+    """Ensure every private header under src/ is included by at least one production file."""
+    private_headers = set()
+    included_private_headers = set()
+    for rel_path, source in source_entries:
+        p = pathlib.PurePosixPath(rel_path)
+        if p.parts and p.parts[0] == 'src' and p.suffix == '.hpp':
+            private_headers.add(rel_path)
+        if not (p.parts and p.parts[0] == 'src'):
+            continue
+        rel_dir = p.parent
+        for _, inc in iter_includes(source):
+            if not (inc.endswith('.hpp') or inc.endswith('.h')) or inc.startswith('pike/'):
+                continue
+            candidate = (rel_dir / inc).as_posix()
+            if candidate != rel_path:
+                included_private_headers.add(candidate)
+            src_candidate = (pathlib.PurePosixPath('src') / inc).as_posix()
+            if src_candidate != rel_path:
+                included_private_headers.add(src_candidate)
+
+    errors = []
+    for hdr in sorted(private_headers):
+        if hdr not in included_private_headers:
+            errors.append(
+                f'{hdr}: orphan private header with no production include under src/ '
+                f'(remove dead code or include it from its owning module)'
+            )
+    return errors
+
+
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -952,6 +983,7 @@ def main():
         errors.extend(check_adr_references(rel_path, content, valid_adr_ids))
         errors.extend(check_regex_rules(rel_path, content, 'legacy_debt_tokens'))
     errors.extend(check_no_orphan_public_headers(source_entries))
+    errors.extend(check_no_orphan_private_headers(source_entries))
 
     markdown_paths = [
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')

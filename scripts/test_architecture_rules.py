@@ -373,6 +373,16 @@ RULE_CASES = (
             ('src/frontend/SessionChannel.cpp', '#include "pike/frontend/SessionChannel.hpp"\n'),
         ], 'orphan public header'),
     )),
+    ('no_orphan_private_headers', (
+        ('private header included by sibling cpp passes', [
+            ('src/tools/BashRender.hpp', '#pragma once\n'),
+            ('src/tools/BashRender.cpp', '#include "BashRender.hpp"\n'),
+        ], None),
+        ('rejects orphan private header with zero src includes', [
+            ('src/tools/DeadInternal.hpp', '#pragma once\n'),
+            ('src/tools/ToolPipeline.cpp', '#include "ToolPipelineImpl.hpp"\n'),
+        ], 'orphan private header'),
+    )),
     ('legacy_debt_tokens', (
         ('historical debt token rejected: FTXUI', 'src/session/PromptRun.cpp', '// FTXUI leftover', 'FTXUI'),
         ('historical debt token rejected: MagpieGateway', 'src/session/PromptRun.cpp',

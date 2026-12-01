@@ -2,7 +2,22 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="${PIKE_BUILD_DIR:-${REPO_ROOT}/build/dev}"
+use_sanitize=0
+if [[ "${PIKE_SANITIZE:-0}" == "1" ]]; then
+  use_sanitize=1
+fi
+if [[ $# -gt 0 && "$1" == "--sanitize" ]]; then
+  use_sanitize=1
+  shift
+fi
+
+if [[ -n "${PIKE_BUILD_DIR:-}" ]]; then
+  BUILD_DIR="${PIKE_BUILD_DIR}"
+elif [[ "${use_sanitize}" == "1" ]]; then
+  BUILD_DIR="${REPO_ROOT}/build/sanitize"
+else
+  BUILD_DIR="${REPO_ROOT}/build/dev"
+fi
 BUILD_TYPE="${PIKE_BUILD_TYPE:-Debug}"
 TEST_REPEAT="${PIKE_TEST_REPEAT:-1}"
 
@@ -44,7 +59,7 @@ has_changed_paths() {
 # self-containment and cached clang-tidy, then full test suite. Targeted filter
 # runs (L1 inner loop) skip full-repo lint sweeps for fast edit-build-test loops.
 run_lint=0
-if [[ $# -eq 0 && "${PIKE_SKIP_LINT:-0}" != "1" ]]; then
+if [[ $# -eq 0 && "${PIKE_SKIP_LINT:-0}" != "1" && "${use_sanitize}" != "1" ]]; then
   run_lint=1
 fi
 
@@ -134,6 +149,9 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   if [[ -z "${CC:-}" && -z "${CXX:-}" ]] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
     cmake_cfg_args+=("-DCMAKE_C_COMPILER=clang" "-DCMAKE_CXX_COMPILER=clang++")
   fi
+  if [[ "${use_sanitize}" == "1" ]]; then
+    cmake_cfg_args+=("-DPIKE_SANITIZE_ADDRESS=ON" "-DPIKE_SANITIZE_UNDEFINED=ON")
+  fi
   cmake "${cmake_cfg_args[@]}" >"${tmp_log}" 2>&1
   cfg_rc=$?
   if [[ ${cfg_rc} -ne 0 ]]; then
@@ -167,7 +185,7 @@ else
 fi
 
 # Export compile_commands.json to repo root for editor/agent tooling.
-if [[ -f "${BUILD_DIR}/compile_commands.json" ]]; then
+if [[ "${use_sanitize}" != "1" && -f "${BUILD_DIR}/compile_commands.json" ]]; then
   ln -sfn "${BUILD_DIR}/compile_commands.json" "${REPO_ROOT}/compile_commands.json"
 fi
 
@@ -209,13 +227,13 @@ if [[ "${run_lint}" == "1" ]]; then
     fi
     if [[ "${has_tidy_bin}" == "1" && -n "${tidy_build_dir}" ]]; then
       progress_log "clang-tidy --changed"
+      tidy_cmd=(python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed)
       if [[ "${PIKE_PROGRESS:-0}" == "1" ]]; then
-        if ! python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed --progress >"${tmp_log}"; then
-          cat "${tmp_log}" >&2
-          exit 1
-        fi
-      else
-        run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed
+        tidy_cmd+=(--progress)
+      fi
+      if ! "${tidy_cmd[@]}" >"${tmp_log}"; then
+        cat "${tmp_log}" >&2
+        exit 1
       fi
     elif [[ "${has_tidy_bin}" == "0" ]]; then
       notes+=("NOTE: skipped clang-tidy --changed (clang-tidy not found)")
@@ -227,6 +245,9 @@ fi
 
 # 5. Run single doctest executable (repeated PIKE_TEST_REPEAT times when set).
 progress_log "tests"
+if [[ "${use_sanitize}" == "1" && -z "${ASAN_OPTIONS:-}" ]]; then
+  export ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_leaks=1"
+fi
 repeat_count=1
 if [[ "${TEST_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
   repeat_count="${TEST_REPEAT}"
@@ -254,6 +275,9 @@ as_total="$(awk -F: '{print $2}' <<<"${as_line}" | awk -F'|' '{gsub(/[^0-9]/, ""
 as_passed="$(awk -F'|' '{gsub(/[^0-9]/, "", $2); print $2}' <<<"${as_line}")"
 
 summary="PASS: pike_tests (${tc_passed:-0}/${tc_total:-0} test cases, ${as_passed:-0}/${as_total:-0} assertions)"
+if [[ "${use_sanitize}" == "1" ]]; then
+  summary="${summary} [sanitize]"
+fi
 if [[ ${repeat_count} -gt 1 ]]; then
   summary="${summary} [${repeat_count}x]"
 fi

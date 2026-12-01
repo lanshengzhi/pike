@@ -16,6 +16,7 @@ from _common import ROOT, changed_paths, parallel_results, resolve_build_dir
 
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 _CACHE_SCHEMA_VERSION = 'v1'
+_AUTO_PROGRESS_THRESHOLD = 8
 
 
 def resolve_clang_tidy():
@@ -129,6 +130,13 @@ def _map_headers_to_tus(changed_headers, direct_cpp_files, build_dir, root=None)
     include_pike_root = (base_root / 'include' / 'pike').resolve()
     src_root = (base_root / 'src').resolve()
 
+    def _same_stem_tu(header_path):
+        if not header_path.is_relative_to(include_pike_root):
+            return None
+        rel_sub = header_path.relative_to(include_pike_root)
+        cand = (src_root / rel_sub.with_suffix('.cpp')).resolve()
+        return cand if cand in tu_set else None
+
     selected = set()
 
     for hdr in sorted(changed_headers):
@@ -138,21 +146,18 @@ def _map_headers_to_tus(changed_headers, direct_cpp_files, build_dir, root=None)
         # 1. For public headers under include/pike/ that have a same-stem .cpp,
         # prefer checking the owning TU directly to keep --changed fast on
         # widely-included headers with out-of-line implementations.
-        same_stem_tu = None
-        if hdr.is_relative_to(include_pike_root):
-            rel_sub = hdr.relative_to(include_pike_root)
-            cand = (src_root / rel_sub.with_suffix('.cpp')).resolve()
-            if cand in tu_set:
-                same_stem_tu = cand
-
-        if same_stem_tu is not None and not is_src_header:
+        same_stem_tu = _same_stem_tu(hdr) if not is_src_header else None
+        if same_stem_tu is not None:
             selected.add(same_stem_tu)
             continue
 
         # 2. For internal shared headers under src/ (e.g. ConfigUtil.hpp,
         # PromptRunHost.hpp) and header-only public headers (e.g.
-        # LifetimeGuard.hpp), traverse all reverse include edges so EVERY
-        # dependent TU is validated rather than sampling only one.
+        # LifetimeGuard.hpp, BackgroundJob.hpp), traverse reverse include edges
+        # to find dependent TUs. For public header-only headers, stop recursing
+        # past any intermediate public header that has its own same-stem TU
+        # (check that owning TU instead of fanning out through e.g. ReadModel.hpp
+        # into the entire repo; CI runs full non---changed clang-tidy).
         visited = {hdr}
         queue = collections.deque([hdr])
         found_tus = set()
@@ -163,7 +168,11 @@ def _map_headers_to_tus(changed_headers, direct_cpp_files, build_dir, root=None)
                     found_tus.add(includer)
                 elif includer not in visited:
                     visited.add(includer)
-                    queue.append(includer)
+                    includer_tu = _same_stem_tu(includer) if not is_src_header else None
+                    if includer_tu is not None:
+                        found_tus.add(includer_tu)
+                    else:
+                        queue.append(includer)
         selected.update(found_tus)
 
     return selected
@@ -343,9 +352,6 @@ def main():
     use_cache = (
         not args.no_cache and os.environ.get('PIKE_TIDY_NO_CACHE', '0') != '1'
     )
-    show_progress = (
-        args.progress or os.environ.get('PIKE_PROGRESS', '0') == '1'
-    )
 
     cache_dir = build_dir / '.clang-tidy-cache'
     to_run = []
@@ -381,6 +387,12 @@ def main():
             to_run.append(resolved)
     else:
         to_run = [p.resolve() for p in files]
+
+    show_progress = (
+        args.progress
+        or os.environ.get('PIKE_PROGRESS', '0') == '1'
+        or len(to_run) > _AUTO_PROGRESS_THRESHOLD
+    )
 
     if show_progress:
         print(

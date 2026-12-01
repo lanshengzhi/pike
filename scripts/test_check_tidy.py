@@ -25,7 +25,8 @@ def _make_fake_repo(tmp: pathlib.Path):
 
     _write(repo / '.clang-tidy', 'Checks: "-*,bugprone-*"\n')
     _write(repo / 'include' / 'pike' / 'support' / 'HeaderOnly.hpp', '#pragma once\ninline int H() { return 1; }\n')
-    _write(repo / 'include' / 'pike' / 'support' / 'Owned.hpp', '#pragma once\nint OwnedFn();\n')
+    _write(repo / 'include' / 'pike' / 'support' / 'PodTypes.hpp', '#pragma once\nstruct Pod { int v{}; };\n')
+    _write(repo / 'include' / 'pike' / 'support' / 'Owned.hpp', '#pragma once\n#include "pike/support/PodTypes.hpp"\nint OwnedFn();\n')
     _write(repo / 'src' / 'support' / 'Owned.cpp', '#include "pike/support/Owned.hpp"\nint OwnedFn() { return 1; }\n')
     _write(repo / 'src' / 'config' / 'SharedUtil.hpp', '#pragma once\n#include "pike/support/HeaderOnly.hpp"\ninline int U() { return H(); }\n')
     _write(repo / 'src' / 'config' / 'Alpha.cpp', '#include "SharedUtil.hpp"\n#include "pike/support/Owned.hpp"\nint A() { return U() + OwnedFn(); }\n')
@@ -71,7 +72,7 @@ def test_header_to_tu_mapping() -> None:
         )
         assert mapped_shared == {alpha_cpp, beta_cpp}, mapped_shared
 
-        # 3. Header-only public header maps transitively to ALL dependent TUs.
+        # 3. Header-only public header maps transitively through src/ headers to ALL dependent TUs.
         mapped_ho = tidy._map_headers_to_tus(
             {repo / 'include' / 'pike' / 'support' / 'HeaderOnly.hpp'},
             set(),
@@ -79,6 +80,16 @@ def test_header_to_tu_mapping() -> None:
             root=repo,
         )
         assert mapped_ho == {alpha_cpp, beta_cpp}, mapped_ho
+
+        # 4. Header-only public header stops BFS at intermediate public headers
+        #    with a same-stem TU instead of fanning out to their downstream users.
+        mapped_pod = tidy._map_headers_to_tus(
+            {repo / 'include' / 'pike' / 'support' / 'PodTypes.hpp'},
+            set(),
+            build,
+            root=repo,
+        )
+        assert mapped_pod == {owned_cpp}, mapped_pod
 
 
 def test_cache_hit_and_invalidation() -> None:
@@ -163,11 +174,24 @@ sys.exit(0)
         assert r6.returncode == 1
         assert call_log.read_text(encoding='utf-8').splitlines() == [str(beta_cpp)]
 
-        # 6. --no-cache bypasses cache and checks all 3 TUs.
+        # 6. --no-cache bypasses cache and checks all 3 TUs (quiet stderr below threshold).
         _write(beta_cpp, '#include "SharedUtil.hpp"\nint B() { return U(); }\n')
         r7 = run_tidy('--no-cache')
         assert r7.returncode == 0, r7.stderr
         assert len(call_log.read_text(encoding='utf-8').splitlines()) == 3
+        assert '[tidy]' not in r7.stderr, r7.stderr
+
+        # 7. Runs exceeding _AUTO_PROGRESS_THRESHOLD emit progress automatically.
+        code_auto = (
+            f'import pathlib, sys; sys.path.insert(0, {str(pathlib.Path(__file__).resolve().parent)!r}); '
+            f'import check_tidy as t; t.ROOT = pathlib.Path({str(repo)!r}); '
+            f't._AUTO_PROGRESS_THRESHOLD = 2; '
+            f'sys.argv = ["check_tidy.py", "-p", {str(build)!r}, "--no-cache"]; '
+            f'sys.exit(t.main())'
+        )
+        r8 = subprocess.run([sys.executable, '-c', code_auto], env=env, capture_output=True, text=True)
+        assert r8.returncode == 0, r8.stderr
+        assert '[tidy] 3 files (0 cached, 3 to check)' in r8.stderr, r8.stderr
 
 
 class TidyTest(unittest.TestCase):
