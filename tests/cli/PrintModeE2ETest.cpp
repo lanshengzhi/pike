@@ -5,7 +5,6 @@
 
 #include <glaze/glaze.hpp>
 
-#include "pike/cli/PrintMode.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <csignal>
@@ -332,7 +331,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Print input: BuildPrintPrompts, multi-prompt @files, stdin, and length "
+    "Print input: multi-prompt @files, stdin, and length "
     "truncation") {
   pike::test::E2eWorkspace fx;
   const std::string f1 = fx.workspace.Path() + "/one.txt";
@@ -340,28 +339,16 @@ TEST_CASE(
   WriteFile(f1, "one body\n");
   WriteFile(f2, "two body\n");
 
-  const std::vector<std::string> p_args{"@" + f1, "first", "@" + f2, "second"};
-  const auto prompts = pike::cli::BuildPrintPrompts(p_args, "stdin ctx\n");
-  REQUIRE(prompts.has_value());
-  REQUIRE(prompts->size() == 2);
-  CHECK((*prompts)[0].starts_with("stdin ctx"));
-  CHECK((*prompts)[0].find("one body") != std::string::npos);
-  CHECK((*prompts)[0].find("two body") != std::string::npos);
-  CHECK((*prompts)[1] == "second");
-  CHECK(pike::cli::BuildPrintPrompts({}, " \n\t")->empty());
-  const std::vector<std::string> missing_args{"@/nonexistent/x"};
-  CHECK_FALSE(pike::cli::BuildPrintPrompts(missing_args, "").has_value());
-
   // Multi-prompt + @files + piped stdin: only final answer printed.
   WriteFile(fx.scripts.Path() + "/turn-0.sse",
             MakeTurnSse("first ans", {}, "stop"));
   WriteFile(fx.scripts.Path() + "/turn-1.sse",
             MakeTurnSse("second ans", {}, "stop"));
-  const RunResult multi = RunPike(
+  const RunResult multi = RunPikeWithStreams(
       {"-p", "@one.txt", "@two.txt", "first prompt", "--", "second prompt"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path(),
        "PIKE_MOCK_CAPTURE_DIR=" + fx.captures.Path()},
-      fx.workspace.Path(), "piped ctx\n");
+      {.cwd = fx.workspace.Path(), .stdin_text = "piped ctx\n"});
   CHECK(multi.exit_code == 0);
   CHECK(multi.stdout_text == "second ans\n");
   const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
@@ -371,7 +358,14 @@ TEST_CASE(
   CHECK((*r0)["messages"].get_array()[0]["content"].get_string() ==
         "piped ctx\n<file name=\"one.txt\">\none body\n</file>\n"
         "<file name=\"two.txt\">\ntwo body\n</file>\nfirst prompt");
-  CHECK((*r1)["messages"].get_array().size() == 3);
+  const auto& second_turn = (*r1)["messages"].get_array();
+  REQUIRE(second_turn.size() == 3);
+  CHECK(second_turn.front()["content"].get_string() ==
+        (*r0)["messages"].get_array().front()["content"].get_string());
+  CHECK(second_turn[1]["role"].get_string() == "assistant");
+  CHECK(second_turn[1]["content"].get_string() == "first ans");
+  CHECK(second_turn.back()["role"].get_string() == "user");
+  CHECK(second_turn.back()["content"].get_string() == "second prompt");
 
   // Length-truncated answer prints text and exits 1 with warning.
   TempDir len_sse;

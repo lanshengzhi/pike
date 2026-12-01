@@ -516,34 +516,6 @@ TEST_CASE(
     f1 << turn1;
   }
 
-  // First verify SessionChannel tool exposure respects
-  // background_tasks_enabled (print mode false vs RPC mode true).
-  {
-    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
-    ScopedEnv env_state{"PIKE_STATE_DIR", state_dir.Path()};
-    pike::frontend::SessionChannel::Options print_opts;
-    print_opts.session = pike::session::SessionOpenSpec::InMemory();
-    print_opts.session.cwd = work.Path();
-    print_opts.resources.cwd = work.Path();
-    print_opts.background_tasks_enabled = false;
-    auto print_ch = pike::frontend::SessionChannel::Open(std::move(print_opts));
-    REQUIRE(print_ch.has_value());
-    const auto print_tools = (*print_ch)->ActiveToolNames();
-    CHECK(std::find(print_tools.begin(), print_tools.end(), "bash_stop") ==
-          print_tools.end());
-
-    pike::frontend::SessionChannel::Options rpc_opts;
-    rpc_opts.session = pike::session::SessionOpenSpec::InMemory();
-    rpc_opts.session.cwd = work.Path();
-    rpc_opts.resources.cwd = work.Path();
-    rpc_opts.background_tasks_enabled = true;
-    auto rpc_ch = pike::frontend::SessionChannel::Open(std::move(rpc_opts));
-    REQUIRE(rpc_ch.has_value());
-    const auto rpc_tools = (*rpc_ch)->ActiveToolNames();
-    CHECK(std::find(rpc_tools.begin(), rpc_tools.end(), "bash_stop") !=
-          rpc_tools.end());
-  }
-
   RpcClient proc({"--mode", "rpc", "--no-session"},
                  {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + sse_dir.Path(),
                   "PIKE_STATE_DIR=" + state_dir.Path()},

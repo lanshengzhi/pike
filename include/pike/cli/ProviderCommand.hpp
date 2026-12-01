@@ -1,8 +1,5 @@
 #pragma once
 
-#include "pike/support/EventLoop.hpp"
-
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,11 +11,6 @@ struct ProviderCommandOptions {
   std::string config_dir{};
   std::string data_dir{};
   std::string state_dir{};
-  // Optional deterministic test hooks overriding stdin/TTY/EventLoop.
-  std::optional<std::string> stdin_text{};
-  std::optional<bool> stdin_tty{};
-  std::optional<bool> stdout_tty{};
-  pike::EventLoop* external_loop{nullptr};
 };
 
 // Executes `pike provider <list|add|remove|login|logout|test> [...]`.

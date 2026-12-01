@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -182,4 +184,48 @@ TEST_CASE("SessionDirectory validates session IDs and isolates workspaces") {
   const auto all = pike::session::ListAllPersistedSessions(root_dir.path());
   REQUIRE(all.has_value());
   CHECK(all->size() == 2);
+}
+
+TEST_CASE(
+    "ListPersistedSessions does not create a directory that never "
+    "existed") {
+  pike::test::TempSessionDir temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+
+  std::error_code ec;
+  const auto listed = pike::session::ListPersistedSessions(path);
+  REQUIRE(listed.has_value());
+  CHECK(listed->empty());
+  CHECK(!std::filesystem::exists(path, ec));
+}
+
+TEST_CASE(
+    "ListPersistedSessions lists JSONL sessions inside a "
+    "read-only directory") {
+  if (::geteuid() == 0) {
+    return;
+  }
+  pike::test::TempSessionDir temp;
+  REQUIRE_FALSE(temp.path().empty());
+  TempDir workspace;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{.turns = {TextTurn("reply")}}};
+  auto coordinator = OpenDurableSession(loop, adapter, pipeline,
+                                        SessionOpenSpec::New("", temp.path()),
+                                        {.model = "mock-model"});
+  REQUIRE(SubmitPromptAndWait(loop, *coordinator, SubmitPrompt{"first prompt"})
+              .has_value());
+  coordinator.reset();
+
+  REQUIRE(::chmod(temp.path().c_str(), 0555) == 0);
+  const auto listed =
+      pike::session::ListPersistedSessions(temp.path(), workspace.Path());
+  REQUIRE(::chmod(temp.path().c_str(), 0755) == 0);
+
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].title == "first prompt");
 }

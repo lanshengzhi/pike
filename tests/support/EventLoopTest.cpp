@@ -476,9 +476,7 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
         std::string::npos);
 }
 
-TEST_CASE(
-    "EventLoop: 10000 CreateOp and Complete cycles without RunUntil keep "
-    "memory bounded") {
+TEST_CASE("EventLoop retires large bursts and remembers recent completions") {
   EventLoop loop;
 
   // Sequential CreateOp() + Complete() cycles without RunUntil.
@@ -487,25 +485,25 @@ TEST_CASE(
     const pike::OpId op = loop.CreateOp();
     CHECK(!loop.IsComplete(op));
     loop.Complete(op);
+    CHECK(loop.IsComplete(op));
     last_op = op;
   }
-  CHECK(loop.IsComplete(last_op));
-  CHECK(loop.PendingOpCount() == 0);
-  CHECK(loop.PendingOpBucketCount() <= 64);
 
-  // Concurrent burst of 10,000 pending ops followed by Complete() without
-  // RunUntil shrinks the hash table back to bounded capacity.
+  // Complete a burst without a RunUntil waiter.
   std::vector<pike::OpId> burst;
   burst.reserve(10'000);
   for (int i = 0; i < 10'000; ++i) {
     burst.push_back(loop.CreateOp());
   }
-  CHECK(loop.PendingOpCount() == 10'000);
+  CHECK(loop.DescribePending().starts_with(
+      "EventLoop pending state: 10000 pending ops"));
   for (const pike::OpId op : burst) {
+    CHECK_FALSE(loop.IsComplete(op));
     loop.Complete(op);
+    CHECK(loop.IsComplete(op));
   }
-  CHECK(loop.PendingOpCount() == 0);
-  CHECK(loop.PendingOpBucketCount() <= 64);
+  CHECK_FALSE(loop.IsComplete(last_op));
+  CHECK(loop.IsComplete(burst.back()));
   CHECK(loop.DescribePending().starts_with(
       "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
 
@@ -516,9 +514,12 @@ TEST_CASE(
   REQUIRE(!timed_out.has_value());
   CHECK(timed_out.error().code == pike::ErrorCode::kTimeout);
   CHECK(!loop.IsComplete(slow_op));
-  CHECK(loop.PendingOpCount() == 1);
-  loop.Complete(slow_op);
-  CHECK(loop.IsComplete(slow_op));
-  CHECK(loop.PendingOpCount() == 0);
+  (void)loop.ScheduleTimerAfter(0ms, [&] {
+    loop.Complete(slow_op);
+    CHECK(loop.IsComplete(slow_op));
+  });
   REQUIRE(loop.RunUntil(slow_op, EventLoop::Now() + 1s).has_value());
+  CHECK_FALSE(loop.IsComplete(slow_op));
+  CHECK(loop.DescribePending().starts_with(
+      "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
 }

@@ -15,7 +15,9 @@
 #include <signal.h>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -100,6 +102,15 @@ class PtyProcess {
     return true;
   }
 
+  [[nodiscard]] bool DisableEcho() {
+    termios settings{};
+    if (::tcgetattr(master_, &settings) != 0) {
+      return false;
+    }
+    settings.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+    return ::tcsetattr(master_, TCSANOW, &settings) == 0;
+  }
+
   // Resizes the pseudo terminal. The child's kernel-side window size changes,
   // its foreground process group receives SIGWINCH, and TerminalColumns() /
   // TerminalRows() observe the new size.
@@ -111,6 +122,30 @@ class PtyProcess {
     window.ws_col = static_cast<unsigned short>(columns);
     window.ws_row = static_cast<unsigned short>(rows);
     return ::ioctl(master_, TIOCSWINSZ, &window) == 0;
+  }
+
+  // Pump a loopback peer while waiting for an interactive prompt.
+  [[nodiscard]] bool WaitForOnLoop(EventLoop& loop, std::string_view needle,
+                                   EventLoop::Deadline deadline) {
+    if (output_.contains(needle)) {
+      return true;
+    }
+    const OpId done = loop.CreateOp();
+    const auto watched = loop.RegisterFd(master_, EPOLLIN, [&](std::uint32_t) {
+      if (!Pump(0) || output_.contains(needle)) {
+        loop.Complete(done);
+      }
+    });
+    if (!watched.has_value()) {
+      loop.Complete(done);
+      return false;
+    }
+    const auto waited = loop.RunUntil(done, deadline);
+    (void)loop.RemoveFd(master_);
+    if (!waited.has_value()) {
+      loop.Complete(done);
+    }
+    return waited.has_value() && output_.contains(needle);
   }
 
   [[nodiscard]] bool WaitFor(std::string_view needle, int timeout_ms) {

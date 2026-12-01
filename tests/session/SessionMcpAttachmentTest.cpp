@@ -30,8 +30,6 @@ using pike::test::TempDir;
 
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
-using pike::session::McpRuntimePort;
-using pike::session::ReadMcpServer;
 using pike::session::SessionCoordinator;
 using pike::session::SessionMcpAttachment;
 using pike::session::SessionMcpMode;
@@ -58,7 +56,7 @@ struct McpSessionHarness {
   pike::Status Open(
       SessionOpenSpec spec,
       std::vector<pike::tools::McpServerDefinition> explicit_servers,
-      bool fail_fast, McpRuntimePort* injected_port = nullptr) {
+      bool fail_fast) {
     pike::tools::ToolPipeline::Config pipe_cfg;
     pipe_cfg.workspace_root = workspace_root;
     pipe_cfg.offload_pool = pool.get();
@@ -70,65 +68,24 @@ struct McpSessionHarness {
     sess_cfg.user_bash_working_directory = workspace_root;
     sess_cfg.offload_pool = pool.get();
 
-    if (injected_port != nullptr) {
-      sess_cfg.mcp_runtime = injected_port;
-    } else {
-      SessionMcpOptions mcp_opts;
-      mcp_opts.mode = SessionMcpMode::kExplicitOnly;
-      mcp = std::make_unique<SessionMcpAttachment>(loop, std::move(mcp_opts),
-                                                   std::move(explicit_servers));
-      sess_cfg.mcp_runtime = &mcp->Port();
-    }
+    SessionMcpOptions mcp_opts;
+    mcp_opts.mode = SessionMcpMode::kExplicitOnly;
+    mcp = std::make_unique<SessionMcpAttachment>(loop, std::move(mcp_opts),
+                                                 std::move(explicit_servers));
+    sess_cfg.mcp_runtime = &mcp->Port();
 
     spec.cwd = workspace_root;
     PIKE_ASSIGN_OR_RETURN(coordinator,
                           SessionCoordinator::Open(loop, adapter, *pipeline,
                                                    std::move(sess_cfg), spec));
-    if (mcp != nullptr) {
-      mcp->BindSession(*coordinator, *pipeline, workspace_root);
-      PIKE_TRY(mcp->Start(/*project_trusted=*/false, fail_fast));
-    }
-    return pike::Ok();
+    mcp->BindSession(*coordinator, *pipeline, workspace_root);
+    return mcp->Start(/*project_trusted=*/false, fail_fast);
   }
 
   void ResetSession() {
     coordinator.reset();
     mcp.reset();
     pipeline.reset();
-  }
-};
-
-class FakeMcpPort final : public McpRuntimePort {
- public:
-  std::vector<ReadMcpServer> SnapshotServers() const override {
-    return {ReadMcpServer{
-        .name = "fake-injected",
-        .scope = "explicit",
-        .transport = "stdio",
-        .enabled = true,
-        .exposure = "direct",
-        .state = "connected",
-        .tool_count = 1,
-    }};
-  }
-
-  std::string RenderServersSection() const override {
-    return "MCP Servers:\n- fake-injected";
-  }
-
-  bool HasTools() const noexcept override { return true; }
-
-  std::move_only_function<void()> StartReload(bool /*project_trusted*/,
-                                              ReloadCallback done) override {
-    done(std::size_t{1});
-    return {};
-  }
-
-  std::move_only_function<void()> StartManage(
-      const pike::session::ManageMcp& /*command*/,
-      ManageCallback done) override {
-    done(std::string{"fake ok"});
-    return {};
   }
 };
 
@@ -158,9 +115,7 @@ pike::Status WaitForStartup(pike::EventLoop& loop, SessionMcpAttachment& mcp) {
 
 }  // namespace
 
-TEST_CASE(
-    "SessionMcpAttachment: RAII per-session MCP hosting and fake port "
-    "override") {
+TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
   TempDir ws;
   REQUIRE(!ws.Path().empty());
 
@@ -218,19 +173,5 @@ TEST_CASE(
 
     const pike::Status late_status = WaitForStartup(h.loop, *h.mcp);
     CHECK_FALSE(late_status.has_value());
-  }
-
-  SUBCASE("caller-injected fake McpRuntimePort is preserved") {
-    McpSessionHarness h{ws.Path()};
-    FakeMcpPort fake_port;
-    REQUIRE(h.Open(SessionOpenSpec::InMemory("fake-mcp"),
-                   {MakeFakeStdioServer("ignored", "normal")},
-                   /*fail_fast=*/true, &fake_port)
-                .has_value());
-    CHECK(h.mcp == nullptr);
-    REQUIRE(h.coordinator->Snapshot().mcp_servers.size() == 1);
-    CHECK(h.coordinator->Snapshot().mcp_servers[0].name == "fake-injected");
-
-    h.ResetSession();
   }
 }

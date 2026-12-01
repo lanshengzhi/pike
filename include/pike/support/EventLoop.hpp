@@ -74,12 +74,6 @@ class EventLoop {
   [[nodiscard]] OpId CreateOp();
   void Complete(OpId op) noexcept;
   [[nodiscard]] bool IsComplete(OpId op) const noexcept;
-  [[nodiscard]] std::size_t PendingOpCount() const noexcept {
-    return pending_ops_.size();
-  }
-  [[nodiscard]] std::size_t PendingOpBucketCount() const noexcept {
-    return pending_ops_.bucket_count();
-  }
 
   // ---- Monotonic timers ----
   // Returns an OpId usable as a timer handle with CancelTimer().

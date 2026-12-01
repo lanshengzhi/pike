@@ -39,10 +39,6 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
   OpenAiCompatAdapter(OpenAiCompatAdapter&&) noexcept;
   OpenAiCompatAdapter& operator=(OpenAiCompatAdapter&&) noexcept;
 
-  // Deterministic wire-encoding seam exposed for unit tests.
-  [[nodiscard]] static pike::Result<std::string> EncodeRequestJson(
-      const InferenceRequest& request, std::string_view provider_prefix = {});
-
   [[nodiscard]] pike::Result<pike::OpId> StartStream(
       const InferenceRequest& request, EventCallback on_event,
       CompletionCallback on_complete) override;

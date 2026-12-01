@@ -1,3 +1,4 @@
+#include "JsonContractChecks.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -409,4 +410,138 @@ TEST_CASE(
     CHECK(saw_ue);
     CHECK(saw_pe);
   }
+}
+
+TEST_CASE("Settings persist the snake_case configuration contract") {
+  TempDir tmp;
+  REQUIRE_FALSE(tmp.Path().empty());
+
+  pike::config::UserSettingsPatch patch{};
+  patch.default_provider = "anthropic";
+  patch.default_model = "anthropic/claude-sonnet-4-5";
+  patch.theme = "dark";
+  patch.default_thinking = "medium";
+  patch.http_idle_timeout_ms = 60000;
+  patch.show_cache_miss_notices = true;
+  patch.quiet_startup = "header";
+  patch.default_project_trust = pike::config::DefaultProjectTrust::kAsk;
+  patch.double_escape_action = "tree";
+  patch.tree_filter_mode = "default";
+  patch.enable_skill_commands = true;
+  patch.tui_mode = "fullscreen";
+  patch.fullscreen_exit_output = "transcript";
+  patch.fullscreen_scrollbar = "auto";
+  patch.fullscreen_copy_on_select = true;
+  patch.fullscreen_wheel_scroll_lines = "3";
+  patch.hide_thinking_block = false;
+  patch.steering_mode = pike::config::QueueDeliveryMode::kOneAtATime;
+  patch.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
+  patch.auto_compaction_enabled = true;
+  patch.auto_retry_enabled = true;
+  patch.show_images = true;
+  patch.image_width_cells = 60;
+  patch.auto_resize_images = true;
+  patch.block_images = false;
+  patch.editor_padding_x = 1;
+  patch.output_pad = 1;
+  patch.autocomplete_max_visible = 5;
+  patch.show_hardware_cursor = false;
+  patch.clear_on_shrink = false;
+  patch.show_terminal_progress = true;
+  patch.markdown_mermaid = "streaming";
+  patch.enabled_models =
+      std::vector<std::string>{"anthropic/claude-sonnet-4-5"};
+  patch.providers["local_gateway"] = pike::config::ProviderEndpointConfig{
+      .protocol = "openai_chat_completions",
+      .base_url = "http://127.0.0.1:4000/v1",
+      .api_key_env = "LOCAL_GATEWAY_KEY",
+      .extra_headers = {{"x_custom_header", "value"}},
+      .models =
+          {
+              pike::config::DeclaredModelConfig{
+                  .id = "gw-pro",
+                  .name = "Gateway Pro",
+                  .context_window = 200000,
+                  .max_output_tokens = 16384,
+                  .input_modalities = {"text", "image"},
+                  .reasoning_levels =
+                      std::vector<std::string>{"low", "high", "xhigh"},
+                  .pricing =
+                      pike::config::DeclaredModelPricingConfig{
+                          .input_per_million = 3.0,
+                          .output_per_million = 15.0,
+                          .cache_read_per_million = 0.3,
+                          .cache_write_per_million = 3.75,
+                          .cache_write_1h_per_million = 6.0,
+                      },
+              },
+          },
+  };
+
+  const auto status = pike::config::UpdateUserSettings(tmp.Path(), patch);
+  REQUIRE(status.has_value());
+
+  const auto saved = pike::test::ReadFile(tmp.Path() + "/config.json");
+  pike::test::CheckPersistedJson(saved, R"({
+    "default_model": "anthropic/claude-sonnet-4-5",
+    "default_thinking": "medium",
+    "http_idle_timeout_ms": 60000,
+    "default_project_trust": "ask",
+    "steering_mode": "one_at_a_time",
+    "follow_up_mode": "all",
+    "compaction": {"enabled": true},
+    "retry": {"enabled": true},
+    "enabled_models": ["anthropic/claude-sonnet-4-5"],
+    "tui": {
+      "default_provider": "anthropic",
+      "theme": "dark",
+      "show_cache_miss_notices": true,
+      "quiet_startup": "header",
+      "double_escape_action": "tree",
+      "tree_filter_mode": "default",
+      "enable_skill_commands": true,
+      "mode": "fullscreen",
+      "fullscreen_exit_output": "transcript",
+      "fullscreen_scrollbar": "auto",
+      "fullscreen_copy_on_select": true,
+      "fullscreen_wheel_scroll_lines": 3,
+      "hide_thinking_block": false,
+      "editor_padding_x": 1,
+      "output_pad": 1,
+      "autocomplete_max_visible": 5,
+      "show_hardware_cursor": false,
+      "terminal": {
+        "show_images": true,
+        "image_width_cells": 60,
+        "clear_on_shrink": false,
+        "show_terminal_progress": true
+      },
+      "images": {"auto_resize": true, "block_images": false},
+      "markdown": {"mermaid": "streaming"}
+    },
+    "providers": {
+      "local_gateway": {
+        "protocol": "openai_chat_completions",
+        "base_url": "http://127.0.0.1:4000/v1",
+        "api_key_env": "LOCAL_GATEWAY_KEY",
+        "extra_headers": {"x_custom_header": "value"},
+        "models": [{
+          "id": "gw-pro",
+          "name": "Gateway Pro",
+          "context_window": 200000,
+          "max_output_tokens": 16384,
+          "input_modalities": ["text", "image"],
+          "reasoning_levels": ["low", "high", "xhigh"],
+          "pricing": {
+            "input_per_million": 3.0,
+            "output_per_million": 15.0,
+            "cache_read_per_million": 0.3,
+            "cache_write_per_million": 3.75,
+            "cache_write_1h_per_million": 6.0
+          }
+        }]
+      }
+    }
+  })");
+  pike::test::AssertJsonSnakeCase("config.json", saved);
 }

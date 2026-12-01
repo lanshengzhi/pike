@@ -56,7 +56,7 @@ using pike::ai::ToolUseBlock;
 }  // namespace
 
 TEST_CASE(
-    "AnthropicAdapter::EncodeRequestJson encodes CachePlan, thinking, "
+    "Anthropic Messages sends cache controls, thinking, "
     "redacted_thinking, images, and coalesced tool_result blocks") {
   InferenceRequest req;
   req.model = "anthropic/claude-sonnet-4-5";
@@ -120,9 +120,23 @@ TEST_CASE(
       },
   };
 
-  auto encoded = AnthropicAdapter::EncodeRequestJson(req);
-  REQUIRE(encoded.has_value());
-  glz::generic doc = ParseJson(*encoded);
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
+  std::string body;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view raw) {
+        body = pike::testing::ParseRecordedRequest(raw).body;
+        return pike::testing::HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+  AnthropicAdapter adapter{
+      http, {.base_url = server.BaseUrl(), .api_key = "test-key"}};
+  REQUIRE(PumpStream(loop, adapter.Stream(req, {})).has_value());
+  const glz::generic doc = ParseJson(body);
 
   CHECK(doc["model"].get_string() == "claude-sonnet-4-5");
   CHECK(doc["stream"].get_boolean() == true);

@@ -85,39 +85,6 @@ inline ai::ToolCall BashCall(std::string id, std::string command) {
           .arguments = "{\"command\":\"" + command + "\"}"};
 }
 
-class HookedMockAdapter final : public ai::ProviderAdapter {
- public:
-  explicit HookedMockAdapter(ai::MockScript script)
-      : mock_(std::move(script)) {}
-
-  std::function<void(std::size_t)> before_stream;
-  std::function<Status(std::string_view)> validate_model;
-  std::function<std::optional<ai::ModelInfo>(std::string_view)> resolve_model;
-
-  Result<OpId> StartStream(const ai::InferenceRequest& request,
-                           EventCallback emit,
-                           CompletionCallback done) override {
-    if (before_stream) {
-      before_stream(mock_.Requests().size());
-    }
-    return mock_.StartStream(request, std::move(emit), std::move(done));
-  }
-
-  Status ValidateModel(std::string_view model) const override {
-    return validate_model ? validate_model(model) : mock_.ValidateModel(model);
-  }
-
-  std::optional<ai::ModelInfo> ResolveModel(
-      std::string_view model) const override {
-    return resolve_model ? resolve_model(model) : mock_.ResolveModel(model);
-  }
-
-  const auto& Requests() const { return mock_.Requests(); }
-
- private:
-  ai::MockAdapter mock_;
-};
-
 class ManualStreamAdapter final : public ai::ProviderAdapter {
  public:
   explicit ManualStreamAdapter(OpId first_op = 1,

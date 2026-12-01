@@ -1,3 +1,4 @@
+#include "JsonContractChecks.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -290,4 +291,15 @@ TEST_CASE(
     REQUIRE_FALSE(loaded.has_value());
     CHECK(loaded.error().code == pike::ErrorCode::kParseError);
   }
+}
+
+TEST_CASE("ProviderCredentialStore persists snake_case credentials") {
+  TempDir tmp;
+  REQUIRE_FALSE(tmp.Path().empty());
+
+  const pike::config::ProviderCredentialStore store{tmp.Path()};
+  REQUIRE(store.Set("local_gateway", "sk-test-token").has_value());
+
+  pike::test::AssertJsonSnakeCase("provider-credentials.json",
+                                  pike::test::ReadFile(store.path()));
 }

@@ -5,22 +5,17 @@
 
 #include "LoopbackHttpServer.hpp"
 #include "PikeE2ERunner.hpp"
-#include "pike/cli/ProviderCommand.hpp"
+#include "PtyHarness.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/ProcDriver.hpp"
 
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -276,8 +271,10 @@ TEST_CASE(
   REQUIRE_FALSE(dir.Path().empty());
 
   pike::EventLoop loop;
+  pike::testing::RecordedHttpRequest probe;
   pike::testing::LoopbackHttpServer server{
-      loop, [](std::string_view /*req*/) -> pike::testing::HttpResponseScript {
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        probe = pike::testing::ParseRecordedRequest(req);
         return pike::testing::HttpResponseScript{
             .status = 200,
             .headers = {{"Content-Type", "application/json"}},
@@ -287,66 +284,49 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  // Flow: 5 (custom) -> wiz_gw -> loopback URL -> Enter (default proto) ->
-  // 2 (stored key) -> sk-wiz-secret -> 2 (select wizard-model-2 as default).
-  const std::string wizard_input =
-      "5\n"
-      "wiz_gw\n" +
-      server.BaseUrl() + "/v1\n" +
-      "\n"
-      "2\n"
-      "sk-wiz-secret\n"
-      "2\n";
+  const std::string config_dir = dir.Path() + "/config";
+  const std::vector<std::string> env{
+      "HOME=" + dir.Path(),
+      "PIKE_CONFIG_DIR=" + config_dir,
+      "PIKE_DATA_DIR=" + dir.Path() + "/data",
+      "PIKE_STATE_DIR=" + dir.Path() + "/state",
+  };
+  const std::vector<std::string> args{"provider", "add"};
+  constexpr int kTimeoutMs = 5'000;
 
-  std::string out;
-  std::string err;
-  const std::array<std::string_view, 1> add_args{"add"};
-  const int rc =
-      pike::cli::RunProviderCommand(add_args,
-                                    pike::cli::ProviderCommandOptions{
-                                        .cwd = dir.Path(),
-                                        .config_dir = dir.Path() + "/config",
-                                        .data_dir = dir.Path() + "/data",
-                                        .state_dir = dir.Path() + "/state",
-                                        .stdin_text = wizard_input,
-                                        .stdin_tty = true,
-                                        .stdout_tty = false,
-                                        .external_loop = &loop,
-                                    },
-                                    &out, &err);
-  INFO("stdout=" << out << " stderr=" << err);
-  CHECK(rc == 0);
-  CHECK(err.empty());
-  CHECK(out.find("HTTP 200") != std::string::npos);
-  CHECK(out.find("wiz_gw/wizard-model-2") != std::string::npos);
-  CHECK(out.find("sk-wiz-secret") == std::string::npos);
-  CHECK(ReadFileOrEmpty(dir.Path() + "/config/config.json")
-            .find("sk-wiz-secret") == std::string::npos);
+  auto wizard = pike::test::OpenPtySession(args, env, dir.Path());
+  // Scripted input must never be echoed by the PTY line discipline.
+  REQUIRE(wizard.DisableEcho());
+  REQUIRE(
+      wizard.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
+  REQUIRE(wizard.Write("5\nwiz_gw\n" + server.BaseUrl() + "/v1\n\n2\n"));
+  REQUIRE(wizard.WaitFor("API key (masked)", kTimeoutMs));
+  REQUIRE(wizard.Write("sk-wiz-secret\n"));
+  REQUIRE(
+      wizard.WaitForOnLoop(loop, "Default model [Enter to skip]",
+                           pike::EventLoop::Now() + std::chrono::seconds{5}));
+  CHECK(probe.method == "GET");
+  CHECK(probe.target == "/v1/models");
+  CHECK(probe.Header("Authorization") == "Bearer sk-wiz-secret");
+  REQUIRE(wizard.Write("2\n"));
+  REQUIRE(wizard.WaitExit(kTimeoutMs));
+  INFO(wizard.output());
+  CHECK(wizard.exit_code() == 0);
+  CHECK(wizard.output().find("HTTP 200") != std::string::npos);
+  CHECK(wizard.output().find("wiz_gw/wizard-model-2") != std::string::npos);
+  CHECK(wizard.output().find("sk-wiz-secret") == std::string::npos);
+  CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("sk-wiz-secret") ==
+        std::string::npos);
 
-  // Declining non-loopback plaintext HTTP confirmation aborts cleanly.
-  const std::string declined_http =
-      "5\n"
-      "bad_remote\n"
-      "http://198.51.100.9:4000/v1\n"
-      "n\n";
-  std::string out2;
-  std::string err2;
-  const int rc2 =
-      pike::cli::RunProviderCommand(add_args,
-                                    pike::cli::ProviderCommandOptions{
-                                        .cwd = dir.Path(),
-                                        .config_dir = dir.Path() + "/config",
-                                        .data_dir = dir.Path() + "/data",
-                                        .state_dir = dir.Path() + "/state",
-                                        .stdin_text = declined_http,
-                                        .stdin_tty = true,
-                                        .stdout_tty = false,
-                                        .external_loop = &loop,
-                                    },
-                                    &out2, &err2);
-  CHECK(rc2 == 1);
-  CHECK(err2.find("aborted insecure HTTP") != std::string::npos);
-  CHECK(
-      ReadFileOrEmpty(dir.Path() + "/config/config.json").find("bad_remote") ==
-      std::string::npos);
+  auto declined = pike::test::OpenPtySession(args, env, dir.Path());
+  REQUIRE(
+      declined.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
+  REQUIRE(declined.Write("5\nbad_remote\nhttp://198.51.100.9:4000/v1\n"));
+  REQUIRE(declined.WaitFor("Allow insecure plaintext HTTP?", kTimeoutMs));
+  REQUIRE(declined.Write("n\n"));
+  REQUIRE(declined.WaitExit(kTimeoutMs));
+  CHECK(declined.exit_code() == 1);
+  CHECK(declined.output().find("aborted insecure HTTP") != std::string::npos);
+  CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("bad_remote") ==
+        std::string::npos);
 }

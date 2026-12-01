@@ -1,3 +1,4 @@
+#include "JsonContractChecks.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "TestUtils.hpp"
 
@@ -101,24 +102,34 @@ TEST_CASE(
     CHECK_FALSE(cat.FindProviderStatus("remote")->ready);
   }
 
-  // 3. Family heuristics table & prefix guard.
+  // 3. Resolving undeclared models uses known family limits.
+  ModelCatalog catalog{http, {}};
   for (const auto& [id, ctx, max_out, max_lvl] :
-       std::vector<std::tuple<std::string_view, std::uint64_t, std::uint64_t,
+       std::vector<std::tuple<std::string_view, std::int64_t, std::int64_t,
                               ThinkingLevel>>{
            {"claude-sonnet-4-5", 200'000, 64'000, ThinkingLevel::kMax},
-           {"anthropic/claude-opus-4-6", 200'000, 0, ThinkingLevel::kMax},
+           {"anthropic/claude-opus-4-6", 200'000, 64'000, ThinkingLevel::kMax},
            {"gpt-5.2-codex", 400'000, 128'000, ThinkingLevel::kHigh},
-           {"o3-mini", 200'000, 0, ThinkingLevel::kHigh},
+           {"o3-mini", 200'000, 100'000, ThinkingLevel::kHigh},
            {"google/gemini-2.5-pro", 1'048'576, 65'536, ThinkingLevel::kMax},
        }) {
-    const auto h = pike::ai::InferFamilyHeuristics(id);
-    CHECK(h.context_window == ctx);
-    if (max_out > 0) CHECK(h.max_output_tokens == max_out);
-    REQUIRE(h.reasoning_levels.has_value());
-    CHECK(h.reasoning_levels->back() == max_lvl);
+    CAPTURE(id);
+    const auto model = catalog.ResolveModelWithHeuristics("local_gw", id);
+    CHECK(model.context_window == ctx);
+    CHECK(model.max_output_tokens == max_out);
+    REQUIRE_FALSE(model.reasoning_levels.empty());
+    CHECK(model.reasoning_levels.back() == max_lvl);
+    CHECK(model.provenance == MetadataProvenance::kHeuristic);
+    CHECK_FALSE(model.pricing.has_value());
   }
-  CHECK(pike::ai::InferFamilyHeuristics("custom-local-7b").Empty());
-  CHECK(pike::ai::InferFamilyHeuristics("o100-custom").Empty());
+  for (std::string_view id : {"custom-local-7b", "o100-custom"}) {
+    CAPTURE(id);
+    const auto model = catalog.ResolveModelWithHeuristics("local_gw", id);
+    CHECK(model.context_window == 0);
+    CHECK(model.max_output_tokens == 0);
+    CHECK(model.reasoning_levels.empty());
+    CHECK(model.provenance == MetadataProvenance::kUnknown);
+  }
 }
 
 TEST_CASE(
@@ -376,4 +387,88 @@ TEST_CASE(
   REQUIRE(reloaded.LoadCache().provider_count == 2);
   CHECK(reloaded.ResolveModel("gw_a", "added").has_value());
   CHECK(reloaded.ResolveModel("gw_b", "beta").has_value());
+}
+
+TEST_CASE("ModelCatalog round-trips the snake_case cache contract") {
+  TempDir tmp;
+  REQUIRE_FALSE(tmp.Path().empty());
+  const auto cache_path =
+      std::filesystem::path{tmp.Path()} / "model-catalog-cache.json";
+  constexpr std::string_view kSeed = R"({
+      "version": 1,
+      "providers": {
+        "local_gateway": {
+          "endpoint_url": "http://127.0.0.1:4000/v1/models",
+          "fetched_at_unix_sec": 1700000000,
+          "etag": "\"v1\"",
+          "models": [
+            {
+              "id": "gw-pro",
+              "name": "Gateway Pro",
+              "kind": "chat",
+              "input_modalities": ["text", "image"],
+              "has_explicit_modalities": true,
+              "reasoning_levels": ["low", "high", "xhigh"],
+              "has_explicit_reasoning": true,
+              "context_window": 200000,
+              "max_output_tokens": 16384,
+              "pricing": {
+                "input_per_million": 3.0,
+                "output_per_million": 15.0,
+                "cache_read_per_million": 0.3,
+                "cache_write_per_million": 3.75,
+                "cache_write_1h_per_million": 6.0
+              },
+              "prompt_cache": {
+                "short_ttl_seconds": 300,
+                "long_ttl_seconds": 3600
+              }
+            }
+          ]
+        }
+      }
+    })";
+  pike::test::WriteFile(cache_path, kSeed);
+
+  pike::EventLoop loop;
+  pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
+  pike::ai::ModelCatalog::Config cfg{};
+  cfg.cache_path = cache_path.string();
+  cfg.providers["local_gateway"].base_url = "http://127.0.0.1:4000/v1";
+  pike::ai::ModelCatalog catalog(http, std::move(cfg));
+  const auto report = catalog.LoadCache();
+  REQUIRE(report.loaded);
+  REQUIRE(report.provider_count == 1);
+  const auto model = catalog.ResolveModel("local_gateway", "gw-pro");
+  REQUIRE(model.has_value());
+  CHECK(model->id == "gw-pro");
+  CHECK(model->name == "Gateway Pro");
+  CHECK(model->kind == pike::ai::ModelKind::kChat);
+  CHECK(model->context_window == 200000);
+  CHECK(model->max_output_tokens == 16384);
+  CHECK(model->provenance == pike::ai::MetadataProvenance::kCached);
+  CHECK(model->input_modalities ==
+        std::vector<pike::ai::InputModality>{pike::ai::InputModality::kText,
+                                             pike::ai::InputModality::kImage});
+  CHECK(model->reasoning_levels ==
+        std::vector<pike::ai::ThinkingLevel>{pike::ai::ThinkingLevel::kLow,
+                                             pike::ai::ThinkingLevel::kHigh,
+                                             pike::ai::ThinkingLevel::kXHigh});
+  const pike::ai::ModelPricing pricing{.input_per_million = 3.0,
+                                       .output_per_million = 15.0,
+                                       .cache_read_per_million = 0.3,
+                                       .cache_write_per_million = 3.75,
+                                       .cache_write_1h_per_million = 6.0};
+  CHECK(model->pricing == pricing);
+  const pike::ai::PromptCacheMetadata prompt_cache{.short_ttl_seconds = 300,
+                                                   .long_ttl_seconds = 3600};
+  CHECK(model->prompt_cache == prompt_cache);
+  std::error_code ec;
+  REQUIRE(std::filesystem::remove(cache_path, ec));
+  REQUIRE_FALSE(ec);
+  REQUIRE(catalog.SaveCache().has_value());
+
+  const auto saved = pike::test::ReadFile(cache_path.string());
+  pike::test::CheckPersistedJson(saved, kSeed);
+  pike::test::AssertJsonSnakeCase("model-catalog-cache.json", saved);
 }

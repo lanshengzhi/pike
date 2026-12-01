@@ -200,7 +200,8 @@ int main(int argc, char** argv) {
   const std::string init_gate_path =
       (mode == "gate-init" && argc >= 3) ? std::string{argv[2]} : std::string{};
   if (mode == "gate-init" && init_gate_path.empty()) {
-    std::fprintf(stderr, "usage: %s gate-init <gate-file>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s gate-init <gate-file> [ready-file]\n",
+                 argv[0]);
     return 2;
   }
 
@@ -251,6 +252,15 @@ int main(int argc, char** argv) {
           SleepMillis(init_delay_ms);
         }
         if (mode == "gate-init") {
+          if (argc >= 4) {
+            // Tell the test that this subprocess received initialize.
+            std::FILE* ready = std::fopen(argv[3], "w");
+            if (ready == nullptr) {
+              return 1;
+            }
+            std::fprintf(ready, "%d", static_cast<int>(::getpid()));
+            std::fclose(ready);
+          }
           while (::access(init_gate_path.c_str(), F_OK) != 0) {
             SleepMillis(5);
           }

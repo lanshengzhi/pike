@@ -218,7 +218,6 @@ class SessionChannel {
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
   [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
       const noexcept;
-  [[nodiscard]] bool McpStartupPending() const noexcept;
 
  private:
   struct Impl;

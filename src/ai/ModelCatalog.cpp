@@ -126,6 +126,99 @@ bool MatchesShortFamilyPrefix(std::string_view id,
   return next == '-' || next == '.' || next == '_' || next == ':';
 }
 
+// Lightweight model-family heuristics for well-known context/output/reasoning
+// ceilings when absent from declaration and discovery. Structurally omits
+// pricing so heuristics can never fabricate spend (ADR-0008).
+struct FamilyHeuristics {
+  std::int64_t context_window{0};
+  std::int64_t max_output_tokens{0};
+  std::optional<std::vector<ThinkingLevel>> reasoning_levels{};
+};
+
+FamilyHeuristics InferFamilyHeuristics(std::string_view model_id) {
+  const std::string lower_full =
+      detail::ToLowerAscii(detail::TrimAscii(model_id));
+  if (lower_full.empty()) {
+    return {};
+  }
+  std::string_view tail = lower_full;
+  if (const std::size_t slash = tail.rfind('/');
+      slash != std::string_view::npos && slash + 1 < tail.size()) {
+    tail = tail.substr(slash + 1);
+  }
+
+  if (tail.starts_with("claude-opus-4") ||
+      tail.starts_with("claude-sonnet-4") ||
+      tail.starts_with("claude-haiku-4") || tail.starts_with("claude-3-7") ||
+      tail.starts_with("claude-3.7")) {
+    return FamilyHeuristics{
+        .context_window = 200'000,
+        .max_output_tokens = 64'000,
+        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
+    };
+  }
+  if (tail.starts_with("claude-3-5") || tail.starts_with("claude-3.5") ||
+      tail.starts_with("claude-3-")) {
+    return FamilyHeuristics{
+        .context_window = 200'000,
+        .max_output_tokens = 8'192,
+        .reasoning_levels = std::nullopt,
+    };
+  }
+  if (tail.starts_with("gpt-5")) {
+    return FamilyHeuristics{
+        .context_window = 400'000,
+        .max_output_tokens = 128'000,
+        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
+    };
+  }
+  if (MatchesShortFamilyPrefix(tail, "o1") ||
+      MatchesShortFamilyPrefix(tail, "o3") ||
+      MatchesShortFamilyPrefix(tail, "o4")) {
+    return FamilyHeuristics{
+        .context_window = 200'000,
+        .max_output_tokens = 100'000,
+        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
+    };
+  }
+  if (tail.starts_with("gpt-4.1")) {
+    return FamilyHeuristics{
+        .context_window = 1'047'576,
+        .max_output_tokens = 32'768,
+        .reasoning_levels = std::nullopt,
+    };
+  }
+  if (tail.starts_with("gpt-4o")) {
+    return FamilyHeuristics{
+        .context_window = 128'000,
+        .max_output_tokens = 16'384,
+        .reasoning_levels = std::nullopt,
+    };
+  }
+  if (tail.starts_with("gemini-2.5") || tail.starts_with("gemini-3")) {
+    return FamilyHeuristics{
+        .context_window = 1'048'576,
+        .max_output_tokens = 65'536,
+        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
+    };
+  }
+  if (tail.starts_with("gemini-2.0")) {
+    return FamilyHeuristics{
+        .context_window = 1'048'576,
+        .max_output_tokens = 8'192,
+        .reasoning_levels = std::nullopt,
+    };
+  }
+  if (tail.starts_with("deepseek-r1") || tail.starts_with("qwq")) {
+    return FamilyHeuristics{
+        .context_window = 128'000,
+        .max_output_tokens = 32'768,
+        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
+    };
+  }
+  return {};
+}
+
 model_catalog_cache_wire::CachedModelWire ToCachedModelWire(
     const detail::ParsedCatalogEntry& entry) {
   using namespace model_catalog_cache_wire;
@@ -358,90 +451,6 @@ std::string_view DefaultBaseUrlForProtocol(ProviderProtocol protocol) noexcept {
     }
   }
   return "https://openrouter.ai/api/v1";
-}
-
-FamilyHeuristics InferFamilyHeuristics(std::string_view model_id) {
-  const std::string lower_full =
-      detail::ToLowerAscii(detail::TrimAscii(model_id));
-  if (lower_full.empty()) {
-    return {};
-  }
-  std::string_view tail = lower_full;
-  if (const std::size_t slash = tail.rfind('/');
-      slash != std::string_view::npos && slash + 1 < tail.size()) {
-    tail = tail.substr(slash + 1);
-  }
-
-  if (tail.starts_with("claude-opus-4") ||
-      tail.starts_with("claude-sonnet-4") ||
-      tail.starts_with("claude-haiku-4") || tail.starts_with("claude-3-7") ||
-      tail.starts_with("claude-3.7")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 64'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
-    };
-  }
-  if (tail.starts_with("claude-3-5") || tail.starts_with("claude-3.5") ||
-      tail.starts_with("claude-3-")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 8'192,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gpt-5")) {
-    return FamilyHeuristics{
-        .context_window = 400'000,
-        .max_output_tokens = 128'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  if (MatchesShortFamilyPrefix(tail, "o1") ||
-      MatchesShortFamilyPrefix(tail, "o3") ||
-      MatchesShortFamilyPrefix(tail, "o4")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 100'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  if (tail.starts_with("gpt-4.1")) {
-    return FamilyHeuristics{
-        .context_window = 1'047'576,
-        .max_output_tokens = 32'768,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gpt-4o")) {
-    return FamilyHeuristics{
-        .context_window = 128'000,
-        .max_output_tokens = 16'384,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gemini-2.5") || tail.starts_with("gemini-3")) {
-    return FamilyHeuristics{
-        .context_window = 1'048'576,
-        .max_output_tokens = 65'536,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
-    };
-  }
-  if (tail.starts_with("gemini-2.0")) {
-    return FamilyHeuristics{
-        .context_window = 1'048'576,
-        .max_output_tokens = 8'192,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("deepseek-r1") || tail.starts_with("qwq")) {
-    return FamilyHeuristics{
-        .context_window = 128'000,
-        .max_output_tokens = 32'768,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  return {};
 }
 
 struct ModelCatalog::Impl {

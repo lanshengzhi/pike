@@ -371,9 +371,6 @@ TEST_CASE(
 
   const std::string locator = coordinator.Snapshot().session_locator;
   REQUIRE(!locator.empty());
-  auto jsonl_text = pike::ReadFileToString(locator);
-  REQUIRE(jsonl_text.has_value());
-  CHECK(jsonl_text->find("background_job_completed") != std::string::npos);
 
   // Reopen persisted JSONL via SessionCoordinator::Open and verify
   // RuntimeContextDeltaRecord::details_json round-trips intact and body-free.

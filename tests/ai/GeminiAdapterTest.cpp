@@ -54,7 +54,7 @@ using pike::ai::ToolUseBlock;
 }  // namespace
 
 TEST_CASE(
-    "GeminiAdapter::EncodeRequestJson sanitizes schemas, preserves "
+    "Gemini requests sanitize schemas, preserve "
     "thoughtSignature, and maps functionResponse names") {
   InferenceRequest req;
   req.model = "gemini/gemini-2.5-pro";
@@ -91,9 +91,23 @@ TEST_CASE(
       },
   };
 
-  auto encoded = GeminiAdapter::EncodeRequestJson(req);
-  REQUIRE(encoded.has_value());
-  glz::generic doc = ParseJson(*encoded);
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
+  std::string body;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view raw) {
+        body = pike::testing::ParseRecordedRequest(raw).body;
+        return pike::testing::HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+  GeminiAdapter adapter{http,
+                        {.base_url = server.BaseUrl(), .api_key = "test-key"}};
+  REQUIRE(PumpStream(loop, adapter.Stream(req, {})).has_value());
+  const glz::generic doc = ParseJson(body);
 
   CHECK(doc["systemInstruction"]["parts"].get_array()[0]["text"].get_string() ==
         "Be concise.");

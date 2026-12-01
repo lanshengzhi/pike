@@ -103,18 +103,9 @@ bool IsOfflineEnv() {
   return lower == "1" || lower == "true" || lower == "yes";
 }
 
-bool IsStdinTty(const ProviderCommandOptions& options) noexcept {
-  if (options.stdin_tty.has_value()) {
-    return *options.stdin_tty;
-  }
-  return !options.stdin_text.has_value() && ::isatty(STDIN_FILENO) != 0;
-}
+bool IsStdinTty() noexcept { return ::isatty(STDIN_FILENO) != 0; }
 
-bool IsStdoutTty(const ProviderCommandOptions& options,
-                 const std::string* out) noexcept {
-  if (options.stdout_tty.has_value()) {
-    return *options.stdout_tty;
-  }
+bool IsStdoutTty(const std::string* out) noexcept {
   return out == nullptr && ::isatty(STDOUT_FILENO) != 0;
 }
 
@@ -148,48 +139,30 @@ class ScopedEchoOff {
 
 class InputReader {
  public:
-  explicit InputReader(const ProviderCommandOptions& options)
-      : use_injected_(options.stdin_text.has_value()),
-        injected_(options.stdin_text.value_or("")),
-        is_tty_(IsStdinTty(options)) {}
-
   std::optional<std::string> ReadLine(bool masked) {
+    const bool mask_input = masked && IsStdinTty();
+    std::optional<ScopedEchoOff> guard;
+    if (mask_input) {
+      guard.emplace(STDIN_FILENO);
+    }
     std::string line;
-    if (use_injected_) {
-      if (pos_ >= injected_.size()) {
-        return std::nullopt;
+    std::array<char, 512> buf{};
+    bool read_any = false;
+    while (std::fgets(buf.data(), static_cast<int>(buf.size()), stdin) !=
+           nullptr) {
+      read_any = true;
+      line.append(buf.data());
+      if (!line.empty() && line.back() == '\n') {
+        line.pop_back();
+        break;
       }
-      const std::size_t nl = injected_.find('\n', pos_);
-      if (nl == std::string::npos) {
-        line = injected_.substr(pos_);
-        pos_ = injected_.size();
-      } else {
-        line = injected_.substr(pos_, nl - pos_);
-        pos_ = nl + 1;
-      }
-    } else {
-      std::optional<ScopedEchoOff> guard;
-      if (masked && is_tty_) {
-        guard.emplace(STDIN_FILENO);
-      }
-      std::array<char, 512> buf{};
-      bool read_any = false;
-      while (std::fgets(buf.data(), static_cast<int>(buf.size()), stdin) !=
-             nullptr) {
-        read_any = true;
-        line.append(buf.data());
-        if (!line.empty() && line.back() == '\n') {
-          line.pop_back();
-          break;
-        }
-      }
-      if (masked && is_tty_) {
-        std::fputc('\n', stdout);
-        std::fflush(stdout);
-      }
-      if (!read_any) {
-        return std::nullopt;
-      }
+    }
+    if (mask_input) {
+      std::fputc('\n', stdout);
+      std::fflush(stdout);
+    }
+    if (!read_any) {
+      return std::nullopt;
     }
     if (!line.empty() && line.back() == '\r') {
       line.pop_back();
@@ -198,11 +171,6 @@ class InputReader {
   }
 
   std::string ReadAll() {
-    if (use_injected_) {
-      std::string rest = injected_.substr(pos_);
-      pos_ = injected_.size();
-      return rest;
-    }
     std::string content;
     std::array<char, 4096> buf{};
     while (true) {
@@ -216,12 +184,6 @@ class InputReader {
     }
     return content;
   }
-
- private:
-  bool use_injected_{false};
-  std::string injected_{};
-  std::size_t pos_{0};
-  bool is_tty_{false};
 };
 
 constexpr std::string_view kHelpText =
@@ -547,7 +509,7 @@ int CmdList(std::span<const std::string_view> args,
   }
 
   if (!inactive_list.empty()) {
-    const bool dim_ansi = IsStdoutTty(options, out);
+    const bool dim_ansi = IsStdoutTty(out);
     EmitOut("", out);
     EmitOut("Inactive providers (missing credentials):", out);
     std::size_t w_name = 0;
@@ -832,7 +794,7 @@ std::optional<std::string> PromptWizardDefaultModel(
 
 int RunAddWizard(const ProviderCommandOptions& options, std::string* out,
                  std::string* err) {
-  if (!IsStdinTty(options) && !options.stdin_text.has_value()) {
+  if (!IsStdinTty()) {
     EmitErr(
         "Error: interactive 'pike provider add' requires a TTY. For "
         "non-interactive usage pass:\n"
@@ -842,7 +804,7 @@ int RunAddWizard(const ProviderCommandOptions& options, std::string* out,
     return 2;
   }
 
-  InputReader reader{options};
+  InputReader reader;
   const ProviderManager mgr = MakeManager(options);
 
   WizardProviderChoice provider_choice{};
@@ -873,17 +835,15 @@ int RunAddWizard(const ProviderCommandOptions& options, std::string* out,
 
   std::vector<pike::ai::ModelInfo> discovered_models;
   if (CanProbeAuth(auth.mode, auth.api_key_env)) {
-    auto probed = mgr.ProbeProvider(
-        ProviderProbeRequest{
-            .name = provider_choice.name,
-            .protocol = chosen_proto,
-            .base_url = url_check.normalized_url,
-            .api_key_env = auth.api_key_env,
-            .api_key = auth.api_key,
-            .allow_insecure_http = allow_insecure_http,
-            .save_cache = true,
-        },
-        options.external_loop);
+    auto probed = mgr.ProbeProvider(ProviderProbeRequest{
+        .name = provider_choice.name,
+        .protocol = chosen_proto,
+        .base_url = url_check.normalized_url,
+        .api_key_env = auth.api_key_env,
+        .api_key = auth.api_key,
+        .allow_insecure_http = allow_insecure_http,
+        .save_cache = true,
+    });
     if (!probed.has_value()) {
       EmitErr(pike::FormatError(probed.error()), err);
       return 1;
@@ -1057,7 +1017,7 @@ int CmdAdd(std::span<const std::string_view> args,
   std::string resolved_env;
   if (flags.api_key_stdin) {
     auth_mode = ProviderAuthMode::kStoredKey;
-    InputReader reader{options};
+    InputReader reader;
     api_key = std::string{TrimAscii(reader.ReadAll())};
     if (api_key.empty()) {
       EmitErr("Error: --api-key-stdin received an empty API key on stdin", err);
@@ -1089,17 +1049,15 @@ int CmdAdd(std::span<const std::string_view> args,
 
   const ProviderManager mgr = MakeManager(options);
   if (CanProbeAuth(auth_mode, resolved_env)) {
-    auto probed = mgr.ProbeProvider(
-        ProviderProbeRequest{
-            .name = flags.name,
-            .protocol = resolved_protocol,
-            .base_url = url_check->normalized_url,
-            .api_key_env = resolved_env,
-            .api_key = api_key,
-            .allow_insecure_http = flags.allow_insecure_http,
-            .save_cache = true,
-        },
-        options.external_loop);
+    auto probed = mgr.ProbeProvider(ProviderProbeRequest{
+        .name = flags.name,
+        .protocol = resolved_protocol,
+        .base_url = url_check->normalized_url,
+        .api_key_env = resolved_env,
+        .api_key = api_key,
+        .allow_insecure_http = flags.allow_insecure_http,
+        .save_cache = true,
+    });
     if (!probed.has_value()) {
       EmitErr(pike::FormatError(probed.error()), err);
       return 1;
@@ -1147,9 +1105,9 @@ int CmdLogin(std::span<const std::string_view> args,
     return 1;
   }
 
-  InputReader reader{options};
+  InputReader reader;
   std::string api_key;
-  if (api_key_stdin || !IsStdinTty(options)) {
+  if (api_key_stdin || !IsStdinTty()) {
     api_key = std::string{TrimAscii(reader.ReadAll())};
   } else {
     auto line = PromptWizardLine(reader, "API key for " + name + " (masked): ",
@@ -1241,7 +1199,7 @@ int CmdTest(std::span<const std::string_view> args,
   if (auto rc = ParseSingleNameArgs(args, "test", nullptr, name, out, err)) {
     return *rc;
   }
-  auto probed = MakeManager(options).TestProvider(name, options.external_loop);
+  auto probed = MakeManager(options).TestProvider(name);
   if (!probed.has_value()) {
     EmitErr(pike::FormatError(probed.error()), err);
     return 1;

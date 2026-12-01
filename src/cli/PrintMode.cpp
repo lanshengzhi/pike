@@ -172,13 +172,6 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
   return built;
 }
 
-Result<std::vector<std::string>> BuildPrintPrompts(
-    std::span<const std::string> positionals, std::string_view stdin_content) {
-  PIKE_ASSIGN_OR_RETURN(BuiltPrompts built,
-                        BuildPrintInput(positionals, stdin_content));
-  return std::move(built.prompts);
-}
-
 namespace {
 
 struct PrintRunView {

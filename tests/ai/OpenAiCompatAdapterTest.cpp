@@ -25,6 +25,7 @@
 namespace {
 
 using pike::test::CheckMissingApiKey;
+using pike::test::ParseJson;
 using pike::test::PumpStream;
 using pike::test::StreamCollector;
 
@@ -78,17 +79,6 @@ TEST_CASE(
       },
   };
 
-  auto encoded = OpenAiCompatAdapter::EncodeRequestJson(req, "openrouter");
-  REQUIRE(encoded.has_value());
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, *encoded));
-  CHECK(doc["model"].get_string() == "anthropic/claude-sonnet-4-5");
-  CHECK(doc["stream"].get_boolean() == true);
-  CHECK(doc["stream_options"]["include_usage"].get_boolean() == true);
-  CHECK(doc["reasoning_effort"].get_string() == "medium");
-  CHECK(doc["prompt_cache_key"].get_string() == "compat-sess-1");
-  REQUIRE(doc["messages"].get_array().size() == 4);
-
   pike::EventLoop loop;
   auto http = pike::HttpClient::Create(loop);
   REQUIRE(http.has_value());
@@ -120,6 +110,20 @@ TEST_CASE(
                                      .api_key = "",
                                      .require_api_key = true}};
   CheckMissingApiKey(loop, auth_required, req);
+
+  OpenAiCompatAdapter openrouter_adapter{*http,
+                                         {.provider_name = "openrouter",
+                                          .base_url = server.BaseUrl() + "/v1",
+                                          .api_key = "test-key"}};
+  REQUIRE(PumpStream(loop, openrouter_adapter.Stream(req, {})).has_value());
+  const auto doc =
+      ParseJson(pike::testing::ParseRecordedRequest(last_req).body);
+  CHECK(doc["model"].get_string() == "anthropic/claude-sonnet-4-5");
+  CHECK(doc["stream"].get_boolean() == true);
+  CHECK(doc["stream_options"]["include_usage"].get_boolean() == true);
+  CHECK(doc["reasoning_effort"].get_string() == "medium");
+  CHECK(doc["prompt_cache_key"].get_string() == "compat-sess-1");
+  REQUIRE(doc["messages"].get_array().size() == 4);
 
   // Local unauthenticated endpoint (`require_api_key = false`) omits
   // Authorization header and streams cleanly.
@@ -156,6 +160,23 @@ TEST_CASE(
       {ThinkingLevel::kMax, std::string_view{"max"}},
   };
 
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
+  std::string body;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view raw) {
+        body = pike::testing::ParseRecordedRequest(raw).body;
+        return pike::testing::HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: [DONE]\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+  OpenAiCompatAdapter adapter{http,
+                              {.provider_name = "custom",
+                               .base_url = server.BaseUrl(),
+                               .api_key = "test-key"}};
+
   for (const Case& c : cases) {
     InferenceRequest req;
     req.model = "custom/reasoning-model";
@@ -163,10 +184,10 @@ TEST_CASE(
     req.messages = {
         ModelMessage{.role = MessageRole::kUser, .content = "solve"}};
 
-    auto encoded = OpenAiCompatAdapter::EncodeRequestJson(req, "custom");
-    REQUIRE(encoded.has_value());
-    glz::generic doc{};
-    REQUIRE(!glz::read_json(doc, *encoded));
+    CAPTURE(c.level);
+    body.clear();
+    REQUIRE(PumpStream(loop, adapter.Stream(req, {})).has_value());
+    const auto doc = ParseJson(body);
     if (!c.expected.has_value()) {
       CHECK(!doc.get_object().contains("reasoning_effort"));
     } else {

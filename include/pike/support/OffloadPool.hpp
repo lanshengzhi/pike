@@ -49,11 +49,6 @@ class OffloadPool {
   [[nodiscard]] static Result<std::unique_ptr<OffloadPool>> CreateInline(
       EventLoop& loop);
 
-  [[nodiscard]] static Result<std::unique_ptr<OffloadPool>>
-  CreateInlineForTests(EventLoop& loop) {
-    return CreateInline(loop);
-  }
-
   ~OffloadPool();
 
   OffloadPool(const OffloadPool&) = delete;

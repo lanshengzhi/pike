@@ -444,24 +444,7 @@ TEST_CASE(
               .has_value());
   CHECK_FALSE(has_tool(adapter.Requests()[0].tools, "mcp__crm__lookup_order"));
   CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
-
-  // Branch switch clears/restores promoted tools; fresh pipeline restores them.
-  const std::string locator = coord.Snapshot().session_locator;
-  const std::string tip = coord.Snapshot().active_cursor;
-  pike::tools::ToolPipeline resumed_pipe{loop,
-                                         {.workspace_root = workspace.Path()}};
-  REQUIRE(resumed_pipe.RegisterTool(make_order_tool()).has_value());
-  MockAdapter a2{MockScript{}};
-  auto resumed_coord = pike::test::OpenDurableSession(
-      loop, a2, resumed_pipe,
-      pike::session::SessionOpenSpec::Open(locator, db.path()));
-  CHECK(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
-  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = ""}})
-              .has_value());
-  CHECK_FALSE(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
-  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = tip}})
-              .has_value());
-  CHECK(has_tool(resumed_pipe.ToolSchemas(), "mcp__crm__lookup_order"));
+  const std::string promoted_tip = coord.Snapshot().active_cursor;
 
   // ReloadResources emits compact diff without re-dumping unchanged AGENTS.md.
   pipeline.SetActiveTools({"read", "bash"});
@@ -493,6 +476,38 @@ TEST_CASE(
   }
   CHECK(saw_v2);
   CHECK(saw_removed_section);
+
+  // A fresh pipeline restores promoted tools on resume and branch switches.
+  const std::string locator = coord.Snapshot().session_locator;
+  owned_coord.reset();
+  pike::tools::ToolPipeline resumed_pipe{loop,
+                                         {.workspace_root = workspace.Path()}};
+  REQUIRE(resumed_pipe.RegisterTool(make_order_tool()).has_value());
+  MockAdapter resumed_adapter{MockScript{
+      .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}}};
+  auto resumed_coord = pike::test::OpenDurableSession(
+      loop, resumed_adapter, resumed_pipe,
+      pike::session::SessionOpenSpec::Open(locator, db.path(), promoted_tip));
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
+                                          SubmitPrompt{"on the resumed branch"})
+              .has_value());
+  CHECK(has_tool(resumed_adapter.Requests().back().tools,
+                 "mcp__crm__lookup_order"));
+  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = ""}})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
+                                          SubmitPrompt{"on a new branch"})
+              .has_value());
+  CHECK_FALSE(has_tool(resumed_adapter.Requests().back().tools,
+                       "mcp__crm__lookup_order"));
+  REQUIRE(resumed_coord
+              ->Submit(SessionCommand{SwitchBranch{.record_id = promoted_tip}})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, *resumed_coord, SubmitPrompt{"back on the original branch"})
+              .has_value());
+  CHECK(has_tool(resumed_adapter.Requests().back().tools,
+                 "mcp__crm__lookup_order"));
 }
 
 TEST_CASE(

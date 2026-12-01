@@ -4,12 +4,9 @@
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/Thinking.hpp"
-#include "pike/cli/McpCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
@@ -45,7 +42,6 @@ namespace {
 
 using pike::frontend::SessionChannel;
 using pike::test::MockProviderEnvironment;
-using pike::test::ReadFileOrEmpty;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
 using pike::test::TryWriteFile;
@@ -520,7 +516,8 @@ TEST_CASE(
     opts.async_mcp_startup = true;
     auto ch = SessionChannel::Open(std::move(opts));
     REQUIRE(ch.has_value());
-    CHECK((*ch)->McpStartupPending());
+    CHECK((*ch)->Snapshot().mcp_servers.empty());
+    CHECK(TotalMcpTools((*ch)->Snapshot()) == 0);
 
     std::string status_msg;
     CHECK(RunUntilPatch<pike::session::McpStateUpdated>(
@@ -533,9 +530,13 @@ TEST_CASE(
     // Release gate -> MCP connects and populates ReadModel.
     pike::OpId ready = (*ch)->Loop().CreateOp();
     auto sub = (*ch)->Subscribe([&](const pike::session::ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev);
-          p != nullptr &&
-          std::holds_alternative<pike::session::McpStateUpdated>(p->payload)) {
+      const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev);
+      if (patch == nullptr) return;
+      const auto* state =
+          std::get_if<pike::session::McpStateUpdated>(&patch->payload);
+      if (state != nullptr && state->servers.size() == 1 &&
+          state->servers.front().name == "demo" &&
+          state->servers.front().state == "connected") {
         (*ch)->Loop().Complete(ready);
       }
     });
@@ -545,7 +546,8 @@ TEST_CASE(
             ->Loop()
             .RunUntil(ready, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
-    CHECK_FALSE((*ch)->McpStartupPending());
+    REQUIRE((*ch)->Snapshot().mcp_servers.size() == 1);
+    CHECK((*ch)->Snapshot().mcp_servers.front().state == "connected");
     CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
 
     // Slow-init cancelled cleanly by /reload and by early close.
@@ -554,11 +556,15 @@ TEST_CASE(
         {.session = pike::session::SessionOpenSpec::InMemory(),
          .async_mcp_startup = true});
     REQUIRE(ch2.has_value());
-    CHECK((*ch2)->McpStartupPending());
+    CHECK((*ch2)->Snapshot().mcp_servers.empty());
+    CHECK(TotalMcpTools((*ch2)->Snapshot()) == 0);
     REQUIRE(TryWriteFile(mcp, MakeFakeMcpJson("fast", R"("normal")")));
     CHECK(RunUntilPatch<pike::session::ResourcesReloaded>(
         **ch2, pike::session::ReloadResources{}));
-    CHECK((*ch2)->Snapshot().mcp_servers[0].name == "fast");
+    REQUIRE((*ch2)->Snapshot().mcp_servers.size() == 1);
+    CHECK((*ch2)->Snapshot().mcp_servers.front().name == "fast");
+    CHECK((*ch2)->Snapshot().mcp_servers.front().state == "connected");
+    CHECK(TotalMcpTools((*ch2)->Snapshot()) == 2);
 
     REQUIRE(TryWriteFile(mcp, MakeFakeMcpJson("hang", R"("slow-init")")));
     auto ch3 = SessionChannel::Open(
@@ -778,78 +784,18 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "McpCommand: add/list/remove/logout/login parity flags, JSON output, and "
-    "validation") {
-  TempDir dir;
-  const std::string agent = dir.Path() + "/agent";
-  const std::string ws = dir.Path() + "/ws";
-  ScopedEnv env_data{"PIKE_DATA_DIR", dir.Path() + "/data"};
-  std::filesystem::create_directories(agent);
-  std::filesystem::create_directories(ws);
-  auto run = [&](std::vector<std::string_view> args, std::string* out,
-                 std::string* err) {
-    out->clear();
-    err->clear();
-    return pike::cli::RunMcpCommand(args, ws, agent, out, err);
-  };
+    "SessionChannel exposes bash_stop when background tasks are enabled") {
+  TempDir workspace;
+  MockProviderEnvironment env{workspace.Path(), workspace.Path() + "/agent"};
 
-  std::string out, err;
-  CHECK(run({"list", "--json"}, &out, &err) == 0);
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, out));
-  CHECK(doc["servers"].get_array().empty());
-  CHECK(run({"help"}, &out, &err) == 0);
-  CHECK(out.find("--bearer-token-env-var") != std::string::npos);
-
-  CHECK(run({"add", "remote_oauth", "-l", "--url", "https://mcp.example/mcp",
-             "--header", "X-A=1=2", "--header", "X-B: 3",
-             "--bearer-token-env-var", "MCP_TOK", "--oauth-client-id", "cid",
-             "--oauth-callback-port", "8765", "--oauth-client-registration",
-             "dcr"},
-            &out, &err) == 0);
-  glz::generic cfg{};
-  REQUIRE(!glz::read_json(cfg, ReadFileOrEmpty(ws + "/.pike/mcp.json")));
-  CHECK(cfg["mcp_servers"]["remote_oauth"]["headers"]["Authorization"]
-            .get_string() == "Bearer ${MCP_TOK}");
-  CHECK(cfg["mcp_servers"]["remote_oauth"]["oauth"]["callback_port"]
-            .get_number() == 8765);
-  CHECK(run({"remove", "-l", "remote_oauth"}, &out, &err) == 0);
-
-  CHECK(run({"add", "local_http", "--local", "--url", "https://l.example/mcp"},
-            &out, &err) == 0);
-  CHECK(run({"add", "user_stdio", "--disabled", "--", "/bin/echo", "hi"}, &out,
-            &err) == 0);
-  CHECK(run({"list", "--json"}, &out, &err) == 0);
-  REQUIRE(!glz::read_json(doc, out));
-  CHECK(doc["servers"].get_array().size() == 2);
-  CHECK(run({"logout", "local_http", "-l"}, &out, &err) == 0);
-  CHECK(run({"logout", "user_stdio", "-l"}, &out, &err) == 1);
-  CHECK(err.find("not defined in local .pike/mcp.json") != std::string::npos);
-
-  for (const std::vector<std::string_view>& bad :
-       std::vector<std::vector<std::string_view>>{
-           {"list", "--bogus"},
-           {"add", "s", "--url", "https://x/m", "--oauth-callback-port", "0"},
-           {"add", "s", "--url", "https://x/m", "--oauth-client-registration",
-            "bad"},
-           {"add", "s", "--url", "https://x/m", "--bearer-token-env-var",
-            "1BAD"},
-           {"add", "s", "--transport", "stdio", "--url", "https://x/m"},
-           {"add", "s", "--header", "A=B", "--", "/bin/true"},
-           {"add", "s", "--env", "K=V", "--url", "https://x/m"},
-       }) {
-    CHECK(run(bad, &out, &err) == 2);
+  for (const bool enabled : {false, true}) {
+    CAPTURE(enabled);
+    auto channel = SessionChannel::Open(
+        {.session = pike::session::SessionOpenSpec::InMemory(),
+         .background_tasks_enabled = enabled});
+    REQUIRE(channel.has_value());
+    const auto tools = (*channel)->ActiveToolNames();
+    CHECK((std::find(tools.begin(), tools.end(), "bash_stop") != tools.end()) ==
+          enabled);
   }
-
-  // login -l scope and --timeout enforcement.
-  REQUIRE(TryWriteFileWithParents(
-      ws + "/.pike/mcp.json",
-      R"({"mcp_servers":{"proj_oauth":{"type":"http","url":"http://127.0.0.1:1/mcp","oauth":{"client_id":"p","authorization_endpoint":"http://127.0.0.1:1/a","token_endpoint":"http://127.0.0.1:1/t"}}}})"));
-  CHECK(run({"login", "proj_oauth", "--timeout", "bad"}, &out, &err) == 2);
-  const auto t0 = std::chrono::steady_clock::now();
-  CHECK(run({"login", "-l", "proj_oauth", "--timeout", "0.05"}, &out, &err) ==
-        1);
-  CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0)
-            .count() < 5000);
 }

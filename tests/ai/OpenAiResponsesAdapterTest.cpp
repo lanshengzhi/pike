@@ -55,7 +55,7 @@ using pike::ai::ToolUseBlock;
 }  // namespace
 
 TEST_CASE(
-    "OpenAiResponsesAdapter::EncodeRequestJson encodes stateless multi-turn "
+    "OpenAI Responses requests carry stateless multi-turn "
     "items, encrypted_content, images, and prompt_cache_key") {
   InferenceRequest req;
   req.model = "openai/gpt-5.2-codex";
@@ -95,9 +95,23 @@ TEST_CASE(
       },
   };
 
-  auto encoded = OpenAiResponsesAdapter::EncodeRequestJson(req);
-  REQUIRE(encoded.has_value());
-  glz::generic doc = ParseJson(*encoded);
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::CreateUntraced(loop);
+  std::string body;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view raw) {
+        body = pike::testing::ParseRecordedRequest(raw).body;
+        return pike::testing::HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"type\":\"response.completed\",\"response\":{}}\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+  OpenAiResponsesAdapter adapter{
+      http, {.base_url = server.BaseUrl(), .api_key = "test-key"}};
+  REQUIRE(PumpStream(loop, adapter.Stream(req, {})).has_value());
+  const glz::generic doc = ParseJson(body);
 
   CHECK(doc["model"].get_string() == "gpt-5.2-codex");
   CHECK(doc["store"].get_boolean() == false);

@@ -1117,7 +1117,9 @@ PIKE_DEFINE_ADAPTER_BOILERPLATE(OpenAiCompatAdapter)
 
 // --- AnthropicAdapter ---
 
-pike::Result<std::string> AnthropicAdapter::EncodeRequestJson(
+namespace {
+
+pike::Result<std::string> EncodeAnthropicRequestJson(
     const InferenceRequest& request) {
   const std::string bare =
       detail::StripProviderPrefix(request.model, "anthropic");
@@ -1230,6 +1232,8 @@ pike::Result<std::string> AnthropicAdapter::EncodeRequestJson(
   return SerializeRoot(std::move(root), "Anthropic");
 }
 
+}  // namespace
+
 pike::Result<pike::OpId> AnthropicAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
@@ -1239,7 +1243,7 @@ pike::Result<pike::OpId> AnthropicAdapter::StartStream(
         "Missing Anthropic API key: set ANTHROPIC_API_KEY or configure "
         "providers.anthropic.api_key_env in config.json");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string body, EncodeRequestJson(request));
+  PIKE_ASSIGN_OR_RETURN(std::string body, EncodeAnthropicRequestJson(request));
   std::vector<pike::HttpHeader> extra = {
       {"anthropic-version", impl_->config.anthropic_version}};
   if (request.cache.retention == CacheRetention::kLong) {
@@ -1259,7 +1263,9 @@ pike::Result<pike::OpId> AnthropicAdapter::StartStream(
 
 // --- OpenAiResponsesAdapter ---
 
-pike::Result<std::string> OpenAiResponsesAdapter::EncodeRequestJson(
+namespace {
+
+pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
     const InferenceRequest& request) {
   const std::string bare = detail::StripProviderPrefix(request.model, "openai");
   if (bare.empty()) {
@@ -1314,6 +1320,8 @@ pike::Result<std::string> OpenAiResponsesAdapter::EncodeRequestJson(
   return SerializeRoot(std::move(root), "OpenAI Responses");
 }
 
+}  // namespace
+
 pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
@@ -1322,7 +1330,8 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
                       "Missing OpenAI API key: set OPENAI_API_KEY or configure "
                       "providers.openai.api_key_env in config.json");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string body, EncodeRequestJson(request));
+  PIKE_ASSIGN_OR_RETURN(std::string body,
+                        EncodeOpenAiResponsesRequestJson(request));
   const std::string auth =
       impl_->config.api_key.empty() ? "" : ("Bearer " + impl_->config.api_key);
   auto req = MakeSseRequest(
@@ -1339,7 +1348,9 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
 
 // --- GeminiAdapter ---
 
-pike::Result<std::string> GeminiAdapter::EncodeRequestJson(
+namespace {
+
+pike::Result<std::string> EncodeGeminiRequestJson(
     const InferenceRequest& request) {
   if (NormalizeGeminiModelId(request.model).empty()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -1458,6 +1469,8 @@ pike::Result<std::string> GeminiAdapter::EncodeRequestJson(
   return SerializeRoot(std::move(root), "Gemini");
 }
 
+}  // namespace
+
 pike::Result<pike::OpId> GeminiAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
@@ -1468,7 +1481,7 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
         "configure providers.gemini.api_key_env in config.json");
   }
   const std::string bare = NormalizeGeminiModelId(request.model);
-  PIKE_ASSIGN_OR_RETURN(std::string body, EncodeRequestJson(request));
+  PIKE_ASSIGN_OR_RETURN(std::string body, EncodeGeminiRequestJson(request));
   auto req = MakeSseRequest(
       impl_->config,
       detail::BuildEndpointUrl(
@@ -1484,7 +1497,9 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
 
 // --- OpenAiCompatAdapter ---
 
-pike::Result<std::string> OpenAiCompatAdapter::EncodeRequestJson(
+namespace {
+
+pike::Result<std::string> EncodeOpenAiCompatRequestJson(
     const InferenceRequest& request, std::string_view provider_prefix) {
   const std::string wire_model =
       provider_prefix.empty()
@@ -1543,6 +1558,8 @@ pike::Result<std::string> OpenAiCompatAdapter::EncodeRequestJson(
   return SerializeRoot(std::move(root), "OpenAI Chat Completions");
 }
 
+}  // namespace
+
 pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
@@ -1553,7 +1570,7 @@ pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
   }
   PIKE_ASSIGN_OR_RETURN(
       std::string body,
-      EncodeRequestJson(request, impl_->config.provider_name));
+      EncodeOpenAiCompatRequestJson(request, impl_->config.provider_name));
   const std::string auth =
       impl_->config.api_key.empty() ? "" : ("Bearer " + impl_->config.api_key);
   auto req =

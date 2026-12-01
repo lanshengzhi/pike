@@ -1729,8 +1729,4 @@ const std::vector<std::string>& SessionChannel::StartupDiagnostics()
   return impl_->startup_diagnostics;
 }
 
-bool SessionChannel::McpStartupPending() const noexcept {
-  return impl_->mcp && impl_->mcp->IsStartupPending();
-}
-
 }  // namespace pike::frontend

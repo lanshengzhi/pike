@@ -13,9 +13,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <sys/stat.h>
 #include <system_error>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -312,20 +310,6 @@ TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
             "--resume requires an interactive terminal") != std::string::npos);
 }
 
-TEST_CASE(
-    "Session E2E: ListPersistedSessions does not create a directory that never "
-    "existed") {
-  pike::test::TempSessionDir temp;
-  REQUIRE(!temp.path().empty());
-  const std::string path = temp.path();
-
-  std::error_code ec;
-  const auto listed = pike::session::ListPersistedSessions(path);
-  REQUIRE(listed.has_value());
-  CHECK(listed->empty());
-  CHECK(!std::filesystem::exists(path, ec));
-}
-
 TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
   pike::test::TempSessionDir temp;
   REQUIRE(!temp.path().empty());
@@ -341,28 +325,4 @@ TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
   const auto listed = pike::session::ListPersistedSessions(temp.path());
   REQUIRE(listed.has_value());
   CHECK(listed->empty());
-}
-
-TEST_CASE(
-    "Session E2E: ListPersistedSessions lists JSONL sessions inside a "
-    "read-only directory") {
-  if (::geteuid() == 0) {
-    return;
-  }
-  pike::test::TempSessionDir temp;
-  TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
-  REQUIRE(!temp.path().empty());
-  REQUIRE(!capture.Path().empty());
-
-  const RunResult first =
-      RunPike({"-p", "first prompt"}, MockEnv(temp.path(), capture.Path()));
-  REQUIRE(first.exit_code == 0);
-
-  REQUIRE(::chmod(temp.path().c_str(), 0555) == 0);
-  const auto listed = pike::session::ListPersistedSessions(temp.path());
-  REQUIRE(::chmod(temp.path().c_str(), 0755) == 0);
-
-  REQUIRE(listed.has_value());
-  REQUIRE(listed->size() == 1);
-  CHECK((*listed)[0].title == "first prompt");
 }

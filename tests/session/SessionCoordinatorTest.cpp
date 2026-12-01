@@ -14,18 +14,24 @@
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
+#include <pike/session/SessionMcpAttachment.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/HttpClient.hpp>
 #include <pike/support/OffloadPool.hpp>
+#include <pike/tools/McpConfig.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -77,59 +83,6 @@ pike::testing::HttpResponseScript OpenAiReply(std::string_view text) {
                  "data: {\"choices\":[{\"index\":0,\"delta\":{},"
                  "\"finish_reason\":\"stop\"}]}\n\n"}};
 }
-
-class FakeMcpPort final : public pike::session::McpRuntimePort {
- public:
-  std::vector<pike::session::ReadMcpServer> servers{};
-  std::string section{};
-  bool has_tools{false};
-  int reload_calls{0};
-  int reload_cancels{0};
-  int manage_calls{0};
-  int manage_cancels{0};
-  bool async_reload{false};
-  bool async_manage{false};
-  ReloadCallback pending_reload{};
-  ManageCallback pending_manage{};
-
-  std::vector<pike::session::ReadMcpServer> SnapshotServers() const override {
-    return servers;
-  }
-  std::string RenderServersSection() const override { return section; }
-  bool HasTools() const noexcept override { return has_tools; }
-
-  std::move_only_function<void()> StartReload(bool,
-                                              ReloadCallback done) override {
-    ++reload_calls;
-    if (!async_reload) {
-      done(has_tools ? std::size_t{1} : std::size_t{0});
-      return {};
-    }
-    pending_reload = std::move(done);
-    return [this]() { ++reload_cancels; };
-  }
-
-  std::move_only_function<void()> StartManage(
-      const pike::session::ManageMcp& cmd, ManageCallback done) override {
-    ++manage_calls;
-    if (!async_manage) {
-      if (cmd.action == pike::session::McpAction::kDisable) {
-        for (auto& s : servers) {
-          if (s.name == cmd.server) {
-            s.enabled = false;
-            s.state = "disabled";
-            s.tool_count = 0;
-          }
-        }
-        has_tools = false;
-      }
-      done("managed");
-      return {};
-    }
-    pending_manage = std::move(done);
-    return [this]() { ++manage_cancels; };
-  }
-};
 
 }  // namespace
 
@@ -537,83 +490,139 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: MCP runtime port, live admission, settings patch, and "
-    "OffloadPool reload") {
-  SUBCASE(
-      "lazy session_locator, UpdateUserSettings (no MCP reload), and async MCP "
-      "cancellation") {
-    pike::test::TempSessionDir db;
+    "SessionCoordinator applies settings and cancels asynchronous resource "
+    "changes") {
+  SUBCASE("MCP updates through a session attachment") {
+    using pike::session::ManageMcp;
+    using pike::session::McpAction;
+    using pike::session::McpStateUpdated;
+    using pike::session::ReloadResources;
+
     TempDir workspace;
     TempDir config_dir;
     pike::EventLoop loop;
-    pike::tools::ToolPipeline pipe{loop, {.workspace_root = workspace.Path()}};
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
     ManualStreamAdapter adapter{42, "aborted"};
-    FakeMcpPort mcp;
-    mcp.has_tools = true;
-    mcp.servers = {{.name = "demo",
-                    .enabled = true,
-                    .state = "connected",
-                    .tool_count = 2}};
+    const std::string gate = workspace.Path() + "/initialize.gate";
+    const std::string ready = workspace.Path() + "/initialize.pid";
+    WriteFile(gate, "open");
+    pike::tools::McpServerDefinition server;
+    server.transport = pike::tools::McpTransport::kStdio;
+    server.scope = pike::tools::McpConfigScope::kExplicit;
+    server.stdio.name = "demo";
+    server.stdio.argv = {PIKE_FAKE_MCP_SERVER_BIN, "gate-init", gate, ready};
+    pike::session::SessionMcpAttachment mcp{
+        loop,
+        {.mode = pike::session::SessionMcpMode::kExplicitOnly},
+        {std::move(server)}};
 
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.resources = {.cwd = workspace.Path(), .config_dir = config_dir.Path()};
-    cfg.mcp_runtime = &mcp;
-
-    auto opened = SessionCoordinator::Open(loop, adapter, pipe, cfg,
-                                           SessionOpenSpec::New("", db.path()));
-    REQUIRE(opened.has_value());
-    SessionCoordinator& coord = **opened;
+    cfg.mcp_runtime = &mcp.Port();
+    auto owned_coord = pike::test::OpenInMemorySession(
+        loop, adapter, pipeline, "mcp-lifecycle", std::move(cfg));
+    auto& coord = *owned_coord;
     StreamRecorder stream{coord};
-
-    // Mid-PromptRun admission allows UpdateUserSettings & SetSessionName
-    // without MCP reload.
+    mcp.BindSession(coord, pipeline, workspace.Path());
     REQUIRE(
-        coord.Submit(SessionCommand{SubmitPrompt{"streaming"}}).has_value());
-    pike::config::UserSettingsPatch patch;
-    patch.hide_thinking_block = true;
-    patch.steering_mode = pike::config::QueueDeliveryMode::kAll;
-    REQUIRE(coord
-                .Submit(SessionCommand{
-                    pike::session::UpdateUserSettings{.patch = patch}})
-                .has_value());
-    CHECK(mcp.reload_calls == 0);
-    CHECK(coord.Snapshot().resources.settings.tui.hide_thinking_block);
-    CHECK_FALSE(coord.Submit(SessionCommand{SwitchBranch{}}).has_value());
-    REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
+        mcp.Start(/*project_trusted=*/false, /*fail_fast=*/true).has_value());
+    const auto connected = [&] {
+      const auto& servers = coord.Snapshot().mcp_servers;
+      return servers.size() == 1 && servers.front().name == "demo" &&
+             servers.front().state == "connected" &&
+             servers.front().tool_count == 2;
+    };
+    REQUIRE(pike::test::PumpUntil(loop, connected));
+    const auto connected_servers = coord.Snapshot().mcp_servers;
+    REQUIRE(::unlink(gate.c_str()) == 0);
 
-    // Async ReloadResources and ManageMcp cancel cleanly on InterruptRun &
-    // destructor.
-    mcp.async_reload = true;
-    mcp.async_manage = true;
-    REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-                .has_value());
-    REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(mcp.reload_cancels == 1);
-    const std::uint64_t rev = coord.Snapshot().revision;
-    if (mcp.pending_reload) {
-      auto stale = std::move(mcp.pending_reload);
-      stale(std::size_t{0});
+    SUBCASE("settings can change during a prompt without reconnecting MCP") {
+      const auto mcp_updates = [&] {
+        return pike::test::CountPatches<McpStateUpdated>(
+            stream.Captured().patches);
+      };
+      const auto previous_updates = mcp_updates();
+      const auto original_server_pid = ReadFile(ready);
+      REQUIRE_FALSE(original_server_pid.empty());
+      REQUIRE(coord.Submit(SubmitPrompt{"streaming"}).has_value());
+      REQUIRE(coord.Snapshot().status == SessionStatus::kRunning);
+      pike::config::UserSettingsPatch patch;
+      patch.hide_thinking_block = true;
+      patch.steering_mode = pike::config::QueueDeliveryMode::kAll;
+      REQUIRE(coord.Submit(pike::session::UpdateUserSettings{.patch = patch})
+                  .has_value());
+      CHECK(coord.Snapshot().resources.settings.tui.hide_thinking_block);
+      CHECK(coord.Snapshot().status == SessionStatus::kRunning);
+      CHECK(coord.Snapshot().mcp_servers == connected_servers);
+      CHECK(mcp_updates() == previous_updates);
+      CHECK_FALSE(coord.Submit(SwitchBranch{}).has_value());
+      REQUIRE(coord.Submit(InterruptRun{}).has_value());
+      REQUIRE(
+          coord.Submit(ManageMcp{.action = McpAction::kStatus}).has_value());
+      CHECK(coord.Snapshot().mcp_servers == connected_servers);
+      CHECK(ReadFile(ready) == original_server_pid);
     }
-    CHECK(coord.Snapshot().revision == rev);
 
-    REQUIRE(coord
-                .Submit(SessionCommand{pike::session::ManageMcp{
-                    .action = pike::session::McpAction::kReconnect,
-                    .server = "demo"}})
-                .has_value());
-    REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(mcp.manage_cancels == 1);
+    auto cancel_mcp = [&](const SessionCommand& command, bool destroy) {
+      REQUIRE(::unlink(ready.c_str()) == 0);
+      const auto before = coord.Snapshot();
+      const auto patches_before = stream.Captured().patches.size();
+      REQUIRE(coord.Submit(command).has_value());
+      pid_t initializing_pid = 0;
+      REQUIRE(pike::test::PumpUntil(loop, [&] {
+        const auto receipt = pike::test::ReadFileOrEmpty(ready);
+        const auto [end, error] = std::from_chars(
+            receipt.data(), receipt.data() + receipt.size(), initializing_pid);
+        return error == std::errc{} && end == receipt.data() + receipt.size() &&
+               initializing_pid > 0;
+      }));
+      REQUIRE(coord.HasActiveWork());
+      if (destroy) {
+        owned_coord.reset();
+      } else {
+        REQUIRE(coord.Submit(InterruptRun{}).has_value());
+        CHECK_FALSE(coord.HasActiveWork());
+      }
 
-    const CapturedStream& cap = stream.Captured();
-    const auto replayed = ApplyReadModelPatches(cap.initial, cap.patches);
-    REQUIRE(replayed.has_value());
-    CHECK(*replayed == coord.Snapshot());
+      // Reap the blocked subprocess with the gate still closed.
+      REQUIRE(pike::test::PumpUntil(loop, [&] {
+        return ::kill(initializing_pid, 0) == -1 && errno == ESRCH;
+      }));
+      CHECK(stream.Captured().patches.size() == patches_before);
+      if (!destroy) {
+        CHECK(coord.Snapshot() == before);
+        const CapturedStream& captured = stream.Captured();
+        const auto replayed =
+            ApplyReadModelPatches(captured.initial, captured.patches);
+        REQUIRE(replayed.has_value());
+        CHECK(*replayed == coord.Snapshot());
 
-    REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-                .has_value());
-    opened->reset();
-    CHECK(mcp.reload_cancels == 2);
+        WriteFile(gate, "open");
+        REQUIRE(coord.Submit(ReloadResources{}).has_value());
+        REQUIRE(pike::test::PumpUntil(loop,
+                                      [&] { return !coord.HasActiveWork(); }));
+        CHECK(connected());
+        CHECK(pike::test::CountPatches<pike::session::ResourcesReloaded>(
+                  captured.patches) > 0);
+      }
+    };
+
+    SUBCASE("interrupt reaps an MCP server initializing during reload") {
+      cancel_mcp(ReloadResources{}, /*destroy=*/false);
+    }
+    SUBCASE("interrupt reaps an MCP server initializing during reconnect") {
+      cancel_mcp(ManageMcp{.action = McpAction::kReconnect, .server = "demo"},
+                 /*destroy=*/false);
+    }
+    SUBCASE("destruction reaps an MCP server initializing during reload") {
+      cancel_mcp(ReloadResources{}, /*destroy=*/true);
+    }
+    SUBCASE("destruction reaps an MCP server initializing during reconnect") {
+      cancel_mcp(ManageMcp{.action = McpAction::kReconnect, .server = "demo"},
+                 /*destroy=*/true);
+    }
   }
 
   SUBCASE(
@@ -703,13 +712,20 @@ TEST_CASE(
   std::string observed;
   bool interrupted = false;
   std::optional<pike::EventLoop::Deadline> interrupted_at;
-  pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
-    observed += chunk.text;
-    if (!interrupted &&
-        observed.find("partial-before-abort\n") != std::string::npos) {
+  auto subscription = coordinator.Subscribe([&](const ReadModelEvent& event) {
+    const auto* patch = std::get_if<ReadModelPatch>(&event);
+    if (patch == nullptr) {
+      return;
+    }
+    const auto* delta =
+        std::get_if<pike::session::ToolOutputDelta>(&patch->payload);
+    if (delta == nullptr || delta->tool_call_id != "c_trap_bash") {
+      return;
+    }
+    observed += delta->text;
+    if (!interrupted && observed.contains("partial-before-abort\n")) {
       interrupted_at = pike::EventLoop::Now();
-      interrupted =
-          coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
+      interrupted = coordinator.Submit(InterruptRun{}).has_value();
     }
   });
 

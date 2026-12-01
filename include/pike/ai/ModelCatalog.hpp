@@ -62,26 +62,6 @@ struct DeclaredModelEntry {
   bool operator==(const DeclaredModelEntry&) const = default;
 };
 
-// Lightweight model-family heuristics for well-known context/output/reasoning
-// ceilings when absent from declaration and discovery. Structurally omits
-// pricing so heuristics can never fabricate spend (ADR-0008).
-struct FamilyHeuristics {
-  std::int64_t context_window{0};
-  std::int64_t max_output_tokens{0};
-  std::optional<std::vector<ThinkingLevel>> reasoning_levels{};
-
-  [[nodiscard]] bool Empty() const noexcept {
-    return context_window <= 0 && max_output_tokens <= 0 &&
-           !reasoning_levels.has_value();
-  }
-
-  bool operator==(const FamilyHeuristics&) const = default;
-};
-
-// Infers well-known family limits/reasoning ceilings from a model ID (bare or
-// aggregator-qualified). Returns an empty struct for unknown families.
-[[nodiscard]] FamilyHeuristics InferFamilyHeuristics(std::string_view model_id);
-
 // Authoritative readiness and metadata status for a configured provider or
 // built-in Provider Preset (shared by `pike --list-models --all`, `pike
 // provider list`, and TUI `/provider`).

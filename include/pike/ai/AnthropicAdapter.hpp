@@ -40,10 +40,6 @@ class AnthropicAdapter final : public ProviderAdapter {
   AnthropicAdapter(AnthropicAdapter&&) noexcept;
   AnthropicAdapter& operator=(AnthropicAdapter&&) noexcept;
 
-  // Deterministic wire-encoding seam exposed for unit tests.
-  [[nodiscard]] static pike::Result<std::string> EncodeRequestJson(
-      const InferenceRequest& request);
-
   [[nodiscard]] pike::Result<pike::OpId> StartStream(
       const InferenceRequest& request, EventCallback on_event,
       CompletionCallback on_complete) override;

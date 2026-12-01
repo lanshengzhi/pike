@@ -1,3 +1,4 @@
+#include "JsonContractChecks.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -281,4 +282,29 @@ TEST_CASE("bash conformance: a command without a timeout parameter runs") {
 
   REQUIRE(outcomes.size() == 1);
   CHECK(outcomes[0].success == true);
+}
+
+TEST_CASE("Built-in tool names and argument schemas use snake_case") {
+  TempDir workspace;
+  REQUIRE_FALSE(workspace.Path().empty());
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline::Config cfg{};
+  cfg.workspace_root = workspace.Path();
+  pike::tools::ToolPipeline pipeline(loop, std::move(cfg));
+
+  // Activate every registered built-in tool (direct + deferred) so every
+  // built-in ToolSchema is validated.
+  const auto all_names = pipeline.AllToolNames();
+  REQUIRE(!all_names.empty());
+  pipeline.SetActiveTools(all_names);
+
+  const auto schemas = pipeline.ToolSchemas();
+  REQUIRE(!schemas.empty());
+  for (const auto& schema : schemas) {
+    INFO("tool=" << schema.name);
+    CHECK(pike::test::IsSnakeCaseKey(schema.name));
+    pike::test::AssertJsonSnakeCase("tool_schema:" + schema.name,
+                                    schema.parameters_json,
+                                    /*allow_json_schema_keywords=*/true);
+  }
 }

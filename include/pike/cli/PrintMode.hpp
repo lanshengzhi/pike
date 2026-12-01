@@ -43,10 +43,6 @@ struct PrintOptions {
 [[nodiscard]] Result<BuiltPrompts> BuildPrintInput(
     std::span<const std::string> positionals, std::string_view stdin_content);
 
-// Text-only convenience wrapper preserving existing test call sites.
-[[nodiscard]] Result<std::vector<std::string>> BuildPrintPrompts(
-    std::span<const std::string> positionals, std::string_view stdin_content);
-
 // Headless `-p` / `--mode text|json` runner: runs prompts in order over an
 // in-process `SessionChannel` and projects output strictly from the ReadModel
 // stream. Returns 0 on completion; non-zero on failure, abort, or
