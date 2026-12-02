@@ -2,6 +2,7 @@
 
 #include "CodemodeProtocol.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -176,7 +177,7 @@ bool IsJsIdentifier(std::string_view name) noexcept {
 
 std::string WriteJsonLiteral(const glz::generic& val) {
   std::string out;
-  if (glz::write_json(val, out)) {
+  if (pike::json::Write(val, out)) {
     return "unknown";
   }
   return out;
@@ -187,7 +188,7 @@ std::string PropertyKey(std::string_view name) {
     return std::string{name};
   }
   std::string quoted;
-  if (glz::write_json(name, quoted)) {
+  if (pike::json::Write(name, quoted)) {
     return "\"" + std::string{name} + "\"";
   }
   return quoted;
@@ -328,7 +329,7 @@ std::string FormatNumberCompact(double v) {
     return {};
   }
   std::string out;
-  if (glz::write_json(v, out)) {
+  if (pike::json::Write(v, out)) {
     return {};
   }
   return out;

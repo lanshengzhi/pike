@@ -3,6 +3,7 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -455,7 +456,7 @@ TargetT DecodeObjectIsolated(const glz::generic::object_t& obj,
                              std::vector<ResourceDiagnostic>& diagnostics,
                              bool& tui_failed) {
   glz::generic wrapper = obj;
-  const auto dumped = wrapper.dump();
+  const auto dumped = pike::json::Write(wrapper);
   TargetT out{};
   if (!dumped.has_value() || !glz::read<kWireReadOpts>(out, *dumped)) {
     return out;
@@ -467,7 +468,7 @@ TargetT DecodeObjectIsolated(const glz::generic::object_t& obj,
   for (const auto& [key, val] : obj) {
     glz::generic single = glz::generic::object_t{};
     single.get_object().emplace(key, val);
-    const auto single_json = single.dump();
+    const auto single_json = pike::json::Write(single);
     if (!single_json.has_value()) {
       continue;
     }
@@ -607,7 +608,7 @@ pike::Result<glz::generic> SerializeProviderEndpointToJson(
     wire.models = cfg.models;
   }
   std::string encoded;
-  if (glz::write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(wire, encoded)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize provider endpoint config");
   }
@@ -961,7 +962,7 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
 
   std::string serialized;
-  if (glz::write<glz::opts{.prettify = true}>(root, serialized)) {
+  if (pike::json::Write<glz::opts{.prettify = true}>(root, serialized)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize config.json");
   }

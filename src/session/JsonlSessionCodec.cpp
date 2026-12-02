@@ -3,6 +3,7 @@
 #include "GeneratedId.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -201,13 +202,10 @@ constexpr std::size_t kHeaderReadChunkBytes = 4096U;
 constexpr std::string_view kPikeDetailsKey = "_pike";
 constexpr std::string_view kRawDetailsKey = "_raw_details";
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-constexpr glz::opts kWriteOpts{.skip_null_members = true};
 
 template <typename T>
 std::string WriteJson(const T& value) {
-  std::string out;
-  (void)glz::write<kWriteOpts>(value, out);
-  return out;
+  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(value);
 }
 
 template <typename... Args>
@@ -853,7 +851,7 @@ std::optional<ConversationRecord> DecodeMessage(const w::MessageWire& msg,
     if (msg.details.has_value()) {
       glz::generic parsed{};
       if (!glz::read_json(parsed, msg.details->str) && parsed.is_object()) {
-        (void)glz::write_json(parsed, details_json);
+        (void)pike::json::Write(parsed, details_json);
       }
     }
     return ConversationRecord{RuntimeContextDeltaRecord{

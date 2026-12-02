@@ -120,6 +120,7 @@ FORBIDDEN_OFFLOAD_POOL_THREAD_SYMBOLS = re.compile(
 # include/pike/<subdir>/ dependencies per layer). Public header visibility is
 # derived directly from the filesystem under include/pike/<subdir>/.
 LAYER_ALLOWED_PIKE_SUBDIRS = {
+    'json': frozenset(),
     'support': frozenset({'support'}),
     'config': frozenset({'support', 'config'}),
     'ai': frozenset({'support', 'ai'}),
@@ -134,6 +135,8 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
 
 VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
+JSON_WRITE_SSOT_HEADER = 'src/json/pike_json/JsonWrite.hpp'
+JSON_WRITE_SSOT_INCLUDE = 'pike_json/JsonWrite.hpp'
 
 
 def _preserve_newlines(match):
@@ -243,7 +246,7 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
     if layer is None:
         return errors
     allowed_subdirs = LAYER_ALLOWED_PIKE_SUBDIRS[layer]
-    allowed_desc = ', '.join(sorted(allowed_subdirs))
+    allowed_desc = ', '.join(sorted(allowed_subdirs)) or 'none'
     layer_label = _layer_display_name(layer)
     includes = iter_includes(source) if _includes is None else _includes
     rel_dir = (repo_root / rel_path).parent if repo_root is not None else None
@@ -282,6 +285,7 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
             rel_path.startswith('src/')
             and inc.endswith('.hpp')
             and not inc.startswith('glaze/')
+            and inc != JSON_WRITE_SSOT_INCLUDE
             and rel_dir is not None
             and rel_dir.is_dir()
             and not (rel_dir / inc).is_file()
@@ -507,6 +511,8 @@ def check_no_orphan_private_headers(source_entries):
             src_candidate = (pathlib.PurePosixPath('src') / inc).as_posix()
             if src_candidate != rel_path:
                 included_private_headers.add(src_candidate)
+            if inc == JSON_WRITE_SSOT_INCLUDE and JSON_WRITE_SSOT_HEADER != rel_path:
+                included_private_headers.add(JSON_WRITE_SSOT_HEADER)
 
     errors = []
     for hdr in sorted(private_headers):
@@ -558,6 +564,9 @@ def check_source_file(rel_path, source):
         rel_path, source, 'c_assert', 'capturing_coroutine_lambdas', 'raw_heap_management',
         'raw_fd_or_file_handles', 'ignored_permission_syscalls', 'ignored_io_setup',
         'unredacted_parse_errors', 'shared_bool_liveness_guard', views=views,
+    ))
+    errors.extend(check_unsafe_glaze_write(
+        rel_path, source, _includes=includes, _code_only=code_only,
     ))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
@@ -783,6 +792,24 @@ REGEX_RULES = {
             prefixes=('src/cli/', 'src/frontend/',),
         ),
     ),
+    'unsafe_glaze_write': (
+        RegexRule(
+            re.compile(r'\bglz\s*::\s*write(?:_[A-Za-z0-9_]+)?\b'),
+            f'direct "{{match}}" outside {JSON_WRITE_SSOT_HEADER} '
+            f'(use pike::json::Write / WriteOrEmpty from "{JSON_WRITE_SSOT_INCLUDE}" '
+            f'so ASCII control characters 0x00-0x1F are always RFC-8259 escaped)',
+            prefixes=('src/',),
+            exempt=(JSON_WRITE_SSOT_HEADER,),
+        ),
+        RegexRule(
+            re.compile(r'\bglz\s*::\s*to\s*<\s*(?:glz\s*::\s*)?JSON\b'),
+            f'direct "{{match}}" outside {JSON_WRITE_SSOT_HEADER} '
+            f'(use pike::json::Write / WriteOrEmpty from "{JSON_WRITE_SSOT_INCLUDE}" '
+            f'so ASCII control characters 0x00-0x1F are always RFC-8259 escaped)',
+            prefixes=('src/',),
+            exempt=(JSON_WRITE_SSOT_HEADER,),
+        ),
+    ),
     'shared_bool_liveness_guard': (
         RegexRule(
             re.compile(r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'),
@@ -865,6 +892,33 @@ def check_regex_rules(rel_path, source, *groups, views=None):
     return errors
 
 
+_GLAZE_GENERIC_DUMP_RE = re.compile(r'(?:->|\.)\s*dump\s*\(\s*\)')
+
+
+def check_unsafe_glaze_write(rel_path, source, *, _includes=None, _code_only=None):
+    """Ban unescaped Glaze JSON serialization in src/ outside JsonWrite.hpp."""
+    if not rel_path.startswith('src/') or rel_path == JSON_WRITE_SSOT_HEADER:
+        return []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    errors = check_regex_rules(
+        rel_path, source, 'unsafe_glaze_write', views={'code': code_only},
+    )
+    includes = list(iter_includes(source)) if _includes is None else _includes
+    uses_glaze = (
+        any(inc.startswith('glaze/') or inc == JSON_WRITE_SSOT_INCLUDE for _, inc in includes)
+        or 'glz::generic' in code_only
+    )
+    if uses_glaze:
+        for match in _GLAZE_GENERIC_DUMP_RE.finditer(code_only):
+            line = code_only.count('\n', 0, match.start()) + 1
+            errors.append(
+                f'{rel_path}:{line}: direct Glaze .dump() outside {JSON_WRITE_SSOT_HEADER} '
+                f'(glz::generic::dump() omits escape_control_characters; use pike::json::Write '
+                f'from "{JSON_WRITE_SSOT_INCLUDE}" instead)'
+            )
+    return errors
+
+
 _CMAKE_COMMENT_RE = re.compile(r'#[^\n]*')
 _CMAKE_ALLOWED_LAYER_RE = re.compile(
     r'^\s*set\(\s*_allowed_pike_([a-z_]+)\s+([^)]*)\)', re.MULTILINE
@@ -895,10 +949,12 @@ def check_cmake_layer_dag_sync(rel_path, cmake_text):
                     deps.add(tok)
         cmake_layers[layer] = frozenset(deps)
 
+    # app is the executable entry point; json is an internal header-only INTERFACE
+    # wrapper with no public include/pike/json/ layer and no pike/* dependencies.
     expected_layers = {
         layer: frozenset(allowed - {layer})
         for layer, allowed in LAYER_ALLOWED_PIKE_SUBDIRS.items()
-        if layer != 'app'
+        if layer not in ('app', 'json')
     }
 
     for layer in sorted(set(expected_layers) | set(cmake_layers)):

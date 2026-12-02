@@ -4,6 +4,7 @@
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/ToolPipeline.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -30,12 +31,6 @@ std::string SanitizeIdentifierChars(std::string_view text) {
                     (c >= '0' && c <= '9') || c == '_';
     out.push_back(ok ? c : '_');
   }
-  return out;
-}
-
-std::string JsonString(std::string_view value) {
-  std::string out;
-  (void)glz::write_json(value, out);
   return out;
 }
 
@@ -129,12 +124,13 @@ void AppendCommonItemFields(std::string_view srv, std::string_view key_name,
                             std::optional<std::uint64_t> size,
                             bool show_mime_in_text, std::string& json,
                             std::string& text) {
-  json += R"({"server":)" + JsonString(srv) + R"(,")" + std::string{key_name} +
-          R"(":)" + JsonString(key_val);
-  if (!name.empty()) json += R"(,"name":)" + JsonString(name);
-  if (!title.empty()) json += R"(,"title":)" + JsonString(title);
-  if (!desc.empty()) json += R"(,"description":)" + JsonString(desc);
-  if (!mime.empty()) json += R"(,"mimeType":)" + JsonString(mime);
+  json += R"({"server":)" + pike::json::WriteOrEmpty(srv) + R"(,")" +
+          std::string{key_name} + R"(":)" + pike::json::WriteOrEmpty(key_val);
+  if (!name.empty()) json += R"(,"name":)" + pike::json::WriteOrEmpty(name);
+  if (!title.empty()) json += R"(,"title":)" + pike::json::WriteOrEmpty(title);
+  if (!desc.empty())
+    json += R"(,"description":)" + pike::json::WriteOrEmpty(desc);
+  if (!mime.empty()) json += R"(,"mimeType":)" + pike::json::WriteOrEmpty(mime);
   if (size.has_value()) json += R"(,"size":)" + std::to_string(*size);
   json.push_back('}');
 
@@ -205,7 +201,7 @@ pike::AsyncOp StartListFanOutTool(
       }
       json += "]";
       if (!next_cursor.empty())
-        json += R"(,"nextCursor":)" + JsonString(next_cursor);
+        json += R"(,"nextCursor":)" + pike::json::WriteOrEmpty(next_cursor);
       json.push_back('}');
       if (text.empty())
         text = empty_msg;
@@ -275,12 +271,12 @@ DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
     if (IsMcpUiResource(item.uri, item.mime_type)) continue;
     if (!first) json.push_back(',');
     first = false;
-    json += R"({"uri":)" + JsonString(item.uri);
+    json += R"({"uri":)" + pike::json::WriteOrEmpty(item.uri);
     if (!item.mime_type.empty()) {
-      json += R"(,"mimeType":)" + JsonString(item.mime_type);
+      json += R"(,"mimeType":)" + pike::json::WriteOrEmpty(item.mime_type);
     }
     if (item.is_blob) {
-      json += R"(,"blob":)" + JsonString(item.blob);
+      json += R"(,"blob":)" + pike::json::WriteOrEmpty(item.blob);
       if (item.mime_type.starts_with("image/")) {
         out.content_blocks.push_back(pike::ai::ImageBlock{
             .data = item.blob, .mime_type = item.mime_type});
@@ -293,7 +289,7 @@ DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
                        " base64 chars)]";
       }
     } else {
-      json += R"(,"text":)" + JsonString(item.text);
+      json += R"(,"text":)" + pike::json::WriteOrEmpty(item.text);
       if (!out.content.empty()) out.content.push_back('\n');
       out.content += item.text;
       out.content_blocks.push_back(pike::ai::TextBlock{.text = item.text});

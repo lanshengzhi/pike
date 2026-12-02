@@ -345,3 +345,62 @@ TEST_CASE(
     CHECK(restored_details == original_details);
   }
 }
+
+TEST_CASE(
+    "SessionPersistence: escapes ASCII control characters cleanly across JSONL "
+    "save and reopen") {
+  using pike::ai::FinishReason;
+  using pike::ai::MockTurn;
+  using pike::ai::StreamFinished;
+  using pike::ai::TextDelta;
+  using pike::session::AssistantTurnRecord;
+  using pike::session::UserPromptRecord;
+
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::test::TempSessionDir session_dir;
+
+  using namespace std::string_literals;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  const std::string prompt_with_controls =
+      "Inspect \x1b[31mred\x1b[0m\x07\x01\0tail"s;
+  const std::string reply_with_controls = "Reply \x1b]52;c;abc\x07\x02\0done"s;
+  std::string locator;
+
+  {
+    MockScript script;
+    script.turns = {
+        MockTurn{.events = {TextDelta{.text = reply_with_controls},
+                            StreamFinished{.reason = FinishReason::kStop}}}};
+    MockAdapter adapter{std::move(script)};
+    auto coord = OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::New("control escape persistence", session_dir.path()),
+        {.model = "mock-model"});
+    locator = coord->Snapshot().session_locator;
+    REQUIRE(
+        SubmitPromptAndWait(loop, *coord, SubmitPrompt{prompt_with_controls})
+            .has_value());
+  }
+
+  {
+    MockAdapter adapter{MockScript{}};
+    auto reopened =
+        OpenDurableSession(loop, adapter, pipeline,
+                           SessionOpenSpec::Open(locator, session_dir.path()),
+                           {.model = "mock-model"});
+    std::string restored_prompt;
+    std::string restored_reply;
+    for (const auto& entry : reopened->Snapshot().records) {
+      if (const auto* u = std::get_if<UserPromptRecord>(&entry.record)) {
+        restored_prompt = u->text;
+      } else if (const auto* a =
+                     std::get_if<AssistantTurnRecord>(&entry.record)) {
+        restored_reply = a->text;
+      }
+    }
+    CHECK(restored_prompt == prompt_with_controls);
+    CHECK(restored_reply == reply_with_controls);
+  }
+}

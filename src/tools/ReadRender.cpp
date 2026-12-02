@@ -1,8 +1,7 @@
 #include "ReadInternal.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
-
-#include <glaze/glaze.hpp>
+#include "pike_json/JsonWrite.hpp"
 
 #include <array>
 #include <cstdint>
@@ -295,7 +294,7 @@ std::string FormatContinuationFooter(
 template <typename Wire>
 pike::Result<std::string> ToJson(const Wire& wire, const char* what) {
   std::string json;
-  if (glz::write_json(wire, json)) {
+  if (pike::json::Write(wire, json)) {
     return pike::Fail(
         pike::ErrorCode::kInternal,
         pike::StrCat({"read: failed to serialize ", what, " details JSON"}));

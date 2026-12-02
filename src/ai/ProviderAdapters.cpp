@@ -5,6 +5,7 @@
 #include "pike/ai/OpenAiResponsesAdapter.hpp"
 #include "OpenAiStreamDecoder.hpp"
 #include "pike/support/Overloaded.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -77,7 +78,7 @@ pike::Result<std::string> SerializeRoot(glz::generic::object_t&& root,
                                         std::string_view label) {
   std::string body;
   glz::generic val = std::move(root);
-  if (const auto ec = glz::write_json(val, body)) {
+  if (const auto ec = pike::json::Write(val, body)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "Failed to serialize " + std::string{label} +
                           " request JSON: " + glz::format_error(ec, body));
@@ -967,7 +968,7 @@ class GeminiStreamDecoder final : public StreamDecoderBase {
       std::string args = "{}";
       if (const auto ait = fc->find("args"); ait != fc->end()) {
         std::string dumped;
-        if (!glz::write_json(ait->second, dumped)) args = std::move(dumped);
+        if (!pike::json::Write(ait->second, dumped)) args = std::move(dumped);
       }
       PIKE_TRY(ConsumeToolBytes(args.size(),
                                 "Gemini stream functionCall arguments"));

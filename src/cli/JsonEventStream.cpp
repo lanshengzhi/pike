@@ -7,6 +7,7 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -66,13 +67,9 @@ namespace {
 
 namespace w = ev_wire;
 
-constexpr glz::opts kWriteOpts{.skip_null_members = true};
-
 template <typename T>
 std::string WriteJson(const T& v) {
-  std::string out;
-  (void)glz::write<kWriteOpts>(v, out);
-  return out;
+  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(v);
 }
 
 template <typename... Args>
