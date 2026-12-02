@@ -13,6 +13,8 @@
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <chrono>
 #include <csignal>
@@ -1503,5 +1505,735 @@ TEST_CASE(
     const pid_t child_pid = parse_pid_file(pid_file);
     REQUIRE(child_pid > 0);
     CHECK(wait_pid_dead(child_pid));
+  }
+}
+
+TEST_CASE(
+    "Codemode: QuickJS memory limit, stack limit, and worker output caps") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "JS_SetMemoryLimit classifies huge and gradual OOM as MemoryLimit "
+      "and preserves partial output") {
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .codemode = {.memory_limit_bytes =
+                             std::uint64_t{4} * 1024U * 1024U},
+        }};
+
+    for (const std::string_view oom_code : {
+             // Single huge allocation exceeding memory_limit_bytes.
+             std::string_view{
+                 "text('before-big-oom');\n"
+                 "try {\n"
+                 "  const buf = new Uint8Array(16 * 1024 * 1024);\n"
+                 "  return buf.length;\n"
+                 "} catch (e) {\n"
+                 "  text('caught-oom-bug:' + e);\n"
+                 "}\n"},
+             // Gradual heap exhaustion filling memory right up to the limit.
+             std::string_view{"text('before-gradual-oom');\n"
+                              "const chunks = [];\n"
+                              "try {\n"
+                              "  while (true) {\n"
+                              "    chunks.push('x'.repeat(4096));\n"
+                              "  }\n"
+                              "} catch (e) {\n"
+                              "  text('caught-oom-bug:' + e);\n"
+                              "}\n"},
+         }) {
+      CAPTURE(oom_code);
+      const ToolOutcome r = RunCode(loop, pipeline, oom_code);
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == pike::ErrorCode::kToolExecutionFailed);
+      CHECK(r.error_presentation ==
+            pike::tools::ToolErrorPresentation::kToolRenderedBody);
+      CHECK(r.content.find("before-") != std::string::npos);
+      CHECK(r.content.find("caught-oom-bug") == std::string::npos);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == "memory_limit");
+      }
+    }
+  }
+
+  SUBCASE("deep recursion hits JS_SetMaxStackSize cleanly as RangeError") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    const ToolOutcome caught = RunCode(loop, pipeline, R"(
+      function recurse(n) { return recurse(n + 1) + 1; }
+      try {
+        recurse(0);
+        return "unexpected";
+      } catch (err) {
+        return err.name + ":" + (err.message.toLowerCase().includes("stack") ? "stack" : err.message);
+      }
+    )");
+    CAPTURE(caught.content);
+    CHECK(caught.success);
+    CHECK(caught.content.find("RangeError:stack") != std::string::npos);
+
+    const ToolOutcome uncaught = RunCode(loop, pipeline, R"(
+      function boom(n) { return boom(n + 1) + 1; }
+      return boom(0);
+    )");
+    CAPTURE(uncaught.content);
+    CHECK_FALSE(uncaught.success);
+    CHECK(uncaught.content.find("RangeError") != std::string::npos);
+    REQUIRE(uncaught.structured_json.has_value());
+    if (uncaught.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *uncaught.structured_json));
+      CHECK(details["script_stop"].get_string() == "script_error");
+    }
+  }
+
+  SUBCASE("worker output caps enforce max chars and max items with notice") {
+    {
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .codemode = {.worker_max_output_chars = 256U},
+                            }};
+      const ToolOutcome r = RunCode(loop, pipeline, R"(
+        text("A".repeat(150));
+        text("B".repeat(200));
+        text("C".repeat(50));
+      )");
+      CAPTURE(r.content);
+      CHECK(r.success);
+      CHECK(r.content.find("AAAA") != std::string::npos);
+      CHECK(r.content.find("CCCC") == std::string::npos);
+      CHECK(r.content.find("worker output cap") != std::string::npos);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["worker_output_truncated"].get_boolean() == true);
+      }
+    }
+
+    {
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .codemode = {.worker_max_output_items = 5U},
+                            }};
+      const ToolOutcome r = RunCode(loop, pipeline, R"(
+        for (let i = 1; i <= 12; ++i) {
+          text("item-" + i);
+        }
+      )");
+      CAPTURE(r.content);
+      CHECK(r.success);
+      CHECK(r.content.find("item-1") != std::string::npos);
+      CHECK(r.content.find("item-5") != std::string::npos);
+      CHECK(r.content.find("item-6") == std::string::npos);
+      CHECK(r.content.find("worker output cap") != std::string::npos);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["worker_output_truncated"].get_boolean() == true);
+      }
+    }
+  }
+}
+
+TEST_CASE(
+    "Codemode: catastrophic RegExp timeout, partial output streaming, "
+    "WorkerFailed, clamping, and executed-call summaries") {
+  using namespace std::chrono_literals;
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "catastrophic RegExp backtracking terminates at deadline without "
+      "stalling EventLoop and keeps partial output") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    int reactor_ticks = 0;
+    bool script_done = false;
+    std::function<void()> tick;
+    tick = [&]() {
+      if (script_done) {
+        return;
+      }
+      ++reactor_ticks;
+      (void)loop.ScheduleTimerAfter(15ms, tick);
+    };
+    (void)loop.ScheduleTimerAfter(15ms, tick);
+
+    std::string args;
+    (void)glz::write_json(
+        glz::obj{"code",
+                 "text('before-catastrophic-regex');\n"
+                 "console.log('regex-started');\n"
+                 "return /^(a+)+$/.test('a'.repeat(32) + '!');\n",
+                 "timeout_ms", std::uint64_t{180}},
+        args);
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{
+            .id = "cm_regex", .name = "codemode", .arguments = std::move(args)},
+    };
+    std::optional<std::vector<ToolOutcome>> outcomes;
+    const auto t0 = pike::EventLoop::Now();
+    pike::AsyncOp batch_op = pike::StartTask(
+        loop, pipeline.ExecuteBatch(calls),
+        [&outcomes, &script_done](std::vector<ToolOutcome> res) {
+          script_done = true;
+          outcomes.emplace(std::move(res));
+        });
+    REQUIRE(
+        loop.RunUntil(batch_op.op, pike::EventLoop::Now() + 5s).has_value());
+    const auto elapsed = pike::EventLoop::Now() - t0;
+    CHECK(elapsed < 3s);
+    CHECK(reactor_ticks >= 3);
+    REQUIRE(outcomes.has_value());
+    REQUIRE(outcomes->size() == 1U);
+    const ToolOutcome& r = outcomes->front();
+    CAPTURE(r.content);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kTimeout);
+    CHECK(r.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(r.content.find("before-catastrophic-regex") != std::string::npos);
+    CHECK(r.content.find("regex-started") != std::string::npos);
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "timed_out");
+    }
+  }
+
+  SUBCASE(
+      "non-success outcomes retain partial output and executed nested-call "
+      "summary stating side effects are not undone") {
+    struct Case {
+      std::string_view label;
+      std::string_view tail_code;
+      std::string_view expected_stop;
+      pike::ErrorCode expected_err;
+      std::optional<std::uint64_t> timeout_ms{};
+    };
+    const std::vector<Case> cases{
+        {.label = "script_error",
+         .tail_code = "throw new Error('boom-after-write');\n",
+         .expected_stop = "script_error",
+         .expected_err = pike::ErrorCode::kToolExecutionFailed},
+        {.label = "stalled",
+         .tail_code = "await new Promise(() => {});\n",
+         .expected_stop = "stalled",
+         .expected_err = pike::ErrorCode::kToolExecutionFailed},
+        {.label = "memory_limit",
+         .tail_code = "const b = new Uint8Array(16 * 1024 * 1024);\n",
+         .expected_stop = "memory_limit",
+         .expected_err = pike::ErrorCode::kToolExecutionFailed},
+        {.label = "call_limit",
+         .tail_code = "await tools.read({ path: 'side.txt' });\n"
+                      "await tools.read({ path: 'side.txt' });\n",
+         .expected_stop = "call_limit_exceeded",
+         .expected_err = pike::ErrorCode::kToolExecutionFailed},
+        {.label = "timed_out",
+         .tail_code = "await tools.bash({ command: 'sleep 30' });\n",
+         .expected_stop = "timed_out",
+         .expected_err = pike::ErrorCode::kTimeout,
+         .timeout_ms = std::uint64_t{200}},
+    };
+
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .bash = {.termination_grace = 100ms,
+                     .interrupt_settle_wait = 250ms},
+            .codemode =
+                {
+                    .max_tool_calls = 2U,
+                    .memory_limit_bytes = std::uint64_t{4} * 1024U * 1024U,
+                },
+        }};
+
+    for (const Case& c : cases) {
+      CAPTURE(c.label);
+      const std::string code =
+          "await tools.write({ path: 'side.txt', content: 'persisted-" +
+          std::string{c.label} +
+          "' });\n"
+          "text('partial-text-" +
+          std::string{c.label} +
+          "');\n"
+          "console.warn('partial-warn-" +
+          std::string{c.label} + "');\n" + std::string{c.tail_code};
+      std::string args;
+      if (c.timeout_ms.has_value()) {
+        (void)glz::write_json(
+            glz::obj{"code", code, "timeout_ms", *c.timeout_ms}, args);
+      } else {
+        (void)glz::write_json(glz::obj{"code", code}, args);
+      }
+      const ToolOutcome r = RunCodemode(loop, pipeline, std::move(args));
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == c.expected_err);
+      CHECK(r.error_presentation ==
+            pike::tools::ToolErrorPresentation::kToolRenderedBody);
+      CHECK(r.content.find("partial-text-" + std::string{c.label}) !=
+            std::string::npos);
+      CHECK(r.content.find("partial-warn-" + std::string{c.label}) !=
+            std::string::npos);
+      CHECK(r.content.find("side effects are not undone") != std::string::npos);
+      CHECK(r.content.find("write") != std::string::npos);
+
+      const auto persisted =
+          pike::ReadFileToString(workspace.Path() + "/side.txt");
+      REQUIRE(persisted.has_value());
+      CHECK(*persisted == "persisted-" + std::string{c.label});
+
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == c.expected_stop);
+        CHECK(details["nested_calls_total"].as<std::uint64_t>() >= 1U);
+        CHECK(details["nested_calls_ok"].as<std::uint64_t>() >= 1U);
+        if (c.expected_stop == "timed_out") {
+          CHECK(details["nested_calls_cancelled"].as<std::uint64_t>() >= 1U);
+        }
+      }
+    }
+  }
+
+  SUBCASE(
+      "Aborted preserves incrementally streamed partial output and executed "
+      "nested-call summary") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .bash = {.termination_grace = 100ms,
+                                       .interrupt_settle_wait = 250ms},
+                          }};
+    const std::string pid_file = workspace.Path() + "/abort_partial.pid";
+    const std::string code =
+        "await tools.write({ path: 'aborted_side.txt', content: 'kept' });\n"
+        "text('partial-before-abort');\n"
+        "console.log('log-before-abort');\n"
+        "await tools.bash({ command: \"echo $$ > '" +
+        pid_file + "'; exec sleep 30\" });\n";
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "cm_abort_partial",
+                        .name = "codemode",
+                        .arguments = MakeCodeArgs(code)},
+    };
+    pike::CancelSource cancel_source;
+    std::optional<std::vector<ToolOutcome>> outcomes;
+    pike::AsyncOp batch_op = pike::StartTask(
+        loop, pipeline.ExecuteBatch(calls, {}, cancel_source.Token()),
+        [&outcomes](std::vector<ToolOutcome> res) {
+          outcomes.emplace(std::move(res));
+        });
+
+    const auto poll_deadline = pike::EventLoop::Now() + 5s;
+    std::function<void()> poll_pid;
+    poll_pid = [&]() {
+      const auto txt = pike::ReadFileToString(pid_file);
+      if ((txt.has_value() && !txt->empty()) ||
+          pike::EventLoop::Now() >= poll_deadline || outcomes.has_value()) {
+        cancel_source.Cancel();
+        return;
+      }
+      (void)loop.ScheduleTimerAfter(10ms, poll_pid);
+    };
+    (void)loop.ScheduleTimerAfter(10ms, poll_pid);
+
+    REQUIRE(
+        loop.RunUntil(batch_op.op, pike::EventLoop::Now() + 10s).has_value());
+    REQUIRE(outcomes.has_value());
+    const ToolOutcome& r = outcomes->front();
+    CAPTURE(r.content);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kCancelled);
+    CHECK(r.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(r.content.find("partial-before-abort") != std::string::npos);
+    CHECK(r.content.find("log-before-abort") != std::string::npos);
+    CHECK(r.content.find("side effects are not undone") != std::string::npos);
+    CHECK(r.content.find("write") != std::string::npos);
+    CHECK(r.content.find("bash") != std::string::npos);
+    const auto persisted =
+        pike::ReadFileToString(workspace.Path() + "/aborted_side.txt");
+    REQUIRE(persisted.has_value());
+    CHECK(*persisted == "kept");
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "aborted");
+      CHECK(details["nested_calls_total"].as<std::uint64_t>() == 2U);
+      CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
+      CHECK(details["nested_calls_cancelled"].as<std::uint64_t>() == 1U);
+    }
+  }
+
+  SUBCASE("timeout_ms default and clamping are enforced and disclosed") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .codemode =
+                                  {
+                                      .default_timeout_ms = 140U,
+                                      .max_timeout_ms = 180U,
+                                  },
+                          }};
+
+    // Omitting timeout_ms uses default_timeout_ms.
+    const ToolOutcome def_r = RunCode(loop, pipeline, "while (true) {}");
+    CAPTURE(def_r.content);
+    CHECK_FALSE(def_r.success);
+    CHECK(def_r.error.code == pike::ErrorCode::kTimeout);
+    REQUIRE(def_r.structured_json.has_value());
+    if (def_r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *def_r.structured_json));
+      CHECK(details["script_stop"].get_string() == "timed_out");
+      CHECK(details["effective_timeout_ms"].as<std::uint64_t>() == 140U);
+      CHECK(details["timeout_clamped"].get_boolean() == false);
+    }
+
+    // Requesting timeout_ms > max_timeout_ms clamps and discloses.
+    std::string clamp_args;
+    (void)glz::write_json(glz::obj{"code", "return 'fast-clamped';",
+                                   "timeout_ms", std::uint64_t{999'999U}},
+                          clamp_args);
+    const ToolOutcome clamp_r =
+        RunCodemode(loop, pipeline, std::move(clamp_args));
+    CAPTURE(clamp_r.content);
+    CHECK(clamp_r.success);
+    CHECK(clamp_r.content.find("fast-clamped") != std::string::npos);
+    CHECK(clamp_r.content.find("timeout clamped") != std::string::npos);
+    REQUIRE(clamp_r.structured_json.has_value());
+    if (clamp_r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *clamp_r.structured_json));
+      CHECK(details["timeout_clamped"].get_boolean() == true);
+      CHECK(details["effective_timeout_ms"].as<std::uint64_t>() == 180U);
+      CHECK(details["requested_timeout_ms"].as<std::uint64_t>() == 999'999U);
+    }
+  }
+
+  SUBCASE(
+      "WorkerFailed classifies spawn failure, bad exit, malformed IPC, and "
+      "signal crash while preserving partial output") {
+    // 1. Spawn failure.
+    {
+      ToolPipeline pipeline{
+          loop,
+          {
+              .workspace_root = workspace.Path(),
+              .codemode = {.worker_executable =
+                               "/nonexistent/pike-missing-codemode-worker"},
+          }};
+      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
+      CHECK(r.error_presentation ==
+            pike::tools::ToolErrorPresentation::kToolRenderedBody);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == "worker_failed");
+      }
+    }
+
+    // 2. Unexpected non-zero exit without complete frame.
+    {
+      const std::string bad_exit = workspace.Path() + "/worker_bad_exit.sh";
+      pike::test::WriteFile(bad_exit, "#!/bin/sh\nexit 42\n");
+      REQUIRE(::chmod(bad_exit.c_str(), 0700) == 0);
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .codemode = {.worker_executable = bad_exit},
+                            }};
+      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == "worker_failed");
+      }
+    }
+
+    // 3. Malformed IPC stdout frame.
+    {
+      const std::string bad_ipc = workspace.Path() + "/worker_bad_ipc.sh";
+      pike::test::WriteFile(bad_ipc, "#!/bin/sh\necho 'not-valid-json'\n");
+      REQUIRE(::chmod(bad_ipc.c_str(), 0700) == 0);
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .codemode = {.worker_executable = bad_ipc},
+                            }};
+      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == "worker_failed");
+      }
+    }
+
+    // 4. Crash by SIGKILL after streaming partial output preserves output.
+    {
+      const std::string crash_worker = workspace.Path() + "/worker_crash.sh";
+      pike::test::WriteFile(crash_worker,
+                            "#!/bin/sh\n"
+                            "printf '{\"type\":\"output\",\"channel\":\"text\","
+                            "\"text\":\"partial-before-sigkill\"}\\n'\n"
+                            "kill -9 $$\n");
+      REQUIRE(::chmod(crash_worker.c_str(), 0700) == 0);
+      ToolPipeline pipeline{loop,
+                            {
+                                .workspace_root = workspace.Path(),
+                                .codemode = {.worker_executable = crash_worker},
+                            }};
+      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
+      CAPTURE(r.content);
+      CHECK_FALSE(r.success);
+      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
+      CHECK(r.content.find("partial-before-sigkill") != std::string::npos);
+      REQUIRE(r.structured_json.has_value());
+      if (r.structured_json.has_value()) {
+        glz::generic details{};
+        REQUIRE(!glz::read_json(details, *r.structured_json));
+        CHECK(details["script_stop"].get_string() == "worker_failed");
+      }
+    }
+  }
+}
+
+TEST_CASE(
+    "Codemode: Read Budget output shaping, max_output_tokens override, and "
+    "session-scoped Output Spill with read continuation") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "exceeding default 2000-line Read Budget keeps head+tail, spills to "
+      "session artifacts dir, and is inspectable via read(path, offset, "
+      "limit)") {
+    const std::string artifacts_dir = workspace.Path() + "/artifacts";
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .artifacts_dir = artifacts_dir,
+            .bash_session_env = {.session_id = "sess-spill-42"},
+        }};
+
+    const ToolOutcome r = RunCode(loop, pipeline,
+                                  R"(
+          const lines = [];
+          for (let i = 1; i <= 2500; ++i) {
+            lines.push("LINE-" + String(i).padStart(4, "0"));
+          }
+          return lines.join("\n");
+        )",
+                                  "cm_spill_lines");
+    CAPTURE(r.content);
+    CHECK(r.success);
+    CHECK(r.content.find("LINE-0001") != std::string::npos);
+    CHECK(r.content.find("LINE-2500") != std::string::npos);
+    CHECK(r.content.find("LINE-0500") == std::string::npos);
+    CHECK(r.content.find("omitted") != std::string::npos);
+    CHECK(r.content.find("read(path=") != std::string::npos);
+    REQUIRE(r.spilled_output_path.has_value());
+    CHECK(r.spilled_output_path->find("sess-spill-42") != std::string::npos);
+    CHECK(r.spilled_output_path->find("cm_spill_lines.log") !=
+          std::string::npos);
+    CHECK(r.raw_byte_size > 20'000U);
+
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      CHECK(r.structured_json->find("LINE-0001") == std::string::npos);
+      CHECK(r.structured_json->find("LINE-2500") == std::string::npos);
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "completed");
+      REQUIRE(details.contains("truncated"));
+      CHECK(details["truncated"].get_boolean() == true);
+      REQUIRE(details.contains("spill_path"));
+      CHECK(details["spill_path"].get_string() == *r.spilled_output_path);
+      REQUIRE(details.contains("total_lines"));
+      CHECK(details["total_lines"].as<std::uint64_t>() == 2500U);
+    }
+
+    // Directly inspect the elided window of the spilled file using `read`.
+    std::string read_args;
+    (void)glz::write_json(
+        glz::obj{"path", *r.spilled_output_path, "offset", 500, "limit", 5},
+        read_args);
+    const std::vector<ToolCallRequest> read_calls{
+        ToolCallRequest{
+            .id = "rd_spill", .name = "read", .arguments = read_args},
+    };
+    const auto read_outcomes = ExecuteBatchSync(loop, pipeline, read_calls);
+    REQUIRE(read_outcomes.size() == 1U);
+    CAPTURE(read_outcomes[0].content);
+    CHECK(read_outcomes[0].success);
+    CHECK(read_outcomes[0].content.find("LINE-0500") != std::string::npos);
+    CHECK(read_outcomes[0].content.find("LINE-0504") != std::string::npos);
+  }
+
+  SUBCASE(
+      "default 50000-char Read Budget spills and max_output_tokens overrides "
+      "both downward and upward") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    const std::string sixty_k_script = R"(
+      const lines = [];
+      for (let i = 1; i <= 120; ++i) {
+        lines.push("ROW-" + String(i).padStart(3, "0") + "-" + "x".repeat(492));
+      }
+      return lines.join("\n");
+    )";
+
+    // 1. Default budget (~50,000 chars / 12,500 est tokens) spills 60,000
+    // chars.
+    const ToolOutcome def_r =
+        RunCode(loop, pipeline, sixty_k_script, "cm_60k_default");
+    CAPTURE(def_r.content);
+    CHECK(def_r.success);
+    CHECK(def_r.content.find("ROW-001-") != std::string::npos);
+    CHECK(def_r.content.find("ROW-120-") != std::string::npos);
+    CHECK(def_r.content.find("ROW-020-") == std::string::npos);
+    REQUIRE(def_r.spilled_output_path.has_value());
+
+    // 2. Raising max_output_tokens to 20,000 keeps all 60,000 chars inline.
+    std::string raised_args;
+    (void)glz::write_json(glz::obj{"code", sixty_k_script, "max_output_tokens",
+                                   std::uint64_t{20'000U}},
+                          raised_args);
+    const ToolOutcome raised_r =
+        RunCodemode(loop, pipeline, std::move(raised_args), "cm_60k_raised");
+    CHECK(raised_r.success);
+    CHECK_FALSE(raised_r.spilled_output_path.has_value());
+    CHECK(raised_r.content.find("ROW-001-") != std::string::npos);
+    CHECK(raised_r.content.find("ROW-060-") != std::string::npos);
+    CHECK(raised_r.content.find("ROW-120-") != std::string::npos);
+    REQUIRE(raised_r.structured_json.has_value());
+    if (raised_r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *raised_r.structured_json));
+      CHECK(details["truncated"].get_boolean() == false);
+    }
+
+    // 3. Lowering max_output_tokens to 200 spills small 40-line output into
+    //    pipeline fallback spill dir and `read` inspects it directly.
+    std::string small_args;
+    (void)glz::write_json(
+        glz::obj{"code",
+                 "const out = [];\n"
+                 "for (let i = 1; i <= 40; ++i) {\n"
+                 "  out.push('SMALL-' + String(i).padStart(2, '0') + '-' + "
+                 "'y'.repeat(70));\n"
+                 "}\n"
+                 "return out.join('\\n');\n",
+                 "max_output_tokens", std::uint64_t{200U}},
+        small_args);
+    const ToolOutcome low_r =
+        RunCodemode(loop, pipeline, std::move(small_args), "cm_low_budget");
+    CAPTURE(low_r.content);
+    CHECK(low_r.success);
+    CHECK(low_r.content.find("SMALL-01-") != std::string::npos);
+    CHECK(low_r.content.find("SMALL-40-") != std::string::npos);
+    CHECK(low_r.content.find("SMALL-20-") == std::string::npos);
+    REQUIRE(low_r.spilled_output_path.has_value());
+
+    std::string read_args;
+    (void)glz::write_json(
+        glz::obj{"path", *low_r.spilled_output_path, "offset", 20, "limit", 2},
+        read_args);
+    const auto read_outcomes = ExecuteBatchSync(
+        loop, pipeline,
+        std::vector<ToolCallRequest>{{.id = "rd_low",
+                                      .name = "read",
+                                      .arguments = std::move(read_args)}});
+    REQUIRE(read_outcomes.size() == 1U);
+    CHECK(read_outcomes[0].success);
+    CHECK(read_outcomes[0].content.find("SMALL-20-") != std::string::npos);
+
+    // 4. CJK text exceeding default 12,500 est. tokens while well under
+    //    50,000 chars and 2,000 lines also spills cleanly.
+    const ToolOutcome cjk_r =
+        RunCode(loop, pipeline,
+                "const out = [];\n"
+                "for (let i = 1; i <= 100; ++i) {\n"
+                "  out.push('CJK-' + i + '-' + '\\u4e2d\\u6587'.repeat(100));\n"
+                "}\n"
+                "return out.join('\\n');\n",
+                "cm_cjk_budget");
+    CHECK(cjk_r.success);
+    CHECK(cjk_r.content.find("CJK-1-") != std::string::npos);
+    CHECK(cjk_r.content.find("CJK-100-") != std::string::npos);
+    REQUIRE(cjk_r.spilled_output_path.has_value());
+  }
+
+  SUBCASE(
+      "oversized partial output on failing script spills cleanly while keeping "
+      "diagnostics and executed nested-call summary") {
+    const std::string artifacts_dir = workspace.Path() + "/artifacts";
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .artifacts_dir = artifacts_dir,
+            .bash_session_env = {.session_id = "sess-err-spill"},
+        }};
+
+    const ToolOutcome r = RunCode(loop, pipeline,
+                                  R"(
+          await tools.write({ path: "kept_before_err.txt", content: "ok" });
+          const lines = [];
+          for (let i = 1; i <= 2500; ++i) {
+            lines.push("PARTIAL-" + String(i).padStart(4, "0"));
+          }
+          text(lines.join("\n"));
+          throw new Error("boom-after-big-output");
+        )",
+                                  "cm_err_spill");
+    CAPTURE(r.content);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(r.content.find("boom-after-big-output") != std::string::npos);
+    CHECK(r.content.find("PARTIAL-0001") != std::string::npos);
+    CHECK(r.content.find("PARTIAL-2500") != std::string::npos);
+    CHECK(r.content.find("PARTIAL-0500") == std::string::npos);
+    CHECK(r.content.find("side effects are not undone") != std::string::npos);
+    REQUIRE(r.spilled_output_path.has_value());
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "script_error");
+      CHECK(details["truncated"].get_boolean() == true);
+      CHECK(details["spill_path"].get_string() == *r.spilled_output_path);
+      CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
+    }
   }
 }

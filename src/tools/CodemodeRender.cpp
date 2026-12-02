@@ -4,6 +4,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -13,6 +14,85 @@
 namespace pike::tools::codemode {
 
 namespace {
+
+// UTF-8 encoding of U+2192 RIGHTWARDS ARROW ('→').
+constexpr std::string_view kRightArrow = "\xE2\x86\x92";
+constexpr std::size_t kMaxListedNestedCalls = 20U;
+
+struct CallCounts {
+  std::uint64_t total{0};
+  std::uint64_t ok{0};
+  std::uint64_t failed{0};
+  std::uint64_t cancelled{0};
+};
+
+CallCounts TallyNestedCalls(const std::vector<NestedCallSummary>& calls) {
+  CallCounts counts{};
+  counts.total = calls.size();
+  for (const NestedCallSummary& call : calls) {
+    switch (call.status) {
+      case NestedCallStatus::kOk:
+        ++counts.ok;
+        break;
+      case NestedCallStatus::kError:
+        ++counts.failed;
+        break;
+      case NestedCallStatus::kRunning:
+      case NestedCallStatus::kCancelled:
+        ++counts.cancelled;
+        break;
+    }
+  }
+  return counts;
+}
+
+std::string FormatTimeoutClampNotice(const ScriptRunResult& result) {
+  if (!result.timeout_clamped || !result.requested_timeout_ms.has_value()) {
+    return {};
+  }
+  return "[timeout clamped: " + std::to_string(*result.requested_timeout_ms) +
+         "ms " + std::string{kRightArrow} + " " +
+         std::to_string(result.effective_timeout_ms) + "ms]";
+}
+
+std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
+                                       const CallCounts& counts) {
+  if (result.calls.empty()) {
+    if (result.stop == ScriptStop::kAborted) {
+      return "Executed nested tool calls: none (any completed side effects are "
+             "not undone).";
+    }
+    return {};
+  }
+  std::string out =
+      "Executed nested tool calls (completed side effects are not undone): " +
+      std::to_string(counts.total) + " total (" + std::to_string(counts.ok) +
+      " ok";
+  if (counts.failed > 0U) {
+    out += ", " + std::to_string(counts.failed) + " failed";
+  }
+  if (counts.cancelled > 0U) {
+    out += ", " + std::to_string(counts.cancelled) + " cancelled";
+  }
+  out += ")";
+
+  const std::size_t shown =
+      std::min(result.calls.size(), kMaxListedNestedCalls);
+  for (std::size_t i = 0; i < shown; ++i) {
+    const NestedCallSummary& call = result.calls[i];
+    out += "\n- #" + std::to_string(call.call_id) + " " + call.name + " [" +
+           std::string{NestedCallStatusName(call.status)} + ", " +
+           std::to_string(call.duration_ms) + "ms]";
+    if (call.error.has_value() && !call.error->empty()) {
+      out += ": " + *call.error;
+    }
+  }
+  if (result.calls.size() > shown) {
+    out += "\n- ... (" + std::to_string(result.calls.size() - shown) +
+           " more calls omitted)";
+  }
+  return out;
+}
 
 pike::ErrorCode ErrorCodeForStop(ScriptStop stop) noexcept {
   switch (stop) {
@@ -95,12 +175,55 @@ std::string FormatConsoleBlock(
   return out;
 }
 
-std::string BuildDetailsJson(const ScriptRunResult& result) {
+std::string ReplaceNulBytes(std::string_view raw) {
+  if (raw.find('\0') == std::string_view::npos) {
+    return {};
+  }
+  std::string cleaned;
+  cleaned.reserve(raw.size());
+  for (const char ch : raw) {
+    if (ch == '\0') {
+      cleaned.append("\xEF\xBF\xBD");
+    } else {
+      cleaned.push_back(ch);
+    }
+  }
+  return cleaned;
+}
+
+bash_kernel::BashOutputSummary ShapeScriptOutput(
+    std::string_view raw_output, const CodemodeRenderOptions& options) {
+  if (raw_output.empty()) {
+    return {};
+  }
+  const std::string nul_cleaned = ReplaceNulBytes(raw_output);
+  const std::string_view input =
+      nul_cleaned.empty() ? raw_output : std::string_view{nul_cleaned};
+  bash_kernel::OutputShaper shaper{options.output_budget, options.spill_config};
+  (void)shaper.FeedRaw(input);
+  return shaper.Finish();
+}
+
+std::string BuildDetailsJson(const ScriptRunResult& result,
+                             const CallCounts& counts,
+                             const bash_kernel::BashOutputSummary& shaped) {
   const CodemodeDetailsWire details{
       .script_stop = std::string{ScriptStopName(result.stop)},
       .wall_time_ms = result.wall_time_ms,
+      .effective_timeout_ms = result.effective_timeout_ms,
+      .requested_timeout_ms = result.requested_timeout_ms,
+      .timeout_clamped = result.timeout_clamped,
       .exited_early = result.exited_early,
       .worker_output_truncated = result.output_truncated_in_worker,
+      .truncated = shaped.truncated,
+      .total_bytes = shaped.total_bytes,
+      .total_lines = shaped.total_lines,
+      .spill_path = shaped.spill_path,
+      .spill_error = shaped.spill_error,
+      .nested_calls_total = counts.total,
+      .nested_calls_ok = counts.ok,
+      .nested_calls_failed = counts.failed,
+      .nested_calls_cancelled = counts.cancelled,
   };
   std::string json;
   constexpr glz::opts kOpts{.skip_null_members = true};
@@ -113,25 +236,48 @@ std::string BuildDetailsJson(const ScriptRunResult& result) {
 }  // namespace
 
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
-                                const ScriptRunResult& result) {
-  const std::string details_json = BuildDetailsJson(result);
+                                const ScriptRunResult& result,
+                                const CodemodeRenderOptions& options) {
+  const CallCounts counts = TallyNestedCalls(result.calls);
   const std::string text_body = FormatTextItems(result);
   const std::string console_block = FormatConsoleBlock(result.console_entries);
+  std::string raw_output;
+  AppendSection(raw_output, text_body);
+  AppendSection(raw_output, console_block);
+
+  const bash_kernel::BashOutputSummary shaped =
+      ShapeScriptOutput(raw_output, options);
+  const std::string details_json = BuildDetailsJson(result, counts, shaped);
+  const std::string clamp_notice = FormatTimeoutClampNotice(result);
+  const auto append_output_notices = [&](std::string& out) {
+    AppendSection(out, shaped.truncation_note);
+    if (shaped.spill_error.has_value() && !shaped.spill_error->empty()) {
+      AppendSection(out, "[Note: full output could not be saved: " +
+                             *shaped.spill_error + "]");
+    }
+    if (result.output_truncated_in_worker) {
+      AppendSection(
+          out,
+          "[Note: output reached worker output cap; additional output was "
+          "omitted.]");
+    }
+    AppendSection(out, clamp_notice);
+  };
 
   if (result.stop == ScriptStop::kCompleted) {
-    std::string body;
-    AppendSection(body, text_body);
-    AppendSection(body, console_block);
+    std::string body = shaped.body;
     if (body.empty()) {
       body = "Script completed (no output).";
     }
+    append_output_notices(body);
     return ToolOutcome{
         .tool_call_id = request.id,
         .name = request.name,
         .success = true,
         .content = std::move(body),
         .structured_json = details_json,
-        .raw_byte_size = 0,
+        .spilled_output_path = shaped.spill_path,
+        .raw_byte_size = static_cast<std::size_t>(shaped.total_bytes),
         .error = {},
         .error_presentation = ToolErrorPresentation::kToolRenderedBody,
     };
@@ -159,8 +305,9 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
         "Script execution ended with status '" + std::string{stop_name} + "'";
   }
   AppendSection(body, diag);
-  AppendSection(body, text_body);
-  AppendSection(body, console_block);
+  AppendSection(body, shaped.body);
+  append_output_notices(body);
+  AppendSection(body, FormatExecutedCallsSummary(result, counts));
 
   const std::string err_summary =
       (result.error_message.has_value() && !result.error_message->empty())
@@ -173,7 +320,8 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
       .success = false,
       .content = std::move(body),
       .structured_json = details_json,
-      .raw_byte_size = 0,
+      .spilled_output_path = shaped.spill_path,
+      .raw_byte_size = static_cast<std::size_t>(shaped.total_bytes),
       .error = pike::MakeError(ErrorCodeForStop(result.stop), err_summary),
       .error_presentation = ToolErrorPresentation::kToolRenderedBody,
   };

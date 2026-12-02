@@ -9,20 +9,43 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "BashSpill.hpp"
 
 namespace pike::tools::codemode {
 
 namespace {
 
 constexpr std::size_t kMaxWorkerStderrBytes = std::size_t{16} * 1024U;
+constexpr std::size_t kMaxCallErrorSummaryBytes = 200U;
+
+std::string BriefErrorSummary(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' ||
+                          raw.front() == '\r' || raw.front() == '\n')) {
+    raw.remove_prefix(1U);
+  }
+  const std::size_t nl = raw.find('\n');
+  std::string_view line =
+      nl == std::string_view::npos ? raw : raw.substr(0U, nl);
+  if (!line.empty() && line.back() == '\r') {
+    line.remove_suffix(1U);
+  }
+  if (line.size() > kMaxCallErrorSummaryBytes) {
+    return std::string{line.substr(0U, kMaxCallErrorSummaryBytes)} + "...";
+  }
+  return std::string{line};
+}
 
 std::uint64_t ElapsedMs(pike::EventLoop::Deadline started_at,
                         pike::EventLoop::Deadline finished_at) noexcept {
@@ -47,12 +70,18 @@ struct QueuedCall {
 struct CodemodeExecutor::RunSession
     : std::enable_shared_from_this<CodemodeExecutor::RunSession> {
   RunSession(pike::WeakHandle<CodemodeExecutor> exec_owner, ToolCallRequest req,
-             std::uint64_t eff_timeout_ms, pike::EventLoop::Deadline start_time,
-             NestedCallHost call_host, CodemodeExecutor::CompletionCallback cb)
+             std::uint64_t eff_timeout_ms,
+             std::optional<std::uint64_t> req_timeout_ms, bool clamped_timeout,
+             pike::EventLoop::Deadline start_time,
+             CodemodeRenderOptions render_opts, NestedCallHost call_host,
+             CodemodeExecutor::CompletionCallback cb)
       : owner(std::move(exec_owner)),
         request(std::move(req)),
         timeout_ms(eff_timeout_ms),
+        requested_timeout_ms(req_timeout_ms),
+        timeout_clamped(clamped_timeout),
         started_at(start_time),
+        render_options(std::move(render_opts)),
         host(std::move(call_host)),
         max_concurrent(host.max_concurrent_nested_calls > 0U
                            ? host.max_concurrent_nested_calls
@@ -67,20 +96,65 @@ struct CodemodeExecutor::RunSession
     }
     finished = true;
     script_settled = true;
-    pending_queue.clear();
-    nested_cancel.Cancel();
+    AbortNestedCalls();
     active_nested_ops.clear();
+
     result.wall_time_ms = ElapsedMs(started_at, pike::EventLoop::Now());
+    result.effective_timeout_ms = timeout_ms;
+    result.requested_timeout_ms = requested_timeout_ms;
+    result.timeout_clamped = timeout_clamped;
+    result.output_truncated_in_worker =
+        result.output_truncated_in_worker || streamed_output_truncated;
+
+    if (!streamed_text_items.empty()) {
+      if (result.text_items.empty()) {
+        result.text_items = std::move(streamed_text_items);
+      } else {
+        std::vector<std::string> merged = std::move(streamed_text_items);
+        merged.reserve(merged.size() + result.text_items.size());
+        for (std::string& item : result.text_items) {
+          merged.push_back(std::move(item));
+        }
+        result.text_items = std::move(merged);
+      }
+    }
+    if (!streamed_console_entries.empty()) {
+      if (result.console_entries.empty()) {
+        result.console_entries = std::move(streamed_console_entries);
+      } else {
+        std::vector<ConsoleEntryWire> merged =
+            std::move(streamed_console_entries);
+        merged.reserve(merged.size() + result.console_entries.size());
+        for (ConsoleEntryWire& entry : result.console_entries) {
+          merged.push_back(std::move(entry));
+        }
+        result.console_entries = std::move(merged);
+      }
+    }
+    for (NestedCallSummary& call : call_summaries) {
+      if (call.status == NestedCallStatus::kRunning) {
+        call.status = NestedCallStatus::kCancelled;
+      }
+    }
+    result.calls = std::move(call_summaries);
+
     if (result.worker_stderr.empty() && !worker_stderr.empty()) {
       result.worker_stderr = worker_stderr;
     }
     auto cb = std::move(on_complete);
     if (cb) {
-      cb(RenderScriptOutcome(request, result));
+      cb(RenderScriptOutcome(request, result, render_options));
     }
   }
 
   void AbortNestedCalls() {
+    abort_nested_requested = true;
+    for (const QueuedCall& queued : pending_queue) {
+      if (const auto it = call_index_by_id.find(queued.call_id);
+          it != call_index_by_id.end() && it->second < call_summaries.size()) {
+        call_summaries[it->second].status = NestedCallStatus::kCancelled;
+      }
+    }
     pending_queue.clear();
     nested_cancel.Cancel();
   }
@@ -114,6 +188,14 @@ struct CodemodeExecutor::RunSession
     if (finished || !exited || in_flight_calls > 0U) {
       return;
     }
+    if (cancelled) {
+      ScriptRunResult res{};
+      res.worker_stderr = worker_stderr;
+      res.stop = ScriptStop::kAborted;
+      res.error_message = "Script execution was interrupted";
+      Finish(std::move(res));
+      return;
+    }
     if (call_limit_exceeded && !complete_result.has_value()) {
       ScriptRunResult res{};
       res.stop = ScriptStop::kCallLimitExceeded;
@@ -122,7 +204,7 @@ struct CodemodeExecutor::RunSession
       Finish(std::move(res));
       return;
     }
-    if (complete_result.has_value() && !cancelled) {
+    if (complete_result.has_value()) {
       ScriptRunResult res = std::move(*complete_result);
       complete_result.reset();
       Finish(std::move(res));
@@ -133,8 +215,10 @@ struct CodemodeExecutor::RunSession
     res.worker_stderr = worker_stderr;
     const pike::ProcDriver::Outcome outcome =
         exit_outcome.value_or(pike::ProcDriver::Outcome{});
-    if (cancelled ||
-        outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
+    if (!transport_error.empty()) {
+      res.stop = ScriptStop::kWorkerFailed;
+      res.error_message = transport_error;
+    } else if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
       res.stop = ScriptStop::kAborted;
       res.error_message = "Script execution was interrupted";
     } else if (outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
@@ -147,9 +231,7 @@ struct CodemodeExecutor::RunSession
           outcome.SpawnError("failed to spawn codemode worker").message;
     } else {
       res.stop = ScriptStop::kWorkerFailed;
-      if (!transport_error.empty()) {
-        res.error_message = transport_error;
-      } else if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
+      if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
         res.error_message = "codemode worker terminated by signal " +
                             std::to_string(outcome.term_signal);
       } else {
@@ -243,6 +325,16 @@ struct CodemodeExecutor::RunSession
     }
     ++total_calls_seen;
     const bool read_only = host.is_read_only && host.is_read_only(msg.name);
+    const std::size_t summary_idx = call_summaries.size();
+    call_summaries.push_back(NestedCallSummary{
+        .call_id = msg.call_id,
+        .name = msg.name,
+        .read_only = read_only,
+        .status = NestedCallStatus::kRunning,
+        .duration_ms = 0,
+        .error = std::nullopt,
+    });
+    call_index_by_id.emplace(msg.call_id, summary_idx);
     pending_queue.push_back(QueuedCall{
         .call_id = msg.call_id,
         .name = std::move(msg.name),
@@ -292,6 +384,7 @@ struct CodemodeExecutor::RunSession
     }
     const std::uint64_t cid = call.call_id;
     const bool was_read_only = call.read_only;
+    call_started_at.emplace(cid, pike::EventLoop::Now());
     auto completed_sync = std::make_shared<bool>(false);
     auto self = shared_from_this();
     pike::AsyncOp nested_op = host.start_call(
@@ -334,6 +427,28 @@ struct CodemodeExecutor::RunSession
     }
     if (!was_read_only) {
       exclusive_in_flight = false;
+    }
+    if (const auto idx_it = call_index_by_id.find(call_id);
+        idx_it != call_index_by_id.end() &&
+        idx_it->second < call_summaries.size()) {
+      NestedCallSummary& summary = call_summaries[idx_it->second];
+      if (const auto start_it = call_started_at.find(call_id);
+          start_it != call_started_at.end()) {
+        summary.duration_ms =
+            ElapsedMs(start_it->second, pike::EventLoop::Now());
+        call_started_at.erase(start_it);
+      }
+      if (res.ok) {
+        summary.status = NestedCallStatus::kOk;
+      } else if (abort_nested_requested && (res.value == "Operation aborted" ||
+                                            res.value == "Command aborted")) {
+        summary.status = NestedCallStatus::kCancelled;
+      } else {
+        summary.status = NestedCallStatus::kError;
+        if (!res.value.empty()) {
+          summary.error = BriefErrorSummary(res.value);
+        }
+      }
     }
     if (finished) {
       return;
@@ -433,6 +548,25 @@ struct CodemodeExecutor::RunSession
       FailTransport("codemode worker sent malformed IPC JSON frame");
       return;
     }
+    if (header.type == "output") {
+      WorkerOutputWire msg{};
+      if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+        FailTransport("codemode worker sent malformed output frame");
+        return;
+      }
+      if (msg.truncated) {
+        streamed_output_truncated = true;
+      }
+      if (msg.channel == "text") {
+        streamed_text_items.push_back(std::move(msg.text));
+      } else if (msg.channel == "console") {
+        streamed_console_entries.push_back(ConsoleEntryWire{
+            .level = std::move(msg.level),
+            .text = std::move(msg.text),
+        });
+      }
+      return;
+    }
     if (header.type == "tool_call") {
       HandleToolCallFrame(line);
       return;
@@ -509,7 +643,10 @@ struct CodemodeExecutor::RunSession
   pike::WeakHandle<CodemodeExecutor> owner{};
   ToolCallRequest request{};
   std::uint64_t timeout_ms{kDefaultTimeoutMs};
+  std::optional<std::uint64_t> requested_timeout_ms{};
+  bool timeout_clamped{false};
   pike::EventLoop::Deadline started_at{};
+  CodemodeRenderOptions render_options{};
   NestedCallHost host{};
   std::size_t max_concurrent{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_total_calls{kDefaultMaxToolCalls};
@@ -520,12 +657,20 @@ struct CodemodeExecutor::RunSession
   std::string stdout_buffer{};
   std::string worker_stderr{};
   std::string transport_error{};
+  std::vector<std::string> streamed_text_items{};
+  std::vector<ConsoleEntryWire> streamed_console_entries{};
+  bool streamed_output_truncated{false};
+  std::vector<NestedCallSummary> call_summaries{};
+  std::unordered_map<std::uint64_t, std::size_t> call_index_by_id{};
+  std::unordered_map<std::uint64_t, pike::EventLoop::Deadline>
+      call_started_at{};
   std::deque<QueuedCall> pending_queue{};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_nested_ops{};
   std::size_t in_flight_calls{0};
   std::size_t total_calls_seen{0};
   bool exclusive_in_flight{false};
   bool draining_queue{false};
+  bool abort_nested_requested{false};
   std::optional<ScriptRunResult> complete_result{};
   std::optional<pike::ProcDriver::Outcome> exit_outcome{};
   bool stdin_closed{false};
@@ -536,7 +681,14 @@ struct CodemodeExecutor::RunSession
   bool finished{false};
 };
 
-CodemodeExecutor::CodemodeExecutor(pike::ProcDriver& procs) : procs_(procs) {}
+CodemodeExecutor::CodemodeExecutor(pike::ProcDriver& procs,
+                                   CodemodeConfig config,
+                                   std::string workspace_root,
+                                   std::string artifacts_dir)
+    : procs_(procs),
+      config_(std::move(config)),
+      workspace_root_(std::move(workspace_root)),
+      artifacts_dir_(std::move(artifacts_dir)) {}
 
 CodemodeExecutor::~CodemodeExecutor() {
   lifetime_.Invalidate();
@@ -547,14 +699,133 @@ CodemodeExecutor::~CodemodeExecutor() {
       session->ForceTeardown(procs_);
     }
   }
+  if (!fallback_spill_dir_.empty()) {
+    std::error_code ec;
+    (void)std::filesystem::remove_all(fallback_spill_dir_, ec);
+    fallback_spill_dir_.clear();
+  }
+}
+
+void CodemodeExecutor::UpdateWorkspaceRoot(std::string workspace_root) {
+  workspace_root_ = std::move(workspace_root);
+}
+
+std::string CodemodeExecutor::ResolveNormalizedArtifactsDir() const {
+  namespace fs = std::filesystem;
+  if (artifacts_dir_.empty()) {
+    return {};
+  }
+  fs::path base{artifacts_dir_};
+  if (base.is_relative()) {
+    if (!workspace_root_.empty()) {
+      base = fs::path{workspace_root_} / base;
+    } else {
+      std::error_code ec;
+      const fs::path abs = fs::absolute(base, ec);
+      if (!ec && !abs.empty()) {
+        base = abs;
+      }
+    }
+  }
+  base = base.lexically_normal();
+  if (base.is_relative()) {
+    std::error_code ec;
+    const fs::path abs = fs::absolute(base, ec);
+    if (!ec && !abs.empty()) {
+      base = abs.lexically_normal();
+    }
+  }
+  return base.generic_string();
+}
+
+std::string CodemodeExecutor::ResolveSpillDir(std::string_view session_id) {
+  namespace fs = std::filesystem;
+  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
+  if (!artifacts_root.empty()) {
+    const fs::path session_dir =
+        fs::path{artifacts_root} /
+        bash_kernel::SanitizeSpillSegment(session_id, "default");
+    return session_dir.generic_string();
+  }
+  if (!fallback_spill_dir_.empty()) {
+    return fallback_spill_dir_;
+  }
+  std::error_code ec;
+  fs::path tmp_base = fs::temp_directory_path(ec);
+  if (ec || tmp_base.empty()) {
+    tmp_base = "/tmp";
+  }
+  std::string tmpl = (tmp_base / "pike-codemode-spill-XXXXXX").generic_string();
+  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
+    fallback_spill_dir_ = made;
+    return fallback_spill_dir_;
+  }
+  return {};
 }
 
 pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                                             const detail::CodemodeArgs& args,
+                                            std::string session_id,
                                             NestedCallHost host,
                                             CompletionCallback on_complete) {
+  const std::uint64_t default_timeout_ms = config_.default_timeout_ms > 0U
+                                               ? config_.default_timeout_ms
+                                               : kDefaultTimeoutMs;
+  const std::uint64_t max_timeout_ms =
+      config_.max_timeout_ms > 0U ? config_.max_timeout_ms : kMaxTimeoutMs;
   const std::uint64_t effective_timeout_ms =
-      std::min(args.timeout_ms.value_or(kDefaultTimeoutMs), kMaxTimeoutMs);
+      std::min(args.timeout_ms.value_or(default_timeout_ms), max_timeout_ms);
+  const bool timeout_clamped =
+      args.timeout_ms.has_value() && *args.timeout_ms > max_timeout_ms;
+  const std::uint64_t memory_limit_bytes = config_.memory_limit_bytes > 0U
+                                               ? config_.memory_limit_bytes
+                                               : kDefaultMemoryLimitBytes;
+  const std::uint64_t max_stack_bytes = config_.max_stack_bytes > 0U
+                                            ? config_.max_stack_bytes
+                                            : kDefaultMaxStackBytes;
+  const std::uint64_t worker_max_output_chars =
+      config_.worker_max_output_chars > 0U ? config_.worker_max_output_chars
+                                           : kDefaultWorkerMaxOutputChars;
+  const std::uint64_t worker_max_output_items =
+      config_.worker_max_output_items > 0U ? config_.worker_max_output_items
+                                           : kDefaultWorkerMaxOutputItems;
+  const std::uint64_t default_lines = config_.max_output_lines > 0U
+                                          ? config_.max_output_lines
+                                          : bash_kernel::kDefaultMaxLines;
+  const std::uint64_t default_chars = config_.max_output_chars > 0U
+                                          ? config_.max_output_chars
+                                          : bash_kernel::kDefaultMaxChars;
+  const std::uint64_t default_tokens = config_.max_output_est_tokens > 0U
+                                           ? config_.max_output_est_tokens
+                                           : kDefaultMaxOutputTokens;
+  bash_kernel::BashBudget output_budget{
+      .max_lines = default_lines,
+      .max_chars = default_chars,
+      .max_est_tokens = default_tokens,
+      .per_line_cap = bash_kernel::kDefaultPerLineCap,
+  };
+  if (args.max_output_tokens.has_value()) {
+    const std::uint64_t tok =
+        std::max<std::uint64_t>(1U, *args.max_output_tokens);
+    output_budget.max_est_tokens = tok;
+    constexpr std::uint64_t kMaxCharsCap = kDefaultWorkerMaxOutputChars;
+    output_budget.max_chars =
+        tok > (kMaxCharsCap / 4U) ? kMaxCharsCap : (tok * 4U);
+    if (tok > default_tokens) {
+      const std::uint64_t scaled_lines =
+          (default_lines * tok + default_tokens - 1U) / default_tokens;
+      output_budget.max_lines = std::max(default_lines, scaled_lines);
+    }
+  }
+  CodemodeRenderOptions render_opts{
+      .output_budget = output_budget,
+      .spill_config =
+          bash_kernel::RollingSpillConfig{
+              .spill_dir = ResolveSpillDir(session_id),
+              .file_stem =
+                  bash_kernel::SanitizeSpillSegment(request.id, "codemode"),
+          },
+  };
   const auto started_at = pike::EventLoop::Now();
   const std::uint64_t effective_max_calls =
       host.max_tool_calls > 0U ? host.max_tool_calls : kDefaultMaxToolCalls;
@@ -564,8 +835,9 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                 [](const std::weak_ptr<RunSession>& w) { return w.expired(); });
 
   auto session = std::make_shared<RunSession>(
-      lifetime_.Weak(), request, effective_timeout_ms, started_at,
-      std::move(host), std::move(on_complete));
+      lifetime_.Weak(), request, effective_timeout_ms, args.timeout_ms,
+      timeout_clamped, started_at, std::move(render_opts), std::move(host),
+      std::move(on_complete));
   active_sessions_.push_back(session);
 
   pike::ProcDriver::SpawnConfig spawn_cfg{};
@@ -577,7 +849,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   spawn_cfg.termination_grace = std::chrono::milliseconds{200};
 
   std::vector<std::string> argv{
-      "/proc/self/exe",
+      config_.worker_executable.empty() ? std::string{"/proc/self/exe"}
+                                        : config_.worker_executable,
       std::string{kInternalCodemodeWorkerFlag},
   };
 
@@ -615,10 +888,10 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         .type = "start",
         .code = args.code,
         .timeout_ms = effective_timeout_ms,
-        .memory_limit_bytes = kDefaultMemoryLimitBytes,
-        .max_stack_bytes = kDefaultMaxStackBytes,
-        .max_output_chars = kDefaultWorkerMaxOutputChars,
-        .max_output_items = kDefaultWorkerMaxOutputItems,
+        .memory_limit_bytes = memory_limit_bytes,
+        .max_stack_bytes = max_stack_bytes,
+        .max_output_chars = worker_max_output_chars,
+        .max_output_items = worker_max_output_items,
         .max_tool_calls = effective_max_calls,
         .callable_tools = std::move(callable_tools),
     };

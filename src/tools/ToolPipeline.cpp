@@ -126,7 +126,8 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                     config.artifacts_dir, std::move(config.output_observer),
                     std::move(config.background_job_started_observer),
                     std::move(config.background_job_completed_observer)),
-      codemode_executor(procs),
+      codemode_executor(procs, config.codemode, config.workspace_root,
+                        config.artifacts_dir),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -159,6 +160,7 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
     config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                    "tool pipeline requires a workspace_root");
     bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
     return;
   }
   std::array<char, PATH_MAX> resolved{};
@@ -168,10 +170,12 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
         "workspace_root '" + config.workspace_root +
             "' is not an existing directory: " + std::strerror(errno));
     bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
     return;
   }
   config.workspace_root = resolved.data();
   bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+  codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
 }
 
 const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
@@ -1587,7 +1591,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 cur->BuildCodemodeHost(parent_id, bash_env);
             return cur->codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
-                std::move(host), std::move(done));
+                bash_env.session_id, std::move(host), std::move(done));
           },
           std::move(token), AsyncCancelMode::kGracefulSettle);
     }

@@ -68,7 +68,8 @@ class CodemodeExecutor {
  public:
   using CompletionCallback = std::move_only_function<void(ToolOutcome)>;
 
-  explicit CodemodeExecutor(pike::ProcDriver& procs);
+  CodemodeExecutor(pike::ProcDriver& procs, CodemodeConfig config,
+                   std::string workspace_root, std::string artifacts_dir);
   ~CodemodeExecutor();
 
   CodemodeExecutor(const CodemodeExecutor&) = delete;
@@ -76,8 +77,11 @@ class CodemodeExecutor {
   CodemodeExecutor(CodemodeExecutor&&) = delete;
   CodemodeExecutor& operator=(CodemodeExecutor&&) = delete;
 
+  void UpdateWorkspaceRoot(std::string workspace_root);
+
   [[nodiscard]] pike::AsyncOp StartScript(const ToolCallRequest& request,
                                           const detail::CodemodeArgs& args,
+                                          std::string session_id,
                                           NestedCallHost host,
                                           CompletionCallback on_complete);
 
@@ -86,7 +90,14 @@ class CodemodeExecutor {
  private:
   struct RunSession;
 
+  [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
+  [[nodiscard]] std::string ResolveSpillDir(std::string_view session_id);
+
   pike::ProcDriver& procs_;
+  CodemodeConfig config_{};
+  std::string workspace_root_{};
+  std::string artifacts_dir_{};
+  std::string fallback_spill_dir_{};
   std::vector<std::weak_ptr<RunSession>> active_sessions_{};
   // Declared last so reverse member destruction invalidates weak handles first.
   pike::LifetimeOwner<CodemodeExecutor> lifetime_{this};
