@@ -553,7 +553,10 @@ struct CodemodeExecutor::RunSession
         .value = std::move(res.value),
     };
     std::string payload;
-    if (glz::write_json(wire, payload)) {
+    constexpr auto kIpcWriteOpts =
+        glz::opt_true<glz::opts{.skip_null_members = true},
+                      glz::escape_control_characters_opt_tag{}>;
+    if (glz::write<kIpcWriteOpts>(wire, payload)) {
       FailTransport("failed to serialize codemode tool_result frame");
       return;
     }
@@ -686,7 +689,10 @@ struct CodemodeExecutor::RunSession
         .value = std::move(res.value),
     };
     std::string payload;
-    if (glz::write_json(reply, payload)) {
+    constexpr auto kIpcWriteOpts =
+        glz::opt_true<glz::opts{.skip_null_members = true},
+                      glz::escape_control_characters_opt_tag{}>;
+    if (glz::write<kIpcWriteOpts>(reply, payload)) {
       FailTransport("failed to serialize codemode discover_result frame");
       return;
     }
@@ -1074,7 +1080,10 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         .callable_tools = std::move(callable_tools),
     };
     std::string payload;
-    if (glz::write_json(start_msg, payload)) {
+    constexpr auto kIpcWriteOpts =
+        glz::opt_true<glz::opts{.skip_null_members = true},
+                      glz::escape_control_characters_opt_tag{}>;
+    if (glz::write<kIpcWriteOpts>(start_msg, payload)) {
       session->FailTransport("failed to serialize codemode start message");
     } else {
       (void)session->QueueFrame(std::move(payload));

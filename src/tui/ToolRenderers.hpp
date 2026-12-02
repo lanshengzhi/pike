@@ -54,6 +54,7 @@ struct ToolCardInput {
   std::string_view error_code{};
   std::string_view error_message{};
   std::string_view details_json{};
+  std::string_view progress_json{};
   ToolCardState state{ToolCardState::kSuccess};
 };
 

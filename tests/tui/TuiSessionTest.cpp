@@ -3,9 +3,11 @@
 #include "VirtualTerminal.hpp"
 
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include <pike/frontend/SessionChannel.hpp>
 #include <pike/session/ReadModel.hpp>
+#include <pike/session/RunOutcome.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/ImageUtils.hpp>
 #include <pike/tui/TuiApp.hpp>
@@ -80,6 +82,24 @@ std::string MakeToolCallsSse(const std::vector<MockToolCall>& calls) {
 
 std::string MakeBashToolSse(std::string_view id, std::string_view args_json) {
   return MakeToolCallsSse({{.id = id, .name = "bash", .args_json = args_json}});
+}
+
+std::string MakeCodemodeArgs(std::string_view code,
+                             std::optional<std::uint64_t> timeout_ms = {}) {
+  std::string args;
+  if (timeout_ms.has_value()) {
+    (void)glz::write_json(glz::obj{"code", code, "timeout_ms", *timeout_ms},
+                          args);
+  } else {
+    (void)glz::write_json(glz::obj{"code", code}, args);
+  }
+  return args;
+}
+
+std::string MakeCodemodeToolSse(std::string_view id, std::string_view code,
+                                std::optional<std::uint64_t> timeout_ms = {}) {
+  const std::string args = MakeCodemodeArgs(code, timeout_ms);
+  return MakeToolCallsSse({{.id = id, .name = "codemode", .args_json = args}});
 }
 
 struct TuiHarness {
@@ -939,4 +959,259 @@ TEST_CASE(
     CHECK(h.vt.Contains("[bash_stop: bg_1]"));
     h.Type("\x1b");
   }
+}
+
+TEST_CASE(
+    "TuiSession: codemode completed card renders Script Stop, wall time, "
+    "bounded previews, call summary, and toggles with Ctrl+O") {
+  const std::string script =
+      "// script-line-1\n"
+      "await tools.write({ path: 'f1.txt', content: 'v1' });\n"
+      "await tools.write({ path: 'f2.txt', content: 'v2' });\n"
+      "await tools.write({ path: 'f3.txt', content: 'v3' });\n"
+      "// script-line-5-hidden-when-collapsed\n"
+      "await tools.write({ path: 'f4.txt', content: 'v4' });\n"
+      "await tools.write({ path: 'f5.txt', content: 'v5' });\n"
+      "await tools.write({ path: 'f6.txt', content: 'v6' });\n"
+      "await tools.write({ path: 'f7.txt', content: 'v7' });\n"
+      "const out = [];\n"
+      "for (let i = 1; i <= 20; ++i) {\n"
+      "  out.push('CM-OUT-' + String(i).padStart(2, '0'));\n"
+      "}\n"
+      "return out.join('\\n');\n";
+
+  TuiHarness h{
+      {
+          MakeCodemodeToolSse("cm_done_1", script),
+          MakeTextSse("codemode finished"),
+      },
+      {},
+      120,
+      70,
+  };
+
+  h.SubmitLine("run codemode");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("codemode finished");
+  }));
+
+  // Dedicated codemode header with Script Stop, wall time, and call tally
+  // (not generic `code=` fallback).
+  CHECK(h.vt.Contains("codemode [completed]"));
+  CHECK((h.vt.Contains("ms)") || h.vt.Contains("s)")));
+  CHECK(h.vt.Contains("7 calls (7 ok)"));
+  CHECK_FALSE(h.vt.Contains("code=\"// script-line-1"));
+
+  // Collapsed view bounds script lines, recent nested calls, and output lines.
+  CHECK(h.vt.Contains("// script-line-1"));
+  CHECK_FALSE(h.vt.Contains("// script-line-5-hidden-when-collapsed"));
+  CHECK(h.vt.Contains("2 earlier calls, Ctrl+O to expand"));
+  CHECK(h.vt.Contains("[ok] write"));
+  CHECK(h.vt.Contains("\"f7.txt\""));
+  CHECK_FALSE(h.vt.Contains("\"f1.txt\""));
+  CHECK(h.vt.Contains("CM-OUT-01"));
+  CHECK_FALSE(h.vt.Contains("CM-OUT-20"));
+  CHECK(h.vt.Contains("Ctrl+O to expand"));
+
+  // Ctrl+O expands full script preview, earlier nested calls, and full output.
+  h.Type("\x0f");
+  CHECK(h.vt.Contains("// script-line-5-hidden-when-collapsed"));
+  CHECK(h.vt.Contains("\"f1.txt\""));
+  CHECK_FALSE(h.vt.Contains("2 earlier calls, Ctrl+O to expand"));
+  CHECK(h.vt.Contains("CM-OUT-20"));
+
+  // Pressing Ctrl+O again collapses the card back down.
+  h.Type("\x0f");
+  CHECK_FALSE(h.vt.Contains("// script-line-5-hidden-when-collapsed"));
+  CHECK_FALSE(h.vt.Contains("\"f1.txt\""));
+  CHECK_FALSE(h.vt.Contains("CM-OUT-20"));
+
+  // `/tree` overlay shows structured `[codemode: ...]` preview.
+  h.SubmitLine("/tree");
+  CHECK(h.vt.Contains("[codemode: // script-line-1]"));
+  h.Type("\x1b");
+}
+
+TEST_CASE(
+    "TuiSession: codemode live card streams nested call progress and settles "
+    "as an aborted card on Escape interrupt") {
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{
+      {
+          MakeCodemodeToolSse(
+              "cm_live_abort",
+              "// live-script-line-1\n"
+              "// live-script-line-2\n"
+              "// live-script-line-3\n"
+              "// live-script-line-4\n"
+              "// live-script-line-5-expanded-only\n"
+              "await tools.write({ path: 'before_abort.txt', content: "
+              "'persisted-ok' });\n"
+              "try {\n"
+              "  await tools.read({ path: 'missing-for-error.txt' });\n"
+              "} catch (e) {}\n"
+              "text('partial-live-output');\n"
+              "await tools.bash({ command: 'exec sleep 30' });\n"),
+      },
+      opts,
+      120,
+      50,
+  };
+
+  h.SubmitLine("run live codemode");
+  REQUIRE(pike::test::PumpUntil(
+      h.channel->Loop(),
+      [&] {
+        return h.vt.Contains("[running] bash") && h.vt.Contains("[ok] write") &&
+               h.vt.Contains("[error] read");
+      },
+      std::chrono::seconds{10}));
+
+  CHECK(h.vt.Contains("codemode [running]"));
+  CHECK(h.vt.Contains("3 calls (1 running, 1 ok, 1 error)"));
+  CHECK(h.vt.Contains("// live-script-line-1"));
+  CHECK_FALSE(h.vt.Contains("// live-script-line-5-expanded-only"));
+  CHECK(h.vt.Contains("before_abort.txt"));
+  CHECK(h.vt.Contains("missing-for-error.txt"));
+
+  // Ctrl+O expands the running script preview live and toggles back cleanly.
+  h.Type("\x0f");
+  CHECK(h.vt.Contains("// live-script-line-5-expanded-only"));
+  h.Type("\x0f");
+  CHECK_FALSE(h.vt.Contains("// live-script-line-5-expanded-only"));
+
+  // Interrupt running Script Execution via Escape and verify terminal Aborted
+  // card renders Script Stop, cancelled nested call, partial output, and
+  // status.
+  h.Type("\x1b[27u");
+  REQUIRE(pike::test::PumpUntil(
+      h.channel->Loop(),
+      [&] {
+        return h.channel->Snapshot().quiescent() &&
+               h.vt.Contains("codemode [aborted]");
+      },
+      std::chrono::seconds{10}));
+
+  CHECK(h.channel->Snapshot().last_outcome ==
+        pike::session::RunOutcome::kAborted);
+  CHECK(h.channel->Snapshot().active_tools.empty());
+  CHECK(h.vt.Contains("3 calls (1 ok, 1 error, 1 cancelled)"));
+  CHECK(h.vt.Contains("[cancelled] bash"));
+  CHECK(h.vt.Contains("partial-live-output"));
+  CHECK(h.vt.Contains("(aborted)"));
+}
+
+TEST_CASE(
+    "TuiSession: codemode error, validation, and Output Spill cards render "
+    "sanitized details live and after JSONL reload") {
+  const std::string err_args = MakeCodemodeArgs(
+      "await tools.write({ path: 'err_side.txt', content: 'ok' });\n"
+      "text('partial-err-out \\x1b]52;c;ZXZpbA==\\x07 clean');\n"
+      "throw new Error('boom-from-script');\n");
+  const std::string spill_args = MakeCodemodeArgs(
+      "const out = [];\n"
+      "for (let i = 1; i <= 2500; ++i) {\n"
+      "  out.push('CM-SPILL-' + String(i).padStart(4, '0'));\n"
+      "}\n"
+      "return out.join('\\n');\n");
+
+  TuiHarness h{
+      {
+          MakeToolCallsSse({
+              {.id = "cm_err", .name = "codemode", .args_json = err_args},
+              {.id = "cm_bad",
+               .name = "codemode",
+               .args_json = R"({"code":"   "})"},
+              {.id = "cm_spill", .name = "codemode", .args_json = spill_args},
+          }),
+          MakeTextSse("codemode errors and spill done"),
+      },
+      {},
+      140,
+      90,
+  };
+
+  h.SubmitLine("check codemode errors and spill");
+  REQUIRE(pike::test::PumpUntil(
+      h.channel->Loop(),
+      [&] {
+        return h.channel->Snapshot().quiescent() &&
+               h.vt.Contains("codemode errors and spill done");
+      },
+      std::chrono::seconds{15}));
+
+  // Script error card shows Script Stop, partial output, diagnostic, call
+  // summary, and strips hostile terminal escapes.
+  CAPTURE(h.vt.ScreenText());
+  CHECK(h.vt.Contains("codemode [script_error]"));
+  CHECK(h.vt.Contains("1 call (1 ok)"));
+  CHECK(h.vt.Contains("boom-from-script"));
+  CHECK(h.vt.Contains("partial-err-out"));
+  CHECK(h.vt.Contains("(script_error)"));
+  for (const std::string& osc : h.vt.OscPayloads()) {
+    CHECK(osc.find("ZXZpbA==") == std::string::npos);
+  }
+
+  // Framework validation error displays structured message without leaking
+  // `Error[...]:` prefixes.
+  const auto* validation =
+      pike::test::FindRecord<pike::session::ToolExecutionRecord>(
+          h.channel->Snapshot(),
+          [](const auto& tool) { return tool.tool_call_id == "cm_bad"; });
+  REQUIRE(validation != nullptr);
+  const auto& bad_rec =
+      std::get<pike::session::ToolExecutionRecord>(validation->record);
+  CHECK_FALSE(bad_rec.success);
+  REQUIRE_FALSE(bad_rec.error_message.empty());
+  CHECK(h.vt.Contains(bad_rec.error_message));
+  CHECK_FALSE(h.vt.Contains("Error[InvalidArgument]:"));
+  CHECK_FALSE(h.vt.Contains("Error[ToolExecutionFailed]:"));
+
+  // Spill card renders truncated metadata and the Output Spill path.
+  const auto* spill_entry =
+      pike::test::FindRecord<pike::session::ToolExecutionRecord>(
+          h.channel->Snapshot(),
+          [](const auto& tool) { return tool.tool_call_id == "cm_spill"; });
+  REQUIRE(spill_entry != nullptr);
+  const auto& spill_rec =
+      std::get<pike::session::ToolExecutionRecord>(spill_entry->record);
+  REQUIRE_FALSE(spill_rec.spilled_output_path.empty());
+  CHECK(h.vt.Contains("codemode [completed]"));
+  CHECK(h.vt.Contains("CM-SPILL-0001"));
+  CHECK(h.vt.Contains("(truncated; spill:"));
+  CHECK(h.vt.Contains("cm_spill.log"));
+
+  // Reopen the persisted JSONL session in a fresh TuiSession and verify the
+  // exact same codemode error, validation, and spill cards render after reload.
+  const std::string saved_locator = h.channel->Snapshot().session_locator;
+  REQUIRE_FALSE(saved_locator.empty());
+
+  TuiOptions reload_opts;
+  reload_opts.runtime.session.mode = SessionOpenSpec::Mode::kOpen;
+  reload_opts.runtime.session.session_arg = saved_locator;
+  reload_opts.runtime.session.cwd = h.workspace.Path();
+  reload_opts.runtime.resources.cwd = h.workspace.Path();
+  reload_opts.runtime.resources.config_dir = h.config_dir.Path();
+  reload_opts.runtime.resources.project_trust_override = true;
+  reload_opts.runtime.resources.has_ui = true;
+  reload_opts.runtime.tools.no_mcp = true;
+  reload_opts.runtime.offline = true;
+  reload_opts.runtime.background_tasks_enabled = true;
+
+  auto reopened = SessionChannel::Open(reload_opts.runtime);
+  REQUIRE(reopened.has_value());
+  VirtualTerminal vt2{140, 90};
+  TuiSession reloaded_session{**reopened, vt2, reload_opts, 140, 90};
+  reloaded_session.Start();
+
+  CHECK(vt2.Contains("codemode [script_error]"));
+  CHECK(vt2.Contains("boom-from-script"));
+  CHECK(vt2.Contains("(script_error)"));
+  CHECK(vt2.Contains(bad_rec.error_message));
+  CHECK_FALSE(vt2.Contains("Error[InvalidArgument]:"));
+  CHECK(vt2.Contains("(truncated; spill:"));
+  CHECK(vt2.Contains("cm_spill.log"));
+  reloaded_session.Stop();
 }

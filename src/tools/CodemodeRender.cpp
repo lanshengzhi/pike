@@ -261,7 +261,9 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  constexpr glz::opts kOpts{.skip_null_members = true};
+  constexpr auto kOpts =
+      glz::opt_true<glz::opts{.skip_null_members = true},
+                    glz::escape_control_characters_opt_tag{}>;
   if (glz::write<kOpts>(details, json)) {
     return "{}";
   }
@@ -286,7 +288,9 @@ std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  constexpr glz::opts kOpts{.skip_null_members = true};
+  constexpr auto kOpts =
+      glz::opt_true<glz::opts{.skip_null_members = true},
+                    glz::escape_control_characters_opt_tag{}>;
   if (glz::write<kOpts>(progress, json)) {
     return "{}";
   }

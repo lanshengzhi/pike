@@ -6,6 +6,7 @@
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <glaze/glaze.hpp>
@@ -159,6 +160,11 @@ constexpr std::size_t kGrepPreviewLines = 15;
 constexpr std::size_t kFindPreviewLines = 15;
 constexpr std::size_t kLsPreviewLines = 15;
 constexpr std::size_t kToolSearchPreviewLines = 10;
+constexpr std::size_t kCodemodeScriptCollapsedLines = 4;
+constexpr std::size_t kCodemodeCallsCollapsedLimit = 5;
+constexpr std::size_t kCodemodeOutputCollapsedLines = 15;
+constexpr int kCodemodeCallArgsCollapsedChars = 60;
+constexpr int kCodemodeCallErrorCollapsedChars = 80;
 constexpr std::size_t kFallbackPreviewLines = 10;
 constexpr int kCollapsedArgsMaxChars = 100;
 constexpr std::size_t kMaxPairedIntraLineDiffRun = 16;
@@ -1368,6 +1374,331 @@ std::vector<std::string> RenderToolSearchCard(const ToolCardInput& input,
   return out;
 }
 
+std::string FormatDurationMs(std::uint64_t ms) {
+  if (ms < 1000U) {
+    return std::to_string(ms) + "ms";
+  }
+  return pike::tools::bash_kernel::FormatDurationSeconds(ms);
+}
+
+std::optional<pike::tools::codemode::CodemodeDetailsWire>
+ParseCodemodeCardDetails(std::string_view details_json) {
+  if (TrimAscii(details_json).empty()) {
+    return std::nullopt;
+  }
+  pike::tools::codemode::CodemodeDetailsWire parsed{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed,
+                                                           details_json)) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+std::optional<pike::tools::codemode::CodemodeProgressWire>
+ParseCodemodeCardProgress(std::string_view progress_json) {
+  if (TrimAscii(progress_json).empty()) {
+    return std::nullopt;
+  }
+  pike::tools::codemode::CodemodeProgressWire parsed{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed,
+                                                           progress_json)) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+bool IsKnownCodemodeScriptStop(std::string_view stop) noexcept {
+  return stop == "completed" || stop == "script_error" || stop == "stalled" ||
+         stop == "memory_limit" || stop == "call_limit_exceeded" ||
+         stop == "timed_out" || stop == "aborted" || stop == "worker_failed";
+}
+
+std::string FormatCodemodeCallSummary(std::uint64_t total,
+                                      std::uint64_t running, std::uint64_t ok,
+                                      std::uint64_t failed,
+                                      std::uint64_t cancelled) {
+  if (total == 0U) {
+    return {};
+  }
+  std::string out = std::to_string(total) + (total == 1U ? " call" : " calls");
+  std::string breakdown;
+  const auto add_part = [&](std::uint64_t count, std::string_view label) {
+    if (count == 0U) {
+      return;
+    }
+    if (!breakdown.empty()) {
+      breakdown += ", ";
+    }
+    breakdown += std::to_string(count) + " " + std::string{label};
+  };
+  add_part(running, "running");
+  add_part(ok, "ok");
+  add_part(failed, "error");
+  add_part(cancelled, "cancelled");
+  if (!breakdown.empty()) {
+    out += " (" + breakdown + ")";
+  }
+  return out;
+}
+
+ThemeToken CodemodeStopToken(std::string_view stop) noexcept {
+  if (stop == "completed") {
+    return ThemeToken::kSuccess;
+  }
+  if (stop == "aborted") {
+    return ThemeToken::kWarning;
+  }
+  return ThemeToken::kError;
+}
+
+ThemeToken CodemodeCallStatusToken(std::string_view status) noexcept {
+  if (status == "ok") {
+    return ThemeToken::kSuccess;
+  }
+  if (status == "running" || status == "cancelled") {
+    return ThemeToken::kWarning;
+  }
+  if (status == "error") {
+    return ThemeToken::kError;
+  }
+  return ThemeToken::kMuted;
+}
+
+void AppendCodemodeScriptPreview(std::vector<std::string>& out,
+                                 const CodemodeToolCall& call,
+                                 const CardRenderCtx& ctx) {
+  if (!call.code.has_value() || TrimAscii(*call.code).empty()) {
+    return;
+  }
+  const std::vector<std::string> lines = PrepareOutputLines(*call.code);
+  if (lines.empty()) {
+    return;
+  }
+  out.emplace_back();
+  const std::size_t shown =
+      ctx.expanded ? lines.size()
+                   : std::min(lines.size(), kCodemodeScriptCollapsedLines);
+  for (std::size_t i = 0; i < shown; ++i) {
+    const std::string styled =
+        ctx.theme.Fg(ThemeToken::kBorderMuted, "│ ") +
+        (lines[i].empty() ? std::string{}
+                          : ctx.theme.Fg(ThemeToken::kMuted, lines[i]));
+    AppendWrapped(out, styled, ctx.content_w);
+  }
+  if (!ctx.expanded && lines.size() > kCodemodeScriptCollapsedLines) {
+    const std::size_t hidden = lines.size() - kCodemodeScriptCollapsedLines;
+    AppendWrapped(
+        out,
+        FormatExpandHint(
+            hidden, hidden == 1U ? "more script line" : "more script lines",
+            ctx.theme),
+        ctx.content_w);
+  }
+}
+
+std::string FormatCodemodeCallRow(
+    const pike::tools::codemode::CodemodeCallWire& call,
+    const CardRenderCtx& ctx) {
+  const std::string safe_status = call.status.empty()
+                                      ? std::string{"unknown"}
+                                      : SanitizeUntrustedOneLine(call.status);
+  const std::string safe_name = call.name.empty()
+                                    ? std::string{"tool"}
+                                    : SanitizeUntrustedOneLine(call.name);
+  std::string line = "  " +
+                     ctx.theme.Fg(CodemodeCallStatusToken(safe_status),
+                                  "[" + safe_status + "]") +
+                     " " + ctx.theme.Fg(ThemeToken::kAccent, safe_name);
+
+  if (!call.args_preview.empty()) {
+    std::string args = SanitizeUntrustedOneLine(call.args_preview);
+    if (!ctx.expanded) {
+      args = TruncateToWidth(args, kCodemodeCallArgsCollapsedChars);
+    }
+    line += " " + ctx.theme.Fg(ThemeToken::kMuted, args);
+  }
+  if (call.duration_ms.has_value()) {
+    line += " " + ctx.theme.Fg(ThemeToken::kMuted,
+                               "(" + FormatDurationMs(*call.duration_ms) + ")");
+  }
+  if (call.error_preview.has_value() && !call.error_preview->empty()) {
+    std::string err = SanitizeUntrustedOneLine(*call.error_preview);
+    if (!ctx.expanded) {
+      err = TruncateToWidth(err, kCodemodeCallErrorCollapsedChars);
+    }
+    line += " " + ctx.theme.Fg(ThemeToken::kError, "— " + err);
+  }
+  return line;
+}
+
+void AppendCodemodeCalls(
+    std::vector<std::string>& out,
+    const std::vector<pike::tools::codemode::CodemodeCallWire>& calls,
+    std::uint64_t total_calls, bool calls_truncated, const CardRenderCtx& ctx) {
+  if (calls.empty()) {
+    return;
+  }
+  out.emplace_back();
+  std::size_t start = 0;
+  if (!ctx.expanded && calls.size() > kCodemodeCallsCollapsedLimit) {
+    start = calls.size() - kCodemodeCallsCollapsedLimit;
+    const std::size_t hidden =
+        total_calls > kCodemodeCallsCollapsedLimit
+            ? static_cast<std::size_t>(total_calls -
+                                       kCodemodeCallsCollapsedLimit)
+            : start;
+    AppendWrapped(
+        out,
+        FormatExpandHint(
+            hidden, hidden == 1U ? "earlier call" : "earlier calls", ctx.theme),
+        ctx.content_w);
+  } else if (calls_truncated && total_calls > calls.size()) {
+    const std::uint64_t omitted = total_calls - calls.size();
+    AppendWrapped(out,
+                  ctx.theme.Fg(ThemeToken::kMuted,
+                               "... (" + std::to_string(omitted) +
+                                   (omitted == 1U ? " earlier call omitted)"
+                                                  : " earlier calls omitted)")),
+                  ctx.content_w);
+  }
+  for (std::size_t i = start; i < calls.size(); ++i) {
+    AppendWrapped(out, FormatCodemodeCallRow(calls[i], ctx), ctx.content_w);
+  }
+}
+
+std::string FormatCodemodeErrorStatus(
+    const ToolCardInput& input,
+    const std::optional<pike::tools::codemode::CodemodeDetailsWire>& details) {
+  if (details.has_value() && IsKnownCodemodeScriptStop(details->script_stop) &&
+      details->script_stop != "completed") {
+    const std::string safe_stop =
+        SanitizeUntrustedOneLine(details->script_stop);
+    if (safe_stop == "timed_out" && details->effective_timeout_ms > 0U) {
+      return "(timed_out after " +
+             FormatDurationMs(details->effective_timeout_ms) + ")";
+    }
+    return "(" + safe_stop + ")";
+  }
+  if (!input.error_message.empty()) {
+    return SanitizeUntrustedOutput(input.error_message);
+  }
+  if (!input.error_code.empty()) {
+    return "(" + SanitizeUntrustedOneLine(input.error_code) + ")";
+  }
+  return "(failed)";
+}
+
+std::vector<std::string> RenderCodemodeCard(const ToolCardInput& input,
+                                            const CodemodeToolCall& call,
+                                            const CardRenderCtx& ctx) {
+  const std::optional<pike::tools::codemode::CodemodeDetailsWire> details =
+      ParseCodemodeCardDetails(input.details_json);
+  const std::optional<pike::tools::codemode::CodemodeProgressWire> progress =
+      input.state == ToolCardState::kPending
+          ? ParseCodemodeCardProgress(input.progress_json)
+          : std::nullopt;
+  const bool has_script_stop =
+      details.has_value() && IsKnownCodemodeScriptStop(details->script_stop);
+
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("codemode"));
+  if (call.timeout_ms.has_value() && *call.timeout_ms > 0U) {
+    header +=
+        ctx.theme.Fg(ThemeToken::kMuted,
+                     " (timeout " + FormatDurationMs(*call.timeout_ms) + ")");
+  }
+  if (input.state == ToolCardState::kPending) {
+    header += " " + ctx.theme.Fg(ThemeToken::kWarning, "[running]");
+    if (progress.has_value()) {
+      const std::string call_summary = FormatCodemodeCallSummary(
+          progress->nested_calls_total, progress->nested_calls_running,
+          progress->nested_calls_ok, progress->nested_calls_failed,
+          progress->nested_calls_cancelled);
+      if (!call_summary.empty()) {
+        header += ctx.theme.Fg(ThemeToken::kMuted, " · " + call_summary);
+      }
+    }
+  } else if (details.has_value() && has_script_stop) {
+    const std::string safe_stop =
+        SanitizeUntrustedOneLine(details->script_stop);
+    header +=
+        " " + ctx.theme.Fg(CodemodeStopToken(safe_stop), "[" + safe_stop + "]");
+    header +=
+        ctx.theme.Fg(ThemeToken::kMuted,
+                     " (" + FormatDurationMs(details->wall_time_ms) + ")");
+    if (details->exited_early) {
+      header += ctx.theme.Fg(ThemeToken::kMuted, " (early exit)");
+    }
+    const std::string call_summary = FormatCodemodeCallSummary(
+        details->nested_calls_total, /*running=*/0U, details->nested_calls_ok,
+        details->nested_calls_failed, details->nested_calls_cancelled);
+    if (!call_summary.empty()) {
+      header += ctx.theme.Fg(ThemeToken::kMuted, " · " + call_summary);
+    }
+  }
+
+  std::vector<std::string> out;
+  AppendWrapped(out, header, ctx.content_w);
+  AppendCodemodeScriptPreview(out, call, ctx);
+
+  if (input.state == ToolCardState::kPending && progress.has_value()) {
+    AppendCodemodeCalls(out, progress->calls, progress->nested_calls_total,
+                        progress->calls_truncated, ctx);
+  } else if (details.has_value()) {
+    AppendCodemodeCalls(out, details->calls, details->nested_calls_total,
+                        details->calls_truncated, ctx);
+  }
+
+  const bool is_framework_error =
+      input.state == ToolCardState::kError && !has_script_stop &&
+      (!input.error_message.empty() || !input.error_code.empty());
+  if (!is_framework_error) {
+    const std::vector<std::string> lines = PrepareOutputLines(input.content);
+    AppendPreviewLines(out, lines, kCodemodeOutputCollapsedLines,
+                       ThemeToken::kToolOutput, ctx);
+  }
+
+  if (details.has_value()) {
+    const bool has_spill =
+        details->spill_path.has_value() && !details->spill_path->empty();
+    const bool has_spill_err =
+        details->spill_error.has_value() && !details->spill_error->empty();
+    if (details->truncated || details->worker_output_truncated || has_spill ||
+        has_spill_err) {
+      std::string meta = "(";
+      const auto add_meta = [&](std::string_view part) {
+        if (meta.size() > 1U) {
+          meta += "; ";
+        }
+        meta.append(part);
+      };
+      if (details->truncated || details->worker_output_truncated) {
+        add_meta("truncated");
+      }
+      if (has_spill) {
+        add_meta("spill: " + ShortenHomePath(SanitizeUntrustedOneLine(
+                                 *details->spill_path)));
+      }
+      if (has_spill_err) {
+        add_meta("spill error: " +
+                 SanitizeUntrustedOneLine(*details->spill_error));
+      }
+      meta += ")";
+      out.emplace_back();
+      AppendWrapped(out, ctx.theme.Fg(ThemeToken::kMuted, meta), ctx.content_w);
+    }
+  }
+
+  const bool failed_from_details = details.has_value() && has_script_stop &&
+                                   details->script_stop != "completed";
+  if (input.state == ToolCardState::kError || failed_from_details) {
+    const std::string status = FormatCodemodeErrorStatus(input, details);
+    out.emplace_back();
+    AppendWrapped(out, ctx.theme.Fg(ThemeToken::kError, status), ctx.content_w);
+  }
+  return out;
+}
+
 std::vector<std::string> RenderGenericToolCard(const ToolCardInput& input,
                                                const CardRenderCtx& ctx) {
   const std::optional<JsonObject> args = ParseJsonObject(input.arguments_json);
@@ -1501,6 +1832,9 @@ std::vector<std::string> RenderToolExecutionCard(
                      },
                      [&](const ToolSearchToolCall& call) {
                        return RenderToolSearchCard(input, call, ctx);
+                     },
+                     [&](const CodemodeToolCall& call) {
+                       return RenderCodemodeCard(input, call, ctx);
                      },
                      [&](const GenericToolCall&) {
                        return RenderGenericToolCard(input, ctx);

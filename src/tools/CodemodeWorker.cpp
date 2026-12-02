@@ -852,10 +852,13 @@ bool WriteAll(int fd, std::string_view data) noexcept {
   return true;
 }
 
+constexpr auto kIpcWriteOpts =
+    glz::opt_true<glz::opts{.skip_null_members = true},
+                  glz::escape_control_characters_opt_tag{}>;
+
 void EmitCompleteFrame(const WorkerCompleteWire& msg) {
   std::string payload;
-  constexpr glz::opts kOpts{.skip_null_members = true};
-  if (glz::write<kOpts>(msg, payload)) {
+  if (glz::write<kIpcWriteOpts>(msg, payload)) {
     return;
   }
   payload.push_back('\n');
@@ -864,7 +867,7 @@ void EmitCompleteFrame(const WorkerCompleteWire& msg) {
 
 bool EmitOutputFrame(const WorkerOutputWire& msg) {
   std::string payload;
-  if (glz::write_json(msg, payload)) {
+  if (glz::write<kIpcWriteOpts>(msg, payload)) {
     return true;
   }
   payload.push_back('\n');
@@ -1114,7 +1117,7 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
       .arguments_json = args_json.Copy(),
   };
   std::string payload;
-  if (glz::write_json(wire, payload)) {
+  if (glz::write<kIpcWriteOpts>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize tool_call frame");
   }
@@ -1169,8 +1172,7 @@ JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   wire.action = action.Copy();
 
   std::string payload;
-  constexpr glz::opts kSkip{.skip_null_members = true};
-  if (glz::write<kSkip>(wire, payload)) {
+  if (glz::write<kIpcWriteOpts>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize discover frame");
   }
