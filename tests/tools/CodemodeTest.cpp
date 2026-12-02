@@ -5,11 +5,17 @@
 
 #include <glaze/glaze.hpp>
 
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
+#include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -541,5 +547,961 @@ TEST_CASE(
         CHECK(details["script_stop"].get_string() == "timed_out");
       }
     }
+  }
+}
+
+TEST_CASE(
+    "Codemode: nested tool bridge, tools Proxy access, and observer "
+    "isolation") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "calls active built-in tools read, write, edit, grep, find, ls and "
+      "bypasses top-level observers") {
+    pike::test::WriteFile(workspace.Path() + "/seed.txt",
+                          "alpha line\nbeta target\ngamma line\n");
+
+    std::vector<std::string> observed_exec;
+    std::vector<std::string> observed_output;
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .selection = ToolSelectionOptions{.cli_tools =
+                                                  std::vector<std::string>{
+                                                      "+grep", "+find", "+ls"}},
+            .observer =
+                [&](const ToolCallRequest& req,
+                    ToolPipeline::ExecutionPhase phase) {
+                  observed_exec.push_back(
+                      req.name + ":" +
+                      (phase == ToolPipeline::ExecutionPhase::kStarted
+                           ? "start"
+                           : "finish"));
+                },
+            .output_observer =
+                [&](const pike::tools::ToolOutputChunk& chunk) {
+                  observed_output.push_back(chunk.tool_name + ":" + chunk.text);
+                },
+        }};
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const initial = await tools.read({ path: "seed.txt" });
+      await tools.write({ path: "sub/created.txt", content: "hello world\nsecond line\n" });
+      await tools.edit({
+        path: "sub/created.txt",
+        edits: [{ old_text: "hello world", new_text: "hello codemode" }],
+      });
+      const edited = await tools.read({ path: "sub/created.txt" });
+      const grepped = await tools.grep({ pattern: "codemode" });
+      const found = await tools.find({ pattern: "*.txt" });
+      const listed = await tools.ls({ path: "sub" });
+      const sh = await tools.bash({ command: "echo nested-stdout-secret" });
+      return { initial, edited, grepped, found, listed, sh };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["initial"].get_string().find("beta target") != std::string::npos);
+    CHECK(out["edited"].get_string().find("hello codemode") !=
+          std::string::npos);
+    CHECK(out["grepped"].get_string().find("created.txt") != std::string::npos);
+    CHECK(out["found"].get_string().find("seed.txt") != std::string::npos);
+    CHECK(out["listed"].get_string().find("created.txt") != std::string::npos);
+
+    CHECK(pike::test::ReadFile(workspace.Path() + "/sub/created.txt") ==
+          "hello codemode\nsecond line\n");
+
+    // Top-level observers must only see `codemode`, never nested calls or
+    // nested bash output chunks.
+    CHECK(observed_exec ==
+          std::vector<std::string>{"codemode:start", "codemode:finish"});
+    CHECK(observed_output.empty());
+  }
+
+  SUBCASE(
+      "mounts normalized jsName and raw bracket aliases on frozen Proxy with "
+      "first-come collisions and ranked near-match TypeError") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    auto make_echo = [](std::string name, std::string tag) {
+      pike::tools::DynamicTool tool;
+      tool.schema = {.name = std::move(name),
+                     .description = "echo tool",
+                     .parameters_json = R"({"type":"object"})"};
+      tool.read_only = true;
+      tool.start = [tag = std::move(tag)](
+                       const ToolCallRequest& req,
+                       pike::tools::DynamicTool::CompletionCallback done)
+          -> pike::AsyncOp {
+        done(pike::tools::DynamicToolResult{.content =
+                                                tag + ":" + req.arguments});
+        return {};
+      };
+      return tool;
+    };
+
+    REQUIRE(
+        pipeline.RegisterTool(make_echo("svc-alpha.get", "first")).has_value());
+    REQUIRE(pipeline.RegisterTool(make_echo("svc_alpha-get", "second"))
+                .has_value());
+    REQUIRE(
+        pipeline.RegisterTool(make_echo("9digits-tool", "num")).has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const viaJs = await tools.svc_alpha_get({ k: 1 });
+      const viaRaw1 = await tools["svc-alpha.get"]({ k: 2 });
+      const viaRaw2 = await tools["svc_alpha-get"]({ k: 3 });
+      const viaNumJs = await tools._9digits_tool({ k: 4 });
+      const viaNumRaw = await tools["9digits-tool"]({ k: 5 });
+
+      let mutateThrew = false;
+      try {
+        tools.injected = () => {};
+      } catch (e) {
+        mutateThrew = e instanceof TypeError;
+      }
+
+      let typoTypeError = false;
+      let typoMessage = "";
+      try {
+        void tools.raed;
+      } catch (e) {
+        typoTypeError = e instanceof TypeError;
+        typoMessage = String(e.message || e);
+      }
+
+      let mcpTypoMessage = "";
+      try {
+        void tools.svc_alpha_gte;
+      } catch (e) {
+        mcpTypoMessage = String(e.message || e);
+      }
+
+      return {
+        viaJs,
+        viaRaw1,
+        viaRaw2,
+        viaNumJs,
+        viaNumRaw,
+        mutateThrew,
+        typoTypeError,
+        typoMessage,
+        mcpTypoMessage,
+      };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["viaJs"].get_string().starts_with("first:"));
+    CHECK(out["viaRaw1"].get_string().starts_with("first:"));
+    CHECK(out["viaRaw2"].get_string().starts_with("second:"));
+    CHECK(out["viaNumJs"].get_string().starts_with("num:"));
+    CHECK(out["viaNumRaw"].get_string().starts_with("num:"));
+    CHECK(out["mutateThrew"].get_boolean() == true);
+    CHECK(out["typoTypeError"].get_boolean() == true);
+    CHECK(out["typoMessage"].get_string().find("read") != std::string::npos);
+    CHECK(out["mcpTypoMessage"].get_string().find("svc_alpha_get") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Codemode: visibility checks allow direct/deferred and block "
+    "model-only/hidden/excluded") {
+  using namespace std::chrono_literals;
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "calls registered kDeferred MCP tools directly while blocking "
+      "kModelOnly, kHidden, inactive, and excluded tools") {
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .selection =
+                ToolSelectionOptions{
+                    .cli_tools = std::vector<std::string>{"-edit"},
+                    .exclude_tools = {"write", "mcp__blocked__*"},
+                },
+        }};
+
+    // Register a custom kModelOnly dynamic tool and a kHidden dynamic tool.
+    auto make_simple = [](std::string name, pike::tools::ToolExposure exp) {
+      pike::tools::DynamicTool tool;
+      tool.schema = {.name = std::move(name),
+                     .description = "test dynamic tool",
+                     .parameters_json = R"({"type":"object"})"};
+      tool.exposure = exp;
+      tool.read_only = true;
+      tool.start = [](const ToolCallRequest&,
+                      pike::tools::DynamicTool::CompletionCallback done)
+          -> pike::AsyncOp {
+        done(pike::tools::DynamicToolResult{.content = "ok"});
+        return {};
+      };
+      return tool;
+    };
+    REQUIRE(pipeline
+                .RegisterTool(make_simple(
+                    "custom_model_only", pike::tools::ToolExposure::kModelOnly))
+                .has_value());
+    REQUIRE(pipeline
+                .RegisterTool(make_simple("custom_hidden",
+                                          pike::tools::ToolExposure::kHidden))
+                .has_value());
+
+    // Start two fake MCP servers: one deferred with `fail_tool` hidden, and one
+    // deferred server excluded by `exclude_tools`.
+    pike::tools::McpConfig mcp_cfg;
+    {
+      pike::tools::McpServerDefinition def;
+      def.transport = pike::tools::McpTransport::kStdio;
+      def.exposure = pike::tools::ToolExposure::kDeferred;
+      def.tool_exposure.emplace_back("fail_tool",
+                                     pike::tools::ToolExposure::kHidden);
+      def.stdio = {.name = "def",
+                   .argv = {PIKE_FAKE_MCP_SERVER_BIN, "normal"},
+                   .initialize_timeout = 5000ms,
+                   .request_timeout = 5000ms};
+      mcp_cfg.servers.push_back(std::move(def));
+    }
+    {
+      pike::tools::McpServerDefinition blocked;
+      blocked.transport = pike::tools::McpTransport::kStdio;
+      blocked.exposure = pike::tools::ToolExposure::kDeferred;
+      blocked.stdio = {.name = "blocked",
+                       .argv = {PIKE_FAKE_MCP_SERVER_BIN, "normal"},
+                       .initialize_timeout = 5000ms,
+                       .request_timeout = 5000ms};
+      mcp_cfg.servers.push_back(std::move(blocked));
+    }
+
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, mcp_cfg);
+    REQUIRE(host.has_value());
+    // Deferred tool is NOT in top-level ToolSchemas().
+    CHECK_FALSE(FindSchema(pipeline, "mcp__def__echo").has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      function isBlocked(name) {
+        try {
+          void tools[name];
+          return false;
+        } catch (e) {
+          return e instanceof TypeError;
+        }
+      }
+
+      const deferredRes = await tools.mcp__def__echo({ text: "hello-deferred" });
+      return {
+        deferredRes,
+        codemodeBlocked: isBlocked("codemode"),
+        toolSearchBlocked: isBlocked("tool_search"),
+        customModelOnlyBlocked: isBlocked("custom_model_only"),
+        customHiddenBlocked: isBlocked("custom_hidden"),
+        mcpHiddenBlocked: isBlocked("mcp__def__fail_tool"),
+        excludedBuiltinBlocked: isBlocked("write"),
+        cliMinusBuiltinBlocked: isBlocked("edit"),
+        excludedDeferredBlocked: isBlocked("mcp__blocked__echo"),
+        inactiveBuiltinBlocked: isBlocked("grep"),
+      };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    // Calling a deferred MCP tool inside codemode must not mutate top-level
+    // ToolSchemas().
+    CHECK_FALSE(FindSchema(pipeline, "mcp__def__echo").has_value());
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["deferredRes"].get_string().find("hello-deferred") !=
+          std::string::npos);
+    CHECK(out["codemodeBlocked"].get_boolean() == true);
+    CHECK(out["toolSearchBlocked"].get_boolean() == true);
+    CHECK(out["customModelOnlyBlocked"].get_boolean() == true);
+    CHECK(out["customHiddenBlocked"].get_boolean() == true);
+    CHECK(out["mcpHiddenBlocked"].get_boolean() == true);
+    CHECK(out["excludedBuiltinBlocked"].get_boolean() == true);
+    CHECK(out["cliMinusBuiltinBlocked"].get_boolean() == true);
+    CHECK(out["excludedDeferredBlocked"].get_boolean() == true);
+    CHECK(out["inactiveBuiltinBlocked"].get_boolean() == true);
+    host->Stop();
+  }
+
+  SUBCASE(
+      "host rejects nested call if tool becomes kHidden or kModelOnly "
+      "mid-script") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+    pike::tools::DynamicTool flip_hide;
+    flip_hide.schema = {.name = "flip_hide",
+                        .description = "hides target mid-script",
+                        .parameters_json = R"({"type":"object"})"};
+    flip_hide.read_only = false;
+    flip_hide.start = [&pipeline](
+                          const ToolCallRequest&,
+                          pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      (void)pipeline.UpdateToolExposure("ephemeral_tool",
+                                        pike::tools::ToolExposure::kHidden);
+      (void)pipeline.UpdateToolExposure("promoted_model_only",
+                                        pike::tools::ToolExposure::kModelOnly);
+      done(pike::tools::DynamicToolResult{.content = "flipped"});
+      return {};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(flip_hide)).has_value());
+
+    auto make_target = [](std::string name) {
+      pike::tools::DynamicTool t;
+      t.schema = {.name = std::move(name),
+                  .description = "target",
+                  .parameters_json = R"({"type":"object"})"};
+      t.read_only = true;
+      t.start = [](const ToolCallRequest&,
+                   pike::tools::DynamicTool::CompletionCallback done)
+          -> pike::AsyncOp {
+        done(pike::tools::DynamicToolResult{.content = "ran"});
+        return {};
+      };
+      return t;
+    };
+    REQUIRE(pipeline.RegisterTool(make_target("ephemeral_tool")).has_value());
+    REQUIRE(
+        pipeline.RegisterTool(make_target("promoted_model_only")).has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const fnHidden = tools.ephemeral_tool;
+      const fnModelOnly = tools.promoted_model_only;
+      const before = await fnHidden({});
+      await tools.flip_hide({});
+      let hiddenErr = "";
+      try {
+        await fnHidden({});
+      } catch (e) {
+        hiddenErr = String(e.message || e);
+      }
+      let modelOnlyErr = "";
+      try {
+        await fnModelOnly({});
+      } catch (e) {
+        modelOnlyErr = String(e.message || e);
+      }
+      return { before, hiddenErr, modelOnlyErr };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["before"].get_string() == "ran");
+    CHECK(out["hiddenErr"].get_string().find("hidden") != std::string::npos);
+    CHECK(out["modelOnlyErr"].get_string().find("model-only") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("Codemode: bounded concurrency, write serialization, and call cap") {
+  using namespace std::chrono_literals;
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "runs read_only nested calls concurrently up to configured cap and "
+      "serializes non-read_only nested calls") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .codemode = {.max_concurrent_nested_calls = 3U},
+                          }};
+
+    std::size_t ro_in_flight = 0U;
+    std::size_t ro_peak = 0U;
+    pike::tools::DynamicTool slow_ro;
+    slow_ro.schema = {.name = "slow_ro",
+                      .description = "async read-only tool",
+                      .parameters_json = R"({"type":"object"})"};
+    slow_ro.read_only = true;
+    slow_ro.start = [&loop, &ro_in_flight, &ro_peak](
+                        const ToolCallRequest& req,
+                        pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      ++ro_in_flight;
+      ro_peak = std::max(ro_peak, ro_in_flight);
+      auto shared_done =
+          std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+              std::move(done));
+      const std::string args = req.arguments;
+      const pike::OpId timer_op =
+          loop.ScheduleTimerAfter(25ms, [&ro_in_flight, shared_done, args]() {
+            --ro_in_flight;
+            if (*shared_done) {
+              auto cb = std::move(*shared_done);
+              cb(pike::tools::DynamicToolResult{.content = "ro:" + args});
+            }
+          });
+      return pike::AsyncOp{
+          .op = timer_op,
+          .cancel =
+              [&loop, &ro_in_flight, timer_op, shared_done]() {
+                if (loop.CancelTimer(timer_op)) {
+                  --ro_in_flight;
+                }
+                *shared_done = {};
+              },
+      };
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(slow_ro)).has_value());
+
+    std::size_t rw_in_flight = 0U;
+    std::size_t rw_peak = 0U;
+    std::vector<std::string> rw_log;
+    pike::tools::DynamicTool slow_rw;
+    slow_rw.schema = {.name = "slow_rw",
+                      .description = "async mutating tool",
+                      .parameters_json = R"({"type":"object"})"};
+    slow_rw.read_only = false;
+    slow_rw.start = [&loop, &rw_in_flight, &rw_peak, &rw_log](
+                        const ToolCallRequest& req,
+                        pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      ++rw_in_flight;
+      rw_peak = std::max(rw_peak, rw_in_flight);
+      rw_log.push_back("start:" + req.arguments);
+      auto shared_done =
+          std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+              std::move(done));
+      const std::string args = req.arguments;
+      const pike::OpId timer_op = loop.ScheduleTimerAfter(
+          15ms, [&rw_in_flight, &rw_log, shared_done, args]() {
+            rw_log.push_back("end:" + args);
+            --rw_in_flight;
+            if (*shared_done) {
+              auto cb = std::move(*shared_done);
+              cb(pike::tools::DynamicToolResult{.content = "rw:" + args});
+            }
+          });
+      return pike::AsyncOp{
+          .op = timer_op,
+          .cancel =
+              [&loop, &rw_in_flight, timer_op, shared_done]() {
+                if (loop.CancelTimer(timer_op)) {
+                  --rw_in_flight;
+                }
+                *shared_done = {};
+              },
+      };
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(slow_rw)).has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const roResults = await Promise.all([
+        tools.slow_ro({ i: 1 }),
+        tools.slow_ro({ i: 2 }),
+        tools.slow_ro({ i: 3 }),
+        tools.slow_ro({ i: 4 }),
+        tools.slow_ro({ i: 5 }),
+        tools.slow_ro({ i: 6 }),
+        tools.slow_ro({ i: 7 }),
+      ]);
+      const rwResults = await Promise.all([
+        tools.slow_rw({ i: 1 }),
+        tools.slow_rw({ i: 2 }),
+        tools.slow_rw({ i: 3 }),
+      ]);
+      // Chained file write -> edit -> read inside Promise.all stays safe via
+      // host FIFO write serialization.
+      await Promise.all([
+        tools.write({ path: "seq.txt", content: "v1\n" }),
+        tools.edit({ path: "seq.txt", edits: [{ old_text: "v1", new_text: "v2" }] }),
+        tools.edit({ path: "seq.txt", edits: [{ old_text: "v2", new_text: "v3" }] }),
+      ]);
+      const finalFile = await tools.read({ path: "seq.txt" });
+      return {
+        roCount: roResults.length,
+        rwCount: rwResults.length,
+        finalFile,
+      };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    CHECK(ro_peak == 3U);
+    CHECK(rw_peak == 1U);
+    CHECK(rw_log == std::vector<std::string>{
+                        R"(start:{"i":1})",
+                        R"(end:{"i":1})",
+                        R"(start:{"i":2})",
+                        R"(end:{"i":2})",
+                        R"(start:{"i":3})",
+                        R"(end:{"i":3})",
+                    });
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["roCount"].get_number() == 7);
+    CHECK(out["rwCount"].get_number() == 3);
+    CHECK(out["finalFile"].get_string().find("v3") != std::string::npos);
+  }
+
+  SUBCASE(
+      "enforces max_tool_calls cap and terminates uncatchably with "
+      "CallLimitExceeded") {
+    pike::test::WriteFile(workspace.Path() + "/f.txt", "ok\n");
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .codemode = {.max_tool_calls = 4U},
+                          }};
+
+    const ToolOutcome at_cap = RunCode(loop, pipeline, R"(
+      for (let i = 0; i < 4; ++i) {
+        await tools.read({ path: "f.txt" });
+      }
+      return "exactly-4-ok";
+    )");
+    CAPTURE(at_cap.content);
+    CHECK(at_cap.success);
+    CHECK(at_cap.content.find("exactly-4-ok") != std::string::npos);
+
+    const ToolOutcome over_cap = RunCode(loop, pipeline, R"(
+      text("before-cap");
+      for (let i = 0; i < 6; ++i) {
+        try {
+          await tools.read({ path: "f.txt" });
+        } catch (_e) {
+          text("caught-cap-bug");
+        }
+      }
+      return "sneaked-past-cap";
+    )");
+    CAPTURE(over_cap.content);
+    CHECK_FALSE(over_cap.success);
+    CHECK(over_cap.content.find("before-cap") != std::string::npos);
+    CHECK(over_cap.content.find("caught-cap-bug") == std::string::npos);
+    CHECK(over_cap.content.find("sneaked-past-cap") == std::string::npos);
+    REQUIRE(over_cap.structured_json.has_value());
+    if (over_cap.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *over_cap.structured_json));
+      CHECK(details["script_stop"].get_string() == "call_limit_exceeded");
+    }
+  }
+}
+
+TEST_CASE(
+    "Codemode: MCP structured output and nested bash programmatic contracts") {
+  using namespace std::chrono_literals;
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "MCP tools declaring outputSchema resolve to parsed structuredContent "
+      "even when isError is true; unstructured tools resolve to text or "
+      "reject") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+    pike::tools::McpConfig cfg;
+    pike::tools::McpServerDefinition srv;
+    srv.transport = pike::tools::McpTransport::kStdio;
+    srv.exposure = pike::tools::ToolExposure::kDeferred;
+    srv.stdio = {.name = "st",
+                 .argv = {PIKE_FAKE_MCP_SERVER_BIN, "structured"},
+                 .initialize_timeout = 5000ms,
+                 .request_timeout = 5000ms};
+    cfg.servers.push_back(std::move(srv));
+
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, cfg);
+    REQUIRE(host.has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const okStruct = await tools.mcp__st__structured_ok({});
+      const errStruct = await tools.mcp__st__structured_err({});
+      const plainText = await tools.mcp__st__plain_echo({ hello: "world" });
+      let plainFailIsError = false;
+      let plainFailMsg = "";
+      try {
+        await tools.mcp__st__plain_fail({});
+      } catch (e) {
+        plainFailIsError = e instanceof Error;
+        plainFailMsg = String(e.message || e);
+      }
+      return {
+        okSum: okStruct.sum,
+        okItemsLen: okStruct.items.length,
+        errOk: errStruct.ok,
+        errCode: errStruct.code,
+        plainIsString: typeof plainText === "string",
+        plainHasWorld: String(plainText).includes("world"),
+        plainFailIsError,
+        plainFailMsg,
+      };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["okSum"].get_number() == 7);
+    CHECK(out["okItemsLen"].get_number() == 2);
+    CHECK(out["errOk"].get_boolean() == false);
+    CHECK(out["errCode"].get_number() == 422);
+    CHECK(out["plainIsString"].get_boolean() == true);
+    CHECK(out["plainHasWorld"].get_boolean() == true);
+    CHECK(out["plainFailIsError"].get_boolean() == true);
+    CHECK(out["plainFailMsg"].get_string().find("plain-boom") !=
+          std::string::npos);
+    host->Stop();
+  }
+
+  SUBCASE(
+      "nested bash resolves on zero/non-zero Exited and OrphanedPipe, rejects "
+      "on TimedOut and disabled backgrounding, and uses 1 MiB output budget") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .bash =
+                                  {
+                                      .background_tasks_enabled = true,
+                                      .termination_grace = 150ms,
+                                      .orphan_pipe_drain = 80ms,
+                                      .background_launch_window = 50ms,
+                                  },
+                              .artifacts_dir = workspace.Path() + "/artifacts",
+                          }};
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      const okRes = await tools.bash({ command: "printf 'hello\\n'" });
+      const emptyRes = await tools.bash({ command: "true" });
+      const nonZeroRes = await tools.bash({ command: "printf 'bad\\n'; exit 7" });
+      const orphanRes = await tools.bash({
+        command: "(sleep 10 &) ; printf 'orphan-ok\\n'; exit 3",
+      });
+
+      let bgRejected = false;
+      try {
+        await tools.bash({ command: "echo hi", background: true });
+      } catch (e) {
+        bgRejected = e instanceof Error;
+      }
+
+      let timeoutRejected = false;
+      let timeoutMsg = "";
+      try {
+        await tools.bash({ command: "sleep 10", timeout: 0.1 });
+      } catch (e) {
+        timeoutRejected = e instanceof Error;
+        timeoutMsg = String(e.message || e);
+      }
+
+      // ~120 KiB exceeds top-level 50 KiB Read Budget but stays well inside
+      // nested bash's 1 MiB script-visible budget -> must NOT truncate.
+      const medRes = await tools.bash({
+        command: "head -c 120000 /dev/zero | tr '\\0' 'A'",
+      });
+
+      // ~1.2 MiB exceeds 1 MiB script-visible budget -> must truncate & spill.
+      const bigRes = await tools.bash({
+        command: "head -c 1250000 /dev/zero | tr '\\0' 'B'",
+      });
+      const spillSnippet = bigRes.spill_path
+        ? await tools.read({ path: bigRes.spill_path, limit: 2 })
+        : "";
+
+      return {
+        okOutput: okRes.output,
+        okExit: okRes.exit_code,
+        okStop: okRes.execution_stop,
+        okTrunc: okRes.truncated,
+        okHasSpill: "spill_path" in okRes,
+        okWallType: typeof okRes.wall_time_ms,
+        emptyOutput: emptyRes.output,
+        nonZeroOutput: nonZeroRes.output,
+        nonZeroExit: nonZeroRes.exit_code,
+        nonZeroStop: nonZeroRes.execution_stop,
+        orphanOutput: orphanRes.output,
+        orphanExit: orphanRes.exit_code,
+        orphanStop: orphanRes.execution_stop,
+        bgRejected,
+        timeoutRejected,
+        timeoutMsg,
+        medLen: medRes.output.length,
+        medTrunc: medRes.truncated,
+        bigTrunc: bigRes.truncated,
+        bigHasSpill: typeof bigRes.spill_path === "string" && bigRes.spill_path.length > 0,
+        spillReadable: spillSnippet.includes("BBBB"),
+      };
+    )");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
+
+    glz::generic out{};
+    REQUIRE(!glz::read_json(out, r.content));
+    CHECK(out["okOutput"].get_string() == "hello\n");
+    CHECK(out["okExit"].get_number() == 0);
+    CHECK(out["okStop"].get_string() == "exited");
+    CHECK(out["okTrunc"].get_boolean() == false);
+    CHECK(out["okHasSpill"].get_boolean() == false);
+    CHECK(out["okWallType"].get_string() == "number");
+    CHECK(out["emptyOutput"].get_string().empty());
+    CHECK(out["nonZeroOutput"].get_string() == "bad\n");
+    CHECK(out["nonZeroExit"].get_number() == 7);
+    CHECK(out["nonZeroStop"].get_string() == "exited");
+    CHECK(out["orphanOutput"].get_string().find("orphan-ok") !=
+          std::string::npos);
+    CHECK(out["orphanExit"].get_number() == 3);
+    CHECK(out["orphanStop"].get_string() == "orphaned_pipe");
+    CHECK(out["bgRejected"].get_boolean() == true);
+    CHECK(out["timeoutRejected"].get_boolean() == true);
+    CHECK(out["timeoutMsg"].get_string().find("timed out") !=
+          std::string::npos);
+    CHECK(out["medLen"].get_number() == 120000);
+    CHECK(out["medTrunc"].get_boolean() == false);
+    CHECK(out["bigTrunc"].get_boolean() == true);
+    CHECK(out["bigHasSpill"].get_boolean() == true);
+    CHECK(out["spillReadable"].get_boolean() == true);
+  }
+}
+
+TEST_CASE(
+    "Codemode: cascading cancellation aborts in-flight nested calls and "
+    "reaps child processes") {
+  using namespace std::chrono_literals;
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  auto wait_pid_dead = [](pid_t pid) -> bool {
+    if (pid <= 0) {
+      return true;
+    }
+    return ::kill(pid, 0) == -1 && errno == ESRCH;
+  };
+
+  auto parse_pid_file = [](const std::string& path) -> pid_t {
+    const auto text = pike::ReadFileToString(path);
+    if (!text.has_value() || text->empty()) {
+      return 0;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(text->c_str(), &end, 10);
+    return (end != text->c_str() && val > 0) ? static_cast<pid_t>(val) : 0;
+  };
+
+  SUBCASE(
+      "early return, exit(), and uncaught error immediately cancel unawaited "
+      "in-flight nested calls") {
+    for (const std::string_view mode : {
+             std::string_view{"return"},
+             std::string_view{"exit"},
+             std::string_view{"throw"},
+         }) {
+      CAPTURE(mode);
+      ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+      bool hang_started = false;
+      bool hang_cancelled = false;
+      pike::tools::DynamicTool hang_ro;
+      hang_ro.schema = {.name = "hang_ro",
+                        .description = "never finishes until cancelled",
+                        .parameters_json = R"({"type":"object"})"};
+      hang_ro.read_only = true;
+      hang_ro.start = [&loop, &hang_started, &hang_cancelled](
+                          const ToolCallRequest&,
+                          pike::tools::DynamicTool::CompletionCallback done)
+          -> pike::AsyncOp {
+        hang_started = true;
+        auto shared_done =
+            std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+                std::move(done));
+        const pike::OpId timer_op =
+            loop.ScheduleTimerAfter(30s, [shared_done]() {
+              if (*shared_done) {
+                auto cb = std::move(*shared_done);
+                cb(pike::tools::DynamicToolResult{.content = "late"});
+              }
+            });
+        return pike::AsyncOp{
+            .op = timer_op,
+            .cancel =
+                [&loop, &hang_cancelled, timer_op, shared_done]() {
+                  hang_cancelled = true;
+                  (void)loop.CancelTimer(timer_op);
+                  *shared_done = {};
+                },
+        };
+      };
+      REQUIRE(pipeline.RegisterTool(std::move(hang_ro)).has_value());
+
+      pike::tools::DynamicTool fast_ro;
+      fast_ro.schema = {.name = "fast_ro",
+                        .description = "resolves after 20ms",
+                        .parameters_json = R"({"type":"object"})"};
+      fast_ro.read_only = true;
+      fast_ro.start = [&loop](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+          -> pike::AsyncOp {
+        auto shared_done =
+            std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+                std::move(done));
+        const pike::OpId timer_op =
+            loop.ScheduleTimerAfter(20ms, [shared_done]() {
+              if (*shared_done) {
+                auto cb = std::move(*shared_done);
+                cb(pike::tools::DynamicToolResult{.content = "fast-ok"});
+              }
+            });
+        return pike::AsyncOp{
+            .op = timer_op,
+            .cancel =
+                [&loop, timer_op, shared_done]() {
+                  (void)loop.CancelTimer(timer_op);
+                  *shared_done = {};
+                },
+        };
+      };
+      REQUIRE(pipeline.RegisterTool(std::move(fast_ro)).has_value());
+
+      std::string script =
+          "void tools.hang_ro({});\n"
+          "await tools.fast_ro({});\n";
+      if (mode == "return") {
+        script += "return 'ended-early';\n";
+      } else if (mode == "exit") {
+        script += "text('exited-early');\nexit();\n";
+      } else {
+        script += "throw new Error('early-throw');\n";
+      }
+
+      const ToolOutcome r = RunCode(loop, pipeline, script);
+      CAPTURE(r.content);
+      CHECK(hang_started);
+      CHECK(hang_cancelled);
+      if (mode == "throw") {
+        CHECK_FALSE(r.success);
+        CHECK(r.content.find("early-throw") != std::string::npos);
+      } else {
+        CHECK(r.success);
+      }
+    }
+  }
+
+  SUBCASE("timeout cancels in-flight nested bash subprocess with no orphan") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .bash = {.termination_grace = 150ms,
+                                       .interrupt_settle_wait = 300ms},
+                          }};
+    const std::string pid_file = workspace.Path() + "/timeout_child.pid";
+    std::string args;
+    const std::string code = "await tools.bash({ command: \"echo $$ > '" +
+                             pid_file + "'; exec sleep 30\" });";
+    (void)glz::write_json(
+        glz::obj{"code", code, "timeout_ms", std::uint64_t{250}}, args);
+
+    const ToolOutcome r = RunCodemode(loop, pipeline, std::move(args));
+    CAPTURE(r.content);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kTimeout);
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "timed_out");
+    }
+    const pid_t child_pid = parse_pid_file(pid_file);
+    REQUIRE(child_pid > 0);
+    CHECK(wait_pid_dead(child_pid));
+  }
+
+  SUBCASE(
+      "outer CancelToken immediately cancels in-flight nested bash subprocess "
+      "and settles as Aborted") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .bash = {.termination_grace = 150ms,
+                                       .interrupt_settle_wait = 300ms},
+                          }};
+    const std::string pid_file = workspace.Path() + "/cancel_child.pid";
+    const std::string code = "await tools.bash({ command: \"echo $$ > '" +
+                             pid_file + "'; exec sleep 30\" });";
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "cm_cancel",
+                        .name = "codemode",
+                        .arguments = MakeCodeArgs(code)},
+    };
+
+    pike::CancelSource cancel_source;
+    std::optional<std::vector<ToolOutcome>> outcomes;
+    pike::AsyncOp batch_op = pike::StartTask(
+        loop, pipeline.ExecuteBatch(calls, {}, cancel_source.Token()),
+        [&outcomes](std::vector<ToolOutcome> res) {
+          outcomes.emplace(std::move(res));
+        });
+
+    // Wait via EventLoop timers until the nested bash child has actually
+    // started and written its PID file, then cancel the outer token.
+    pid_t child_pid = 0;
+    const auto poll_deadline = pike::EventLoop::Now() + 5s;
+    std::function<void()> poll_pid;
+    poll_pid = [&]() {
+      child_pid = parse_pid_file(pid_file);
+      if (child_pid > 0 || pike::EventLoop::Now() >= poll_deadline ||
+          outcomes.has_value()) {
+        cancel_source.Cancel();
+        return;
+      }
+      (void)loop.ScheduleTimerAfter(10ms, poll_pid);
+    };
+    (void)loop.ScheduleTimerAfter(10ms, poll_pid);
+
+    REQUIRE(
+        loop.RunUntil(batch_op.op, pike::EventLoop::Now() + 10s).has_value());
+    REQUIRE(outcomes.has_value());
+    REQUIRE(outcomes->size() == 1U);
+    const ToolOutcome& r = outcomes->front();
+    CAPTURE(r.content);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kCancelled);
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "aborted");
+    }
+    REQUIRE(child_pid > 0);
+    CHECK(wait_pid_dead(child_pid));
+  }
+
+  SUBCASE(
+      "early return with unawaited nested bash subprocess kills child before "
+      "returning") {
+    ToolPipeline pipeline{loop,
+                          {
+                              .workspace_root = workspace.Path(),
+                              .bash = {.termination_grace = 150ms,
+                                       .interrupt_settle_wait = 300ms},
+                          }};
+    const std::string pid_file = workspace.Path() + "/early_return_child.pid";
+    const std::string code = "void tools.bash({ command: \"echo $$ > '" +
+                             pid_file +
+                             "'; exec sleep 30\" });\n"
+                             "const t0 = Date.now();\n"
+                             "while (Date.now() - t0 < 80) {}\n"
+                             "return 'returned-while-bash-running';\n";
+
+    const ToolOutcome r = RunCode(loop, pipeline, code);
+    CAPTURE(r.content);
+    CHECK(r.success);
+    CHECK(r.content.find("returned-while-bash-running") != std::string::npos);
+    const pid_t child_pid = parse_pid_file(pid_file);
+    REQUIRE(child_pid > 0);
+    CHECK(wait_pid_dead(child_pid));
   }
 }

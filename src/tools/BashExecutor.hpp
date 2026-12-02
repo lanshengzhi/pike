@@ -34,6 +34,8 @@ class BashExecutor {
   };
 
   using ToolCallback = std::move_only_function<void(ToolOutcome)>;
+  using RawBashCallback =
+      std::move_only_function<void(pike::Result<bash_kernel::BashOutcome>)>;
   using StopCallback = std::move_only_function<void(pike::Result<StopResult>)>;
 
   BashExecutor(pike::EventLoop& loop, BashConfig config,
@@ -67,6 +69,15 @@ class BashExecutor {
                                         const BashSessionEnv& bash_env,
                                         ToolCallback on_complete);
 
+  // Starts a nested `bash` execution for `codemode`: forces
+  // `background_tasks_enabled = false`, suppresses top-level `OutputObserver`,
+  // applies `budget`, and delivers the typed `BashOutcome` directly.
+  [[nodiscard]] pike::AsyncOp StartBashForScript(const ToolCallRequest& request,
+                                                 const BashArgs& args,
+                                                 const BashSessionEnv& bash_env,
+                                                 bash_kernel::BashBudget budget,
+                                                 RawBashCallback on_complete);
+
   // Stops a running or already-finished Background Job (used by `bash_stop`,
   // `StopJob`, and `StopAllJobs`).
   [[nodiscard]] pike::AsyncOp StartStopJob(std::string_view job_id,
@@ -96,6 +107,11 @@ class BashExecutor {
   [[nodiscard]] bool CanAdopt() const noexcept {
     return running_jobs_.size() < max_jobs_;
   }
+  [[nodiscard]] pike::AsyncOp StartBashInternal(
+      const ToolCallRequest& request, const BashArgs& args,
+      const BashSessionEnv& bash_env, bool allow_background,
+      bool emit_output_observer, bash_kernel::BashBudget budget,
+      ToolCallback on_complete, RawBashCallback on_raw_complete);
   [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
   [[nodiscard]] std::string ResolveSpillDir(std::string_view session_id);
 

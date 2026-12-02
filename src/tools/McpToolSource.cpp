@@ -79,24 +79,23 @@ Result<DynamicToolResult> TranslateMcpCallResult(
     const std::string& server_name, const std::string& tool_name,
     McpResult<McpCallResult> result) {
   if (!result.has_value()) return std::unexpected(result.error().ToError());
+  DynamicToolResult out;
+  out.content_blocks = std::move(result->content_blocks);
+  if (!result->structured_json.empty()) {
+    out.structured_json = result->structured_json;
+  }
   if (result->is_error) {
     std::string msg =
         "MCP tool '" + server_name + "__" + tool_name + "' reported an error";
     if (!result->content_text.empty()) msg += ": " + result->content_text;
-    return std::unexpected(
-        MakeError(ErrorCode::kToolExecutionFailed, std::move(msg)));
+    out.content = std::move(msg);
+    out.is_error = true;
+    return out;
   }
-  DynamicToolResult out;
   if (!result->content_text.empty())
     out.content = std::move(result->content_text);
   else if (!result->structured_json.empty())
-    out.content = result->structured_json;
-  out.content_blocks = std::move(result->content_blocks);
-  if (!result->result_without_meta_json.empty()) {
-    out.structured_json = std::move(result->result_without_meta_json);
-  } else if (!result->structured_json.empty()) {
-    out.structured_json = std::move(result->structured_json);
-  }
+    out.content = std::move(result->structured_json);
   return out;
 }
 
@@ -449,7 +448,10 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
         .exposure = ResolveMcpToolExposure(options.default_exposure,
                                            options.tool_exposure, tool.name),
         .tool_namespace = std::move(ns_info),
-        .output_schema_json = tool.output_schema_json,
+        .output_schema_json =
+            tool.output_schema_json.empty()
+                ? std::nullopt
+                : std::optional<std::string>{tool.output_schema_json},
         .start =
             [&source, tool_name = tool.name, server_name = server](
                 const ToolCallRequest& req,

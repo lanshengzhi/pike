@@ -56,7 +56,18 @@ struct ToolPipeline::Impl {
   [[nodiscard]] const DynamicTool* FindDynamic(std::string_view name) const;
   [[nodiscard]] DynamicTool* FindDynamicMutable(std::string_view name);
   [[nodiscard]] bool IsExcludedBySelection(std::string_view name) const;
+  [[nodiscard]] bool IsExplicitlyDeniedByCliModifiers(
+      std::string_view name) const;
   [[nodiscard]] bool HasRegisteredTool(std::string_view name) const;
+  [[nodiscard]] pike::Status CheckNestedVisibility(std::string_view name) const;
+  [[nodiscard]] bool IsNestedToolReadOnly(std::string_view name) const;
+  [[nodiscard]] std::vector<codemode::CallableToolEntryWire>
+  CollectCallableToolsForCodemode() const;
+  [[nodiscard]] static pike::Task<codemode::NestedCallResult>
+  ExecuteNestedCallCoroutine(pike::WeakHandle<Impl> owner, ToolCallRequest req,
+                             BashSessionEnv bash_env, pike::CancelToken token);
+  [[nodiscard]] codemode::NestedCallHost BuildCodemodeHost(
+      std::string parent_call_id, BashSessionEnv bash_env);
   void SetActiveTools(std::vector<std::string> names);
   void SyncPromotedTools(std::span<const std::string> names);
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ActivateTools(

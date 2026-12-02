@@ -163,6 +163,15 @@ std::string ToolsListResult(const std::string& id, std::string_view mode,
   if (mode == "malformed-list") {
     return R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)";
   }
+  if (mode == "structured") {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"result":{"tools":[)"
+           R"({"name":"structured_ok","description":"Return structured object.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"sum":{"type":"integer"},"items":{"type":"array"}}}},)"
+           R"({"name":"structured_err","description":"Return structured object with isError=true.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"ok":{"type":"boolean"},"code":{"type":"integer"}}}},)"
+           R"({"name":"plain_echo","description":"Plain text echo.","inputSchema":{"type":"object"}},)"
+           R"({"name":"plain_fail","description":"Plain text error.","inputSchema":{"type":"object"}})"
+           R"(]}})";
+  }
   return R"({"jsonrpc":"2.0","id":)" + id +
          R"(,"result":{"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo."}},"required":["text"]}},{"name":"fail_tool","description":"Report a tool error.","inputSchema":{"type":"object"}}]}})";
 }
@@ -172,6 +181,20 @@ std::string CallToolResponse(const std::string& id, std::string_view mode,
   if (mode == "rpc-error") {
     return R"({"jsonrpc":"2.0","id":)" + id +
            R"(,"error":{"code":-32602,"message":"Invalid params","data":{"detail":"missing text"}}})";
+  }
+  if (mode == "structured") {
+    if (Contains(line, "\"name\":\"structured_ok\"")) {
+      return R"({"jsonrpc":"2.0","id":)" + id +
+             R"(,"result":{"content":[{"type":"text","text":"fallback-text"}],"structuredContent":{"sum":7,"items":["a","b"]},"isError":false}})";
+    }
+    if (Contains(line, "\"name\":\"structured_err\"")) {
+      return R"({"jsonrpc":"2.0","id":)" + id +
+             R"(,"result":{"content":[{"type":"text","text":"validation failed"}],"structuredContent":{"ok":false,"code":422},"isError":true}})";
+    }
+    if (Contains(line, "\"name\":\"plain_fail\"")) {
+      return R"({"jsonrpc":"2.0","id":)" + id +
+             R"(,"result":{"content":[{"type":"text","text":"plain-boom"}],"isError":true}})";
+    }
   }
   if (Contains(line, "\"name\":\"fail_tool\"")) {
     return R"({"jsonrpc":"2.0","id":)" + id +

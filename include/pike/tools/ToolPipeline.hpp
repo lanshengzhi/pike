@@ -90,6 +90,17 @@ struct BashConfig {
   std::uint64_t spill_tail_bytes{std::uint64_t{13} * 1024U * 1024U};
 };
 
+struct CodemodeConfig {
+  // Maximum concurrent in-flight nested tool calls per Script Execution
+  // (`read_only` calls run concurrently up to this cap; non-`read_only` calls
+  // serialize on the host). Zero falls back to the default (8).
+  std::size_t max_concurrent_nested_calls{8U};
+  // Maximum total nested tool calls allowed per Script Execution before
+  // terminating with `ScriptStop::kCallLimitExceeded`. Zero falls back to the
+  // default (200).
+  std::size_t max_tool_calls{200U};
+};
+
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
@@ -195,6 +206,7 @@ class ToolPipeline {
   struct Config {
     std::string workspace_root{};
     BashConfig bash{};
+    CodemodeConfig codemode{};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};

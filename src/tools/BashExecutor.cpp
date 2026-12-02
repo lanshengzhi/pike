@@ -141,8 +141,8 @@ struct BashExecutor::Execution {
             std::uint64_t start_epoch_ms, std::string display_cmd,
             bash_kernel::BashBudget budget,
             bash_kernel::RollingSpillConfig spill_cfg, ToolCallRequest req,
-            ToolCallback cb, bool bg_requested,
-            std::optional<std::uint64_t> fg_timeout_ms,
+            ToolCallback cb, RawBashCallback raw_cb, bool emit_output,
+            bool bg_requested, std::optional<std::uint64_t> fg_timeout_ms,
             std::optional<std::uint64_t> req_timeout_ms,
             std::optional<std::uint64_t> bg_hard_timeout_ms, bool clamped)
       : loop(loop_ref),
@@ -152,6 +152,8 @@ struct BashExecutor::Execution {
         shaper(budget, std::move(spill_cfg)),
         request(std::move(req)),
         on_complete(std::move(cb)),
+        on_raw_complete(std::move(raw_cb)),
+        emit_output_observer(emit_output),
         background_requested(bg_requested),
         foreground_timeout_ms(fg_timeout_ms),
         requested_timeout_ms(req_timeout_ms),
@@ -194,6 +196,8 @@ struct BashExecutor::Execution {
   bash_kernel::OutputShaper shaper;
   ToolCallRequest request;
   ToolCallback on_complete;
+  RawBashCallback on_raw_complete;
+  bool emit_output_observer{true};
   bool background_requested{false};
   std::optional<std::uint64_t> foreground_timeout_ms{};
   std::optional<std::uint64_t> requested_timeout_ms{};
@@ -376,7 +380,8 @@ void BashExecutor::HandleOutput(const pike::WeakHandle<BashExecutor>& owner,
     return;
   }
   const std::string sanitized = exec->shaper.FeedRaw(data);
-  if (!sanitized.empty() && !exec->shaper.IsBinary()) {
+  if (exec->emit_output_observer && !sanitized.empty() &&
+      !exec->shaper.IsBinary()) {
     if (auto on_output = cur->output_observer_) {
       on_output(ToolOutputChunk{
           .tool_call_id = exec->request.id,
@@ -566,7 +571,8 @@ void BashExecutor::CompleteForeground(BashExecutor* cur,
   }
   const std::uint64_t wall_ms = ElapsedWallMs(exec->started_at);
   const std::string trailing = exec->shaper.FlushLive();
-  if (cur != nullptr && !trailing.empty() && !exec->shaper.IsBinary()) {
+  if (cur != nullptr && exec->emit_output_observer && !trailing.empty() &&
+      !exec->shaper.IsBinary()) {
     if (auto on_output = cur->output_observer_) {
       on_output(ToolOutputChunk{
           .tool_call_id = exec->request.id,
@@ -577,7 +583,7 @@ void BashExecutor::CompleteForeground(BashExecutor* cur,
     }
   }
   bash_kernel::BashOutputSummary summary = exec->shaper.Finish();
-  const bash_kernel::BashOutcome bash_outcome{
+  bash_kernel::BashOutcome bash_outcome{
       .stop = std::move(stop),
       .wall_time_ms = wall_ms,
       .foreground_timeout_ms = exec->foreground_timeout_ms,
@@ -586,6 +592,10 @@ void BashExecutor::CompleteForeground(BashExecutor* cur,
       .extra_note = std::move(extra_note),
       .output = std::move(summary),
   };
+  if (auto raw_cb = std::move(exec->on_raw_complete)) {
+    raw_cb(std::move(bash_outcome));
+    return;
+  }
   ToolOutcome tool =
       bash_kernel::RenderBashToolOutcome(exec->request, bash_outcome);
   if (auto cb = std::move(exec->on_complete)) {
@@ -674,6 +684,33 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
                                       const BashArgs& args,
                                       const BashSessionEnv& bash_env,
                                       ToolCallback on_complete) {
+  const bash_kernel::BashBudget budget{
+      .max_lines = config_.max_output_lines,
+      .max_chars = config_.max_output_chars,
+      .max_est_tokens = config_.max_output_est_tokens,
+      .per_line_cap = bash_kernel::kDefaultPerLineCap,
+  };
+  return StartBashInternal(
+      request, args, bash_env, config_.background_tasks_enabled,
+      /*emit_output_observer=*/true, budget, std::move(on_complete), {});
+}
+
+pike::AsyncOp BashExecutor::StartBashForScript(const ToolCallRequest& request,
+                                               const BashArgs& args,
+                                               const BashSessionEnv& bash_env,
+                                               bash_kernel::BashBudget budget,
+                                               RawBashCallback on_complete) {
+  return StartBashInternal(request, args, bash_env,
+                           /*allow_background=*/false,
+                           /*emit_output_observer=*/false, budget, {},
+                           std::move(on_complete));
+}
+
+pike::AsyncOp BashExecutor::StartBashInternal(
+    const ToolCallRequest& request, const BashArgs& args,
+    const BashSessionEnv& bash_env, bool allow_background,
+    bool emit_output_observer, bash_kernel::BashBudget budget,
+    ToolCallback on_complete, RawBashCallback on_raw_complete) {
   const tool_wire::BashWire wire{
       .command = args.command,
       .timeout = args.timeout_seconds,
@@ -681,7 +718,7 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
   };
   const bash_kernel::BashPrepareConfig prepare_cfg{
       .workspace_root = workspace_root_,
-      .background_tasks_enabled = config_.background_tasks_enabled,
+      .background_tasks_enabled = allow_background,
       .default_foreground_timeout_ms =
           config_.default_timeout.count() > 0
               ? static_cast<std::uint64_t>(config_.default_timeout.count())
@@ -690,14 +727,18 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
   pike::Result<bash_kernel::BashRequest> prepared =
       bash_kernel::PrepareBashRequest(wire, prepare_cfg, bash_env);
   if (!prepared.has_value()) {
-    if (on_complete) {
+    if (on_raw_complete) {
+      on_raw_complete(std::unexpected(std::move(prepared.error())));
+    } else if (on_complete) {
       on_complete(FailOutcome(request, std::move(prepared.error())));
     }
     return {};
   }
 
   if (prepared->background_requested && !CanAdopt()) {
-    if (on_complete) {
+    if (on_raw_complete) {
+      on_raw_complete(std::unexpected(MakeMaxBackgroundJobsError(max_jobs_)));
+    } else if (on_complete) {
       on_complete(FailOutcome(request, MakeMaxBackgroundJobsError(max_jobs_)));
     }
     return {};
@@ -718,12 +759,6 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
       .env_unset = prepared->child_env.env_unset,
   };
 
-  const bash_kernel::BashBudget budget{
-      .max_lines = config_.max_output_lines,
-      .max_chars = config_.max_output_chars,
-      .max_est_tokens = config_.max_output_est_tokens,
-      .per_line_cap = bash_kernel::kDefaultPerLineCap,
-  };
   const bash_kernel::RollingSpillConfig spill_cfg{
       .spill_dir = ResolveSpillDir(bash_env.session_id),
       .file_stem = request.id,
@@ -734,10 +769,10 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
 
   auto exec = std::make_shared<Execution>(
       loop_, started_at, started_ms, prepared->display_command, budget,
-      spill_cfg, request, std::move(on_complete),
-      prepared->background_requested, prepared->foreground_timeout_ms,
-      prepared->requested_timeout_ms, prepared->background_hard_timeout_ms,
-      prepared->timeout_clamped);
+      spill_cfg, request, std::move(on_complete), std::move(on_raw_complete),
+      emit_output_observer, prepared->background_requested,
+      prepared->foreground_timeout_ms, prepared->requested_timeout_ms,
+      prepared->background_hard_timeout_ms, prepared->timeout_clamped);
   const auto owner = lifetime_.Weak();
   auto spawned = procs_.Spawn(
       {prepared->shell.executable, "-c", prepared->raw_command},
@@ -750,7 +785,7 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
       });
   if (!spawned.has_value()) {
     exec->phase = Execution::Phase::kFinished;
-    const bash_kernel::BashOutcome failed_outcome{
+    bash_kernel::BashOutcome failed_outcome{
         .stop =
             bash_kernel::SpawnFailed{
                 .err_no = static_cast<int>(spawned.error().sys_or_http_code),
@@ -760,7 +795,9 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
         .requested_timeout_ms = exec->requested_timeout_ms,
         .timeout_clamped = exec->timeout_clamped,
     };
-    if (auto cb = std::move(exec->on_complete)) {
+    if (auto raw_cb = std::move(exec->on_raw_complete)) {
+      raw_cb(std::move(failed_outcome));
+    } else if (auto cb = std::move(exec->on_complete)) {
       cb(bash_kernel::RenderBashToolOutcome(exec->request, failed_outcome));
     }
     return {};
@@ -771,8 +808,8 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
   foreground_executions_.emplace(proc_op, exec);
 
   // Single hard-timeout timer mechanism for synchronous kill-on-timeout
-  // (`!background_tasks_enabled`) and explicit `background: true` + `timeout`.
-  if (!config_.background_tasks_enabled) {
+  // (`!allow_background`) and explicit `background: true` + `timeout`.
+  if (!allow_background) {
     if (prepared->foreground_timeout_ms.has_value() &&
         *prepared->foreground_timeout_ms > 0U) {
       ScheduleHardTimeout(exec, *prepared->foreground_timeout_ms);

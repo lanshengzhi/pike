@@ -11,6 +11,9 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/StringUtils.hpp"
+
+#include <glaze/glaze.hpp>
 
 #include <array>
 #include <limits.h>
@@ -151,8 +154,117 @@ bool ToolPipeline::Impl::IsExcludedBySelection(std::string_view name) const {
   return false;
 }
 
+bool ToolPipeline::Impl::IsExplicitlyDeniedByCliModifiers(
+    std::string_view name) const {
+  if (!selection.cli_tools.has_value()) {
+    return false;
+  }
+  bool denied = false;
+  for (const std::string& entry : *selection.cli_tools) {
+    if (pike::config::IsToolModifier(entry) && entry.size() > 1U &&
+        detail::MatchesToolPattern(std::string_view{entry}.substr(1U), name)) {
+      denied = (entry[0] == '-');
+    }
+  }
+  return denied;
+}
+
 bool ToolPipeline::Impl::HasRegisteredTool(std::string_view name) const {
   return FindBuiltin(name) != nullptr || FindDynamic(name) != nullptr;
+}
+
+pike::Status ToolPipeline::Impl::CheckNestedVisibility(
+    std::string_view name) const {
+  if (selection.no_tools) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "tool '" + std::string{name} + "' is disabled by tool selection");
+  }
+  if (IsExcludedBySelection(name) || IsExplicitlyDeniedByCliModifiers(name)) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "tool '" + std::string{name} + "' is excluded by tool selection");
+  }
+  if (const detail::ToolSpec* spec = FindBuiltin(name)) {
+    if (spec->exposure == ToolExposure::kModelOnly) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} +
+                            "' is model-only and cannot be called from "
+                            "codemode");
+    }
+    if (spec->exposure == ToolExposure::kHidden) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} + "' is hidden");
+    }
+    if (selection.no_builtin_tools &&
+        detail::IsCoreBuiltinToolName(spec->name,
+                                      config.bash.background_tasks_enabled)) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "tool '" + std::string{name} + "' is disabled by tool selection");
+    }
+    if (spec->exposure == ToolExposure::kDirect && !IsActiveTool(spec->name)) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} + "' is not active");
+    }
+    return pike::Ok();
+  }
+  if (const DynamicTool* dyn = FindDynamic(name)) {
+    if (dyn->exposure == ToolExposure::kModelOnly) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} +
+                            "' is model-only and cannot be called from "
+                            "codemode");
+    }
+    if (dyn->exposure == ToolExposure::kHidden) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} + "' is hidden");
+    }
+    if (dyn->exposure == ToolExposure::kDirect &&
+        !IsActiveTool(dyn->schema.name)) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + std::string{name} + "' is not active");
+    }
+    return pike::Ok();
+  }
+  return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                    "unknown tool '" + std::string{name} + "'");
+}
+
+bool ToolPipeline::Impl::IsNestedToolReadOnly(std::string_view name) const {
+  if (const detail::ToolSpec* spec = FindBuiltin(name)) {
+    return spec->read_only;
+  }
+  if (const DynamicTool* dyn = FindDynamic(name)) {
+    return dyn->read_only;
+  }
+  // Unknown tools fail immediately during validation without mutating state.
+  return true;
+}
+
+std::vector<codemode::CallableToolEntryWire>
+ToolPipeline::Impl::CollectCallableToolsForCodemode() const {
+  std::vector<codemode::CallableToolEntryWire> entries;
+  std::unordered_set<std::string> seen;
+  auto try_add = [&](const std::string& name) {
+    if (seen.contains(name) || !CheckNestedVisibility(name).has_value()) {
+      return;
+    }
+    seen.insert(name);
+    entries.push_back(codemode::CallableToolEntryWire{
+        .raw_name = name,
+        .js_name = codemode::NormalizeCodemodeIdentifier(name),
+    });
+  };
+  for (const std::string& name : active_tools) {
+    try_add(name);
+  }
+  for (const std::unique_ptr<DynamicTool>& dyn : dynamic_tools) {
+    if (dyn->exposure == ToolExposure::kDeferred) {
+      try_add(dyn->schema.name);
+    }
+  }
+  return entries;
 }
 
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
@@ -762,6 +874,224 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
   co_return UnwrapOffloadedOutcome(req, std::move(res));
 }
 
+template <typename StartFn>
+class AsyncRawBashAwaiter {
+ public:
+  AsyncRawBashAwaiter(StartFn start_fn, pike::CancelToken token)
+      : start_fn_(std::move(start_fn)), token_(std::move(token)) {}
+
+  AsyncRawBashAwaiter(const AsyncRawBashAwaiter&) = delete;
+  AsyncRawBashAwaiter& operator=(const AsyncRawBashAwaiter&) = delete;
+  AsyncRawBashAwaiter(AsyncRawBashAwaiter&&) = delete;
+  AsyncRawBashAwaiter& operator=(AsyncRawBashAwaiter&&) = delete;
+
+  ~AsyncRawBashAwaiter() {
+    cancel_reg_.Reset();
+    if (state_ != nullptr) {
+      state_->detached = true;
+      state_->awaiting = {};
+      if (!state_->done) {
+        state_->done = true;
+        pike::AsyncOp inner = std::move(state_->op);
+        state_->op = {};
+        inner.Cancel();
+      }
+    }
+  }
+
+  [[nodiscard]] bool await_ready() noexcept {
+    if (token_.IsCancelled()) {
+      immediate_ = bash_kernel::BashOutcome{
+          .stop = bash_kernel::Aborted{.still_stopping = false}};
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool await_suspend(std::coroutine_handle<> awaiting) {
+    auto state = std::make_shared<SharedState>();
+    state->awaiting = awaiting;
+    state->suspending = true;
+    state_ = state;
+
+    pike::AsyncOp op =
+        start_fn_([state](pike::Result<bash_kernel::BashOutcome> res) {
+          if (state->done) {
+            return;
+          }
+          state->done = true;
+          state->op = {};
+          state->result.emplace(std::move(res));
+          if (!state->suspending && !state->detached && state->awaiting) {
+            const auto handle = std::exchange(state->awaiting, {});
+            handle.resume();
+          }
+        });
+
+    if (state->done) {
+      state->suspending = false;
+      return false;
+    }
+
+    state->op = std::move(op);
+    if (token_.CanBeCancelled()) {
+      cancel_reg_ = token_.OnCancel([state]() {
+        if (state->done || state->detached || state->cancel_requested) {
+          return;
+        }
+        state->cancel_requested = true;
+        pike::AsyncOp inner = std::move(state->op);
+        state->op = {};
+        inner.Cancel();
+      });
+    }
+
+    state->suspending = false;
+    if (state->done) {
+      cancel_reg_.Reset();
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] pike::Result<bash_kernel::BashOutcome> await_resume() {
+    cancel_reg_.Reset();
+    if (state_ != nullptr && state_->result.has_value()) {
+      return std::move(*state_->result);
+    }
+    if (immediate_.has_value()) {
+      return std::move(*immediate_);
+    }
+    return bash_kernel::BashOutcome{
+        .stop = bash_kernel::Aborted{.still_stopping = false}};
+  }
+
+ private:
+  struct SharedState {
+    std::coroutine_handle<> awaiting{};
+    pike::AsyncOp op{};
+    std::optional<pike::Result<bash_kernel::BashOutcome>> result{};
+    bool suspending{false};
+    bool done{false};
+    bool detached{false};
+    bool cancel_requested{false};
+  };
+
+  StartFn start_fn_;
+  pike::CancelToken token_;
+  pike::CancelToken::Registration cancel_reg_{};
+  std::shared_ptr<SharedState> state_{};
+  std::optional<pike::Result<bash_kernel::BashOutcome>> immediate_{};
+};
+
+template <typename StartFn>
+auto AwaitRawBash(StartFn&& start_fn, pike::CancelToken token) {
+  return AsyncRawBashAwaiter<std::decay_t<StartFn>>{
+      std::forward<StartFn>(start_fn), std::move(token)};
+}
+
+std::string FormatToolErrorForScript(const ToolOutcome& outcome) {
+  if (outcome.error_presentation == ToolErrorPresentation::kToolRenderedBody &&
+      !outcome.content.empty()) {
+    return outcome.content;
+  }
+  if (!outcome.error.message.empty()) {
+    return outcome.error.message;
+  }
+  if (!outcome.content.empty()) {
+    return outcome.content;
+  }
+  return "tool '" + outcome.name + "' failed";
+}
+
+codemode::NestedCallResult MapBashOutcomeForScript(
+    pike::Result<bash_kernel::BashOutcome> res) {
+  if (!res.has_value()) {
+    return codemode::NestedCallResult{
+        .ok = false,
+        .is_json = false,
+        .value = res.error().message,
+    };
+  }
+  const bash_kernel::BashOutcome& outcome = *res;
+  auto serialize_resolved = [&](int exit_code, std::string_view stop_name) {
+    codemode::NestedBashResultWire wire{
+        .output = outcome.output.body,
+        .exit_code = exit_code,
+        .execution_stop = std::string{stop_name},
+        .truncated = outcome.output.truncated,
+        .spill_path = (outcome.output.spill_path.has_value() &&
+                       !outcome.output.spill_path->empty())
+                          ? outcome.output.spill_path
+                          : std::nullopt,
+        .wall_time_ms = outcome.wall_time_ms,
+    };
+    std::string json;
+    constexpr glz::opts kOpts{.skip_null_members = true};
+    if (glz::write<kOpts>(wire, json)) {
+      return codemode::NestedCallResult{
+          .ok = false,
+          .is_json = false,
+          .value = "bash: failed to serialize script result",
+      };
+    }
+    return codemode::NestedCallResult{
+        .ok = true,
+        .is_json = true,
+        .value = std::move(json),
+    };
+  };
+
+  return std::visit(
+      [&](const auto& s) -> codemode::NestedCallResult {
+        using T = std::decay_t<decltype(s)>;
+        if constexpr (std::same_as<T, bash_kernel::Exited>) {
+          return serialize_resolved(s.exit_code, "exited");
+        } else if constexpr (std::same_as<T, bash_kernel::OrphanedPipe>) {
+          return serialize_resolved(s.shell_exit_code, "orphaned_pipe");
+        } else if constexpr (std::same_as<T, bash_kernel::TimedOut>) {
+          const std::uint64_t ms =
+              s.timeout_ms > 0U ? s.timeout_ms
+                                : outcome.foreground_timeout_ms.value_or(0U);
+          std::string msg = "Command timed out after " +
+                            bash_kernel::FormatDurationSeconds(ms);
+          if (!outcome.output.body.empty()) {
+            msg += "\n" + outcome.output.body;
+          }
+          return {.ok = false, .is_json = false, .value = std::move(msg)};
+        } else if constexpr (std::same_as<T, bash_kernel::Aborted>) {
+          return {.ok = false, .is_json = false, .value = "Command aborted"};
+        } else if constexpr (std::same_as<T, bash_kernel::SpawnFailed>) {
+          return {
+              .ok = false,
+              .is_json = false,
+              .value = s.detail.empty() ? std::string{"bash: failed to spawn "
+                                                      "subprocess"}
+                                        : s.detail,
+          };
+        } else if constexpr (std::same_as<T, bash_kernel::Signaled>) {
+          const std::string sig_name = !s.signal_name.empty()
+                                           ? s.signal_name
+                                           : bash_kernel::SignalName(s.signal);
+          return {
+              .ok = false,
+              .is_json = false,
+              .value = "Command terminated by signal " + sig_name + " (" +
+                       std::to_string(128 + s.signal) + ")",
+          };
+        } else if constexpr (std::same_as<T, bash_kernel::Detached>) {
+          return {
+              .ok = false,
+              .is_json = false,
+              .value = "nested bash cannot detach into background jobs",
+          };
+        } else {
+          static_assert(false, "unhandled ExecutionStop alternative");
+        }
+      },
+      outcome.stop);
+}
+
 }  // namespace
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunDynamicTool(
@@ -895,11 +1225,12 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       co_return impl->ExecuteToolSearch(
           call.request, std::get<detail::ToolSearchArgs>(call.args));
 
-    case detail::ToolKind::kCodemode:
+    case detail::ToolKind::kCodemode: {
+      const std::string parent_id = call.request.id;
       co_return co_await AwaitAsyncTool(
           call.request,
-          [owner = std::move(owner),
-           &call](SingleToolCallback done) -> pike::AsyncOp {
+          [owner = std::move(owner), &call, parent_id,
+           bash_env](SingleToolCallback done) -> pike::AsyncOp {
             Impl* cur = owner.Get();
             if (cur == nullptr) {
               if (done) {
@@ -907,11 +1238,14 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
               }
               return {};
             }
+            codemode::NestedCallHost host =
+                cur->BuildCodemodeHost(parent_id, bash_env);
             return cur->codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
-                std::move(done));
+                std::move(host), std::move(done));
           },
-          std::move(token));
+          std::move(token), AsyncCancelMode::kGracefulSettle);
+    }
 
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
@@ -996,6 +1330,177 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::ExecuteSingleCall(
     cur->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
   }
   co_return outcome;
+}
+
+pike::Task<codemode::NestedCallResult>
+ToolPipeline::Impl::ExecuteNestedCallCoroutine(pike::WeakHandle<Impl> owner,
+                                               ToolCallRequest req,
+                                               BashSessionEnv bash_env,
+                                               pike::CancelToken token) {
+  Impl* impl = owner.Get();
+  if (impl == nullptr || token.IsCancelled()) {
+    co_return codemode::NestedCallResult{
+        .ok = false, .is_json = false, .value = "Operation aborted"};
+  }
+  if (const std::optional<pike::Error>& cfg_err = impl->config_error;
+      cfg_err.has_value()) {
+    co_return codemode::NestedCallResult{
+        .ok = false, .is_json = false, .value = cfg_err->message};
+  }
+  if (const pike::Status vis = impl->CheckNestedVisibility(req.name);
+      !vis.has_value()) {
+    co_return codemode::NestedCallResult{
+        .ok = false, .is_json = false, .value = vis.error().message};
+  }
+
+  detail::ValidatedCall validated{};
+  bool has_output_schema = false;
+  if (const detail::ToolSpec* spec = impl->FindBuiltin(req.name)) {
+    auto checked =
+        detail::ValidateBuiltinArguments(spec->kind, req,
+                                         detail::BuiltinValidationOptions{
+                                             .background_tasks_enabled = false,
+                                         });
+    if (!checked.has_value()) {
+      co_return codemode::NestedCallResult{
+          .ok = false, .is_json = false, .value = checked.error().message};
+    }
+    validated = detail::ValidatedCall{
+        .request = req, .spec = spec, .args = std::move(*checked)};
+  } else if (const DynamicTool* dyn = impl->FindDynamic(req.name)) {
+    if (const pike::Status arg_ok =
+            detail::ValidateDynamicArgumentsJson(req.name, req.arguments);
+        !arg_ok.has_value()) {
+      co_return codemode::NestedCallResult{
+          .ok = false, .is_json = false, .value = arg_ok.error().message};
+    }
+    has_output_schema = dyn->output_schema_json.has_value() &&
+                        !pike::TrimAscii(*dyn->output_schema_json).empty();
+    validated = detail::ValidatedCall{
+        .request = req,
+        .spec = nullptr,
+        .dynamic = dyn,
+        .args = detail::ReadArgs{},
+    };
+  } else {
+    co_return codemode::NestedCallResult{
+        .ok = false,
+        .is_json = false,
+        .value = "unknown tool '" + req.name + "'",
+    };
+  }
+
+  if (const pike::Status resolved = impl->ResolveCallTargets(validated);
+      !resolved.has_value()) {
+    co_return codemode::NestedCallResult{
+        .ok = false, .is_json = false, .value = resolved.error().message};
+  }
+
+  // Nested `bash` runs with `background_tasks_enabled = false`, suppressed
+  // top-level `OutputObserver`, elevated 1 MiB output budget, and structured
+  // programmatic return contract (ADR-0012).
+  if (validated.spec != nullptr &&
+      validated.spec->kind == detail::ToolKind::kBash) {
+    const detail::BashArgs bash_args =
+        std::get<detail::BashArgs>(validated.args);
+    const bash_kernel::BashBudget nested_budget{
+        .max_lines = codemode::kNestedBashMaxOutputBytes,
+        .max_chars = codemode::kNestedBashMaxOutputBytes,
+        .max_est_tokens = codemode::kNestedBashMaxOutputBytes,
+        .per_line_cap = codemode::kNestedBashMaxOutputBytes,
+    };
+    pike::Result<bash_kernel::BashOutcome> bash_res = co_await AwaitRawBash(
+        [owner, req, bash_args, bash_env, nested_budget](
+            detail::BashExecutor::RawBashCallback done) -> pike::AsyncOp {
+          Impl* cur = owner.Get();
+          if (cur == nullptr) {
+            if (done) {
+              done(bash_kernel::BashOutcome{
+                  .stop = bash_kernel::Aborted{.still_stopping = false}});
+            }
+            return {};
+          }
+          return cur->bash_executor.StartBashForScript(
+              req, bash_args, bash_env, nested_budget, std::move(done));
+        },
+        std::move(token));
+    co_return MapBashOutcomeForScript(std::move(bash_res));
+  }
+
+  // Execute tool body directly, bypassing top-level ExecutionObserver.
+  const detail::ReadExecutionOptions nested_read_options{
+      .supports_image_input = false,
+  };
+  ToolOutcome outcome = co_await RunToolBody(
+      owner, validated, bash_env, nested_read_options, std::move(token));
+
+  // MCP tools declaring `output_schema_json` resolve to parsed
+  // `structured_json` even when `is_error` is true (ADR-0012).
+  if (validated.spec == nullptr && has_output_schema) {
+    if (std::optional<std::string> structured =
+            std::move(outcome.structured_json);
+        structured.has_value() && !pike::TrimAscii(*structured).empty()) {
+      co_return codemode::NestedCallResult{
+          .ok = true,
+          .is_json = true,
+          .value = std::move(*structured),
+      };
+    }
+  }
+
+  if (outcome.success) {
+    co_return codemode::NestedCallResult{
+        .ok = true,
+        .is_json = false,
+        .value = std::move(outcome.content),
+    };
+  }
+  co_return codemode::NestedCallResult{
+      .ok = false,
+      .is_json = false,
+      .value = FormatToolErrorForScript(outcome),
+  };
+}
+
+codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
+    std::string parent_call_id, BashSessionEnv bash_env) {
+  const auto weak = lifetime.Weak();
+  return codemode::NestedCallHost{
+      .callable_tools = CollectCallableToolsForCodemode(),
+      .max_concurrent_nested_calls =
+          config.codemode.max_concurrent_nested_calls,
+      .max_tool_calls = config.codemode.max_tool_calls,
+      .is_read_only = [weak](std::string_view tool_name) -> bool {
+        const Impl* cur = weak.Get();
+        return cur == nullptr || cur->IsNestedToolReadOnly(tool_name);
+      },
+      .start_call =
+          [weak, parent_call_id = std::move(parent_call_id),
+           bash_env = std::move(bash_env)](
+              std::uint64_t call_id, std::string tool_name,
+              std::string arguments_json, pike::CancelToken cancel_token,
+              codemode::NestedCallHost::NestedCompletionCallback on_complete)
+          -> pike::AsyncOp {
+        Impl* cur = weak.Get();
+        if (cur == nullptr) {
+          if (on_complete) {
+            on_complete(codemode::NestedCallResult{
+                .ok = false, .is_json = false, .value = "Operation aborted"});
+          }
+          return {};
+        }
+        ToolCallRequest nested_req{
+            .id = parent_call_id + "::nested_" + std::to_string(call_id),
+            .name = std::move(tool_name),
+            .arguments = std::move(arguments_json),
+        };
+        return pike::StartTask(
+            cur->loop,
+            Impl::ExecuteNestedCallCoroutine(weak, std::move(nested_req),
+                                             bash_env, std::move(cancel_token)),
+            std::move(on_complete));
+      },
+  };
 }
 
 std::vector<ToolPipeline::Impl::ScheduleStep>

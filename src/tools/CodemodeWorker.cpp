@@ -19,10 +19,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,18 +54,29 @@ constexpr bool kAddressSanitizerActive = false;
 // Locked pure-JS prelude compiled once per worker and executed with private
 // native host callbacks (never exposed on globalThis).
 constexpr std::string_view kPreludeSource = R"JS(
-(function(__emitText, __emitConsole, __triggerExit) {
+(function(__emitText, __emitConsole, __triggerExit, __callTool, __callableToolsJson) {
   "use strict";
   const defineProperty = Object.defineProperty;
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const getOwnPropertyNames = Object.getOwnPropertyNames;
   const getPrototypeOf = Object.getPrototypeOf;
+  const createObj = Object.create;
+  const hasOwnProp = Object.prototype.hasOwnProperty;
   const freeze = Object.freeze;
   const stringify = JSON.stringify;
+  const parseJson = JSON.parse;
   const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
   const StringCtor = String;
   const SetCtor = Set;
+  const ArrayCtor = Array;
+  const MathObj = Math;
+  const ProxyCtor = Proxy;
+  const ReflectObj = Reflect;
+
+  function hasOwn(obj, key) {
+    return hasOwnProp.call(obj, key);
+  }
 
   function safeStringify(value, space) {
     try {
@@ -156,6 +169,197 @@ constexpr std::string_view kPreludeSource = R"JS(
     warn: makeConsoleMethod("warn"),
     error: makeConsoleMethod("error"),
     debug: makeConsoleMethod("debug"),
+  });
+
+  // ---- Frozen `tools` object behind a near-match typo-hinting Proxy --------
+  const callableEntries = parseJson(__callableToolsJson || "[]");
+  const rawToolsTarget = createObj(null);
+  const suggestionNames = [];
+  const seenSuggestion = new SetCtor();
+
+  function addSuggestionName(name) {
+    if (typeof name === "string" && name.length > 0 &&
+        !seenSuggestion.has(name)) {
+      seenSuggestion.add(name);
+      suggestionNames.push(name);
+    }
+  }
+
+  function makeToolFn(rawName) {
+    return freeze(function(args) {
+      let argsJson = "{}";
+      if (args !== undefined) {
+        const serialized = stringify(args);
+        argsJson = typeof serialized === "string" ? serialized : "null";
+      }
+      return __callTool(rawName, argsJson);
+    });
+  }
+
+  // Pass 1: mount every exact raw name so tools["<raw>"] always resolves.
+  for (let i = 0; i < callableEntries.length; ++i) {
+    const entry = callableEntries[i];
+    const rawName = entry && entry.raw_name;
+    if (typeof rawName !== "string" || rawName.length === 0) {
+      continue;
+    }
+    if (!hasOwn(rawToolsTarget, rawName)) {
+      defineProperty(rawToolsTarget, rawName, {
+        value: makeToolFn(rawName),
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      if (typeof entry.js_name === "string" && entry.js_name.length > 0) {
+        addSuggestionName(entry.js_name);
+      }
+      addSuggestionName(rawName);
+    }
+  }
+
+  // Pass 2: mount normalized js_name aliases (first-come on collisions).
+  for (let i = 0; i < callableEntries.length; ++i) {
+    const entry = callableEntries[i];
+    const rawName = entry && entry.raw_name;
+    const jsName = entry && entry.js_name;
+    if (typeof rawName !== "string" || typeof jsName !== "string" ||
+        jsName.length === 0 || jsName === rawName) {
+      continue;
+    }
+    if (!hasOwn(rawToolsTarget, jsName) && hasOwn(rawToolsTarget, rawName)) {
+      defineProperty(rawToolsTarget, jsName, {
+        value: rawToolsTarget[rawName],
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      addSuggestionName(jsName);
+    }
+  }
+  freeze(rawToolsTarget);
+
+  function levenshtein(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    let prev = new ArrayCtor(n + 1);
+    let curr = new ArrayCtor(n + 1);
+    for (let j = 0; j <= n; ++j) prev[j] = j;
+    for (let i = 1; i <= m; ++i) {
+      curr[0] = i;
+      const ca = a.charCodeAt(i - 1);
+      for (let j = 1; j <= n; ++j) {
+        const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+        const del = prev[j] + 1;
+        const ins = curr[j - 1] + 1;
+        const sub = prev[j - 1] + cost;
+        curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    return prev[n];
+  }
+
+  function splitTokens(s) {
+    const tokens = [];
+    let start = -1;
+    for (let i = 0; i <= s.length; ++i) {
+      const ch = i < s.length ? s.charCodeAt(i) : 0;
+      const isAlnum = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57);
+      if (isAlnum) {
+        if (start < 0) start = i;
+      } else if (start >= 0) {
+        tokens.push(s.slice(start, i));
+        start = -1;
+      }
+    }
+    return tokens;
+  }
+
+  function rankNearMatches(query) {
+    const q = StringCtor(query).toLowerCase();
+    const qTokens = splitTokens(q);
+    const scored = [];
+    for (let i = 0; i < suggestionNames.length; ++i) {
+      const name = suggestionNames[i];
+      const cand = name.toLowerCase();
+      let score = -1;
+      if (cand === q) {
+        score = 1000;
+      } else if (cand.startsWith(q) || q.startsWith(cand)) {
+        score = 800 - MathObj.abs(cand.length - q.length);
+      } else if (cand.includes(q) || (q.length >= 3 && q.includes(cand))) {
+        score = 650 - MathObj.abs(cand.length - q.length);
+      } else {
+        const cTokens = splitTokens(cand);
+        let shared = 0;
+        for (let qi = 0; qi < qTokens.length; ++qi) {
+          for (let ci = 0; ci < cTokens.length; ++ci) {
+            if (qTokens[qi] === cTokens[ci]) {
+              ++shared;
+              break;
+            }
+          }
+        }
+        const dist = levenshtein(q, cand);
+        const maxLen = MathObj.max(q.length, cand.length);
+        const maxDist = MathObj.max(2, MathObj.floor(maxLen * 0.45));
+        if (shared > 0 || dist <= maxDist) {
+          score = shared * 150 + MathObj.max(0, 400 - dist * 60);
+        }
+      }
+      if (score > 0) {
+        scored.push({ name, score, idx: i });
+      }
+    }
+    scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+    const top = [];
+    for (let i = 0; i < scored.length && top.length < 5; ++i) {
+      top.push(scored[i].name);
+    }
+    return top;
+  }
+
+  const toolsProxy = new ProxyCtor(rawToolsTarget, {
+    get(target, prop, receiver) {
+      if (typeof prop === "symbol") {
+        return ReflectObj.get(target, prop, receiver);
+      }
+      if (hasOwn(target, prop)) {
+        return target[prop];
+      }
+      if (prop === "then" || prop === "toJSON") {
+        return undefined;
+      }
+      const suggestions = rankNearMatches(prop);
+      if (suggestions.length > 0) {
+        throw new TypeErrorCtor(
+          "Unknown tool '" + prop + "'. Did you mean: " +
+          suggestions.join(", ") + "?"
+        );
+      }
+      const preview = suggestionNames.slice(0, 10);
+      const suffix = preview.length > 0
+        ? " Available tools: " + preview.join(", ") +
+          (suggestionNames.length > 10 ? ", ..." : "")
+        : " No callable tools are available.";
+      throw new TypeErrorCtor("Unknown tool '" + prop + "'." + suffix);
+    },
+    set() {
+      return false;
+    },
+    defineProperty() {
+      return false;
+    },
+    deleteProperty() {
+      return false;
+    },
+    setPrototypeOf() {
+      return false;
+    },
   });
 
   delete globalThis.eval;
@@ -287,6 +491,12 @@ constexpr std::string_view kPreludeSource = R"JS(
   freeze(asyncFnProto.constructor);
   freeze(genFnProto.constructor);
   freeze(asyncGenFnProto.constructor);
+  defineProperty(globalThis, "tools", {
+    value: toolsProxy,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
   freeze(globalThis);
 
   return freeze({
@@ -414,18 +624,29 @@ class JsBytecodeBuf {
   std::size_t len_{0};
 };
 
+struct PendingCallPromise {
+  JsVal resolve{};
+  JsVal reject{};
+};
+
 struct WorkerState {
   std::chrono::steady_clock::time_point deadline{};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
+  std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
   std::uint64_t total_output_chars{0};
   std::uint64_t total_output_items{0};
+  std::uint64_t tool_calls_started{0};
+  std::uint64_t next_call_id{1};
   std::vector<std::string> text_items{};
   std::vector<ConsoleEntryWire> console_entries{};
+  std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
+  std::deque<std::string> pending_host_frames{};
   std::string stdin_buffer{};
   bool stdin_nonblocking{false};
   bool output_truncated{false};
   bool exited_early{false};
+  bool call_limit_exceeded{false};
   bool timed_out{false};
   bool cancelled{false};
 };
@@ -527,7 +748,7 @@ void EmitCompleteFrame(const WorkerCompleteWire& msg) {
   (void)WriteAll(STDOUT_FILENO, payload);
 }
 
-void PollCancelFromStdin(WorkerState& state) {
+void PollStdinNonBlocking(WorkerState& state) {
   if (!state.stdin_nonblocking || state.cancelled) {
     return;
   }
@@ -560,15 +781,23 @@ void PollCancelFromStdin(WorkerState& state) {
     if (nl == std::string::npos) {
       break;
     }
+    std::size_t end = nl;
+    if (end > pos && state.stdin_buffer[end - 1U] == '\r') {
+      --end;
+    }
     const std::string_view line =
-        std::string_view{state.stdin_buffer}.substr(pos, nl - pos);
+        std::string_view{state.stdin_buffer}.substr(pos, end - pos);
     pos = nl + 1U;
+    if (line.empty()) {
+      continue;
+    }
     IpcEnvelopeHeaderWire header{};
     if (!glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line) &&
         header.type == "cancel") {
       state.cancelled = true;
       break;
     }
+    state.pending_host_frames.emplace_back(line);
   }
   if (pos > 0U) {
     state.stdin_buffer.erase(0, pos);
@@ -576,14 +805,15 @@ void PollCancelFromStdin(WorkerState& state) {
 }
 
 bool ShouldInterrupt(WorkerState& state) {
-  if (state.exited_early || state.cancelled || state.timed_out) {
+  if (state.exited_early || state.call_limit_exceeded || state.cancelled ||
+      state.timed_out) {
     return true;
   }
   if (std::chrono::steady_clock::now() >= state.deadline) {
     state.timed_out = true;
     return true;
   }
-  PollCancelFromStdin(state);
+  PollStdinNonBlocking(state);
   return state.cancelled;
 }
 
@@ -669,6 +899,140 @@ JSValue NativeTriggerExit(JSContext* ctx, JSValueConst /*this_val*/,
     return JS_Throw(ctx, err);
   }
   return JS_EXCEPTION;
+}
+
+JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
+                       JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 2) {
+    return JS_ThrowTypeError(ctx, "invalid nested tool call invocation");
+  }
+  if (state->tool_calls_started >= state->max_tool_calls) {
+    state->call_limit_exceeded = true;
+    JSValue err = JS_NewError(ctx);
+    if (!JS_IsException(err)) {
+      JS_SetUncatchableError(ctx, err);
+      return JS_Throw(ctx, err);
+    }
+    return JS_EXCEPTION;
+  }
+  const JsCString name{ctx, argv[0]};
+  const JsCString args_json{ctx, argv[1]};
+  if (!name.Valid() || !args_json.Valid()) {
+    return JS_EXCEPTION;
+  }
+
+  std::array<JSValue, 2> resolving_funcs{JS_UNDEFINED, JS_UNDEFINED};
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs.data());
+  if (JS_IsException(promise)) {
+    return JS_EXCEPTION;
+  }
+  JsVal resolve_fn{ctx, resolving_funcs[0]};
+  JsVal reject_fn{ctx, resolving_funcs[1]};
+
+  const std::uint64_t call_id = state->next_call_id++;
+  ++state->tool_calls_started;
+
+  WorkerToolCallWire wire{
+      .type = "tool_call",
+      .call_id = call_id,
+      .name = name.Copy(),
+      .arguments_json = args_json.Copy(),
+  };
+  std::string payload;
+  if (glz::write_json(wire, payload)) {
+    JS_FreeValue(ctx, promise);
+    return JS_ThrowInternalError(ctx, "failed to serialize tool_call frame");
+  }
+  payload.push_back('\n');
+  if (!WriteAll(STDOUT_FILENO, payload)) {
+    state->cancelled = true;
+    JS_FreeValue(ctx, promise);
+    JSValue err = JS_NewError(ctx);
+    if (!JS_IsException(err)) {
+      JS_SetUncatchableError(ctx, err);
+      return JS_Throw(ctx, err);
+    }
+    return JS_EXCEPTION;
+  }
+
+  state->pending_calls.emplace(call_id, PendingCallPromise{
+                                            .resolve = std::move(resolve_fn),
+                                            .reject = std::move(reject_fn),
+                                        });
+  return promise;
+}
+
+void ProcessHostFrame(JSContext* ctx, WorkerState& state,
+                      std::string_view line) {
+  IpcEnvelopeHeaderWire header{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line)) {
+    return;
+  }
+  if (header.type == "cancel") {
+    state.cancelled = true;
+    return;
+  }
+  if (header.type != "tool_result") {
+    return;
+  }
+  HostToolResultWire msg{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+    return;
+  }
+  const auto it = state.pending_calls.find(msg.call_id);
+  if (it == state.pending_calls.end()) {
+    return;
+  }
+  PendingCallPromise pending = std::move(it->second);
+  state.pending_calls.erase(it);
+
+  if (msg.ok) {
+    if (msg.is_json) {
+      const JsVal parsed{ctx, JS_ParseJSON(ctx, msg.value.c_str(),
+                                           msg.value.size(), "<tool-result>")};
+      if (JS_IsException(parsed.Get())) {
+        const JsVal exc{ctx, JS_GetException(ctx)};
+        (void)exc;
+        const JsVal err_obj{ctx, JS_NewError(ctx)};
+        if (!JS_IsException(err_obj.Get())) {
+          constexpr std::string_view kParseMsg =
+              "Failed to parse structured JSON tool result";
+          (void)JS_SetPropertyStr(
+              ctx, err_obj.Get(), "message",
+              JS_NewStringLen(ctx, kParseMsg.data(), kParseMsg.size()));
+        }
+        JSValueConst arg = err_obj.Get();
+        const JsVal ret{
+            ctx, JS_Call(ctx, pending.reject.Get(), JS_UNDEFINED, 1, &arg)};
+        (void)ret;
+        return;
+      }
+      JSValueConst arg = parsed.Get();
+      const JsVal ret{
+          ctx, JS_Call(ctx, pending.resolve.Get(), JS_UNDEFINED, 1, &arg)};
+      (void)ret;
+      return;
+    }
+    const JsVal str_val{
+        ctx, JS_NewStringLen(ctx, msg.value.data(), msg.value.size())};
+    JSValueConst arg = str_val.Get();
+    const JsVal ret{ctx,
+                    JS_Call(ctx, pending.resolve.Get(), JS_UNDEFINED, 1, &arg)};
+    (void)ret;
+    return;
+  }
+
+  const JsVal err_obj{ctx, JS_NewError(ctx)};
+  if (!JS_IsException(err_obj.Get())) {
+    (void)JS_SetPropertyStr(
+        ctx, err_obj.Get(), "message",
+        JS_NewStringLen(ctx, msg.value.data(), msg.value.size()));
+  }
+  JSValueConst arg = err_obj.Get();
+  const JsVal ret{ctx,
+                  JS_Call(ctx, pending.reject.Get(), JS_UNDEFINED, 1, &arg)};
+  (void)ret;
 }
 
 std::string FilterStackTrace(std::string_view raw_stack) {
@@ -829,6 +1193,13 @@ bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state,
     reply.script_stop = std::string{ScriptStopName(ScriptStop::kCompleted)};
     return true;
   }
+  if (state.call_limit_exceeded) {
+    reply.script_stop =
+        std::string{ScriptStopName(ScriptStop::kCallLimitExceeded)};
+    reply.error_message = "Script exceeded maximum nested tool call limit (" +
+                          std::to_string(state.max_tool_calls) + ")";
+    return true;
+  }
   if (state.cancelled) {
     reply.script_stop = std::string{ScriptStopName(ScriptStop::kAborted)};
     reply.error_message = "Script execution was interrupted";
@@ -845,6 +1216,7 @@ bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state,
 
 std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                     const std::vector<std::uint8_t>& prelude_bc,
+                                    std::string_view callable_tools_json,
                                     WorkerCompleteWire& err_reply) {
   auto fail = [&](std::string_view prefix) -> std::optional<JsVal> {
     const JsVal exc{ctx, JS_GetException(ctx)};
@@ -872,10 +1244,14 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       ctx, JS_NewCFunction(ctx, NativeEmitConsole, "__emitConsole", 2)};
   const JsVal trigger_exit_fn{
       ctx, JS_NewCFunction(ctx, NativeTriggerExit, "__triggerExit", 0)};
-  std::array<JSValueConst, 3> prelude_args{
-      emit_text_fn.Get(),
-      emit_console_fn.Get(),
-      trigger_exit_fn.Get(),
+  const JsVal call_tool_fn{
+      ctx, JS_NewCFunction(ctx, NativeCallTool, "__callTool", 2)};
+  const JsVal callable_json_val{ctx,
+                                JS_NewStringLen(ctx, callable_tools_json.data(),
+                                                callable_tools_json.size())};
+  std::array<JSValueConst, 5> prelude_args{
+      emit_text_fn.Get(), emit_console_fn.Get(),   trigger_exit_fn.Get(),
+      call_tool_fn.Get(), callable_json_val.Get(),
   };
   JsVal prelude_api{
       ctx, JS_Call(ctx, prelude_fn.Get(), JS_UNDEFINED,
@@ -987,14 +1363,24 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
       "tool calls";
 }
 
-WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start) {
+WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
+                                 std::string initial_stdin_buffer) {
   WorkerCompleteWire reply{};
   WorkerState state{};
   state.deadline = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds{start.timeout_ms};
   state.max_output_chars = start.max_output_chars;
   state.max_output_items = start.max_output_items;
+  state.max_tool_calls =
+      start.max_tool_calls > 0U ? start.max_tool_calls : kDefaultMaxToolCalls;
+  state.stdin_buffer = std::move(initial_stdin_buffer);
   state.stdin_nonblocking = SetStdinNonBlocking(true);
+
+  std::string callable_tools_json = "[]";
+  if (glz::write_json(start.callable_tools, callable_tools_json)) {
+    SetWorkerError(reply, "failed to serialize callable tools for prelude");
+    return reply;
+  }
 
   UniqueJsRuntime rt{JS_NewRuntime()};
   if (!rt) {
@@ -1003,7 +1389,15 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start) {
   }
   JS_SetMemoryLimit(rt.get(),
                     static_cast<std::size_t>(start.memory_limit_bytes));
-  JS_SetMaxStackSize(rt.get(), static_cast<std::size_t>(start.max_stack_bytes));
+  // ASan substantially inflates C stack frames inside QuickJS; keep generous
+  // headroom under sanitize builds while preserving normal stack limits.
+  const std::size_t effective_stack_bytes =
+      kAddressSanitizerActive
+          ? std::max<std::size_t>(
+                static_cast<std::size_t>(start.max_stack_bytes),
+                std::size_t{2} * 1024U * 1024U)
+          : static_cast<std::size_t>(start.max_stack_bytes);
+  JS_SetMaxStackSize(rt.get(), effective_stack_bytes);
   JS_SetInterruptHandler(rt.get(), JsInterruptHandler, &state);
 
   // 1. Compile prelude and line-1-preserving wrapped user script to bytecode
@@ -1042,8 +1436,23 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start) {
   JS_SetContextOpaque(exec_ctx.get(), &state);
 
   {
+    // Ensure all pending promise resolve/reject handles are freed before
+    // `exec_ctx` is destroyed (prevents QuickJS GC/ASan leaks on early exits).
+    struct PendingCallsGuard {
+      WorkerState& st;
+      explicit PendingCallsGuard(WorkerState& state_ref) noexcept
+          : st(state_ref) {}
+      ~PendingCallsGuard() noexcept { st.pending_calls.clear(); }
+      PendingCallsGuard(const PendingCallsGuard&) = delete;
+      PendingCallsGuard& operator=(const PendingCallsGuard&) = delete;
+      PendingCallsGuard(PendingCallsGuard&&) = delete;
+      PendingCallsGuard& operator=(PendingCallsGuard&&) = delete;
+    };
+    const PendingCallsGuard pending_guard{state};
+
     // 3. Load and execute locked prelude with private native host callbacks.
-    const auto prelude_api = InstallPrelude(exec_ctx.get(), *prelude_bc, reply);
+    const auto prelude_api =
+        InstallPrelude(exec_ctx.get(), *prelude_bc, callable_tools_json, reply);
     if (!prelude_api.has_value()) {
       return reply;
     }
@@ -1091,8 +1500,58 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start) {
       return reply;
     }
 
-    // 5. Drain microtask queue and finalize root promise outcome.
-    const JobDrainError job_err = DrainMicrotasks(rt.get(), state);
+    // 5. Event loop: drain microtasks, settle incoming host tool_result
+    //    frames, and block on stdin only while awaiting pending host calls.
+    JobDrainError job_err{};
+    for (;;) {
+      job_err = DrainMicrotasks(rt.get(), state);
+      if (state.exited_early || state.call_limit_exceeded || state.cancelled ||
+          state.timed_out) {
+        break;
+      }
+      const JSPromiseStateEnum pstate =
+          JS_PromiseState(exec_ctx.get(), root_promise.Get());
+      if (pstate == JS_PROMISE_FULFILLED || pstate == JS_PROMISE_REJECTED) {
+        break;
+      }
+      if (job_err.message.has_value()) {
+        break;
+      }
+      if (!state.pending_host_frames.empty()) {
+        while (!state.pending_host_frames.empty() && !state.cancelled) {
+          std::string frame = std::move(state.pending_host_frames.front());
+          state.pending_host_frames.pop_front();
+          ProcessHostFrame(exec_ctx.get(), state, frame);
+        }
+        continue;
+      }
+      PollStdinNonBlocking(state);
+      if (state.cancelled) {
+        break;
+      }
+      if (!state.pending_host_frames.empty()) {
+        continue;
+      }
+      if (state.pending_calls.empty()) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= state.deadline) {
+        state.timed_out = true;
+        break;
+      }
+      state.stdin_nonblocking = !SetStdinNonBlocking(false);
+      const auto next_line =
+          ReadLineBlocking(state.stdin_buffer, kMaxIpcFrameBytes);
+      state.stdin_nonblocking = SetStdinNonBlocking(true);
+      if (!next_line.has_value()) {
+        state.cancelled = true;
+        break;
+      }
+      if (!next_line->empty()) {
+        state.pending_host_frames.push_back(*next_line);
+      }
+    }
+
     FinalizeRootPromise(exec_ctx.get(), root_promise.Get(),
                         format_return_fn.Get(), job_err, state,
                         start.timeout_ms, reply);
@@ -1122,7 +1581,8 @@ int RunCodemodeWorkerProcess() noexcept {
     return 2;
   }
 
-  const WorkerCompleteWire reply = ExecuteScript(start);
+  const WorkerCompleteWire reply =
+      ExecuteScript(start, std::move(stdin_buffer));
   EmitCompleteFrame(reply);
   return 0;
 }

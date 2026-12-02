@@ -32,8 +32,34 @@ inline constexpr std::uint64_t kDefaultMaxStackBytes =
 inline constexpr std::uint64_t kDefaultWorkerMaxOutputChars =
     std::uint64_t{16} * 1024U * 1024U;
 inline constexpr std::uint64_t kDefaultWorkerMaxOutputItems = 100'000U;
+inline constexpr std::size_t kDefaultMaxConcurrentNestedCalls = 8U;
+inline constexpr std::size_t kDefaultMaxToolCalls = 200U;
+inline constexpr std::uint64_t kNestedBashMaxOutputBytes =
+    std::uint64_t{1024} * 1024U;
 inline constexpr std::size_t kMaxIpcFrameBytes =
     std::size_t{32} * 1024U * 1024U;
+
+// Normalizes a tool name into a valid JavaScript identifier (`[A-Za-z0-9_$]`,
+// non-identifier characters replaced with `_`, leading digit prefixed with
+// `_`).
+[[nodiscard]] inline std::string NormalizeCodemodeIdentifier(
+    std::string_view raw_name) {
+  if (raw_name.empty()) {
+    return "_tool";
+  }
+  std::string out;
+  out.reserve(raw_name.size() + 1U);
+  for (const char ch : raw_name) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool is_ident = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '$';
+    out.push_back(is_ident ? ch : '_');
+  }
+  if (out.front() >= '0' && out.front() <= '9') {
+    out.insert(out.begin(), '_');
+  }
+  return out;
+}
 
 // Closed terminal outcome of a single Script Execution (ADR-0012, GLOSSARY.md).
 enum class ScriptStop : std::uint8_t {
@@ -110,6 +136,11 @@ struct ConsoleEntryWire {
   std::string text{};
 };
 
+struct CallableToolEntryWire {
+  std::string raw_name{};
+  std::string js_name{};
+};
+
 struct HostStartScriptWire {
   std::string type{"start"};
   std::string code{};
@@ -118,6 +149,33 @@ struct HostStartScriptWire {
   std::uint64_t max_stack_bytes{kDefaultMaxStackBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
+  std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
+  std::vector<CallableToolEntryWire> callable_tools{};
+};
+
+struct WorkerToolCallWire {
+  std::string type{"tool_call"};
+  std::uint64_t call_id{0};
+  std::string name{};
+  std::string arguments_json{"{}"};
+};
+
+struct HostToolResultWire {
+  std::string type{"tool_result"};
+  std::uint64_t call_id{0};
+  bool ok{false};
+  bool is_json{false};
+  std::string value{};
+};
+
+// Programmatic return object for nested `bash` inside `codemode` (ADR-0012).
+struct NestedBashResultWire {
+  std::string output{};
+  int exit_code{0};
+  std::string execution_stop{};
+  bool truncated{false};
+  std::optional<std::string> spill_path{};
+  std::uint64_t wall_time_ms{0};
 };
 
 struct HostCancelScriptWire {
