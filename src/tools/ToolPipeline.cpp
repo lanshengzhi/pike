@@ -65,8 +65,9 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                     config.artifacts_dir, std::move(config.output_observer),
                     std::move(config.background_job_started_observer),
                     std::move(config.background_job_completed_observer)),
-      codemode_executor(procs, config.codemode, config.workspace_root,
-                        config.artifacts_dir),
+      codemode_executor(loop_ref, procs, config.codemode, config.workspace_root,
+                        config.artifacts_dir,
+                        std::move(config.progress_observer)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -1724,6 +1725,10 @@ void ToolPipeline::SetExecutionObserver(ExecutionObserver observer) {
 
 void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->bash_executor.SetOutputObserver(std::move(observer));
+}
+
+void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
+  impl_->codemode_executor.SetProgressObserver(std::move(observer));
 }
 
 void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {

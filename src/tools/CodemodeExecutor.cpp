@@ -28,23 +28,65 @@ namespace pike::tools::codemode {
 namespace {
 
 constexpr std::size_t kMaxWorkerStderrBytes = std::size_t{16} * 1024U;
-constexpr std::size_t kMaxCallErrorSummaryBytes = 200U;
+constexpr std::chrono::milliseconds kProgressThrottle{100};
 
-std::string BriefErrorSummary(std::string_view raw) {
-  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' ||
-                          raw.front() == '\r' || raw.front() == '\n')) {
-    raw.remove_prefix(1U);
+std::size_t Utf8SafePrefixLen(std::string_view text,
+                              std::size_t max_bytes) noexcept {
+  if (text.size() <= max_bytes) {
+    return text.size();
   }
-  const std::size_t nl = raw.find('\n');
-  std::string_view line =
-      nl == std::string_view::npos ? raw : raw.substr(0U, nl);
-  if (!line.empty() && line.back() == '\r') {
-    line.remove_suffix(1U);
+  std::size_t len = max_bytes;
+  while (len > 0U && (static_cast<unsigned char>(text[len]) & 0xC0U) == 0x80U) {
+    --len;
   }
-  if (line.size() > kMaxCallErrorSummaryBytes) {
-    return std::string{line.substr(0U, kMaxCallErrorSummaryBytes)} + "...";
+  return len;
+}
+
+std::string FormatSingleLinePreview(std::string_view raw,
+                                    std::size_t max_bytes) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_bytes + 4U));
+  bool prev_space = true;
+  bool truncated = false;
+  const std::size_t limit = max_bytes >= 3U ? (max_bytes - 3U) : max_bytes;
+
+  for (const char ch : raw) {
+    const auto byte = static_cast<unsigned char>(ch);
+    const bool is_ws =
+        ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || byte < 0x20U;
+    if (is_ws) {
+      if (!prev_space) {
+        if (out.size() >= max_bytes) {
+          truncated = true;
+          break;
+        }
+        out.push_back(' ');
+        prev_space = true;
+      }
+      continue;
+    }
+    if (out.size() >= max_bytes) {
+      truncated = true;
+      break;
+    }
+    out.push_back(ch);
+    prev_space = false;
   }
-  return std::string{line};
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  if (!truncated && out.size() <= max_bytes) {
+    return out;
+  }
+  const std::size_t safe_len = Utf8SafePrefixLen(out, limit);
+  out.resize(safe_len);
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  if (max_bytes >= 3U) {
+    out.append("...");
+  }
+  return out;
 }
 
 std::uint64_t ElapsedMs(pike::EventLoop::Deadline started_at,
@@ -90,16 +132,84 @@ struct CodemodeExecutor::RunSession
                                                  : kDefaultMaxToolCalls),
         on_complete(std::move(cb)) {}
 
+  void CancelProgressTimer(pike::EventLoop* loop) {
+    if (progress_timer_op != 0 && loop != nullptr) {
+      const pike::OpId tid = progress_timer_op;
+      progress_timer_op = 0;
+      (void)loop->CancelTimer(tid);
+    } else {
+      progress_timer_op = 0;
+    }
+  }
+
+  void CancelProgressTimerFromOwner() {
+    CodemodeExecutor* exec = owner.Get();
+    CancelProgressTimer(exec != nullptr ? &exec->Loop() : nullptr);
+  }
+
+  void EmitProgressNow(pike::EventLoop::Deadline now) {
+    progress_dirty = false;
+    progress_emitted_any = true;
+    last_progress_emit = now;
+    CodemodeExecutor* exec = owner.Get();
+    if (exec == nullptr || !exec->HasProgressObserver()) {
+      return;
+    }
+    exec->EmitProgress(request.id, request.name,
+                       BuildProgressWireJson(call_summaries));
+  }
+
+  void MarkProgressDirty() {
+    if (finished) {
+      return;
+    }
+    progress_dirty = true;
+    CodemodeExecutor* exec = owner.Get();
+    if (exec == nullptr || !exec->HasProgressObserver()) {
+      return;
+    }
+    const auto now = pike::EventLoop::Now();
+    if (!progress_emitted_any ||
+        (now >= last_progress_emit &&
+         (now - last_progress_emit) >= kProgressThrottle)) {
+      CancelProgressTimer(&exec->Loop());
+      EmitProgressNow(now);
+      return;
+    }
+    if (progress_timer_op == 0) {
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - last_progress_emit);
+      const auto remaining = elapsed >= kProgressThrottle
+                                 ? std::chrono::milliseconds{0}
+                                 : (kProgressThrottle - elapsed);
+      auto self = shared_from_this();
+      progress_timer_op = exec->Loop().ScheduleTimerAfter(
+          remaining, [self]() { self->OnProgressTimer(); });
+    }
+  }
+
+  void OnProgressTimer() {
+    auto keep_alive = shared_from_this();
+    progress_timer_op = 0;
+    if (finished || !progress_dirty) {
+      return;
+    }
+    EmitProgressNow(pike::EventLoop::Now());
+  }
+
   void Finish(ScriptRunResult result) {
     if (finished) {
       return;
     }
     finished = true;
     script_settled = true;
+    CancelProgressTimerFromOwner();
     AbortNestedCalls();
     active_nested_ops.clear();
 
-    result.wall_time_ms = ElapsedMs(started_at, pike::EventLoop::Now());
+    const auto now = pike::EventLoop::Now();
+    result.wall_time_ms = ElapsedMs(started_at, now);
     result.effective_timeout_ms = timeout_ms;
     result.requested_timeout_ms = requested_timeout_ms;
     result.timeout_clamped = timeout_clamped;
@@ -134,7 +244,20 @@ struct CodemodeExecutor::RunSession
     for (NestedCallSummary& call : call_summaries) {
       if (call.status == NestedCallStatus::kRunning) {
         call.status = NestedCallStatus::kCancelled;
+        if (!call.duration_ms.has_value()) {
+          if (const auto start_it = call_started_at.find(call.call_id);
+              start_it != call_started_at.end()) {
+            call.duration_ms = ElapsedMs(start_it->second, now);
+            call_started_at.erase(start_it);
+          } else {
+            call.duration_ms = 0U;
+          }
+        }
+        progress_dirty = true;
       }
+    }
+    if (progress_dirty && !call_summaries.empty()) {
+      EmitProgressNow(now);
     }
     result.calls = std::move(call_summaries);
 
@@ -149,17 +272,29 @@ struct CodemodeExecutor::RunSession
 
   void AbortNestedCalls() {
     abort_nested_requested = true;
+    bool changed = false;
     for (const QueuedCall& queued : pending_queue) {
       if (const auto it = call_index_by_id.find(queued.call_id);
           it != call_index_by_id.end() && it->second < call_summaries.size()) {
-        call_summaries[it->second].status = NestedCallStatus::kCancelled;
+        NestedCallSummary& summary = call_summaries[it->second];
+        if (summary.status != NestedCallStatus::kCancelled) {
+          summary.status = NestedCallStatus::kCancelled;
+          if (!summary.duration_ms.has_value()) {
+            summary.duration_ms = 0U;
+          }
+          changed = true;
+        }
       }
     }
     pending_queue.clear();
+    if (changed && !finished) {
+      MarkProgressDirty();
+    }
     nested_cancel.Cancel();
   }
 
-  void ForceTeardown(pike::ProcDriver& procs) {
+  void ForceTeardown(pike::EventLoop& loop, pike::ProcDriver& procs) {
+    CancelProgressTimer(&loop);
     if (finished) {
       return;
     }
@@ -329,9 +464,11 @@ struct CodemodeExecutor::RunSession
     call_summaries.push_back(NestedCallSummary{
         .call_id = msg.call_id,
         .name = msg.name,
+        .args_preview = FormatSingleLinePreview(msg.arguments_json,
+                                                kMaxCallArgsPreviewChars),
         .read_only = read_only,
         .status = NestedCallStatus::kRunning,
-        .duration_ms = 0,
+        .duration_ms = std::nullopt,
         .error = std::nullopt,
     });
     call_index_by_id.emplace(msg.call_id, summary_idx);
@@ -341,6 +478,10 @@ struct CodemodeExecutor::RunSession
         .arguments_json = std::move(msg.arguments_json),
         .read_only = read_only,
     });
+    MarkProgressDirty();
+    if (finished) {
+      return;
+    }
     DrainQueue();
   }
 
@@ -421,6 +562,7 @@ struct CodemodeExecutor::RunSession
 
   void OnNestedCallFinished(std::uint64_t call_id, bool was_read_only,
                             NestedCallResult res) {
+    auto keep_alive = shared_from_this();
     active_nested_ops.erase(call_id);
     if (in_flight_calls > 0U) {
       --in_flight_calls;
@@ -446,10 +588,18 @@ struct CodemodeExecutor::RunSession
       } else {
         summary.status = NestedCallStatus::kError;
         if (!res.value.empty()) {
-          summary.error = BriefErrorSummary(res.value);
+          summary.error =
+              FormatSingleLinePreview(res.value, kMaxCallErrorPreviewChars);
         }
       }
+      if (!summary.duration_ms.has_value()) {
+        summary.duration_ms = 0U;
+      }
     }
+    if (finished) {
+      return;
+    }
+    MarkProgressDirty();
     if (finished) {
       return;
     }
@@ -461,6 +611,7 @@ struct CodemodeExecutor::RunSession
   }
 
   void OnStdout(std::string_view chunk) {
+    auto keep_alive = shared_from_this();
     if (finished || chunk.empty()) {
       return;
     }
@@ -566,6 +717,7 @@ struct CodemodeExecutor::RunSession
   }
 
   void OnExit(const pike::ProcDriver::Outcome& outcome) {
+    auto keep_alive = shared_from_this();
     exited = true;
     exit_outcome = outcome;
     script_settled = true;
@@ -574,6 +726,7 @@ struct CodemodeExecutor::RunSession
   }
 
   void Cancel() {
+    auto keep_alive = shared_from_this();
     if (finished || cancelled) {
       return;
     }
@@ -636,16 +789,22 @@ struct CodemodeExecutor::RunSession
   bool cancelled{false};
   bool exited{false};
   bool finished{false};
+  bool progress_dirty{false};
+  bool progress_emitted_any{false};
+  pike::EventLoop::Deadline last_progress_emit{};
+  pike::OpId progress_timer_op{0};
 };
 
-CodemodeExecutor::CodemodeExecutor(pike::ProcDriver& procs,
-                                   CodemodeConfig config,
-                                   std::string workspace_root,
-                                   std::string artifacts_dir)
-    : procs_(procs),
+CodemodeExecutor::CodemodeExecutor(
+    pike::EventLoop& loop, pike::ProcDriver& procs, CodemodeConfig config,
+    std::string workspace_root, std::string artifacts_dir,
+    ToolPipeline::ProgressObserver progress_observer)
+    : loop_(loop),
+      procs_(procs),
       config_(std::move(config)),
       workspace_root_(std::move(workspace_root)),
-      artifacts_dir_(std::move(artifacts_dir)) {}
+      artifacts_dir_(std::move(artifacts_dir)),
+      progress_observer_(std::move(progress_observer)) {}
 
 CodemodeExecutor::~CodemodeExecutor() {
   lifetime_.Invalidate();
@@ -653,7 +812,7 @@ CodemodeExecutor::~CodemodeExecutor() {
   active_sessions_.clear();
   for (const std::weak_ptr<RunSession>& weak_session : sessions) {
     if (auto session = weak_session.lock()) {
-      session->ForceTeardown(procs_);
+      session->ForceTeardown(loop_, procs_);
     }
   }
   if (!fallback_spill_dir_.empty()) {
@@ -665,6 +824,25 @@ CodemodeExecutor::~CodemodeExecutor() {
 
 void CodemodeExecutor::UpdateWorkspaceRoot(std::string workspace_root) {
   workspace_root_ = std::move(workspace_root);
+}
+
+void CodemodeExecutor::SetProgressObserver(
+    ToolPipeline::ProgressObserver observer) {
+  progress_observer_ = std::move(observer);
+}
+
+void CodemodeExecutor::EmitProgress(std::string tool_call_id,
+                                    std::string tool_name,
+                                    std::string progress_json) {
+  auto observer = progress_observer_;
+  if (!observer) {
+    return;
+  }
+  observer(ToolProgressUpdate{
+      .tool_call_id = std::move(tool_call_id),
+      .tool_name = std::move(tool_name),
+      .progress_json = std::move(progress_json),
+  });
 }
 
 std::string CodemodeExecutor::ResolveNormalizedArtifactsDir() const {

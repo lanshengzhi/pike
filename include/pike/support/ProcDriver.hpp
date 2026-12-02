@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <sys/types.h>
@@ -229,6 +230,8 @@ class ProcDriver {
   // Owns the registered pipe/pidfd descriptors; keyed by reactor OpId.
   // Child is an incomplete type here; the destructor is out-of-line.
   std::unordered_map<OpId, std::unique_ptr<Child>> children_;
+  // Declared last so reverse member destruction invalidates weak handles first.
+  LifetimeOwner<ProcDriver> lifetime_{this};
 };
 
 }  // namespace pike

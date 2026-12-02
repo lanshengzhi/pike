@@ -7,6 +7,7 @@
 #include <glaze/glaze.hpp>
 
 #include "pike/support/ImageUtils.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -732,5 +733,106 @@ TEST_CASE(
           tools, [](const auto& t) { return t.get_string() == "codemode"; });
       CHECK_FALSE(has_codemode);
     }
+  }
+}
+
+TEST_CASE(
+    "Print mode E2E: --mode json projects codemode ToolProgressUpdated into "
+    "tool_execution_update.partialResult.details with zero orphan nested "
+    "tool events") {
+  using pike::tools::codemode::CodemodeDetailsWire;
+  using pike::tools::codemode::CodemodeProgressWire;
+
+  pike::test::E2eWorkspace fx;
+  WriteFile(fx.workspace.Path() + "/secret.txt",
+            "SECRET_JSON_STREAM_DISK_BODY");
+
+  std::string code_args;
+  (void)glz::write_json(
+      glz::obj{
+          "code",
+          "const a = await tools.read({ path: 'secret.txt' });\n"
+          "const b = await tools.bash({ command: 'cat secret.txt' });\n"
+          "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + b.output.trim();\n",
+      },
+      code_args);
+
+  WriteFile(
+      fx.scripts.Path() + "/turn-0.sse",
+      MakeTurnSse(
+          "Running codemode.",
+          {{.id = "tc_cm_prog", .name = "codemode", .arguments = code_args}},
+          "tool_calls"));
+  WriteFile(fx.scripts.Path() + "/turn-1.sse",
+            MakeTurnSse("All done.", {}, "stop"));
+
+  const RunResult res =
+      RunPike({"--no-session", "--mode", "json", "run nested codemode"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
+              fx.workspace.Path());
+  CAPTURE(res.stderr_text);
+  CAPTURE(res.stdout_text);
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+
+  const auto docs = ParseJsonEvents(res.stdout_text);
+  std::vector<std::string> started_tools;
+  std::vector<std::string> ended_tools;
+  std::vector<CodemodeProgressWire> progress_updates;
+  std::optional<CodemodeDetailsWire> terminal_details;
+
+  for (const auto& d : docs) {
+    const std::string& type = d["type"].get_string();
+    if (type == "tool_execution_start") {
+      started_tools.push_back(d["toolName"].get_string());
+    } else if (type == "tool_execution_update") {
+      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
+      CHECK(d["toolName"].get_string() == "codemode");
+      const auto& partial = d["partialResult"];
+      REQUIRE(partial.is_object());
+      REQUIRE(partial["content"].is_array());
+      CHECK(partial["content"].get_array().empty());
+      std::string det_raw;
+      REQUIRE(!glz::write_json(partial["details"], det_raw));
+      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
+      CodemodeProgressWire prog{};
+      REQUIRE(!glz::read_json(prog, det_raw));
+      progress_updates.push_back(std::move(prog));
+    } else if (type == "tool_execution_end") {
+      ended_tools.push_back(d["toolName"].get_string());
+      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
+      CHECK(d["isError"].get_boolean() == false);
+      std::string det_raw;
+      REQUIRE(!glz::write_json(d["result"]["details"], det_raw));
+      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
+      CodemodeDetailsWire det{};
+      REQUIRE(!glz::read_json(det, det_raw));
+      terminal_details = std::move(det);
+    }
+  }
+
+  CHECK(started_tools == std::vector<std::string>{"codemode"});
+  CHECK(ended_tools == std::vector<std::string>{"codemode"});
+  REQUIRE(progress_updates.size() >= 2U);
+  if (!progress_updates.empty()) {
+    const auto& last = progress_updates.back();
+    CHECK(last.nested_calls_total == 2U);
+    CHECK(last.nested_calls_running == 0U);
+    CHECK(last.nested_calls_ok == 2U);
+    REQUIRE(last.calls.size() == 2U);
+    CHECK(last.calls[0].name == "read");
+    CHECK(last.calls[1].name == "bash");
+  }
+  REQUIRE(terminal_details.has_value());
+  if (terminal_details.has_value()) {
+    CHECK(terminal_details->script_stop == "completed");
+    CHECK(terminal_details->nested_calls_total == 2U);
+    CHECK(terminal_details->nested_calls_ok == 2U);
+    CHECK(terminal_details->budget_used.lines >= 1U);
+    REQUIRE(terminal_details->calls.size() == 2U);
+    CHECK(terminal_details->calls[0].name == "read");
+    CHECK(terminal_details->calls[1].name == "bash");
   }
 }

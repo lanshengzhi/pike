@@ -9,6 +9,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -2235,5 +2236,337 @@ TEST_CASE(
       CHECK(details["spill_path"].get_string() == *r.spilled_output_path);
       CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
     }
+  }
+}
+
+TEST_CASE(
+    "Codemode: ProgressObserver streams ~100ms throttled body-free "
+    "CodemodeProgressWire and terminal CodemodeDetailsWire") {
+  using namespace std::chrono_literals;
+  using pike::tools::ToolProgressUpdate;
+  using pike::tools::codemode::CodemodeDetailsWire;
+  using pike::tools::codemode::CodemodeProgressWire;
+
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE(
+      "leading+trailing throttle coalesces rapid bursts, flushes on "
+      "completion, bounds previews and call list, and stays strictly "
+      "body-free") {
+    std::vector<ToolProgressUpdate> updates;
+    std::vector<std::string> observed_exec_starts;
+    std::size_t output_chunks = 0U;
+
+    ToolPipeline pipeline{
+        loop,
+        {
+            .workspace_root = workspace.Path(),
+            .observer =
+                [&](const ToolCallRequest& req,
+                    ToolPipeline::ExecutionPhase phase) {
+                  if (phase == ToolPipeline::ExecutionPhase::kStarted) {
+                    observed_exec_starts.push_back(req.name);
+                  }
+                },
+            .output_observer =
+                [&](const pike::tools::ToolOutputChunk&) { ++output_chunks; },
+            .progress_observer =
+                [&](const ToolProgressUpdate& update) {
+                  updates.push_back(update);
+                },
+        }};
+
+    pike::tools::DynamicTool fast_echo;
+    fast_echo.schema = {.name = "fast_echo",
+                        .description = "fast read-only tool",
+                        .parameters_json = R"({"type":"object"})"};
+    fast_echo.read_only = true;
+    fast_echo.start =
+        [](const ToolCallRequest&,
+           pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+      done(pike::tools::DynamicToolResult{
+          .content = "SECRET_FAST_BODY_SHOULD_NOT_LEAK_TO_PROGRESS"});
+      return {};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(fast_echo)).has_value());
+
+    pike::tools::DynamicTool slow_step;
+    slow_step.schema = {.name = "slow_step",
+                        .description = "slow read-only tool",
+                        .parameters_json = R"({"type":"object"})"};
+    slow_step.read_only = true;
+    slow_step.start = [&loop](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      auto shared_done =
+          std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+              std::move(done));
+      const pike::OpId tid = loop.ScheduleTimerAfter(140ms, [shared_done]() {
+        if (*shared_done) {
+          auto cb = std::move(*shared_done);
+          cb(pike::tools::DynamicToolResult{
+              .content = "SECRET_SLOW_BODY_SHOULD_NOT_LEAK"});
+        }
+      });
+      return pike::AsyncOp{
+          .op = tid, .cancel = [&loop, tid, shared_done]() {
+            (void)loop.CancelTimer(tid);
+            if (*shared_done) {
+              auto cb = std::move(*shared_done);
+              cb(pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted"));
+            }
+          }};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(slow_step)).has_value());
+
+    pike::tools::DynamicTool big_err;
+    big_err.schema = {.name = "big_err",
+                      .description = "failing tool with long error",
+                      .parameters_json = R"({"type":"object"})"};
+    big_err.read_only = true;
+    big_err.start =
+        [](const ToolCallRequest&,
+           pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+      done(pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                      "LONG_ERR_" + std::string(700U, 'E')));
+      return {};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(big_err)).has_value());
+
+    const ToolOutcome r = RunCode(loop, pipeline, R"(
+      // 1. Trigger a long-arg call (leading emit while running) + slow call
+      //    (>100ms so trailing timer fires mid-run).
+      const longArg = "A".repeat(400);
+      await tools.slow_step({ payload: longArg });
+      // 2. Rapid burst of 22 fast calls within <100ms (coalesced + bounded).
+      for (let i = 0; i < 22; ++i) {
+        await tools.fast_echo({ idx: i });
+      }
+      // 3. Failing call with >500 char error message.
+      try {
+        await tools.big_err({ reason: "check-err-trunc" });
+      } catch (_) {}
+      return "SCRIPT_SECRET_RETURN_BODY";
+    )",
+                                  "cm_prog_1");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+
+    // Pump loop briefly to prove zero late progress emissions fire after
+    // completion.
+    const std::size_t count_at_completion = updates.size();
+    const pike::OpId settle_op = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(
+        130ms, [&loop, settle_op]() { loop.Complete(settle_op); });
+    REQUIRE(loop.RunUntil(settle_op, pike::EventLoop::Now() + 2s).has_value());
+    CHECK(updates.size() == count_at_completion);
+
+    // Top-level observers must stay isolated from nested calls.
+    CHECK(observed_exec_starts == std::vector<std::string>{"codemode"});
+    CHECK(output_chunks == 0U);
+
+    // 24 nested calls => 48 state transitions; ~100ms throttle must emit far
+    // fewer updates while still capturing leading + trailing + final flush.
+    REQUIRE(updates.size() >= 2U);
+    CHECK(updates.size() < 20U);
+
+    // Inspect first (leading) update: slow_step running, no duration_ms yet,
+    // args_preview bounded <= 200 chars.
+    {
+      CHECK(updates.front().tool_call_id == "cm_prog_1");
+      CHECK(updates.front().tool_name == "codemode");
+      CodemodeProgressWire first{};
+      REQUIRE(!glz::read_json(first, updates.front().progress_json));
+      CHECK(first.nested_calls_total == 1U);
+      CHECK(first.nested_calls_running == 1U);
+      REQUIRE(first.calls.size() == 1U);
+      CHECK(first.calls[0].id == 1U);
+      CHECK(first.calls[0].name == "slow_step");
+      CHECK(first.calls[0].status == "running");
+      CHECK_FALSE(first.calls[0].duration_ms.has_value());
+      CHECK_FALSE(first.calls[0].args_preview.empty());
+      CHECK(first.calls[0].args_preview.size() <= 200U);
+      CHECK(first.calls[0].args_preview.ends_with("..."));
+    }
+
+    // Every progress update must be strictly body-free.
+    for (const ToolProgressUpdate& u : updates) {
+      CHECK(u.progress_json.find("SECRET_FAST_BODY") == std::string::npos);
+      CHECK(u.progress_json.find("SECRET_SLOW_BODY") == std::string::npos);
+      CHECK(u.progress_json.find("SCRIPT_SECRET_RETURN_BODY") ==
+            std::string::npos);
+    }
+
+    // Final flushed progress snapshot reflects all 24 settled calls, bounded
+    // call window (<= 20, calls_truncated == true), and bounded error_preview.
+    {
+      CodemodeProgressWire last{};
+      REQUIRE(!glz::read_json(last, updates.back().progress_json));
+      CHECK(last.nested_calls_total == 24U);
+      CHECK(last.nested_calls_running == 0U);
+      CHECK(last.nested_calls_ok == 23U);
+      CHECK(last.nested_calls_failed == 1U);
+      CHECK(last.nested_calls_cancelled == 0U);
+      CHECK(last.calls_truncated);
+      CHECK(last.calls.size() == 20U);
+      const auto& err_call = last.calls.back();
+      CHECK(err_call.name == "big_err");
+      CHECK(err_call.status == "error");
+      CHECK(err_call.duration_ms.has_value());
+      REQUIRE(err_call.error_preview.has_value());
+      CHECK(err_call.error_preview->size() <= 500U);
+      CHECK(err_call.error_preview->starts_with("LONG_ERR_"));
+      CHECK(err_call.error_preview->ends_with("..."));
+    }
+
+    // Terminal structured_json deserializes directly into SSOT
+    // CodemodeDetailsWire with budget_used and bounded calls.
+    REQUIRE(r.structured_json.has_value());
+    CHECK(r.structured_json->find("SECRET_FAST_BODY") == std::string::npos);
+    CHECK(r.structured_json->find("SCRIPT_SECRET_RETURN_BODY") ==
+          std::string::npos);
+    CodemodeDetailsWire details{};
+    REQUIRE(!glz::read_json(details, *r.structured_json));
+    CHECK(details.script_stop == "completed");
+    CHECK(details.wall_time_ms >= 100U);
+    CHECK(details.budget_used.lines >= 1U);
+    CHECK(details.budget_used.chars > 0U);
+    CHECK(details.budget_used.est_tokens > 0U);
+    CHECK(details.nested_calls_total == 24U);
+    CHECK(details.nested_calls_ok == 23U);
+    CHECK(details.nested_calls_failed == 1U);
+    CHECK(details.nested_calls_cancelled == 0U);
+    CHECK(details.calls_truncated);
+    CHECK(details.calls.size() == 20U);
+    CHECK(details.calls.back().name == "big_err");
+    CHECK(details.calls.back().status == "error");
+    REQUIRE(details.calls.back().error_preview.has_value());
+    CHECK(details.calls.back().error_preview->size() <= 500U);
+  }
+
+  SUBCASE(
+      "cancellation immediately flushes cancelled call status and emits zero "
+      "late updates") {
+    std::vector<ToolProgressUpdate> updates;
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+    pipeline.SetProgressObserver(
+        [&](const ToolProgressUpdate& u) { updates.push_back(u); });
+
+    pike::tools::DynamicTool hang_tool;
+    hang_tool.schema = {.name = "hang_tool",
+                        .description = "waits until cancelled",
+                        .parameters_json = R"({"type":"object"})"};
+    hang_tool.read_only = true;
+    hang_tool.start = [&loop](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      auto shared_done =
+          std::make_shared<pike::tools::DynamicTool::CompletionCallback>(
+              std::move(done));
+      const pike::OpId tid = loop.ScheduleTimerAfter(10s, [shared_done]() {
+        if (*shared_done) {
+          auto cb = std::move(*shared_done);
+          cb(pike::tools::DynamicToolResult{.content = "too-late"});
+        }
+      });
+      return pike::AsyncOp{
+          .op = tid, .cancel = [&loop, tid, shared_done]() {
+            (void)loop.CancelTimer(tid);
+            if (*shared_done) {
+              auto cb = std::move(*shared_done);
+              cb(pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted"));
+            }
+          }};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(hang_tool)).has_value());
+
+    std::string args;
+    (void)glz::write_json(
+        glz::obj{"code", "await tools.hang_tool({ k: 'v' });"}, args);
+    const std::vector<ToolCallRequest> calls{
+        {.id = "cm_prog_cancel", .name = "codemode", .arguments = args}};
+
+    std::vector<ToolOutcome> outcomes;
+    const pike::OpId done_op = loop.CreateOp();
+    const pike::OpId batch_op = pipeline.StartBatch(
+        calls, [&loop, done_op, &outcomes](std::vector<ToolOutcome> res) {
+          outcomes = std::move(res);
+          loop.Complete(done_op);
+        });
+
+    // Wait until leading progress shows hang_tool running, then cancel.
+    const auto dl = pike::EventLoop::Now() + 5s;
+    std::function<void()> cancel_when_running;
+    cancel_when_running = [&]() {
+      if (!updates.empty() || pike::EventLoop::Now() >= dl) {
+        (void)pipeline.Cancel(batch_op);
+        return;
+      }
+      (void)loop.ScheduleTimerAfter(5ms, cancel_when_running);
+    };
+    (void)loop.ScheduleTimerAfter(5ms, cancel_when_running);
+
+    REQUIRE(loop.RunUntil(done_op, pike::EventLoop::Now() + 5s).has_value());
+    const std::size_t count_at_cancel = updates.size();
+    const pike::OpId settle_op = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(
+        130ms, [&loop, settle_op]() { loop.Complete(settle_op); });
+    REQUIRE(loop.RunUntil(settle_op, pike::EventLoop::Now() + 2s).has_value());
+    CHECK(updates.size() == count_at_cancel);
+
+    REQUIRE(outcomes.size() == 1U);
+    CHECK_FALSE(outcomes[0].success);
+    REQUIRE(updates.size() >= 2U);
+
+    CodemodeProgressWire last{};
+    REQUIRE(!glz::read_json(last, updates.back().progress_json));
+    CHECK(last.nested_calls_total == 1U);
+    CHECK(last.nested_calls_running == 0U);
+    CHECK(last.nested_calls_cancelled == 1U);
+    REQUIRE(last.calls.size() == 1U);
+    CHECK(last.calls[0].status == "cancelled");
+
+    REQUIRE(outcomes[0].structured_json.has_value());
+    CodemodeDetailsWire details{};
+    REQUIRE(!glz::read_json(details, *outcomes[0].structured_json));
+    CHECK(details.script_stop == "aborted");
+    CHECK(details.nested_calls_cancelled == 1U);
+    REQUIRE(details.calls.size() == 1U);
+    CHECK(details.calls[0].status == "cancelled");
+  }
+
+  SUBCASE(
+      "destroying ToolPipeline synchronously inside ProgressObserver is safe") {
+    auto pipeline = std::make_unique<ToolPipeline>(
+        loop, ToolPipeline::Config{.workspace_root = workspace.Path()});
+    const pike::OpId destroyed_op = loop.CreateOp();
+    pipeline->SetProgressObserver([&](const ToolProgressUpdate&) {
+      pipeline.reset();
+      loop.Complete(destroyed_op);
+    });
+
+    pike::tools::DynamicTool ping;
+    ping.schema = {.name = "ping",
+                   .description = "ping",
+                   .parameters_json = R"({"type":"object"})"};
+    ping.read_only = true;
+    ping.start =
+        [](const ToolCallRequest&,
+           pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+      done(pike::tools::DynamicToolResult{.content = "pong"});
+      return {};
+    };
+    REQUIRE(pipeline->RegisterTool(std::move(ping)).has_value());
+
+    std::string args;
+    (void)glz::write_json(glz::obj{"code", "return await tools.ping({});"},
+                          args);
+    const std::vector<ToolCallRequest> calls{
+        {.id = "cm_prog_reentrant", .name = "codemode", .arguments = args}};
+    (void)pipeline->StartBatch(calls, [](std::vector<ToolOutcome>) {});
+    REQUIRE(
+        loop.RunUntil(destroyed_op, pike::EventLoop::Now() + 5s).has_value());
+    CHECK(pipeline == nullptr);
   }
 }

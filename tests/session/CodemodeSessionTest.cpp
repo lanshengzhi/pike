@@ -13,6 +13,7 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cerrno>
@@ -123,11 +124,24 @@ TEST_CASE(
 
   const pike::OpId done_op = loop.CreateOp();
   std::optional<RunFinished> finished;
-  auto sub = coordinator.Subscribe(
-      [&loop, done_op, &finished](const ReadModelEvent& ev) {
+  std::optional<pike::session::ReadModelBase> initial_base;
+  std::vector<ReadModelPatch> patches;
+  std::size_t progress_patch_count = 0U;
+  auto sub =
+      coordinator.Subscribe([&loop, done_op, &finished, &initial_base, &patches,
+                             &progress_patch_count](const ReadModelEvent& ev) {
+        if (const auto* base = std::get_if<pike::session::ReadModelBase>(&ev)) {
+          initial_base = *base;
+          return;
+        }
         const auto* patch = std::get_if<ReadModelPatch>(&ev);
         if (patch == nullptr) {
           return;
+        }
+        patches.push_back(*patch);
+        if (std::holds_alternative<pike::session::ToolProgressUpdated>(
+                patch->payload)) {
+          ++progress_patch_count;
         }
         if (const auto* rf = std::get_if<RunFinished>(&patch->payload)) {
           finished = *rf;
@@ -162,6 +176,14 @@ TEST_CASE(
   CHECK(finished->outcome == RunOutcome::kAborted);
   CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
   CHECK(coordinator.Snapshot().active_tools.empty());
+  CHECK(progress_patch_count >= 1U);
+  REQUIRE(initial_base.has_value());
+  if (initial_base.has_value()) {
+    const auto applied =
+        pike::session::ApplyReadModelPatches(*initial_base, patches);
+    REQUIRE(applied.has_value());
+    CHECK(*applied == coordinator.Snapshot());
+  }
   REQUIRE(nested_pid > 0);
   CHECK(IsPidDead(nested_pid));
 
@@ -318,4 +340,142 @@ TEST_CASE(
   CHECK(read_outcomes[0].success);
   CHECK(read_outcomes[0].content.find("SESS-LINE-0500") != std::string::npos);
   CHECK(read_outcomes[0].content.find("SESS-LINE-0502") != std::string::npos);
+}
+
+TEST_CASE(
+    "SessionCoordinator: streams live codemode ToolProgressUpdated patches "
+    "with Apply(Base, Patches...) == Snapshot() and zero orphan active_tools") {
+  using pike::session::ApplyReadModelPatch;
+  using pike::session::ApplyReadModelPatches;
+  using pike::session::ReadModelBase;
+  using pike::session::ToolProgressUpdated;
+  using pike::session::ToolStarted;
+  using pike::tools::codemode::CodemodeDetailsWire;
+  using pike::tools::codemode::CodemodeProgressWire;
+
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::test::WriteFile(workspace.Path() + "/secret_input.txt",
+                        "SECRET_FILE_BODY_FROM_DISK");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const std::string script_code = R"(
+    const body = await tools.read({ path: "secret_input.txt" });
+    const sh = await tools.bash({ command: "cat secret_input.txt" });
+    await tools.write({ path: "out_flag.txt", content: "ok" });
+    return "SCRIPT_OUTPUT_MARKER|" + body.trim() + "|" + sh.output.trim();
+  )";
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {CodemodeCall("cm_live_1", script_code),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "done-live-progress"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  auto owned_coord = OpenInMemorySession(loop, adapter, pipeline, "s-cm-live",
+                                         {.model = "mock-model"});
+  auto& coordinator = *owned_coord;
+
+  std::optional<ReadModelBase> initial_base;
+  std::vector<ReadModelPatch> patches;
+  std::vector<std::string> started_tool_names;
+  std::vector<ToolProgressUpdated> progress_patches;
+  ReadModelBase replayed{};
+  bool saw_active_progress_in_projection = false;
+  bool ever_saw_nested_active_tool = false;
+
+  auto sub = coordinator.Subscribe([&](const ReadModelEvent& ev) {
+    if (const auto* base = std::get_if<ReadModelBase>(&ev)) {
+      initial_base = *base;
+      replayed = *base;
+      return;
+    }
+    const auto& patch = std::get<ReadModelPatch>(ev);
+    patches.push_back(patch);
+    replayed = ApplyReadModelPatch(replayed, patch);
+    for (const auto& active : replayed.active_tools) {
+      if (active.tool_name != "codemode") {
+        ever_saw_nested_active_tool = true;
+      }
+    }
+    if (const auto* ts = std::get_if<ToolStarted>(&patch.payload)) {
+      started_tool_names.push_back(ts->tool.tool_name);
+    } else if (const auto* tp =
+                   std::get_if<ToolProgressUpdated>(&patch.payload)) {
+      progress_patches.push_back(*tp);
+      if (replayed.active_tools.size() == 1U &&
+          replayed.active_tools[0].tool_call_id == "cm_live_1" &&
+          replayed.active_tools[0].progress_json == tp->progress_json) {
+        saw_active_progress_in_projection = true;
+      }
+    }
+  });
+
+  REQUIRE(SubmitPromptAndWait(loop, coordinator,
+                              SubmitPrompt{.prompt = "run live progress"})
+              .has_value());
+  sub.Reset();
+
+  REQUIRE(initial_base.has_value());
+  CHECK_FALSE(ever_saw_nested_active_tool);
+  CHECK(started_tool_names == std::vector<std::string>{"codemode"});
+  REQUIRE(progress_patches.size() >= 2U);
+  CHECK(saw_active_progress_in_projection);
+
+  // Every progress patch must deserialize into body-free CodemodeProgressWire.
+  for (const ToolProgressUpdated& tp : progress_patches) {
+    CHECK(tp.tool_call_id == "cm_live_1");
+    CHECK(tp.progress_json.find("SECRET_FILE_BODY_FROM_DISK") ==
+          std::string::npos);
+    CHECK(tp.progress_json.find("SCRIPT_OUTPUT_MARKER") == std::string::npos);
+    CodemodeProgressWire parsed{};
+    REQUIRE(!glz::read_json(parsed, tp.progress_json));
+    CHECK(parsed.nested_calls_total >= 1U);
+  }
+  if (!progress_patches.empty()) {
+    CodemodeProgressWire last{};
+    REQUIRE(!glz::read_json(last, progress_patches.back().progress_json));
+    CHECK(last.nested_calls_total == 3U);
+    CHECK(last.nested_calls_running == 0U);
+    CHECK(last.nested_calls_ok == 3U);
+    REQUIRE(last.calls.size() == 3U);
+    CHECK(last.calls[0].name == "read");
+    CHECK(last.calls[1].name == "bash");
+    CHECK(last.calls[2].name == "write");
+  }
+
+  // Strict ADR-0002 equivalence: Apply(Base, Patches...) == Snapshot().
+  const auto applied = ApplyReadModelPatches(*initial_base, patches);
+  REQUIRE(applied.has_value());
+  const ReadModelBase snapshot = coordinator.Snapshot();
+  CHECK(*applied == snapshot);
+  CHECK(snapshot.active_tools.empty());
+
+  // Terminal ToolExecutionRecord carries body-free CodemodeDetailsWire.
+  const ToolExecutionRecord* cm_rec = nullptr;
+  for (const auto& entry : snapshot.records) {
+    if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record)) {
+      if (tr->tool_call_id == "cm_live_1") {
+        cm_rec = tr;
+      }
+    }
+  }
+  REQUIRE(cm_rec != nullptr);
+  if (cm_rec != nullptr) {
+    CHECK(cm_rec->details_json.find("SECRET_FILE_BODY_FROM_DISK") ==
+          std::string::npos);
+    CHECK(cm_rec->details_json.find("SCRIPT_OUTPUT_MARKER") ==
+          std::string::npos);
+    CodemodeDetailsWire details{};
+    REQUIRE(!glz::read_json(details, cm_rec->details_json));
+    CHECK(details.script_stop == "completed");
+    CHECK(details.nested_calls_total == 3U);
+    CHECK(details.nested_calls_ok == 3U);
+    REQUIRE(details.calls.size() == 3U);
+    CHECK(details.calls[0].name == "read");
+    CHECK(details.calls[1].name == "bash");
+    CHECK(details.calls[2].name == "write");
+  }
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/tools/CodemodeDetailsWire.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -230,32 +232,11 @@ enum class NestedCallStatus : std::uint8_t {
 struct NestedCallSummary {
   std::uint64_t call_id{0};
   std::string name{};
+  std::string args_preview{};
   bool read_only{false};
   NestedCallStatus status{NestedCallStatus::kRunning};
-  std::uint64_t duration_ms{0};
+  std::optional<std::uint64_t> duration_ms{};
   std::optional<std::string> error{};
-};
-
-// Body-free structured terminal metadata persisted in
-// ToolOutcome::structured_json (extended by #70 if additional UI metadata is
-// required).
-struct CodemodeDetailsWire {
-  std::string script_stop{"completed"};
-  std::uint64_t wall_time_ms{0};
-  std::uint64_t effective_timeout_ms{0};
-  std::optional<std::uint64_t> requested_timeout_ms{};
-  bool timeout_clamped{false};
-  bool exited_early{false};
-  bool worker_output_truncated{false};
-  bool truncated{false};
-  std::uint64_t total_bytes{0};
-  std::uint64_t total_lines{0};
-  std::optional<std::string> spill_path{};
-  std::optional<std::string> spill_error{};
-  std::uint64_t nested_calls_total{0};
-  std::uint64_t nested_calls_ok{0};
-  std::uint64_t nested_calls_failed{0};
-  std::uint64_t nested_calls_cancelled{0};
 };
 
 // Host-side normalized result of a single Script Execution before rendering.

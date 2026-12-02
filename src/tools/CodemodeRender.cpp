@@ -21,29 +21,58 @@ constexpr std::size_t kMaxListedNestedCalls = 20U;
 
 struct CallCounts {
   std::uint64_t total{0};
+  std::uint64_t running{0};
   std::uint64_t ok{0};
   std::uint64_t failed{0};
   std::uint64_t cancelled{0};
 };
 
-CallCounts TallyNestedCalls(const std::vector<NestedCallSummary>& calls) {
+CallCounts TallyNestedCalls(std::span<const NestedCallSummary> calls,
+                            bool treat_running_as_cancelled) {
   CallCounts counts{};
   counts.total = calls.size();
   for (const NestedCallSummary& call : calls) {
     switch (call.status) {
+      case NestedCallStatus::kRunning:
+        if (treat_running_as_cancelled) {
+          ++counts.cancelled;
+        } else {
+          ++counts.running;
+        }
+        break;
       case NestedCallStatus::kOk:
         ++counts.ok;
         break;
       case NestedCallStatus::kError:
         ++counts.failed;
         break;
-      case NestedCallStatus::kRunning:
       case NestedCallStatus::kCancelled:
         ++counts.cancelled;
         break;
     }
   }
   return counts;
+}
+
+std::vector<CodemodeCallWire> BuildBoundedCallWires(
+    std::span<const NestedCallSummary> calls, std::size_t max_entries,
+    bool& out_truncated) {
+  out_truncated = calls.size() > max_entries;
+  const std::size_t start = out_truncated ? (calls.size() - max_entries) : 0U;
+  std::vector<CodemodeCallWire> out;
+  out.reserve(calls.size() - start);
+  for (std::size_t i = start; i < calls.size(); ++i) {
+    const NestedCallSummary& call = calls[i];
+    out.push_back(CodemodeCallWire{
+        .id = call.call_id,
+        .name = call.name,
+        .args_preview = call.args_preview,
+        .status = std::string{NestedCallStatusName(call.status)},
+        .duration_ms = call.duration_ms,
+        .error_preview = call.error,
+    });
+  }
+  return out;
 }
 
 std::string FormatTimeoutClampNotice(const ScriptRunResult& result) {
@@ -82,7 +111,7 @@ std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
     const NestedCallSummary& call = result.calls[i];
     out += "\n- #" + std::to_string(call.call_id) + " " + call.name + " [" +
            std::string{NestedCallStatusName(call.status)} + ", " +
-           std::to_string(call.duration_ms) + "ms]";
+           std::to_string(call.duration_ms.value_or(0U)) + "ms]";
     if (call.error.has_value() && !call.error->empty()) {
       out += ": " + *call.error;
     }
@@ -207,6 +236,9 @@ bash_kernel::BashOutputSummary ShapeScriptOutput(
 std::string BuildDetailsJson(const ScriptRunResult& result,
                              const CallCounts& counts,
                              const bash_kernel::BashOutputSummary& shaped) {
+  bool calls_truncated = false;
+  std::vector<CodemodeCallWire> calls =
+      BuildBoundedCallWires(result.calls, kMaxDetailsCalls, calls_truncated);
   const CodemodeDetailsWire details{
       .script_stop = std::string{ScriptStopName(result.stop)},
       .wall_time_ms = result.wall_time_ms,
@@ -218,12 +250,15 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
       .truncated = shaped.truncated,
       .total_bytes = shaped.total_bytes,
       .total_lines = shaped.total_lines,
+      .budget_used = shaped.budget_used,
       .spill_path = shaped.spill_path,
       .spill_error = shaped.spill_error,
       .nested_calls_total = counts.total,
       .nested_calls_ok = counts.ok,
       .nested_calls_failed = counts.failed,
       .nested_calls_cancelled = counts.cancelled,
+      .calls = std::move(calls),
+      .calls_truncated = calls_truncated,
   };
   std::string json;
   constexpr glz::opts kOpts{.skip_null_members = true};
@@ -235,10 +270,34 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
 
 }  // namespace
 
+std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
+  const CallCounts counts =
+      TallyNestedCalls(calls, /*treat_running_as_cancelled=*/false);
+  bool calls_truncated = false;
+  std::vector<CodemodeCallWire> wire_calls =
+      BuildBoundedCallWires(calls, kMaxProgressCalls, calls_truncated);
+  const CodemodeProgressWire progress{
+      .nested_calls_total = counts.total,
+      .nested_calls_running = counts.running,
+      .nested_calls_ok = counts.ok,
+      .nested_calls_failed = counts.failed,
+      .nested_calls_cancelled = counts.cancelled,
+      .calls = std::move(wire_calls),
+      .calls_truncated = calls_truncated,
+  };
+  std::string json;
+  constexpr glz::opts kOpts{.skip_null_members = true};
+  if (glz::write<kOpts>(progress, json)) {
+    return "{}";
+  }
+  return json;
+}
+
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                                 const ScriptRunResult& result,
                                 const CodemodeRenderOptions& options) {
-  const CallCounts counts = TallyNestedCalls(result.calls);
+  const CallCounts counts =
+      TallyNestedCalls(result.calls, /*treat_running_as_cancelled=*/true);
   const std::string text_body = FormatTextItems(result);
   const std::string console_block = FormatConsoleBlock(result.console_entries);
   std::string raw_output;

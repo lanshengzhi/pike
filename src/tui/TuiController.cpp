@@ -763,6 +763,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             std::is_same_v<T, pike::session::AssistantTextDelta> ||
             std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
             std::is_same_v<T, pike::session::ToolOutputDelta> ||
+            std::is_same_v<T, pike::session::ToolProgressUpdated> ||
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
             std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||

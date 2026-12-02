@@ -460,6 +460,7 @@ struct ProcDriver::Child {
 ProcDriver::ProcDriver(EventLoop& loop) : loop_(loop) {}
 
 ProcDriver::~ProcDriver() {
+  lifetime_.Invalidate();
   for (auto& [op, child] : children_) {
     (void)op;
     // Hand the pipe registrations and timers back to the loop before
@@ -1269,8 +1270,12 @@ void ProcDriver::FailExecConfirmation(OpId op, int err_no, Error error) {
 }
 
 void ProcDriver::DrainStream(OpId op, Stream stream) {
+  const auto weak = lifetime_.Weak();
   std::size_t budget = kMaxDrainPerDispatchBytes;
   while (budget != 0) {
+    if (!weak.Alive()) {
+      return;
+    }
     // Re-validate through the map on every iteration: an output callback
     // may re-enter the driver (e.g. Cancel) and finalize this child, after
     // which `child` would dangle.
@@ -1300,6 +1305,9 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         // coprocess can never exhaust memory or lose frames.
         if (child.on_output) {
           child.on_output(stream, std::string_view(chunk.data(), avail));
+          if (!weak.Alive()) {
+            return;
+          }
         }
         continue;
       }
@@ -1314,6 +1322,9 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
       buffer.append(chunk.data(), keep);
       if (keep > 0 && child.on_output) {
         child.on_output(stream, std::string_view(chunk.data(), keep));
+        if (!weak.Alive()) {
+          return;
+        }
       }
       continue;
     }

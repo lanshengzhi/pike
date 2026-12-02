@@ -592,6 +592,17 @@ void JsonEventEmitter::OnEvent(
                   payload.tool_call_id, "toolName", tool_name, "args", args,
                   "partialResult",
                   glz::obj{"content", blocks, "details", glz::raw_json{"{}"}});
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::ToolProgressUpdated>) {
+          const auto it = state_->active_tools.find(payload.tool_call_id);
+          if (it == state_->active_tools.end()) {
+            return;
+          }
+          EmitObj(out_lines, "type", "tool_execution_update", "toolCallId",
+                  payload.tool_call_id, "toolName", it->second.tool_name,
+                  "args", it->second.args, "partialResult",
+                  glz::obj{"content", glz::raw_json{"[]"}, "details",
+                           RawJsonOrEmptyObject(payload.progress_json)});
         } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
           state_->HandleToolCompleted(payload, out_lines);
         } else if constexpr (std::is_same_v<

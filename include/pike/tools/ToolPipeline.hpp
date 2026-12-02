@@ -213,6 +213,13 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
+struct ToolProgressUpdate {
+  std::string tool_call_id{};
+  std::string tool_name{};
+  std::string progress_json{};
+  bool operator==(const ToolProgressUpdate&) const = default;
+};
+
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -220,6 +227,7 @@ class ToolPipeline {
   using ExecutionObserver =
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
+  using ProgressObserver = std::function<void(const ToolProgressUpdate&)>;
   using ToolsActivatedObserver =
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
   using BackgroundJobStartedObserver =
@@ -240,6 +248,7 @@ class ToolPipeline {
     BashSessionEnv bash_session_env{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
+    ProgressObserver progress_observer{};
     ToolsActivatedObserver tools_activated_observer{};
     BackgroundJobStartedObserver background_job_started_observer{};
     BackgroundJobCompletedObserver background_job_completed_observer{};
@@ -287,6 +296,7 @@ class ToolPipeline {
 
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
+  void SetProgressObserver(ProgressObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
   void SetBackgroundJobCompletedObserver(

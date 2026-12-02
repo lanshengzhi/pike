@@ -8,6 +8,7 @@
 #include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -719,6 +720,126 @@ TEST_CASE(
     CHECK(state2_docs.back()["data"]["active_background_jobs"]
               .get_array()
               .empty());
+  }
+
+  auto [rc, err_text] = proc.CloseStdinAndWait();
+  INFO("stderr=" << err_text);
+  CHECK(rc == 0);
+}
+
+TEST_CASE(
+    "RPC mode E2E: codemode streams live progress in tool_execution_update "
+    "partialResult.details with zero orphan nested tool events") {
+  using pike::tools::codemode::CodemodeDetailsWire;
+  using pike::tools::codemode::CodemodeProgressWire;
+
+  TempDir work;
+  TempDir sse_dir;
+  TempDir state_dir;
+  REQUIRE(
+      TryWriteFile(work.Path() + "/rpc_secret.txt", "SECRET_RPC_DISK_BODY"));
+
+  std::string code_args;
+  (void)glz::write_json(
+      glz::obj{
+          "code",
+          "const a = await tools.read({ path: 'rpc_secret.txt' });\n"
+          "const b = await tools.bash({ command: 'cat rpc_secret.txt' });\n"
+          "return 'RPC_FINAL_BODY:' + a.trim() + ':' + b.output.trim();\n",
+      },
+      code_args);
+
+  std::string escaped_args;
+  REQUIRE(!glz::write_json(code_args, escaped_args));
+  const std::string turn0 =
+      "data: {\"id\":\"chatcmpl-cm-0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"tc_rpc_cm\",\"type\":\"function\","
+      "\"function\":{\"name\":\"codemode\",\"arguments\":" +
+      escaped_args +
+      "}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn1 =
+      "data: {\"id\":\"chatcmpl-cm-1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"RPC codemode complete.\"},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(TryWriteFile(sse_dir.Path() + "/turn-0.sse", turn0));
+  REQUIRE(TryWriteFile(sse_dir.Path() + "/turn-1.sse", turn1));
+
+  RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
+                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + sse_dir.Path(),
+                  "PIKE_STATE_DIR=" + state_dir.Path()},
+                 work.Path());
+
+  proc.SendLine(R"({"id":"p_cm","type":"prompt","message":"run codemode"})");
+  auto docs = ReadU64Until(proc, [](const glz::generic_u64& doc) {
+    return doc.contains("type") && doc["type"].get_string() == "agent_settled";
+  });
+  REQUIRE_FALSE(docs.empty());
+  REQUIRE(docs.back()["type"].get_string() == "agent_settled");
+
+  std::vector<std::string> started_tools;
+  std::vector<std::string> ended_tools;
+  std::vector<CodemodeProgressWire> progress_updates;
+  std::optional<CodemodeDetailsWire> terminal_details;
+
+  for (const glz::generic_u64& d : docs) {
+    if (!d.contains("type")) {
+      continue;
+    }
+    const std::string& type = d["type"].get_string();
+    if (type == "tool_execution_start") {
+      started_tools.push_back(d["toolName"].get_string());
+    } else if (type == "tool_execution_update") {
+      CHECK(d["toolCallId"].get_string() == "tc_rpc_cm");
+      CHECK(d["toolName"].get_string() == "codemode");
+      const auto& partial = d["partialResult"];
+      REQUIRE(partial.is_object());
+      REQUIRE(partial["content"].is_array());
+      CHECK(partial["content"].get_array().empty());
+      std::string det_raw;
+      REQUIRE(!glz::write_json(partial["details"], det_raw));
+      CHECK(det_raw.find("SECRET_RPC_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("RPC_FINAL_BODY") == std::string::npos);
+      CodemodeProgressWire prog{};
+      REQUIRE(!glz::read_json(prog, det_raw));
+      progress_updates.push_back(std::move(prog));
+    } else if (type == "tool_execution_end") {
+      ended_tools.push_back(d["toolName"].get_string());
+      CHECK(d["toolCallId"].get_string() == "tc_rpc_cm");
+      CHECK(d["isError"].get_boolean() == false);
+      std::string det_raw;
+      REQUIRE(!glz::write_json(d["result"]["details"], det_raw));
+      CHECK(det_raw.find("SECRET_RPC_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("RPC_FINAL_BODY") == std::string::npos);
+      CodemodeDetailsWire det{};
+      REQUIRE(!glz::read_json(det, det_raw));
+      terminal_details = std::move(det);
+    }
+  }
+
+  CHECK(started_tools == std::vector<std::string>{"codemode"});
+  CHECK(ended_tools == std::vector<std::string>{"codemode"});
+  REQUIRE(progress_updates.size() >= 2U);
+  if (!progress_updates.empty()) {
+    const auto& last = progress_updates.back();
+    CHECK(last.nested_calls_total == 2U);
+    CHECK(last.nested_calls_running == 0U);
+    CHECK(last.nested_calls_ok == 2U);
+    REQUIRE(last.calls.size() == 2U);
+    CHECK(last.calls[0].name == "read");
+    CHECK(last.calls[1].name == "bash");
+  }
+  REQUIRE(terminal_details.has_value());
+  if (terminal_details.has_value()) {
+    CHECK(terminal_details->script_stop == "completed");
+    CHECK(terminal_details->nested_calls_total == 2U);
+    CHECK(terminal_details->nested_calls_ok == 2U);
+    REQUIRE(terminal_details->calls.size() == 2U);
+    CHECK(terminal_details->calls[0].name == "read");
+    CHECK(terminal_details->calls[1].name == "bash");
   }
 
   auto [rc, err_text] = proc.CloseStdinAndWait();

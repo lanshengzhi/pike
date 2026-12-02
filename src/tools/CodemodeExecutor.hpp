@@ -50,8 +50,10 @@ class CodemodeExecutor {
  public:
   using CompletionCallback = std::move_only_function<void(ToolOutcome)>;
 
-  CodemodeExecutor(pike::ProcDriver& procs, CodemodeConfig config,
-                   std::string workspace_root, std::string artifacts_dir);
+  CodemodeExecutor(pike::EventLoop& loop, pike::ProcDriver& procs,
+                   CodemodeConfig config, std::string workspace_root,
+                   std::string artifacts_dir,
+                   ToolPipeline::ProgressObserver progress_observer = {});
   ~CodemodeExecutor();
 
   CodemodeExecutor(const CodemodeExecutor&) = delete;
@@ -60,6 +62,12 @@ class CodemodeExecutor {
   CodemodeExecutor& operator=(CodemodeExecutor&&) = delete;
 
   void UpdateWorkspaceRoot(std::string workspace_root);
+  void SetProgressObserver(ToolPipeline::ProgressObserver observer);
+  [[nodiscard]] bool HasProgressObserver() const noexcept {
+    return static_cast<bool>(progress_observer_);
+  }
+  void EmitProgress(std::string tool_call_id, std::string tool_name,
+                    std::string progress_json);
 
   [[nodiscard]] pike::AsyncOp StartScript(const ToolCallRequest& request,
                                           const detail::CodemodeArgs& args,
@@ -67,6 +75,7 @@ class CodemodeExecutor {
                                           NestedCallHost host,
                                           CompletionCallback on_complete);
 
+  [[nodiscard]] pike::EventLoop& Loop() noexcept { return loop_; }
   [[nodiscard]] pike::ProcDriver& Procs() noexcept { return procs_; }
 
  private:
@@ -75,10 +84,12 @@ class CodemodeExecutor {
   [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
   [[nodiscard]] std::string ResolveSpillDir(std::string_view session_id);
 
+  pike::EventLoop& loop_;
   pike::ProcDriver& procs_;
   CodemodeConfig config_{};
   std::string workspace_root_{};
   std::string artifacts_dir_{};
+  ToolPipeline::ProgressObserver progress_observer_{};
   std::string fallback_spill_dir_{};
   std::vector<std::weak_ptr<RunSession>> active_sessions_{};
   // Declared last so reverse member destruction invalidates weak handles first.
