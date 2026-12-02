@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,22 @@ namespace pike::tools::codemode {
 // Programmatic result returned from the host Tool Pipeline back to the JS
 // sandbox for a single nested tool invocation.
 struct NestedCallResult {
+  bool ok{false};
+  bool is_json{false};
+  std::string value{};
+};
+
+// Host-side read-only discovery query issued by sandbox discovery globals
+// (`searchTools`, `describeTool`, `describeNamespace`).
+struct DiscoverRequest {
+  std::string action{};
+  std::string query{};
+  std::optional<std::uint64_t> limit{};
+  std::optional<std::string> namespace_filter{};
+  std::string name{};
+};
+
+struct DiscoverResult {
   bool ok{false};
   bool is_json{false};
   std::string value{};
@@ -42,6 +59,7 @@ struct NestedCallHost {
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
       pike::CancelToken cancel_token, NestedCompletionCallback on_complete)>
       start_call{};
+  std::function<DiscoverResult(const DiscoverRequest&)> handle_discover{};
 };
 
 // Host-side process-isolated QuickJS-ng Script Execution driver running on the

@@ -2,6 +2,7 @@
 
 #include "BashExecutor.hpp"
 #include "BuiltinFileTools.hpp"
+#include "CodemodeDeclarations.hpp"
 #include "CodemodeExecutor.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -63,6 +64,19 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsNestedToolReadOnly(std::string_view name) const;
   [[nodiscard]] std::vector<codemode::CallableToolEntryWire>
   CollectCallableToolsForCodemode() const;
+  [[nodiscard]] std::optional<codemode::ToolDeclarationInput>
+  BuildToolDeclarationInput(std::string_view raw_name) const;
+  [[nodiscard]] std::string BuildCodemodeToolDescription() const;
+  [[nodiscard]] pike::ai::ToolSchema BuildBuiltinToolSchema(
+      const detail::ToolSpec& spec) const;
+  [[nodiscard]] codemode::DiscoverResult HandleCodemodeSearchTools(
+      const codemode::DiscoverRequest& req) const;
+  [[nodiscard]] codemode::DiscoverResult HandleCodemodeDescribeTool(
+      const codemode::DiscoverRequest& req) const;
+  [[nodiscard]] codemode::DiscoverResult HandleCodemodeDescribeNamespace(
+      const codemode::DiscoverRequest& req) const;
+  [[nodiscard]] codemode::DiscoverResult HandleCodemodeDiscover(
+      const codemode::DiscoverRequest& req) const;
   [[nodiscard]] static pike::Task<codemode::NestedCallResult>
   ExecuteNestedCallCoroutine(pike::WeakHandle<Impl> owner, ToolCallRequest req,
                              BashSessionEnv bash_env, pike::CancelToken token);

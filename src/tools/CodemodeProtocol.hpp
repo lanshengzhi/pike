@@ -139,6 +139,10 @@ struct ConsoleEntryWire {
 struct CallableToolEntryWire {
   std::string raw_name{};
   std::string js_name{};
+  std::string namespace_name{};
+  std::string description{};
+  std::string exposure{"direct"};
+  bool read_only{false};
 };
 
 struct HostStartScriptWire {
@@ -166,6 +170,37 @@ struct HostToolResultWire {
   bool ok{false};
   bool is_json{false};
   std::string value{};
+};
+
+// ---- Discovery IPC frames (#69) --------------------------------------------
+
+struct WorkerDiscoverWire {
+  std::string type{"discover"};
+  std::uint64_t request_id{0};
+  // "search_tools" | "describe_tool" | "describe_namespace"
+  std::string action{};
+  std::string query{};
+  std::optional<std::uint64_t> limit{};
+  std::optional<std::string> namespace_filter{};
+  std::string name{};
+};
+
+struct HostDiscoverResultWire {
+  std::string type{"discover_result"};
+  std::uint64_t request_id{0};
+  bool ok{false};
+  bool is_json{false};
+  std::string value{};
+};
+
+struct SearchToolHitWire {
+  std::string name{};
+  std::string js_name{};
+  std::string namespace_name{};
+  std::string description{};
+  std::string exposure{"direct"};
+  bool read_only{false};
+  double score{0.0};
 };
 
 // Programmatic return object for nested `bash` inside `codemode` (ADR-0012).
