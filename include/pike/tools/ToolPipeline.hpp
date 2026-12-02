@@ -99,6 +99,30 @@ struct CodemodeConfig {
   // terminating with `ScriptStop::kCallLimitExceeded`. Zero falls back to the
   // default (200).
   std::size_t max_tool_calls{200U};
+  // Default wall-clock deadline in milliseconds when `timeout_ms` is omitted
+  // (clamped to `max_timeout_ms`). Zero falls back to 120,000 ms.
+  std::uint64_t default_timeout_ms{120'000U};
+  // Upper clamp for per-call `timeout_ms` in milliseconds. Zero falls back to
+  // 600,000 ms (600s).
+  std::uint64_t max_timeout_ms{600'000U};
+  // QuickJS heap memory cap in bytes per worker. Zero falls back to 128 MiB.
+  std::uint64_t memory_limit_bytes{std::uint64_t{128} * 1024U * 1024U};
+  // QuickJS max C stack size in bytes per worker. Zero falls back to 512 KiB
+  // (worker preserves safe headroom under ASan builds).
+  std::uint64_t max_stack_bytes{std::uint64_t{512} * 1024U};
+  // Worker-side safety cap on total emitted output chars (default 16 MiB) and
+  // total emitted text/console items (default 100,000). Zero falls back to
+  // defaults.
+  std::uint64_t worker_max_output_chars{std::uint64_t{16} * 1024U * 1024U};
+  std::uint64_t worker_max_output_items{100'000U};
+  // Host-side Read Budget-aligned inline output defaults (overridable per call
+  // via `max_output_tokens`).
+  std::uint64_t max_output_lines{2000U};
+  std::uint64_t max_output_chars{50'000U};
+  std::uint64_t max_output_est_tokens{12'500U};
+  // Optional executable path override for spawning the codemode worker (empty
+  // defaults to `/proc/self/exe`).
+  std::string worker_executable{};
 };
 
 struct ToolBatchContext {

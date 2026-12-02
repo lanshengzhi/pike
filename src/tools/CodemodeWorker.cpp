@@ -631,6 +631,7 @@ struct PendingCallPromise {
 
 struct WorkerState {
   std::chrono::steady_clock::time_point deadline{};
+  std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
   std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
@@ -638,13 +639,12 @@ struct WorkerState {
   std::uint64_t total_output_items{0};
   std::uint64_t tool_calls_started{0};
   std::uint64_t next_call_id{1};
-  std::vector<std::string> text_items{};
-  std::vector<ConsoleEntryWire> console_entries{};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
   std::deque<std::string> pending_host_frames{};
   std::string stdin_buffer{};
   bool stdin_nonblocking{false};
   bool output_truncated{false};
+  bool output_truncated_notified{false};
   bool exited_early{false};
   bool call_limit_exceeded{false};
   bool timed_out{false};
@@ -746,6 +746,15 @@ void EmitCompleteFrame(const WorkerCompleteWire& msg) {
   }
   payload.push_back('\n');
   (void)WriteAll(STDOUT_FILENO, payload);
+}
+
+bool EmitOutputFrame(const WorkerOutputWire& msg) {
+  std::string payload;
+  if (glz::write_json(msg, payload)) {
+    return true;
+  }
+  payload.push_back('\n');
+  return WriteAll(STDOUT_FILENO, payload);
 }
 
 void PollStdinNonBlocking(WorkerState& state) {
@@ -851,6 +860,30 @@ std::string ClampOutputChunk(WorkerState& state, std::string_view raw) {
   return std::string{raw.substr(0, static_cast<std::size_t>(remaining))};
 }
 
+JSValue ThrowUncatchableCancel(JSContext* ctx, WorkerState& state) {
+  state.cancelled = true;
+  JSValue err = JS_NewError(ctx);
+  if (!JS_IsException(err)) {
+    JS_SetUncatchableError(ctx, err);
+    return JS_Throw(ctx, err);
+  }
+  return JS_EXCEPTION;
+}
+
+void NotifyOutputTruncatedOnce(WorkerState& state) {
+  if (!state.output_truncated || state.output_truncated_notified) {
+    return;
+  }
+  state.output_truncated_notified = true;
+  (void)EmitOutputFrame(WorkerOutputWire{
+      .type = "output",
+      .channel = "truncated",
+      .level = {},
+      .text = {},
+      .truncated = true,
+  });
+}
+
 JSValue NativeEmitText(JSContext* ctx, JSValueConst /*this_val*/, int argc,
                        JSValueConst* argv) {
   auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
@@ -863,7 +896,21 @@ JSValue NativeEmitText(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   }
   std::string piece = ClampOutputChunk(*state, str.View());
   if (TryRecordOutput(*state, piece)) {
-    state->text_items.push_back(std::move(piece));
+    const bool truncated_here = state->output_truncated;
+    if (truncated_here) {
+      state->output_truncated_notified = true;
+    }
+    if (!EmitOutputFrame(WorkerOutputWire{
+            .type = "output",
+            .channel = "text",
+            .level = {},
+            .text = std::move(piece),
+            .truncated = truncated_here,
+        })) {
+      return ThrowUncatchableCancel(ctx, *state);
+    }
+  } else {
+    NotifyOutputTruncatedOnce(*state);
   }
   return JS_UNDEFINED;
 }
@@ -881,8 +928,21 @@ JSValue NativeEmitConsole(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   }
   std::string piece = ClampOutputChunk(*state, body.View());
   if (TryRecordOutput(*state, piece)) {
-    state->console_entries.push_back(
-        ConsoleEntryWire{.level = level.Copy(), .text = std::move(piece)});
+    const bool truncated_here = state->output_truncated;
+    if (truncated_here) {
+      state->output_truncated_notified = true;
+    }
+    if (!EmitOutputFrame(WorkerOutputWire{
+            .type = "output",
+            .channel = "console",
+            .level = level.Copy(),
+            .text = std::move(piece),
+            .truncated = truncated_here,
+        })) {
+      return ThrowUncatchableCancel(ctx, *state);
+    }
+  } else {
+    NotifyOutputTruncatedOnce(*state);
   }
   return JS_UNDEFINED;
 }
@@ -1093,25 +1153,69 @@ void ExtractErrorDetails(JSContext* ctx, JSValueConst exc,
   }
 }
 
+struct ExtractedException {
+  std::string message{};
+  std::string stack{};
+  bool is_oom{false};
+};
+
 bool LooksLikeOom(std::string_view message) noexcept {
   return message.find("out of memory") != std::string_view::npos ||
          message.find("Out of memory") != std::string_view::npos;
+}
+
+ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
+                                         std::uint64_t memory_limit_bytes) {
+  ExtractedException out{};
+  JSRuntime* rt = JS_GetRuntime(ctx);
+  const bool is_null_exc = JS_IsNull(exc);
+  const bool is_uncatchable = JS_IsUncatchableError(exc);
+
+  bool near_memory_limit = false;
+  if (rt != nullptr && memory_limit_bytes > 0U) {
+    JSMemoryUsage usage{};
+    JS_ComputeMemoryUsage(rt, &usage);
+    const auto used = usage.malloc_size > 0
+                          ? static_cast<std::uint64_t>(usage.malloc_size)
+                          : 0U;
+    near_memory_limit = (used * 10U >= memory_limit_bytes * 7U);
+    // Temporarily lift the memory limit while formatting the fatal exception
+    // so JS_ToCStringLen and stack extraction succeed even at 100% heap use.
+    JS_SetMemoryLimit(rt, 0U);
+  }
+
+  ExtractErrorDetails(ctx, exc, out.message, out.stack);
+
+  if (rt != nullptr && memory_limit_bytes > 0U) {
+    JS_SetMemoryLimit(rt, static_cast<std::size_t>(memory_limit_bytes));
+  }
+
+  if (is_null_exc && near_memory_limit) {
+    out.is_oom = true;
+    out.message = "InternalError: out of memory";
+  } else if (LooksLikeOom(out.message) &&
+             (is_uncatchable ||
+              out.message.find("InternalError") != std::string::npos ||
+              near_memory_limit)) {
+    out.is_oom = true;
+  }
+  return out;
 }
 
 // Compiles JS source to QuickJS bytecode in a temporary compile-only context
 // so the actual execution context omits JS_AddIntrinsicEval completely.
 std::optional<std::vector<std::uint8_t>> CompileToBytecode(
     JSRuntime* rt, std::string_view source, const char* filename,
-    std::string& err_message, std::string& err_stack) {
+    std::uint64_t memory_limit_bytes, ExtractedException& err) {
   UniqueJsContext compile_ctx{JS_NewContextRaw(rt)};
   if (!compile_ctx) {
-    err_message = "failed to allocate QuickJS compiler context";
+    err.message = "failed to allocate QuickJS compiler context";
     return std::nullopt;
   }
   if (JS_AddIntrinsicBaseObjects(compile_ctx.get()) < 0 ||
       JS_AddIntrinsicEval(compile_ctx.get()) < 0 ||
       JS_AddIntrinsicBigInt(compile_ctx.get()) < 0) {
-    err_message = "failed to initialize QuickJS compiler context";
+    err.message = "failed to initialize QuickJS compiler context";
     return std::nullopt;
   }
   JS_AddIntrinsicRegExpCompiler(compile_ctx.get());
@@ -1122,7 +1226,8 @@ std::optional<std::vector<std::uint8_t>> CompileToBytecode(
               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)};
   if (JS_IsException(compiled.Get())) {
     const JsVal exc{compile_ctx.get(), JS_GetException(compile_ctx.get())};
-    ExtractErrorDetails(compile_ctx.get(), exc.Get(), err_message, err_stack);
+    err =
+        ExtractFatalException(compile_ctx.get(), exc.Get(), memory_limit_bytes);
     return std::nullopt;
   }
 
@@ -1131,7 +1236,8 @@ std::optional<std::vector<std::uint8_t>> CompileToBytecode(
                                         compiled.Get(), JS_WRITE_OBJ_BYTECODE);
   if (raw_bc == nullptr) {
     const JsVal exc{compile_ctx.get(), JS_GetException(compile_ctx.get())};
-    ExtractErrorDetails(compile_ctx.get(), exc.Get(), err_message, err_stack);
+    err =
+        ExtractFatalException(compile_ctx.get(), exc.Get(), memory_limit_bytes);
     return std::nullopt;
   }
   const JsBytecodeBuf guard{compile_ctx.get(), raw_bc, bc_len};
@@ -1170,19 +1276,17 @@ void SetWorkerError(WorkerCompleteWire& reply, std::string message,
 }
 
 void SetScriptError(WorkerCompleteWire& reply, std::string message,
-                    std::string stack = {}) {
-  reply.script_stop = std::string{
-      ScriptStopName(LooksLikeOom(message) ? ScriptStop::kMemoryLimit
-                                           : ScriptStop::kScriptError)};
+                    std::string stack = {}, bool is_oom = false) {
+  reply.script_stop = std::string{ScriptStopName(
+      (is_oom || LooksLikeOom(message)) ? ScriptStop::kMemoryLimit
+                                        : ScriptStop::kScriptError)};
   reply.error_message = std::move(message);
   if (!stack.empty()) {
     reply.error_stack = std::move(stack);
   }
 }
 
-void PopulateCommonReply(WorkerCompleteWire& reply, WorkerState& state) {
-  reply.text_items = std::move(state.text_items);
-  reply.console_entries = std::move(state.console_entries);
+void PopulateCommonReply(WorkerCompleteWire& reply, const WorkerState& state) {
   reply.exited_early = state.exited_early;
   reply.output_truncated_in_worker = state.output_truncated;
 }
@@ -1217,13 +1321,18 @@ bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state,
 std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                     const std::vector<std::uint8_t>& prelude_bc,
                                     std::string_view callable_tools_json,
+                                    std::uint64_t memory_limit_bytes,
                                     WorkerCompleteWire& err_reply) {
   auto fail = [&](std::string_view prefix) -> std::optional<JsVal> {
     const JsVal exc{ctx, JS_GetException(ctx)};
-    std::string msg;
-    std::string stack;
-    ExtractErrorDetails(ctx, exc.Get(), msg, stack);
-    SetWorkerError(err_reply, std::string{prefix} + msg);
+    ExtractedException ex =
+        ExtractFatalException(ctx, exc.Get(), memory_limit_bytes);
+    if (ex.is_oom) {
+      SetScriptError(err_reply, std::move(ex.message), std::move(ex.stack),
+                     /*is_oom=*/true);
+    } else {
+      SetWorkerError(err_reply, std::string{prefix} + ex.message);
+    }
     return std::nullopt;
   };
 
@@ -1265,6 +1374,7 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
 struct JobDrainError {
   std::optional<std::string> message{};
   std::optional<std::string> stack{};
+  bool is_oom{false};
 };
 
 JobDrainError DrainMicrotasks(JSRuntime* rt, WorkerState& state) {
@@ -1282,13 +1392,13 @@ JobDrainError DrainMicrotasks(JSRuntime* rt, WorkerState& state) {
     if (rc < 0) {
       if (job_ctx != nullptr) {
         const JsVal exc{job_ctx, JS_GetException(job_ctx)};
-        std::string msg;
-        std::string stack;
-        ExtractErrorDetails(job_ctx, exc.Get(), msg, stack);
-        err.message = std::move(msg);
-        if (!stack.empty()) {
-          err.stack = std::move(stack);
+        ExtractedException ex =
+            ExtractFatalException(job_ctx, exc.Get(), state.memory_limit_bytes);
+        err.message = std::move(ex.message);
+        if (!ex.stack.empty()) {
+          err.stack = std::move(ex.stack);
         }
+        err.is_oom = ex.is_oom;
       }
       break;
     }
@@ -1311,16 +1421,19 @@ void FinalizeFulfilledPromise(JSContext* ctx, JSValueConst root_promise,
         ctx, JS_Call(ctx, format_return_fn, JS_UNDEFINED, 1, &arg)};
     if (JS_IsException(formatted.Get())) {
       const JsVal exc{ctx, JS_GetException(ctx)};
-      std::string msg;
-      std::string stack;
-      ExtractErrorDetails(ctx, exc.Get(), msg, stack);
-      SetScriptError(reply, std::move(msg), std::move(stack));
+      ExtractedException ex =
+          ExtractFatalException(ctx, exc.Get(), state.memory_limit_bytes);
+      SetScriptError(reply, std::move(ex.message), std::move(ex.stack),
+                     ex.is_oom);
       return;
     }
     if (JS_IsString(formatted.Get())) {
       const JsCString ret_str{ctx, formatted.Get()};
       if (ret_str.Valid()) {
-        reply.return_value = ClampOutputChunk(state, ret_str.View());
+        std::string piece = ClampOutputChunk(state, ret_str.View());
+        if (TryRecordOutput(state, piece)) {
+          reply.return_value = std::move(piece);
+        }
         reply.output_truncated_in_worker =
             reply.output_truncated_in_worker || state.output_truncated;
       }
@@ -1345,14 +1458,15 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
   if (pstate == JS_PROMISE_REJECTED) {
     const JsVal reason{ctx, JS_PromiseResult(ctx, root_promise)};
     JS_PromiseMarkAsHandled(ctx, root_promise);
-    std::string msg;
-    std::string stack;
-    ExtractErrorDetails(ctx, reason.Get(), msg, stack);
-    SetScriptError(reply, std::move(msg), std::move(stack));
+    ExtractedException ex =
+        ExtractFatalException(ctx, reason.Get(), state.memory_limit_bytes);
+    SetScriptError(reply, std::move(ex.message), std::move(ex.stack),
+                   ex.is_oom);
     return;
   }
   if (job_err.message.has_value()) {
-    SetScriptError(reply, *job_err.message, job_err.stack.value_or(""));
+    SetScriptError(reply, *job_err.message, job_err.stack.value_or(""),
+                   job_err.is_oom);
     return;
   }
   // Microtask queue drained with an unsettled root promise and zero pending
@@ -1369,8 +1483,15 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   WorkerState state{};
   state.deadline = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds{start.timeout_ms};
-  state.max_output_chars = start.max_output_chars;
-  state.max_output_items = start.max_output_items;
+  state.memory_limit_bytes = start.memory_limit_bytes > 0U
+                                 ? start.memory_limit_bytes
+                                 : kDefaultMemoryLimitBytes;
+  state.max_output_chars = start.max_output_chars > 0U
+                               ? start.max_output_chars
+                               : kDefaultWorkerMaxOutputChars;
+  state.max_output_items = start.max_output_items > 0U
+                               ? start.max_output_items
+                               : kDefaultWorkerMaxOutputItems;
   state.max_tool_calls =
       start.max_tool_calls > 0U ? start.max_tool_calls : kDefaultMaxToolCalls;
   state.stdin_buffer = std::move(initial_stdin_buffer);
@@ -1388,27 +1509,43 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
     return reply;
   }
   JS_SetMemoryLimit(rt.get(),
-                    static_cast<std::size_t>(start.memory_limit_bytes));
+                    static_cast<std::size_t>(state.memory_limit_bytes));
   // ASan substantially inflates C stack frames inside QuickJS; keep generous
   // headroom under sanitize builds while preserving normal stack limits.
-  const std::size_t effective_stack_bytes =
+  const std::uint64_t req_stack = start.max_stack_bytes > 0U
+                                      ? start.max_stack_bytes
+                                      : kDefaultMaxStackBytes;
+  std::size_t effective_stack_bytes =
       kAddressSanitizerActive
-          ? std::max<std::size_t>(
-                static_cast<std::size_t>(start.max_stack_bytes),
-                std::size_t{2} * 1024U * 1024U)
-          : static_cast<std::size_t>(start.max_stack_bytes);
+          ? std::max<std::size_t>(static_cast<std::size_t>(req_stack),
+                                  std::size_t{2} * 1024U * 1024U)
+          : static_cast<std::size_t>(req_stack);
+  struct rlimit stack_lim{};
+  if (::getrlimit(RLIMIT_STACK, &stack_lim) == 0 &&
+      stack_lim.rlim_cur != RLIM_INFINITY && stack_lim.rlim_cur > 0U) {
+    const auto safe_cap = static_cast<std::size_t>(stack_lim.rlim_cur / 2U);
+    if (safe_cap >= std::size_t{64} * 1024U) {
+      effective_stack_bytes = std::min(effective_stack_bytes, safe_cap);
+    }
+  }
   JS_SetMaxStackSize(rt.get(), effective_stack_bytes);
   JS_SetInterruptHandler(rt.get(), JsInterruptHandler, &state);
 
   // 1. Compile prelude and line-1-preserving wrapped user script to bytecode
   //    using temporary compiler contexts before instantiating the locked VM.
-  std::string compile_err;
-  std::string compile_stack;
-  const auto prelude_bc = CompileToBytecode(
-      rt.get(), kPreludeSource, kPreludeFilename, compile_err, compile_stack);
+  ExtractedException compile_err{};
+  const auto prelude_bc =
+      CompileToBytecode(rt.get(), kPreludeSource, kPreludeFilename,
+                        state.memory_limit_bytes, compile_err);
   if (!prelude_bc.has_value()) {
-    SetWorkerError(reply, "failed to compile codemode prelude: " + compile_err,
-                   std::move(compile_stack));
+    if (compile_err.is_oom) {
+      SetScriptError(reply, std::move(compile_err.message),
+                     std::move(compile_err.stack), /*is_oom=*/true);
+    } else {
+      SetWorkerError(
+          reply, "failed to compile codemode prelude: " + compile_err.message,
+          std::move(compile_err.stack));
+    }
     return reply;
   }
 
@@ -1420,10 +1557,13 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   wrapped_code.append(start.code);
   wrapped_code.append("\n})");
 
-  const auto user_bc = CompileToBytecode(
-      rt.get(), wrapped_code, kScriptFilename, compile_err, compile_stack);
+  compile_err = {};
+  const auto user_bc =
+      CompileToBytecode(rt.get(), wrapped_code, kScriptFilename,
+                        state.memory_limit_bytes, compile_err);
   if (!user_bc.has_value()) {
-    SetScriptError(reply, std::move(compile_err), std::move(compile_stack));
+    SetScriptError(reply, std::move(compile_err.message),
+                   std::move(compile_err.stack), compile_err.is_oom);
     return reply;
   }
 
@@ -1452,7 +1592,8 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
 
     // 3. Load and execute locked prelude with private native host callbacks.
     const auto prelude_api =
-        InstallPrelude(exec_ctx.get(), *prelude_bc, callable_tools_json, reply);
+        InstallPrelude(exec_ctx.get(), *prelude_bc, callable_tools_json,
+                       state.memory_limit_bytes, reply);
     if (!prelude_api.has_value()) {
       return reply;
     }
@@ -1466,10 +1607,14 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
                                  user_bc->size(), JS_READ_OBJ_BYTECODE)};
     if (JS_IsException(user_obj.Get())) {
       const JsVal exc{exec_ctx.get(), JS_GetException(exec_ctx.get())};
-      std::string msg;
-      std::string stack;
-      ExtractErrorDetails(exec_ctx.get(), exc.Get(), msg, stack);
-      SetWorkerError(reply, "failed to load script bytecode: " + msg);
+      ExtractedException ex = ExtractFatalException(exec_ctx.get(), exc.Get(),
+                                                    state.memory_limit_bytes);
+      if (ex.is_oom) {
+        SetScriptError(reply, std::move(ex.message), std::move(ex.stack),
+                       /*is_oom=*/true);
+      } else {
+        SetWorkerError(reply, "failed to load script bytecode: " + ex.message);
+      }
       return reply;
     }
 
@@ -1477,11 +1622,11 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
                         JS_EvalFunction(exec_ctx.get(), user_obj.Release())};
     if (JS_IsException(user_fn.Get())) {
       const JsVal exc{exec_ctx.get(), JS_GetException(exec_ctx.get())};
-      std::string msg;
-      std::string stack;
-      ExtractErrorDetails(exec_ctx.get(), exc.Get(), msg, stack);
+      ExtractedException ex = ExtractFatalException(exec_ctx.get(), exc.Get(),
+                                                    state.memory_limit_bytes);
       PopulateCommonReply(reply, state);
-      SetScriptError(reply, std::move(msg), std::move(stack));
+      SetScriptError(reply, std::move(ex.message), std::move(ex.stack),
+                     ex.is_oom);
       return reply;
     }
 
@@ -1490,12 +1635,12 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
         JS_Call(exec_ctx.get(), user_fn.Get(), JS_UNDEFINED, 0, nullptr)};
     if (JS_IsException(root_promise.Get())) {
       const JsVal exc{exec_ctx.get(), JS_GetException(exec_ctx.get())};
-      std::string msg;
-      std::string stack;
-      ExtractErrorDetails(exec_ctx.get(), exc.Get(), msg, stack);
+      ExtractedException ex = ExtractFatalException(exec_ctx.get(), exc.Get(),
+                                                    state.memory_limit_bytes);
       PopulateCommonReply(reply, state);
       if (!ApplyInterruptStop(reply, state, start.timeout_ms)) {
-        SetScriptError(reply, std::move(msg), std::move(stack));
+        SetScriptError(reply, std::move(ex.message), std::move(ex.stack),
+                       ex.is_oom);
       }
       return reply;
     }
