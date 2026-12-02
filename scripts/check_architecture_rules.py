@@ -524,6 +524,82 @@ def check_no_orphan_private_headers(source_entries):
     return errors
 
 
+_PUBLIC_CONFIG_STRUCT_RE = re.compile(r'\bstruct\s+([A-Za-z0-9_]*Config)\s*\{')
+_CONFIG_FIELD_NAME_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*$')
+_CONFIG_NON_FIELD_PREFIXES = (
+    'using ',
+    'static ',
+    'constexpr ',
+    'enum ',
+    'struct ',
+    'class ',
+    'friend ',
+    'public:',
+    'private:',
+    'protected:',
+    'template ',
+    'template<',
+)
+
+
+def _extract_top_level_struct_fields(code, open_brace_end):
+    """Extract top-level data member names from a C++ struct body."""
+    pos = open_brace_end
+    depth = 1
+    body_chars = []
+    while pos < len(code) and depth > 0:
+        ch = code[pos]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        if depth == 1 and ch not in '{}':
+            body_chars.append(ch)
+        elif depth > 1:
+            body_chars.append(' ')
+        pos += 1
+    fields = []
+    for raw_stmt in ''.join(body_chars).split(';'):
+        stmt = raw_stmt.strip()
+        if not stmt or stmt.startswith(_CONFIG_NON_FIELD_PREFIXES):
+            continue
+        head = stmt.split('=', 1)[0].strip()
+        if '(' in head:
+            continue
+        match = _CONFIG_FIELD_NAME_RE.search(head)
+        if match:
+            fields.append(match.group(1))
+    return fields
+
+
+def check_no_dead_public_config_fields(source_entries):
+    """Ensure every field in a public *Config struct under include/pike/ is referenced in src/."""
+    src_tokens = set()
+    for rel_path, source in source_entries:
+        p = pathlib.PurePosixPath(rel_path)
+        if p.parts and p.parts[0] == 'src':
+            src_tokens.update(
+                re.findall(r'[A-Za-z_][A-Za-z0-9_]*', strip_comments_and_literals(source))
+            )
+
+    errors = []
+    for rel_path, source in source_entries:
+        p = pathlib.PurePosixPath(rel_path)
+        if not (len(p.parts) >= 3 and p.parts[0] == 'include' and p.parts[1] == 'pike' and p.suffix == '.hpp'):
+            continue
+        code = strip_comments_and_literals(source)
+        for match in _PUBLIC_CONFIG_STRUCT_RE.finditer(code):
+            struct_name = match.group(1)
+            line_no = code.count('\n', 0, match.start()) + 1
+            for field in _extract_top_level_struct_fields(code, match.end()):
+                if field not in src_tokens:
+                    errors.append(
+                        f'{rel_path}:{line_no}: public config field "{struct_name}::{field}" '
+                        f'has no reference under src/ (remove dead public Config fields)'
+                    )
+    return errors
+
+
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -1036,6 +1112,7 @@ def main():
         errors.extend(check_regex_rules(rel_path, content, 'legacy_debt_tokens'))
     errors.extend(check_no_orphan_public_headers(source_entries))
     errors.extend(check_no_orphan_private_headers(source_entries))
+    errors.extend(check_no_dead_public_config_fields(source_entries))
 
     markdown_paths = [
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')

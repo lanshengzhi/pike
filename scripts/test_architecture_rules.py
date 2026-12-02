@@ -422,6 +422,20 @@ RULE_CASES = (
             ('src/tools/ToolPipeline.cpp', '#include "ToolPipelineImpl.hpp"\n'),
         ], 'orphan private header'),
     )),
+    ('no_dead_public_config_fields', (
+        ('public Config fields referenced under src/ pass', [
+            ('include/pike/tools/ToolPipeline.hpp',
+             'struct CodemodeConfig {\n  std::size_t max_tool_calls{200};\n};\n'),
+            ('src/tools/CodemodeExecutor.cpp',
+             'const auto cap = cfg.max_tool_calls;\n'),
+        ], None),
+        ('rejects public Config field with zero references under src/', [
+            ('include/pike/tools/ToolPipeline.hpp',
+             'struct CodemodeConfig {\n  std::string dead_hook{};\n};\n'),
+            ('src/tools/CodemodeExecutor.cpp',
+             'void Run() {}\n'),
+        ], 'public config field "CodemodeConfig::dead_hook"'),
+    )),
     ('legacy_debt_tokens', (
         ('historical debt token rejected: FTXUI', 'src/session/PromptRun.cpp', '// FTXUI leftover', 'FTXUI'),
         ('historical debt token rejected: MagpieGateway', 'src/session/PromptRun.cpp',
