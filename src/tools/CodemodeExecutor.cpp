@@ -653,7 +653,46 @@ struct CodemodeExecutor::RunSession
     worker_stderr.append(chunk.substr(0, avail));
   }
 
-  // Extension seam for downstream tickets (#69 discover).
+  void HandleDiscoverFrame(std::string_view line) {
+    WorkerDiscoverWire msg{};
+    if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+      FailTransport("codemode worker sent malformed discover frame");
+      return;
+    }
+    if (finished || script_settled || cancelled || call_limit_exceeded ||
+        stdin_closed) {
+      return;
+    }
+    DiscoverResult res{
+        .ok = false,
+        .is_json = false,
+        .value = "tool discovery is unavailable",
+    };
+    if (host.handle_discover) {
+      const DiscoverRequest req{
+          .action = std::move(msg.action),
+          .query = std::move(msg.query),
+          .limit = msg.limit,
+          .namespace_filter = std::move(msg.namespace_filter),
+          .name = std::move(msg.name),
+      };
+      res = host.handle_discover(req);
+    }
+    HostDiscoverResultWire reply{
+        .type = "discover_result",
+        .request_id = msg.request_id,
+        .ok = res.ok,
+        .is_json = res.is_json,
+        .value = std::move(res.value),
+    };
+    std::string payload;
+    if (glz::write_json(reply, payload)) {
+      FailTransport("failed to serialize codemode discover_result frame");
+      return;
+    }
+    (void)QueueFrame(std::move(payload));
+  }
+
   void HandleWorkerFrame(std::string_view line) {
     IpcEnvelopeHeaderWire header{};
     if (glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line)) {
@@ -681,6 +720,10 @@ struct CodemodeExecutor::RunSession
     }
     if (header.type == "tool_call") {
       HandleToolCallFrame(line);
+      return;
+    }
+    if (header.type == "discover") {
+      HandleDiscoverFrame(line);
       return;
     }
     if (header.type == "complete") {

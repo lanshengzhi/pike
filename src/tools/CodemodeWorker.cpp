@@ -54,7 +54,7 @@ constexpr bool kAddressSanitizerActive = false;
 // Locked pure-JS prelude compiled once per worker and executed with private
 // native host callbacks (never exposed on globalThis).
 constexpr std::string_view kPreludeSource = R"JS(
-(function(__emitText, __emitConsole, __triggerExit, __callTool, __callableToolsJson) {
+(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson) {
   "use strict";
   const defineProperty = Object.defineProperty;
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -71,6 +71,8 @@ constexpr std::string_view kPreludeSource = R"JS(
   const SetCtor = Set;
   const ArrayCtor = Array;
   const MathObj = Math;
+  const NumberCtor = Number;
+  const PromiseCtor = Promise;
   const ProxyCtor = Proxy;
   const ReflectObj = Reflect;
 
@@ -491,8 +493,118 @@ constexpr std::string_view kPreludeSource = R"JS(
   freeze(asyncFnProto.constructor);
   freeze(genFnProto.constructor);
   freeze(asyncGenFnProto.constructor);
+  // ---- Frozen discovery globals (`ALL_TOOLS`, `searchTools`, `describeTool`,
+  //      `describeNamespace`) (#69) ------------------------------------------
+  const allToolsList = [];
+  for (let i = 0; i < callableEntries.length; ++i) {
+    const entry = callableEntries[i];
+    const rawName = entry && entry.raw_name;
+    if (typeof rawName !== "string" || rawName.length === 0) {
+      continue;
+    }
+    const jsName = (typeof entry.js_name === "string" && entry.js_name.length > 0)
+      ? entry.js_name
+      : rawName;
+    const nsName = typeof entry.namespace_name === "string"
+      ? entry.namespace_name
+      : "";
+    const desc = typeof entry.description === "string" ? entry.description : "";
+    const exposure = typeof entry.exposure === "string" && entry.exposure.length > 0
+      ? entry.exposure
+      : "direct";
+    allToolsList.push(freeze({
+      name: rawName,
+      js_name: jsName,
+      namespace: nsName,
+      description: desc,
+      exposure,
+      read_only: Boolean(entry.read_only),
+    }));
+  }
+  const frozenAllTools = freeze(allToolsList);
+
+  const searchToolsFn = freeze(function searchTools(query, options) {
+    if (typeof query !== "string") {
+      return PromiseCtor.reject(
+        new TypeErrorCtor("searchTools: query must be a string")
+      );
+    }
+    const req = { query };
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" || ArrayCtor.isArray(options)) {
+        return PromiseCtor.reject(
+          new TypeErrorCtor("searchTools: options must be an object")
+        );
+      }
+      if (options.limit !== undefined) {
+        if (typeof options.limit !== "number" ||
+            !NumberCtor.isFinite(options.limit) ||
+            options.limit < 0 ||
+            MathObj.floor(options.limit) !== options.limit) {
+          return PromiseCtor.reject(
+            new TypeErrorCtor(
+              "searchTools: options.limit must be a non-negative integer"
+            )
+          );
+        }
+        req.limit = options.limit;
+      }
+      if (options.namespace !== undefined) {
+        if (typeof options.namespace !== "string") {
+          return PromiseCtor.reject(
+            new TypeErrorCtor("searchTools: options.namespace must be a string")
+          );
+        }
+        req.namespace_filter = options.namespace;
+      }
+    }
+    return __discover("search_tools", stringify(req));
+  });
+
+  const describeToolFn = freeze(function describeTool(name) {
+    if (typeof name !== "string" || name.length === 0) {
+      return PromiseCtor.reject(
+        new TypeErrorCtor("describeTool: name must be a non-empty string")
+      );
+    }
+    return __discover("describe_tool", stringify({ name }));
+  });
+
+  const describeNamespaceFn = freeze(function describeNamespace(name) {
+    if (typeof name !== "string" || name.length === 0) {
+      return PromiseCtor.reject(
+        new TypeErrorCtor("describeNamespace: name must be a non-empty string")
+      );
+    }
+    return __discover("describe_namespace", stringify({ name }));
+  });
+
   defineProperty(globalThis, "tools", {
     value: toolsProxy,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  defineProperty(globalThis, "ALL_TOOLS", {
+    value: frozenAllTools,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  defineProperty(globalThis, "searchTools", {
+    value: searchToolsFn,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  defineProperty(globalThis, "describeTool", {
+    value: describeToolFn,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  defineProperty(globalThis, "describeNamespace", {
+    value: describeNamespaceFn,
     writable: false,
     enumerable: true,
     configurable: false,
@@ -639,7 +751,9 @@ struct WorkerState {
   std::uint64_t total_output_items{0};
   std::uint64_t tool_calls_started{0};
   std::uint64_t next_call_id{1};
+  std::uint64_t next_discover_id{1};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
+  std::unordered_map<std::uint64_t, PendingCallPromise> pending_discovers{};
   std::deque<std::string> pending_host_frames{};
   std::string stdin_buffer{};
   bool stdin_nonblocking{false};
@@ -1023,41 +1137,77 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   return promise;
 }
 
-void ProcessHostFrame(JSContext* ctx, WorkerState& state,
-                      std::string_view line) {
-  IpcEnvelopeHeaderWire header{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line)) {
-    return;
+JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
+                       JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 2) {
+    return JS_ThrowTypeError(ctx, "invalid discovery invocation");
   }
-  if (header.type == "cancel") {
-    state.cancelled = true;
-    return;
+  const JsCString action{ctx, argv[0]};
+  const JsCString payload_json{ctx, argv[1]};
+  if (!action.Valid() || !payload_json.Valid()) {
+    return JS_EXCEPTION;
   }
-  if (header.type != "tool_result") {
-    return;
-  }
-  HostToolResultWire msg{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
-    return;
-  }
-  const auto it = state.pending_calls.find(msg.call_id);
-  if (it == state.pending_calls.end()) {
-    return;
-  }
-  PendingCallPromise pending = std::move(it->second);
-  state.pending_calls.erase(it);
 
-  if (msg.ok) {
-    if (msg.is_json) {
-      const JsVal parsed{ctx, JS_ParseJSON(ctx, msg.value.c_str(),
-                                           msg.value.size(), "<tool-result>")};
+  WorkerDiscoverWire wire{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(
+          wire, payload_json.View())) {
+    return JS_ThrowTypeError(ctx, "invalid discovery arguments");
+  }
+
+  std::array<JSValue, 2> resolving_funcs{JS_UNDEFINED, JS_UNDEFINED};
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs.data());
+  if (JS_IsException(promise)) {
+    return JS_EXCEPTION;
+  }
+  JsVal resolve_fn{ctx, resolving_funcs[0]};
+  JsVal reject_fn{ctx, resolving_funcs[1]};
+
+  const std::uint64_t request_id = state->next_discover_id++;
+  wire.type = "discover";
+  wire.request_id = request_id;
+  wire.action = action.Copy();
+
+  std::string payload;
+  constexpr glz::opts kSkip{.skip_null_members = true};
+  if (glz::write<kSkip>(wire, payload)) {
+    JS_FreeValue(ctx, promise);
+    return JS_ThrowInternalError(ctx, "failed to serialize discover frame");
+  }
+  payload.push_back('\n');
+  if (!WriteAll(STDOUT_FILENO, payload)) {
+    state->cancelled = true;
+    JS_FreeValue(ctx, promise);
+    JSValue err = JS_NewError(ctx);
+    if (!JS_IsException(err)) {
+      JS_SetUncatchableError(ctx, err);
+      return JS_Throw(ctx, err);
+    }
+    return JS_EXCEPTION;
+  }
+
+  state->pending_discovers.emplace(request_id,
+                                   PendingCallPromise{
+                                       .resolve = std::move(resolve_fn),
+                                       .reject = std::move(reject_fn),
+                                   });
+  return promise;
+}
+
+void SettlePendingPromise(JSContext* ctx, PendingCallPromise pending, bool ok,
+                          bool is_json, const std::string& value,
+                          const char* parse_filename) {
+  if (ok) {
+    if (is_json) {
+      const JsVal parsed{
+          ctx, JS_ParseJSON(ctx, value.c_str(), value.size(), parse_filename)};
       if (JS_IsException(parsed.Get())) {
         const JsVal exc{ctx, JS_GetException(ctx)};
         (void)exc;
         const JsVal err_obj{ctx, JS_NewError(ctx)};
         if (!JS_IsException(err_obj.Get())) {
           constexpr std::string_view kParseMsg =
-              "Failed to parse structured JSON tool result";
+              "Failed to parse structured JSON host response";
           (void)JS_SetPropertyStr(
               ctx, err_obj.Get(), "message",
               JS_NewStringLen(ctx, kParseMsg.data(), kParseMsg.size()));
@@ -1074,8 +1224,7 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
       (void)ret;
       return;
     }
-    const JsVal str_val{
-        ctx, JS_NewStringLen(ctx, msg.value.data(), msg.value.size())};
+    const JsVal str_val{ctx, JS_NewStringLen(ctx, value.data(), value.size())};
     JSValueConst arg = str_val.Get();
     const JsVal ret{ctx,
                     JS_Call(ctx, pending.resolve.Get(), JS_UNDEFINED, 1, &arg)};
@@ -1085,14 +1234,55 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
 
   const JsVal err_obj{ctx, JS_NewError(ctx)};
   if (!JS_IsException(err_obj.Get())) {
-    (void)JS_SetPropertyStr(
-        ctx, err_obj.Get(), "message",
-        JS_NewStringLen(ctx, msg.value.data(), msg.value.size()));
+    (void)JS_SetPropertyStr(ctx, err_obj.Get(), "message",
+                            JS_NewStringLen(ctx, value.data(), value.size()));
   }
   JSValueConst arg = err_obj.Get();
   const JsVal ret{ctx,
                   JS_Call(ctx, pending.reject.Get(), JS_UNDEFINED, 1, &arg)};
   (void)ret;
+}
+
+void ProcessHostFrame(JSContext* ctx, WorkerState& state,
+                      std::string_view line) {
+  IpcEnvelopeHeaderWire header{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line)) {
+    return;
+  }
+  if (header.type == "cancel") {
+    state.cancelled = true;
+    return;
+  }
+  if (header.type == "discover_result") {
+    HostDiscoverResultWire msg{};
+    if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+      return;
+    }
+    const auto it = state.pending_discovers.find(msg.request_id);
+    if (it == state.pending_discovers.end()) {
+      return;
+    }
+    PendingCallPromise pending = std::move(it->second);
+    state.pending_discovers.erase(it);
+    SettlePendingPromise(ctx, std::move(pending), msg.ok, msg.is_json,
+                         msg.value, "<discover-result>");
+    return;
+  }
+  if (header.type != "tool_result") {
+    return;
+  }
+  HostToolResultWire msg{};
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+    return;
+  }
+  const auto it = state.pending_calls.find(msg.call_id);
+  if (it == state.pending_calls.end()) {
+    return;
+  }
+  PendingCallPromise pending = std::move(it->second);
+  state.pending_calls.erase(it);
+  SettlePendingPromise(ctx, std::move(pending), msg.ok, msg.is_json, msg.value,
+                       "<tool-result>");
 }
 
 std::string FilterStackTrace(std::string_view raw_stack) {
@@ -1355,12 +1545,14 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       ctx, JS_NewCFunction(ctx, NativeTriggerExit, "__triggerExit", 0)};
   const JsVal call_tool_fn{
       ctx, JS_NewCFunction(ctx, NativeCallTool, "__callTool", 2)};
+  const JsVal discover_fn{
+      ctx, JS_NewCFunction(ctx, NativeDiscover, "__discover", 2)};
   const JsVal callable_json_val{ctx,
                                 JS_NewStringLen(ctx, callable_tools_json.data(),
                                                 callable_tools_json.size())};
-  std::array<JSValueConst, 5> prelude_args{
-      emit_text_fn.Get(), emit_console_fn.Get(),   trigger_exit_fn.Get(),
-      call_tool_fn.Get(), callable_json_val.Get(),
+  std::array<JSValueConst, 6> prelude_args{
+      emit_text_fn.Get(), emit_console_fn.Get(), trigger_exit_fn.Get(),
+      call_tool_fn.Get(), discover_fn.Get(),     callable_json_val.Get(),
   };
   JsVal prelude_api{
       ctx, JS_Call(ctx, prelude_fn.Get(), JS_UNDEFINED,
@@ -1582,7 +1774,10 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
       WorkerState& st;
       explicit PendingCallsGuard(WorkerState& state_ref) noexcept
           : st(state_ref) {}
-      ~PendingCallsGuard() noexcept { st.pending_calls.clear(); }
+      ~PendingCallsGuard() noexcept {
+        st.pending_calls.clear();
+        st.pending_discovers.clear();
+      }
       PendingCallsGuard(const PendingCallsGuard&) = delete;
       PendingCallsGuard& operator=(const PendingCallsGuard&) = delete;
       PendingCallsGuard(PendingCallsGuard&&) = delete;
@@ -1677,7 +1872,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
       if (!state.pending_host_frames.empty()) {
         continue;
       }
-      if (state.pending_calls.empty()) {
+      if (state.pending_calls.empty() && state.pending_discovers.empty()) {
         break;
       }
       if (std::chrono::steady_clock::now() >= state.deadline) {

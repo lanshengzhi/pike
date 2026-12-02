@@ -35,6 +35,16 @@
 #include <variant>
 #include <vector>
 
+template <>
+struct glz::meta<pike::tools::codemode::SearchToolHitWire> {
+  using T = pike::tools::codemode::SearchToolHitWire;
+  static constexpr auto value =  // NOLINT(readability-identifier-naming)
+      glz::object("name", &T::name, "js_name", &T::js_name, "namespace",
+                  &T::namespace_name, "description", &T::description,
+                  "exposure", &T::exposure, "read_only", &T::read_only, "score",
+                  &T::score);
+};
+
 namespace pike::tools {
 
 namespace {
@@ -51,6 +61,57 @@ std::string FirstLine(std::string_view text) {
     line.remove_suffix(1);
   }
   return std::string{line};
+}
+
+bool EqualsAsciiIgnoreCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < a.size(); ++i) {
+    auto lower = [](unsigned char c) noexcept -> unsigned char {
+      return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a')
+                                    : c;
+    };
+    if (lower(static_cast<unsigned char>(a[i])) !=
+        lower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string ResolveDynamicToolNamespace(const DynamicTool& dyn) {
+  if (dyn.tool_namespace.has_value() && !dyn.tool_namespace->name.empty()) {
+    return dyn.tool_namespace->name;
+  }
+  const std::string_view name = dyn.schema.name;
+  if (name.starts_with("mcp__")) {
+    const std::string_view rest = name.substr(5U);
+    const std::size_t sep = rest.find("__");
+    if (sep != std::string_view::npos && sep > 0U) {
+      return std::string{rest.substr(0U, sep)};
+    }
+  }
+  if (detail::IsMcpToolName(name)) {
+    return "mcp";
+  }
+  return "dynamic";
+}
+
+bool DynamicToolMatchesNamespace(const DynamicTool& dyn,
+                                 std::string_view filter) {
+  const std::string canonical = ResolveDynamicToolNamespace(dyn);
+  if (EqualsAsciiIgnoreCase(canonical, filter)) {
+    return true;
+  }
+  if (dyn.tool_namespace.has_value()) {
+    for (const std::string& alias : dyn.tool_namespace->aliases) {
+      if (EqualsAsciiIgnoreCase(alias, filter)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -256,10 +317,23 @@ ToolPipeline::Impl::CollectCallableToolsForCodemode() const {
       return;
     }
     seen.insert(name);
-    entries.push_back(codemode::CallableToolEntryWire{
+    codemode::CallableToolEntryWire entry{
         .raw_name = name,
         .js_name = codemode::NormalizeCodemodeIdentifier(name),
-    });
+    };
+    if (const detail::ToolSpec* spec = FindBuiltin(name)) {
+      entry.namespace_name = "builtin";
+      entry.description = FirstLine(spec->description);
+      entry.exposure = "direct";
+      entry.read_only = spec->read_only;
+    } else if (const DynamicTool* dyn = FindDynamic(name)) {
+      entry.namespace_name = ResolveDynamicToolNamespace(*dyn);
+      entry.description = FirstLine(dyn->schema.description);
+      entry.exposure =
+          dyn->exposure == ToolExposure::kDeferred ? "deferred" : "direct";
+      entry.read_only = dyn->read_only;
+    }
+    entries.push_back(std::move(entry));
   };
   for (const std::string& name : active_tools) {
     try_add(name);
@@ -270,6 +344,285 @@ ToolPipeline::Impl::CollectCallableToolsForCodemode() const {
     }
   }
   return entries;
+}
+
+std::optional<codemode::ToolDeclarationInput>
+ToolPipeline::Impl::BuildToolDeclarationInput(std::string_view raw_name) const {
+  if (!CheckNestedVisibility(raw_name).has_value()) {
+    return std::nullopt;
+  }
+  if (const detail::ToolSpec* spec = FindBuiltin(raw_name)) {
+    const bool is_bash = spec->kind == detail::ToolKind::kBash;
+    const std::string_view params =
+        is_bash
+            ? detail::BashParametersSchema(/*background_tasks_enabled=*/false)
+            : ParametersSchemaFor(*spec);
+    return codemode::ToolDeclarationInput{
+        .raw_name = std::string{spec->name},
+        .js_name = codemode::NormalizeCodemodeIdentifier(spec->name),
+        .namespace_name = "builtin",
+        .description = std::string{spec->description},
+        .input_schema_json = std::string{params},
+        .output_schema_json = std::nullopt,
+        .return_type_override =
+            is_bash ? std::optional<std::string>{std::string{
+                          codemode::kNestedBashReturnType}}
+                    : std::optional<std::string>{std::string{"string"}},
+        .is_deferred = false,
+        .read_only = spec->read_only,
+    };
+  }
+  if (const DynamicTool* dyn = FindDynamic(raw_name)) {
+    return codemode::ToolDeclarationInput{
+        .raw_name = dyn->schema.name,
+        .js_name = codemode::NormalizeCodemodeIdentifier(dyn->schema.name),
+        .namespace_name = ResolveDynamicToolNamespace(*dyn),
+        .description = dyn->schema.description,
+        .input_schema_json = dyn->schema.parameters_json,
+        .output_schema_json = dyn->output_schema_json,
+        .return_type_override = std::nullopt,
+        .is_deferred = dyn->exposure == ToolExposure::kDeferred,
+        .read_only = dyn->read_only,
+    };
+  }
+  return std::nullopt;
+}
+
+std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
+  std::vector<codemode::ToolDeclarationInput> direct_tools;
+  for (const std::string& name : active_tools) {
+    // Strictly never inline `kDeferred` tools (even if promoted into
+    // `active_tools` by `tool_search`) so `codemode`'s frozen schema stays
+    // byte-identical across turns (ADR-0012).
+    if (const DynamicTool* dyn = FindDynamic(name);
+        dyn != nullptr && dyn->exposure == ToolExposure::kDeferred) {
+      continue;
+    }
+    if (auto decl = BuildToolDeclarationInput(name);
+        decl.has_value() && !decl->is_deferred) {
+      direct_tools.push_back(std::move(*decl));
+    }
+  }
+  return codemode::RenderCodemodeToolDescription(direct_tools);
+}
+
+pike::ai::ToolSchema ToolPipeline::Impl::BuildBuiltinToolSchema(
+    const detail::ToolSpec& spec) const {
+  return pike::ai::ToolSchema{
+      .name = std::string{spec.name},
+      .description = spec.kind == detail::ToolKind::kCodemode
+                         ? BuildCodemodeToolDescription()
+                         : std::string{spec.description},
+      .parameters_json = std::string{ParametersSchemaFor(spec)},
+  };
+}
+
+codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeSearchTools(
+    const codemode::DiscoverRequest& req) const {
+  constexpr std::size_t kMaxSearchLimit = 50U;
+  const std::size_t effective_limit =
+      req.limit.has_value()
+          ? std::min<std::size_t>(static_cast<std::size_t>(*req.limit),
+                                  kMaxSearchLimit)
+          : detail::kDefaultToolSearchLimit;
+  if (effective_limit == 0U || !pike::HasNonWhitespace(req.query)) {
+    return {.ok = true, .is_json = true, .value = "[]"};
+  }
+
+  const std::string_view ns_filter =
+      req.namespace_filter.has_value() ? pike::TrimAscii(*req.namespace_filter)
+                                       : std::string_view{};
+
+  const std::vector<codemode::CallableToolEntryWire> callable =
+      CollectCallableToolsForCodemode();
+  std::vector<detail::ToolSearchDocument> docs;
+  std::unordered_map<std::string, codemode::CallableToolEntryWire> by_name;
+  docs.reserve(callable.size());
+  by_name.reserve(callable.size());
+
+  for (const codemode::CallableToolEntryWire& entry : callable) {
+    if (const detail::ToolSpec* spec = FindBuiltin(entry.raw_name)) {
+      if (!ns_filter.empty() && !EqualsAsciiIgnoreCase("builtin", ns_filter)) {
+        continue;
+      }
+      const std::string_view params =
+          spec->kind == detail::ToolKind::kBash
+              ? detail::BashParametersSchema(/*background_tasks_enabled=*/false)
+              : ParametersSchemaFor(*spec);
+      docs.push_back(detail::CreateToolSearchDocument(
+          spec->name, spec->description, params, "builtin"));
+      by_name.emplace(entry.raw_name, entry);
+      continue;
+    }
+    const DynamicTool* dyn = FindDynamic(entry.raw_name);
+    if (dyn == nullptr) {
+      continue;
+    }
+    if (!ns_filter.empty() && !DynamicToolMatchesNamespace(*dyn, ns_filter)) {
+      continue;
+    }
+    std::string_view ns_desc;
+    std::string_view ns_instr;
+    if (const auto& ns = dyn->tool_namespace; ns.has_value()) {
+      ns_desc = ns->description;
+      ns_instr = ns->instructions;
+    }
+    docs.push_back(detail::CreateToolSearchDocument(
+        dyn->schema.name, dyn->schema.description, dyn->schema.parameters_json,
+        entry.namespace_name, ns_desc, ns_instr));
+    by_name.emplace(entry.raw_name, entry);
+  }
+
+  const std::vector<detail::ToolSearchMatch> matches =
+      detail::RankToolSearch(req.query, docs, effective_limit);
+  std::vector<codemode::SearchToolHitWire> hits;
+  hits.reserve(matches.size());
+  for (const detail::ToolSearchMatch& m : matches) {
+    const auto it = by_name.find(m.name);
+    if (it == by_name.end()) {
+      continue;
+    }
+    hits.push_back(codemode::SearchToolHitWire{
+        .name = it->second.raw_name,
+        .js_name = it->second.js_name,
+        .namespace_name = it->second.namespace_name,
+        .description = it->second.description,
+        .exposure = it->second.exposure,
+        .read_only = it->second.read_only,
+        .score = m.score,
+    });
+  }
+
+  std::string json;
+  if (glz::write_json(hits, json)) {
+    return {
+        .ok = false,
+        .is_json = false,
+        .value = "failed to serialize searchTools results",
+    };
+  }
+  return {.ok = true, .is_json = true, .value = std::move(json)};
+}
+
+codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeDescribeTool(
+    const codemode::DiscoverRequest& req) const {
+  const std::string_view requested = pike::TrimAscii(req.name);
+  const std::vector<codemode::CallableToolEntryWire> callable =
+      CollectCallableToolsForCodemode();
+  std::string resolved_raw;
+  for (const codemode::CallableToolEntryWire& entry : callable) {
+    if (entry.raw_name == requested) {
+      resolved_raw = entry.raw_name;
+      break;
+    }
+  }
+  if (resolved_raw.empty()) {
+    for (const codemode::CallableToolEntryWire& entry : callable) {
+      if (entry.js_name == requested) {
+        resolved_raw = entry.raw_name;
+        break;
+      }
+    }
+  }
+  if (resolved_raw.empty()) {
+    return {
+        .ok = false,
+        .is_json = false,
+        .value = "Tool '" + req.name + "' is not available in codemode",
+    };
+  }
+  const auto decl = BuildToolDeclarationInput(resolved_raw);
+  if (!decl.has_value()) {
+    return {
+        .ok = false,
+        .is_json = false,
+        .value = "Tool '" + req.name + "' is not available in codemode",
+    };
+  }
+  return {
+      .ok = true,
+      .is_json = false,
+      .value = codemode::RenderToolDescription(*decl),
+  };
+}
+
+codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeDescribeNamespace(
+    const codemode::DiscoverRequest& req) const {
+  const std::string_view requested = pike::TrimAscii(req.name);
+  const std::vector<codemode::CallableToolEntryWire> callable =
+      CollectCallableToolsForCodemode();
+  std::vector<codemode::ToolDeclarationInput> matched_tools;
+  codemode::NamespaceDeclarationInfo ns_info{};
+  std::vector<std::string> available_namespaces;
+  std::unordered_set<std::string> seen_namespaces;
+
+  for (const codemode::CallableToolEntryWire& entry : callable) {
+    if (!entry.namespace_name.empty() &&
+        seen_namespaces.insert(entry.namespace_name).second) {
+      available_namespaces.push_back(entry.namespace_name);
+    }
+    bool matches = false;
+    if (FindBuiltin(entry.raw_name) != nullptr) {
+      matches = EqualsAsciiIgnoreCase("builtin", requested);
+      if (matches && ns_info.name.empty()) {
+        ns_info.name = "builtin";
+        ns_info.description = "Built-in Pike workspace tools";
+      }
+    } else if (const DynamicTool* dyn = FindDynamic(entry.raw_name)) {
+      matches = DynamicToolMatchesNamespace(*dyn, requested);
+      if (matches && ns_info.name.empty()) {
+        ns_info.name = entry.namespace_name;
+        if (dyn->tool_namespace.has_value()) {
+          ns_info.description = dyn->tool_namespace->description;
+          ns_info.instructions = dyn->tool_namespace->instructions;
+        }
+      }
+    }
+    if (!matches) {
+      continue;
+    }
+    if (auto decl = BuildToolDeclarationInput(entry.raw_name);
+        decl.has_value()) {
+      matched_tools.push_back(std::move(*decl));
+    }
+  }
+
+  if (matched_tools.empty()) {
+    std::string msg = "Unknown or empty namespace '" + req.name + "'.";
+    if (!available_namespaces.empty()) {
+      msg += " Available namespaces: ";
+      for (std::size_t i = 0U; i < available_namespaces.size(); ++i) {
+        if (i > 0U) {
+          msg += ", ";
+        }
+        msg += available_namespaces[i];
+      }
+    }
+    return {.ok = false, .is_json = false, .value = std::move(msg)};
+  }
+  return {
+      .ok = true,
+      .is_json = false,
+      .value = codemode::RenderNamespaceDescription(ns_info, matched_tools),
+  };
+}
+
+codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeDiscover(
+    const codemode::DiscoverRequest& req) const {
+  if (req.action == "search_tools") {
+    return HandleCodemodeSearchTools(req);
+  }
+  if (req.action == "describe_tool") {
+    return HandleCodemodeDescribeTool(req);
+  }
+  if (req.action == "describe_namespace") {
+    return HandleCodemodeDescribeNamespace(req);
+  }
+  return {
+      .ok = false,
+      .is_json = false,
+      .value = "unsupported discovery action '" + req.action + "'",
+  };
 }
 
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
@@ -333,11 +686,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       active_tools.push_back(name);
       existing.insert(name);
-      added.push_back(pike::ai::ToolSchema{
-          .name = std::string{spec->name},
-          .description = std::string{spec->description},
-          .parameters_json = std::string{ParametersSchemaFor(*spec)},
-      });
+      added.push_back(BuildBuiltinToolSchema(*spec));
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
@@ -478,11 +827,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      schemas.push_back(pike::ai::ToolSchema{
-          .name = std::string{spec->name},
-          .description = std::string{spec->description},
-          .parameters_json = std::string{ParametersSchemaFor(*spec)},
-      });
+      schemas.push_back(BuildBuiltinToolSchema(*spec));
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
@@ -1504,6 +1849,18 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
             Impl::ExecuteNestedCallCoroutine(weak, std::move(nested_req),
                                              bash_env, std::move(cancel_token)),
             std::move(on_complete));
+      },
+      .handle_discover = [weak](const codemode::DiscoverRequest& req)
+          -> codemode::DiscoverResult {
+        const Impl* cur = weak.Get();
+        if (cur == nullptr) {
+          return {
+              .ok = false,
+              .is_json = false,
+              .value = "Operation aborted",
+          };
+        }
+        return cur->HandleCodemodeDiscover(req);
       },
   };
 }
