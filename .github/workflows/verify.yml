@@ -19,8 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Architecture rules
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
-      - name: check.sh and check_tidy.py self-tests
-        run: python3 scripts/test_check_sh.py && python3 scripts/test_check_tidy.py
+      - name: Script self-tests
+        run: python3 scripts/test_check_sh.py && python3 scripts/test_check_tidy.py && python3 scripts/test_bench_live.py
       - name: Install clang-format-19
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -145,3 +145,39 @@ jobs:
           cmake -S . -B build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON
           PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
+
+  release-lto:
+    # Clang Full LTO + -Oz + --strip-all release smoke leg (matches release.yml
+    # and CMakePresets.json "release" preset so LTO/strip regressions fail in PR CI).
+    name: clang · Release (Full LTO + -Oz)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      PIKE_BUILD_DIR: build/release
+      PIKE_BUILD_TYPE: Release
+      PIKE_SKIP_LINT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev
+
+      - name: Build Clang Release (Full LTO) and run E2E/codemode smoke tests
+        run: |
+          ./scripts/check.sh "*PrintModeE2E*,*RpcModeE2E*,*Codemode*"
+
+      - name: Report stripped binary size and version
+        run: |
+          set -euo pipefail
+          ./build/release/pike --version
+          bytes="$(stat -c %s build/release/pike)"
+          human="$(ls -lh build/release/pike | awk '{print $5}')"
+          echo "Release binary size: ${human} (${bytes} bytes)"
