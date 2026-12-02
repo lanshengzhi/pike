@@ -195,15 +195,23 @@ The condition in which a Command Execution's shell process has exited while desc
 _Avoid_: zombie hang, lingering pipe timeout
 
 **Output Spill**:
-The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution overflows its inline budget or detaches into a Background Job, atomically compacted via a sibling file above its watermark without killing the command for `read` continuation.
+The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution or Script Execution overflows its inline budget (or a Command Execution detaches into a Background Job), atomically compacted via a sibling file above its watermark without killing the run for `read` continuation.
 _Avoid_: double spillover, leaked temporary log, in-memory tail ring
+
+**Script Execution**:
+A single stateless, process-isolated `codemode` sandbox invocation that orchestrates existing Tool Pipeline tools without direct filesystem, network, timer, or host-state access, returning a bounded output projection and body-free structured metadata.
+_Avoid_: embedded plugin VM, persistent script session, raw eval call
+
+**Script Stop**:
+The closed terminal outcome of a single Script Execution (`Completed`, `ScriptError`, `Stalled`, `MemoryLimit`, `CallLimitExceeded`, `TimedOut`, `Aborted`, or `WorkerFailed`), kept distinct from assistant-turn `stop_reason`, Page Stop, and Execution Stop.
+_Avoid_: stop_reason, execution_stop, generic script failure
 
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor
 
 **Tool Exposure**:
-The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via tool search, or hidden.
+The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via tool search (or inside Script Execution), restricted to direct model calls only (`model-only`, preventing nested script recursion), or hidden.
 _Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:

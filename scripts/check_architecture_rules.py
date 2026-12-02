@@ -823,8 +823,6 @@ REGEX_RULES = {
                 r'\b(?:'
                 r'ftxui'
                 r'|magpie\w*'
-                r'|codemode'
-                r'|quickjs'
                 r'|PiStopReason'
                 r'|pi-tui'
                 r'|pi\s+v\d+\.\d+'

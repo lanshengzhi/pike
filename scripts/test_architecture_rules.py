@@ -386,8 +386,6 @@ RULE_CASES = (
         ('historical debt token rejected: FTXUI', 'src/session/PromptRun.cpp', '// FTXUI leftover', 'FTXUI'),
         ('historical debt token rejected: MagpieGateway', 'src/session/PromptRun.cpp',
          '// MagpieGateway leftover', 'MagpieGateway'),
-        ('historical debt token rejected: Codemode', 'src/session/PromptRun.cpp', '// Codemode leftover', 'Codemode'),
-        ('historical debt token rejected: QuickJS', 'src/session/PromptRun.cpp', '// QuickJS leftover', 'QuickJS'),
         ('historical debt token rejected: pi parity', 'src/session/PromptRun.cpp', '// pi parity check', 'pi parity'),
         ('historical debt token rejected: JSONL v3', 'src/session/PromptRun.cpp', '// JSONL v3 format', 'JSONL v3'),
         ('historical debt token rejected: Slice 13', 'src/session/PromptRun.cpp', '// Slice 13 rollout', 'Slice 13'),
