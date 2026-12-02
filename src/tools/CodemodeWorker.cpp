@@ -432,6 +432,15 @@ constexpr std::string_view kPreludeSource = R"JS(
   const genFnProto = getPrototypeOf(function*() {});
   const asyncGenFnProto = getPrototypeOf(async function*() {});
   const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
+  const arrayIterProto = getPrototypeOf([][Symbol.iterator]());
+  const stringIterProto = getPrototypeOf(""[Symbol.iterator]());
+  const mapIterProto = getPrototypeOf((new Map())[Symbol.iterator]());
+  const setIterProto = getPrototypeOf((new Set())[Symbol.iterator]());
+  const regexpIterProto = getPrototypeOf("".matchAll(/a/g));
+  const iterProto = getPrototypeOf(arrayIterProto);
+  const genProto = genFnProto.prototype;
+  const asyncGenProto = asyncGenFnProto.prototype;
+  const asyncIterProto = getPrototypeOf(asyncGenProto);
 
   const protosToHarden = [
     Object.prototype,
@@ -451,10 +460,16 @@ constexpr std::string_view kPreludeSource = R"JS(
     ReferenceError.prototype,
     URIError.prototype,
     EvalError.prototype,
+    AggregateError.prototype,
+    typeof InternalError !== "undefined" ? InternalError.prototype : null,
+    typeof SuppressedError !== "undefined" ? SuppressedError.prototype : null,
     Map.prototype,
     Set.prototype,
+    WeakMap.prototype,
+    WeakSet.prototype,
     Promise.prototype,
     ArrayBuffer.prototype,
+    typeof SharedArrayBuffer !== "undefined" ? SharedArrayBuffer.prototype : null,
     DataView.prototype,
     typedArrayProto,
     Int8Array.prototype,
@@ -464,32 +479,31 @@ constexpr std::string_view kPreludeSource = R"JS(
     Uint16Array.prototype,
     Int32Array.prototype,
     Uint32Array.prototype,
+    typeof Float16Array !== "undefined" ? Float16Array.prototype : null,
     Float32Array.prototype,
     Float64Array.prototype,
     BigInt64Array.prototype,
     BigUint64Array.prototype,
+    typeof Iterator !== "undefined" ? Iterator.prototype : null,
+    typeof DisposableStack !== "undefined" ? DisposableStack.prototype : null,
+    typeof AsyncDisposableStack !== "undefined" ? AsyncDisposableStack.prototype : null,
     asyncFnProto,
     genFnProto,
     asyncGenFnProto,
+    arrayIterProto,
+    stringIterProto,
+    mapIterProto,
+    setIterProto,
+    regexpIterProto,
+    iterProto,
+    genProto,
+    asyncGenProto,
+    asyncIterProto,
   ];
   for (let i = 0; i < protosToHarden.length; ++i) {
     hardenPrototype(protosToHarden[i]);
   }
 
-  const globalNames = getOwnPropertyNames(globalThis);
-  for (let i = 0; i < globalNames.length; ++i) {
-    const name = globalNames[i];
-    if (name === "globalThis") {
-      continue;
-    }
-    const desc = getOwnPropertyDescriptor(globalThis, name);
-    if (desc && "value" in desc) {
-      const val = desc.value;
-      if (val && (typeof val === "object" || typeof val === "function")) {
-        freeze(val);
-      }
-    }
-  }
   freeze(asyncFnProto.constructor);
   freeze(genFnProto.constructor);
   freeze(asyncGenFnProto.constructor);
@@ -609,6 +623,35 @@ constexpr std::string_view kPreludeSource = R"JS(
     enumerable: true,
     configurable: false,
   });
+
+  // Harden every installed global constructor/object and its prototype chain
+  // (including runtime-installed built-ins and sandbox helper functions).
+  const globalNames = getOwnPropertyNames(globalThis);
+  for (let i = 0; i < globalNames.length; ++i) {
+    const name = globalNames[i];
+    if (name === "globalThis" || name === "tools") {
+      continue;
+    }
+    const desc = getOwnPropertyDescriptor(globalThis, name);
+    if (desc && "value" in desc) {
+      const val = desc.value;
+      if (val && (typeof val === "object" || typeof val === "function")) {
+        const protoDesc = getOwnPropertyDescriptor(val, "prototype");
+        if (protoDesc && "value" in protoDesc) {
+          let p = protoDesc.value;
+          while (p && (typeof p === "object" || typeof p === "function")) {
+            hardenPrototype(p);
+            const next = getPrototypeOf(p);
+            if (!next || next === p) {
+              break;
+            }
+            p = next;
+          }
+        }
+        freeze(val);
+      }
+    }
+  }
   freeze(globalThis);
 
   return freeze({

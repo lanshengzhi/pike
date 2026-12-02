@@ -274,59 +274,6 @@ void BashExecutor::SetCompletedObserver(
   on_completed_ = std::move(observer);
 }
 
-std::string BashExecutor::ResolveNormalizedArtifactsDir() const {
-  namespace fs = std::filesystem;
-  if (artifacts_dir_.empty()) {
-    return {};
-  }
-  fs::path base{artifacts_dir_};
-  if (base.is_relative()) {
-    if (!workspace_root_.empty()) {
-      base = fs::path{workspace_root_} / base;
-    } else {
-      std::error_code ec;
-      const fs::path abs = fs::absolute(base, ec);
-      if (!ec && !abs.empty()) {
-        base = abs;
-      }
-    }
-  }
-  base = base.lexically_normal();
-  if (base.is_relative()) {
-    std::error_code ec;
-    const fs::path abs = fs::absolute(base, ec);
-    if (!ec && !abs.empty()) {
-      base = abs.lexically_normal();
-    }
-  }
-  return base.generic_string();
-}
-
-std::string BashExecutor::ResolveSpillDir(std::string_view session_id) {
-  namespace fs = std::filesystem;
-  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
-  if (!artifacts_root.empty()) {
-    const fs::path session_dir =
-        fs::path{artifacts_root} /
-        bash_kernel::SanitizeSpillSegment(session_id, "default");
-    return session_dir.generic_string();
-  }
-  if (!fallback_spill_dir_.empty()) {
-    return fallback_spill_dir_;
-  }
-  std::error_code ec;
-  fs::path tmp_base = fs::temp_directory_path(ec);
-  if (ec || tmp_base.empty()) {
-    tmp_base = "/tmp";
-  }
-  std::string tmpl = (tmp_base / "pike-bash-spill-XXXXXX").generic_string();
-  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-    fallback_spill_dir_ = made;
-    return fallback_spill_dir_;
-  }
-  return {};
-}
-
 BackgroundJobSnapshot BashExecutor::MakeSnapshot(const Execution& exec) {
   return BackgroundJobSnapshot{
       .job_id = exec.job_id,
@@ -760,7 +707,9 @@ pike::AsyncOp BashExecutor::StartBashInternal(
   };
 
   const bash_kernel::RollingSpillConfig spill_cfg{
-      .spill_dir = ResolveSpillDir(bash_env.session_id),
+      .spill_dir = bash_kernel::ResolveSessionSpillDir(
+          artifacts_dir_, workspace_root_, bash_env.session_id,
+          "pike-bash-spill", fallback_spill_dir_),
       .file_stem = request.id,
       .compact_watermark_bytes = config_.spill_compact_watermark_bytes,
       .head_bytes = config_.spill_head_bytes,

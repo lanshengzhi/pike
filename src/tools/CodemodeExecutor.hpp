@@ -99,9 +99,6 @@ class CodemodeExecutor {
  private:
   struct RunSession;
 
-  [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
-  [[nodiscard]] std::string ResolveSpillDir(std::string_view session_id);
-
   pike::EventLoop& loop_;
   pike::ProcDriver& procs_;
   CodemodeConfig config_{};

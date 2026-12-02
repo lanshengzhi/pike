@@ -794,3 +794,41 @@ TEST_CASE(
   CHECK(errno == ECHILD);
   CHECK(CountOpenFds() == fds_before);
 }
+
+TEST_CASE("ProcDriver tolerates destroying ProcDriver inside OutputCallback") {
+  for (const bool retain : {false, true}) {
+    CAPTURE(retain);
+    EventLoop loop;
+    auto driver = std::make_unique<ProcDriver>(loop);
+    const pike::OpId done = loop.CreateOp();
+    bool saw_output = false;
+
+    ProcDriver::SpawnConfig cfg{};
+    cfg.retain_output = retain;
+    const auto spawned = driver->Spawn(
+        {"/bin/sh", "-c", "printf 'first\\n'; printf 'second\\n'"}, cfg,
+        [&driver, &loop, done, &saw_output,
+         sentinel = std::string{"live-capture"}](ProcDriver::Stream,
+                                                 std::string_view chunk) {
+          if (!chunk.empty()) {
+            saw_output = true;
+            // Destroying ProcDriver mid-callback must leave captured callback
+            // state valid until the callback returns.
+            driver.reset();
+            CHECK(sentinel == "live-capture");
+            loop.Complete(done);
+          }
+        },
+        [](pike::OpId, const ProcDriver::Outcome&) {});
+    REQUIRE(spawned.has_value());
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 5s).has_value());
+    CHECK(saw_output);
+    CHECK(driver == nullptr);
+
+    // Drain any background teardown timers/reaping cleanly.
+    const pike::OpId settle = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 50ms,
+                             [&] { loop.Complete(settle); });
+    REQUIRE(loop.RunUntil(settle, EventLoop::Now() + 2s).has_value());
+  }
+}

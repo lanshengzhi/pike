@@ -83,6 +83,8 @@ Result<DynamicToolResult> TranslateMcpCallResult(
   out.content_blocks = std::move(result->content_blocks);
   if (!result->structured_json.empty()) {
     out.structured_json = result->structured_json;
+  } else if (!result->is_error && !result->result_without_meta_json.empty()) {
+    out.structured_json = std::move(result->result_without_meta_json);
   }
   if (result->is_error) {
     std::string msg =

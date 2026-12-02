@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pike::tools::codemode {
@@ -14,6 +15,14 @@ inline constexpr std::size_t kMaxCallArgsPreviewChars = 200U;
 inline constexpr std::size_t kMaxCallErrorPreviewChars = 500U;
 inline constexpr std::size_t kMaxProgressCalls = 20U;
 inline constexpr std::size_t kMaxDetailsCalls = 20U;
+
+// Single SSOT predicate for canonical `Script Stop` wire values.
+[[nodiscard]] constexpr bool IsKnownCodemodeScriptStop(
+    std::string_view stop) noexcept {
+  return stop == "completed" || stop == "script_error" || stop == "stalled" ||
+         stop == "memory_limit" || stop == "call_limit_exceeded" ||
+         stop == "timed_out" || stop == "aborted" || stop == "worker_failed";
+}
 
 using BudgetUsage = pike::tools::bash_kernel::BudgetUsage;
 

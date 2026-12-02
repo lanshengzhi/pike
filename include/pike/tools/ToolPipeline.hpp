@@ -120,9 +120,6 @@ struct CodemodeConfig {
   std::uint64_t max_output_lines{2000U};
   std::uint64_t max_output_chars{50'000U};
   std::uint64_t max_output_est_tokens{12'500U};
-  // Optional executable path override for spawning the codemode worker (empty
-  // defaults to `/proc/self/exe`).
-  std::string worker_executable{};
 };
 
 struct ToolBatchContext {

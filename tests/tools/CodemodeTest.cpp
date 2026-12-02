@@ -7,6 +7,7 @@
 
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
@@ -15,8 +16,10 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <optional>
@@ -69,6 +72,15 @@ std::string MakeCodeArgs(std::string_view code) {
 ToolOutcome RunCode(pike::EventLoop& loop, ToolPipeline& pipeline,
                     std::string_view code, std::string id = "cm_1") {
   return RunCodemode(loop, pipeline, MakeCodeArgs(code), std::move(id));
+}
+
+std::string_view StripCompletedHeader(std::string_view content) {
+  const std::size_t sep = content.find("\n\n");
+  REQUIRE(sep != std::string_view::npos);
+  const std::string_view header = content.substr(0U, sep);
+  CHECK(header.starts_with("[codemode completed in "));
+  CHECK(header.ends_with("ms]"));
+  return content.substr(sep + 2U);
 }
 
 }  // namespace
@@ -199,6 +211,7 @@ TEST_CASE(
       return { sum: a + b + c, label: "ok" };
     )");
     CHECK(r1.success);
+    CHECK(r1.content.starts_with("[codemode completed in "));
     CHECK(r1.content.find("\"sum\": 42") != std::string::npos);
     CHECK(r1.content.find("\"label\": \"ok\"") != std::string::npos);
     REQUIRE(r1.structured_json.has_value());
@@ -207,6 +220,10 @@ TEST_CASE(
       REQUIRE(!glz::read_json(details, *r1.structured_json));
       CHECK(details["script_stop"].get_string() == "completed");
     }
+
+    const ToolOutcome r_empty = RunCode(loop, pipeline, "const x = 1 + 1;");
+    CHECK(r_empty.success);
+    CHECK(StripCompletedHeader(r_empty.content) == "(no output)");
   }
 
   SUBCASE("text(value) emits ordered items and preserves return value") {
@@ -363,7 +380,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
     CAPTURE(r.content);
     REQUIRE(r.success);
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     for (const std::string_view key : {
              std::string_view{"noEval"},
              std::string_view{"noFunctionCtor"},
@@ -408,6 +425,14 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
         }
       }
       const sub = new SubErr("sub-boom");
+      const unfrozenGlobalProtos = Object.getOwnPropertyNames(globalThis).filter(name => {
+        if (name === "globalThis" || name === "tools") return false;
+        const val = globalThis[name];
+        if (!val || (typeof val !== "object" && typeof val !== "function")) return false;
+        const pDesc = Object.getOwnPropertyDescriptor(val, "prototype");
+        const proto = pDesc && "value" in pDesc ? pDesc.value : undefined;
+        return proto && (typeof proto === "object" || typeof proto === "function") && !Object.isFrozen(proto);
+      });
       return {
         globalFrozen: Object.isFrozen(globalThis),
         objectProtoFrozen: Object.isFrozen(Object.prototype),
@@ -415,9 +440,33 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
         promiseProtoFrozen: Object.isFrozen(Promise.prototype),
         functionProtoFrozen: Object.isFrozen(Function.prototype),
         errorProtoFrozen: Object.isFrozen(Error.prototype),
+        weakMapProtoFrozen: Object.isFrozen(WeakMap.prototype),
+        weakSetProtoFrozen: Object.isFrozen(WeakSet.prototype),
+        aggregateErrorProtoFrozen: Object.isFrozen(AggregateError.prototype),
+        internalErrorProtoFrozen:
+          typeof InternalError === "undefined" || Object.isFrozen(InternalError.prototype),
+        arrayIterProtoFrozen: Object.isFrozen(Object.getPrototypeOf([][Symbol.iterator]())),
+        iterProtoFrozen: Object.isFrozen(
+          Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))
+        ),
+        genProtoFrozen: Object.isFrozen(
+          Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()))
+        ),
+        asyncGenProtoFrozen: Object.isFrozen(
+          Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))
+        ),
+        asyncIterProtoFrozen: Object.isFrozen(
+          Object.getPrototypeOf(
+            Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))
+          )
+        ),
+        allGlobalProtosFrozen: unfrozenGlobalProtos.length === 0,
+        unfrozenGlobalProtos,
         rejectsObjPollute: throwsTypeError(() => { Object.prototype.p = 1; }),
         rejectsArrayMutate: throwsTypeError(() => { Array.prototype.push = 1; }),
         rejectsPromiseMutate: throwsTypeError(() => { Promise.prototype.then = 1; }),
+        rejectsWeakMapMutate: throwsTypeError(() => { WeakMap.prototype.get = 1; }),
+        rejectsWeakSetMutate: throwsTypeError(() => { WeakSet.prototype.add = 1; }),
         rejectsGlobalWrite: throwsTypeError(() => { globalThis.x = 1; }),
         rejectsConsoleMutate: throwsTypeError(() => { console.log = 1; }),
         instanceToStringWorks: obj.toString() === "instance-ok",
@@ -428,7 +477,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
     CAPTURE(r.content);
     REQUIRE(r.success);
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     for (const std::string_view key : {
              std::string_view{"globalFrozen"},
              std::string_view{"objectProtoFrozen"},
@@ -436,9 +485,21 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
              std::string_view{"promiseProtoFrozen"},
              std::string_view{"functionProtoFrozen"},
              std::string_view{"errorProtoFrozen"},
+             std::string_view{"weakMapProtoFrozen"},
+             std::string_view{"weakSetProtoFrozen"},
+             std::string_view{"aggregateErrorProtoFrozen"},
+             std::string_view{"internalErrorProtoFrozen"},
+             std::string_view{"arrayIterProtoFrozen"},
+             std::string_view{"iterProtoFrozen"},
+             std::string_view{"genProtoFrozen"},
+             std::string_view{"asyncGenProtoFrozen"},
+             std::string_view{"asyncIterProtoFrozen"},
+             std::string_view{"allGlobalProtosFrozen"},
              std::string_view{"rejectsObjPollute"},
              std::string_view{"rejectsArrayMutate"},
              std::string_view{"rejectsPromiseMutate"},
+             std::string_view{"rejectsWeakMapMutate"},
+             std::string_view{"rejectsWeakSetMutate"},
              std::string_view{"rejectsGlobalWrite"},
              std::string_view{"rejectsConsoleMutate"},
              std::string_view{"instanceToStringWorks"},
@@ -482,6 +543,7 @@ TEST_CASE(
     CHECK(r.content.find("line1-boom") != std::string::npos);
     CHECK(r.content.find("codemode.js:1") != std::string::npos);
     CHECK(r.content.find("<pike-prelude>") == std::string::npos);
+    CHECK(r.content.find("side effects are not undone") != std::string::npos);
   }
 
   SUBCASE(
@@ -607,7 +669,7 @@ TEST_CASE(
     REQUIRE(r.success);
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["initial"].get_string().find("beta target") != std::string::npos);
     CHECK(out["edited"].get_string().find("hello codemode") !=
           std::string::npos);
@@ -700,7 +762,7 @@ TEST_CASE(
     REQUIRE(r.success);
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["viaJs"].get_string().starts_with("first:"));
     CHECK(out["viaRaw1"].get_string().starts_with("first:"));
     CHECK(out["viaRaw2"].get_string().starts_with("second:"));
@@ -822,7 +884,7 @@ TEST_CASE(
     CHECK_FALSE(FindSchema(pipeline, "mcp__def__echo").has_value());
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["deferredRes"].get_string().find("hello-deferred") !=
           std::string::npos);
     CHECK(out["codemodeBlocked"].get_boolean() == true);
@@ -901,7 +963,7 @@ TEST_CASE(
     REQUIRE(r.success);
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["before"].get_string() == "ran");
     CHECK(out["hiddenErr"].get_string().find("hidden") != std::string::npos);
     CHECK(out["modelOnlyErr"].get_string().find("model-only") !=
@@ -1046,7 +1108,7 @@ TEST_CASE("Codemode: bounded concurrency, write serialization, and call cap") {
                     });
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["roCount"].get_number() == 7);
     CHECK(out["rwCount"].get_number() == 3);
     CHECK(out["finalFile"].get_string().find("v3") != std::string::npos);
@@ -1148,7 +1210,7 @@ TEST_CASE(
     REQUIRE(r.success);
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["okSum"].get_number() == 7);
     CHECK(out["okItemsLen"].get_number() == 2);
     CHECK(out["errOk"].get_boolean() == false);
@@ -1158,6 +1220,22 @@ TEST_CASE(
     CHECK(out["plainFailIsError"].get_boolean() == true);
     CHECK(out["plainFailMsg"].get_string().find("plain-boom") !=
           std::string::npos);
+
+    // Top-level unstructured MCP calls must still populate `structured_json`
+    // (`details_json`) from the `_meta`-stripped MCP result while nested
+    // codemode calls gate JSON parsing strictly on `output_schema_json`.
+    const std::vector<ToolCallRequest> top_calls{
+        ToolCallRequest{.id = "mcp_top_plain",
+                        .name = "mcp__st__plain_echo",
+                        .arguments = R"({"hello":"top"})"},
+    };
+    const auto top_outcomes = ExecuteBatchSync(loop, pipeline, top_calls);
+    REQUIRE(top_outcomes.size() == 1U);
+    CHECK(top_outcomes[0].success);
+    REQUIRE(top_outcomes[0].structured_json.has_value());
+    if (top_outcomes[0].structured_json.has_value()) {
+      CHECK(top_outcomes[0].structured_json->find("top") != std::string::npos);
+    }
     host->Stop();
   }
 
@@ -1244,7 +1322,7 @@ TEST_CASE(
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
 
     glz::generic out{};
-    REQUIRE(!glz::read_json(out, r.content));
+    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
     CHECK(out["okOutput"].get_string() == "hello\n");
     CHECK(out["okExit"].get_number() == 0);
     CHECK(out["okStop"].get_string() == "exited");
@@ -1930,100 +2008,101 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "WorkerFailed classifies spawn failure, bad exit, malformed IPC, and "
-      "signal crash while preserving partial output") {
-    // 1. Spawn failure.
-    {
-      ToolPipeline pipeline{
-          loop,
-          {
-              .workspace_root = workspace.Path(),
-              .codemode = {.worker_executable =
-                               "/nonexistent/pike-missing-codemode-worker"},
-          }};
-      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
-      CAPTURE(r.content);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
-      CHECK(r.error_presentation ==
-            pike::tools::ToolErrorPresentation::kToolRenderedBody);
-      REQUIRE(r.structured_json.has_value());
-      if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "worker_failed");
-      }
-    }
+      "WorkerFailed classifies SIGKILL of live worker while preserving partial "
+      "output and cancelling in-flight nested calls") {
+    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
-    // 2. Unexpected non-zero exit without complete frame.
-    {
-      const std::string bad_exit = workspace.Path() + "/worker_bad_exit.sh";
-      pike::test::WriteFile(bad_exit, "#!/bin/sh\nexit 42\n");
-      REQUIRE(::chmod(bad_exit.c_str(), 0700) == 0);
-      ToolPipeline pipeline{loop,
-                            {
-                                .workspace_root = workspace.Path(),
-                                .codemode = {.worker_executable = bad_exit},
-                            }};
-      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
-      CAPTURE(r.content);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
-      REQUIRE(r.structured_json.has_value());
-      if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "worker_failed");
+    auto find_codemode_worker_pid = []() -> pid_t {
+      const std::string children_path = "/proc/" + std::to_string(::getpid()) +
+                                        "/task/" + std::to_string(::gettid()) +
+                                        "/children";
+      const auto children = pike::ReadFileToString(children_path);
+      if (!children.has_value()) {
+        return -1;
       }
-    }
+      const std::string_view text = *children;
+      std::size_t pos = 0U;
+      while (pos < text.size()) {
+        while (pos < text.size() &&
+               (text[pos] == ' ' || text[pos] == '\n' || text[pos] == '\t')) {
+          ++pos;
+        }
+        const std::size_t start = pos;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+          ++pos;
+        }
+        if (pos == start) {
+          break;
+        }
+        pid_t child_pid = -1;
+        const auto [ptr, ec] =
+            std::from_chars(text.data() + start, text.data() + pos, child_pid);
+        if (ec != std::errc{} || ptr != text.data() + pos || child_pid <= 1) {
+          continue;
+        }
+        const auto cmdline = pike::ReadFileToString(
+            "/proc/" + std::to_string(child_pid) + "/cmdline");
+        if (cmdline.has_value() &&
+            cmdline->find("--internal-codemode-worker") != std::string::npos) {
+          return child_pid;
+        }
+      }
+      return -1;
+    };
 
-    // 3. Malformed IPC stdout frame.
-    {
-      const std::string bad_ipc = workspace.Path() + "/worker_bad_ipc.sh";
-      pike::test::WriteFile(bad_ipc, "#!/bin/sh\necho 'not-valid-json'\n");
-      REQUIRE(::chmod(bad_ipc.c_str(), 0700) == 0);
-      ToolPipeline pipeline{loop,
-                            {
-                                .workspace_root = workspace.Path(),
-                                .codemode = {.worker_executable = bad_ipc},
-                            }};
-      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
-      CAPTURE(r.content);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
-      REQUIRE(r.structured_json.has_value());
-      if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "worker_failed");
-      }
-    }
+    bool nested_cancelled = false;
+    pid_t killed_worker_pid = -1;
+    pike::tools::DynamicTool gate_tool;
+    gate_tool.schema = {.name = "wait_for_worker_kill",
+                        .description = "Holds until the worker is killed.",
+                        .parameters_json = R"({"type":"object"})"};
+    gate_tool.read_only = true;
+    gate_tool.start =
+        [&](const ToolCallRequest&,
+            pike::tools::DynamicTool::CompletionCallback) -> pike::AsyncOp {
+      const pike::OpId op = loop.CreateOp();
+      (void)loop.ScheduleTimer(
+          pike::EventLoop::Now() + std::chrono::milliseconds{1}, [&]() {
+            killed_worker_pid = find_codemode_worker_pid();
+            if (killed_worker_pid > 1) {
+              (void)::kill(killed_worker_pid, SIGKILL);
+            }
+          });
+      return pike::AsyncOp{
+          .op = op,
+          .cancel =
+              [&loop, op, &nested_cancelled]() {
+                nested_cancelled = true;
+                loop.Complete(op);
+              },
+      };
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(gate_tool)).has_value());
 
-    // 4. Crash by SIGKILL after streaming partial output preserves output.
-    {
-      const std::string crash_worker = workspace.Path() + "/worker_crash.sh";
-      pike::test::WriteFile(crash_worker,
-                            "#!/bin/sh\n"
-                            "printf '{\"type\":\"output\",\"channel\":\"text\","
-                            "\"text\":\"partial-before-sigkill\"}\\n'\n"
-                            "kill -9 $$\n");
-      REQUIRE(::chmod(crash_worker.c_str(), 0700) == 0);
-      ToolPipeline pipeline{loop,
-                            {
-                                .workspace_root = workspace.Path(),
-                                .codemode = {.worker_executable = crash_worker},
-                            }};
-      const ToolOutcome r = RunCode(loop, pipeline, "return 1;");
-      CAPTURE(r.content);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
-      CHECK(r.content.find("partial-before-sigkill") != std::string::npos);
-      REQUIRE(r.structured_json.has_value());
-      if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "worker_failed");
-      }
+    const ToolOutcome r = RunCode(loop, pipeline, R"JS(
+      text("partial-before-sigkill");
+      console.warn("log-before-sigkill");
+      await tools.wait_for_worker_kill({});
+      return "unreachable";
+    )JS");
+    CAPTURE(r.content);
+    CHECK(killed_worker_pid > 1);
+    CHECK_FALSE(r.success);
+    CHECK(r.error.code == pike::ErrorCode::kSubprocessFailed);
+    CHECK(r.error_presentation ==
+          pike::tools::ToolErrorPresentation::kToolRenderedBody);
+    CHECK(r.content.find("[codemode worker_failed after ") !=
+          std::string::npos);
+    CHECK(r.content.find("partial-before-sigkill") != std::string::npos);
+    CHECK(r.content.find("log-before-sigkill") != std::string::npos);
+    CHECK(r.content.find("side effects are not undone") != std::string::npos);
+    CHECK(nested_cancelled);
+    REQUIRE(r.structured_json.has_value());
+    if (r.structured_json.has_value()) {
+      glz::generic details{};
+      REQUIRE(!glz::read_json(details, *r.structured_json));
+      CHECK(details["script_stop"].get_string() == "worker_failed");
+      CHECK(details["nested_calls_cancelled"].get_number() == 1.0);
     }
   }
 }

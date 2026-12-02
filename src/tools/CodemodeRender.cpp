@@ -87,7 +87,7 @@ std::string FormatTimeoutClampNotice(const ScriptRunResult& result) {
 std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
                                        const CallCounts& counts) {
   if (result.calls.empty()) {
-    if (result.stop == ScriptStop::kAborted) {
+    if (result.stop != ScriptStop::kCompleted) {
       return "Executed nested tool calls: none (any completed side effects are "
              "not undone).";
     }
@@ -328,9 +328,12 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
   };
 
   if (result.stop == ScriptStop::kCompleted) {
-    std::string body = shaped.body;
-    if (body.empty()) {
-      body = "Script completed (no output).";
+    std::string body =
+        "[codemode completed in " + std::to_string(result.wall_time_ms) + "ms]";
+    if (shaped.body.empty()) {
+      AppendSection(body, "(no output)");
+    } else {
+      AppendSection(body, shaped.body);
     }
     append_output_notices(body);
     return ToolOutcome{

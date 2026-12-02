@@ -894,59 +894,6 @@ void CodemodeExecutor::EmitProgress(std::string tool_call_id,
   });
 }
 
-std::string CodemodeExecutor::ResolveNormalizedArtifactsDir() const {
-  namespace fs = std::filesystem;
-  if (artifacts_dir_.empty()) {
-    return {};
-  }
-  fs::path base{artifacts_dir_};
-  if (base.is_relative()) {
-    if (!workspace_root_.empty()) {
-      base = fs::path{workspace_root_} / base;
-    } else {
-      std::error_code ec;
-      const fs::path abs = fs::absolute(base, ec);
-      if (!ec && !abs.empty()) {
-        base = abs;
-      }
-    }
-  }
-  base = base.lexically_normal();
-  if (base.is_relative()) {
-    std::error_code ec;
-    const fs::path abs = fs::absolute(base, ec);
-    if (!ec && !abs.empty()) {
-      base = abs.lexically_normal();
-    }
-  }
-  return base.generic_string();
-}
-
-std::string CodemodeExecutor::ResolveSpillDir(std::string_view session_id) {
-  namespace fs = std::filesystem;
-  const std::string artifacts_root = ResolveNormalizedArtifactsDir();
-  if (!artifacts_root.empty()) {
-    const fs::path session_dir =
-        fs::path{artifacts_root} /
-        bash_kernel::SanitizeSpillSegment(session_id, "default");
-    return session_dir.generic_string();
-  }
-  if (!fallback_spill_dir_.empty()) {
-    return fallback_spill_dir_;
-  }
-  std::error_code ec;
-  fs::path tmp_base = fs::temp_directory_path(ec);
-  if (ec || tmp_base.empty()) {
-    tmp_base = "/tmp";
-  }
-  std::string tmpl = (tmp_base / "pike-codemode-spill-XXXXXX").generic_string();
-  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-    fallback_spill_dir_ = made;
-    return fallback_spill_dir_;
-  }
-  return {};
-}
-
 pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                                             const detail::CodemodeArgs& args,
                                             std::string session_id,
@@ -1005,7 +952,9 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
       .output_budget = output_budget,
       .spill_config =
           bash_kernel::RollingSpillConfig{
-              .spill_dir = ResolveSpillDir(session_id),
+              .spill_dir = bash_kernel::ResolveSessionSpillDir(
+                  artifacts_dir_, workspace_root_, session_id,
+                  "pike-codemode-spill", fallback_spill_dir_),
               .file_stem =
                   bash_kernel::SanitizeSpillSegment(request.id, "codemode"),
           },
@@ -1033,8 +982,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   spawn_cfg.termination_grace = std::chrono::milliseconds{200};
 
   std::vector<std::string> argv{
-      config_.worker_executable.empty() ? std::string{"/proc/self/exe"}
-                                        : config_.worker_executable,
+      std::string{"/proc/self/exe"},
       std::string{kInternalCodemodeWorkerFlag},
   };
 

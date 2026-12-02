@@ -1407,12 +1407,6 @@ ParseCodemodeCardProgress(std::string_view progress_json) {
   return parsed;
 }
 
-bool IsKnownCodemodeScriptStop(std::string_view stop) noexcept {
-  return stop == "completed" || stop == "script_error" || stop == "stalled" ||
-         stop == "memory_limit" || stop == "call_limit_exceeded" ||
-         stop == "timed_out" || stop == "aborted" || stop == "worker_failed";
-}
-
 std::string FormatCodemodeCallSummary(std::uint64_t total,
                                       std::uint64_t running, std::uint64_t ok,
                                       std::uint64_t failed,
@@ -1569,7 +1563,8 @@ void AppendCodemodeCalls(
 std::string FormatCodemodeErrorStatus(
     const ToolCardInput& input,
     const std::optional<pike::tools::codemode::CodemodeDetailsWire>& details) {
-  if (details.has_value() && IsKnownCodemodeScriptStop(details->script_stop) &&
+  if (details.has_value() &&
+      pike::tools::codemode::IsKnownCodemodeScriptStop(details->script_stop) &&
       details->script_stop != "completed") {
     const std::string safe_stop =
         SanitizeUntrustedOneLine(details->script_stop);
@@ -1588,6 +1583,18 @@ std::string FormatCodemodeErrorStatus(
   return "(failed)";
 }
 
+std::vector<std::string> StripCodemodeRenderedHeader(
+    std::vector<std::string> lines) {
+  if (!lines.empty() && lines.front().starts_with("[codemode ") &&
+      lines.front().ends_with("ms]")) {
+    lines.erase(lines.begin());
+    while (!lines.empty() && lines.front().empty()) {
+      lines.erase(lines.begin());
+    }
+  }
+  return lines;
+}
+
 std::vector<std::string> RenderCodemodeCard(const ToolCardInput& input,
                                             const CodemodeToolCall& call,
                                             const CardRenderCtx& ctx) {
@@ -1598,7 +1605,8 @@ std::vector<std::string> RenderCodemodeCard(const ToolCardInput& input,
           ? ParseCodemodeCardProgress(input.progress_json)
           : std::nullopt;
   const bool has_script_stop =
-      details.has_value() && IsKnownCodemodeScriptStop(details->script_stop);
+      details.has_value() &&
+      pike::tools::codemode::IsKnownCodemodeScriptStop(details->script_stop);
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("codemode"));
@@ -1653,7 +1661,10 @@ std::vector<std::string> RenderCodemodeCard(const ToolCardInput& input,
       input.state == ToolCardState::kError && !has_script_stop &&
       (!input.error_message.empty() || !input.error_code.empty());
   if (!is_framework_error) {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
+    std::vector<std::string> lines = PrepareOutputLines(input.content);
+    if (has_script_stop) {
+      lines = StripCodemodeRenderedHeader(std::move(lines));
+    }
     AppendPreviewLines(out, lines, kCodemodeOutputCollapsedLines,
                        ThemeToken::kToolOutput, ctx);
   }

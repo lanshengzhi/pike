@@ -112,8 +112,6 @@ class BashExecutor {
       const BashSessionEnv& bash_env, bool allow_background,
       bool emit_output_observer, bash_kernel::BashBudget budget,
       ToolCallback on_complete, RawBashCallback on_raw_complete);
-  [[nodiscard]] std::string ResolveNormalizedArtifactsDir() const;
-  [[nodiscard]] std::string ResolveSpillDir(std::string_view session_id);
 
   static void HandleOutput(const pike::WeakHandle<BashExecutor>& owner,
                            const std::shared_ptr<Execution>& exec,

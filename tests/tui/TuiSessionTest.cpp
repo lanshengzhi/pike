@@ -1179,6 +1179,8 @@ TEST_CASE(
       std::get<pike::session::ToolExecutionRecord>(spill_entry->record);
   REQUIRE_FALSE(spill_rec.spilled_output_path.empty());
   CHECK(h.vt.Contains("codemode [completed]"));
+  CHECK_FALSE(h.vt.Contains("[codemode completed in "));
+  CHECK_FALSE(h.vt.Contains("[codemode script_error after "));
   CHECK(h.vt.Contains("CM-SPILL-0001"));
   CHECK(h.vt.Contains("(truncated; spill:"));
   CHECK(h.vt.Contains("cm_spill.log"));

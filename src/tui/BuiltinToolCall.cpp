@@ -73,7 +73,7 @@ struct ToolSearchCallWire {
   std::optional<glz::raw_json> limit{};
 };
 
-struct CodemodeCallWire {
+struct CodemodeToolArgsWire {
   std::optional<glz::raw_json> code{};
   std::optional<glz::raw_json> timeout_ms{};
   std::optional<glz::raw_json> max_output_tokens{};
@@ -274,7 +274,7 @@ DecodedToolCall DecodeBuiltinToolCall(std::string_view tool_name,
     };
   }
   if (tool_name == "codemode") {
-    const auto wire = ReadWireTolerant<w::CodemodeCallWire>(arguments_json);
+    const auto wire = ReadWireTolerant<w::CodemodeToolArgsWire>(arguments_json);
     return CodemodeToolCall{
         .code = DecodeStringField(wire.code),
         .timeout_ms = DecodeUint64Field(wire.timeout_ms),

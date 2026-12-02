@@ -129,11 +129,10 @@ class ProcDriver {
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
-  // Once a stream hits its cap, later bytes are dropped and no further
-  // chunks are delivered for that stream. The callback may re-enter the
-  // driver (e.g. Cancel its own operation), but it must not destroy the
-  // ProcDriver: the driver owns the dispatch currently executing the
-  // callback.
+  // When `retain_output` is true, once a stream hits its cap, later bytes are
+  // dropped and no further chunks are delivered for that stream. The callback
+  // may safely re-enter the driver (e.g. Cancel its own operation) or destroy
+  // the ProcDriver.
   using OutputCallback =
       std::move_only_function<void(Stream stream, std::string_view data)>;
   // Invoked on the reactor thread exactly once with the final Outcome,

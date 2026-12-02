@@ -93,6 +93,15 @@ bool ContainsName(const std::vector<std::string>& names,
   return std::ranges::find(names, target) != names.end();
 }
 
+std::string_view StripCompletedHeader(std::string_view content) {
+  const std::size_t sep = content.find("\n\n");
+  REQUIRE(sep != std::string_view::npos);
+  const std::string_view header = content.substr(0U, sep);
+  CHECK(header.starts_with("[codemode completed in "));
+  CHECK(header.ends_with("ms]"));
+  return content.substr(sep + 2U);
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -179,7 +188,7 @@ TEST_CASE(
     REQUIRE(out.success);
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, out.content));
+    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
     CHECK(parsed["isArray"].get_boolean() == true);
     CHECK(parsed["isFrozen"].get_boolean() == true);
     CHECK(parsed["itemFrozen"].get_boolean() == true);
@@ -248,7 +257,7 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, out.content));
+    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
     const auto& inv_names = parsed["invNames"].get_array();
     REQUIRE(!inv_names.empty());
     CHECK(inv_names[0].get_string() == "mcp__crm__lookup_invoice");
@@ -310,7 +319,7 @@ TEST_CASE(
   REQUIRE(out.success);
 
   glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, out.content));
+  REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
   CHECK(parsed["foundName"].get_string() == "mcp__demo_srv__structured_ok");
   CHECK(parsed["foundExposure"].get_string() == "deferred");
   CHECK(parsed["sum"].get_number() == 7.0);
@@ -496,7 +505,7 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, out.content));
+    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
 
     const std::string by_raw = parsed["byRaw"].get_string();
     const std::string by_js = parsed["byJs"].get_string();
@@ -572,7 +581,8 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    const bool json_ok = !glz::read_json(parsed, out.content);
+    const bool json_ok =
+        !glz::read_json(parsed, StripCompletedHeader(out.content));
     REQUIRE(json_ok);
     if (!json_ok) {
       return;
@@ -659,7 +669,7 @@ TEST_CASE(
       return;
     }
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, out.content));
+    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
     const std::string decl = parsed["decl"].get_string();
     CHECK(decl.find("nullable_count?: number | null;") != std::string::npos);
     CHECK(decl.find("choice?: string | number;") != std::string::npos);
@@ -750,4 +760,108 @@ TEST_CASE(
   const std::string desc_bounded = find_codemode_desc();
   CHECK(desc_bounded.size() < 9'000U);
   CHECK(desc_bounded.find("more direct tool(s) omitted") != std::string::npos);
+}
+
+TEST_CASE(
+    "Codemode discovery: positive --tools allowlist excludes non-allowlisted "
+    "kDeferred tools") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .selection = ToolSelectionOptions{
+           .cli_tools = std::vector<std::string>{"codemode", "mcp__allowed__*",
+                                                 "-mcp__allowed__denied"}}}};
+
+  REQUIRE(pipeline
+              .RegisterTool(MakeStaticDynamicTool(
+                  "mcp__allowed__ok", "Allowed deferred MCP lookup tool.",
+                  R"({"type":"object"})", ToolExposure::kDeferred,
+                  ToolNamespace{.name = "mcp__allowed", .aliases = {"allowed"}},
+                  /*read_only=*/true, std::nullopt, "allowed-ok"))
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool(MakeStaticDynamicTool(
+                  "mcp__allowed__denied", "Modifier-denied deferred MCP tool.",
+                  R"({"type":"object"})", ToolExposure::kDeferred,
+                  ToolNamespace{.name = "mcp__allowed", .aliases = {"allowed"}},
+                  /*read_only=*/true, std::nullopt, "denied-reply"))
+              .has_value());
+  REQUIRE(
+      pipeline
+          .RegisterTool(MakeStaticDynamicTool(
+              "mcp__other__secret", "Non-allowlisted deferred MCP secret tool.",
+              R"({"type":"object"})", ToolExposure::kDeferred,
+              ToolNamespace{.name = "mcp__other", .aliases = {"other"}},
+              /*read_only=*/true, std::nullopt, "secret-reply"))
+          .has_value());
+
+  const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const names = ALL_TOOLS.map(t => t.name);
+    const searchHits = await searchTools("deferred MCP tool");
+    const hitNames = searchHits.map(h => h.name);
+
+    const allowedDesc = await describeTool("mcp__allowed__ok");
+    const allowedNs = await describeNamespace("allowed");
+
+    let deniedDescribeRejected = false;
+    try { await describeTool("mcp__allowed__denied"); } catch (_) { deniedDescribeRejected = true; }
+    let otherDescribeRejected = false;
+    try { await describeTool("mcp__other__secret"); } catch (_) { otherDescribeRejected = true; }
+    let otherNsRejected = false;
+    try { await describeNamespace("other"); } catch (_) { otherNsRejected = true; }
+
+    const allowedReply = await tools.mcp__allowed__ok({});
+
+    let otherPropRejected = false;
+    try { await tools.mcp__other__secret({}); } catch (_) { otherPropRejected = true; }
+    let otherRawRejected = false;
+    try { await tools["mcp__other__secret"]({}); } catch (_) { otherRawRejected = true; }
+    let deniedRawRejected = false;
+    try { await tools["mcp__allowed__denied"]({}); } catch (_) { deniedRawRejected = true; }
+
+    return {
+      hasAllowed: names.includes("mcp__allowed__ok"),
+      hasDenied: names.includes("mcp__allowed__denied"),
+      hasOther: names.includes("mcp__other__secret"),
+      hasRead: names.includes("read"),
+      searchHasAllowed: hitNames.includes("mcp__allowed__ok"),
+      searchHasDenied: hitNames.includes("mcp__allowed__denied"),
+      searchHasOther: hitNames.includes("mcp__other__secret"),
+      allowedDescHasName: allowedDesc.includes("mcp__allowed__ok"),
+      allowedNsHasAllowed: allowedNs.includes("mcp__allowed__ok"),
+      allowedNsHasDenied: allowedNs.includes("mcp__allowed__denied"),
+      deniedDescribeRejected,
+      otherDescribeRejected,
+      otherNsRejected,
+      allowedReply,
+      otherPropRejected,
+      otherRawRejected,
+      deniedRawRejected,
+    };
+  )JS");
+  CAPTURE(out.content);
+  REQUIRE(out.success);
+
+  glz::generic parsed{};
+  REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+  CHECK(parsed["hasAllowed"].get_boolean() == true);
+  CHECK(parsed["hasDenied"].get_boolean() == false);
+  CHECK(parsed["hasOther"].get_boolean() == false);
+  CHECK(parsed["hasRead"].get_boolean() == false);
+  CHECK(parsed["searchHasAllowed"].get_boolean() == true);
+  CHECK(parsed["searchHasDenied"].get_boolean() == false);
+  CHECK(parsed["searchHasOther"].get_boolean() == false);
+  CHECK(parsed["allowedDescHasName"].get_boolean() == true);
+  CHECK(parsed["allowedNsHasAllowed"].get_boolean() == true);
+  CHECK(parsed["allowedNsHasDenied"].get_boolean() == false);
+  CHECK(parsed["deniedDescribeRejected"].get_boolean() == true);
+  CHECK(parsed["otherDescribeRejected"].get_boolean() == true);
+  CHECK(parsed["otherNsRejected"].get_boolean() == true);
+  CHECK(parsed["allowedReply"].get_string() == "allowed-ok");
+  CHECK(parsed["otherPropRejected"].get_boolean() == true);
+  CHECK(parsed["otherRawRejected"].get_boolean() == true);
+  CHECK(parsed["deniedRawRejected"].get_boolean() == true);
 }
