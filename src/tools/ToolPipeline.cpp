@@ -11,11 +11,12 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/StringUtils.hpp"
 
-#include <array>
 #include <limits.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -34,24 +35,6 @@
 
 namespace pike::tools {
 
-namespace {
-
-std::string FirstLine(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
-                           text.front() == '\r' || text.front() == '\n')) {
-    text.remove_prefix(1);
-  }
-  const std::size_t nl = text.find('\n');
-  std::string_view line =
-      nl == std::string_view::npos ? text : text.substr(0, nl);
-  if (!line.empty() && line.back() == '\r') {
-    line.remove_suffix(1);
-  }
-  return std::string{line};
-}
-
-}  // namespace
-
 // ---- ToolPipeline::Impl core ------------------------------------------------
 
 ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
@@ -62,6 +45,9 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                     config.artifacts_dir, std::move(config.output_observer),
                     std::move(config.background_job_started_observer),
                     std::move(config.background_job_completed_observer)),
+      codemode_executor(loop_ref, procs, config.codemode, config.workspace_root,
+                        config.artifacts_dir,
+                        std::move(config.progress_observer)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -94,6 +80,7 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
     config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                    "tool pipeline requires a workspace_root");
     bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
     return;
   }
   std::array<char, PATH_MAX> resolved{};
@@ -103,10 +90,12 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
         "workspace_root '" + config.workspace_root +
             "' is not an existing directory: " + std::strerror(errno));
     bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
     return;
   }
   config.workspace_root = resolved.data();
   bash_executor.UpdateWorkspaceRoot(config.workspace_root);
+  codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
 }
 
 const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
@@ -150,8 +139,45 @@ bool ToolPipeline::Impl::IsExcludedBySelection(std::string_view name) const {
   return false;
 }
 
+bool ToolPipeline::Impl::IsExcludedByCliTools(
+    std::string_view name, bool enforce_positive_allowlist) const {
+  if (!selection.cli_tools.has_value() || selection.cli_tools->empty()) {
+    return false;
+  }
+  const auto& cli = *selection.cli_tools;
+  const bool all_modifiers = std::all_of(
+      cli.begin(), cli.end(),
+      [](const std::string& e) { return pike::config::IsToolModifier(e); });
+
+  bool allowed = true;
+  if (!all_modifiers && enforce_positive_allowlist) {
+    allowed = std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
+      return !pike::config::IsToolModifier(pat) &&
+             detail::MatchesToolPattern(pat, name);
+    });
+  }
+  for (const std::string& entry : cli) {
+    if (pike::config::IsToolModifier(entry) && entry.size() > 1U &&
+        detail::MatchesToolPattern(std::string_view{entry}.substr(1U), name)) {
+      allowed = (entry[0] == '+');
+    }
+  }
+  return !allowed;
+}
+
 bool ToolPipeline::Impl::HasRegisteredTool(std::string_view name) const {
   return FindBuiltin(name) != nullptr || FindDynamic(name) != nullptr;
+}
+
+pike::ai::ToolSchema ToolPipeline::Impl::BuildBuiltinToolSchema(
+    const detail::ToolSpec& spec) const {
+  return pike::ai::ToolSchema{
+      .name = std::string{spec.name},
+      .description = spec.kind == detail::ToolKind::kCodemode
+                         ? BuildCodemodeToolDescription()
+                         : std::string{spec.description},
+      .parameters_json = std::string{ParametersSchemaFor(spec)},
+  };
 }
 
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
@@ -215,11 +241,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       active_tools.push_back(name);
       existing.insert(name);
-      added.push_back(pike::ai::ToolSchema{
-          .name = std::string{spec->name},
-          .description = std::string{spec->description},
-          .parameters_json = std::string{ParametersSchemaFor(*spec)},
-      });
+      added.push_back(BuildBuiltinToolSchema(*spec));
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
@@ -360,11 +382,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      schemas.push_back(pike::ai::ToolSchema{
-          .name = std::string{spec->name},
-          .description = std::string{spec->description},
-          .parameters_json = std::string{ParametersSchemaFor(*spec)},
-      });
+      schemas.push_back(BuildBuiltinToolSchema(*spec));
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
@@ -464,6 +482,7 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
     case detail::ToolKind::kBash:
     case detail::ToolKind::kBashStop:
     case detail::ToolKind::kToolSearch:
+    case detail::ToolKind::kCodemode:
       return pike::Ok();
   }
   return pike::Ok();
@@ -481,7 +500,9 @@ ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
         active_set.contains(entry->schema.name)) {
       continue;
     }
-    if (IsExcludedBySelection(entry->schema.name)) {
+    if (IsExcludedBySelection(entry->schema.name) ||
+        IsExcludedByCliTools(entry->schema.name,
+                             /*enforce_positive_allowlist=*/true)) {
       continue;
     }
     std::string_view ns_name;
@@ -519,7 +540,7 @@ ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
                     (matches.size() == 1 ? "" : "s") +
                     ". They are available from your next call:";
   for (const auto& m : matches) {
-    out += "\n- " + m.name + ": " + FirstLine(descriptions[m.name]);
+    out += "\n- " + m.name + ": " + detail::FirstLine(descriptions[m.name]);
   }
   return detail::OkOutcome(request, std::move(out));
 }
@@ -597,154 +618,16 @@ bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
   return call.dynamic != nullptr && call.dynamic->read_only;
 }
 
-enum class AsyncCancelMode : std::uint8_t {
-  kImmediate = 0,
-  kGracefulSettle,
-};
-
-// Reusable coroutine awaiter bridging any `pike::AsyncOp`-returning tool
-// starter (`DynamicTool::start`, `ProcDriver::Spawn`, `StartGrep`/`StartFind`)
-// with `CancelToken` propagation and RAII destructor cancellation.
-template <typename StartFn>
-class AsyncToolAwaiter {
- public:
-  AsyncToolAwaiter(ToolCallRequest request, StartFn start_fn,
-                   pike::CancelToken token,
-                   AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate)
-      : request_(std::move(request)),
-        start_fn_(std::move(start_fn)),
-        token_(std::move(token)),
-        cancel_mode_(cancel_mode) {}
-
-  AsyncToolAwaiter(const AsyncToolAwaiter&) = delete;
-  AsyncToolAwaiter& operator=(const AsyncToolAwaiter&) = delete;
-  AsyncToolAwaiter(AsyncToolAwaiter&&) = delete;
-  AsyncToolAwaiter& operator=(AsyncToolAwaiter&&) = delete;
-
-  ~AsyncToolAwaiter() {
-    cancel_reg_.Reset();
-    if (state_ != nullptr) {
-      state_->detached = true;
-      state_->awaiting = {};
-      if (!state_->done) {
-        state_->done = true;
-        pike::AsyncOp inner = std::move(state_->op);
-        state_->op = {};
-        inner.Cancel();
-      }
-    }
-  }
-
-  [[nodiscard]] bool await_ready() noexcept {
-    if (token_.IsCancelled()) {
-      immediate_ = CancelledOutcome(request_);
-      return true;
-    }
-    return false;
-  }
-
-  [[nodiscard]] bool await_suspend(std::coroutine_handle<> awaiting) {
-    auto state = std::make_shared<SharedState>();
-    state->request = request_;
-    state->awaiting = awaiting;
-    state->cancel_mode = cancel_mode_;
-    state->suspending = true;
-    state_ = state;
-
-    pike::AsyncOp op = start_fn_([state](ToolOutcome outcome) {
-      if (state->done) {
-        return;
-      }
-      state->done = true;
-      state->op = {};
-      state->outcome.emplace(std::move(outcome));
-      if (!state->suspending && !state->detached && state->awaiting) {
-        const auto handle = std::exchange(state->awaiting, {});
-        handle.resume();
-      }
-    });
-
-    if (state->done) {
-      state->suspending = false;
-      return false;
-    }
-
-    state->op = std::move(op);
-    if (token_.CanBeCancelled()) {
-      cancel_reg_ = token_.OnCancel([state]() {
-        if (state->done || state->detached) {
-          return;
-        }
-        if (state->cancel_mode == AsyncCancelMode::kGracefulSettle) {
-          if (state->cancel_requested) {
-            return;
-          }
-          state->cancel_requested = true;
-          pike::AsyncOp inner = std::move(state->op);
-          state->op = {};
-          inner.Cancel();
-          return;
-        }
-        state->done = true;
-        state->outcome.emplace(CancelledOutcome(state->request));
-        pike::AsyncOp inner = std::move(state->op);
-        state->op = {};
-        inner.Cancel();
-        if (!state->suspending && !state->detached && state->awaiting) {
-          const auto handle = std::exchange(state->awaiting, {});
-          handle.resume();
-        }
-      });
-    }
-
-    state->suspending = false;
-    if (state->done) {
-      cancel_reg_.Reset();
-      return false;
-    }
-    return true;
-  }
-
-  [[nodiscard]] ToolOutcome await_resume() {
-    cancel_reg_.Reset();
-    if (state_ != nullptr && state_->outcome.has_value()) {
-      return std::move(*state_->outcome);
-    }
-    if (immediate_.has_value()) {
-      return std::move(*immediate_);
-    }
-    return CancelledOutcome(request_);
-  }
-
- private:
-  struct SharedState {
-    ToolCallRequest request{};
-    std::coroutine_handle<> awaiting{};
-    pike::AsyncOp op{};
-    std::optional<ToolOutcome> outcome{};
-    AsyncCancelMode cancel_mode{AsyncCancelMode::kImmediate};
-    bool suspending{false};
-    bool done{false};
-    bool detached{false};
-    bool cancel_requested{false};
-  };
-
-  ToolCallRequest request_;
-  StartFn start_fn_;
-  pike::CancelToken token_;
-  AsyncCancelMode cancel_mode_{AsyncCancelMode::kImmediate};
-  pike::CancelToken::Registration cancel_reg_{};
-  std::shared_ptr<SharedState> state_{};
-  std::optional<ToolOutcome> immediate_{};
-};
+using detail::AsyncCancelMode;
 
 template <typename StartFn>
 auto AwaitAsyncTool(ToolCallRequest request, StartFn&& start_fn,
                     pike::CancelToken token,
                     AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate) {
-  return AsyncToolAwaiter<std::decay_t<StartFn>>{
-      std::move(request), std::forward<StartFn>(start_fn), std::move(token),
-      cancel_mode};
+  return detail::AwaitAsyncOp<ToolOutcome>(
+      std::forward<StartFn>(start_fn),
+      [request = std::move(request)]() { return CancelledOutcome(request); },
+      std::move(token), cancel_mode);
 }
 
 template <typename WorkFn>
@@ -892,6 +775,28 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     case detail::ToolKind::kToolSearch:
       co_return impl->ExecuteToolSearch(
           call.request, std::get<detail::ToolSearchArgs>(call.args));
+
+    case detail::ToolKind::kCodemode: {
+      const std::string parent_id = call.request.id;
+      co_return co_await AwaitAsyncTool(
+          call.request,
+          [owner = std::move(owner), &call, parent_id,
+           bash_env](SingleToolCallback done) -> pike::AsyncOp {
+            Impl* cur = owner.Get();
+            if (cur == nullptr) {
+              if (done) {
+                done(CancelledOutcome(call.request));
+              }
+              return {};
+            }
+            codemode::NestedCallHost host =
+                cur->BuildCodemodeHost(parent_id, bash_env);
+            return cur->codemode_executor.StartScript(
+                call.request, std::get<detail::CodemodeArgs>(call.args),
+                bash_env.session_id, std::move(host), std::move(done));
+          },
+          std::move(token), AsyncCancelMode::kGracefulSettle);
+    }
 
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
@@ -1195,6 +1100,10 @@ void ToolPipeline::SetExecutionObserver(ExecutionObserver observer) {
 
 void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->bash_executor.SetOutputObserver(std::move(observer));
+}
+
+void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
+  impl_->codemode_executor.SetProgressObserver(std::move(observer));
 }
 
 void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {

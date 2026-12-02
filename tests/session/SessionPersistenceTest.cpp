@@ -4,11 +4,15 @@
 
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
 #include <pike/ai/MockAdapter.hpp>
+#include <pike/session/ConversationRecord.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/tools/CodemodeDetailsWire.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <filesystem>
@@ -228,4 +232,116 @@ TEST_CASE(
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   CHECK((*listed)[0].title == "first prompt");
+}
+
+TEST_CASE(
+    "SessionPersistence: codemode terminal body-free CodemodeDetailsWire "
+    "survives JSONL save and reopen intact") {
+  using pike::ai::FinishReason;
+  using pike::ai::MockTurn;
+  using pike::ai::StreamFinished;
+  using pike::ai::TextDelta;
+  using pike::ai::ToolCall;
+  using pike::session::ToolExecutionRecord;
+  using pike::tools::codemode::CodemodeDetailsWire;
+
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::test::TempSessionDir session_dir;
+  const std::string artifacts_dir = workspace.Path() + "/artifacts";
+  pike::test::WriteFile(workspace.Path() + "/fixture.txt",
+                        "SENSITIVE_DISK_BODY_DATA");
+  pike::tools::ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(), .artifacts_dir = artifacts_dir}};
+
+  std::string cm_args;
+  (void)glz::write_json(
+      glz::obj{
+          "code",
+          "const f = await tools.read({ path: 'fixture.txt' });\n"
+          "const lines = [];\n"
+          "for (let i = 1; i <= 2500; ++i) {\n"
+          "  lines.push('PERSIST-LINE-' + String(i).padStart(4, '0'));\n"
+          "}\n"
+          "return f.trim() + '\\n' + lines.join('\\n');\n",
+      },
+      cm_args);
+
+  std::string locator;
+  CodemodeDetailsWire original_details{};
+  {
+    MockScript script;
+    script.turns = {
+        MockTurn{
+            .events = {ToolCall{.index = 0,
+                                .id = "cm_persist_1",
+                                .name = "codemode",
+                                .arguments = cm_args},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "persisted-codemode-reply"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    auto coord = OpenDurableSession(
+        loop, adapter, pipeline,
+        SessionOpenSpec::New("codemode persistence", session_dir.path()),
+        {.model = "mock-model"});
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"run codemode"})
+                .has_value());
+    locator = coord->Snapshot().session_locator;
+    REQUIRE_FALSE(locator.empty());
+
+    const ToolExecutionRecord* cm_rec = nullptr;
+    for (const auto& entry : coord->Snapshot().records) {
+      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record)) {
+        if (tr->tool_call_id == "cm_persist_1") {
+          cm_rec = tr;
+        }
+      }
+    }
+    REQUIRE(cm_rec != nullptr);
+    CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
+          std::string::npos);
+    CHECK(cm_rec->details_json.find("PERSIST-LINE-0001") == std::string::npos);
+    REQUIRE(!glz::read_json(original_details, cm_rec->details_json));
+    CHECK(original_details.script_stop == "completed");
+    CHECK(original_details.truncated);
+    CHECK(original_details.total_lines >= 2500U);
+    CHECK(original_details.budget_used.lines > 0U);
+    CHECK(original_details.budget_used.chars > 0U);
+    CHECK(original_details.budget_used.est_tokens > 0U);
+    REQUIRE(original_details.spill_path.has_value());
+    CHECK_FALSE(original_details.spill_path->empty());
+    CHECK(original_details.nested_calls_total == 1U);
+    CHECK(original_details.nested_calls_ok == 1U);
+    REQUIRE(original_details.calls.size() == 1U);
+    CHECK(original_details.calls[0].name == "read");
+    CHECK(original_details.calls[0].status == "ok");
+  }
+
+  // Reopen the JSONL session from disk and verify exact CodemodeDetailsWire
+  // restoration.
+  {
+    MockAdapter adapter{MockScript{}};
+    auto reopened =
+        OpenDurableSession(loop, adapter, pipeline,
+                           SessionOpenSpec::Open(locator, session_dir.path()),
+                           {.model = "mock-model"});
+    const ToolExecutionRecord* cm_rec = nullptr;
+    for (const auto& entry : reopened->Snapshot().records) {
+      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record)) {
+        if (tr->tool_call_id == "cm_persist_1") {
+          cm_rec = tr;
+        }
+      }
+    }
+    REQUIRE(cm_rec != nullptr);
+    CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
+          std::string::npos);
+    CHECK(cm_rec->details_json.find("PERSIST-LINE-0001") == std::string::npos);
+    CodemodeDetailsWire restored_details{};
+    REQUIRE(!glz::read_json(restored_details, cm_rec->details_json));
+    CHECK(restored_details == original_details);
+  }
 }

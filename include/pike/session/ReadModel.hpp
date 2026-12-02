@@ -134,6 +134,7 @@ struct ActiveToolExecution {
   bool running{true};
   std::string stdout_tail{};
   std::string stderr_tail{};
+  std::string progress_json{};
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
@@ -301,6 +302,13 @@ struct ToolOutputDelta {
   ReadToolStream stream{ReadToolStream::kStdout};
   std::string text{};
   bool operator==(const ToolOutputDelta&) const = default;
+};
+
+struct ToolProgressUpdated {
+  static constexpr std::string_view kKind = "tool_progress_updated";
+  std::string tool_call_id{};
+  std::string progress_json{};
+  bool operator==(const ToolProgressUpdated&) const = default;
 };
 
 struct ToolPhaseChanged {
@@ -495,7 +503,7 @@ struct SessionClosed {
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolPhaseChanged, ToolCompleted, BackgroundJobStarted,
+    ToolProgressUpdated, ToolPhaseChanged, ToolCompleted, BackgroundJobStarted,
     BackgroundJobFinished, UserBashOutputDelta, UserBashFinished,
     BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
     RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,

@@ -90,6 +90,38 @@ struct BashConfig {
   std::uint64_t spill_tail_bytes{std::uint64_t{13} * 1024U * 1024U};
 };
 
+struct CodemodeConfig {
+  // Maximum concurrent in-flight nested tool calls per Script Execution
+  // (`read_only` calls run concurrently up to this cap; non-`read_only` calls
+  // serialize on the host). Zero falls back to the default (8).
+  std::size_t max_concurrent_nested_calls{8U};
+  // Maximum total nested tool calls allowed per Script Execution before
+  // terminating with `ScriptStop::kCallLimitExceeded`. Zero falls back to the
+  // default (200).
+  std::size_t max_tool_calls{200U};
+  // Default wall-clock deadline in milliseconds when `timeout_ms` is omitted
+  // (clamped to `max_timeout_ms`). Zero falls back to 120,000 ms.
+  std::uint64_t default_timeout_ms{120'000U};
+  // Upper clamp for per-call `timeout_ms` in milliseconds. Zero falls back to
+  // 600,000 ms (600s).
+  std::uint64_t max_timeout_ms{600'000U};
+  // QuickJS heap memory cap in bytes per worker. Zero falls back to 128 MiB.
+  std::uint64_t memory_limit_bytes{std::uint64_t{128} * 1024U * 1024U};
+  // QuickJS max C stack size in bytes per worker. Zero falls back to 512 KiB
+  // (worker preserves safe headroom under ASan builds).
+  std::uint64_t max_stack_bytes{std::uint64_t{512} * 1024U};
+  // Worker-side safety cap on total emitted output chars (default 16 MiB) and
+  // total emitted text/console items (default 100,000). Zero falls back to
+  // defaults.
+  std::uint64_t worker_max_output_chars{std::uint64_t{16} * 1024U * 1024U};
+  std::uint64_t worker_max_output_items{100'000U};
+  // Host-side Read Budget-aligned inline output defaults (overridable per call
+  // via `max_output_tokens`).
+  std::uint64_t max_output_lines{2000U};
+  std::uint64_t max_output_chars{50'000U};
+  std::uint64_t max_output_est_tokens{12'500U};
+};
+
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
@@ -178,6 +210,13 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
+struct ToolProgressUpdate {
+  std::string tool_call_id{};
+  std::string tool_name{};
+  std::string progress_json{};
+  bool operator==(const ToolProgressUpdate&) const = default;
+};
+
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -185,6 +224,7 @@ class ToolPipeline {
   using ExecutionObserver =
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
+  using ProgressObserver = std::function<void(const ToolProgressUpdate&)>;
   using ToolsActivatedObserver =
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
   using BackgroundJobStartedObserver =
@@ -195,6 +235,7 @@ class ToolPipeline {
   struct Config {
     std::string workspace_root{};
     BashConfig bash{};
+    CodemodeConfig codemode{};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     std::string artifacts_dir{};
@@ -204,6 +245,7 @@ class ToolPipeline {
     BashSessionEnv bash_session_env{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
+    ProgressObserver progress_observer{};
     ToolsActivatedObserver tools_activated_observer{};
     BackgroundJobStartedObserver background_job_started_observer{};
     BackgroundJobCompletedObserver background_job_completed_observer{};
@@ -251,6 +293,7 @@ class ToolPipeline {
 
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
+  void SetProgressObserver(ProgressObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
   void SetBackgroundJobCompletedObserver(

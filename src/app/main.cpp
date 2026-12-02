@@ -6,6 +6,7 @@
 #include "pike/cli/RpcMode.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <cstdio>
@@ -83,6 +84,10 @@ int DispatchTui(pike::cli::CliPlan& plan) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (pike::tools::IsCodemodeWorkerInvocation(argc, argv)) {
+    return pike::tools::RunCodemodeWorkerProcess();
+  }
+
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 

@@ -73,6 +73,12 @@ struct ToolSearchCallWire {
   std::optional<glz::raw_json> limit{};
 };
 
+struct CodemodeToolArgsWire {
+  std::optional<glz::raw_json> code{};
+  std::optional<glz::raw_json> timeout_ms{};
+  std::optional<glz::raw_json> max_output_tokens{};
+};
+
 constexpr glz::opts kTolerantReadOpts{.error_on_unknown_keys = false};
 
 }  // namespace detail::tool_call_wire
@@ -145,6 +151,41 @@ std::optional<std::int64_t> DecodeInt64Field(
   std::string str_val;
   if (!glz::read_json(str_val, raw->str)) {
     return ParseInt64(pike::TrimAscii(str_val));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t> ParseUint64(std::string_view text) noexcept {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0;
+  const char* begin = text.data();
+  const char* end = begin + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc{} || ptr != end) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<std::uint64_t> DecodeUint64Field(
+    const std::optional<glz::raw_json>& raw) {
+  if (!raw.has_value()) {
+    return std::nullopt;
+  }
+  std::uint64_t uint_val = 0;
+  if (!glz::read_json(uint_val, raw->str)) {
+    return uint_val;
+  }
+  double dbl_val = 0.0;
+  if (!glz::read_json(dbl_val, raw->str) && std::isfinite(dbl_val) &&
+      dbl_val >= 0.0 && dbl_val < 0x1p64 && std::trunc(dbl_val) == dbl_val) {
+    return static_cast<std::uint64_t>(dbl_val);
+  }
+  std::string str_val;
+  if (!glz::read_json(str_val, raw->str)) {
+    return ParseUint64(pike::TrimAscii(str_val));
   }
   return std::nullopt;
 }
@@ -230,6 +271,14 @@ DecodedToolCall DecodeBuiltinToolCall(std::string_view tool_name,
     return ToolSearchToolCall{
         .query = DecodeStringField(wire.query),
         .limit = DecodeInt64Field(wire.limit),
+    };
+  }
+  if (tool_name == "codemode") {
+    const auto wire = ReadWireTolerant<w::CodemodeToolArgsWire>(arguments_json);
+    return CodemodeToolCall{
+        .code = DecodeStringField(wire.code),
+        .timeout_ms = DecodeUint64Field(wire.timeout_ms),
+        .max_output_tokens = DecodeUint64Field(wire.max_output_tokens),
     };
   }
   return GenericToolCall{};

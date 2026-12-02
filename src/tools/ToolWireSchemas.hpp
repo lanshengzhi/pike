@@ -26,6 +26,7 @@ enum class ToolKind : std::uint8_t {
   kFind,
   kLs,
   kToolSearch,
+  kCodemode,
 };
 
 struct ToolSpec {
@@ -76,9 +77,15 @@ struct ToolSearchArgs {
   std::uint64_t limit{kDefaultToolSearchLimit};
 };
 
-using ValidatedArgs =
-    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, BashStopArgs,
-                 GrepParams, FindParams, LsParams, ToolSearchArgs>;
+struct CodemodeArgs {
+  std::string code{};
+  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<std::uint64_t> max_output_tokens{};
+};
+
+using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
+                                   BashStopArgs, GrepParams, FindParams,
+                                   LsParams, ToolSearchArgs, CodemodeArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view> DefaultActiveToolNames(

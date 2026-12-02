@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <sys/types.h>
@@ -128,11 +129,10 @@ class ProcDriver {
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
-  // Once a stream hits its cap, later bytes are dropped and no further
-  // chunks are delivered for that stream. The callback may re-enter the
-  // driver (e.g. Cancel its own operation), but it must not destroy the
-  // ProcDriver: the driver owns the dispatch currently executing the
-  // callback.
+  // When `retain_output` is true, once a stream hits its cap, later bytes are
+  // dropped and no further chunks are delivered for that stream. The callback
+  // may safely re-enter the driver (e.g. Cancel its own operation) or destroy
+  // the ProcDriver.
   using OutputCallback =
       std::move_only_function<void(Stream stream, std::string_view data)>;
   // Invoked on the reactor thread exactly once with the final Outcome,
@@ -229,6 +229,8 @@ class ProcDriver {
   // Owns the registered pipe/pidfd descriptors; keyed by reactor OpId.
   // Child is an incomplete type here; the destructor is out-of-line.
   std::unordered_map<OpId, std::unique_ptr<Child>> children_;
+  // Declared last so reverse member destruction invalidates weak handles first.
+  LifetimeOwner<ProcDriver> lifetime_{this};
 };
 
 }  // namespace pike

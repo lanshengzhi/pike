@@ -195,10 +195,11 @@ TEST_CASE("ToolPipeline publishes schemas by tool name") {
   ToolTestFixture fixture;
   auto& pipeline = fixture.pipeline;
   const auto schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 4);
+  REQUIRE(schemas.size() == 5);
   std::set<std::string> names;
   for (const auto& schema : schemas) names.insert(schema.name);
-  CHECK(names == std::set<std::string>{"read", "bash", "edit", "write"});
+  CHECK(names ==
+        std::set<std::string>{"read", "bash", "edit", "write", "codemode"});
   const auto read = ToolParameters(pipeline, "read");
   CHECK(read["properties"].get_object().contains("offset"));
   CHECK_FALSE(read["properties"].get_object().contains("line_offset"));

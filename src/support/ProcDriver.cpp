@@ -460,6 +460,7 @@ struct ProcDriver::Child {
 ProcDriver::ProcDriver(EventLoop& loop) : loop_(loop) {}
 
 ProcDriver::~ProcDriver() {
+  lifetime_.Invalidate();
   for (auto& [op, child] : children_) {
     (void)op;
     // Hand the pipe registrations and timers back to the loop before
@@ -948,6 +949,7 @@ Status ProcDriver::ArmStdinWritable(OpId op) {
 }
 
 void ProcDriver::OnStdinWritable(OpId op) {
+  const auto weak = lifetime_.Weak();
   const auto it = children_.find(op);
   if (it == children_.end()) {
     return;
@@ -961,10 +963,13 @@ void ProcDriver::OnStdinWritable(OpId op) {
     child.stdin_write_registered = false;
   }
   // Move the callback out before invoking it: it may re-enter the driver and
-  // finalize this child (which destroys the member).
+  // finalize this child or destroy ProcDriver (which destroys the member).
   StdinWritableCallback callback = std::move(child.on_stdin_writable);
   if (callback) {
     callback(op);
+  }
+  if (!weak.Alive()) {
+    return;
   }
   // Restore it unless the callback replaced or cleared it (or finalized the
   // child, in which case there is nothing left to restore).
@@ -1269,8 +1274,12 @@ void ProcDriver::FailExecConfirmation(OpId op, int err_no, Error error) {
 }
 
 void ProcDriver::DrainStream(OpId op, Stream stream) {
+  const auto weak = lifetime_.Weak();
   std::size_t budget = kMaxDrainPerDispatchBytes;
   while (budget != 0) {
+    if (!weak.Alive()) {
+      return;
+    }
     // Re-validate through the map on every iteration: an output callback
     // may re-enter the driver (e.g. Cancel) and finalize this child, after
     // which `child` would dangle.
@@ -1289,6 +1298,24 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         stream == Stream::kStdout ? child.out_truncated : child.err_truncated;
     const std::size_t cap = child.config.max_output_bytes;
 
+    auto invoke_output = [&](std::string_view data) -> bool {
+      if (!child.on_output) {
+        return true;
+      }
+      // Move the callback out before invoking it so re-entrant Cancel() or
+      // ProcDriver destruction cannot destroy the active callback storage.
+      OutputCallback cb = std::move(child.on_output);
+      cb(stream, data);
+      if (!weak.Alive()) {
+        return false;
+      }
+      const auto again = children_.find(op);
+      if (again != children_.end() && !again->second->on_output) {
+        again->second->on_output = std::move(cb);
+      }
+      return true;
+    };
+
     std::array<char, kReadChunkBytes> chunk{};
     const std::size_t want = budget < chunk.size() ? budget : chunk.size();
     const ssize_t n = read(fd, chunk.data(), want);
@@ -1298,8 +1325,8 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
       if (!child.config.retain_output) {
         // Streaming-only mode: no cap and no retention, so a long-lived
         // coprocess can never exhaust memory or lose frames.
-        if (child.on_output) {
-          child.on_output(stream, std::string_view(chunk.data(), avail));
+        if (!invoke_output(std::string_view(chunk.data(), avail))) {
+          return;
         }
         continue;
       }
@@ -1312,8 +1339,8 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         truncated = true;
       }
       buffer.append(chunk.data(), keep);
-      if (keep > 0 && child.on_output) {
-        child.on_output(stream, std::string_view(chunk.data(), keep));
+      if (keep > 0 && !invoke_output(std::string_view(chunk.data(), keep))) {
+        return;
       }
       continue;
     }

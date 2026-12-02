@@ -366,6 +366,18 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
         .text = chunk.text,
     });
   });
+  pipeline.SetProgressObserver(
+      [weak](const pike::tools::ToolProgressUpdate& update) {
+        Impl* self = weak.Get();
+        if (self == nullptr ||
+            self->broker.State().status == SessionStatus::kClosed) {
+          return;
+        }
+        self->Publish(ToolProgressUpdated{
+            .tool_call_id = update.tool_call_id,
+            .progress_json = update.progress_json,
+        });
+      });
   pipeline.SetToolsActivatedObserver(
       [weak](const std::vector<pike::ai::ToolSchema>& added) {
         Impl* self = weak.Get();

@@ -7,6 +7,7 @@
 #include <glaze/glaze.hpp>
 
 #include "pike/support/ImageUtils.hpp"
+#include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -386,7 +387,8 @@ TEST_CASE(
   for (const auto& t : (*r0)["tools"].get_array()) {
     tools.push_back(t.get_string());
   }
-  CHECK(tools == std::vector<std::string>{"read", "bash", "edit", "grep"});
+  CHECK(tools ==
+        std::vector<std::string>{"read", "bash", "edit", "codemode", "grep"});
   const auto& msgs3 = (*r3)["messages"].get_array();
   REQUIRE(msgs3.size() == 7);
   CHECK(msgs3[2]["content"].get_string().find("hello pike") !=
@@ -667,5 +669,170 @@ TEST_CASE(
          "PIKE_RECOVERY_MAX_RETRIES=0"});
     CHECK(err.exit_code == 1);
     CHECK(err.stderr_text.find("json failure") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Print mode E2E: single-binary pike executes codemode via self-exec "
+    "worker") {
+  pike::test::E2eWorkspace fx;
+  const std::string code_args =
+      R"({"code":"console.log('e2e-log'); const n = await Promise.resolve(21); return n * 2;"})";
+  WriteFile(
+      fx.scripts.Path() + "/turn-0.sse",
+      MakeTurnSse("Running script.",
+                  {{.id = "tc_cm", .name = "codemode", .arguments = code_args}},
+                  "tool_calls"));
+  WriteFile(fx.scripts.Path() + "/turn-1.sse",
+            MakeTurnSse("Script complete.", {}, "stop"));
+
+  const RunResult res =
+      RunPike({"--no-session", "--mode", "json", "run codemode"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
+              fx.workspace.Path());
+  CAPTURE(res.stderr_text);
+  CAPTURE(res.stdout_text);
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+
+  const auto docs = ParseJsonEvents(res.stdout_text);
+  bool saw_codemode_end = false;
+  for (const auto& d : docs) {
+    if (d["type"].get_string() == "tool_execution_end" &&
+        d["toolCallId"].get_string() == "tc_cm") {
+      saw_codemode_end = true;
+      CHECK(d["isError"].get_boolean() == false);
+      const auto& content = d["result"]["content"].get_array();
+      REQUIRE_FALSE(content.empty());
+      const std::string& text = content[0]["text"].get_string();
+      CHECK(text.find("42") != std::string::npos);
+      CHECK(text.find("<console_output>") != std::string::npos);
+      CHECK(text.find("e2e-log") != std::string::npos);
+      CHECK(d["result"]["details"]["script_stop"].get_string() == "completed");
+    }
+  }
+  CHECK(saw_codemode_end);
+
+  SUBCASE("--exclude-tools codemode removes codemode from declared tools") {
+    const std::string cap = fx.workspace.Path() + "/cap";
+    std::error_code ec;
+    std::filesystem::create_directories(cap, ec);
+    REQUIRE_FALSE(ec);
+    const RunResult excl =
+        RunPike({"--no-session", "--exclude-tools", "codemode", "-p", "hi"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                 "PIKE_MOCK_CAPTURE_DIR=" + cap},
+                fx.workspace.Path());
+    CAPTURE(excl.stderr_text);
+    CHECK(excl.exit_code == 0);
+    const auto req = ReadJsonFile(cap + "/request-0.json");
+    REQUIRE(req.has_value());
+    if (req.has_value()) {
+      const auto& tools = (*req)["tools"].get_array();
+      const bool has_codemode = std::ranges::any_of(
+          tools, [](const auto& t) { return t.get_string() == "codemode"; });
+      CHECK_FALSE(has_codemode);
+    }
+  }
+}
+
+TEST_CASE(
+    "Print mode E2E: --mode json projects codemode ToolProgressUpdated into "
+    "tool_execution_update.partialResult.details with zero orphan nested "
+    "tool events") {
+  using pike::tools::codemode::CodemodeDetailsWire;
+  using pike::tools::codemode::CodemodeProgressWire;
+
+  pike::test::E2eWorkspace fx;
+  WriteFile(fx.workspace.Path() + "/secret.txt",
+            "SECRET_JSON_STREAM_DISK_BODY");
+
+  std::string code_args;
+  (void)glz::write_json(
+      glz::obj{
+          "code",
+          "const a = await tools.read({ path: 'secret.txt' });\n"
+          "const b = await tools.bash({ command: 'cat secret.txt' });\n"
+          "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + b.output.trim();\n",
+      },
+      code_args);
+
+  WriteFile(
+      fx.scripts.Path() + "/turn-0.sse",
+      MakeTurnSse(
+          "Running codemode.",
+          {{.id = "tc_cm_prog", .name = "codemode", .arguments = code_args}},
+          "tool_calls"));
+  WriteFile(fx.scripts.Path() + "/turn-1.sse",
+            MakeTurnSse("All done.", {}, "stop"));
+
+  const RunResult res =
+      RunPike({"--no-session", "--mode", "json", "run nested codemode"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
+              fx.workspace.Path());
+  CAPTURE(res.stderr_text);
+  CAPTURE(res.stdout_text);
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+
+  const auto docs = ParseJsonEvents(res.stdout_text);
+  std::vector<std::string> started_tools;
+  std::vector<std::string> ended_tools;
+  std::vector<CodemodeProgressWire> progress_updates;
+  std::optional<CodemodeDetailsWire> terminal_details;
+
+  for (const auto& d : docs) {
+    const std::string& type = d["type"].get_string();
+    if (type == "tool_execution_start") {
+      started_tools.push_back(d["toolName"].get_string());
+    } else if (type == "tool_execution_update") {
+      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
+      CHECK(d["toolName"].get_string() == "codemode");
+      const auto& partial = d["partialResult"];
+      REQUIRE(partial.is_object());
+      REQUIRE(partial["content"].is_array());
+      CHECK(partial["content"].get_array().empty());
+      std::string det_raw;
+      REQUIRE(!glz::write_json(partial["details"], det_raw));
+      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
+      CodemodeProgressWire prog{};
+      REQUIRE(!glz::read_json(prog, det_raw));
+      progress_updates.push_back(std::move(prog));
+    } else if (type == "tool_execution_end") {
+      ended_tools.push_back(d["toolName"].get_string());
+      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
+      CHECK(d["isError"].get_boolean() == false);
+      std::string det_raw;
+      REQUIRE(!glz::write_json(d["result"]["details"], det_raw));
+      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
+      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
+      CodemodeDetailsWire det{};
+      REQUIRE(!glz::read_json(det, det_raw));
+      terminal_details = std::move(det);
+    }
+  }
+
+  CHECK(started_tools == std::vector<std::string>{"codemode"});
+  CHECK(ended_tools == std::vector<std::string>{"codemode"});
+  REQUIRE(progress_updates.size() >= 2U);
+  if (!progress_updates.empty()) {
+    const auto& last = progress_updates.back();
+    CHECK(last.nested_calls_total == 2U);
+    CHECK(last.nested_calls_running == 0U);
+    CHECK(last.nested_calls_ok == 2U);
+    REQUIRE(last.calls.size() == 2U);
+    CHECK(last.calls[0].name == "read");
+    CHECK(last.calls[1].name == "bash");
+  }
+  REQUIRE(terminal_details.has_value());
+  if (terminal_details.has_value()) {
+    CHECK(terminal_details->script_stop == "completed");
+    CHECK(terminal_details->nested_calls_total == 2U);
+    CHECK(terminal_details->nested_calls_ok == 2U);
+    CHECK(terminal_details->budget_used.lines >= 1U);
+    REQUIRE(terminal_details->calls.size() == 2U);
+    CHECK(terminal_details->calls[0].name == "read");
+    CHECK(terminal_details->calls[1].name == "bash");
   }
 }

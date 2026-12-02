@@ -36,6 +36,19 @@ struct RollingSpillConfig {
 [[nodiscard]] std::string SanitizeSpillSegment(std::string_view raw,
                                                std::string_view fallback);
 
+// Normalizes `artifacts_dir` relative to `workspace_root` (or CWD when
+// `workspace_root` is empty). Returns empty string if `artifacts_dir` is empty.
+[[nodiscard]] std::string ResolveNormalizedArtifactsDir(
+    std::string_view artifacts_dir, std::string_view workspace_root);
+
+// Resolves a session-scoped spill directory under `artifacts_dir`, or lazily
+// creates a fallback temp directory `<tmp>/<fallback_prefix>-XXXXXX` cached in
+// `fallback_spill_dir`.
+[[nodiscard]] std::string ResolveSessionSpillDir(
+    std::string_view artifacts_dir, std::string_view workspace_root,
+    std::string_view session_id, std::string_view fallback_prefix,
+    std::string& fallback_spill_dir);
+
 // Formats a byte count into a compact human-readable size (e.g. 512B, 1.5K,
 // 12K, 32M).
 [[nodiscard]] std::string FormatByteSize(std::uint64_t bytes);

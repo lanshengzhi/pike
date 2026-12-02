@@ -64,7 +64,7 @@ add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
-  PRIVATE pike_config glaze::glaze
+  PRIVATE pike_config glaze::glaze qjs
 )
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")

@@ -148,6 +148,32 @@ std::string FormatToolCallPreview(std::string_view tool_name,
             }
             return "[tool_search: " + query + "]";
           },
+          [](const CodemodeToolCall& call) -> std::string {
+            std::string_view first_line;
+            if (call.code.has_value()) {
+              std::string_view rem = *call.code;
+              while (!rem.empty()) {
+                const std::size_t nl = rem.find('\n');
+                const std::string_view line =
+                    nl == std::string_view::npos ? rem : rem.substr(0, nl);
+                const std::string_view trimmed = TrimAscii(line);
+                if (!trimmed.empty()) {
+                  first_line = trimmed;
+                  break;
+                }
+                if (nl == std::string_view::npos) {
+                  break;
+                }
+                rem.remove_prefix(nl + 1);
+              }
+            }
+            const std::string preview =
+                FormatBoundedPreviewText(first_line, 50);
+            if (preview.empty()) {
+              return "[codemode]";
+            }
+            return "[codemode: " + preview + "]";
+          },
           [tool_name, arguments_json](const GenericToolCall&) -> std::string {
             const std::string name_clean =
                 tool_name.empty() ? std::string{"tool"}

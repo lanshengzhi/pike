@@ -586,6 +586,7 @@ std::vector<std::string> RenderLiveActiveTool(
       .tool_name = tool.tool_name,
       .arguments_json = tool.arguments_json,
       .content = combined,
+      .progress_json = tool.progress_json,
       .state = ToolCardState::kPending,
   };
   const ToolCardOptions card_options{

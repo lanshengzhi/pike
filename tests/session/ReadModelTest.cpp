@@ -56,6 +56,7 @@ using pike::session::SubmitPrompt;
 using pike::session::ToolCompleted;
 using pike::session::ToolExecutionRecord;
 using pike::session::ToolOutputDelta;
+using pike::session::ToolProgressUpdated;
 using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 
@@ -143,6 +144,84 @@ TEST_CASE(
     REQUIRE(tool != nullptr);
     CHECK(tool->success);
     CHECK(tool->content == "out\n");
+  }
+
+  SUBCASE(
+      "ToolProgressUpdated projects latest progress_json onto active tool "
+      "and ignores unknown or already-completed tool_call_id") {
+    ReadModelBase base;
+    const std::vector<ReadModelPatch> patches{
+        {.revision = 1, .payload = PromptAdmitted{.prompt = "run script"}},
+        {.revision = 2,
+         .payload = ToolProgressUpdated{.tool_call_id = "orphan_before",
+                                        .progress_json = R"({"calls":[]})"}},
+        {.revision = 3,
+         .payload =
+             ToolStarted{.tool = ActiveToolExecution{.tool_call_id = "cm_1",
+                                                     .tool_name = "codemode",
+                                                     .arguments_json =
+                                                         R"({"code":"1+1"})"}}},
+        {.revision = 4,
+         .payload =
+             ToolProgressUpdated{
+                 .tool_call_id = "cm_1",
+                 .progress_json =
+                     R"({"nested_calls_total":1,"calls":[{"id":1,"name":"read","status":"running"}]})"}},
+        {.revision = 5,
+         .payload =
+             ToolProgressUpdated{
+                 .tool_call_id = "cm_1",
+                 .progress_json =
+                     R"({"nested_calls_total":1,"calls":[{"id":1,"name":"read","status":"ok","duration_ms":4}]})"}},
+        {.revision = 6,
+         .payload =
+             ToolCompleted{
+                 .tool_call_id = "cm_1",
+                 .record_id = "r_cm_1",
+                 .parent_id = "",
+                 .record =
+                     ToolExecutionRecord{
+                         .tool_call_id = "cm_1",
+                         .tool_name = "codemode",
+                         .success = true,
+                         .content = "2",
+                         .details_json = R"({"script_stop":"completed"})"}}},
+        {.revision = 7,
+         .payload = ToolProgressUpdated{.tool_call_id = "cm_1",
+                                        .progress_json = R"({"late":true})"}},
+    };
+
+    const auto before_start =
+        ApplyReadModelPatches(base, std::span{patches}.first(2));
+    REQUIRE(before_start.has_value());
+    CHECK(before_start->active_tools.empty());
+
+    const auto mid_first =
+        ApplyReadModelPatches(base, std::span{patches}.first(4));
+    REQUIRE(mid_first.has_value());
+    REQUIRE(mid_first->active_tools.size() == 1U);
+    CHECK(mid_first->active_tools[0].tool_call_id == "cm_1");
+    CHECK(mid_first->active_tools[0].progress_json.find("\"running\"") !=
+          std::string::npos);
+
+    const auto mid_second =
+        ApplyReadModelPatches(base, std::span{patches}.first(5));
+    REQUIRE(mid_second.has_value());
+    REQUIRE(mid_second->active_tools.size() == 1U);
+    CHECK(mid_second->active_tools[0].progress_json.find("\"ok\"") !=
+          std::string::npos);
+    CHECK(mid_second->active_tools[0].progress_json.find("\"running\"") ==
+          std::string::npos);
+
+    const auto final_state = ApplyReadModelPatches(base, patches);
+    REQUIRE(final_state.has_value());
+    CHECK(final_state->active_tools.empty());
+
+    ReadModelBase in_place = base;
+    for (const ReadModelPatch& p : patches) {
+      ApplyReadModelPatchInPlace(in_place, p);
+    }
+    CHECK(in_place == *final_state);
   }
 
   SUBCASE(

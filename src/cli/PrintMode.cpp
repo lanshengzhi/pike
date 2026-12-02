@@ -214,6 +214,7 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
             std::is_same_v<T, pike::session::ToolStarted> ||
             std::is_same_v<T, pike::session::ToolOutputDelta> ||
+            std::is_same_v<T, pike::session::ToolProgressUpdated> ||
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::BackgroundJobStarted> ||

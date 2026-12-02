@@ -55,12 +55,18 @@ struct ToolSearchToolCall {
   std::optional<std::int64_t> limit{};
 };
 
+struct CodemodeToolCall {
+  std::optional<std::string> code{};
+  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<std::uint64_t> max_output_tokens{};
+};
+
 struct GenericToolCall {};
 
 using DecodedToolCall =
     std::variant<ReadToolCall, WriteToolCall, EditToolCall, BashToolCall,
                  BashStopToolCall, GrepToolCall, FindToolCall, LsToolCall,
-                 ToolSearchToolCall, GenericToolCall>;
+                 ToolSearchToolCall, CodemodeToolCall, GenericToolCall>;
 
 // Decodes a tool invocation into a single typed built-in call variant (or
 // `GenericToolCall` for MCP / dynamic / unknown tools) in one tolerant pass.

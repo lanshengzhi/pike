@@ -140,6 +140,14 @@ void ApplyToolOutputDeltaPatch(ReadModelBase& next,
   }
 }
 
+void ApplyToolProgressUpdatedPatch(ReadModelBase& next,
+                                   const ToolProgressUpdated& value) {
+  if (ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
+      tool != nullptr) {
+    tool->progress_json = value.progress_json;
+  }
+}
+
 void ApplyToolPhaseChangedPatch(ReadModelBase& next,
                                 const ToolPhaseChanged& value) {
   if (ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
@@ -288,6 +296,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.active_tools.push_back(value.tool);
         } else if constexpr (std::is_same_v<T, ToolOutputDelta>) {
           ApplyToolOutputDeltaPatch(next, value);
+        } else if constexpr (std::is_same_v<T, ToolProgressUpdated>) {
+          ApplyToolProgressUpdatedPatch(next, value);
         } else if constexpr (std::is_same_v<T, ToolPhaseChanged>) {
           ApplyToolPhaseChangedPatch(next, value);
         } else if constexpr (std::is_same_v<T, ToolCompleted>) {
