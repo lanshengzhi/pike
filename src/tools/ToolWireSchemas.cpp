@@ -2,6 +2,7 @@
 
 #include "BashKernelTypes.hpp"
 #include "BashPrepare.hpp"
+#include "CodemodeProtocol.hpp"
 #include "ReadKernel.hpp"
 #include "pike/support/StringUtils.hpp"
 
@@ -216,6 +217,27 @@ constexpr std::array<FieldMeta, 2> kToolSearchFields{{
      .has_minimum = true},
 }};
 
+constexpr std::array<FieldMeta, 3> kCodemodeFields{{
+    {.key = "code",
+     .description =
+         "JavaScript source code to execute inside an async function body "
+         "(top-level await and return supported)",
+     .required = true},
+    {.key = "timeout_ms",
+     .description =
+         "Optional wall-clock timeout in milliseconds (default: 120000, "
+         "clamped max: 600000)",
+     .minimum = 1,
+     .has_minimum = true,
+     .maximum = codemode::kMaxTimeoutMs,
+     .has_maximum = true},
+    {.key = "max_output_tokens",
+     .description =
+         "Optional estimated output token budget override (default: 12500)",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
 template <typename W>
 constexpr auto FieldTableFor() {
   if constexpr (std::same_as<W, ReadWire>) {
@@ -238,6 +260,8 @@ constexpr auto FieldTableFor() {
     return kLsFields;
   } else if constexpr (std::same_as<W, ToolSearchWire>) {
     return kToolSearchFields;
+  } else if constexpr (std::same_as<W, CodemodeWire>) {
+    return kCodemodeFields;
   } else {
     static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
   }
@@ -297,6 +321,7 @@ static_assert(FieldTableLockedToStruct<GrepWire>());
 static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
+static_assert(FieldTableLockedToStruct<CodemodeWire>());
 
 template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
 std::string BuildObjectSchema();
@@ -387,10 +412,10 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 4> kDefaultActiveToolsForegroundOnly = {
-    "read", "bash", "edit", "write"};
-constexpr std::array<std::string_view, 5> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop", "edit", "write"};
+constexpr std::array<std::string_view, 5> kDefaultActiveToolsForegroundOnly = {
+    "read", "bash", "edit", "write", "codemode"};
+constexpr std::array<std::string_view, 6> kDefaultActiveToolsWithBackground = {
+    "read", "bash", "bash_stop", "edit", "write", "codemode"};
 
 template <typename T>
 pike::Result<T> ParseArguments(std::string_view tool,
@@ -600,10 +625,35 @@ pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   return ToolSearchArgs{.query = std::move(*wire.query), .limit = limit};
 }
 
+pike::Result<CodemodeArgs> ValidateCodemode(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
+  if (!wire.code.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "code"));
+  }
+  if (!pike::HasNonWhitespace(*wire.code)) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: code must not be empty");
+  }
+  if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0U) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: timeout_ms must be >= 1");
+  }
+  if (wire.max_output_tokens.has_value() && *wire.max_output_tokens == 0U) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: max_output_tokens must be >= 1");
+  }
+  return CodemodeArgs{
+      .code = std::move(*wire.code),
+      .timeout_ms = wire.timeout_ms,
+      .max_output_tokens = wire.max_output_tokens,
+  };
+}
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 9> kSpecs{{
+  static const std::array<ToolSpec, 10> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -736,6 +786,24 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "discovery, always use `tool_search`.",
           .parameters_schema = CachedSchema<ToolSearchWire>(),
       },
+      {
+          .name = "codemode",
+          .kind = ToolKind::kCodemode,
+          .read_only = false,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = true,
+          .prompt_snippet =
+              "Run JavaScript in a sandboxed process for multi-step "
+              "computation and tool orchestration",
+          .description =
+              "Execute JavaScript inside a stateless, process-isolated "
+              "QuickJS sandbox with top-level await and return. Emit results "
+              "via text(value), console.{log,info,warn,error,debug}, or "
+              "top-level return, and terminate early with exit(). No direct "
+              "filesystem, network, timer, or module-import access is "
+              "available inside the sandbox.",
+          .parameters_schema = CachedSchema<CodemodeWire>(),
+      },
   }};
   return kSpecs;
 }
@@ -771,7 +839,7 @@ std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
 bool IsCoreBuiltinToolName(std::string_view name,
                            bool background_tasks_enabled) noexcept {
   const ToolSpec* spec = FindTool(name, background_tasks_enabled);
-  return spec != nullptr && spec->exposure == ToolExposure::kDirect;
+  return spec != nullptr && spec->kind != ToolKind::kToolSearch;
 }
 
 bool IsMcpToolName(std::string_view name) noexcept {
@@ -875,6 +943,10 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kToolSearch: {
       PIKE_ASSIGN_OR_RETURN(auto args, ValidateToolSearch(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kCodemode: {
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateCodemode(call));
       return ValidatedArgs{std::move(args)};
     }
   }

@@ -2,6 +2,7 @@
 
 #include "BashExecutor.hpp"
 #include "BuiltinFileTools.hpp"
+#include "CodemodeExecutor.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -113,6 +114,7 @@ struct ToolPipeline::Impl {
   Config config;
   pike::ProcDriver procs;
   detail::BashExecutor bash_executor;
+  codemode::CodemodeExecutor codemode_executor;
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};

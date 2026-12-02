@@ -62,6 +62,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                     config.artifacts_dir, std::move(config.output_observer),
                     std::move(config.background_job_started_observer),
                     std::move(config.background_job_completed_observer)),
+      codemode_executor(procs),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -464,6 +465,7 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
     case detail::ToolKind::kBash:
     case detail::ToolKind::kBashStop:
     case detail::ToolKind::kToolSearch:
+    case detail::ToolKind::kCodemode:
       return pike::Ok();
   }
   return pike::Ok();
@@ -892,6 +894,24 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     case detail::ToolKind::kToolSearch:
       co_return impl->ExecuteToolSearch(
           call.request, std::get<detail::ToolSearchArgs>(call.args));
+
+    case detail::ToolKind::kCodemode:
+      co_return co_await AwaitAsyncTool(
+          call.request,
+          [owner = std::move(owner),
+           &call](SingleToolCallback done) -> pike::AsyncOp {
+            Impl* cur = owner.Get();
+            if (cur == nullptr) {
+              if (done) {
+                done(CancelledOutcome(call.request));
+              }
+              return {};
+            }
+            return cur->codemode_executor.StartScript(
+                call.request, std::get<detail::CodemodeArgs>(call.args),
+                std::move(done));
+          },
+          std::move(token));
 
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:

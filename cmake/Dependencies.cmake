@@ -315,3 +315,19 @@ pike_declare_dependency(
   EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(md4c)
+
+# ---- Codemode Sandbox Dependency (ADR-0012) ----
+
+# QuickJS-ng (MIT / Unicode-3.0) static C11 engine for process-isolated Script Execution.
+# Linked PRIVATE into pike_tools; <quickjs.h> never enters include/.
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+pike_declare_dependency(
+  quickjs
+  GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
+  GIT_TAG        v0.18.0
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(quickjs)
