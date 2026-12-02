@@ -4,6 +4,7 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -504,7 +505,7 @@ struct ModelCatalog::Impl {
 
     std::string json;
     if (const auto ec =
-            glz::write<model_catalog_cache_wire::kWriteOpts>(wire, json);
+            pike::json::Write<model_catalog_cache_wire::kWriteOpts>(wire, json);
         ec) {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "cannot serialize model catalog cache");

@@ -5,6 +5,7 @@
 #include "CodemodeProtocol.hpp"
 #include "ReadKernel.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -333,20 +334,20 @@ std::string BuildFieldSchema() {
   std::string out;
   constexpr glz::opts kSkip{.skip_null_members = true};
   if constexpr (std::same_as<Field, std::optional<std::string>>) {
-    (void)glz::write<kSkip>(
+    (void)pike::json::Write<kSkip>(
         glz::obj{"type", "string", "description", f.description}, out);
   } else if constexpr (std::same_as<Field, std::optional<bool>>) {
-    (void)glz::write<kSkip>(
+    (void)pike::json::Write<kSkip>(
         glz::obj{"type", "boolean", "description", f.description}, out);
   } else if constexpr (std::same_as<Field, std::optional<double>>) {
-    (void)glz::write<kSkip>(
+    (void)pike::json::Write<kSkip>(
         glz::obj{"type", "number", "description", f.description}, out);
   } else if constexpr (IntOpt<Field>::kIsInt) {
     const std::optional<std::uint64_t> lo =
         f.has_minimum ? std::optional{f.minimum} : std::nullopt;
     const std::optional<std::uint64_t> hi =
         f.has_maximum ? std::optional{f.maximum} : std::nullopt;
-    (void)glz::write<kSkip>(
+    (void)pike::json::Write<kSkip>(
         glz::obj{"type", "integer", "minimum", lo, "maximum", hi, "description",
                  f.description},
         out);
@@ -355,7 +356,7 @@ std::string BuildFieldSchema() {
     const glz::raw_json items = std::same_as<Elem, std::string>
                                     ? glz::raw_json{R"({"type":"string"})"}
                                     : glz::raw_json{BuildObjectSchema<Elem>()};
-    (void)glz::write<kSkip>(
+    (void)pike::json::Write<kSkip>(
         glz::obj{"type", "array", "minItems", f.min_items, "description",
                  f.description, "items", items},
         out);
@@ -399,7 +400,7 @@ std::string BuildObjectSchema() {
   props.push_back('}');
 
   std::string out;
-  (void)glz::write_json(
+  (void)pike::json::Write(
       glz::obj{"type", "object", "properties", glz::raw_json{std::move(props)},
                "required", required, "additionalProperties", false},
       out);

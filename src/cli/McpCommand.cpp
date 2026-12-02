@@ -5,6 +5,7 @@
 #include "pike/support/HttpClient.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -272,7 +273,7 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
       }
       list_wire.servers.push_back(std::move(item));
     }
-    auto encoded = glz::write_json(list_wire);
+    auto encoded = pike::json::Write(list_wire);
     if (!encoded.has_value()) {
       EmitErr("Error: failed to serialize MCP server list as JSON", err);
       return 1;

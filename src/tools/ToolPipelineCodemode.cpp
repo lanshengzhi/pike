@@ -3,6 +3,7 @@
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -134,8 +135,7 @@ codemode::NestedCallResult MapBashOutcomeForScript(
         .wall_time_ms = outcome.wall_time_ms,
     };
     std::string json;
-    constexpr glz::opts kOpts{.skip_null_members = true};
-    if (glz::write<kOpts>(wire, json)) {
+    if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, json)) {
       return codemode::NestedCallResult{
           .ok = false,
           .is_json = false,
@@ -458,7 +458,7 @@ codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeSearchTools(
   }
 
   std::string json;
-  if (glz::write_json(hits, json)) {
+  if (pike::json::Write(hits, json)) {
     return {
         .ok = false,
         .is_json = false,

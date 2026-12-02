@@ -3,6 +3,7 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -607,7 +608,7 @@ pike::Result<glz::generic> SerializeProviderEndpointToJson(
     wire.models = cfg.models;
   }
   std::string encoded;
-  if (glz::write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize provider endpoint config");
   }
@@ -961,7 +962,7 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
 
   std::string serialized;
-  if (glz::write<glz::opts{.prettify = true}>(root, serialized)) {
+  if (pike::json::Write<glz::opts{.prettify = true}>(root, serialized)) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to serialize config.json");
   }

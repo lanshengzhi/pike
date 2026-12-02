@@ -4,6 +4,7 @@
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/ToolPipeline.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -34,9 +35,7 @@ std::string SanitizeIdentifierChars(std::string_view text) {
 }
 
 std::string JsonString(std::string_view value) {
-  std::string out;
-  (void)glz::write_json(value, out);
-  return out;
+  return pike::json::WriteOrEmpty(value);
 }
 
 Result<glz::generic> ParseObjectArgs(std::string_view arguments_json) {

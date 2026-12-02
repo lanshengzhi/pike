@@ -134,6 +134,8 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
 
 VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
+JSON_WRITE_SSOT_HEADER = 'src/json/pike_json/JsonWrite.hpp'
+JSON_WRITE_SSOT_INCLUDE = 'pike_json/JsonWrite.hpp'
 
 
 def _preserve_newlines(match):
@@ -282,6 +284,7 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
             rel_path.startswith('src/')
             and inc.endswith('.hpp')
             and not inc.startswith('glaze/')
+            and inc != JSON_WRITE_SSOT_INCLUDE
             and rel_dir is not None
             and rel_dir.is_dir()
             and not (rel_dir / inc).is_file()
@@ -507,6 +510,8 @@ def check_no_orphan_private_headers(source_entries):
             src_candidate = (pathlib.PurePosixPath('src') / inc).as_posix()
             if src_candidate != rel_path:
                 included_private_headers.add(src_candidate)
+            if inc == JSON_WRITE_SSOT_INCLUDE and JSON_WRITE_SSOT_HEADER != rel_path:
+                included_private_headers.add(JSON_WRITE_SSOT_HEADER)
 
     errors = []
     for hdr in sorted(private_headers):
@@ -557,7 +562,7 @@ def check_source_file(rel_path, source):
     errors.extend(check_regex_rules(
         rel_path, source, 'c_assert', 'capturing_coroutine_lambdas', 'raw_heap_management',
         'raw_fd_or_file_handles', 'ignored_permission_syscalls', 'ignored_io_setup',
-        'unredacted_parse_errors', 'shared_bool_liveness_guard', views=views,
+        'unredacted_parse_errors', 'unsafe_glaze_write', 'shared_bool_liveness_guard', views=views,
     ))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
@@ -781,6 +786,16 @@ REGEX_RULES = {
             'forbidden glz::format_error() in external wire/CLI boundary '
             '(ADR-0005: emit a redacted diagnostic without echoing raw input bytes)',
             prefixes=('src/cli/', 'src/frontend/',),
+        ),
+    ),
+    'unsafe_glaze_write': (
+        RegexRule(
+            re.compile(r'\bglz\s*::\s*(?:write_json(?:_partial)?|write)\b'),
+            f'direct glz::write_json / glz::write outside {JSON_WRITE_SSOT_HEADER} '
+            f'(use pike::json::Write / WriteOrEmpty from "{JSON_WRITE_SSOT_INCLUDE}" '
+            f'so ASCII control characters 0x00-0x1F are always RFC-8259 escaped)',
+            prefixes=('src/',),
+            exempt=(JSON_WRITE_SSOT_HEADER,),
         ),
     ),
     'shared_bool_liveness_guard': (

@@ -9,6 +9,7 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -230,7 +231,7 @@ Status WriteCredentialStore(const std::string& path,
                             const std::vector<CredentialRecord>& creds) {
   mcp_oauth_wire::CredentialStoreWire wire{.credentials = creds};
   std::string json;
-  if (const auto ec = glz::write_json(wire, json); ec) {
+  if (const auto ec = pike::json::Write(wire, json); ec) {
     return Fail(ErrorCode::kInternal,
                 "failed to encode MCP credential store: " +
                     glz::format_error(ec, json));

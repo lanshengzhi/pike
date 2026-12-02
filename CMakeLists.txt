@@ -36,6 +36,12 @@ find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 
 # ---- Headless Core ----
 
+# Internal header-only Glaze serialization wrapper enforcing RFC-8259 control
+# character escaping (keeps third-party headers out of include/pike/).
+add_library(pike_json INTERFACE)
+target_include_directories(pike_json INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src/json)
+target_link_libraries(pike_json INTERFACE glaze::glaze)
+
 file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/support/*.cpp")
 add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -48,7 +54,7 @@ file(GLOB PIKE_CONFIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src
 add_library(pike_config STATIC ${PIKE_CONFIG_SOURCES})
 target_link_libraries(pike_config
   PUBLIC pike_support pike_compile_options
-  PRIVATE glaze::glaze
+  PRIVATE pike_json
 )
 
 file(GLOB PIKE_AI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ai/*.cpp")
@@ -56,7 +62,7 @@ add_library(pike_ai STATIC ${PIKE_AI_SOURCES})
 target_include_directories(pike_ai PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ai)
 target_link_libraries(pike_ai
   PUBLIC pike_support pike_compile_options
-  PRIVATE glaze::glaze
+  PRIVATE pike_json
 )
 
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
@@ -64,7 +70,7 @@ add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
-  PRIVATE pike_config glaze::glaze qjs
+  PRIVATE pike_config pike_json qjs
 )
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
@@ -72,7 +78,7 @@ add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
-  PRIVATE glaze::glaze
+  PRIVATE pike_json
 )
 
 # ---- Frontends & Entry Point ----
@@ -89,7 +95,7 @@ add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
 target_include_directories(pike_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
 target_link_libraries(pike_cli
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
-  PRIVATE glaze::glaze
+  PRIVATE pike_json
 )
 
 file(GLOB PIKE_TUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/*.cpp")
@@ -97,7 +103,7 @@ add_library(pike_tui STATIC ${PIKE_TUI_SOURCES})
 target_include_directories(pike_tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tui)
 target_link_libraries(pike_tui
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
-  PRIVATE glaze::glaze md4c
+  PRIVATE pike_json md4c
 )
 
 add_executable(pike src/app/main.cpp)

@@ -1,6 +1,7 @@
 #include "pike/tools/CodemodeWorker.hpp"
 
 #include "CodemodeProtocol.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <fcntl.h>
 #include <quickjs.h>
@@ -895,13 +896,9 @@ bool WriteAll(int fd, std::string_view data) noexcept {
   return true;
 }
 
-constexpr auto kIpcWriteOpts =
-    glz::opt_true<glz::opts{.skip_null_members = true},
-                  glz::escape_control_characters_opt_tag{}>;
-
 void EmitCompleteFrame(const WorkerCompleteWire& msg) {
   std::string payload;
-  if (glz::write<kIpcWriteOpts>(msg, payload)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(msg, payload)) {
     return;
   }
   payload.push_back('\n');
@@ -910,7 +907,7 @@ void EmitCompleteFrame(const WorkerCompleteWire& msg) {
 
 bool EmitOutputFrame(const WorkerOutputWire& msg) {
   std::string payload;
-  if (glz::write<kIpcWriteOpts>(msg, payload)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(msg, payload)) {
     return true;
   }
   payload.push_back('\n');
@@ -1160,7 +1157,7 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
       .arguments_json = args_json.Copy(),
   };
   std::string payload;
-  if (glz::write<kIpcWriteOpts>(wire, payload)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize tool_call frame");
   }
@@ -1215,7 +1212,7 @@ JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   wire.action = action.Copy();
 
   std::string payload;
-  if (glz::write<kIpcWriteOpts>(wire, payload)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize discover frame");
   }
@@ -1735,7 +1732,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   state.stdin_nonblocking = SetStdinNonBlocking(true);
 
   std::string callable_tools_json = "[]";
-  if (glz::write_json(start.callable_tools, callable_tools_json)) {
+  if (pike::json::Write(start.callable_tools, callable_tools_json)) {
     SetWorkerError(reply, "failed to serialize callable tools for prelude");
     return reply;
   }

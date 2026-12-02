@@ -3,6 +3,7 @@
 #include "OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -229,7 +230,7 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   }
 
   std::string text;
-  if (const auto ec = glz::write_json(capture, text)) {
+  if (const auto ec = pike::json::Write(capture, text)) {
     return Fail(ErrorCode::kInternal,
                 "Failed to encode mock request capture: " +
                     glz::format_error(ec, text));

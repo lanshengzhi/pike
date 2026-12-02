@@ -1,6 +1,7 @@
 #include "McpProtocol.hpp"
 
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -120,7 +121,6 @@ namespace {
 namespace mw = mcp_wire;
 
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-constexpr glz::opts kWriteOpts{.skip_null_members = true};
 
 McpProtocolError ProtocolError(std::string message) {
   return {.kind = McpErrorKind::kProtocolError, .message = std::move(message)};
@@ -128,9 +128,8 @@ McpProtocolError ProtocolError(std::string message) {
 
 template <typename... Args>
 std::string ObjJson(Args&&... args) {
-  std::string out;
-  (void)glz::write<kWriteOpts>(glz::obj{std::forward<Args>(args)...}, out);
-  return out;
+  return pike::json::WriteOrEmpty<glz::opts{.skip_null_members = true}>(
+      glz::obj{std::forward<Args>(args)...});
 }
 
 template <typename Wire>
@@ -440,9 +439,7 @@ McpResult<std::string> EncodeMcpErrorResponse(McpIdKind id_kind,
                                               std::string_view message) {
   glz::raw_json encoded_id{"null"};
   if (id_kind == McpIdKind::kString) {
-    std::string s;
-    (void)glz::write_json(id, s);
-    encoded_id = glz::raw_json{std::move(s)};
+    encoded_id = glz::raw_json{pike::json::WriteOrEmpty(id)};
   } else if (id_kind == McpIdKind::kNumber) {
     encoded_id = glz::raw_json{std::string{id}};
   }
@@ -723,7 +720,7 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
   std::map<std::string, glz::raw_json> stripped;
   if (!glz::read_json(stripped, result_json)) {
     stripped.erase("_meta");
-    (void)glz::write_json(stripped, result.result_without_meta_json);
+    (void)pike::json::Write(stripped, result.result_without_meta_json);
   }
   return result;
 }

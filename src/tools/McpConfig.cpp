@@ -5,6 +5,7 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/containers/ordered_map.hpp>
 #include <glaze/glaze.hpp>
@@ -793,7 +794,7 @@ Result<mcp_config_wire::McpConfigFileWire> ReadOrCreateConfigWire(
 Status WriteConfigWire(const std::string& path,
                        const mcp_config_wire::McpConfigFileWire& wire) {
   std::string out;
-  if (const auto ec = glz::write<kPrettyWriteOpts>(wire, out); ec) {
+  if (const auto ec = pike::json::Write<kPrettyWriteOpts>(wire, out); ec) {
     return Fail(ErrorCode::kInternal, "failed to serialize MCP config");
   }
   out.push_back('\n');

@@ -1,6 +1,7 @@
 #include "CodemodeRender.hpp"
 
 #include "pike/support/Result.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -261,10 +262,7 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  constexpr auto kOpts =
-      glz::opt_true<glz::opts{.skip_null_members = true},
-                    glz::escape_control_characters_opt_tag{}>;
-  if (glz::write<kOpts>(details, json)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(details, json)) {
     return "{}";
   }
   return json;
@@ -288,10 +286,7 @@ std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  constexpr auto kOpts =
-      glz::opt_true<glz::opts{.skip_null_members = true},
-                    glz::escape_control_characters_opt_tag{}>;
-  if (glz::write<kOpts>(progress, json)) {
+  if (pike::json::Write<glz::opts{.skip_null_members = true}>(progress, json)) {
     return "{}";
   }
   return json;

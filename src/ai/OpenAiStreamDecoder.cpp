@@ -1,5 +1,7 @@
 #include "OpenAiStreamDecoder.hpp"
 
+#include "pike_json/JsonWrite.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -489,7 +491,7 @@ void OpenAiStreamDecoder::FlushPendingReasoningDetails() {
   }
   pending_reasoning_details_.clear();
   buffered_reasoning_bytes_ = 0;
-  if (const auto json = glz::write_json(wire);
+  if (const auto json = pike::json::Write(wire);
       json.has_value() && !json->empty()) {
     Emit(ThinkingSignature{.signature = *json});
   }

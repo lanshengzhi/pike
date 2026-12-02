@@ -361,6 +361,26 @@ RULE_CASES = (
         ('rejects glz::format_error in CLI wire boundary', 'src/cli/RpcMode.cpp',
          'EmitError(std::nullopt, "parse", glz::format_error(ec, trimmed));\n', 'forbidden glz::format_error()'),
     )),
+    ('unsafe_glaze_write', (
+        ('rejects bare glz::write_json in src/', 'src/cli/RpcMode.cpp',
+         'auto s = glz::write_json(wire);\n', 'direct glz::write_json / glz::write'),
+        ('rejects direct glz::write in src/', 'src/session/JsonlSessionCodec.cpp',
+         '(void)glz::write<kWriteOpts>(v, out);\n', 'direct glz::write_json / glz::write'),
+        ('rejects glz::write_json_partial in src/', 'src/tools/BashRender.cpp',
+         '(void)glz::write_json_partial(v, keys, out);\n', 'direct glz::write_json / glz::write'),
+        ('allows glz::write inside JsonWrite.hpp SSOT', 'src/json/pike_json/JsonWrite.hpp',
+         'return glz::write<kSafeOpts<Opts>>(value, buffer);\n', None),
+        ('allows pike::json::Write in src/', 'src/cli/RpcMode.cpp',
+         'auto ec = pike::json::Write(wire, out);\n', None),
+    )),
+    ('header_hygiene', (
+        ('rejects pike_json/JsonWrite.hpp inside public include/pike/', 'include/pike/tools/Bad.hpp',
+         '#include "pike_json/JsonWrite.hpp"\n', 'third-party header'),
+    )),
+    ('source_layering', (
+        ('allows pike_json/JsonWrite.hpp from src/ modules', 'src/tools/BashRender.cpp',
+         '#include "pike_json/JsonWrite.hpp"\n', None),
+    )),
     ('no_orphan_public_headers', (
         ('public header included by src/ and allowlisted Overloaded.hpp pass', [
             ('include/pike/support/Overloaded.hpp', '#pragma once\n'),
@@ -376,6 +396,10 @@ RULE_CASES = (
         ('private header included by sibling cpp passes', [
             ('src/tools/BashRender.hpp', '#pragma once\n'),
             ('src/tools/BashRender.cpp', '#include "BashRender.hpp"\n'),
+        ], None),
+        ('shared pike_json/JsonWrite.hpp included from src/ passes', [
+            ('src/json/pike_json/JsonWrite.hpp', '#pragma once\n'),
+            ('src/cli/RpcMode.cpp', '#include "pike_json/JsonWrite.hpp"\n'),
         ], None),
         ('rejects orphan private header with zero src includes', [
             ('src/tools/DeadInternal.hpp', '#pragma once\n'),

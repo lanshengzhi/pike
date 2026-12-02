@@ -5,6 +5,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -456,7 +457,7 @@ int CmdList(std::span<const std::string_view> args,
                                 : std::nullopt,
       });
     }
-    auto encoded = glz::write_json(wire);
+    auto encoded = pike::json::Write(wire);
     if (!encoded.has_value()) {
       EmitErr("Error: failed to serialize provider list as JSON", err);
       return 1;

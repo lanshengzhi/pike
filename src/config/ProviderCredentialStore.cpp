@@ -5,6 +5,7 @@
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/FileLock.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -83,7 +84,9 @@ pike::Status WriteStoreAtomicUnlocked(
       .providers = providers,
   };
   std::string json;
-  if (const auto ec = glz::write<glz::opts{.prettify = true}>(wire, json); ec) {
+  if (const auto ec =
+          pike::json::Write<glz::opts{.prettify = true}>(wire, json);
+      ec) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "failed to encode provider credential store: " +
                           glz::format_error(ec, json));

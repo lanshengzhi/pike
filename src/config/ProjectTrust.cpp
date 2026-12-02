@@ -6,6 +6,7 @@
 #include "pike/support/FileLock.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -136,8 +137,7 @@ pike::Status WriteTrustMap(
       json += ",\n";
     }
     first = false;
-    std::string encoded_key;
-    (void)glz::write_json(key, encoded_key);
+    const std::string encoded_key = pike::json::WriteOrEmpty(key);
     json += "  ";
     json += encoded_key;
     json += ": ";

@@ -1,6 +1,7 @@
 #include "BashRender.hpp"
 
 #include "pike/support/Overloaded.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -127,7 +128,7 @@ BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
 pike::Result<std::string> SerializeDetailsWireJson(
     const BashDetailsWire& wire) {
   std::string json;
-  if (const auto ec = glz::write_json(wire, json); ec) {
+  if (const auto ec = pike::json::Write(wire, json); ec) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "bash: failed to serialize details JSON");
   }

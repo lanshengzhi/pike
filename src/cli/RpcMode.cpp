@@ -16,6 +16,7 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -80,13 +81,11 @@ namespace {
 namespace rw = rpc_wire;
 
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-constexpr glz::opts kWriteOpts{.skip_null_members = true};
 
 template <typename... Args>
 std::string ObjJson(Args&&... args) {
-  std::string out;
-  (void)glz::write<kWriteOpts>(glz::obj{std::forward<Args>(args)...}, out);
-  return out;
+  return pike::json::WriteOrEmpty<glz::opts{.skip_null_members = true}>(
+      glz::obj{std::forward<Args>(args)...});
 }
 
 std::optional<std::string> OptNonEmpty(std::string_view sv) {
@@ -97,9 +96,7 @@ glz::raw_json NullableJsonString(std::string_view sv) {
   if (sv.empty()) {
     return glz::raw_json{"null"};
   }
-  std::string out;
-  (void)glz::write_json(sv, out);
-  return glz::raw_json{std::move(out)};
+  return glz::raw_json{pike::json::WriteOrEmpty(sv)};
 }
 
 std::optional<pike::config::QueueDeliveryMode> ParseCanonicalQueueMode(
@@ -845,9 +842,7 @@ struct RpcSessionHost::Impl {
         pike::session::ExtractLastAssistantText(channel.Snapshot());
     glz::raw_json encoded{"null"};
     if (text.has_value()) {
-      std::string out;
-      (void)glz::write_json(*text, out);
-      encoded = glz::raw_json{std::move(out)};
+      encoded = glz::raw_json{pike::json::WriteOrEmpty(*text)};
     }
     EmitOkObj(req.id, req.type, "text", encoded);
   }
