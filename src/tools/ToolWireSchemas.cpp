@@ -801,7 +801,9 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "via text(value), console.{log,info,warn,error,debug}, or "
               "top-level return, and terminate early with exit(). No direct "
               "filesystem, network, timer, or module-import access is "
-              "available inside the sandbox.",
+              "available inside the sandbox. Each call runs in a fresh worker "
+              "with a frozen globalThis; use local variables (const/let) "
+              "rather than assigning properties on globalThis.",
           .parameters_schema = CachedSchema<CodemodeWire>(),
       },
   }};

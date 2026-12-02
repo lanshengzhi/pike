@@ -705,6 +705,7 @@ TEST_CASE(
 
   const std::string desc_initial = find_codemode_desc();
   REQUIRE(!desc_initial.empty());
+  CHECK(desc_initial.find("frozen globalThis") != std::string::npos);
   CHECK(desc_initial.find("ALL_TOOLS") != std::string::npos);
   CHECK(desc_initial.find("searchTools") != std::string::npos);
   CHECK(desc_initial.find("describeTool") != std::string::npos);
