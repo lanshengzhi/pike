@@ -332,7 +332,7 @@ std::string BuildFieldSchema() {
   using Field = WireField<W, I>;
   const FieldMeta f = FieldTableFor<W>()[I];
   std::string out;
-  constexpr glz::opts kSkip{.skip_null_members = true};
+  constexpr glz::opts kSkip = pike::json::kSkipNullOpts;
   if constexpr (std::same_as<Field, std::optional<std::string>>) {
     (void)pike::json::Write<kSkip>(
         glz::obj{"type", "string", "description", f.description}, out);

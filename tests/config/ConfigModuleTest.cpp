@@ -603,3 +603,27 @@ TEST_CASE("Settings persist the snake_case configuration contract") {
   })");
   pike::test::AssertJsonSnakeCase("config.json", saved);
 }
+
+TEST_CASE(
+    "Config Settings: preserves escaped ASCII control characters during "
+    "isolated field decoding") {
+  TempDir tmp;
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string pdir = tmp.Path() + "/proj";
+
+  // Valid config containing \u001b and \u0007 escapes alongside one mistyped
+  // sibling key exercises both full-object and per-field re-serialization in
+  // LoadSettings without corrupting control-character strings.
+  WriteFileWithParents(cdir + "/config.json", R"({
+    "default_model": "custom/model-\u001b[31mred\u0007",
+    "tui": {"theme": "dark\u001b[0m", "editor_padding_x": "bad"}
+  })");
+
+  const auto loaded = pike::config::LoadSettings(pdir, cdir, false);
+  CHECK(loaded.merged.default_model ==
+        std::optional<std::string>{"custom/model-\x1b[31mred\x07"});
+  CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark\x1b[0m"});
+  REQUIRE(loaded.diagnostics.size() == 1);
+  CHECK(loaded.diagnostics[0].message.find("tui.editor_padding_x") !=
+        std::string::npos);
+}

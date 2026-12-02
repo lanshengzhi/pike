@@ -363,11 +363,23 @@ RULE_CASES = (
     )),
     ('unsafe_glaze_write', (
         ('rejects bare glz::write_json in src/', 'src/cli/RpcMode.cpp',
-         'auto s = glz::write_json(wire);\n', 'direct glz::write_json / glz::write'),
+         'auto s = glz::write_json(wire);\n', 'direct "glz::write_json"'),
         ('rejects direct glz::write in src/', 'src/session/JsonlSessionCodec.cpp',
-         '(void)glz::write<kWriteOpts>(v, out);\n', 'direct glz::write_json / glz::write'),
+         '(void)glz::write<kWriteOpts>(v, out);\n', 'direct "glz::write"'),
         ('rejects glz::write_json_partial in src/', 'src/tools/BashRender.cpp',
-         '(void)glz::write_json_partial(v, keys, out);\n', 'direct glz::write_json / glz::write'),
+         '(void)glz::write_json_partial(v, keys, out);\n', 'direct "glz::write_json_partial"'),
+        ('rejects glz::write_file_json in src/', 'src/config/Settings.cpp',
+         '(void)glz::write_file_json(v, path, buf);\n', 'direct "glz::write_file_json"'),
+        ('rejects glz::write_ndjson in src/', 'src/session/JsonlSessionCodec.cpp',
+         '(void)glz::write_ndjson(v, out);\n', 'direct "glz::write_ndjson"'),
+        ('rejects glz::write_jsonc in src/', 'src/config/Settings.cpp',
+         '(void)glz::write_jsonc(v, out);\n', 'direct "glz::write_jsonc"'),
+        ('rejects glz::to<glz::JSON> in src/', 'src/tools/McpProtocol.cpp',
+         'glz::to<glz::JSON, Wire>::op(v, ctx, b, ix);\n', 'direct "glz::to<glz::JSON"'),
+        ('rejects glz::generic::dump() in glaze-using src/', 'src/config/Settings.cpp',
+         '#include <glaze/glaze.hpp>\nauto dumped = wrapper.dump();\n', 'direct Glaze .dump()'),
+        ('allows unrelated .dump() in non-glaze src/', 'src/support/Debug.cpp',
+         'auto dumped = state.dump();\n', None),
         ('allows glz::write inside JsonWrite.hpp SSOT', 'src/json/pike_json/JsonWrite.hpp',
          'return glz::write<kSafeOpts<Opts>>(value, buffer);\n', None),
         ('allows pike::json::Write in src/', 'src/cli/RpcMode.cpp',
@@ -380,6 +392,10 @@ RULE_CASES = (
     ('source_layering', (
         ('allows pike_json/JsonWrite.hpp from src/ modules', 'src/tools/BashRender.cpp',
          '#include "pike_json/JsonWrite.hpp"\n', None),
+        ('rejects pike/* include inside src/json/', 'src/json/pike_json/JsonWrite.hpp',
+         '#include "pike/support/Result.hpp"\n', 'must not include "pike/support/Result.hpp"'),
+        ('rejects TUI third-party header inside src/json/', 'src/json/pike_json/JsonWrite.hpp',
+         '#include <md4c.h>\n', 'must not include "md4c.h"'),
     )),
     ('no_orphan_public_headers', (
         ('public header included by src/ and allowlisted Overloaded.hpp pass', [
@@ -418,6 +434,8 @@ RULE_CASES = (
 
 
 def check(rule, *args):
+    if hasattr(rules, f'check_{rule}'):
+        return getattr(rules, f'check_{rule}')(*args)
     if rule in rules.REGEX_RULES:
         return rules.check_regex_rules(*args, rule)
     if rule == 'no_c_assert':

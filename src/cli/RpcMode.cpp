@@ -84,7 +84,7 @@ constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 
 template <typename... Args>
 std::string ObjJson(Args&&... args) {
-  return pike::json::WriteOrEmpty<glz::opts{.skip_null_members = true}>(
+  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(
       glz::obj{std::forward<Args>(args)...});
 }
 

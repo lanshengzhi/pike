@@ -7,8 +7,6 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike_json/JsonWrite.hpp"
 
-#include <glaze/glaze.hpp>
-
 #include <algorithm>
 #include <array>
 #include <cctype>

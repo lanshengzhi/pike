@@ -898,7 +898,7 @@ bool WriteAll(int fd, std::string_view data) noexcept {
 
 void EmitCompleteFrame(const WorkerCompleteWire& msg) {
   std::string payload;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(msg, payload)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(msg, payload)) {
     return;
   }
   payload.push_back('\n');
@@ -907,7 +907,7 @@ void EmitCompleteFrame(const WorkerCompleteWire& msg) {
 
 bool EmitOutputFrame(const WorkerOutputWire& msg) {
   std::string payload;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(msg, payload)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(msg, payload)) {
     return true;
   }
   payload.push_back('\n');
@@ -1157,7 +1157,7 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
       .arguments_json = args_json.Copy(),
   };
   std::string payload;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, payload)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize tool_call frame");
   }
@@ -1212,7 +1212,7 @@ JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   wire.action = action.Copy();
 
   std::string payload;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, payload)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(wire, payload)) {
     JS_FreeValue(ctx, promise);
     return JS_ThrowInternalError(ctx, "failed to serialize discover frame");
   }

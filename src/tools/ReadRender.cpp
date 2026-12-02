@@ -3,8 +3,6 @@
 #include "pike/support/StrFormat.hpp"
 #include "pike_json/JsonWrite.hpp"
 
-#include <glaze/glaze.hpp>
-
 #include <array>
 #include <cstdint>
 #include <cstring>

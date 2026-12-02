@@ -135,7 +135,7 @@ codemode::NestedCallResult MapBashOutcomeForScript(
         .wall_time_ms = outcome.wall_time_ms,
     };
     std::string json;
-    if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire, json)) {
+    if (pike::json::Write<pike::json::kSkipNullOpts>(wire, json)) {
       return codemode::NestedCallResult{
           .ok = false,
           .is_json = false,

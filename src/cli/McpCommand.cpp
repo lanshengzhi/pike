@@ -7,8 +7,6 @@
 #include "pike/tools/McpHost.hpp"
 #include "pike_json/JsonWrite.hpp"
 
-#include <glaze/glaze.hpp>
-
 #include <algorithm>
 #include <array>
 #include <charconv>

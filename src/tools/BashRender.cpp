@@ -3,8 +3,6 @@
 #include "pike/support/Overloaded.hpp"
 #include "pike_json/JsonWrite.hpp"
 
-#include <glaze/glaze.hpp>
-
 #include <csignal>
 #include <cstdint>
 #include "pike/support/StrFormat.hpp"

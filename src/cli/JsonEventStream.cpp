@@ -69,7 +69,7 @@ namespace w = ev_wire;
 
 template <typename T>
 std::string WriteJson(const T& v) {
-  return pike::json::WriteOrEmpty<glz::opts{.skip_null_members = true}>(v);
+  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(v);
 }
 
 template <typename... Args>

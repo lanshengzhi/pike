@@ -360,10 +360,12 @@ TEST_CASE(
   TempDir workspace;
   pike::test::TempSessionDir session_dir;
 
+  using namespace std::string_literals;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  const std::string prompt_with_controls = "Inspect \x1b[31mred\x1b[0m\x07\x01";
-  const std::string reply_with_controls = "Reply \x1b]52;c;abc\x07\x02done";
+  const std::string prompt_with_controls =
+      "Inspect \x1b[31mred\x1b[0m\x07\x01\0tail"s;
+  const std::string reply_with_controls = "Reply \x1b]52;c;abc\x07\x02\0done"s;
   std::string locator;
 
   {

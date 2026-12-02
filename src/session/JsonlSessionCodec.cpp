@@ -205,7 +205,7 @@ constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 
 template <typename T>
 std::string WriteJson(const T& value) {
-  return pike::json::WriteOrEmpty<glz::opts{.skip_null_members = true}>(value);
+  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(value);
 }
 
 template <typename... Args>

@@ -15,6 +15,8 @@ template <glz::opts Opts = glz::opts{}>
 inline constexpr auto kSafeOpts =
     glz::opt_true<Opts, glz::escape_control_characters_opt_tag{}>;
 
+inline constexpr glz::opts kSkipNullOpts{.skip_null_members = true};
+
 template <glz::opts Opts = glz::opts{}, typename T, typename Buffer>
 [[nodiscard]] auto Write(T&& value, Buffer&& buffer) {
   return glz::write<kSafeOpts<Opts>>(std::forward<T>(value),
@@ -29,7 +31,9 @@ template <glz::opts Opts = glz::opts{}, typename T>
 template <glz::opts Opts = glz::opts{}, typename T>
 [[nodiscard]] std::string WriteOrEmpty(T&& value) {
   std::string out;
-  (void)glz::write<kSafeOpts<Opts>>(std::forward<T>(value), out);
+  if (glz::write<kSafeOpts<Opts>>(std::forward<T>(value), out)) {
+    return {};
+  }
   return out;
 }
 

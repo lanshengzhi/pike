@@ -554,8 +554,7 @@ struct CodemodeExecutor::RunSession
         .value = std::move(res.value),
     };
     std::string payload;
-    if (pike::json::Write<glz::opts{.skip_null_members = true}>(wire,
-                                                                payload)) {
+    if (pike::json::Write<pike::json::kSkipNullOpts>(wire, payload)) {
       FailTransport("failed to serialize codemode tool_result frame");
       return;
     }
@@ -688,8 +687,7 @@ struct CodemodeExecutor::RunSession
         .value = std::move(res.value),
     };
     std::string payload;
-    if (pike::json::Write<glz::opts{.skip_null_members = true}>(reply,
-                                                                payload)) {
+    if (pike::json::Write<pike::json::kSkipNullOpts>(reply, payload)) {
       FailTransport("failed to serialize codemode discover_result frame");
       return;
     }
@@ -1025,8 +1023,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         .callable_tools = std::move(callable_tools),
     };
     std::string payload;
-    if (pike::json::Write<glz::opts{.skip_null_members = true}>(start_msg,
-                                                                payload)) {
+    if (pike::json::Write<pike::json::kSkipNullOpts>(start_msg, payload)) {
       session->FailTransport("failed to serialize codemode start message");
     } else {
       (void)session->QueueFrame(std::move(payload));

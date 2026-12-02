@@ -262,7 +262,7 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(details, json)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(details, json)) {
     return "{}";
   }
   return json;
@@ -286,7 +286,7 @@ std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
       .calls_truncated = calls_truncated,
   };
   std::string json;
-  if (pike::json::Write<glz::opts{.skip_null_members = true}>(progress, json)) {
+  if (pike::json::Write<pike::json::kSkipNullOpts>(progress, json)) {
     return "{}";
   }
   return json;
