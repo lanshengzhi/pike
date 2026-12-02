@@ -559,7 +559,12 @@ TEST_CASE(
       } catch (e) {
         unknownErr = String(e.message || e);
       }
-      return { builtinNs, acmeNs, acmeAliasNs, unknownErr };
+      return {
+        builtinLines: builtinNs.split("\n"),
+        acmeLines: acmeNs.split("\n"),
+        acmeAliasEq: acmeNs === acmeAliasNs,
+        unknownErr,
+      };
     )JS");
     REQUIRE(out.success);
     if (!out.success) {
@@ -567,9 +572,24 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, out.content));
+    const bool json_ok = !glz::read_json(parsed, out.content);
+    REQUIRE(json_ok);
+    if (!json_ok) {
+      return;
+    }
 
-    const std::string builtin_ns = parsed["builtinNs"].get_string();
+    auto join_lines = [](const glz::generic& arr) {
+      std::string joined;
+      for (const glz::generic& line : arr.get_array()) {
+        if (!joined.empty()) {
+          joined.push_back('\n');
+        }
+        joined += line.get_string();
+      }
+      return joined;
+    };
+
+    const std::string builtin_ns = join_lines(parsed["builtinLines"]);
     CHECK(builtin_ns.find("read(args:") != std::string::npos);
     CHECK(builtin_ns.find("bash(args:") != std::string::npos);
     CHECK(builtin_ns.find("write(args:") != std::string::npos);
@@ -577,9 +597,8 @@ TEST_CASE(
     CHECK(builtin_ns.find("codemode(") == std::string::npos);
     CHECK(builtin_ns.find("tool_search(") == std::string::npos);
 
-    const std::string acme_ns = parsed["acmeNs"].get_string();
-    const std::string acme_alias_ns = parsed["acmeAliasNs"].get_string();
-    CHECK(acme_ns == acme_alias_ns);
+    const std::string acme_ns = join_lines(parsed["acmeLines"]);
+    CHECK(parsed["acmeAliasEq"].get_boolean() == true);
     CHECK(acme_ns.find("Acme analytics tools") != std::string::npos);
     CHECK(acme_ns.find("Filter before sorting.") != std::string::npos);
     CHECK(acme_ns.find("acme_query_rows(args:") != std::string::npos);
