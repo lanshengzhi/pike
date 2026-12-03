@@ -153,8 +153,18 @@ TEST_CASE(
 
 TEST_CASE("ModelResolver filters models using multiple search terms") {
   const auto catalog = SampleCatalog();
-  const auto filtered = FuzzyFilterModels(catalog, "anth son");
-  REQUIRE(filtered.size() == 2);
+
+  const auto anthropic_sonnet = FuzzyFilterModels(catalog, "anth son");
+  REQUIRE(anthropic_sonnet.size() == 2);
+  CHECK(anthropic_sonnet[0].provider == "anthropic");
+  CHECK(anthropic_sonnet[0].id == "claude-sonnet-4-5-20250929");
+  CHECK(anthropic_sonnet[1].provider == "anthropic");
+  CHECK(anthropic_sonnet[1].id == "claude-sonnet-4-5");
+
+  const auto openai_shared = FuzzyFilterModels(catalog, "openai shared");
+  REQUIRE(openai_shared.size() == 1);
+  CHECK(openai_shared[0].provider == "openai");
+  CHECK(openai_shared[0].id == "shared-model");
 }
 
 TEST_CASE(
