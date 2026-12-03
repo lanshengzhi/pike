@@ -14,7 +14,7 @@ struct ListModelsOptions {
 
 // Implements `pike --list-models [search] [--offline] [--refresh] [--all]`
 // table output (`provider`, `model`, `context`, `max-out`, `thinking`,
-// `images`, `source`) through the discovered `ModelCatalog` engine.
+// `images`, `source`) through `pike::ai::ModelRuntime`.
 [[nodiscard]] int RunListModels(const ListModelsOptions& options);
 
 }  // namespace pike::cli

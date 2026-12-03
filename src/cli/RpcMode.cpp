@@ -4,6 +4,8 @@
 #include "JsonEventStream.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/ModelResolver.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/SessionChannel.hpp"
@@ -159,6 +161,21 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
     }
   }
   return count;
+}
+
+std::optional<pike::ai::ModelInfo> ResolveActiveModel(
+    const pike::session::ReadModelBase& snap,
+    pike::ai::ModelRuntime::ConstCatalogView catalog) {
+  if (snap.model.empty()) {
+    return std::nullopt;
+  }
+  if (auto info = catalog.ResolveModel(snap.model); info.has_value()) {
+    return info;
+  }
+  if (!snap.provider.empty() && snap.model.find('/') == std::string::npos) {
+    return catalog.ResolveModel(snap.provider + "/" + snap.model);
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -318,7 +335,7 @@ struct RpcSessionHost::Impl {
     }
     std::vector<std::string> lines;
     emitter.OnEvent(event, channel.Snapshot(), lines,
-                    channel.ProviderStatuses());
+                    channel.Models().Catalog());
     if (!EmitLines(lines)) {
       return;
     }
@@ -512,11 +529,12 @@ struct RpcSessionHost::Impl {
 
   void CmdGetState(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    const auto info = channel.CurrentModelInfo();
+    const auto catalog = channel.Models().Catalog();
+    const auto info = ResolveActiveModel(snap, catalog);
     const std::optional<glz::raw_json> model =
         info.has_value()
-            ? std::optional<glz::raw_json>{detail::EncodeWireModelJson(
-                  *info, channel.ProviderStatuses())}
+            ? std::optional<glz::raw_json>{detail::EncodeWireModelJson(*info,
+                                                                       catalog)}
             : std::nullopt;
     std::vector<glz::raw_json> bg_jobs;
     bg_jobs.reserve(snap.active_background_jobs.size());
@@ -554,9 +572,11 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, "set_model requires provider and modelId");
       return;
     }
+    const auto catalog = channel.Models().Catalog();
     std::optional<pike::ai::ModelInfo> found;
-    for (const pike::ai::ModelInfo& m : channel.AvailableModels()) {
-      if (m.provider == *req.provider && m.id == req.modelId) {
+    for (const pike::ai::ModelInfo& m : catalog.AvailableModels()) {
+      if (m.kind == pike::ai::ModelKind::kChat && m.provider == *req.provider &&
+          m.id == req.modelId) {
         found = m;
         break;
       }
@@ -575,8 +595,7 @@ struct RpcSessionHost::Impl {
       EmitError(req.id, req.type, res.error().message);
       return;
     }
-    EmitOkRaw(req.id, req.type,
-              detail::EncodeWireModelJson(*found, channel.ProviderStatuses()));
+    EmitOkRaw(req.id, req.type, detail::EncodeWireModelJson(*found, catalog));
   }
 
   void CmdCycleModel(const rw::RequestWire& req) {
@@ -595,31 +614,28 @@ struct RpcSessionHost::Impl {
     }
     EmitOkObj(req.id, req.type, "model",
               glz::raw_json{detail::EncodeWireModelJson(
-                  (*cycled)->model, channel.ProviderStatuses())},
+                  (*cycled)->model, channel.Models().Catalog())},
               "thinkingLevel",
               pike::ai::ThinkingLevelName((*cycled)->thinking_level),
               "isScoped", (*cycled)->is_scoped);
   }
 
   void CmdGetAvailableModels(const rw::RequestWire& req) {
+    const auto catalog = channel.Models().Catalog();
     std::vector<glz::raw_json> models;
-    const auto& avail = channel.AvailableModels();
-    const auto& providers = channel.ProviderStatuses();
-    if (!avail.empty()) {
-      models.reserve(avail.size());
-      for (const pike::ai::ModelInfo& m : avail) {
-        models.emplace_back(detail::EncodeWireModelJson(m, providers));
+    const auto avail = catalog.AvailableModels();
+    models.reserve(avail.size());
+    for (const pike::ai::ModelInfo& m : avail) {
+      if (m.kind == pike::ai::ModelKind::kChat) {
+        models.emplace_back(detail::EncodeWireModelJson(m, catalog));
       }
-    } else {
-      const auto& ids = channel.ModelIds();
-      models.reserve(ids.size());
-      for (const std::string& id : ids) {
-        pike::ai::ModelInfo fallback{};
-        fallback.id = id;
-        fallback.name = id;
-        fallback.provider = std::string{channel.ProviderName()};
-        models.emplace_back(detail::EncodeWireModelJson(fallback, providers));
-      }
+    }
+    if (models.empty() && channel.Models().Inference().IsMock()) {
+      pike::ai::ModelInfo fallback{};
+      fallback.id = "mock";
+      fallback.name = "mock";
+      fallback.provider = "mock";
+      models.emplace_back(detail::EncodeWireModelJson(fallback, catalog));
     }
     EmitOkObj(req.id, req.type, "models", models);
   }
@@ -653,9 +669,11 @@ struct RpcSessionHost::Impl {
   }
 
   void CmdGetAvailableThinkingLevels(const rw::RequestWire& req) {
+    const auto catalog = channel.Models().Catalog();
+    const auto active = ResolveActiveModel(channel.Snapshot(), catalog);
     std::vector<std::string_view> levels;
     for (const pike::ai::ThinkingLevel lvl :
-         channel.AvailableThinkingLevels()) {
+         pike::ai::AvailableThinkingLevels(active)) {
       levels.push_back(pike::ai::ThinkingLevelName(lvl));
     }
     EmitOkObj(req.id, req.type, "levels", levels);
@@ -755,8 +773,8 @@ struct RpcSessionHost::Impl {
 
   void CmdGetSessionStats(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    const auto stats =
-        pike::session::ComputeSessionStats(snap, channel.CurrentModelInfo());
+    const auto stats = pike::session::ComputeSessionStats(
+        snap, ResolveActiveModel(snap, channel.Models().Catalog()));
     EmitOkRaw(req.id, req.type,
               detail::EncodeWireSessionStatsJson(stats, snap));
   }

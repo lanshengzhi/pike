@@ -73,6 +73,38 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "pike --list-models --all surfaces invalid config.json protocol as unready "
+    "without guessing") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string cfg_dir = dir.Path() + "/config";
+  REQUIRE(TryWriteFileWithParents(
+      cfg_dir + "/config.json",
+      R"({"providers":{"broken_gw":{"protocol":"bogus_protocol","base_url":"http://127.0.0.1:4000/v1","models":[{"id":"broken-model"}]}}})"));
+  const std::vector<std::string> env = {
+      "HOME=" + dir.Path(),
+      "PIKE_CONFIG_DIR=" + cfg_dir,
+      "PIKE_DATA_DIR=" + dir.Path() + "/data",
+      "PIKE_STATE_DIR=" + dir.Path() + "/state",
+      "PIKE_WORKSPACE=" + dir.Path(),
+  };
+
+  const auto res = pike::test::RunPike({"--list-models", "--all", "--offline"},
+                                       env, dir.Path());
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.find("bogus_protocol") != std::string::npos);
+  CHECK(res.stdout_text.find("No ready providers configured") !=
+        std::string::npos);
+  CHECK(res.stdout_text.find("broken-model") == std::string::npos);
+  CHECK(res.stdout_text.find("Inactive providers") != std::string::npos);
+  CHECK(res.stdout_text.find("broken_gw") != std::string::npos);
+  CHECK(res.stdout_text.find("bogus_protocol") != std::string::npos);
+  CHECK(
+      res.stdout_text.find("broken_gw  configured  openai_chat_completions") ==
+      std::string::npos);
+}
+
+TEST_CASE(
     "pike --list-models discovers live loopback /models with provenance, "
     "caches for --offline, revalidates with --refresh ETag 304, and degrades "
     "with stderr notice when unreachable") {

@@ -325,7 +325,7 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
         if (json_mode && !write_failed) {
           std::vector<std::string> lines;
           json_emitter.OnEvent(event, channel.Snapshot(), lines,
-                               channel.ProviderStatuses());
+                               channel.Models().Catalog());
           for (const std::string& line : lines) {
             json_writer->WriteLine(line);
             if (write_failed) {
