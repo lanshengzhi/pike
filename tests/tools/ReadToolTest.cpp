@@ -105,30 +105,41 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
     const ToolOutcome full =
         f.Read(R"({"path":"  notes.txt  ","offset":0,"limit":0})");
     REQUIRE(full.success);
-    CHECK(full.content ==
-          "File: notes.txt (lines 1-4 of 4)\n"
-          "1\xE2\x86\x92"
-          "alpha\n2\xE2\x86\x92"
-          "beta\n"
-          "3\xE2\x86\x92gamma\n4\xE2\x86\x92"
-          "delta\n");
+    CHECK(full.content.starts_with("File: notes.txt ("));
+    CHECK(full.content.find("\n1\xE2\x86\x92"
+                            "alpha\n2\xE2\x86\x92"
+                            "beta\n3\xE2\x86\x92"
+                            "gamma\n4\xE2\x86\x92"
+                            "delta\n") != std::string::npos);
     CHECK(full.content.find("[Note:") == std::string::npos);
     const auto full_details = ReadDetails(full);
-    CHECK(full_details["file_identity"].is_object());
+    const auto& identity = full_details["file_identity"];
+    REQUIRE(identity.is_object());
+    CHECK(identity.get_object().contains("dev"));
+    CHECK(identity.get_object().contains("ino"));
+    CHECK(identity["size"].get_number() == 23);
+    CHECK(identity.get_object().contains("mtime_ns"));
     CHECK_FALSE(full_details["page_hash"].get_string().empty());
     CHECK(full_details["page_stop"].get_string() == "end_of_file");
+    CHECK(full_details["range_returned"]["start_line"].get_number() == 1);
+    CHECK(full_details["range_returned"]["end_line"].get_number() == 4);
+    CHECK(full_details["range_returned"]["total_lines"].get_number() == 4);
     CHECK_FALSE(full_details.get_object().contains("content"));
 
     const ToolOutcome page =
         f.Read(R"({"path":"notes.txt","offset":2,"limit":2})");
     REQUIRE(page.success);
-    CHECK(page.content ==
-          "File: notes.txt (lines 2-3 of 4, truncated)\n"
-          "2\xE2\x86\x92"
-          "beta\n3\xE2\x86\x92gamma\n"
-          "[Line limit reached. Continue with offset=4, limit=2.]");
+    CHECK(page.content.starts_with("File: notes.txt ("));
+    CHECK(page.content.find("\n2\xE2\x86\x92"
+                            "beta\n3\xE2\x86\x92"
+                            "gamma\n") != std::string::npos);
+    CHECK(page.content.find("1\xE2\x86\x92") == std::string::npos);
+    CHECK(page.content.find("4\xE2\x86\x92") == std::string::npos);
     const auto page_details = ReadDetails(page);
     CHECK(page_details["page_stop"].get_string() == "line_limit_reached");
+    CHECK(page_details["range_returned"]["start_line"].get_number() == 2);
+    CHECK(page_details["range_returned"]["end_line"].get_number() == 3);
+    CHECK(page_details["range_returned"]["total_lines"].get_number() == 4);
     const auto& cursor = page_details["next_read"];
     CHECK(cursor["path"].get_string() == "notes.txt");
     CHECK(cursor["offset"].get_number() == 4);
@@ -136,46 +147,70 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
 
     const ToolOutcome bare = f.Read(R"({"path":"bare.txt"})");
     REQUIRE(bare.success);
-    CHECK(bare.content ==
-          "File: bare.txt (lines 1-2 of "
-          "2)\n1\xE2\x86\x92one\n2\xE2\x86\x92two\n");
+    CHECK(bare.content.starts_with("File: bare.txt ("));
+    CHECK(bare.content.find("\n1\xE2\x86\x92one\n2\xE2\x86\x92two\n") !=
+          std::string::npos);
+    CHECK(ReadDetails(bare)["page_stop"].get_string() == "end_of_file");
   }
 
   SUBCASE("empty files and soft past-EOF semantics") {
     const ToolOutcome empty = f.Read(R"({"path":"empty.txt"})");
     REQUIRE(empty.success);
-    CHECK(empty.content == "File: empty.txt (empty file, 0 lines)");
-    CHECK(ReadDetails(empty)["page_stop"].get_string() == "empty_file");
+    CHECK(empty.content.starts_with("File: empty.txt ("));
+    CHECK(empty.content.find('\n') == std::string::npos);
+    const auto empty_details = ReadDetails(empty);
+    CHECK(empty_details["page_stop"].get_string() == "empty_file");
+    CHECK(empty_details["range_returned"]["line_count"].get_number() == 0);
 
     const ToolOutcome empty_past = f.Read(R"({"path":"empty.txt","offset":2})");
     REQUIRE(empty_past.success);
-    CHECK(empty_past.content ==
-          "File: empty.txt (offset 2 is past EOF; empty file, 0 lines)");
+    CHECK(empty_past.content.starts_with("File: empty.txt ("));
+    CHECK(empty_past.content.find('\n') == std::string::npos);
+    const auto empty_past_details = ReadDetails(empty_past);
+    CHECK(empty_past_details["page_stop"].get_string() == "empty_file");
+    CHECK(empty_past_details["range_returned"]["past_eof"].get_string() ==
+          "at_eof");
 
     const ToolOutcome bom_only = f.Read(R"({"path":"bom_only.txt"})");
     REQUIRE(bom_only.success);
-    CHECK(ReadDetails(bom_only)["page_stop"].get_string() == "empty_file");
+    const auto bom_details = ReadDetails(bom_only);
+    CHECK(bom_details["page_stop"].get_string() == "empty_file");
+    CHECK(bom_details["bom"].get_boolean());
 
     const ToolOutcome at_eof = f.Read(R"({"path":"notes.txt","offset":5})");
     REQUIRE(at_eof.success);
-    CHECK(at_eof.content ==
-          "File: notes.txt (offset 5 is past EOF; file has 4 lines)");
+    CHECK(at_eof.content.starts_with("File: notes.txt ("));
+    CHECK(at_eof.content.find('\n') == std::string::npos);
+    const auto at_eof_details = ReadDetails(at_eof);
+    CHECK(at_eof_details["page_stop"].get_string() == "end_of_file");
+    CHECK(at_eof_details["range_returned"]["past_eof"].get_string() ==
+          "at_eof");
+    CHECK(at_eof_details["range_returned"]["total_lines"].get_number() == 4);
+    CHECK(at_eof_details["range_returned"]["line_count"].get_number() == 0);
 
     const ToolOutcome past_eof = f.Read(R"({"path":"notes.txt","offset":99})");
     REQUIRE(past_eof.success);
-    CHECK(past_eof.content.starts_with(
-        "File: notes.txt (offset 99 is past EOF; file has 4 lines"));
+    CHECK(past_eof.content.starts_with("File: notes.txt ("));
     CHECK(past_eof.content.find("4\xE2\x86\x92"
                                 "delta\n") != std::string::npos);
+    const auto past_eof_details = ReadDetails(past_eof);
+    CHECK(past_eof_details["page_stop"].get_string() == "end_of_file");
+    CHECK(past_eof_details["range_returned"]["past_eof"].get_string() ==
+          "tail_fallback");
+    CHECK(past_eof_details["range_returned"]["total_lines"].get_number() == 4);
   }
 
   SUBCASE("negative offset reads tail on small and >4 MiB files") {
     const ToolOutcome tail = f.Read(R"({"path":"notes.txt","offset":-2})");
     REQUIRE(tail.success);
-    CHECK(tail.content ==
-          "File: notes.txt (lines 3-4 of 4, end of file)\n"
-          "3\xE2\x86\x92gamma\n4\xE2\x86\x92"
-          "delta\n");
+    CHECK(tail.content.starts_with("File: notes.txt ("));
+    CHECK(tail.content.find("\n3\xE2\x86\x92gamma\n4\xE2\x86\x92"
+                            "delta\n") != std::string::npos);
+    CHECK(tail.content.find("2\xE2\x86\x92") == std::string::npos);
+    const auto tail_details = ReadDetails(tail);
+    CHECK(tail_details["page_stop"].get_string() == "end_of_file");
+    CHECK(tail_details["range_returned"]["start_line"].get_number() == 3);
+    CHECK(tail_details["range_returned"]["end_line"].get_number() == 4);
 
     std::string huge;
     huge.reserve(4U * 1024U * 1024U + 8192U);
@@ -189,7 +224,12 @@ TEST_CASE("ReadTool: pagination, normalization, empty files, and past-EOF") {
     const ToolOutcome big_tail =
         f.Read(R"({"path":"big_tail.log","offset":-3})");
     REQUIRE(big_tail.success);
-    CHECK(big_tail.content.find("line numbers omitted") != std::string::npos);
+    CHECK(big_tail.content.starts_with("File: big_tail.log ("));
+    const auto big_tail_details = ReadDetails(big_tail);
+    CHECK(big_tail_details["page_stop"].get_string() == "end_of_file");
+    CHECK(big_tail_details["range_returned"]["line_numbers_omitted"]
+              .get_boolean());
+    CHECK(big_tail.content.find("\xE2\x86\x92") == std::string::npos);
     for (int line = line_count - 2; line <= line_count; ++line) {
       const std::string marker = "tail_row_" + std::to_string(line) + "_";
       CAPTURE(marker);
@@ -216,11 +256,18 @@ TEST_CASE("ReadTool: multi-budget caps, long-line truncation, and streaming") {
     const ToolOutcome mid =
         f.Read(R"({"path":"huge.log","offset":12000,"limit":50})");
     REQUIRE(mid.success);
-    CHECK(
-        mid.content.starts_with("File: huge.log (lines 12000-12049 of 25000, "
-                                "truncated)\n12000\xE2\x86\x92row_12000_"));
-    CHECK(mid.content.find("Continue with offset=12050, limit=50.") !=
+    CHECK(mid.content.starts_with("File: huge.log ("));
+    CHECK(mid.content.find("\n12000\xE2\x86\x92row_12000_") !=
           std::string::npos);
+    CHECK(mid.content.find("\n12049\xE2\x86\x92row_12049_") !=
+          std::string::npos);
+    const auto mid_details = ReadDetails(mid);
+    CHECK(mid_details["page_stop"].get_string() == "line_limit_reached");
+    CHECK(mid_details["range_returned"]["start_line"].get_number() == 12000);
+    CHECK(mid_details["range_returned"]["end_line"].get_number() == 12049);
+    CHECK(mid_details["range_returned"]["total_lines"].get_number() == 25000);
+    CHECK(mid_details["next_read"]["offset"].get_number() == 12050);
+    CHECK(mid_details["next_read"]["limit"].get_number() == 50);
   }
 
   SUBCASE("caps the number of lines returned by default") {
@@ -232,19 +279,26 @@ TEST_CASE("ReadTool: multi-budget caps, long-line truncation, and streaming") {
 
     const ToolOutcome line_cap = f.Read(R"({"path":"many.txt"})");
     REQUIRE(line_cap.success);
-    CHECK(line_cap.content.starts_with(
-        "File: many.txt (lines 1-2000 of 2500, truncated)\n"));
-    CHECK(line_cap.content.find("Continue with offset=2001.") !=
+    CHECK(line_cap.content.starts_with("File: many.txt ("));
+    CHECK(line_cap.content.find("\n1\xE2\x86\x92L1\n") != std::string::npos);
+    CHECK(line_cap.content.find("\n2000\xE2\x86\x92L2000\n") !=
           std::string::npos);
+    CHECK(line_cap.content.find("\n2001\xE2\x86\x92") == std::string::npos);
+    const auto cap_details = ReadDetails(line_cap);
+    CHECK(cap_details["page_stop"].get_string() == "line_limit_reached");
+    CHECK(cap_details["range_returned"]["start_line"].get_number() == 1);
+    CHECK(cap_details["range_returned"]["end_line"].get_number() == 2000);
+    CHECK(cap_details["range_returned"]["total_lines"].get_number() == 2500);
+    CHECK(cap_details["next_read"]["offset"].get_number() == 2001);
   }
 
   SUBCASE("stops at the character budget") {
     const ToolOutcome char_cap = f.Read(R"({"path":"huge.log"})");
     REQUIRE(char_cap.success);
-    CHECK(char_cap.content.find("Truncated at budget limit.") !=
-          std::string::npos);
-    CHECK(ReadDetails(char_cap)["page_stop"].get_string() ==
-          "budget_exhausted");
+    const auto details = ReadDetails(char_cap);
+    CHECK(details["page_stop"].get_string() == "budget_exhausted");
+    CHECK(details["next_read"]["offset"].get_number() > 1);
+    CHECK(details["budget_used"]["chars"].get_number() > 0);
   }
 
   SUBCASE("stops at the token budget on dense Unicode text") {
@@ -260,22 +314,31 @@ TEST_CASE("ReadTool: multi-budget caps, long-line truncation, and streaming") {
 
     const ToolOutcome cjk_cap = f.Read(R"({"path":"cjk.txt"})");
     REQUIRE(cjk_cap.success);
-    CHECK(ReadDetails(cjk_cap)["page_stop"].get_string() == "budget_exhausted");
+    const auto details = ReadDetails(cjk_cap);
+    CHECK(details["page_stop"].get_string() == "budget_exhausted");
+    CHECK(details["next_read"]["offset"].get_number() > 1);
+    CHECK(details["budget_used"]["est_tokens"].get_number() > 0);
   }
 
   SUBCASE("truncates a long line at a Unicode character boundary") {
     // Long UTF-8 line exercises per_line_soft_cap (2000 codepoints) cleanly.
+    constexpr std::string_view kRocket = "\xF0\x9F\x9A\x80";
     std::string long_line;
     for (int i = 0; i < 2100; ++i) {
-      long_line += "\xF0\x9F\x9A\x80";  // rocket emoji (4-byte UTF-8)
+      long_line += kRocket;  // rocket emoji (4-byte UTF-8)
     }
     long_line.push_back('\n');
     WriteFile(f.Path("long.txt"), long_line);
 
     const ToolOutcome soft = f.Read(R"({"path":"long.txt"})");
     REQUIRE(soft.success);
-    CHECK(soft.content.find("line truncated at 2000 chars") !=
-          std::string::npos);
+    std::size_t rocket_count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = soft.content.find(kRocket, pos)) != std::string::npos) {
+      ++rocket_count;
+      pos += kRocket.size();
+    }
+    CHECK(rocket_count == 2000U);
     CHECK(soft.content.find("\xEF\xBF\xBD") == std::string::npos);
     CHECK(ReadDetails(soft)["page_stop"].get_string() == "end_of_file");
   }
@@ -291,13 +354,16 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
     CHECK(crlf.content.find("1\xE2\x86\x92hello\n2\xE2\x86\x92world\n") !=
           std::string::npos);
     CHECK(crlf.content.find("[Note:") != std::string::npos);
-    CHECK(crlf.content.find("UTF-8 BOM") != std::string::npos);
-    CHECK(ReadDetails(crlf)["line_endings"].get_string() == "crlf");
+    const auto crlf_details = ReadDetails(crlf);
+    CHECK(crlf_details["encoding"].get_string() == "utf-8");
+    CHECK(crlf_details["bom"].get_boolean());
+    CHECK(crlf_details["line_endings"].get_string() == "crlf");
 
     WriteFile(f.Path("mixed.txt"), "a\r\nb\nc\r");
     const ToolOutcome mixed = f.Read(R"({"path":"mixed.txt"})");
     REQUIRE(mixed.success);
-    CHECK(mixed.content.find("mixed line endings") != std::string::npos);
+    CHECK(mixed.content.find("[Note:") != std::string::npos);
+    CHECK(ReadDetails(mixed)["line_endings"].get_string() == "mixed");
 
     // Invalid Latin-1 bytes + valid 4-byte emoji straddling 64 KiB chunk.
     WriteFile(f.Path("lossy.txt"), "caf\xE9\n\xC0\xAF\n");
@@ -326,17 +392,26 @@ TEST_CASE("ReadTool: encodings, line endings, and binary classification") {
     REQUIRE(le.success);
     CHECK(le.content.find("1\xE2\x86\x92hi \xE4\xB8\xAD\n") !=
           std::string::npos);
-    CHECK(le.content.find("edit/write expect UTF-8") != std::string::npos);
+    CHECK(le.content.find("UTF-8") != std::string::npos);
+    const auto le_details = ReadDetails(le);
+    CHECK(le_details["encoding"].get_string() == "utf-16le");
+    CHECK(le_details["bom"].get_boolean());
 
     const ToolOutcome be = f.Read(R"({"path":"u16be.txt"})");
     REQUIRE(be.success);
     CHECK(be.content.find("1\xE2\x86\x92"
                           "be\n") != std::string::npos);
+    const auto be_details = ReadDetails(be);
+    CHECK(be_details["encoding"].get_string() == "utf-16be");
+    CHECK(be_details["bom"].get_boolean());
 
     const ToolOutcome nobom = f.Read(R"({"path":"u16_nobom.txt"})");
     REQUIRE(nobom.success);
     CHECK(nobom.content.find("1\xE2\x86\x92plain ascii line one\n") !=
           std::string::npos);
+    const auto nobom_details = ReadDetails(nobom);
+    CHECK(nobom_details["encoding"].get_string() == "utf-16le");
+    CHECK_FALSE(nobom_details["bom"].get_boolean());
   }
 
   SUBCASE("binary magic, NUL bytes, and C0 control ratio") {
@@ -486,19 +561,34 @@ TEST_CASE(
 
     const ToolOutcome dir = f.Read(R"({"path":"sub"})");
     REQUIRE(dir.success);
-    CHECK(dir.content ==
-          "Directory: sub (entries 1-3 of 3)\nempty/\na.txt\nb.txt\n");
+    CHECK(dir.content.starts_with("Directory: sub ("));
+    CHECK(dir.content.find("\nempty/\na.txt\nb.txt\n") != std::string::npos);
+    const auto dir_details = ReadDetails(dir);
+    CHECK(dir_details["page_stop"].get_string() == "end_of_file");
+    CHECK(dir_details["range_returned"]["total_entries"].get_number() == 3);
 
     const ToolOutcome page = f.Read(R"({"path":"sub","offset":2,"limit":1})");
     REQUIRE(page.success);
-    CHECK(page.content.find("a.txt\n") != std::string::npos);
-    CHECK(page.content.find("Continue with offset=3, limit=1.") !=
-          std::string::npos);
+    CHECK(page.content.starts_with("Directory: sub ("));
+    CHECK(page.content.find("\na.txt\n") != std::string::npos);
+    CHECK(page.content.find("empty/\n") == std::string::npos);
+    CHECK(page.content.find("b.txt\n") == std::string::npos);
+    const auto page_details = ReadDetails(page);
+    CHECK(page_details["page_stop"].get_string() == "line_limit_reached");
+    CHECK(page_details["range_returned"]["start_entry"].get_number() == 2);
+    CHECK(page_details["range_returned"]["end_entry"].get_number() == 2);
+    CHECK(page_details["range_returned"]["total_entries"].get_number() == 3);
+    CHECK(page_details["next_read"]["offset"].get_number() == 3);
+    CHECK(page_details["next_read"]["limit"].get_number() == 1);
 
     const ToolOutcome empty_dir = f.Read(R"({"path":"sub/empty"})");
     REQUIRE(empty_dir.success);
-    CHECK(empty_dir.content ==
-          "Directory: sub/empty (empty directory, 0 entries)");
+    CHECK(empty_dir.content.starts_with("Directory: sub/empty ("));
+    CHECK(empty_dir.content.find('\n') == std::string::npos);
+    const auto empty_dir_details = ReadDetails(empty_dir);
+    CHECK(empty_dir_details["page_stop"].get_string() == "empty_file");
+    CHECK(empty_dir_details["range_returned"]["total_entries"].get_number() ==
+          0);
 
     const ToolOutcome neg = f.Read(R"({"path":"sub","offset":-1})");
     CHECK_FALSE(neg.success);
@@ -560,7 +650,7 @@ TEST_CASE(
           std::string::npos);
   }
 
-  SUBCASE("CancelToken pre-cancellation aborts read with kCancelled") {
+  SUBCASE("pre-cancelled read aborts immediately") {
     WriteFile(f.Path("a.txt"), "hi\n");
     pike::CancelSource cancel_src;
     cancel_src.Cancel();

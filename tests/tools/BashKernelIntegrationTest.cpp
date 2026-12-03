@@ -1,6 +1,7 @@
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <doctest/doctest.h>
@@ -21,6 +22,8 @@ using pike::tools::ToolErrorPresentation;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 
+using pike::tools::bash_kernel::BashDetailsWire;
+
 ToolOutcome RunBash(pike::EventLoop& loop, ToolPipeline& pipeline,
                     std::string id, std::string args_json) {
   const std::vector<ToolCallRequest> calls{ToolCallRequest{
@@ -36,6 +39,15 @@ glz::generic_u64 ParseJson(std::string_view text) {
   REQUIRE(!glz::read_json(doc, text));
   REQUIRE(doc.is_object());
   return doc;
+}
+
+BashDetailsWire ParseBashDetails(const ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  const auto doc = ParseJson(*outcome.structured_json);
+  CHECK_FALSE(doc.contains("output"));
+  BashDetailsWire wire{};
+  REQUIRE(!glz::read_json(wire, *outcome.structured_json));
+  return wire;
 }
 
 }  // namespace
@@ -120,11 +132,10 @@ TEST_CASE(
                 R"({"command":"echo ok","timeout":3600})");
     REQUIRE(clamped.success == true);
     CHECK(clamped.content == "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
-    REQUIRE(clamped.structured_json.has_value());
-    const auto det = ParseJson(*clamped.structured_json);
-    CHECK_FALSE(det.contains("output"));
-    CHECK(det["foreground_timeout_ms"].as<std::uint64_t>() == 1'800'000U);
-    CHECK(det["requested_timeout_ms"].as<std::uint64_t>() == 3'600'000U);
+    const BashDetailsWire det = ParseBashDetails(clamped);
+    CHECK(det.foreground_timeout_ms ==
+          std::optional<std::uint64_t>{1'800'000U});
+    CHECK(det.requested_timeout_ms == std::optional<std::uint64_t>{3'600'000U});
   }
 
   SUBCASE(
@@ -202,25 +213,22 @@ TEST_CASE(
         RunBash(loop, pipeline, "empty", R"({"command":"true"})");
     REQUIRE(out.success == true);
     CHECK(out.content == "(no output)");
-    REQUIRE(out.structured_json.has_value());
-    const auto det = ParseJson(*out.structured_json);
-    CHECK_FALSE(det.contains("output"));
-    CHECK(det["execution_stop"].get_string() == "exited");
-    CHECK(det["exit_code"].as<std::int64_t>() == 0);
+    const BashDetailsWire det = ParseBashDetails(out);
+    CHECK(det.execution_stop == "exited");
+    CHECK(det.exit_code == std::optional<int>{0});
   }
 
-  SUBCASE("non-zero exit uses kToolRenderedBody and body-free details") {
+  SUBCASE(
+      "non-zero exit renders bottom-anchored status and body-free details") {
     const ToolOutcome out = RunBash(loop, pipeline, "nz",
                                     R"({"command":"echo fail-body; exit 7"})");
     CHECK(out.success == false);
     CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
     CHECK(out.error.code == pike::ErrorCode::kSubprocessFailed);
     CHECK(out.content == "fail-body\nCommand exited with code 7");
-    REQUIRE(out.structured_json.has_value());
-    const auto det = ParseJson(*out.structured_json);
-    CHECK_FALSE(det.contains("output"));
-    CHECK(det["execution_stop"].get_string() == "exited");
-    CHECK(det["exit_code"].as<std::int64_t>() == 7);
+    const BashDetailsWire det = ParseBashDetails(out);
+    CHECK(det.execution_stop == "exited");
+    CHECK(det.exit_code == std::optional<int>{7});
   }
 
   SUBCASE("signal termination emits signal name, 128+sig, and details") {
@@ -232,12 +240,10 @@ TEST_CASE(
     CHECK(out.content.find("before-kill\n") != std::string::npos);
     CHECK(out.content.find("Command terminated by signal SIGKILL (137)") !=
           std::string::npos);
-    REQUIRE(out.structured_json.has_value());
-    const auto det = ParseJson(*out.structured_json);
-    CHECK_FALSE(det.contains("output"));
-    CHECK(det["execution_stop"].get_string() == "signaled");
-    CHECK(det["signal"].as<std::int64_t>() == SIGKILL);
-    CHECK(det["signal_name"].get_string() == "SIGKILL");
+    const BashDetailsWire det = ParseBashDetails(out);
+    CHECK(det.execution_stop == "signaled");
+    CHECK(det.signal == std::optional<int>{SIGKILL});
+    CHECK(det.signal_name == std::optional<std::string>{"SIGKILL"});
   }
 
   SUBCASE("timeout emits bottom-anchored timeout status and details") {
@@ -247,10 +253,8 @@ TEST_CASE(
     CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
     CHECK(out.error.code == pike::ErrorCode::kTimeout);
     CHECK(out.content == "Command timed out after 0.1s");
-    REQUIRE(out.structured_json.has_value());
-    const auto det = ParseJson(*out.structured_json);
-    CHECK_FALSE(det.contains("output"));
-    CHECK(det["execution_stop"].get_string() == "timed_out");
+    const BashDetailsWire det = ParseBashDetails(out);
+    CHECK(det.execution_stop == "timed_out");
   }
 }
 

@@ -49,6 +49,7 @@ using pike::ai::ThinkingLevel;
 using pike::ai::ThinkingSignature;
 using pike::ai::TokenUsage;
 using pike::ai::ToolCall;
+using pike::ai::ToolCallDelta;
 using pike::ai::ToolSchema;
 using pike::ai::ToolUseBlock;
 
@@ -312,4 +313,77 @@ TEST_CASE(
   CHECK(stream.text == "ok");
   CHECK(last_req.find("authorization:") == std::string::npos);
   CHECK(last_req.find("api-key: azure-like-token") != std::string::npos);
+}
+
+TEST_CASE(
+    "OpenAiResponsesAdapter propagates SSE and tool-argument buffer overflow") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  pike::testing::HttpResponseScript next_script;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view) -> pike::testing::HttpResponseScript {
+        return next_script;
+      }};
+  REQUIRE(server.ok());
+
+  InferenceRequest req;
+  req.model = "gpt-5.2-codex";
+  req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+
+  SUBCASE("oversized SSE line fails with protocol error") {
+    next_script = pike::testing::HttpResponseScript{
+        .status = 200,
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks = {"data: {\"p\":\"" + std::string(512, 'A') + "\"}\n\n"},
+    };
+    OpenAiResponsesAdapter bounded{*http,
+                                   {.base_url = server.BaseUrl(),
+                                    .api_key = "sk-openai-test",
+                                    .max_sse_buffer_bytes = 256}};
+    const auto st = PumpStream(loop, bounded.Stream(req, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK_FALSE(st.error().partial_output_emitted);
+  }
+
+  SUBCASE(
+      "cumulative function_call arguments exceeding buffer cap fail with "
+      "protocol error and partial_output_emitted") {
+    const std::string delta_event =
+        "data: {\"type\":\"response.function_call_arguments.delta\","
+        "\"output_index\":0,\"delta\":\"" +
+        std::string(80, 'x') + "\"}\n\n";
+    next_script = pike::testing::HttpResponseScript{
+        .status = 200,
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {
+                "data: {\"type\":\"response.output_item.added\","
+                "\"output_index\":0,\"item\":{\"type\":\"function_call\","
+                "\"call_id\":\"fc_1\",\"name\":\"write\"}}\n\n",
+                delta_event,
+                delta_event,
+                delta_event,
+                delta_event,
+            },
+    };
+    OpenAiResponsesAdapter bounded{*http,
+                                   {.base_url = server.BaseUrl(),
+                                    .api_key = "sk-openai-test",
+                                    .max_sse_buffer_bytes = 256}};
+    std::size_t arg_deltas = 0;
+    const auto st =
+        PumpStream(loop, bounded.Stream(req, [&](const StreamEvent& ev) {
+          if (const auto* td = std::get_if<ToolCallDelta>(&ev);
+              td != nullptr && !td->arguments_fragment.empty()) {
+            ++arg_deltas;
+          }
+        }));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK(st.error().partial_output_emitted);
+    CHECK(arg_deltas == 3);
+  }
 }

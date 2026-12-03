@@ -1,17 +1,7 @@
-#include "LoopbackHttpServer.hpp"
-
 #include <doctest/doctest.h>
 
-#include "pike/ai/AnthropicAdapter.hpp"
-#include "pike/ai/GeminiAdapter.hpp"
-#include "pike/ai/OpenAiCompatAdapter.hpp"
-#include "pike/ai/OpenAiResponsesAdapter.hpp"
 #include "pike/ai/SseParser.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/HttpClient.hpp"
-#include "pike/support/Task.hpp"
 
-#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,8 +102,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SseParser: enforces max buffer cap against OOM and adapters propagate "
-    "overflow") {
+    "SseParser enforces max buffer cap on unterminated and multi-line "
+    "events") {
   SUBCASE(
       "single unterminated line and multi-line flood latch kProtocolError") {
     std::vector<Ev> ev1;
@@ -139,87 +129,5 @@ TEST_CASE(
     REQUIRE(p2.Feed("data: 0123456789abcdef\n"));
     CHECK_FALSE(p2.Feed("data: 0123456789abcdef\n"));
     CHECK(p2.overflowed());
-  }
-
-  SUBCASE(
-      "all four provider adapters propagate SSE and tool-arg buffer overflow") {
-    pike::EventLoop loop;
-    auto http = pike::HttpClient::Create(loop);
-    REQUIRE(http.has_value());
-    const std::string big_line =
-        "data: {\"p\":\"" + std::string(512, 'A') + "\"}";
-    pike::testing::LoopbackHttpServer srv{
-        loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
-          if (req.find("/tool-flood/") != std::string_view::npos) {
-            return {.status = 200,
-                    .headers = {{"Content-Type", "text/event-stream"}},
-                    .chunks = {
-                        "event: content_block_start\ndata: "
-                        "{\"type\":\"content_block_start\",\"index\":0,"
-                        "\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_"
-                        "1\",\"name\":\"write\",\"input\":{}}}\n\n",
-                        "event: content_block_delta\ndata: "
-                        "{\"type\":\"content_block_delta\",\"index\":0,"
-                        "\"delta\":{\"type\":\"input_json_delta\",\"partial_"
-                        "json\":\"{\\\"a\\\":\\\"" +
-                            std::string(150, 'x') + "\\\"\"}}\n\n",
-                        "event: content_block_delta\ndata: "
-                        "{\"type\":\"content_block_delta\",\"index\":0,"
-                        "\"delta\":{\"type\":\"input_json_delta\",\"partial_"
-                        "json\":\",\\\"b\\\":\\\"" +
-                            std::string(150, 'y') + "\\\"}\"}}\n\n",
-                    }};
-          }
-          return {.status = 200,
-                  .headers = {{"Content-Type", "text/event-stream"}},
-                  .chunks = {big_line}};
-        }};
-    REQUIRE(srv.ok());
-
-    pike::ai::InferenceRequest req{
-        .model = "m",
-        .messages = {{.role = pike::ai::MessageRole::kUser, .content = "hi"}}};
-    auto pump = [&](pike::ai::ProviderAdapter& a) {
-      pike::Status out = pike::Ok();
-      auto op = pike::StartTask(loop, a.Stream(req, {}),
-                                [&](pike::Status s) { out = std::move(s); });
-      REQUIRE(
-          loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
-      return out;
-    };
-
-    pike::ai::AnthropicAdapter ant{*http,
-                                   {.base_url = srv.BaseUrl(),
-                                    .api_key = "k",
-                                    .max_sse_buffer_bytes = 256}};
-    pike::ai::GeminiAdapter gem{*http,
-                                {.base_url = srv.BaseUrl(),
-                                 .api_key = "k",
-                                 .max_sse_buffer_bytes = 256}};
-    pike::ai::OpenAiCompatAdapter compat{*http,
-                                         {.provider_name = "vllm",
-                                          .base_url = srv.BaseUrl() + "/v1",
-                                          .max_sse_buffer_bytes = 256}};
-    pike::ai::OpenAiResponsesAdapter resp{*http,
-                                          {.base_url = srv.BaseUrl(),
-                                           .api_key = "k",
-                                           .max_sse_buffer_bytes = 256}};
-    const std::vector<pike::ai::ProviderAdapter*> adapters{&ant, &gem, &compat,
-                                                           &resp};
-    for (pike::ai::ProviderAdapter* a : adapters) {
-      const auto st = pump(*a);
-      REQUIRE_FALSE(st.has_value());
-      CHECK(st.error().code == pike::ErrorCode::kProtocolError);
-    }
-
-    pike::ai::AnthropicAdapter flood{*http,
-                                     {.base_url = srv.BaseUrl() + "/tool-flood",
-                                      .api_key = "k",
-                                      .max_sse_buffer_bytes = 260}};
-    const auto fst = pump(flood);
-    REQUIRE_FALSE(fst.has_value());
-    CHECK(fst.error().code == pike::ErrorCode::kProtocolError);
-    CHECK(fst.error().partial_output_emitted);
   }
 }

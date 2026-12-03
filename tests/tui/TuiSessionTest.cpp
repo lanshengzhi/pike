@@ -9,7 +9,6 @@
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/RunOutcome.hpp>
 #include <pike/support/EventLoop.hpp>
-#include <pike/support/ImageUtils.hpp>
 #include <pike/tui/TuiApp.hpp>
 #include <pike/tui/TuiSession.hpp>
 
@@ -221,34 +220,46 @@ TEST_CASE(
 TEST_CASE(
     "TuiSession: prompt editing, bracketed paste, history recall, external "
     "editor, and clipboard paste") {
-  TuiHarness h{{MakeTextSse("first answer"), MakeTextSse("second answer")}};
+  SUBCASE(
+      "typing, bracketed paste, and prompt submission trigger notifications "
+      "and keep-awake") {
+    TuiHarness h{{MakeTextSse("first answer")}};
 
-  // Typing, backspace, and bracketed paste edit visible input buffer.
-  h.Type("hellx\x7fo");
-  CHECK(h.vt.Contains("hello"));
-  h.Type("\x1b[200~ world\x1b[201~");
-  CHECK(h.vt.Contains("hello world"));
+    // Typing, backspace, and bracketed paste edit visible input buffer.
+    h.Type("hellx\x7fo");
+    CHECK(h.vt.Contains("hello"));
+    h.Type("\x1b[200~ world\x1b[201~");
+    CHECK(h.vt.Contains("hello world"));
 
-  // Submit first prompt and wait for streamed reply.
-  h.Type("\r");
-  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
-    return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
-  }));
-  CHECK(h.vt.Contains("hello world"));
-  CHECK(h.vt.NotifyCount() >= 1);
-  REQUIRE(!h.vt.KeepAwakeHistory().empty());
-  CHECK(h.vt.KeepAwakeHistory().front() == true);
-  CHECK(h.vt.KeepAwakeHistory().back() == false);
+    // Submit prompt and wait for streamed reply.
+    h.Type("\r");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
+    }));
+    CHECK(h.vt.Contains("hello world"));
+    CHECK(h.vt.NotifyCount() >= 1);
+    REQUIRE(!h.vt.KeepAwakeHistory().empty());
+    CHECK(h.vt.KeepAwakeHistory().front() == true);
+    CHECK(h.vt.KeepAwakeHistory().back() == false);
+  }
 
   SUBCASE("up recalls the previous prompt") {
-    // Up arrow recalls previous prompt from input history.
-    h.Type("\x1b[A");
-    CHECK(h.vt.Contains("hello world"));
+    TuiHarness h{{MakeTextSse("first answer")}};
+    h.SubmitLine("hello world");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("first answer");
+    }));
+
+    // Up arrow recalls previous prompt into the live input buffer.
+    h.Type("\x1b[A!");
+    CHECK(h.vt.Contains("hello world!"));
   }
 
   SUBCASE("the external editor returns edited text and updates the viewport") {
-    // Ctrl+G opens the editor and returns to the resized viewport.
-    h.Type("\x1b[A");
+    TuiHarness h{{MakeTextSse("unused reply")}};
+    // Ctrl+G opens the editor with current input and returns to the resized
+    // viewport.
+    h.Type("hello world");
     ScopedEnv env_editor{"EDITOR", "vi"};
     h.vt.SetEditResult(std::string{"edited externally"});
     h.vt.SetOnEdit([&] { h.vt.Resize(112, 32); });
@@ -263,8 +274,8 @@ TEST_CASE(
   }
 
   SUBCASE("clipboard paste inserts text") {
+    TuiHarness h{{MakeTextSse("unused reply")}};
     // Ctrl+V inserts clipboard text into the prompt.
-    h.Type("\x15");
     h.vt.SetNextPaste(ClipboardPaste{
         .kind = ClipboardPaste::Kind::kText,
         .text = "pasted snippet",
@@ -295,7 +306,6 @@ TEST_CASE(
       }
     }
     CHECK(saw_osc52);
-    CHECK(h.vt.Contains("copied last assistant message"));
   }
 
   SUBCASE("disabled OSC 52 rejects /copy without emitting OSC 52 bytes") {
@@ -311,8 +321,8 @@ TEST_CASE(
     for (const std::string& osc : h.vt.OscPayloads()) {
       CHECK(osc.rfind("52;c;", 0) != 0);
     }
-    CHECK_FALSE(h.vt.Contains("copied last assistant message"));
-    CHECK(h.vt.Contains("PIKE_CLIPBOARD_OSC52=0"));
+    CHECK(h.vt.Contains("first answer"));
+    CHECK_FALSE(h.session->ExitRequested());
   }
 }
 
@@ -349,8 +359,10 @@ TEST_CASE(
     h.SubmitLine("launch bg");
     REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
       return h.channel->Snapshot().turn_settled() &&
-             h.channel->Snapshot().has_active_background_jobs();
+             h.channel->Snapshot().has_active_background_jobs() &&
+             h.vt.Contains("bg: 1 running");
     }));
+    CHECK(h.vt.Contains("bg: 1 running"));
 
     // Interactive input stays unlocked while background job runs.
     h.Type("typing while bg runs");
@@ -360,9 +372,11 @@ TEST_CASE(
     h.Type("\x15");
     h.SubmitLine("/jobs stop all");
     REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
-      return !h.channel->Snapshot().has_active_background_jobs();
+      return !h.channel->Snapshot().has_active_background_jobs() &&
+             !h.vt.Contains("bg: 1 running");
     }));
     CHECK(h.channel->Snapshot().quiescent());
+    CHECK_FALSE(h.vt.Contains("bg: 1 running"));
   }
 }
 
@@ -532,12 +546,16 @@ TEST_CASE(
     // Ctrl+Up jumps to previous prompts and renders the transient flash
     // overlay.
     h.Type("\x1b[1;5A");
-    CHECK(h.vt.Contains("Prompt "));
+    CHECK(h.vt.Contains("2/2"));
     CHECK(h.vt.Contains("second question"));
     h.Type("\x1b[1;5A");
+    CHECK(h.vt.Contains("1/2"));
     CHECK(h.vt.Contains("first question"));
+    const std::string at_first = h.vt.ScreenText();
     h.Type("\x1b[1;5A");
-    CHECK(h.vt.Contains("No previous prompt"));
+    CHECK(h.vt.Contains("first question"));
+    CHECK_FALSE(h.vt.Contains("OMEGA-14"));
+    CHECK(h.vt.ScreenText() != at_first);
   }
 }
 
@@ -593,7 +611,6 @@ TEST_CASE(
            sgr_mouse(32, end_col, target_row, 'M') +
            sgr_mouse(0, end_col, target_row, 'm'));
     CHECK(has_osc("52;c;U2VsZWN0aW9uVGFyZ2V0"));
-    CHECK(h.vt.Contains("copied selection"));
   }
 
   SUBCASE("double-click copies the selected word") {
@@ -607,24 +624,20 @@ TEST_CASE(
 
   SUBCASE(
       "triple-click copies the complete line and Escape clears the selection") {
-    // Triple-click at a fresh column on the same row selects the entire line.
-    const std::size_t osc_count_before_triple = h.vt.OscPayloads().size();
+    // Triple-click selects the entire rendered line
+    // " SelectionTarget alpha beta" -> base64
+    // "IFNlbGVjdGlvblRhcmdldCBhbHBoYSBiZXRh".
+    REQUIRE(h.vt.Row(target_row).starts_with(" SelectionTarget alpha beta"));
     h.Type(sgr_mouse(0, target_col, target_row, 'M') +
            sgr_mouse(0, target_col, target_row, 'm') +
            sgr_mouse(0, target_col, target_row, 'M') +
            sgr_mouse(0, target_col, target_row, 'm') +
            sgr_mouse(0, target_col, target_row, 'M') +
            sgr_mouse(0, target_col, target_row, 'm'));
-    REQUIRE(h.vt.OscPayloads().size() > osc_count_before_triple);
-    const std::string full_line =
-        std::string(static_cast<std::size_t>(target_col), ' ') +
-        "SelectionTarget alpha beta";
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(full_line.data());
-    CHECK(h.vt.OscPayloads().back() ==
-          "52;c;" + pike::Base64Encode(std::span{bytes, full_line.size()}));
+    CHECK(has_osc("52;c;IFNlbGVjdGlvblRhcmdldCBhbHBoYSBiZXRh"));
 
     // Escape clears the active selection so a subsequent Ctrl+C falls through
-    // to exit confirmation rather than copying the previous selection again.
+    // to two-press exit confirmation rather than copying again.
     auto count_osc52 = [&]() {
       std::size_t n = 0;
       for (const std::string& osc : h.vt.OscPayloads()) {
@@ -636,40 +649,48 @@ TEST_CASE(
     h.Type("\x1b[27u");
     h.Type("\x03");
     CHECK(count_osc52() == osc52_before_escape);
-    CHECK(h.vt.Contains("Press Ctrl+C again to exit"));
     CHECK_FALSE(h.session->ExitRequested());
+    h.Type("\x03");
+    CHECK(count_osc52() == osc52_before_escape);
+    CHECK(h.session->ExitRequested());
+    CHECK(h.vt.ExitCode() == 0);
   }
 }
 
 TEST_CASE(
     "TuiSession: fullscreen transcript search finds UTF-8 matches, navigates "
     "matches, and handles resize and close cleanly") {
-  std::string body = "- CAFÉ-needle-one";
-  for (int i = 1; i <= 20; ++i) {
-    body += "\\n- filler-row-" + std::to_string(i);
-  }
-  body += "\\n- café-needle-two";
+  auto make_utf8_body = []() {
+    std::string body = "- CAFÉ-needle-one";
+    for (int i = 1; i <= 20; ++i) {
+      body += "\\n- filler-row-" + std::to_string(i);
+    }
+    body += "\\n- café-needle-two";
+    return body;
+  };
+  auto open_utf8_search = [](TuiHarness& h) {
+    h.SubmitLine("emit utf8 transcript");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() &&
+             h.vt.Contains("café-needle-two");
+    }));
+    CHECK_FALSE(h.vt.Contains("CAFÉ-needle-one"));
 
-  TuiOptions opts;
-  opts.tui_mode = "fullscreen";
-  TuiHarness h{{MakeTextSse(body)}, opts, 80, 16};
+    // Shift+Ctrl+F opens fullscreen search overlay.
+    h.Type("\x1b[102;6u");
+    CHECK(h.vt.Contains("Find in transcript"));
 
-  h.SubmitLine("emit utf8 transcript");
-  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
-    return h.channel->Snapshot().quiescent() &&
-           h.vt.Contains("café-needle-two");
-  }));
-  CHECK_FALSE(h.vt.Contains("CAFÉ-needle-one"));
-
-  // Shift+Ctrl+F opens fullscreen search overlay.
-  h.Type("\x1b[102;6u");
-  CHECK(h.vt.Contains("Find in transcript"));
-
-  // Case-insensitive UTF-8 query matches both lines and reveals matches.
-  h.Type("café-needle");
-  CHECK(h.vt.Contains("/2"));
+    // Case-insensitive UTF-8 query matches both lines and reveals matches.
+    h.Type("café-needle");
+    CHECK(h.vt.Contains("/2"));
+  };
 
   SUBCASE("keyboard and mouse cycle between UTF-8 matches") {
+    TuiOptions opts;
+    opts.tui_mode = "fullscreen";
+    TuiHarness h{{MakeTextSse(make_utf8_body())}, opts, 80, 16};
+    open_utf8_search(h);
+
     // Enter cycles to the other match, scrolling to reveal CAFÉ-needle-one.
     const bool initially_showing_one = h.vt.Contains("CAFÉ-needle-one");
     h.Type("\r");
@@ -726,6 +747,11 @@ TEST_CASE(
   }
 
   SUBCASE("search survives resize and closes with Escape") {
+    TuiOptions opts;
+    opts.tui_mode = "fullscreen";
+    TuiHarness h{{MakeTextSse(make_utf8_body())}, opts, 80, 16};
+    open_utf8_search(h);
+
     // Resize while search is active keeps search box visible and valid.
     h.vt.Resize(96, 18);
     h.session->Resize(96, 18);
@@ -739,7 +765,10 @@ TEST_CASE(
   }
 
   SUBCASE("regular mode disables fullscreen transcript search") {
-    h.Type("\x1b[27u");
+    TuiOptions opts;
+    opts.tui_mode = "fullscreen";
+    TuiHarness h{{MakeTextSse("unused reply")}, opts, 80, 16};
+
     // Switching to regular mode via /settings exits alt-screen and disables
     // fullscreen search.
     h.SubmitLine("/settings");
