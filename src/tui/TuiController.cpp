@@ -186,19 +186,13 @@ TuiController::~TuiController() {
 }
 
 bool TuiController::HasZeroReadyProviders() const noexcept {
-  if (channel_.ProviderName() == "mock" || base_.provider == "mock") {
+  if (channel_.Models().Inference().IsMock() || base_.provider == "mock") {
     return false;
   }
-  if (!channel_.AvailableModels().empty() || !channel_.ActiveModel().empty() ||
-      !base_.model.empty()) {
+  if (!base_.model.empty() || !channel_.Snapshot().model.empty()) {
     return false;
   }
-  for (const pike::ai::ProviderStatus& st : channel_.ProviderStatuses()) {
-    if (st.ready) {
-      return false;
-    }
-  }
-  return true;
+  return !channel_.Models().Catalog().HasReadyProvider();
 }
 
 void TuiController::RefreshStartupHeader() {
@@ -208,12 +202,14 @@ void TuiController::RefreshStartupHeader() {
                                  (renderer_.mode() == TuiMode::kFullscreen &&
                                   eff.tui.fullscreen_scrollbar == "always");
   const int content_w = reserve_scrollbar ? std::max(1, width - 1) : width;
+  const std::vector<pike::ai::ScopedModel> scoped_models =
+      channel_.Models().Catalog().ScopedModels();
   const StartupHeaderOptions header_opts{
       .verbose = verbose_startup_,
       .expanded = expand_tools_,
       .output_pad = static_cast<int>(eff.tui.output_pad),
       .startup_diagnostics = &channel_.StartupDiagnostics(),
-      .scoped_models = &channel_.ScopedModels(),
+      .scoped_models = &scoped_models,
       .no_ready_providers = HasZeroReadyProviders(),
   };
   transcript_.SetStartupHeaderLines(RenderStartupHeaderLines(
@@ -265,8 +261,8 @@ void TuiController::Start() {
         }
         OnEvent(event);
       });
-  catalog_subscription_ =
-      channel_.SubscribeCatalogUpdated([this]() { OnCatalogUpdated(); });
+  catalog_subscription_ = channel_.Models().Catalog().SubscribeUpdated(
+      [this]() { OnCatalogUpdated(); });
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
   if (!should_prompt_trust && !has_cli_trust_override_ &&
@@ -314,7 +310,6 @@ void TuiController::Stop() {
   clipboard_read_in_flight_ = false;
   ++clipboard_paste_generation_;
   active_model_refresh_op_.Cancel();
-  active_model_refresh_op_ = {};
   port_.SetKeepAwake(false);
   catalog_subscription_ = {};
   subscription_ = {};

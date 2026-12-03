@@ -424,25 +424,20 @@ std::string BuildFooterRightModelText(
     const pike::frontend::SessionChannel& channel,
     const std::optional<pike::ai::ModelInfo>& model_info) {
   std::string model_name;
+  const std::string& active_model =
+      !base.model.empty() ? base.model : channel.Snapshot().model;
   if (model_info.has_value() && !model_info->id.empty()) {
     model_name = model_info->id;
-  } else if (!channel.ActiveModel().empty()) {
-    model_name = std::string{channel.ActiveModel()};
-  } else if (!base.model.empty()) {
-    model_name = base.model;
-  } else if (channel.ProviderName() == "mock") {
+  } else if (!active_model.empty()) {
+    model_name = active_model;
+  } else if (channel.Models().Inference().IsMock() || base.provider == "mock") {
     model_name = "mock";
   } else {
-    bool any_ready = false;
-    for (const pike::ai::ProviderStatus& st : channel.ProviderStatuses()) {
-      if (st.ready) {
-        any_ready = true;
-        break;
-      }
-    }
-    model_name = (!any_ready && channel.AvailableModels().empty())
-                     ? "no provider (/provider)"
-                     : "no-model";
+    const bool any_ready = channel.Models().Catalog().HasReadyProvider();
+    model_name =
+        (!any_ready && channel.Models().Catalog().AvailableModels().empty())
+            ? "no provider (/provider)"
+            : "no-model";
   }
 
   const bool show_thinking =
@@ -457,9 +452,10 @@ std::string BuildFooterRightModelText(
 }
 
 bool HasMultipleProviders(const pike::frontend::SessionChannel& channel) {
-  std::set<std::string_view> distinct_providers;
-  for (const pike::ai::ModelInfo& m : channel.AvailableModels()) {
-    if (!m.provider.empty()) {
+  std::set<std::string> distinct_providers;
+  for (const pike::ai::ModelInfo& m :
+       channel.Models().Catalog().AvailableModels()) {
+    if (m.kind == pike::ai::ModelKind::kChat && !m.provider.empty()) {
       distinct_providers.insert(m.provider);
     }
   }
@@ -476,7 +472,13 @@ std::string_view ResolveFooterProvider(
   if (!base.provider.empty()) {
     return base.provider;
   }
-  return channel.ProviderName();
+  if (!channel.Snapshot().provider.empty()) {
+    return channel.Snapshot().provider;
+  }
+  if (channel.Models().Inference().IsMock()) {
+    return "mock";
+  }
+  return {};
 }
 
 std::string ComposeFooterLine2(std::string styled_left,
@@ -879,7 +881,7 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
       BuildFooterLine1(base_, git_watcher_, width, theme_);
 
   // Line 2: stats left, (<provider>) <model> • <thinking> right
-  const auto model_info = channel_.CurrentModelInfo();
+  const auto model_info = CurrentModelInfo();
   const pike::session::SessionStats usage =
       pike::session::ComputeSessionStats(base_, model_info);
   std::string styled_left = BuildFooterLeftStats(base_, usage, width, theme_);

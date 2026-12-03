@@ -34,17 +34,17 @@ constexpr std::array<ProtocolChoice, 4> kProtocolChoices = {{
 }};
 
 struct AuthModeChoice {
-  pike::frontend::ProviderAuthMode mode;
+  pike::ai::ProviderAuthMode mode;
   std::string_view label;
   std::string_view description;
 };
 
 constexpr std::array<AuthModeChoice, 3> kAuthModeChoices = {{
-    {pike::frontend::ProviderAuthMode::kStoredKey, "Saved API key (masked)",
+    {pike::ai::ProviderAuthMode::kStoredKey, "Saved API key (masked)",
      "Stored in mode-0600 provider-credentials.json"},
-    {pike::frontend::ProviderAuthMode::kEnvVar, "Environment variable",
+    {pike::ai::ProviderAuthMode::kEnvVar, "Environment variable",
      "Read key from api_key_env at runtime"},
-    {pike::frontend::ProviderAuthMode::kNoAuth, "Loopback no-auth",
+    {pike::ai::ProviderAuthMode::kNoAuth, "Loopback no-auth",
      "Unauthenticated localhost / 127.0.0.1 / [::1]"},
 }};
 
@@ -82,7 +82,7 @@ std::size_t ProtocolIndex(pike::ai::ProviderProtocol proto) noexcept {
   return 0;
 }
 
-std::size_t AuthModeIndex(pike::frontend::ProviderAuthMode mode) noexcept {
+std::size_t AuthModeIndex(pike::ai::ProviderAuthMode mode) noexcept {
   for (std::size_t i = 0; i < kAuthModeChoices.size(); ++i) {
     if (kAuthModeChoices[i].mode == mode) {
       return i;
@@ -319,7 +319,7 @@ void AppendProviderAuthModeBody(std::vector<std::string>& lines,
   state.sub_index = std::min(state.sub_index, kAuthModeChoices.size() - 1);
   for (std::size_t i = 0; i < kAuthModeChoices.size(); ++i) {
     const bool disabled =
-        kAuthModeChoices[i].mode == pike::frontend::ProviderAuthMode::kNoAuth &&
+        kAuthModeChoices[i].mode == pike::ai::ProviderAuthMode::kNoAuth &&
         !state.draft.is_loopback;
     AppendProviderChoiceRow(
         lines, i == state.sub_index, kAuthModeChoices[i].label,
@@ -487,9 +487,7 @@ void HandleProviderAddNameKey(const InputEvent& event,
   }
   if (keybindings.Matches(event, "tui.select.confirm")) {
     const std::string name{TrimAsciiView(state.input_buffer)};
-    if (const auto st =
-            pike::frontend::ProviderManager::ValidateProviderName(name);
-        !st.has_value()) {
+    if (const auto st = pike::ai::ValidateProviderName(name); !st.has_value()) {
       SetProviderInlineError(state, st.error().message, host);
       return;
     }
@@ -518,18 +516,16 @@ void HandleProviderAddUrlKey(const InputEvent& event,
   }
   if (keybindings.Matches(event, "tui.select.confirm")) {
     const std::string raw_url{TrimAsciiView(state.input_buffer)};
-    const auto strict_check =
-        pike::frontend::ProviderManager::ValidateAndNormalizeUrl(
-            raw_url, /*allow_insecure_http=*/false);
+    const auto strict_check = pike::ai::ValidateAndNormalizeUrl(
+        raw_url, /*allow_insecure_http=*/false);
     if (strict_check.has_value()) {
       state.draft.base_url = strict_check->normalized_url;
       state.draft.is_loopback = strict_check->is_loopback;
       state.draft.needs_http_confirm = false;
       state.draft.allow_insecure_http = false;
     } else {
-      const auto relaxed_check =
-          pike::frontend::ProviderManager::ValidateAndNormalizeUrl(
-              raw_url, /*allow_insecure_http=*/true);
+      const auto relaxed_check = pike::ai::ValidateAndNormalizeUrl(
+          raw_url, /*allow_insecure_http=*/true);
       if (!relaxed_check.has_value() || !relaxed_check->is_insecure_http) {
         SetProviderInlineError(state, strict_check.error().message, host);
         return;
@@ -540,8 +536,7 @@ void HandleProviderAddUrlKey(const InputEvent& event,
       state.draft.allow_insecure_http = false;
     }
     state.draft.protocol =
-        pike::frontend::ProviderManager::InferDefaultProtocol(
-            state.draft.name, state.draft.base_url);
+        pike::ai::InferDefaultProtocol(state.draft.name, state.draft.base_url);
     state.sub_index = ProtocolIndex(state.draft.protocol);
     ClearProviderBanner(state);
     state.mode = ProviderOverlayMode::kAddProtocol;
@@ -604,7 +599,7 @@ void HandleProviderAddAuthModeKey(const InputEvent& event,
   const auto chosen =
       kAuthModeChoices[std::min(state.sub_index, kAuthModeChoices.size() - 1)]
           .mode;
-  if (chosen == pike::frontend::ProviderAuthMode::kNoAuth &&
+  if (chosen == pike::ai::ProviderAuthMode::kNoAuth &&
       !state.draft.is_loopback) {
     SetProviderInlineError(
         state,
@@ -614,13 +609,13 @@ void HandleProviderAddAuthModeKey(const InputEvent& event,
   }
   state.draft.auth_mode = chosen;
   ClearProviderBanner(state);
-  if (chosen == pike::frontend::ProviderAuthMode::kStoredKey) {
+  if (chosen == pike::ai::ProviderAuthMode::kStoredKey) {
     WipeString(state.secret_buffer);
     state.mode = ProviderOverlayMode::kAddAuthValue;
     host.OnRequestRender();
     return;
   }
-  if (chosen == pike::frontend::ProviderAuthMode::kEnvVar) {
+  if (chosen == pike::ai::ProviderAuthMode::kEnvVar) {
     state.input_buffer = state.draft.api_key_env;
     state.mode = ProviderOverlayMode::kAddAuthValue;
     host.OnRequestRender();
@@ -645,7 +640,7 @@ void HandleProviderAddAuthValueKey(const InputEvent& event,
     host.OnRequestRender();
     return;
   }
-  if (state.draft.auth_mode == pike::frontend::ProviderAuthMode::kStoredKey) {
+  if (state.draft.auth_mode == pike::ai::ProviderAuthMode::kStoredKey) {
     if (keybindings.Matches(event, "tui.select.confirm")) {
       const std::string key{TrimAsciiView(state.secret_buffer)};
       if (key.empty()) {
@@ -675,8 +670,7 @@ void HandleProviderAddAuthValueKey(const InputEvent& event,
 
   if (keybindings.Matches(event, "tui.select.confirm")) {
     const std::string env_var{TrimAsciiView(state.input_buffer)};
-    if (const auto st =
-            pike::frontend::ProviderManager::ValidateEnvVarName(env_var);
+    if (const auto st = pike::ai::ValidateEnvVarName(env_var);
         !st.has_value()) {
       SetProviderInlineError(state, st.error().message, host);
       return;
@@ -756,6 +750,10 @@ void OverlayController::OpenProviderOverlay(
       if (!provider_.entries[i].is_add_custom &&
           provider_.entries[i].status.name == initial_login_provider) {
         selector_index_ = i;
+        provider_.target_provider = provider_.entries[i].status.name;
+        provider_.actions = BuildActionsForEntry(provider_.entries[i]);
+        provider_.sub_index = 0;
+        WipeString(provider_.secret_buffer);
         provider_.mode = ProviderOverlayMode::kApiKeyInput;
         found = true;
         break;
@@ -864,8 +862,7 @@ std::string OverlayController::BuildProviderTitle() const {
     case ProviderOverlayMode::kAddAuthMode:
       return "Add custom gateway (4/4: Authentication)";
     case ProviderOverlayMode::kAddAuthValue:
-      return provider_.draft.auth_mode ==
-                     pike::frontend::ProviderAuthMode::kStoredKey
+      return provider_.draft.auth_mode == pike::ai::ProviderAuthMode::kStoredKey
                  ? "Add custom gateway (API key)"
                  : "Add custom gateway (Env variable)";
     case ProviderOverlayMode::kAddConfirmHttp:
@@ -947,8 +944,7 @@ void OverlayController::AppendProviderOverlayBody(
       AppendProviderAuthModeBody(lines, provider_, theme, inner_w);
       return;
     case ProviderOverlayMode::kAddAuthValue:
-      if (provider_.draft.auth_mode ==
-          pike::frontend::ProviderAuthMode::kStoredKey) {
+      if (provider_.draft.auth_mode == pike::ai::ProviderAuthMode::kStoredKey) {
         AppendProviderTextStepBody(
             lines, provider_,
             "  Enter API key for '" +

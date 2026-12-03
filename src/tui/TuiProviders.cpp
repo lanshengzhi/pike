@@ -1,8 +1,9 @@
 #include "TuiController.hpp"
 
+#include "pike/support/Task.hpp"
+
 #include <algorithm>
 #include <cstdlib>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -11,7 +12,7 @@
 namespace pike::tui::detail {
 namespace {
 
-std::string FormatProbeSummary(const pike::frontend::ProviderProbeResult& r) {
+std::string FormatProbeSummary(const pike::ai::ProviderProbeResult& r) {
   std::string out = "HTTP " + std::to_string(r.http_status) + " · " +
                     std::to_string(r.model_count) +
                     (r.model_count == 1 ? " model" : " models") + " (" +
@@ -20,7 +21,7 @@ std::string FormatProbeSummary(const pike::frontend::ProviderProbeResult& r) {
 }
 
 std::string ExtractProbeFailure(
-    const pike::Result<pike::frontend::ProviderProbeResult>& res) {
+    const pike::Result<pike::ai::ProviderProbeResult>& res) {
   if (!res.has_value()) {
     return res.error().message.empty()
                ? std::string{pike::ErrorCodeName(res.error().code)}
@@ -37,40 +38,14 @@ std::string ExtractProbeFailure(
 
 }  // namespace
 
-pike::frontend::ProviderManagerPaths
-TuiController::ProviderManagerPathsForSession() const {
-  return pike::frontend::ProviderManagerPaths{
-      .cwd = !base_.cwd.empty() ? base_.cwd
-                                : std::string{channel_.WorkspaceRoot()},
-      .config_dir = base_.resources.config_dir,
-  };
-}
-
-pike::HttpClient& TuiController::EnsureProviderHttp() {
-  if (!provider_http_.has_value()) {
-    provider_http_.emplace(pike::HttpClient::CreateUntraced(channel_.Loop()));
-  }
-  return *provider_http_;
-}
-
 void TuiController::CancelPendingProviderOps() noexcept {
   active_provider_op_.Cancel();
 }
 
-std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries(
-    std::string* warning_out) const {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
-  std::vector<pike::ai::ProviderStatus> statuses = channel_.ProviderStatuses();
-  if (statuses.empty()) {
-    if (auto report = mgr.ListProviders(); report.has_value()) {
-      statuses = std::move(report->providers);
-      if (warning_out != nullptr && !report->warnings.empty()) {
-        *warning_out = report->warnings.front();
-      }
-    } else if (warning_out != nullptr) {
-      *warning_out = report.error().message;
-    }
-  }
+std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries()
+    const {
+  std::vector<pike::ai::ProviderStatus> statuses =
+      channel_.Models().Catalog().ProviderStatuses();
 
   std::vector<ProviderOverlayEntry> ready_entries;
   std::vector<ProviderOverlayEntry> inactive_entries;
@@ -113,53 +88,25 @@ std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries(
 }
 
 void TuiController::OpenProviderOverlay(std::string initial_login_provider) {
-  std::string warning;
-  std::vector<ProviderOverlayEntry> entries =
-      BuildProviderOverlayEntries(&warning);
-  const bool has_warning = !warning.empty();
-  overlays_.OpenProviderOverlay(std::move(entries), std::move(warning),
-                                /*status_is_error=*/has_warning,
+  overlays_.OpenProviderOverlay(BuildProviderOverlayEntries(),
+                                /*status_banner=*/{},
+                                /*status_is_error=*/false,
                                 /*status_is_success=*/false,
                                 std::move(initial_login_provider));
   Render();
 }
 
-void TuiController::ReloadProvidersAsync(bool refresh_catalog,
-                                         std::string status_banner,
-                                         bool is_error, bool is_success) {
-  const std::uint64_t gen = active_provider_op_.Begin();
-  const auto weak = lifetime_.Weak();
-
-  active_provider_op_.AttachOp(
-      gen,
-      channel_.ReloadProviders(
-          [weak, gen, banner = std::move(status_banner), is_error, is_success](
-              pike::Result<pike::frontend::SessionChannel::ProviderReloadResult>
-                  res) mutable {
-            TuiController* self = weak.Get();
-            if (self == nullptr || !self->active_provider_op_.IsCurrent(gen)) {
-              return;
-            }
-            self->active_provider_op_.Clear(gen);
-            std::string final_banner = std::move(banner);
-            bool final_error = is_error;
-            bool final_success = is_success;
-            if (!res.has_value()) {
-              final_banner = "Reload failed: " + res.error().message;
-              final_error = true;
-              final_success = false;
-            }
-            self->status_message_ = final_banner;
-            self->RefreshStartupHeader();
-            if (self->overlays_.Kind() == OverlayKind::kProvider) {
-              self->overlays_.RefreshProviderOverlay(
-                  self->BuildProviderOverlayEntries(), std::move(final_banner),
-                  final_error, final_success,
-                  /*return_to_list=*/true);
-            }
-            self->Render();
-          },
-          refresh_catalog));
+void TuiController::FinishProviderOverlayUpdate(std::string status_banner,
+                                                bool is_error, bool is_success,
+                                                bool return_to_list) {
+  status_message_ = status_banner;
+  RefreshStartupHeader();
+  if (overlays_.Kind() == OverlayKind::kProvider) {
+    overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
+                                     std::move(status_banner), is_error,
+                                     is_success, return_to_list);
+  }
+  Render();
 }
 
 void TuiController::OnCatalogUpdated() {
@@ -173,7 +120,7 @@ void TuiController::OnCatalogUpdated() {
   }
   if (overlays_.Kind() == OverlayKind::kModel) {
     std::vector<pike::ai::ModelInfo> scoped;
-    for (const auto& sm : channel_.ScopedModels()) {
+    for (const auto& sm : channel_.Models().Catalog().ScopedModels()) {
       scoped.push_back(sm.model);
     }
     overlays_.RefreshModelOverlay(BuildAvailableModelsList(), std::move(scoped),
@@ -183,9 +130,8 @@ void TuiController::OnCatalogUpdated() {
                                          false);
   } else if (overlays_.Kind() == OverlayKind::kProvider &&
              overlays_.ProviderMode() == ProviderOverlayMode::kList) {
-    std::string warning;
-    overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(&warning),
-                                     std::move(warning),
+    overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
+                                     /*status_banner=*/{},
                                      /*status_is_error=*/false,
                                      /*status_is_success=*/false,
                                      /*return_to_list=*/false);
@@ -195,8 +141,7 @@ void TuiController::OnCatalogUpdated() {
 
 void TuiController::OnProviderLogin(const std::string& name,
                                     const std::string& api_key) {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
-  const pike::Status saved = mgr.LoginProvider(name, api_key);
+  const auto saved = channel_.Models().Providers().Login(name, api_key);
   if (!saved.has_value()) {
     status_message_ = ResultMessage(saved.error());
     overlays_.SetProviderError(saved.error().message,
@@ -211,12 +156,15 @@ void TuiController::OnProviderLogin(const std::string& name,
   Render();
 
   const auto weak = lifetime_.Weak();
+  auto task = channel_.Models().Providers().Probe(
+      pike::ai::SavedProviderTarget{.name = name},
+      pike::ai::ProbeOptions{.save_cache = true},
+      active_provider_op_.cancel.Token());
   active_provider_op_.AttachOp(
       gen,
-      mgr.StartTestProvider(
-          EnsureProviderHttp(), name,
-          [weak, gen,
-           name](pike::Result<pike::frontend::ProviderProbeResult> res) {
+      pike::StartTask(
+          channel_.Loop(), std::move(task),
+          [weak, gen, name](pike::Result<pike::ai::ProviderProbeResult> res) {
             TuiController* self = weak.Get();
             if (self == nullptr || !self->active_provider_op_.IsCurrent(gen)) {
               return;
@@ -225,15 +173,13 @@ void TuiController::OnProviderLogin(const std::string& name,
             if (res.has_value() && res->ok) {
               self->provider_unreachable_reasons_.erase(name);
               self->provider_probe_notes_[name] = FormatProbeSummary(*res);
-              self->ReloadProvidersAsync(
-                  /*refresh_catalog=*/true,
+              self->FinishProviderOverlayUpdate(
                   "Saved key for " + name + " · " + FormatProbeSummary(*res),
                   /*is_error=*/false, /*is_success=*/true);
             } else {
               const std::string err = ExtractProbeFailure(res);
               self->provider_unreachable_reasons_[name] = err;
-              self->ReloadProvidersAsync(
-                  /*refresh_catalog=*/false,
+              self->FinishProviderOverlayUpdate(
                   "Saved key for " + name +
                       ", but /models probe failed: " + err,
                   /*is_error=*/true, /*is_success=*/false);
@@ -242,8 +188,7 @@ void TuiController::OnProviderLogin(const std::string& name,
 }
 
 void TuiController::OnProviderLogout(const std::string& name) {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
-  const auto removed = mgr.LogoutProvider(name);
+  const auto removed = channel_.Models().Providers().Logout(name);
   if (!removed.has_value()) {
     status_message_ = ResultMessage(removed.error());
     overlays_.SetProviderError(removed.error().message,
@@ -255,13 +200,11 @@ void TuiController::OnProviderLogout(const std::string& name) {
   provider_probe_notes_.erase(name);
   const std::string msg = *removed ? ("Removed stored API key for " + name)
                                    : ("No stored API key found for " + name);
-  ReloadProvidersAsync(/*refresh_catalog=*/false, msg, /*is_error=*/false,
-                       /*is_success=*/true);
+  FinishProviderOverlayUpdate(msg, /*is_error=*/false, /*is_success=*/true);
 }
 
 void TuiController::OnProviderRemove(const std::string& name) {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
-  const auto removed = mgr.RemoveProvider(name);
+  const auto removed = channel_.Models().Providers().Remove(name);
   if (!removed.has_value()) {
     status_message_ = ResultMessage(removed.error());
     overlays_.SetProviderError(removed.error().message,
@@ -274,23 +217,24 @@ void TuiController::OnProviderRemove(const std::string& name) {
   const std::string msg = removed->is_preset
                               ? ("Reset custom override for preset " + name)
                               : ("Removed provider " + name);
-  ReloadProvidersAsync(/*refresh_catalog=*/false, msg, /*is_error=*/false,
-                       /*is_success=*/true);
+  FinishProviderOverlayUpdate(msg, /*is_error=*/false, /*is_success=*/true);
 }
 
 void TuiController::OnProviderTest(const std::string& name) {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
   const std::uint64_t gen = active_provider_op_.Begin();
   overlays_.SetProviderProbing("Testing " + name + " /models...");
   Render();
 
   const auto weak = lifetime_.Weak();
+  auto task = channel_.Models().Providers().Probe(
+      pike::ai::SavedProviderTarget{.name = name},
+      pike::ai::ProbeOptions{.save_cache = true},
+      active_provider_op_.cancel.Token());
   active_provider_op_.AttachOp(
       gen,
-      mgr.StartTestProvider(
-          EnsureProviderHttp(), name,
-          [weak, gen,
-           name](pike::Result<pike::frontend::ProviderProbeResult> res) {
+      pike::StartTask(
+          channel_.Loop(), std::move(task),
+          [weak, gen, name](pike::Result<pike::ai::ProviderProbeResult> res) {
             TuiController* self = weak.Get();
             if (self == nullptr || !self->active_provider_op_.IsCurrent(gen)) {
               return;
@@ -299,37 +243,28 @@ void TuiController::OnProviderTest(const std::string& name) {
             if (res.has_value() && res->ok) {
               self->provider_unreachable_reasons_.erase(name);
               self->provider_probe_notes_[name] = FormatProbeSummary(*res);
-              self->ReloadProvidersAsync(
-                  /*refresh_catalog=*/true,
+              self->FinishProviderOverlayUpdate(
                   "Tested " + name + " · " + FormatProbeSummary(*res),
                   /*is_error=*/false, /*is_success=*/true);
             } else {
               const std::string err = ExtractProbeFailure(res);
               self->provider_unreachable_reasons_[name] = err;
-              self->status_message_ = name + " unreachable: " + err;
-              if (self->overlays_.Kind() == OverlayKind::kProvider) {
-                self->overlays_.RefreshProviderOverlay(
-                    self->BuildProviderOverlayEntries(),
-                    name + " unreachable: " + err,
-                    /*status_is_error=*/true,
-                    /*status_is_success=*/false,
-                    /*return_to_list=*/true);
-              }
-              self->Render();
+              self->FinishProviderOverlayUpdate(name + " unreachable: " + err,
+                                                /*is_error=*/true,
+                                                /*is_success=*/false);
             }
           }));
 }
 
 void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
-  const pike::frontend::ProviderManager mgr{ProviderManagerPathsForSession()};
   const std::uint64_t gen = active_provider_op_.Begin();
 
-  if (draft.auth_mode == pike::frontend::ProviderAuthMode::kEnvVar) {
+  if (draft.auth_mode == pike::ai::ProviderAuthMode::kEnvVar) {
     const char* env_val = !draft.api_key_env.empty()
                               ? std::getenv(draft.api_key_env.c_str())
                               : nullptr;
     if (env_val == nullptr || env_val[0] == '\0') {
-      const pike::frontend::AddProviderRequest add_req{
+      const pike::ai::AddProviderRequest add_req{
           .name = draft.name,
           .base_url = draft.base_url,
           .protocol = draft.protocol,
@@ -338,7 +273,8 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
           .api_key_env = draft.api_key_env,
           .allow_insecure_http = draft.allow_insecure_http,
       };
-      const auto saved = mgr.AddProvider(add_req);
+      const auto saved = channel_.Models().Providers().Add(add_req);
+      active_provider_op_.Clear(gen);
       if (!saved.has_value()) {
         status_message_ = ResultMessage(saved.error());
         overlays_.SetProviderError(saved.error().message,
@@ -348,11 +284,9 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
       }
       provider_unreachable_reasons_.erase(draft.name);
       provider_probe_notes_.erase(draft.name);
-      ReloadProvidersAsync(
-          /*refresh_catalog=*/false,
-          "Saved '" + draft.name + "'; export " + draft.api_key_env +
-              " to activate",
-          /*is_error=*/false, /*is_success=*/true);
+      FinishProviderOverlayUpdate("Saved '" + draft.name + "'; export " +
+                                      draft.api_key_env + " to activate",
+                                  /*is_error=*/false, /*is_success=*/true);
       return;
     }
   }
@@ -360,28 +294,28 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
   overlays_.SetProviderProbing("Probing " + draft.name + " /models...");
   Render();
 
-  pike::frontend::ProviderProbeRequest probe_req{
+  pike::ai::CandidateProviderTarget target{
       .name = draft.name,
       .protocol = draft.protocol,
       .base_url = draft.base_url,
-      .api_key_env =
-          draft.auth_mode == pike::frontend::ProviderAuthMode::kEnvVar
-              ? draft.api_key_env
-              : std::string{},
-      .api_key = draft.auth_mode == pike::frontend::ProviderAuthMode::kStoredKey
+      .api_key_env = draft.auth_mode == pike::ai::ProviderAuthMode::kEnvVar
+                         ? draft.api_key_env
+                         : std::string{},
+      .api_key = draft.auth_mode == pike::ai::ProviderAuthMode::kStoredKey
                      ? draft.api_key
                      : std::string{},
       .allow_insecure_http = draft.allow_insecure_http,
-      .save_cache = true,
   };
 
   const auto weak = lifetime_.Weak();
+  auto task = channel_.Models().Providers().Probe(
+      std::move(target), pike::ai::ProbeOptions{.save_cache = true},
+      active_provider_op_.cancel.Token());
   active_provider_op_.AttachOp(
       gen,
-      mgr.StartProbe(
-          EnsureProviderHttp(), std::move(probe_req),
-          [weak, gen,
-           draft](pike::Result<pike::frontend::ProviderProbeResult> res) {
+      pike::StartTask(
+          channel_.Loop(), std::move(task),
+          [weak, gen, draft](pike::Result<pike::ai::ProviderProbeResult> res) {
             TuiController* self = weak.Get();
             if (self == nullptr || !self->active_provider_op_.IsCurrent(gen)) {
               return;
@@ -397,9 +331,7 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
               return;
             }
 
-            const pike::frontend::ProviderManager save_mgr{
-                self->ProviderManagerPathsForSession()};
-            pike::frontend::AddProviderRequest add_req{
+            const pike::ai::AddProviderRequest add_req{
                 .name = draft.name,
                 .base_url = draft.base_url,
                 .protocol = draft.protocol,
@@ -408,7 +340,7 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
                 .api_key_env = draft.api_key_env,
                 .allow_insecure_http = draft.allow_insecure_http,
             };
-            const auto saved = save_mgr.AddProvider(add_req);
+            const auto saved = self->channel_.Models().Providers().Add(add_req);
             if (!saved.has_value()) {
               self->status_message_ = ResultMessage(saved.error());
               self->overlays_.SetProviderError(saved.error().message,
@@ -418,19 +350,46 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
             }
             self->provider_unreachable_reasons_.erase(draft.name);
             self->provider_probe_notes_[draft.name] = FormatProbeSummary(*res);
-            self->ReloadProvidersAsync(
-                /*refresh_catalog=*/true,
+            self->FinishProviderOverlayUpdate(
                 "Added " + draft.name + " · " + FormatProbeSummary(*res),
                 /*is_error=*/false, /*is_success=*/true);
           }));
 }
 
 void TuiController::OnProviderReload() {
+  if (channel_.Models().Inference().IsMock()) {
+    FinishProviderOverlayUpdate("Reloaded providers and catalog",
+                                /*is_error=*/false, /*is_success=*/true);
+    return;
+  }
+  const std::uint64_t gen = active_provider_op_.Begin();
   overlays_.SetProviderProbing("Reloading providers and catalog...");
   Render();
-  ReloadProvidersAsync(/*refresh_catalog=*/true,
-                       "Reloaded providers and catalog", /*is_error=*/false,
-                       /*is_success=*/true);
+
+  const auto weak = lifetime_.Weak();
+  auto task = channel_.Models().Providers().Reload(
+      pike::ai::ReloadOptions{.refresh_catalog = true, .force_refresh = true},
+      active_provider_op_.cancel.Token());
+  active_provider_op_.AttachOp(
+      gen,
+      pike::StartTask(
+          channel_.Loop(), std::move(task),
+          [weak, gen](pike::Result<pike::ai::ReloadReport> res) {
+            TuiController* self = weak.Get();
+            if (self == nullptr || !self->active_provider_op_.IsCurrent(gen)) {
+              return;
+            }
+            self->active_provider_op_.Clear(gen);
+            if (!res.has_value()) {
+              self->FinishProviderOverlayUpdate(
+                  "Reload failed: " + res.error().message,
+                  /*is_error=*/true, /*is_success=*/false);
+              return;
+            }
+            self->FinishProviderOverlayUpdate("Reloaded providers and catalog",
+                                              /*is_error=*/false,
+                                              /*is_success=*/true);
+          }));
 }
 
 }  // namespace pike::tui::detail

@@ -5,10 +5,9 @@
 #include "Keybindings.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ProviderTypes.hpp"
 #include "pike/ai/Thinking.hpp"
-#include "pike/frontend/ProviderManager.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
@@ -330,8 +329,7 @@ struct ProviderAddDraft {
   std::string base_url{};
   pike::ai::ProviderProtocol protocol{
       pike::ai::ProviderProtocol::kOpenAiChatCompletions};
-  pike::frontend::ProviderAuthMode auth_mode{
-      pike::frontend::ProviderAuthMode::kStoredKey};
+  pike::ai::ProviderAuthMode auth_mode{pike::ai::ProviderAuthMode::kStoredKey};
   std::string api_key{};
   std::string api_key_env{};
   bool is_loopback{false};
