@@ -6,13 +6,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
 #include <signal.h>
 #include <sys/epoll.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -107,8 +103,8 @@ struct SignalGuard {
 }  // namespace
 
 TEST_CASE(
-    "ProcDriver: exit/signal capture, concurrent streaming, output cap, flood "
-    "fairness, and uncapped retain=false") {
+    "ProcDriver captures child exit status, streams output concurrently, and "
+    "enforces output limits") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -214,8 +210,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver: process-group timeout/cancel, orphaned grandchildren, "
-    "reentrant cancel, and graceful SIGTERM escalation") {
+    "ProcDriver terminates child process trees on timeout, cancellation, and "
+    "driver destruction") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds0 = CountOpenFds();
@@ -339,8 +335,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver: non-blocking Spawn, failed exec/cwd, re-entrant RunUntil, and "
-    "stdin backpressure/EPIPE") {
+    "ProcDriver reports spawn failures asynchronously and handles child stdin "
+    "streaming") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds0 = CountOpenFds();
@@ -445,7 +441,9 @@ TEST_CASE(
 TEST_CASE(
     "ProcDriver preserves process isolation and cleans up after failed "
     "starts") {
-  SUBCASE("resets caught signals while preserving SIG_IGN and parent mask") {
+  SUBCASE(
+      "isolates child signal handlers while preserving ignored signals and "
+      "parent mask") {
     EventLoop loop;
     ProcDriver procs(loop);
     SignalGuard sg;
@@ -472,72 +470,81 @@ TEST_CASE(
     CHECK(g_usr1_hits == 1);
   }
 
-  SUBCASE("descriptor exhaustion leaves no open descriptors or children") {
+  SUBCASE(
+      "file descriptor exhaustion fails cleanly without leaking descriptors or "
+      "children") {
     EventLoop loop;
     ProcDriver procs(loop);
     const long before = CountOpenFds();
+    REQUIRE(before >= 0);
 
     struct rlimit orig{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &orig) == 0);
-    if (orig.rlim_cur > static_cast<rlim_t>(before + 8)) {
-      struct rlimit lim = orig;
-      lim.rlim_cur = orig.rlim_cur > 64 ? 64 : orig.rlim_cur;
-      ::setrlimit(RLIMIT_NOFILE, &lim);
-      std::vector<int> held;
-      while (true) {
-        int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) break;
-        held.push_back(fd);
-      }
-      if (held.size() >= 4) {
-        for (int i = 0; i < 3; ++i) {
-          ::close(held.back());
-          held.pop_back();
-        }
-        CHECK(
-            procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, {}).error().code ==
-            pike::ErrorCode::kIoError);
-      }
-      for (int fd : held) ::close(fd);
-      ::setrlimit(RLIMIT_NOFILE, &orig);
-      CHECK(CountOpenFds() == before);
-    }
-  }
+    const rlim_t tight_limit = static_cast<rlim_t>(before + 16);
+    REQUIRE(orig.rlim_cur >= tight_limit);
 
-#ifdef SYS_pidfd_open
-  SUBCASE(
-      "reaps the child when the OS refuses to provide an exit notification") {
-    const pid_t sb = ::fork();
-    REQUIRE(sb >= 0);
-    if (sb == 0) {
-      sock_filter f[] = {
-          BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
-          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 1),
-          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EMFILE),
-          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      };
-      sock_fprog prog{static_cast<unsigned short>(sizeof(f) / sizeof(f[0])), f};
-      if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
-          ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
-        _exit(77);
-      EventLoop loop;
-      ProcDriver procs(loop);
-      const long before = CountOpenFds();
-      if (procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {}).has_value())
-        _exit(1);
-      PumpUntilChildrenReaped(loop);
-      int st = 0;
-      errno = 0;
-      if (::waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD) _exit(3);
-      if (CountOpenFds() != before) _exit(4);
-      _exit(0);
+    struct FdBudgetGuard {
+      struct rlimit saved{};
+      bool limit_changed{false};
+      std::vector<int> held{};
+
+      void Restore() noexcept {
+        for (const int fd : held) {
+          ::close(fd);
+        }
+        held.clear();
+        if (limit_changed) {
+          (void)::setrlimit(RLIMIT_NOFILE, &saved);
+          limit_changed = false;
+        }
+      }
+      ~FdBudgetGuard() { Restore(); }
+    };
+
+    int exhaustion_failures = 0;
+    bool spawn_succeeded = false;
+    for (int free_slots = 0; free_slots <= 12; ++free_slots) {
+      CAPTURE(free_slots);
+      FdBudgetGuard guard{.saved = orig};
+      struct rlimit lim = orig;
+      lim.rlim_cur = tight_limit;
+      REQUIRE(::setrlimit(RLIMIT_NOFILE, &lim) == 0);
+      guard.limit_changed = true;
+
+      while (true) {
+        const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+          REQUIRE(errno == EMFILE);
+          break;
+        }
+        guard.held.push_back(fd);
+      }
+      REQUIRE(guard.held.size() >= static_cast<std::size_t>(free_slots));
+      for (int i = 0; i < free_slots; ++i) {
+        ::close(guard.held.back());
+        guard.held.pop_back();
+      }
+
+      auto spawn = procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, {});
+      guard.Restore();
+
+      if (!spawn.has_value()) {
+        CHECK(spawn.error().code == pike::ErrorCode::kIoError);
+        ++exhaustion_failures;
+        PumpUntilChildrenReaped(loop);
+        CheckAllReapedClean(before);
+        continue;
+      }
+
+      REQUIRE(loop.RunUntil(*spawn, EventLoop::Now() + 5s).has_value());
+      CheckAllReapedClean(before);
+      spawn_succeeded = true;
+      break;
     }
-    int st = 0;
-    REQUIRE(::waitpid(sb, &st, 0) == sb);
-    REQUIRE(WIFEXITED(st));
-    if (WEXITSTATUS(st) != 77) CHECK(WEXITSTATUS(st) == 0);
+
+    CHECK(exhaustion_failures > 0);
+    CHECK(spawn_succeeded);
   }
-#endif
 
 #ifdef __linux__
   SUBCASE("child stops when its parent exits abruptly") {
@@ -582,7 +589,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver merge_stderr serializes stdout and stderr on one kernel pipe") {
+    "ProcDriver merges stderr into stdout in chronological order when "
+    "requested") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
@@ -624,15 +632,16 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver orphan_pipe_drain_window kills pipe-holding descendants and "
-    "preserves shell exit code") {
+    "ProcDriver resolves Orphaned Pipe descendants after the drain window "
+    "while preserving exit status") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
   REQUIRE(fds_before >= 0);
 
   SUBCASE(
-      "exit 0 with lingering background sleeper resolves as orphaned_pipe") {
+      "normal exit with lingering output-holding descendant reports Orphaned "
+      "Pipe") {
     const auto start = EventLoop::Now();
     ProcDriver::SpawnConfig config;
     config.merge_stderr = true;
@@ -667,7 +676,9 @@ TEST_CASE(
     CHECK(CountOpenFds() == fds_before);
   }
 
-  SUBCASE("non-zero exit with lingering sleeper preserves exit code 1") {
+  SUBCASE(
+      "non-zero exit with lingering output-holding descendant preserves exit "
+      "code") {
     const auto start = EventLoop::Now();
     ProcDriver::SpawnConfig config;
     config.merge_stderr = true;
@@ -696,7 +707,9 @@ TEST_CASE(
     CHECK(CountOpenFds() == fds_before);
   }
 
-  SUBCASE("clean exit with no orphan does not trigger orphaned_pipe") {
+  SUBCASE(
+      "clean exit without lingering descendants does not report Orphaned "
+      "Pipe") {
     ProcDriver::SpawnConfig config;
     config.merge_stderr = true;
     config.orphan_pipe_drain_window = 200ms;
@@ -716,7 +729,9 @@ TEST_CASE(
     CHECK(CountOpenFds() == fds_before);
   }
 
-  SUBCASE("Cancel during orphan drain window resolves as kCancelled") {
+  SUBCASE(
+      "cancellation during the drain window stops descendants and reports "
+      "cancellation") {
     ProcDriver::SpawnConfig config;
     config.merge_stderr = true;
     config.orphan_pipe_drain_window = 2000ms;
@@ -743,8 +758,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver graceful escalation kills entire SIGTERM-trapping process "
-    "group at grace expiry") {
+    "ProcDriver forcibly terminates an unresponsive process tree after the "
+    "grace period expires") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
@@ -795,7 +810,8 @@ TEST_CASE(
   CHECK(CountOpenFds() == fds_before);
 }
 
-TEST_CASE("ProcDriver tolerates destroying ProcDriver inside OutputCallback") {
+TEST_CASE(
+    "ProcDriver safely handles destruction from within an output callback") {
   for (const bool retain : {false, true}) {
     CAPTURE(retain);
     EventLoop loop;

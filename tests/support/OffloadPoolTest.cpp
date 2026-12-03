@@ -66,7 +66,9 @@ void RunVoidTaskSync(EventLoop& loop, Task<void> task,
 
 }  // namespace
 
-TEST_CASE("OffloadPool executes work and delivers completion on the reactor") {
+TEST_CASE(
+    "Offload Pool executes work off-reactor and delivers completion on the "
+    "reactor") {
   EventLoop loop;
   auto pool_res = OffloadPool::Create(loop, 2);
   REQUIRE(pool_res.has_value());
@@ -118,7 +120,7 @@ TEST_CASE("OffloadPool executes work and delivers completion on the reactor") {
 }
 
 TEST_CASE(
-    "OffloadPool: CreateInline executes deterministically with zero background "
+    "Offload Pool inline mode executes deterministically without background "
     "threads") {
   EventLoop loop;
   auto pool_res = OffloadPool::CreateInline(loop);
@@ -136,9 +138,7 @@ TEST_CASE(
   CHECK(value == "inline-ok");
 }
 
-TEST_CASE(
-    "OffloadPool: CancelToken skips queued work and resumes early with "
-    "kCancelled") {
+TEST_CASE("Offload Pool skips cancelled queued work and resumes early") {
   EventLoop loop;
   auto pool_res = OffloadPool::Create(loop, 1);
   REQUIRE(pool_res.has_value());
@@ -210,7 +210,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("OffloadPool discards unfinished work when destroyed") {
+TEST_CASE("Offload Pool discards unfinished work on destruction") {
   EventLoop loop;
   auto pool_res = OffloadPool::CreateInline(loop);
   REQUIRE(pool_res.has_value());
@@ -236,8 +236,8 @@ TEST_CASE("OffloadPool discards unfinished work when destroyed") {
 }
 
 TEST_CASE(
-    "OffloadPool: worker threads block asynchronous signals so reactor "
-    "signalfd receives process-directed SIGWINCH") {
+    "Offload Pool leaves process-directed terminal signals deliverable on the "
+    "reactor thread") {
   EventLoop loop;
   // Spawn worker threads BEFORE blocking SIGWINCH on the reactor thread,
   // matching SessionChannel::Open() followed by TerminalSignalWatcher.
