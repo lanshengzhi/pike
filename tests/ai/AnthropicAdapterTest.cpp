@@ -13,6 +13,7 @@
 #include "pike/support/Task.hpp"
 
 #include "LoopbackHttpServer.hpp"
+#include "TestUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -379,25 +380,69 @@ TEST_CASE(
     next_script =
         pike::testing::HttpResponseScript{.status = 200, .hang = true};
     pike::CancelSource cancel_src;
-    pike::Status st = pike::Ok();
     (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30},
                                   [&]() { cancel_src.Cancel(); });
-    st = PumpStream(loop, adapter.Stream(req, {}, cancel_src.Token()),
-                    std::chrono::seconds{2});
+    const pike::Status st =
+        PumpStream(loop, adapter.Stream(req, {}, cancel_src.Token()),
+                   std::chrono::seconds{2});
     REQUIRE(!st.has_value());
     CHECK(st.error().code == pike::ErrorCode::kCancelled);
+    CHECK(http->InFlightCount() == 0);
+    CHECK(pike::test::PumpUntil(loop,
+                                [&] { return server.ConnectionCount() == 0; }));
+  }
+}
 
-    // RAII cancellation when StartTask AsyncOp is cancelled mid-flight.
-    auto op_raii = pike::StartTask(loop, adapter.Stream(req, {}));
-    const pike::OpId settle = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30}, [&]() {
+TEST_CASE(
+    "AnthropicAdapter cancels an in-flight stream on coroutine RAII teardown") {
+  pike::EventLoop loop;
+  {
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+
+    pike::testing::LoopbackHttpServer server{
+        loop, [](std::string_view) -> pike::testing::HttpResponseScript {
+          return {.status = 200, .hang = true};
+        }};
+    REQUIRE(server.ok());
+
+    AnthropicAdapter adapter{*http, AnthropicAdapter::Config{
+                                        .base_url = server.BaseUrl(),
+                                        .api_key = "sk-ant-test",
+                                    }};
+    InferenceRequest req;
+    req.model = "claude-sonnet-4-5";
+    req.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "hang"}};
+
+    const std::string idle_baseline = loop.DescribePending();
+
+    bool completed = false;
+    auto op_raii = pike::StartTask(loop, adapter.Stream(req, {}),
+                                   [&](pike::Status) { completed = true; });
+    const pike::OpId raii_op = op_raii.op;
+    REQUIRE(raii_op != 0);
+
+    REQUIRE(pike::test::PumpUntil(loop, [&] {
+      return http->InFlightCount() == 1 && server.ConnectionCount() == 1;
+    }));
+
+    bool cancel_fired = false;
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{10}, [&]() {
       op_raii.Cancel();
-      loop.Complete(settle);
+      cancel_fired = true;
     });
     REQUIRE(
-        loop.RunUntil(settle, pike::EventLoop::Now() + std::chrono::seconds{2})
+        loop.RunUntil(raii_op, pike::EventLoop::Now() + std::chrono::seconds{2})
             .has_value());
+    CHECK(cancel_fired);
+    CHECK_FALSE(completed);
+    CHECK(http->InFlightCount() == 0);
+    CHECK(pike::test::PumpUntil(loop,
+                                [&] { return server.ConnectionCount() == 0; }));
+    CHECK(loop.DescribePending() == idle_baseline);
   }
+  CHECK(pike::test::IsEventLoopIdle(loop));
 }
 
 TEST_CASE(
@@ -448,4 +493,78 @@ TEST_CASE(
   CHECK(stream.text == "ok");
   CHECK(last_req.find("x-api-key:") == std::string::npos);
   CHECK(last_req.find("authorization: Bearer gw-token") != std::string::npos);
+}
+
+TEST_CASE("AnthropicAdapter propagates SSE and tool-argument buffer overflow") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  pike::testing::HttpResponseScript next_script;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view) -> pike::testing::HttpResponseScript {
+        return next_script;
+      }};
+  REQUIRE(server.ok());
+
+  InferenceRequest req;
+  req.model = "claude-sonnet-4-5";
+  req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+
+  SUBCASE("oversized SSE line fails with protocol error") {
+    next_script = pike::testing::HttpResponseScript{
+        .status = 200,
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks = {"data: {\"p\":\"" + std::string(512, 'A') + "\"}\n\n"},
+    };
+    AnthropicAdapter bounded{*http,
+                             {.base_url = server.BaseUrl(),
+                              .api_key = "sk-ant-test",
+                              .max_sse_buffer_bytes = 256}};
+    const auto st = PumpStream(loop, bounded.Stream(req, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK_FALSE(st.error().partial_output_emitted);
+  }
+
+  SUBCASE(
+      "cumulative tool arguments exceeding buffer cap fail with protocol error "
+      "and partial_output_emitted") {
+    const std::string delta_event =
+        "event: content_block_delta\ndata: "
+        "{\"type\":\"content_block_delta\",\"index\":0,"
+        "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" +
+        std::string(80, 'x') + "\"}}\n\n";
+    next_script = pike::testing::HttpResponseScript{
+        .status = 200,
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {
+                "event: content_block_start\ndata: "
+                "{\"type\":\"content_block_start\",\"index\":0,"
+                "\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\","
+                "\"name\":\"write\",\"input\":{}}}\n\n",
+                delta_event,
+                delta_event,
+                delta_event,
+                delta_event,
+            },
+    };
+    AnthropicAdapter bounded{*http,
+                             {.base_url = server.BaseUrl(),
+                              .api_key = "sk-ant-test",
+                              .max_sse_buffer_bytes = 256}};
+    std::size_t arg_deltas = 0;
+    const auto st =
+        PumpStream(loop, bounded.Stream(req, [&](const StreamEvent& ev) {
+          if (const auto* td = std::get_if<ToolCallDelta>(&ev);
+              td != nullptr && !td->arguments_fragment.empty()) {
+            ++arg_deltas;
+          }
+        }));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK(st.error().partial_output_emitted);
+    CHECK(arg_deltas == 3);
+  }
 }
