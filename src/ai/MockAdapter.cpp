@@ -1,7 +1,7 @@
 #include "pike/ai/MockAdapter.hpp"
 
 #include "OpenAiStreamDecoder.hpp"
-#include "pike/ai/SseParser.hpp"
+#include "pike/support/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike_json/JsonWrite.hpp"
 

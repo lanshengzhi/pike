@@ -1,8 +1,8 @@
-#include "pike/ai/SseParser.hpp"
+#include "pike/support/SseParser.hpp"
 
 #include <utility>
 
-namespace pike::ai {
+namespace pike {
 
 SseParser::SseParser(EventCallback on_event, std::size_t max_buffer_bytes)
     : on_event_(std::move(on_event)), max_buffer_bytes_(max_buffer_bytes) {}
@@ -19,9 +19,9 @@ bool SseParser::FailOverflow() {
     event_name_ = "message";
     has_custom_event_ = false;
     overflow_error_ =
-        pike::MakeError(pike::ErrorCode::kProtocolError,
-                        "SSE stream exceeded maximum buffer size of " +
-                            std::to_string(max_buffer_bytes_) + " bytes");
+        MakeError(ErrorCode::kProtocolError,
+                  "SSE stream exceeded maximum buffer size of " +
+                      std::to_string(max_buffer_bytes_) + " bytes");
   }
   return false;
 }
@@ -153,4 +153,4 @@ void SseParser::EmitEvent() {
   on_event_(event);
 }
 
-}  // namespace pike::ai
+}  // namespace pike

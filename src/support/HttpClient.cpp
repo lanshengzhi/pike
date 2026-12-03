@@ -266,7 +266,7 @@ HttpClient& HttpClient::operator=(HttpClient&& other) noexcept = default;
 
 Result<OpId> HttpClient::Start(HttpRequest request, Handlers handlers) {
   Impl& impl = *impl_;
-  if (impl.trace_path.empty()) {
+  if (impl.trace_path.empty() || !request.record_trace) {
     return impl.driver.Start(std::move(request), std::move(handlers));
   }
 

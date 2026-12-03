@@ -214,3 +214,139 @@ TEST_CASE("HttpClient records replayable traces with credentials redacted") {
   CHECK(replayed_text == "trace ok");
   CHECK(saw_stop);
 }
+
+TEST_CASE("HttpClient omits requests with record_trace=false from PIKE_TRACE") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string path = dir.Path() + "/trace.sse";
+  const ScopedEnv trace("PIKE_TRACE", path);
+  pike::EventLoop loop;
+
+  LoopbackHttpServer server{
+      loop, [](std::string_view req) {
+        if (req.find("/probe") != std::string_view::npos) {
+          return HttpResponseScript{
+              .headers = {{"X-Kind", "probe"}},
+              .chunks = {R"({"models":["probe-secret-model"]})"}};
+        }
+        return HttpResponseScript{.headers = {{"X-Kind", "inference"}},
+                                  .chunks = {"data: {\"ok\":true}\n\n"}};
+      }};
+  REQUIRE(server.ok());
+
+  CHECK(HttpRequest{}.record_trace);
+
+  auto client = HttpClient::Create(loop);
+  REQUIRE(client.has_value());
+  REQUIRE(client->Tracing());
+
+  // 1. An untraced buffered request before any traced transfer completes
+  //    normally without writing request/response bytes or opening .reqN files.
+  const auto probe1 =
+      RunBufferedSync(loop, *client,
+                      {.method = "GET",
+                       .url = server.BaseUrl() + "/probe?step=1",
+                       .record_trace = false});
+  REQUIRE(probe1.has_value());
+  CHECK(probe1->http_status == 200);
+  CHECK(probe1->body == R"({"models":["probe-secret-model"]})");
+  CHECK_FALSE(ReadFileToString(path + ".req1").has_value());
+
+  // 2. The first record_trace=true request lands in the primary trace path
+  //    (index 0), identical to a client that never ran the probe.
+  {
+    std::string body;
+    auto op = client->Start(
+        {.method = "POST",
+         .url = server.BaseUrl() + "/v1/messages",
+         .body = R"({"step":1})",
+         .record_trace = true},
+        {.on_body = [&](std::string_view chunk) { body.append(chunk); },
+         .on_complete =
+             [&](OpId, const pike::HttpTransferResult& r) { CHECK(r.ok()); }});
+    REQUIRE(op.has_value());
+    REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
+    CHECK(body == "data: {\"ok\":true}\n\n");
+  }
+
+  const auto primary_after_first = ReadFileToString(path);
+  REQUIRE(primary_after_first.has_value());
+  CHECK(primary_after_first->starts_with(": PIKE_TRACE v1\n"));
+  CHECK(primary_after_first->find("/v1/messages") != std::string::npos);
+  CHECK(primary_after_first->find("probe-secret-model") == std::string::npos);
+  CHECK(primary_after_first->find("/probe") == std::string::npos);
+  CHECK_FALSE(ReadFileToString(path + ".req1").has_value());
+
+  // 3. Another record_trace=false streaming request does not mutate the
+  //    primary trace file or create a .req1 sibling.
+  {
+    std::string body;
+    auto op = client->Start(
+        {.method = "GET",
+         .url = server.BaseUrl() + "/probe?step=2",
+         .record_trace = false},
+        {.on_body = [&](std::string_view chunk) { body.append(chunk); },
+         .on_complete =
+             [&](OpId, const pike::HttpTransferResult& r) { CHECK(r.ok()); }});
+    REQUIRE(op.has_value());
+    REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
+    CHECK(body == R"({"models":["probe-secret-model"]})");
+  }
+
+  const auto primary_after_probe2 = ReadFileToString(path);
+  REQUIRE(primary_after_probe2.has_value());
+  CHECK(*primary_after_probe2 == *primary_after_first);
+  CHECK_FALSE(ReadFileToString(path + ".req1").has_value());
+
+  // 4. A subsequent record_trace=true request takes .req1 without index gaps.
+  const auto traced2 =
+      RunBufferedSync(loop, *client,
+                      {.method = "POST",
+                       .url = server.BaseUrl() + "/v1/messages?step=2",
+                       .body = R"({"step":2})"});
+  REQUIRE(traced2.has_value());
+  CHECK(traced2->http_status == 200);
+
+  const auto req1 = ReadFileToString(path + ".req1");
+  REQUIRE(req1.has_value());
+  CHECK(req1->starts_with(": PIKE_TRACE v1\n"));
+  CHECK(req1->find("/v1/messages?step=2") != std::string::npos);
+  CHECK(req1->find("/probe") == std::string::npos);
+  CHECK_FALSE(ReadFileToString(path + ".req2").has_value());
+}
+
+TEST_CASE(
+    "HttpClient traced client running only record_trace=false writes no "
+    "transfer records") {
+  pike::test::TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string path = dir.Path() + "/only-untraced.sse";
+  const ScopedEnv trace("PIKE_TRACE", path);
+  pike::EventLoop loop;
+
+  LoopbackHttpServer server{loop, [](std::string_view) {
+                              return HttpResponseScript{
+                                  .headers = {{"X-Probe", "probe-hdr"}},
+                                  .chunks = {"probe-body-payload"}};
+                            }};
+  REQUIRE(server.ok());
+
+  {
+    auto client = HttpClient::Create(loop);
+    REQUIRE(client.has_value());
+    REQUIRE(client->Tracing());
+
+    const auto resp = RunBufferedSync(loop, *client,
+                                      {.method = "GET",
+                                       .url = server.BaseUrl() + "/models",
+                                       .record_trace = false});
+    REQUIRE(resp.has_value());
+    CHECK(resp->http_status == 200);
+    CHECK(resp->body == "probe-body-payload");
+  }
+
+  const auto contents = ReadFileToString(path);
+  REQUIRE(contents.has_value());
+  CHECK(*contents == ": PIKE_TRACE v1\n");
+  CHECK_FALSE(ReadFileToString(path + ".req1").has_value());
+}

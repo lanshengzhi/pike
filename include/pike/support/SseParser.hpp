@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace pike::ai {
+namespace pike {
 
 // Incremental, byte-safe Server-Sent Events parser with bounded buffering.
 //
@@ -49,14 +49,14 @@ class SseParser {
   [[nodiscard]] bool overflowed() const noexcept {
     return overflow_error_.has_value();
   }
-  [[nodiscard]] const std::optional<pike::Error>& error() const noexcept {
+  [[nodiscard]] const std::optional<Error>& error() const noexcept {
     return overflow_error_;
   }
-  [[nodiscard]] pike::Status status() const {
+  [[nodiscard]] Status status() const {
     if (overflow_error_.has_value()) {
       return std::unexpected(*overflow_error_);
     }
-    return pike::Ok();
+    return Ok();
   }
 
  private:
@@ -67,7 +67,7 @@ class SseParser {
 
   EventCallback on_event_;
   std::size_t max_buffer_bytes_{kDefaultMaxBufferBytes};
-  std::optional<pike::Error> overflow_error_{};
+  std::optional<Error> overflow_error_{};
   std::string pending_line_;
   std::string data_buffer_;
   std::string event_name_{"message"};
@@ -75,4 +75,4 @@ class SseParser {
   bool last_was_cr_{false};
 };
 
-}  // namespace pike::ai
+}  // namespace pike

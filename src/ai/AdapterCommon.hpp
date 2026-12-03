@@ -2,10 +2,10 @@
 
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/ai/SseParser.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/SseParser.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -78,14 +78,15 @@ class ActiveHttpStreams {
   ActiveHttpStreams& operator=(ActiveHttpStreams&&) = delete;
 
   using FeedEventFn =
-      std::move_only_function<pike::Status(const SseParser::Event&)>;
+      std::move_only_function<pike::Status(const pike::SseParser::Event&)>;
   using FinalizeFn = std::move_only_function<pike::Status()>;
 
   [[nodiscard]] pike::Result<pike::OpId> StartSseStream(
       pike::HttpRequest request, std::string provider_name,
       ProviderAdapter::EventCallback on_event, FeedEventFn feed_sse_event,
       FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete,
-      std::size_t max_sse_buffer_bytes = SseParser::kDefaultMaxBufferBytes);
+      std::size_t max_sse_buffer_bytes =
+          pike::SseParser::kDefaultMaxBufferBytes);
 
   bool Cancel(pike::OpId op) noexcept;
   bool CancelAll() noexcept;

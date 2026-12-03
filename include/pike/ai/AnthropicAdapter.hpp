@@ -1,8 +1,8 @@
 #pragma once
 
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/ai/SseParser.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/SseParser.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -29,7 +29,7 @@ class AnthropicAdapter final : public ProviderAdapter {
     std::chrono::milliseconds connect_timeout{10'000};
     std::chrono::milliseconds total_timeout{300'000};
     std::chrono::milliseconds idle_timeout{120'000};
-    std::size_t max_sse_buffer_bytes{SseParser::kDefaultMaxBufferBytes};
+    std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
   };
 
   AnthropicAdapter(pike::HttpClient& http, Config config);
