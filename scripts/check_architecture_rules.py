@@ -123,13 +123,19 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
     'json': frozenset(),
     'support': frozenset({'support'}),
     'config': frozenset({'support', 'config'}),
-    'ai': frozenset({'support', 'ai'}),
+    'ai': frozenset({'support', 'config', 'ai'}),
     'tools': frozenset({'support', 'config', 'ai', 'tools'}),
     'session': frozenset({'support', 'config', 'ai', 'tools', 'session'}),
     'frontend': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend'}),
     'cli': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli'}),
     'tui': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'tui'}),
     'app': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli', 'tui'}),
+}
+
+# Sublayers that a layer links strictly PRIVATE and therefore must never appear
+# in that layer's public headers (`include/pike/<layer>/**`).
+PUBLIC_HEADER_FORBIDDEN_PIKE_SUBDIRS = {
+    'ai': frozenset({'config'}),
 }
 
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
@@ -273,6 +279,15 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
                 errors.append(
                     f'{rel_path}:{line_no}: layer {layer_label} must not include "{inc}" '
                     f'(allowed pike/* layers: {allowed_desc}; move shared contract to a lower layer)'
+                )
+            elif (
+                rel_path.startswith(f'include/pike/{layer}/')
+                and target_sub in PUBLIC_HEADER_FORBIDDEN_PIKE_SUBDIRS.get(layer, frozenset())
+            ):
+                errors.append(
+                    f'{rel_path}:{line_no}: public header in {layer_label} must not include "{inc}" '
+                    f'({layer_label} links pike_{target_sub} strictly PRIVATE; keep pike/{target_sub}/ '
+                    f'includes inside src/{layer}/)'
                 )
             elif repo_root is not None and not (repo_root / 'include' / inc).is_file():
                 errors.append(

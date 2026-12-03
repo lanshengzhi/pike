@@ -1,3 +1,4 @@
+#include "LoopbackHttpServer.hpp"
 #include "McpHttpFixtures.hpp"
 #include "PikeE2ERunner.hpp"
 #include "TestUtils.hpp"
@@ -6,6 +7,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include "pike/support/EventLoop.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
@@ -838,4 +840,78 @@ TEST_CASE(
     CHECK(terminal_details->calls[0].name == "read");
     CHECK(terminal_details->calls[1].name == "bash");
   }
+}
+
+TEST_CASE(
+    "Print mode E2E: --mode json emits message_start wire api from "
+    "ModelRuntime catalog") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string cfg_dir = dir.Path() + "/config";
+
+  pike::EventLoop loop;
+  pike::testing::LoopbackHttpServer server{
+      loop, [](std::string_view req) -> pike::testing::HttpResponseScript {
+        if (req.starts_with("GET ")) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks =
+                  {R"({"data":[{"id":"claude-local","context_window":200000}]})"},
+          };
+        }
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"event: message_start\n"
+                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\","
+                 "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],"
+                 "\"model\":\"claude-local\",\"usage\":{\"input_tokens\":10,"
+                 "\"output_tokens\":0}}}\n\n"
+                 "event: content_block_start\n"
+                 "data: {\"type\":\"content_block_start\",\"index\":0,"
+                 "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                 "event: content_block_delta\n"
+                 "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                 "\"delta\":{\"type\":\"text_delta\",\"text\":\"wire-ok\"}}\n\n"
+                 "event: content_block_stop\n"
+                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                 "event: message_delta\n"
+                 "data: {\"type\":\"message_delta\",\"delta\":"
+                 "{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":"
+                 "2}}\n\n"
+                 "event: message_stop\n"
+                 "data: {\"type\":\"message_stop\"}\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  REQUIRE(TryWriteFileWithParents(
+      cfg_dir + "/config.json",
+      "{\"providers\":{\"local_anth\":{\"protocol\":\"anthropic_messages\","
+      "\"base_url\":\"" +
+          server.BaseUrl() + "\"}}}"));
+
+  const std::vector<std::string> env = {
+      "HOME=" + dir.Path(),
+      "PIKE_CONFIG_DIR=" + cfg_dir,
+      "PIKE_DATA_DIR=" + dir.Path() + "/data",
+      "PIKE_STATE_DIR=" + dir.Path() + "/state",
+      "PIKE_WORKSPACE=" + dir.Path(),
+  };
+
+  const auto res = pike::test::RunPikeOnLoop(
+      loop, {"--mode", "json", "--no-session", "--no-mcp", "hello"}, env,
+      dir.Path());
+  INFO("stderr=" << res.stderr_text);
+  REQUIRE(res.exit_code == 0);
+  const auto events = ParseJsonEvents(res.stdout_text);
+  const auto it = std::ranges::find_if(events, [](const auto& ev) {
+    return ev["type"].get_string() == "message_start" &&
+           ev["message"]["role"].get_string() == "assistant";
+  });
+  REQUIRE(it != events.end());
+  CHECK((*it)["message"]["api"].get_string() == "anthropic-messages");
+  CHECK((*it)["message"]["provider"].get_string() == "local_anth");
 }

@@ -12,9 +12,9 @@
 #include "Theme.hpp"
 #include "TranscriptView.hpp"
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
-#include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
@@ -22,7 +22,6 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/CancelSlot.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -296,6 +295,10 @@ class TuiController final : public OverlayHost {
   void SwitchSession(const std::string& session_path_or_id);
   void StartNewSession();
 
+  [[nodiscard]] std::string_view CurrentActiveModel() const noexcept;
+  [[nodiscard]] std::string_view CurrentProviderName() const noexcept;
+  [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
+  [[nodiscard]] std::vector<pike::ai::ModelInfo> AvailableChatModels() const;
   [[nodiscard]] std::vector<pike::ai::ModelInfo> BuildAvailableModelsList()
       const;
   void ApplyModelThinkingOverrideAfterSwitch(
@@ -322,14 +325,11 @@ class TuiController final : public OverlayHost {
   void OpenHotkeysOverlay();
 
   // ---- Provider management & hot-reload (TuiProviders.cpp) --------------
-  [[nodiscard]] pike::frontend::ProviderManagerPaths
-  ProviderManagerPathsForSession() const;
-  [[nodiscard]] pike::HttpClient& EnsureProviderHttp();
-  [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries(
-      std::string* warning_out = nullptr) const;
+  [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries()
+      const;
   void CancelPendingProviderOps() noexcept;
-  void ReloadProvidersAsync(bool refresh_catalog, std::string status_banner,
-                            bool is_error, bool is_success);
+  void FinishProviderOverlayUpdate(std::string status_banner, bool is_error,
+                                   bool is_success, bool return_to_list = true);
   void OnCatalogUpdated();
 
   struct PendingImageMeta {
@@ -352,7 +352,7 @@ class TuiController final : public OverlayHost {
   DifferentialRenderer& renderer_;
   TerminalPort& port_;
   pike::session::ReadModelSubscription subscription_{};
-  pike::frontend::ChannelSubscription catalog_subscription_{};
+  pike::ai::CatalogSubscription catalog_subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
   OverlayController overlays_{};
@@ -390,7 +390,7 @@ class TuiController final : public OverlayHost {
   bool suspending_{false};
   bool pending_model_refresh_after_reload_{false};
   pike::LifetimeOwner<TuiController> lifetime_{this};
-  pike::AsyncOp active_model_refresh_op_{};
+  pike::CancelSlot active_model_refresh_op_{};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
 
   // ---- Terminal status protocols & suspend/exit state -------------------
@@ -456,7 +456,6 @@ class TuiController final : public OverlayHost {
   std::unordered_set<std::string> in_flight_delete_paths_{};
 
   // ---- Async `/provider` HTTP probe & hot-reload state ------------------
-  std::optional<pike::HttpClient> provider_http_{};
   pike::CancelSlot active_provider_op_{};
   std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
   std::unordered_map<std::string, std::string> provider_probe_notes_{};

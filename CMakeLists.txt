@@ -62,7 +62,7 @@ add_library(pike_ai STATIC ${PIKE_AI_SOURCES})
 target_include_directories(pike_ai PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ai)
 target_link_libraries(pike_ai
   PUBLIC pike_support pike_compile_options
-  PRIVATE pike_json
+  PRIVATE pike_config pike_json
 )
 
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")

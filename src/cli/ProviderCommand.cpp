@@ -1,9 +1,9 @@
 #include "pike/cli/ProviderCommand.hpp"
 
-#include "pike/ai/ModelCatalog.hpp"
+#include "CliModelRuntime.hpp"
+#include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/ProviderTypes.hpp"
-#include "pike/config/AgentPaths.hpp"
-#include "pike/frontend/ProviderManager.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike_json/JsonWrite.hpp"
 
@@ -11,8 +11,10 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -50,12 +52,14 @@ namespace {
 
 using pike::ToLowerAscii;
 using pike::TrimAscii;
+using pike::ai::AddProviderRequest;
+using pike::ai::CandidateProviderTarget;
+using pike::ai::ProbeOptions;
+using pike::ai::ProviderAuthMode;
+using pike::ai::ProviderProbeResult;
 using pike::ai::ProviderProtocol;
-using pike::frontend::AddProviderRequest;
-using pike::frontend::ProviderAuthMode;
-using pike::frontend::ProviderManager;
-using pike::frontend::ProviderProbeRequest;
-using pike::frontend::ProviderProbeResult;
+using pike::ai::ProviderUrlCheck;
+using pike::ai::SavedProviderTarget;
 
 void EmitLine(std::string_view text, FILE* stream) {
   std::fwrite(text.data(), 1, text.size(), stream);
@@ -77,15 +81,6 @@ bool IsEnvVarNonEmpty(const std::string& name) noexcept {
   }
   const char* raw = std::getenv(name.c_str());
   return raw != nullptr && raw[0] != '\0';
-}
-
-bool IsOfflineEnv() {
-  const char* raw = std::getenv("PIKE_OFFLINE");
-  if (raw == nullptr || *raw == '\0') {
-    return false;
-  }
-  const std::string lower = ToLowerAscii(raw);
-  return lower == "1" || lower == "true" || lower == "yes";
 }
 
 bool IsStdinTty() noexcept { return ::isatty(STDIN_FILENO) != 0; }
@@ -189,7 +184,13 @@ constexpr std::string_view kHelpText =
     "  Pass secrets via --api-key-stdin, --api-key-env <VAR>, or the masked "
     "prompt.\n";
 
-ProviderManager MakeManager() { return ProviderManager{}; }
+constexpr std::chrono::milliseconds kProbeConnectTimeout{3000};
+constexpr std::chrono::milliseconds kProbeTotalTimeout{10000};
+constexpr std::chrono::milliseconds kProbeWaitBudget{12000};
+
+pike::Result<std::unique_ptr<detail::CliModelRuntime>> OpenProviderRuntime() {
+  return detail::CliModelRuntime::Open();
+}
 
 std::size_t DisplayWidth(std::string_view text) noexcept {
   std::size_t width = 0;
@@ -348,9 +349,9 @@ void PrintProbeFailure(std::string_view name,
   EmitErr(msg);
 }
 
-int SaveAndPrintProvider(const ProviderManager& mgr,
+int SaveAndPrintProvider(pike::ai::ModelRuntime& runtime,
                          const AddProviderRequest& req) {
-  auto saved = mgr.AddProvider(req);
+  auto saved = runtime.Providers().Add(req);
   if (!saved.has_value()) {
     EmitErr(pike::FormatError(saved.error()));
     return 1;
@@ -367,13 +368,28 @@ int SaveAndPrintProvider(const ProviderManager& mgr,
   return 0;
 }
 
-bool CanProbeAuth(ProviderAuthMode mode, const std::string& api_key_env) {
-  if (IsOfflineEnv()) {
+bool CanProbeAuth(const pike::ai::ModelRuntime& runtime, ProviderAuthMode mode,
+                  const std::string& api_key_env) {
+  if (runtime.Catalog().IsOffline()) {
     return false;
   }
   return mode == ProviderAuthMode::kStoredKey ||
          mode == ProviderAuthMode::kNoAuth ||
          (mode == ProviderAuthMode::kEnvVar && IsEnvVarNonEmpty(api_key_env));
+}
+
+std::string_view ProtocolWireName(const pike::ai::ProviderStatus& st) noexcept {
+  return st.protocol.has_value() ? pike::ai::ProviderProtocolName(*st.protocol)
+                                 : std::string_view{st.protocol_name};
+}
+
+std::string_view ProtocolDisplayName(
+    const pike::ai::ProviderStatus& st) noexcept {
+  if (st.protocol.has_value()) {
+    return pike::ai::ProviderProtocolName(*st.protocol);
+  }
+  return !st.protocol_name.empty() ? std::string_view{st.protocol_name}
+                                   : std::string_view{"<invalid>"};
 }
 
 int CmdList(std::span<const std::string_view> args) {
@@ -391,24 +407,31 @@ int CmdList(std::span<const std::string_view> args) {
     return 2;
   }
 
-  const ProviderManager mgr = MakeManager();
-  auto listed = mgr.ListProviders();
-  if (!listed.has_value()) {
-    EmitErr(pike::FormatError(listed.error()));
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
     return 1;
   }
-  for (const std::string& w : listed->warnings) {
+  const auto catalog = (*cli_rt)->Runtime().Catalog();
+  for (const std::string& w : catalog.Diagnostics()) {
     EmitErr("Warning: " + w);
   }
 
+  const std::string default_model_str = catalog.DefaultModel();
+  const std::vector<pike::ai::ProviderStatus> providers =
+      catalog.ProviderStatuses();
+
   if (json_mode) {
-    provider_list_wire::ProviderListWire wire{.default_model =
-                                                  listed->default_model};
-    wire.providers.reserve(listed->providers.size());
-    for (const pike::ai::ProviderStatus& st : listed->providers) {
+    provider_list_wire::ProviderListWire wire{
+        .default_model = default_model_str.empty()
+                             ? std::nullopt
+                             : std::optional<std::string>{default_model_str},
+    };
+    wire.providers.reserve(providers.size());
+    for (const pike::ai::ProviderStatus& st : providers) {
       wire.providers.push_back(provider_list_wire::ProviderListItemWire{
           .name = st.name,
-          .protocol = std::string{pike::ai::ProviderProtocolName(st.protocol)},
+          .protocol = std::string{ProtocolWireName(st)},
           .base_url = st.base_url,
           .endpoint_url = st.endpoint_url,
           .is_preset = st.is_preset,
@@ -433,8 +456,12 @@ int CmdList(std::span<const std::string_view> args) {
 
   std::vector<const pike::ai::ProviderStatus*> ready_list;
   std::vector<const pike::ai::ProviderStatus*> inactive_list;
-  for (const pike::ai::ProviderStatus& st : listed->providers) {
+  bool any_invalid_protocol = false;
+  for (const pike::ai::ProviderStatus& st : providers) {
     (st.ready ? ready_list : inactive_list).push_back(&st);
+    if (!st.ready && !st.protocol.has_value()) {
+      any_invalid_protocol = true;
+    }
   }
 
   if (ready_list.empty()) {
@@ -451,7 +478,7 @@ int CmdList(std::span<const std::string_view> args) {
       rows.push_back({
           st->name,
           "ready",
-          std::string{pike::ai::ProviderProtocolName(st->protocol)},
+          std::string{ProtocolDisplayName(*st)},
           std::string{pike::ai::ProviderAuthSourceName(st->auth_source)},
           st->model_count > 0 ? std::to_string(st->model_count)
                               : std::string{"—"},
@@ -475,7 +502,10 @@ int CmdList(std::span<const std::string_view> args) {
   if (!inactive_list.empty()) {
     const bool dim_ansi = IsStdoutTty();
     EmitOut("");
-    EmitOut("Inactive providers (missing credentials):");
+    EmitOut(any_invalid_protocol
+                ? "Inactive providers (missing credentials or invalid "
+                  "configuration):"
+                : "Inactive providers (missing credentials):");
     std::size_t w_name = 0;
     std::size_t w_kind = 0;
     std::size_t w_proto = 0;
@@ -484,16 +514,13 @@ int CmdList(std::span<const std::string_view> args) {
       w_kind = std::max(
           w_kind,
           std::string_view{st->is_preset ? "preset" : "configured"}.size());
-      w_proto = std::max(w_proto,
-                         pike::ai::ProviderProtocolName(st->protocol).size());
+      w_proto = std::max(w_proto, ProtocolDisplayName(*st).size());
     }
     for (const auto* st : inactive_list) {
       const std::string_view kind = st->is_preset ? "preset" : "configured";
       std::string line =
           "  " + PadRight(st->name, w_name) + "  " + PadRight(kind, w_kind) +
-          "  " +
-          PadRight(pike::ai::ProviderProtocolName(st->protocol), w_proto) +
-          "  " +
+          "  " + PadRight(ProtocolDisplayName(*st), w_proto) + "  " +
           std::string{pike::ai::ProviderAuthSourceName(st->auth_source)} +
           "  " + st->base_url;
       if (!st->missing_reason.empty()) {
@@ -550,7 +577,7 @@ int PromptWizardProvider(InputReader& reader,
     choice_out.name = std::string{choice};
     choice_out.preset = pike::ai::FindProviderPreset(choice_out.name);
   }
-  if (auto st = ProviderManager::ValidateProviderName(choice_out.name);
+  if (auto st = pike::ai::ValidateProviderName(choice_out.name);
       !st.has_value()) {
     EmitErr(pike::FormatError(st.error()));
     return 2;
@@ -559,8 +586,7 @@ int PromptWizardProvider(InputReader& reader,
 }
 
 int PromptWizardUrl(InputReader& reader, const pike::ai::ProviderPreset* preset,
-                    pike::frontend::ProviderUrlCheck& url_out,
-                    bool& allow_insecure_out) {
+                    ProviderUrlCheck& url_out, bool& allow_insecure_out) {
   const std::string default_url =
       preset != nullptr ? std::string{preset->default_base_url} : std::string{};
   const std::string prompt =
@@ -578,15 +604,15 @@ int PromptWizardUrl(InputReader& reader, const pike::ai::ProviderPreset* preset,
   }
 
   allow_insecure_out = false;
-  auto url_check = ProviderManager::ValidateAndNormalizeUrl(
-      raw_url, /*allow_insecure_http=*/false);
+  auto url_check =
+      pike::ai::ValidateAndNormalizeUrl(raw_url, /*allow_insecure_http=*/false);
   if (url_check.has_value()) {
     url_out = std::move(*url_check);
     return 0;
   }
 
-  auto insecure_check = ProviderManager::ValidateAndNormalizeUrl(
-      raw_url, /*allow_insecure_http=*/true);
+  auto insecure_check =
+      pike::ai::ValidateAndNormalizeUrl(raw_url, /*allow_insecure_http=*/true);
   if (!insecure_check.has_value() || !insecure_check->is_insecure_http) {
     EmitErr(pike::FormatError(url_check.error()));
     return 2;
@@ -609,7 +635,7 @@ int PromptWizardProtocol(InputReader& reader, std::string_view name,
                          std::string_view normalized_url,
                          ProviderProtocol& proto_out) {
   const ProviderProtocol inferred_proto =
-      ProviderManager::InferDefaultProtocol(name, normalized_url);
+      pike::ai::InferDefaultProtocol(name, normalized_url);
   constexpr std::array<ProviderProtocol, 4> kProtos = {
       ProviderProtocol::kOpenAiChatCompletions,
       ProviderProtocol::kAnthropicMessages,
@@ -711,7 +737,7 @@ int PromptWizardAuth(InputReader& reader, bool is_loopback,
   if (auth_out.api_key_env.empty()) {
     auth_out.api_key_env = default_env;
   }
-  if (auto st = ProviderManager::ValidateEnvVarName(auth_out.api_key_env);
+  if (auto st = pike::ai::ValidateEnvVarName(auth_out.api_key_env);
       !st.has_value()) {
     EmitErr(pike::FormatError(st.error()));
     return 2;
@@ -759,13 +785,17 @@ int RunAddWizard() {
   }
 
   InputReader reader;
-  const ProviderManager mgr = MakeManager();
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
 
   WizardProviderChoice provider_choice{};
   if (const int rc = PromptWizardProvider(reader, provider_choice); rc != 0) {
     return rc;
   }
-  pike::frontend::ProviderUrlCheck url_check{};
+  ProviderUrlCheck url_check{};
   bool allow_insecure_http = false;
   if (const int rc = PromptWizardUrl(reader, provider_choice.preset, url_check,
                                      allow_insecure_http);
@@ -786,16 +816,24 @@ int RunAddWizard() {
   }
 
   std::vector<pike::ai::ModelInfo> discovered_models;
-  if (CanProbeAuth(auth.mode, auth.api_key_env)) {
-    auto probed = mgr.ProbeProvider(ProviderProbeRequest{
-        .name = provider_choice.name,
-        .protocol = chosen_proto,
-        .base_url = url_check.normalized_url,
-        .api_key_env = auth.api_key_env,
-        .api_key = auth.api_key,
-        .allow_insecure_http = allow_insecure_http,
-        .save_cache = true,
-    });
+  if (CanProbeAuth((*cli_rt)->Runtime(), auth.mode, auth.api_key_env)) {
+    auto probed =
+        detail::RunTaskSync((*cli_rt)->loop,
+                            (*cli_rt)->Runtime().Providers().Probe(
+                                CandidateProviderTarget{
+                                    .name = provider_choice.name,
+                                    .protocol = chosen_proto,
+                                    .base_url = url_check.normalized_url,
+                                    .api_key_env = auth.api_key_env,
+                                    .api_key = auth.api_key,
+                                    .allow_insecure_http = allow_insecure_http,
+                                },
+                                ProbeOptions{
+                                    .save_cache = true,
+                                    .connect_timeout = kProbeConnectTimeout,
+                                    .total_timeout = kProbeTotalTimeout,
+                                }),
+                            kProbeWaitBudget);
     if (!probed.has_value()) {
       EmitErr(pike::FormatError(probed.error()));
       return 1;
@@ -816,7 +854,7 @@ int RunAddWizard() {
   }
 
   return SaveAndPrintProvider(
-      mgr,
+      (*cli_rt)->Runtime(),
       AddProviderRequest{
           .name = provider_choice.name,
           .base_url = url_check.normalized_url,
@@ -920,8 +958,7 @@ int CmdAdd(std::span<const std::string_view> args) {
     EmitErr("Error: pike provider add requires a provider <name>");
     return 2;
   }
-  if (auto st = ProviderManager::ValidateProviderName(flags.name);
-      !st.has_value()) {
+  if (auto st = pike::ai::ValidateProviderName(flags.name); !st.has_value()) {
     EmitErr(pike::FormatError(st.error()));
     return 2;
   }
@@ -945,16 +982,15 @@ int CmdAdd(std::span<const std::string_view> args) {
       return 2;
     }
   }
-  auto url_check = ProviderManager::ValidateAndNormalizeUrl(
-      flags.url, flags.allow_insecure_http);
+  auto url_check =
+      pike::ai::ValidateAndNormalizeUrl(flags.url, flags.allow_insecure_http);
   if (!url_check.has_value()) {
     EmitErr(pike::FormatError(url_check.error()));
     return 2;
   }
 
-  const ProviderProtocol resolved_protocol =
-      flags.protocol.value_or(ProviderManager::InferDefaultProtocol(
-          flags.name, url_check->normalized_url));
+  const ProviderProtocol resolved_protocol = flags.protocol.value_or(
+      pike::ai::InferDefaultProtocol(flags.name, url_check->normalized_url));
 
   ProviderAuthMode auth_mode = ProviderAuthMode::kNoAuth;
   std::string api_key;
@@ -970,8 +1006,7 @@ int CmdAdd(std::span<const std::string_view> args) {
   } else if (flags.api_key_env.has_value()) {
     auth_mode = ProviderAuthMode::kEnvVar;
     resolved_env = std::string{TrimAscii(*flags.api_key_env)};
-    if (auto st = ProviderManager::ValidateEnvVarName(resolved_env);
-        !st.has_value()) {
+    if (auto st = pike::ai::ValidateEnvVarName(resolved_env); !st.has_value()) {
       EmitErr(pike::FormatError(st.error()));
       return 2;
     }
@@ -989,17 +1024,29 @@ int CmdAdd(std::span<const std::string_view> args) {
     return 2;
   }
 
-  const ProviderManager mgr = MakeManager();
-  if (CanProbeAuth(auth_mode, resolved_env)) {
-    auto probed = mgr.ProbeProvider(ProviderProbeRequest{
-        .name = flags.name,
-        .protocol = resolved_protocol,
-        .base_url = url_check->normalized_url,
-        .api_key_env = resolved_env,
-        .api_key = api_key,
-        .allow_insecure_http = flags.allow_insecure_http,
-        .save_cache = true,
-    });
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
+  if (CanProbeAuth((*cli_rt)->Runtime(), auth_mode, resolved_env)) {
+    auto probed = detail::RunTaskSync(
+        (*cli_rt)->loop,
+        (*cli_rt)->Runtime().Providers().Probe(
+            CandidateProviderTarget{
+                .name = flags.name,
+                .protocol = resolved_protocol,
+                .base_url = url_check->normalized_url,
+                .api_key_env = resolved_env,
+                .api_key = api_key,
+                .allow_insecure_http = flags.allow_insecure_http,
+            },
+            ProbeOptions{
+                .save_cache = true,
+                .connect_timeout = kProbeConnectTimeout,
+                .total_timeout = kProbeTotalTimeout,
+            }),
+        kProbeWaitBudget);
     if (!probed.has_value()) {
       EmitErr(pike::FormatError(probed.error()));
       return 1;
@@ -1010,22 +1057,24 @@ int CmdAdd(std::span<const std::string_view> args) {
     }
     PrintProbeSuccess(*probed);
   } else if (auth_mode == ProviderAuthMode::kEnvVar &&
-             !IsEnvVarNonEmpty(resolved_env) && !IsOfflineEnv()) {
+             !IsEnvVarNonEmpty(resolved_env) &&
+             !(*cli_rt)->Runtime().Catalog().IsOffline()) {
     EmitOut("Note: skipped live /models probe because environment variable '" +
             resolved_env + "' is not currently set.");
   }
 
   return SaveAndPrintProvider(
-      mgr, AddProviderRequest{
-               .name = flags.name,
-               .base_url = url_check->normalized_url,
-               .protocol = resolved_protocol,
-               .auth_mode = auth_mode,
-               .api_key = api_key,
-               .api_key_env = resolved_env,
-               .allow_insecure_http = flags.allow_insecure_http,
-               .default_model = flags.default_model,
-           });
+      (*cli_rt)->Runtime(),
+      AddProviderRequest{
+          .name = flags.name,
+          .base_url = url_check->normalized_url,
+          .protocol = resolved_protocol,
+          .auth_mode = auth_mode,
+          .api_key = api_key,
+          .api_key_env = resolved_env,
+          .allow_insecure_http = flags.allow_insecure_http,
+          .default_model = flags.default_model,
+      });
 }
 
 int CmdLogin(std::span<const std::string_view> args) {
@@ -1034,10 +1083,30 @@ int CmdLogin(std::span<const std::string_view> args) {
   if (auto rc = ParseSingleNameArgs(args, "login", &api_key_stdin, name)) {
     return *rc;
   }
-  const ProviderManager mgr = MakeManager();
-  if (auto probe_check = mgr.BuildProbeRequestForProvider(name);
-      !probe_check.has_value()) {
-    EmitErr(pike::FormatError(probe_check.error()));
+  if (auto st = pike::ai::ValidateProviderName(name); !st.has_value()) {
+    EmitErr(pike::FormatError(st.error()));
+    return 1;
+  }
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
+  const auto existing = (*cli_rt)->Runtime().Catalog().FindProvider(name);
+  if (!existing.has_value()) {
+    const pike::Status err =
+        pike::Fail(pike::ErrorCode::kNotFound,
+                   "Unknown provider '" + name + "'. Run 'pike provider add " +
+                       name + " --url <url>' first.");
+    EmitErr(pike::FormatError(err.error()));
+    return 1;
+  }
+  if (!existing->protocol.has_value()) {
+    const pike::Status err =
+        pike::Fail(pike::ErrorCode::kInvalidArgument,
+                   "Invalid protocol '" + existing->protocol_name +
+                       "' configured for provider '" + name + "'");
+    EmitErr(pike::FormatError(err.error()));
     return 1;
   }
 
@@ -1057,18 +1126,15 @@ int CmdLogin(std::span<const std::string_view> args) {
     EmitErr("Error: API key must not be empty");
     return 2;
   }
-  if (const pike::Status st = mgr.LoginProvider(name, api_key);
-      !st.has_value()) {
-    EmitErr(pike::FormatError(st.error()));
+  auto saved = (*cli_rt)->Runtime().Providers().Login(name, api_key);
+  if (!saved.has_value()) {
+    EmitErr(pike::FormatError(saved.error()));
     return 1;
   }
-  std::string creds_path;
-  if (auto data_dir = pike::config::ResolveDataDir(); data_dir.has_value()) {
-    creds_path = pike::config::ProviderCredentialsPath(*data_dir);
-  }
-  EmitOut("Saved API key for provider '" + name + "'" +
-          (creds_path.empty() ? std::string{}
-                              : (" in " + creds_path + " (mode 0600)")));
+  EmitOut("Saved API key for provider '" + saved->name + "'" +
+          (saved->credentials_path.empty()
+               ? std::string{}
+               : (" in " + saved->credentials_path + " (mode 0600)")));
   return 0;
 }
 
@@ -1077,7 +1143,12 @@ int CmdLogout(std::span<const std::string_view> args) {
   if (auto rc = ParseSingleNameArgs(args, "logout", nullptr, name)) {
     return *rc;
   }
-  auto removed = MakeManager().LogoutProvider(name);
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
+  auto removed = (*cli_rt)->Runtime().Providers().Logout(name);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()));
     return 1;
@@ -1093,7 +1164,12 @@ int CmdRemove(std::span<const std::string_view> args) {
   if (auto rc = ParseSingleNameArgs(args, "remove", nullptr, name)) {
     return *rc;
   }
-  auto removed = MakeManager().RemoveProvider(name);
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
+  auto removed = (*cli_rt)->Runtime().Providers().Remove(name);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()));
     return 1;
@@ -1124,7 +1200,21 @@ int CmdTest(std::span<const std::string_view> args) {
   if (auto rc = ParseSingleNameArgs(args, "test", nullptr, name)) {
     return *rc;
   }
-  auto probed = MakeManager().TestProvider(name);
+  auto cli_rt = OpenProviderRuntime();
+  if (!cli_rt.has_value()) {
+    EmitErr(pike::FormatError(cli_rt.error()));
+    return 1;
+  }
+  auto probed = detail::RunTaskSync(
+      (*cli_rt)->loop,
+      (*cli_rt)->Runtime().Providers().Probe(
+          SavedProviderTarget{.name = name, .allow_insecure_http = true},
+          ProbeOptions{
+              .save_cache = true,
+              .connect_timeout = kProbeConnectTimeout,
+              .total_timeout = kProbeTotalTimeout,
+          }),
+      kProbeWaitBudget);
   if (!probed.has_value()) {
     EmitErr(pike::FormatError(probed.error()));
     return 1;

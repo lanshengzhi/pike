@@ -1,7 +1,7 @@
 #include "JsonEventStream.hpp"
 
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -97,51 +96,6 @@ std::int64_t NowMs() noexcept {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
-}
-
-std::string ProtocolToWireApi(pike::ai::ProviderProtocol protocol) {
-  switch (protocol) {
-    case pike::ai::ProviderProtocol::kAnthropicMessages:
-      return "anthropic-messages";
-    case pike::ai::ProviderProtocol::kOpenAiChatCompletions:
-      return "openai-completions";
-    case pike::ai::ProviderProtocol::kOpenAiResponses:
-      return "openai-responses";
-    case pike::ai::ProviderProtocol::kGeminiGenerateContent:
-      return "google-generative-ai";
-  }
-  return "openai-completions";
-}
-
-struct ResolvedProviderWire {
-  std::string api{};
-  std::string base_url{};
-};
-
-ResolvedProviderWire ResolveProviderWire(
-    std::string_view provider,
-    std::span<const pike::ai::ProviderStatus> providers) {
-  for (const pike::ai::ProviderStatus& status : providers) {
-    if (status.name == provider) {
-      std::string url = status.base_url;
-      if (url.empty()) {
-        url = std::string{pike::ai::DefaultBaseUrlForProtocol(status.protocol)};
-      }
-      return {.api = ProtocolToWireApi(status.protocol),
-              .base_url = std::move(url)};
-    }
-  }
-  if (const auto* preset = pike::ai::FindProviderPreset(provider);
-      preset != nullptr) {
-    return {.api = ProtocolToWireApi(preset->protocol),
-            .base_url = std::string{preset->default_base_url}};
-  }
-  if (provider == "google") {
-    return {.api = "google-generative-ai",
-            .base_url = std::string{pike::ai::DefaultBaseUrlForProtocol(
-                pike::ai::ProviderProtocol::kGeminiGenerateContent)}};
-  }
-  return {.api = "openai-completions", .base_url = {}};
 }
 
 w::UsageWire BuildUsage(const pike::ai::TokenUsage& u) {
@@ -267,10 +221,9 @@ struct JsonEventEmitter::State {
     }
   }
 
-  void EnsureAssistantStarted(
-      const pike::session::ReadModelBase& snap,
-      std::span<const pike::ai::ProviderStatus> providers,
-      std::vector<std::string>& out) {
+  void EnsureAssistantStarted(const pike::session::ReadModelBase& snap,
+                              pike::ai::ModelRuntime::ConstCatalogView catalog,
+                              std::vector<std::string>& out) {
     EnsureTurnStarted(out);
     if (!in_assistant_msg) {
       in_assistant_msg = true;
@@ -278,8 +231,8 @@ struct JsonEventEmitter::State {
       content_index = 0;
       block_buffer.clear();
       current_usage = {};
-      const ResolvedProviderWire wire =
-          ResolveProviderWire(snap.provider, providers);
+      const pike::ai::ProviderWireInfo wire =
+          catalog.ResolveWireInfo(snap.provider);
       EmitObj(out, "type", "message_start", "message",
               glz::obj{"role", "assistant", "content", glz::raw_json{"[]"},
                        "api", wire.api, "provider", snap.provider, "model",
@@ -335,9 +288,9 @@ struct JsonEventEmitter::State {
 
   void HandleDelta(BlockKind kind, std::string_view text,
                    const pike::session::ReadModelBase& snap,
-                   std::span<const pike::ai::ProviderStatus> providers,
+                   pike::ai::ModelRuntime::ConstCatalogView catalog,
                    std::vector<std::string>& out) {
-    EnsureAssistantStarted(snap, providers, out);
+    EnsureAssistantStarted(snap, catalog, out);
     if (active_block != kind) {
       CloseActiveBlock(out);
       active_block = kind;
@@ -362,7 +315,7 @@ struct JsonEventEmitter::State {
 
   void HandleRecordAppended(const pike::session::RecordAppended& p,
                             const pike::session::ReadModelBase& snap,
-                            std::span<const pike::ai::ProviderStatus> providers,
+                            pike::ai::ModelRuntime::ConstCatalogView catalog,
                             std::vector<std::string>& out) {
     EmitEntryAppended(p.record_id, p.parent_id, p.timestamp, p.record, out);
 
@@ -387,7 +340,7 @@ struct JsonEventEmitter::State {
         EmitObj(out, "type", "auto_retry_end", "success", true, "attempt",
                 retry_attempt);
       }
-      EnsureAssistantStarted(snap, providers, out);
+      EnsureAssistantStarted(snap, catalog, out);
       if (asst->usage.has_value()) {
         current_usage = *asst->usage;
       }
@@ -543,14 +496,14 @@ void JsonEventEmitter::OnEvent(
     const pike::session::ReadModelEvent& event,
     const pike::session::ReadModelBase& snap,
     std::vector<std::string>& out_lines,
-    std::span<const pike::ai::ProviderStatus> providers) {
+    pike::ai::ModelRuntime::ConstCatalogView catalog) {
   const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
   if (patch == nullptr) {
     return;
   }
 
   std::visit(
-      [this, &snap, &out_lines, providers](const auto& payload) {
+      [this, &snap, &out_lines, catalog](const auto& payload) {
         using T = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
           state_->Reset();
@@ -560,11 +513,11 @@ void JsonEventEmitter::OnEvent(
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantReasoningDelta>) {
           state_->HandleDelta(State::BlockKind::kThinking, payload.text, snap,
-                              providers, out_lines);
+                              catalog, out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantTextDelta>) {
           state_->HandleDelta(State::BlockKind::kText, payload.text, snap,
-                              providers, out_lines);
+                              catalog, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           ++state_->active_tools_in_flight;
           glz::raw_json args =
@@ -609,7 +562,7 @@ void JsonEventEmitter::OnEvent(
                                  T, pike::session::BackgroundJobFinished>) {
           State::EmitBackgroundJobFinished(payload, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
-          state_->HandleRecordAppended(payload, snap, providers, out_lines);
+          state_->HandleRecordAppended(payload, snap, catalog, out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::QueuedPromptsChanged>) {
           std::vector<std::string> steering;
@@ -684,8 +637,8 @@ void JsonEventEmitter::OnEvent(
 
 std::string EncodeWireModelJson(
     const pike::ai::ModelInfo& m,
-    std::span<const pike::ai::ProviderStatus> providers) {
-  const ResolvedProviderWire wire = ResolveProviderWire(m.provider, providers);
+    pike::ai::ModelRuntime::ConstCatalogView catalog) {
+  const pike::ai::ProviderWireInfo wire = catalog.ResolveWireInfo(m.provider);
   std::vector<std::string> input;
   if (m.input_modalities.empty()) {
     input.emplace_back("text");

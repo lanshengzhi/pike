@@ -1,12 +1,11 @@
 #pragma once
 
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ReadModel.hpp"
 
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,7 +36,7 @@ class JsonEventEmitter {
   void OnEvent(const pike::session::ReadModelEvent& event,
                const pike::session::ReadModelBase& snap,
                std::vector<std::string>& out_lines,
-               std::span<const pike::ai::ProviderStatus> providers = {});
+               pike::ai::ModelRuntime::ConstCatalogView catalog);
 
  private:
   struct State;
@@ -47,7 +46,7 @@ class JsonEventEmitter {
 // Wire object encoders returning raw JSON strings for RPC data payloads.
 [[nodiscard]] std::string EncodeWireModelJson(
     const pike::ai::ModelInfo& model,
-    std::span<const pike::ai::ProviderStatus> providers = {});
+    pike::ai::ModelRuntime::ConstCatalogView catalog);
 [[nodiscard]] std::string EncodeWireUsageJson(
     const pike::ai::TokenUsage& usage);
 [[nodiscard]] std::string EncodeWireSessionStatsJson(

@@ -11,7 +11,7 @@ namespace pike::session {
 
 pike::Task<pike::Result<bool>> RunCompactionCommit(
     CompactionConfig config, const ConversationHistory& history,
-    pike::ai::ProviderAdapter& adapter, CompactionRunSpec spec,
+    pike::ai::ModelRuntime::InferenceView inference, CompactionRunSpec spec,
     std::function<bool()> is_active,
     std::move_only_function<pike::Status(ConversationRecord)> commit,
     std::function<void(ReadModelPatchPayload)> publish,
@@ -32,8 +32,8 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
       .force = spec.force,
   };
 
-  auto boundary =
-      co_await compaction.Compact(history, adapter, std::move(request), token);
+  auto boundary = co_await compaction.Compact(history, inference,
+                                              std::move(request), token);
 
   if (is_active && !is_active()) {
     co_return false;

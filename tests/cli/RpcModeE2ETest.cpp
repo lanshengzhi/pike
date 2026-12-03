@@ -968,3 +968,81 @@ TEST_CASE(
   INFO("stderr=" << err_text);
   CHECK(rc == 0);
 }
+
+TEST_CASE(
+    "RPC mode E2E: resolves wire protocol metadata via ModelRuntime without "
+    "private fallbacks") {
+  TempDir tmp;
+  REQUIRE_FALSE(tmp.Path().empty());
+  RpcClient proc(
+      {"--mode", "rpc", "--no-session", "--no-mcp"},
+      {"PIKE_PROVIDER=mock", "PIKE_CONFIG_DIR=" + tmp.Path() + "/config",
+       "PIKE_DATA_DIR=" + tmp.Path() + "/data",
+       "PIKE_STATE_DIR=" + tmp.Path() + "/state",
+       R"(PIKE_MOCK_MODELS=[{"id":"claude-demo","provider":"anthropic","context_window":200000},{"id":"gpt-demo","provider":"openai","context_window":128000},{"id":"gemini-demo","provider":"gemini","context_window":1000000},{"id":"legacy-google","provider":"google","context_window":64000}])",
+       "HOME=" + tmp.Path()},
+      tmp.Path());
+
+  const auto read_through = [&](std::string_view id) {
+    auto events = proc.ReadUntil(
+        [&](const glz::generic& event) { return IsResponseWithId(event, id); });
+    REQUIRE_FALSE(events.empty());
+    REQUIRE(IsResponseWithId(events.back(), id));
+    return events;
+  };
+
+  proc.SendLine(R"({"id":"models","type":"get_available_models"})");
+  const auto models_resp = read_through("models");
+  REQUIRE(models_resp.back()["success"].get_boolean());
+  const auto& models = models_resp.back()["data"]["models"].get_array();
+  REQUIRE(models.size() == 4);
+
+  auto find_model = [&](std::string_view id) -> const glz::generic* {
+    for (const auto& m : models) {
+      if (m["id"].get_string() == id) {
+        return &m;
+      }
+    }
+    return nullptr;
+  };
+
+  const auto* anth = find_model("claude-demo");
+  REQUIRE(anth != nullptr);
+  CHECK((*anth)["api"].get_string() == "anthropic-messages");
+  CHECK((*anth)["baseUrl"].get_string() == "https://api.anthropic.com");
+
+  const auto* oai = find_model("gpt-demo");
+  REQUIRE(oai != nullptr);
+  CHECK((*oai)["api"].get_string() == "openai-responses");
+  CHECK((*oai)["baseUrl"].get_string() == "https://api.openai.com");
+
+  const auto* gem = find_model("gemini-demo");
+  REQUIRE(gem != nullptr);
+  CHECK((*gem)["api"].get_string() == "google-generative-ai");
+  CHECK((*gem)["baseUrl"].get_string() ==
+        "https://generativelanguage.googleapis.com");
+
+  // Unconfigured non-preset "google" provider must NOT use a hardcoded
+  // CLI-private fallback to "google-generative-ai".
+  const auto* google = find_model("legacy-google");
+  REQUIRE(google != nullptr);
+  CHECK((*google)["api"].get_string() == "openai-completions");
+  CHECK((*google)["baseUrl"].get_string().empty());
+
+  proc.SendLine(
+      R"({"id":"set","type":"set_model","provider":"gemini","modelId":"gemini-demo"})");
+  const auto set_resp = read_through("set");
+  REQUIRE(set_resp.back()["success"].get_boolean());
+  CHECK(set_resp.back()["data"]["api"].get_string() == "google-generative-ai");
+
+  proc.SendLine(R"({"id":"state","type":"get_state"})");
+  const auto state_resp = read_through("state");
+  REQUIRE(state_resp.back()["success"].get_boolean());
+  CHECK(state_resp.back()["data"]["model"]["id"].get_string() == "gemini-demo");
+  CHECK(state_resp.back()["data"]["model"]["api"].get_string() ==
+        "google-generative-ai");
+
+  auto [rc, err_text] = proc.CloseStdinAndWait();
+  INFO("stderr=" << err_text);
+  CHECK(rc == 0);
+}

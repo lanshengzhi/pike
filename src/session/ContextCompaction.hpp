@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/InferenceRequest.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -13,12 +14,6 @@
 #include <span>
 #include <string>
 #include <vector>
-
-namespace pike::ai {
-
-class ProviderAdapter;
-
-}  // namespace pike::ai
 
 namespace pike::session {
 
@@ -62,22 +57,22 @@ class ContextCompaction {
   explicit ContextCompaction(CompactionConfig config);
 
   // Plans and summarizes one compaction boundary against the active branch of
-  // `history` asynchronously via `co_await adapter.Stream(...)` (ADR-0001).
+  // `history` asynchronously via `co_await inference.Stream(...)` (ADR-0001).
   // Returns std::nullopt when the active window already fits the keep-recent
   // budget (or has no new visible content since the latest boundary),
   // kInvalidArgument on an empty active lineage, and propagates structured
-  // adapter or cancellation errors unchanged.
+  // runtime or cancellation errors unchanged.
   [[nodiscard]] pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
   Compact(const ConversationHistory& history,
-          pike::ai::ProviderAdapter& adapter, CompactionRequest request = {},
-          pike::CancelToken token = {}) const;
+          pike::ai::ModelRuntime::InferenceView inference,
+          CompactionRequest request = {}, pike::CancelToken token = {}) const;
 
   // Summarizes records on the abandoned branch between `request.old_leaf_id`
   // and its lowest common ancestor with `request.target_id`. Returns
   // std::nullopt when there are no visible abandoned records to summarize.
   [[nodiscard]] pike::Task<Result<std::optional<BranchSummaryResult>>>
   SummarizeBranch(const ConversationHistory& history,
-                  pike::ai::ProviderAdapter& adapter,
+                  pike::ai::ModelRuntime::InferenceView inference,
                   BranchSummaryRequest request = {},
                   pike::CancelToken token = {}) const;
 

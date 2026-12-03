@@ -5,7 +5,7 @@
 #include "ConversationHistory.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 
 #include <algorithm>
@@ -851,16 +851,16 @@ struct StreamedSummary {
 // Single coroutine choke point for all summary LLM calls (context compaction
 // and branch summarization). Captures text + TokenUsage, rejects tool-call
 // preambles, and propagates CancelToken cleanly through
-// ProviderAdapter::Stream.
+// ModelRuntime::InferenceView::Stream.
 pike::Task<Result<StreamedSummary>> StreamSummary(
-    pike::ai::ProviderAdapter& adapter, pike::ai::InferenceRequest request,
-    pike::CancelToken token) {
+    pike::ai::ModelRuntime::InferenceView inference,
+    pike::ai::InferenceRequest request, pike::CancelToken token) {
   if (token.IsCancelled()) {
     co_return Fail(ErrorCode::kCancelled, "summarization cancelled");
   }
   StreamedSummary out{};
   bool saw_tool_call = false;
-  const pike::Status status = co_await adapter.Stream(
+  const pike::Status status = co_await inference.Stream(
       std::move(request),
       [&out, &saw_tool_call](const pike::ai::StreamEvent& event) {
         std::visit(
@@ -941,7 +941,7 @@ std::string FinalizeBranchSummaryText(std::string_view raw_summary,
 
 pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
     CompactionConfig config, const ConversationHistory& history,
-    pike::ai::ProviderAdapter& adapter, CompactionRequest request,
+    pike::ai::ModelRuntime::InferenceView inference, CompactionRequest request,
     pike::CancelToken token) {
   if (token.IsCancelled()) {
     co_return Fail(ErrorCode::kCancelled, "compaction cancelled");
@@ -956,8 +956,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   CompactionPlan plan_value = std::move(**plan);
   pike::ai::InferenceRequest summary_req =
       BuildCompactionRequest(plan_value, request.model);
-  auto streamed =
-      co_await StreamSummary(adapter, std::move(summary_req), std::move(token));
+  auto streamed = co_await StreamSummary(inference, std::move(summary_req),
+                                         std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
   }
@@ -968,8 +968,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
 
 pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
     CompactionConfig config, const ConversationHistory& history,
-    pike::ai::ProviderAdapter& adapter, BranchSummaryRequest request,
-    pike::CancelToken token) {
+    pike::ai::ModelRuntime::InferenceView inference,
+    BranchSummaryRequest request, pike::CancelToken token) {
   if (token.IsCancelled()) {
     co_return Fail(ErrorCode::kCancelled, "branch summarization cancelled");
   }
@@ -981,8 +981,8 @@ pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
   CompactionPlan plan = std::move(*maybe_plan);
   pike::ai::InferenceRequest summary_req =
       BuildBranchSummaryInferenceRequest(plan, request.model);
-  auto streamed =
-      co_await StreamSummary(adapter, std::move(summary_req), std::move(token));
+  auto streamed = co_await StreamSummary(inference, std::move(summary_req),
+                                         std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
   }
@@ -1010,19 +1010,19 @@ ContextCompaction::ContextCompaction(CompactionConfig config)
 
 pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
 ContextCompaction::Compact(const ConversationHistory& history,
-                           pike::ai::ProviderAdapter& adapter,
+                           pike::ai::ModelRuntime::InferenceView inference,
                            CompactionRequest request,
                            pike::CancelToken token) const {
-  return CompactTask(config_, history, adapter, std::move(request),
+  return CompactTask(config_, history, inference, std::move(request),
                      std::move(token));
 }
 
 pike::Task<Result<std::optional<BranchSummaryResult>>>
-ContextCompaction::SummarizeBranch(const ConversationHistory& history,
-                                   pike::ai::ProviderAdapter& adapter,
-                                   BranchSummaryRequest request,
-                                   pike::CancelToken token) const {
-  return SummarizeBranchTask(config_, history, adapter, std::move(request),
+ContextCompaction::SummarizeBranch(
+    const ConversationHistory& history,
+    pike::ai::ModelRuntime::InferenceView inference,
+    BranchSummaryRequest request, pike::CancelToken token) const {
+  return SummarizeBranchTask(config_, history, inference, std::move(request),
                              std::move(token));
 }
 

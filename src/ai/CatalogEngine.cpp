@@ -1,4 +1,4 @@
-#include "pike/ai/ModelCatalog.hpp"
+#include "CatalogEngine.hpp"
 
 #include "CatalogParser.hpp"
 #include "pike/support/FileUtils.hpp"
@@ -68,37 +68,6 @@ struct CatalogCacheWire {
 namespace {
 
 constexpr std::size_t kMaxCacheFileBytes = std::size_t{32} * 1024U * 1024U;
-
-constexpr std::array<ProviderPreset, 4> kProviderPresets = {{
-    {
-        .name = "anthropic",
-        .protocol = ProviderProtocol::kAnthropicMessages,
-        .default_base_url = "https://api.anthropic.com",
-        .primary_api_key_env = "ANTHROPIC_API_KEY",
-        .fallback_api_key_env = "",
-    },
-    {
-        .name = "openai",
-        .protocol = ProviderProtocol::kOpenAiResponses,
-        .default_base_url = "https://api.openai.com",
-        .primary_api_key_env = "OPENAI_API_KEY",
-        .fallback_api_key_env = "",
-    },
-    {
-        .name = "gemini",
-        .protocol = ProviderProtocol::kGeminiGenerateContent,
-        .default_base_url = "https://generativelanguage.googleapis.com",
-        .primary_api_key_env = "GEMINI_API_KEY",
-        .fallback_api_key_env = "GOOGLE_API_KEY",
-    },
-    {
-        .name = "openrouter",
-        .protocol = ProviderProtocol::kOpenAiChatCompletions,
-        .default_base_url = "https://openrouter.ai/api/v1",
-        .primary_api_key_env = "OPENROUTER_API_KEY",
-        .fallback_api_key_env = "",
-    },
-}};
 
 pike::Status WriteFileAtomically(const std::string& path,
                                  std::string_view bytes) {
@@ -432,29 +401,9 @@ ModelInfo ResolveModelFromTiers(std::string_view provider_name,
 
 }  // namespace
 
-std::span<const ProviderPreset> ProviderPresets() noexcept {
-  return std::span<const ProviderPreset>{kProviderPresets};
-}
+namespace detail {
 
-const ProviderPreset* FindProviderPreset(std::string_view name) noexcept {
-  for (const ProviderPreset& preset : kProviderPresets) {
-    if (preset.name == name) {
-      return &preset;
-    }
-  }
-  return nullptr;
-}
-
-std::string_view DefaultBaseUrlForProtocol(ProviderProtocol protocol) noexcept {
-  for (const ProviderPreset& preset : kProviderPresets) {
-    if (preset.protocol == protocol) {
-      return preset.default_base_url;
-    }
-  }
-  return "https://openrouter.ai/api/v1";
-}
-
-struct ModelCatalog::Impl {
+struct CatalogEngine::Impl {
   struct ProviderRemoteState {
     std::string endpoint_url{};
     std::int64_t fetched_at_unix_sec{0};
@@ -544,13 +493,16 @@ struct ModelCatalog::Impl {
     if (cfg_it != config.providers.end()) {
       route = cfg_it->second;
       if (route.base_url.empty()) {
-        route.base_url =
-            preset != nullptr
-                ? std::string{preset->default_base_url}
-                : std::string{DefaultBaseUrlForProtocol(route.protocol)};
+        if (preset != nullptr) {
+          route.base_url = std::string{preset->default_base_url};
+        } else if (route.protocol.has_value()) {
+          route.base_url =
+              std::string{DefaultBaseUrlForProtocol(*route.protocol)};
+        }
       }
     } else {
       route.protocol = preset->protocol;
+      route.protocol_name = std::string{ProviderProtocolName(preset->protocol)};
       route.base_url = std::string{preset->default_base_url};
     }
 
@@ -564,9 +516,10 @@ struct ModelCatalog::Impl {
   }
 
   std::vector<std::string> AllKnownProviderNames() const {
+    const auto presets = ProviderPresets();
     std::vector<std::string> names;
-    names.reserve(kProviderPresets.size() + config.providers.size());
-    for (const ProviderPreset& preset : kProviderPresets) {
+    names.reserve(presets.size() + config.providers.size());
+    for (const ProviderPreset& preset : presets) {
       names.emplace_back(preset.name);
     }
     for (const auto& [name, _] : config.providers) {
@@ -675,6 +628,9 @@ struct ModelCatalog::Impl {
     ProviderStatus st{};
     st.name = key;
     st.protocol = route->protocol;
+    st.protocol_name = route->protocol.has_value()
+                           ? std::string{ProviderProtocolName(*route->protocol)}
+                           : route->protocol_name;
     st.base_url = route->base_url;
     st.endpoint_url = endpoint_url;
     const auto stored_it = config.stored_api_keys.find(key);
@@ -817,7 +773,13 @@ struct ModelCatalog::Impl {
           "remote /models response exceeded maximum buffer size";
       return false;
     }
-    auto parsed = detail::ParseRemoteCatalogPayload(prov_name, route.protocol,
+    if (!route.protocol.has_value()) {
+      slot.outcome = ProviderRefreshOutcome::kFailed;
+      slot.error_message = "invalid provider protocol '" + route.protocol_name +
+                           "' for provider '" + prov_name + "'";
+      return false;
+    }
+    auto parsed = detail::ParseRemoteCatalogPayload(prov_name, *route.protocol,
                                                     resp->body);
     if (!parsed.has_value()) {
       slot.outcome = ProviderRefreshOutcome::kFailed;
@@ -989,21 +951,21 @@ struct ModelCatalog::Impl {
   std::unordered_set<pike::OpId> active_refresh_ops{};
 };
 
-ModelCatalog::ModelCatalog(pike::HttpClient& http, Config config)
+CatalogEngine::CatalogEngine(pike::HttpClient& http, Config config)
     : impl_(std::make_unique<Impl>(http, std::move(config))) {}
 
-ModelCatalog::ModelCatalog(pike::HttpClient& http)
-    : ModelCatalog(http, Config{}) {}
+CatalogEngine::CatalogEngine(pike::HttpClient& http)
+    : CatalogEngine(http, Config{}) {}
 
-ModelCatalog::~ModelCatalog() = default;
-ModelCatalog::ModelCatalog(ModelCatalog&&) noexcept = default;
-ModelCatalog& ModelCatalog::operator=(ModelCatalog&&) noexcept = default;
+CatalogEngine::~CatalogEngine() = default;
+CatalogEngine::CatalogEngine(CatalogEngine&&) noexcept = default;
+CatalogEngine& CatalogEngine::operator=(CatalogEngine&&) noexcept = default;
 
-void ModelCatalog::UpdateConfig(Config config) {
+void CatalogEngine::UpdateConfig(Config config) {
   impl_->config = std::move(config);
 }
 
-CacheLoadReport ModelCatalog::LoadCache() {
+CacheLoadReport CatalogEngine::LoadCache() {
   impl_->remote_by_provider.clear();
   if (impl_->config.cache_path.empty()) {
     return CacheLoadReport{.missing = true};
@@ -1093,11 +1055,25 @@ CacheLoadReport ModelCatalog::LoadCache() {
   };
 }
 
-pike::Status ModelCatalog::SaveCache() const {
+pike::Status CatalogEngine::SaveCache() const {
   return impl_->SaveCacheToDisk();
 }
 
-bool ModelCatalog::HasProviderCache(std::string_view provider_name) const {
+bool CatalogEngine::ImportProviderRemote(std::string_view provider_name,
+                                         const CatalogEngine& source) {
+  if (impl_ == nullptr || source.impl_ == nullptr || provider_name.empty()) {
+    return false;
+  }
+  const std::string key{provider_name};
+  const auto it = source.impl_->remote_by_provider.find(key);
+  if (it == source.impl_->remote_by_provider.end()) {
+    return false;
+  }
+  impl_->remote_by_provider[key] = it->second;
+  return true;
+}
+
+bool CatalogEngine::HasProviderCache(std::string_view provider_name) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value()) {
     return false;
@@ -1106,7 +1082,7 @@ bool ModelCatalog::HasProviderCache(std::string_view provider_name) const {
   return impl_->ActiveRemoteFor(provider_name, endpoint_url) != nullptr;
 }
 
-bool ModelCatalog::IsProviderCacheStale(std::string_view provider_name) const {
+bool CatalogEngine::IsProviderCacheStale(std::string_view provider_name) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value()) {
     return true;
@@ -1116,7 +1092,7 @@ bool ModelCatalog::IsProviderCacheStale(std::string_view provider_name) const {
   return impl_->IsRemoteStale(remote);
 }
 
-std::string ModelCatalog::EndpointUrlForProvider(
+std::string CatalogEngine::EndpointUrlForProvider(
     std::string_view provider_name) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value()) {
@@ -1125,16 +1101,16 @@ std::string ModelCatalog::EndpointUrlForProvider(
   return detail::ResolveModelsEndpointUrl(*route);
 }
 
-std::optional<ProviderRouteConfig> ModelCatalog::EffectiveRoute(
+std::optional<ProviderRouteConfig> CatalogEngine::EffectiveRoute(
     std::string_view provider_name) const {
   return impl_->BuildEffectiveRoute(provider_name);
 }
 
-std::vector<ModelInfo> ModelCatalog::ReadyModels() const {
+std::vector<ModelInfo> CatalogEngine::ReadyModels() const {
   return impl_->CollectReadyModels();
 }
 
-std::vector<ModelInfo> ModelCatalog::ModelsForProvider(
+std::vector<ModelInfo> CatalogEngine::ModelsForProvider(
     std::string_view provider_name, bool include_unready) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value()) {
@@ -1147,7 +1123,7 @@ std::vector<ModelInfo> ModelCatalog::ModelsForProvider(
   return impl_->AssembleProviderModels(provider_name, *route);
 }
 
-std::optional<ModelInfo> ModelCatalog::ResolveModel(
+std::optional<ModelInfo> CatalogEngine::ResolveModel(
     std::string_view provider_name, std::string_view model_id) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value() || model_id.empty()) {
@@ -1163,7 +1139,7 @@ std::optional<ModelInfo> ModelCatalog::ResolveModel(
   return std::nullopt;
 }
 
-ModelInfo ModelCatalog::ResolveModelWithHeuristics(
+ModelInfo CatalogEngine::ResolveModelWithHeuristics(
     std::string_view provider_name, std::string_view model_id) const {
   if (auto found = ResolveModel(provider_name, model_id); found.has_value()) {
     return *found;
@@ -1196,7 +1172,7 @@ ModelInfo ModelCatalog::ResolveModelWithHeuristics(
   return out;
 }
 
-std::vector<ProviderStatus> ModelCatalog::ProviderStatuses() const {
+std::vector<ProviderStatus> CatalogEngine::ProviderStatuses() const {
   std::vector<ProviderStatus> out;
   const auto names = impl_->AllKnownProviderNames();
   out.reserve(names.size());
@@ -1208,13 +1184,13 @@ std::vector<ProviderStatus> ModelCatalog::ProviderStatuses() const {
   return out;
 }
 
-std::optional<ProviderStatus> ModelCatalog::FindProviderStatus(
+std::optional<ProviderStatus> CatalogEngine::FindProviderStatus(
     std::string_view provider_name) const {
   return impl_->BuildProviderStatus(provider_name);
 }
 
-pike::AsyncOp ModelCatalog::StartRefreshAll(RefreshCallback on_complete,
-                                            CatalogRefreshOptions options) {
+pike::AsyncOp CatalogEngine::StartRefreshAll(RefreshCallback on_complete,
+                                             CatalogRefreshOptions options) {
   std::vector<std::string> ready_targets;
   for (const std::string& name : impl_->AllKnownProviderNames()) {
     const auto route = impl_->BuildEffectiveRoute(name);
@@ -1226,11 +1202,13 @@ pike::AsyncOp ModelCatalog::StartRefreshAll(RefreshCallback on_complete,
                                     options);
 }
 
-pike::AsyncOp ModelCatalog::StartRefreshProvider(
+pike::AsyncOp CatalogEngine::StartRefreshProvider(
     std::string_view provider_name, RefreshCallback on_complete,
     CatalogRefreshOptions options) {
   std::vector<std::string> target{std::string{provider_name}};
   return impl_->StartRefreshTargets(target, std::move(on_complete), options);
 }
+
+}  // namespace detail
 
 }  // namespace pike::ai

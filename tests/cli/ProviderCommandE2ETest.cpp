@@ -281,6 +281,40 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     CHECK_FALSE((*preset)["configured"].get_boolean());
     CHECK_FALSE((*preset)["ready"].get_boolean());
   }
+
+  SUBCASE(
+      "surfaces an invalid config.json protocol as unready without guessing") {
+    REQUIRE(pike::test::TryWriteFileWithParents(
+        cfg_dir + "/config.json",
+        R"({"providers":{"broken_gw":{"protocol":"bogus_protocol","base_url":"http://127.0.0.1:4000/v1","models":[{"id":"broken-model"}]}}})"));
+
+    const auto json_listed =
+        RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, dir.Path());
+    REQUIRE(json_listed.exit_code == 0);
+    CHECK(json_listed.stderr_text.find("bogus_protocol") != std::string::npos);
+    glz::generic doc;
+    REQUIRE_FALSE(glz::read_json(doc, json_listed.stdout_text));
+    const auto* broken = FindProvider(doc, "broken_gw");
+    REQUIRE(broken != nullptr);
+    CHECK_FALSE((*broken)["ready"].get_boolean());
+    CHECK((*broken)["protocol"].get_string() == "bogus_protocol");
+    REQUIRE(broken->contains("missing_reason"));
+    CHECK((*broken)["missing_reason"].get_string().find("bogus_protocol") !=
+          std::string::npos);
+
+    const auto text_listed =
+        RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
+    REQUIRE(text_listed.exit_code == 0);
+    CHECK(text_listed.stdout_text.find("No ready providers configured") !=
+          std::string::npos);
+    CHECK(text_listed.stdout_text.find("broken_gw") != std::string::npos);
+    CHECK(text_listed.stdout_text.find("bogus_protocol") != std::string::npos);
+
+    const auto tested =
+        RunPikeOnLoop(loop, {"provider", "test", "broken_gw"}, env, dir.Path());
+    CHECK(tested.exit_code == 1);
+    CHECK(tested.stderr_text.find("bogus_protocol") != std::string::npos);
+  }
 }
 
 TEST_CASE(

@@ -6,7 +6,7 @@
 #include <doctest/doctest.h>
 #include <glaze/glaze.hpp>
 
-#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/ReadModel.hpp>
@@ -30,9 +30,9 @@ namespace {
 
 using pike::ai::FinishReason;
 using pike::ai::MessageRole;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::ReasoningDelta;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
@@ -215,7 +215,8 @@ TEST_CASE(
     REQUIRE(first->tool_calls.size() == 2);
     CHECK(first->tool_calls[0].thought_signature == "sig1");
     CHECK(first->tool_calls[1].thought_signature == "sig2");
-    CHECK(run.adapter.Requests()[1].messages[1].blocks == first->blocks);
+    CHECK(run.models.Inference().RecordedRequests()[1].messages[1].blocks ==
+          first->blocks);
   }
 
   const auto has_image = [](const pike::ai::InferenceRequest& request) {
@@ -253,8 +254,8 @@ TEST_CASE(
           [](const auto& tool) { return tool.tool_call_id == "img"; });
       REQUIRE(entry != nullptr);
       CHECK_FALSE(std::get<ToolExecutionRecord>(entry->record).success);
-      REQUIRE(run.adapter.Requests().size() == 2);
-      CHECK_FALSE(has_image(run.adapter.Requests().back()));
+      REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
+      CHECK_FALSE(has_image(run.models.Inference().RecordedRequests().back()));
     }
   }
 
@@ -271,8 +272,8 @@ TEST_CASE(
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                             SubmitPrompt{"see"})
                 .has_value());
-    REQUIRE(run.adapter.Requests().size() == 2);
-    CHECK(has_image(run.adapter.Requests().back()));
+    REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
+    CHECK(has_image(run.models.Inference().RecordedRequests().back()));
   }
 
   SUBCASE("model-invoked bash receives the session ID and model") {
@@ -358,7 +359,7 @@ TEST_CASE(
       TextTurn("done 1"),
   };
   pike::test::TempSessionDir session_dir;
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";
   auto owned_coord = pike::test::OpenDurableSession(
@@ -369,8 +370,10 @@ TEST_CASE(
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"find"})
               .has_value());
-  CHECK_FALSE(has_tool(adapter.Requests()[0].tools, "mcp__crm__lookup_order"));
-  CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
+  CHECK_FALSE(has_tool(adapter.Inference().RecordedRequests()[0].tools,
+                       "mcp__crm__lookup_order"));
+  CHECK(has_tool(adapter.Inference().RecordedRequests()[1].tools,
+                 "mcp__crm__lookup_order"));
   const std::string promoted_tip = coord.Snapshot().active_cursor;
 
   // A fresh pipeline restores promoted tools on resume and branch switches.
@@ -379,30 +382,31 @@ TEST_CASE(
   pike::tools::ToolPipeline resumed_pipe{loop,
                                          {.workspace_root = workspace.Path()}};
   REQUIRE(resumed_pipe.RegisterTool(make_order_tool()).has_value());
-  MockAdapter resumed_adapter{MockScript{
-      .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}}};
+  auto resumed_adapter = ModelRuntime::CreateMock(MockScript{
+      .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}});
   auto resumed_coord = pike::test::OpenDurableSession(
       loop, resumed_adapter, resumed_pipe,
       pike::session::SessionOpenSpec::Open(locator, session_dir.path()));
   REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
                                           SubmitPrompt{"on the resumed branch"})
               .has_value());
-  CHECK(has_tool(resumed_adapter.Requests().back().tools,
+  CHECK(has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
                  "mcp__crm__lookup_order"));
   REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = ""}})
               .has_value());
   REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
                                           SubmitPrompt{"on a new branch"})
               .has_value());
-  CHECK_FALSE(has_tool(resumed_adapter.Requests().back().tools,
-                       "mcp__crm__lookup_order"));
+  CHECK_FALSE(
+      has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
+               "mcp__crm__lookup_order"));
   REQUIRE(resumed_coord
               ->Submit(SessionCommand{SwitchBranch{.record_id = promoted_tip}})
               .has_value());
   REQUIRE(pike::test::SubmitPromptAndWait(
               loop, *resumed_coord, SubmitPrompt{"back on the original branch"})
               .has_value());
-  CHECK(has_tool(resumed_adapter.Requests().back().tools,
+  CHECK(has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
                  "mcp__crm__lookup_order"));
 }
 
@@ -447,11 +451,11 @@ TEST_CASE(
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t4"})
               .has_value());
 
-  REQUIRE(run.adapter.Requests().size() == 4);
-  const auto& req0 = run.adapter.Requests()[0];
-  const auto& req1 = run.adapter.Requests()[1];
-  const auto& req2 = run.adapter.Requests()[2];
-  const auto& req3 = run.adapter.Requests()[3];
+  REQUIRE(run.models.Inference().RecordedRequests().size() == 4);
+  const auto& req0 = run.models.Inference().RecordedRequests()[0];
+  const auto& req1 = run.models.Inference().RecordedRequests()[1];
+  const auto& req2 = run.models.Inference().RecordedRequests()[2];
+  const auto& req3 = run.models.Inference().RecordedRequests()[3];
 
   // Session Genesis freezes the initial system prompt verbatim across reloads.
   CHECK(req0.system.find("STABLE_RULES_DO_NOT_REDUMP") != std::string::npos);
@@ -504,7 +508,7 @@ TEST_CASE(
         MockTurn{.terminal_error = rl},
         TextTurn("recovered"),
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.recovery = FastRecovery(std::chrono::milliseconds{1},
@@ -542,7 +546,7 @@ TEST_CASE(
     CHECK_FALSE(pike::test::SubmitPromptAndWait(loop, partial_run.coordinator,
                                                 SubmitPrompt{"go"})
                     .has_value());
-    CHECK(partial_run.adapter.Requests().size() == 1);
+    CHECK(partial_run.models.Inference().RecordedRequests().size() == 1);
   }
 
   SUBCASE(
@@ -556,7 +560,7 @@ TEST_CASE(
           MockTurn{.terminal_error = pike::MakeError(
                        pike::ErrorCode::kUpstreamServerError, "503")});
     }
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     SessionCoordinator::Config cfg;
     cfg.recovery.max_retries = 3;
     cfg.recovery.base_retry_delay = std::chrono::milliseconds{4};
@@ -614,7 +618,7 @@ TEST_CASE(
       CHECK_FALSE(pike::test::SubmitPromptAndWait(loop, r.coordinator,
                                                   SubmitPrompt{"g"})
                       .has_value());
-      CHECK(r.adapter.Requests().size() == 1);
+      CHECK(r.models.Inference().RecordedRequests().size() == 1);
     }
   }
 
@@ -668,7 +672,7 @@ TEST_CASE(
       MockTurn{.events = {TextDelta{.text = "handled"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto owned_coord = pike::test::OpenInMemorySession(
       loop, adapter, pipeline, "s-bash-err-pres", {.model = "mock-model"});
   auto& coordinator = *owned_coord;

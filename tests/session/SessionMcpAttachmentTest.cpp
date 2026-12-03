@@ -2,7 +2,7 @@
 
 #include <doctest/doctest.h>
 
-#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionMcpAttachment.hpp"
@@ -28,8 +28,8 @@ namespace {
 
 using pike::test::TempDir;
 
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
+using pike::ai::ModelRuntime;
 using pike::session::SessionCoordinator;
 using pike::session::SessionMcpAttachment;
 using pike::session::SessionMcpMode;
@@ -37,11 +37,11 @@ using pike::session::SessionMcpOptions;
 using pike::session::SessionOpenSpec;
 
 // Mirrors SessionChannel's RAII ownership order:
-//   coordinator -> mcp -> pipeline -> pool -> adapter -> loop.
+//   coordinator -> mcp -> pipeline -> pool -> models -> loop.
 struct McpSessionHarness {
   pike::EventLoop loop{};
+  ModelRuntime models{ModelRuntime::CreateMock(MockScript{})};
   std::unique_ptr<pike::OffloadPool> pool{};
-  MockAdapter adapter{MockScript{}};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   std::unique_ptr<SessionMcpAttachment> mcp{};
   std::unique_ptr<SessionCoordinator> coordinator{};
@@ -76,7 +76,7 @@ struct McpSessionHarness {
 
     spec.cwd = workspace_root;
     PIKE_ASSIGN_OR_RETURN(coordinator,
-                          SessionCoordinator::Open(loop, adapter, *pipeline,
+                          SessionCoordinator::Open(loop, models, *pipeline,
                                                    std::move(sess_cfg), spec));
     mcp->BindSession(*coordinator, *pipeline, workspace_root);
     return mcp->Start(/*project_trusted=*/false, fail_fast);

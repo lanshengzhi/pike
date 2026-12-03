@@ -2,8 +2,8 @@
 
 #include "McpAsync.hpp"
 #include "McpPeer.hpp"
-#include "pike/ai/SseParser.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/SseParser.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
@@ -238,8 +238,8 @@ struct McpHttpClient::Impl {
     std::optional<McpIncoming> matched;
     if (IsEventStream(response.headers)) {
       const std::string expected_id = std::to_string(request_id);
-      pike::ai::SseParser parser{
-          [&](const pike::ai::SseParser::Event& ev) {
+      pike::SseParser parser{
+          [&](const pike::SseParser::Event& ev) {
             if (matched.has_value() || ev.data.empty()) return;
             auto f = DecodeMcpFrame(ev.data);
             if (f.has_value() && f->kind == McpIncoming::Kind::kResponse &&

@@ -70,13 +70,15 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   using CancellableTask = pike::CancelSlot;
   struct PromptRun;
 
-  Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
+  Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
 
   // ---- PromptRunHost implementation -------------------------------------
   pike::EventLoop& Loop() noexcept override { return loop; }
-  pike::ai::ProviderAdapter& Adapter() noexcept override { return adapter; }
+  pike::ai::ModelRuntime::InferenceView Inference() noexcept override {
+    return models.Inference();
+  }
   pike::tools::ToolPipeline& Pipeline() noexcept override { return pipeline; }
   const ConversationHistory& History() const noexcept override {
     return history;
@@ -154,8 +156,12 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitInterruptRun();
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
+  void OnCatalogUpdated();
   void RefreshModelMetadata();
   void ClearActiveModel();
+  Result<std::optional<SessionCoordinator::ModelCycleResult>> CycleModel(
+      bool backward);
+  Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitSetAutoCompaction(const SetAutoCompaction& command);
@@ -185,7 +191,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
       std::function<void(const ReadModelEvent&)> live);
 
   pike::EventLoop& loop;
-  pike::ai::ProviderAdapter& adapter;
+  pike::ai::ModelRuntime& models;
   pike::tools::ToolPipeline& pipeline;
   pike::ProcDriver user_bash_procs;
   std::unique_ptr<Owned> owned{};
@@ -193,6 +199,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   pike::LifetimeOwner<Impl> lifetime{this};
   pike::LifetimeOwner<PromptRunHost> host_lifetime{this};
   pike::LifetimeOwner<SessionCoordinator> coordinator_lifetime{nullptr};
+  pike::ai::CatalogSubscription catalog_subscription{};
   SessionCoordinator::Config config;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};

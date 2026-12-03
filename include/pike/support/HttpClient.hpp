@@ -48,6 +48,9 @@ struct HttpRequest {
   // Streaming guard: abort with kTimeout when fewer than 1 byte/s flow for
   // this long (libcurl LOW_SPEED limit). Zero disables the idle guard.
   std::chrono::milliseconds idle_timeout{0};
+  // When false, a traced HttpClient omits this transfer from PIKE_TRACE
+  // (neither writing to the primary trace file nor opening a .reqN sibling).
+  bool record_trace{true};
 };
 
 // Terminal outcome of one transfer, delivered to on_complete exactly once.
@@ -68,12 +71,14 @@ struct HttpTransferResult {
 // <curl/curl.h> never appears in this header.
 //
 // Automatic trace activation: Create() reads PIKE_TRACE once. When
-// PIKE_TRACE=<path> is set, every transfer started through this client is
-// recorded -- request line, headers, and body as SSE comments with credential
-// headers redacted (Authorization, Proxy-Authorization, X-Api-Key, Cookie,
-// Cookie2, Set-Cookie, Set-Cookie2), then the response status and headers as
-// comments (CR/LF sanitized), followed by the verbatim response byte stream --
-// and flushed when the transfer completes.
+// PIKE_TRACE=<path> is set, every transfer with `record_trace == true` started
+// through this client is recorded -- request line, headers, and body as SSE
+// comments with credential headers redacted (Authorization,
+// Proxy-Authorization, X-Api-Key, Cookie, Cookie2, Set-Cookie, Set-Cookie2),
+// then the response status and headers as comments (CR/LF sanitized), followed
+// by the verbatim response byte stream -- and flushed when the transfer
+// completes. Transfers with `record_trace == false` bypass PIKE_TRACE without
+// mutating trace files or advancing the per-request numbering.
 //
 // Concurrent transfers never share a file: each request is numbered in start
 // order on the single-threaded reactor, request 0 writes to <path>, and
@@ -119,13 +124,15 @@ class HttpClient {
   HttpClient(HttpClient&& other) noexcept;
   HttpClient& operator=(HttpClient&& other) noexcept;
 
-  // Starts a streaming transfer on the reactor (recorded when Tracing()).
-  // The returned OpId completes (see EventLoop::RunUntil) after the terminal
-  // outcome has been delivered to on_complete.
+  // Starts a streaming transfer on the reactor (recorded when Tracing() and
+  // request.record_trace). The returned OpId completes (see
+  // EventLoop::RunUntil) after the terminal outcome has been delivered to
+  // on_complete.
   [[nodiscard]] Result<OpId> Start(HttpRequest request, Handlers handlers);
 
   // Starts a non-blocking buffered transfer on the reactor (recorded when
-  // Tracing()). `max_response_bytes == 0` disables truncation.
+  // Tracing() and request.record_trace). `max_response_bytes == 0` disables
+  // truncation.
   [[nodiscard]] Result<OpId> StartBuffered(HttpRequest request,
                                            std::size_t max_response_bytes,
                                            BufferedCallback on_complete);

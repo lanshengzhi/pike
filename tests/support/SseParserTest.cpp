@@ -1,6 +1,6 @@
 #include <doctest/doctest.h>
 
-#include "pike/ai/SseParser.hpp"
+#include "pike/support/SseParser.hpp"
 
 #include <string>
 #include <string_view>
@@ -8,7 +8,7 @@
 
 namespace {
 
-using pike::ai::SseParser;
+using pike::SseParser;
 
 struct Ev {
   std::string name{};

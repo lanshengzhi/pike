@@ -1,8 +1,8 @@
 #pragma once
 
-#include "pike/ai/SseParser.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/SseParser.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,9 +27,10 @@ class OpenAiStreamDecoder {
 
   explicit OpenAiStreamDecoder(
       EventCallback on_event,
-      std::size_t max_buffer_bytes = SseParser::kDefaultMaxBufferBytes);
+      std::size_t max_buffer_bytes = pike::SseParser::kDefaultMaxBufferBytes);
 
-  [[nodiscard]] pike::Result<void> FeedSseEvent(const SseParser::Event& event);
+  [[nodiscard]] pike::Result<void> FeedSseEvent(
+      const pike::SseParser::Event& event);
 
  private:
   struct PendingToolCall {
@@ -53,7 +54,7 @@ class OpenAiStreamDecoder {
   void FlushPendingReasoningDetails();
 
   EventCallback on_event_;
-  std::size_t max_buffer_bytes_{SseParser::kDefaultMaxBufferBytes};
+  std::size_t max_buffer_bytes_{pike::SseParser::kDefaultMaxBufferBytes};
   std::size_t buffered_tool_bytes_{0};
   std::size_t buffered_reasoning_bytes_{0};
   bool emitted_any_{false};

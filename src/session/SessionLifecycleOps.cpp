@@ -3,7 +3,7 @@
 #include "ConversationHistory.hpp"
 #include "GeneratedId.hpp"
 #include "JsonlSessionStore.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
 
 #include <filesystem>
@@ -494,7 +494,7 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
 }
 
 Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
-    pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+    pike::EventLoop& loop, pike::ai::ModelRuntime& models,
     pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec) {
   if (!spec.session_id.empty() && !IsValidSessionId(spec.session_id)) {
     return Fail(
@@ -522,7 +522,7 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
                           owned->OpenHistory(spec, spec.session_dir));
   }
 
-  auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
+  auto impl = std::make_unique<Impl>(loop, models, pipeline, std::move(owned),
                                      std::move(config));
   return std::make_unique<SessionCoordinator>(PassKey{}, std::move(impl));
 }
