@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -40,28 +42,107 @@ TEST_CASE(
   };
 
   std::string out, err;
-  CHECK(run({"list", "--json"}, &out, &err) == 0);
-  glz::generic doc{};
-  REQUIRE(!glz::read_json(doc, out));
-  CHECK(doc["servers"].get_array().empty());
-  CHECK(run({"help"}, &out, &err) == 0);
-  CHECK(out.find("--bearer-token-env-var") != std::string::npos);
+  const ScopedEnv mcp_config{"PIKE_MCP_CONFIG"};
+  const auto load = [&] {
+    return pike::tools::LoadMcpConfig(
+        {.cwd = ws, .config_dir = agent, .project_trusted = true});
+  };
 
-  SUBCASE("persists OAuth client options for a manually configured server") {
+  SUBCASE("lists no servers initially and prints CLI help") {
+    CHECK(run({"list", "--json"}, &out, &err) == 0);
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, out));
+    CHECK(doc["servers"].get_array().empty());
+    CHECK(run({"help"}, &out, &err) == 0);
+    CHECK(out.find("--bearer-token-env-var") != std::string::npos);
+  }
+
+  SUBCASE("persists OAuth client options observable through LoadMcpConfig") {
+    // Omitting --oauth-client-id still persists an oauth block that
+    // LoadMcpConfig flags as missing client_id.
+    REQUIRE(run({"add", "remote_oauth", "-l", "--url",
+                 "https://mcp.example/mcp", "--oauth-callback-port", "8765",
+                 "--oauth-client-registration", "dcr"},
+                &out, &err) == 0);
+    auto missing_client_id = load();
+    REQUIRE_FALSE(missing_client_id.has_value());
+    CHECK(missing_client_id.error().code == pike::ErrorCode::kInvalidArgument);
+    CHECK(missing_client_id.error().message.find("remote_oauth") !=
+          std::string::npos);
+    CHECK(missing_client_id.error().message.find("client_id") !=
+          std::string::npos);
+
+    // Supplying --oauth-client-id with valid dcr registration advances past
+    // client_id/registration validation to the missing authorization_endpoint
+    // check in both LoadMcpConfig and `pike mcp list --json`.
     REQUIRE(
         run({"add", "remote_oauth", "-l", "--url", "https://mcp.example/mcp",
              "--oauth-client-id", "cid", "--oauth-callback-port", "8765",
              "--oauth-client-registration", "dcr"},
             &out, &err) == 0);
-    // The add command accepts client options. A runnable OAuth configuration
-    // also needs the authorization and token endpoint URLs.
-    glz::generic config;
-    REQUIRE_FALSE(
-        glz::read_json(config, pike::test::ReadFile(ws + "/.pike/mcp.json")));
-    const auto& oauth = config["mcp_servers"]["remote_oauth"]["oauth"];
-    CHECK(oauth["client_id"].get_string() == "cid");
-    CHECK(oauth["callback_port"].get_number() == 8765);
-    CHECK(oauth["client_registration"].get_string() == "dcr");
+    auto missing_auth_ep = load();
+    REQUIRE_FALSE(missing_auth_ep.has_value());
+    CHECK(missing_auth_ep.error().code == pike::ErrorCode::kInvalidArgument);
+    CHECK(missing_auth_ep.error().message.find("remote_oauth") !=
+          std::string::npos);
+    CHECK(missing_auth_ep.error().message.find("authorization_endpoint") !=
+          std::string::npos);
+    CHECK(run({"list", "--json"}, &out, &err) == 1);
+    CHECK(err.find("authorization_endpoint") != std::string::npos);
+
+    // Supply only the two manually-configured OAuth endpoints and verify via
+    // LoadMcpConfig and `pike mcp list --json` that every CLI-supplied option
+    // persisted cleanly.
+    const std::string mcp_json_path = ws + "/.pike/mcp.json";
+    glz::generic cfg_doc{};
+    REQUIRE(!glz::read_json(cfg_doc, pike::test::ReadFile(mcp_json_path)));
+    REQUIRE(cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].is_object());
+    auto& oauth_obj =
+        cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].get_object();
+    oauth_obj["authorization_endpoint"] = "https://auth.example/authorize";
+    oauth_obj["token_endpoint"] = "https://auth.example/token";
+    std::string patched_json;
+    REQUIRE(!glz::write_json(cfg_doc, patched_json));
+    pike::test::WriteFile(mcp_json_path, patched_json);
+
+    const auto loaded_oauth = load();
+    REQUIRE(loaded_oauth.has_value());
+    REQUIRE(loaded_oauth->servers.size() == 1);
+    const auto& remote = loaded_oauth->servers.front();
+    CHECK(remote.Name() == "remote_oauth");
+    REQUIRE(remote.http.oauth.has_value());
+    CHECK(remote.http.oauth->client_id == "cid");
+    CHECK(remote.http.oauth->callback_port ==
+          std::optional<std::uint16_t>{8765});
+    CHECK(remote.http.oauth->client_registration == "dcr");
+
+    CHECK(run({"list", "--json"}, &out, &err) == 0);
+    glz::generic listed_doc{};
+    REQUIRE(!glz::read_json(listed_doc, out));
+    REQUIRE(listed_doc["servers"].get_array().size() == 1);
+    CHECK(listed_doc["servers"].get_array()[0]["name"].get_string() ==
+          "remote_oauth");
+
+    // Persisting client_registration=cimd alongside client_id surfaces the
+    // specific conflict from LoadMcpConfig, confirming registration mode is
+    // saved rather than dropped.
+    REQUIRE(
+        run({"add", "remote_oauth", "-l", "--url", "https://mcp.example/mcp",
+             "--oauth-client-id", "cid", "--oauth-client-registration", "cimd"},
+            &out, &err) == 0);
+    auto cimd_conflict = load();
+    REQUIRE_FALSE(cimd_conflict.has_value());
+    CHECK(cimd_conflict.error().code == pike::ErrorCode::kInvalidArgument);
+    CHECK(cimd_conflict.error().message.find("cimd") != std::string::npos);
+
+    REQUIRE(run({"remove", "-l", "remote_oauth"}, &out, &err) == 0);
+    const auto cleared = load();
+    REQUIRE(cleared.has_value());
+    CHECK(cleared->servers.empty());
+    CHECK(run({"list", "--json"}, &out, &err) == 0);
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, out));
+    CHECK(doc["servers"].get_array().empty());
   }
 
   SUBCASE(
@@ -70,11 +151,6 @@ TEST_CASE(
                  "--header", "X-A=1=2", "--header", "X-B: 3",
                  "--bearer-token-env-var", "MCP_TOK"},
                 &out, &err) == 0);
-    const auto load = [&] {
-      return pike::tools::LoadMcpConfig(
-          {.cwd = ws, .config_dir = agent, .project_trusted = true});
-    };
-    const ScopedEnv mcp_config{"PIKE_MCP_CONFIG"};
     const ScopedEnv bearer{"MCP_TOK", "fixture-mcp-token"};
     const auto cfg = load();
     REQUIRE(cfg.has_value());
@@ -106,6 +182,7 @@ TEST_CASE(
     CHECK(run({"add", "user_stdio", "--disabled", "--", "/bin/echo", "hi"},
               &out, &err) == 0);
     CHECK(run({"list", "--json"}, &out, &err) == 0);
+    glz::generic doc{};
     REQUIRE(!glz::read_json(doc, out));
     CHECK(doc["servers"].get_array().size() == 2);
     CHECK(run({"logout", "local_http", "-l"}, &out, &err) == 0);

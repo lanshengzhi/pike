@@ -249,8 +249,8 @@ TEST_CASE(
     "SessionCoordinator: Open modes, lifecycle commands, cwd re-rooting, and "
     "external resume safety") {
   SUBCASE(
-      "Open modes: kInMemory, kSessionId (exact, no prefix), kContinue, kFork, "
-      "and errors") {
+      "opening sessions supports in-memory, exact session ID, continue, and "
+      "fork modes") {
     pike::test::TempSessionDir session_dir;
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
@@ -303,11 +303,16 @@ TEST_CASE(
       CHECK((*forked)->Snapshot().parent_session.find("prefixXabc") !=
             std::string::npos);
 
-      auto bad_fork = SessionCoordinator::Open(
+      auto missing_session = SessionCoordinator::Open(
           loop, a, pipeline, {.model = "mock-model"},
-          SessionOpenSpec::Open("prefixXabc", session_dir.path(), "r-missing"));
-      REQUIRE_FALSE(bad_fork.has_value());
-      CHECK(bad_fork.error().code == pike::ErrorCode::kNotFound);
+          SessionOpenSpec::Open("no-such-session", session_dir.path()));
+      REQUIRE_FALSE(missing_session.has_value());
+      CHECK(missing_session.error().code == pike::ErrorCode::kNotFound);
+
+      const auto missing_branch = (*cont)->Submit(
+          SessionCommand{SwitchBranch{.record_id = "r-missing"}});
+      REQUIRE_FALSE(missing_branch.has_value());
+      CHECK(missing_branch.error().code == pike::ErrorCode::kNotFound);
     }
   }
 
@@ -795,4 +800,189 @@ TEST_CASE(
   REQUIRE(loop.RunUntil(reap_marker,
                         pike::EventLoop::Now() + std::chrono::seconds{5})
               .has_value());
+}
+
+TEST_CASE(
+    "Session Coordinator maps terminal outcomes and model finish reasons to "
+    "stop_reason and lets Interrupt outrank concurrent errors") {
+  using pike::session::AssistantTurnRecord;
+  using pike::session::RunFinished;
+
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+
+  SUBCASE(
+      "completed, aborted, and error runs map every finish reason to its "
+      "contract stop_reason") {
+    struct Case {
+      FinishReason finish_reason;
+      RunOutcome expected_outcome;
+      std::optional<pike::Error> terminal_error;
+      std::string_view expected_stop_reason;
+      std::string_view label;
+    };
+
+    const std::vector<Case> cases = {
+        {FinishReason::kStop, RunOutcome::kCompleted, std::nullopt, "stop",
+         "completed/stop"},
+        {FinishReason::kLength, RunOutcome::kCompleted, std::nullopt, "length",
+         "completed/length"},
+        {FinishReason::kToolCalls, RunOutcome::kCompleted, std::nullopt,
+         "tool_calls", "completed/tool_calls"},
+        {FinishReason::kContentFilter, RunOutcome::kCompleted, std::nullopt,
+         "error", "completed/content_filter"},
+        {FinishReason::kStop, RunOutcome::kAborted,
+         pike::MakeError(pike::ErrorCode::kCancelled, "cancelled"), "aborted",
+         "aborted/stop"},
+        {FinishReason::kLength, RunOutcome::kAborted,
+         pike::MakeError(pike::ErrorCode::kCancelled, "cancelled"), "aborted",
+         "aborted/length"},
+        {FinishReason::kToolCalls, RunOutcome::kAborted,
+         pike::MakeError(pike::ErrorCode::kCancelled, "cancelled"), "aborted",
+         "aborted/tool_calls"},
+        {FinishReason::kContentFilter, RunOutcome::kAborted,
+         pike::MakeError(pike::ErrorCode::kCancelled, "cancelled"), "aborted",
+         "aborted/content_filter"},
+        {FinishReason::kStop, RunOutcome::kError,
+         pike::MakeError(pike::ErrorCode::kUpstreamBadRequest, "bad request"),
+         "error", "error/stop"},
+        {FinishReason::kLength, RunOutcome::kError,
+         pike::MakeError(pike::ErrorCode::kUpstreamBadRequest, "bad request"),
+         "error", "error/length"},
+        {FinishReason::kToolCalls, RunOutcome::kError,
+         pike::MakeError(pike::ErrorCode::kUpstreamBadRequest, "bad request"),
+         "error", "error/tool_calls"},
+        {FinishReason::kContentFilter, RunOutcome::kError,
+         pike::MakeError(pike::ErrorCode::kUpstreamBadRequest, "bad request"),
+         "error", "error/content_filter"},
+    };
+
+    for (const Case& tc : cases) {
+      CAPTURE(tc.label);
+      MockScript script;
+      script.turns = {MockTurn{
+          .events = {TextDelta{.text = "partial"},
+                     StreamFinished{.reason = tc.finish_reason}},
+          .terminal_error = tc.terminal_error,
+      }};
+      SessionTestFixture::Run run{loop,
+                                  pipeline,
+                                  std::move(script),
+                                  "s-stop-matrix",
+                                  {.model = "mock-model"}};
+
+      std::optional<RunFinished> finished;
+      auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
+        if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+          if (const auto* rf = std::get_if<RunFinished>(&patch->payload)) {
+            finished = *rf;
+          }
+        }
+      });
+
+      const auto res = pike::test::SubmitPromptAndWait(loop, run.coordinator,
+                                                       SubmitPrompt{"probe"});
+      sub.Reset();
+
+      REQUIRE(finished.has_value());
+      CHECK(finished->outcome == tc.expected_outcome);
+      CHECK(run.coordinator.Snapshot().last_outcome == tc.expected_outcome);
+      if (tc.expected_outcome == RunOutcome::kCompleted) {
+        CHECK(res.has_value());
+        CHECK(finished->finish_reason == tc.finish_reason);
+      } else {
+        CHECK_FALSE(res.has_value());
+      }
+
+      const auto* turn_entry = pike::test::FindRecord<AssistantTurnRecord>(
+          run.coordinator.Snapshot(),
+          [](const AssistantTurnRecord&) { return true; });
+      REQUIRE(turn_entry != nullptr);
+      CHECK(std::get<AssistantTurnRecord>(turn_entry->record).stop_reason ==
+            tc.expected_stop_reason);
+    }
+  }
+
+  SUBCASE(
+      "Interrupt resolves to Aborted even when a concurrent provider error "
+      "arrives") {
+    ManualStreamAdapter adapter{1, "upstream 500",
+                                pike::ErrorCode::kUpstreamServerError};
+    auto owned = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                                 "s-interrupt-beats-error",
+                                                 {.model = "mock-model"});
+    auto& coord = *owned;
+
+    std::optional<RunFinished> finished;
+    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+        if (const auto* rf = std::get_if<RunFinished>(&patch->payload)) {
+          finished = *rf;
+        }
+      }
+    });
+
+    REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+    REQUIRE(coord.HasActiveWork());
+    REQUIRE(adapter.streams.size() == 1);
+    adapter.EmitEvent(adapter.streams[0].op, TextDelta{.text = "partial"});
+    REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
+    sub.Reset();
+
+    REQUIRE(finished.has_value());
+    CHECK(finished->outcome == RunOutcome::kAborted);
+    CHECK(finished->error_code == "UpstreamServerError");
+    CHECK(finished->error_message == "upstream 500");
+
+    const auto& snap = coord.Snapshot();
+    CHECK(snap.last_outcome == RunOutcome::kAborted);
+    CHECK(snap.last_error_code.empty());
+    CHECK(snap.last_error_message.empty());
+    REQUIRE(coord.LastRunError().has_value());
+    CHECK(coord.LastRunError()->code == pike::ErrorCode::kUpstreamServerError);
+    CHECK(coord.LastRunError()->message == "upstream 500");
+
+    const auto* turn_entry = pike::test::FindRecord<AssistantTurnRecord>(
+        snap, [](const AssistantTurnRecord&) { return true; });
+    REQUIRE(turn_entry != nullptr);
+    if (turn_entry != nullptr) {
+      CHECK(std::get<AssistantTurnRecord>(turn_entry->record).stop_reason ==
+            "aborted");
+    }
+  }
+
+  SUBCASE(
+      "a provider failure without Interrupt resolves to Error while a layer-0 "
+      "cancellation resolves to Aborted") {
+    MockScript err_script;
+    err_script.turns = {
+        MockTurn{.terminal_error = pike::MakeError(
+                     pike::ErrorCode::kUpstreamServerError, "500")}};
+    SessionCoordinator::Config no_retry;
+    no_retry.model = "mock-model";
+    no_retry.recovery.max_retries = 0;
+    SessionTestFixture::Run err_run{loop, pipeline, std::move(err_script),
+                                    "s-real-err", no_retry};
+    const auto err_res = pike::test::SubmitPromptAndWait(
+        loop, err_run.coordinator, SubmitPrompt{"fail"});
+    REQUIRE_FALSE(err_res.has_value());
+    CHECK(err_res.error().code == pike::ErrorCode::kUpstreamServerError);
+    CHECK(err_run.coordinator.Snapshot().last_outcome == RunOutcome::kError);
+    CHECK(err_run.coordinator.Snapshot().last_error_code ==
+          "UpstreamServerError");
+
+    MockScript cancel_script;
+    cancel_script.turns = {
+        MockTurn{.terminal_error = pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "transfer cancelled")}};
+    SessionTestFixture::Run cancel_run{loop, pipeline, std::move(cancel_script),
+                                       "s-cancel-err", no_retry};
+    const auto cancel_res = pike::test::SubmitPromptAndWait(
+        loop, cancel_run.coordinator, SubmitPrompt{"cancel"});
+    REQUIRE_FALSE(cancel_res.has_value());
+    CHECK(cancel_res.error().code == pike::ErrorCode::kCancelled);
+    CHECK(cancel_run.coordinator.Snapshot().last_outcome ==
+          RunOutcome::kAborted);
+    CHECK(cancel_run.coordinator.Snapshot().last_error_code.empty());
+  }
 }

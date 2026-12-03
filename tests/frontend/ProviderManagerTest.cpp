@@ -7,8 +7,6 @@
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
-#include "pike/config/ProviderCredentialStore.hpp"
-#include "pike/config/Settings.hpp"
 #include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -154,7 +152,8 @@ TEST_CASE("ProviderManager manages provider configuration and credentials") {
   SUBCASE(
       "keeps gateway secrets in a private store and removes them with the "
       "gateway") {
-    // Add custom HTTPS gateway -> config secret-free, cred store 0600.
+    // Add custom HTTPS gateway -> observable via ListProviders(), config
+    // secret-free, credential store mode 0600.
     const std::string secret = "sk-super-secret-gw-999";
     auto added = mgr.AddProvider({.name = "my_gw",
                                   .base_url = "https://gw.example.test/v1/",
@@ -165,11 +164,19 @@ TEST_CASE("ProviderManager manages provider configuration and credentials") {
     CHECK(added->base_url == "https://gw.example.test/v1");
     CHECK(added->default_model == std::optional<std::string>{"my_gw/coder-xl"});
 
+    auto listed = mgr.ListProviders();
+    REQUIRE(listed.has_value());
+    CHECK(listed->default_model ==
+          std::optional<std::string>{"my_gw/coder-xl"});
+    const auto* gw = FindStatus(listed->providers, "my_gw");
+    REQUIRE(gw != nullptr);
+    CHECK(gw->configured);
+    CHECK(gw->ready);
+    CHECK(gw->base_url == "https://gw.example.test/v1");
+    CHECK(gw->auth_source == ProviderAuthSource::kStored);
+
+    // ADR-0008 on-disk security invariants: secret-free config and 0600 store.
     const std::string cfg = ReadFileOrEmpty(paths.config_dir + "/config.json");
-    const auto settings =
-        pike::config::LoadSettings(paths.cwd, paths.config_dir, false);
-    CHECK(settings.user.default_model == "my_gw/coder-xl");
-    CHECK(settings.user.providers.contains("my_gw"));
     CHECK(cfg.find(secret) == std::string::npos);
 
     const std::string creds_path =
@@ -177,20 +184,17 @@ TEST_CASE("ProviderManager manages provider configuration and credentials") {
     struct stat st{};
     REQUIRE(::stat(creds_path.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
-    const pike::config::ProviderCredentialStore credentials{paths.data_dir};
-    const auto saved = credentials.Get("my_gw");
-    REQUIRE(saved.has_value());
-    REQUIRE(saved->has_value());
-    CHECK((*saved)->api_key == secret);
 
     auto removed = mgr.RemoveProvider("my_gw");
     REQUIRE(removed.has_value());
     CHECK(removed->removed_config);
     CHECK(removed->removed_credential);
-    const auto loaded =
-        pike::config::LoadSettings(paths.cwd, paths.config_dir, false);
-    CHECK_FALSE(loaded.user.providers.contains("my_gw"));
-    CHECK_FALSE(loaded.user.default_model.has_value());
+
+    auto after_remove = mgr.ListProviders();
+    REQUIRE(after_remove.has_value());
+    CHECK(FindStatus(after_remove->providers, "my_gw") == nullptr);
+    CHECK_FALSE(after_remove->default_model.has_value());
+    CHECK_FALSE(mgr.LogoutProvider("my_gw").value_or(true));
   }
 
   SUBCASE("logging in and out changes whether a preset is ready") {
@@ -213,18 +217,31 @@ TEST_CASE("ProviderManager manages provider configuration and credentials") {
 
   SUBCASE("changing authentication removes the stored key") {
     // Re-adding with kNoAuth or kEnvVar removes stale stored credential.
-    const pike::config::ProviderCredentialStore store{paths.data_dir};
+    ScopedEnv clear_local_gw{"LOCAL_GW_KEY", std::nullopt};
     REQUIRE(mgr.AddProvider({.name = "local_gw",
                              .base_url = "http://127.0.0.1:4000/v1",
                              .auth_mode = ProviderAuthMode::kStoredKey,
                              .api_key = "sk-old"})
                 .has_value());
-    CHECK(store.Has("local_gw").value_or(false));
+    auto listed = mgr.ListProviders();
+    REQUIRE(listed.has_value());
+    const auto* stored_gw = FindStatus(listed->providers, "local_gw");
+    REQUIRE(stored_gw != nullptr);
+    CHECK(stored_gw->ready);
+    CHECK(stored_gw->auth_source == ProviderAuthSource::kStored);
+
     REQUIRE(mgr.AddProvider({.name = "local_gw",
                              .base_url = "http://127.0.0.1:4000/v1",
                              .auth_mode = ProviderAuthMode::kNoAuth})
                 .has_value());
-    CHECK_FALSE(store.Has("local_gw").value_or(true));
+    listed = mgr.ListProviders();
+    REQUIRE(listed.has_value());
+    const auto* loopback_gw = FindStatus(listed->providers, "local_gw");
+    REQUIRE(loopback_gw != nullptr);
+    CHECK(loopback_gw->ready);
+    CHECK(loopback_gw->auth_source == ProviderAuthSource::kLoopback);
+    CHECK_FALSE(mgr.LogoutProvider("local_gw").value_or(true));
+
     REQUIRE(mgr.AddProvider({.name = "local_gw",
                              .base_url = "http://127.0.0.1:4000/v1",
                              .auth_mode = ProviderAuthMode::kStoredKey,
@@ -235,7 +252,13 @@ TEST_CASE("ProviderManager manages provider configuration and credentials") {
                              .auth_mode = ProviderAuthMode::kEnvVar,
                              .api_key_env = "LOCAL_GW_KEY"})
                 .has_value());
-    CHECK_FALSE(store.Has("local_gw").value_or(true));
+    listed = mgr.ListProviders();
+    REQUIRE(listed.has_value());
+    const auto* env_gw = FindStatus(listed->providers, "local_gw");
+    REQUIRE(env_gw != nullptr);
+    CHECK_FALSE(env_gw->ready);
+    CHECK(env_gw->auth_source == ProviderAuthSource::kMissing);
+    CHECK_FALSE(mgr.LogoutProvider("local_gw").value_or(true));
   }
 
   SUBCASE("requires Project Trust for workspace provider routes") {
@@ -338,14 +361,18 @@ TEST_CASE(
                     .has_value());
   }
 
-  // Save stored key -> TestProvider 200 & 401.
-  REQUIRE(mgr.AddProvider({.name = "local_gw",
-                           .base_url = server.BaseUrl() + "/v1",
-                           .protocol = ProviderProtocol::kOpenAiChatCompletions,
-                           .auth_mode = ProviderAuthMode::kStoredKey,
-                           .api_key = "sk-saved"})
-              .has_value());
+  auto add_saved_gateway = [&]() {
+    REQUIRE(
+        mgr.AddProvider({.name = "local_gw",
+                         .base_url = server.BaseUrl() + "/v1",
+                         .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                         .auth_mode = ProviderAuthMode::kStoredKey,
+                         .api_key = "sk-saved"})
+            .has_value());
+  };
+
   SUBCASE("uses the stored key and reports authorization failure") {
+    add_saved_gateway();
     CHECK(mgr.TestProvider("local_gw", &loop)->ok);
     CHECK(last_auth.find("Bearer sk-saved") != std::string::npos);
     return_401 = true;
@@ -357,6 +384,7 @@ TEST_CASE(
   }
 
   SUBCASE("adds and removes models in the open session after reload") {
+    add_saved_gateway();
     // Hot-reload add & remove through SessionChannel.
     int cat_notifs = 0;
     auto cat_sub = ch->SubscribeCatalogUpdated([&]() { ++cat_notifs; });

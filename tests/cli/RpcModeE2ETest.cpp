@@ -7,7 +7,6 @@
 
 #include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
-#include "pike/support/ImageUtils.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
@@ -17,7 +16,6 @@
 #include <fstream>
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -208,6 +206,14 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
       REQUIRE(response != nullptr);
       CHECK_FALSE((*response)["success"].get_boolean());
     }
+    // extension_ui_response is accepted and ignored without emitting a
+    // response frame or disrupting subsequent requests.
+    CHECK(FindResp(responses, "ui-1") == nullptr);
+    CHECK_FALSE(std::ranges::any_of(responses, [](const auto& event) {
+      return event.is_object() && event.contains("id") &&
+             event["id"].is_string() && event["id"].get_string() == "ui-1";
+    }));
+    CHECK(responses.size() == 6U);
     const auto parse = std::ranges::find_if(responses, [](const auto& event) {
       return event["type"].get_string() == "response" &&
              event["command"].get_string() == "parse";
@@ -241,18 +247,50 @@ TEST_CASE(
     REQUIRE_FALSE(configured.empty());
     REQUIRE(configured.back()["success"].get_boolean());
     proc.SendLine(R"({"id":"prompt","type":"prompt","message":"try once"})");
-    const auto events = proc.ReadUntil([](const glz::generic& event) {
+    auto events = proc.ReadUntil([](const glz::generic& event) {
       return event["type"].get_string() == "agent_settled";
     });
     REQUIRE_FALSE(events.empty());
     CHECK(events.back()["type"].get_string() == "agent_settled");
+    return events;
   };
-  prompt(R"({"id":"retry","type":"set_auto_retry","enabled":false})");
+  const auto no_retry_events =
+      prompt(R"({"id":"retry","type":"set_auto_retry","enabled":false})");
+  CHECK_FALSE(std::ranges::any_of(no_retry_events, [](const auto& event) {
+    const std::string& type = event["type"].get_string();
+    return type == "auto_retry_start" || type == "auto_retry_end";
+  }));
   std::error_code ec;
   CHECK(std::filesystem::is_regular_file(tmp.Path() + "/request-0.json", ec));
   CHECK_FALSE(std::filesystem::exists(tmp.Path() + "/request-1.json", ec));
-  prompt(R"({"id":"retry","type":"set_auto_retry","enabled":true})");
+
+  const auto retry_events =
+      prompt(R"({"id":"retry","type":"set_auto_retry","enabled":true})");
   CHECK(std::filesystem::is_regular_file(tmp.Path() + "/request-2.json", ec));
+  std::size_t retry_start_idx = retry_events.size();
+  std::size_t retry_end_idx = retry_events.size();
+  for (std::size_t i = 0; i < retry_events.size(); ++i) {
+    const std::string& type = retry_events[i]["type"].get_string();
+    if (type == "auto_retry_start" && retry_start_idx == retry_events.size()) {
+      retry_start_idx = i;
+    } else if (type == "auto_retry_end" &&
+               retry_end_idx == retry_events.size()) {
+      retry_end_idx = i;
+    }
+  }
+  REQUIRE(retry_start_idx < retry_events.size());
+  REQUIRE(retry_end_idx < retry_events.size());
+  CHECK(retry_start_idx < retry_end_idx);
+  const auto& retry_start = retry_events[retry_start_idx];
+  CHECK(retry_start["attempt"].get_number() == 1.0);
+  CHECK(retry_start["maxAttempts"].get_number() == 1.0);
+  CHECK(retry_start["delayMs"].get_number() >= 0.0);
+  CHECK(retry_start["errorMessage"].get_string() == "RateLimited");
+  const auto& retry_end = retry_events[retry_end_idx];
+  CHECK_FALSE(retry_end["success"].get_boolean());
+  CHECK(retry_end["attempt"].get_number() == 1.0);
+  CHECK(retry_end["finalError"].get_string().find("try again") !=
+        std::string::npos);
   const auto [code, err] = proc.CloseStdinAndWait();
   CHECK(code == 0);
   CHECK(err.empty());
@@ -361,6 +399,7 @@ TEST_CASE(
         {"--agent-dir", agent_dir, "--mode", "rpc", "-c", "--no-mcp"}, env,
         tmp.Path());
     for (const char* cmd : {
+             R"({"id":"i0","type":"get_state"})",
              R"({"id":"i1","type":"get_entries"})",
              R"({"id":"i2","type":"get_tree"})",
              R"({"id":"i3","type":"get_messages"})",
@@ -370,36 +409,83 @@ TEST_CASE(
     }
     const auto docs = proc.ReadUntil(
         [](const glz::generic& d) { return IsResponseWithId(d, "i4"); });
+    const auto* i0 = FindResp(docs, "i0");
+    REQUIRE(i0 != nullptr);
+    const std::string orig_session_id = (*i0)["data"]["sessionId"].get_string();
+    const std::string orig_session_file =
+        (*i0)["data"]["sessionFile"].get_string();
+    const double orig_msg_count = (*i0)["data"]["messageCount"].get_number();
+    REQUIRE_FALSE(orig_session_id.empty());
+    REQUIRE_FALSE(orig_session_file.empty());
+    CHECK(orig_msg_count >= 1.0);
+
     const auto& entries =
         (*FindResp(docs, "i1"))["data"]["entries"].get_array();
     REQUIRE_FALSE(entries.empty());
     const std::string last_id = entries.back()["id"].get_string();
     CHECK((*FindResp(docs, "i2"))["data"]["leafId"].get_string() == last_id);
-    CHECK_FALSE(
-        (*FindResp(docs, "i3"))["data"]["messages"].get_array().empty());
+    const auto& orig_messages =
+        (*FindResp(docs, "i3"))["data"]["messages"].get_array();
+    REQUIRE_FALSE(orig_messages.empty());
     CHECK((*FindResp(docs, "i4"))["data"]["totalMessages"].get_number() >= 1.0);
 
     proc.SendLine(R"({"id":"i1b","type":"get_entries","since":")" + last_id +
                   R"("})");
     proc.SendLine(R"({"id":"i5","type":"clone"})");
+    proc.SendLine(R"({"id":"i5_state","type":"get_state"})");
+    proc.SendLine(R"({"id":"i5_msgs","type":"get_messages"})");
     proc.SendLine(R"({"id":"i6","type":"new_session"})");
+    proc.SendLine(R"({"id":"i6_state","type":"get_state"})");
+    proc.SendLine(R"({"id":"i6_msgs","type":"get_messages"})");
     proc.SendLine(
         R"({"id":"i7","type":"set_session_name","name":"Fresh RPC"})");
     proc.SendLine(R"({"id":"i8","type":"get_state"})");
     const auto tail = proc.ReadUntil(
         [](const glz::generic& d) { return IsResponseWithId(d, "i8"); });
     CHECK((*FindResp(tail, "i1b"))["data"]["entries"].get_array().empty());
-    for (const char* ok : {"i5", "i6", "i7", "i8"}) {
-      CHECK((*FindResp(tail, ok))["success"].get_boolean());
+    for (const char* ok : {"i5", "i5_state", "i5_msgs", "i6", "i6_state",
+                           "i6_msgs", "i7", "i8"}) {
+      const auto* resp = FindResp(tail, ok);
+      REQUIRE(resp != nullptr);
+      CHECK((*resp)["success"].get_boolean());
     }
-    CHECK((*FindResp(tail, "i8"))["data"]["sessionName"].get_string() ==
-          "Fresh RPC");
+
+    // clone produces a distinct persisted session with preserved history.
+    CHECK_FALSE((*FindResp(tail, "i5"))["data"]["cancelled"].get_boolean());
+    const auto& clone_state = (*FindResp(tail, "i5_state"))["data"];
+    const std::string cloned_session_id = clone_state["sessionId"].get_string();
+    const std::string cloned_session_file =
+        clone_state["sessionFile"].get_string();
+    CHECK_FALSE(cloned_session_id.empty());
+    CHECK(cloned_session_id != orig_session_id);
+    CHECK_FALSE(cloned_session_file.empty());
+    CHECK(cloned_session_file != orig_session_file);
+    CHECK(clone_state["messageCount"].get_number() == orig_msg_count);
+    std::string cloned_msgs_raw;
+    REQUIRE(!glz::write_json((*FindResp(tail, "i5_msgs"))["data"]["messages"],
+                             cloned_msgs_raw));
+    CHECK(cloned_msgs_raw.find("rpc-bash-ok") != std::string::npos);
+
+    // new_session switches to a fresh session identity with empty history.
+    CHECK_FALSE((*FindResp(tail, "i6"))["data"]["cancelled"].get_boolean());
+    const auto& fresh_state = (*FindResp(tail, "i6_state"))["data"];
+    const std::string fresh_session_id = fresh_state["sessionId"].get_string();
+    CHECK_FALSE(fresh_session_id.empty());
+    CHECK(fresh_session_id != orig_session_id);
+    CHECK(fresh_session_id != cloned_session_id);
+    CHECK(fresh_state["messageCount"].get_number() == 0.0);
+    CHECK((*FindResp(tail, "i6_msgs"))["data"]["messages"].get_array().empty());
+
+    const auto& named_state = (*FindResp(tail, "i8"))["data"];
+    CHECK(named_state["sessionId"].get_string() == fresh_session_id);
+    CHECK(named_state["sessionName"].get_string() == "Fresh RPC");
+    CHECK(named_state["messageCount"].get_number() == 0.0);
     CHECK(proc.CloseStdinAndWait().first == 0);
   }
 }
 
 TEST_CASE(
-    "RpcSessionHost unit: exact-once compact error, re-entrant destruction, "
+    "RpcSessionHost: compact failure, re-entrant destruction safety, and "
     "concurrent abort") {
   SUBCASE("compact error and re-entrant destruction safety") {
     ScopedEnv prov("PIKE_PROVIDER", "mock");
@@ -429,22 +515,57 @@ TEST_CASE(
     }
     CHECK(count == 1);
 
-    for (const auto& [cmd, destroy_at] :
-         std::vector<std::pair<std::string_view, int>>{
-             {R"({"id":"d1","type":"get_state"})", 1},
-             {R"({"id":"d2","type":"prompt","message":"hi"})", 2}}) {
+    // Re-entrant destruction during a command response stops further delivery.
+    {
       std::unique_ptr<pike::cli::RpcSessionHost> h;
-      int calls = 0;
+      bool destroyed = false;
+      int callbacks_after_destroy = 0;
       h = std::make_unique<pike::cli::RpcSessionHost>(
-          *ch, [&](std::string_view) {
-            if (++calls == destroy_at) {
+          *ch, [&](std::string_view line) {
+            if (destroyed) {
+              ++callbacks_after_destroy;
+              return;
+            }
+            glz::generic d{};
+            REQUIRE(!glz::read_json(d, line));
+            if (IsResponseWithId(d, "d1")) {
+              destroyed = true;
               h.reset();
             }
           });
       h->Start();
-      h->HandleLine(cmd);
-      CHECK(calls == destroy_at);
+      h->HandleLine(R"({"id":"d1","type":"get_state"})");
+      CHECK(destroyed);
       CHECK(h == nullptr);
+      CHECK(callbacks_after_destroy == 0);
+      CHECK(ch->Snapshot().settled());
+    }
+
+    // Re-entrant destruction during a live prompt event stream stops further
+    // host callbacks while allowing the underlying session to settle cleanly.
+    {
+      std::unique_ptr<pike::cli::RpcSessionHost> h;
+      bool destroyed = false;
+      int callbacks_after_destroy = 0;
+      h = std::make_unique<pike::cli::RpcSessionHost>(
+          *ch, [&](std::string_view line) {
+            if (destroyed) {
+              ++callbacks_after_destroy;
+              return;
+            }
+            glz::generic d{};
+            REQUIRE(!glz::read_json(d, line));
+            if (d.contains("type") && d["type"].get_string() != "response") {
+              destroyed = true;
+              h.reset();
+            }
+          });
+      h->Start();
+      h->HandleLine(R"({"id":"d2","type":"prompt","message":"hi"})");
+      CHECK(destroyed);
+      CHECK(h == nullptr);
+      CHECK(callbacks_after_destroy == 0);
+      CHECK(ch->Snapshot().settled());
     }
   }
 
@@ -520,8 +641,9 @@ TEST_CASE(
       "\x00\x00\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
       58};
   REQUIRE(TryWriteFile(fx.workspace.Path() + "/dot.png", png));
-  const std::string png_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
-      reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+  // Independent known base64 prefix of the 8-byte PNG signature
+  // (\x89PNG\r\n\x1a\n).
+  constexpr std::string_view kPngBase64Prefix = "iVBORw0KGgo";
 
   REQUIRE(TryWriteFile(
       fx.scripts.Path() + "/turn-0.sse",
@@ -564,7 +686,7 @@ TEST_CASE(
     std::string raw;
     REQUIRE(!glz::write_json(det, raw));
     CHECK(raw.find("unique-rpc-body-secret") == std::string::npos);
-    CHECK(raw.find(png_b64) == std::string::npos);
+    CHECK(raw.find(kPngBase64Prefix) == std::string::npos);
     CHECK(det["file_kind"].get_string() == "regular");
     CHECK(det["page_hash"].get_string().size() == 16U);
     if (cid == "rpc_txt") {

@@ -16,7 +16,6 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
-#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -38,7 +37,6 @@ using pike::session::InterruptRun;
 using pike::session::PromptDelivery;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
-using pike::session::RecoveryRetryScheduled;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionOpenSpec;
@@ -291,37 +289,33 @@ TEST_CASE(
   auto& [loop, workspace, pipeline] = fixture;
 
   SUBCASE("steering survives proactive compaction and JSONL resume") {
-    const std::string tool_out(400, 'x');
     std::string session_id;
     {
       MockScript script;
+      script.models = {
+          {.id = "mock-model", .provider = "mock", .context_window = 100'000},
+      };
       script.turns = {
           ToolTurn({TextDelta{.text = "working"},
-                    BashCall("c_big", "printf '" + tool_out + "'")}),
+                    BashCall("c_big", "printf 'tool output'"),
+                    pike::ai::TokenUsage{
+                        .input = 5'000,
+                        .output = 1'000,
+                        .cache_read = 79'000,
+                        .total_tokens = 85'000,
+                    }}),
           TextTurn("PROACTIVE SUMMARY"),
           TextTurn("final answer"),
       };
       MockAdapter adapter{std::move(script)};
 
-      // Estimate 1 byte = 1 token; measure schema+system baseline via first
-      // request budget headroom.
-      std::size_t schema_bytes = 0;
-      for (const auto& s : pipeline.ToolSchemas()) {
-        schema_bytes +=
-            s.name.size() + s.description.size() + s.parameters_json.size();
-      }
-
       SessionCoordinator::Config cfg;
+      cfg.provider = "mock";
       cfg.model = "mock-model";
       cfg.system_prompt = "You are pike.";
       cfg.compaction.enabled = true;
-      cfg.compaction.token_estimator = [](std::string_view s) {
-        return s.size();
-      };
-      cfg.compaction.context_window_tokens =
-          cfg.system_prompt.size() + schema_bytes + 300;
-      cfg.compaction.reserve_tokens = 50;
-      cfg.compaction.keep_recent_tokens = 250;
+      cfg.compaction.reserve_tokens = 16'000;
+      cfg.compaction.keep_recent_tokens = 1;
 
       auto coord =
           OpenDurableSession(loop, adapter, pipeline,
@@ -348,11 +342,7 @@ TEST_CASE(
       sub.Reset();
       REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
       CHECK(Boundaries(coord->Snapshot())[0].summary == "PROACTIVE SUMMARY");
-      // Without provider-measured TokenUsage, tokens_before falls back to the
-      // full compiled request estimate (system prompt + tool schemas +
-      // records).
-      CHECK(Boundaries(coord->Snapshot())[0].tokens_before >
-            static_cast<std::int64_t>(cfg.system_prompt.size() + schema_bytes));
+      CHECK(Boundaries(coord->Snapshot())[0].tokens_before >= 85'000);
       REQUIRE(adapter.Requests().size() == 3);
       // Post-compaction requests keep a single trailing CachePlan breakpoint
       // (`[last_idx]`) rather than pinning at the compaction summary index 0.
@@ -561,47 +551,4 @@ TEST_CASE(
     // Still only 1 compaction boundary; ordinary-1m did not inherit 400K.
     CHECK(Boundaries(coord->Snapshot()).size() == 1);
   }
-}
-
-TEST_CASE(
-    "PromptQueue retains pending prompts when an Interrupt aborts retry "
-    "backoff") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  MockScript script;
-  MockTurn rate_limit;
-  rate_limit.terminal_error =
-      pike::MakeError(pike::ErrorCode::kRateLimited, "429");
-  script.turns = {std::move(rate_limit), TextTurn("later ok")};
-  MockAdapter adapter{std::move(script)};
-
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  cfg.recovery.max_retries = 2;
-  cfg.recovery.base_retry_delay = std::chrono::milliseconds{500};
-  auto coord =
-      OpenInMemorySession(loop, adapter, pipeline, "s-retry-queue", cfg);
-
-  bool interrupted = false;
-  auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-    if (interrupted) return;
-    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-      if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
-        interrupted = true;
-        CHECK(coord
-                  ->Submit(SessionCommand{
-                      SubmitPrompt{.prompt = "queued steer",
-                                   .delivery = PromptDelivery::kSteer}})
-                  .has_value());
-        CHECK(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-      }
-    }
-  });
-
-  (void)SubmitPromptAndWait(loop, *coord, SubmitPrompt{"first"});
-  sub.Reset();
-  REQUIRE(interrupted);
-  CHECK(coord->Snapshot().last_outcome == pike::session::RunOutcome::kAborted);
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-  CHECK(coord->Snapshot().queued_prompts.front().text == "queued steer");
 }

@@ -80,13 +80,6 @@ struct McpHttpServerConfig {
 [[nodiscard]] std::string_view ToolExposureToString(
     ToolExposure exposure) noexcept;
 
-// Expands `${VAR}` and `${VAR:-default}` references using process environment.
-[[nodiscard]] std::string ExpandMcpEnvVars(std::string_view text);
-
-// Returns true when `name` matches `[A-Za-z0-9_-]{1,64}` (portable MCP server
-// identifier).
-[[nodiscard]] bool IsValidMcpServerName(std::string_view name) noexcept;
-
 // One mcp.json server entry: transport discriminator, transport config,
 // exposure/policy fields, and provenance metadata.
 struct McpServerDefinition {

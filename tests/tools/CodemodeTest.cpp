@@ -83,6 +83,29 @@ std::string_view StripCompletedHeader(std::string_view content) {
   return content.substr(sep + 2U);
 }
 
+void CheckCleanScriptStackFrames(std::string_view content,
+                                 std::string_view expected_location) {
+  CHECK(content.find(expected_location) != std::string_view::npos);
+  std::size_t frame_count = 0U;
+  std::size_t pos = 0U;
+  while (pos < content.size()) {
+    const std::size_t nl = content.find('\n', pos);
+    std::string_view line = nl == std::string_view::npos
+                                ? content.substr(pos)
+                                : content.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? content.size() : nl + 1U;
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+      line.remove_prefix(1U);
+    }
+    if (line.starts_with("at ")) {
+      ++frame_count;
+      CAPTURE(line);
+      CHECK(line.find("codemode.js:") != std::string_view::npos);
+    }
+  }
+  CHECK(frame_count >= 1U);
+}
+
 }  // namespace
 
 TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
@@ -513,7 +536,8 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
 }
 
 TEST_CASE(
-    "Codemode: 1-based line-preserving errors, prelude filtering, and stops") {
+    "Codemode: 1-based line-preserving errors, clean stack traces, and Script "
+    "Stop outcomes") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -530,25 +554,24 @@ TEST_CASE(
     CHECK(r.error_presentation ==
           pike::tools::ToolErrorPresentation::kToolRenderedBody);
     CHECK(r.content.find("SyntaxError") != std::string::npos);
-    CHECK(r.content.find("codemode.js:4") != std::string::npos);
-    CHECK(r.content.find("<pike-prelude>") == std::string::npos);
+    CheckCleanScriptStackFrames(r.content, "codemode.js:4");
   }
 
   SUBCASE(
-      "runtime error on line 1 reports codemode.js:1 with no prelude frame") {
+      "runtime error on line 1 reports exact script line with clean stack "
+      "frames") {
     const ToolOutcome r =
         RunCode(loop, pipeline, "throw new Error('line1-boom');");
     CAPTURE(r.content);
     CHECK_FALSE(r.success);
     CHECK(r.content.find("line1-boom") != std::string::npos);
-    CHECK(r.content.find("codemode.js:1") != std::string::npos);
-    CHECK(r.content.find("<pike-prelude>") == std::string::npos);
+    CheckCleanScriptStackFrames(r.content, "codemode.js:1");
     CHECK(r.content.find("side effects are not undone") != std::string::npos);
   }
 
   SUBCASE(
-      "async runtime error preserves line numbers, filters prelude, keeps "
-      "partial output") {
+      "async runtime error preserves script line numbers, clean stack frames, "
+      "and partial output") {
     const ToolOutcome r = RunCode(loop, pipeline,
                                   "function helper() {\n"
                                   "  throw new Error('async-boom');\n"
@@ -560,14 +583,15 @@ TEST_CASE(
     CAPTURE(r.content);
     CHECK_FALSE(r.success);
     CHECK(r.content.find("async-boom") != std::string::npos);
-    CHECK(r.content.find("codemode.js:2") != std::string::npos);
+    CheckCleanScriptStackFrames(r.content, "codemode.js:2");
     CHECK(r.content.find("codemode.js:7") != std::string::npos);
-    CHECK(r.content.find("<pike-prelude>") == std::string::npos);
     CHECK(r.content.find("partial-before-throw") != std::string::npos);
     CHECK(r.content.find("warn-before-throw") != std::string::npos);
   }
 
-  SUBCASE("prototype mutation error filters prelude frames") {
+  SUBCASE(
+      "prototype mutation error reports exact script line with clean stack "
+      "frames") {
     const ToolOutcome r =
         RunCode(loop, pipeline,
                 "const x = 1;\n"
@@ -575,8 +599,7 @@ TEST_CASE(
     CAPTURE(r.content);
     CHECK_FALSE(r.success);
     CHECK(r.content.find("TypeError") != std::string::npos);
-    CHECK(r.content.find("codemode.js:2") != std::string::npos);
-    CHECK(r.content.find("<pike-prelude>") == std::string::npos);
+    CheckCleanScriptStackFrames(r.content, "codemode.js:2");
   }
 
   SUBCASE("unsettled promise fails immediately as stalled") {
@@ -784,8 +807,8 @@ TEST_CASE(
   TempDir workspace;
 
   SUBCASE(
-      "calls registered kDeferred MCP tools directly while blocking "
-      "kModelOnly, kHidden, inactive, and excluded tools") {
+      "calls registered deferred MCP tools directly while blocking model-only, "
+      "hidden, inactive, and excluded tools") {
     ToolPipeline pipeline{
         loop,
         {
@@ -900,8 +923,7 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "host rejects nested call if tool becomes kHidden or kModelOnly "
-      "mid-script") {
+      "rejects nested call if a tool becomes hidden or model-only mid-script") {
     ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
     pike::tools::DynamicTool flip_hide;
@@ -1569,31 +1591,78 @@ TEST_CASE(
                               .bash = {.termination_grace = 150ms,
                                        .interrupt_settle_wait = 300ms},
                           }};
+    pike::tools::DynamicTool pid_ready_signal;
+    pid_ready_signal.schema = {.name = "pid_ready",
+                               .description = "Signals when child PID exists.",
+                               .parameters_json = R"({"type":"object"})"};
+    pid_ready_signal.exposure = pike::tools::ToolExposure::kHidden;
+    pid_ready_signal.read_only = true;
+    pid_ready_signal.start =
+        [](const ToolCallRequest&,
+           pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+      done(pike::tools::DynamicToolResult{.content = "ready"});
+      return {};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(pid_ready_signal)).has_value());
+
     const std::string pid_file = workspace.Path() + "/early_return_child.pid";
     const std::string code = "void tools.bash({ command: \"echo $$ > '" +
                              pid_file +
                              "'; exec sleep 30\" });\n"
-                             "const t0 = Date.now();\n"
-                             "while (Date.now() - t0 < 80) {}\n"
+                             "while (true) {\n"
+                             "  const hits = await searchTools('pid_ready');\n"
+                             "  if (hits.some(h => h.name === 'pid_ready')) {\n"
+                             "    break;\n"
+                             "  }\n"
+                             "}\n"
                              "return 'returned-while-bash-running';\n";
 
-    const ToolOutcome r = RunCode(loop, pipeline, code);
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "cm_early_return",
+                        .name = "codemode",
+                        .arguments = MakeCodeArgs(code)},
+    };
+    std::optional<std::vector<ToolOutcome>> outcomes;
+    pike::AsyncOp batch_op =
+        pike::StartTask(loop, pipeline.ExecuteBatch(calls),
+                        [&outcomes](std::vector<ToolOutcome> res) {
+                          outcomes.emplace(std::move(res));
+                        });
+
+    pid_t child_pid = 0;
+    const auto poll_deadline = pike::EventLoop::Now() + 5s;
+    std::function<void()> poll_pid;
+    poll_pid = [&]() {
+      child_pid = parse_pid_file(pid_file);
+      if (child_pid > 0 || pike::EventLoop::Now() >= poll_deadline ||
+          outcomes.has_value()) {
+        (void)pipeline.UpdateToolExposure("pid_ready",
+                                          pike::tools::ToolExposure::kDeferred);
+        return;
+      }
+      (void)loop.ScheduleTimerAfter(5ms, poll_pid);
+    };
+    (void)loop.ScheduleTimerAfter(5ms, poll_pid);
+
+    REQUIRE(
+        loop.RunUntil(batch_op.op, pike::EventLoop::Now() + 10s).has_value());
+    REQUIRE(outcomes.has_value());
+    REQUIRE(outcomes->size() == 1U);
+    const ToolOutcome& r = outcomes->front();
     CAPTURE(r.content);
     CHECK(r.success);
     CHECK(r.content.find("returned-while-bash-running") != std::string::npos);
-    const pid_t child_pid = parse_pid_file(pid_file);
     REQUIRE(child_pid > 0);
     CHECK(wait_pid_dead(child_pid));
   }
 }
 
-TEST_CASE(
-    "Codemode: QuickJS memory limit, stack limit, and worker output caps") {
+TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
   pike::EventLoop loop;
   TempDir workspace;
 
   SUBCASE(
-      "JS_SetMemoryLimit classifies huge and gradual OOM as MemoryLimit "
+      "memory limit classifies single and gradual exhaustion as MemoryLimit "
       "and preserves partial output") {
     ToolPipeline pipeline{
         loop,
@@ -1642,7 +1711,8 @@ TEST_CASE(
     }
   }
 
-  SUBCASE("deep recursion hits JS_SetMaxStackSize cleanly as RangeError") {
+  SUBCASE(
+      "deep recursion terminates cleanly with a stack overflow RangeError") {
     ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
     const ToolOutcome caught = RunCode(loop, pipeline, R"(
@@ -2319,8 +2389,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Codemode: ProgressObserver streams ~100ms throttled body-free "
-    "CodemodeProgressWire and terminal CodemodeDetailsWire") {
+    "Codemode: progress updates stream throttled body-free snapshots and "
+    "terminal metadata") {
   using namespace std::chrono_literals;
   using pike::tools::ToolProgressUpdate;
   using pike::tools::codemode::CodemodeDetailsWire;
@@ -2330,9 +2400,8 @@ TEST_CASE(
   TempDir workspace;
 
   SUBCASE(
-      "leading+trailing throttle coalesces rapid bursts, flushes on "
-      "completion, bounds previews and call list, and stays strictly "
-      "body-free") {
+      "coalesces rapid nested-call bursts, flushes on completion, bounds "
+      "previews and call list, and stays strictly body-free") {
     std::vector<ToolProgressUpdate> updates;
     std::vector<std::string> observed_exec_starts;
     std::size_t output_chunks = 0U;

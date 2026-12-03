@@ -19,9 +19,6 @@ namespace {
 
 Result<ConversationHistory> FinishOpenedHistory(ConversationHistory history,
                                                 const SessionOpenSpec& spec) {
-  if (!spec.fork_record_id.empty()) {
-    PIKE_TRY(history.Fork(spec.fork_record_id));
-  }
   if (!spec.name.empty()) {
     PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
   }

@@ -235,8 +235,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionPersistence: codemode terminal body-free CodemodeDetailsWire "
-    "survives JSONL save and reopen intact") {
+    "Persisted sessions preserve body-free Script Execution details across "
+    "save and reopen") {
   using pike::ai::FinishReason;
   using pike::ai::MockTurn;
   using pike::ai::StreamFinished;
@@ -347,8 +347,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionPersistence: escapes ASCII control characters cleanly across JSONL "
-    "save and reopen") {
+    "Persisted sessions preserve ASCII control characters verbatim across save "
+    "and reopen") {
   using pike::ai::FinishReason;
   using pike::ai::MockTurn;
   using pike::ai::StreamFinished;

@@ -115,8 +115,61 @@ constexpr std::size_t kDefaultMaxResponseBytes = 4u << 20;
 
 enum class LookupMode : std::uint8_t { kImplicit, kExplicit };
 
-bool IsPortableServerName(std::string_view name) noexcept {
-  return IsValidMcpServerName(name);
+bool IsValidMcpServerName(std::string_view name) noexcept {
+  if (name.empty() || name.size() > 64) {
+    return false;
+  }
+  return std::all_of(name.begin(), name.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+  });
+}
+
+std::string ExpandMcpEnvVars(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '{') {
+      const std::size_t close = text.find('}', i + 2);
+      if (close != std::string_view::npos) {
+        const std::string_view expr = text.substr(i + 2, close - (i + 2));
+        std::string_view var_name = expr;
+        std::string_view default_val;
+        bool has_default = false;
+        if (const std::size_t sep = expr.find(":-");
+            sep != std::string_view::npos) {
+          var_name = expr.substr(0, sep);
+          default_val = expr.substr(sep + 2);
+          has_default = true;
+        }
+        bool valid_name = !var_name.empty();
+        for (std::size_t k = 0; k < var_name.size(); ++k) {
+          const char c = var_name[k];
+          const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          c == '_' || (k > 0 && c >= '0' && c <= '9');
+          if (!ok) {
+            valid_name = false;
+            break;
+          }
+        }
+        if (valid_name) {
+          const std::string key{var_name};
+          const char* val = std::getenv(key.c_str());
+          if (val != nullptr && val[0] != '\0') {
+            out += val;
+          } else if (has_default) {
+            out += default_val;
+          }
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out.push_back(text[i]);
+    ++i;
+  }
+  return out;
 }
 
 std::string_view StripUtf8Bom(std::string_view text) noexcept {
@@ -667,7 +720,7 @@ Status DecodeSingleServerEntry(const std::string& name,
                                const std::string& path, McpConfigScope scope,
                                bool allow_override_only,
                                ParsedFileResult& result) {
-  if (!IsPortableServerName(name)) {
+  if (!IsValidMcpServerName(name)) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "MCP config server '" + name + "' must match [A-Za-z0-9_-]{1,64}");
@@ -988,63 +1041,6 @@ std::string_view ToolExposureToString(ToolExposure exposure) noexcept {
   return "deferred";
 }
 
-std::string ExpandMcpEnvVars(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  std::size_t i = 0;
-  while (i < text.size()) {
-    if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '{') {
-      const std::size_t close = text.find('}', i + 2);
-      if (close != std::string_view::npos) {
-        const std::string_view expr = text.substr(i + 2, close - (i + 2));
-        std::string_view var_name = expr;
-        std::string_view default_val;
-        bool has_default = false;
-        if (const std::size_t sep = expr.find(":-");
-            sep != std::string_view::npos) {
-          var_name = expr.substr(0, sep);
-          default_val = expr.substr(sep + 2);
-          has_default = true;
-        }
-        bool valid_name = !var_name.empty();
-        for (std::size_t k = 0; k < var_name.size(); ++k) {
-          const char c = var_name[k];
-          const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                          c == '_' || (k > 0 && c >= '0' && c <= '9');
-          if (!ok) {
-            valid_name = false;
-            break;
-          }
-        }
-        if (valid_name) {
-          const std::string key{var_name};
-          const char* val = std::getenv(key.c_str());
-          if (val != nullptr && val[0] != '\0') {
-            out += val;
-          } else if (has_default) {
-            out += default_val;
-          }
-          i = close + 1;
-          continue;
-        }
-      }
-    }
-    out.push_back(text[i]);
-    ++i;
-  }
-  return out;
-}
-
-bool IsValidMcpServerName(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 64) {
-    return false;
-  }
-  return std::all_of(name.begin(), name.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-  });
-}
-
 Result<McpConfig> LoadMcpConfigFile(const std::string& path,
                                     McpConfigScope scope) {
   PIKE_ASSIGN_OR_RETURN(
@@ -1086,7 +1082,7 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
 
 Status AddMcpServerConfig(const std::string& path,
                           const McpServerDefinition& server) {
-  if (!IsPortableServerName(server.Name())) {
+  if (!IsValidMcpServerName(server.Name())) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP server name '" + server.Name() +
                     "' must match [A-Za-z0-9_-]{1,64}");

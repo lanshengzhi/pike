@@ -14,7 +14,7 @@
 #include "pike/config/ContextFiles.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
-#include "pike/session/RunOutcome.hpp"
+#include "RunOutcomeInternal.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
@@ -987,7 +987,6 @@ struct SessionCoordinator::Impl::PromptRun
             .force = force,
             .will_retry_on_success = will_retry,
             .nothing_to_compact_error = {},
-            .summarizer = host->Config().summarizer,
         },
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
@@ -1458,14 +1457,6 @@ struct SessionCoordinator::Impl::PromptRun
       if (IsInterruptRequested(*host) || run_cancel.IsCancelled()) {
         Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
                                  "prompt run interrupted"));
-        co_return;
-      }
-      if (host->Config().max_turns.has_value() &&
-          turn > *host->Config().max_turns) {
-        Finish(*host,
-               pike::Fail(pike::ErrorCode::kInternal,
-                          "prompt run exceeded max_turns without the model "
-                          "completing the run"));
         co_return;
       }
 

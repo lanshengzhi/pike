@@ -175,8 +175,8 @@ std::string WriteProjectMcpJson(std::string_view server_name,
 }  // namespace
 
 TEST_CASE(
-    "Codemode cache stability: Session Genesis excludes kDeferred tools and "
-    "stays byte-identical across in-sandbox deferred calls and tool_search") {
+    "Script Execution cache stability: Session Genesis excludes deferred tools "
+    "and stays byte-identical across in-sandbox discovery and tool search") {
   pike::EventLoop loop;
   TempDir workspace;
   auto pool_res = pike::OffloadPool::CreateInline(loop);
@@ -320,8 +320,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Codemode cache stability: mid-session MCP reload additions and removals "
-    "propagate solely via append-only Runtime Context Delta") {
+    "Script Execution cache stability: mid-session MCP reload additions and "
+    "removals propagate solely via append-only Runtime Context Delta") {
   pike::EventLoop loop;
   TempDir workspace;
   TempDir config_dir;

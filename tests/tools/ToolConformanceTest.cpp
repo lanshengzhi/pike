@@ -249,7 +249,9 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("edit conformance: overlapping edits report the canonical wording") {
+TEST_CASE(
+    "edit conformance: overlapping edits are rejected without modifying the "
+    "file") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};

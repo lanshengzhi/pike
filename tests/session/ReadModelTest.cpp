@@ -147,8 +147,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "ToolProgressUpdated projects latest progress_json onto active tool "
-      "and ignores unknown or already-completed tool_call_id") {
+      "active tool progress updates project latest progress onto active tools "
+      "and ignore unknown or completed calls") {
     ReadModelBase base;
     const std::vector<ReadModelPatch> patches{
         {.revision = 1, .payload = PromptAdmitted{.prompt = "run script"}},

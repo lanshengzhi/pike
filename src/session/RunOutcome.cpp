@@ -1,50 +1,11 @@
-#include "pike/session/RunOutcome.hpp"
+#include "RunOutcomeInternal.hpp"
 
 namespace pike::session {
 
 // Every switch below is exhaustive over its enum and carries no default arm,
 // so adding an enum value fails this translation unit under -Werror=switch:
-// the mapping must be extended consciously, and the byte-freeze corpus in
-// tests/session/RunOutcomeTest.cpp with it.
-
-std::string_view RunOutcomeName(RunOutcome outcome) noexcept {
-  switch (outcome) {
-    case RunOutcome::kCompleted:
-      return "completed";
-    case RunOutcome::kAborted:
-      return "aborted";
-    case RunOutcome::kError:
-      return "error";
-  }
-  return "completed";
-}
-
-std::optional<RunOutcome> RunOutcomeFromName(std::string_view name) noexcept {
-  if (name == "completed") {
-    return RunOutcome::kCompleted;
-  }
-  if (name == "aborted") {
-    return RunOutcome::kAborted;
-  }
-  if (name == "error") {
-    return RunOutcome::kError;
-  }
-  return std::nullopt;
-}
-
-std::string_view FinishReasonName(pike::ai::FinishReason reason) noexcept {
-  switch (reason) {
-    case pike::ai::FinishReason::kStop:
-      return "stop";
-    case pike::ai::FinishReason::kLength:
-      return "length";
-    case pike::ai::FinishReason::kToolCalls:
-      return "tool_calls";
-    case pike::ai::FinishReason::kContentFilter:
-      return "content_filter";
-  }
-  return "stop";
-}
+// the mapping must be extended consciously alongside Session Coordinator
+// outcome contract tests.
 
 RunOutcome ClassifyRunOutcome(const pike::Error& terminal_error,
                               bool interrupt_requested) noexcept {

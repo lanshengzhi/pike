@@ -312,38 +312,53 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
   }
 
   void Feed(std::string_view bytes) {
+    std::string combined;
+    std::string_view input = bytes;
+    if (!pending_bytes_.empty()) {
+      combined.reserve(pending_bytes_.size() + bytes.size());
+      combined.append(pending_bytes_);
+      combined.append(bytes);
+      pending_bytes_.clear();
+      input = combined;
+    }
+
     std::size_t i = 0;
-    while (i < bytes.size()) {
-      const unsigned char ch = static_cast<unsigned char>(bytes[i]);
-      if (ch == 0x1b && i + 1 < bytes.size()) {
-        const char next = bytes[i + 1];
+    while (i < input.size()) {
+      const unsigned char ch = static_cast<unsigned char>(input[i]);
+      if (ch == 0x1b) {
+        if (i + 1 >= input.size()) {
+          pending_bytes_.assign(input.substr(i));
+          break;
+        }
+        const char next = input[i + 1];
         if (next == '[') {
           std::size_t j = i + 2;
-          while (j < bytes.size() &&
-                 !(static_cast<unsigned char>(bytes[j]) >= 0x40 &&
-                   static_cast<unsigned char>(bytes[j]) <= 0x7e)) {
+          while (j < input.size() &&
+                 !(static_cast<unsigned char>(input[j]) >= 0x40 &&
+                   static_cast<unsigned char>(input[j]) <= 0x7e)) {
             ++j;
           }
-          if (j < bytes.size()) {
-            HandleCsi(bytes.substr(i + 2, j - (i + 2)), bytes[j]);
+          if (j < input.size()) {
+            HandleCsi(input.substr(i + 2, j - (i + 2)), input[j]);
             i = j + 1;
             continue;
           }
+          pending_bytes_.assign(input.substr(i));
           break;
         }
         if (next == ']') {
           std::size_t j = i + 2;
           bool closed = false;
-          while (j < bytes.size()) {
-            if (bytes[j] == '\x07') {
-              osc_payloads_.emplace_back(bytes.substr(i + 2, j - (i + 2)));
+          while (j < input.size()) {
+            if (input[j] == '\x07') {
+              osc_payloads_.emplace_back(input.substr(i + 2, j - (i + 2)));
               i = j + 1;
               closed = true;
               break;
             }
-            if (bytes[j] == 0x1b && j + 1 < bytes.size() &&
-                bytes[j + 1] == '\\') {
-              osc_payloads_.emplace_back(bytes.substr(i + 2, j - (i + 2)));
+            if (input[j] == 0x1b && j + 1 < input.size() &&
+                input[j + 1] == '\\') {
+              osc_payloads_.emplace_back(input.substr(i + 2, j - (i + 2)));
               i = j + 2;
               closed = true;
               break;
@@ -353,14 +368,15 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
           if (closed) {
             continue;
           }
+          pending_bytes_.assign(input.substr(i));
           break;
         }
         if (next == '_' || next == 'P') {
           // APC / DCS (e.g., Kitty graphics) terminated by ST (`ESC \`).
           std::size_t j = i + 2;
           bool closed = false;
-          while (j + 1 < bytes.size()) {
-            if (bytes[j] == 0x1b && bytes[j + 1] == '\\') {
+          while (j + 1 < input.size()) {
+            if (input[j] == 0x1b && input[j + 1] == '\\') {
               i = j + 2;
               closed = true;
               break;
@@ -370,6 +386,7 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
           if (closed) {
             continue;
           }
+          pending_bytes_.assign(input.substr(i));
           break;
         }
         i += 2;
@@ -404,8 +421,11 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
       } else if ((ch & 0xF8U) == 0xF0U) {
         len = 4;
       }
-      len = std::min(len, bytes.size() - i);
-      PutChar(bytes.substr(i, len));
+      if (i + len > input.size()) {
+        pending_bytes_.assign(input.substr(i));
+        break;
+      }
+      PutChar(input.substr(i, len));
       i += len;
     }
   }
@@ -419,6 +439,7 @@ class VirtualTerminal final : public pike::tui::TerminalPort {
   Grid main_grid_{};
   Grid alt_grid_{};
   std::string raw_output_{};
+  std::string pending_bytes_{};
   std::string plain_stream_{};
   std::vector<std::string> osc_payloads_{};
   std::vector<bool> keep_awake_history_{};

@@ -119,6 +119,28 @@ inline std::string ReadFileOrEmpty(const std::string& path) {
   return pike::ReadFileToString(path).value_or(std::string{});
 }
 
+inline void CheckDirectoryHasPersistedFileWithoutTempArtifacts(
+    const std::filesystem::path& dir,
+    const std::filesystem::path& expected_file) {
+  std::error_code ec;
+  bool saw_expected = false;
+  std::filesystem::directory_iterator it(dir, ec);
+  REQUIRE_FALSE(ec);
+  for (const std::filesystem::directory_iterator end; it != end;
+       it.increment(ec)) {
+    REQUIRE_FALSE(ec);
+    const std::filesystem::path entry = it->path();
+    if (entry == expected_file) {
+      saw_expected = true;
+    }
+    const std::string name = entry.filename().string();
+    CAPTURE(name);
+    CHECK(name.find(".tmp") == std::string::npos);
+  }
+  REQUIRE_FALSE(ec);
+  CHECK(saw_expected);
+}
+
 inline bool IsEventLoopIdle(const EventLoop& loop) {
   const EventLoop idle;
   return loop.DescribePending() == idle.DescribePending();

@@ -34,6 +34,58 @@
 #include <vector>
 
 namespace pike::tools {
+namespace {
+
+std::vector<std::string> ResolveDefaultTools(
+    const std::vector<std::string>& entries, bool background_tasks_enabled) {
+  auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\r' || sv.front() == '\n')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\r' || sv.back() == '\n')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  std::vector<std::string> explicit_base;
+  bool has_explicit = false;
+  bool has_modifier = false;
+  for (const std::string& raw : entries) {
+    const std::string_view trimmed = trim_ascii(raw);
+    if (trimmed.empty()) {
+      continue;
+    }
+    if (pike::config::IsToolModifier(trimmed)) {
+      has_modifier = true;
+    } else {
+      has_explicit = true;
+      if (std::find(explicit_base.begin(), explicit_base.end(), trimmed) ==
+          explicit_base.end()) {
+        explicit_base.emplace_back(trimmed);
+      }
+    }
+  }
+
+  if (!has_explicit) {
+    if (!has_modifier) {
+      return {};
+    }
+    std::vector<std::string> base;
+    const auto defaults =
+        detail::DefaultActiveToolNames(background_tasks_enabled);
+    base.reserve(defaults.size());
+    for (const std::string_view name : defaults) {
+      base.emplace_back(name);
+    }
+    return pike::config::ApplyToolModifiers(base, entries);
+  }
+  return pike::config::ApplyToolModifiers(explicit_base, entries);
+}
+
+}  // namespace
 
 // ---- ToolPipeline::Impl core ------------------------------------------------
 
@@ -1406,55 +1458,6 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
     std::erase(cur->active_batches, active);
   }
   return op;
-}
-
-std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries, bool background_tasks_enabled) {
-  auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                           sv.front() == '\r' || sv.front() == '\n')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                           sv.back() == '\r' || sv.back() == '\n')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
-  std::vector<std::string> explicit_base;
-  bool has_explicit = false;
-  bool has_modifier = false;
-  for (const std::string& raw : entries) {
-    const std::string_view trimmed = trim_ascii(raw);
-    if (trimmed.empty()) {
-      continue;
-    }
-    if (pike::config::IsToolModifier(trimmed)) {
-      has_modifier = true;
-    } else {
-      has_explicit = true;
-      if (std::find(explicit_base.begin(), explicit_base.end(), trimmed) ==
-          explicit_base.end()) {
-        explicit_base.emplace_back(trimmed);
-      }
-    }
-  }
-
-  if (!has_explicit) {
-    if (!has_modifier) {
-      return {};
-    }
-    std::vector<std::string> base;
-    const auto defaults =
-        detail::DefaultActiveToolNames(background_tasks_enabled);
-    base.reserve(defaults.size());
-    for (const std::string_view name : defaults) {
-      base.emplace_back(name);
-    }
-    return pike::config::ApplyToolModifiers(base, entries);
-  }
-  return pike::config::ApplyToolModifiers(explicit_base, entries);
 }
 
 std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {

@@ -1,6 +1,7 @@
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <doctest/doctest.h>
@@ -21,6 +22,8 @@
 namespace {
 
 using pike::test::ExecuteBatchSync;
+using pike::test::ParseBashDetails;
+using pike::test::ParseBashDetailsJson;
 using pike::test::PumpUntil;
 using pike::test::ReadFile;
 using pike::test::TempDir;
@@ -30,6 +33,7 @@ using pike::tools::ToolCallRequest;
 using pike::tools::ToolErrorPresentation;
 using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
+using pike::tools::bash_kernel::BashDetailsWire;
 
 ToolOutcome RunTool(pike::EventLoop& loop, ToolPipeline& pipeline,
                     std::string id, std::string name, std::string args_json) {
@@ -41,6 +45,13 @@ ToolOutcome RunTool(pike::EventLoop& loop, ToolPipeline& pipeline,
       ExecuteBatchSync(loop, pipeline, calls);
   REQUIRE(outcomes.size() == 1U);
   return outcomes[0];
+}
+
+ToolOutcome ReadSpill(pike::EventLoop& loop, ToolPipeline& pipeline,
+                      std::string id, std::string_view spill_path) {
+  std::string args;
+  REQUIRE(!glz::write_json(glz::obj{"path", spill_path}, args));
+  return RunTool(loop, pipeline, std::move(id), "read", std::move(args));
 }
 
 glz::generic_u64 ParseJson(std::string_view text) {
@@ -153,21 +164,20 @@ TEST_CASE(
       R"({"command":"echo before-detach; sleep 0.35; echo after-detach"})");
   REQUIRE(detached.success == true);
   CHECK(detached.content.find("before-detach") != std::string::npos);
-  CHECK(detached.content.find("[Detached as background job bg_1 after ") !=
-        std::string::npos);
+  CHECK(detached.content.find("bg_1") != std::string::npos);
   REQUIRE(detached.spilled_output_path.has_value());
-  std::error_code spill_error;
-  CHECK(std::filesystem::exists(*detached.spilled_output_path, spill_error));
-  CHECK_FALSE(spill_error);
   CHECK(detached.content.find(*detached.spilled_output_path) !=
         std::string::npos);
 
-  REQUIRE(detached.structured_json.has_value());
-  const auto det = ParseJson(*detached.structured_json);
-  CHECK_FALSE(det.contains("output"));
-  CHECK(det["execution_stop"].get_string() == "detached");
-  CHECK(det["job_id"].get_string() == "bg_1");
-  CHECK(det["spill_path"].get_string() == *detached.spilled_output_path);
+  const ToolOutcome live_spill = ReadSpill(loop, pipeline, "read_live_spill",
+                                           *detached.spilled_output_path);
+  REQUIRE(live_spill.success);
+  CHECK(live_spill.content.find("before-detach") != std::string::npos);
+
+  const BashDetailsWire det = ParseBashDetails(detached);
+  CHECK(det.execution_stop == "detached");
+  CHECK(det.job_id == std::optional<std::string>{"bg_1"});
+  CHECK(det.spill_path == detached.spilled_output_path);
 
   REQUIRE(pipeline.HasActiveBackgroundJobs());
   const auto active = pipeline.ActiveBackgroundJobs();
@@ -197,16 +207,18 @@ TEST_CASE(
         std::string::npos);
   CHECK(completed[0].rendered_output.find("after-detach") != std::string::npos);
   REQUIRE(completed[0].summary.spill_path.has_value());
-  const std::string spill_text = ReadFile(*completed[0].summary.spill_path);
-  CHECK(spill_text.find("before-detach\n") != std::string::npos);
-  CHECK(spill_text.find("after-detach\n") != std::string::npos);
+  const ToolOutcome final_spill = ReadSpill(loop, pipeline, "read_final_spill",
+                                            *completed[0].summary.spill_path);
+  REQUIRE(final_spill.success);
+  CHECK(final_spill.content.find("before-detach\n") != std::string::npos);
+  CHECK(final_spill.content.find("after-detach\n") != std::string::npos);
 
   REQUIRE(!completed[0].summary.details_json.empty());
-  const auto done_det = ParseJson(completed[0].summary.details_json);
-  CHECK_FALSE(done_det.contains("output"));
-  CHECK(done_det["execution_stop"].get_string() == "exited");
-  CHECK(done_det["job_id"].get_string() == "bg_1");
-  CHECK(done_det["exit_code"].as<std::int64_t>() == 0);
+  const BashDetailsWire done_det =
+      ParseBashDetailsJson(completed[0].summary.details_json);
+  CHECK(done_det.execution_stop == "exited");
+  CHECK(done_det.job_id == std::optional<std::string>{"bg_1"});
+  CHECK(done_det.exit_code == std::optional<int>{0});
 }
 
 TEST_CASE(
@@ -370,25 +382,20 @@ TEST_CASE(
       R"({"command":"echo started-bg1; sleep 0.35; echo finished-bg1","background":true})");
   REQUIRE(bg1.success == true);
   CHECK(bg1.content.find("started-bg1") != std::string::npos);
-  CHECK(bg1.content.find("[Detached as background job bg_1;") !=
-        std::string::npos);
-  CHECK(bg1.content.find("after ") == std::string::npos);
-  REQUIRE(bg1.structured_json.has_value());
-  const auto det1 = ParseJson(*bg1.structured_json);
-  CHECK(det1["execution_stop"].get_string() == "detached");
-  CHECK(det1["job_id"].get_string() == "bg_1");
+  CHECK(bg1.content.find("bg_1") != std::string::npos);
+  const BashDetailsWire det1 = ParseBashDetails(bg1);
+  CHECK(det1.execution_stop == "detached");
+  CHECK(det1.job_id == std::optional<std::string>{"bg_1"});
 
   // Quiet daemon closes stdout/stderr immediately while shell stays alive.
   const ToolOutcome bg2 = RunTool(
       loop, pipeline, "bg_quiet_2", "bash",
       R"({"command":"exec >/dev/null 2>&1; sleep 0.4","background":true})");
   REQUIRE(bg2.success == true);
-  CHECK(bg2.content.find("[Detached as background job bg_2;") !=
-        std::string::npos);
-  REQUIRE(bg2.structured_json.has_value());
-  const auto det2 = ParseJson(*bg2.structured_json);
-  CHECK(det2["execution_stop"].get_string() == "detached");
-  CHECK(det2["job_id"].get_string() == "bg_2");
+  CHECK(bg2.content.find("bg_2") != std::string::npos);
+  const BashDetailsWire det2 = ParseBashDetails(bg2);
+  CHECK(det2.execution_stop == "detached");
+  CHECK(det2.job_id == std::optional<std::string>{"bg_2"});
 
   const auto active = pipeline.ActiveBackgroundJobs();
   REQUIRE(active.size() == 2U);
@@ -435,8 +442,9 @@ TEST_CASE(
       loop, pipeline, "bg_hard_to", "bash",
       R"({"command":"echo running; sleep 30","background":true,"timeout":0.25})");
   REQUIRE(detached.success == true);
-  CHECK(detached.content.find("[Detached as background job bg_1;") !=
-        std::string::npos);
+  const BashDetailsWire detached_det = ParseBashDetails(detached);
+  CHECK(detached_det.execution_stop == "detached");
+  CHECK(detached_det.job_id == std::optional<std::string>{"bg_1"});
 
   REQUIRE(PumpUntil(loop, [&] { return !completed.empty(); }));
   REQUIRE(completed.size() == 1U);
@@ -447,10 +455,10 @@ TEST_CASE(
   CHECK(completed[0].rendered_output.find("Command timed out after 0.25s") !=
         std::string::npos);
   REQUIRE(!completed[0].summary.details_json.empty());
-  const auto det = ParseJson(completed[0].summary.details_json);
-  CHECK_FALSE(det.contains("output"));
-  CHECK(det["execution_stop"].get_string() == "timed_out");
-  CHECK(det["job_id"].get_string() == "bg_1");
+  const BashDetailsWire det =
+      ParseBashDetailsJson(completed[0].summary.details_json);
+  CHECK(det.execution_stop == "timed_out");
+  CHECK(det.job_id == std::optional<std::string>{"bg_1"});
 
   // Explicit timeout shorter than launch window times out synchronously
   // without creating a detached background job.
@@ -502,12 +510,10 @@ TEST_CASE(
   REQUIRE(stop1.success == true);
   CHECK(stop1.content.find("ready-1") != std::string::npos);
   CHECK(stop1.content.find("caught-term") != std::string::npos);
-  CHECK(stop1.content.find("Background job bg_1 stopped") != std::string::npos);
-  REQUIRE(stop1.structured_json.has_value());
-  const auto det1 = ParseJson(*stop1.structured_json);
-  CHECK_FALSE(det1.contains("output"));
-  CHECK(det1["job_id"].get_string() == "bg_1");
-  CHECK(det1["execution_stop"].get_string() == "aborted");
+  CHECK(stop1.content.find("bg_1") != std::string::npos);
+  const BashDetailsWire det1 = ParseBashDetails(stop1);
+  CHECK(det1.job_id == std::optional<std::string>{"bg_1"});
+  CHECK(det1.execution_stop == "aborted");
   CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
   REQUIRE(completed.size() == 1U);
   CHECK(completed[0].summary.stopped_by_request == true);
@@ -525,7 +531,10 @@ TEST_CASE(
           pike::EventLoop::Now() - stop_start);
   REQUIRE(stop2.success == true);
   CHECK(stop2.content.find("stubborn-ready") != std::string::npos);
-  CHECK(stop2.content.find("Background job bg_2 stopped") != std::string::npos);
+  CHECK(stop2.content.find("bg_2") != std::string::npos);
+  const BashDetailsWire det2 = ParseBashDetails(stop2);
+  CHECK(det2.job_id == std::optional<std::string>{"bg_2"});
+  CHECK(det2.execution_stop == "aborted");
   CHECK(stop_elapsed.count() >= 150);
   CHECK(stop_elapsed.count() < 3000);
   CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
@@ -565,15 +574,11 @@ TEST_CASE(
   const ToolOutcome stop_done = RunTool(loop, pipeline, "stop_already_done",
                                         "bash_stop", R"({"id":"bg_1"})");
   REQUIRE(stop_done.success == true);
-  CHECK(stop_done.content.find("Background job bg_1 already finished") !=
-        std::string::npos);
-  CHECK(stop_done.content.find("exited with code 0") != std::string::npos);
-  REQUIRE(stop_done.structured_json.has_value());
-  const auto det = ParseJson(*stop_done.structured_json);
-  CHECK_FALSE(det.contains("output"));
-  CHECK(det["job_id"].get_string() == "bg_1");
-  CHECK(det["execution_stop"].get_string() == "exited");
-  CHECK(det["exit_code"].as<std::int64_t>() == 0);
+  CHECK(stop_done.content.find("bg_1") != std::string::npos);
+  const BashDetailsWire det = ParseBashDetails(stop_done);
+  CHECK(det.job_id == std::optional<std::string>{"bg_1"});
+  CHECK(det.execution_stop == "exited");
+  CHECK(det.exit_code == std::optional<int>{0});
 }
 
 TEST_CASE(
@@ -841,11 +846,15 @@ TEST_CASE(
   CHECK(timed_out.content.find("before-kill-20\n") != std::string::npos);
   CHECK(timed_out.content.find("Command timed out after 0.15s") !=
         std::string::npos);
+  const BashDetailsWire det = ParseBashDetails(timed_out);
+  CHECK(det.execution_stop == "timed_out");
+  CHECK(det.truncated);
   REQUIRE(timed_out.spilled_output_path.has_value());
-  std::error_code ec;
-  CHECK(std::filesystem::exists(*timed_out.spilled_output_path, ec));
-  CHECK(ReadFile(*timed_out.spilled_output_path).find("before-kill-10\n") !=
-        std::string::npos);
+  CHECK(det.spill_path == timed_out.spilled_output_path);
+  const ToolOutcome spill_read = ReadSpill(loop, pipeline, "read_sync_to_spill",
+                                           *timed_out.spilled_output_path);
+  REQUIRE(spill_read.success);
+  CHECK(spill_read.content.find("before-kill-10\n") != std::string::npos);
   CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
 }
 
@@ -914,8 +923,9 @@ TEST_CASE(
         RunTool(loop, *pipeline, "reent_cancel", "bash",
                 R"({"command":"sleep 30","background":true})");
     REQUIRE(bg.success == true);
-    CHECK(bg.content.find("Detached as background job bg_1") !=
-          std::string::npos);
+    const BashDetailsWire bg_det = ParseBashDetails(bg);
+    CHECK(bg_det.execution_stop == "detached");
+    CHECK(bg_det.job_id == std::optional<std::string>{"bg_1"});
     CHECK(pipeline->HasActiveBackgroundJobs());
     (void)pipeline->TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
   }

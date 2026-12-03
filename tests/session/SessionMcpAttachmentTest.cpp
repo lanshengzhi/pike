@@ -126,14 +126,26 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                 .has_value());
 
     CHECK(WaitForStartup(h.loop, *h.mcp).has_value());
-    CHECK_FALSE(h.mcp->IsStartupPending());
-    CHECK(h.mcp->ToolCount() == 2);
+
+    std::optional<pike::Status> settled_status;
+    const pike::AsyncOp settled_watch = h.mcp->WatchStartup(
+        [&settled_status](pike::Status st) { settled_status = std::move(st); });
+    CHECK(settled_watch.op == 0);
+    REQUIRE(settled_status.has_value());
+    CHECK(settled_status->has_value());
 
     const auto tools = h.pipeline->ActiveToolNames();
+    const auto demo_tool_count =
+        std::ranges::count_if(tools, [](const std::string& name) {
+          return name.starts_with("mcp__demo__");
+        });
+    CHECK(demo_tool_count == 2);
     CHECK(std::find(tools.begin(), tools.end(), "mcp__demo__echo") !=
           tools.end());
     REQUIRE(h.coordinator->Snapshot().mcp_servers.size() == 1);
     CHECK(h.coordinator->Snapshot().mcp_servers[0].name == "demo");
+    CHECK(h.coordinator->Snapshot().mcp_servers[0].state == "connected");
+    CHECK(h.coordinator->Snapshot().mcp_servers[0].tool_count == 2);
 
     // Direct RAII destruction without any external shutdown choreography.
     h.ResetSession();
@@ -145,12 +157,22 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                    {MakeFakeStdioServer("hang", "slow-init")},
                    /*fail_fast=*/false)
                 .has_value());
-    CHECK(h.mcp->IsStartupPending());
-    CHECK(h.mcp->ToolCount() == 0);
+    std::optional<pike::Status> startup_status;
+    pike::AsyncOp pending_watch = h.mcp->WatchStartup(
+        [&startup_status](pike::Status st) { startup_status = std::move(st); });
+    CHECK(pending_watch.op != 0);
+    CHECK_FALSE(startup_status.has_value());
+
+    const auto tools = h.pipeline->ActiveToolNames();
+    CHECK(std::ranges::none_of(tools, [](const std::string& name) {
+      return name.starts_with("mcp__hang__");
+    }));
+    CHECK(h.coordinator->Snapshot().mcp_servers.empty());
 
     // Destroying the session while MCP startup is still in flight must unwind
     // cleanly without manual shutdown calls.
     h.ResetSession();
+    pending_watch.Cancel();
   }
 
   SUBCASE(
@@ -161,17 +183,15 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                    /*fail_fast=*/true)
                 .has_value());
 
-    // Pump until async fail_fast startup settles before registering a watcher.
-    const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
-    while (h.mcp->IsStartupPending() && pike::EventLoop::Now() < deadline) {
-      const pike::OpId tick = h.loop.CreateOp();
-      (void)h.loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
-                                      [&h, tick]() { h.loop.Complete(tick); });
-      (void)h.loop.RunUntil(tick, deadline);
-    }
-    REQUIRE_FALSE(h.mcp->IsStartupPending());
+    const pike::Status first_status = WaitForStartup(h.loop, *h.mcp);
+    REQUIRE_FALSE(first_status.has_value());
 
-    const pike::Status late_status = WaitForStartup(h.loop, *h.mcp);
-    CHECK_FALSE(late_status.has_value());
+    std::optional<pike::Status> late_status;
+    const pike::AsyncOp late_watch = h.mcp->WatchStartup(
+        [&late_status](pike::Status st) { late_status = std::move(st); });
+    CHECK(late_watch.op == 0);
+    REQUIRE(late_status.has_value());
+    REQUIRE_FALSE(late_status->has_value());
+    CHECK(late_status->error().code == first_status.error().code);
   }
 }

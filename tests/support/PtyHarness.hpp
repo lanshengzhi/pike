@@ -148,6 +148,28 @@ class PtyProcess {
     return waited.has_value() && output_.contains(needle);
   }
 
+  template <typename Predicate>
+  [[nodiscard]] bool WaitUntil(Predicate&& predicate, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds{timeout_ms};
+    if (predicate(output_)) {
+      return true;
+    }
+    while (std::chrono::steady_clock::now() < deadline) {
+      (void)Pump(20);
+      if (predicate(output_)) {
+        return true;
+      }
+      (void)ReapIfExited();
+      if (reaped_) {
+        (void)Pump(20);
+        return predicate(output_);
+      }
+    }
+    (void)Pump(20);
+    return predicate(output_);
+  }
+
   [[nodiscard]] bool WaitFor(std::string_view needle, int timeout_ms) {
     return WaitForCount(needle, 1, timeout_ms);
   }

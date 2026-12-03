@@ -88,8 +88,11 @@ inline ai::ToolCall BashCall(std::string id, std::string command) {
 class ManualStreamAdapter final : public ai::ProviderAdapter {
  public:
   explicit ManualStreamAdapter(OpId first_op = 1,
-                               std::string cancel_message = "stream cancelled")
-      : next_op_(first_op), cancel_message_(std::move(cancel_message)) {}
+                               std::string cancel_message = "stream cancelled",
+                               ErrorCode cancel_code = ErrorCode::kCancelled)
+      : next_op_(first_op),
+        cancel_message_(std::move(cancel_message)),
+        cancel_code_(cancel_code) {}
 
   struct PendingStream {
     OpId op;
@@ -112,9 +115,17 @@ class ManualStreamAdapter final : public ai::ProviderAdapter {
     }
     cancelled_ops.push_back(op);
     if (pending->done) {
-      pending->done(Fail(ErrorCode::kCancelled, cancel_message_));
+      pending->done(Fail(cancel_code_, cancel_message_));
     }
     return true;
+  }
+
+  void EmitEvent(OpId op, const ai::StreamEvent& event) {
+    const auto it = std::ranges::find(streams, op, &PendingStream::op);
+    REQUIRE(it != streams.end());
+    if (it != streams.end() && it->emit) {
+      it->emit(event);
+    }
   }
 
   void CompleteStream(OpId op, std::string reply) {
@@ -147,6 +158,7 @@ class ManualStreamAdapter final : public ai::ProviderAdapter {
 
   OpId next_op_;
   std::string cancel_message_;
+  ErrorCode cancel_code_;
 };
 
 struct CapturedStream {

@@ -674,12 +674,4 @@ pike::AsyncOp SessionMcpAttachment::WatchStartup(
   return impl_->WatchStartup(std::move(on_complete));
 }
 
-std::size_t SessionMcpAttachment::ToolCount() const noexcept {
-  return impl_->stopped ? 0 : impl_->mcp_host.ToolCount();
-}
-
-bool SessionMcpAttachment::IsStartupPending() const noexcept {
-  return !impl_->stopped && impl_->startup.IsPending();
-}
-
 }  // namespace pike::session

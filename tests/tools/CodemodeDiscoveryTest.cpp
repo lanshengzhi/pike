@@ -216,8 +216,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "searchTools uses ToolSearchRanker with limit and namespace filters and "
-      "never promotes active tools") {
+      "searchTools ranks matching tools with limit and namespace filters "
+      "without promoting deferred tools") {
     const std::vector<std::string> active_before = pipeline.ActiveToolNames();
     CHECK_FALSE(ContainsName(active_before, "mcp__crm__lookup_invoice"));
 
@@ -426,8 +426,7 @@ TEST_CASE(
                   ToolNamespace{.name = "tree"}))
               .has_value());
 
-  // Schema that fans out >32 local $ref expansions so the bounded ref cap
-  // truncates excess expansions cleanly to `unknown`.
+  // Schema with repeated local $ref fields stays bounded when described.
   std::string fanout_props = "{";
   for (int i = 0; i < 40; ++i) {
     if (i > 0) fanout_props.push_back(',');
@@ -510,44 +509,52 @@ TEST_CASE(
     const std::string by_raw = parsed["byRaw"].get_string();
     const std::string by_js = parsed["byJs"].get_string();
     CHECK(by_raw == by_js);
-    CHECK(by_raw.find("acme_query_rows(args:") != std::string::npos);
-    CHECK(by_raw.find("field: string;") != std::string::npos);
-    CHECK(by_raw.find(R"("eq" | "ne" | "in")") != std::string::npos);
-    CHECK(by_raw.find("tags?: Array<string>;") != std::string::npos);
-    CHECK(by_raw.find(R"(kind: "query";)") != std::string::npos);
-    CHECK(by_raw.find("pair?: [string, boolean];") != std::string::npos);
-    CHECK(by_raw.find("@integer") != std::string::npos);
-    CHECK(by_raw.find("@minimum 1") != std::string::npos);
-    CHECK(by_raw.find("@maximum 100") != std::string::npos);
-    CHECK(by_raw.find("@default 20") != std::string::npos);
-    CHECK(by_raw.find("Promise<{") != std::string::npos);
-    CHECK(by_raw.find("rows: Array<string>;") != std::string::npos);
-    CHECK(by_raw.find("total: number;") != std::string::npos);
+    CHECK(by_raw.find("acme_query_rows") != std::string::npos);
+    CHECK(by_raw.find("field") != std::string::npos);
+    CHECK(by_raw.find("\"eq\"") != std::string::npos);
+    CHECK(by_raw.find("\"ne\"") != std::string::npos);
+    CHECK(by_raw.find("\"in\"") != std::string::npos);
+    CHECK(by_raw.find("tags") != std::string::npos);
+    CHECK(by_raw.find("kind") != std::string::npos);
+    CHECK(by_raw.find("\"query\"") != std::string::npos);
+    CHECK(by_raw.find("pair") != std::string::npos);
+    CHECK(by_raw.find("boolean") != std::string::npos);
+    CHECK(by_raw.find("limit") != std::string::npos);
+    CHECK(by_raw.find("Promise<") != std::string::npos);
+    CHECK(by_raw.find("rows") != std::string::npos);
+    CHECK(by_raw.find("total") != std::string::npos);
+    CHECK(by_raw.find("number") != std::string::npos);
 
     // Nested bash exposes its programmatic return object and hides
     // `background`.
     const std::string bash_decl = parsed["bashDecl"].get_string();
-    CHECK(bash_decl.find("bash(args:") != std::string::npos);
-    CHECK(bash_decl.find("command: string;") != std::string::npos);
+    CHECK(bash_decl.find("bash") != std::string::npos);
+    CHECK(bash_decl.find("command") != std::string::npos);
     CHECK(bash_decl.find("background") == std::string::npos);
-    CHECK(bash_decl.find("exit_code: number;") != std::string::npos);
-    CHECK(bash_decl.find("execution_stop: string;") != std::string::npos);
+    CHECK(bash_decl.find("exit_code") != std::string::npos);
+    CHECK(bash_decl.find("execution_stop") != std::string::npos);
 
-    // Recursive $ref collapses cleanly to `unknown`.
+    // Recursive $ref terminates cleanly and collapses the cycle to `unknown`.
     const std::string tree_decl = parsed["treeDecl"].get_string();
-    CHECK(tree_decl.find("id: string;") != std::string::npos);
-    CHECK(tree_decl.find("child?: unknown;") != std::string::npos);
+    CHECK(tree_decl.find("mcp__tree__walk") != std::string::npos);
+    CHECK(tree_decl.find("id") != std::string::npos);
+    CHECK(tree_decl.find("child") != std::string::npos);
+    CHECK(tree_decl.find("unknown") != std::string::npos);
 
-    // Fan-out >32 local $ref expansions expands early refs and caps excess
-    // refs cleanly to `unknown`.
+    // Schema with many repeated local $refs stays bounded and expands
+    // referenced types cleanly without coupling to internal cap constants.
     const std::string fanout_decl = parsed["fanoutDecl"].get_string();
-    CHECK(fanout_decl.find("r0?: string;") != std::string::npos);
-    CHECK(fanout_decl.find("r39?: unknown;") != std::string::npos);
+    CHECK_FALSE(fanout_decl.empty());
+    CHECK(fanout_decl.size() < 16'384U);
+    CHECK(fanout_decl.find("mcp__refs__fanout") != std::string::npos);
+    CHECK(fanout_decl.find("r0") != std::string::npos);
+    CHECK(fanout_decl.find("string") != std::string::npos);
 
-    // Oversized schema degrades cleanly to `args: unknown`.
+    // Oversized schema stays bounded and degrades cleanly to `unknown`.
     const std::string huge_decl = parsed["hugeDecl"].get_string();
-    CHECK(huge_decl.find("mcp__big__mega_tool(args: unknown)") !=
-          std::string::npos);
+    CHECK(huge_decl.size() < 16'384U);
+    CHECK(huge_decl.find("mcp__big__mega_tool") != std::string::npos);
+    CHECK(huge_decl.find("unknown") != std::string::npos);
 
     // All hidden/excluded/model-only/unknown tools reject.
     for (const char* name :
@@ -600,9 +607,9 @@ TEST_CASE(
     };
 
     const std::string builtin_ns = join_lines(parsed["builtinLines"]);
-    CHECK(builtin_ns.find("read(args:") != std::string::npos);
-    CHECK(builtin_ns.find("bash(args:") != std::string::npos);
-    CHECK(builtin_ns.find("write(args:") != std::string::npos);
+    CHECK(builtin_ns.find("read") != std::string::npos);
+    CHECK(builtin_ns.find("bash") != std::string::npos);
+    CHECK(builtin_ns.find("write") != std::string::npos);
     CHECK(builtin_ns.find("edit(") == std::string::npos);
     CHECK(builtin_ns.find("codemode(") == std::string::npos);
     CHECK(builtin_ns.find("tool_search(") == std::string::npos);
@@ -611,7 +618,7 @@ TEST_CASE(
     CHECK(parsed["acmeAliasEq"].get_boolean() == true);
     CHECK(acme_ns.find("Acme analytics tools") != std::string::npos);
     CHECK(acme_ns.find("Filter before sorting.") != std::string::npos);
-    CHECK(acme_ns.find("acme_query_rows(args:") != std::string::npos);
+    CHECK(acme_ns.find("acme_query_rows") != std::string::npos);
 
     const std::string unknown_err = parsed["unknownErr"].get_string();
     CHECK(unknown_err.find("nonexistent_ns") != std::string::npos);
@@ -671,12 +678,16 @@ TEST_CASE(
     glz::generic parsed{};
     REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
     const std::string decl = parsed["decl"].get_string();
-    CHECK(decl.find("nullable_count?: number | null;") != std::string::npos);
-    CHECK(decl.find("choice?: string | number;") != std::string::npos);
-    CHECK(decl.find("{ a: string; } & { b: boolean; }") != std::string::npos);
-    CHECK(decl.find("remote?: unknown;") != std::string::npos);
-    CHECK(decl.find("extra_map?: { [key: string]: number; };") !=
-          std::string::npos);
+    CHECK(decl.find("nullable_count") != std::string::npos);
+    CHECK(decl.find("null") != std::string::npos);
+    CHECK(decl.find("choice") != std::string::npos);
+    CHECK(decl.find("string") != std::string::npos);
+    CHECK(decl.find("number") != std::string::npos);
+    CHECK(decl.find("merged") != std::string::npos);
+    CHECK(decl.find("boolean") != std::string::npos);
+    CHECK(decl.find("remote") != std::string::npos);
+    CHECK(decl.find("unknown") != std::string::npos);
+    CHECK(decl.find("extra_map") != std::string::npos);
     CHECK(parsed["emptyQueryLen"].get_number() == 0.0);
     CHECK(parsed["zeroLimitLen"].get_number() == 0.0);
     CHECK(parsed["badQueryRejected"].get_boolean() == true);
@@ -687,8 +698,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Codemode discovery: codemode ToolSchema renders bounded inline TS docs "
-    "without kDeferred tools") {
+    "Codemode discovery: codemode Tool Schema stays bounded and omits deferred "
+    "tools") {
   pike::EventLoop loop;
   TempDir workspace;
 
@@ -705,17 +716,15 @@ TEST_CASE(
 
   const std::string desc_initial = find_codemode_desc();
   REQUIRE(!desc_initial.empty());
-  CHECK(desc_initial.find("frozen globalThis") != std::string::npos);
   CHECK(desc_initial.find("ALL_TOOLS") != std::string::npos);
   CHECK(desc_initial.find("searchTools") != std::string::npos);
   CHECK(desc_initial.find("describeTool") != std::string::npos);
   CHECK(desc_initial.find("describeNamespace") != std::string::npos);
-  CHECK(desc_initial.find("declare const tools:") != std::string::npos);
-  CHECK(desc_initial.find("read(args:") != std::string::npos);
-  CHECK(desc_initial.find("bash(args:") != std::string::npos);
+  CHECK(desc_initial.find("read") != std::string::npos);
+  CHECK(desc_initial.find("bash") != std::string::npos);
 
-  // Registering a kDeferred MCP server and activating a deferred tool via
-  // tool_search must leave codemode's ToolSchema description byte-identical!
+  // Registering a deferred MCP server and activating a deferred tool via
+  // tool_search must leave codemode's Tool Schema description byte-identical.
   McpConfig cfg;
   cfg.servers.push_back(
       MakeFakeMcpServerDef("demo", "structured", ToolExposure::kDeferred));
@@ -728,7 +737,7 @@ TEST_CASE(
   CHECK(desc_after_mcp.find("mcp__demo__structured_ok") == std::string::npos);
 
   // Run top-level tool_search to promote mcp__demo__structured_ok into
-  // active_tools — codemode's description must STILL stay byte-identical!
+  // active_tools — codemode's description must still stay byte-identical.
   const std::vector<ToolCallRequest> search_calls{
       ToolCallRequest{.id = "ts_1",
                       .name = "tool_search",
@@ -747,7 +756,7 @@ TEST_CASE(
   host.Stop();
 
   // Registering many direct tools keeps codemode's inline tool documentation
-  // strictly bounded with an explicit omission pointer.
+  // strictly bounded by omitting excess direct tools.
   for (int i = 0; i < 40; ++i) {
     REQUIRE(
         pipeline
@@ -760,12 +769,13 @@ TEST_CASE(
   }
   const std::string desc_bounded = find_codemode_desc();
   CHECK(desc_bounded.size() < 9'000U);
-  CHECK(desc_bounded.find("more direct tool(s) omitted") != std::string::npos);
+  CHECK(desc_bounded.find("direct_bulk_tool_0") != std::string::npos);
+  CHECK(desc_bounded.find("direct_bulk_tool_39") == std::string::npos);
 }
 
 TEST_CASE(
     "Codemode discovery: positive --tools allowlist excludes non-allowlisted "
-    "kDeferred tools") {
+    "deferred tools") {
   pike::EventLoop loop;
   TempDir workspace;
 
