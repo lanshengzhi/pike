@@ -250,24 +250,11 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
   std::string effective_provider;
   std::string_view provider_source = "--provider";
   if (!options.provider_override.empty()) {
-    if (options.provider_override == "mock") {
-      if (!options.allow_env_mock) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "Mock provider is disabled for this operation");
-      }
-      out.use_env_mock = true;
-      return out;
-    }
     effective_provider = options.provider_override;
   } else if (const char* penv = std::getenv("PIKE_PROVIDER");
              penv != nullptr && *penv != '\0') {
     const std::string_view env_view{penv};
-    if (env_view == "mock") {
-      if (options.allow_env_mock) {
-        out.use_env_mock = true;
-        return out;
-      }
-    } else {
+    if (env_view != "mock") {
       effective_provider = std::string{env_view};
       provider_source = "PIKE_PROVIDER";
     }
@@ -316,18 +303,11 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
                        ? std::string{}
                        : pike::config::ModelCatalogCachePath(dirs.state_dir);
   cfg.cache_ttl = options.cache_ttl;
-  cfg.clock = options.clock;
-  cfg.auto_load_cache = options.auto_load_cache;
   cfg.offline = options.offline || IsOfflineEnv();
-  if (options.idle_timeout_override.has_value()) {
-    cfg.idle_timeout = *options.idle_timeout_override;
-  } else if (loaded.merged.http_idle_timeout_ms.has_value()) {
+  if (loaded.merged.http_idle_timeout_ms.has_value()) {
     cfg.idle_timeout = std::chrono::milliseconds{
         static_cast<std::int64_t>(*loaded.merged.http_idle_timeout_ms)};
   }
-  cfg.connect_timeout = options.connect_timeout;
-  cfg.total_timeout = options.total_timeout;
-  cfg.max_sse_buffer_bytes = options.max_sse_buffer_bytes;
 
   if (loaded.merged.default_model.has_value() &&
       !loaded.merged.default_model->empty()) {
@@ -446,18 +426,18 @@ pike::Result<AddProviderResult> PersistAddProvider(
 
   const pike::config::ProviderCredentialStore cred_store{dirs.data_dir};
   bool credential_saved = false;
-  bool had_previous_cred = false;
-  std::optional<std::string> removed_previous_key{};
-  if (request.auth_mode == ProviderAuthMode::kStoredKey) {
-    PIKE_ASSIGN_OR_RETURN(had_previous_cred, cred_store.Has(request.name));
-    PIKE_TRY(cred_store.Set(request.name, trimmed_key));
-    credential_saved = true;
-  } else {
+  std::optional<std::string> previous_key{};
+  {
     PIKE_ASSIGN_OR_RETURN(const auto prev_cred, cred_store.Get(request.name));
     if (prev_cred.has_value() && !prev_cred->api_key.empty()) {
-      removed_previous_key = prev_cred->api_key;
-      PIKE_TRY(cred_store.Remove(request.name));
+      previous_key = prev_cred->api_key;
     }
+  }
+  if (request.auth_mode == ProviderAuthMode::kStoredKey) {
+    PIKE_TRY(cred_store.Set(request.name, trimmed_key));
+    credential_saved = true;
+  } else if (previous_key.has_value()) {
+    PIKE_TRY(cred_store.Remove(request.name));
   }
 
   pike::config::UserSettingsPatch patch{};
@@ -479,10 +459,10 @@ pike::Result<AddProviderResult> PersistAddProvider(
   const pike::Status cfg_st =
       pike::config::UpdateUserSettings(dirs.config_dir, patch);
   if (!cfg_st.has_value()) {
-    if (credential_saved && !had_previous_cred) {
+    if (previous_key.has_value()) {
+      (void)cred_store.Set(request.name, *previous_key);
+    } else if (credential_saved) {
       (void)cred_store.Remove(request.name);
-    } else if (removed_previous_key.has_value()) {
-      (void)cred_store.Set(request.name, *removed_previous_key);
     }
     return std::unexpected(cfg_st.error());
   }

@@ -430,10 +430,10 @@ class AnthropicProtocolAdapter final : public InternalProviderAdapter {
                                  "/v1", "/messages"),
         std::move(body), "x-api-key", config_.api_key, std::move(extra));
     auto dec = std::make_shared<AnthropicStreamDecoder>(
-        on_event, config_.pricing, config_.max_sse_buffer_bytes);
+        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return LaunchDecoderStream(streams_, std::move(req), "Anthropic",
                                config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_event), std::move(on_complete));
+                               std::move(on_complete));
   }
 
   bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }

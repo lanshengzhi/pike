@@ -163,7 +163,6 @@ struct RuntimeConfig {
   std::chrono::seconds cache_ttl{kDefaultCacheTtl};
   // Injectable Unix-seconds clock for deterministic TTL testing.
   std::function<std::int64_t()> clock{};
-  bool auto_load_cache{true};
   bool offline{false};
   // EventLoop-driven millisecond stream idle timeout (0 disables the
   // EventLoop guard and leaves libcurl's default transport timeout active).
@@ -188,13 +187,7 @@ struct OpenOptions {
   std::vector<std::string> model_scope_patterns{};
   bool offline{false};
   bool allow_env_mock{false};
-  std::optional<std::chrono::milliseconds> idle_timeout_override{};
   std::chrono::seconds cache_ttl{RuntimeConfig::kDefaultCacheTtl};
-  std::function<std::int64_t()> clock{};
-  bool auto_load_cache{true};
-  std::chrono::milliseconds connect_timeout{10'000};
-  std::chrono::milliseconds total_timeout{300'000};
-  std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
 };
 
 // Options for `Catalog().PrepareForExecution(...)`.
@@ -306,7 +299,6 @@ class ModelRuntime {
       pike::ai::RuntimeConfig::kDefaultCacheTtl;
 
   using EventCallback = std::function<void(const StreamEvent&)>;
-  using ClockFn = std::function<std::int64_t()>;
   using RuntimeConfig = pike::ai::RuntimeConfig;
 
   struct Impl;

@@ -53,6 +53,8 @@ class CatalogEngine {
 
   CacheLoadReport LoadCache();
   [[nodiscard]] pike::Status SaveCache() const;
+  bool ImportProviderRemote(std::string_view provider_name,
+                            const CatalogEngine& source);
 
   [[nodiscard]] bool HasProviderCache(std::string_view provider_name) const;
   [[nodiscard]] bool IsProviderCacheStale(std::string_view provider_name) const;

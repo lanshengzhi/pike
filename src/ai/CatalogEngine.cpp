@@ -1059,6 +1059,20 @@ pike::Status CatalogEngine::SaveCache() const {
   return impl_->SaveCacheToDisk();
 }
 
+bool CatalogEngine::ImportProviderRemote(std::string_view provider_name,
+                                         const CatalogEngine& source) {
+  if (impl_ == nullptr || source.impl_ == nullptr || provider_name.empty()) {
+    return false;
+  }
+  const std::string key{provider_name};
+  const auto it = source.impl_->remote_by_provider.find(key);
+  if (it == source.impl_->remote_by_provider.end()) {
+    return false;
+  }
+  impl_->remote_by_provider[key] = it->second;
+  return true;
+}
+
 bool CatalogEngine::HasProviderCache(std::string_view provider_name) const {
   const auto route = impl_->BuildEffectiveRoute(provider_name);
   if (!route.has_value()) {

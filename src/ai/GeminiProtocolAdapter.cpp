@@ -390,10 +390,10 @@ class GeminiProtocolAdapter final : public InternalProviderAdapter {
             "/v1beta", "/models/" + bare + ":streamGenerateContent?alt=sse"),
         std::move(body), "x-goog-api-key", config_.api_key);
     auto dec = std::make_shared<GeminiStreamDecoder>(
-        on_event, config_.pricing, config_.max_sse_buffer_bytes);
+        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return LaunchDecoderStream(streams_, std::move(req), "Gemini",
                                config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_event), std::move(on_complete));
+                               std::move(on_complete));
   }
 
   bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }

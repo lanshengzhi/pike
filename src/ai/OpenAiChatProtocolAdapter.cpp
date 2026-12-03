@@ -217,11 +217,11 @@ class OpenAiChatProtocolAdapter final : public InternalProviderAdapter {
       [[nodiscard]] bool emitted_any() const noexcept { return *emitted; }
     };
 
-    auto dec = std::make_shared<CompatDecoder>(on_event, config_.pricing,
-                                               config_.max_sse_buffer_bytes);
+    auto dec = std::make_shared<CompatDecoder>(
+        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return LaunchDecoderStream(streams_, std::move(req), config_.provider_name,
                                config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_event), std::move(on_complete));
+                               std::move(on_complete));
   }
 
   bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }

@@ -584,6 +584,44 @@ TEST_CASE(
       CHECK(reload_res.error().code == ErrorCode::kInvalidArgument);
     }
   }
+
+  SUBCASE(
+      "rolls back overwritten stored credential when config.json persistence "
+      "fails") {
+    auto rt_res = ModelRuntime::Open(http, opts);
+    REQUIRE(rt_res.has_value());
+    ModelRuntime rt = std::move(*rt_res);
+
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "my_gw",
+                    .base_url = "https://gw.example.test/v1",
+                    .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                    .auth_mode = ProviderAuthMode::kStoredKey,
+                    .api_key = "sk-original-key",
+                })
+                .has_value());
+
+    // Corrupt config.json so UpdateUserSettings fails during the update.
+    REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
+                                    "{not-valid-json"));
+
+    auto failed_update = rt.Providers().Add(AddProviderRequest{
+        .name = "my_gw",
+        .base_url = "https://gw2.example.test/v1",
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .auth_mode = ProviderAuthMode::kStoredKey,
+        .api_key = "sk-overwritten-key",
+    });
+    REQUIRE_FALSE(failed_update.has_value());
+    CHECK(failed_update.error().code == ErrorCode::kParseError);
+
+    const pike::config::ProviderCredentialStore store{opts.data_dir};
+    const auto restored = store.Get("my_gw");
+    REQUIRE(restored.has_value());
+    REQUIRE(restored->has_value());
+    CHECK((*restored)->api_key == "sk-original-key");
+  }
 }
 
 TEST_CASE(
@@ -741,6 +779,114 @@ TEST_CASE(
     REQUIRE_FALSE(mock_probe.has_value());
     CHECK(mock_probe.error().code == ErrorCode::kInvalidArgument);
   }
+
+  SUBCASE(
+      "candidate probe cache sync preserves other providers live kDiscovered "
+      "provenance and unsaved in-memory discoveries") {
+    pike::testing::LoopbackHttpServer multi_server{
+        loop, [](std::string_view req) -> pike::testing::HttpResponseScript {
+          if (req.find("GET /alpha/v1/models") != std::string_view::npos) {
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "application/json"},
+                            {"ETag", "\"a1\""}},
+                .chunks =
+                    {R"({"data":[{"id":"alpha-live","context_window":131072}]})"},
+            };
+          }
+          if (req.find("GET /beta/v1/models") != std::string_view::npos) {
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "application/json"},
+                            {"ETag", "\"b1\""}},
+                .chunks =
+                    {R"({"data":[{"id":"beta-unsaved","context_window":65536}]})"},
+            };
+          }
+          return {
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"},
+                          {"ETag", "\"c1\""}},
+              .chunks =
+                  {R"({"data":[{"id":"cand-model","context_window":200000}]})"},
+          };
+        }};
+    REQUIRE(multi_server.ok());
+
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "alpha",
+                    .base_url = multi_server.BaseUrl() + "/alpha/v1",
+                    .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                    .auth_mode = ProviderAuthMode::kNoAuth,
+                })
+                .has_value());
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "beta",
+                    .base_url = multi_server.BaseUrl() + "/beta/v1",
+                    .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                    .auth_mode = ProviderAuthMode::kNoAuth,
+                })
+                .has_value());
+
+    // Discover alpha (saved to disk) and beta (in-memory only, unsaved).
+    auto alpha_ref =
+        RunTaskSync(loop, rt.Catalog().Refresh(pike::ai::CatalogRefreshOptions{
+                              .provider = "alpha", .save_cache = true}));
+    REQUIRE(alpha_ref.has_value());
+    auto beta_ref =
+        RunTaskSync(loop, rt.Catalog().Refresh(pike::ai::CatalogRefreshOptions{
+                              .provider = "beta", .save_cache = false}));
+    REQUIRE(beta_ref.has_value());
+
+    REQUIRE(rt.Catalog().ResolveModel("alpha/alpha-live")->provenance ==
+            MetadataProvenance::kDiscovered);
+    REQUIRE(rt.Catalog().ResolveModel("beta/beta-unsaved")->provenance ==
+            MetadataProvenance::kDiscovered);
+
+    // Probe a third candidate provider with save_cache = true.
+    auto cand_probe = RunTaskSync(
+        loop, rt.Providers().Probe(
+                  CandidateProviderTarget{
+                      .name = "cand_gw",
+                      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                      .base_url = multi_server.BaseUrl() + "/cand/v1",
+                  },
+                  ProbeOptions{.save_cache = true}));
+    REQUIRE(cand_probe.has_value());
+    CHECK(cand_probe->ok);
+    CHECK(cand_probe->model_count == 1);
+
+    // Both existing live discoveries MUST retain kDiscovered provenance and
+    // unsaved beta MUST NOT be dropped.
+    const auto alpha_after = rt.Catalog().ResolveModel("alpha/alpha-live");
+    REQUIRE(alpha_after.has_value());
+    CHECK(alpha_after->provenance == MetadataProvenance::kDiscovered);
+    CHECK(alpha_after->context_window == 131072);
+
+    const auto beta_after = rt.Catalog().ResolveModel("beta/beta-unsaved");
+    REQUIRE(beta_after.has_value());
+    CHECK(beta_after->provenance == MetadataProvenance::kDiscovered);
+    CHECK(beta_after->context_window == 65536);
+
+    // After adding cand_gw, an offline Open loads both alpha and cand_gw from
+    // the persisted cache.
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "cand_gw",
+                    .base_url = multi_server.BaseUrl() + "/cand/v1",
+                    .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                    .auth_mode = ProviderAuthMode::kNoAuth,
+                })
+                .has_value());
+    OpenOptions offline_opts = opts;
+    offline_opts.offline = true;
+    auto offline_rt = ModelRuntime::Open(http, offline_opts);
+    REQUIRE(offline_rt.has_value());
+    CHECK(offline_rt->Catalog().ResolveModel("cand_gw/cand-model").has_value());
+    CHECK(offline_rt->Catalog().ResolveModel("alpha/alpha-live").has_value());
+  }
 }
 
 TEST_CASE(
@@ -838,11 +984,9 @@ TEST_CASE(
 
     // 2. Cold start (uncached + online): 1 bounded `/models` probe populates
     // cache and discovers `gw/live-coder`.
-    std::int64_t fake_now = 10'000;
     auto make_timed_opts = [&]() {
       OpenOptions o = base_opts;
       o.cache_ttl = std::chrono::seconds{600};
-      o.clock = [&fake_now]() { return fake_now; };
       return o;
     };
 
@@ -873,7 +1017,11 @@ TEST_CASE(
     // 4. Stale cache: returns Ok() immediately without waiting, while kicking
     // off a non-blocking background If-None-Match -> 304 revalidation.
     {
-      fake_now = 20'000;  // Beyond 600s TTL -> stale!
+      REQUIRE(TryWriteFileWithParents(
+          pike::config::ModelCatalogCachePath(base_opts.state_dir),
+          R"({"version":1,"providers":{"gw":{"endpoint_url":")" +
+              server.BaseUrl() +
+              R"(/v1/models","fetched_at_unix_sec":1000,"etag":"\"e1\"","models":[{"id":"live-coder","context_window":131072}]}}})"));
       return_304 = true;
       auto stale_rt = ModelRuntime::Open(http, make_timed_opts());
       REQUIRE(stale_rt.has_value());
@@ -957,7 +1105,6 @@ TEST_CASE(
           R"({"version":1,"providers":{"gw":{"endpoint_url":")" +
               server.BaseUrl() +
               R"(/v1/models","fetched_at_unix_sec":1000,"etag":"\"e1\"","models":[{"id":"live-coder"}]}}})"));
-      fake_now = 20'000;
       {
         auto doomed_rt = ModelRuntime::Open(http, make_timed_opts());
         REQUIRE(doomed_rt.has_value());

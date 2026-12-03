@@ -198,10 +198,9 @@ template <typename Decoder>
 pike::Result<pike::OpId> LaunchDecoderStream(
     ActiveHttpStreams& streams, pike::HttpRequest req,
     std::string provider_name, std::size_t max_sse_buf,
-    std::shared_ptr<Decoder> decoder, StreamEventCallback on_event,
-    StreamCompletionCallback on_complete) {
+    std::shared_ptr<Decoder> decoder, StreamCompletionCallback on_complete) {
   return streams.StartSseStream(
-      std::move(req), std::move(provider_name), std::move(on_event),
+      std::move(req), std::move(provider_name),
       [decoder](const pike::SseParser::Event& ev) {
         return decoder->FeedSseEvent(ev);
       },

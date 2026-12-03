@@ -83,15 +83,6 @@ bool IsEnvVarNonEmpty(const std::string& name) noexcept {
   return raw != nullptr && raw[0] != '\0';
 }
 
-bool IsOfflineEnv() {
-  const char* raw = std::getenv("PIKE_OFFLINE");
-  if (raw == nullptr || *raw == '\0') {
-    return false;
-  }
-  const std::string lower = ToLowerAscii(raw);
-  return lower == "1" || lower == "true" || lower == "yes";
-}
-
 bool IsStdinTty() noexcept { return ::isatty(STDIN_FILENO) != 0; }
 
 bool IsStdoutTty() noexcept { return ::isatty(STDOUT_FILENO) != 0; }
@@ -377,8 +368,9 @@ int SaveAndPrintProvider(pike::ai::ModelRuntime& runtime,
   return 0;
 }
 
-bool CanProbeAuth(ProviderAuthMode mode, const std::string& api_key_env) {
-  if (IsOfflineEnv()) {
+bool CanProbeAuth(const pike::ai::ModelRuntime& runtime, ProviderAuthMode mode,
+                  const std::string& api_key_env) {
+  if (runtime.Catalog().IsOffline()) {
     return false;
   }
   return mode == ProviderAuthMode::kStoredKey ||
@@ -824,7 +816,7 @@ int RunAddWizard() {
   }
 
   std::vector<pike::ai::ModelInfo> discovered_models;
-  if (CanProbeAuth(auth.mode, auth.api_key_env)) {
+  if (CanProbeAuth((*cli_rt)->Runtime(), auth.mode, auth.api_key_env)) {
     auto probed =
         detail::RunTaskSync((*cli_rt)->loop,
                             (*cli_rt)->Runtime().Providers().Probe(
@@ -1037,7 +1029,7 @@ int CmdAdd(std::span<const std::string_view> args) {
     EmitErr(pike::FormatError(cli_rt.error()));
     return 1;
   }
-  if (CanProbeAuth(auth_mode, resolved_env)) {
+  if (CanProbeAuth((*cli_rt)->Runtime(), auth_mode, resolved_env)) {
     auto probed = detail::RunTaskSync(
         (*cli_rt)->loop,
         (*cli_rt)->Runtime().Providers().Probe(
@@ -1065,7 +1057,8 @@ int CmdAdd(std::span<const std::string_view> args) {
     }
     PrintProbeSuccess(*probed);
   } else if (auth_mode == ProviderAuthMode::kEnvVar &&
-             !IsEnvVarNonEmpty(resolved_env) && !IsOfflineEnv()) {
+             !IsEnvVarNonEmpty(resolved_env) &&
+             !(*cli_rt)->Runtime().Catalog().IsOffline()) {
     EmitOut("Note: skipped live /models probe because environment variable '" +
             resolved_env + "' is not currently set.");
   }

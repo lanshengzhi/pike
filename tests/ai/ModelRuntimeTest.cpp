@@ -2517,3 +2517,158 @@ TEST_CASE(
     CHECK(changed.Catalog().HasProviderCache("gemini"));
   }
 }
+
+TEST_CASE(
+    "ModelRuntime::Inference::Stream: synchronous CancelToken cancellation "
+    "inside MockStreamHook or on_event completes once without double-resume") {
+  EventLoop loop;
+
+  SUBCASE("MockStreamHook cancels CancelToken synchronously without finish") {
+    CancelSource cancel;
+    int cancel_cb_calls = 0;
+    MockScript script{};
+    script.hook = [&](const InferenceRequest&,
+                      MockStreamControl) -> MockCancelCallback {
+      cancel.Cancel();
+      return [&]() { ++cancel_cb_calls; };
+    };
+
+    ModelRuntime rt = ModelRuntime::CreateMock(std::move(script));
+    int completions = 0;
+    std::optional<Status> result;
+    const pike::OpId done = loop.CreateOp();
+    auto handle =
+        pike::StartTask(loop,
+                        rt.Inference().Stream(InferenceRequest{.model = "mock"},
+                                              {}, cancel.Token()),
+                        [&](Status st) {
+                          ++completions;
+                          result = std::move(st);
+                          loop.Complete(done);
+                        });
+    if (!result.has_value()) {
+      REQUIRE(loop.RunUntil(done, EventLoop::Now() + std::chrono::seconds{2})
+                  .has_value());
+    }
+    handle.Cancel();
+
+    REQUIRE(result.has_value());
+    CHECK(completions == 1);
+    CHECK(cancel_cb_calls == 1);
+    REQUIRE_FALSE(result->has_value());
+    CHECK(result->error().code == ErrorCode::kCancelled);
+    CHECK_FALSE(result->error().partial_output_emitted);
+  }
+
+  SUBCASE(
+      "on_event cancels CancelToken synchronously during MockStreamHook emit") {
+    CancelSource cancel;
+    int cancel_cb_calls = 0;
+    int event_calls = 0;
+    MockScript script{};
+    script.hook = [&](const InferenceRequest&,
+                      MockStreamControl ctrl) -> MockCancelCallback {
+      ctrl.emit(TextDelta{.text = "partial"});
+      return [&]() { ++cancel_cb_calls; };
+    };
+
+    ModelRuntime rt = ModelRuntime::CreateMock(std::move(script));
+    int completions = 0;
+    std::optional<Status> result;
+    const pike::OpId done = loop.CreateOp();
+    auto handle = pike::StartTask(loop,
+                                  rt.Inference().Stream(
+                                      InferenceRequest{.model = "mock"},
+                                      [&](const StreamEvent&) {
+                                        ++event_calls;
+                                        cancel.Cancel();
+                                      },
+                                      cancel.Token()),
+                                  [&](Status st) {
+                                    ++completions;
+                                    result = std::move(st);
+                                    loop.Complete(done);
+                                  });
+    if (!result.has_value()) {
+      REQUIRE(loop.RunUntil(done, EventLoop::Now() + std::chrono::seconds{2})
+                  .has_value());
+    }
+    handle.Cancel();
+
+    REQUIRE(result.has_value());
+    CHECK(completions == 1);
+    CHECK(event_calls == 1);
+    CHECK(cancel_cb_calls == 1);
+    REQUIRE_FALSE(result->has_value());
+    CHECK(result->error().code == ErrorCode::kCancelled);
+    CHECK(result->error().partial_output_emitted);
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::Catalog::ResolveWireInfo: never guesses fallback protocol "
+    "for configured providers with invalid protocol") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  RuntimeConfig cfg{};
+  cfg.providers["bad_custom"] = ProviderRouteConfig{
+      .protocol = std::nullopt,
+      .protocol_name = "bogus_wire",
+      .base_url = "https://bad.example.com/v1",
+      .api_key = "sk-bad",
+  };
+  cfg.providers["anthropic"] = ProviderRouteConfig{
+      .protocol = std::nullopt,
+      .protocol_name = "invalid_preset_proto",
+      .base_url = "https://custom-anthropic.example.com/v1",
+      .api_key = "sk-ant-bad",
+  };
+
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  const auto custom_wire = rt.Catalog().ResolveWireInfo("bad_custom");
+  CHECK(custom_wire.api.empty());
+  CHECK(custom_wire.base_url == "https://bad.example.com/v1");
+
+  const auto preset_wire = rt.Catalog().ResolveWireInfo("anthropic");
+  CHECK(preset_wire.api.empty());
+  CHECK(preset_wire.base_url == "https://custom-anthropic.example.com/v1");
+
+  // Unconfigured built-in preset still resolves its preset wire API & base URL.
+  const auto openai_wire = rt.Catalog().ResolveWireInfo("openai");
+  CHECK(openai_wire.api == "openai-responses");
+  CHECK_FALSE(openai_wire.base_url.empty());
+}
+
+TEST_CASE(
+    "ModelRuntime: moved-from instance safely rejects async view operations") {
+  EventLoop loop;
+  ModelRuntime original = ModelRuntime::CreateMock({});
+  ModelRuntime moved_to = std::move(original);
+  (void)moved_to;
+
+  const Status stream_st = PumpTask(
+      loop, original.Inference().Stream(InferenceRequest{.model = "mock"}, {}));
+  REQUIRE_FALSE(stream_st.has_value());
+  CHECK(stream_st.error().code == ErrorCode::kInternal);
+
+  const auto refresh_res = PumpTask(loop, original.Catalog().Refresh());
+  REQUIRE_FALSE(refresh_res.has_value());
+  CHECK(refresh_res.error().code == ErrorCode::kInternal);
+
+  const Status prep_st =
+      PumpTask(loop, original.Catalog().PrepareForExecution());
+  REQUIRE_FALSE(prep_st.has_value());
+  CHECK(prep_st.error().code == ErrorCode::kInternal);
+
+  const auto probe_res =
+      PumpTask(loop, original.Providers().Probe(
+                         pike::ai::SavedProviderTarget{.name = "openai"}));
+  REQUIRE_FALSE(probe_res.has_value());
+  CHECK(probe_res.error().code == ErrorCode::kInternal);
+
+  const auto reload_res = PumpTask(loop, original.Providers().Reload());
+  REQUIRE_FALSE(reload_res.has_value());
+  CHECK(reload_res.error().code == ErrorCode::kInternal);
+}

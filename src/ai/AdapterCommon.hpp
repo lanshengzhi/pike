@@ -83,8 +83,8 @@ class ActiveHttpStreams {
 
   [[nodiscard]] pike::Result<pike::OpId> StartSseStream(
       pike::HttpRequest request, std::string provider_name,
-      StreamEventCallback on_event, FeedEventFn feed_sse_event,
-      FinalizeFn on_eof, StreamCompletionCallback on_complete,
+      FeedEventFn feed_sse_event, FinalizeFn on_eof,
+      StreamCompletionCallback on_complete,
       std::size_t max_sse_buffer_bytes =
           pike::SseParser::kDefaultMaxBufferBytes);
 

@@ -71,7 +71,7 @@ struct ModelRuntime::Impl {
       : http(&http_ref),
         config(std::move(cfg)),
         catalog(std::in_place, http_ref, BuildCatalogConfig(config)) {
-    InitializeLive(/*load_cache=*/config.auto_load_cache);
+    InitializeLive(/*load_cache=*/true);
   }
 
   // Disk-backed live mode constructor (`Open`).
@@ -85,7 +85,7 @@ struct ModelRuntime::Impl {
         settings_diagnostics(std::move(loaded.settings_diagnostics)),
         config(std::move(loaded.runtime_config)),
         catalog(std::in_place, http_ref, BuildCatalogConfig(config)) {
-    InitializeLive(/*load_cache=*/config.auto_load_cache);
+    InitializeLive(/*load_cache=*/true);
   }
 
   // Mock mode constructor (`CreateMock`).
@@ -178,31 +178,7 @@ struct ModelRuntime::Impl {
       }
     }
 
-    const std::vector<ModelInfo> ready_models = cat.ReadyModels();
-    if (active_model.empty()) {
-      if (!default_provider.empty()) {
-        active_provider = default_provider;
-        for (const ModelInfo& m : ready_models) {
-          if (m.kind == ModelKind::kChat && m.provider == default_provider) {
-            active_model = m.id;
-            break;
-          }
-        }
-      } else {
-        for (const ModelInfo& m : ready_models) {
-          if (m.kind == ModelKind::kChat) {
-            active_provider = m.provider;
-            active_model = m.id;
-            break;
-          }
-        }
-        if (active_model.empty() && !ready_models.empty()) {
-          active_provider = ready_models.front().provider;
-          active_model = ready_models.front().id;
-        }
-      }
-    }
-
+    RefreshActiveModelIfEmpty();
     SyncScopedModelsFromCatalog();
   }
 
@@ -261,21 +237,25 @@ struct ModelRuntime::Impl {
     if (catalog.has_value()) {
       catalog->UpdateConfig(BuildCatalogConfig(config));
     }
-    InitializeLive(/*load_cache=*/reload_cache && config.auto_load_cache);
+    InitializeLive(/*load_cache=*/reload_cache);
     return pike::Ok();
   }
 
-  void CancelBackgroundRefresh() {
-    if (background_refresh_key == 0) {
+  void CancelInFlightRefresh(std::uint64_t& refresh_key) {
+    if (refresh_key == 0) {
       return;
     }
-    const std::uint64_t key = std::exchange(background_refresh_key, 0);
+    const std::uint64_t key = std::exchange(refresh_key, 0);
     if (const auto it = in_flight_refreshes.find(key);
         it != in_flight_refreshes.end()) {
       pike::AsyncOp op = std::move(it->second);
       in_flight_refreshes.erase(it);
       op.Cancel();
     }
+  }
+
+  void CancelBackgroundRefresh() {
+    CancelInFlightRefresh(background_refresh_key);
   }
 
   void StartBackgroundRefresh(std::string_view provider_name) {
@@ -819,8 +799,13 @@ struct ModelRuntime::Impl {
 
   [[nodiscard]] ProviderWireInfo ResolveWireInfo(
       std::string_view provider) const {
-    if (const auto st = FindProvider(provider);
-        st.has_value() && st->protocol.has_value()) {
+    if (const auto st = FindProvider(provider); st.has_value()) {
+      if (!st->protocol.has_value()) {
+        return ProviderWireInfo{
+            .api = {},
+            .base_url = st->base_url,
+        };
+      }
       std::string url = st->base_url;
       if (url.empty()) {
         url = std::string{DefaultBaseUrlForProtocol(*st->protocol)};
@@ -1186,6 +1171,28 @@ struct ModelRuntime::Impl {
 
 namespace {
 
+template <typename State>
+void ResumeIfAwaiting(const std::shared_ptr<State>& state) {
+  if (!state->suspending && !state->detached && state->awaiting) {
+    const auto handle = std::exchange(state->awaiting, {});
+    handle.resume();
+  }
+}
+
+template <typename State>
+void CancelTrackedRefresh(const std::shared_ptr<State>& state) {
+  if (auto* live = state->weak_impl.Get(); live != nullptr) {
+    live->CancelInFlightRefresh(state->refresh_key);
+  } else {
+    state->refresh_key = 0;
+  }
+}
+
+template <typename T>
+pike::Task<T> MakeNullRuntimeTask() {
+  co_return pike::Fail(pike::ErrorCode::kInternal, "null ModelRuntime");
+}
+
 class RuntimeStreamAwaiter {
  public:
   RuntimeStreamAwaiter(pike::WeakHandle<ModelRuntime::Impl> weak_impl,
@@ -1249,6 +1256,8 @@ class RuntimeStreamAwaiter {
         state->completed = true;
         state->result =
             pike::Fail(pike::ErrorCode::kInternal, "mock adapter missing");
+        state->awaiting = {};
+        state->suspending = false;
         return false;
       }
     } else {
@@ -1256,12 +1265,16 @@ class RuntimeStreamAwaiter {
       if (!resolved.has_value()) {
         state->completed = true;
         state->result = std::unexpected(std::move(resolved.error()));
+        state->awaiting = {};
+        state->suspending = false;
         return false;
       }
       auto adapter_res = impl->BuildProtocolAdapter(*resolved);
       if (!adapter_res.has_value()) {
         state->completed = true;
         state->result = std::unexpected(std::move(adapter_res.error()));
+        state->awaiting = {};
+        state->suspending = false;
         return false;
       }
       state->owned_adapter = std::move(*adapter_res);
@@ -1305,21 +1318,20 @@ class RuntimeStreamAwaiter {
             }
             state->result = std::move(st);
           }
-          if (!state->suspending && !state->detached && state->awaiting) {
-            const auto handle = state->awaiting;
-            state->awaiting = {};
-            handle.resume();
-          }
+          ResumeIfAwaiting(state);
         });
 
-    state->suspending = false;
     if (!started.has_value()) {
       state->completed = true;
       state->result = std::unexpected(std::move(started.error()));
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
     state->op = *started;
     if (state->completed) {
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
 
@@ -1345,19 +1357,18 @@ class RuntimeStreamAwaiter {
           state->result =
               pike::Fail(pike::ErrorCode::kCancelled, "stream cancelled")
                   .WithPartialOutputEmitted(state->emitted_any);
-          if (!state->suspending && !state->detached && state->awaiting) {
-            const auto handle = state->awaiting;
-            state->awaiting = {};
-            handle.resume();
-          }
+          ResumeIfAwaiting(state);
         }
       });
     }
 
     if (state->completed) {
       cancel_reg_.Reset();
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
+    state->suspending = false;
     return true;
   }
 
@@ -1385,7 +1396,6 @@ class RuntimeStreamAwaiter {
     bool suspending{false};
     bool completed{false};
     bool detached{false};
-    bool broadcast{true};
   };
 
   static void ClearTrackingAndTimer(const std::shared_ptr<StreamState>& state) {
@@ -1434,11 +1444,7 @@ class RuntimeStreamAwaiter {
             std::unexpected(pike::MakeError(pike::ErrorCode::kTimeout,
                                             "HTTP stream idle timeout exceeded")
                                 .WithPartialOutputEmitted(state->emitted_any));
-        if (!state->suspending && !state->detached && state->awaiting) {
-          const auto handle = state->awaiting;
-          state->awaiting = {};
-          handle.resume();
-        }
+        ResumeIfAwaiting(state);
       }
     });
     if (state->stream_key != 0) {
@@ -1489,7 +1495,7 @@ class CatalogRefreshAwaiter {
     cancel_reg_.Reset();
     if (state_ != nullptr && !state_->completed) {
       state_->detached = true;
-      CancelRefresh(state_);
+      CancelTrackedRefresh(state_);
     }
   }
 
@@ -1560,11 +1566,7 @@ class CatalogRefreshAwaiter {
           owner->BroadcastCatalogUpdated();
         }
       }
-      if (!state->suspending && !state->detached && state->awaiting) {
-        const auto handle = state->awaiting;
-        state->awaiting = {};
-        handle.resume();
-      }
+      ResumeIfAwaiting(state);
     };
 
     pike::AsyncOp op =
@@ -1573,37 +1575,50 @@ class CatalogRefreshAwaiter {
             : live->catalog->StartRefreshProvider(
                   options_.provider, std::move(on_complete), options_);
 
-    state->suspending = false;
     if (state->completed) {
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
 
-    state->refresh_key = live->next_refresh_key++;
-    live->in_flight_refreshes.emplace(state->refresh_key, std::move(op));
+    auto* owner = weak_impl_.Get();
+    if (owner == nullptr) {
+      op.Cancel();
+      if (!state->completed) {
+        state->completed = true;
+        state->result = pike::Fail(pike::ErrorCode::kCancelled,
+                                   "model runtime destroyed during refresh");
+      }
+      state->awaiting = {};
+      state->suspending = false;
+      return false;
+    }
+
+    state->refresh_key = owner->next_refresh_key++;
+    owner->in_flight_refreshes.emplace(state->refresh_key, std::move(op));
 
     if (token_.CanBeCancelled()) {
       cancel_reg_ = token_.OnCancel([state]() {
         if (state->completed || state->detached) {
           return;
         }
-        CancelRefresh(state);
+        CancelTrackedRefresh(state);
         if (!state->completed) {
           state->completed = true;
           state->result = pike::Fail(pike::ErrorCode::kCancelled,
                                      "model catalog refresh cancelled");
-          if (!state->suspending && !state->detached && state->awaiting) {
-            const auto handle = state->awaiting;
-            state->awaiting = {};
-            handle.resume();
-          }
+          ResumeIfAwaiting(state);
         }
       });
     }
 
     if (state->completed) {
       cancel_reg_.Reset();
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
+    state->suspending = false;
     return true;
   }
 
@@ -1626,22 +1641,6 @@ class CatalogRefreshAwaiter {
     bool detached{false};
     bool broadcast{true};
   };
-
-  static void CancelRefresh(const std::shared_ptr<RefreshState>& state) {
-    auto* live = state->weak_impl.Get();
-    if (live == nullptr || state->refresh_key == 0) {
-      return;
-    }
-    const auto it = live->in_flight_refreshes.find(state->refresh_key);
-    if (it == live->in_flight_refreshes.end()) {
-      state->refresh_key = 0;
-      return;
-    }
-    pike::AsyncOp op = std::move(it->second);
-    live->in_flight_refreshes.erase(it);
-    state->refresh_key = 0;
-    op.Cancel();
-  }
 
   pike::WeakHandle<ModelRuntime::Impl> weak_impl_{};
   CatalogRefreshOptions options_{};
@@ -1687,7 +1686,7 @@ class ProviderProbeAwaiter {
     cancel_reg_.Reset();
     if (state_ != nullptr && !state_->completed) {
       state_->detached = true;
-      CancelProbe(state_);
+      CancelTrackedRefresh(state_);
     }
   }
 
@@ -1721,7 +1720,7 @@ class ProviderProbeAwaiter {
       return false;
     }
 
-    auto prepared_res = PrepareProbeTarget(*live, target_, options_.save_cache);
+    auto prepared_res = PrepareProbeTarget(*live, target_);
     if (!prepared_res.has_value()) {
       immediate_result_ = std::unexpected(std::move(prepared_res.error()));
       return false;
@@ -1745,7 +1744,7 @@ class ProviderProbeAwaiter {
         .force_refresh = true,
         .connect_timeout = options_.connect_timeout,
         .total_timeout = options_.total_timeout,
-        .save_cache = options_.save_cache,
+        .save_cache = state->is_saved_target && options_.save_cache,
     };
 
     pike::AsyncOp op = state->catalog_ptr->StartRefreshProvider(
@@ -1755,20 +1754,34 @@ class ProviderProbeAwaiter {
         },
         refresh_opts);
 
-    state->suspending = false;
     if (state->completed) {
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
 
-    state->refresh_key = live->next_refresh_key++;
-    live->in_flight_refreshes.emplace(state->refresh_key, std::move(op));
+    auto* owner = weak_impl_.Get();
+    if (owner == nullptr) {
+      op.Cancel();
+      if (!state->completed) {
+        state->completed = true;
+        state->result = pike::Fail(pike::ErrorCode::kCancelled,
+                                   "model runtime destroyed during probe");
+      }
+      state->awaiting = {};
+      state->suspending = false;
+      return false;
+    }
+
+    state->refresh_key = owner->next_refresh_key++;
+    owner->in_flight_refreshes.emplace(state->refresh_key, std::move(op));
 
     if (token_.CanBeCancelled()) {
       cancel_reg_ = token_.OnCancel([state]() {
         if (state->completed || state->detached) {
           return;
         }
-        CancelProbe(state);
+        CancelTrackedRefresh(state);
         if (!state->completed) {
           state->completed = true;
           state->result = pike::Fail(pike::ErrorCode::kCancelled,
@@ -1780,8 +1793,11 @@ class ProviderProbeAwaiter {
 
     if (state->completed) {
       cancel_reg_.Reset();
+      state->awaiting = {};
+      state->suspending = false;
       return false;
     }
+    state->suspending = false;
     return true;
   }
 
@@ -1853,8 +1869,7 @@ class ProviderProbeAwaiter {
   }
 
   static pike::Result<PreparedProbe> PrepareCandidateProbe(
-      ModelRuntime::Impl& live, const CandidateProviderTarget& cand,
-      bool save_cache) {
+      ModelRuntime::Impl& live, const CandidateProviderTarget& cand) {
     PIKE_TRY(ValidateProviderName(cand.name));
     std::string raw_url = cand.base_url;
     if (raw_url.empty()) {
@@ -1885,16 +1900,13 @@ class ProviderProbeAwaiter {
     };
     detail::CatalogEngine::Config cat_cfg{};
     cat_cfg.providers.emplace(cand.name, std::move(route));
-    if (save_cache && !live.config.cache_path.empty()) {
-      cat_cfg.cache_path = live.config.cache_path;
-    }
     cat_cfg.cache_ttl = live.config.cache_ttl;
     cat_cfg.clock = live.config.clock;
 
     auto temp_catalog =
         std::make_shared<detail::CatalogEngine>(*live.http, std::move(cat_cfg));
-    if (save_cache && !live.config.cache_path.empty()) {
-      (void)temp_catalog->LoadCache();
+    if (live.catalog.has_value()) {
+      (void)temp_catalog->ImportProviderRemote(cand.name, *live.catalog);
     }
     std::string endpoint = temp_catalog->EndpointUrlForProvider(cand.name);
     detail::CatalogEngine* raw_ptr = temp_catalog.get();
@@ -1908,14 +1920,13 @@ class ProviderProbeAwaiter {
   }
 
   static pike::Result<PreparedProbe> PrepareProbeTarget(
-      ModelRuntime::Impl& live, const ProbeTarget& target, bool save_cache) {
+      ModelRuntime::Impl& live, const ProbeTarget& target) {
     return std::visit(pike::Overloaded{
                           [&](const SavedProviderTarget& saved) {
                             return PrepareSavedProbe(live, saved);
                           },
                           [&](const CandidateProviderTarget& cand) {
-                            return PrepareCandidateProbe(live, cand,
-                                                         save_cache);
+                            return PrepareCandidateProbe(live, cand);
                           },
                       },
                       target);
@@ -1967,22 +1978,21 @@ class ProviderProbeAwaiter {
       owner->RefreshActiveModelIfEmpty();
       owner->SyncScopedModelsFromCatalog();
       should_broadcast = true;
-    } else if (state->save_cache && !owner->config.cache_path.empty()) {
-      (void)owner->catalog->LoadCache();
+    } else if (state->save_cache && state->owned_catalog != nullptr) {
+      const bool imported = owner->catalog->ImportProviderRemote(
+          state->provider_name, *state->owned_catalog);
+      if (imported && !owner->config.cache_path.empty()) {
+        if (const pike::Status save_st = owner->catalog->SaveCache();
+            !save_st.has_value()) {
+          out.cache_warning = save_st.error().message;
+        }
+      }
       if (const auto st = owner->FindProvider(state->provider_name);
           st.has_value() && st->ready) {
         owner->RefreshActiveModelIfEmpty();
         owner->SyncScopedModelsFromCatalog();
         should_broadcast = true;
       }
-    }
-  }
-
-  static void ResumeIfAwaiting(const std::shared_ptr<ProbeState>& state) {
-    if (!state->suspending && !state->detached && state->awaiting) {
-      const auto handle = state->awaiting;
-      state->awaiting = {};
-      handle.resume();
     }
   }
 
@@ -2035,22 +2045,6 @@ class ProviderProbeAwaiter {
       }
     }
     ResumeIfAwaiting(state);
-  }
-
-  static void CancelProbe(const std::shared_ptr<ProbeState>& state) {
-    auto* live = state->weak_impl.Get();
-    if (live == nullptr || state->refresh_key == 0) {
-      return;
-    }
-    const auto it = live->in_flight_refreshes.find(state->refresh_key);
-    if (it == live->in_flight_refreshes.end()) {
-      state->refresh_key = 0;
-      return;
-    }
-    pike::AsyncOp op = std::move(it->second);
-    live->in_flight_refreshes.erase(it);
-    state->refresh_key = 0;
-    op.Cancel();
   }
 
   pike::WeakHandle<ModelRuntime::Impl> weak_impl_{};
@@ -2364,6 +2358,9 @@ bool ModelRuntime::ConstInferenceView::IsMock() const noexcept {
 pike::Task<pike::Status> ModelRuntime::InferenceView::Stream(
     InferenceRequest request, EventCallback on_event,
     pike::CancelToken token) const {
+  if (impl_ == nullptr) {
+    return MakeNullRuntimeTask<pike::Status>();
+  }
   return RunStreamTask(impl_->lifetime.Weak(), std::move(request),
                        std::move(on_event), std::move(token));
 }
@@ -2627,12 +2624,18 @@ std::optional<ThinkingLevel> ModelRuntime::CatalogView::PlanThinkingCycle(
 pike::Task<pike::Result<CatalogRefreshReport>>
 ModelRuntime::CatalogView::Refresh(CatalogRefreshOptions options,
                                    pike::CancelToken token) const {
+  if (impl_ == nullptr) {
+    return MakeNullRuntimeTask<pike::Result<CatalogRefreshReport>>();
+  }
   return RunRefreshTask(impl_->lifetime.Weak(), std::move(options),
                         std::move(token));
 }
 
 pike::Task<pike::Status> ModelRuntime::CatalogView::PrepareForExecution(
     ExecCatalogOptions options, pike::CancelToken token) const {
+  if (impl_ == nullptr) {
+    return MakeNullRuntimeTask<pike::Status>();
+  }
   return RunPrepareForExecutionTask(impl_->lifetime.Weak(), std::move(options),
                                     std::move(token));
 }
@@ -2642,6 +2645,9 @@ pike::Task<pike::Status> ModelRuntime::CatalogView::PrepareForExecution(
 pike::Task<pike::Result<ProviderProbeResult>>
 ModelRuntime::ProviderAdminView::Probe(ProbeTarget target, ProbeOptions options,
                                        pike::CancelToken token) const {
+  if (impl_ == nullptr) {
+    return MakeNullRuntimeTask<pike::Result<ProviderProbeResult>>();
+  }
   return RunProbeTask(impl_->lifetime.Weak(), std::move(target),
                       std::move(options), std::move(token));
 }
@@ -2713,6 +2719,9 @@ pike::Result<RemoveProviderResult> ModelRuntime::ProviderAdminView::Remove(
 
 pike::Task<pike::Result<ReloadReport>> ModelRuntime::ProviderAdminView::Reload(
     ReloadOptions options, pike::CancelToken token) const {
+  if (impl_ == nullptr) {
+    return MakeNullRuntimeTask<pike::Result<ReloadReport>>();
+  }
   return RunReloadTask(impl_->lifetime.Weak(), std::move(options),
                        std::move(token));
 }

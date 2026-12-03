@@ -405,10 +405,10 @@ class OpenAiResponsesProtocolAdapter final : public InternalProviderAdapter {
                                  "/v1", "/responses"),
         std::move(body), "authorization", auth);
     auto dec = std::make_shared<OpenAiResponsesStreamDecoder>(
-        on_event, config_.pricing, config_.max_sse_buffer_bytes);
+        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return LaunchDecoderStream(streams_, std::move(req), "OpenAI",
                                config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_event), std::move(on_complete));
+                               std::move(on_complete));
   }
 
   bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }

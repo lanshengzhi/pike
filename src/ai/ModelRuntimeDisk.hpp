@@ -21,7 +21,6 @@ struct LoadedDiskState {
   RuntimeConfig runtime_config{};
   std::vector<std::string> settings_diagnostics{};
   std::string api_key_override_target{};
-  bool use_env_mock{false};
 };
 
 [[nodiscard]] bool IsOfflineEnv() noexcept;
