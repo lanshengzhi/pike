@@ -23,6 +23,7 @@
 
 namespace {
 
+using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
 using pike::test::ReadFileOrEmpty;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
@@ -40,26 +41,6 @@ std::string CanonicalPath(const fs::path& path) {
   auto resolved = fs::canonical(path, ec);
   REQUIRE_FALSE(ec);
   return resolved.string();
-}
-
-void CheckDirectoryHasPersistedFileWithoutTempArtifacts(
-    const fs::path& dir, const fs::path& expected_file) {
-  std::error_code ec;
-  bool saw_expected = false;
-  fs::directory_iterator it(dir, ec);
-  REQUIRE_FALSE(ec);
-  for (const fs::directory_iterator end; it != end; it.increment(ec)) {
-    REQUIRE_FALSE(ec);
-    const fs::path entry = it->path();
-    if (entry == expected_file) {
-      saw_expected = true;
-    }
-    const std::string name = entry.filename().string();
-    CAPTURE(name);
-    CHECK(name.find(".tmp") == std::string::npos);
-  }
-  REQUIRE_FALSE(ec);
-  CHECK(saw_expected);
 }
 
 }  // namespace

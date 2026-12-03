@@ -15,29 +15,10 @@
 
 namespace {
 
+using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
 using pike::test::TempDir;
 
 namespace fs = std::filesystem;
-
-void CheckDirectoryHasStoreWithoutTempArtifacts(const fs::path& dir,
-                                                const fs::path& store_file) {
-  std::error_code ec;
-  bool saw_store = false;
-  fs::directory_iterator it(dir, ec);
-  REQUIRE_FALSE(ec);
-  for (const fs::directory_iterator end; it != end; it.increment(ec)) {
-    REQUIRE_FALSE(ec);
-    const fs::path entry = it->path();
-    if (entry == store_file) {
-      saw_store = true;
-    }
-    const std::string name = entry.filename().string();
-    CAPTURE(name);
-    CHECK(name.find(".tmp") == std::string::npos);
-  }
-  REQUIRE_FALSE(ec);
-  CHECK(saw_store);
-}
 
 }  // namespace
 
@@ -85,7 +66,7 @@ TEST_CASE(
     CHECK(S_ISREG(file_st.st_mode));
     CHECK((file_st.st_mode & 0777) == 0600);
 
-    CheckDirectoryHasStoreWithoutTempArtifacts(data_dir, store.path());
+    CheckDirectoryHasPersistedFileWithoutTempArtifacts(data_dir, store.path());
 
     const auto got = store.Get("openai");
     REQUIRE(got.has_value());
@@ -118,7 +99,7 @@ TEST_CASE(
     // File remains 0600 with no leftover temporary files after rewrite.
     REQUIRE(::lstat(store.path().c_str(), &file_st) == 0);
     CHECK((file_st.st_mode & 0777) == 0600);
-    CheckDirectoryHasStoreWithoutTempArtifacts(data_dir, store.path());
+    CheckDirectoryHasPersistedFileWithoutTempArtifacts(data_dir, store.path());
 
     // Removing last provider leaves valid empty store.
     const auto rm_last = store.Remove("local_gw");

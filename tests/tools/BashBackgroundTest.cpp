@@ -22,6 +22,8 @@
 namespace {
 
 using pike::test::ExecuteBatchSync;
+using pike::test::ParseBashDetails;
+using pike::test::ParseBashDetailsJson;
 using pike::test::PumpUntil;
 using pike::test::ReadFile;
 using pike::test::TempDir;
@@ -57,19 +59,6 @@ glz::generic_u64 ParseJson(std::string_view text) {
   REQUIRE(!glz::read_json(doc, text));
   REQUIRE(doc.is_object());
   return doc;
-}
-
-BashDetailsWire ParseBashDetailsJson(std::string_view json) {
-  const auto doc = ParseJson(json);
-  CHECK_FALSE(doc.contains("output"));
-  BashDetailsWire wire{};
-  REQUIRE(!glz::read_json(wire, json));
-  return wire;
-}
-
-BashDetailsWire ParseBashDetails(const ToolOutcome& outcome) {
-  REQUIRE(outcome.structured_json.has_value());
-  return ParseBashDetailsJson(*outcome.structured_json);
 }
 
 bool ContainsName(const std::vector<std::string>& names,

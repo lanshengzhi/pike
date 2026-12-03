@@ -1,8 +1,12 @@
 #pragma once
 
+#include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
+
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -11,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -75,6 +80,24 @@ inline Result<tools::McpHost> StartMcpHostSync(
             {.shared_http = shared_http, .on_oauth = std::move(on_oauth)});
       },
       timeout, Fail(ErrorCode::kTimeout, "McpHost::Start timed out in test"));
+}
+
+inline tools::bash_kernel::BashDetailsWire ParseBashDetailsJson(
+    std::string_view json) {
+  glz::generic_u64 doc{};
+  INFO(json);
+  REQUIRE(!glz::read_json(doc, json));
+  REQUIRE(doc.is_object());
+  CHECK_FALSE(doc.contains("output"));
+  tools::bash_kernel::BashDetailsWire wire{};
+  REQUIRE(!glz::read_json(wire, json));
+  return wire;
+}
+
+inline tools::bash_kernel::BashDetailsWire ParseBashDetails(
+    const tools::ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  return ParseBashDetailsJson(*outcome.structured_json);
 }
 
 }  // namespace pike::test

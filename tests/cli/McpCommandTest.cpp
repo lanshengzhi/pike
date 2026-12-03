@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -87,6 +89,39 @@ TEST_CASE(
           std::string::npos);
     CHECK(run({"list", "--json"}, &out, &err) == 1);
     CHECK(err.find("authorization_endpoint") != std::string::npos);
+
+    // Supply only the two manually-configured OAuth endpoints and verify via
+    // LoadMcpConfig and `pike mcp list --json` that every CLI-supplied option
+    // persisted cleanly.
+    const std::string mcp_json_path = ws + "/.pike/mcp.json";
+    glz::generic cfg_doc{};
+    REQUIRE(!glz::read_json(cfg_doc, pike::test::ReadFile(mcp_json_path)));
+    REQUIRE(cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].is_object());
+    auto& oauth_obj =
+        cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].get_object();
+    oauth_obj["authorization_endpoint"] = "https://auth.example/authorize";
+    oauth_obj["token_endpoint"] = "https://auth.example/token";
+    std::string patched_json;
+    REQUIRE(!glz::write_json(cfg_doc, patched_json));
+    pike::test::WriteFile(mcp_json_path, patched_json);
+
+    const auto loaded_oauth = load();
+    REQUIRE(loaded_oauth.has_value());
+    REQUIRE(loaded_oauth->servers.size() == 1);
+    const auto& remote = loaded_oauth->servers.front();
+    CHECK(remote.Name() == "remote_oauth");
+    REQUIRE(remote.http.oauth.has_value());
+    CHECK(remote.http.oauth->client_id == "cid");
+    CHECK(remote.http.oauth->callback_port ==
+          std::optional<std::uint16_t>{8765});
+    CHECK(remote.http.oauth->client_registration == "dcr");
+
+    CHECK(run({"list", "--json"}, &out, &err) == 0);
+    glz::generic listed_doc{};
+    REQUIRE(!glz::read_json(listed_doc, out));
+    REQUIRE(listed_doc["servers"].get_array().size() == 1);
+    CHECK(listed_doc["servers"].get_array()[0]["name"].get_string() ==
+          "remote_oauth");
 
     // Persisting client_registration=cimd alongside client_id surfaces the
     // specific conflict from LoadMcpConfig, confirming registration mode is

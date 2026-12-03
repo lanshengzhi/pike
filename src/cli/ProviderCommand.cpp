@@ -54,7 +54,6 @@ using pike::ai::ProviderProtocol;
 using pike::frontend::AddProviderRequest;
 using pike::frontend::ProviderAuthMode;
 using pike::frontend::ProviderManager;
-using pike::frontend::ProviderManagerPaths;
 using pike::frontend::ProviderProbeRequest;
 using pike::frontend::ProviderProbeResult;
 
@@ -190,14 +189,7 @@ constexpr std::string_view kHelpText =
     "  Pass secrets via --api-key-stdin, --api-key-env <VAR>, or the masked "
     "prompt.\n";
 
-ProviderManager MakeManager(const ProviderCommandOptions& options) {
-  return ProviderManager{ProviderManagerPaths{
-      .cwd = options.cwd,
-      .config_dir = options.config_dir,
-      .data_dir = options.data_dir,
-      .state_dir = options.state_dir,
-  }};
-}
+ProviderManager MakeManager() { return ProviderManager{}; }
 
 std::size_t DisplayWidth(std::string_view text) noexcept {
   std::size_t width = 0;
@@ -384,8 +376,7 @@ bool CanProbeAuth(ProviderAuthMode mode, const std::string& api_key_env) {
          (mode == ProviderAuthMode::kEnvVar && IsEnvVarNonEmpty(api_key_env));
 }
 
-int CmdList(std::span<const std::string_view> args,
-            const ProviderCommandOptions& options) {
+int CmdList(std::span<const std::string_view> args) {
   bool json_mode = false;
   for (const std::string_view arg : args) {
     if (arg == "-h" || arg == "--help") {
@@ -400,7 +391,7 @@ int CmdList(std::span<const std::string_view> args,
     return 2;
   }
 
-  const ProviderManager mgr = MakeManager(options);
+  const ProviderManager mgr = MakeManager();
   auto listed = mgr.ListProviders();
   if (!listed.has_value()) {
     EmitErr(pike::FormatError(listed.error()));
@@ -757,7 +748,7 @@ std::optional<std::string> PromptWizardDefaultModel(
   return std::string{dm_trim};
 }
 
-int RunAddWizard(const ProviderCommandOptions& options) {
+int RunAddWizard() {
   if (!IsStdinTty()) {
     EmitErr(
         "Error: interactive 'pike provider add' requires a TTY. For "
@@ -768,7 +759,7 @@ int RunAddWizard(const ProviderCommandOptions& options) {
   }
 
   InputReader reader;
-  const ProviderManager mgr = MakeManager(options);
+  const ProviderManager mgr = MakeManager();
 
   WizardProviderChoice provider_choice{};
   if (const int rc = PromptWizardProvider(reader, provider_choice); rc != 0) {
@@ -913,10 +904,9 @@ bool ParseAddFlags(std::span<const std::string_view> args,
   return true;
 }
 
-int CmdAdd(std::span<const std::string_view> args,
-           const ProviderCommandOptions& options) {
+int CmdAdd(std::span<const std::string_view> args) {
   if (args.empty()) {
-    return RunAddWizard(options);
+    return RunAddWizard();
   }
   ParsedAddFlags flags{};
   if (!ParseAddFlags(args, flags)) {
@@ -999,7 +989,7 @@ int CmdAdd(std::span<const std::string_view> args,
     return 2;
   }
 
-  const ProviderManager mgr = MakeManager(options);
+  const ProviderManager mgr = MakeManager();
   if (CanProbeAuth(auth_mode, resolved_env)) {
     auto probed = mgr.ProbeProvider(ProviderProbeRequest{
         .name = flags.name,
@@ -1038,14 +1028,13 @@ int CmdAdd(std::span<const std::string_view> args,
            });
 }
 
-int CmdLogin(std::span<const std::string_view> args,
-             const ProviderCommandOptions& options) {
+int CmdLogin(std::span<const std::string_view> args) {
   std::string name;
   bool api_key_stdin = false;
   if (auto rc = ParseSingleNameArgs(args, "login", &api_key_stdin, name)) {
     return *rc;
   }
-  const ProviderManager mgr = MakeManager(options);
+  const ProviderManager mgr = MakeManager();
   if (auto probe_check = mgr.BuildProbeRequestForProvider(name);
       !probe_check.has_value()) {
     EmitErr(pike::FormatError(probe_check.error()));
@@ -1074,8 +1063,7 @@ int CmdLogin(std::span<const std::string_view> args,
     return 1;
   }
   std::string creds_path;
-  if (auto data_dir = pike::config::ResolveDataDir(options.data_dir);
-      data_dir.has_value()) {
+  if (auto data_dir = pike::config::ResolveDataDir(); data_dir.has_value()) {
     creds_path = pike::config::ProviderCredentialsPath(*data_dir);
   }
   EmitOut("Saved API key for provider '" + name + "'" +
@@ -1084,13 +1072,12 @@ int CmdLogin(std::span<const std::string_view> args,
   return 0;
 }
 
-int CmdLogout(std::span<const std::string_view> args,
-              const ProviderCommandOptions& options) {
+int CmdLogout(std::span<const std::string_view> args) {
   std::string name;
   if (auto rc = ParseSingleNameArgs(args, "logout", nullptr, name)) {
     return *rc;
   }
-  auto removed = MakeManager(options).LogoutProvider(name);
+  auto removed = MakeManager().LogoutProvider(name);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()));
     return 1;
@@ -1101,13 +1088,12 @@ int CmdLogout(std::span<const std::string_view> args,
   return 0;
 }
 
-int CmdRemove(std::span<const std::string_view> args,
-              const ProviderCommandOptions& options) {
+int CmdRemove(std::span<const std::string_view> args) {
   std::string name;
   if (auto rc = ParseSingleNameArgs(args, "remove", nullptr, name)) {
     return *rc;
   }
-  auto removed = MakeManager(options).RemoveProvider(name);
+  auto removed = MakeManager().RemoveProvider(name);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()));
     return 1;
@@ -1133,13 +1119,12 @@ int CmdRemove(std::span<const std::string_view> args,
   return 0;
 }
 
-int CmdTest(std::span<const std::string_view> args,
-            const ProviderCommandOptions& options) {
+int CmdTest(std::span<const std::string_view> args) {
   std::string name;
   if (auto rc = ParseSingleNameArgs(args, "test", nullptr, name)) {
     return *rc;
   }
-  auto probed = MakeManager(options).TestProvider(name);
+  auto probed = MakeManager().TestProvider(name);
   if (!probed.has_value()) {
     EmitErr(pike::FormatError(probed.error()));
     return 1;
@@ -1164,14 +1149,12 @@ int CmdTest(std::span<const std::string_view> args,
 
 }  // namespace
 
-int RunProviderCommand(std::span<const std::string_view> args,
-                       const ProviderCommandOptions& options) {
+int RunProviderCommand(std::span<const std::string_view> args) {
   if (args.empty() || args[0] == "-h" || args[0] == "--help") {
     EmitOut(kHelpText);
     return 0;
   }
-  using Handler =
-      int (*)(std::span<const std::string_view>, const ProviderCommandOptions&);
+  using Handler = int (*)(std::span<const std::string_view>);
   constexpr std::array<std::pair<std::string_view, Handler>, 6> kSubs = {{
       {"list", CmdList},
       {"add", CmdAdd},
@@ -1183,7 +1166,7 @@ int RunProviderCommand(std::span<const std::string_view> args,
   const std::string_view sub = args[0];
   for (const auto& [name, fn] : kSubs) {
     if (sub == name) {
-      return fn(args.subspan(1), options);
+      return fn(args.subspan(1));
     }
   }
   EmitErr("Error: unknown 'pike provider' subcommand '" + std::string{sub} +

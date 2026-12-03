@@ -172,10 +172,6 @@ std::string ExpandMcpEnvVars(std::string_view text) {
   return out;
 }
 
-bool IsPortableServerName(std::string_view name) noexcept {
-  return IsValidMcpServerName(name);
-}
-
 std::string_view StripUtf8Bom(std::string_view text) noexcept {
   return pike::StripUtf8BomView(text);
 }
@@ -724,7 +720,7 @@ Status DecodeSingleServerEntry(const std::string& name,
                                const std::string& path, McpConfigScope scope,
                                bool allow_override_only,
                                ParsedFileResult& result) {
-  if (!IsPortableServerName(name)) {
+  if (!IsValidMcpServerName(name)) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "MCP config server '" + name + "' must match [A-Za-z0-9_-]{1,64}");
@@ -1086,7 +1082,7 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
 
 Status AddMcpServerConfig(const std::string& path,
                           const McpServerDefinition& server) {
-  if (!IsPortableServerName(server.Name())) {
+  if (!IsValidMcpServerName(server.Name())) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP server name '" + server.Name() +
                     "' must match [A-Za-z0-9_-]{1,64}");

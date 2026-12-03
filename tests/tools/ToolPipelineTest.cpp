@@ -35,6 +35,7 @@
 
 namespace {
 
+using pike::test::ParseBashDetails;
 using pike::test::ParseJson;
 using pike::test::ReadFile;
 using pike::test::ScopedEnv;
@@ -93,16 +94,6 @@ glz::generic ToolParameters(const ToolPipeline& pipeline,
 glz::generic ToolDetails(const ToolOutcome& outcome) {
   REQUIRE(outcome.structured_json.has_value());
   return ParseJson(*outcome.structured_json);
-}
-
-pike::tools::bash_kernel::BashDetailsWire ParseBashDetails(
-    const ToolOutcome& outcome) {
-  REQUIRE(outcome.structured_json.has_value());
-  const auto doc = ParseJson(*outcome.structured_json);
-  CHECK_FALSE(doc.get_object().contains("output"));
-  pike::tools::bash_kernel::BashDetailsWire wire{};
-  REQUIRE(!glz::read_json(wire, *outcome.structured_json));
-  return wire;
 }
 
 decltype(DynamicTool::start) MakeSyncTool(std::string output) {

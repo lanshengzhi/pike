@@ -16,6 +16,7 @@
 namespace {
 
 using pike::test::ExecuteBatchSync;
+using pike::test::ParseBashDetails;
 using pike::test::TempDir;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolErrorPresentation;
@@ -39,15 +40,6 @@ glz::generic_u64 ParseJson(std::string_view text) {
   REQUIRE(!glz::read_json(doc, text));
   REQUIRE(doc.is_object());
   return doc;
-}
-
-BashDetailsWire ParseBashDetails(const ToolOutcome& outcome) {
-  REQUIRE(outcome.structured_json.has_value());
-  const auto doc = ParseJson(*outcome.structured_json);
-  CHECK_FALSE(doc.contains("output"));
-  BashDetailsWire wire{};
-  REQUIRE(!glz::read_json(wire, *outcome.structured_json));
-  return wire;
 }
 
 }  // namespace
