@@ -10,7 +10,6 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionMcpAttachment.hpp"
-#include "pike/support/CancelSlot.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/OffloadPool.hpp"
@@ -131,8 +130,6 @@ struct SessionChannel::Impl {
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::LifetimeOwner<Impl> lifetime{this};
-  pike::ai::CatalogSubscription catalog_sync_sub{};
-  pike::CancelSlot pending_model_op{};
   std::string workspace_root{};
   std::string session_dir{};
   std::string config_dir{};
@@ -141,18 +138,8 @@ struct SessionChannel::Impl {
   bool no_mcp{false};
   bool set_all_proxy_env{false};
 
-  // Temporary reference-backed view caches retained solely for the thin
-  // delegating forwarders used by `pike_cli` (#89) and `pike_tui` (#90)
-  // until those targets migrate to `channel.Models()` directly.
-  std::vector<pike::ai::ModelInfo> available_models_cache{};
-  std::vector<std::string> model_ids_cache{};
-  std::vector<pike::ai::ScopedModel> scoped_models_cache{};
-  std::vector<pike::ai::ProviderStatus> provider_statuses_cache{};
-
   ~Impl() {
     lifetime.Invalidate();
-    pending_model_op.Cancel();
-    catalog_sync_sub.Reset();
     coordinator.reset();
     mcp.reset();
     pipeline.reset();
@@ -163,30 +150,6 @@ struct SessionChannel::Impl {
       ::unsetenv("ALL_PROXY");
       set_all_proxy_env = false;
     }
-  }
-
-  void SyncCatalogCache() {
-    if (model_runtime == nullptr) {
-      available_models_cache.clear();
-      model_ids_cache.clear();
-      scoped_models_cache.clear();
-      provider_statuses_cache.clear();
-      return;
-    }
-    const auto catalog = model_runtime->Catalog();
-    available_models_cache.clear();
-    model_ids_cache.clear();
-    for (pike::ai::ModelInfo& m : catalog.AvailableModels()) {
-      if (m.kind == pike::ai::ModelKind::kChat) {
-        model_ids_cache.push_back(m.id);
-        available_models_cache.push_back(std::move(m));
-      }
-    }
-    if (model_ids_cache.empty() && model_runtime->Inference().IsMock()) {
-      model_ids_cache.push_back("mock");
-    }
-    scoped_models_cache = catalog.ScopedModels();
-    provider_statuses_cache = catalog.ProviderStatuses();
   }
 
   pike::Status RunPrepareForExecutionSync(const Options& options) {
@@ -449,14 +412,6 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::Open(
   }
   session_config.mcp_runtime = &impl->mcp->Port();
 
-  impl->SyncCatalogCache();
-  impl->catalog_sync_sub =
-      impl->model_runtime->Catalog().SubscribeUpdated([weak]() {
-        if (Impl* self = weak.Get()) {
-          self->SyncCatalogCache();
-        }
-      });
-
   PIKE_ASSIGN_OR_RETURN(impl->coordinator,
                         pike::session::SessionCoordinator::Open(
                             impl->loop, *impl->model_runtime, *impl->pipeline,
@@ -464,7 +419,6 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::Open(
   impl->mcp->BindSession(*impl->coordinator, *impl->pipeline,
                          impl->workspace_root);
   PIKE_TRY(impl->StartInitialMcp(options.async_mcp_startup));
-  impl->SyncCatalogCache();
 
   return std::make_unique<SessionChannel>(PassKey{}, std::move(impl));
 }
@@ -497,14 +451,6 @@ pike::session::ReadModelSubscription SessionChannel::Subscribe(
   return impl_->coordinator->Subscribe(std::move(callback));
 }
 
-ChannelSubscription SessionChannel::SubscribeCatalogUpdated(
-    CatalogUpdatedCallback callback) {
-  auto sub = std::make_shared<pike::ai::CatalogSubscription>(
-      impl_->model_runtime->Catalog().SubscribeUpdated(std::move(callback)));
-  return ChannelSubscription{
-      [sub = std::move(sub)]() mutable { sub->Reset(); }};
-}
-
 pike::Result<void> SessionChannel::SwitchModel(std::string_view model) {
   if (impl_->coordinator == nullptr) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -512,13 +458,6 @@ pike::Result<void> SessionChannel::SwitchModel(std::string_view model) {
   }
   return impl_->coordinator->Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = std::string{model}}});
-}
-
-std::optional<pike::ai::ModelInfo> SessionChannel::CurrentModelInfo() const {
-  if (impl_->coordinator != nullptr) {
-    return impl_->coordinator->CurrentModelInfo();
-  }
-  return std::nullopt;
 }
 
 pike::Result<std::optional<SessionChannel::ModelCycleResult>>
@@ -530,11 +469,6 @@ SessionChannel::CycleModel(bool backward) {
   return impl_->coordinator->CycleModel(backward);
 }
 
-std::vector<pike::ai::ThinkingLevel> SessionChannel::AvailableThinkingLevels()
-    const {
-  return impl_->model_runtime->Catalog().AvailableThinkingLevels(ActiveModel());
-}
-
 pike::Result<std::optional<pike::ai::ThinkingLevel>>
 SessionChannel::CycleThinkingLevel() {
   if (impl_->coordinator == nullptr) {
@@ -542,189 +476,6 @@ SessionChannel::CycleThinkingLevel() {
                       "no active session attached to SessionChannel");
   }
   return impl_->coordinator->CycleThinkingLevel();
-}
-
-pike::AsyncOp SessionChannel::RefreshModels(ModelRefreshCallback on_complete) {
-  const auto weak = impl_->lifetime.Weak();
-  const std::uint64_t gen = impl_->pending_model_op.Begin();
-  const pike::OpId outer_op = impl_->loop.CreateOp();
-  auto done = std::make_shared<bool>(false);
-
-  auto task = impl_->model_runtime->Catalog().Refresh(
-      pike::ai::CatalogRefreshOptions{.force_refresh = true,
-                                      .save_cache = true},
-      impl_->pending_model_op.cancel.Token());
-
-  pike::AsyncOp task_op = pike::StartTask(
-      impl_->loop, std::move(task),
-      [weak, gen, outer_op, done, cb = std::move(on_complete)](
-          pike::Result<pike::ai::CatalogRefreshReport> res) mutable {
-        *done = true;
-        std::size_t chat_count = 0;
-        if (Impl* self = weak.Get()) {
-          self->pending_model_op.Clear(gen);
-          self->SyncCatalogCache();
-          chat_count = self->available_models_cache.size();
-        }
-        if (cb) {
-          if (!res.has_value()) {
-            cb(std::unexpected(std::move(res.error())));
-          } else {
-            cb(chat_count);
-          }
-        }
-        if (Impl* alive = weak.Get()) {
-          alive->loop.Complete(outer_op);
-        }
-      });
-
-  if (!weak.Alive()) {
-    return pike::AsyncOp{.op = outer_op};
-  }
-  if (*done) {
-    impl_->pending_model_op.Clear(gen);
-    return pike::AsyncOp{.op = outer_op};
-  }
-  impl_->pending_model_op.AttachOp(gen, std::move(task_op));
-  return pike::AsyncOp{
-      .op = outer_op,
-      .cancel =
-          [weak, gen, outer_op, done]() {
-            if (*done) {
-              return;
-            }
-            *done = true;
-            if (Impl* self = weak.Get()) {
-              if (self->pending_model_op.generation == gen) {
-                self->pending_model_op.Cancel();
-              }
-              self->loop.Complete(outer_op);
-            }
-          },
-  };
-}
-
-pike::AsyncOp SessionChannel::ReloadProviders(
-    ProviderReloadCallback on_complete, bool refresh_catalog) {
-  const auto weak = impl_->lifetime.Weak();
-  if (impl_->model_runtime->Inference().IsMock()) {
-    impl_->SyncCatalogCache();
-    ProviderReloadResult result{
-        .available_models = impl_->available_models_cache,
-        .provider_statuses = impl_->provider_statuses_cache,
-    };
-    const pike::OpId op = impl_->loop.CreateOp();
-    if (on_complete) {
-      on_complete(std::move(result));
-    }
-    if (Impl* alive = weak.Get()) {
-      alive->loop.Complete(op);
-    }
-    return pike::AsyncOp{.op = op};
-  }
-
-  const std::uint64_t gen = impl_->pending_model_op.Begin();
-  const pike::OpId outer_op = impl_->loop.CreateOp();
-  auto done = std::make_shared<bool>(false);
-
-  auto task = impl_->model_runtime->Providers().Reload(
-      pike::ai::ReloadOptions{.refresh_catalog = refresh_catalog,
-                              .force_refresh = refresh_catalog},
-      impl_->pending_model_op.cancel.Token());
-
-  pike::AsyncOp task_op =
-      pike::StartTask(impl_->loop, std::move(task),
-                      [weak, gen, outer_op, done, cb = std::move(on_complete)](
-                          pike::Result<pike::ai::ReloadReport> res) mutable {
-                        *done = true;
-                        ProviderReloadResult out{};
-                        if (Impl* self = weak.Get()) {
-                          self->pending_model_op.Clear(gen);
-                          self->SyncCatalogCache();
-                          out.available_models = self->available_models_cache;
-                          out.provider_statuses = self->provider_statuses_cache;
-                        }
-                        if (cb) {
-                          if (!res.has_value()) {
-                            cb(std::unexpected(std::move(res.error())));
-                          } else {
-                            cb(std::move(out));
-                          }
-                        }
-                        if (Impl* alive = weak.Get()) {
-                          alive->loop.Complete(outer_op);
-                        }
-                      });
-
-  if (!weak.Alive()) {
-    return pike::AsyncOp{.op = outer_op};
-  }
-  if (*done) {
-    impl_->pending_model_op.Clear(gen);
-    return pike::AsyncOp{.op = outer_op};
-  }
-  impl_->pending_model_op.AttachOp(gen, std::move(task_op));
-  return pike::AsyncOp{
-      .op = outer_op,
-      .cancel =
-          [weak, gen, outer_op, done]() {
-            if (*done) {
-              return;
-            }
-            *done = true;
-            if (Impl* self = weak.Get()) {
-              if (self->pending_model_op.generation == gen) {
-                self->pending_model_op.Cancel();
-              }
-              self->loop.Complete(outer_op);
-            }
-          },
-  };
-}
-
-const std::vector<pike::ai::ModelInfo>& SessionChannel::AvailableModels()
-    const noexcept {
-  return impl_->available_models_cache;
-}
-
-const std::vector<std::string>& SessionChannel::ModelIds() const noexcept {
-  return impl_->model_ids_cache;
-}
-
-const std::vector<pike::ai::ScopedModel>& SessionChannel::ScopedModels()
-    const noexcept {
-  return impl_->scoped_models_cache;
-}
-
-const std::vector<pike::ai::ProviderStatus>& SessionChannel::ProviderStatuses()
-    const noexcept {
-  return impl_->provider_statuses_cache;
-}
-
-void SessionChannel::SetScopedModels(
-    std::vector<pike::ai::ScopedModel> scoped) {
-  impl_->model_runtime->Catalog().SetScopedModels(std::move(scoped));
-  impl_->SyncCatalogCache();
-}
-
-std::string_view SessionChannel::ActiveModel() const noexcept {
-  const auto& snap = impl_->coordinator->Snapshot();
-  if (snap.model == "mock" && impl_->available_models_cache.empty()) {
-    return {};
-  }
-  return snap.model;
-}
-
-std::string_view SessionChannel::ProviderName() const noexcept {
-  const auto& snap = impl_->coordinator->Snapshot();
-  if (!snap.provider.empty()) {
-    return snap.provider;
-  }
-  if (impl_->model_runtime != nullptr &&
-      impl_->model_runtime->Inference().IsMock()) {
-    return "mock";
-  }
-  return {};
 }
 
 std::string_view SessionChannel::WorkspaceRoot() const noexcept {

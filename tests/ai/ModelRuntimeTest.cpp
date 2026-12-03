@@ -1,3 +1,4 @@
+#include "JsonContractChecks.hpp"
 #include "JsonTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "TestUtils.hpp"
@@ -15,9 +16,12 @@
 
 #include <chrono>
 #include <coroutine>
+#include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -425,10 +429,12 @@ using pike::ai::CatalogRefreshOptions;
 using pike::ai::CatalogRefreshReport;
 using pike::ai::CatalogSubscription;
 using pike::ai::DeclaredModelEntry;
+using pike::ai::ImageBlock;
 using pike::ai::InputModality;
 using pike::ai::MessageRole;
 using pike::ai::MetadataProvenance;
 using pike::ai::ModelPricing;
+using pike::ai::ProviderAuthSource;
 using pike::ai::ProviderRefreshOutcome;
 using pike::ai::ProviderRouteConfig;
 using pike::ai::RuntimeConfig;
@@ -438,6 +444,7 @@ using pike::ai::TextBlock;
 using pike::ai::TextSignature;
 using pike::ai::ThinkingBlock;
 using pike::ai::ThinkingSignature;
+using pike::ai::ToolCallDelta;
 using pike::ai::ToolSchema;
 using pike::ai::ToolUseBlock;
 using pike::test::ParseJson;
@@ -1379,4 +1386,1134 @@ TEST_CASE(
   }
   dangling_sub.Reset();
   CHECK_FALSE(static_cast<bool>(dangling_sub));
+}
+
+TEST_CASE(
+    "ProviderTypes: IsLoopbackUrl boundaries and MetadataProvenance "
+    "round-trips") {
+  SUBCASE("IsLoopbackUrl strictly parses host and delimiter boundaries") {
+    for (std::string_view ok : {
+             "http://localhost",
+             "http://localhost:8080/v1",
+             "https://LOCALHOST:8443/v1",
+             "http://localhost?foo=bar",
+             "http://127.0.0.1",
+             "http://127.0.0.1:11434/v1",
+             "https://127.0.0.1:8443",
+             "http://[::1]",
+             "http://[::1]:8080/v1",
+             "https://[::1]:8443/v1",
+         }) {
+      CAPTURE(ok);
+      CHECK(pike::ai::IsLoopbackUrl(ok));
+    }
+    for (std::string_view bad : {
+             "",
+             "http://localhost.evil.com/v1",
+             "https://localhost.evil.com:8080/v1",
+             "http://127.0.0.1.evil.com/v1",
+             "http://127.0.0.10:8080/v1",
+             "http://localhost@evil.com/v1",
+             "http://[::1].evil.com/v1",
+             "http://[::1]evil/v1",
+             "http://192.168.1.5:8080/v1",
+             "https://api.openai.com/v1",
+             "ftp://localhost:8080/v1",
+         }) {
+      CAPTURE(bad);
+      CHECK_FALSE(pike::ai::IsLoopbackUrl(bad));
+    }
+  }
+
+  SUBCASE("MetadataProvenance names round-trip case-insensitively") {
+    for (const auto& [p, name] :
+         std::vector<std::pair<MetadataProvenance, std::string_view>>{
+             {MetadataProvenance::kUnknown, "unknown"},
+             {MetadataProvenance::kDeclared, "declared"},
+             {MetadataProvenance::kDiscovered, "discovered"},
+             {MetadataProvenance::kCached, "cached"},
+             {MetadataProvenance::kHeuristic, "heuristic"},
+         }) {
+      CHECK(pike::ai::MetadataProvenanceName(p) == name);
+      CHECK(pike::ai::ParseMetadataProvenance(
+                p == MetadataProvenance::kDiscovered ? "DISCOVERED" : name) ==
+            p);
+    }
+    CHECK_FALSE(pike::ai::ParseMetadataProvenance("bogus").has_value());
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::CreateMock: rich SSE replay, partial failure tagging, "
+    "exhaustion, MockScriptFromEnv, and PIKE_MOCK_CAPTURE_DIR") {
+  SUBCASE("replays reasoning, signatures, and provider cost from SSE fixture") {
+    const auto rich =
+        pike::ReadFileToString(std::string{PIKE_TEST_FIXTURE_DIR} +
+                               "/mock_openai_reasoning_usage.sse");
+    REQUIRE(rich.has_value());
+    ModelRuntime rt = ModelRuntime::CreateMock(MockScript{.sse_replay = *rich});
+    std::vector<StreamEvent> events;
+    auto runner = DriveTask(rt.Inference().Stream(
+        {}, [&](const StreamEvent& e) { events.push_back(e); }));
+    REQUIRE(runner.Done());
+    REQUIRE(runner.TakeOutcome().has_value());
+    REQUIRE(events.size() == 6);
+    CHECK(std::get<ReasoningDelta>(events[0]).text ==
+          "Checking the image and files. ");
+    CHECK(std::get<ThinkingSignature>(events[1]).signature ==
+          "sig_think_opaque_v2");
+    CHECK(std::get<TextDelta>(events[2]).text == "All clear.");
+    CHECK(std::get<TextSignature>(events[3]).signature == "sig_text_opaque_v2");
+    const auto& u = std::get<TokenUsage>(events[5]);
+    CHECK(u.input == 100);
+    CHECK(u.cache_read == 900);
+    CHECK(u.cache_write_1h == std::optional<std::uint64_t>{50});
+    CHECK(u.reasoning == std::optional<std::uint64_t>{30});
+    REQUIRE(u.cost.has_value());
+    CHECK(u.cost->total == doctest::Approx(0.00252));
+    CHECK(u.cost->total_from_provider);
+  }
+
+  SUBCASE("tags partial_output_emitted on scripted failure and exhaustion") {
+    ModelRuntime partial = ModelRuntime::CreateMock(MockScript{
+        .events = {TextDelta{"p1"}},
+        .terminal_error = pike::Fail(ErrorCode::kRateLimited, "limit")
+                              .WithSysOrHttpCode(429)
+                              .WithRetryAfterMs(500),
+    });
+    auto r1 = DriveTask(partial.Inference().Stream({}, [](const auto&) {}));
+    const Status st1 = r1.TakeOutcome();
+    REQUIRE_FALSE(st1.has_value());
+    CHECK(st1.error().partial_output_emitted);
+    CHECK(st1.error().sys_or_http_code == 429);
+    CHECK(st1.error().retry_after_ms == 500);
+
+    ModelRuntime one_turn =
+        ModelRuntime::CreateMock(MockScript{.turns = {MockTurn::Text("only")}});
+    REQUIRE(DriveTask(one_turn.Inference().Stream({}, {}))
+                .TakeOutcome()
+                .has_value());
+    const Status exhausted =
+        DriveTask(one_turn.Inference().Stream({}, {})).TakeOutcome();
+    REQUIRE_FALSE(exhausted.has_value());
+    CHECK(exhausted.error().code == ErrorCode::kInternal);
+  }
+
+  SUBCASE("MockScriptFromEnv loads default, error, and multi-turn scripts") {
+    ScopedEnv sse("PIKE_MOCK_SSE");
+    ScopedEnv sse_dir("PIKE_MOCK_SSE_DIR");
+    ScopedEnv err("PIKE_MOCK_ERROR");
+    ScopedEnv cap("PIKE_MOCK_CAPTURE_DIR");
+
+    CHECK_FALSE(pike::ai::MockScriptFromEnv()->events.empty());
+    err.Set("NoSuchCode");
+    CHECK(pike::ai::MockScriptFromEnv().error().code ==
+          ErrorCode::kInvalidArgument);
+    err.Set("RateLimited:limit hit");
+    CHECK(pike::ai::MockScriptFromEnv()->terminal_error->code ==
+          ErrorCode::kRateLimited);
+    err.Unset();
+    sse.Set("/nonexistent/fix.sse");
+    CHECK(pike::ai::MockScriptFromEnv().error().code == ErrorCode::kIoError);
+    sse.Unset();
+
+    TempDir dir;
+    sse_dir.Set(dir.Path());
+    CHECK(pike::ai::MockScriptFromEnv().error().code ==
+          ErrorCode::kInvalidArgument);
+    const std::string turn_sse =
+        "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+        "\"ok\"},\"finish_reason\":null}]}\n\n"
+        "data: [DONE]\n\ndata: {\"id\":\"a\",\"choices\":[{\"index\":0,"
+        "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    REQUIRE(pike::test::TryWriteFile(dir.Path() + "/turn-0.sse", turn_sse));
+    REQUIRE(pike::test::TryWriteFile(dir.Path() + "/turn-1.sse", turn_sse));
+    err.Set("RateLimited:last");
+    const auto sc = pike::ai::MockScriptFromEnv();
+    REQUIRE(sc.has_value());
+    REQUIRE(sc->turns.size() == 2);
+    CHECK_FALSE(sc->turns[0].terminal_error.has_value());
+    CHECK(sc->turns[1].terminal_error->code == ErrorCode::kRateLimited);
+  }
+
+  SUBCASE(
+      "PIKE_MOCK_CAPTURE_DIR records thinking, cache_retention, and blocks") {
+    TempDir cap_dir;
+    REQUIRE_FALSE(cap_dir.Path().empty());
+    const ScopedEnv cap("PIKE_MOCK_CAPTURE_DIR", cap_dir.Path());
+    ModelRuntime rt = ModelRuntime::CreateMock(
+        MockScript{.events = {StreamFinished{FinishReason::kStop}}});
+    InferenceRequest req;
+    req.model = "anthropic/claude-opus-4-6";
+    req.thinking = ThinkingLevel::kXHigh;
+    req.cache.retention = CacheRetention::kLong;
+    req.messages.push_back(
+        {.role = MessageRole::kUser,
+         .content_blocks = {
+             ImageBlock{.data = "iVBORw==", .mime_type = "image/png"}}});
+    req.messages.push_back(
+        {.role = MessageRole::kAssistant,
+         .blocks = {ThinkingBlock{.thinking = "r", .signature = "sig-t"}}});
+    REQUIRE(
+        DriveTask(rt.Inference().Stream(req, {})).TakeOutcome().has_value());
+    const auto captured =
+        ParseJson(pike::test::ReadFile(cap_dir.Path() + "/request-0.json"));
+    CHECK(captured["thinking"].get_string() == "xhigh");
+    CHECK(captured["cache_retention"].get_string() == "long");
+    const auto& messages = captured["messages"].get_array();
+    REQUIRE(messages.size() == 2);
+    CHECK(messages[0]["content_blocks"].get_array()[0]["data"].get_string() ==
+          "iVBORw==");
+    CHECK(messages[1]["blocks"].get_array()[0]["signature"].get_string() ==
+          "sig-t");
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::FromConfig: detailed wire encoding across all four "
+    "protocols") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  std::string last_body;
+  LoopbackHttpServer server(
+      loop, [&](std::string_view raw) -> HttpResponseScript {
+        const auto parsed = ParseRecordedRequest(raw);
+        last_body = parsed.body;
+        if (parsed.target == "/v1/messages") {
+          return {
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks = {"event: message_stop\ndata: "
+                         "{\"type\":\"message_stop\"}\n\n"},
+          };
+        }
+        if (parsed.target == "/v1/responses") {
+          return {
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks =
+                  {"data: "
+                   "{\"type\":\"response.completed\",\"response\":{}}\n\n"},
+          };
+        }
+        if (parsed.target.find(":streamGenerateContent") != std::string::npos) {
+          return {
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks =
+                  {"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"},
+          };
+        }
+        return {
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: [DONE]\n\n"},
+        };
+      });
+  REQUIRE(server.ok());
+
+  RuntimeConfig cfg{};
+  cfg.providers["ant"] = {.protocol = ProviderProtocol::kAnthropicMessages,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-ant"};
+  cfg.providers["oai"] = {.protocol = ProviderProtocol::kOpenAiResponses,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-oai"};
+  cfg.providers["gem"] = {.protocol = ProviderProtocol::kGeminiGenerateContent,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-gem"};
+  cfg.providers["openrouter"] = {
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/v1",
+      .api_key = "sk-or"};
+  cfg.declared_models["openrouter"] = {
+      {.id = "anthropic/claude-sonnet-4-5",
+       .reasoning_levels = pike::ai::ThinkingLevelsUpTo(ThinkingLevel::kMax)},
+  };
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  SUBCASE(
+      "Anthropic encodes cache_control TTL, redacted_thinking, images, "
+      "coalesced tool_results, and thinking max_tokens bump") {
+    InferenceRequest req;
+    req.model = "ant/claude-sonnet-4-5";
+    req.system = "Frozen system prompt.";
+    req.thinking = ThinkingLevel::kMedium;
+    req.sampling.max_tokens = 2048;
+    req.sampling.temperature = 0.7;
+    req.cache = CachePlan{.retention = CacheRetention::kLong,
+                          .cache_system = true,
+                          .cache_tools = true,
+                          .message_breakpoints = {0, 3}};
+    req.tools = {
+        ToolSchema{.name = "read",
+                   .description = "Read file",
+                   .parameters_json = R"({"type":"object"})"},
+        ToolSchema{.name = "bash",
+                   .description = "Run command",
+                   .parameters_json = R"({"type":"object"})"},
+    };
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kUser,
+            .content = "Inspect",
+            .content_blocks = {TextBlock{.text = "Inspect"},
+                               ImageBlock{.data = "iVBORw0KGgo=",
+                                          .mime_type = "image/png"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {ThinkingBlock{.thinking = "Checking...",
+                                     .signature = "sig_abc"},
+                       ThinkingBlock{
+                           .thinking = "",
+                           .signature = "redacted_thinking:enc_redacted"},
+                       TextBlock{.text = "Running tools."},
+                       ToolUseBlock{.id = "tu_1",
+                                    .name = "read",
+                                    .input_json = R"({"path":"a.txt"})"},
+                       ToolUseBlock{.id = "tu_2",
+                                    .name = "bash",
+                                    .input_json = R"({"command":"ls"})"}},
+        },
+        ModelMessage{.role = MessageRole::kTool,
+                     .content = "alpha",
+                     .tool_call_id = "tu_1"},
+        ModelMessage{
+            .role = MessageRole::kTool,
+            .content = "shot",
+            .tool_call_id = "tu_2",
+            .content_blocks = {TextBlock{.text = "shot"},
+                               ImageBlock{.data = "AAAA",
+                                          .mime_type = "image/jpeg"}},
+        },
+    };
+    REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    CHECK(static_cast<int>(doc["max_tokens"].get_number()) == 12288);
+    CHECK_FALSE(doc.get_object().contains("temperature"));
+    CHECK(doc["system"].get_array()[0]["cache_control"]["ttl"].get_string() ==
+          "1h");
+    CHECK_FALSE(
+        doc["tools"].get_array()[0].get_object().contains("cache_control"));
+    CHECK(doc["tools"].get_array()[1]["cache_control"]["ttl"].get_string() ==
+          "1h");
+    const auto& msgs = doc["messages"].get_array();
+    REQUIRE(msgs.size() == 3);
+    CHECK(msgs[0]["content"]
+              .get_array()[1]["cache_control"]["type"]
+              .get_string() == "ephemeral");
+    CHECK(msgs[1]["content"].get_array()[1]["type"].get_string() ==
+          "redacted_thinking");
+    CHECK(msgs[1]["content"].get_array()[1]["data"].get_string() ==
+          "enc_redacted");
+    const auto& tr = msgs[2]["content"].get_array();
+    REQUIRE(tr.size() == 2);
+    CHECK(tr[0]["tool_use_id"].get_string() == "tu_1");
+    CHECK(tr[1]["tool_use_id"].get_string() == "tu_2");
+    CHECK(tr[1]["cache_control"]["ttl"].get_string() == "1h");
+  }
+
+  SUBCASE(
+      "OpenAI Responses encodes stateless multi-turn items, encrypted_content, "
+      "input_image, and prompt_cache_key") {
+    InferenceRequest req;
+    req.model = "oai/gpt-5.2-codex";
+    req.system = "System instructions";
+    req.session_id = "sess-openai-42";
+    req.thinking = ThinkingLevel::kHigh;
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kUser,
+            .content_blocks = {TextBlock{.text = "check img"},
+                               ImageBlock{.data = "BBBB",
+                                          .mime_type = "image/png"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {ThinkingBlock{.thinking = "summary",
+                                     .signature = "gAAAA_encrypted"},
+                       TextBlock{.text = "calling read"},
+                       ToolUseBlock{.id = "call_1",
+                                    .name = "read",
+                                    .input_json = R"({"path":"x"})"}},
+        },
+        ModelMessage{.role = MessageRole::kTool,
+                     .content = "file data",
+                     .tool_call_id = "call_1"},
+    };
+    REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    CHECK(doc["store"].get_boolean() == false);
+    CHECK(doc["instructions"].get_string() == "System instructions");
+    CHECK(doc["prompt_cache_key"].get_string() == "sess-openai-42");
+    CHECK(doc["include"].get_array()[0].get_string() ==
+          "reasoning.encrypted_content");
+    const auto& input = doc["input"].get_array();
+    REQUIRE(input.size() == 5);
+    CHECK(input[0]["content"].get_array()[1]["image_url"].get_string() ==
+          "data:image/png;base64,BBBB");
+    CHECK(input[1]["encrypted_content"].get_string() == "gAAAA_encrypted");
+    CHECK(input[3]["call_id"].get_string() == "call_1");
+    CHECK(input[4]["output"].get_string() == "file data");
+  }
+
+  SUBCASE(
+      "Gemini preserves thoughtSignature on thought/text parts, inlineData "
+      "images, and maps functionResponse names") {
+    InferenceRequest req;
+    req.model = "gem/gemini-2.5-pro";
+    req.system = "Be concise.";
+    req.thinking = ThinkingLevel::kHigh;
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kUser,
+            .content_blocks = {TextBlock{.text = "read file"},
+                               ImageBlock{.data = "CCCC",
+                                          .mime_type = "image/png"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {ThinkingBlock{.thinking = "reasoning",
+                                     .signature = "thought_sig_1"},
+                       TextBlock{.text = "ok", .signature = "text_sig_1"},
+                       ToolUseBlock{.id = "g_call_1",
+                                    .name = "read",
+                                    .input_json = R"({"path":"main.cpp"})"}},
+        },
+        ModelMessage{.role = MessageRole::kTool,
+                     .content = "int main() {}",
+                     .tool_call_id = "g_call_1"},
+    };
+    REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    CHECK(
+        doc["systemInstruction"]["parts"].get_array()[0]["text"].get_string() ==
+        "Be concise.");
+    const auto& contents = doc["contents"].get_array();
+    REQUIRE(contents.size() == 3);
+    CHECK(contents[0]["parts"]
+              .get_array()[1]["inlineData"]["mimeType"]
+              .get_string() == "image/png");
+    CHECK(
+        contents[1]["parts"].get_array()[0]["thoughtSignature"].get_string() ==
+        "thought_sig_1");
+    CHECK(
+        contents[1]["parts"].get_array()[1]["thoughtSignature"].get_string() ==
+        "text_sig_1");
+    CHECK(contents[2]["parts"]
+              .get_array()[0]["functionResponse"]["name"]
+              .get_string() == "read");
+  }
+
+  SUBCASE(
+      "OpenAI Chat Completions strips single provider prefix and serializes "
+      "all reasoning_effort levels without collapsing") {
+    const std::pair<ThinkingLevel, std::optional<std::string_view>> cases[] = {
+        {ThinkingLevel::kOff, std::nullopt},
+        {ThinkingLevel::kMinimal, std::string_view{"minimal"}},
+        {ThinkingLevel::kLow, std::string_view{"low"}},
+        {ThinkingLevel::kMedium, std::string_view{"medium"}},
+        {ThinkingLevel::kHigh, std::string_view{"high"}},
+        {ThinkingLevel::kXHigh, std::string_view{"xhigh"}},
+        {ThinkingLevel::kMax, std::string_view{"max"}},
+    };
+    for (const auto& [level, expected] : cases) {
+      CAPTURE(level);
+      InferenceRequest req{
+          .model = "openrouter/anthropic/claude-sonnet-4-5",
+          .messages = {ModelMessage{.role = MessageRole::kUser,
+                                    .content = "solve"}},
+          .thinking = level,
+          .session_id = "compat-sess-1",
+      };
+      REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
+      const auto doc = ParseJson(last_body);
+      CHECK(doc["model"].get_string() == "anthropic/claude-sonnet-4-5");
+      CHECK(doc["prompt_cache_key"].get_string() == "compat-sess-1");
+      if (!expected.has_value()) {
+        CHECK_FALSE(doc.get_object().contains("reasoning_effort"));
+      } else {
+        CHECK(doc["reasoning_effort"].get_string() == *expected);
+      }
+    }
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::FromConfig: auth precedence across all four protocols, "
+    "explicit gateway headers, concurrent session isolation, and zero-ready "
+    "failure") {
+  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv prec_env{"PIKE_TEST_PREC_KEY", std::nullopt};
+
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  SUBCASE("zero ready providers fails closed with kAuthError on stream") {
+    ModelRuntime empty = ModelRuntime::FromConfig(http, RuntimeConfig{});
+    CHECK(empty.Catalog().AvailableModels().empty());
+    const Status st = PumpTask(
+        loop, empty.Inference().Stream(
+                  InferenceRequest{.messages = {{.role = MessageRole::kUser,
+                                                 .content = "hi"}}},
+                  {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kAuthError);
+  }
+
+  SUBCASE(
+      "precedence env > stored > extra_headers > loopback across all four "
+      "protocols with non-loopback fail-closed") {
+    struct ProtoSpec {
+      const char* name;
+      ProviderProtocol proto;
+      const char* auth_header;
+      const char* value_prefix;
+      const char* sse_reply;
+    };
+    const ProtoSpec specs[] = {
+        {"p_ant", ProviderProtocol::kAnthropicMessages, "x-api-key", "",
+         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+        {"p_oai", ProviderProtocol::kOpenAiResponses, "authorization",
+         "Bearer ",
+         "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"},
+        {"p_gem", ProviderProtocol::kGeminiGenerateContent, "x-goog-api-key",
+         "", "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"},
+        {"p_compat", ProviderProtocol::kOpenAiChatCompletions, "authorization",
+         "Bearer ", "data: [DONE]\n\n"},
+    };
+    for (const ProtoSpec& s : specs) {
+      CAPTURE(s.name);
+      RecordedHttpRequest last_req;
+      LoopbackHttpServer srv(loop, [&](std::string_view raw) {
+        last_req = ParseRecordedRequest(raw);
+        return HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {s.sse_reply},
+        };
+      });
+      REQUIRE(srv.ok());
+
+      // Non-loopback fail-closed (including spoofed localhost.evil.com).
+      RuntimeConfig bad_cfg{};
+      bad_cfg.providers[s.name] = {
+          .protocol = s.proto,
+          .base_url = "http://localhost.evil.com",
+          .api_key_env = "PIKE_TEST_PREC_KEY",
+          .extra_headers = {{"Authorization", "   "}},
+      };
+      ModelRuntime bad_rt = ModelRuntime::FromConfig(http, std::move(bad_cfg));
+      const Status fail = PumpTask(
+          loop, bad_rt.Inference().Stream(
+                    InferenceRequest{.model = std::string{s.name} + "/m"}, {}));
+      REQUIRE_FALSE(fail.has_value());
+      CHECK(fail.error().code == ErrorCode::kAuthError);
+      CHECK(fail.error().message.find("PIKE_TEST_PREC_KEY") !=
+            std::string::npos);
+
+      // Env beats stored.
+      {
+        ScopedEnv env_k{"PIKE_TEST_PREC_KEY", std::string{"env-k"}};
+        RuntimeConfig c{};
+        c.providers[s.name] = {.protocol = s.proto,
+                               .base_url = srv.BaseUrl(),
+                               .api_key_env = "PIKE_TEST_PREC_KEY",
+                               .stored_api_key = "stored-k"};
+        CHECK(
+            pike::ai::ResolveProviderAuth(s.name, c.providers[s.name]).source ==
+            ProviderAuthSource::kEnv);
+        ModelRuntime r = ModelRuntime::FromConfig(http, std::move(c));
+        REQUIRE(
+            PumpTask(
+                loop,
+                r.Inference().Stream(
+                    InferenceRequest{.model = std::string{s.name} + "/m"}, {}))
+                .has_value());
+        CHECK(last_req.Header(s.auth_header) ==
+              std::string{s.value_prefix} + "env-k");
+      }
+
+      // Stored beats extra_headers & loopback.
+      {
+        RuntimeConfig c{};
+        c.providers[s.name] = {.protocol = s.proto,
+                               .base_url = srv.BaseUrl(),
+                               .api_key_env = "PIKE_TEST_PREC_KEY",
+                               .stored_api_key = "stored-k",
+                               .extra_headers = {{"X-Api-Key", "hdr-k"}}};
+        CHECK(
+            pike::ai::ResolveProviderAuth(s.name, c.providers[s.name]).source ==
+            ProviderAuthSource::kStored);
+        ModelRuntime r = ModelRuntime::FromConfig(http, std::move(c));
+        REQUIRE(
+            PumpTask(
+                loop,
+                r.Inference().Stream(
+                    InferenceRequest{.model = std::string{s.name} + "/m"}, {}))
+                .has_value());
+        CHECK(last_req.Header(s.auth_header) ==
+              std::string{s.value_prefix} + "stored-k");
+      }
+
+      // Header-only auth omits empty default auth header and forwards custom
+      // header.
+      {
+        const char* custom_hdr =
+            std::string_view{s.auth_header} == "authorization"
+                ? "api-key"
+                : "authorization";
+        RuntimeConfig c{};
+        c.providers[s.name] = {.protocol = s.proto,
+                               .base_url = srv.BaseUrl(),
+                               .api_key_env = "PIKE_TEST_PREC_KEY",
+                               .extra_headers = {{custom_hdr, "gw-tok"}}};
+        ModelRuntime r = ModelRuntime::FromConfig(http, std::move(c));
+        REQUIRE(
+            PumpTask(
+                loop,
+                r.Inference().Stream(
+                    InferenceRequest{.model = std::string{s.name} + "/m"}, {}))
+                .has_value());
+        CHECK_FALSE(last_req.HasHeader(s.auth_header));
+        CHECK(last_req.Header(custom_hdr) == "gw-tok");
+      }
+    }
+
+    for (const char* h :
+         {"Authorization", "x-api-key", "X-Goog-Api-Key", "API-Key"}) {
+      ProviderRouteConfig r{.protocol = ProviderProtocol::kAnthropicMessages,
+                            .base_url = "https://gw.example",
+                            .extra_headers = {{h, "tok"}}};
+      CHECK(pike::ai::ResolveProviderAuth("h", r).source ==
+            ProviderAuthSource::kHeader);
+    }
+  }
+
+  SUBCASE("concurrent streams isolate prompt_cache_key across sessions") {
+    std::vector<RecordedHttpRequest> reqs;
+    LoopbackHttpServer srv(loop, [&](std::string_view raw) {
+      reqs.push_back(ParseRecordedRequest(raw));
+      return HttpResponseScript{
+          .headers = {{"Content-Type", "text/event-stream"}},
+          .chunks =
+              {"data: {\"choices\":[{\"delta\":{\"content\":\"p1-\"}}]}\n\n",
+               "data: {\"choices\":[{\"delta\":{\"content\":\"p2\"},"
+               "\"finish_reason\":\"stop\"}]}\n\n",
+               "data: [DONE]\n\n"},
+          .chunk_delays_ms = {0, 15, 0},
+      };
+    });
+    REQUIRE(srv.ok());
+    RuntimeConfig cfg{};
+    cfg.providers["local_a"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = srv.BaseUrl() + "/a/v1"};
+    cfg.providers["local_b"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = srv.BaseUrl() + "/b/v1"};
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    std::string oa;
+    std::string ob;
+    int rem = 2;
+    const pike::OpId done = loop.CreateOp();
+    auto op_a = pike::StartTask(
+        loop,
+        rt.Inference().Stream(
+            InferenceRequest{.model = "local_a/m", .session_id = "sess-a"},
+            [&](const StreamEvent& e) {
+              if (const auto* t = std::get_if<TextDelta>(&e)) oa += t->text;
+            }),
+        [&](Status st) {
+          CHECK(st.has_value());
+          if (--rem == 0) loop.Complete(done);
+        });
+    auto op_b = pike::StartTask(
+        loop,
+        rt.Inference().Stream(InferenceRequest{.model = "local_b/m"},
+                              [&](const StreamEvent& e) {
+                                if (const auto* t = std::get_if<TextDelta>(&e))
+                                  ob += t->text;
+                              }),
+        [&](Status st) {
+          CHECK(st.has_value());
+          if (--rem == 0) loop.Complete(done);
+        });
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    CHECK(oa == "p1-p2");
+    CHECK(ob == "p1-p2");
+    REQUIRE(reqs.size() == 2);
+    bool saw_a = false;
+    bool saw_b = false;
+    for (const auto& r : reqs) {
+      const auto body = ParseJson(r.body);
+      if (r.target == "/a/v1/chat/completions") {
+        saw_a = true;
+        CHECK(body["prompt_cache_key"].get_string() == "sess-a");
+      } else if (r.target == "/b/v1/chat/completions") {
+        saw_b = true;
+        CHECK_FALSE(body.get_object().contains("prompt_cache_key"));
+      }
+    }
+    CHECK(saw_a);
+    CHECK(saw_b);
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::FromConfig: protocol-specific errors, explicit zero "
+    "provider cost, malformed SSE, and per-protocol overflow caps") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  HttpResponseScript next_script;
+  LoopbackHttpServer server(loop, [&](std::string_view) -> HttpResponseScript {
+    return next_script;
+  });
+  REQUIRE(server.ok());
+
+  RuntimeConfig cfg{};
+  cfg.max_sse_buffer_bytes = 256;
+  cfg.providers["ant"] = {.protocol = ProviderProtocol::kAnthropicMessages,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-ant"};
+  cfg.providers["oai"] = {.protocol = ProviderProtocol::kOpenAiResponses,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-oai"};
+  cfg.providers["gem"] = {.protocol = ProviderProtocol::kGeminiGenerateContent,
+                          .base_url = server.BaseUrl(),
+                          .api_key = "sk-gem"};
+  cfg.providers["gw"] = {.protocol = ProviderProtocol::kOpenAiChatCompletions,
+                         .base_url = server.BaseUrl() + "/v1"};
+  cfg.declared_models["gw"] = {
+      {.id = "paid-model",
+       .pricing =
+           ModelPricing{.input_per_million = 5.0, .output_per_million = 20.0}},
+  };
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  SUBCASE("Anthropic 400 overflow and mid-stream SSE overloaded_error") {
+    next_script = {
+        .status = 400,
+        .status_text = "Bad Request",
+        .chunks =
+            {R"({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}})"},
+    };
+    auto st = PumpTask(
+        loop, rt.Inference().Stream(InferenceRequest{.model = "ant/m"}, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kContextLengthExceeded);
+
+    next_script = {
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {"event: content_block_delta\n"
+             "data: {\"type\":\"content_block_delta\",\"index\":0,"
+             "\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+             "event: error\n"
+             "data: "
+             "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\","
+             "\"message\":\"Overloaded\"}}\n\n"},
+    };
+    st =
+        PumpTask(loop, rt.Inference().Stream(InferenceRequest{.model = "ant/m"},
+                                             [](const auto&) {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kRateLimited);
+    CHECK(st.error().partial_output_emitted);
+  }
+
+  SUBCASE("OpenAI Responses response.failed, Retry-After-Ms, and Gemini 429") {
+    next_script = {
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {"data: {\"type\":\"response.failed\",\"response\":{\"error\":"
+             "{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}"
+             "\n\n"},
+    };
+    auto st = PumpTask(
+        loop, rt.Inference().Stream(InferenceRequest{.model = "oai/m"}, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kContextLengthExceeded);
+
+    next_script = {
+        .status = 429,
+        .status_text = "Too Many Requests",
+        .headers = {{"Retry-After-Ms", "750"}},
+        .chunks = {R"({"error":{"code":"rate_limit_exceeded","message":"w"}})"},
+    };
+    st = PumpTask(
+        loop, rt.Inference().Stream(InferenceRequest{.model = "oai/m"}, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kRateLimited);
+    CHECK(st.error().retry_after_ms == 750);
+
+    next_script = {
+        .status = 429,
+        .status_text = "Too Many Requests",
+        .chunks =
+            {R"([{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}])"},
+    };
+    st = PumpTask(
+        loop, rt.Inference().Stream(InferenceRequest{.model = "gem/m"}, {}));
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kRateLimited);
+  }
+
+  SUBCASE(
+      "Chat Completions preserves explicit $0.00 provider cost, reassembles "
+      "fragmented tool calls, and rejects malformed SSE JSON") {
+    next_script = {
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{"
+             "\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":"
+             "{"
+             "\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]},"
+             "\"finish_reason\":null}]}\n\n",
+             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{"
+             "\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},"
+             "\"finish_reason\":null}]}\n\n",
+             "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+             "\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":"
+             "1000,\"completion_tokens\":500,\"total_tokens\":1500,"
+             "\"prompt_tokens_details\":{\"cached_tokens\":40},"
+             "\"completion_tokens_details\":{\"reasoning_tokens\":8},"
+             "\"cost\":0}}\n\n",
+             "data: [DONE]\n\n"},
+    };
+    EventCollector col;
+    REQUIRE(PumpTask(loop, rt.Inference().Stream(
+                               InferenceRequest{.model = "gw/paid-model"},
+                               col.Callback()))
+                .has_value());
+    REQUIRE(col.calls.size() == 1);
+    CHECK(col.calls[0].arguments == R"({"path":"a.txt"})");
+    REQUIRE(col.usage.has_value());
+    CHECK(col.usage->cache_read == 40);
+    CHECK(col.usage->reasoning == 8);
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->total == doctest::Approx(0.0));
+    CHECK(col.usage->cost->total_from_provider);
+
+    next_script = {
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks = {"data: {not-json\n\n"},
+    };
+    const Status bad_json = PumpTask(
+        loop,
+        rt.Inference().Stream(InferenceRequest{.model = "gw/paid-model"}, {}));
+    REQUIRE_FALSE(bad_json.has_value());
+    CHECK(bad_json.error().code == ErrorCode::kParseError);
+  }
+
+  SUBCASE(
+      "oversized SSE line and cumulative tool-arg overflow across OpenAI "
+      "Responses, Gemini, and Chat Completions") {
+    // Oversized SSE line (>256B) fails with partial_output_emitted = false.
+    next_script = {
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks = {"data: {\"p\":\"" + std::string(512, 'A') + "\"}\n\n"},
+    };
+    for (const char* model : {"oai/m", "gem/m", "gw/paid-model"}) {
+      CAPTURE(model);
+      const Status st = PumpTask(
+          loop, rt.Inference().Stream(InferenceRequest{.model = model}, {}));
+      REQUIRE_FALSE(st.has_value());
+      CHECK(st.error().code == ErrorCode::kProtocolError);
+      CHECK_FALSE(st.error().partial_output_emitted);
+    }
+
+    // Cumulative tool arguments exceeding 256B cap emit 3 deltas then fail.
+    const std::string oai_delta =
+        "data: {\"type\":\"response.function_call_arguments.delta\","
+        "\"output_index\":0,\"delta\":\"" +
+        std::string(80, 'x') + "\"}\n\n";
+    const std::string gem_call =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{"
+        "\"functionCall\":{\"name\":\"write\",\"args\":{\"a\":\"" +
+        std::string(70, 'x') + "\"}}}]}}]}\n\n";
+    const std::string gw_delta =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{"
+        "\"index\":0,\"function\":{\"arguments\":\"" +
+        std::string(80, 'x') + "\"}}]},\"finish_reason\":null}]}\n\n";
+
+    struct CapCase {
+      const char* model;
+      std::vector<std::string> chunks;
+    };
+    const CapCase cap_cases[] = {
+        {"oai/m",
+         {"data: {\"type\":\"response.output_item.added\",\"output_index\":0,"
+          "\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_1\","
+          "\"name\":\"write\"}}\n\n",
+          oai_delta, oai_delta, oai_delta, oai_delta}},
+        {"gem/m", {gem_call, gem_call, gem_call, gem_call}},
+        {"gw/paid-model",
+         {"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{"
+          "\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{"
+          "\"name\":\"write\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}"
+          "\n\n",
+          gw_delta, gw_delta, gw_delta, gw_delta}},
+    };
+    for (const CapCase& cc : cap_cases) {
+      CAPTURE(cc.model);
+      next_script = {.headers = {{"Content-Type", "text/event-stream"}},
+                     .chunks = cc.chunks};
+      std::size_t arg_deltas = 0;
+      const Status st = PumpTask(
+          loop,
+          rt.Inference().Stream(
+              InferenceRequest{.model = cc.model}, [&](const StreamEvent& ev) {
+                if (const auto* td = std::get_if<ToolCallDelta>(&ev);
+                    td != nullptr && !td->arguments_fragment.empty()) {
+                  ++arg_deltas;
+                }
+              }));
+      REQUIRE_FALSE(st.has_value());
+      CHECK(st.error().code == ErrorCode::kProtocolError);
+      CHECK(st.error().partial_output_emitted);
+      CHECK(arg_deltas == 3);
+    }
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::Catalog: family heuristics, cache error resilience, "
+    "snake_case cache round-trip, multi-provider refresh, and "
+    "Gemini/OpenRouter "
+    "payload parsing") {
+  ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  SUBCASE("family heuristics infer limits without fabricating pricing") {
+    RuntimeConfig cfg{};
+    cfg.providers["local_gw"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = "http://127.0.0.1:4000/v1"};
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    for (const auto& [id, ctx, max_out, max_lvl] :
+         std::vector<std::tuple<std::string_view, std::int64_t, std::int64_t,
+                                ThinkingLevel>>{
+             {"claude-sonnet-4-5", 200'000, 64'000, ThinkingLevel::kMax},
+             {"anthropic/claude-opus-4-6", 200'000, 64'000,
+              ThinkingLevel::kMax},
+             {"gpt-5.2-codex", 400'000, 128'000, ThinkingLevel::kHigh},
+             {"o3-mini", 200'000, 100'000, ThinkingLevel::kHigh},
+             {"google/gemini-2.5-pro", 1'048'576, 65'536, ThinkingLevel::kMax},
+         }) {
+      CAPTURE(id);
+      const auto model =
+          rt.Catalog().ResolveModel(std::string{"local_gw/"} + std::string{id});
+      REQUIRE(model.has_value());
+      CHECK(model->context_window == ctx);
+      CHECK(model->max_output_tokens == max_out);
+      REQUIRE_FALSE(model->reasoning_levels.empty());
+      CHECK(model->reasoning_levels.back() == max_lvl);
+      CHECK(model->provenance == MetadataProvenance::kHeuristic);
+      CHECK_FALSE(model->pricing.has_value());
+    }
+    for (std::string_view id : {"custom-local-7b", "o100-custom"}) {
+      CAPTURE(id);
+      const auto model =
+          rt.Catalog().ResolveModel(std::string{"local_gw/"} + std::string{id});
+      REQUIRE(model.has_value());
+      CHECK(model->context_window == 0);
+      CHECK(model->max_output_tokens == 0);
+      CHECK(model->reasoning_levels.empty());
+      CHECK(model->provenance == MetadataProvenance::kUnknown);
+    }
+  }
+
+  SUBCASE("handles missing, malformed, and unsupported cache files cleanly") {
+    TempDir tmp;
+    const auto cache_file = std::filesystem::path{tmp.Path()} / "cache.json";
+    {
+      RuntimeConfig cfg{};
+      cfg.cache_path = cache_file.string();
+      ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+      CHECK(rt.Catalog().LastCacheLoadReport().missing);
+    }
+    {
+      pike::test::WriteFileWithParents(cache_file, "{bad json");
+      RuntimeConfig cfg{};
+      cfg.cache_path = cache_file.string();
+      ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+      CHECK(rt.Catalog().LastCacheLoadReport().corrupted);
+    }
+    {
+      pike::test::WriteFileWithParents(cache_file,
+                                       R"({"version":999,"providers":{}})");
+      RuntimeConfig cfg{};
+      cfg.cache_path = cache_file.string();
+      ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+      CHECK(rt.Catalog().LastCacheLoadReport().corrupted);
+    }
+  }
+
+  SUBCASE(
+      "multi-provider refresh parses Gemini/OpenRouter/negative-pricing "
+      "payloads, handles failures/timeouts/unready skips, and round-trips "
+      "snake_case disk cache atomically") {
+    TempDir tmp;
+    const auto cache_file = std::filesystem::path{tmp.Path()} / "state" /
+                            "model-catalog-cache.json";
+    std::int64_t fake_now = 1'700'000'000;
+
+    std::deque<HttpResponseScript> gw_replies{
+        {.headers = {{"Content-Type", "application/json"}, {"ETag", "\"e1\""}},
+         .chunks = {R"({"data":[
+             {"id":"deepseek/deepseek-r1","name":"DeepSeek R1","context_length":163840,"top_provider":{"max_completion_tokens":32768},"architecture":{"input_modalities":["text","image"]},"supported_parameters":["reasoning"],"pricing":{"prompt":"0.00000055","completion":"0.00000219","input_cache_read":"0.00000014"}},
+             {"id":"free-only","reasoning":true,"reasoning_levels":[],"pricing":{"prompt":"0","completion":"0"}},
+             {"id":"unknown-price","pricing":{"input_per_million":-1,"output_per_million":-1}},
+             {"id":"removed"}
+           ]})"}},
+    };
+    LoopbackHttpServer gw_srv(loop,
+                              [&](std::string_view) -> HttpResponseScript {
+                                REQUIRE_FALSE(gw_replies.empty());
+                                auto reply = std::move(gw_replies.front());
+                                gw_replies.pop_front();
+                                return reply;
+                              });
+    LoopbackHttpServer gem_srv(loop, [](std::string_view) -> HttpResponseScript {
+      return {
+          .headers = {{"Content-Type", "application/json"}},
+          .chunks =
+              {R"({"models":[{"name":"models/gemini-2.5-pro-exp","displayName":"Gemini 2.5 Pro Exp","inputTokenLimit":2097152,"outputTokenLimit":65536,"thinking":true,"supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]})"},
+      };
+    });
+    LoopbackHttpServer broken_srv(
+        loop, [](std::string_view) -> HttpResponseScript {
+          return {.status = 503,
+                  .headers = {{"Content-Type", "application/json"}},
+                  .chunks = {R"({"error":{"message":"unavailable"}})"}};
+        });
+    REQUIRE(gw_srv.ok());
+    REQUIRE(gem_srv.ok());
+    REQUIRE(broken_srv.ok());
+
+    RuntimeConfig cfg{};
+    cfg.cache_path = cache_file.string();
+    cfg.cache_ttl = std::chrono::seconds{600};
+    cfg.clock = [&]() { return fake_now; };
+    cfg.providers["openrouter"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = gw_srv.BaseUrl() + "/or/v1",
+        .api_key = "or-k"};
+    cfg.providers["gemini"] = {
+        .protocol = ProviderProtocol::kGeminiGenerateContent,
+        .base_url = gem_srv.BaseUrl() + "/gem",
+        .api_key = "gem-k"};
+    cfg.providers["broken"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = broken_srv.BaseUrl() + "/broken/v1"};
+    cfg.declared_models["broken"] = {
+        {.id = "fallback", .context_window = 32768}};
+
+    ModelRuntime rt = ModelRuntime::FromConfig(http, cfg);
+    const auto rep = PumpTask(loop, rt.Catalog().Refresh());
+    REQUIRE(rep.has_value());
+
+    const auto r1 =
+        rt.Catalog().ResolveModel("openrouter/deepseek/deepseek-r1");
+    REQUIRE(r1.has_value());
+    CHECK(r1->context_window == 163840);
+    CHECK(r1->SupportsImageInput());
+    CHECK(r1->SupportsReasoning());
+    REQUIRE(r1->pricing.has_value());
+    CHECK(r1->pricing->input_per_million == doctest::Approx(0.55));
+
+    const auto free_m = rt.Catalog().ResolveModel("openrouter/free-only");
+    REQUIRE(free_m.has_value());
+    CHECK(free_m->reasoning_levels.empty());
+    REQUIRE(free_m->pricing.has_value());
+    CHECK(free_m->pricing->IsFree());
+
+    const auto unk_m = rt.Catalog().ResolveModel("openrouter/unknown-price");
+    REQUIRE(unk_m.has_value());
+    CHECK_FALSE(unk_m->pricing.has_value());
+
+    CHECK(rt.Catalog()
+              .ResolveModel("gemini/gemini-2.5-pro-exp")
+              ->context_window == 2097152);
+    for (const auto& m : rt.Catalog().AvailableModels()) {
+      CHECK(m.id != "text-embedding-004");
+    }
+    CHECK(rt.Catalog().ResolveModel("broken/fallback")->context_window ==
+          32768);
+
+    // Atomic cache save leaves only the published file and obeys snake_case.
+    std::size_t files = 0;
+    for (const auto& _ :
+         std::filesystem::directory_iterator(cache_file.parent_path())) {
+      (void)_;
+      ++files;
+    }
+    CHECK(files == 1);
+    const std::string saved_cache = pike::test::ReadFile(cache_file.string());
+    pike::test::AssertJsonSnakeCase("model-catalog-cache.json", saved_cache);
+
+    // HTTP 500 and timeout retain previously cached models; unready skips.
+    gw_replies.push_back({.status = 500, .chunks = {"{}"}});
+    const auto r500 =
+        PumpTask(loop, rt.Catalog().Refresh(CatalogRefreshOptions{
+                           .provider = "openrouter", .force_refresh = true}));
+    REQUIRE(r500.has_value());
+    CHECK(r500->providers[0].outcome == ProviderRefreshOutcome::kFailed);
+    CHECK(rt.Catalog().ResolveModel("openrouter/removed")->provenance ==
+          MetadataProvenance::kDiscovered);
+
+    gw_replies.push_back({.hang = true});
+    const auto r_to =
+        PumpTask(loop, rt.Catalog().Refresh(CatalogRefreshOptions{
+                           .provider = "openrouter",
+                           .force_refresh = true,
+                           .total_timeout = std::chrono::milliseconds{100}}));
+    REQUIRE(r_to.has_value());
+    CHECK(r_to->providers[0].outcome == ProviderRefreshOutcome::kFailed);
+    CHECK(rt.Catalog().ResolveModel("openrouter/removed")->provenance ==
+          MetadataProvenance::kDiscovered);
+
+    const auto r_unready =
+        PumpTask(loop, rt.Catalog().Refresh(CatalogRefreshOptions{
+                           .provider = "anthropic", .force_refresh = true}));
+    REQUIRE(r_unready.has_value());
+    CHECK(r_unready->providers[0].outcome ==
+          ProviderRefreshOutcome::kSkippedNotReady);
+
+    // Forced 200 OK refresh replaces removed models for openrouter without
+    // losing gemini's cached models.
+    gw_replies.push_back(
+        {.headers = {{"Content-Type", "application/json"}, {"ETag", "\"e2\""}},
+         .chunks = {R"({"data":[{"id":"added","context_window":64000}]})"}});
+    const auto r_rep =
+        PumpTask(loop, rt.Catalog().Refresh(CatalogRefreshOptions{
+                           .provider = "openrouter", .force_refresh = true}));
+    REQUIRE(r_rep.has_value());
+    CHECK(r_rep->providers[0].outcome == ProviderRefreshOutcome::kUpdated);
+    for (const auto& m : rt.Catalog().AvailableModels()) {
+      CHECK(m.id != "removed");
+    }
+    CHECK(rt.Catalog().ResolveModel("openrouter/removed")->provenance ==
+          MetadataProvenance::kUnknown);
+    CHECK(rt.Catalog().ResolveModel("openrouter/added")->provenance ==
+          MetadataProvenance::kDiscovered);
+
+    // Endpoint change invalidates cached provider models on reopen.
+    cfg.providers["openrouter"].base_url = "http://127.0.0.1:4300/v1";
+    ModelRuntime changed = ModelRuntime::FromConfig(http, cfg);
+    CHECK_FALSE(changed.Catalog().HasProviderCache("openrouter"));
+    CHECK(changed.Catalog().HasProviderCache("gemini"));
+  }
 }

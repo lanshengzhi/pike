@@ -1,7 +1,6 @@
 #include "CatalogParser.hpp"
 
 #include "AdapterCommon.hpp"
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <glaze/glaze.hpp>

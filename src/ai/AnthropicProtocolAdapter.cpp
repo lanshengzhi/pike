@@ -1,6 +1,5 @@
 #include "InternalProviderAdapter.hpp"
 #include "ProtocolCommon.hpp"
-#include "pike/ai/AnthropicAdapter.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -295,8 +294,9 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
   const std::string bare =
       detail::StripProviderPrefix(request.model, "anthropic");
   if (bare.empty()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "AnthropicAdapter requires a non-empty model id");
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "Anthropic protocol adapter requires a non-empty model id");
   }
   glz::generic::object_t root;
   root["model"] = bare;
@@ -453,44 +453,5 @@ std::unique_ptr<InternalProviderAdapter> CreateAnthropicProtocolAdapter(
 }
 
 }  // namespace detail
-
-struct AnthropicAdapter::Impl {
-  std::unique_ptr<detail::InternalProviderAdapter> inner;
-};
-
-AnthropicAdapter::AnthropicAdapter(pike::HttpClient& http, Config config)
-    : impl_(std::make_unique<Impl>(Impl{
-          .inner = detail::CreateAnthropicProtocolAdapter(
-              http,
-              detail::ProtocolAdapterConfig{
-                  .provider_name = "anthropic",
-                  .base_url = std::move(config.base_url),
-                  .api_key = std::move(config.api_key),
-                  .require_api_key = config.require_api_key,
-                  .anthropic_version = std::move(config.anthropic_version),
-                  .extra_headers = std::move(config.extra_headers),
-                  .pricing = std::move(config.pricing),
-                  .connect_timeout = config.connect_timeout,
-                  .total_timeout = config.total_timeout,
-                  .idle_timeout = config.idle_timeout,
-                  .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
-              }),
-      })) {}
-
-AnthropicAdapter::~AnthropicAdapter() = default;
-AnthropicAdapter::AnthropicAdapter(AnthropicAdapter&&) noexcept = default;
-AnthropicAdapter& AnthropicAdapter::operator=(AnthropicAdapter&&) noexcept =
-    default;
-
-pike::Result<pike::OpId> AnthropicAdapter::StartStream(
-    const InferenceRequest& request, EventCallback on_event,
-    CompletionCallback on_complete) {
-  return impl_->inner->StartStream(request, std::move(on_event),
-                                   std::move(on_complete));
-}
-
-bool AnthropicAdapter::Cancel(pike::OpId op) {
-  return impl_->inner->Cancel(op);
-}
 
 }  // namespace pike::ai

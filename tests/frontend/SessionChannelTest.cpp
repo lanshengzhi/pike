@@ -5,8 +5,8 @@
 
 #include <doctest/doctest.h>
 
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
@@ -16,6 +16,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/Task.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <sys/epoll.h>
@@ -88,10 +89,11 @@ bool RunUntilPatch(SessionChannel& ch, pike::session::SessionCommand cmd) {
   return saw;
 }
 
-void ReloadProvidersSync(SessionChannel& ch, bool refresh_catalog = false) {
-  std::optional<pike::Result<SessionChannel::ProviderReloadResult>> res;
-  auto op =
-      ch.ReloadProviders([&](auto r) { res = std::move(r); }, refresh_catalog);
+template <typename T>
+T PumpChannelTask(SessionChannel& ch, pike::Task<T> task) {
+  std::optional<T> res;
+  auto op = pike::StartTask(ch.Loop(), std::move(task),
+                            [&](T v) { res = std::move(v); });
   if (!res.has_value() && op.op != 0) {
     REQUIRE(
         ch.Loop()
@@ -99,7 +101,15 @@ void ReloadProvidersSync(SessionChannel& ch, bool refresh_catalog = false) {
             .has_value());
   }
   REQUIRE(res.has_value());
-  REQUIRE(res->has_value());
+  return std::move(*res);
+}
+
+void ReloadProvidersSync(SessionChannel& ch, bool refresh_catalog = false) {
+  auto res = PumpChannelTask(
+      ch, ch.Models().Providers().Reload(
+              pike::ai::ReloadOptions{.refresh_catalog = refresh_catalog,
+                                      .force_refresh = refresh_catalog}));
+  REQUIRE(res.has_value());
 }
 
 std::string MakeFakeMcpJson(std::string_view server_name,
@@ -200,7 +210,7 @@ TEST_CASE(
           SessionChannel::Open({.session = pike::session::SessionOpenSpec::New(
                                     "rt-test", dir.Path() + "/sessions")});
       REQUIRE(ch.has_value());
-      CHECK((*ch)->ProviderName() == "mock");
+      CHECK((*ch)->Models().Inference().IsMock());
       CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
 
       SUBCASE(
@@ -230,26 +240,23 @@ TEST_CASE(
         CHECK(snap.session_name == "rt-test");
         CHECK(pike::test::LastAssistantText(snap) == "Hello, world 🎉");
         REQUIRE((*ch)->SwitchModel("mock").has_value());
-        CHECK((*ch)->ActiveModel().empty());
+        CHECK((*ch)->Snapshot().model == "mock");
         CHECK(patches_seen == patches_before_reset);
       }
 
       SUBCASE("exposes Models() and refreshes catalog count cleanly") {
         // SessionChannel::Models() exposes the authoritative ModelRuntime
-        // directly (both mutable and const overloads), and RefreshModels
+        // directly (both mutable and const overloads), and Catalog().Refresh()
         // completes cleanly on a mock channel.
         const SessionChannel& const_ch = **ch;
         CHECK((*ch)->Models().Inference().IsMock());
         CHECK(const_ch.Models().Inference().IsMock());
         CHECK(const_ch.Models().Catalog().AvailableModels().empty());
 
-        std::optional<pike::Result<std::size_t>> observed;
-        (void)(*ch)->RefreshModels([&](pike::Result<std::size_t> count) {
-          observed = std::move(count);
-        });
-        REQUIRE(observed.has_value());
-        REQUIRE(observed->has_value());
-        CHECK(**observed == 0U);
+        const auto refreshed =
+            PumpChannelTask(**ch, (*ch)->Models().Catalog().Refresh());
+        REQUIRE(refreshed.has_value());
+        CHECK((*ch)->Models().Catalog().AvailableModels().empty());
       }
     }
   }
@@ -270,7 +277,7 @@ TEST_CASE(
     opts.model_scope_patterns = {"anthropic/*:high", "openai/*"};
     auto ch = SessionChannel::Open(std::move(opts));
     REQUIRE(ch.has_value());
-    CHECK((*ch)->AvailableModels().size() == 2);
+    CHECK((*ch)->Models().Catalog().AvailableModels().size() == 2);
     CHECK((*ch)->Snapshot().model == "claude-sonnet-4-5");
     CHECK((*ch)->Snapshot().thinking_level == "high");
     CHECK(**(*ch)->CycleThinkingLevel() == pike::ai::ThinkingLevel::kOff);
@@ -290,21 +297,20 @@ TEST_CASE(
 
     // Unavailable scoped entry filtered out; single available scoped model
     // enters then no-ops.
-    (*ch)->SetScopedModels({
+    const auto avail = (*ch)->Models().Catalog().AvailableModels();
+    (*ch)->Models().Catalog().SetScopedModels({
         {.model = {.id = "missing", .provider = "anthropic"},
          .thinking_level = pike::ai::ThinkingLevel::kHigh},
-        {.model = (*ch)->AvailableModels()[1], .thinking_level = std::nullopt},
+        {.model = avail[1], .thinking_level = std::nullopt},
     });
     CHECK((*(*ch)->CycleModel(false))->model.id == "gpt-4o-mini");
     CHECK_FALSE((*ch)->CycleModel(false)->has_value());
 
-    // RefreshModels on offline/mock channel reports current model count.
-    std::optional<pike::Result<std::size_t>> refreshed;
-    (void)(*ch)->RefreshModels(
-        [&](pike::Result<std::size_t> count) { refreshed = std::move(count); });
+    // Catalog().Refresh() on offline/mock channel preserves mock models.
+    const auto refreshed =
+        PumpChannelTask(**ch, (*ch)->Models().Catalog().Refresh());
     REQUIRE(refreshed.has_value());
-    REQUIRE(refreshed->has_value());
-    CHECK(**refreshed == 2U);
+    CHECK((*ch)->Models().Catalog().AvailableModels().size() == 2U);
 
     // Catalogless mock: CycleModel is no-op and preserves thinking level.
     ScopedEnv no_models{"PIKE_MOCK_MODELS", std::nullopt};
@@ -600,8 +606,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionChannel: discovered ModelCatalog, 0644 fail-closed, "
-    "prepare_exec_catalog, ETag 304, and ReloadProviders") {
+    "SessionChannel: discovered catalog, 0644 fail-closed, "
+    "prepare_exec_catalog, ETag 304, and Providers().Reload()") {
   TempDir dir;
   const std::string agent = dir.Path() + "/agent";
   const std::string data = dir.Path() + "/data";
@@ -634,8 +640,8 @@ TEST_CASE(
           {.session = pike::session::SessionOpenSpec::InMemory(),
            .tools = {.no_mcp = true}});
       REQUIRE(tui.has_value());
-      CHECK((*tui)->AvailableModels().empty());
-      CHECK((*tui)->ProviderStatuses().size() == 4);
+      CHECK((*tui)->Models().Catalog().AvailableModels().empty());
+      CHECK((*tui)->Models().Catalog().ProviderStatuses().size() == 4);
 
       auto exec_fail = SessionChannel::Open(
           {.session = pike::session::SessionOpenSpec::InMemory(),
@@ -665,17 +671,20 @@ TEST_CASE(
       opts.model_scope_patterns = {"anthropic/*"};
       auto ch = SessionChannel::Open(std::move(opts));
       REQUIRE(ch.has_value());
-      CHECK((*ch)->AvailableModels().size() == 2);
-      CHECK((*ch)->ActiveModel() == "anthropic/custom-sonnet");
-      CHECK((*ch)->CurrentModelInfo()->provenance ==
-            pike::ai::MetadataProvenance::kDeclared);
-      CHECK((*ch)->CurrentModelInfo()->reasoning_levels.empty());
+      const auto catalog = (*ch)->Models().Catalog();
+      CHECK(catalog.AvailableModels().size() == 2);
+      CHECK((*ch)->Snapshot().model == "anthropic/custom-sonnet");
+      const auto active_info = catalog.ResolveModel((*ch)->Snapshot().model);
+      REQUIRE(active_info.has_value());
+      CHECK(active_info->provenance == pike::ai::MetadataProvenance::kDeclared);
+      CHECK(active_info->reasoning_levels.empty());
       CHECK(
-          (*ch)->AvailableThinkingLevels() ==
+          catalog.AvailableThinkingLevels((*ch)->Snapshot().model) ==
           std::vector<pike::ai::ThinkingLevel>{pike::ai::ThinkingLevel::kOff});
       REQUIRE((*ch)->SwitchModel("local_vllm/qwen").has_value());
-      CHECK((*ch)->CurrentModelInfo()->provenance ==
-            pike::ai::MetadataProvenance::kCached);
+      const auto switched_info = catalog.ResolveModel((*ch)->Snapshot().model);
+      REQUIRE(switched_info.has_value());
+      CHECK(switched_info->provenance == pike::ai::MetadataProvenance::kCached);
       CHECK_FALSE((*ch)->SwitchModel("missing/x").has_value());
 
       REQUIRE(::chmod(cred.path().c_str(), 0644) == 0);
@@ -757,7 +766,7 @@ TEST_CASE(
         std::lock_guard<std::mutex> lk(srv_mu);
         CHECK(reqs == 1);
       }
-      CHECK((*cold)->ActiveModel() == "gw/live-coder");
+      CHECK((*cold)->Snapshot().model == "gw/live-coder");
 
       // Warm cache -> 0 HTTP requests.
       auto warm =
@@ -767,7 +776,7 @@ TEST_CASE(
         std::lock_guard<std::mutex> lk(srv_mu);
         CHECK(reqs == 1);
       }
-      CHECK((*warm)->ActiveModel() == "gw/live-coder");
+      CHECK((*warm)->Snapshot().model == "gw/live-coder");
     }
 
     SUBCASE(
@@ -800,8 +809,7 @@ TEST_CASE(
     }
 
     SUBCASE("catalog probe times out with a startup diagnostic") {
-      // Cold probe timeout adds diagnostic; clearing config + ReloadProviders
-      // clears active model cleanly.
+      // Cold probe timeout adds diagnostic cleanly.
       {
         std::lock_guard<std::mutex> lk(srv_mu);
         delay = true;
@@ -816,10 +824,9 @@ TEST_CASE(
       auto channel =
           SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
       REQUIRE(channel.has_value());
-      REQUIRE((*channel)->ActiveModel() == "gw/live-coder");
+      REQUIRE((*channel)->Snapshot().model == "gw/live-coder");
       REQUIRE(TryWriteFile(agent + "/config.json", R"({})"));
       ReloadProvidersSync(**channel, /*refresh_catalog=*/false);
-      CHECK((*channel)->ActiveModel().empty());
       CHECK((*channel)->Snapshot().model.empty());
     }
 
@@ -829,13 +836,12 @@ TEST_CASE(
       auto channel =
           SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
       REQUIRE(channel.has_value());
-      REQUIRE((*channel)->ActiveModel() == "gw/live-coder");
+      REQUIRE((*channel)->Snapshot().model == "gw/live-coder");
 
       // Direct Models().Providers().Remove() clears active model automatically
       // via SessionCoordinator's CatalogUpdated subscription without any manual
-      // ReloadProviders() call.
+      // reload call.
       REQUIRE((*channel)->Models().Providers().Remove("gw").has_value());
-      CHECK((*channel)->ActiveModel().empty());
       CHECK((*channel)->Snapshot().model.empty());
 
       // Destroying the channel from the first SubscribeUpdated callback stops

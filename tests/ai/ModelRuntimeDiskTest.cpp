@@ -450,6 +450,31 @@ TEST_CASE(
           ProviderAuthSource::kLoopback);
     CHECK_FALSE(rt.Providers().Logout("local_gw").value_or(true));
 
+    // Switching auth mode from kStoredKey to kEnvVar also removes the stale
+    // stored key and leaves the route unready until the env var is set.
+    ScopedEnv clear_local_gw{"LOCAL_GW_KEY", std::nullopt};
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "local_gw",
+                    .base_url = "http://127.0.0.1:4000/v1",
+                    .auth_mode = ProviderAuthMode::kStoredKey,
+                    .api_key = "sk-2",
+                })
+                .has_value());
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "local_gw",
+                    .base_url = "http://127.0.0.1:4000/v1",
+                    .auth_mode = ProviderAuthMode::kEnvVar,
+                    .api_key_env = "LOCAL_GW_KEY",
+                })
+                .has_value());
+    const auto env_gw = rt.Catalog().FindProvider("local_gw");
+    REQUIRE(env_gw.has_value());
+    CHECK_FALSE(env_gw->ready);
+    CHECK(env_gw->auth_source == ProviderAuthSource::kMissing);
+    CHECK_FALSE(rt.Providers().Logout("local_gw").value_or(true));
+
     // Login & Logout on built-in preset immediately hot-reloads + broadcasts.
     const int before_login = updates;
     auto logged_in = rt.Providers().Login("openai", "sk-oai-live-key");

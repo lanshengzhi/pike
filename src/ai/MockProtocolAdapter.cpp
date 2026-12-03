@@ -1,7 +1,6 @@
-#include "pike/ai/MockAdapter.hpp"
-
 #include "InternalProviderAdapter.hpp"
 #include "OpenAiStreamDecoder.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -96,7 +95,7 @@ Result<std::string> ReadFile(const char* path) {
 
 template <typename Decoder>
 Result<std::size_t> ReplayRecordedSse(
-    const std::string& bytes, const ProviderAdapter::EventCallback& on_event) {
+    const std::string& bytes, const detail::StreamEventCallback& on_event) {
   std::size_t emitted = 0;
   std::optional<Error> decode_error;
   Decoder decoder{[&on_event, &emitted](const StreamEvent& ev) {
@@ -529,128 +528,6 @@ std::unique_ptr<InternalMockAdapter> CreateInternalMockAdapter(
 }
 
 }  // namespace detail
-
-MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {
-  if (const char* dir = std::getenv("PIKE_MOCK_CAPTURE_DIR");
-      dir != nullptr && dir[0] != '\0') {
-    capture_dir_ = dir;
-  }
-}
-
-const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
-  return requests_;
-}
-
-bool MockAdapter::Cancel(pike::OpId op) {
-  if (!active_op_.has_value() || *active_op_ != op) {
-    return false;
-  }
-  cancel_requested_ = true;
-  return true;
-}
-
-Result<void> MockAdapter::ValidateModel(std::string_view model) const {
-  if (script_.models.empty() || model.empty()) {
-    return Ok();
-  }
-  for (const ModelInfo& info : script_.models) {
-    if (info.id == model || (info.provider + "/" + info.id) == model) {
-      return Ok();
-    }
-  }
-  return Fail(ErrorCode::kNotFound,
-              "mock model '" + std::string{model} + "' not found");
-}
-
-Result<void> MockAdapter::SelectModel(std::string_view model) {
-  return ValidateModel(model);
-}
-
-std::optional<ModelInfo> MockAdapter::ResolveModel(
-    std::string_view model) const {
-  if (script_.models.empty()) {
-    return std::nullopt;
-  }
-  if (model.empty()) {
-    return script_.models.front();
-  }
-  for (const ModelInfo& info : script_.models) {
-    if (info.id == model || (info.provider + "/" + info.id) == model) {
-      return info;
-    }
-  }
-  return std::nullopt;
-}
-
-std::vector<ModelInfo> MockAdapter::CatalogModels() const {
-  return script_.models;
-}
-
-Result<pike::OpId> MockAdapter::StartStream(const InferenceRequest& request,
-                                            EventCallback on_event,
-                                            CompletionCallback on_complete) {
-  const std::size_t request_index = requests_.size();
-  if (!capture_dir_.empty()) {
-    PIKE_TRY(WriteRequestCapture(capture_dir_, request_index, request));
-  }
-  requests_.push_back(request);
-
-  const pike::OpId op = next_op_id_++;
-  active_op_ = op;
-  Result<void> result;
-  if (!script_.turns.empty()) {
-    if (next_turn_ >= script_.turns.size()) {
-      result = Fail(ErrorCode::kInternal,
-                    "mock script exhausted: every scripted turn was consumed");
-    } else {
-      const MockTurn& turn = script_.turns[next_turn_++];
-      result = StreamOne(turn, on_event);
-    }
-  } else {
-    MockTurn turn{.sse_replay = script_.sse_replay,
-                  .events = script_.events,
-                  .terminal_error = script_.terminal_error};
-    result = StreamOne(turn, on_event);
-  }
-  active_op_.reset();
-  cancel_requested_ = false;
-  if (on_complete) {
-    on_complete(std::move(result));
-  }
-  return op;
-}
-
-Result<void> MockAdapter::StreamOne(const MockTurn& turn,
-                                    EventCallback& on_event) {
-  std::size_t emitted = 0;
-  if (cancel_requested_) {
-    return Fail(ErrorCode::kCancelled, "mock stream cancelled");
-  }
-
-  if (!turn.sse_replay.empty()) {
-    const Result<std::size_t> replayed =
-        ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
-    PIKE_TRY(replayed);
-    emitted = *replayed;
-  } else {
-    for (const StreamEvent& ev : turn.events) {
-      if (cancel_requested_) {
-        return Fail(ErrorCode::kCancelled, "mock stream cancelled");
-      }
-      ++emitted;
-      on_event(ev);
-    }
-  }
-
-  if (turn.terminal_error.has_value()) {
-    Error err = *turn.terminal_error;
-    if (emitted > 0) {
-      err.partial_output_emitted = true;
-    }
-    return std::unexpected(std::move(err));
-  }
-  return Ok();
-}
 
 namespace {
 

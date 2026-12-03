@@ -1,6 +1,5 @@
 #include "InternalProviderAdapter.hpp"
 #include "ProtocolCommon.hpp"
-#include "pike/ai/OpenAiResponsesAdapter.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -329,8 +328,9 @@ pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
     const InferenceRequest& request) {
   const std::string bare = detail::StripProviderPrefix(request.model, "openai");
   if (bare.empty()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "OpenAiResponsesAdapter requires a non-empty model id");
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "OpenAI Responses protocol adapter requires a non-empty model id");
   }
   glz::generic::object_t root;
   root["model"] = bare;
@@ -429,45 +429,5 @@ std::unique_ptr<InternalProviderAdapter> CreateOpenAiResponsesProtocolAdapter(
 }
 
 }  // namespace detail
-
-struct OpenAiResponsesAdapter::Impl {
-  std::unique_ptr<detail::InternalProviderAdapter> inner;
-};
-
-OpenAiResponsesAdapter::OpenAiResponsesAdapter(pike::HttpClient& http,
-                                               Config config)
-    : impl_(std::make_unique<Impl>(Impl{
-          .inner = detail::CreateOpenAiResponsesProtocolAdapter(
-              http,
-              detail::ProtocolAdapterConfig{
-                  .provider_name = "openai",
-                  .base_url = std::move(config.base_url),
-                  .api_key = std::move(config.api_key),
-                  .require_api_key = config.require_api_key,
-                  .extra_headers = std::move(config.extra_headers),
-                  .pricing = std::move(config.pricing),
-                  .connect_timeout = config.connect_timeout,
-                  .total_timeout = config.total_timeout,
-                  .idle_timeout = config.idle_timeout,
-                  .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
-              }),
-      })) {}
-
-OpenAiResponsesAdapter::~OpenAiResponsesAdapter() = default;
-OpenAiResponsesAdapter::OpenAiResponsesAdapter(
-    OpenAiResponsesAdapter&&) noexcept = default;
-OpenAiResponsesAdapter& OpenAiResponsesAdapter::operator=(
-    OpenAiResponsesAdapter&&) noexcept = default;
-
-pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
-    const InferenceRequest& request, EventCallback on_event,
-    CompletionCallback on_complete) {
-  return impl_->inner->StartStream(request, std::move(on_event),
-                                   std::move(on_complete));
-}
-
-bool OpenAiResponsesAdapter::Cancel(pike::OpId op) {
-  return impl_->inner->Cancel(op);
-}
 
 }  // namespace pike::ai

@@ -1,6 +1,5 @@
 #include "InternalProviderAdapter.hpp"
 #include "ProtocolCommon.hpp"
-#include "pike/ai/GeminiAdapter.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -253,7 +252,7 @@ pike::Result<std::string> EncodeGeminiRequestJson(
     const InferenceRequest& request) {
   if (NormalizeGeminiModelId(request.model).empty()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "GeminiAdapter requires a non-empty model id");
+                      "Gemini protocol adapter requires a non-empty model id");
   }
   glz::generic::object_t root;
   if (!request.system.empty()) {
@@ -414,40 +413,5 @@ std::unique_ptr<InternalProviderAdapter> CreateGeminiProtocolAdapter(
 }
 
 }  // namespace detail
-
-struct GeminiAdapter::Impl {
-  std::unique_ptr<detail::InternalProviderAdapter> inner;
-};
-
-GeminiAdapter::GeminiAdapter(pike::HttpClient& http, Config config)
-    : impl_(std::make_unique<Impl>(Impl{
-          .inner = detail::CreateGeminiProtocolAdapter(
-              http,
-              detail::ProtocolAdapterConfig{
-                  .provider_name = "gemini",
-                  .base_url = std::move(config.base_url),
-                  .api_key = std::move(config.api_key),
-                  .require_api_key = config.require_api_key,
-                  .extra_headers = std::move(config.extra_headers),
-                  .pricing = std::move(config.pricing),
-                  .connect_timeout = config.connect_timeout,
-                  .total_timeout = config.total_timeout,
-                  .idle_timeout = config.idle_timeout,
-                  .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
-              }),
-      })) {}
-
-GeminiAdapter::~GeminiAdapter() = default;
-GeminiAdapter::GeminiAdapter(GeminiAdapter&&) noexcept = default;
-GeminiAdapter& GeminiAdapter::operator=(GeminiAdapter&&) noexcept = default;
-
-pike::Result<pike::OpId> GeminiAdapter::StartStream(
-    const InferenceRequest& request, EventCallback on_event,
-    CompletionCallback on_complete) {
-  return impl_->inner->StartStream(request, std::move(on_event),
-                                   std::move(on_complete));
-}
-
-bool GeminiAdapter::Cancel(pike::OpId op) { return impl_->inner->Cancel(op); }
 
 }  // namespace pike::ai

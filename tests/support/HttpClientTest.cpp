@@ -1,13 +1,13 @@
-#include "AsyncTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
 
-#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/Task.hpp"
 
 #include <chrono>
 #include <optional>
@@ -24,8 +24,8 @@ using pike::HttpHeader;
 using pike::HttpRequest;
 using pike::OpId;
 using pike::ReadFileToString;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
+using pike::ai::ModelRuntime;
 using pike::ai::StreamEvent;
 using pike::test::ScopedEnv;
 using pike::testing::HttpResponseScript;
@@ -200,17 +200,30 @@ TEST_CASE("HttpClient records replayable traces with credentials redacted") {
   CHECK(contents->find(": PIKE_TRACE response-header X-Request-Id: req-1\n") !=
         std::string::npos);
 
-  MockAdapter adapter{MockScript{.sse_replay = *contents}};
+  ModelRuntime runtime =
+      ModelRuntime::CreateMock(MockScript{.sse_replay = *contents});
   std::string replayed_text;
   bool saw_stop = false;
-  REQUIRE(pike::test::StreamSync(adapter, {}, [&](const StreamEvent& e) {
+  std::optional<pike::Status> replay_status;
+  auto replay_op = pike::StartTask(
+      loop,
+      runtime.Inference().Stream(
+          {},
+          [&](const StreamEvent& e) {
             if (const auto* td = std::get_if<pike::ai::TextDelta>(&e)) {
               replayed_text += td->text;
             } else if (const auto* fin =
                            std::get_if<pike::ai::StreamFinished>(&e)) {
               saw_stop = (fin->reason == pike::ai::FinishReason::kStop);
             }
-          }).has_value());
+          }),
+      [&](pike::Status st) { replay_status = std::move(st); });
+  if (!replay_status.has_value() && replay_op.op != 0) {
+    REQUIRE(
+        loop.RunUntil(replay_op.op, pike::EventLoop::Now() + 5s).has_value());
+  }
+  REQUIRE(replay_status.has_value());
+  REQUIRE(replay_status->has_value());
   CHECK(replayed_text == "trace ok");
   CHECK(saw_stop);
 }

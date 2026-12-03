@@ -13,7 +13,7 @@ Evaluate repository structure, contracts, diagnostics, and verification loops ag
 1. **Prior Alignment:** One canonical domain vocabulary (`GLOSSARY.md`), `snake_case` wire contracts, and one authoritative entry point per concept; eliminate synonym drift, legacy aliases, and parallel APIs.
 2. **Low Edit Friction:** Behavior changes stay local to one declarative source (`Wire Struct`, `CMakeLists.txt`, or spec table) and its nearby test, with zero hand-synced mirrors.
 3. **Safe Change Surface:** Explicit module boundaries, compile-time `static_assert` invariants, fail-closed checks, and tested failure paths; hard-to-reverse choices get an ADR.
-4. **Granular Deterministic Verification:** Named tests selectable via `-tc`, 100% offline deterministic execution (`MockAdapter`, `OffloadPool::CreateInline`, recorded `.sse` fixtures, fake MCP servers), and ASan/UBSan coverage.
+4. **Granular Deterministic Verification:** Named tests selectable via `-tc`, 100% offline deterministic execution (`ModelRuntime::CreateMock`, `OffloadPool::CreateInline`, recorded `.sse` fixtures, fake MCP servers), and ASan/UBSan coverage.
 5. **High-SNR Diagnostics:** Structured `ErrorCode` + `file:line` frame chains, bounded redacted output, and explicit retries/failures (no bare `assert()` or silent fallbacks).
 6. **Loop Latency & Context Budget:** Sub-second targeted test loops and concise documentation that points to source code rather than duplicating thresholds, flags, or schemas.
 

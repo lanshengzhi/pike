@@ -1,9 +1,9 @@
 #include "pike/ai/ModelRuntime.hpp"
 
+#include "CatalogEngine.hpp"
 #include "CatalogParser.hpp"
 #include "InternalProviderAdapter.hpp"
 #include "ModelRuntimeDisk.hpp"
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Overloaded.hpp"
@@ -127,8 +127,9 @@ struct ModelRuntime::Impl {
     }
   }
 
-  static ModelCatalog::Config BuildCatalogConfig(const RuntimeConfig& cfg) {
-    return ModelCatalog::Config{
+  static detail::CatalogEngine::Config BuildCatalogConfig(
+      const RuntimeConfig& cfg) {
+    return detail::CatalogEngine::Config{
         .providers = cfg.providers,
         .stored_api_keys = cfg.stored_api_keys,
         .declared_models = cfg.declared_models,
@@ -142,7 +143,7 @@ struct ModelRuntime::Impl {
     if (!catalog.has_value()) {
       return;
     }
-    ModelCatalog& cat = *catalog;
+    detail::CatalogEngine& cat = *catalog;
     diagnostics = settings_diagnostics;
     for (const auto& [name, route] : config.providers) {
       if (!route.protocol.has_value()) {
@@ -559,7 +560,7 @@ struct ModelRuntime::Impl {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "ModelRuntime catalog unavailable");
     }
-    const ModelCatalog& cat = *catalog;
+    const detail::CatalogEngine& cat = *catalog;
     if (effective.empty()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "ModelRuntime requires a non-empty model id");
@@ -1164,7 +1165,7 @@ struct ModelRuntime::Impl {
   std::string api_key_override_target{};
   std::vector<std::string> settings_diagnostics{};
   RuntimeConfig config{};
-  std::optional<ModelCatalog> catalog{};
+  std::optional<detail::CatalogEngine> catalog{};
   std::unique_ptr<detail::InternalMockAdapter> mock_adapter{};
   CacheLoadReport last_cache_report{};
   std::vector<std::string> diagnostics{};
@@ -1797,8 +1798,8 @@ class ProviderProbeAwaiter {
     std::string provider_name{};
     std::string endpoint_url{};
     bool is_saved_target{false};
-    std::shared_ptr<ModelCatalog> owned_catalog{};
-    ModelCatalog* catalog_ptr{nullptr};
+    std::shared_ptr<detail::CatalogEngine> owned_catalog{};
+    detail::CatalogEngine* catalog_ptr{nullptr};
   };
 
   struct ProbeState {
@@ -1808,8 +1809,8 @@ class ProviderProbeAwaiter {
     std::string endpoint_url{};
     bool is_saved_target{false};
     bool save_cache{true};
-    std::shared_ptr<ModelCatalog> owned_catalog{};
-    ModelCatalog* catalog_ptr{nullptr};
+    std::shared_ptr<detail::CatalogEngine> owned_catalog{};
+    detail::CatalogEngine* catalog_ptr{nullptr};
     std::chrono::steady_clock::time_point started_at{};
     pike::Result<ProviderProbeResult> result{ProviderProbeResult{}};
     std::uint64_t refresh_key{0};
@@ -1882,7 +1883,7 @@ class ProviderProbeAwaiter {
         .stored_api_key = cand.stored_api_key,
         .extra_headers = cand.extra_headers,
     };
-    ModelCatalog::Config cat_cfg{};
+    detail::CatalogEngine::Config cat_cfg{};
     cat_cfg.providers.emplace(cand.name, std::move(route));
     if (save_cache && !live.config.cache_path.empty()) {
       cat_cfg.cache_path = live.config.cache_path;
@@ -1891,12 +1892,12 @@ class ProviderProbeAwaiter {
     cat_cfg.clock = live.config.clock;
 
     auto temp_catalog =
-        std::make_shared<ModelCatalog>(*live.http, std::move(cat_cfg));
+        std::make_shared<detail::CatalogEngine>(*live.http, std::move(cat_cfg));
     if (save_cache && !live.config.cache_path.empty()) {
       (void)temp_catalog->LoadCache();
     }
     std::string endpoint = temp_catalog->EndpointUrlForProvider(cand.name);
-    ModelCatalog* raw_ptr = temp_catalog.get();
+    detail::CatalogEngine* raw_ptr = temp_catalog.get();
     return PreparedProbe{
         .provider_name = cand.name,
         .endpoint_url = std::move(endpoint),
@@ -1946,7 +1947,7 @@ class ProviderProbeAwaiter {
   static void PopulateSuccessfulProbeModels(
       const std::shared_ptr<ProbeState>& state, ProviderProbeResult& out,
       bool& should_broadcast) {
-    ModelCatalog* source_cat =
+    detail::CatalogEngine* source_cat =
         state->owned_catalog != nullptr ? state->owned_catalog.get() : nullptr;
     auto* owner = state->weak_impl.Get();
     if (source_cat == nullptr && owner != nullptr &&

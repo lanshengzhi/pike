@@ -60,7 +60,7 @@ RULE_CASES = (
         ('OffloadPool.cpp still rejects <future> and std::async', 'src/support/OffloadPool.cpp',
          '#include <future>\nvoid f() { (void)std::async([]{}); }\n', '<future>'),
         ('rejects <thread>', 'src/session/PromptRun.cpp', '#include <thread>\n', '<thread>'),
-        ('rejects <mutex>', 'include/pike/ai/AnthropicAdapter.hpp', '#include <mutex>\n', '<mutex>'),
+        ('rejects <mutex>', 'include/pike/ai/ModelRuntime.hpp', '#include <mutex>\n', '<mutex>'),
         ('rejects <condition_variable>', 'src/tools/McpPeer.cpp',
          '#include <condition_variable>\n', '<condition_variable>'),
         ('rejects pthread_create', 'src/support/EventLoop.cpp',
@@ -82,7 +82,7 @@ RULE_CASES = (
          '#include "pike/config/Settings.hpp"\n', 'public header in pike_ai must not include'),
         ('pike_support must not include pike_config or pike_ai', 'include/pike/support/EventLoop.hpp',
          '#include "pike/config/AgentPaths.hpp"\n', 'pike_support must not include'),
-        ('pike_ai must not include pike_session', 'src/ai/AnthropicAdapter.cpp',
+        ('pike_ai must not include pike_session', 'src/ai/AnthropicProtocolAdapter.cpp',
          '#include "pike/session/ConversationRecord.hpp"\n', 'pike_ai must not include'),
         ('pike_tools must not include pike_session', 'src/tools/ToolPipeline.cpp',
          '#include "pike/session/ReadModel.hpp"\n', 'pike_tools must not include'),
@@ -140,13 +140,13 @@ RULE_CASES = (
     ('run_until', (
         ('src/support/HttpClient.cpp must not call RunUntil', 'src/support/HttpClient.cpp',
          'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n', 'forbidden EventLoop::RunUntil'),
-        ('RunUntil in comments or string literals in core layers is ignored', 'src/ai/AnthropicAdapter.cpp',
+        ('RunUntil in comments or string literals in core layers is ignored', 'src/ai/AnthropicProtocolAdapter.cpp',
          '// Never call RunUntil here\nconst char* msg = "RunUntil banned";\n', None),
         ('src/support/ProcDriver.cpp must not call RunUntil', 'src/support/ProcDriver.cpp',
          'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n', 'forbidden EventLoop::RunUntil'),
         ('include/pike/support (non-EventLoop) must not call RunUntil', 'include/pike/support/ProcDriver.hpp',
          'inline void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n', 'forbidden EventLoop::RunUntil'),
-        ('src/ai must not call RunUntil', 'src/ai/AnthropicAdapter.cpp',
+        ('src/ai must not call RunUntil', 'src/ai/AnthropicProtocolAdapter.cpp',
          'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n', 'forbidden EventLoop::RunUntil'),
         ('include/pike/ai must not call RunUntil', 'include/pike/ai/ModelRuntime.hpp',
          'inline void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n', 'forbidden EventLoop::RunUntil'),
@@ -252,7 +252,7 @@ RULE_CASES = (
     ('capturing_coroutine_lambdas', (
         ('allows captureless [] lambda coroutine with explicit parameters', 'src/session/PromptRun.cpp',
          'auto fn = [](int x) -> pike::Task<int> { co_return x + 1; };\n', None),
-        ('rejects capturing [&] lambda coroutine', 'tests/ai/AnthropicAdapterTest.cpp',
+        ('rejects capturing [&] lambda coroutine', 'tests/ai/ModelRuntimeTest.cpp',
          'auto op = pike::StartTask(loop, [&]() -> pike::Task<void> { co_return; }());\n', 'CP.51'),
     )),
     ('version_macro_ssot', (
@@ -339,7 +339,7 @@ RULE_CASES = (
     ('ignored_permission_syscalls', (
         ('rejects (void)::fchmod silent permission failure', 'src/support/FileLock.cpp',
          '(void)::fchmod(fd.Get(), 0600);\n', 'ignored chmod()/fchmod()'),
-        ('rejects static_cast<void>(::chmod(...)) silent permission failure', 'src/frontend/ProviderManager.cpp',
+        ('rejects static_cast<void>(::chmod(...)) silent permission failure', 'src/ai/ModelRuntimeDisk.cpp',
          'static_cast<void>(::chmod(path.c_str(), 0600));\n', 'ignored chmod()/fchmod()'),
     )),
     ('shared_bool_liveness_guard', (

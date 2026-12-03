@@ -1,7 +1,6 @@
 #include "InternalProviderAdapter.hpp"
 #include "OpenAiStreamDecoder.hpp"
 #include "ProtocolCommon.hpp"
-#include "pike/ai/OpenAiCompatAdapter.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <cstddef>
@@ -115,7 +114,8 @@ pike::Result<std::string> EncodeOpenAiCompatRequestJson(
           : detail::StripProviderPrefix(request.model, provider_prefix);
   if (wire_model.empty()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "OpenAiCompatAdapter requires a non-empty model id");
+                      "OpenAI Chat Completions protocol adapter requires a "
+                      "non-empty model id");
   }
   glz::generic::object_t root;
   root["model"] = wire_model;
@@ -241,44 +241,5 @@ std::unique_ptr<InternalProviderAdapter> CreateOpenAiChatProtocolAdapter(
 }
 
 }  // namespace detail
-
-struct OpenAiCompatAdapter::Impl {
-  std::unique_ptr<detail::InternalProviderAdapter> inner;
-};
-
-OpenAiCompatAdapter::OpenAiCompatAdapter(pike::HttpClient& http, Config config)
-    : impl_(std::make_unique<Impl>(Impl{
-          .inner = detail::CreateOpenAiChatProtocolAdapter(
-              http,
-              detail::ProtocolAdapterConfig{
-                  .provider_name = std::move(config.provider_name),
-                  .base_url = std::move(config.base_url),
-                  .api_key = std::move(config.api_key),
-                  .require_api_key = config.require_api_key,
-                  .extra_headers = std::move(config.extra_headers),
-                  .pricing = std::move(config.pricing),
-                  .connect_timeout = config.connect_timeout,
-                  .total_timeout = config.total_timeout,
-                  .idle_timeout = config.idle_timeout,
-                  .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
-              }),
-      })) {}
-
-OpenAiCompatAdapter::~OpenAiCompatAdapter() = default;
-OpenAiCompatAdapter::OpenAiCompatAdapter(OpenAiCompatAdapter&&) noexcept =
-    default;
-OpenAiCompatAdapter& OpenAiCompatAdapter::operator=(
-    OpenAiCompatAdapter&&) noexcept = default;
-
-pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
-    const InferenceRequest& request, EventCallback on_event,
-    CompletionCallback on_complete) {
-  return impl_->inner->StartStream(request, std::move(on_event),
-                                   std::move(on_complete));
-}
-
-bool OpenAiCompatAdapter::Cancel(pike::OpId op) {
-  return impl_->inner->Cancel(op);
-}
 
 }  // namespace pike::ai
