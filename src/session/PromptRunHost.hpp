@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pike/ai/InferenceRequest.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
@@ -31,7 +31,8 @@ class PromptRunHost {
   virtual ~PromptRunHost() = default;
 
   [[nodiscard]] virtual pike::EventLoop& Loop() noexcept = 0;
-  [[nodiscard]] virtual pike::ai::ProviderAdapter& Adapter() noexcept = 0;
+  [[nodiscard]] virtual pike::ai::ModelRuntime::InferenceView
+  Inference() noexcept = 0;
   [[nodiscard]] virtual pike::tools::ToolPipeline& Pipeline() noexcept = 0;
   [[nodiscard]] virtual const ConversationHistory& History() const noexcept = 0;
   [[nodiscard]] virtual const SessionCoordinator::Config& Config()

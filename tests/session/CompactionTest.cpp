@@ -5,7 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/InferenceRequest.hpp>
-#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/ModelMessage.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/CompactionConfig.hpp>
@@ -27,9 +27,9 @@
 namespace {
 
 using pike::ai::MessageRole;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::TextDelta;
 using pike::session::CompactionFinished;
 using pike::session::CompactSession;
@@ -47,7 +47,7 @@ using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::Boundaries;
-using pike::test::ManualStreamAdapter;
+using pike::test::ManualStreamRuntime;
 using pike::test::OpenDurableSession;
 using pike::test::OpenInMemorySession;
 using pike::test::SessionTestFixture;
@@ -76,7 +76,7 @@ SeededSession SeedTwoTurnSession(pike::EventLoop& loop,
                                  const std::string& session_dir) {
   MockScript script;
   script.turns = {TextTurn(std::string(400, 'y')), TextTurn("tail reply")};
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto coord = OpenDurableSession(loop, adapter, pipeline,
                                   SessionOpenSpec::New("seed", session_dir),
                                   {.model = "mock-model"});
@@ -108,9 +108,9 @@ TEST_CASE(
   cfg.compaction.keep_recent_tokens = 10;
 
   SUBCASE("interrupting compaction aborts it and releases the session") {
-    ManualStreamAdapter adapter;
+    ManualStreamRuntime manual;
     auto coord = OpenDurableSession(
-        loop, adapter, pipeline,
+        loop, manual.Runtime(), pipeline,
         SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     std::vector<CompactionFinished> finishes;
     auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
@@ -130,9 +130,9 @@ TEST_CASE(
   }
 
   SUBCASE("interrupting branch summarization keeps the current branch active") {
-    ManualStreamAdapter adapter;
+    ManualStreamRuntime manual;
     auto coord = OpenDurableSession(
-        loop, adapter, pipeline,
+        loop, manual.Runtime(), pipeline,
         SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     REQUIRE(
         coord
@@ -145,9 +145,9 @@ TEST_CASE(
   }
 
   SUBCASE("an observer can start compaction again after it is aborted") {
-    ManualStreamAdapter adapter;
+    ManualStreamRuntime manual;
     auto coord = OpenDurableSession(
-        loop, adapter, pipeline,
+        loop, manual.Runtime(), pipeline,
         SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     bool relaunched = false;
     auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
@@ -167,9 +167,9 @@ TEST_CASE(
   }
 
   SUBCASE("an observer can close the session after compaction is aborted") {
-    ManualStreamAdapter adapter;
+    ManualStreamRuntime manual;
     auto coord = OpenDurableSession(
-        loop, adapter, pipeline,
+        loop, manual.Runtime(), pipeline,
         SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
     pike::session::ReadModelSubscription sub;
     sub = coord->Subscribe([&](const ReadModelEvent& ev) {
@@ -207,7 +207,7 @@ TEST_CASE(
         TextTurn("ans 3"),        TextTurn("SUM-2"),     std::move(overflow),
         TextTurn("REACTIVE-SUM"), TextTurn("recovered"),
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
 
     SessionCoordinator::Config cfg;
     cfg.provider = "gw";
@@ -251,8 +251,8 @@ TEST_CASE(
           SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 3"}).has_value());
       REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
       REQUIRE(Boundaries(coord->Snapshot()).size() == 2);
-      CHECK(adapter.Requests()[4].messages[0].content.find("SUM-1") !=
-            std::string::npos);
+      CHECK(adapter.Inference().RecordedRequests()[4].messages[0].content.find(
+                "SUM-1") != std::string::npos);
 
       // Reactive overflow still runs even with unknown context_window.
       REQUIRE(
@@ -269,7 +269,7 @@ TEST_CASE(
     overflow.terminal_error =
         pike::MakeError(pike::ErrorCode::kContextLengthExceeded, "too long");
     script.turns = {std::move(overflow)};
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.compaction.enabled = false;
@@ -307,7 +307,7 @@ TEST_CASE(
           TextTurn("PROACTIVE SUMMARY"),
           TextTurn("final answer"),
       };
-      MockAdapter adapter{std::move(script)};
+      auto adapter = ModelRuntime::CreateMock(std::move(script));
 
       SessionCoordinator::Config cfg;
       cfg.provider = "mock";
@@ -343,14 +343,18 @@ TEST_CASE(
       REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
       CHECK(Boundaries(coord->Snapshot())[0].summary == "PROACTIVE SUMMARY");
       CHECK(Boundaries(coord->Snapshot())[0].tokens_before >= 85'000);
-      REQUIRE(adapter.Requests().size() == 3);
+      REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
       // Post-compaction requests keep a single trailing CachePlan breakpoint
       // (`[last_idx]`) rather than pinning at the compaction summary index 0.
-      REQUIRE(adapter.Requests()[2].cache.message_breakpoints.size() == 1);
-      CHECK(adapter.Requests()[2].cache.message_breakpoints[0] ==
-            adapter.Requests()[2].messages.size() - 1);
+      REQUIRE(adapter.Inference()
+                  .RecordedRequests()[2]
+                  .cache.message_breakpoints.size() == 1);
+      CHECK(adapter.Inference()
+                .RecordedRequests()[2]
+                .cache.message_breakpoints[0] ==
+            adapter.Inference().RecordedRequests()[2].messages.size() - 1);
       bool saw_steer = false;
-      for (const auto& m : adapter.Requests()[2].messages) {
+      for (const auto& m : adapter.Inference().RecordedRequests()[2].messages) {
         if (m.role == MessageRole::kUser && m.content == "steer me") {
           saw_steer = true;
         }
@@ -359,7 +363,7 @@ TEST_CASE(
     }
 
     // Resume from JSONL preserves compaction boundary and steered turn.
-    MockAdapter resume_adapter{MockScript{}};
+    auto resume_adapter = ModelRuntime::CreateMock(MockScript{});
     auto reopened = OpenDurableSession(
         loop, resume_adapter, pipeline,
         SessionOpenSpec::WithSessionId(session_id, session_dir.path()),
@@ -381,7 +385,7 @@ TEST_CASE(
         TextTurn("turn 2 done"),
         TextTurn("turn 3 done"),
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.compaction.enabled = false;
@@ -398,9 +402,9 @@ TEST_CASE(
         SubmitPromptAndWait(loop, *coord, SubmitPrompt{std::string(200, 'b')})
             .has_value());
 
-    REQUIRE(adapter.Requests().size() == 4);
-    const auto& req_after_tool = adapter.Requests()[1];
-    const auto& req_final = adapter.Requests()[3];
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 4);
+    const auto& req_after_tool = adapter.Inference().RecordedRequests()[1];
+    const auto& req_final = adapter.Inference().RecordedRequests()[3];
     REQUIRE(req_final.messages.size() > req_after_tool.messages.size());
     // Every earlier message stays byte-identical (strict append-only KV
     // prefix).
@@ -422,7 +426,7 @@ TEST_CASE(
     }
     CHECK(saw_verbatim_tool);
     // Single trailing message breakpoint on every non-empty request.
-    for (const auto& req : adapter.Requests()) {
+    for (const auto& req : adapter.Inference().RecordedRequests()) {
       REQUIRE(req.cache.message_breakpoints.size() == 1);
       CHECK(req.cache.message_breakpoints[0] == req.messages.size() - 1);
     }
@@ -464,7 +468,7 @@ TEST_CASE(
                         }),
         TextTurn("third reply"),
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
 
     SessionCoordinator::Config cfg;
     cfg.provider = "gw";
@@ -521,7 +525,7 @@ TEST_CASE(
             pike::ai::TokenUsage{.input = 650'000, .total_tokens = 650'000}),
         TextTurn("ord turn 2"),
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
 
     SessionCoordinator::Config cfg;
     cfg.provider = "openrouter";

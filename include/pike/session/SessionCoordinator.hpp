@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/CompactionConfig.hpp"
@@ -27,12 +28,6 @@ class EventLoop;
 class OffloadPool;
 
 }  // namespace pike
-
-namespace pike::ai {
-
-class ProviderAdapter;
-
-}  // namespace pike::ai
 
 namespace pike::tools {
 
@@ -204,6 +199,12 @@ class McpRuntimePort {
 // and the single versioned Read Model stream.
 class SessionCoordinator {
  public:
+  struct ModelCycleResult {
+    pike::ai::ModelInfo model{};
+    pike::ai::ThinkingLevel thinking_level{pike::ai::ThinkingLevel::kOff};
+    bool is_scoped{false};
+  };
+
   struct Config {
     std::string system_prompt{};
     // Optional structured system prompt sections built from pike_config.
@@ -212,8 +213,8 @@ class SessionCoordinator {
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
     std::string model{};
     std::string provider{};
-    // Unified thinking level for Prompt Run requests. The routing adapter
-    // clamps it to the active model's capability before dispatch.
+    // Unified thinking level for Prompt Run requests. ModelRuntime clamps it
+    // to the active model's capability before dispatch.
     pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
     // Queue drain policy for Steering and Follow-Up messages.
     pike::config::QueueDeliveryMode steering_mode{
@@ -256,7 +257,7 @@ class SessionCoordinator {
   // coordinator that owns the session store handle and conversation history.
   // Session lifecycle entrypoint used by SessionChannel and tests (ADR-0002).
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
-      pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+      pike::EventLoop& loop, pike::ai::ModelRuntime& models,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
 
   // Admits one explicit intent without blocking inside EventLoop::RunUntil
@@ -290,20 +291,21 @@ class SessionCoordinator {
   // Current complete Base snapshot (the same value a new observer receives).
   [[nodiscard]] const ReadModelBase& Snapshot() const noexcept;
 
-  // Metadata for the active model when the adapter is a routing runtime.
-  // CompactionConfig::context_window_tokens is refreshed whenever SwitchModel
-  // succeeds or RefreshModelMetadata() runs after catalog hot-reload.
+  // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
+  // CompactionConfig::context_window_tokens stays synchronized automatically
+  // on SwitchModel, CycleModel, and live `CatalogUpdated` hot-reloads.
   [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
 
-  // Re-resolves the active model against the adapter after a live catalog or
-  // provider hot-reload, updating compaction context_window_tokens and
-  // publishing unknown-context-window diagnostics without restarting.
-  void RefreshModelMetadata();
+  // Cycles the active model forward or backward through
+  // `ModelRuntime::Catalog()` (respecting scoped models and thinking-level
+  // clamps). Idle-only.
+  [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
+      bool backward = false);
 
-  // Clears the active model/provider selection on this session (e.g. when the
-  // last ready provider is removed during hot-reload) and publishes the cleared
-  // state to ReadModel subscribers.
-  void ClearActiveModel();
+  // Cycles the active thinking level across the levels supported by the active
+  // model in `ModelRuntime::Catalog()`.
+  [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
+  CycleThinkingLevel();
 
   // Subscribes to the live Read Model stream. `live` synchronously receives
   // the initial Base snapshot and every subsequent Patch as published.

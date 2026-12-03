@@ -5,7 +5,7 @@
 
 #include <glaze/glaze.hpp>
 
-#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
@@ -32,9 +32,9 @@ namespace {
 
 using namespace std::chrono_literals;
 using pike::ai::FinishReason;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
@@ -118,7 +118,7 @@ TEST_CASE(
       MockTurn{.events = {CodemodeCall("cm_abort_1", script_code),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto owned_coord = OpenInMemorySession(loop, adapter, pipeline, "s-cm-abort",
                                          {.model = "mock-model"});
   auto& coordinator = *owned_coord;
@@ -268,7 +268,7 @@ TEST_CASE(
       MockTurn{.events = {TextDelta{.text = "recovered-and-spilled"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto owned_coord = OpenInMemorySession(
       loop, adapter, pipeline, "s-cm-spill-session", {.model = "mock-model"});
   auto& coordinator = *owned_coord;
@@ -374,7 +374,7 @@ TEST_CASE(
       MockTurn{.events = {TextDelta{.text = "done-live-progress"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto owned_coord = OpenInMemorySession(loop, adapter, pipeline, "s-cm-live",
                                          {.model = "mock-model"});
   auto& coordinator = *owned_coord;

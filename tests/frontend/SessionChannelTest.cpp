@@ -234,28 +234,19 @@ TEST_CASE(
         CHECK(patches_seen == patches_before_reset);
       }
 
-      SUBCASE("refresh completes even when a subscriber closes the channel") {
-        // RefreshModels completes cleanly, stops notifying later subscribers,
-        // and survives synchronous channel destruction from a CatalogUpdated
-        // subscriber.
-        bool first_subscriber_fired = false;
-        bool second_subscriber_fired = false;
-        auto owned = std::move(*ch);
-        pike::frontend::ChannelSubscription catalog_sub_1 =
-            owned->SubscribeCatalogUpdated([&]() {
-              first_subscriber_fired = true;
-              owned.reset();
-            });
-        pike::frontend::ChannelSubscription catalog_sub_2 =
-            owned->SubscribeCatalogUpdated(
-                [&]() { second_subscriber_fired = true; });
+      SUBCASE("exposes Models() and refreshes catalog count cleanly") {
+        // SessionChannel::Models() exposes the authoritative ModelRuntime
+        // directly (both mutable and const overloads), and RefreshModels
+        // completes cleanly on a mock channel.
+        const SessionChannel& const_ch = **ch;
+        CHECK((*ch)->Models().Inference().IsMock());
+        CHECK(const_ch.Models().Inference().IsMock());
+        CHECK(const_ch.Models().Catalog().AvailableModels().empty());
+
         std::optional<pike::Result<std::size_t>> observed;
-        (void)owned->RefreshModels([&](pike::Result<std::size_t> count) {
+        (void)(*ch)->RefreshModels([&](pike::Result<std::size_t> count) {
           observed = std::move(count);
         });
-        CHECK(first_subscriber_fired);
-        CHECK_FALSE(second_subscriber_fired);
-        CHECK(owned == nullptr);
         REQUIRE(observed.has_value());
         REQUIRE(observed->has_value());
         CHECK(**observed == 0U);
@@ -830,6 +821,48 @@ TEST_CASE(
       ReloadProvidersSync(**channel, /*refresh_catalog=*/false);
       CHECK((*channel)->ActiveModel().empty());
       CHECK((*channel)->Snapshot().model.empty());
+    }
+
+    SUBCASE(
+        "channel.Models().Providers() mutations hot-reload and survive "
+        "channel destruction inside SubscribeUpdated") {
+      auto channel =
+          SessionChannel::Open(make_exec_opts(std::chrono::milliseconds{1500}));
+      REQUIRE(channel.has_value());
+      REQUIRE((*channel)->ActiveModel() == "gw/live-coder");
+
+      // Direct Models().Providers().Remove() clears active model automatically
+      // via SessionCoordinator's CatalogUpdated subscription without any manual
+      // ReloadProviders() call.
+      REQUIRE((*channel)->Models().Providers().Remove("gw").has_value());
+      CHECK((*channel)->ActiveModel().empty());
+      CHECK((*channel)->Snapshot().model.empty());
+
+      // Destroying the channel from the first SubscribeUpdated callback stops
+      // later subscribers safely via WeakHandle.
+      bool first_fired = false;
+      bool second_fired = false;
+      auto owned = std::move(*channel);
+      auto sub1 = owned->Models().Catalog().SubscribeUpdated([&]() {
+        first_fired = true;
+        owned.reset();
+      });
+      auto sub2 = owned->Models().Catalog().SubscribeUpdated(
+          [&]() { second_fired = true; });
+      const auto added =
+          owned->Models().Providers().Add(pike::ai::AddProviderRequest{
+              .name = "gw",
+              .base_url = server.BaseUrl() + "/v1",
+              .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+              .auth_mode = pike::ai::ProviderAuthMode::kNoAuth,
+              .allow_insecure_http = true,
+          });
+      REQUIRE(added.has_value());
+      CHECK(first_fired);
+      CHECK_FALSE(second_fired);
+      CHECK(owned == nullptr);
+      sub1.Reset();
+      sub2.Reset();
     }
   }
 }

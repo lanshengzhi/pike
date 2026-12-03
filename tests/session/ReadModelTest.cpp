@@ -3,7 +3,7 @@
 
 #include <doctest/doctest.h>
 
-#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
@@ -490,12 +490,12 @@ TEST_CASE(
   pike::tools::ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
   pike::ai::MockScript script;
   script.turns = {pike::test::TextTurn("one"), pike::test::TextTurn("two")};
-  pike::ai::MockAdapter adapter{std::move(script)};
+  auto models = pike::ai::ModelRuntime::CreateMock(std::move(script));
 
   pike::session::ReadModelSubscription outliving;
   {
     auto owned = pike::test::OpenInMemorySession(
-        loop, adapter, pipeline, "s-sub-raii", {.model = "mock-model"});
+        loop, models, pipeline, "s-sub-raii", {.model = "mock-model"});
     auto& coord = *owned;
 
     MirroredStream nested_mirror;

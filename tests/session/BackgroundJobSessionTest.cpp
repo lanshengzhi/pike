@@ -3,7 +3,7 @@
 #include <glaze/glaze.hpp>
 
 #include "SessionTestFixture.hpp"
-#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -28,9 +28,9 @@
 namespace {
 
 using pike::ai::FinishReason;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::ai::ToolCall;
@@ -84,65 +84,29 @@ bool PumpUntil(pike::EventLoop& loop, Pred pred,
   return pred();
 }
 
-// Wraps MockAdapter so the compaction summary Stream (turn index 2)
-// completes asynchronously after bg_1 finishes while CompactSession is
-// still in flight.
-class DelayedCompactAdapter final : public pike::ai::ProviderAdapter {
- public:
-  DelayedCompactAdapter(pike::EventLoop& loop_ref, MockScript script)
-      : loop_(loop_ref), inner_(std::move(script)) {}
-
-  pike::Result<pike::OpId> StartStream(
-      const pike::ai::InferenceRequest& request, EventCallback on_event,
-      CompletionCallback on_complete) override {
-    const std::size_t idx = call_index_++;
-    if (idx == 2U) {
-      requests_.push_back(request);
-      const pike::OpId op = loop_.CreateOp();
-      (void)loop_.ScheduleTimerAfter(
-          std::chrono::milliseconds{450},
-          [this, op, ev = std::move(on_event),
-           done = std::move(on_complete)]() mutable {
-            if (ev) {
-              ev(TextDelta{"Summary of earlier turns."});
-              ev(StreamFinished{FinishReason::kStop});
-            }
-            loop_.Complete(op);
-            if (done) {
-              done(pike::Ok());
-            }
+// Creates a ModelRuntime::CreateMock whose compaction summary stream
+// (turn index 2) completes asynchronously after bg_1 finishes while
+// CompactSession is still in flight.
+ModelRuntime MakeDelayedCompactRuntime(pike::EventLoop& loop,
+                                       MockScript script) {
+  script.hook =
+      [&loop](
+          const pike::ai::InferenceRequest&,
+          pike::ai::MockStreamControl ctrl) -> pike::ai::MockCancelCallback {
+    if (ctrl.turn_index == 2U) {
+      const pike::OpId timer_id =
+          loop.ScheduleTimerAfter(std::chrono::milliseconds{450}, [ctrl]() {
+            ctrl.emit(TextDelta{"Summary of earlier turns."});
+            ctrl.emit(StreamFinished{FinishReason::kStop});
+            ctrl.finish(pike::Ok());
           });
-      return op;
+      return [&loop, timer_id]() { (void)loop.CancelTimer(timer_id); };
     }
-    requests_.push_back(request);
-    return inner_.StartStream(request, std::move(on_event),
-                              std::move(on_complete));
-  }
-
-  bool Cancel(pike::OpId op) override { return inner_.Cancel(op); }
-  pike::Result<void> ValidateModel(std::string_view m) const override {
-    return inner_.ValidateModel(m);
-  }
-  pike::Result<void> SelectModel(std::string_view m) override {
-    return inner_.SelectModel(m);
-  }
-  std::optional<pike::ai::ModelInfo> ResolveModel(
-      std::string_view m) const override {
-    return inner_.ResolveModel(m);
-  }
-  std::vector<pike::ai::ModelInfo> CatalogModels() const override {
-    return inner_.CatalogModels();
-  }
-  const std::vector<pike::ai::InferenceRequest>& Requests() const noexcept {
-    return requests_;
-  }
-
- private:
-  pike::EventLoop& loop_;
-  MockAdapter inner_;
-  std::size_t call_index_{0};
-  std::vector<pike::ai::InferenceRequest> requests_{};
-};
+    ctrl.replay_scripted();
+    return {};
+  };
+  return ModelRuntime::CreateMock(std::move(script));
+}
 
 }  // namespace
 
@@ -155,7 +119,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -257,7 +221,7 @@ TEST_CASE(
   std::filesystem::create_directories(session_dir, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -348,8 +312,9 @@ TEST_CASE(
       "wakeup delivers the job output and leaves prompt templates unexpanded") {
     // Verify the wakeup turn reached the model with summary, output preview,
     // spill_path, and NO template expansion.
-    REQUIRE(adapter.Requests().size() == 3U);
-    const auto& wakeup_msgs = adapter.Requests()[2].messages;
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 3U);
+    const auto& wakeup_msgs =
+        adapter.Inference().RecordedRequests()[2].messages;
     REQUIRE(!wakeup_msgs.empty());
     const std::string& last_user_text = wakeup_msgs.back().content;
     CHECK(last_user_text.find("bg_1") != std::string::npos);
@@ -396,7 +361,7 @@ TEST_CASE(
 
     // Reopen persisted JSONL via SessionCoordinator::Open and verify
     // RuntimeContextDeltaRecord::details_json round-trips intact and body-free.
-    MockAdapter reload_adapter{MockScript{}};
+    auto reload_adapter = ModelRuntime::CreateMock(MockScript{});
     pike::tools::ToolPipeline reload_pipeline(
         loop, MakeBgPipelineConfig(ws.Path(), artifacts));
     auto reopened = pike::test::OpenDurableSession(
@@ -429,7 +394,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               // Run 1: launch bg_1 that finishes in ~180ms.
@@ -514,9 +479,10 @@ TEST_CASE(
 
   // All 5 turns ran in order (2 runs total: run 2 handled the follow-up before
   // settling).
-  REQUIRE(adapter.Requests().size() == 5U);
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 5U);
   CHECK(coordinator.Snapshot().prompt_runs == 2U);
-  const auto& followup_msgs = adapter.Requests()[4].messages;
+  const auto& followup_msgs =
+      adapter.Inference().RecordedRequests()[4].messages;
   REQUIRE(!followup_msgs.empty());
   CHECK(followup_msgs.back().content.find("bg-finished-mid-run") !=
         std::string::npos);
@@ -537,7 +503,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -581,7 +547,7 @@ TEST_CASE(
   CHECK(coordinator.quiescent());
   CHECK_FALSE(coordinator.has_active_background_jobs());
   // Only 4 turns total — no redundant synthetic follow-up turn.
-  CHECK(adapter.Requests().size() == 4U);
+  CHECK(adapter.Inference().RecordedRequests().size() == 4U);
   CHECK(coordinator.Snapshot().prompt_runs == 2U);
 }
 
@@ -625,7 +591,7 @@ bool HasPersistedCleanupNote(const std::string& jsonl_path,
                              const std::string& cwd,
                              std::string_view expected_job_id) {
   pike::EventLoop loop;
-  MockAdapter adapter{MockScript{}};
+  auto adapter = ModelRuntime::CreateMock(MockScript{});
   pike::tools::ToolPipeline pipeline(loop, {.workspace_root = cwd});
   auto reopened =
       SessionCoordinator::Open(loop, adapter, pipeline, {.model = "mock-model"},
@@ -660,7 +626,7 @@ TEST_CASE(
   const std::string fg_pid_file = ws.Path() + "/fg.pid";
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               // Run 1: launch bg_1 and bg_2.
@@ -786,7 +752,7 @@ TEST_CASE(
     "SessionCoordinator: leaving a session stops its "
     "background jobs and persists a cleanup note") {
   auto launch_session_with_bg =
-      [](pike::EventLoop& loop, MockAdapter& adapter,
+      [](pike::EventLoop& loop, ModelRuntime& adapter,
          pike::tools::ToolPipeline& pipeline, const std::string& session_dir,
          const std::string& pid_file,
          std::string name) -> std::unique_ptr<SessionCoordinator> {
@@ -833,7 +799,7 @@ TEST_CASE(
   const std::string session_dir = ws.Path() + "/sessions";
   const std::string pid_file = ws.Path() + "/background.pid";
   pike::EventLoop loop;
-  MockAdapter adapter(make_launch_script(pid_file));
+  auto adapter = ModelRuntime::CreateMock(make_launch_script(pid_file));
   pike::tools::ToolPipeline pipeline(
       loop, MakeBgPipelineConfig(ws.Path(), artifacts));
   auto coord = launch_session_with_bg(loop, adapter, pipeline, session_dir,
@@ -855,7 +821,7 @@ TEST_CASE(
     std::string target_locator;
     {
       pike::EventLoop seed_loop;
-      MockAdapter seed_adapter(MockScript{
+      auto seed_adapter = ModelRuntime::CreateMock(MockScript{
           .turns = {pike::test::TextTurn("seed reply")},
       });
       pike::tools::ToolPipeline seed_pipe(
@@ -898,7 +864,7 @@ TEST_CASE(
     std::string import_path;
     {
       pike::EventLoop seed_loop;
-      MockAdapter seed_adapter(MockScript{
+      auto seed_adapter = ModelRuntime::CreateMock(MockScript{
           .turns = {pike::test::TextTurn("imported reply")},
       });
       pike::tools::ToolPipeline seed_pipe(
@@ -944,7 +910,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -995,8 +961,9 @@ TEST_CASE(
       std::chrono::seconds{5}));
   CHECK(coordinator.turn_settled());
   CHECK_FALSE(coordinator.has_active_background_jobs());
-  REQUIRE(adapter.Requests().size() == 3U);
-  const std::string& wakeup_msg = adapter.Requests()[2].messages.back().content;
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 3U);
+  const std::string& wakeup_msg =
+      adapter.Inference().RecordedRequests()[2].messages.back().content;
   CHECK(wakeup_msg.find("bg_1") != std::string::npos);
   CHECK(wakeup_msg.find("auto-finished") != std::string::npos);
   sub.Reset();
@@ -1016,7 +983,7 @@ TEST_CASE(
   const std::string pid_b_file = ws.Path() + "/sess_b.pid";
 
   pike::EventLoop loop;
-  MockAdapter adapter_a(MockScript{
+  auto adapter_a = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -1032,7 +999,7 @@ TEST_CASE(
               TextTurn("Session A started bg_1."),
           },
   });
-  MockAdapter adapter_b(MockScript{
+  auto adapter_b = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -1156,10 +1123,12 @@ TEST_CASE(
     REQUIRE(PumpUntil(
         loop, [&]() { return b_runs >= 2 && coord_b.quiescent(); },
         std::chrono::seconds{5}));
-    CHECK(adapter_a.Requests().size() == 2U);
-    REQUIRE(adapter_b.Requests().size() == 3U);
-    CHECK(adapter_b.Requests()[2].messages.back().content.find("sess-b-done") !=
-          std::string::npos);
+    CHECK(adapter_a.Inference().RecordedRequests().size() == 2U);
+    REQUIRE(adapter_b.Inference().RecordedRequests().size() == 3U);
+    CHECK(adapter_b.Inference()
+              .RecordedRequests()[2]
+              .messages.back()
+              .content.find("sess-b-done") != std::string::npos);
     sub_b.Reset();
   }
 }
@@ -1173,7 +1142,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -1236,7 +1205,7 @@ TEST_CASE(
 
   SUBCASE("completes during RunUserBash") {
     pike::EventLoop loop;
-    MockAdapter adapter(MockScript{
+    auto adapter = ModelRuntime::CreateMock(MockScript{
         .turns =
             {
                 MockTurn{
@@ -1311,15 +1280,16 @@ TEST_CASE(
     CHECK(saw_synthetic_queued_during_user_bash);
     CHECK(coordinator.turn_settled());
     CHECK(coordinator.quiescent());
-    REQUIRE(adapter.Requests().size() == 3U);
-    CHECK(adapter.Requests()[2].messages.back().content.find(
-              "bg-during-user-bash") != std::string::npos);
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 3U);
+    CHECK(
+        adapter.Inference().RecordedRequests()[2].messages.back().content.find(
+            "bg-during-user-bash") != std::string::npos);
     sub.Reset();
   }
 
   SUBCASE("completes during async CompactSession") {
     pike::EventLoop loop;
-    DelayedCompactAdapter adapter(
+    auto adapter = MakeDelayedCompactRuntime(
         loop,
         MockScript{
             .turns =
@@ -1358,7 +1328,7 @@ TEST_CASE(
             pike::test::TextTurn("prior assistant reply " + std::to_string(i) +
                                  " " + std::string(200, 'b')));
       }
-      MockAdapter seed_adapter(std::move(seed_script));
+      auto seed_adapter = ModelRuntime::CreateMock(std::move(seed_script));
       pike::tools::ToolPipeline seed_pipe(
           seed_loop, MakeBgPipelineConfig(ws.Path(), artifacts));
       auto seed_coord = pike::test::OpenDurableSession(
@@ -1415,9 +1385,10 @@ TEST_CASE(
 
     CHECK(coordinator.turn_settled());
     CHECK(coordinator.quiescent());
-    REQUIRE(adapter.Requests().size() == 4U);
-    CHECK(adapter.Requests()[3].messages.back().content.find(
-              "bg-during-compact") != std::string::npos);
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 4U);
+    CHECK(
+        adapter.Inference().RecordedRequests()[3].messages.back().content.find(
+            "bg-during-compact") != std::string::npos);
     sub.Reset();
   }
 }
@@ -1431,7 +1402,7 @@ TEST_CASE(
   std::filesystem::create_directories(artifacts, ec);
 
   pike::EventLoop loop;
-  MockAdapter adapter(MockScript{
+  auto adapter = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
               MockTurn{
@@ -1518,8 +1489,8 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       loop, [&]() { return coordinator.quiescent(); },
       std::chrono::seconds{5}));
-  REQUIRE(adapter.Requests().size() == 5U);
-  const auto& final_msgs = adapter.Requests()[4].messages;
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 5U);
+  const auto& final_msgs = adapter.Inference().RecordedRequests()[4].messages;
   REQUIRE(!final_msgs.empty());
   CHECK(final_msgs.back().content.find("bg-preserved-across-clear") !=
         std::string::npos);

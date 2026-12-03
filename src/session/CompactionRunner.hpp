@@ -2,7 +2,7 @@
 
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -32,7 +32,7 @@ struct CompactionRunSpec {
 // `ContextCompiler` options, and publishes `CompactionFinished`.
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
     CompactionConfig config, const ConversationHistory& history,
-    pike::ai::ProviderAdapter& adapter, CompactionRunSpec spec,
+    pike::ai::ModelRuntime::InferenceView inference, CompactionRunSpec spec,
     std::function<bool()> is_active,
     std::move_only_function<pike::Status(ConversationRecord)> commit,
     std::function<void(ReadModelPatchPayload)> publish,

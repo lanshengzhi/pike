@@ -1,8 +1,7 @@
 #pragma once
 
 #include "TestUtils.hpp"
-#include "pike/ai/MockAdapter.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
@@ -24,26 +23,26 @@
 namespace pike::test {
 
 inline std::unique_ptr<session::SessionCoordinator> OpenInMemorySession(
-    EventLoop& loop, ai::ProviderAdapter& adapter,
-    tools::ToolPipeline& pipeline, std::string session_id = {},
+    EventLoop& loop, ai::ModelRuntime& models, tools::ToolPipeline& pipeline,
+    std::string session_id = {},
     session::SessionCoordinator::Config config = {}) {
   auto spec = session::SessionOpenSpec::InMemory(std::move(session_id));
   spec.cwd = pipeline.WorkspaceRoot();
   auto opened = session::SessionCoordinator::Open(
-      loop, adapter, pipeline, std::move(config), std::move(spec));
+      loop, models, pipeline, std::move(config), std::move(spec));
   REQUIRE(opened.has_value());
   return std::move(*opened);
 }
 
 inline std::unique_ptr<session::SessionCoordinator> OpenDurableSession(
-    EventLoop& loop, ai::ProviderAdapter& adapter,
-    tools::ToolPipeline& pipeline, session::SessionOpenSpec spec,
+    EventLoop& loop, ai::ModelRuntime& models, tools::ToolPipeline& pipeline,
+    session::SessionOpenSpec spec,
     session::SessionCoordinator::Config config = {}) {
   if (spec.cwd.empty()) {
     spec.cwd = pipeline.WorkspaceRoot();
   }
   auto opened = session::SessionCoordinator::Open(
-      loop, adapter, pipeline, std::move(config), std::move(spec));
+      loop, models, pipeline, std::move(config), std::move(spec));
   REQUIRE(opened.has_value());
   return std::move(*opened);
 }
@@ -56,12 +55,12 @@ struct SessionTestFixture {
   struct Run {
     Run(EventLoop& loop, tools::ToolPipeline& pipeline, ai::MockScript script,
         std::string id, session::SessionCoordinator::Config config = {})
-        : adapter(std::move(script)),
+        : models(ai::ModelRuntime::CreateMock(std::move(script))),
           owned_coordinator(OpenInMemorySession(
-              loop, adapter, pipeline, std::move(id), std::move(config))),
+              loop, models, pipeline, std::move(id), std::move(config))),
           coordinator(*owned_coordinator) {}
 
-    ai::MockAdapter adapter;
+    ai::ModelRuntime models;
     std::unique_ptr<session::SessionCoordinator> owned_coordinator;
     session::SessionCoordinator& coordinator;
   };
@@ -85,80 +84,106 @@ inline ai::ToolCall BashCall(std::string id, std::string command) {
           .arguments = "{\"command\":\"" + command + "\"}"};
 }
 
-class ManualStreamAdapter final : public ai::ProviderAdapter {
+// Concrete ModelRuntime::CreateMock wrapper powered by `MockStreamHook` so
+// concurrency and interrupt tests can emit events mid-flight, suspend streams
+// across turns, and settle cancelled streams without any virtual test double.
+class ManualStreamRuntime {
  public:
-  explicit ManualStreamAdapter(OpId first_op = 1,
+  explicit ManualStreamRuntime(OpId first_op = 1,
                                std::string cancel_message = "stream cancelled",
                                ErrorCode cancel_code = ErrorCode::kCancelled)
-      : next_op_(first_op),
-        cancel_message_(std::move(cancel_message)),
-        cancel_code_(cancel_code) {}
+      : state_(std::make_shared<State>(first_op, std::move(cancel_message),
+                                       cancel_code)),
+        runtime_(MakeRuntime(state_)) {}
 
   struct PendingStream {
     OpId op;
-    EventCallback emit;
-    CompletionCallback done;
+    ai::MockStreamControl control;
   };
 
-  Result<OpId> StartStream(const ai::InferenceRequest&, EventCallback emit,
-                           CompletionCallback done) override {
-    const OpId op = next_op_++;
-    streams.push_back({op, std::move(emit), std::move(done)});
-    ++started_count;
-    return op;
-  }
-
-  bool Cancel(OpId op) override {
-    auto pending = TakeStream(op);
-    if (!pending.has_value()) {
-      return false;
-    }
-    cancelled_ops.push_back(op);
-    if (pending->done) {
-      pending->done(Fail(cancel_code_, cancel_message_));
-    }
-    return true;
-  }
+  [[nodiscard]] ai::ModelRuntime& Runtime() noexcept { return runtime_; }
 
   void EmitEvent(OpId op, const ai::StreamEvent& event) {
-    const auto it = std::ranges::find(streams, op, &PendingStream::op);
-    REQUIRE(it != streams.end());
-    if (it != streams.end() && it->emit) {
-      it->emit(event);
+    const auto it = std::ranges::find(state_->streams, op, &PendingStream::op);
+    REQUIRE(it != state_->streams.end());
+    if (it != state_->streams.end() && it->control.emit) {
+      it->control.emit(event);
     }
   }
 
   void CompleteStream(OpId op, std::string reply) {
     auto pending = TakeStream(op);
     REQUIRE(pending.has_value());
-    if (pending->emit) {
+    if (pending->control.emit) {
       for (const auto& event : TextTurn(std::move(reply)).events) {
-        pending->emit(event);
+        pending->control.emit(event);
       }
     }
-    if (pending->done) {
-      pending->done(Ok());
+    if (pending->control.finish) {
+      pending->control.finish(Ok());
     }
   }
 
-  std::vector<PendingStream> streams;
-  std::vector<OpId> cancelled_ops;
-  int started_count{0};
+  [[nodiscard]] const std::vector<PendingStream>& Streams() const noexcept {
+    return state_->streams;
+  }
+  [[nodiscard]] const std::vector<OpId>& CancelledOps() const noexcept {
+    return state_->cancelled_ops;
+  }
+  [[nodiscard]] int StartedCount() const noexcept {
+    return state_->started_count;
+  }
 
  private:
+  struct State {
+    State(OpId first_op, std::string msg, ErrorCode code)
+        : next_op(first_op),
+          cancel_message(std::move(msg)),
+          cancel_code(code) {}
+
+    OpId next_op{1};
+    std::string cancel_message{};
+    ErrorCode cancel_code{ErrorCode::kCancelled};
+    std::vector<PendingStream> streams{};
+    std::vector<OpId> cancelled_ops{};
+    int started_count{0};
+  };
+
+  static ai::ModelRuntime MakeRuntime(std::shared_ptr<State> st) {
+    ai::MockScript script;
+    script.hook = [st = std::move(st)](
+                      const ai::InferenceRequest&,
+                      ai::MockStreamControl ctrl) -> ai::MockCancelCallback {
+      const OpId op = st->next_op++;
+      st->streams.push_back(PendingStream{.op = op, .control = ctrl});
+      ++st->started_count;
+      return [st, op, finish = ctrl.finish]() {
+        const auto it = std::ranges::find(st->streams, op, &PendingStream::op);
+        if (it == st->streams.end()) {
+          return;
+        }
+        st->streams.erase(it);
+        st->cancelled_ops.push_back(op);
+        if (finish) {
+          finish(Fail(st->cancel_code, st->cancel_message));
+        }
+      };
+    };
+    return ai::ModelRuntime::CreateMock(std::move(script));
+  }
+
   std::optional<PendingStream> TakeStream(OpId op) {
-    const auto it = std::ranges::find(streams, op, &PendingStream::op);
-    if (it == streams.end()) {
+    const auto it = std::ranges::find(state_->streams, op, &PendingStream::op);
+    if (it == state_->streams.end()) {
       return std::nullopt;
     }
     auto stream = std::move(*it);
-    streams.erase(it);
+    state_->streams.erase(it);
     return stream;
   }
 
-  OpId next_op_;
-  std::string cancel_message_;
-  ErrorCode cancel_code_;
+  std::shared_ptr<State> state_;
+  ai::ModelRuntime runtime_;
 };
 
 struct CapturedStream {

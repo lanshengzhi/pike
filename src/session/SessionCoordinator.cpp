@@ -7,7 +7,7 @@
 #include "JsonlSessionStore.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -155,12 +155,13 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
 }
 
 ReadModelBase BuildInitialReadModel(
-    const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
+    const ConversationHistory& history, pike::ai::ModelRuntime& models,
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources) {
-  if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model);
+      info.has_value()) {
     ApplyModelMetadataToConfig(config, *info);
   }
 
@@ -262,18 +263,18 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
 }  // namespace
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
-                               pike::ai::ProviderAdapter& adapter_ref,
+                               pike::ai::ModelRuntime& models_ref,
                                pike::tools::ToolPipeline& pipeline_ref,
                                std::unique_ptr<Owned> owned_in,
                                SessionCoordinator::Config cfg)
     : loop(loop_ref),
-      adapter(adapter_ref),
+      models(models_ref),
       pipeline(pipeline_ref),
       user_bash_procs(loop_ref),
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
-      broker(BuildInitialReadModel(history, adapter, pipeline, config,
+      broker(BuildInitialReadModel(history, models, pipeline, config,
                                    owned->store, resource_loader,
                                    current_resources)) {
   FinishConstruction();
@@ -291,6 +292,12 @@ void SessionCoordinator::Impl::FinishConstruction() {
       cwd != config.user_bash_working_directory) {
     SyncRuntimeWorkspace(cwd);
   }
+  const auto weak = lifetime.Weak();
+  catalog_subscription = models.Catalog().SubscribeUpdated([weak]() {
+    if (Impl* self = weak.Get()) {
+      self->OnCatalogUpdated();
+    }
+  });
   AttachPipelineObservers();
   SyncActiveToolsFromHistory();
 }
@@ -307,7 +314,7 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   pending_tools_added.clear();
   const std::optional<pike::ai::ModelInfo> info =
-      adapter.ResolveModel(config.model);
+      models.Catalog().ResolveModel(config.model);
   return pike::tools::ToolBatchContext{
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info.has_value() && info->SupportsImageInput(),
@@ -506,7 +513,7 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
     const {
   const std::optional<pike::ai::ModelInfo> info =
-      adapter.ResolveModel(config.model);
+      models.Catalog().ResolveModel(config.model);
   pike::tools::BashSessionEnv env;
   env.session_id = std::string{history.session_id()};
   env.session_locator = std::string{history.session_locator()};
@@ -670,19 +677,23 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
 
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command) {
+  const auto catalog = models.Catalog();
   const std::optional<pike::ai::ModelInfo> previous_info =
-      adapter.ResolveModel(config.model);
+      catalog.ResolveModel(config.model);
   const std::optional<pike::ai::ModelInfo> selected_info =
-      adapter.ResolveModel(command.model);
+      catalog.ResolveModel(command.model);
   if (previous_info.has_value() && !selected_info.has_value()) {
     return Fail(ErrorCode::kNotFound,
                 "model '" + command.model +
-                    "' has no resolvable metadata on the active adapter");
+                    "' has no resolvable metadata in the active model catalog");
   }
-  PIKE_TRY(adapter.SelectModel(command.model));
+  PIKE_ASSIGN_OR_RETURN(const auto selected,
+                        catalog.SelectModel(command.model));
   config.model = command.model;
-  if (selected_info.has_value()) {
-    ApplyModelMetadataToConfig(config, *selected_info);
+  const std::optional<pike::ai::ModelInfo>& effective_info =
+      selected.has_value() ? selected : selected_info;
+  if (effective_info.has_value()) {
+    ApplyModelMetadataToConfig(config, *effective_info);
   }
   if (!history.entries().empty()) {
     PIKE_TRY(CommitRecord(ConversationRecord{ModelChangeRecord{
@@ -699,12 +710,91 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   return Ok();
 }
 
+namespace {
+
+bool IsProviderReadyForModel(
+    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
+    std::string_view provider, bool is_mock) {
+  if (is_mock || provider.empty()) {
+    return true;
+  }
+  const auto st = catalog.FindProvider(provider);
+  return !st.has_value() || st->ready;
+}
+
+std::string SelectFallbackModelKey(
+    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
+    std::span<const pike::ai::ModelInfo> available, bool is_mock) {
+  if (!available.empty()) {
+    if (const auto sel = catalog.ResolveSelection(pike::ai::SelectionSpec{});
+        sel.has_value() && !sel->model_key.empty() &&
+        IsProviderReadyForModel(catalog, sel->provider, is_mock)) {
+      return sel->model_key;
+    }
+    for (const pike::ai::ModelInfo& m : available) {
+      if (m.kind == pike::ai::ModelKind::kChat) {
+        return (!is_mock && !m.provider.empty()) ? (m.provider + "/" + m.id)
+                                                 : m.id;
+      }
+    }
+    return {};
+  }
+  if (is_mock) {
+    return {};
+  }
+  const std::string def_model = catalog.DefaultModel();
+  if (def_model.empty()) {
+    return {};
+  }
+  const auto info = catalog.ResolveModel(def_model);
+  if (!info.has_value() || info->provider.empty()) {
+    return {};
+  }
+  const auto st = catalog.FindProvider(info->provider);
+  return (st.has_value() && st->ready) ? def_model : std::string{};
+}
+
+}  // namespace
+
+void SessionCoordinator::Impl::OnCatalogUpdated() {
+  if (broker.State().status == SessionStatus::kClosed) {
+    return;
+  }
+  const auto catalog = models.Catalog();
+  const bool is_mock = models.Inference().IsMock();
+  const std::vector<pike::ai::ModelInfo> available = catalog.AvailableModels();
+
+  if (is_mock && available.empty()) {
+    RefreshModelMetadata();
+    return;
+  }
+
+  const std::optional<pike::ai::ModelInfo> resolved =
+      !config.model.empty() ? catalog.ResolveModel(config.model) : std::nullopt;
+  const bool active_still_valid =
+      resolved.has_value() &&
+      IsProviderReadyForModel(catalog, resolved->provider, is_mock);
+
+  if (active_still_valid || HasActiveWork()) {
+    RefreshModelMetadata();
+    return;
+  }
+
+  if (std::string fallback_key =
+          SelectFallbackModelKey(catalog, available, is_mock);
+      !fallback_key.empty()) {
+    (void)SubmitSwitchModel(SwitchModel{.model = std::move(fallback_key)});
+    return;
+  }
+  ClearActiveModel();
+}
+
 void SessionCoordinator::Impl::RefreshModelMetadata() {
   if (broker.State().status == SessionStatus::kClosed || config.model.empty()) {
     return;
   }
   const std::optional<pike::ai::ModelInfo> info =
-      adapter.ResolveModel(config.model);
+      models.Catalog().ResolveModel(config.model);
   if (info.has_value()) {
     const std::string prev_provider = config.provider;
     ApplyModelMetadataToConfig(config, *info);
@@ -736,10 +826,66 @@ void SessionCoordinator::Impl::ClearActiveModel() {
   PublishUnknownContextDiagnosticIfChanged();
 }
 
+Result<std::optional<SessionCoordinator::ModelCycleResult>>
+SessionCoordinator::Impl::CycleModel(bool backward) {
+  if (broker.State().status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot execute command while work is active");
+  }
+  const auto& snap = broker.State();
+  const std::string_view active_id = !snap.model.empty()
+                                         ? std::string_view{snap.model}
+                                         : std::string_view{config.model};
+  const pike::ai::ThinkingLevel active_thinking =
+      pike::ai::ParseThinkingLevel(snap.thinking_level)
+          .value_or(config.thinking);
+  const std::optional<pike::ai::ModelCyclePlan> plan =
+      models.Catalog().PlanModelCycle(active_id, active_thinking, backward);
+  if (!plan.has_value()) {
+    return std::optional<SessionCoordinator::ModelCycleResult>{std::nullopt};
+  }
+  PIKE_TRY(SubmitSwitchModel(SwitchModel{.model = plan->model_key}));
+  if (plan->set_thinking.has_value()) {
+    PIKE_TRY(
+        SubmitSetThinkingLevel(SetThinkingLevel{.level = *plan->set_thinking}));
+  }
+  return std::optional<SessionCoordinator::ModelCycleResult>{
+      SessionCoordinator::ModelCycleResult{
+          .model = plan->model,
+          .thinking_level = plan->effective_thinking,
+          .is_scoped = plan->is_scoped,
+      }};
+}
+
+Result<std::optional<pike::ai::ThinkingLevel>>
+SessionCoordinator::Impl::CycleThinkingLevel() {
+  if (broker.State().status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  const auto& snap = broker.State();
+  const std::string_view active_id = !snap.model.empty()
+                                         ? std::string_view{snap.model}
+                                         : std::string_view{config.model};
+  const pike::ai::ThinkingLevel active_thinking =
+      pike::ai::ParseThinkingLevel(snap.thinking_level)
+          .value_or(config.thinking);
+  const std::optional<pike::ai::ThinkingLevel> next =
+      models.Catalog().PlanThinkingCycle(active_id, active_thinking);
+  if (!next.has_value()) {
+    return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
+  }
+  PIKE_TRY(SubmitSetThinkingLevel(SetThinkingLevel{.level = *next}));
+  return next;
+}
+
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
   pike::ai::ThinkingLevel effective = command.level;
-  if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model);
+      info.has_value()) {
     effective = info->ClampThinking(command.level);
   }
   config.thinking = effective;
@@ -756,7 +902,8 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
 CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   std::string provider = config.provider;
   std::string model_id = config.model;
-  if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model);
+      info.has_value()) {
     if (!info->provider.empty()) {
       provider = info->provider;
     }
@@ -783,7 +930,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
   const std::uint64_t gen = active_compact.Begin();
 
   auto task = RunCompactionCommit(
-      EffectiveCompactionConfig(), history, adapter,
+      EffectiveCompactionConfig(), history, models.Inference(),
       CompactionRunSpec{
           .reason = "manual",
           .model = config.model,
@@ -1179,7 +1326,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   const std::uint64_t gen = active_branch_summary.Begin();
 
   auto task = ContextCompaction{config.compaction}.SummarizeBranch(
-      history, adapter,
+      history, models.Inference(),
       BranchSummaryRequest{
           .model = config.model,
           .old_leaf_id = previous_leaf,
@@ -1379,6 +1526,7 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->host_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
+  impl_->catalog_subscription.Reset();
   impl_->pipeline.SetBackgroundJobStartedObserver({});
   impl_->pipeline.SetBackgroundJobCompletedObserver({});
   impl_->TerminateBackgroundJobsForLeave("session_teardown",
@@ -1421,14 +1569,18 @@ const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
 
 std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
     const {
-  return impl_->adapter.ResolveModel(impl_->config.model);
+  return impl_->models.Catalog().ResolveModel(impl_->config.model);
 }
 
-void SessionCoordinator::RefreshModelMetadata() {
-  impl_->RefreshModelMetadata();
+Result<std::optional<SessionCoordinator::ModelCycleResult>>
+SessionCoordinator::CycleModel(bool backward) {
+  return impl_->CycleModel(backward);
 }
 
-void SessionCoordinator::ClearActiveModel() { impl_->ClearActiveModel(); }
+Result<std::optional<pike::ai::ThinkingLevel>>
+SessionCoordinator::CycleThinkingLevel() {
+  return impl_->CycleThinkingLevel();
+}
 
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {

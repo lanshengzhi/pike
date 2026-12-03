@@ -1,8 +1,8 @@
 #pragma once
 
-#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -63,11 +63,11 @@ class ChannelSubscription {
 // interactive and headless frontends (`pike_tui`, `-p`, `--mode json`,
 // `--mode rpc`) (GLOSSARY.md "Session Channel", ADR-0002, ADR-0007).
 //
-// Owns the single-threaded EventLoop, shared HttpClient, ProviderAdapter,
+// Owns the single-threaded EventLoop, shared HttpClient, ModelRuntime,
 // OffloadPool, ToolPipeline, SessionMcpAttachment, and SessionCoordinator in
 // one Pimpl with a fixed, acyclic destruction order:
-//   coordinator -> mcp -> pipeline -> offload_pool -> adapter -> http_client
-//   -> loop.
+//   coordinator -> mcp -> pipeline -> offload_pool -> model_runtime ->
+//   http_client -> loop.
 //
 // Frontends observe the live zero-copy ReadModel and submit SessionCommands
 // exclusively through this seam without direct SessionCoordinator, pike_ai, or
@@ -140,14 +140,10 @@ class SessionChannel {
         std::chrono::milliseconds{1500}};
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
     std::chrono::seconds catalog_cache_ttl{
-        pike::ai::ModelCatalog::kDefaultCacheTtl};
+        pike::ai::ModelRuntime::kDefaultCacheTtl};
   };
 
-  struct ModelCycleResult {
-    pike::ai::ModelInfo model{};
-    pike::ai::ThinkingLevel thinking_level{pike::ai::ThinkingLevel::kOff};
-    bool is_scoped{false};
-  };
+  using ModelCycleResult = pike::session::SessionCoordinator::ModelCycleResult;
 
   // Resolves provider, workspace, PIKE_RECOVERY_MAX_RETRIES, and MCP
   // configuration from the environment, starts MCP servers and registers
@@ -162,6 +158,11 @@ class SessionChannel {
   SessionChannel& operator=(const SessionChannel&) = delete;
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
+
+  // Authoritative in-process Model Runtime owned by this channel.
+  [[nodiscard]] pike::ai::ModelRuntime& Models() noexcept PIKE_LIFETIMEBOUND;
+  [[nodiscard]] const pike::ai::ModelRuntime& Models() const noexcept
+      PIKE_LIFETIMEBOUND;
 
   // Live zero-copy ReadModel snapshot from the underlying ReadModelBroker.
   [[nodiscard]] const pike::session::ReadModelBase& Snapshot() const noexcept;

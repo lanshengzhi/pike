@@ -4,7 +4,7 @@
 
 #include <glaze/glaze.hpp>
 
-#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -31,8 +31,8 @@
 namespace {
 
 using pike::ai::InferenceRequest;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
+using pike::ai::ModelRuntime;
 using pike::ai::ToolCall;
 using pike::ai::ToolSchema;
 using pike::session::ReadModelBase;
@@ -209,7 +209,7 @@ TEST_CASE(
                          R"({"query":"structured object"})")}),
       TextTurn("search finished"),
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
 
   SessionMcpOptions mcp_opts;
   mcp_opts.mode = SessionMcpMode::kExplicitOnly;
@@ -265,9 +265,9 @@ TEST_CASE(
 
   // Requests 0 and 1 (before and after codemode) must have byte-identical
   // system prompt, tool declarations, and append-only message prefix!
-  REQUIRE(adapter.Requests().size() == 2U);
-  const InferenceRequest req0 = adapter.Requests()[0];
-  const InferenceRequest req1 = adapter.Requests()[1];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 2U);
+  const InferenceRequest req0 = adapter.Inference().RecordedRequests()[0];
+  const InferenceRequest req1 = adapter.Inference().RecordedRequests()[1];
   CHECK(req0.system == req1.system);
   CHECK(req0.tools == req1.tools);
   CHECK(req0.cache.cache_system);
@@ -291,9 +291,9 @@ TEST_CASE(
   // (turn 2 after tool_search) keeps the entire frozen_tools prefix
   // byte-identical (including codemode!) and appends only the newly activated
   // tool via RuntimeContextDeltaRecord.
-  REQUIRE(adapter.Requests().size() == 4U);
-  const InferenceRequest& req2 = adapter.Requests()[2];
-  const InferenceRequest& req3 = adapter.Requests()[3];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 4U);
+  const InferenceRequest& req2 = adapter.Inference().RecordedRequests()[2];
+  const InferenceRequest& req3 = adapter.Inference().RecordedRequests()[3];
   CHECK(req2.system == req0.system);
   CHECK(req2.tools == req0.tools);
   CHECK(req3.system == req0.system);
@@ -355,7 +355,7 @@ TEST_CASE(
       // Prompt 4: after removing all MCP servers via reload.
       TextTurn("servers removed"),
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
 
   SessionMcpOptions mcp_opts;
   mcp_opts.mode = SessionMcpMode::kDiscoverConfig;
@@ -390,8 +390,8 @@ TEST_CASE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 1"}).has_value());
   REQUIRE(CountGenesis(coord->Snapshot()) == 1U);
   const SessionGenesisRecord genesis_t1 = *FindGenesis(coord->Snapshot());
-  REQUIRE(adapter.Requests().size() == 1U);
-  const InferenceRequest req_t1 = adapter.Requests()[0];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 1U);
+  const InferenceRequest req_t1 = adapter.Inference().RecordedRequests()[0];
   CHECK(req_t1.system == genesis_t1.frozen_system_prompt);
   CHECK(req_t1.tools == genesis_t1.frozen_tools);
   CHECK(req_t1.cache.cache_system);
@@ -406,9 +406,10 @@ TEST_CASE(
 
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 2"}).has_value());
-  REQUIRE(adapter.Requests().size() == 3U);
-  const InferenceRequest req_t2 = adapter.Requests()[1];
-  const InferenceRequest req_t2_after = adapter.Requests()[2];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 3U);
+  const InferenceRequest req_t2 = adapter.Inference().RecordedRequests()[1];
+  const InferenceRequest req_t2_after =
+      adapter.Inference().RecordedRequests()[2];
 
   // Session Genesis is untouched; system prompt is byte-identical; frozen_tools
   // prefix (including codemode!) is byte-identical; earlier Turn 1 messages are
@@ -451,8 +452,8 @@ TEST_CASE(
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 3"}).has_value());
 
-  REQUIRE(adapter.Requests().size() == 4U);
-  const InferenceRequest req_t3 = adapter.Requests()[3];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 4U);
+  const InferenceRequest req_t3 = adapter.Inference().RecordedRequests()[3];
   CHECK(CountGenesis(coord->Snapshot()) == 1U);
   CHECK(*FindGenesis(coord->Snapshot()) == genesis_t1);
   CHECK(req_t3.system == req_t1.system);
@@ -473,8 +474,8 @@ TEST_CASE(
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 4"}).has_value());
 
-  REQUIRE(adapter.Requests().size() == 5U);
-  const InferenceRequest& req_t4 = adapter.Requests()[4];
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 5U);
+  const InferenceRequest& req_t4 = adapter.Inference().RecordedRequests()[4];
   CHECK(CountGenesis(coord->Snapshot()) == 1U);
   CHECK(*FindGenesis(coord->Snapshot()) == genesis_t1);
   CHECK(req_t4.system == req_t1.system);

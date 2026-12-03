@@ -1024,7 +1024,7 @@ struct ModelRuntime::Impl {
     }
 
     ResolvedSelection out{};
-    if (!spec.scope_patterns.empty()) {
+    if (!spec.scope_patterns.empty() && !chat_models.empty()) {
       ModelScopeResolution scope_res =
           ResolveModelScope(spec.scope_patterns, chat_models);
       out.scoped_models = std::move(scope_res.scoped_models);
@@ -2283,11 +2283,20 @@ ModelRuntime::ModelRuntime(std::unique_ptr<Impl> impl) noexcept
 
 pike::Result<ModelRuntime> ModelRuntime::Open(pike::HttpClient& http,
                                               OpenOptions options) {
-  PIKE_ASSIGN_OR_RETURN(detail::ResolvedDiskDirs dirs,
-                        detail::ResolveDiskDirs(options));
-  PIKE_ASSIGN_OR_RETURN(detail::LoadedDiskState loaded,
-                        detail::LoadDiskRuntimeState(dirs, options));
-  if (loaded.use_env_mock) {
+  bool use_env_mock = false;
+  if (options.provider_override == "mock") {
+    if (!options.allow_env_mock) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Mock provider is disabled for this operation");
+    }
+    use_env_mock = true;
+  } else if (options.provider_override.empty() && options.allow_env_mock) {
+    if (const char* penv = std::getenv("PIKE_PROVIDER");
+        penv != nullptr && std::string_view{penv} == "mock") {
+      use_env_mock = true;
+    }
+  }
+  if (use_env_mock) {
     PIKE_ASSIGN_OR_RETURN(MockScript script, MockScriptFromEnv());
     ModelRuntime rt = ModelRuntime::CreateMock(std::move(script));
     if (!options.model_scope_patterns.empty()) {
@@ -2296,6 +2305,10 @@ pike::Result<ModelRuntime> ModelRuntime::Open(pike::HttpClient& http,
     }
     return rt;
   }
+  PIKE_ASSIGN_OR_RETURN(detail::ResolvedDiskDirs dirs,
+                        detail::ResolveDiskDirs(options));
+  PIKE_ASSIGN_OR_RETURN(detail::LoadedDiskState loaded,
+                        detail::LoadDiskRuntimeState(dirs, options));
   return ModelRuntime{std::make_unique<Impl>(
       http, std::move(dirs), std::move(options), std::move(loaded))};
 }

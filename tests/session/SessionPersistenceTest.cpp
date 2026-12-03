@@ -6,7 +6,7 @@
 
 #include <glaze/glaze.hpp>
 
-#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -23,8 +23,8 @@
 
 namespace {
 
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
+using pike::ai::ModelRuntime;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionOpenSpec;
@@ -47,7 +47,7 @@ TEST_CASE(
 
   // Opening a fresh session does not write to disk until a turn commits.
   {
-    MockAdapter idle_adapter{MockScript{}};
+    auto idle_adapter = ModelRuntime::CreateMock(MockScript{});
     auto coord =
         OpenDurableSession(loop, idle_adapter, pipeline,
                            SessionOpenSpec::New("empty", session_dir.path()),
@@ -62,7 +62,8 @@ TEST_CASE(
   std::string locator;
   std::string session_id;
   {
-    MockAdapter adapter{MockScript{.turns = {TextTurn("alpha reply")}}};
+    auto adapter = ModelRuntime::CreateMock(
+        MockScript{.turns = {TextTurn("alpha reply")}});
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
         SessionOpenSpec::New("alpha session", session_dir.path()),
@@ -98,18 +99,22 @@ TEST_CASE(
 
   // Reopening replays the persisted history in the next InferenceRequest.
   {
-    MockAdapter adapter{MockScript{.turns = {TextTurn("beta reply")}}};
+    auto adapter =
+        ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("beta reply")}});
     auto coord =
         OpenDurableSession(loop, adapter, pipeline,
                            SessionOpenSpec::Open(locator, session_dir.path()),
                            {.model = "mock-model"});
     REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"beta question"})
                 .has_value());
-    REQUIRE(adapter.Requests().size() == 1);
-    CHECK(adapter.Requests()[0].messages.size() == 3);
-    CHECK(adapter.Requests()[0].messages[0].content == "alpha question");
-    CHECK(adapter.Requests()[0].messages[1].content == "alpha reply");
-    CHECK(adapter.Requests()[0].messages[2].content == "beta question");
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 1);
+    CHECK(adapter.Inference().RecordedRequests()[0].messages.size() == 3);
+    CHECK(adapter.Inference().RecordedRequests()[0].messages[0].content ==
+          "alpha question");
+    CHECK(adapter.Inference().RecordedRequests()[0].messages[1].content ==
+          "alpha reply");
+    CHECK(adapter.Inference().RecordedRequests()[0].messages[2].content ==
+          "beta question");
   }
 }
 
@@ -124,7 +129,8 @@ TEST_CASE(
 
   std::string locator;
   {
-    MockAdapter adapter{MockScript{.turns = {TextTurn("saved answer")}}};
+    auto adapter = ModelRuntime::CreateMock(
+        MockScript{.turns = {TextTurn("saved answer")}});
     auto coord =
         OpenDurableSession(loop, adapter, pipeline,
                            SessionOpenSpec::New("crash", session_dir.path()),
@@ -140,18 +146,22 @@ TEST_CASE(
     out << R"({"type":"message","id":"partial-crash","message":{"role":"user")";
   }
 
-  MockAdapter adapter{MockScript{.turns = {TextTurn("after recovery")}}};
+  auto adapter = ModelRuntime::CreateMock(
+      MockScript{.turns = {TextTurn("after recovery")}});
   auto coord =
       OpenDurableSession(loop, adapter, pipeline,
                          SessionOpenSpec::Open(locator, session_dir.path()),
                          {.model = "mock-model"});
   REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"next prompt"})
               .has_value());
-  REQUIRE(adapter.Requests().size() == 1);
-  CHECK(adapter.Requests()[0].messages.size() == 3);
-  CHECK(adapter.Requests()[0].messages[0].content == "saved prompt");
-  CHECK(adapter.Requests()[0].messages[1].content == "saved answer");
-  CHECK(adapter.Requests()[0].messages[2].content == "next prompt");
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 1);
+  CHECK(adapter.Inference().RecordedRequests()[0].messages.size() == 3);
+  CHECK(adapter.Inference().RecordedRequests()[0].messages[0].content ==
+        "saved prompt");
+  CHECK(adapter.Inference().RecordedRequests()[0].messages[1].content ==
+        "saved answer");
+  CHECK(adapter.Inference().RecordedRequests()[0].messages[2].content ==
+        "next prompt");
 }
 
 TEST_CASE("SessionDirectory validates session IDs and isolates workspaces") {
@@ -167,13 +177,13 @@ TEST_CASE("SessionDirectory validates session IDs and isolates workspaces") {
   pike::tools::ToolPipeline pipe_a{loop, {.workspace_root = ws_a.Path()}};
   pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
 
-  MockAdapter a1{MockScript{.turns = {TextTurn("ok a")}}};
+  auto a1 = ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("ok a")}});
   auto ca = OpenDurableSession(loop, a1, pipe_a,
                                SessionOpenSpec::New("ws-a", root_dir.path()),
                                {.model = "mock-model"});
   REQUIRE(SubmitPromptAndWait(loop, *ca, SubmitPrompt{"in a"}).has_value());
 
-  MockAdapter a2{MockScript{.turns = {TextTurn("ok b")}}};
+  auto a2 = ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("ok b")}});
   auto cb = OpenDurableSession(loop, a2, pipe_b,
                                SessionOpenSpec::New("ws-b", root_dir.path()),
                                {.model = "mock-model"});
@@ -216,7 +226,8 @@ TEST_CASE(
   pike::EventLoop loop;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  MockAdapter adapter{MockScript{.turns = {TextTurn("reply")}}};
+  auto adapter =
+      ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("reply")}});
   auto coordinator = OpenDurableSession(loop, adapter, pipeline,
                                         SessionOpenSpec::New("", temp.path()),
                                         {.model = "mock-model"});
@@ -282,7 +293,7 @@ TEST_CASE(
         MockTurn{.events = {TextDelta{.text = "persisted-codemode-reply"},
                             StreamFinished{.reason = FinishReason::kStop}}},
     };
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
         SessionOpenSpec::New("codemode persistence", session_dir.path()),
@@ -323,7 +334,7 @@ TEST_CASE(
   // Reopen the JSONL session from disk and verify exact CodemodeDetailsWire
   // restoration.
   {
-    MockAdapter adapter{MockScript{}};
+    auto adapter = ModelRuntime::CreateMock(MockScript{});
     auto reopened =
         OpenDurableSession(loop, adapter, pipeline,
                            SessionOpenSpec::Open(locator, session_dir.path()),
@@ -373,7 +384,7 @@ TEST_CASE(
     script.turns = {
         MockTurn{.events = {TextDelta{.text = reply_with_controls},
                             StreamFinished{.reason = FinishReason::kStop}}}};
-    MockAdapter adapter{std::move(script)};
+    auto adapter = ModelRuntime::CreateMock(std::move(script));
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
         SessionOpenSpec::New("control escape persistence", session_dir.path()),
@@ -385,7 +396,7 @@ TEST_CASE(
   }
 
   {
-    MockAdapter adapter{MockScript{}};
+    auto adapter = ModelRuntime::CreateMock(MockScript{});
     auto reopened =
         OpenDurableSession(loop, adapter, pipeline,
                            SessionOpenSpec::Open(locator, session_dir.path()),

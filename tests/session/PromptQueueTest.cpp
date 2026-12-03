@@ -5,8 +5,7 @@
 #include "LoopbackHttpServer.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
-#include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/OpenAiCompatAdapter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
@@ -26,9 +25,9 @@
 
 namespace {
 
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::TextDelta;
 using pike::session::ApplyReadModelPatches;
 using pike::session::AssistantTextDelta;
@@ -56,9 +55,9 @@ using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
 
-std::vector<std::string> UserMessages(const MockAdapter& adapter) {
+std::vector<std::string> UserMessages(const ModelRuntime& models) {
   std::vector<std::string> texts;
-  for (const auto& req : adapter.Requests()) {
+  for (const auto& req : models.Inference().RecordedRequests()) {
     for (const auto& msg : req.messages) {
       if (msg.role == pike::ai::MessageRole::kUser) {
         texts.push_back(msg.content);
@@ -126,8 +125,9 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
                 .has_value());
     CHECK(queued);
-    REQUIRE(adapter.Requests().size() == 2);
-    CHECK(adapter.Requests()[1].messages.back().content == "check logs");
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 2);
+    CHECK(adapter.Inference().RecordedRequests()[1].messages.back().content ==
+          "check logs");
     const auto snap = coord.Snapshot();
     CHECK(snap.settled());
     CHECK(snap.prompt_runs == 1);
@@ -161,9 +161,10 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     });
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
                 .has_value());
-    REQUIRE(adapter.Requests().size() == 3);
-    CHECK(adapter.Requests()[1].messages.size() == 3);
-    CHECK(adapter.Requests()[2].messages.back().content == "then summarize");
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
+    CHECK(adapter.Inference().RecordedRequests()[1].messages.size() == 3);
+    CHECK(adapter.Inference().RecordedRequests()[2].messages.back().content ==
+          "then summarize");
     const auto snap = coord.Snapshot();
     CHECK(pike::test::LastAssistantText(snap) == "Follow-up.");
     VerifyPatches(live, snap);
@@ -189,10 +190,13 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     });
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
                 .has_value());
-    REQUIRE(adapter.Requests().size() == 4);
-    CHECK(adapter.Requests()[1].messages.back().content == "steer-1");
-    CHECK(adapter.Requests()[2].messages.back().content == "steer-2");
-    CHECK(adapter.Requests()[3].messages.back().content == "follow-1");
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 4);
+    CHECK(adapter.Inference().RecordedRequests()[1].messages.back().content ==
+          "steer-1");
+    CHECK(adapter.Inference().RecordedRequests()[2].messages.back().content ==
+          "steer-2");
+    CHECK(adapter.Inference().RecordedRequests()[3].messages.back().content ==
+          "follow-1");
     CHECK(coord.Snapshot().queued_prompts.empty());
     VerifyPatches(live, coord.Snapshot());
   }
@@ -222,7 +226,7 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     });
     REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
                 .has_value());
-    REQUIRE(adapter.Requests().size() == 3);
+    REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
     auto has_user = [](const pike::ai::InferenceRequest& req,
                        std::string_view text) {
       for (const auto& m : req.messages) {
@@ -232,9 +236,10 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
       }
       return false;
     };
-    CHECK(has_user(adapter.Requests()[1], "steer msg"));
-    CHECK_FALSE(has_user(adapter.Requests()[1], "follow-up msg"));
-    CHECK(has_user(adapter.Requests()[2], "follow-up msg"));
+    CHECK(has_user(adapter.Inference().RecordedRequests()[1], "steer msg"));
+    CHECK_FALSE(
+        has_user(adapter.Inference().RecordedRequests()[1], "follow-up msg"));
+    CHECK(has_user(adapter.Inference().RecordedRequests()[2], "follow-up msg"));
     CHECK(coord.Snapshot().queued_prompts.empty());
     VerifyPatches(live, coord.Snapshot());
   }
@@ -299,13 +304,18 @@ TEST_CASE(
   REQUIRE(server.ok());
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
-  pike::ai::OpenAiCompatAdapter compat_adapter{
-      *transport,
-      {.base_url = server.BaseUrl() + "/v1", .require_api_key = false}};
+  pike::ai::RuntimeConfig rcfg;
+  rcfg.providers["local"] = {
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/v1",
+  };
+  rcfg.default_provider = "local";
+  auto compat_models = ModelRuntime::FromConfig(*transport, std::move(rcfg));
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
-  auto owned = pike::test::OpenInMemorySession(
-      loop, compat_adapter, pipeline, "s-abort-queue", {.model = "mock-model"});
+  auto owned = pike::test::OpenInMemorySession(loop, compat_models, pipeline,
+                                               "s-abort-queue",
+                                               {.model = "local/mock-model"});
   auto& coord = *owned;
 
   const auto t1 =
@@ -385,8 +395,8 @@ TEST_CASE(
   // coalesces adjacent user prompts after omitting the errored assistant turn.
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"second"})
               .has_value());
-  REQUIRE(adapter.Requests().size() == 3);
-  const auto& msgs = adapter.Requests()[2].messages;
+  REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
+  const auto& msgs = adapter.Inference().RecordedRequests()[2].messages;
   REQUIRE(msgs.size() == 4);
   CHECK(msgs[0].content == "first\n\nsecond");
   CHECK(msgs[3].content == "carry this over");
@@ -412,7 +422,7 @@ TEST_CASE(
       MockScript script;
       script.turns = {ToolTurn({BashCall("c1", "true")}),
                       TextTurn("steered answer")};
-      MockAdapter adapter{std::move(script)};
+      auto adapter = ModelRuntime::CreateMock(std::move(script));
       auto coord = pike::test::OpenDurableSession(
           loop, adapter, pipeline,
           pike::session::SessionOpenSpec::New("queued", session_dir.path()),
@@ -427,7 +437,8 @@ TEST_CASE(
       REQUIRE(!locator.empty());
     }
 
-    MockAdapter resume_adapter{MockScript{.turns = {TextTurn("resumed ok")}}};
+    auto resume_adapter =
+        ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("resumed ok")}});
     auto reopened = pike::test::OpenDurableSession(
         loop, resume_adapter, pipeline,
         pike::session::SessionOpenSpec::Open(locator, session_dir.path()),
@@ -435,9 +446,10 @@ TEST_CASE(
     REQUIRE(pike::test::SubmitPromptAndWait(loop, *reopened,
                                             SubmitPrompt{"after resume"})
                 .has_value());
-    REQUIRE(resume_adapter.Requests().size() == 1);
+    REQUIRE(resume_adapter.Inference().RecordedRequests().size() == 1);
     bool saw_steered = false;
-    for (const auto& msg : resume_adapter.Requests()[0].messages) {
+    for (const auto& msg :
+         resume_adapter.Inference().RecordedRequests()[0].messages) {
       if (msg.content == "journaled steer") {
         saw_steered = true;
       }
@@ -481,7 +493,7 @@ TEST_CASE(
   rate_limit.terminal_error =
       pike::MakeError(pike::ErrorCode::kRateLimited, "429");
   script.turns = {std::move(rate_limit), TextTurn("later ok")};
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
 
   SessionCoordinator::Config cfg;
   cfg.model = "mock-model";

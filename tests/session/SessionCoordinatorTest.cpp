@@ -5,8 +5,7 @@
 
 #include <doctest/doctest.h>
 
-#include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/ModelRouter.hpp>
+#include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/config/Settings.hpp>
 #include <pike/session/ConversationRecord.hpp>
@@ -39,9 +38,9 @@
 namespace {
 
 using pike::ai::FinishReason;
-using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ModelRuntime;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::session::ApplyReadModelPatches;
@@ -64,7 +63,7 @@ using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CapturedStream;
-using pike::test::ManualStreamAdapter;
+using pike::test::ManualStreamRuntime;
 using pike::test::ReadFile;
 using pike::test::SessionTestFixture;
 using pike::test::StreamRecorder;
@@ -122,7 +121,7 @@ TEST_CASE(
   SUBCASE(
       "Interrupt stops model and operator shell commands and isolates sessions "
       "sharing a "
-      "ProviderAdapter") {
+      "ModelRuntime") {
     pike::EventLoop loop;
     TempDir ws_a;
     TempDir ws_b;
@@ -130,19 +129,19 @@ TEST_CASE(
     pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
 
     // 1. Interrupting session A leaves the other stream active.
-    ManualStreamAdapter shared{101};
+    ManualStreamRuntime shared{101};
     auto ca_owned = pike::test::OpenInMemorySession(
-        loop, shared, pipe_a, "sess-a", {.model = "mock-model"});
+        loop, shared.Runtime(), pipe_a, "sess-a", {.model = "mock-model"});
     auto cb_owned = pike::test::OpenInMemorySession(
-        loop, shared, pipe_b, "sess-b", {.model = "mock-model"});
+        loop, shared.Runtime(), pipe_b, "sess-b", {.model = "mock-model"});
     auto& ca = *ca_owned;
     auto& cb = *cb_owned;
     REQUIRE(ca.Submit(SessionCommand{SubmitPrompt{"a"}}).has_value());
     REQUIRE(cb.Submit(SessionCommand{SubmitPrompt{"b"}}).has_value());
-    const pike::OpId op_a = shared.streams[0].op;
-    const pike::OpId op_b = shared.streams[1].op;
+    const pike::OpId op_a = shared.Streams()[0].op;
+    const pike::OpId op_b = shared.Streams()[1].op;
     REQUIRE(ca.Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(shared.cancelled_ops == std::vector<pike::OpId>{op_a});
+    CHECK(shared.CancelledOps() == std::vector<pike::OpId>{op_a});
     CHECK(ca.Snapshot().last_outcome == RunOutcome::kAborted);
     CHECK(cb.HasActiveWork());
     shared.CompleteStream(op_b, "b survived");
@@ -207,7 +206,7 @@ TEST_CASE(
   auto http = pike::HttpClient::Create(loop);
   REQUIRE(http.has_value());
 
-  pike::ai::ModelRouter::Config rcfg;
+  pike::ai::RuntimeConfig rcfg;
   rcfg.providers["local"] = {
       .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/v1",
@@ -217,11 +216,11 @@ TEST_CASE(
       {.id = "model-b", .context_window = 200000},
   };
   rcfg.default_model = "local/model-a";
-  pike::ai::ModelRouter router{*http, std::move(rcfg)};
+  auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   auto owned_coord = pike::test::OpenInMemorySession(
-      loop, router, pipeline, "s-router",
+      loop, models, pipeline, "s-router",
       {.model = "local/model-a", .thinking = pike::ai::ThinkingLevel::kHigh});
   auto& coord = *owned_coord;
 
@@ -254,7 +253,9 @@ TEST_CASE(
     pike::test::TempSessionDir session_dir;
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
-    auto mk = [] { return MockAdapter{MockScript{.turns = {TextTurn("ok")}}}; };
+    auto mk = [] {
+      return ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("ok")}});
+    };
 
     {
       auto a = mk();
@@ -321,7 +322,8 @@ TEST_CASE(
     pike::test::TempSessionDir session_dir;
     SessionTestFixture fixture;
     auto& [loop, workspace, pipeline] = fixture;
-    MockAdapter adapter{MockScript{.turns = {TextTurn("r1"), TextTurn("r2")}}};
+    auto adapter = ModelRuntime::CreateMock(
+        MockScript{.turns = {TextTurn("r1"), TextTurn("r2")}});
 
     auto opened = SessionCoordinator::Open(
         loop, adapter, pipeline, {.model = "mock-model"},
@@ -437,7 +439,7 @@ TEST_CASE(
     auto seed = [&](const std::string& dir, const std::string& cwd,
                     const std::string& sid, const std::string& name,
                     const std::string& prompt) {
-      MockAdapter a{MockScript{.turns = {TextTurn("ok")}}};
+      auto a = ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("ok")}});
       pike::tools::ToolPipeline p{loop, {.workspace_root = cwd}};
       auto c = pike::test::OpenDurableSession(
           loop, a, p, SessionOpenSpec::WithSessionId(sid, dir),
@@ -451,7 +453,8 @@ TEST_CASE(
     (void)seed(session_dir.path(), ws_a.Path(), "cwd-a", "A", "a");
     (void)seed(session_dir.path(), ws_b.Path(), "cwd-b", "B", "b");
 
-    MockAdapter adapter{MockScript{.turns = {TextTurn("alive")}}};
+    auto adapter =
+        ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("alive")}});
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = ws_b.Path()}};
     auto open_b_spec =
         SessionOpenSpec::WithSessionId("cwd-b", session_dir.path());
@@ -537,7 +540,7 @@ TEST_CASE(
     pike::EventLoop loop;
     pike::tools::ToolPipeline pipeline{loop,
                                        {.workspace_root = workspace.Path()}};
-    ManualStreamAdapter adapter{42, "aborted"};
+    ManualStreamRuntime manual{42, "aborted"};
     const std::string gate = workspace.Path() + "/initialize.gate";
     const std::string ready = workspace.Path() + "/initialize.pid";
     WriteFile(gate, "open");
@@ -556,7 +559,7 @@ TEST_CASE(
     cfg.resources = {.cwd = workspace.Path(), .config_dir = config_dir.Path()};
     cfg.mcp_runtime = &mcp.Port();
     auto owned_coord = pike::test::OpenInMemorySession(
-        loop, adapter, pipeline, "mcp-lifecycle", std::move(cfg));
+        loop, manual.Runtime(), pipeline, "mcp-lifecycle", std::move(cfg));
     auto& coord = *owned_coord;
     StreamRecorder stream{coord};
     mcp.BindSession(coord, pipeline, workspace.Path());
@@ -675,7 +678,7 @@ TEST_CASE(
     WriteFile(workspace.Path() + "/.pike/prompts/fast.md", "body");
 
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = workspace.Path()}};
-    MockAdapter adapter{MockScript{}};
+    auto adapter = ModelRuntime::CreateMock(MockScript{});
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
     cfg.offload_pool = pool->get();
@@ -739,7 +742,7 @@ TEST_CASE(
                        R"({"command":"trap '' TERM; echo partial-before-abort; exec sleep 60"})"},
                StreamFinished{.reason = FinishReason::kToolCalls}}},
   };
-  MockAdapter adapter{std::move(script)};
+  auto adapter = ModelRuntime::CreateMock(std::move(script));
   auto owned_coord = pike::test::OpenInMemorySession(
       loop, adapter, pipeline, "s-bash-adr0003", {.model = "mock-model"});
   auto& coordinator = *owned_coord;
@@ -906,11 +909,11 @@ TEST_CASE(
   SUBCASE(
       "Interrupt resolves to Aborted even when a concurrent provider error "
       "arrives") {
-    ManualStreamAdapter adapter{1, "upstream 500",
-                                pike::ErrorCode::kUpstreamServerError};
-    auto owned = pike::test::OpenInMemorySession(loop, adapter, pipeline,
-                                                 "s-interrupt-beats-error",
-                                                 {.model = "mock-model"});
+    ManualStreamRuntime manual{1, "upstream 500",
+                               pike::ErrorCode::kUpstreamServerError};
+    auto owned = pike::test::OpenInMemorySession(
+        loop, manual.Runtime(), pipeline, "s-interrupt-beats-error",
+        {.model = "mock-model"});
     auto& coord = *owned;
 
     std::optional<RunFinished> finished;
@@ -924,8 +927,8 @@ TEST_CASE(
 
     REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
     REQUIRE(coord.HasActiveWork());
-    REQUIRE(adapter.streams.size() == 1);
-    adapter.EmitEvent(adapter.streams[0].op, TextDelta{.text = "partial"});
+    REQUIRE(manual.Streams().size() == 1);
+    manual.EmitEvent(manual.Streams()[0].op, TextDelta{.text = "partial"});
     REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
     sub.Reset();
 
@@ -984,5 +987,233 @@ TEST_CASE(
     CHECK(cancel_run.coordinator.Snapshot().last_outcome ==
           RunOutcome::kAborted);
     CHECK(cancel_run.coordinator.Snapshot().last_error_code.empty());
+  }
+}
+
+TEST_CASE(
+    "SessionCoordinator: CycleModel, CycleThinkingLevel, and live "
+    "CatalogUpdated sync via ModelRuntime") {
+  auto has_unknown_ctx_diag = [](const ReadModelBase& snap) {
+    return std::ranges::any_of(
+        snap.resources.diagnostics,
+        [](const pike::session::ReadResourceDiagnostic& d) {
+          return d.scope == "compaction";
+        });
+  };
+
+  SUBCASE(
+      "CycleModel and CycleThinkingLevel follow ModelRuntime::Catalog() "
+      "scopes and enforce session admission") {
+    SessionTestFixture fixture;
+    auto& [loop, workspace, pipeline] = fixture;
+
+    MockScript script;
+    script.models = {
+        pike::ai::ModelInfo{
+            .id = "claude-sonnet-4-5",
+            .name = "Sonnet",
+            .provider = "anthropic",
+            .reasoning_levels = {pike::ai::ThinkingLevel::kLow,
+                                 pike::ai::ThinkingLevel::kMedium,
+                                 pike::ai::ThinkingLevel::kHigh},
+            .context_window = 200000,
+        },
+        pike::ai::ModelInfo{
+            .id = "gpt-4o-mini",
+            .name = "4o-mini",
+            .provider = "openai",
+            .reasoning_levels = {},
+            .context_window = 128000,
+        },
+    };
+    auto models = ModelRuntime::CreateMock(std::move(script));
+    models.Catalog().SetScopedModels({
+        {.model = models.Catalog().AvailableModels()[0],
+         .thinking_level = pike::ai::ThinkingLevel::kHigh},
+        {.model = models.Catalog().AvailableModels()[1],
+         .thinking_level = std::nullopt},
+    });
+
+    auto owned = pike::test::OpenInMemorySession(
+        loop, models, pipeline, "s-cycle",
+        {.model = "claude-sonnet-4-5",
+         .provider = "anthropic",
+         .thinking = pike::ai::ThinkingLevel::kHigh});
+    auto& coord = *owned;
+
+    // Thinking cycles off -> low -> medium -> high -> off on reasoning model.
+    auto t1 = coord.CycleThinkingLevel();
+    REQUIRE(t1.has_value());
+    REQUIRE(t1->has_value());
+    CHECK(**t1 == pike::ai::ThinkingLevel::kOff);
+    CHECK(coord.Snapshot().thinking_level == "off");
+
+    auto t2 = coord.CycleThinkingLevel();
+    REQUIRE(t2.has_value());
+    REQUIRE(t2->has_value());
+    CHECK(**t2 == pike::ai::ThinkingLevel::kLow);
+
+    // Forward CycleModel switches to non-reasoning gpt-4o-mini and clamps
+    // thinking to off.
+    auto m1 = coord.CycleModel(/*backward=*/false);
+    REQUIRE(m1.has_value());
+    REQUIRE(m1->has_value());
+    CHECK((*m1)->model.id == "gpt-4o-mini");
+    CHECK((*m1)->thinking_level == pike::ai::ThinkingLevel::kOff);
+    CHECK((*m1)->is_scoped);
+    CHECK(coord.Snapshot().model == "gpt-4o-mini");
+    CHECK(coord.Snapshot().provider == "openai");
+    CHECK(coord.Snapshot().thinking_level == "off");
+
+    // Non-reasoning model cannot cycle thinking level.
+    auto t_none = coord.CycleThinkingLevel();
+    REQUIRE(t_none.has_value());
+    CHECK_FALSE(t_none->has_value());
+
+    // Backward CycleModel restores claude-sonnet-4-5 with scoped thinking high.
+    auto m2 = coord.CycleModel(/*backward=*/true);
+    REQUIRE(m2.has_value());
+    REQUIRE(m2->has_value());
+    CHECK((*m2)->model.id == "claude-sonnet-4-5");
+    CHECK((*m2)->thinking_level == pike::ai::ThinkingLevel::kHigh);
+    CHECK(coord.Snapshot().thinking_level == "high");
+
+    // Closed session rejects both CycleModel and CycleThinkingLevel.
+    REQUIRE(coord.Submit(SessionCommand{CloseSession{}}).has_value());
+    CHECK_FALSE(coord.CycleModel().has_value());
+    CHECK_FALSE(coord.CycleThinkingLevel().has_value());
+  }
+
+  SUBCASE(
+      "live CatalogUpdated refreshes unknown context window and handles "
+      "provider hot-add and removal") {
+    pike::EventLoop loop;
+    TempDir dir;
+    const std::string cfg_dir = dir.Path() + "/config";
+    const std::string data_dir = dir.Path() + "/data";
+    const std::string state_dir = dir.Path() + "/state";
+    std::filesystem::create_directories(cfg_dir);
+    std::filesystem::create_directories(data_dir);
+    std::filesystem::create_directories(state_dir);
+
+    pike::test::ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
+    pike::test::ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
+    pike::test::ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
+    pike::test::ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
+    pike::test::ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
+    pike::test::ScopedEnv e_prov{"PIKE_PROVIDER", std::nullopt};
+
+    pike::testing::LoopbackHttpServer server{
+        loop, [](std::string_view) -> pike::testing::HttpResponseScript {
+          return {
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks =
+                  {R"({"data":[{"id":"custom-gw-model","context_window":131072}]})"},
+          };
+        }};
+    REQUIRE(server.ok());
+
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+
+    // 1. Live Catalog().Refresh() upgrades unknown context_window -> 131072
+    // and clears unknown-context-window diagnostic automatically via
+    // CatalogUpdated subscription.
+    {
+      pike::ai::RuntimeConfig rcfg;
+      rcfg.providers["gw"] = {
+          .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+          .base_url = server.BaseUrl() + "/v1",
+      };
+      rcfg.default_provider = "gw";
+      rcfg.default_model = "gw/custom-gw-model";
+      auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
+
+      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
+      auto owned = pike::test::OpenInMemorySession(
+          loop, models, pipeline, "s-live-meta",
+          {.model = "gw/custom-gw-model", .provider = "gw"});
+      auto& coord = *owned;
+
+      REQUIRE(coord.CurrentModelInfo().has_value());
+      CHECK(coord.CurrentModelInfo()->context_window == 0);
+      CHECK(has_unknown_ctx_diag(coord.Snapshot()));
+
+      std::optional<pike::Result<pike::ai::CatalogRefreshReport>> refreshed;
+      auto op = pike::StartTask(
+          loop,
+          models.Catalog().Refresh(
+              {.provider = "gw", .force_refresh = true, .save_cache = false}),
+          [&](auto r) { refreshed = std::move(r); });
+      if (!refreshed.has_value() && op.op != 0) {
+        REQUIRE(loop.RunUntil(op.op,
+                              pike::EventLoop::Now() + std::chrono::seconds{5})
+                    .has_value());
+      }
+      REQUIRE(refreshed.has_value());
+      REQUIRE(refreshed->has_value());
+
+      REQUIRE(coord.CurrentModelInfo().has_value());
+      CHECK(coord.CurrentModelInfo()->context_window == 131072);
+      CHECK_FALSE(has_unknown_ctx_diag(coord.Snapshot()));
+    }
+
+    // 2. Disk-backed Providers().Add() and Remove() automatically sync the
+    // coordinator's active model, and destroying the coordinator before
+    // ModelRuntime unsubscribes cleanly.
+    {
+      auto opened_rt = ModelRuntime::Open(*http, pike::ai::OpenOptions{
+                                                     .cwd = dir.Path(),
+                                                     .config_dir = cfg_dir,
+                                                     .data_dir = data_dir,
+                                                     .state_dir = state_dir,
+                                                     .project_trusted = false,
+                                                     .allow_env_mock = false,
+                                                 });
+      REQUIRE(opened_rt.has_value());
+      ModelRuntime models = std::move(*opened_rt);
+
+      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
+      auto owned =
+          pike::test::OpenInMemorySession(loop, models, pipeline, "s-hot-sync");
+      auto& coord = *owned;
+      CHECK(coord.Snapshot().model.empty());
+
+      // Add a ready provider with a declared model -> CatalogUpdated selects
+      // it.
+      REQUIRE(models.Providers()
+                  .Add(pike::ai::AddProviderRequest{
+                      .name = "gw",
+                      .base_url = server.BaseUrl() + "/v1",
+                      .protocol =
+                          pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+                      .auth_mode = pike::ai::ProviderAuthMode::kNoAuth,
+                      .allow_insecure_http = true,
+                      .default_model = std::string{"gw/custom-gw-model"},
+                  })
+                  .has_value());
+      CHECK(coord.Snapshot().model == "gw/custom-gw-model");
+      CHECK(coord.Snapshot().provider == "gw");
+
+      // Removing the last ready provider clears the active model automatically.
+      REQUIRE(models.Providers().Remove("gw").has_value());
+      CHECK(coord.Snapshot().model.empty());
+      CHECK(coord.Snapshot().provider.empty());
+
+      // Coordinator destroyed before ModelRuntime -> subsequent CatalogUpdated
+      // broadcast must not dangle.
+      owned.reset();
+      REQUIRE(models.Providers()
+                  .Add(pike::ai::AddProviderRequest{
+                      .name = "gw",
+                      .base_url = server.BaseUrl() + "/v1",
+                      .protocol =
+                          pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+                      .auth_mode = pike::ai::ProviderAuthMode::kNoAuth,
+                      .allow_insecure_http = true,
+                  })
+                  .has_value());
+    }
   }
 }

@@ -8,7 +8,7 @@
 #include "GeneratedId.hpp"
 #include "PromptRunHost.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ContextFiles.hpp"
@@ -977,7 +977,7 @@ struct SessionCoordinator::Impl::PromptRun
     auto self = shared_from_this();
     const bool will_retry = (reason == "overflow");
     co_return co_await RunCompactionCommit(
-        compaction.config(), host->History(), host->Adapter(),
+        compaction.config(), host->History(), host->Inference(),
         CompactionRunSpec{
             .reason = std::move(reason),
             .model = host->Config().model,
@@ -1211,7 +1211,7 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       streamed.Reset();
-      pike::Status stream_st = co_await host->Adapter().Stream(
+      pike::Status stream_st = co_await host->Inference().Stream(
           current_request,
           [self](const pike::ai::StreamEvent& event) {
             PromptRunHost* live = self->host_handle.Get();
