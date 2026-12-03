@@ -1,6 +1,7 @@
 #include "PikeE2ERunner.hpp"
 #include "PtyHarness.hpp"
 #include "TestUtils.hpp"
+#include "VirtualTerminal.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <doctest/doctest.h>
@@ -15,9 +16,11 @@
 namespace {
 
 using pike::test::OpenPtySession;
+using pike::test::PtyProcess;
 using pike::test::RunPike;
 using pike::test::RunResult;
 using pike::test::TempDir;
+using pike::test::VirtualTerminal;
 using pike::test::WriteFile;
 
 std::string JsonEscape(std::string_view value) {
@@ -86,7 +89,68 @@ std::vector<std::string> TuiEnv(const TempDir& config_dir,
   };
 }
 
-constexpr const char* kEnterAltScreen = "\x1b[?1049h";
+struct PtyScreen {
+  PtyProcess process;
+  VirtualTerminal vt;
+  std::size_t consumed{0};
+
+  PtyScreen(const std::vector<std::string>& args,
+            const std::vector<std::string>& env, const std::string& cwd = {},
+            int cols = 100, int rows = 30)
+      : process(OpenPtySession(args, env, cwd, cols, rows)), vt(cols, rows) {}
+
+  void Sync() {
+    const std::string& out = process.output();
+    if (out.size() > consumed) {
+      vt.WriteOutput(std::string_view{out}.substr(consumed));
+      consumed = out.size();
+    }
+  }
+
+  [[nodiscard]] bool Write(std::string_view bytes) {
+    return process.Write(bytes);
+  }
+
+  template <typename Predicate>
+  [[nodiscard]] bool WaitUntil(Predicate&& predicate, int timeout_ms = 5000) {
+    return process.WaitUntil(
+        [&](const std::string&) {
+          Sync();
+          return predicate(vt);
+        },
+        timeout_ms);
+  }
+
+  [[nodiscard]] bool Resize(int cols, int rows) {
+    Sync();
+    vt.Resize(cols, rows);
+    return process.Resize(cols, rows);
+  }
+
+  [[nodiscard]] bool WaitExit(int timeout_ms = 5000) {
+    const bool exited = process.WaitExit(timeout_ms);
+    Sync();
+    return exited;
+  }
+
+  [[nodiscard]] bool HasOsc(std::string_view payload) const {
+    for (const std::string& osc : vt.OscPayloads()) {
+      if (osc == payload) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+std::string RepeatBoxRule(int count) {
+  std::string rule;
+  rule.reserve(static_cast<std::size_t>(count) * 3);
+  for (int i = 0; i < count; ++i) {
+    rule += "\xe2\x94\x80";
+  }
+  return rule;
+}
 
 }  // namespace
 
@@ -95,58 +159,91 @@ TEST_CASE(
   const RunResult non_tty = RunPike({}, {"PIKE_PROVIDER=mock"});
   CHECK(non_tty.exit_code == 0);
   CHECK(non_tty.stdout_text.find("Usage:") != std::string::npos);
-  CHECK(non_tty.stdout_text.find("\x1b[?2026h") == std::string::npos);
+  CHECK(non_tty.stdout_text.find('\x1b') == std::string::npos);
 }
 
 TEST_CASE(
     "TUI E2E: fullscreen exit restores the main screen and prints the "
     "transcript") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = OpenPtySession({}, TuiEnv(config));
-  REQUIRE(process.WaitFor("type a prompt", 5000));
-  CHECK(process.Write("hello pty\r"));
-  CHECK(process.WaitFor("hello pty", 5000));
-  CHECK(process.WaitFor("ready", 5000));
-  CHECK(process.Write("\x04"));
-  CHECK(process.WaitExit(5000));
+  PtyScreen screen{{}, TuiEnv(config)};
+  REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+    return vt.AltScreen() && vt.Contains("type a prompt");
+  }));
+  CHECK(screen.Write("hello pty\r"));
+  REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+    return vt.Contains("hello pty") &&
+           vt.Contains("Hello from the pike mock adapter.");
+  }));
+  CHECK(screen.vt.AltScreen());
 
-  CHECK(process.exit_code() == 0);
-  CHECK(process.output().find(kEnterAltScreen) != std::string::npos);
-  const std::size_t exit_alt = process.output().find("\x1b[?1049l");
-  REQUIRE(exit_alt != std::string::npos);
-  CHECK(process.output().find("\x1b[?25h") != std::string::npos);
-  CHECK(process.output().find("hello pty", exit_alt) != std::string::npos);
+  CHECK(screen.Write("\x04"));
+  REQUIRE(screen.WaitExit(5000));
+  CHECK(screen.process.exit_code() == 0);
+  CHECK_FALSE(screen.vt.AltScreen());
+  CHECK(screen.vt.CursorVisible());
+  CHECK(screen.vt.Contains("hello pty"));
 }
 
 TEST_CASE(
     "TUI E2E: --tui-mode regular stays on main screen and clear-and-replays") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process =
-      OpenPtySession({"--tui-mode", "regular"}, TuiEnv(config), {}, 100, 30);
-  REQUIRE(process.WaitFor("type a prompt", 5000));
+  TempDir workspace{"/tmp/pike-tui-regular-ws-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-tui-regular-script-XXXXXX"};
+  std::string file_body;
+  for (int i = 1; i <= 12; ++i) {
+    file_body += "REG-" + (i < 10 ? std::string{"0"} : std::string{}) +
+                 std::to_string(i) + "\\n";
+  }
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("",
+                        {ScriptedToolCall{
+                            .id = "call_reg_write",
+                            .name = "write",
+                            .arguments = R"({"path":"reg.txt","content":")" +
+                                         file_body + R"("})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("done regular", {}, "stop"));
 
-  CHECK(process.Write("first turn\r"));
-  CHECK(process.WaitFor("Hello from the pike mock adapter.", 5000));
-  CHECK(process.WaitFor("ready", 5000));
-  CHECK(process.output().find("\x1b]133;A\x07") != std::string::npos);
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
+  env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
+  PtyScreen screen{{"--tui-mode", "regular"}, env, workspace.Path(), 100, 30};
+  REQUIRE(screen.WaitUntil(
+      [](const VirtualTerminal& vt) { return vt.Contains("type a prompt"); }));
+  CHECK_FALSE(screen.vt.AltScreen());
 
-  CHECK(process.Write("\x0f"));  // Ctrl+O toggles tool folding.
-  CHECK(process.WaitFor("tool outputs expanded", 5000));
-  REQUIRE(process.WaitFor("\x1b[2J", 3000));
-  REQUIRE(process.WaitFor("\x1b[3J", 3000));
+  CHECK(screen.Write("first turn\r"));
+  REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+    return vt.Contains("REG-01") && vt.Contains("done regular");
+  }));
+  CHECK_FALSE(screen.vt.AltScreen());
+  CHECK_FALSE(screen.vt.Contains("REG-12"));
+  CHECK(screen.HasOsc("133;A"));
 
-  const std::size_t before_resize = process.output().size();
-  REQUIRE(process.Resize(75, 24));
-  REQUIRE(process.WaitForCount("\x1b[2J", 2, 3000));
-  REQUIRE(process.WaitForCount("\x1b[3J", 2, 3000));
-  const auto repainted = process.output().substr(before_resize);
-  CHECK(repainted.find("\x1b[2J") != std::string::npos);
-  CHECK(repainted.find("\x1b[3J") != std::string::npos);
+  // Ctrl+O expands collapsed tool output and replays visibly on main screen.
+  CHECK(screen.Write("\x0f"));
+  REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+    return vt.Contains("REG-12") && vt.Contains("done regular");
+  }));
+  CHECK_FALSE(screen.vt.AltScreen());
 
-  CHECK(process.Write("\x04"));
-  CHECK(process.WaitExit(5000));
-  CHECK(process.exit_code() == 0);
-  CHECK(process.output().find(kEnterAltScreen) == std::string::npos);
+  // Resizing the PTY triggers SIGWINCH and clear-and-replays the main screen
+  // at the new width without entering the alternate screen.
+  const std::string wide_rule = RepeatBoxRule(110);
+  REQUIRE_FALSE(screen.vt.Contains(wide_rule));
+  REQUIRE(screen.Resize(120, 30));
+  REQUIRE_FALSE(screen.vt.Contains(wide_rule));
+  REQUIRE(screen.WaitUntil([&](const VirtualTerminal& vt) {
+    return vt.Contains(wide_rule) && vt.Contains("REG-12") &&
+           vt.Contains("done regular");
+  }));
+  CHECK_FALSE(screen.vt.AltScreen());
+
+  CHECK(screen.Write("\x04"));
+  REQUIRE(screen.WaitExit(5000));
+  CHECK(screen.process.exit_code() == 0);
+  CHECK_FALSE(screen.vt.AltScreen());
 }
 
 TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
@@ -165,19 +262,22 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
 
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
-  auto process = OpenPtySession({}, env, workspace.Path());
-  REQUIRE(process.WaitFor("type a prompt", 5000));
+  PtyScreen screen{{}, env, workspace.Path()};
+  REQUIRE(screen.WaitUntil(
+      [](const VirtualTerminal& vt) { return vt.Contains("type a prompt"); }));
 
-  CHECK(process.Write("run slow\r"));
-  CHECK(process.WaitFor("sleep 10", 5000));
-  CHECK(process.Write("\x1b"));
-  CHECK(process.WaitFor("prompt run interrupted", 5000));
-  CHECK(process.WaitFor("aborted", 5000));
-  CHECK(process.output().find("Error:") == std::string::npos);
+  CHECK(screen.Write("run slow\r"));
+  REQUIRE(screen.WaitUntil(
+      [](const VirtualTerminal& vt) { return vt.Contains("sleep 10"); }));
+  CHECK(screen.Write("\x1b"));
+  REQUIRE(screen.WaitUntil(
+      [](const VirtualTerminal& vt) { return vt.Contains("aborted"); }));
+  CHECK_FALSE(screen.vt.Contains("Error:"));
+  CHECK_FALSE(screen.vt.Contains("should not arrive"));
 
-  CHECK(process.Write("\x15\x04"));
-  CHECK(process.WaitExit(5000));
-  CHECK(process.exit_code() == 0);
+  CHECK(screen.Write("\x15\x04"));
+  REQUIRE(screen.WaitExit(5000));
+  CHECK(screen.process.exit_code() == 0);
 }
 
 TEST_CASE("TUI E2E: --session restores history and -r opens session picker") {
@@ -275,40 +375,19 @@ TEST_CASE("TUI E2E: widening the terminal repaints the full viewport") {
       "PIKE_STATE_DIR=" + config.Path(),
       "PIKE_WORKSPACE=" + workspace.Path(),
   };
-  auto process = OpenPtySession({}, env, workspace.Path(), 80, 24);
-  REQUIRE(process.WaitFor("\x1b[?2026l", 5000));
-  std::size_t frames = 0;
-  for (std::size_t at = process.output().find("\x1b[?2026h");
-       at != std::string::npos;
-       at = process.output().find("\x1b[?2026h", at + 1)) {
-    ++frames;
-  }
-  const std::size_t before = process.output().size();
-  REQUIRE(process.Resize(160, 24));
-  REQUIRE(process.WaitForCount("\x1b[?2026l", frames + 1, 3000));
-  std::string wide_rule;
-  for (int i = 0; i < 140; ++i) wide_rule += "\xe2\x94\x80";
-  auto strip_ansi = [](std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (std::size_t i = 0; i < input.size();) {
-      if (input[i] == '\x1b' && i + 1 < input.size() && input[i + 1] == '[') {
-        i += 2;
-        while (i < input.size() &&
-               !(static_cast<unsigned char>(input[i]) >= 0x40 &&
-                 static_cast<unsigned char>(input[i]) <= 0x7e)) {
-          ++i;
-        }
-        if (i < input.size()) ++i;
-        continue;
-      }
-      out.push_back(input[i++]);
-    }
-    return out;
-  };
-  CHECK(strip_ansi(process.output().substr(before)).find(wide_rule) !=
-        std::string::npos);
-  CHECK(process.Write("\x03\x04"));
-  CHECK(process.WaitExit(5000));
-  CHECK(process.exit_code() == 0);
+  PtyScreen screen{{}, env, workspace.Path(), 80, 24};
+  const std::string initial_rule = RepeatBoxRule(60);
+  const std::string wide_rule = RepeatBoxRule(140);
+  REQUIRE(screen.WaitUntil([&](const VirtualTerminal& vt) {
+    return vt.AltScreen() && vt.Contains(initial_rule);
+  }));
+  REQUIRE_FALSE(screen.vt.Contains(wide_rule));
+
+  REQUIRE(screen.Resize(160, 24));
+  REQUIRE(screen.WaitUntil(
+      [&](const VirtualTerminal& vt) { return vt.Contains(wide_rule); }, 3000));
+
+  CHECK(screen.Write("\x03\x04"));
+  REQUIRE(screen.WaitExit(5000));
+  CHECK(screen.process.exit_code() == 0);
 }
