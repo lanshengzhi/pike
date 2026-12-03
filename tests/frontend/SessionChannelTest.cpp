@@ -55,6 +55,18 @@ std::size_t TotalMcpTools(const pike::session::ReadModelBase& snap) noexcept {
   return total;
 }
 
+std::vector<std::string> GenesisRecordIds(
+    const pike::session::ReadModelBase& snap) {
+  std::vector<std::string> ids;
+  for (const pike::session::ReadRecord& rec : snap.records) {
+    if (std::holds_alternative<pike::session::SessionGenesisRecord>(
+            rec.record)) {
+      ids.push_back(rec.id);
+    }
+  }
+  return ids;
+}
+
 template <typename PatchT>
 bool RunUntilPatch(SessionChannel& ch, pike::session::SessionCommand cmd) {
   pike::OpId op = ch.Loop().CreateOp();
@@ -355,13 +367,24 @@ TEST_CASE(
     CHECK(base.resources.skills.empty());
     CHECK(TotalMcpTools(base) == 0);
 
-    // Turn 1 commits genesis; Turn 2 adds no redundant system record.
+    // Turn 1 commits Session Genesis once; Turn 2 preserves the same genesis
+    // record without duplicating it.
     REQUIRE(
         (*ch)->Submit(pike::session::SubmitPrompt{.prompt = "t1"}).has_value());
-    REQUIRE((*ch)->Snapshot().records.size() == 3);
+    const auto genesis_after_t1 = GenesisRecordIds((*ch)->Snapshot());
+    REQUIRE(genesis_after_t1.size() == 1U);
+    CHECK(pike::test::FindRecord<pike::session::UserPromptRecord>(
+              (*ch)->Snapshot(), [](const auto& prompt) {
+                return prompt.text == "t1";
+              }) != nullptr);
+
     REQUIRE(
         (*ch)->Submit(pike::session::SubmitPrompt{.prompt = "t2"}).has_value());
-    CHECK((*ch)->Snapshot().records.size() == 5);
+    CHECK(GenesisRecordIds((*ch)->Snapshot()) == genesis_after_t1);
+    CHECK(pike::test::FindRecord<pike::session::UserPromptRecord>(
+              (*ch)->Snapshot(), [](const auto& prompt) {
+                return prompt.text == "t2";
+              }) != nullptr);
 
     // Record ReadModel patches across /trust (overrides --no-approve and
     // unlocks project).
@@ -631,43 +654,48 @@ TEST_CASE(
       CHECK(exec_fail.error().code == pike::ErrorCode::kAuthError);
     }
 
-    REQUIRE(TryWriteFile(agent + "/config.json", R"({
+    SUBCASE(
+        "applies declared and cached provenance and fails closed on loose "
+        "credential permissions") {
+      REQUIRE(TryWriteFile(agent + "/config.json", R"({
       "providers":{
         "anthropic":{"protocol":"anthropic_messages","models":[{"id":"custom-sonnet","context_window":250000,"reasoning_levels":[],"pricing":{"input_per_million":2.0,"output_per_million":10.0}}]},
         "local_vllm":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:8000/v1"}
       }})"));
-    const pike::config::ProviderCredentialStore cred{data};
-    REQUIRE(cred.Set("anthropic", "sk-ant-123").has_value());
-    REQUIRE(TryWriteFile(pike::config::ModelCatalogCachePath(state), R"({
+      const pike::config::ProviderCredentialStore cred{data};
+      REQUIRE(cred.Set("anthropic", "sk-ant-123").has_value());
+      REQUIRE(TryWriteFile(pike::config::ModelCatalogCachePath(state), R"({
       "version":1,"providers":{"local_vllm":{"endpoint_url":"http://127.0.0.1:8000/v1/models","fetched_at_unix_sec":4102444800,"models":[{"id":"qwen","context_window":65536}]}}})"));
 
-    SessionChannel::Options opts;
-    opts.session = pike::session::SessionOpenSpec::InMemory();
-    opts.tools.no_mcp = true;
-    opts.offline = true;
-    opts.model_scope_patterns = {"anthropic/*"};
-    auto ch = SessionChannel::Open(std::move(opts));
-    REQUIRE(ch.has_value());
-    CHECK((*ch)->AvailableModels().size() == 2);
-    CHECK((*ch)->ActiveModel() == "anthropic/custom-sonnet");
-    CHECK((*ch)->CurrentModelInfo()->provenance ==
-          pike::ai::MetadataProvenance::kDeclared);
-    CHECK((*ch)->CurrentModelInfo()->reasoning_levels.empty());
-    CHECK((*ch)->AvailableThinkingLevels() ==
+      SessionChannel::Options opts;
+      opts.session = pike::session::SessionOpenSpec::InMemory();
+      opts.tools.no_mcp = true;
+      opts.offline = true;
+      opts.model_scope_patterns = {"anthropic/*"};
+      auto ch = SessionChannel::Open(std::move(opts));
+      REQUIRE(ch.has_value());
+      CHECK((*ch)->AvailableModels().size() == 2);
+      CHECK((*ch)->ActiveModel() == "anthropic/custom-sonnet");
+      CHECK((*ch)->CurrentModelInfo()->provenance ==
+            pike::ai::MetadataProvenance::kDeclared);
+      CHECK((*ch)->CurrentModelInfo()->reasoning_levels.empty());
+      CHECK(
+          (*ch)->AvailableThinkingLevels() ==
           std::vector<pike::ai::ThinkingLevel>{pike::ai::ThinkingLevel::kOff});
-    REQUIRE((*ch)->SwitchModel("local_vllm/qwen").has_value());
-    CHECK((*ch)->CurrentModelInfo()->provenance ==
-          pike::ai::MetadataProvenance::kCached);
-    CHECK_FALSE((*ch)->SwitchModel("missing/x").has_value());
+      REQUIRE((*ch)->SwitchModel("local_vllm/qwen").has_value());
+      CHECK((*ch)->CurrentModelInfo()->provenance ==
+            pike::ai::MetadataProvenance::kCached);
+      CHECK_FALSE((*ch)->SwitchModel("missing/x").has_value());
 
-    REQUIRE(::chmod(cred.path().c_str(), 0644) == 0);
-    auto bad = SessionChannel::Open(
-        {.session = pike::session::SessionOpenSpec::InMemory(),
-         .tools = {.no_mcp = true}});
-    REQUIRE_FALSE(bad.has_value());
-    CHECK(bad.error().code == pike::ErrorCode::kPermissionDenied);
-    CHECK(bad.error().message.find("chmod 600") != std::string::npos);
-    REQUIRE(::chmod(cred.path().c_str(), 0600) == 0);
+      REQUIRE(::chmod(cred.path().c_str(), 0644) == 0);
+      auto bad = SessionChannel::Open(
+          {.session = pike::session::SessionOpenSpec::InMemory(),
+           .tools = {.no_mcp = true}});
+      REQUIRE_FALSE(bad.has_value());
+      CHECK(bad.error().code == pike::ErrorCode::kPermissionDenied);
+      CHECK(bad.error().message.find("chmod 600") != std::string::npos);
+      REQUIRE(::chmod(cred.path().c_str(), 0600) == 0);
+    }
   }
 
   SUBCASE("headless startup discovers and refreshes the provider catalog") {

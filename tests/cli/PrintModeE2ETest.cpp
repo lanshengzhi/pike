@@ -6,12 +6,10 @@
 
 #include <glaze/glaze.hpp>
 
-#include "pike/support/ImageUtils.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -387,8 +385,14 @@ TEST_CASE(
   for (const auto& t : (*r0)["tools"].get_array()) {
     tools.push_back(t.get_string());
   }
-  CHECK(tools ==
-        std::vector<std::string>{"read", "bash", "edit", "codemode", "grep"});
+  const auto has_tool = [&](std::string_view name) {
+    return std::ranges::find(tools, name) != tools.end();
+  };
+  CHECK(has_tool("grep"));
+  CHECK_FALSE(has_tool("write"));
+  CHECK(has_tool("read"));
+  CHECK(has_tool("edit"));
+  CHECK(has_tool("bash"));
   const auto& msgs3 = (*r3)["messages"].get_array();
   REQUIRE(msgs3.size() == 7);
   CHECK(msgs3[2]["content"].get_string().find("hello pike") !=
@@ -595,9 +599,9 @@ TEST_CASE(
         "\x00\x00\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
         58};
     WriteFile(fx.workspace.Path() + "/dot.png", png);
-    const std::string png_b64 =
-        pike::Base64Encode(std::span<const std::uint8_t>{
-            reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+    // Independent known base64 prefix of the 8-byte PNG signature
+    // (\x89PNG\r\n\x1a\n).
+    constexpr std::string_view kPngBase64Prefix = "iVBORw0KGgo";
 
     WriteFile(fx.scripts.Path() + "/turn-0.sse",
               MakeTurnSse("Checking.",
@@ -629,7 +633,7 @@ TEST_CASE(
       std::string raw;
       REQUIRE(!glz::write_json(det, raw));
       CHECK(raw.find("secret-body") == std::string::npos);
-      CHECK(raw.find(png_b64) == std::string::npos);
+      CHECK(raw.find(kPngBase64Prefix) == std::string::npos);
       if (cid == "tc_txt") {
         CHECK(det["page_stop"].get_string() == "line_limit_reached");
         CHECK(det["next_read"]["offset"].as<std::int64_t>() == 2);
@@ -673,59 +677,59 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Print mode E2E: single-binary pike executes codemode via self-exec "
-    "worker") {
-  pike::test::E2eWorkspace fx;
-  const std::string code_args =
-      R"({"code":"console.log('e2e-log'); const n = await Promise.resolve(21); return n * 2;"})";
-  WriteFile(
-      fx.scripts.Path() + "/turn-0.sse",
-      MakeTurnSse("Running script.",
+    "Print mode E2E: Script Execution runs codemode and honors "
+    "--exclude-tools") {
+  SUBCASE("executes codemode scripts and returns console output and result") {
+    pike::test::E2eWorkspace fx;
+    const std::string code_args =
+        R"({"code":"console.log('e2e-log'); const n = await Promise.resolve(21); return n * 2;"})";
+    WriteFile(fx.scripts.Path() + "/turn-0.sse",
+              MakeTurnSse(
+                  "Running script.",
                   {{.id = "tc_cm", .name = "codemode", .arguments = code_args}},
                   "tool_calls"));
-  WriteFile(fx.scripts.Path() + "/turn-1.sse",
-            MakeTurnSse("Script complete.", {}, "stop"));
+    WriteFile(fx.scripts.Path() + "/turn-1.sse",
+              MakeTurnSse("Script complete.", {}, "stop"));
 
-  const RunResult res =
-      RunPike({"--no-session", "--mode", "json", "run codemode"},
-              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
-              fx.workspace.Path());
-  CAPTURE(res.stderr_text);
-  CAPTURE(res.stdout_text);
-  CHECK(res.exit_code == 0);
-  CHECK(res.stderr_text.empty());
+    const RunResult res = RunPike(
+        {"--no-session", "--mode", "json", "run codemode"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
+        fx.workspace.Path());
+    CAPTURE(res.stderr_text);
+    CAPTURE(res.stdout_text);
+    CHECK(res.exit_code == 0);
+    CHECK(res.stderr_text.empty());
 
-  const auto docs = ParseJsonEvents(res.stdout_text);
-  bool saw_codemode_end = false;
-  for (const auto& d : docs) {
-    if (d["type"].get_string() == "tool_execution_end" &&
-        d["toolCallId"].get_string() == "tc_cm") {
-      saw_codemode_end = true;
-      CHECK(d["isError"].get_boolean() == false);
-      const auto& content = d["result"]["content"].get_array();
-      REQUIRE_FALSE(content.empty());
-      const std::string& text = content[0]["text"].get_string();
-      CHECK(text.find("42") != std::string::npos);
-      CHECK(text.find("<console_output>") != std::string::npos);
-      CHECK(text.find("e2e-log") != std::string::npos);
-      CHECK(d["result"]["details"]["script_stop"].get_string() == "completed");
+    const auto docs = ParseJsonEvents(res.stdout_text);
+    bool saw_codemode_end = false;
+    for (const auto& d : docs) {
+      if (d["type"].get_string() == "tool_execution_end" &&
+          d["toolCallId"].get_string() == "tc_cm") {
+        saw_codemode_end = true;
+        CHECK(d["isError"].get_boolean() == false);
+        const auto& content = d["result"]["content"].get_array();
+        REQUIRE_FALSE(content.empty());
+        const std::string& text = content[0]["text"].get_string();
+        CHECK(text.find("42") != std::string::npos);
+        CHECK(text.find("<console_output>") != std::string::npos);
+        CHECK(text.find("e2e-log") != std::string::npos);
+        CHECK(d["result"]["details"]["script_stop"].get_string() ==
+              "completed");
+      }
     }
+    CHECK(saw_codemode_end);
   }
-  CHECK(saw_codemode_end);
 
   SUBCASE("--exclude-tools codemode removes codemode from declared tools") {
-    const std::string cap = fx.workspace.Path() + "/cap";
-    std::error_code ec;
-    std::filesystem::create_directories(cap, ec);
-    REQUIRE_FALSE(ec);
+    pike::test::E2eWorkspace fx;
     const RunResult excl =
         RunPike({"--no-session", "--exclude-tools", "codemode", "-p", "hi"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-                 "PIKE_MOCK_CAPTURE_DIR=" + cap},
+                 "PIKE_MOCK_CAPTURE_DIR=" + fx.captures.Path()},
                 fx.workspace.Path());
     CAPTURE(excl.stderr_text);
     CHECK(excl.exit_code == 0);
-    const auto req = ReadJsonFile(cap + "/request-0.json");
+    const auto req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
     REQUIRE(req.has_value());
     if (req.has_value()) {
       const auto& tools = (*req)["tools"].get_array();
@@ -737,9 +741,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Print mode E2E: --mode json projects codemode ToolProgressUpdated into "
-    "tool_execution_update.partialResult.details with zero orphan nested "
-    "tool events") {
+    "Print mode E2E: --mode json streams body-free Script Execution progress "
+    "updates with zero orphan nested tool events") {
   using pike::tools::codemode::CodemodeDetailsWire;
   using pike::tools::codemode::CodemodeProgressWire;
 

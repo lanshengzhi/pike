@@ -27,19 +27,11 @@ struct ModelRow {
   std::string source;
 };
 
-void EmitOut(std::string* out, std::string_view text) {
-  if (out != nullptr) {
-    out->append(text);
-    return;
-  }
+void EmitOut(std::string_view text) {
   std::fwrite(text.data(), 1, text.size(), stdout);
 }
 
-void EmitErr(std::string* err, std::string_view text) {
-  if (err != nullptr) {
-    err->append(text);
-    return;
-  }
+void EmitErr(std::string_view text) {
   std::fwrite(text.data(), 1, text.size(), stderr);
 }
 
@@ -65,8 +57,7 @@ std::string PadRight(std::string_view text, std::size_t width) {
 }
 
 void PrintInactiveProviders(
-    const std::vector<pike::ai::ProviderStatus>& statuses, bool dim_ansi,
-    std::string* out) {
+    const std::vector<pike::ai::ProviderStatus>& statuses, bool dim_ansi) {
   std::vector<const pike::ai::ProviderStatus*> inactive;
   for (const pike::ai::ProviderStatus& st : statuses) {
     if (!st.ready) {
@@ -76,7 +67,7 @@ void PrintInactiveProviders(
   if (inactive.empty()) {
     return;
   }
-  EmitOut(out, "\nInactive providers (missing credentials):\n");
+  EmitOut("\nInactive providers (missing credentials):\n");
   std::size_t w_name = 0;
   std::size_t w_kind = 0;
   for (const auto* st : inactive) {
@@ -94,34 +85,32 @@ void PrintInactiveProviders(
       line += st->missing_reason;
     }
     if (dim_ansi) {
-      EmitOut(out, "\x1b[2m" + line + "\x1b[0m\n");
+      EmitOut("\x1b[2m" + line + "\x1b[0m\n");
     } else {
-      EmitOut(out, line + "\n");
+      EmitOut(line + "\n");
     }
   }
 }
 
 }  // namespace
 
-int RunListModels(const ListModelsOptions& options, std::string* out,
-                  std::string* err, pike::EventLoop* external_loop) {
+int RunListModels(const ListModelsOptions& options) {
   const pike::frontend::ProviderManager manager{};
-  auto discovered = manager.DiscoverCatalog(
-      pike::frontend::ModelDiscoveryOptions{
+  auto discovered =
+      manager.DiscoverCatalog(pike::frontend::ModelDiscoveryOptions{
           .offline = options.offline,
           .force_refresh = options.refresh,
-      },
-      external_loop);
+      });
   if (!discovered.has_value()) {
-    EmitErr(err, pike::FormatError(discovered.error()) + "\n");
+    EmitErr(pike::FormatError(discovered.error()) + "\n");
     return 2;
   }
 
   for (const std::string& warning : discovered->warnings) {
-    EmitErr(err, "Warning: " + warning + "\n");
+    EmitErr("Warning: " + warning + "\n");
   }
 
-  const bool dim_ansi = (out == nullptr && ::isatty(STDOUT_FILENO) != 0);
+  const bool dim_ansi = ::isatty(STDOUT_FILENO) != 0;
   bool any_ready_provider = discovered->using_mock_adapter;
   for (const pike::ai::ProviderStatus& st : discovered->provider_statuses) {
     if (st.ready) {
@@ -132,42 +121,36 @@ int RunListModels(const ListModelsOptions& options, std::string* out,
 
   std::vector<pike::ai::ModelInfo> models = std::move(discovered->models);
   if (!any_ready_provider && models.empty()) {
-    EmitOut(out,
-            "No ready providers configured. Run 'pike provider add' or "
-            "'pike provider login <provider>' to configure a provider.\n");
+    EmitOut(
+        "No ready providers configured. Run 'pike provider add' or "
+        "'pike provider login <provider>' to configure a provider.\n");
     if (options.all) {
-      PrintInactiveProviders(discovered->provider_statuses, dim_ansi, out);
+      PrintInactiveProviders(discovered->provider_statuses, dim_ansi);
     }
-    if (out == nullptr) {
-      std::fflush(stdout);
-    }
+    std::fflush(stdout);
     return 0;
   }
 
   if (models.empty()) {
-    EmitOut(out,
-            "No cached or declared models available. Run 'pike --list-models "
-            "--refresh' online or declare models in config.json.\n");
+    EmitOut(
+        "No cached or declared models available. Run 'pike --list-models "
+        "--refresh' online or declare models in config.json.\n");
     if (options.all) {
-      PrintInactiveProviders(discovered->provider_statuses, dim_ansi, out);
+      PrintInactiveProviders(discovered->provider_statuses, dim_ansi);
     }
-    if (out == nullptr) {
-      std::fflush(stdout);
-    }
+    std::fflush(stdout);
     return 0;
   }
 
   if (options.search_pattern.has_value() && !options.search_pattern->empty()) {
     models = pike::ai::FuzzyFilterModels(models, *options.search_pattern);
     if (models.empty()) {
-      EmitOut(out, "No models matching \"" +
-                       std::string{*options.search_pattern} + "\"\n");
+      EmitOut("No models matching \"" + std::string{*options.search_pattern} +
+              "\"\n");
       if (options.all) {
-        PrintInactiveProviders(discovered->provider_statuses, dim_ansi, out);
+        PrintInactiveProviders(discovered->provider_statuses, dim_ansi);
       }
-      if (out == nullptr) {
-        std::fflush(stdout);
-      }
+      std::fflush(stdout);
       return 0;
     }
   }
@@ -227,7 +210,7 @@ int RunListModels(const ListModelsOptions& options, std::string* out,
         PadRight(r.max_out, w_max_out) + "  " +
         PadRight(r.thinking, w_thinking) + "  " + PadRight(r.images, w_images) +
         "  " + PadRight(r.source, w_source) + "\n";
-    EmitOut(out, line);
+    EmitOut(line);
   };
 
   print_row(header);
@@ -235,11 +218,9 @@ int RunListModels(const ListModelsOptions& options, std::string* out,
     print_row(r);
   }
   if (options.all) {
-    PrintInactiveProviders(discovered->provider_statuses, dim_ansi, out);
+    PrintInactiveProviders(discovered->provider_statuses, dim_ansi);
   }
-  if (out == nullptr) {
-    std::fflush(stdout);
-  }
+  std::fflush(stdout);
   return 0;
 }
 

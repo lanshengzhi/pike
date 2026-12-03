@@ -223,10 +223,6 @@ class ProviderManager {
   [[nodiscard]] pike::Result<RemoveProviderResult> RemoveProvider(
       std::string_view name) const;
 
-  [[nodiscard]] const ProviderManagerPaths& Paths() const noexcept {
-    return paths_;
-  }
-
  private:
   ProviderManagerPaths paths_{};
 };
