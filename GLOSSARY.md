@@ -66,12 +66,12 @@ _Avoid_: Session history, conversation record variant
 The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime and stable prefix breakpoints across system instructions, tool declarations, and conversation messages.
 _Avoid_: Implicit provider heuristic, scattered cache flags
 
-**Model Router**:
-The in-process routing boundary that resolves provider/model identities against the Model Catalog and dispatches each Inference Request directly to its configured Provider Adapter with lazy credential resolution.
-_Avoid_: External gateway daemon, provider singleton
+**Model Runtime**:
+The single concrete runtime module in `pike_ai` that owns provider configuration, `Provider Credential Store` resolution, live onboarding probes, `Model Catalog` lifecycle, stream idle-timeout enforcement, and direct inference dispatch across headless CLI, live sessions, and offline mock runs.
+_Avoid_: Provider manager, Model Router (as a separate public module), duplicated config bridge, frontend router wrapper
 
 **Model Catalog**:
-The runtime's resolved set of available model identities and capability metadata for active provider routes, assembled from operator declarations, cached and live provider discovery, and family heuristics with explicit provenance and unknown-value semantics.
+The runtime's resolved set of available model identities and capability metadata for active provider routes, assembled inside the Model Runtime from operator declarations, cached and live provider discovery, and family heuristics with explicit provenance and unknown-value semantics.
 _Avoid_: Built-in model table, provider configuration, endpoint list
 
 **Provider Preset**:
@@ -87,12 +87,12 @@ The recorded origin of a Model Catalog entry's capabilities and limits — decla
 _Avoid_: Confidence score, implicit fallback
 
 **Provider Adapter**:
-Pike's inference boundary for streaming an Inference Request directly to a model protocol and emitting normalized events and terminal outcomes.
-_Avoid_: External proxy daemon, session manager
+The internal pure-streaming wire-protocol seam inside the Model Runtime (implemented by each native protocol and the internal Mock Adapter) that streams an Inference Request and emits normalized events and a terminal outcome without carrying catalog or selection state.
+_Avoid_: External proxy daemon, session manager, catalog-bearing adapter
 
 **Mock Adapter**:
-The built-in deterministic Provider Adapter that replays recorded streams or scripted turns and errors without network access.
-_Avoid_: External mock server, test-only stub
+The built-in deterministic internal Provider Adapter mounted via `Model Runtime`'s mock factory to replay recorded streams or scripted turns and errors without network access.
+_Avoid_: External mock server, test-only stub, outer virtual test double
 
 **Session Affinity**:
 The association of inference requests with a session so that an upstream provider can recognize turns belonging to that session for prompt caching and routing.
