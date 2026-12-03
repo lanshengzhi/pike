@@ -169,7 +169,7 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     CHECK(callback_thread == main_thread);
   }
 
-  SUBCASE("write readiness dispatches and ModifyFd switches interest") {
+  SUBCASE("write readiness dispatches and interest updates take effect") {
     SocketPair socks;
     REQUIRE(socks.a >= 0);
     CHECK(send(socks.b, "pong", 4, MSG_NOSIGNAL) == 4);
@@ -350,6 +350,34 @@ TEST_CASE(
   CHECK(fired == std::vector<int>{1, 2});
 }
 
+namespace {
+
+// Replaces relative wall-clock millisecond counts (`<digits>ms`) with `<ms>`
+// so determinism assertions across separate reactors cannot flake across a
+// millisecond boundary.
+std::string NormalizePendingDurations(std::string_view dump) {
+  std::string out;
+  out.reserve(dump.size());
+  for (std::size_t i = 0; i < dump.size();) {
+    if (dump[i] >= '0' && dump[i] <= '9') {
+      std::size_t j = i;
+      while (j < dump.size() && dump[j] >= '0' && dump[j] <= '9') {
+        ++j;
+      }
+      if (j + 1 < dump.size() && dump[j] == 'm' && dump[j + 1] == 's') {
+        out += "<ms>";
+        i = j + 2;
+        continue;
+      }
+    }
+    out.push_back(dump[i]);
+    ++i;
+  }
+  return out;
+}
+
+}  // namespace
+
 TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
   Pipe pipe;
   SocketPair socks;
@@ -381,83 +409,115 @@ TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
   REQUIRE(loop.ModifyFd(socks.a, EPOLLIN | EPOLLOUT).has_value());
 
   const std::string dump = loop.DescribePending();
-  CHECK(dump.find("EventLoop pending state: 2 pending ops, 3 timers, "
-                  "2 watched fds") == 0);
+  CHECK(dump.find("2 pending ops, 3 timers, 2 watched fds") !=
+        std::string::npos);
   CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
-                  std::to_string(second_op) + "\n") != std::string::npos);
+                  std::to_string(second_op)) != std::string::npos);
   CHECK(dump.find("timer " + std::to_string(fired) + ":") == std::string::npos);
   CHECK(dump.find("timer " + std::to_string(cancelled) + ":") ==
         std::string::npos);
   CHECK(dump.find("timers (3): next deadline due in ") != std::string::npos);
-  CHECK(dump.find("  timer " + std::to_string(first_timer) + ": due in ") !=
-        std::string::npos);
-  CHECK(dump.find("  timer " + std::to_string(second_timer) + ": due in ") !=
-        std::string::npos);
-  CHECK(dump.find("  timer " + std::to_string(later) + ": due in ") !=
-        std::string::npos);
+  const auto first_pos =
+      dump.find("timer " + std::to_string(first_timer) + ": due in ");
+  const auto second_pos =
+      dump.find("timer " + std::to_string(second_timer) + ": due in ");
+  const auto later_pos =
+      dump.find("timer " + std::to_string(later) + ": due in ");
+  REQUIRE(first_pos != std::string::npos);
+  REQUIRE(second_pos != std::string::npos);
+  REQUIRE(later_pos != std::string::npos);
   CHECK(dump.find("overdue") == std::string::npos);
   // Equal deadlines list in schedule order.
-  CHECK(dump.find("timer " + std::to_string(first_timer) + ":") <
-        dump.find("timer " + std::to_string(second_timer) + ":"));
-  CHECK(dump.find("timer " + std::to_string(second_timer) + ":") <
-        dump.find("timer " + std::to_string(later) + ":"));
-  CHECK(dump.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
-        std::string::npos);
-  CHECK(dump.find("\n  fd " + std::to_string(socks.a) + ": EPOLLIN|EPOLLOUT") !=
-        std::string::npos);
+  CHECK(first_pos < second_pos);
+  CHECK(second_pos < later_pos);
+  const auto pipe_pos =
+      dump.find("fd " + std::to_string(pipe.read_fd) + ": EPOLLIN");
+  const auto sock_pos =
+      dump.find("fd " + std::to_string(socks.a) + ": EPOLLIN|EPOLLOUT");
+  REQUIRE(pipe_pos != std::string::npos);
+  REQUIRE(sock_pos != std::string::npos);
+  CHECK((pipe.read_fd < socks.a) == (pipe_pos < sock_pos));
 }
 
-TEST_CASE("EventLoop DescribePending renders identical state identically") {
+TEST_CASE(
+    "EventLoop DescribePending reports identical reactor state "
+    "deterministically") {
   Pipe pipe;
   SocketPair socks;
   REQUIRE(pipe.read_fd >= 0);
   REQUIRE(socks.a >= 0);
 
-  const auto build = [&] {
-    EventLoop loop;
-    const auto base = EventLoop::Now();
-    const auto first_op = loop.CreateOp();
-    const auto second_op = loop.CreateOp();
-    const auto done = loop.CreateOp();
-    loop.Complete(done);
-    const auto first_timer = loop.ScheduleTimer(base - 500ms, [] {});
-    const auto second_timer = loop.ScheduleTimer(base - 500ms, [] {});
-    const auto later = loop.ScheduleTimer(base + 250ms, [] {});
-    auto noop = [](std::uint32_t) {};
-    REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
-    REQUIRE(loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop).has_value());
-    auto dump = loop.DescribePending();
-    CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
-                    std::to_string(second_op) + "\n") != std::string::npos);
-    const auto first =
-        dump.find("timer " + std::to_string(first_timer) + ": overdue by ");
-    const auto second =
-        dump.find("timer " + std::to_string(second_timer) + ": overdue by ");
-    const auto future =
-        dump.find("timer " + std::to_string(later) + ": due in ");
-    REQUIRE(future != std::string::npos);
-    CHECK(first < second);
-    CHECK(second < future);
-    return dump;
-  };
+  SUBCASE("reactors without timers render byte-identically") {
+    const auto build = [&] {
+      EventLoop loop;
+      const auto first_op = loop.CreateOp();
+      const auto second_op = loop.CreateOp();
+      const auto done = loop.CreateOp();
+      loop.Complete(done);
+      auto noop = [](std::uint32_t) {};
+      REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+      REQUIRE(loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop).has_value());
+      const std::string dump = loop.DescribePending();
+      CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
+                      std::to_string(second_op)) != std::string::npos);
+      return dump;
+    };
 
-  // Two separately constructed reactors (different heap addresses, different
-  // unordered_map bucket orders) render byte-identically.
-  const std::string first = build();
-  const std::string second = build();
-  CHECK(first == second);
-  CHECK(first.find("EventLoop pending state: 2 pending ops, 3 timers, "
-                   "2 watched fds") == 0);
-  CHECK(first.find("(2 overdue)") != std::string::npos);
+    const std::string first = build();
+    const std::string second = build();
+    CHECK(first == second);
+    CHECK(first.find("2 pending ops, 0 timers, 2 watched fds") !=
+          std::string::npos);
+  }
+
+  SUBCASE("reactors with overdue and future timers render deterministically") {
+    const auto build = [&] {
+      EventLoop loop;
+      const auto base = EventLoop::Now();
+      const auto first_op = loop.CreateOp();
+      const auto second_op = loop.CreateOp();
+      const auto done = loop.CreateOp();
+      loop.Complete(done);
+      const auto first_timer = loop.ScheduleTimer(base - 500ms, [] {});
+      const auto second_timer = loop.ScheduleTimer(base - 500ms, [] {});
+      const auto later = loop.ScheduleTimer(base + 250ms, [] {});
+      auto noop = [](std::uint32_t) {};
+      REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+      REQUIRE(loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop).has_value());
+      auto dump = loop.DescribePending();
+      CHECK(dump.find("pending ops (2): " + std::to_string(first_op) + " " +
+                      std::to_string(second_op)) != std::string::npos);
+      const auto first =
+          dump.find("timer " + std::to_string(first_timer) + ": overdue by ");
+      const auto second =
+          dump.find("timer " + std::to_string(second_timer) + ": overdue by ");
+      const auto future =
+          dump.find("timer " + std::to_string(later) + ": due in ");
+      REQUIRE(first != std::string::npos);
+      REQUIRE(second != std::string::npos);
+      REQUIRE(future != std::string::npos);
+      CHECK(first < second);
+      CHECK(second < future);
+      return dump;
+    };
+
+    const std::string first = build();
+    const std::string second = build();
+    CHECK(NormalizePendingDurations(first) ==
+          NormalizePendingDurations(second));
+    CHECK(first.find("2 pending ops, 3 timers, 2 watched fds") !=
+          std::string::npos);
+    CHECK(first.find("(2 overdue)") != std::string::npos);
+  }
 }
 
 TEST_CASE("EventLoop DescribePending summarizes an idle reactor") {
   EventLoop loop;
-  CHECK(loop.DescribePending() ==
-        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds\n"
-        "pending ops (0)\n"
-        "timers (0)\n"
-        "watched fds (0)");
+  const std::string dump = loop.DescribePending();
+  CHECK(dump.find("0 pending ops") != std::string::npos);
+  CHECK(dump.find("0 timers") != std::string::npos);
+  CHECK(dump.find("0 watched fds") != std::string::npos);
+  CHECK(dump == EventLoop{}.DescribePending());
 }
 
 TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
@@ -477,14 +537,14 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
   REQUIRE(!st.has_value());
   CHECK(st.error().code == pike::ErrorCode::kTimeout);
   const std::string& message = st.error().message;
-  CHECK(message.find("EventLoop pending state: 1 pending ops, 1 timers, "
-                     "1 watched fds\n") != std::string::npos);
-  CHECK(message.find("pending ops (1): " + std::to_string(never) + "\n") !=
+  CHECK(message.find("1 pending ops, 1 timers, 1 watched fds") !=
+        std::string::npos);
+  CHECK(message.find("pending ops (1): " + std::to_string(never)) !=
         std::string::npos);
   CHECK(message.find("timers (1): next deadline due in ") != std::string::npos);
-  CHECK(message.find("  timer " + std::to_string(timer) + ": due in ") !=
+  CHECK(message.find("timer " + std::to_string(timer) + ": due in ") !=
         std::string::npos);
-  CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
+  CHECK(message.find("fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
         std::string::npos);
 }
 

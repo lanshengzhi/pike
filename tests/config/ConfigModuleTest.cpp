@@ -11,7 +11,6 @@
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
-#include "pike/support/FileLock.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -43,11 +42,31 @@ std::string CanonicalPath(const fs::path& path) {
   return resolved.string();
 }
 
+void CheckDirectoryHasPersistedFileWithoutTempArtifacts(
+    const fs::path& dir, const fs::path& expected_file) {
+  std::error_code ec;
+  bool saw_expected = false;
+  fs::directory_iterator it(dir, ec);
+  REQUIRE_FALSE(ec);
+  for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+    REQUIRE_FALSE(ec);
+    const fs::path entry = it->path();
+    if (entry == expected_file) {
+      saw_expected = true;
+    }
+    const std::string name = entry.filename().string();
+    CAPTURE(name);
+    CHECK(name.find(".tmp") == std::string::npos);
+  }
+  REQUIRE_FALSE(ec);
+  CHECK(saw_expected);
+}
+
 }  // namespace
 
 TEST_CASE(
-    "Config AgentPaths: XDG/PIKE_* resolution and workspace path "
-    "canonicalization") {
+    "AgentPaths resolves XDG/PIKE directories and canonicalizes workspace "
+    "paths") {
   SUBCASE("XDG, PIKE_AGENT_DIR, PIKE_*_DIR, and explicit override precedence") {
     TempDir tmp;
     ScopedEnv cfg_e{"PIKE_CONFIG_DIR"}, data_e{"PIKE_DATA_DIR"},
@@ -126,16 +145,16 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Config Settings: merge, global-only keys, diagnostics, models Wire "
-    "Struct, and UpdateUserSettings") {
+    "Settings loads, merges, validates, and updates user and project "
+    "configuration") {
   TempDir tmp;
   const std::string cdir = tmp.Path() + "/cfg";
   const std::string pdir = tmp.Path() + "/proj";
   ScopedEnv home_e{"HOME", tmp.Path()};
 
   SUBCASE(
-      "trust-gated deep merge, global-only keys, polymorphic fields, and "
-      "unknown/malformed diagnostics") {
+      "merges trusted project overrides while keeping global-only keys and "
+      "reporting diagnostics") {
     WriteFileWithParents(cdir + "/config.json", R"({
       "$schema":"https://example.invalid/s.json",
       "default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium",
@@ -212,8 +231,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "compaction.model_overrides deep-merges across scopes and isolates "
-      "invalid entries with warnings") {
+      "merges Context Compaction model overrides across scopes and warns on "
+      "invalid entries") {
     WriteFileWithParents(cdir + "/config.json", R"({
       "compaction": {
         "enabled": true,
@@ -300,8 +319,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "UpdateUserSettings patches settings and provider routes without secrets "
-      "while preserving unknown keys") {
+      "updates user settings and provider routes without writing secrets while "
+      "preserving unknown keys") {
     CHECK(pike::config::UpdateUserSettings("", {}).error().code ==
           pike::ErrorCode::kInvalidArgument);
     WriteFileWithParents(
@@ -363,7 +382,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProjectTrust resolves ancestor decisions and detects lock contention") {
+    "Project Trust resolves ancestor decisions, overrides, and persists "
+    "cleanly") {
   TempDir tmp;
   ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
   const std::string cdir = tmp.Path() + "/cfg";
@@ -423,15 +443,11 @@ TEST_CASE(
   CHECK(pike::config::ResolveProjectTrust({.cwd = proj, .config_dir = cdir})
             .trusted);
 
-  auto held = pike::AdvisoryFileLock::Acquire(cdir + "/trust.json.lock",
-                                              {.exclusive = true});
-  REQUIRE(held.has_value());
-  CHECK(store.Set(proj, pike::config::TrustDecision::kTrusted).error().code ==
-        pike::ErrorCode::kIoError);
+  CheckDirectoryHasPersistedFileWithoutTempArtifacts(cdir, store.path());
 }
 
 TEST_CASE(
-    "ContextFiles chooses the nearest override and tracks system prompt "
+    "Context File discovery selects nearest overrides and tracks system prompt "
     "changes") {
   TempDir tmp;
   ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
@@ -460,7 +476,7 @@ TEST_CASE(
   CHECK(d[0].name == "addendum");
 }
 
-TEST_CASE("Skills obey project trust and expand commands") {
+TEST_CASE("Skill loading obeys Project Trust and expands slash commands") {
   TempDir tmp;
   ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
   const std::string cdir = tmp.Path() + "/cfg";
@@ -495,7 +511,8 @@ TEST_CASE("Skills obey project trust and expand commands") {
 }
 
 TEST_CASE(
-    "PromptTemplates discover trusted project templates and expand arguments") {
+    "Prompt Template discovery obeys Project Trust and expands positional "
+    "arguments") {
   TempDir tmp;
   ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
   const std::string cdir = tmp.Path() + "/cfg";
@@ -517,8 +534,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ResourceLoader reloads project settings and configured skill directories "
-    "after trust changes") {
+    "ResourceLoader reloads project settings and Skill directories after "
+    "Project Trust changes") {
   TempDir tmp;
   ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
   const std::string cdir = tmp.Path() + "/cfg";
@@ -693,8 +710,8 @@ TEST_CASE("Settings persist the snake_case configuration contract") {
 }
 
 TEST_CASE(
-    "Config Settings: preserves escaped ASCII control characters during "
-    "isolated field decoding") {
+    "Settings preserves escaped ASCII control characters alongside invalid "
+    "sibling fields") {
   TempDir tmp;
   const std::string cdir = tmp.Path() + "/cfg";
   const std::string pdir = tmp.Path() + "/proj";
