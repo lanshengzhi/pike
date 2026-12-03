@@ -8,9 +8,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
-#include <set>
 #include <string>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -21,11 +19,31 @@ using pike::test::TempDir;
 
 namespace fs = std::filesystem;
 
+void CheckDirectoryHasStoreWithoutTempArtifacts(const fs::path& dir,
+                                                const fs::path& store_file) {
+  std::error_code ec;
+  bool saw_store = false;
+  fs::directory_iterator it(dir, ec);
+  REQUIRE_FALSE(ec);
+  for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+    REQUIRE_FALSE(ec);
+    const fs::path entry = it->path();
+    if (entry == store_file) {
+      saw_store = true;
+    }
+    const std::string name = entry.filename().string();
+    CAPTURE(name);
+    CHECK(name.find(".tmp") == std::string::npos);
+  }
+  REQUIRE_FALSE(ec);
+  CHECK(saw_store);
+}
+
 }  // namespace
 
 TEST_CASE(
-    "Config ProviderCredentialStore: persists 0600 credentials in 0700 "
-    "data_dir with atomic writes and CRUD operations") {
+    "Provider Credential Store persists mode-restricted credentials cleanly "
+    "across updates and removals") {
   TempDir tmp;
   const std::string data_dir = tmp.Path() + "/nested/data";
   const pike::config::ProviderCredentialStore store{data_dir};
@@ -53,8 +71,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "Set creates 0700 dir and 0600 file, preserves siblings, and Remove "
-      "works") {
+      "stores credentials with 0700 directory and 0600 file permissions, "
+      "preserves siblings, and leaves no leftover temp files") {
     REQUIRE(store.Set("openai", "sk-openai-secret-1").has_value());
 
     struct stat dir_st{};
@@ -67,16 +85,7 @@ TEST_CASE(
     CHECK(S_ISREG(file_st.st_mode));
     CHECK((file_st.st_mode & 0777) == 0600);
 
-    std::error_code ec;
-    std::set<fs::path> entries;
-    fs::directory_iterator it(fs::path{data_dir}, ec);
-    REQUIRE_FALSE(ec);
-    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
-      REQUIRE_FALSE(ec);
-      entries.insert(it->path());
-    }
-    REQUIRE_FALSE(ec);
-    CHECK(entries == std::set<fs::path>{store.path(), store.path() + ".lock"});
+    CheckDirectoryHasStoreWithoutTempArtifacts(data_dir, store.path());
 
     const auto got = store.Get("openai");
     REQUIRE(got.has_value());
@@ -106,9 +115,10 @@ TEST_CASE(
     CHECK_FALSE(*store.Has("openai"));
     CHECK(*store.Has("local_gw"));
 
-    // File remains 0600 after rewrite.
+    // File remains 0600 with no leftover temporary files after rewrite.
     REQUIRE(::lstat(store.path().c_str(), &file_st) == 0);
     CHECK((file_st.st_mode & 0777) == 0600);
+    CheckDirectoryHasStoreWithoutTempArtifacts(data_dir, store.path());
 
     // Removing last provider leaves valid empty store.
     const auto rm_last = store.Remove("local_gw");
@@ -119,7 +129,7 @@ TEST_CASE(
     CHECK(empty_all->empty());
   }
 
-  SUBCASE("rejects empty data_dir, provider_name, or api_key") {
+  SUBCASE("rejects empty directory, provider name, or credential value") {
     const pike::config::ProviderCredentialStore empty_store{""};
     const auto bad_dir = empty_store.Set("openai", "sk-1");
     CHECK_FALSE(bad_dir.has_value());
@@ -136,8 +146,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Config ProviderCredentialStore: fails closed on permissive modes, "
-    "symlinks, non-regular files, and flock contention") {
+    "Provider Credential Store fails closed on unsafe permissions, symlinks, "
+    "non-regular files, and malformed JSON") {
   TempDir tmp;
   const std::string data_dir = tmp.Path() + "/data";
   const pike::config::ProviderCredentialStore store{data_dir};
@@ -246,38 +256,7 @@ TEST_CASE(
     CHECK(set_res.error().code == pike::ErrorCode::kPermissionDenied);
   }
 
-  SUBCASE("enforces advisory flock contention without blocking") {
-    REQUIRE(store.Set("openai", "sk-1").has_value());
-
-    const std::string lock_path = store.path() + ".lock";
-    const int lock_fd =
-        ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    REQUIRE(lock_fd >= 0);
-    REQUIRE(::flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
-
-    const auto busy_set = store.Set("openai", "sk-2");
-    REQUIRE_FALSE(busy_set.has_value());
-    CHECK(busy_set.error().code == pike::ErrorCode::kBusy);
-
-    const auto busy_rm = store.Remove("openai");
-    REQUIRE_FALSE(busy_rm.has_value());
-    CHECK(busy_rm.error().code == pike::ErrorCode::kBusy);
-
-    const auto busy_load = store.LoadAll();
-    REQUIRE_FALSE(busy_load.has_value());
-    CHECK(busy_load.error().code == pike::ErrorCode::kBusy);
-
-    REQUIRE(::flock(lock_fd, LOCK_UN) == 0);
-    REQUIRE(::close(lock_fd) == 0);
-
-    REQUIRE(store.Set("openai", "sk-2").has_value());
-    const auto got = store.Get("openai");
-    REQUIRE(got.has_value());
-    REQUIRE(got->has_value());
-    CHECK((*got)->api_key == "sk-2");
-  }
-
-  SUBCASE("returns kParseError on malformed 0600 JSON") {
+  SUBCASE("rejects malformed JSON in a 0600 store file") {
     std::error_code ec;
     fs::create_directories(fs::path{data_dir}, ec);
     REQUIRE(!ec);
@@ -296,7 +275,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("ProviderCredentialStore persists snake_case credentials") {
+TEST_CASE("Provider Credential Store persists snake_case wire format") {
   TempDir tmp;
   REQUIRE_FALSE(tmp.Path().empty());
 

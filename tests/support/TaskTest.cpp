@@ -201,17 +201,17 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Task Sleep: timer completion, pre-cancelled token, live cancellation, and "
-    "frame-destruction RAII teardown") {
+    "Task Sleep completes on schedule and cancels cleanly before or during "
+    "wait") {
   EventLoop loop;
 
-  SUBCASE("normal timer completion") {
+  SUBCASE("completes after the requested delay") {
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 5ms));
     CHECK(st.has_value());
     CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
-  SUBCASE("pre-cancelled token completes immediately without arming timer") {
+  SUBCASE("returns cancelled immediately for a pre-cancelled token") {
     CancelSource src;
     src.Cancel();
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
@@ -220,7 +220,7 @@ TEST_CASE(
     CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
-  SUBCASE("mid-sleep CancelSource::Cancel aborts early with kCancelled") {
+  SUBCASE("aborts early when cancelled mid-sleep") {
     CancelSource src;
     (void)loop.ScheduleTimerAfter(5ms, [&src]() { src.Cancel(); });
     const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
@@ -229,8 +229,7 @@ TEST_CASE(
     CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
-  SUBCASE(
-      "destroying unfinished Sleep Task cancels underlying timer via RAII") {
+  SUBCASE("cancelling an unfinished sleep leaves the reactor idle") {
     bool callback_invoked = false;
     pike::AsyncOp op = pike::StartTask(
         loop, pike::Sleep(loop, 30s),
@@ -243,8 +242,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Task WhenAll: tuple and vector concurrency, out-of-order completion, void "
-    "tasks, and RAII teardown") {
+    "Task WhenAll awaits concurrent tasks and cancels pending branches on "
+    "teardown") {
   EventLoop loop;
 
   SUBCASE("variadic tuple WhenAll preserves result positions") {
@@ -307,13 +306,11 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Task StartTask: re-entrant self-cancellation after Sleep wakeup never "
-    "destroys active coroutine frame") {
+    "Task handles re-entrant self-cancellation safely without invoking "
+    "completion callbacks") {
   EventLoop loop;
 
-  SUBCASE(
-      "value Task wakes from Sleep and cancels its own AsyncOp before "
-      "co_return") {
+  SUBCASE("value task can cancel itself after resuming and finish safely") {
     pike::AsyncOp self_op;
     bool ran_after_self_cancel = false;
     bool on_complete_invoked = false;
@@ -342,8 +339,7 @@ TEST_CASE(
     CHECK(pike::test::IsEventLoopIdle(loop));
   }
 
-  SUBCASE(
-      "void Task wakes from Sleep, cancels own AsyncOp, and suspends again") {
+  SUBCASE("void task can cancel itself and suspend again without completing") {
     pike::AsyncOp self_op;
     bool woke_once = false;
     bool woke_second_sleep = false;

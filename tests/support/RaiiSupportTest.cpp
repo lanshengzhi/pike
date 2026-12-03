@@ -90,8 +90,8 @@ TEST_CASE("UniqueFile flushes and closes on scope exit") {
 }
 
 TEST_CASE(
-    "AdvisoryFileLock enforces exclusive lock contention, 0600 mode, and RAII "
-    "unlock") {
+    "AdvisoryFileLock enforces non-blocking lock contention, 0600 permissions, "
+    "and scoped release") {
   TempDir tmp;
   REQUIRE(!tmp.Path().empty());
   const std::string lock_path =
@@ -116,16 +116,42 @@ TEST_CASE(
     REQUIRE(::stat(lock_path.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
 
-    auto second = pike::AdvisoryFileLock::Acquire(
+    auto second_ex = pike::AdvisoryFileLock::Acquire(
         lock_path, {.exclusive = true, .label = "test lock"});
-    REQUIRE(!second.has_value());
-    CHECK(second.error().code == pike::ErrorCode::kBusy);
+    REQUIRE(!second_ex.has_value());
+    CHECK(second_ex.error().code == pike::ErrorCode::kBusy);
+
+    auto contended_sh = pike::AdvisoryFileLock::Acquire(
+        lock_path, {.exclusive = false, .label = "test lock"});
+    REQUIRE(!contended_sh.has_value());
+    CHECK(contended_sh.error().code == pike::ErrorCode::kBusy);
+  }
+
+  // Shared locks coexist without blocking each other while blocking exclusive
+  // acquisition.
+  {
+    auto sh1 = pike::AdvisoryFileLock::Acquire(lock_path, {.exclusive = false});
+    REQUIRE(sh1.has_value());
+    auto sh2 = pike::AdvisoryFileLock::Acquire(lock_path, {.exclusive = false});
+    REQUIRE(sh2.has_value());
+    auto blocked_ex =
+        pike::AdvisoryFileLock::Acquire(lock_path, {.exclusive = true});
+    REQUIRE(!blocked_ex.has_value());
+    CHECK(blocked_ex.error().code == pike::ErrorCode::kBusy);
   }
 
   auto third = pike::AdvisoryFileLock::Acquire(lock_path, {.exclusive = true});
   REQUIRE(third.has_value());
   third->Release();
   CHECK(!third->Held());
+
+  const std::string symlink_path =
+      (std::filesystem::path{tmp.Path()} / "state.link").string();
+  REQUIRE(::symlink(lock_path.c_str(), symlink_path.c_str()) == 0);
+  auto refused = pike::AdvisoryFileLock::Acquire(
+      symlink_path, {.exclusive = true, .no_follow = true});
+  REQUIRE(!refused.has_value());
+  CHECK(refused.error().code == pike::ErrorCode::kPermissionDenied);
 }
 
 TEST_CASE(
