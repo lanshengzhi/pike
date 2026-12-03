@@ -104,6 +104,12 @@ struct ProviderRouteConfig {
   std::map<std::string, std::string> extra_headers{};
 };
 
+enum class ProviderAuthMode : std::uint8_t {
+  kStoredKey = 0,
+  kEnvVar,
+  kNoAuth,
+};
+
 enum class ProviderAuthSource : std::uint8_t {
   kMissing = 0,
   kDirect,

@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::ai {
@@ -173,6 +174,128 @@ struct RuntimeConfig {
   std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
 };
 
+// Directory and CLI/env overrides for disk-backed `ModelRuntime::Open`.
+struct OpenOptions {
+  std::string cwd{};
+  std::string config_dir{};
+  std::string data_dir{};
+  std::string state_dir{};
+  // When disengaged, resolves saved Project Trust without interactive prompts.
+  std::optional<bool> project_trusted{};
+  std::string provider_override{};
+  std::string api_key_override{};
+  std::string model_pattern{};
+  std::vector<std::string> model_scope_patterns{};
+  bool offline{false};
+  bool allow_env_mock{false};
+  std::optional<std::chrono::milliseconds> idle_timeout_override{};
+  std::chrono::seconds cache_ttl{RuntimeConfig::kDefaultCacheTtl};
+  std::function<std::int64_t()> clock{};
+  bool auto_load_cache{true};
+  std::chrono::milliseconds connect_timeout{10'000};
+  std::chrono::milliseconds total_timeout{300'000};
+  std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
+};
+
+// Options for `Catalog().PrepareForExecution(...)`.
+struct ExecCatalogOptions {
+  std::string provider{};
+  std::string model_pattern{};
+  std::chrono::milliseconds cold_probe_timeout{std::chrono::milliseconds{1500}};
+};
+
+// Target selecting an existing configured provider or built-in Provider Preset
+// for `Providers().Probe(...)`.
+struct SavedProviderTarget {
+  std::string name{};
+  bool allow_insecure_http{true};
+};
+
+// Target describing an unsaved/candidate provider endpoint for
+// `Providers().Probe(...)`.
+struct CandidateProviderTarget {
+  std::string name{};
+  std::optional<ProviderProtocol> protocol{};
+  std::string base_url{};
+  std::string api_key_env{};
+  std::string api_key{};
+  std::string stored_api_key{};
+  std::map<std::string, std::string> extra_headers{};
+  bool allow_insecure_http{false};
+};
+
+using ProbeTarget = std::variant<SavedProviderTarget, CandidateProviderTarget>;
+
+struct ProbeOptions {
+  bool save_cache{true};
+  std::chrono::milliseconds connect_timeout{std::chrono::milliseconds{3000}};
+  std::chrono::milliseconds total_timeout{std::chrono::milliseconds{10000}};
+};
+
+struct ProviderProbeResult {
+  bool ok{false};
+  std::string provider{};
+  std::string endpoint_url{};
+  long http_status{0};
+  std::int64_t latency_ms{0};
+  std::size_t model_count{0};
+  std::vector<std::string> sample_model_ids{};
+  std::vector<ModelInfo> models{};
+  std::string error_message{};
+  std::string cache_warning{};
+};
+
+// Request to atomically persist a provider route into `config.json` (secret-
+// free) and, when `auth_mode == kStoredKey`, its API key strictly in the mode-
+// `0600` Provider Credential Store, immediately hot-reloading the runtime.
+struct AddProviderRequest {
+  std::string name{};
+  std::string base_url{};
+  std::optional<ProviderProtocol> protocol{};
+  ProviderAuthMode auth_mode{ProviderAuthMode::kNoAuth};
+  std::string api_key{};
+  std::string api_key_env{};
+  std::map<std::string, std::string> extra_headers{};
+  bool allow_insecure_http{false};
+  std::optional<std::string> default_model{};
+};
+
+struct AddProviderResult {
+  std::string name{};
+  ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
+  std::string base_url{};
+  std::string config_path{};
+  std::string credentials_path{};
+  bool credential_saved{false};
+  std::optional<std::string> default_model{};
+};
+
+struct LoginProviderResult {
+  std::string name{};
+  std::string credentials_path{};
+  bool ready{false};
+};
+
+struct RemoveProviderResult {
+  bool removed_config{false};
+  bool removed_credential{false};
+  bool is_preset{false};
+};
+
+struct ReloadOptions {
+  bool refresh_catalog{false};
+  bool force_refresh{false};
+  std::chrono::milliseconds connect_timeout{0};
+  std::chrono::milliseconds total_timeout{0};
+};
+
+struct ReloadReport {
+  std::vector<ModelInfo> models{};
+  std::vector<ProviderStatus> provider_statuses{};
+  std::vector<std::string> diagnostics{};
+  std::optional<CatalogRefreshReport> refresh{};
+};
+
 // Single concrete deep runtime module in `pike_ai` owning wire-protocol
 // inference dispatch, stream idle-timeout enforcement, four-tier Model Catalog
 // assembly, ETag/TTL disk caching, model/thinking selection, and deterministic
@@ -318,6 +441,13 @@ class ModelRuntime {
     [[nodiscard]] pike::Task<pike::Result<CatalogRefreshReport>> Refresh(
         CatalogRefreshOptions options = {}, pike::CancelToken token = {}) const;
 
+    // Prepares headless execution readiness: 0ms warm cache, non-blocking
+    // background ETag `304` revalidation when stale, bounded cold `/models`
+    // probe when uncached and online, zero network I/O when offline, and an
+    // actionable error when zero providers are ready.
+    [[nodiscard]] pike::Task<pike::Status> PrepareForExecution(
+        ExecCatalogOptions options = {}, pike::CancelToken token = {}) const;
+
     [[nodiscard]] CatalogSubscription SubscribeUpdated(
         std::function<void()> callback) const;
 
@@ -326,6 +456,46 @@ class ModelRuntime {
     explicit CatalogView(Impl* impl) noexcept : impl_(impl) {}
     Impl* impl_{nullptr};
   };
+
+  class ProviderAdminView {
+   public:
+    // Probes either a saved provider/preset or a candidate endpoint over the
+    // shared `HttpClient` with `record_trace = false` and optional atomic cache
+    // persistence.
+    [[nodiscard]] pike::Task<pike::Result<ProviderProbeResult>> Probe(
+        ProbeTarget target, ProbeOptions options = {},
+        pike::CancelToken token = {}) const;
+
+    // Atomically persists provider route/credential changes to disk (secret-
+    // free `config.json`, `0600` Provider Credential Store), immediately hot-
+    // reloads in-memory routing/catalog state, and broadcasts `CatalogUpdated`.
+    // Fails with `ErrorCode::kInvalidArgument` on non-disk (`FromConfig` /
+    // `CreateMock`) instances.
+    [[nodiscard]] pike::Result<AddProviderResult> Add(
+        const AddProviderRequest& request) const;
+    [[nodiscard]] pike::Result<LoginProviderResult> Login(
+        std::string_view name, std::string_view api_key) const;
+    [[nodiscard]] pike::Result<bool> Logout(std::string_view name) const;
+    [[nodiscard]] pike::Result<RemoveProviderResult> Remove(
+        std::string_view name) const;
+
+    // Reloads disk config, `0600` credentials, and catalog cache in place with
+    // optional remote refresh, broadcasting `CatalogUpdated`. Fails with
+    // `ErrorCode::kInvalidArgument` on non-disk instances.
+    [[nodiscard]] pike::Task<pike::Result<ReloadReport>> Reload(
+        ReloadOptions options = {}, pike::CancelToken token = {}) const;
+
+   private:
+    friend class ModelRuntime;
+    explicit ProviderAdminView(Impl* impl) noexcept : impl_(impl) {}
+    Impl* impl_{nullptr};
+  };
+
+  // Disk-backed runtime reading `config.json`, `0600` Provider Credential
+  // Store, and `model-catalog-cache.json` from explicit directory overrides or
+  // XDG paths.
+  [[nodiscard]] static pike::Result<ModelRuntime> Open(
+      pike::HttpClient& http, OpenOptions options = {});
 
   // Pure in-memory runtime backed by `http` with zero implicit `config.json`
   // reads.
@@ -348,6 +518,7 @@ class ModelRuntime {
       PIKE_LIFETIMEBOUND;
   [[nodiscard]] CatalogView Catalog() noexcept PIKE_LIFETIMEBOUND;
   [[nodiscard]] ConstCatalogView Catalog() const noexcept PIKE_LIFETIMEBOUND;
+  [[nodiscard]] ProviderAdminView Providers() noexcept PIKE_LIFETIMEBOUND;
 
  private:
   explicit ModelRuntime(std::unique_ptr<Impl> impl) noexcept;

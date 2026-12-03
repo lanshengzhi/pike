@@ -72,7 +72,7 @@ function(pike_verify_architecture_boundaries)
   # `LAYER_ALLOWED_PIKE_SUBDIRS` in `scripts/check_architecture_rules.py`).
   set(_allowed_pike_support "")
   set(_allowed_pike_config pike_support)
-  set(_allowed_pike_ai pike_support)
+  set(_allowed_pike_ai pike_support pike_config)
   set(_allowed_pike_tools pike_support pike_config pike_ai)
   set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)
   set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)
@@ -156,6 +156,27 @@ function(pike_verify_architecture_boundaries)
       endif()
     endforeach()
   endforeach()
+
+  # Rule 2b: `pike_ai` links `pike_config` strictly PRIVATE (never PUBLIC or
+  # INTERFACE). For STATIC targets, CMake records PRIVATE links as
+  # `$<LINK_ONLY:pike_config>` in INTERFACE_LINK_LIBRARIES while PUBLIC/INTERFACE
+  # links appear unwrapped as `pike_config`.
+  if(TARGET pike_ai)
+    get_target_property(_ai_iface_links pike_ai INTERFACE_LINK_LIBRARIES)
+    if(_ai_iface_links)
+      foreach(_dep IN LISTS _ai_iface_links)
+        if("${_dep}" STREQUAL "$<LINK_ONLY:pike_config>")
+          continue()
+        endif()
+        if("${_dep}" STREQUAL "pike_config" OR
+           _dep MATCHES "(^|[^A-Za-z0-9_])pike_config([^A-Za-z0-9_]|$)")
+          list(APPEND violations
+            "Public interface violation: 'pike_ai' must link 'pike_config' strictly PRIVATE (not PUBLIC/INTERFACE)"
+          )
+        endif()
+      endforeach()
+    endif()
+  endif()
 
   # Rule 3: Frontend sublayer isolation + direct allowlist + graph recording.
   foreach(fe_target IN ITEMS pike_frontend pike_cli pike_tui pike pike_tests)
