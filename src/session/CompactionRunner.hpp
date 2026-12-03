@@ -25,7 +25,6 @@ struct CompactionRunSpec {
   bool force{false};
   bool will_retry_on_success{false};
   std::string nothing_to_compact_error{};
-  CompactionSummarizer summarizer{};
 };
 
 // Runs one coroutine-native compaction pass, commits the resulting

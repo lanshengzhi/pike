@@ -71,9 +71,6 @@ struct SessionOpenSpec {
   // Optional base session directory override (`--session-dir`); empty resolves
   // `PIKE_SESSION_DIR` then `<data_dir>/sessions/--<encoded-cwd>--`.
   std::string session_dir{};
-  // Optional record id to branch from after opening (used by tests /
-  // programmatic hosts).
-  std::string fork_record_id{};
   // Optional parent session path/id recorded in the session header.
   std::string parent_session_id{};
 
@@ -103,13 +100,11 @@ struct SessionOpenSpec {
   }
 
   [[nodiscard]] static SessionOpenSpec Open(std::string path_or_id,
-                                            std::string session_dir = {},
-                                            std::string fork_record_id = {}) {
+                                            std::string session_dir = {}) {
     SessionOpenSpec spec;
     spec.mode = Mode::kOpen;
     spec.session_arg = std::move(path_or_id);
     spec.session_dir = std::move(session_dir);
-    spec.fork_record_id = std::move(fork_record_id);
     return spec;
   }
 
@@ -226,17 +221,10 @@ class SessionCoordinator {
     pike::config::QueueDeliveryMode follow_up_mode{
         pike::config::QueueDeliveryMode::kOneAtATime};
     bool auto_retry_enabled{true};
-    // Optional safety bound on model requests per Prompt Run. Empty (the
-    // default) sets no bound, so long tool chains and queued-message
-    // continuations are not artificially cut short; interrupt remains the user
-    // escape hatch.
-    std::optional<std::size_t> max_turns{};
     std::chrono::milliseconds user_bash_timeout{30000};
     std::string user_bash_working_directory{};
     RecoveryConfig recovery{};
     CompactionConfig compaction{};
-    // Optional summarizer override; empty uses the active Provider Adapter.
-    CompactionSummarizer summarizer{};
     // Upper bound on queued Steering/Follow-Up messages, so a runaway frontend
     // cannot grow the queue without limit. Reaching it rejects further
     // submissions with kInvalidArgument.

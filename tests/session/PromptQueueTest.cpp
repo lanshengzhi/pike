@@ -15,6 +15,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,6 +41,7 @@ using pike::session::QueuedPromptsChanged;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
+using pike::session::RecoveryRetryScheduled;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
@@ -191,6 +193,48 @@ TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
     CHECK(adapter.Requests()[1].messages.back().content == "steer-1");
     CHECK(adapter.Requests()[2].messages.back().content == "steer-2");
     CHECK(adapter.Requests()[3].messages.back().content == "follow-1");
+    CHECK(coord.Snapshot().queued_prompts.empty());
+    VerifyPatches(live, coord.Snapshot());
+  }
+
+  SUBCASE("steering outranks a follow-up submitted earlier") {
+    MockScript script;
+    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("after steer"),
+                    TextTurn("after followup")};
+    SessionTestFixture::Run run{loop,
+                                pipeline,
+                                std::move(script),
+                                "s-steer-priority",
+                                {.model = "mock-model"}};
+    auto& [adapter, owned_coordinator, coord] = run;
+    auto live = OnFirst<ToolStarted>(coord, [&] {
+      // Queue follow-up first, then steering: steering must still inject first.
+      REQUIRE(coord
+                  .Submit(SessionCommand{
+                      SubmitPrompt{.prompt = "follow-up msg",
+                                   .delivery = PromptDelivery::kFollowUp}})
+                  .has_value());
+      REQUIRE(
+          coord
+              .Submit(SessionCommand{SubmitPrompt{
+                  .prompt = "steer msg", .delivery = PromptDelivery::kSteer}})
+              .has_value());
+    });
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
+                .has_value());
+    REQUIRE(adapter.Requests().size() == 3);
+    auto has_user = [](const pike::ai::InferenceRequest& req,
+                       std::string_view text) {
+      for (const auto& m : req.messages) {
+        if (m.role == pike::ai::MessageRole::kUser && m.content == text) {
+          return true;
+        }
+      }
+      return false;
+    };
+    CHECK(has_user(adapter.Requests()[1], "steer msg"));
+    CHECK_FALSE(has_user(adapter.Requests()[1], "follow-up msg"));
+    CHECK(has_user(adapter.Requests()[2], "follow-up msg"));
     CHECK(coord.Snapshot().queued_prompts.empty());
     VerifyPatches(live, coord.Snapshot());
   }
@@ -425,4 +469,47 @@ TEST_CASE(
     REQUIRE(applied.has_value());
     CHECK(*applied == coord.Snapshot());
   }
+}
+
+TEST_CASE(
+    "Prompt Queue retains pending prompts when an Interrupt aborts retry "
+    "backoff") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  MockScript script;
+  MockTurn rate_limit;
+  rate_limit.terminal_error =
+      pike::MakeError(pike::ErrorCode::kRateLimited, "429");
+  script.turns = {std::move(rate_limit), TextTurn("later ok")};
+  MockAdapter adapter{std::move(script)};
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.recovery.max_retries = 2;
+  cfg.recovery.base_retry_delay = std::chrono::milliseconds{500};
+  auto coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
+                                               "s-retry-queue", cfg);
+
+  bool interrupted = false;
+  auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
+    if (interrupted) return;
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
+        interrupted = true;
+        CHECK(coord
+                  ->Submit(SessionCommand{
+                      SubmitPrompt{.prompt = "queued steer",
+                                   .delivery = PromptDelivery::kSteer}})
+                  .has_value());
+        CHECK(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
+      }
+    }
+  });
+
+  (void)pike::test::SubmitPromptAndWait(loop, *coord, SubmitPrompt{"first"});
+  sub.Reset();
+  REQUIRE(interrupted);
+  CHECK(coord->Snapshot().last_outcome == pike::session::RunOutcome::kAborted);
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts.front().text == "queued steer");
 }

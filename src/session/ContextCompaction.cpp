@@ -107,16 +107,21 @@ constexpr std::string_view kBranchSummaryPreamble =
     "The user explored a different conversation branch before returning here.\n"
     "Summary of that exploration:\n\n";
 
-std::size_t DefaultTokenEstimate(std::string_view text) noexcept {
-  return text.size() / 4 + (text.size() % 4 == 0 ? 0 : 1);
-}
+struct CompactionPlan {
+  std::size_t compacted_record_count{0};
+  std::size_t kept_record_count{0};
+  std::string first_kept_record_id{};
+  std::int64_t tokens_before{0};
+  std::string transcript_digest{};
+  std::string fallback_summary{};
+  std::string previous_summary{};
+  std::string custom_instructions{};
+  std::size_t max_summary_tokens{2048};
+  bool is_split_turn{false};
+};
 
-std::size_t EstimateTextTokens(const CompactionConfig& config,
-                               std::string_view text) {
-  if (config.token_estimator) {
-    return config.token_estimator(text);
-  }
-  return DefaultTokenEstimate(text);
+std::size_t EstimateTextTokens(std::string_view text) noexcept {
+  return text.size() / 4 + (text.size() % 4 == 0 ? 0 : 1);
 }
 
 // Truncates to at most max_bytes without splitting a UTF-8 code point.
@@ -320,50 +325,48 @@ std::size_t CountContentBlockImageTokens(
 }
 
 std::size_t CountAssistantThinkingTokens(
-    const CompactionConfig& config,
     std::span<const pike::ai::AssistantBlock> blocks) {
   std::size_t total = 0;
   for (const pike::ai::AssistantBlock& blk : blocks) {
     if (const auto* th = std::get_if<pike::ai::ThinkingBlock>(&blk)) {
-      total += EstimateTextTokens(config, th->thinking);
+      total += EstimateTextTokens(th->thinking);
     }
   }
   return total;
 }
 
 std::size_t EstimateToolSchemasTokens(
-    const CompactionConfig& config,
     std::span<const pike::ai::ToolSchema> tools) {
   std::size_t total = 0;
   for (const pike::ai::ToolSchema& tool : tools) {
-    total += EstimateTextTokens(config, tool.name);
-    total += EstimateTextTokens(config, tool.description);
-    total += EstimateTextTokens(config, tool.parameters_json);
+    total += EstimateTextTokens(tool.name);
+    total += EstimateTextTokens(tool.description);
+    total += EstimateTextTokens(tool.parameters_json);
   }
   return total;
 }
 
 std::size_t EstimateRequestTokensImpl(
-    const CompactionConfig& config, const pike::ai::InferenceRequest& request) {
-  std::size_t total = EstimateTextTokens(config, request.system) +
-                      EstimateToolSchemasTokens(config, request.tools);
+    const pike::ai::InferenceRequest& request) {
+  std::size_t total = EstimateTextTokens(request.system) +
+                      EstimateToolSchemasTokens(request.tools);
   for (const pike::ai::ModelMessage& message : request.messages) {
-    total += EstimateTextTokens(config, message.tool_call_id);
+    total += EstimateTextTokens(message.tool_call_id);
     if (message.role == pike::ai::MessageRole::kAssistant &&
         !message.blocks.empty()) {
       bool has_text_block = false;
       for (const pike::ai::AssistantBlock& block : message.blocks) {
         std::visit(
-            [&total, &has_text_block, &config](const auto& value) {
+            [&total, &has_text_block](const auto& value) {
               using T = std::decay_t<decltype(value)>;
               if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
                 has_text_block = true;
-                total += EstimateTextTokens(config, value.text);
+                total += EstimateTextTokens(value.text);
               } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
-                total += EstimateTextTokens(config, value.thinking);
+                total += EstimateTextTokens(value.thinking);
               } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
-                total += EstimateTextTokens(config, value.name);
-                total += EstimateTextTokens(config, value.input_json);
+                total += EstimateTextTokens(value.name);
+                total += EstimateTextTokens(value.input_json);
               } else {
                 static_assert(false, "unhandled assistant block");
               }
@@ -371,7 +374,7 @@ std::size_t EstimateRequestTokensImpl(
             block);
       }
       if (!has_text_block && !message.content.empty()) {
-        total += EstimateTextTokens(config, message.content);
+        total += EstimateTextTokens(message.content);
       }
       continue;
     }
@@ -379,11 +382,11 @@ std::size_t EstimateRequestTokensImpl(
       bool has_text_block = false;
       for (const pike::ai::ContentBlock& block : message.content_blocks) {
         std::visit(
-            [&total, &has_text_block, &config](const auto& value) {
+            [&total, &has_text_block](const auto& value) {
               using T = std::decay_t<decltype(value)>;
               if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
                 has_text_block = true;
-                total += EstimateTextTokens(config, value.text);
+                total += EstimateTextTokens(value.text);
               } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
                 total += kEstimatedTokensPerImage;
               } else {
@@ -393,32 +396,31 @@ std::size_t EstimateRequestTokensImpl(
             block);
       }
       if (!has_text_block && !message.content.empty()) {
-        total += EstimateTextTokens(config, message.content);
+        total += EstimateTextTokens(message.content);
       }
       continue;
     }
-    total += EstimateTextTokens(config, message.content);
+    total += EstimateTextTokens(message.content);
   }
   return total;
 }
 
-std::size_t EstimateRecordTokens(const CompactionConfig& config,
-                                 const ConversationRecord& record) {
+std::size_t EstimateRecordTokens(const ConversationRecord& record) {
   std::size_t total = EstimateTextTokens(
-      config, RenderRecord(record, std::numeric_limits<std::size_t>::max()));
+      RenderRecord(record, std::numeric_limits<std::size_t>::max()));
   if (const auto* user = std::get_if<UserPromptRecord>(&record)) {
     total += CountContentBlockImageTokens(user->content_blocks);
   } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
     total += CountContentBlockImageTokens(tool->content_blocks);
   } else if (const auto* delta =
                  std::get_if<RuntimeContextDeltaRecord>(&record)) {
-    total += EstimateToolSchemasTokens(config, delta->added_tools);
+    total += EstimateToolSchemasTokens(delta->added_tools);
   } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record)) {
     if (asst->stop_reason != "aborted" && asst->stop_reason != "error") {
       if (!asst->blocks.empty()) {
-        total += CountAssistantThinkingTokens(config, asst->blocks);
+        total += CountAssistantThinkingTokens(asst->blocks);
       } else if (!asst->reasoning.empty()) {
-        total += EstimateTextTokens(config, asst->reasoning);
+        total += EstimateTextTokens(asst->reasoning);
       }
     }
   }
@@ -431,7 +433,6 @@ std::size_t EstimateRecordTokens(const CompactionConfig& config,
 // measured usage exists (e.g., first turn, right after compaction, or
 // usage-free mocks).
 std::optional<std::size_t> EstimateAnchoredContextTokens(
-    const CompactionConfig& config,
     std::span<const detail::LineageEntry> entries,
     const detail::ActiveWindow& window) {
   const std::size_t count = entries.size();
@@ -456,10 +457,10 @@ std::optional<std::size_t> EstimateAnchoredContextTokens(
     for (std::size_t j = i; j < count; ++j) {
       const ConversationRecord& rec = *entries[j].record;
       if (detail::IsVisibleContent(rec)) {
-        trailing += EstimateRecordTokens(config, rec);
+        trailing += EstimateRecordTokens(rec);
       } else if (const auto* delta =
                      std::get_if<RuntimeContextDeltaRecord>(&rec)) {
-        trailing += EstimateToolSchemasTokens(config, delta->added_tools);
+        trailing += EstimateToolSchemasTokens(delta->added_tools);
       }
     }
     return measured + trailing;
@@ -486,7 +487,7 @@ std::string AssembleBoundedDigest(std::span<const std::string> rendered,
   bool omitted = false;
   for (auto it = rendered.rbegin(); it != rendered.rend(); ++it) {
     const std::size_t sep = selected.empty() ? 0 : 1;
-    const std::size_t entry_tokens = EstimateTextTokens(config, *it);
+    const std::size_t entry_tokens = EstimateTextTokens(*it);
     const bool over_bytes = used_bytes + sep + it->size() > byte_budget;
     const bool over_tokens =
         token_budget > 0 && used_tokens + entry_tokens > token_budget;
@@ -563,7 +564,7 @@ std::size_t ChooseCutPoint(const CompactionConfig& config,
     if (!detail::IsVisibleContent(record)) {
       continue;
     }
-    accumulated += EstimateRecordTokens(config, record);
+    accumulated += EstimateRecordTokens(record);
     if (accumulated >= config.keep_recent_tokens) {
       const auto it =
           std::lower_bound(cut_points.begin(), cut_points.end(), i - 1);
@@ -638,8 +639,7 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
   CompactionPlan plan;
   plan.compacted_record_count = content_count;
   plan.kept_record_count = count - cut;
-  if (const auto anchored =
-          EstimateAnchoredContextTokens(config, entries, window);
+  if (const auto anchored = EstimateAnchoredContextTokens(entries, window);
       anchored.has_value()) {
     plan.tokens_before = static_cast<std::int64_t>(*anchored);
   } else {
@@ -648,7 +648,7 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
         request.system_prompt, history, request.model,
         ContextCompiler::Options{.fallback_tools = request.fallback_tools});
     plan.tokens_before =
-        static_cast<std::int64_t>(EstimateRequestTokensImpl(config, compiled));
+        static_cast<std::int64_t>(EstimateRequestTokensImpl(compiled));
   }
   plan.previous_summary = window.last_boundary < cut
                               ? std::string{window.previous_summary}
@@ -905,25 +905,6 @@ pike::Task<Result<StreamedSummary>> StreamSummary(
   co_return out;
 }
 
-pike::Task<Result<StreamedSummary>> SummarizePlanOrStream(
-    const CompactionPlan& plan, const CompactionSummarizer& summarizer,
-    pike::ai::ProviderAdapter& adapter, pike::ai::InferenceRequest request,
-    pike::CancelToken token) {
-  if (token.IsCancelled()) {
-    co_return Fail(ErrorCode::kCancelled, "summarization cancelled");
-  }
-  if (summarizer) {
-    auto summary = summarizer(plan);
-    if (!summary.has_value()) {
-      co_return std::unexpected(std::move(summary.error()));
-    }
-    co_return StreamedSummary{.text = std::move(*summary),
-                              .usage = std::nullopt};
-  }
-  co_return co_await StreamSummary(adapter, std::move(request),
-                                   std::move(token));
-}
-
 Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
     CompactionPlan plan, std::string summary,
     std::optional<pike::ai::TokenUsage> usage, std::size_t max_summary_bytes) {
@@ -974,11 +955,9 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   }
   CompactionPlan plan_value = std::move(**plan);
   pike::ai::InferenceRequest summary_req =
-      request.summarizer ? pike::ai::InferenceRequest{}
-                         : BuildCompactionRequest(plan_value, request.model);
+      BuildCompactionRequest(plan_value, request.model);
   auto streamed =
-      co_await SummarizePlanOrStream(plan_value, request.summarizer, adapter,
-                                     std::move(summary_req), std::move(token));
+      co_await StreamSummary(adapter, std::move(summary_req), std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
   }
@@ -1001,12 +980,9 @@ pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
   }
   CompactionPlan plan = std::move(*maybe_plan);
   pike::ai::InferenceRequest summary_req =
-      request.summarizer
-          ? pike::ai::InferenceRequest{}
-          : BuildBranchSummaryInferenceRequest(plan, request.model);
+      BuildBranchSummaryInferenceRequest(plan, request.model);
   auto streamed =
-      co_await SummarizePlanOrStream(plan, request.summarizer, adapter,
-                                     std::move(summary_req), std::move(token));
+      co_await StreamSummary(adapter, std::move(summary_req), std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
   }
@@ -1052,7 +1028,7 @@ ContextCompaction::SummarizeBranch(const ConversationHistory& history,
 
 std::size_t ContextCompaction::EstimateRequestTokens(
     const pike::ai::InferenceRequest& request) const {
-  return EstimateRequestTokensImpl(config_, request);
+  return EstimateRequestTokensImpl(request);
 }
 
 std::size_t ContextCompaction::EstimateContextTokens(
@@ -1066,8 +1042,7 @@ std::size_t ContextCompaction::EstimateContextTokens(
     entries.push_back(detail::LineageEntry{.record_id = {}, .record = &rec});
   }
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  if (const auto anchored =
-          EstimateAnchoredContextTokens(config_, entries, window);
+  if (const auto anchored = EstimateAnchoredContextTokens(entries, window);
       anchored.has_value()) {
     return *anchored;
   }

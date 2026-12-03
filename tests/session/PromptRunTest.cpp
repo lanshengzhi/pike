@@ -41,14 +41,12 @@ using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
 using pike::session::ConversationRecord;
 using pike::session::InterruptRun;
-using pike::session::PromptDelivery;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
 using pike::session::RecoveryConfig;
 using pike::session::RecoveryRetryCountdown;
 using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
-using pike::session::RuntimeContextDeltaRecord;
 using pike::session::RunUserBash;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
@@ -56,7 +54,6 @@ using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
 using pike::session::SwitchBranch;
 using pike::session::ToolExecutionRecord;
-using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CountPatches;
@@ -93,8 +90,7 @@ RecoveryConfig FastRecovery(std::chrono::milliseconds base,
 }  // namespace
 
 TEST_CASE(
-    "PromptRun: multi-turn tool loop, error survival, max_turns, and live "
-    "streaming") {
+    "Prompt Run: multi-turn tool loop, error survival, and live streaming") {
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
   WriteFile(workspace.Path() + "/target.txt", "before\n");
@@ -144,8 +140,8 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "tool failures feed back without aborting; adapter errors & max_turns "
-      "fail cleanly") {
+      "tool failures feed back without aborting and provider errors fail "
+      "cleanly") {
     MockScript script;
     script.turns = {
         ToolTurn({Call("bad", "read", R"({"path":"missing.txt"})")}),
@@ -167,76 +163,7 @@ TEST_CASE(
         loop, err_run.coordinator, SubmitPrompt{"hi"});
     REQUIRE_FALSE(err_res.has_value());
     CHECK(err_res.error().code == pike::ErrorCode::kAuthError);
-
-    MockScript loop_script;
-    for (int i = 0; i < 4; ++i) {
-      loop_script.turns.push_back(ToolTurn(
-          {Call("t" + std::to_string(i), "read", R"({"path":"target.txt"})")}));
-    }
-    SessionCoordinator::Config bound_cfg;
-    bound_cfg.max_turns = 2;
-    SessionTestFixture::Run bound_run{loop, pipeline, std::move(loop_script),
-                                      "s-max", bound_cfg};
-    const auto bound_res = pike::test::SubmitPromptAndWait(
-        loop, bound_run.coordinator, SubmitPrompt{"loop"});
-    REQUIRE_FALSE(bound_res.has_value());
-    CHECK(bound_res.error().code == pike::ErrorCode::kInternal);
-    CHECK(bound_run.adapter.Requests().size() == 2);
   }
-}
-
-TEST_CASE(
-    "PromptRun: steering and follow-up ordering at tool and settle "
-    "boundaries") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  WriteFile(workspace.Path() + "/f.txt", "ok\n");
-
-  MockScript script;
-  script.turns = {
-      ToolTurn({Call("c1", "read", R"({"path":"f.txt"})")}),
-      TextTurn("after steer"),
-      TextTurn("after followup"),
-  };
-  SessionTestFixture::Run run{loop, pipeline, std::move(script), "s-queue", {}};
-
-  bool queued = false;
-  auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
-    if (queued) return;
-    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-      if (std::holds_alternative<ToolStarted>(p->payload)) {
-        queued = true;
-        // Queue follow-up first, then steering: steering must still win first!
-        CHECK(run.coordinator
-                  .Submit(SessionCommand{
-                      SubmitPrompt{.prompt = "follow-up msg",
-                                   .delivery = PromptDelivery::kFollowUp}})
-                  .has_value());
-        CHECK(
-            run.coordinator
-                .Submit(SessionCommand{SubmitPrompt{
-                    .prompt = "steer msg", .delivery = PromptDelivery::kSteer}})
-                .has_value());
-      }
-    }
-  });
-
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                          SubmitPrompt{"initial"})
-              .has_value());
-  sub.Reset();
-  REQUIRE(run.adapter.Requests().size() == 3);
-  // Turn 2 received steer msg (not follow-up); turn 3 received follow-up.
-  auto has_user = [](const pike::ai::InferenceRequest& req,
-                     std::string_view t) {
-    for (const auto& m : req.messages) {
-      if (m.role == MessageRole::kUser && m.content == t) return true;
-    }
-    return false;
-  };
-  CHECK(has_user(run.adapter.Requests()[1], "steer msg"));
-  CHECK_FALSE(has_user(run.adapter.Requests()[1], "follow-up msg"));
-  CHECK(has_user(run.adapter.Requests()[2], "follow-up msg"));
 }
 
 TEST_CASE(
@@ -456,8 +383,7 @@ TEST_CASE(
       .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}}};
   auto resumed_coord = pike::test::OpenDurableSession(
       loop, resumed_adapter, resumed_pipe,
-      pike::session::SessionOpenSpec::Open(locator, session_dir.path(),
-                                           promoted_tip));
+      pike::session::SessionOpenSpec::Open(locator, session_dir.path()));
   REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
                                           SubmitPrompt{"on the resumed branch"})
               .has_value());
@@ -481,8 +407,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "PromptRun: resource reload records changed and removed system prompt "
-    "sections") {
+    "Prompt Run: resource reload delivers changed and removed system prompt "
+    "sections via append-only Runtime Context Delta") {
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
   TempDir config_dir;
@@ -498,7 +424,7 @@ TEST_CASE(
   SessionTestFixture::Run run{
       loop, pipeline,
       MockScript{.turns = {TextTurn("initial"), TextTurn("updated"),
-                           TextTurn("removed")}},
+                           TextTurn("removed"), TextTurn("steady")}},
       "s-resource-reload", cfg};
   auto& coord = run.coordinator;
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"initial"})
@@ -516,19 +442,48 @@ TEST_CASE(
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t3"})
               .has_value());
 
-  std::vector<std::string> deltas;
-  for (const auto& entry : coord.Snapshot().records) {
-    if (const auto* delta =
-            std::get_if<RuntimeContextDeltaRecord>(&entry.record);
-        delta != nullptr && delta->kind == "resources_reload") {
-      CHECK(delta->content.find("STABLE_RULES_DO_NOT_REDUMP") ==
-            std::string::npos);
-      deltas.push_back(delta->content);
-    }
+  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t4"})
+              .has_value());
+
+  REQUIRE(run.adapter.Requests().size() == 4);
+  const auto& req0 = run.adapter.Requests()[0];
+  const auto& req1 = run.adapter.Requests()[1];
+  const auto& req2 = run.adapter.Requests()[2];
+  const auto& req3 = run.adapter.Requests()[3];
+
+  // Session Genesis freezes the initial system prompt verbatim across reloads.
+  CHECK(req0.system.find("STABLE_RULES_DO_NOT_REDUMP") != std::string::npos);
+  CHECK(req0.system.find("APPEND_V1") != std::string::npos);
+  CHECK(req1.system == req0.system);
+  CHECK(req2.system == req0.system);
+  CHECK(req3.system == req0.system);
+
+  // Turn 2 appends an update delta containing APPEND_V2 without re-dumping
+  // unchanged sections.
+  REQUIRE(req1.messages.size() == req0.messages.size() + 3);
+  CHECK(req1.messages[0] == req0.messages[0]);
+  const std::string& update_delta = req1.messages[2].content;
+  CHECK(update_delta.find("APPEND_V2") != std::string::npos);
+  CHECK(update_delta.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
+
+  // Turn 3 keeps the prior prefix byte-identical and appends a removal delta
+  // without re-dumping unchanged sections or stale APPEND_V2 content.
+  REQUIRE(req2.messages.size() == req1.messages.size() + 3);
+  for (std::size_t i = 0; i < req1.messages.size(); ++i) {
+    CHECK(req2.messages[i] == req1.messages[i]);
   }
-  REQUIRE(deltas.size() == 2);
-  CHECK(deltas.front().find("APPEND_V2") != std::string::npos);
-  CHECK(deltas.back().ends_with("addendum"));
+  const std::string& removal_delta = req2.messages[5].content;
+  CHECK_FALSE(removal_delta.empty());
+  CHECK(removal_delta.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
+  CHECK(removal_delta.find("APPEND_V2") == std::string::npos);
+
+  // Turn 4 after an unchanged reload appends no extra delta message.
+  REQUIRE(req3.messages.size() == req2.messages.size() + 2);
+  for (std::size_t i = 0; i < req2.messages.size(); ++i) {
+    CHECK(req3.messages[i] == req2.messages[i]);
+  }
 }
 
 TEST_CASE(
@@ -697,8 +652,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "PromptRun: ToolErrorPresentation omits Error prefix for tool-rendered "
-    "bash failures while keeping it for framework errors") {
+    "Prompt Run: tool-rendered Command Execution failures omit framework error "
+    "prefix while validation errors keep it") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,

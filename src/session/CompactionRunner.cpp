@@ -30,7 +30,6 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
       .fallback_tools = fallback_tools,
       .custom_instructions = std::move(spec.custom_instructions),
       .force = spec.force,
-      .summarizer = std::move(spec.summarizer),
   };
 
   auto boundary =

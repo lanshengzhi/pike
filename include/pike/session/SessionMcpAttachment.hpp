@@ -7,7 +7,6 @@
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -82,9 +81,6 @@ class SessionMcpAttachment {
   // an empty `AsyncOp`.
   [[nodiscard]] pike::AsyncOp WatchStartup(
       std::move_only_function<void(Status)> on_complete);
-
-  [[nodiscard]] std::size_t ToolCount() const noexcept;
-  [[nodiscard]] bool IsStartupPending() const noexcept;
 
  private:
   struct Impl;

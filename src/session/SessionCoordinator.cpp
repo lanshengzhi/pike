@@ -795,7 +795,6 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
           .nothing_to_compact_error =
               "nothing to compact: the active context already fits the "
               "keep-recent budget",
-          .summarizer = config.summarizer,
       },
       [weak]() { return weak.Alive(); },
       [this](const ConversationRecord& rec) -> pike::Status {
@@ -1189,7 +1188,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
           .reserve_tokens =
               broker.State()
                   .resources.settings.tui.branch_summary.reserve_tokens,
-          .summarizer = config.summarizer,
       },
       active_branch_summary.cancel.Token());
 

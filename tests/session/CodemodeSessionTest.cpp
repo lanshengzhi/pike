@@ -90,8 +90,9 @@ bool IsPidDead(pid_t pid) {
 }  // namespace
 
 TEST_CASE(
-    "SessionCoordinator: InterruptRun during codemode aborts nested calls, "
-    "preserves partial output and call summary, and settles as Aborted") {
+    "Session Coordinator: Interrupt during Script Execution aborts nested "
+    "calls, preserves partial output and call summary, and settles as "
+    "Aborted") {
   pike::EventLoop loop;
   TempDir workspace;
   const std::string artifacts_dir = workspace.Path() + "/artifacts";
@@ -235,8 +236,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: codemode kToolRenderedBody failure framing and "
-    "session-scoped Output Spill persist cleanly across turns") {
+    "Session Coordinator: Script Execution failure framing and session-scoped "
+    "Output Spill persist cleanly across turns") {
   pike::EventLoop loop;
   TempDir workspace;
   const std::string artifacts_dir = workspace.Path() + "/artifacts";
@@ -343,8 +344,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: streams live codemode ToolProgressUpdated patches "
-    "with Apply(Base, Patches...) == Snapshot() and zero orphan active_tools") {
+    "Session Coordinator: streams live Script Execution progress through Read "
+    "Model with zero orphan active tools") {
   using pike::session::ApplyReadModelPatch;
   using pike::session::ApplyReadModelPatches;
   using pike::session::ReadModelBase;
