@@ -971,15 +971,27 @@ struct ModelRuntime::Impl {
     }
 
     if (!out.scoped_models.empty()) {
-      const ScopedModel& first = out.scoped_models.front();
-      out.model = first.model;
-      out.provider = first.model.provider;
-      out.model_key = FormatModelKey(first.model);
-      const std::optional<ThinkingLevel> desired =
-          spec.explicit_thinking.has_value() ? spec.explicit_thinking
-                                             : first.thinking_level;
-      out.thinking_level = ClampOptionalThinking(out.model, desired);
-      return out;
+      const ScopedModel* chosen_scoped = nullptr;
+      if (!preferred_provider.empty()) {
+        for (const ScopedModel& sm : out.scoped_models) {
+          if (sm.model.provider == preferred_provider) {
+            chosen_scoped = &sm;
+            break;
+          }
+        }
+      } else {
+        chosen_scoped = &out.scoped_models.front();
+      }
+      if (chosen_scoped != nullptr) {
+        out.model = chosen_scoped->model;
+        out.provider = chosen_scoped->model.provider;
+        out.model_key = FormatModelKey(chosen_scoped->model);
+        const std::optional<ThinkingLevel> desired =
+            spec.explicit_thinking.has_value() ? spec.explicit_thinking
+                                               : chosen_scoped->thinking_level;
+        out.thinking_level = ClampOptionalThinking(out.model, desired);
+        return out;
+      }
     }
 
     const ModelInfo* chosen = nullptr;
@@ -990,6 +1002,17 @@ struct ModelRuntime::Impl {
           break;
         }
       }
+    }
+    if (chosen == nullptr && !out.scoped_models.empty()) {
+      const ScopedModel& first = out.scoped_models.front();
+      out.model = first.model;
+      out.provider = first.model.provider;
+      out.model_key = FormatModelKey(first.model);
+      const std::optional<ThinkingLevel> desired =
+          spec.explicit_thinking.has_value() ? spec.explicit_thinking
+                                             : first.thinking_level;
+      out.thinking_level = ClampOptionalThinking(out.model, desired);
+      return out;
     }
     if (chosen == nullptr && !chat_models.empty()) {
       chosen = &chat_models.front();

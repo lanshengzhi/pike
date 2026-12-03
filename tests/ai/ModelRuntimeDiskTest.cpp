@@ -702,14 +702,46 @@ TEST_CASE(
       CHECK(rejected.error().message.find("config.json") != std::string::npos);
     }
     CHECK_FALSE(std::filesystem::exists(opts.config_dir + "/config.json"));
+
+    // Updating an existing provider that previously had a legacy auth header in
+    // config.json scrubs the secret auth header while preserving non-secret
+    // custom headers.
+    REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
+                                    R"({
+          "providers": {
+            "legacy_gw": {
+              "protocol": "openai_chat_completions",
+              "base_url": "http://127.0.0.1:18080/v1",
+              "extra_headers": {
+                "Authorization": "Bearer sk-legacy-secret",
+                "X-Custom-Header": "keep-me"
+              }
+            }
+          }
+        })"));
+    auto updated = rt.Providers().Add(AddProviderRequest{
+        .name = "legacy_gw",
+        .base_url = "http://127.0.0.1:18089/v1",
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .auth_mode = ProviderAuthMode::kNoAuth,
+    });
+    REQUIRE(updated.has_value());
+    const auto saved_cfg =
+        pike::ReadFileToString(opts.config_dir + "/config.json");
+    REQUIRE(saved_cfg.has_value());
+    CHECK(saved_cfg->find("sk-legacy-secret") == std::string::npos);
+    CHECK(saved_cfg->find("Authorization") == std::string::npos);
+    CHECK(saved_cfg->find("X-Custom-Header") != std::string::npos);
+    CHECK(saved_cfg->find("keep-me") != std::string::npos);
   }
 
   SUBCASE(
-      "PIKE_PROVIDER overrides saved config.json default_model from another "
-      "provider") {
+      "PIKE_PROVIDER overrides saved config.json default_model and "
+      "enabled_models ordering from another provider") {
     REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
                                     R"({
           "default_model": "first/alpha",
+          "enabled_models": ["first/alpha", "second/beta"],
           "providers": {
             "first": {
               "protocol": "openai_chat_completions",
@@ -730,10 +762,18 @@ TEST_CASE(
       REQUIRE(rt_res.has_value());
       CHECK(rt_res->Catalog().DefaultModel() == "second/beta");
       const auto sel =
-          rt_res->Catalog().ResolveSelection(pike::ai::SelectionSpec{});
+          rt_res->Catalog().ResolveSelection(pike::ai::SelectionSpec{
+              .scope_patterns = {"first/alpha", "second/beta"}});
       REQUIRE(sel.has_value());
       CHECK(sel->provider == "second");
       CHECK(sel->model_key == "second/beta");
+      // Even when scope_patterns only lists another provider, PIKE_PROVIDER
+      // still resolves to a chat model from the requested provider.
+      const auto sel_disjoint = rt_res->Catalog().ResolveSelection(
+          pike::ai::SelectionSpec{.scope_patterns = {"first/alpha"}});
+      REQUIRE(sel_disjoint.has_value());
+      CHECK(sel_disjoint->provider == "second");
+      CHECK(sel_disjoint->model_key == "second/beta");
     }
 
     {

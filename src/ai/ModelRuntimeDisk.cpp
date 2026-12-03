@@ -207,6 +207,12 @@ bool DefaultModelBelongsToProvider(std::string_view default_model,
   return default_model.substr(0, slash) == provider_name;
 }
 
+void StripAuthHeaders(std::map<std::string, std::string>& headers) {
+  std::erase_if(headers, [](const auto& kv) {
+    return HasExplicitAuthHeader({{kv.first, "x"}});
+  });
+}
+
 }  // namespace
 
 bool IsOfflineEnv() noexcept {
@@ -414,14 +420,16 @@ pike::Result<AddProviderResult> PersistAddProvider(
     }
   }
 
-  // Preserve any existing declared models / headers when updating an existing
-  // provider entry in user config.json.
+  // Preserve any existing declared models / non-secret headers when updating an
+  // existing provider entry in user config.json, scrubbing any legacy auth
+  // headers so config.json stays strictly secret-free.
   const pike::config::LoadedSettings existing = pike::config::LoadSettings(
       dirs.cwd, dirs.config_dir, /*project_trusted=*/false);
   pike::config::ProviderEndpointConfig ep{};
   if (const auto it = existing.user.providers.find(request.name);
       it != existing.user.providers.end()) {
     ep = it->second;
+    StripAuthHeaders(ep.extra_headers);
   }
   ep.protocol = std::string{ProviderProtocolName(protocol)};
   ep.base_url = url_check.normalized_url;
