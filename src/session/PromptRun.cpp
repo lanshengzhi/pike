@@ -631,14 +631,14 @@ struct SessionCoordinator::Impl::PromptRun
             .timestamp_ms = detail::NowMs(),
         }),
         recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
-        compaction(host_ref.Config().compaction) {}
+        compaction(host_ref.EffectiveCompactionConfig()) {}
 
   PromptRun(PromptRunHost& host_ref, RuntimeContextDeltaRecord synthetic_record)
       : host_handle(host_ref.WeakHost()),
         user_prompt(synthetic_record.content),
         prompt_record(ConversationRecord{std::move(synthetic_record)}),
         recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
-        compaction(host_ref.Config().compaction) {}
+        compaction(host_ref.EffectiveCompactionConfig()) {}
 
   pike::WeakHandle<PromptRunHost> host_handle;
   std::string user_prompt;
@@ -886,31 +886,33 @@ struct SessionCoordinator::Impl::PromptRun
         .fallback_tools = host.Pipeline().ToolSchemas(),
         .session_id = std::string{host.History().session_id()},
         .cache_retention = pike::ai::CacheRetention::kShort,
-        .mask_stale_tool_outputs = true,
-        .keep_recent_tokens = host.Config().compaction.keep_recent_tokens,
-        .observation_mask_step_tokens =
-            host.Config().compaction.observation_mask_step_tokens,
-        .token_estimator = host.Config().compaction.token_estimator,
     };
   }
 
-  pike::ai::InferenceRequest BuildTurnRequest(PromptRunHost& host) const {
+  std::vector<ConversationRecord> CollectStagedRecords() const {
+    std::vector<ConversationRecord> extra;
+    extra.reserve(3);
+    if (pending_genesis.has_value()) {
+      extra.push_back(*pending_genesis);
+    }
+    if (pending_delta.has_value()) {
+      extra.push_back(*pending_delta);
+    }
+    if (prompt_pending) {
+      extra.push_back(prompt_record);
+    }
+    return extra;
+  }
+
+  pike::ai::InferenceRequest BuildTurnRequest(
+      PromptRunHost& host, std::span<const ConversationRecord> extra) const {
     const ContextCompiler compiler;
     const ContextCompiler::Options opts = MakeCompilerOptions(host);
 
     pike::ai::InferenceRequest req;
-    if (pending_genesis.has_value() || pending_delta.has_value() ||
-        prompt_pending) {
+    if (!extra.empty()) {
       std::vector<ConversationRecord> staged = host.History().ActiveRecords();
-      if (pending_genesis.has_value()) {
-        staged.push_back(*pending_genesis);
-      }
-      if (pending_delta.has_value()) {
-        staged.push_back(*pending_delta);
-      }
-      if (prompt_pending) {
-        staged.push_back(prompt_record);
-      }
+      staged.insert(staged.end(), extra.begin(), extra.end());
       req = compiler.Compile(host.Config().system_prompt, staged,
                              host.Config().model, opts);
     } else {
@@ -919,6 +921,11 @@ struct SessionCoordinator::Impl::PromptRun
     }
     req.thinking = host.Config().thinking;
     return req;
+  }
+
+  pike::ai::InferenceRequest BuildTurnRequest(PromptRunHost& host) const {
+    const std::vector<ConversationRecord> extra = CollectStagedRecords();
+    return BuildTurnRequest(host, extra);
   }
 
   RecoveryDecision DecideRecovery(const PromptRunHost& host,
@@ -970,11 +977,12 @@ struct SessionCoordinator::Impl::PromptRun
     auto self = shared_from_this();
     const bool will_retry = (reason == "overflow");
     co_return co_await RunCompactionCommit(
-        host->Config().compaction, host->History(), host->Adapter(),
+        compaction.config(), host->History(), host->Adapter(),
         CompactionRunSpec{
             .reason = std::move(reason),
             .model = host->Config().model,
             .system_prompt = host->Config().system_prompt,
+            .fallback_tools = host->Pipeline().ToolSchemas(),
             .custom_instructions = {},
             .force = force,
             .will_retry_on_success = will_retry,
@@ -1010,8 +1018,10 @@ struct SessionCoordinator::Impl::PromptRun
             compaction.config().max_proactive_compactions) {
       co_return pike::Ok();
     }
-    const pike::ai::InferenceRequest probe = BuildTurnRequest(*host);
-    if (!compaction.ShouldCompact(probe)) {
+    const std::vector<ConversationRecord> staged_extra = CollectStagedRecords();
+    const pike::ai::InferenceRequest probe =
+        BuildTurnRequest(*host, staged_extra);
+    if (!compaction.ShouldCompact(host->History(), staged_extra, probe)) {
       co_return pike::Ok();
     }
     host->Publish(CompactionStarted{

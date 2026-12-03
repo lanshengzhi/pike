@@ -36,6 +36,7 @@ class PromptRunHost {
   [[nodiscard]] virtual const ConversationHistory& History() const noexcept = 0;
   [[nodiscard]] virtual const SessionCoordinator::Config& Config()
       const noexcept = 0;
+  [[nodiscard]] virtual CompactionConfig EffectiveCompactionConfig() const = 0;
   [[nodiscard]] virtual pike::WeakHandle<PromptRunHost> WeakHost()
       const noexcept = 0;
 

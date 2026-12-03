@@ -55,6 +55,7 @@ void ApplySettingsToConfig(SessionCoordinator::Config& config,
   config.compaction.enabled = merged.compaction.enabled;
   config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
   config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
+  config.compaction.model_overrides = merged.compaction.model_overrides;
   config.steering_mode = merged.steering_mode;
   config.follow_up_mode = merged.follow_up_mode;
   if (config.env_recovery_max_retries.has_value()) {

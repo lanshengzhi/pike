@@ -78,6 +78,15 @@ inline bool OneOf(std::string_view v,
 }  // namespace pike::config
 
 template <>
+struct glz::meta<pike::config::CompactionModelOverride> {
+  using T = pike::config::CompactionModelOverride;
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto value =
+      glz::object("reserve_tokens", &T::reserve_tokens, "keep_recent_tokens",
+                  &T::keep_recent_tokens);
+};
+
+template <>
 struct glz::meta<pike::config::CompactionSettings> {
   using T = pike::config::CompactionSettings;
   // NOLINTNEXTLINE(readability-identifier-naming)
@@ -85,7 +94,8 @@ struct glz::meta<pike::config::CompactionSettings> {
       "enabled", &T::enabled, "reserve_tokens",
       pike::config::settings_codec::NonNegField<&T::reserve_tokens>(),
       "keep_recent_tokens",
-      pike::config::settings_codec::NonNegField<&T::keep_recent_tokens>());
+      pike::config::settings_codec::NonNegField<&T::keep_recent_tokens>(),
+      "model_overrides", &T::model_overrides);
 };
 
 template <>
@@ -398,6 +408,21 @@ void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
 
   CheckSubObjectKeys<CompactionSettings>(obj, "compaction", path, scope_label,
                                          diagnostics);
+  if (const auto cit = obj.find("compaction");
+      cit != obj.end() && cit->second.is_object()) {
+    const auto& cobj = cit->second.get_object();
+    if (const auto oit = cobj.find("model_overrides");
+        oit != cobj.end() && oit->second.is_object()) {
+      for (const auto& [model_key, mval] : oit->second.get_object()) {
+        if (!mval.is_object()) {
+          continue;
+        }
+        CheckUnknownKeys<CompactionModelOverride>(
+            mval.get_object(), path, scope_label, diagnostics,
+            "compaction.model_overrides." + model_key);
+      }
+    }
+  }
   CheckSubObjectKeys<RetrySettings>(obj, "retry", path, scope_label,
                                     diagnostics);
 
@@ -450,11 +475,39 @@ void SanitizeSettings(Settings& s) {
 }
 
 template <typename TargetT>
+glz::error_ctx DecodeSingleField(const std::string& key,
+                                 const glz::generic& val,
+                                 std::string_view full_key,
+                                 const std::string& path,
+                                 std::string_view scope_label,
+                                 std::vector<ResourceDiagnostic>& diagnostics,
+                                 TargetT& out, bool emit_on_error = true) {
+  glz::generic single = glz::generic::object_t{};
+  single.get_object().emplace(key, val);
+  const auto single_json = pike::json::Write(single);
+  if (!single_json.has_value()) {
+    return {};
+  }
+  TargetT probe{};
+  const auto ec = glz::read<kWireReadOpts>(probe, *single_json);
+  if (ec) {
+    if (emit_on_error) {
+      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+               "invalid " + std::string{scope_label} + " config.json key '" +
+                   std::string{full_key} + "': " + glz::format_error(ec));
+    }
+    return ec;
+  }
+  (void)glz::read<kWireReadOpts>(out, *single_json);
+  return {};
+}
+
+template <typename TargetT>
 TargetT DecodeObjectIsolated(const glz::generic::object_t& obj,
                              std::string_view prefix, const std::string& path,
                              std::string_view scope_label,
                              std::vector<ResourceDiagnostic>& diagnostics,
-                             bool& tui_failed) {
+                             bool& tui_failed, bool& compaction_failed) {
   glz::generic wrapper = obj;
   const auto dumped = pike::json::Write(wrapper);
   TargetT out{};
@@ -466,26 +519,64 @@ TargetT DecodeObjectIsolated(const glz::generic::object_t& obj,
   // mistyped field emits an exact diagnostic without discarding sibling keys.
   out = TargetT{};
   for (const auto& [key, val] : obj) {
-    glz::generic single = glz::generic::object_t{};
-    single.get_object().emplace(key, val);
-    const auto single_json = pike::json::Write(single);
-    if (!single_json.has_value()) {
-      continue;
+    const bool defer_subobject = val.is_object() && prefix.empty() &&
+                                 (key == "tui" || key == "compaction");
+    const std::string full_key =
+        prefix.empty() ? key : (std::string{prefix} + "." + key);
+    if (DecodeSingleField<TargetT>(key, val, full_key, path, scope_label,
+                                   diagnostics, out,
+                                   /*emit_on_error=*/!defer_subobject)) {
+      if (defer_subobject) {
+        if (key == "tui") {
+          tui_failed = true;
+        } else {
+          compaction_failed = true;
+        }
+      }
     }
-    TargetT probe{};
-    if (const auto ec = glz::read<kWireReadOpts>(probe, *single_json); ec) {
-      if (val.is_object() && prefix.empty() && key == "tui") {
-        tui_failed = true;
+  }
+  return out;
+}
+
+CompactionSettings DecodeCompactionSettings(
+    const glz::generic::object_t& obj, const std::string& path,
+    std::string_view scope_label,
+    std::vector<ResourceDiagnostic>& diagnostics) {
+  CompactionSettings out{};
+  for (const auto& [key, val] : obj) {
+    if (key == "model_overrides") {
+      if (!val.is_object()) {
+        EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+                 "invalid " + std::string{scope_label} +
+                     " config.json key 'compaction.model_overrides': expected "
+                     "a JSON object");
         continue;
       }
-      const std::string full_key =
-          prefix.empty() ? key : (std::string{prefix} + "." + key);
-      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
-               "invalid " + std::string{scope_label} + " config.json key '" +
-                   full_key + "': " + glz::format_error(ec, *single_json));
-    } else {
-      (void)glz::read<kWireReadOpts>(out, *single_json);
+      for (const auto& [model_key, entry_val] : val.get_object()) {
+        const std::string entry_prefix =
+            "compaction.model_overrides." + model_key;
+        if (!entry_val.is_object()) {
+          EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+                   "invalid " + std::string{scope_label} +
+                       " config.json key '" + entry_prefix +
+                       "': expected a JSON object");
+          continue;
+        }
+        bool ignored_tui = false;
+        bool ignored_compaction = false;
+        CompactionModelOverride parsed =
+            DecodeObjectIsolated<CompactionModelOverride>(
+                entry_val.get_object(), entry_prefix, path, scope_label,
+                diagnostics, ignored_tui, ignored_compaction);
+        if (parsed.reserve_tokens.has_value() ||
+            parsed.keep_recent_tokens.has_value()) {
+          out.model_overrides.emplace(model_key, parsed);
+        }
+      }
+      continue;
     }
+    (void)DecodeSingleField<CompactionSettings>(
+        key, val, "compaction." + key, path, scope_label, diagnostics, out);
   }
   return out;
 }
@@ -494,15 +585,24 @@ Settings DecodeSettings(const glz::generic::object_t& obj,
                         const std::string& path, std::string_view scope_label,
                         std::vector<ResourceDiagnostic>& diagnostics) {
   bool tui_failed = false;
-  Settings out = DecodeObjectIsolated<Settings>(obj, "", path, scope_label,
-                                                diagnostics, tui_failed);
+  bool compaction_failed = false;
+  Settings out = DecodeObjectIsolated<Settings>(
+      obj, "", path, scope_label, diagnostics, tui_failed, compaction_failed);
   if (tui_failed) {
     if (const auto it = obj.find("tui");
         it != obj.end() && it->second.is_object()) {
-      bool ignored = false;
-      out.tui = DecodeObjectIsolated<TuiSettings>(it->second.get_object(),
-                                                  "tui", path, scope_label,
-                                                  diagnostics, ignored);
+      bool ignored_tui = false;
+      bool ignored_compaction = false;
+      out.tui = DecodeObjectIsolated<TuiSettings>(
+          it->second.get_object(), "tui", path, scope_label, diagnostics,
+          ignored_tui, ignored_compaction);
+    }
+  }
+  if (compaction_failed) {
+    if (const auto it = obj.find("compaction");
+        it != obj.end() && it->second.is_object()) {
+      out.compaction = DecodeCompactionSettings(it->second.get_object(), path,
+                                                scope_label, diagnostics);
     }
   }
   SanitizeSettings(out);

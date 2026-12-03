@@ -428,11 +428,10 @@ TEST_CASE(
   CHECK(req_t2.messages[2].content.find("<system_reminder>") !=
         std::string::npos);
   CHECK(req_t2.messages[2].content.find("srv_deferred") != std::string::npos);
-  // CachePlan anchors at the end of Turn 1 (message index 1) before the
-  // appended delta + user prompt, preserving KV-cache prefix stability.
-  REQUIRE(req_t2.cache.message_breakpoints.size() == 2U);
-  CHECK(req_t2.cache.message_breakpoints[0] == 1U);
-  CHECK(req_t2.cache.message_breakpoints[1] == req_t2.messages.size() - 1U);
+  // CachePlan uses a single trailing message breakpoint (`[last_idx]`, aligned
+  // with Pi) so KV-cache prefix matching extends smoothly across turns.
+  REQUIRE(req_t2.cache.message_breakpoints.size() == 1U);
+  CHECK(req_t2.cache.message_breakpoints[0] == req_t2.messages.size() - 1U);
 
   // Confirm codemode actually discovered & called the newly added deferred
   // tool.

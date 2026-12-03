@@ -8,12 +8,13 @@ Coupling persisted session history directly to provider wire payloads leaks prod
 
 ## Decision
 
-1. **Three-stage message boundary:** Session history is recorded as typed `ConversationRecord` entries (preserving interleaved assistant blocks, thought signatures, and tool activation/removal deltas), compiled by a stateless, cache-monotonic `ContextCompiler` (freezing genesis instructions/tools, appending compact runtime deltas, applying step-quantized observation masking to preserve historical KV-cache prefixes, and planning cache breakpoints), and passed to `pike_ai` strictly as a product-neutral `InferenceRequest`.
+1. **Three-stage message boundary:** Session history is recorded as typed `ConversationRecord` entries (preserving interleaved assistant blocks, thought signatures, and tool activation/removal deltas), compiled by a stateless, cache-monotonic `ContextCompiler` (freezing genesis instructions/tools, appending compact runtime deltas, keeping committed completed turns and tool outputs immutable without mutating prior tool outputs while coalescing adjacent user prompts only across elided aborted/error assistant turns, and planning cache breakpoints), and passed to `pike_ai` strictly as a product-neutral `InferenceRequest`.
 2. **Single `SessionCommand` / `ReadModel` frontend boundary:** Frontends (CLI and TUI) interact with `pike_session` exclusively through `SessionChannel` by submitting `SessionCommand` intents and observing a zero-copy `ReadModelBase` snapshot plus ordered `ReadModelPatch` deltas satisfying `Apply(Base, Patches...) == Snapshot()`. `Headless Core` (`pike_session` and below) contains zero terminal escape sequences or UI state.
 
 ## Considered Options
 
-- **Persist provider-shaped message payloads directly.** Rejected: ties session storage to one provider's schema and forces destructive history edits for compaction or observation masking, breaking prompt-cache monotonicity and multi-provider replay.
+- **Persist provider-shaped message payloads directly.** Rejected: ties session storage to one provider's schema and forces destructive history edits for compaction, breaking prompt-cache monotonicity and multi-provider replay.
+- **Apply in-flight observation masking to historical tool outputs during context compilation.** Rejected: mutating earlier tool results mid-trajectory—even in quantized token steps—invalidates KV-cache prefixes from the earliest masked record onward and induces re-read loops on long-context models (empirically confirmed in issue #75). Context growth is instead bounded at tool execution time (`Read Budget`, `Output Spill`) and across turns by `Context Compaction` against the model's context window (anchored on measured provider `TokenUsage` with per-model `compaction.model_overrides`).
 - **Expose multiple push event streams or direct session pointers to frontends.** Rejected: breaks deterministic snapshot reconstruction and leaks UI state into `Headless Core`.
 
 ## Consequences

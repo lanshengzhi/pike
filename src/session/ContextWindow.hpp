@@ -1,8 +1,10 @@
 #pragma once
 
+#include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -40,6 +42,13 @@ struct ActiveWindow {
 
 [[nodiscard]] std::vector<LineageEntry> CollectLineageEntries(
     const ConversationHistory& history);
+
+[[nodiscard]] inline std::int64_t CalculateContextTokens(
+    const pike::ai::TokenUsage& u) noexcept {
+  return u.total_tokens > 0
+             ? u.total_tokens
+             : (u.input + u.output + u.cache_read + u.cache_write);
+}
 
 }  // namespace detail
 }  // namespace pike::session

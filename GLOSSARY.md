@@ -47,12 +47,8 @@ A Conversation Record capturing mid-session resource updates or newly activated 
 _Avoid_: Retroactive system rewrite, in-place history edit
 
 **Context Compiler**:
-The stateless policy step that selects, orders, formats, masks stale observations, and plans cache breakpoints across a branch's Conversation Records into the model-visible window for a single inference call.
+The stateless policy step that selects, orders, formats, and plans cache breakpoints across a branch's Conversation Records into the strictly append-only model-visible window for a single inference call.
 _Avoid_: Session store reader, provider serializer, history mutator
-
-**Observation Masking**:
-The deterministic replacement of large, stale tool execution outputs outside the recent token window with compact summary placeholders during Context Compilation, leaving stored history untouched.
-_Avoid_: Destructive history truncation, lossy log deletion
 
 **Context Compaction**:
 The replacement of an old model-visible prefix with a structured summary while retaining the recent suffix and its complete tool-call/tool-result pairs.

@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace pike::session {
 
@@ -19,6 +20,7 @@ struct CompactionRunSpec {
   std::string reason{};  // "manual" | "threshold" | "overflow"
   std::string model{};
   std::string system_prompt{};
+  std::vector<pike::ai::ToolSchema> fallback_tools{};
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};

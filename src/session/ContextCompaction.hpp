@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -9,12 +10,13 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace pike::ai {
 
 class ProviderAdapter;
-struct InferenceRequest;
 
 }  // namespace pike::ai
 
@@ -25,6 +27,8 @@ class ConversationHistory;
 // Per-invocation parameters for one context compaction pass.
 struct CompactionRequest {
   std::string model{};
+  std::string system_prompt{};
+  std::vector<pike::ai::ToolSchema> fallback_tools{};
   // Manual `/compact [instructions]` focus; empty for automatic compaction.
   std::string custom_instructions{};
   // Overflow recovery forces progress even when the active window fits the
@@ -86,6 +90,16 @@ class ContextCompaction {
   [[nodiscard]] std::size_t EstimateRequestTokens(
       const pike::ai::InferenceRequest& request) const;
 
+  // Anchors context token estimation on the latest post-compaction valid
+  // assistant turn's provider-measured `TokenUsage` plus byte/estimator counts
+  // for trailing visible records (including `trailing_records`). Falls back to
+  // `EstimateRequestTokens(fallback_request)` when no post-compaction measured
+  // usage is available.
+  [[nodiscard]] std::size_t EstimateContextTokens(
+      const ConversationHistory& history,
+      std::span<const ConversationRecord> trailing_records,
+      const pike::ai::InferenceRequest& fallback_request) const;
+
   // True only when a context window is known, compaction is enabled, and the
   // window leaves a positive reserve. Unknown windows never trigger.
   [[nodiscard]] bool ProactiveEnabled() const noexcept;
@@ -96,7 +110,9 @@ class ContextCompaction {
 
   [[nodiscard]] bool ShouldCompact(std::size_t estimated_tokens) const noexcept;
   [[nodiscard]] bool ShouldCompact(
-      const pike::ai::InferenceRequest& request) const;
+      const ConversationHistory& history,
+      std::span<const ConversationRecord> trailing_records,
+      const pike::ai::InferenceRequest& fallback_request) const;
 
   [[nodiscard]] const CompactionConfig& config() const noexcept {
     return config_;

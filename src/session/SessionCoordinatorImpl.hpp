@@ -84,6 +84,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   const SessionCoordinator::Config& Config() const noexcept override {
     return config;
   }
+  CompactionConfig EffectiveCompactionConfig() const override;
   pike::WeakHandle<PromptRunHost> WeakHost() const noexcept override {
     return host_lifetime.Weak();
   }

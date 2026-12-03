@@ -19,12 +19,15 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   const ContextCompaction compaction{config};
   const std::string model_name = spec.model;
   const std::string system_prompt = spec.system_prompt;
+  const std::vector<pike::ai::ToolSchema> fallback_tools = spec.fallback_tools;
   const std::string reason = spec.reason;
   const bool will_retry = spec.will_retry_on_success;
   std::string empty_err = std::move(spec.nothing_to_compact_error);
 
   CompactionRequest request{
       .model = std::move(spec.model),
+      .system_prompt = system_prompt,
+      .fallback_tools = fallback_tools,
       .custom_instructions = std::move(spec.custom_instructions),
       .force = spec.force,
       .summarizer = std::move(spec.summarizer),
@@ -94,15 +97,11 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   }
 
   const ContextCompiler compiler;
-  const ContextCompiler::Options compile_opts{
-      .mask_stale_tool_outputs = true,
-      .keep_recent_tokens = compaction.config().keep_recent_tokens,
-      .observation_mask_step_tokens =
-          compaction.config().observation_mask_step_tokens,
-      .token_estimator = compaction.config().token_estimator,
-  };
   const pike::ai::InferenceRequest rebuilt =
-      compiler.Compile(system_prompt, history, model_name, compile_opts);
+      compiler.Compile(system_prompt, history, model_name,
+                       ContextCompiler::Options{
+                           .fallback_tools = fallback_tools,
+                       });
   finished_patch.estimated_tokens_after =
       static_cast<std::int64_t>(compaction.EstimateRequestTokens(rebuilt));
 

@@ -1,5 +1,6 @@
 #include "pike/session/ReadModel.hpp"
 
+#include "ContextWindow.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
@@ -411,12 +412,6 @@ namespace {
 
 using pike::TrimAscii;
 
-std::int64_t CalculateContextTokens(const pike::ai::TokenUsage& u) noexcept {
-  return u.total_tokens > 0
-             ? u.total_tokens
-             : (u.input + u.output + u.cache_read + u.cache_write);
-}
-
 void AccumulateStatsUsage(
     const pike::ai::TokenUsage& u, SessionStats& stats,
     std::string_view record_model,
@@ -521,7 +516,7 @@ std::optional<std::int64_t> FindLastActiveContextTokens(
     if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
       continue;
     }
-    const std::int64_t tokens = CalculateContextTokens(*asst->usage);
+    const std::int64_t tokens = detail::CalculateContextTokens(*asst->usage);
     if (tokens > 0) {
       return tokens;
     }

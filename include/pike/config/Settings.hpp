@@ -73,10 +73,21 @@ struct ProviderEndpointConfig {
   bool operator==(const ProviderEndpointConfig&) const = default;
 };
 
+// Per-model token budget override under `compaction.model_overrides`.
+// Keyed by exact case-sensitive `provider/modelId`; omitted fields fall back
+// independently to ordinary `CompactionSettings`.
+struct CompactionModelOverride {
+  std::optional<std::size_t> reserve_tokens{};
+  std::optional<std::size_t> keep_recent_tokens{};
+
+  bool operator==(const CompactionModelOverride&) const = default;
+};
+
 struct CompactionSettings {
   bool enabled{true};
   std::size_t reserve_tokens{16384};
   std::size_t keep_recent_tokens{20000};
+  std::map<std::string, CompactionModelOverride> model_overrides{};
 
   bool operator==(const CompactionSettings&) const = default;
 };

@@ -285,7 +285,7 @@ TEST_CASE(
 
 TEST_CASE(
     "SessionCoordinator: proactive compaction preserves steering across JSONL "
-    "resume and observation masking shrinks stale tool output") {
+    "resume and context stays strictly append-only") {
   pike::test::TempSessionDir session_dir;
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
@@ -348,7 +348,17 @@ TEST_CASE(
       sub.Reset();
       REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
       CHECK(Boundaries(coord->Snapshot())[0].summary == "PROACTIVE SUMMARY");
+      // Without provider-measured TokenUsage, tokens_before falls back to the
+      // full compiled request estimate (system prompt + tool schemas +
+      // records).
+      CHECK(Boundaries(coord->Snapshot())[0].tokens_before >
+            static_cast<std::int64_t>(cfg.system_prompt.size() + schema_bytes));
       REQUIRE(adapter.Requests().size() == 3);
+      // Post-compaction requests keep a single trailing CachePlan breakpoint
+      // (`[last_idx]`) rather than pinning at the compaction summary index 0.
+      REQUIRE(adapter.Requests()[2].cache.message_breakpoints.size() == 1);
+      CHECK(adapter.Requests()[2].cache.message_breakpoints[0] ==
+            adapter.Requests()[2].messages.size() - 1);
       bool saw_steer = false;
       for (const auto& m : adapter.Requests()[2].messages) {
         if (m.role == MessageRole::kUser && m.content == "steer me") {
@@ -368,11 +378,15 @@ TEST_CASE(
     CHECK(Boundaries(reopened->Snapshot())[0].summary == "PROACTIVE SUMMARY");
   }
 
-  SUBCASE("stale large tool outputs are masked in later InferenceRequests") {
-    const std::string big_payload(3000, 'Z');
+  SUBCASE(
+      "large historical tool outputs stay verbatim and byte-identical across "
+      "turns without observation masking") {
+    const std::string line(60, 'Z');
     MockScript script;
     script.turns = {
-        ToolTurn({BashCall("c_old", "printf '" + big_payload + "'")}),
+        ToolTurn(
+            {BashCall("c_old", "i=0; while [ $i -lt 60 ]; do printf '%s\\n' '" +
+                                   line + "'; i=$((i+1)); done")}),
         TextTurn("turn 1 done"),
         TextTurn("turn 2 done"),
         TextTurn("turn 3 done"),
@@ -382,8 +396,8 @@ TEST_CASE(
     cfg.model = "mock-model";
     cfg.compaction.enabled = false;
     cfg.compaction.keep_recent_tokens = 20;
-    cfg.compaction.observation_mask_step_tokens = 1;
-    auto coord = OpenInMemorySession(loop, adapter, pipeline, "s-mask", cfg);
+    auto coord =
+        OpenInMemorySession(loop, adapter, pipeline, "s-append-only", cfg);
 
     REQUIRE(
         SubmitPromptAndWait(loop, *coord, SubmitPrompt{"run big"}).has_value());
@@ -395,15 +409,157 @@ TEST_CASE(
             .has_value());
 
     REQUIRE(adapter.Requests().size() == 4);
-    bool saw_masked_tool = false;
-    for (const auto& msg : adapter.Requests().back().messages) {
+    const auto& req_after_tool = adapter.Requests()[1];
+    const auto& req_final = adapter.Requests()[3];
+    REQUIRE(req_final.messages.size() > req_after_tool.messages.size());
+    // Every earlier message stays byte-identical (strict append-only KV
+    // prefix).
+    for (std::size_t i = 0; i < req_after_tool.messages.size(); ++i) {
+      CHECK(req_final.messages[i] == req_after_tool.messages[i]);
+    }
+    bool saw_verbatim_tool = false;
+    std::string expected_payload;
+    expected_payload.reserve(60 * (line.size() + 1));
+    for (int i = 0; i < 60; ++i) {
+      expected_payload += line;
+      expected_payload.push_back('\n');
+    }
+    for (const auto& msg : req_final.messages) {
       if (msg.role == MessageRole::kTool && msg.tool_call_id == "c_old") {
-        CHECK(msg.content.size() < big_payload.size());
-        CHECK(msg.content.find("ZZZZZZZZZZ") == std::string::npos);
-        saw_masked_tool = true;
+        CHECK(msg.content.find(expected_payload) != std::string::npos);
+        saw_verbatim_tool = true;
       }
     }
-    CHECK(saw_masked_tool);
+    CHECK(saw_verbatim_tool);
+    // Single trailing message breakpoint on every non-empty request.
+    for (const auto& req : adapter.Requests()) {
+      REQUIRE(req.cache.message_breakpoints.size() == 1);
+      CHECK(req.cache.message_breakpoints[0] == req.messages.size() - 1);
+    }
+  }
+
+  auto make_usage_turn = [](std::string text, pike::ai::TokenUsage usage) {
+    MockTurn t;
+    t.events = {
+        TextDelta{.text = std::move(text)},
+        usage,
+        pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+    };
+    return t;
+  };
+
+  SUBCASE(
+      "proactive compaction anchors on provider-measured TokenUsage and resets "
+      "at CompactionBoundary") {
+    MockScript script;
+    script.models = {
+        {.id = "long-model", .provider = "gw", .context_window = 100'000},
+    };
+    script.turns = {
+        // Tiny text, but provider reports 85,000 total tokens (> 100K - 16K).
+        make_usage_turn("first reply",
+                        pike::ai::TokenUsage{
+                            .input = 5'000,
+                            .output = 1'000,
+                            .cache_read = 79'000,
+                            .total_tokens = 85'000,
+                        }),
+        TextTurn("MEASURED SUMMARY"),
+        // Post-compaction turn returns small measured usage (no re-compact).
+        make_usage_turn("second reply",
+                        pike::ai::TokenUsage{
+                            .input = 500,
+                            .output = 100,
+                            .total_tokens = 600,
+                        }),
+        TextTurn("third reply"),
+    };
+    MockAdapter adapter{std::move(script)};
+
+    SessionCoordinator::Config cfg;
+    cfg.provider = "gw";
+    cfg.model = "long-model";
+    cfg.compaction.enabled = true;
+    cfg.compaction.reserve_tokens = 16'000;
+    // Keep only the newest record so the first turn is eligible to compact.
+    cfg.compaction.keep_recent_tokens = 1;
+    auto coord =
+        OpenInMemorySession(loop, adapter, pipeline, "s-usage-anchor", cfg);
+
+    REQUIRE(
+        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 1"}).has_value());
+    CHECK(Boundaries(coord->Snapshot()).empty());
+
+    // Turn 2 must trigger proactive compaction from Turn 1's 85K measured usage
+    // even though raw text is only a few dozen bytes.
+    REQUIRE(
+        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 2"}).has_value());
+    REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
+    CHECK(Boundaries(coord->Snapshot())[0].summary == "MEASURED SUMMARY");
+    CHECK(Boundaries(coord->Snapshot())[0].tokens_before == 85'000);
+
+    // Turn 3 must NOT re-trigger compaction using pre-compaction 85K usage.
+    REQUIRE(
+        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 3"}).has_value());
+    CHECK(Boundaries(coord->Snapshot()).size() == 1);
+  }
+
+  SUBCASE(
+      "compaction.model_overrides apply per exact provider/modelId and "
+      "re-resolve cleanly across model switches") {
+    MockScript script;
+    script.models = {
+        {.id = "anthropic/big-1m",
+         .provider = "openrouter",
+         .context_window = 1'000'000},
+        {.id = "ordinary-1m",
+         .provider = "openrouter",
+         .context_window = 1'000'000},
+    };
+    script.turns = {
+        // 650K tokens on big-1m: exceeds 1M - 400K (600K) override threshold.
+        make_usage_turn(
+            "big turn 1",
+            pike::ai::TokenUsage{.input = 650'000, .total_tokens = 650'000}),
+        TextTurn("BIG MODEL SUMMARY"),
+        make_usage_turn(
+            "big turn 2",
+            pike::ai::TokenUsage{.input = 20'000, .total_tokens = 20'000}),
+        // After switching to ordinary-1m, 650K does NOT exceed 1M - 16K.
+        make_usage_turn(
+            "ord turn 1",
+            pike::ai::TokenUsage{.input = 650'000, .total_tokens = 650'000}),
+        TextTurn("ord turn 2"),
+    };
+    MockAdapter adapter{std::move(script)};
+
+    SessionCoordinator::Config cfg;
+    cfg.provider = "openrouter";
+    cfg.model = "anthropic/big-1m";
+    cfg.compaction.enabled = true;
+    cfg.compaction.reserve_tokens = 16'000;
+    cfg.compaction.keep_recent_tokens = 1;
+    cfg.compaction.model_overrides["openrouter/anthropic/big-1m"] = {
+        .reserve_tokens = 400'000,
+    };
+    auto coord =
+        OpenInMemorySession(loop, adapter, pipeline, "s-model-override", cfg);
+
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p1"}).has_value());
+    CHECK(Boundaries(coord->Snapshot()).empty());
+
+    // Triggers proactive compaction due to 400K reserve_tokens override.
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p2"}).has_value());
+    REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
+    CHECK(Boundaries(coord->Snapshot())[0].summary == "BIG MODEL SUMMARY");
+
+    // Switch to ordinary-1m (no override -> falls back to ordinary 16K).
+    REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "ordinary-1m"}})
+                .has_value());
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p3"}).has_value());
+    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p4"}).has_value());
+    // Still only 1 compaction boundary; ordinary-1m did not inherit 400K.
+    CHECK(Boundaries(coord->Snapshot()).size() == 1);
   }
 }
 

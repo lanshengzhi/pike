@@ -212,6 +212,94 @@ TEST_CASE(
   }
 
   SUBCASE(
+      "compaction.model_overrides deep-merges across scopes and isolates "
+      "invalid entries with warnings") {
+    WriteFileWithParents(cdir + "/config.json", R"({
+      "compaction": {
+        "enabled": true,
+        "reserve_tokens": 16384,
+        "keep_recent_tokens": 20000,
+        "model_overrides": {
+          "openrouter/anthropic/big-1m": {
+            "reserve_tokens": 400000,
+            "keep_recent_tokens": 40000
+          },
+          "opencode-go/deepseek-v4.1-flash": {
+            "reserve_tokens": 300000
+          }
+        }
+      }
+    })");
+    WriteFileWithParents(pdir + "/.pike/config.json", R"({
+      "compaction": {
+        "reserve_tokens": 12000,
+        "model_overrides": {
+          "openrouter/anthropic/big-1m": {
+            "keep_recent_tokens": 50000
+          }
+        }
+      }
+    })");
+
+    const auto merged = pike::config::LoadSettings(pdir, cdir, true);
+    CHECK(merged.diagnostics.empty());
+    CHECK(merged.merged.compaction.reserve_tokens == 12000);
+    CHECK(merged.merged.compaction.keep_recent_tokens == 20000);
+    REQUIRE(merged.merged.compaction.model_overrides.size() == 2);
+    const auto& big = merged.merged.compaction.model_overrides.at(
+        "openrouter/anthropic/big-1m");
+    CHECK(big.reserve_tokens == std::optional<std::size_t>{400000});
+    CHECK(big.keep_recent_tokens == std::optional<std::size_t>{50000});
+    const auto& ds = merged.merged.compaction.model_overrides.at(
+        "opencode-go/deepseek-v4.1-flash");
+    CHECK(ds.reserve_tokens == std::optional<std::size_t>{300000});
+    CHECK_FALSE(ds.keep_recent_tokens.has_value());
+
+    // Invalid override entries/fields emit warnings without discarding valid
+    // siblings or ordinary compaction settings.
+    WriteFileWithParents(cdir + "/config.json", R"({
+      "compaction": {
+        "enabled": false,
+        "reserve_tokens": 10000,
+        "model_overrides": {
+          "bad/not-object": 123,
+          "bad/fields": {
+            "reserve_tokens": -5,
+            "keep_recent_tokens": 30000,
+            "extra_typo": 1
+          },
+          "good/model": {
+            "reserve_tokens": 200000
+          }
+        }
+      }
+    })");
+    const auto diag = pike::config::LoadSettings(pdir, cdir, false);
+    CHECK_FALSE(diag.merged.compaction.enabled);
+    CHECK(diag.merged.compaction.reserve_tokens == 10000);
+    CHECK_FALSE(
+        diag.merged.compaction.model_overrides.contains("bad/not-object"));
+    REQUIRE(diag.merged.compaction.model_overrides.contains("bad/fields"));
+    CHECK_FALSE(diag.merged.compaction.model_overrides.at("bad/fields")
+                    .reserve_tokens.has_value());
+    CHECK(diag.merged.compaction.model_overrides.at("bad/fields")
+              .keep_recent_tokens == std::optional<std::size_t>{30000});
+    REQUIRE(diag.merged.compaction.model_overrides.contains("good/model"));
+    CHECK(diag.merged.compaction.model_overrides.at("good/model")
+              .reserve_tokens == std::optional<std::size_t>{200000});
+    for (const std::string_view key :
+         {"compaction.model_overrides.bad/not-object",
+          "compaction.model_overrides.bad/fields.reserve_tokens",
+          "compaction.model_overrides.bad/fields.extra_typo"}) {
+      CAPTURE(key);
+      CHECK(std::ranges::any_of(diag.diagnostics, [key](const auto& d) {
+        return d.severity == pike::config::DiagnosticSeverity::kWarning &&
+               d.message.find(key) != std::string::npos;
+      }));
+    }
+  }
+
+  SUBCASE(
       "UpdateUserSettings patches settings and provider routes without secrets "
       "while preserving unknown keys") {
     CHECK(pike::config::UpdateUserSettings("", {}).error().code ==

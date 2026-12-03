@@ -753,6 +753,20 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
   return Ok();
 }
 
+CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
+  std::string provider = config.provider;
+  std::string model_id = config.model;
+  if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
+    if (!info->provider.empty()) {
+      provider = info->provider;
+    }
+    if (!info->id.empty()) {
+      model_id = info->id;
+    }
+  }
+  return config.compaction.ResolvedForModel(provider, model_id);
+}
+
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
   const auto weak = lifetime.Weak();
@@ -769,11 +783,12 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
   const std::uint64_t gen = active_compact.Begin();
 
   auto task = RunCompactionCommit(
-      config.compaction, history, adapter,
+      EffectiveCompactionConfig(), history, adapter,
       CompactionRunSpec{
           .reason = "manual",
           .model = config.model,
           .system_prompt = config.system_prompt,
+          .fallback_tools = pipeline.ToolSchemas(),
           .custom_instructions = command.instructions,
           .force = false,
           .will_retry_on_success = false,

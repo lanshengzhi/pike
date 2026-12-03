@@ -1,5 +1,6 @@
 #include "ContextCompaction.hpp"
 
+#include "ContextCompiler.hpp"
 #include "ContextWindow.hpp"
 #include "ConversationHistory.hpp"
 #include "pike/ai/InferenceRequest.hpp"
@@ -330,6 +331,77 @@ std::size_t CountAssistantThinkingTokens(
   return total;
 }
 
+std::size_t EstimateToolSchemasTokens(
+    const CompactionConfig& config,
+    std::span<const pike::ai::ToolSchema> tools) {
+  std::size_t total = 0;
+  for (const pike::ai::ToolSchema& tool : tools) {
+    total += EstimateTextTokens(config, tool.name);
+    total += EstimateTextTokens(config, tool.description);
+    total += EstimateTextTokens(config, tool.parameters_json);
+  }
+  return total;
+}
+
+std::size_t EstimateRequestTokensImpl(
+    const CompactionConfig& config, const pike::ai::InferenceRequest& request) {
+  std::size_t total = EstimateTextTokens(config, request.system) +
+                      EstimateToolSchemasTokens(config, request.tools);
+  for (const pike::ai::ModelMessage& message : request.messages) {
+    total += EstimateTextTokens(config, message.tool_call_id);
+    if (message.role == pike::ai::MessageRole::kAssistant &&
+        !message.blocks.empty()) {
+      bool has_text_block = false;
+      for (const pike::ai::AssistantBlock& block : message.blocks) {
+        std::visit(
+            [&total, &has_text_block, &config](const auto& value) {
+              using T = std::decay_t<decltype(value)>;
+              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                has_text_block = true;
+                total += EstimateTextTokens(config, value.text);
+              } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+                total += EstimateTextTokens(config, value.thinking);
+              } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+                total += EstimateTextTokens(config, value.name);
+                total += EstimateTextTokens(config, value.input_json);
+              } else {
+                static_assert(false, "unhandled assistant block");
+              }
+            },
+            block);
+      }
+      if (!has_text_block && !message.content.empty()) {
+        total += EstimateTextTokens(config, message.content);
+      }
+      continue;
+    }
+    if (!message.content_blocks.empty()) {
+      bool has_text_block = false;
+      for (const pike::ai::ContentBlock& block : message.content_blocks) {
+        std::visit(
+            [&total, &has_text_block, &config](const auto& value) {
+              using T = std::decay_t<decltype(value)>;
+              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                has_text_block = true;
+                total += EstimateTextTokens(config, value.text);
+              } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
+                total += kEstimatedTokensPerImage;
+              } else {
+                static_assert(false, "unhandled content block");
+              }
+            },
+            block);
+      }
+      if (!has_text_block && !message.content.empty()) {
+        total += EstimateTextTokens(config, message.content);
+      }
+      continue;
+    }
+    total += EstimateTextTokens(config, message.content);
+  }
+  return total;
+}
+
 std::size_t EstimateRecordTokens(const CompactionConfig& config,
                                  const ConversationRecord& record) {
   std::size_t total = EstimateTextTokens(
@@ -338,6 +410,9 @@ std::size_t EstimateRecordTokens(const CompactionConfig& config,
     total += CountContentBlockImageTokens(user->content_blocks);
   } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
     total += CountContentBlockImageTokens(tool->content_blocks);
+  } else if (const auto* delta =
+                 std::get_if<RuntimeContextDeltaRecord>(&record)) {
+    total += EstimateToolSchemasTokens(config, delta->added_tools);
   } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record)) {
     if (asst->stop_reason != "aborted" && asst->stop_reason != "error") {
       if (!asst->blocks.empty()) {
@@ -348,6 +423,48 @@ std::size_t EstimateRecordTokens(const CompactionConfig& config,
     }
   }
   return total;
+}
+
+// Anchors context token estimation on the latest post-compaction valid
+// assistant turn's provider-measured `TokenUsage` plus estimated tokens for
+// records appended after it. Returns `std::nullopt` when no post-compaction
+// measured usage exists (e.g., first turn, right after compaction, or
+// usage-free mocks).
+std::optional<std::size_t> EstimateAnchoredContextTokens(
+    const CompactionConfig& config,
+    std::span<const detail::LineageEntry> entries,
+    const detail::ActiveWindow& window) {
+  const std::size_t count = entries.size();
+  const std::size_t usage_floor = window.last_boundary < count
+                                      ? (window.last_boundary + 1)
+                                      : window.span_start;
+  for (std::size_t i = count; i > usage_floor; --i) {
+    const auto* asst = std::get_if<AssistantTurnRecord>(entries[i - 1].record);
+    if (asst == nullptr || !asst->usage.has_value()) {
+      continue;
+    }
+    if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
+      continue;
+    }
+    const std::int64_t raw_measured =
+        detail::CalculateContextTokens(*asst->usage);
+    if (raw_measured <= 0) {
+      continue;
+    }
+    const std::size_t measured = static_cast<std::size_t>(raw_measured);
+    std::size_t trailing = 0;
+    for (std::size_t j = i; j < count; ++j) {
+      const ConversationRecord& rec = *entries[j].record;
+      if (detail::IsVisibleContent(rec)) {
+        trailing += EstimateRecordTokens(config, rec);
+      } else if (const auto* delta =
+                     std::get_if<RuntimeContextDeltaRecord>(&rec)) {
+        trailing += EstimateToolSchemasTokens(config, delta->added_tools);
+      }
+    }
+    return measured + trailing;
+  }
+  return std::nullopt;
 }
 
 // Digest selection: keep the newest rendered records that fit within byte and
@@ -472,9 +589,10 @@ bool IsSplitTurnCut(std::span<const detail::LineageEntry> entries,
 }
 
 Result<std::optional<CompactionPlan>> BuildCompactionPlan(
-    const CompactionConfig& config,
-    std::span<const detail::LineageEntry> entries, bool force,
-    std::string_view custom_instructions) {
+    const CompactionConfig& config, const ConversationHistory& history,
+    const CompactionRequest& request) {
+  const std::vector<detail::LineageEntry> entries =
+      detail::CollectLineageEntries(history);
   const std::size_t count = entries.size();
   if (count == 0) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -486,11 +604,12 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
   // as ContextCompiler.
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
 
-  std::size_t cut = ChooseCutPoint(config, entries, window.span_start, force);
-  if (!force && cut <= window.span_start) {
+  std::size_t cut =
+      ChooseCutPoint(config, entries, window.span_start, request.force);
+  if (!request.force && cut <= window.span_start) {
     return std::optional<CompactionPlan>{std::nullopt};
   }
-  if (force && cut <= window.span_start) {
+  if (request.force && cut <= window.span_start) {
     cut = count;
   }
   // The previous boundary belongs to the replaced prefix whenever there are
@@ -519,19 +638,22 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
   CompactionPlan plan;
   plan.compacted_record_count = content_count;
   plan.kept_record_count = count - cut;
-  std::int64_t estimated_before = 0;
-  for (std::size_t i = window.span_start; i < count; ++i) {
-    if (detail::IsVisibleContent(*entries[i].record)) {
-      estimated_before += static_cast<std::int64_t>(
-          EstimateRecordTokens(config, *entries[i].record));
-    }
+  if (const auto anchored =
+          EstimateAnchoredContextTokens(config, entries, window);
+      anchored.has_value()) {
+    plan.tokens_before = static_cast<std::int64_t>(*anchored);
+  } else {
+    const ContextCompiler compiler;
+    const pike::ai::InferenceRequest compiled = compiler.Compile(
+        request.system_prompt, history, request.model,
+        ContextCompiler::Options{.fallback_tools = request.fallback_tools});
+    plan.tokens_before =
+        static_cast<std::int64_t>(EstimateRequestTokensImpl(config, compiled));
   }
-  plan.tokens_before = estimated_before;
   plan.previous_summary = window.last_boundary < cut
                               ? std::string{window.previous_summary}
                               : std::string{};
-  plan.custom_instructions.assign(custom_instructions.data(),
-                                  custom_instructions.size());
+  plan.custom_instructions = request.custom_instructions;
   if (cut < count && !entries[cut].record_id.empty()) {
     plan.first_kept_record_id = std::string{entries[cut].record_id};
   }
@@ -843,10 +965,7 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   if (token.IsCancelled()) {
     co_return Fail(ErrorCode::kCancelled, "compaction cancelled");
   }
-  const std::vector<detail::LineageEntry> entries =
-      detail::CollectLineageEntries(history);
-  auto plan = BuildCompactionPlan(config, entries, request.force,
-                                  request.custom_instructions);
+  auto plan = BuildCompactionPlan(config, history, request);
   if (!plan.has_value()) {
     co_return std::unexpected(std::move(plan.error()));
   }
@@ -933,65 +1052,26 @@ ContextCompaction::SummarizeBranch(const ConversationHistory& history,
 
 std::size_t ContextCompaction::EstimateRequestTokens(
     const pike::ai::InferenceRequest& request) const {
-  std::size_t total = EstimateTextTokens(config_, request.system);
-  for (const pike::ai::ToolSchema& tool : request.tools) {
-    total += EstimateTextTokens(config_, tool.name);
-    total += EstimateTextTokens(config_, tool.description);
-    total += EstimateTextTokens(config_, tool.parameters_json);
+  return EstimateRequestTokensImpl(config_, request);
+}
+
+std::size_t ContextCompaction::EstimateContextTokens(
+    const ConversationHistory& history,
+    std::span<const ConversationRecord> trailing_records,
+    const pike::ai::InferenceRequest& fallback_request) const {
+  std::vector<detail::LineageEntry> entries =
+      detail::CollectLineageEntries(history);
+  entries.reserve(entries.size() + trailing_records.size());
+  for (const ConversationRecord& rec : trailing_records) {
+    entries.push_back(detail::LineageEntry{.record_id = {}, .record = &rec});
   }
-  for (const pike::ai::ModelMessage& message : request.messages) {
-    total += EstimateTextTokens(config_, message.tool_call_id);
-    if (message.role == pike::ai::MessageRole::kAssistant &&
-        !message.blocks.empty()) {
-      bool has_text_block = false;
-      for (const pike::ai::AssistantBlock& block : message.blocks) {
-        std::visit(
-            [&total, &has_text_block, this](const auto& value) {
-              using T = std::decay_t<decltype(value)>;
-              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-                has_text_block = true;
-                total += EstimateTextTokens(config_, value.text);
-              } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
-                total += EstimateTextTokens(config_, value.thinking);
-              } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
-                total += EstimateTextTokens(config_, value.name);
-                total += EstimateTextTokens(config_, value.input_json);
-              } else {
-                static_assert(false, "unhandled assistant block");
-              }
-            },
-            block);
-      }
-      if (!has_text_block && !message.content.empty()) {
-        total += EstimateTextTokens(config_, message.content);
-      }
-      continue;
-    }
-    if (!message.content_blocks.empty()) {
-      bool has_text_block = false;
-      for (const pike::ai::ContentBlock& block : message.content_blocks) {
-        std::visit(
-            [&total, &has_text_block, this](const auto& value) {
-              using T = std::decay_t<decltype(value)>;
-              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-                has_text_block = true;
-                total += EstimateTextTokens(config_, value.text);
-              } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-                total += kEstimatedTokensPerImage;
-              } else {
-                static_assert(false, "unhandled content block");
-              }
-            },
-            block);
-      }
-      if (!has_text_block && !message.content.empty()) {
-        total += EstimateTextTokens(config_, message.content);
-      }
-      continue;
-    }
-    total += EstimateTextTokens(config_, message.content);
+  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
+  if (const auto anchored =
+          EstimateAnchoredContextTokens(config_, entries, window);
+      anchored.has_value()) {
+    return *anchored;
   }
-  return total;
+  return EstimateRequestTokens(fallback_request);
 }
 
 bool ContextCompaction::ProactiveEnabled() const noexcept {
@@ -1013,8 +1093,12 @@ bool ContextCompaction::ShouldCompact(
 }
 
 bool ContextCompaction::ShouldCompact(
-    const pike::ai::InferenceRequest& request) const {
-  return ProactiveEnabled() && ShouldCompact(EstimateRequestTokens(request));
+    const ConversationHistory& history,
+    std::span<const ConversationRecord> trailing_records,
+    const pike::ai::InferenceRequest& fallback_request) const {
+  return ProactiveEnabled() &&
+         ShouldCompact(EstimateContextTokens(history, trailing_records,
+                                             fallback_request));
 }
 
 }  // namespace pike::session
