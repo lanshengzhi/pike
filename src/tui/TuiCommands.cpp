@@ -4,6 +4,7 @@
 #include "TextLayout.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/Task.hpp"
 
 #include <algorithm>
 #include <array>
@@ -230,7 +231,7 @@ void TuiController::CycleModel(int delta) {
     return;
   }
   if (!cycled->has_value()) {
-    status_message_ = channel_.ScopedModels().empty()
+    status_message_ = channel_.Models().Catalog().ScopedModels().empty()
                           ? "only one model available"
                           : "only one model in scope";
     Render();
@@ -276,18 +277,18 @@ void TuiController::ApplyModelThinkingOverrideAfterSwitch(
 }
 
 void TuiController::SelectModel(const std::string& model) {
-  auto submitted = channel_.SwitchModel(model);
+  auto submitted = channel_.Submit(pike::session::SessionCommand{
+      pike::session::SwitchModel{.model = model}});
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
   } else {
     status_message_ = "model=" + model;
-    std::optional<pike::ai::ModelInfo> chosen_info =
-        channel_.CurrentModelInfo();
+    std::optional<pike::ai::ModelInfo> chosen_info = CurrentModelInfo();
     std::string chosen_provider;
     if (chosen_info.has_value() && chosen_info->id == model) {
       chosen_provider = chosen_info->provider;
     } else {
-      for (const pike::ai::ModelInfo& m : channel_.AvailableModels()) {
+      for (const pike::ai::ModelInfo& m : AvailableChatModels()) {
         if (m.id == model) {
           chosen_info = m;
           chosen_provider = m.provider;
@@ -307,7 +308,8 @@ void TuiController::OnSelectModel(const std::string& model) {
 
 void TuiController::OnSelectDefaultModel(const std::string& provider,
                                          const std::string& model_id) {
-  auto submitted = channel_.SwitchModel(model_id);
+  auto submitted = channel_.Submit(pike::session::SessionCommand{
+      pike::session::SwitchModel{.model = model_id}});
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
     overlays_.Close();
@@ -315,10 +317,10 @@ void TuiController::OnSelectDefaultModel(const std::string& provider,
     return;
   }
   const std::string eff_provider =
-      provider.empty() ? std::string{channel_.ProviderName()} : provider;
-  std::optional<pike::ai::ModelInfo> chosen_info = channel_.CurrentModelInfo();
+      provider.empty() ? std::string{CurrentProviderName()} : provider;
+  std::optional<pike::ai::ModelInfo> chosen_info = CurrentModelInfo();
   if (!chosen_info.has_value() || chosen_info->id != model_id) {
-    for (const pike::ai::ModelInfo& m : channel_.AvailableModels()) {
+    for (const pike::ai::ModelInfo& m : AvailableChatModels()) {
       if (m.id == model_id &&
           (eff_provider.empty() || m.provider == eff_provider)) {
         chosen_info = m;
@@ -359,9 +361,9 @@ void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
     return;
   }
   const std::string level_name{pike::ai::ThinkingLevelName(level)};
-  std::string current_provider{channel_.ProviderName()};
-  std::string current_id{channel_.ActiveModel()};
-  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
+  std::string current_provider{CurrentProviderName()};
+  std::string current_id{CurrentActiveModel()};
+  if (const auto info = CurrentModelInfo(); info.has_value()) {
     current_provider = info->provider;
     current_id = info->id;
   } else if (current_id.empty()) {
@@ -411,7 +413,7 @@ void TuiController::OnApplyScopedModels(
   } else {
     user_cleared_scoped_models_ = false;
   }
-  channel_.SetScopedModels(std::move(scoped));
+  channel_.Models().Catalog().SetScopedModels(std::move(scoped));
   RefreshStartupHeader();
 
   if (persist) {
@@ -522,9 +524,9 @@ void TuiController::OnSetModelThinkingLevel(
   if (level.has_value()) {
     const std::string level_name{pike::ai::ThinkingLevelName(*level)};
     status_message_ = key + " thinking=" + level_name;
-    std::string cur_provider{channel_.ProviderName()};
-    std::string cur_id{channel_.ActiveModel()};
-    if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
+    std::string cur_provider{CurrentProviderName()};
+    std::string cur_id{CurrentActiveModel()};
+    if (const auto info = CurrentModelInfo(); info.has_value()) {
       cur_provider = info->provider;
       cur_id = info->id;
     }
@@ -547,9 +549,10 @@ void TuiController::OnSetModelThinkingLevel(
 }
 
 void TuiController::SelectModelByPattern(const std::string& pattern) {
-  if (!channel_.AvailableModels().empty()) {
-    const auto res = pike::ai::ResolveCliModel(
-        pattern, channel_.AvailableModels(), std::nullopt);
+  const std::vector<pike::ai::ModelInfo> available = AvailableChatModels();
+  if (!available.empty()) {
+    const auto res =
+        pike::ai::ResolveCliModel(pattern, available, std::nullopt);
     if (!res.error.empty()) {
       status_message_ = res.error;
       Render();
@@ -966,7 +969,7 @@ void TuiController::HandleSlash(const std::string& line,
 }
 
 void TuiController::ShowSessionStats() {
-  const auto model_info = channel_.CurrentModelInfo();
+  const auto model_info = CurrentModelInfo();
   const pike::session::SessionStats u =
       pike::session::ComputeSessionStats(base_, model_info);
   std::string cost_display = "—";
@@ -983,10 +986,10 @@ void TuiController::ShowSessionStats() {
   body += "\nLocator: " + (base_.session_locator.empty()
                                ? std::string{"(in-memory)"}
                                : base_.session_locator);
-  body += "\nModel: " +
-          (base_.model.empty() ? std::string{channel_.ActiveModel()}
-                               : base_.model) +
-          "  Thinking: " + base_.thinking_level;
+  body +=
+      "\nModel: " +
+      (base_.model.empty() ? std::string{CurrentActiveModel()} : base_.model) +
+      "  Thinking: " + base_.thinking_level;
   body += "\nMessages: user=" + std::to_string(u.user_messages) +
           " assistant=" + std::to_string(u.assistant_messages) +
           " tools=" + std::to_string(u.tool_results) +
@@ -1143,23 +1146,49 @@ void TuiController::StartNewSession() {
 
 // ---- Overlay Openers & Settings / MCP State -------------------------------
 
-std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
-    const {
-  if (!channel_.AvailableModels().empty()) {
-    return channel_.AvailableModels();
+std::string_view TuiController::CurrentActiveModel() const noexcept {
+  const std::string& model =
+      !base_.model.empty() ? base_.model : channel_.Snapshot().model;
+  return model;
+}
+
+std::string_view TuiController::CurrentProviderName() const noexcept {
+  if (!base_.provider.empty()) {
+    return base_.provider;
   }
+  const std::string& snap_provider = channel_.Snapshot().provider;
+  if (!snap_provider.empty()) {
+    return snap_provider;
+  }
+  if (channel_.Models().Inference().IsMock()) {
+    return "mock";
+  }
+  return {};
+}
+
+std::optional<pike::ai::ModelInfo> TuiController::CurrentModelInfo() const {
+  const std::string_view active = CurrentActiveModel();
+  if (active.empty()) {
+    return std::nullopt;
+  }
+  return channel_.Models().Catalog().ResolveModel(active);
+}
+
+std::vector<pike::ai::ModelInfo> TuiController::AvailableChatModels() const {
   std::vector<pike::ai::ModelInfo> out;
-  for (const std::string& id : channel_.ModelIds()) {
-    if (!id.empty()) {
-      out.push_back(pike::ai::ModelInfo{
-          .id = id,
-          .name = id,
-          .provider = std::string{channel_.ProviderName()},
-      });
+  for (pike::ai::ModelInfo& m : channel_.Models().Catalog().AvailableModels()) {
+    if (m.kind == pike::ai::ModelKind::kChat) {
+      out.push_back(std::move(m));
     }
   }
+  return out;
+}
+
+std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
+    const {
+  std::vector<pike::ai::ModelInfo> out = AvailableChatModels();
   if (out.empty() &&
-      (channel_.ProviderName() == "mock" || base_.provider == "mock")) {
+      (channel_.Models().Inference().IsMock() || base_.provider == "mock")) {
     out.push_back(pike::ai::ModelInfo{
         .id = "mock",
         .name = "Mock Model",
@@ -1170,61 +1199,72 @@ std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
 }
 
 void TuiController::RefreshModelsAsync() {
-  active_model_refresh_op_.Cancel();
-  active_model_refresh_op_ = {};
+  const std::uint64_t gen = active_model_refresh_op_.Begin();
   auto in_sync = std::make_shared<bool>(true);
   const auto weak = lifetime_.Weak();
-  active_model_refresh_op_ =
-      channel_.RefreshModels([weak, in_sync](pike::Result<std::size_t> res) {
-        TuiController* self = weak.Get();
-        if (self == nullptr) {
-          return;
-        }
-        if (!*in_sync) {
-          self->active_model_refresh_op_ = {};
-        }
-        if (!res.has_value()) {
-          self->status_message_ =
-              "model refresh failed: " + res.error().message;
-          if (!*in_sync) {
+  auto task = channel_.Models().Catalog().Refresh(
+      pike::ai::CatalogRefreshOptions{.force_refresh = true,
+                                      .save_cache = true},
+      active_model_refresh_op_.cancel.Token());
+  active_model_refresh_op_.AttachOp(
+      gen,
+      pike::StartTask(
+          channel_.Loop(), std::move(task),
+          [weak, gen,
+           in_sync](pike::Result<pike::ai::CatalogRefreshReport> res) {
+            TuiController* self = weak.Get();
+            if (self == nullptr ||
+                !self->active_model_refresh_op_.IsCurrent(gen)) {
+              return;
+            }
+            self->active_model_refresh_op_.Clear(gen);
+            if (!res.has_value()) {
+              self->status_message_ =
+                  "model refresh failed: " + res.error().message;
+              if (!*in_sync) {
+                std::vector<pike::ai::ModelInfo> avail =
+                    self->BuildAvailableModelsList();
+                if (self->overlays_.Kind() == OverlayKind::kModel) {
+                  std::vector<pike::ai::ModelInfo> scoped;
+                  for (const auto& sm :
+                       self->channel_.Models().Catalog().ScopedModels()) {
+                    scoped.push_back(sm.model);
+                  }
+                  self->overlays_.RefreshModelOverlay(
+                      std::move(avail), std::move(scoped), "", false,
+                      "Could not refresh model catalogs: " +
+                          res.error().message);
+                } else if (self->overlays_.Kind() ==
+                           OverlayKind::kScopedModels) {
+                  self->overlays_.RefreshScopedModelsOverlay(
+                      std::move(avail),
+                      "Model refresh failed; showing cached models.", false,
+                      true);
+                }
+                self->Render();
+              }
+              return;
+            }
+            if (*in_sync) {
+              return;
+            }
             std::vector<pike::ai::ModelInfo> avail =
                 self->BuildAvailableModelsList();
             if (self->overlays_.Kind() == OverlayKind::kModel) {
               std::vector<pike::ai::ModelInfo> scoped;
-              for (const auto& sm : self->channel_.ScopedModels()) {
+              for (const auto& sm :
+                   self->channel_.Models().Catalog().ScopedModels()) {
                 scoped.push_back(sm.model);
               }
               self->overlays_.RefreshModelOverlay(
-                  std::move(avail), std::move(scoped), "", false,
-                  "Could not refresh model catalogs: " + res.error().message);
+                  std::move(avail), std::move(scoped), "", true, "");
+              self->Render();
             } else if (self->overlays_.Kind() == OverlayKind::kScopedModels) {
-              self->overlays_.RefreshScopedModelsOverlay(
-                  std::move(avail),
-                  "Model refresh failed; showing cached models.", false, true);
+              self->overlays_.RefreshScopedModelsOverlay(std::move(avail), "",
+                                                         true, false);
+              self->Render();
             }
-            self->Render();
-          }
-          return;
-        }
-        if (*in_sync) {
-          return;
-        }
-        std::vector<pike::ai::ModelInfo> avail =
-            self->BuildAvailableModelsList();
-        if (self->overlays_.Kind() == OverlayKind::kModel) {
-          std::vector<pike::ai::ModelInfo> scoped;
-          for (const auto& sm : self->channel_.ScopedModels()) {
-            scoped.push_back(sm.model);
-          }
-          self->overlays_.RefreshModelOverlay(std::move(avail),
-                                              std::move(scoped), "", true, "");
-          self->Render();
-        } else if (self->overlays_.Kind() == OverlayKind::kScopedModels) {
-          self->overlays_.RefreshScopedModelsOverlay(std::move(avail), "", true,
-                                                     false);
-          self->Render();
-        }
-      });
+          }));
   *in_sync = false;
 }
 
@@ -1232,14 +1272,13 @@ void TuiController::OpenModelSelector() {
   ModelOverlayState state;
   const pike::config::Settings& eff = EffectiveSettings();
   state.all_models = BuildAvailableModelsList();
-  for (const pike::ai::ScopedModel& sm : channel_.ScopedModels()) {
+  for (const pike::ai::ScopedModel& sm :
+       channel_.Models().Catalog().ScopedModels()) {
     state.scoped_models.push_back(sm.model);
   }
-  state.current_provider = std::string{channel_.ProviderName()};
-  state.current_model_id = !channel_.ActiveModel().empty()
-                               ? std::string{channel_.ActiveModel()}
-                               : base_.model;
-  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
+  state.current_provider = std::string{CurrentProviderName()};
+  state.current_model_id = std::string{CurrentActiveModel()};
+  if (const auto info = CurrentModelInfo(); info.has_value()) {
     state.current_provider = info->provider;
     state.current_model_id = info->id;
   }
@@ -1253,12 +1292,14 @@ void TuiController::OpenModelSelector() {
 void TuiController::OpenThinkingSelector() {
   ThinkingOverlayState state;
   const pike::config::Settings& eff = EffectiveSettings();
-  state.levels = channel_.AvailableThinkingLevels();
+  const std::string_view active_model = CurrentActiveModel();
+  state.levels =
+      channel_.Models().Catalog().AvailableThinkingLevels(active_model);
   state.current_level = base_.thinking_level;
 
-  std::string cur_provider{channel_.ProviderName()};
-  std::string cur_id{channel_.ActiveModel()};
-  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
+  std::string cur_provider{CurrentProviderName()};
+  std::string cur_id{active_model};
+  if (const auto info = CurrentModelInfo(); info.has_value()) {
     cur_provider = info->provider;
     cur_id = info->id;
   }
@@ -1283,7 +1324,8 @@ void TuiController::OpenScopedModelsOverlay() {
   }
 
   const auto& cfg_enabled = EffectiveSettings().enabled_models;
-  const auto& runtime_scoped = channel_.ScopedModels();
+  const std::vector<pike::ai::ScopedModel> runtime_scoped =
+      channel_.Models().Catalog().ScopedModels();
   if (!runtime_scoped.empty()) {
     std::vector<std::string> ids;
     for (const pike::ai::ScopedModel& sm : runtime_scoped) {
@@ -1413,11 +1455,9 @@ SettingsOverlayState TuiController::BuildSettingsOverlayState() const {
   state.items = BuildSettingsItems();
   state.available_themes = CollectAvailableThemeNames(base_.resources.themes);
   state.available_models = BuildAvailableModelsList();
-  state.current_provider = std::string{channel_.ProviderName()};
-  state.current_model_id = !channel_.ActiveModel().empty()
-                               ? std::string{channel_.ActiveModel()}
-                               : base_.model;
-  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
+  state.current_provider = std::string{CurrentProviderName()};
+  state.current_model_id = std::string{CurrentActiveModel()};
+  if (const auto info = CurrentModelInfo(); info.has_value()) {
     state.current_provider = info->provider;
     state.current_model_id = info->id;
   }

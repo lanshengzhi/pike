@@ -1,10 +1,13 @@
 #include "../session/SessionTestFixture.hpp"
+#include "LoopbackHttpServer.hpp"
 #include "TestUtils.hpp"
 #include "VirtualTerminal.hpp"
 
 #include <doctest/doctest.h>
 #include <glaze/glaze.hpp>
 
+#include <pike/ai/ModelRuntime.hpp>
+#include <pike/ai/ProviderTypes.hpp>
 #include <pike/frontend/SessionChannel.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/RunOutcome.hpp>
@@ -1245,4 +1248,382 @@ TEST_CASE(
   CHECK(vt2.Contains("(truncated; spill:"));
   CHECK(vt2.Contains("cm_spill.log"));
   reloaded_session.Stop();
+}
+
+namespace {
+
+struct LiveTuiHarness {
+  TempDir workspace;
+  TempDir config_dir;
+  TempDir data_dir;
+  TempDir state_dir;
+  TempDir trace_dir;
+  std::string trace_path{trace_dir.Path() + "/trace.sse"};
+  ScopedEnv env_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv env_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv env_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv env_goo{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv env_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::nullopt};
+  ScopedEnv env_offline{"PIKE_OFFLINE", std::nullopt};
+  ScopedEnv env_agent_dir{"PIKE_AGENT_DIR", std::nullopt};
+  ScopedEnv env_config{"PIKE_CONFIG_DIR", config_dir.Path()};
+  ScopedEnv env_data{"PIKE_DATA_DIR", data_dir.Path()};
+  ScopedEnv env_state{"PIKE_STATE_DIR", state_dir.Path()};
+  ScopedEnv env_trace{"PIKE_TRACE", trace_path};
+  VirtualTerminal vt;
+  std::unique_ptr<SessionChannel> channel;
+  std::unique_ptr<TuiSession> session;
+
+  explicit LiveTuiHarness(std::string_view initial_config_json = {},
+                          int cols = 120, int rows = 36)
+      : vt(cols, rows) {
+    if (!initial_config_json.empty()) {
+      WriteFile(config_dir.Path() + "/config.json", initial_config_json);
+    }
+    TuiOptions options;
+    options.tui_mode = "fullscreen";
+    options.runtime.session = SessionOpenSpec::New("tui-live-providers");
+    options.runtime.session.cwd = workspace.Path();
+    options.runtime.resources.cwd = workspace.Path();
+    options.runtime.resources.config_dir = config_dir.Path();
+    options.runtime.resources.project_trust_override = true;
+    options.runtime.resources.has_ui = true;
+    options.runtime.tools.no_mcp = true;
+    options.runtime.offline = false;
+    options.runtime.background_tasks_enabled = true;
+
+    auto opened = SessionChannel::Open(options.runtime);
+    REQUIRE(opened.has_value());
+    channel = std::move(*opened);
+    session = std::make_unique<TuiSession>(*channel, vt, options, cols, rows);
+    session->Start();
+  }
+
+  ~LiveTuiHarness() {
+    if (session) {
+      session->Stop();
+    }
+  }
+
+  void Type(std::string_view bytes) { session->SendInputBytes(bytes); }
+  void SubmitLine(std::string_view line) {
+    Type(line);
+    Type("\r");
+  }
+};
+
+}  // namespace
+
+TEST_CASE(
+    "TuiSession: /provider add, test, reload, and remove hot-reload "
+    "ModelRuntime with record_trace = false on probes") {
+  LiveTuiHarness h;
+
+  CHECK(h.vt.Contains("no provider (/provider)"));
+  CHECK(h.vt.Contains("No providers configured"));
+
+  std::size_t models_hits = 0;
+  std::size_t chat_hits = 0;
+  bool include_third_model = false;
+  pike::testing::LoopbackHttpServer server{
+      h.channel->Loop(),
+      [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        if (req.starts_with("GET /v1/models")) {
+          ++models_hits;
+          std::string body =
+              R"({"data":[{"id":"gw-alpha","context_length":128000,"supported_parameters":["reasoning"]},{"id":"gw-beta","context_length":64000})";
+          if (include_third_model) {
+            body += R"(,{"id":"gw-gamma","context_length":32000})";
+          }
+          body += "]}";
+          return {.status = 200,
+                  .headers = {{"Content-Type", "application/json"}},
+                  .chunks = {std::move(body)}};
+        }
+        if (req.starts_with("POST /v1/chat/completions")) {
+          ++chat_hits;
+          return {.status = 200,
+                  .headers = {{"Content-Type", "text/event-stream"}},
+                  .chunks = {MakeTextSse("live gateway reply")}};
+        }
+        return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+      }};
+  REQUIRE(server.ok());
+
+  // Open `/provider`, select `+ Add custom gateway` (last item after 4
+  // presets).
+  h.SubmitLine("/provider");
+  REQUIRE(h.vt.Contains("Providers"));
+  REQUIRE(h.vt.Contains("+ Add custom gateway"));
+  const std::size_t preset_count =
+      h.channel->Models().Catalog().ProviderStatuses().size();
+  REQUIRE(preset_count >= 1);
+  for (std::size_t i = 0; i < preset_count; ++i) {
+    h.Type("\x1b[B");
+  }
+  h.Type("\r");
+  REQUIRE(h.vt.Contains("Add custom gateway (1/4: Name)"));
+
+  // Step 1: Name -> localgw
+  h.SubmitLine("localgw");
+  REQUIRE(h.vt.Contains("Add custom gateway (2/4: Base URL)"));
+
+  // Step 2: Base URL -> loopback http://127.0.0.1:<port>/v1
+  h.SubmitLine(server.BaseUrl() + "/v1");
+  REQUIRE(h.vt.Contains("Add custom gateway (3/4: Wire protocol)"));
+
+  // Step 3: Accept default OpenAI Chat Completions protocol.
+  h.Type("\r");
+  REQUIRE(h.vt.Contains("Add custom gateway (4/4: Authentication)"));
+
+  // Step 4: Select Loopback no-auth (3rd choice: down, down, enter).
+  h.Type("\x1b[B\x1b[B\r");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.vt.Contains("Added localgw") && h.vt.Contains("ready · 2 models");
+  }));
+
+  CHECK(models_hits == 1);
+  // Probe MUST use `record_trace = false` over the shared HttpClient so
+  // PIKE_TRACE contains zero HTTP request headers/bodies from `/v1/models`.
+  const std::string trace_after_probe =
+      pike::test::ReadFileOrEmpty(h.trace_path);
+  CHECK(trace_after_probe.find("/v1/models") == std::string::npos);
+  CHECK(trace_after_probe.find("gw-alpha") == std::string::npos);
+
+  // Live ModelRuntime hot-reloaded immediately without secondary
+  // ReloadProviders.
+  const auto status = h.channel->Models().Catalog().FindProvider("localgw");
+  REQUIRE(status.has_value());
+  CHECK(status->ready);
+  CHECK(status->model_count == 2);
+  CHECK(h.channel->Models().Catalog().AvailableModels().size() == 2);
+
+  // Navigate back to the top entry (`localgw`), press `t` to test connection,
+  // and confirm probe picks up a newly advertised model while keeping
+  // PIKE_TRACE clean.
+  for (std::size_t i = 0; i <= preset_count; ++i) {
+    h.Type("\x1b[A");
+  }
+  include_third_model = true;
+  h.Type("t");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.vt.Contains("Tested localgw") && h.vt.Contains("3 models");
+  }));
+  CHECK(models_hits == 2);
+  CHECK(h.channel->Models().Catalog().AvailableModels().size() == 3);
+  CHECK(pike::test::ReadFileOrEmpty(h.trace_path).find("/v1/models") ==
+        std::string::npos);
+
+  // Press `r` to reload providers & catalog through `Providers().Reload()`.
+  h.Type("r");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.vt.Contains("Reloaded providers and catalog");
+  }));
+  CHECK(models_hits == 3);
+  CHECK(pike::test::ReadFileOrEmpty(h.trace_path).find("/v1/models") ==
+        std::string::npos);
+
+  // Close `/provider` overlay, switch to `localgw/gw-alpha`, and run a live
+  // inference turn to confirm the shared HttpClient records inference traces.
+  h.Type("\x1b[27u");
+  REQUIRE_FALSE(h.vt.Contains("Manage ready providers"));
+  CHECK_FALSE(h.vt.Contains("No providers configured"));
+
+  h.SubmitLine("/model gw-alpha");
+  CHECK(h.channel->Snapshot().model == "gw-alpha");
+  CHECK(h.vt.Contains("gw-alpha"));
+
+  h.SubmitLine("hello shared http");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("live gateway reply");
+  }));
+  CHECK(chat_hits == 1);
+  const std::string trace_after_chat =
+      pike::test::ReadFileOrEmpty(h.trace_path);
+  CHECK(trace_after_chat.find(": PIKE_TRACE v1\n") != std::string::npos);
+  CHECK(trace_after_chat.find("live gateway reply") != std::string::npos);
+  CHECK(trace_after_chat.find("/v1/models") == std::string::npos);
+
+  // Reopen `/provider`, open actions for `localgw`, and remove it cleanly.
+  h.SubmitLine("/provider");
+  REQUIRE(h.vt.Contains("localgw"));
+  h.Type("\r");
+  REQUIRE(h.vt.Contains("Provider: localgw"));
+  // Actions for no-auth custom provider: Update/Enter API key (0), Test (1),
+  // Remove custom provider (2).
+  h.Type("\x1b[B\x1b[B\r");
+  REQUIRE(h.vt.Contains("Removed provider localgw"));
+  CHECK_FALSE(
+      h.channel->Models().Catalog().FindProvider("localgw").has_value());
+  CHECK(h.channel->Models().Catalog().AvailableModels().empty());
+}
+
+TEST_CASE(
+    "TuiSession: /login and /logout hot-reload stored credentials with masked "
+    "input and record_trace = false") {
+  LiveTuiHarness h;
+
+  std::size_t auth_models_hits = 0;
+  std::string last_auth_header;
+  pike::testing::LoopbackHttpServer server{
+      h.channel->Loop(),
+      [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        const auto parsed = pike::testing::ParseRecordedRequest(req);
+        if (parsed.method == "GET" && parsed.target == "/v1/models") {
+          ++auth_models_hits;
+          const std::string auth = parsed.Header("authorization");
+          if (auth == "Bearer sk-tui-secret-123") {
+            last_auth_header = auth;
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "application/json"}},
+                .chunks = {
+                    R"({"data":[{"id":"secure-chat","context_length":100000,"supported_parameters":["reasoning"]}]})"}};
+          }
+          return {.status = 401,
+                  .status_text = "Unauthorized",
+                  .headers = {{"Content-Type", "application/json"}},
+                  .chunks = {R"({"error":"missing key"})"}};
+        }
+        return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+      }};
+  REQUIRE(server.ok());
+
+  // Add an unauthenticated-yet custom gateway expecting an unset env var so it
+  // starts inactive, then log in via `/login authgw`.
+  auto added = h.channel->Models().Providers().Add(pike::ai::AddProviderRequest{
+      .name = "authgw",
+      .base_url = server.BaseUrl() + "/v1",
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .auth_mode = pike::ai::ProviderAuthMode::kEnvVar,
+      .api_key_env = "PIKE_TUI_UNSET_TEST_KEY",
+  });
+  REQUIRE(added.has_value());
+  {
+    const auto st = h.channel->Models().Catalog().FindProvider("authgw");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->ready);
+  }
+
+  // `/login authgw` opens directly into masked API key entry for `authgw`.
+  h.SubmitLine("/login authgw");
+  REQUIRE(h.vt.Contains("API Key: authgw"));
+  h.Type("sk-tui-secret-123");
+  // Secret MUST be masked on screen and never echoed in plaintext.
+  CHECK_FALSE(h.vt.Contains("sk-tui-secret-123"));
+  CHECK(h.vt.Contains("•"));
+  h.Type("\r");
+
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.vt.Contains("Saved key for authgw") &&
+           h.vt.Contains("ready · 1 model");
+  }));
+  CHECK(auth_models_hits == 1);
+  CHECK(last_auth_header == "Bearer sk-tui-secret-123");
+  CHECK(pike::test::ReadFileOrEmpty(h.trace_path).find("/v1/models") ==
+        std::string::npos);
+
+  const auto ready_st = h.channel->Models().Catalog().FindProvider("authgw");
+  REQUIRE(ready_st.has_value());
+  CHECK(ready_st->ready);
+  CHECK(ready_st->has_stored_key);
+  CHECK(ready_st->model_count == 1);
+
+  // Close `/provider` and run `/logout authgw` to remove the stored key and
+  // verify hot-reload marks `authgw` inactive immediately.
+  h.Type("\x1b[27u");
+  h.SubmitLine("/logout authgw");
+  CHECK(h.vt.Contains("Removed stored API key for authgw"));
+  const auto after_logout =
+      h.channel->Models().Catalog().FindProvider("authgw");
+  REQUIRE(after_logout.has_value());
+  CHECK_FALSE(after_logout->ready);
+  CHECK_FALSE(after_logout->has_stored_key);
+}
+
+TEST_CASE(
+    "TuiSession: Catalog().SubscribeUpdated refreshes open /model and "
+    "/scoped-models, cycling works via channel.Models(), and invalid protocol "
+    "renders cleanly") {
+  LiveTuiHarness h{
+      R"({"providers":{"broken":{"protocol":"bogus_proto","base_url":"https://broken.example/v1"}}})"};
+
+  // Invalid protocol renders cleanly in `/provider` without crashing or
+  // silently guessing another wire protocol.
+  h.SubmitLine("/provider");
+  REQUIRE(h.vt.Contains("broken"));
+  REQUIRE(h.vt.Contains("bogus_proto"));
+  h.Type("\x1b[27u");
+
+  pike::testing::LoopbackHttpServer server{
+      h.channel->Loop(),
+      [](std::string_view req) -> pike::testing::HttpResponseScript {
+        if (req.starts_with("GET /v1/models")) {
+          return {
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks = {
+                  R"({"data":[{"id":"reasoner-1","context_length":128000,"supported_parameters":["reasoning"]},{"id":"fast-2","context_length":64000}]})"}};
+        }
+        return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+      }};
+  REQUIRE(server.ok());
+
+  // Open `/model` while catalog is empty, then add a ready provider and probe
+  // via `channel.Models()` directly to verify reactive `SubscribeUpdated`.
+  h.SubmitLine("/model");
+  REQUIRE(h.vt.Contains("Select model"));
+  REQUIRE_FALSE(h.vt.Contains("reasoner-1"));
+
+  auto added = h.channel->Models().Providers().Add(pike::ai::AddProviderRequest{
+      .name = "reactive",
+      .base_url = server.BaseUrl() + "/v1",
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .auth_mode = pike::ai::ProviderAuthMode::kNoAuth,
+  });
+  REQUIRE(added.has_value());
+
+  bool refresh_done = false;
+  auto op = pike::StartTask(
+      h.channel->Loop(),
+      h.channel->Models().Catalog().Refresh(pike::ai::CatalogRefreshOptions{
+          .force_refresh = true, .save_cache = true}),
+      [&](pike::Result<pike::ai::CatalogRefreshReport> res) {
+        CHECK(res.has_value());
+        refresh_done = true;
+      });
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return refresh_done && h.vt.Contains("reasoner-1") &&
+           h.vt.Contains("fast-2");
+  }));
+  op.Cancel();
+
+  // Select `reasoner-1` from `/model` overlay (filter + Enter).
+  h.Type("reasoner-1\r");
+  CHECK(h.channel->Snapshot().model == "reasoner-1");
+  CHECK(h.channel->Snapshot().provider == "reactive");
+
+  // Cycle thinking level with Shift+Tab (`\x1b[Z`) on reasoning-capable model.
+  const std::string initial_thinking = h.channel->Snapshot().thinking_level;
+  h.Type("\x1b[Z");
+  CHECK(h.channel->Snapshot().thinking_level != initial_thinking);
+
+  // Cycle models with Ctrl+P (`\x10`) through `SessionChannel::CycleModel`
+  // backed by `ModelRuntime::Catalog()`.
+  h.Type("\x10");
+  CHECK(h.channel->Snapshot().model == "reactive/fast-2");
+  h.Type("\x10");
+  CHECK(h.channel->Snapshot().model == "reactive/reasoner-1");
+
+  // Open `/scoped-models`, toggle first item off (Space), and save (Ctrl+S).
+  h.SubmitLine("/scoped-models");
+  REQUIRE(h.vt.Contains("Scoped models"));
+  REQUIRE(h.vt.Contains("reasoner-1"));
+  REQUIRE(h.vt.Contains("fast-2"));
+  h.Type(" ");
+  h.Type("\x13");
+  CHECK(h.channel->Models().Catalog().ScopedModels().size() == 1);
+  h.Type("\x1b[27u");
 }
