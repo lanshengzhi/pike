@@ -53,6 +53,8 @@ TEST_CASE(
       "OAuth, and order") {
     ScopedEnv tok{"PIKE_TEST_MCP_TOK"};
     tok.Set("secret-42");
+    ScopedEnv unset_fb{"UNSET_MCP_FB"};
+    unset_fb.Unset();
     TempDir dir;
     REQUIRE_FALSE(dir.Path().empty());
     const std::string path = dir.Path() + "/full.json";
@@ -94,27 +96,56 @@ TEST_CASE(
     REQUIRE(cfg->servers.size() == 3);
     CHECK(cfg->servers[0].Name() == "z-http");
     CHECK(cfg->servers[1].Name() == "files");
+    CHECK(cfg->servers[2].Name() == "disabled");
 
     const auto& h = cfg->servers[0];
     CHECK(h.transport == McpTransport::kHttp);
-    CHECK(h.http.headers[0].second == "secret-42");
+    CHECK(h.enabled);
+    CHECK(h.exposure == ToolExposure::kDeferred);
+    CHECK(h.http.url == "https://mcp.example/mcp");
+    CHECK(h.http.headers == std::vector<std::pair<std::string, std::string>>{
+                                {"X-Key", "secret-42"}});
     CHECK(h.http.request_timeout == std::chrono::milliseconds{12500});
-    CHECK(h.tool_exposure.size() == 3);
-    CHECK(h.tool_exposure[0].first == "zeta_*");
+    CHECK(h.http.max_response_bytes == 12345U);
+    CHECK(h.tool_exposure == std::vector<std::pair<std::string, ToolExposure>>{
+                                 {"zeta_*", ToolExposure::kDirect},
+                                 {"alpha_*", ToolExposure::kDeferred},
+                                 {"exact", ToolExposure::kHidden}});
     REQUIRE(h.http.oauth.has_value());
+    CHECK(h.http.oauth->client_id == "pike");
     CHECK(h.http.oauth->client_secret == "secret-42");
+    CHECK(h.http.oauth->authorization_endpoint ==
+          "https://auth.example/authorize");
+    CHECK(h.http.oauth->token_endpoint == "https://auth.example/token");
+    CHECK(h.http.oauth->scope == "tools.read");
+    CHECK(h.http.oauth->resource == "https://mcp.example/mcp");
     CHECK(h.http.oauth->callback_port == std::optional<std::uint16_t>{8765});
+    CHECK(h.http.oauth->callback_url == "http://127.0.0.1:8765/cb");
+    CHECK(h.http.oauth->client_name == "Pike CLI");
     CHECK(h.http.oauth->client_registration == "dcr");
+    CHECK(h.http.oauth->auth_server_metadata_url ==
+          "http://localhost:9000/.well-known/oauth-authorization-server");
+    CHECK(h.http.oauth->authorize_timeout == std::chrono::milliseconds{120000});
+    CHECK(h.http.oauth->token_timeout == std::chrono::milliseconds{15000});
 
     const auto& s = cfg->servers[1];
     CHECK(s.transport == McpTransport::kStdio);
+    CHECK(s.enabled);
     CHECK(s.exposure == ToolExposure::kDirect);
+    CHECK(s.description == "File tools");
     CHECK(s.stdio.argv ==
           std::vector<std::string>{"mcp-files", "--root", "secret-42"});
+    CHECK(s.stdio.env == std::vector<std::pair<std::string, std::string>>{
+                             {"API_KEY", "Bearer secret-42"}, {"FB", "def"}});
+    CHECK(s.stdio.cwd == "/tmp");
     CHECK(s.stdio.request_timeout == std::chrono::milliseconds{4500});
-    CHECK(s.stdio.max_frame_bytes == 1048576);
-    CHECK(s.stdio.max_stderr_bytes == 8192);
-    CHECK_FALSE(FindServer(*cfg, "disabled")->enabled);
+    CHECK(s.stdio.max_frame_bytes == 1048576U);
+    CHECK(s.stdio.max_stderr_bytes == 8192U);
+
+    const auto& d = cfg->servers[2];
+    CHECK(d.transport == McpTransport::kStdio);
+    CHECK(d.stdio.argv == std::vector<std::string>{"mcp-off"});
+    CHECK_FALSE(d.enabled);
   }
 
   SUBCASE(
@@ -152,9 +183,15 @@ TEST_CASE(
     CHECK(demo->stdio.argv[0] == "user-srv");
     CHECK_FALSE(demo->enabled);
     CHECK(demo->exposure == ToolExposure::kDirect);
+    CHECK(demo->tool_exposure ==
+          std::vector<std::pair<std::string, ToolExposure>>{
+              {"s", ToolExposure::kDirect}});
     CHECK(demo->description == "Proj");
     CHECK(demo->override_path == ws + "/.pike/mcp.json");
     CHECK(FindServer(*trusted, "shared")->stdio.argv[0] == "proj-shared");
+    const auto* local = FindServer(*trusted, "local");
+    REQUIRE(local != nullptr);
+    CHECK(local->stdio.argv == std::vector<std::string>{"proj-local"});
 
     // Override targeting unknown server or setting non-override field is
     // rejected.
@@ -215,11 +252,42 @@ TEST_CASE(
     auto loaded = pike::tools::LoadMcpConfigFile(path);
     REQUIRE(loaded.has_value());
     REQUIRE(loaded->servers.size() == 2);
-    CHECK(FindServer(*loaded, "local-tools")->stdio.argv == s.stdio.argv);
-    CHECK(FindServer(*loaded, "local-tools")->stdio.max_frame_bytes ==
-          (2u << 20));
-    CHECK(FindServer(*loaded, "remote-api")->http.oauth->callback_port ==
-          std::optional<std::uint16_t>{9123});
+    const auto* local_loaded = FindServer(*loaded, "local-tools");
+    REQUIRE(local_loaded != nullptr);
+    CHECK(local_loaded->transport == McpTransport::kStdio);
+    CHECK(local_loaded->stdio.argv == s.stdio.argv);
+    CHECK(local_loaded->stdio.env == s.stdio.env);
+    CHECK(local_loaded->stdio.cwd == s.stdio.cwd);
+    CHECK(local_loaded->stdio.initialize_timeout == s.stdio.initialize_timeout);
+    CHECK(local_loaded->stdio.request_timeout == s.stdio.request_timeout);
+    CHECK(local_loaded->stdio.max_frame_bytes == s.stdio.max_frame_bytes);
+    CHECK(local_loaded->stdio.max_stderr_bytes == s.stdio.max_stderr_bytes);
+    CHECK(local_loaded->enabled == s.enabled);
+    CHECK(local_loaded->exposure == s.exposure);
+    CHECK(local_loaded->tool_exposure == s.tool_exposure);
+    CHECK(local_loaded->description == s.description);
+
+    const auto* remote_loaded = FindServer(*loaded, "remote-api");
+    REQUIRE(remote_loaded != nullptr);
+    CHECK(remote_loaded->transport == McpTransport::kHttp);
+    CHECK(remote_loaded->http.url == h.http.url);
+    CHECK(remote_loaded->http.headers == h.http.headers);
+    CHECK(remote_loaded->http.max_response_bytes == h.http.max_response_bytes);
+    REQUIRE(remote_loaded->http.oauth.has_value());
+    CHECK(remote_loaded->http.oauth->client_id == h.http.oauth->client_id);
+    CHECK(remote_loaded->http.oauth->client_secret ==
+          h.http.oauth->client_secret);
+    CHECK(remote_loaded->http.oauth->authorization_endpoint ==
+          h.http.oauth->authorization_endpoint);
+    CHECK(remote_loaded->http.oauth->token_endpoint ==
+          h.http.oauth->token_endpoint);
+    CHECK(remote_loaded->http.oauth->callback_port ==
+          h.http.oauth->callback_port);
+    CHECK(remote_loaded->http.oauth->callback_url ==
+          h.http.oauth->callback_url);
+    CHECK(remote_loaded->http.oauth->client_name == h.http.oauth->client_name);
+    CHECK(remote_loaded->http.oauth->client_registration ==
+          h.http.oauth->client_registration);
 
     REQUIRE(pike::tools::UpdateMcpServerConfig(path, "local-tools", true,
                                                ToolExposure::kDirect)

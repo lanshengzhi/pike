@@ -6,6 +6,7 @@
 #include <glaze/glaze.hpp>
 
 #include <pike/support/EventLoop.hpp>
+#include <pike/tools/BashDetailsWire.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <fcntl.h>
@@ -94,6 +95,16 @@ glz::generic ToolDetails(const ToolOutcome& outcome) {
   return ParseJson(*outcome.structured_json);
 }
 
+pike::tools::bash_kernel::BashDetailsWire ParseBashDetails(
+    const ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  const auto doc = ParseJson(*outcome.structured_json);
+  CHECK_FALSE(doc.get_object().contains("output"));
+  pike::tools::bash_kernel::BashDetailsWire wire{};
+  REQUIRE(!glz::read_json(wire, *outcome.structured_json));
+  return wire;
+}
+
 decltype(DynamicTool::start) MakeSyncTool(std::string output) {
   return [output = std::move(output)](
              const ToolCallRequest&,
@@ -174,21 +185,50 @@ TEST_CASE(
 }
 
 TEST_CASE("ToolPipeline resolves default tool selection modifiers") {
-  const auto resolved =
-      pike::tools::ResolveDefaultTools({"+mcp__extra__ping", "-write"});
-  auto has = [](const std::vector<std::string>& v, std::string_view name) {
-    return std::find(v.begin(), v.end(), name) != v.end();
+  ToolTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  REQUIRE(
+      pipeline
+          .RegisterTool({.schema = {.name = "mcp__extra__ping",
+                                    .parameters_json = R"({"type":"object"})"},
+                         .exposure = pike::tools::ToolExposure::kDeferred,
+                         .start = MakeSyncTool("pong")})
+          .has_value());
+
+  auto has_active = [](const ToolPipeline& p, std::string_view name) {
+    const auto active = p.ActiveToolNames();
+    return std::ranges::find(active, name) != active.end();
   };
-  CHECK(has(resolved, "read"));
-  CHECK(has(resolved, "edit"));
-  CHECK(has(resolved, "bash"));
-  CHECK(has(resolved, "mcp__extra__ping"));
-  CHECK_FALSE(has(resolved, "write"));
-  CHECK_FALSE(has(resolved, "tool_search"));
-  CHECK(pike::tools::ResolveDefaultTools(
-            {"read", "bash", "edit", "write", "+grep", "-write"}) ==
+
+  pipeline.ConfigureToolSelection(
+      {.settings_default_tools =
+           std::vector<std::string>{"+mcp__extra__ping", "-write"}});
+  CHECK(has_active(pipeline, "read"));
+  CHECK(has_active(pipeline, "edit"));
+  CHECK(has_active(pipeline, "bash"));
+  CHECK(has_active(pipeline, "mcp__extra__ping"));
+  CHECK_FALSE(has_active(pipeline, "write"));
+  CHECK_FALSE(has_active(pipeline, "tool_search"));
+
+  pipeline.ConfigureToolSelection(
+      {.settings_default_tools = std::vector<std::string>{
+           "read", "bash", "edit", "write", "+grep", "-write"}});
+  CHECK(pipeline.ActiveToolNames() ==
         std::vector<std::string>{"read", "bash", "edit", "grep"});
-  CHECK(pike::tools::ResolveDefaultTools({}).empty());
+
+  pipeline.ConfigureToolSelection(
+      {.settings_default_tools = std::vector<std::string>{}});
+  CHECK(pipeline.ActiveToolNames().empty());
+
+  ToolPipeline bg_pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .bash = {.background_tasks_enabled = true},
+       .selection = {.settings_default_tools =
+                         std::vector<std::string>{"-write"}}}};
+  CHECK(has_active(bg_pipeline, "bash_stop"));
+  CHECK(has_active(bg_pipeline, "read"));
+  CHECK_FALSE(has_active(bg_pipeline, "write"));
 }
 
 TEST_CASE("ToolPipeline publishes schemas by tool name") {
@@ -681,10 +721,23 @@ TEST_CASE(
         R"({"command":"python3 -c 'for i in range(600): print(f\"LINE_{i:04d}_\" + \"x\" * 40)'"})");
     REQUIRE(art_out.success);
     REQUIRE(art_out.spilled_output_path.has_value());
+    CHECK(art_out.spilled_output_path->starts_with(artifacts.Path()));
     CHECK(art_out.raw_byte_size > 16 * 1024);
-    const auto disk_log = pike::ReadFileToString(*art_out.spilled_output_path);
-    REQUIRE(disk_log.has_value());
-    CHECK(disk_log->size() == art_out.raw_byte_size);
+    const auto details = ParseBashDetails(art_out);
+    CHECK(details.truncated);
+    CHECK(details.spill_path == art_out.spilled_output_path);
+    std::string read_args;
+    REQUIRE(!glz::write_json(glz::obj{"path", *art_out.spilled_output_path,
+                                      "offset", 300, "limit", 1},
+                             read_args));
+    const ToolOutcome read_spill =
+        RunOne(loop, art_pipe, "read_art_spill", "read", std::move(read_args));
+    REQUIRE(read_spill.success);
+    CHECK(read_spill.content.find("300\xE2\x86\x92LINE_0299_") !=
+          std::string::npos);
+    CHECK(static_cast<std::size_t>(
+              ToolDetails(read_spill)["file_identity"]["size"].get_number()) ==
+          art_out.raw_byte_size);
   }
 
   SUBCASE("spills output above the byte budget for later reading") {
@@ -713,10 +766,15 @@ TEST_CASE(
         R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})");
     REQUIRE(big_lines.success);
     CHECK(big_lines.content.find("L250\n") != std::string::npos);
-    CHECK(big_lines.content.find("200 lines omitted (lines 251-450 of 2200)") !=
-          std::string::npos);
+    CHECK(big_lines.content.find("L251\n") == std::string::npos);
+    CHECK(big_lines.content.find("L450\n") == std::string::npos);
     CHECK(big_lines.content.find("L451\n") != std::string::npos);
+    CHECK(big_lines.content.find("L2200\n") != std::string::npos);
     REQUIRE(big_lines.spilled_output_path.has_value());
+    const auto details = ParseBashDetails(big_lines);
+    CHECK(details.truncated);
+    CHECK(details.total_lines == 2200U);
+    CHECK(details.spill_path == big_lines.spilled_output_path);
   }
 
   SUBCASE("truncates long lines and marks invalid UTF-8 as lossy") {
@@ -726,9 +784,10 @@ TEST_CASE(
         R"({"command":"python3 -c 'import sys; sys.stdout.buffer.write(b\"head\\xff\" + b\"a\" * 2100 + b\"\\nend\\n\")'"})");
     REQUIRE(long_utf8.success);
     CHECK(long_utf8.content.find("head\xEF\xBF\xBD") != std::string::npos);
-    CHECK(long_utf8.content.find("... [line truncated]\nend\n") !=
-          std::string::npos);
-    CHECK(ToolDetails(long_utf8)["lossy"].get_boolean());
+    CHECK(long_utf8.content.find(std::string(2050, 'a')) == std::string::npos);
+    CHECK(long_utf8.content.find("\nend\n") != std::string::npos);
+    const auto details = ParseBashDetails(long_utf8);
+    CHECK(details.lossy);
   }
 
   SUBCASE("streams sanitized output to observers") {
@@ -759,11 +818,16 @@ TEST_CASE(
         RunOne(loop, bin_pipe, "bin", "bash",
                R"({"command":"printf 'abc\\000def\\000ghi'; exit 2"})");
     CHECK_FALSE(bin.success);
-    CHECK(bin.content.find("[binary output suppressed: 11B]") !=
-          std::string::npos);
+    CHECK(bin.error.code == pike::ErrorCode::kSubprocessFailed);
     CHECK(bin.content.find("Command exited with code 2") != std::string::npos);
     CHECK_FALSE(bin.spilled_output_path.has_value());
     CHECK(observed.empty());
+    const auto details = ParseBashDetails(bin);
+    CHECK(details.binary);
+    CHECK(details.total_bytes == 11U);
+    CHECK(details.execution_stop == "exited");
+    CHECK(details.exit_code == std::optional<int>{2});
+    CHECK_FALSE(details.spill_path.has_value());
   }
 
   SUBCASE("bounds the spill file without interrupting execution") {
@@ -787,15 +851,19 @@ TEST_CASE(
         R"({"command":"python3 -c 'for i in range(1, 501): print(f\"BUILD-{i:04d}-\" + \"x\" * 40)'"})");
     REQUIRE(compact_out.success);
     REQUIRE(compact_out.spilled_output_path.has_value());
-    REQUIRE(compact_out.structured_json.has_value());
-    glz::generic_u64 det{};
-    REQUIRE(!glz::read_json(det, *compact_out.structured_json));
-    CHECK(det["spill_elided_bytes"].as<std::uint64_t>() > 0U);
-    const auto compact_disk =
-        pike::ReadFileToString(*compact_out.spilled_output_path);
-    REQUIRE(compact_disk.has_value());
-    CHECK(compact_disk->size() < 8192U);
-    CHECK(compact_disk->find("[Output file truncated:") != std::string::npos);
+    const auto det = ParseBashDetails(compact_out);
+    CHECK(det.spill_elided_bytes > 0U);
+    std::string read_args;
+    REQUIRE(!glz::write_json(glz::obj{"path", *compact_out.spilled_output_path},
+                             read_args));
+    const ToolOutcome read_compact = RunOne(
+        loop, compact_pipe, "read_compact_spill", "read", std::move(read_args));
+    REQUIRE(read_compact.success);
+    CHECK(static_cast<std::uint64_t>(
+              ToolDetails(read_compact)["file_identity"]["size"].get_number()) <
+          8192U);
+    CHECK(read_compact.content.find("[Output file truncated:") !=
+          std::string::npos);
   }
 
   SUBCASE(
@@ -812,13 +880,15 @@ TEST_CASE(
         R"({"command":"i=1; while [ $i -le 30 ]; do echo \"line-$i\"; i=$((i+1)); done"})");
     REQUIRE(err_out.success);
     CHECK_FALSE(err_out.spilled_output_path.has_value());
-    CHECK(err_out.content.find("[Note: full output could not be saved:") !=
-          std::string::npos);
-    REQUIRE(err_out.structured_json.has_value());
-    glz::generic_u64 err_det{};
-    REQUIRE(!glz::read_json(err_det, *err_out.structured_json));
-    REQUIRE(err_det.contains("spill_error"));
-    CHECK(!err_det["spill_error"].get_string().empty());
+    CHECK(err_out.content.find("line-1\n") != std::string::npos);
+    CHECK(err_out.content.find("line-30\n") != std::string::npos);
+    const auto err_det = ParseBashDetails(err_out);
+    CHECK(err_det.execution_stop == "exited");
+    CHECK(err_det.exit_code == std::optional<int>{0});
+    CHECK(err_det.truncated);
+    CHECK_FALSE(err_det.spill_path.has_value());
+    REQUIRE(err_det.spill_error.has_value());
+    CHECK(!err_det.spill_error->empty());
   }
 }
 
