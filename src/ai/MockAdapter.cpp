@@ -1,6 +1,8 @@
 #include "pike/ai/MockAdapter.hpp"
 
+#include "InternalProviderAdapter.hpp"
 #include "OpenAiStreamDecoder.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike_json/JsonWrite.hpp"
@@ -12,10 +14,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -252,6 +256,279 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
 }
 
 }  // namespace
+
+MockTurn MockTurn::Text(std::string text, FinishReason reason) {
+  MockTurn turn{};
+  if (!text.empty()) {
+    turn.events.push_back(TextDelta{.text = std::move(text)});
+  }
+  turn.events.push_back(StreamFinished{.reason = reason});
+  return turn;
+}
+
+MockTurn MockTurn::ToolCall(std::string id, std::string name,
+                            std::string arguments, std::string leading_text) {
+  MockTurn turn{};
+  if (!leading_text.empty()) {
+    turn.events.push_back(TextDelta{.text = std::move(leading_text)});
+  }
+  turn.events.push_back(ai::ToolCall{
+      .index = 0,
+      .id = std::move(id),
+      .name = std::move(name),
+      .arguments = std::move(arguments),
+  });
+  turn.events.push_back(StreamFinished{.reason = FinishReason::kToolCalls});
+  return turn;
+}
+
+MockTurn MockTurn::Fail(pike::Error error) {
+  return MockTurn{.terminal_error = std::move(error)};
+}
+
+MockTurn MockTurn::Fail(pike::ErrorCode code, std::string message) {
+  return MockTurn{.terminal_error = pike::MakeError(code, std::move(message))};
+}
+
+MockTurn MockTurn::Sse(std::string sse_replay_bytes) {
+  return MockTurn{.sse_replay = std::move(sse_replay_bytes)};
+}
+
+namespace detail {
+namespace {
+
+class InternalMockAdapterImpl final : public InternalMockAdapter {
+ public:
+  explicit InternalMockAdapterImpl(MockScript script)
+      : script_(std::move(script)) {
+    if (const char* dir = std::getenv("PIKE_MOCK_CAPTURE_DIR");
+        dir != nullptr && dir[0] != '\0') {
+      capture_dir_ = dir;
+    }
+  }
+
+  ~InternalMockAdapterImpl() override {
+    lifetime_.Invalidate();
+    auto hooks = std::move(active_hooks_);
+    active_hooks_.clear();
+    for (auto& [_, state] : hooks) {
+      CancelHookState(state);
+    }
+  }
+
+  InternalMockAdapterImpl(const InternalMockAdapterImpl&) = delete;
+  InternalMockAdapterImpl& operator=(const InternalMockAdapterImpl&) = delete;
+  InternalMockAdapterImpl(InternalMockAdapterImpl&&) = delete;
+  InternalMockAdapterImpl& operator=(InternalMockAdapterImpl&&) = delete;
+
+  pike::Result<pike::OpId> StartStream(
+      const InferenceRequest& request, StreamEventCallback on_event,
+      StreamCompletionCallback on_complete) override {
+    const std::size_t request_index = requests_.size();
+    if (!capture_dir_.empty()) {
+      PIKE_TRY(WriteRequestCapture(capture_dir_, request_index, request));
+    }
+    requests_.push_back(request);
+
+    const pike::OpId op = next_op_id_++;
+    if (script_.hook) {
+      auto state = std::make_shared<HookStreamState>();
+      state->op = op;
+      state->on_event = std::move(on_event);
+      state->on_complete = std::move(on_complete);
+      active_hooks_.emplace(op, state);
+
+      const auto weak = lifetime_.Weak();
+      auto emit_fn = [state](const StreamEvent& ev) {
+        if (state->completed) {
+          return;
+        }
+        state->emitted_any = true;
+        auto cb = state->on_event;
+        if (cb) {
+          cb(ev);
+        }
+      };
+      auto finish_fn = [weak, state](pike::Status st) {
+        if (state->completed) {
+          return;
+        }
+        state->completed = true;
+        if (!st.has_value() && state->emitted_any &&
+            !st.error().partial_output_emitted) {
+          st.error().partial_output_emitted = true;
+        }
+        if (auto* self = weak.Get()) {
+          self->active_hooks_.erase(state->op);
+        }
+        state->cancel_cb = {};
+        state->on_event = {};
+        auto done = std::move(state->on_complete);
+        if (done) {
+          done(std::move(st));
+        }
+      };
+      auto replay_fn = [weak, state, emit_fn, finish_fn]() {
+        if (state->completed) {
+          return;
+        }
+        auto* self = weak.Get();
+        if (self == nullptr) {
+          finish_fn(pike::Fail(ErrorCode::kCancelled,
+                               "mock runtime destroyed during replay"));
+          return;
+        }
+        StreamEventCallback cb = emit_fn;
+        pike::Status st = self->PlayNextScriptedTurn(cb);
+        finish_fn(std::move(st));
+      };
+
+      MockStreamControl control{
+          .emit = std::move(emit_fn),
+          .finish = std::move(finish_fn),
+          .turn_index = request_index,
+          .replay_scripted = std::move(replay_fn),
+      };
+      auto hook_copy = script_.hook;
+      MockCancelCallback cancel_cb = hook_copy(request, std::move(control));
+      if (!state->completed) {
+        state->cancel_cb = std::move(cancel_cb);
+      }
+      return op;
+    }
+
+    active_sync_op_ = op;
+    cancel_requested_ = false;
+    pike::Status result = PlayNextScriptedTurn(on_event);
+    active_sync_op_.reset();
+    cancel_requested_ = false;
+    if (on_complete) {
+      on_complete(std::move(result));
+    }
+    return op;
+  }
+
+  bool Cancel(pike::OpId op) override {
+    if (const auto it = active_hooks_.find(op); it != active_hooks_.end()) {
+      auto state = std::move(it->second);
+      active_hooks_.erase(it);
+      return CancelHookState(state);
+    }
+    if (active_sync_op_.has_value() && *active_sync_op_ == op) {
+      cancel_requested_ = true;
+      return true;
+    }
+    return false;
+  }
+
+  std::span<const InferenceRequest> RecordedRequests() const noexcept override {
+    return requests_;
+  }
+
+  const std::vector<ModelInfo>& Models() const noexcept override {
+    return script_.models;
+  }
+
+ private:
+  struct HookStreamState {
+    pike::OpId op{0};
+    StreamEventCallback on_event{};
+    StreamCompletionCallback on_complete{};
+    MockCancelCallback cancel_cb{};
+    bool emitted_any{false};
+    bool completed{false};
+  };
+
+  static bool CancelHookState(const std::shared_ptr<HookStreamState>& state) {
+    if (state == nullptr || state->completed) {
+      return false;
+    }
+    if (auto cancel_cb = std::move(state->cancel_cb)) {
+      cancel_cb();
+    }
+    if (!state->completed) {
+      state->completed = true;
+      state->on_event = {};
+      auto done = std::move(state->on_complete);
+      if (done) {
+        done(pike::Fail(ErrorCode::kCancelled, "mock stream cancelled")
+                 .WithPartialOutputEmitted(state->emitted_any));
+      }
+    }
+    return true;
+  }
+
+  pike::Status PlayNextScriptedTurn(StreamEventCallback& on_event) {
+    if (!script_.turns.empty()) {
+      if (next_turn_ >= script_.turns.size()) {
+        return Fail(ErrorCode::kInternal,
+                    "mock script exhausted: every scripted turn was consumed");
+      }
+      const MockTurn& turn = script_.turns[next_turn_++];
+      return StreamOne(turn, on_event);
+    }
+    const MockTurn turn{
+        .sse_replay = script_.sse_replay,
+        .events = script_.events,
+        .terminal_error = script_.terminal_error,
+    };
+    return StreamOne(turn, on_event);
+  }
+
+  pike::Status StreamOne(const MockTurn& turn, StreamEventCallback& on_event) {
+    std::size_t emitted = 0;
+    if (cancel_requested_) {
+      return Fail(ErrorCode::kCancelled, "mock stream cancelled");
+    }
+
+    if (!turn.sse_replay.empty()) {
+      const Result<std::size_t> replayed =
+          ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
+      PIKE_TRY(replayed);
+      emitted = *replayed;
+    } else {
+      for (const StreamEvent& ev : turn.events) {
+        if (cancel_requested_) {
+          return Fail(ErrorCode::kCancelled, "mock stream cancelled")
+              .WithPartialOutputEmitted(emitted > 0);
+        }
+        ++emitted;
+        if (on_event) {
+          on_event(ev);
+        }
+      }
+    }
+
+    if (turn.terminal_error.has_value()) {
+      Error err = *turn.terminal_error;
+      if (emitted > 0) {
+        err.partial_output_emitted = true;
+      }
+      return std::unexpected(std::move(err));
+    }
+    return Ok();
+  }
+
+  MockScript script_;
+  std::size_t next_turn_{0};
+  std::vector<InferenceRequest> requests_{};
+  std::string capture_dir_{};
+  pike::OpId next_op_id_{1};
+  std::optional<pike::OpId> active_sync_op_{};
+  bool cancel_requested_{false};
+  std::unordered_map<pike::OpId, std::shared_ptr<HookStreamState>>
+      active_hooks_{};
+  pike::LifetimeOwner<InternalMockAdapterImpl> lifetime_{this};
+};
+
+}  // namespace
+
+std::unique_ptr<InternalMockAdapter> CreateInternalMockAdapter(
+    MockScript script) {
+  return std::make_unique<InternalMockAdapterImpl>(std::move(script));
+}
+
+}  // namespace detail
 
 MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {
   if (const char* dir = std::getenv("PIKE_MOCK_CAPTURE_DIR");

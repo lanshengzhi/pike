@@ -277,9 +277,8 @@ void ApplyPricingFallback(TokenUsage& usage,
 
 pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
     pike::HttpRequest request, std::string provider_name,
-    ProviderAdapter::EventCallback on_event, FeedEventFn feed_sse_event,
-    FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete,
-    std::size_t max_sse_buffer_bytes) {
+    StreamEventCallback on_event, FeedEventFn feed_sse_event, FinalizeFn on_eof,
+    StreamCompletionCallback on_complete, std::size_t max_sse_buffer_bytes) {
   struct StreamContext {
     std::string provider_name{};
     long http_status{0};
@@ -289,7 +288,7 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
     std::optional<pike::Error> decode_error{};
     FeedEventFn feed_event{};
     FinalizeFn finalize{};
-    ProviderAdapter::CompletionCallback on_complete{};
+    StreamCompletionCallback on_complete{};
     std::unique_ptr<SseParser> parser{};
   };
 

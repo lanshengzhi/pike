@@ -251,8 +251,10 @@ void AppendProviderActionsBody(std::vector<std::string>& lines,
                                int inner_w) {
   if (const auto* entry =
           FindEntryByName(state.entries, state.target_provider)) {
-    const std::string proto{
-        pike::ai::ProviderProtocolName(entry->status.protocol)};
+    const std::string proto = entry->status.protocol.has_value()
+                                  ? std::string{pike::ai::ProviderProtocolName(
+                                        *entry->status.protocol)}
+                                  : entry->status.protocol_name;
     const std::string url = SanitizeUntrustedOneLine(entry->status.base_url);
     lines.push_back(WrapModalRow(
         theme.Fg(ThemeToken::kMuted, "  Protocol: " + proto +

@@ -24,27 +24,6 @@ namespace pike::ai {
 namespace {
 
 using detail::ToLowerAscii;
-using detail::TrimAscii;
-
-bool IsAllAsciiDigits(std::string_view s) noexcept {
-  if (s.empty()) {
-    return false;
-  }
-  for (const char c : s) {
-    if (c < '0' || c > '9') {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::string ReadEnvNonEmpty(const char* name) {
-  if (name == nullptr || *name == '\0') {
-    return {};
-  }
-  const char* val = std::getenv(name);
-  return (val != nullptr && *val != '\0') ? std::string{val} : std::string{};
-}
 
 ModelCatalog::Config ToCatalogConfig(const ModelRouter::Config& cfg) {
   return ModelCatalog::Config{
@@ -58,217 +37,6 @@ ModelCatalog::Config ToCatalogConfig(const ModelRouter::Config& cfg) {
 }
 
 }  // namespace
-
-std::string_view ProviderProtocolName(ProviderProtocol protocol) noexcept {
-  switch (protocol) {
-    case ProviderProtocol::kAnthropicMessages:
-      return "anthropic_messages";
-    case ProviderProtocol::kOpenAiResponses:
-      return "openai_responses";
-    case ProviderProtocol::kGeminiGenerateContent:
-      return "gemini_generate_content";
-    case ProviderProtocol::kOpenAiChatCompletions:
-      return "openai_chat_completions";
-  }
-  return "anthropic_messages";
-}
-
-std::optional<ProviderProtocol> ParseProviderProtocol(
-    std::string_view value) noexcept {
-  if (value == "anthropic_messages") {
-    return ProviderProtocol::kAnthropicMessages;
-  }
-  if (value == "openai_responses") {
-    return ProviderProtocol::kOpenAiResponses;
-  }
-  if (value == "gemini_generate_content") {
-    return ProviderProtocol::kGeminiGenerateContent;
-  }
-  if (value == "openai_chat_completions") {
-    return ProviderProtocol::kOpenAiChatCompletions;
-  }
-  return std::nullopt;
-}
-
-std::string_view ProviderAuthSourceName(ProviderAuthSource source) noexcept {
-  switch (source) {
-    case ProviderAuthSource::kMissing:
-      return "missing";
-    case ProviderAuthSource::kDirect:
-      return "direct";
-    case ProviderAuthSource::kEnv:
-      return "env";
-    case ProviderAuthSource::kStored:
-      return "stored";
-    case ProviderAuthSource::kHeader:
-      return "header";
-    case ProviderAuthSource::kLoopback:
-      return "loopback";
-  }
-  return "missing";
-}
-
-bool IsLoopbackUrl(std::string_view url) noexcept {
-  const std::string_view trimmed = TrimAscii(url);
-  std::string_view rest;
-  if (trimmed.size() >= 7 &&
-      ai_detail::EqualsIgnoreCase(trimmed.substr(0, 7), "http://")) {
-    rest = trimmed.substr(7);
-  } else if (trimmed.size() >= 8 &&
-             ai_detail::EqualsIgnoreCase(trimmed.substr(0, 8), "https://")) {
-    rest = trimmed.substr(8);
-  } else {
-    return false;
-  }
-
-  const std::size_t auth_end = rest.find_first_of("/?#");
-  std::string_view authority =
-      auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
-  if (const std::size_t at_pos = authority.rfind('@');
-      at_pos != std::string_view::npos) {
-    authority = authority.substr(at_pos + 1);
-  }
-  if (authority.empty()) {
-    return false;
-  }
-
-  if (authority.front() == '[') {
-    const std::size_t close_bracket = authority.find(']');
-    if (close_bracket == std::string_view::npos) {
-      return false;
-    }
-    const std::string_view ipv6_host = authority.substr(1, close_bracket - 1);
-    const std::string_view after_bracket = authority.substr(close_bracket + 1);
-    if (!after_bracket.empty() &&
-        (after_bracket.front() != ':' ||
-         !IsAllAsciiDigits(after_bracket.substr(1)))) {
-      return false;
-    }
-    return ipv6_host == "::1";
-  }
-
-  std::string_view host = authority;
-  if (const std::size_t colon = authority.find(':');
-      colon != std::string_view::npos) {
-    host = authority.substr(0, colon);
-    if (!IsAllAsciiDigits(authority.substr(colon + 1))) {
-      return false;
-    }
-  }
-  return ai_detail::EqualsIgnoreCase(host, "localhost") || host == "127.0.0.1";
-}
-
-bool HasExplicitAuthHeader(
-    const std::map<std::string, std::string>& extra_headers) noexcept {
-  for (const auto& [name, value] : extra_headers) {
-    if (TrimAscii(value).empty()) {
-      continue;
-    }
-    if (ai_detail::EqualsIgnoreCase(name, "authorization") ||
-        ai_detail::EqualsIgnoreCase(name, "x-api-key") ||
-        ai_detail::EqualsIgnoreCase(name, "x-goog-api-key") ||
-        ai_detail::EqualsIgnoreCase(name, "api-key")) {
-      return true;
-    }
-  }
-  return false;
-}
-
-ProviderAuthResolution ResolveProviderAuth(std::string_view provider_name,
-                                           const ProviderRouteConfig& route) {
-  if (!route.api_key.empty()) {
-    return ProviderAuthResolution{
-        .api_key = route.api_key,
-        .required = true,
-        .source = ProviderAuthSource::kDirect,
-    };
-  }
-
-  const ProviderPreset* preset = FindProviderPreset(provider_name);
-  const std::string primary_env =
-      !route.api_key_env.empty() ? route.api_key_env
-      : (preset != nullptr && !preset->primary_api_key_env.empty())
-          ? std::string{preset->primary_api_key_env}
-          : std::string{};
-  const bool has_fallback_env = preset != nullptr &&
-                                !preset->fallback_api_key_env.empty() &&
-                                primary_env == preset->primary_api_key_env;
-
-  if (!primary_env.empty()) {
-    const std::string from_primary = ReadEnvNonEmpty(primary_env.c_str());
-    if (!from_primary.empty()) {
-      return ProviderAuthResolution{
-          .api_key = from_primary,
-          .required = true,
-          .source = ProviderAuthSource::kEnv,
-      };
-    }
-    if (has_fallback_env) {
-      const std::string fallback_name{preset->fallback_api_key_env};
-      const std::string fallback = ReadEnvNonEmpty(fallback_name.c_str());
-      if (!fallback.empty()) {
-        return ProviderAuthResolution{
-            .api_key = fallback,
-            .required = true,
-            .source = ProviderAuthSource::kEnv,
-        };
-      }
-    }
-  }
-
-  if (!route.stored_api_key.empty()) {
-    return ProviderAuthResolution{
-        .api_key = route.stored_api_key,
-        .required = true,
-        .source = ProviderAuthSource::kStored,
-    };
-  }
-
-  if (HasExplicitAuthHeader(route.extra_headers)) {
-    return ProviderAuthResolution{
-        .api_key = {},
-        .required = false,
-        .source = ProviderAuthSource::kHeader,
-    };
-  }
-
-  const std::string_view effective_base =
-      route.base_url.empty() ? DefaultBaseUrlForProtocol(route.protocol)
-                             : std::string_view{route.base_url};
-  if (route.api_key_env.empty() && IsLoopbackUrl(effective_base)) {
-    return ProviderAuthResolution{
-        .api_key = {},
-        .required = false,
-        .source = ProviderAuthSource::kLoopback,
-    };
-  }
-
-  std::string hint;
-  if (!primary_env.empty()) {
-    hint = "Missing API key for provider '" + std::string{provider_name} +
-           "': set " + primary_env;
-    if (has_fallback_env) {
-      hint += " or ";
-      hint += preset->fallback_api_key_env;
-    }
-    hint +=
-        " in the environment or store a credential with 'pike provider "
-        "login " +
-        std::string{provider_name} + "'";
-  } else {
-    hint = "Missing API key for provider '" + std::string{provider_name} +
-           "': configure providers." + std::string{provider_name} +
-           ".api_key_env in config.json or store a credential with 'pike "
-           "provider login " +
-           std::string{provider_name} + "'";
-  }
-  return ProviderAuthResolution{
-      .api_key = {},
-      .required = true,
-      .source = ProviderAuthSource::kMissing,
-      .missing_hint = std::move(hint),
-  };
-}
 
 struct ModelRouter::Impl {
   struct ResolvedRoute {
@@ -528,6 +296,11 @@ struct ModelRouter::Impl {
           "Provider '" + resolved.provider + "' is not configured");
     }
     const ProviderRouteConfig& route = *route_opt;
+    if (!route.protocol.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Invalid protocol '" + route.protocol_name +
+                            "' for provider '" + resolved.provider + "'");
+    }
     const ProviderAuthResolution auth =
         ResolveProviderAuth(resolved.provider, route);
     if (!auth.IsReady()) {
@@ -540,10 +313,10 @@ struct ModelRouter::Impl {
 
     const std::string effective_base_url =
         route.base_url.empty()
-            ? std::string{DefaultBaseUrlForProtocol(route.protocol)}
+            ? std::string{DefaultBaseUrlForProtocol(*route.protocol)}
             : route.base_url;
 
-    switch (route.protocol) {
+    switch (*route.protocol) {
       case ProviderProtocol::kAnthropicMessages:
         return std::make_unique<AnthropicAdapter>(
             http, AnthropicAdapter::Config{

@@ -122,12 +122,13 @@ ResolvedProviderWire ResolveProviderWire(
     std::string_view provider,
     std::span<const pike::ai::ProviderStatus> providers) {
   for (const pike::ai::ProviderStatus& status : providers) {
-    if (status.name == provider) {
+    if (status.name == provider && status.protocol.has_value()) {
       std::string url = status.base_url;
       if (url.empty()) {
-        url = std::string{pike::ai::DefaultBaseUrlForProtocol(status.protocol)};
+        url =
+            std::string{pike::ai::DefaultBaseUrlForProtocol(*status.protocol)};
       }
-      return {.api = ProtocolToWireApi(status.protocol),
+      return {.api = ProtocolToWireApi(*status.protocol),
               .base_url = std::move(url)};
     }
   }

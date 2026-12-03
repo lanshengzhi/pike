@@ -296,11 +296,14 @@ std::string_view TrimAscii(std::string_view s) noexcept {
 }
 
 std::string ResolveModelsEndpointUrl(const ProviderRouteConfig& route) {
+  if (!route.protocol.has_value()) {
+    return {};
+  }
   const std::string effective_base =
       route.base_url.empty()
-          ? std::string{DefaultBaseUrlForProtocol(route.protocol)}
+          ? std::string{DefaultBaseUrlForProtocol(*route.protocol)}
           : route.base_url;
-  switch (route.protocol) {
+  switch (*route.protocol) {
     case ProviderProtocol::kAnthropicMessages:
       return BuildEndpointUrl(effective_base, "https://api.anthropic.com",
                               "/v1", "/models");
@@ -437,6 +440,9 @@ std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
     std::string_view provider_name, const ProviderRouteConfig& route,
     std::string_view if_none_match, std::chrono::milliseconds connect_timeout,
     std::chrono::milliseconds total_timeout) {
+  if (!route.protocol.has_value()) {
+    return std::nullopt;
+  }
   const ProviderAuthResolution auth = ResolveProviderAuth(provider_name, route);
   if (!auth.IsReady()) {
     return std::nullopt;
@@ -454,12 +460,13 @@ std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
   req.url = ResolveModelsEndpointUrl(route);
   req.connect_timeout = eff_connect;
   req.total_timeout = eff_total;
+  req.record_trace = false;
   req.headers.push_back({"accept", "application/json"});
   if (!if_none_match.empty()) {
     req.headers.push_back({"if-none-match", std::string{if_none_match}});
   }
 
-  switch (route.protocol) {
+  switch (*route.protocol) {
     case ProviderProtocol::kAnthropicMessages:
       if (!auth.api_key.empty()) {
         req.headers.push_back({"x-api-key", auth.api_key});

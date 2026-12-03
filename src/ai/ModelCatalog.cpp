@@ -69,37 +69,6 @@ namespace {
 
 constexpr std::size_t kMaxCacheFileBytes = std::size_t{32} * 1024U * 1024U;
 
-constexpr std::array<ProviderPreset, 4> kProviderPresets = {{
-    {
-        .name = "anthropic",
-        .protocol = ProviderProtocol::kAnthropicMessages,
-        .default_base_url = "https://api.anthropic.com",
-        .primary_api_key_env = "ANTHROPIC_API_KEY",
-        .fallback_api_key_env = "",
-    },
-    {
-        .name = "openai",
-        .protocol = ProviderProtocol::kOpenAiResponses,
-        .default_base_url = "https://api.openai.com",
-        .primary_api_key_env = "OPENAI_API_KEY",
-        .fallback_api_key_env = "",
-    },
-    {
-        .name = "gemini",
-        .protocol = ProviderProtocol::kGeminiGenerateContent,
-        .default_base_url = "https://generativelanguage.googleapis.com",
-        .primary_api_key_env = "GEMINI_API_KEY",
-        .fallback_api_key_env = "GOOGLE_API_KEY",
-    },
-    {
-        .name = "openrouter",
-        .protocol = ProviderProtocol::kOpenAiChatCompletions,
-        .default_base_url = "https://openrouter.ai/api/v1",
-        .primary_api_key_env = "OPENROUTER_API_KEY",
-        .fallback_api_key_env = "",
-    },
-}};
-
 pike::Status WriteFileAtomically(const std::string& path,
                                  std::string_view bytes) {
   return pike::WriteFileAtomically(path, bytes,
@@ -432,28 +401,6 @@ ModelInfo ResolveModelFromTiers(std::string_view provider_name,
 
 }  // namespace
 
-std::span<const ProviderPreset> ProviderPresets() noexcept {
-  return std::span<const ProviderPreset>{kProviderPresets};
-}
-
-const ProviderPreset* FindProviderPreset(std::string_view name) noexcept {
-  for (const ProviderPreset& preset : kProviderPresets) {
-    if (preset.name == name) {
-      return &preset;
-    }
-  }
-  return nullptr;
-}
-
-std::string_view DefaultBaseUrlForProtocol(ProviderProtocol protocol) noexcept {
-  for (const ProviderPreset& preset : kProviderPresets) {
-    if (preset.protocol == protocol) {
-      return preset.default_base_url;
-    }
-  }
-  return "https://openrouter.ai/api/v1";
-}
-
 struct ModelCatalog::Impl {
   struct ProviderRemoteState {
     std::string endpoint_url{};
@@ -544,13 +491,16 @@ struct ModelCatalog::Impl {
     if (cfg_it != config.providers.end()) {
       route = cfg_it->second;
       if (route.base_url.empty()) {
-        route.base_url =
-            preset != nullptr
-                ? std::string{preset->default_base_url}
-                : std::string{DefaultBaseUrlForProtocol(route.protocol)};
+        if (preset != nullptr) {
+          route.base_url = std::string{preset->default_base_url};
+        } else if (route.protocol.has_value()) {
+          route.base_url =
+              std::string{DefaultBaseUrlForProtocol(*route.protocol)};
+        }
       }
     } else {
       route.protocol = preset->protocol;
+      route.protocol_name = std::string{ProviderProtocolName(preset->protocol)};
       route.base_url = std::string{preset->default_base_url};
     }
 
@@ -564,9 +514,10 @@ struct ModelCatalog::Impl {
   }
 
   std::vector<std::string> AllKnownProviderNames() const {
+    const auto presets = ProviderPresets();
     std::vector<std::string> names;
-    names.reserve(kProviderPresets.size() + config.providers.size());
-    for (const ProviderPreset& preset : kProviderPresets) {
+    names.reserve(presets.size() + config.providers.size());
+    for (const ProviderPreset& preset : presets) {
       names.emplace_back(preset.name);
     }
     for (const auto& [name, _] : config.providers) {
@@ -675,6 +626,9 @@ struct ModelCatalog::Impl {
     ProviderStatus st{};
     st.name = key;
     st.protocol = route->protocol;
+    st.protocol_name = route->protocol.has_value()
+                           ? std::string{ProviderProtocolName(*route->protocol)}
+                           : route->protocol_name;
     st.base_url = route->base_url;
     st.endpoint_url = endpoint_url;
     const auto stored_it = config.stored_api_keys.find(key);
@@ -817,7 +771,13 @@ struct ModelCatalog::Impl {
           "remote /models response exceeded maximum buffer size";
       return false;
     }
-    auto parsed = detail::ParseRemoteCatalogPayload(prov_name, route.protocol,
+    if (!route.protocol.has_value()) {
+      slot.outcome = ProviderRefreshOutcome::kFailed;
+      slot.error_message = "invalid provider protocol '" + route.protocol_name +
+                           "' for provider '" + prov_name + "'";
+      return false;
+    }
+    auto parsed = detail::ParseRemoteCatalogPayload(prov_name, *route.protocol,
                                                     resp->body);
     if (!parsed.has_value()) {
       slot.outcome = ProviderRefreshOutcome::kFailed;

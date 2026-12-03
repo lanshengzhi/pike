@@ -376,6 +376,12 @@ bool CanProbeAuth(ProviderAuthMode mode, const std::string& api_key_env) {
          (mode == ProviderAuthMode::kEnvVar && IsEnvVarNonEmpty(api_key_env));
 }
 
+std::string_view ProtocolDisplayName(
+    const pike::ai::ProviderStatus& st) noexcept {
+  return st.protocol.has_value() ? pike::ai::ProviderProtocolName(*st.protocol)
+                                 : std::string_view{st.protocol_name};
+}
+
 int CmdList(std::span<const std::string_view> args) {
   bool json_mode = false;
   for (const std::string_view arg : args) {
@@ -408,7 +414,7 @@ int CmdList(std::span<const std::string_view> args) {
     for (const pike::ai::ProviderStatus& st : listed->providers) {
       wire.providers.push_back(provider_list_wire::ProviderListItemWire{
           .name = st.name,
-          .protocol = std::string{pike::ai::ProviderProtocolName(st.protocol)},
+          .protocol = std::string{ProtocolDisplayName(st)},
           .base_url = st.base_url,
           .endpoint_url = st.endpoint_url,
           .is_preset = st.is_preset,
@@ -451,7 +457,7 @@ int CmdList(std::span<const std::string_view> args) {
       rows.push_back({
           st->name,
           "ready",
-          std::string{pike::ai::ProviderProtocolName(st->protocol)},
+          std::string{ProtocolDisplayName(*st)},
           std::string{pike::ai::ProviderAuthSourceName(st->auth_source)},
           st->model_count > 0 ? std::to_string(st->model_count)
                               : std::string{"—"},
@@ -484,16 +490,13 @@ int CmdList(std::span<const std::string_view> args) {
       w_kind = std::max(
           w_kind,
           std::string_view{st->is_preset ? "preset" : "configured"}.size());
-      w_proto = std::max(w_proto,
-                         pike::ai::ProviderProtocolName(st->protocol).size());
+      w_proto = std::max(w_proto, ProtocolDisplayName(*st).size());
     }
     for (const auto* st : inactive_list) {
       const std::string_view kind = st->is_preset ? "preset" : "configured";
       std::string line =
           "  " + PadRight(st->name, w_name) + "  " + PadRight(kind, w_kind) +
-          "  " +
-          PadRight(pike::ai::ProviderProtocolName(st->protocol), w_proto) +
-          "  " +
+          "  " + PadRight(ProtocolDisplayName(*st), w_proto) + "  " +
           std::string{pike::ai::ProviderAuthSourceName(st->auth_source)} +
           "  " + st->base_url;
       if (!st->missing_reason.empty()) {

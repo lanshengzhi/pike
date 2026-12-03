@@ -1,7 +1,7 @@
 #pragma once
 
+#include "InternalProviderAdapter.hpp"
 #include "pike/ai/ModelInfo.hpp"
-#include "pike/ai/ProviderAdapter.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -83,8 +83,8 @@ class ActiveHttpStreams {
 
   [[nodiscard]] pike::Result<pike::OpId> StartSseStream(
       pike::HttpRequest request, std::string provider_name,
-      ProviderAdapter::EventCallback on_event, FeedEventFn feed_sse_event,
-      FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete,
+      StreamEventCallback on_event, FeedEventFn feed_sse_event,
+      FinalizeFn on_eof, StreamCompletionCallback on_complete,
       std::size_t max_sse_buffer_bytes =
           pike::SseParser::kDefaultMaxBufferBytes);
 

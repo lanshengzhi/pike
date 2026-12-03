@@ -77,9 +77,11 @@ void PrintInactiveProviders(
   }
   for (const auto* st : inactive) {
     const std::string_view kind = st->is_preset ? "preset" : "configured";
-    std::string line =
-        "  " + PadRight(st->name, w_name) + "  " + PadRight(kind, w_kind) +
-        "  " + std::string{pike::ai::ProviderProtocolName(st->protocol)};
+    const std::string_view proto =
+        st->protocol.has_value() ? pike::ai::ProviderProtocolName(*st->protocol)
+                                 : std::string_view{st->protocol_name};
+    std::string line = "  " + PadRight(st->name, w_name) + "  " +
+                       PadRight(kind, w_kind) + "  " + std::string{proto};
     if (!st->missing_reason.empty()) {
       line += "  ";
       line += st->missing_reason;
