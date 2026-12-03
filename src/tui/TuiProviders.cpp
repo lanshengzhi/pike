@@ -141,7 +141,11 @@ void TuiController::OnCatalogUpdated() {
 
 void TuiController::OnProviderLogin(const std::string& name,
                                     const std::string& api_key) {
+  const auto weak = lifetime_.Weak();
   const auto saved = channel_.Models().Providers().Login(name, api_key);
+  if (!weak.Alive()) {
+    return;
+  }
   if (!saved.has_value()) {
     status_message_ = ResultMessage(saved.error());
     overlays_.SetProviderError(saved.error().message,
@@ -155,7 +159,6 @@ void TuiController::OnProviderLogin(const std::string& name,
                                "; probing /models...");
   Render();
 
-  const auto weak = lifetime_.Weak();
   auto task = channel_.Models().Providers().Probe(
       pike::ai::SavedProviderTarget{.name = name},
       pike::ai::ProbeOptions{.save_cache = true},
@@ -188,7 +191,11 @@ void TuiController::OnProviderLogin(const std::string& name,
 }
 
 void TuiController::OnProviderLogout(const std::string& name) {
+  const auto weak = lifetime_.Weak();
   const auto removed = channel_.Models().Providers().Logout(name);
+  if (!weak.Alive()) {
+    return;
+  }
   if (!removed.has_value()) {
     status_message_ = ResultMessage(removed.error());
     overlays_.SetProviderError(removed.error().message,
@@ -204,7 +211,11 @@ void TuiController::OnProviderLogout(const std::string& name) {
 }
 
 void TuiController::OnProviderRemove(const std::string& name) {
+  const auto weak = lifetime_.Weak();
   const auto removed = channel_.Models().Providers().Remove(name);
+  if (!weak.Alive()) {
+    return;
+  }
   if (!removed.has_value()) {
     status_message_ = ResultMessage(removed.error());
     overlays_.SetProviderError(removed.error().message,
@@ -273,7 +284,11 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
           .api_key_env = draft.api_key_env,
           .allow_insecure_http = draft.allow_insecure_http,
       };
+      const auto weak = lifetime_.Weak();
       const auto saved = channel_.Models().Providers().Add(add_req);
+      if (!weak.Alive()) {
+        return;
+      }
       active_provider_op_.Clear(gen);
       if (!saved.has_value()) {
         status_message_ = ResultMessage(saved.error());
@@ -341,6 +356,10 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
                 .allow_insecure_http = draft.allow_insecure_http,
             };
             const auto saved = self->channel_.Models().Providers().Add(add_req);
+            self = weak.Get();
+            if (self == nullptr) {
+              return;
+            }
             if (!saved.has_value()) {
               self->status_message_ = ResultMessage(saved.error());
               self->overlays_.SetProviderError(saved.error().message,

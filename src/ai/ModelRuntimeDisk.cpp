@@ -328,9 +328,12 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
               "a provider configured in config.json");
     }
     cfg.default_provider = effective_provider;
-    if (!loaded.merged.default_model.has_value() ||
-        loaded.merged.default_model->empty()) {
-      cfg.default_model.clear();
+    if (!cfg.default_model.empty()) {
+      const std::string default_prefix =
+          ExtractKnownProviderPrefixFromConfig(cfg, cfg.default_model);
+      if (!default_prefix.empty() && default_prefix != effective_provider) {
+        cfg.default_model.clear();
+      }
     }
   }
 
@@ -374,6 +377,14 @@ pike::Result<AddProviderResult> PersistAddProvider(
   const ProviderProtocol protocol = request.protocol.value_or(
       InferDefaultProtocol(request.name, url_check.normalized_url));
 
+  if (HasExplicitAuthHeader(request.extra_headers)) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "Authentication headers (such as Authorization or x-api-key) must not "
+        "be stored in config.json extra_headers; use stored key "
+        "(--api-key-stdin) or env var (--api-key-env) authentication instead.");
+  }
+
   std::string trimmed_key{};
   std::string trimmed_env{};
   switch (request.auth_mode) {
@@ -392,8 +403,7 @@ pike::Result<AddProviderResult> PersistAddProvider(
       break;
     }
     case ProviderAuthMode::kNoAuth: {
-      if (!url_check.is_loopback &&
-          !HasExplicitAuthHeader(request.extra_headers)) {
+      if (!url_check.is_loopback) {
         return pike::Fail(
             pike::ErrorCode::kInvalidArgument,
             "Unauthenticated access (--no-auth) is only supported for "
@@ -459,12 +469,23 @@ pike::Result<AddProviderResult> PersistAddProvider(
   const pike::Status cfg_st =
       pike::config::UpdateUserSettings(dirs.config_dir, patch);
   if (!cfg_st.has_value()) {
+    pike::Error err = cfg_st.error();
+    std::string rollback_err;
     if (previous_key.has_value()) {
-      (void)cred_store.Set(request.name, *previous_key);
+      if (const pike::Status rb = cred_store.Set(request.name, *previous_key);
+          !rb.has_value()) {
+        rollback_err = rb.error().message;
+      }
     } else if (credential_saved) {
-      (void)cred_store.Remove(request.name);
+      if (const auto rb = cred_store.Remove(request.name); !rb.has_value()) {
+        rollback_err = rb.error().message;
+      }
     }
-    return std::unexpected(cfg_st.error());
+    if (!rollback_err.empty()) {
+      err.message += "; additionally failed to roll back credentials store: " +
+                     rollback_err;
+    }
+    return std::unexpected(std::move(err));
   }
 
   return AddProviderResult{
@@ -517,6 +538,11 @@ pike::Result<RemoveProviderResult> PersistRemoveProvider(
   PIKE_TRY(ValidateProviderName(name));
   const pike::config::LoadedSettings loaded = pike::config::LoadSettings(
       dirs.cwd, dirs.config_dir, /*project_trusted=*/false);
+  for (const pike::config::ResourceDiagnostic& diag : loaded.diagnostics) {
+    if (diag.severity == pike::config::DiagnosticSeverity::kError) {
+      return pike::Fail(pike::ErrorCode::kParseError, diag.message);
+    }
+  }
   const std::string name_str{name};
   const bool is_preset = FindProviderPreset(name) != nullptr;
   const bool in_user_config = loaded.user.providers.contains(name_str);
@@ -525,6 +551,13 @@ pike::Result<RemoveProviderResult> PersistRemoveProvider(
       DefaultModelBelongsToProvider(*loaded.user.default_model, name);
 
   const pike::config::ProviderCredentialStore cred_store{dirs.data_dir};
+  std::optional<std::string> previous_key{};
+  {
+    PIKE_ASSIGN_OR_RETURN(const auto prev_cred, cred_store.Get(name));
+    if (prev_cred.has_value() && !prev_cred->api_key.empty()) {
+      previous_key = prev_cred->api_key;
+    }
+  }
   PIKE_ASSIGN_OR_RETURN(const bool removed_cred, cred_store.Remove(name));
 
   if (in_user_config || clear_default) {
@@ -535,7 +568,20 @@ pike::Result<RemoveProviderResult> PersistRemoveProvider(
     if (clear_default) {
       patch.clear_default_model = true;
     }
-    PIKE_TRY(pike::config::UpdateUserSettings(dirs.config_dir, patch));
+    const pike::Status cfg_st =
+        pike::config::UpdateUserSettings(dirs.config_dir, patch);
+    if (!cfg_st.has_value()) {
+      pike::Error err = cfg_st.error();
+      if (removed_cred && previous_key.has_value()) {
+        if (const pike::Status rb = cred_store.Set(name, *previous_key);
+            !rb.has_value()) {
+          err.message +=
+              "; additionally failed to roll back credentials store: " +
+              rb.error().message;
+        }
+      }
+      return std::unexpected(std::move(err));
+    }
   }
 
   return RemoveProviderResult{

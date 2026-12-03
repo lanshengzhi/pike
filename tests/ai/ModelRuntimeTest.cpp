@@ -2672,3 +2672,88 @@ TEST_CASE(
   REQUIRE_FALSE(reload_res.has_value());
   CHECK(reload_res.error().code == ErrorCode::kInternal);
 }
+
+TEST_CASE(
+    "ModelRuntime::CreateMock: destroying runtime inside synchronous on_event "
+    "cancels safely without UAF") {
+  EventLoop loop;
+
+  SUBCASE("scripted multi-event turn destroys runtime on first event") {
+    MockScript script{};
+    script.turns.push_back(MockTurn{
+        .events = {StreamEvent{TextDelta{"first"}},
+                   StreamEvent{TextDelta{"second"}},
+                   StreamEvent{StreamFinished{FinishReason::kStop}}},
+    });
+    auto rt = std::make_optional(ModelRuntime::CreateMock(std::move(script)));
+
+    int seen = 0;
+    const Status st =
+        PumpTask(loop, rt->Inference().Stream(InferenceRequest{.model = "mock"},
+                                              [&](const StreamEvent&) {
+                                                ++seen;
+                                                rt.reset();
+                                              }));
+    CHECK(seen == 1);
+    CHECK_FALSE(rt.has_value());
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kCancelled);
+    CHECK(st.error().partial_output_emitted);
+  }
+
+  SUBCASE("SSE replay turn destroys runtime on first decoded event") {
+    MockScript script{};
+    script.turns.push_back(MockTurn::Sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n"
+        "data: [DONE]\n\n"));
+    auto rt = std::make_optional(ModelRuntime::CreateMock(std::move(script)));
+
+    int seen = 0;
+    const Status st =
+        PumpTask(loop, rt->Inference().Stream(InferenceRequest{.model = "mock"},
+                                              [&](const StreamEvent&) {
+                                                ++seen;
+                                                rt.reset();
+                                              }));
+    CHECK(seen == 1);
+    CHECK_FALSE(rt.has_value());
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::kCancelled);
+    CHECK(st.error().partial_output_emitted);
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::Catalog::ResolveSelection: explicit provider_hint overrides "
+    "saved default_model from another provider") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+
+  RuntimeConfig cfg{};
+  cfg.providers["first"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = "http://127.0.0.1:18081/v1",
+  };
+  cfg.providers["second"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = "http://127.0.0.1:18082/v1",
+  };
+  cfg.declared_models["first"] = {DeclaredModelEntry{.id = "alpha"}};
+  cfg.declared_models["second"] = {DeclaredModelEntry{.id = "beta"}};
+  cfg.default_model = "first/alpha";
+
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+  CHECK(rt.Catalog().DefaultModel() == "first/alpha");
+
+  const auto sel_second =
+      rt.Catalog().ResolveSelection(SelectionSpec{.provider_hint = "second"});
+  REQUIRE(sel_second.has_value());
+  CHECK(sel_second->provider == "second");
+  CHECK(sel_second->model_key == "second/beta");
+
+  const auto sel_default = rt.Catalog().ResolveSelection(SelectionSpec{});
+  REQUIRE(sel_default.has_value());
+  CHECK(sel_default->provider == "first");
+  CHECK(sel_default->model_key == "first/alpha");
+}

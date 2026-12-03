@@ -93,15 +93,27 @@ Result<std::string> ReadFile(const char* path) {
   return content;
 }
 
-template <typename Decoder>
+template <typename Decoder, typename AlivePred>
 Result<std::size_t> ReplayRecordedSse(
-    const std::string& bytes, const detail::StreamEventCallback& on_event) {
+    const std::string& bytes, const detail::StreamEventCallback& on_event,
+    const AlivePred& is_alive) {
   std::size_t emitted = 0;
   std::optional<Error> decode_error;
-  Decoder decoder{[&on_event, &emitted](const StreamEvent& ev) {
-    ++emitted;
-    on_event(ev);
-  }};
+  Decoder decoder{
+      [&on_event, &emitted, &decode_error, &is_alive](const StreamEvent& ev) {
+        if (decode_error.has_value()) {
+          return;
+        }
+        ++emitted;
+        if (on_event) {
+          on_event(ev);
+        }
+        if (!is_alive()) {
+          decode_error = pike::MakeError(ErrorCode::kCancelled,
+                                         "mock runtime destroyed during stream")
+                             .WithPartialOutputEmitted(true);
+        }
+      }};
   SseParser parser{[&decoder, &decode_error](const SseParser::Event& ev) {
     if (decode_error.has_value()) {
       return;
@@ -396,11 +408,14 @@ class InternalMockAdapterImpl final : public InternalMockAdapter {
       return op;
     }
 
+    const auto weak = lifetime_.Weak();
     active_sync_op_ = op;
     cancel_requested_ = false;
     pike::Status result = PlayNextScriptedTurn(on_event);
-    active_sync_op_.reset();
-    cancel_requested_ = false;
+    if (weak.Alive()) {
+      active_sync_op_.reset();
+      cancel_requested_ = false;
+    }
     if (on_complete) {
       on_complete(std::move(result));
     }
@@ -463,7 +478,10 @@ class InternalMockAdapterImpl final : public InternalMockAdapter {
         return Fail(ErrorCode::kInternal,
                     "mock script exhausted: every scripted turn was consumed");
       }
-      const MockTurn& turn = script_.turns[next_turn_++];
+      // Copy the turn onto the stack so destroying the runtime/adapter inside
+      // synchronous `on_event` does not invalidate `turn` before we observe
+      // `!weak.Alive()`.
+      const MockTurn turn = script_.turns[next_turn_++];
       return StreamOne(turn, on_event);
     }
     const MockTurn turn{
@@ -475,6 +493,7 @@ class InternalMockAdapterImpl final : public InternalMockAdapter {
   }
 
   pike::Status StreamOne(const MockTurn& turn, StreamEventCallback& on_event) {
+    const auto weak = lifetime_.Weak();
     std::size_t emitted = 0;
     if (cancel_requested_) {
       return Fail(ErrorCode::kCancelled, "mock stream cancelled");
@@ -482,11 +501,18 @@ class InternalMockAdapterImpl final : public InternalMockAdapter {
 
     if (!turn.sse_replay.empty()) {
       const Result<std::size_t> replayed =
-          ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
+          ReplayRecordedSse<OpenAiStreamDecoder>(
+              turn.sse_replay, on_event,
+              [weak]() noexcept { return weak.Alive(); });
       PIKE_TRY(replayed);
       emitted = *replayed;
     } else {
       for (const StreamEvent& ev : turn.events) {
+        if (!weak.Alive()) {
+          return Fail(ErrorCode::kCancelled,
+                      "mock runtime destroyed during stream")
+              .WithPartialOutputEmitted(emitted > 0);
+        }
         if (cancel_requested_) {
           return Fail(ErrorCode::kCancelled, "mock stream cancelled")
               .WithPartialOutputEmitted(emitted > 0);
@@ -494,6 +520,11 @@ class InternalMockAdapterImpl final : public InternalMockAdapter {
         ++emitted;
         if (on_event) {
           on_event(ev);
+        }
+        if (!weak.Alive()) {
+          return Fail(ErrorCode::kCancelled,
+                      "mock runtime destroyed during stream")
+              .WithPartialOutputEmitted(true);
         }
       }
     }

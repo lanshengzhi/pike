@@ -180,6 +180,18 @@ pike::ai::ModelInfo MakeFallbackMockModel() {
   };
 }
 
+std::vector<pike::ai::ModelInfo> FilterChatModelsForProvider(
+    std::vector<pike::ai::ModelInfo> raw, std::string_view provider_filter) {
+  std::vector<pike::ai::ModelInfo> out;
+  for (pike::ai::ModelInfo& m : raw) {
+    if (m.kind == pike::ai::ModelKind::kChat &&
+        (provider_filter.empty() || m.provider == provider_filter)) {
+      out.push_back(std::move(m));
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 int RunListModels(const ListModelsOptions& options) {
@@ -216,14 +228,11 @@ int RunListModels(const ListModelsOptions& options) {
     EmitErr("Warning: " + warning + "\n");
   }
 
-  std::vector<pike::ai::ModelInfo> models;
-  for (pike::ai::ModelInfo& m : runtime.Catalog().AvailableModels()) {
-    if (m.kind == pike::ai::ModelKind::kChat &&
-        (provider_filter.empty() || m.provider == provider_filter)) {
-      models.push_back(std::move(m));
-    }
-  }
-  if (runtime.Inference().IsMock() && models.empty()) {
+  const bool mock_fallback = runtime.Inference().IsMock() &&
+                             runtime.Catalog().AvailableModels().empty();
+  std::vector<pike::ai::ModelInfo> models = FilterChatModelsForProvider(
+      runtime.Catalog().AvailableModels(), provider_filter);
+  if (mock_fallback) {
     models.push_back(MakeFallbackMockModel());
   }
 
@@ -266,7 +275,11 @@ int RunListModels(const ListModelsOptions& options) {
   }
 
   if (options.search_pattern.has_value() && !options.search_pattern->empty()) {
-    models = pike::ai::FuzzyFilterModels(models, *options.search_pattern);
+    models = mock_fallback
+                 ? pike::ai::FuzzyFilterModels(models, *options.search_pattern)
+                 : FilterChatModelsForProvider(
+                       runtime.Catalog().FilterModels(*options.search_pattern),
+                       provider_filter);
     if (models.empty()) {
       EmitOut("No models matching \"" + std::string{*options.search_pattern} +
               "\"\n");

@@ -169,7 +169,8 @@ struct ModelRuntime::Impl {
     if (!config.default_model.empty()) {
       if (const auto r =
               ResolveRouteExplicit(config.default_model, default_provider);
-          r.has_value()) {
+          r.has_value() && (config.default_provider.empty() ||
+                            r->provider == config.default_provider)) {
         if (config.default_provider.empty()) {
           default_provider = r->provider;
         }
@@ -254,6 +255,22 @@ struct ModelRuntime::Impl {
     }
   }
 
+  bool ApplyRefreshReport(const CatalogRefreshReport& report) {
+    bool changed = false;
+    for (const ProviderRefreshResult& pr : report.providers) {
+      if (pr.outcome == ProviderRefreshOutcome::kUpdated ||
+          pr.outcome == ProviderRefreshOutcome::kNotModified) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      RefreshActiveModelIfEmpty();
+      SyncScopedModelsFromCatalog();
+    }
+    return changed;
+  }
+
   void CancelBackgroundRefresh() {
     CancelInFlightRefresh(background_refresh_key);
   }
@@ -292,17 +309,7 @@ struct ModelRuntime::Impl {
           if (!report.has_value()) {
             return;
           }
-          bool changed = false;
-          for (const ProviderRefreshResult& pr : report->providers) {
-            if (pr.outcome == ProviderRefreshOutcome::kUpdated ||
-                pr.outcome == ProviderRefreshOutcome::kNotModified) {
-              changed = true;
-              break;
-            }
-          }
-          if (changed) {
-            owner->RefreshActiveModelIfEmpty();
-            owner->SyncScopedModelsFromCatalog();
+          if (owner->ApplyRefreshReport(*report)) {
             owner->BroadcastCatalogUpdated();
           }
         },
@@ -930,10 +937,15 @@ struct ModelRuntime::Impl {
   [[nodiscard]] ResolvedSelection ResolveDefaultSelection(
       const SelectionSpec& spec, std::span<const ModelInfo> chat_models,
       ResolvedSelection out) const {
+    const std::string_view preferred_provider =
+        !spec.provider_hint.empty() ? std::string_view{spec.provider_hint}
+                                    : std::string_view{config.default_provider};
     if (!config.default_model.empty()) {
       const CliModelResolution def_res = ResolveCliModel(
           config.default_model, chat_models, spec.explicit_thinking);
-      if (def_res.model.has_value()) {
+      if (def_res.model.has_value() &&
+          (preferred_provider.empty() ||
+           def_res.model->provider == preferred_provider)) {
         out.model = def_res.model;
         out.provider = def_res.model->provider;
         out.model_key = FormatModelKey(*def_res.model);
@@ -946,7 +958,8 @@ struct ModelRuntime::Impl {
       if (!is_mock) {
         if (auto direct =
                 ResolveRouteExplicit(config.default_model, default_provider);
-            direct.has_value()) {
+            direct.has_value() && (preferred_provider.empty() ||
+                                   direct->provider == preferred_provider)) {
           out.model = direct->model_info;
           out.provider = direct->provider;
           out.model_key = direct->provider + "/" + direct->bare_model;
@@ -970,9 +983,9 @@ struct ModelRuntime::Impl {
     }
 
     const ModelInfo* chosen = nullptr;
-    if (!spec.provider_hint.empty()) {
+    if (!preferred_provider.empty()) {
       for (const ModelInfo& m : chat_models) {
-        if (m.provider == spec.provider_hint) {
+        if (m.provider == preferred_provider) {
           chosen = &m;
           break;
         }
@@ -1547,17 +1560,7 @@ class CatalogRefreshAwaiter {
           state->refresh_key = 0;
         }
         if (report.has_value()) {
-          for (const ProviderRefreshResult& pr : report->providers) {
-            if (pr.outcome == ProviderRefreshOutcome::kUpdated ||
-                pr.outcome == ProviderRefreshOutcome::kNotModified) {
-              should_broadcast = true;
-              break;
-            }
-          }
-          if (should_broadcast) {
-            owner->RefreshActiveModelIfEmpty();
-            owner->SyncScopedModelsFromCatalog();
-          }
+          should_broadcast = owner->ApplyRefreshReport(*report);
         }
       }
       state->result = std::move(report);

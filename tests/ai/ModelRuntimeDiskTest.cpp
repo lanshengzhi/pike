@@ -622,6 +622,127 @@ TEST_CASE(
     REQUIRE(restored->has_value());
     CHECK((*restored)->api_key == "sk-original-key");
   }
+
+  SUBCASE(
+      "Remove rolls back credential deletion when config.json write fails") {
+    auto rt_res = ModelRuntime::Open(http, opts);
+    REQUIRE(rt_res.has_value());
+    ModelRuntime rt = std::move(*rt_res);
+
+    REQUIRE(rt.Providers()
+                .Add(AddProviderRequest{
+                    .name = "my_gw",
+                    .base_url = "https://gw.example.test/v1",
+                    .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                    .auth_mode = ProviderAuthMode::kStoredKey,
+                    .api_key = "sk-remove-rollback-key",
+                })
+                .has_value());
+
+    // 1. Read-only config_dir forces UpdateUserSettings to fail AFTER
+    // cred_store.Remove has executed; rollback must restore the credential.
+    {
+      struct RestorePerms {
+        std::string path;
+        ~RestorePerms() { (void)::chmod(path.c_str(), 0700); }
+      } restore_guard{opts.config_dir};
+      REQUIRE(::chmod(opts.config_dir.c_str(), 0500) == 0);
+
+      const auto failed_io = rt.Providers().Remove("my_gw");
+      REQUIRE_FALSE(failed_io.has_value());
+      CHECK(failed_io.error().code == ErrorCode::kIoError);
+    }
+
+    const pike::config::ProviderCredentialStore store{opts.data_dir};
+    {
+      const auto restored = store.Get("my_gw");
+      REQUIRE(restored.has_value());
+      REQUIRE(restored->has_value());
+      CHECK((*restored)->api_key == "sk-remove-rollback-key");
+      CHECK(rt.Catalog().FindProvider("my_gw").has_value());
+    }
+
+    // 2. Malformed config.json fails closed before deleting credentials.
+    REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
+                                    "{not-valid-json"));
+    const auto failed_parse = rt.Providers().Remove("my_gw");
+    REQUIRE_FALSE(failed_parse.has_value());
+    CHECK(failed_parse.error().code == ErrorCode::kParseError);
+    {
+      const auto still_present = store.Get("my_gw");
+      REQUIRE(still_present.has_value());
+      REQUIRE(still_present->has_value());
+      CHECK((*still_present)->api_key == "sk-remove-rollback-key");
+    }
+  }
+
+  SUBCASE(
+      "Add rejects authentication headers in extra_headers so config.json "
+      "stays secret-free") {
+    auto rt_res = ModelRuntime::Open(http, opts);
+    REQUIRE(rt_res.has_value());
+    ModelRuntime rt = std::move(*rt_res);
+
+    for (const auto& [hdr, val] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"Authorization", "Bearer sk-leak"},
+             {"x-api-key", "sk-leak-ant"},
+             {"x-goog-api-key", "sk-leak-gem"},
+         }) {
+      CAPTURE(hdr);
+      const auto rejected = rt.Providers().Add(AddProviderRequest{
+          .name = "secret_gw",
+          .base_url = "https://gw.example.test/v1",
+          .protocol = ProviderProtocol::kOpenAiChatCompletions,
+          .auth_mode = ProviderAuthMode::kNoAuth,
+          .extra_headers = {{hdr, val}},
+      });
+      REQUIRE_FALSE(rejected.has_value());
+      CHECK(rejected.error().code == ErrorCode::kInvalidArgument);
+      CHECK(rejected.error().message.find("config.json") != std::string::npos);
+    }
+    CHECK_FALSE(std::filesystem::exists(opts.config_dir + "/config.json"));
+  }
+
+  SUBCASE(
+      "PIKE_PROVIDER overrides saved config.json default_model from another "
+      "provider") {
+    REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
+                                    R"({
+          "default_model": "first/alpha",
+          "providers": {
+            "first": {
+              "protocol": "openai_chat_completions",
+              "base_url": "http://127.0.0.1:18081/v1",
+              "models": [{"id": "alpha"}]
+            },
+            "second": {
+              "protocol": "openai_chat_completions",
+              "base_url": "http://127.0.0.1:18082/v1",
+              "models": [{"id": "beta"}]
+            }
+          }
+        })"));
+
+    {
+      ScopedEnv prov_env{"PIKE_PROVIDER", "second"};
+      auto rt_res = ModelRuntime::Open(http, opts);
+      REQUIRE(rt_res.has_value());
+      CHECK(rt_res->Catalog().DefaultModel() == "second/beta");
+      const auto sel =
+          rt_res->Catalog().ResolveSelection(pike::ai::SelectionSpec{});
+      REQUIRE(sel.has_value());
+      CHECK(sel->provider == "second");
+      CHECK(sel->model_key == "second/beta");
+    }
+
+    {
+      ScopedEnv prov_env{"PIKE_PROVIDER", "first"};
+      auto rt_res = ModelRuntime::Open(http, opts);
+      REQUIRE(rt_res.has_value());
+      CHECK(rt_res->Catalog().DefaultModel() == "first/alpha");
+    }
+  }
 }
 
 TEST_CASE(
