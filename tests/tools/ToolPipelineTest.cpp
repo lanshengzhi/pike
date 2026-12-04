@@ -3,9 +3,9 @@
 #include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/Json.hpp>
 #include <pike/tools/BashDetailsWire.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
@@ -82,8 +82,8 @@ ToolOutcome RunOne(pike::EventLoop& loop, ToolPipeline& pipeline,
   return outcomes[0];
 }
 
-glz::generic ToolParameters(const ToolPipeline& pipeline,
-                            std::string_view name) {
+pike::json::Value ToolParameters(const ToolPipeline& pipeline,
+                                 std::string_view name) {
   const auto schemas = pipeline.ToolSchemas();
   const auto schema =
       std::ranges::find(schemas, name, &pike::ai::ToolSchema::name);
@@ -91,7 +91,7 @@ glz::generic ToolParameters(const ToolPipeline& pipeline,
   return ParseJson(schema->parameters_json);
 }
 
-glz::generic ToolDetails(const ToolOutcome& outcome) {
+pike::json::Value ToolDetails(const ToolOutcome& outcome) {
   REQUIRE(outcome.structured_json.has_value());
   return ParseJson(*outcome.structured_json);
 }
@@ -232,20 +232,28 @@ TEST_CASE("ToolPipeline publishes schemas by tool name") {
   CHECK(names ==
         std::set<std::string>{"read", "bash", "edit", "write", "codemode"});
   const auto read = ToolParameters(pipeline, "read");
-  CHECK(read["properties"].get_object().contains("offset"));
-  CHECK_FALSE(read["properties"].get_object().contains("line_offset"));
+  const auto& read_props = pike::test::RequireField(read, "properties");
+  CHECK(read_props.Contains("offset"));
+  CHECK_FALSE(read_props.Contains("line_offset"));
   const auto bash = ToolParameters(pipeline, "bash");
-  CHECK(bash["properties"].get_object().contains("timeout"));
-  CHECK_FALSE(bash["properties"].get_object().contains("timeout_ms"));
+  const auto& bash_props = pike::test::RequireField(bash, "properties");
+  CHECK(bash_props.Contains("timeout"));
+  CHECK_FALSE(bash_props.Contains("timeout_ms"));
   const auto edit = ToolParameters(pipeline, "edit");
-  const auto& items = edit["properties"]["edits"]["items"];
-  const auto schema_json =
-      items.get_object().contains("$ref")
-          ? edit["$defs"][items["$ref"].get_string().substr(
-                std::string_view{"#/$defs/"}.size())]
-          : items;
-  CHECK(schema_json["properties"].get_object().contains("old_text"));
-  CHECK_FALSE(schema_json["properties"].get_object().contains("oldText"));
+  const auto& items = pike::test::RequireField(
+      pike::test::RequireField(pike::test::RequireField(edit, "properties"),
+                               "edits"),
+      "items");
+  const auto* schema_json = &items;
+  if (const auto ref = items.GetString("$ref")) {
+    schema_json = &pike::test::RequireField(
+        pike::test::RequireField(edit, "$defs"),
+        ref->substr(std::string_view{"#/$defs/"}.size()));
+  }
+  const auto& edit_item_props =
+      pike::test::RequireField(*schema_json, "properties");
+  CHECK(edit_item_props.Contains("old_text"));
+  CHECK_FALSE(edit_item_props.Contains("oldText"));
   CHECK(pipeline.HasTool("grep"));
   CHECK(pipeline.HasTool("find"));
   CHECK(pipeline.HasTool("ls"));
@@ -254,7 +262,7 @@ TEST_CASE("ToolPipeline publishes schemas by tool name") {
 
   pipeline.SetActiveTools({"read", "grep", "find", "ls"});
   const auto grep = ToolParameters(pipeline, "grep");
-  CHECK(grep["properties"].get_object().contains("ignore_case"));
+  CHECK(pike::test::RequireField(grep, "properties").Contains("ignore_case"));
 }
 
 TEST_CASE(
@@ -717,18 +725,21 @@ TEST_CASE(
     const auto details = ParseBashDetails(art_out);
     CHECK(details.truncated);
     CHECK(details.spill_path == art_out.spilled_output_path);
-    std::string read_args;
-    REQUIRE(!glz::write_json(glz::obj{"path", *art_out.spilled_output_path,
-                                      "offset", 300, "limit", 1},
-                             read_args));
+    pike::json::Writer read_w;
+    read_w.BeginObject();
+    read_w.Field("path", *art_out.spilled_output_path);
+    read_w.Field("offset", 300);
+    read_w.Field("limit", 1);
+    read_w.EndObject();
     const ToolOutcome read_spill =
-        RunOne(loop, art_pipe, "read_art_spill", "read", std::move(read_args));
+        RunOne(loop, art_pipe, "read_art_spill", "read", read_w.Finish());
     REQUIRE(read_spill.success);
     CHECK(read_spill.content.find("300\xE2\x86\x92LINE_0299_") !=
           std::string::npos);
-    CHECK(static_cast<std::size_t>(
-              ToolDetails(read_spill)["file_identity"]["size"].get_number()) ==
-          art_out.raw_byte_size);
+    const auto read_spill_details = ToolDetails(read_spill);
+    CHECK(pike::test::RequireField(read_spill_details, "file_identity")
+              .GetUint64("size") ==
+          static_cast<std::uint64_t>(art_out.raw_byte_size));
   }
 
   SUBCASE("spills output above the byte budget for later reading") {
@@ -844,15 +855,19 @@ TEST_CASE(
     REQUIRE(compact_out.spilled_output_path.has_value());
     const auto det = ParseBashDetails(compact_out);
     CHECK(det.spill_elided_bytes > 0U);
-    std::string read_args;
-    REQUIRE(!glz::write_json(glz::obj{"path", *compact_out.spilled_output_path},
-                             read_args));
+    pike::json::Writer read_w;
+    read_w.BeginObject();
+    read_w.Field("path", *compact_out.spilled_output_path);
+    read_w.EndObject();
     const ToolOutcome read_compact = RunOne(
-        loop, compact_pipe, "read_compact_spill", "read", std::move(read_args));
+        loop, compact_pipe, "read_compact_spill", "read", read_w.Finish());
     REQUIRE(read_compact.success);
-    CHECK(static_cast<std::uint64_t>(
-              ToolDetails(read_compact)["file_identity"]["size"].get_number()) <
-          8192U);
+    const auto read_compact_details = ToolDetails(read_compact);
+    const auto compact_size =
+        pike::test::RequireField(read_compact_details, "file_identity")
+            .GetUint64("size");
+    REQUIRE(compact_size.has_value());
+    CHECK(*compact_size < 8192U);
     CHECK(read_compact.content.find("[Output file truncated:") !=
           std::string::npos);
   }
@@ -1069,9 +1084,10 @@ TEST_CASE(
                              }})
               .has_value());
   const auto echo_schema = ToolParameters(pipeline, "mcp__f__echo");
-  REQUIRE(echo_schema.is_object());
-  CHECK(echo_schema.get_object().size() == 1);
-  CHECK(echo_schema["type"].get_string() == "object");
+  const auto* echo_obj = echo_schema.AsObject();
+  REQUIRE(echo_obj != nullptr);
+  CHECK(echo_obj->size() == 1U);
+  CHECK(echo_schema.GetString("type") == "object");
   CHECK(
       pipeline
           .RegisterTool({.schema = {.name = "mcp__f__echo"}, .start = ok_start})
@@ -1596,8 +1612,8 @@ TEST_CASE(
     CHECK(outcome.error.code == pike::ErrorCode::kSubprocessFailed);
     CHECK(outcome.content.ends_with("Command exited with code 1"));
     const auto details = ToolDetails(outcome);
-    CHECK(details["execution_stop"].get_string() == "orphaned_pipe");
-    CHECK(details["exit_code"].get_number() == 1);
+    CHECK(details.GetString("execution_stop") == "orphaned_pipe");
+    CHECK(details.GetInt64("exit_code") == 1);
     const auto pid = static_cast<pid_t>(std::atol(outcome.content.c_str()));
     REQUIRE(pid > 1);
     CHECK(pike::test::PumpUntil(

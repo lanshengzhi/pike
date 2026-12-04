@@ -1,12 +1,10 @@
 #include "McpToolSource.hpp"
 
 #include "ToolSearchRanker.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/ToolPipeline.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -21,7 +19,6 @@ namespace pike::tools {
 namespace {
 
 constexpr std::size_t kMaxMcpToolNameLength = 64;
-constexpr glz::opts kMcpToolArgsReadOpts{.error_on_unknown_keys = false};
 
 std::string SanitizeIdentifierChars(std::string_view text) {
   std::string out;
@@ -34,31 +31,23 @@ std::string SanitizeIdentifierChars(std::string_view text) {
   return out;
 }
 
-Result<glz::generic> ParseObjectArgs(std::string_view arguments_json) {
-  if (arguments_json.empty()) {
-    glz::generic obj{};
-    obj = glz::generic::object_t{};
-    return obj;
+Result<pike::json::Doc> ParseObjectArgs(std::string_view arguments_json) {
+  const std::string_view raw =
+      arguments_json.empty() ? std::string_view{"{}"} : arguments_json;
+  auto doc = pike::json::ParseDoc(raw);
+  if (!doc.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid arguments JSON: " + doc.error().message);
   }
-  glz::generic doc{};
-  if (const auto ec = glz::read<kMcpToolArgsReadOpts>(doc, arguments_json);
-      ec) {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        "invalid arguments JSON: " + glz::format_error(ec, arguments_json));
-  }
-  if (!doc.is_object()) {
+  if (!doc->Root().IsObject()) {
     return Fail(ErrorCode::kInvalidArgument, "arguments must be a JSON object");
   }
-  return doc;
+  return std::move(*doc);
 }
 
-std::string OptionalStringArg(const glz::generic& obj, std::string_view key) {
-  const auto& fields = obj.get_object();
-  const auto it = fields.find(key);
-  return (it != fields.end() && it->second.is_string())
-             ? it->second.get<std::string>()
-             : std::string{};
+std::string OptionalStringArg(pike::json::View obj, std::string_view key) {
+  const auto val = obj.GetString(key);
+  return val.has_value() ? std::string{*val} : std::string{};
 }
 
 McpToolSource* FindResourceSource(const std::vector<McpToolSource*>& sources,
@@ -122,18 +111,18 @@ void AppendCommonItemFields(std::string_view srv, std::string_view key_name,
                             std::string_view key_val, std::string_view name,
                             std::string_view title, std::string_view desc,
                             std::string_view mime,
-                            std::optional<std::uint64_t> size,
-                            bool show_mime_in_text, std::string& json,
+                            std::optional<std::int64_t> size,
+                            bool show_mime_in_text, pike::json::Writer& w,
                             std::string& text) {
-  json += R"({"server":)" + pike::json::WriteOrEmpty(srv) + R"(,")" +
-          std::string{key_name} + R"(":)" + pike::json::WriteOrEmpty(key_val);
-  if (!name.empty()) json += R"(,"name":)" + pike::json::WriteOrEmpty(name);
-  if (!title.empty()) json += R"(,"title":)" + pike::json::WriteOrEmpty(title);
-  if (!desc.empty())
-    json += R"(,"description":)" + pike::json::WriteOrEmpty(desc);
-  if (!mime.empty()) json += R"(,"mimeType":)" + pike::json::WriteOrEmpty(mime);
-  if (size.has_value()) json += R"(,"size":)" + std::to_string(*size);
-  json.push_back('}');
+  w.BeginObject();
+  w.Field("server", srv);
+  w.Field(key_name, key_val);
+  if (!name.empty()) w.Field("name", name);
+  if (!title.empty()) w.Field("title", title);
+  if (!desc.empty()) w.Field("description", desc);
+  if (!mime.empty()) w.Field("mimeType", mime);
+  w.OptField("size", size);
+  w.EndObject();
 
   text += std::string{srv} + ": " + std::string{key_val};
   if (!name.empty()) text += " (" + std::string{name} + ")";
@@ -157,8 +146,8 @@ pike::AsyncOp StartListFanOutTool(
     on_complete(std::unexpected(parsed.error()));
     return {};
   }
-  const std::string server = OptionalStringArg(*parsed, "server");
-  const std::string cursor = OptionalStringArg(*parsed, "cursor");
+  const std::string server = OptionalStringArg(parsed->Root(), "server");
+  const std::string cursor = OptionalStringArg(parsed->Root(), "cursor");
   auto targets = CollectResourceTargets(sources, server);
   if (!targets.has_value()) {
     on_complete(std::unexpected(targets.error()));
@@ -191,19 +180,22 @@ pike::AsyncOp StartListFanOutTool(
     void CompleteIfDone() {
       if (finished || remaining > 0) return;
       finished = true;
-      std::string json = R"({")" + array_key + R"(":[)";
+      pike::json::Writer w;
+      w.BeginObject();
+      w.BeginArray(array_key);
       std::string text;
       for (std::size_t i = 0; i < items.size(); ++i) {
         if (i > 0) {
-          json.push_back(',');
           text.push_back('\n');
         }
-        fmt(items[i].first, items[i].second, json, text);
+        fmt(items[i].first, items[i].second, w, text);
       }
-      json += "]";
-      if (!next_cursor.empty())
-        json += R"(,"nextCursor":)" + pike::json::WriteOrEmpty(next_cursor);
-      json.push_back('}');
+      w.EndArray();
+      if (!next_cursor.empty()) {
+        w.Field("nextCursor", next_cursor);
+      }
+      w.EndObject();
+      std::string json = w.Finish();
       if (text.empty())
         text = empty_msg;
       else if (!next_cursor.empty())
@@ -266,18 +258,18 @@ pike::AsyncOp StartListFanOutTool(
 
 DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
   DynamicToolResult out;
-  std::string json = R"({"contents":[)";
-  bool first = true;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.BeginArray("contents");
   for (const McpResourceContent& item : res.contents) {
     if (IsMcpUiResource(item.uri, item.mime_type)) continue;
-    if (!first) json.push_back(',');
-    first = false;
-    json += R"({"uri":)" + pike::json::WriteOrEmpty(item.uri);
+    w.BeginObject();
+    w.Field("uri", item.uri);
     if (!item.mime_type.empty()) {
-      json += R"(,"mimeType":)" + pike::json::WriteOrEmpty(item.mime_type);
+      w.Field("mimeType", item.mime_type);
     }
     if (item.is_blob) {
-      json += R"(,"blob":)" + pike::json::WriteOrEmpty(item.blob);
+      w.Field("blob", item.blob);
       if (item.mime_type.starts_with("image/")) {
         out.content_blocks.push_back(pike::ai::ImageBlock{
             .data = item.blob, .mime_type = item.mime_type});
@@ -290,15 +282,16 @@ DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
                        " base64 chars)]";
       }
     } else {
-      json += R"(,"text":)" + pike::json::WriteOrEmpty(item.text);
+      w.Field("text", item.text);
       if (!out.content.empty()) out.content.push_back('\n');
       out.content += item.text;
       out.content_blocks.push_back(pike::ai::TextBlock{.text = item.text});
     }
-    json.push_back('}');
+    w.EndObject();
   }
-  json += "]}";
-  out.structured_json = std::move(json);
+  w.EndArray();
+  w.EndObject();
+  out.structured_json = w.Finish();
   return out;
 }
 
@@ -310,8 +303,8 @@ pike::AsyncOp StartReadResourceTool(
     on_complete(std::unexpected(parsed.error()));
     return {};
   }
-  const std::string server = OptionalStringArg(*parsed, "server");
-  const std::string uri = OptionalStringArg(*parsed, "uri");
+  const std::string server = OptionalStringArg(parsed->Root(), "server");
+  const std::string uri = OptionalStringArg(parsed->Root(), "uri");
   if (server.empty() || uri.empty()) {
     on_complete(Fail(ErrorCode::kInvalidArgument,
                      "read_mcp_resource requires both 'server' and 'uri'"));
@@ -533,10 +526,10 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
                   }
                 },
                 [](const std::string& srv, const McpResourceDescriptor& r,
-                   std::string& json, std::string& text) {
+                   pike::json::Writer& w, std::string& text) {
                   AppendCommonItemFields(srv, "uri", r.uri, r.name, r.title,
                                          r.description, r.mime_type, r.size,
-                                         true, json, text);
+                                         true, w, text);
                 });
           },
   }));
@@ -570,12 +563,11 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
                   }
                 },
                 [](const std::string& srv,
-                   const McpResourceTemplateDescriptor& t, std::string& json,
-                   std::string& text) {
-                  AppendCommonItemFields(srv, "uriTemplate", t.uri_template,
-                                         t.name, t.title, t.description,
-                                         t.mime_type, std::nullopt, false, json,
-                                         text);
+                   const McpResourceTemplateDescriptor& t,
+                   pike::json::Writer& w, std::string& text) {
+                  AppendCommonItemFields(
+                      srv, "uriTemplate", t.uri_template, t.name, t.title,
+                      t.description, t.mime_type, std::nullopt, false, w, text);
                 });
           },
   }));

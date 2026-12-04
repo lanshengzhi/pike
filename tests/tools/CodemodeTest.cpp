@@ -1,13 +1,13 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
@@ -63,10 +63,14 @@ ToolOutcome RunCodemode(pike::EventLoop& loop, ToolPipeline& pipeline,
   return std::move(outcomes.front());
 }
 
-std::string MakeCodeArgs(std::string_view code) {
-  std::string out;
-  (void)glz::write_json(glz::obj{"code", code}, out);
-  return out;
+std::string MakeCodeArgs(std::string_view code,
+                         std::optional<std::uint64_t> timeout_ms = {}) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.OptField("timeout_ms", timeout_ms);
+  w.EndObject();
+  return w.Finish();
 }
 
 ToolOutcome RunCode(pike::EventLoop& loop, ToolPipeline& pipeline,
@@ -129,23 +133,26 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
     }
     CHECK_FALSE(schema->description.empty());
 
-    glz::generic params{};
-    REQUIRE(!glz::read_json(params, schema->parameters_json));
-    CHECK(params["type"].get_string() == "object");
-    CHECK(params["additionalProperties"].get_boolean() == false);
+    const auto params = pike::test::ParseJson(schema->parameters_json);
+    CHECK(params.GetString("type") == "object");
+    CHECK(params.GetBool("additionalProperties") == false);
 
-    const auto& props = params["properties"].get_object();
-    REQUIRE(props.contains("code"));
-    CHECK(props.at("code")["type"].get_string() == "string");
-    REQUIRE(props.contains("timeout_ms"));
-    CHECK(props.at("timeout_ms")["type"].get_string() == "integer");
-    REQUIRE(props.contains("max_output_tokens"));
-    CHECK(props.at("max_output_tokens")["type"].get_string() == "integer");
-    CHECK(props.size() == 3U);
+    const auto& props_val = pike::test::RequireField(params, "properties");
+    const auto* props = props_val.AsObject();
+    REQUIRE(props != nullptr);
+    CHECK(pike::test::RequireField(props_val, "code").GetString("type") ==
+          "string");
+    CHECK(pike::test::RequireField(props_val, "timeout_ms").GetString("type") ==
+          "integer");
+    CHECK(pike::test::RequireField(props_val, "max_output_tokens")
+              .GetString("type") == "integer");
+    CHECK(props->size() == 3U);
 
-    const auto& req = params["required"].get_array();
-    REQUIRE(req.size() == 1U);
-    CHECK(req[0].get_string() == "code");
+    const auto* req = params.GetArray("required");
+    REQUIRE(req != nullptr);
+    REQUIRE(req->size() == 1U);
+    REQUIRE((*req)[0].AsString() != nullptr);
+    CHECK(*(*req)[0].AsString() == "code");
   }
 
   SUBCASE("excluded by tool-selection filters") {
@@ -239,9 +246,8 @@ TEST_CASE(
     CHECK(r1.content.find("\"label\": \"ok\"") != std::string::npos);
     REQUIRE(r1.structured_json.has_value());
     if (r1.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r1.structured_json));
-      CHECK(details["script_stop"].get_string() == "completed");
+      const auto details = pike::test::ParseJson(*r1.structured_json);
+      CHECK(details.GetString("script_stop") == "completed");
     }
 
     const ToolOutcome r_empty = RunCode(loop, pipeline, "const x = 1 + 1;");
@@ -313,10 +319,9 @@ TEST_CASE(
     CHECK(r.content.find("return-after-exit-bug") == std::string::npos);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "completed");
-      CHECK(details["exited_early"].get_boolean() == true);
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "completed");
+      CHECK(details.GetBool("exited_early") == true);
     }
   }
 
@@ -402,8 +407,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
     )");
     CAPTURE(r.content);
     REQUIRE(r.success);
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
     for (const std::string_view key : {
              std::string_view{"noEval"},
              std::string_view{"noFunctionCtor"},
@@ -423,7 +427,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
              std::string_view{"pureJsWorks"},
          }) {
       CAPTURE(key);
-      CHECK(out[std::string{key}].get_boolean() == true);
+      CHECK(out.GetBool(key) == true);
     }
   }
 
@@ -499,8 +503,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
     )");
     CAPTURE(r.content);
     REQUIRE(r.success);
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
     for (const std::string_view key : {
              std::string_view{"globalFrozen"},
              std::string_view{"objectProtoFrozen"},
@@ -530,7 +533,7 @@ TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
              std::string_view{"subErrWorks"},
          }) {
       CAPTURE(key);
-      CHECK(out[std::string{key}].get_boolean() == true);
+      CHECK(out.GetBool(key) == true);
     }
   }
 }
@@ -609,9 +612,8 @@ TEST_CASE(
     CHECK_FALSE(r.success);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "stalled");
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "stalled");
     }
   }
 
@@ -621,18 +623,15 @@ TEST_CASE(
              std::string_view{"while (true) { await null; }"},
          }) {
       CAPTURE(loop_code);
-      std::string args;
-      (void)glz::write_json(
-          glz::obj{"code", loop_code, "timeout_ms", std::uint64_t{150}}, args);
-      const ToolOutcome r = RunCodemode(loop, pipeline, std::move(args));
+      const ToolOutcome r = RunCodemode(
+          loop, pipeline, MakeCodeArgs(loop_code, std::uint64_t{150}));
       CAPTURE(r.content);
       CHECK_FALSE(r.success);
       CHECK(r.error.code == pike::ErrorCode::kTimeout);
       REQUIRE(r.structured_json.has_value());
       if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "timed_out");
+        const auto details = pike::test::ParseJson(*r.structured_json);
+        CHECK(details.GetString("script_stop") == "timed_out");
       }
     }
   }
@@ -691,14 +690,17 @@ TEST_CASE(
     CAPTURE(r.content);
     REQUIRE(r.success);
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["initial"].get_string().find("beta target") != std::string::npos);
-    CHECK(out["edited"].get_string().find("hello codemode") !=
-          std::string::npos);
-    CHECK(out["grepped"].get_string().find("created.txt") != std::string::npos);
-    CHECK(out["found"].get_string().find("seed.txt") != std::string::npos);
-    CHECK(out["listed"].get_string().find("created.txt") != std::string::npos);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetString("initial").value_or("").find("beta target") !=
+          std::string_view::npos);
+    CHECK(out.GetString("edited").value_or("").find("hello codemode") !=
+          std::string_view::npos);
+    CHECK(out.GetString("grepped").value_or("").find("created.txt") !=
+          std::string_view::npos);
+    CHECK(out.GetString("found").value_or("").find("seed.txt") !=
+          std::string_view::npos);
+    CHECK(out.GetString("listed").value_or("").find("created.txt") !=
+          std::string_view::npos);
 
     CHECK(pike::test::ReadFile(workspace.Path() + "/sub/created.txt") ==
           "hello codemode\nsecond line\n");
@@ -784,18 +786,18 @@ TEST_CASE(
     CAPTURE(r.content);
     REQUIRE(r.success);
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["viaJs"].get_string().starts_with("first:"));
-    CHECK(out["viaRaw1"].get_string().starts_with("first:"));
-    CHECK(out["viaRaw2"].get_string().starts_with("second:"));
-    CHECK(out["viaNumJs"].get_string().starts_with("num:"));
-    CHECK(out["viaNumRaw"].get_string().starts_with("num:"));
-    CHECK(out["mutateThrew"].get_boolean() == true);
-    CHECK(out["typoTypeError"].get_boolean() == true);
-    CHECK(out["typoMessage"].get_string().find("read") != std::string::npos);
-    CHECK(out["mcpTypoMessage"].get_string().find("svc_alpha_get") !=
-          std::string::npos);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetString("viaJs").value_or("").starts_with("first:"));
+    CHECK(out.GetString("viaRaw1").value_or("").starts_with("first:"));
+    CHECK(out.GetString("viaRaw2").value_or("").starts_with("second:"));
+    CHECK(out.GetString("viaNumJs").value_or("").starts_with("num:"));
+    CHECK(out.GetString("viaNumRaw").value_or("").starts_with("num:"));
+    CHECK(out.GetBool("mutateThrew") == true);
+    CHECK(out.GetBool("typoTypeError") == true);
+    CHECK(out.GetString("typoMessage").value_or("").find("read") !=
+          std::string_view::npos);
+    CHECK(out.GetString("mcpTypoMessage").value_or("").find("svc_alpha_get") !=
+          std::string_view::npos);
   }
 }
 
@@ -906,19 +908,18 @@ TEST_CASE(
     // ToolSchemas().
     CHECK_FALSE(FindSchema(pipeline, "mcp__def__echo").has_value());
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["deferredRes"].get_string().find("hello-deferred") !=
-          std::string::npos);
-    CHECK(out["codemodeBlocked"].get_boolean() == true);
-    CHECK(out["toolSearchBlocked"].get_boolean() == true);
-    CHECK(out["customModelOnlyBlocked"].get_boolean() == true);
-    CHECK(out["customHiddenBlocked"].get_boolean() == true);
-    CHECK(out["mcpHiddenBlocked"].get_boolean() == true);
-    CHECK(out["excludedBuiltinBlocked"].get_boolean() == true);
-    CHECK(out["cliMinusBuiltinBlocked"].get_boolean() == true);
-    CHECK(out["excludedDeferredBlocked"].get_boolean() == true);
-    CHECK(out["inactiveBuiltinBlocked"].get_boolean() == true);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetString("deferredRes").value_or("").find("hello-deferred") !=
+          std::string_view::npos);
+    CHECK(out.GetBool("codemodeBlocked") == true);
+    CHECK(out.GetBool("toolSearchBlocked") == true);
+    CHECK(out.GetBool("customModelOnlyBlocked") == true);
+    CHECK(out.GetBool("customHiddenBlocked") == true);
+    CHECK(out.GetBool("mcpHiddenBlocked") == true);
+    CHECK(out.GetBool("excludedBuiltinBlocked") == true);
+    CHECK(out.GetBool("cliMinusBuiltinBlocked") == true);
+    CHECK(out.GetBool("excludedDeferredBlocked") == true);
+    CHECK(out.GetBool("inactiveBuiltinBlocked") == true);
     host->Stop();
   }
 
@@ -984,12 +985,12 @@ TEST_CASE(
     CAPTURE(r.content);
     REQUIRE(r.success);
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["before"].get_string() == "ran");
-    CHECK(out["hiddenErr"].get_string().find("hidden") != std::string::npos);
-    CHECK(out["modelOnlyErr"].get_string().find("model-only") !=
-          std::string::npos);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetString("before") == "ran");
+    CHECK(out.GetString("hiddenErr").value_or("").find("hidden") !=
+          std::string_view::npos);
+    CHECK(out.GetString("modelOnlyErr").value_or("").find("model-only") !=
+          std::string_view::npos);
   }
 }
 
@@ -1129,11 +1130,11 @@ TEST_CASE("Codemode: bounded concurrency, write serialization, and call cap") {
                         R"(end:{"i":3})",
                     });
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["roCount"].get_number() == 7);
-    CHECK(out["rwCount"].get_number() == 3);
-    CHECK(out["finalFile"].get_string().find("v3") != std::string::npos);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetInt64("roCount") == 7);
+    CHECK(out.GetInt64("rwCount") == 3);
+    CHECK(out.GetString("finalFile").value_or("").find("v3") !=
+          std::string_view::npos);
   }
 
   SUBCASE(
@@ -1174,9 +1175,8 @@ TEST_CASE("Codemode: bounded concurrency, write serialization, and call cap") {
     CHECK(over_cap.content.find("sneaked-past-cap") == std::string::npos);
     REQUIRE(over_cap.structured_json.has_value());
     if (over_cap.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *over_cap.structured_json));
-      CHECK(details["script_stop"].get_string() == "call_limit_exceeded");
+      const auto details = pike::test::ParseJson(*over_cap.structured_json);
+      CHECK(details.GetString("script_stop") == "call_limit_exceeded");
     }
   }
 }
@@ -1231,17 +1231,16 @@ TEST_CASE(
     CAPTURE(r.content);
     REQUIRE(r.success);
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["okSum"].get_number() == 7);
-    CHECK(out["okItemsLen"].get_number() == 2);
-    CHECK(out["errOk"].get_boolean() == false);
-    CHECK(out["errCode"].get_number() == 422);
-    CHECK(out["plainIsString"].get_boolean() == true);
-    CHECK(out["plainHasWorld"].get_boolean() == true);
-    CHECK(out["plainFailIsError"].get_boolean() == true);
-    CHECK(out["plainFailMsg"].get_string().find("plain-boom") !=
-          std::string::npos);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetInt64("okSum") == 7);
+    CHECK(out.GetInt64("okItemsLen") == 2);
+    CHECK(out.GetBool("errOk") == false);
+    CHECK(out.GetInt64("errCode") == 422);
+    CHECK(out.GetBool("plainIsString") == true);
+    CHECK(out.GetBool("plainHasWorld") == true);
+    CHECK(out.GetBool("plainFailIsError") == true);
+    CHECK(out.GetString("plainFailMsg").value_or("").find("plain-boom") !=
+          std::string_view::npos);
 
     // Top-level unstructured MCP calls must still populate `structured_json`
     // (`details_json`) from the `_meta`-stripped MCP result while nested
@@ -1343,31 +1342,30 @@ TEST_CASE(
     REQUIRE(r.success);
     CHECK_FALSE(pipeline.HasActiveBackgroundJobs());
 
-    glz::generic out{};
-    REQUIRE(!glz::read_json(out, StripCompletedHeader(r.content)));
-    CHECK(out["okOutput"].get_string() == "hello\n");
-    CHECK(out["okExit"].get_number() == 0);
-    CHECK(out["okStop"].get_string() == "exited");
-    CHECK(out["okTrunc"].get_boolean() == false);
-    CHECK(out["okHasSpill"].get_boolean() == false);
-    CHECK(out["okWallType"].get_string() == "number");
-    CHECK(out["emptyOutput"].get_string().empty());
-    CHECK(out["nonZeroOutput"].get_string() == "bad\n");
-    CHECK(out["nonZeroExit"].get_number() == 7);
-    CHECK(out["nonZeroStop"].get_string() == "exited");
-    CHECK(out["orphanOutput"].get_string().find("orphan-ok") !=
-          std::string::npos);
-    CHECK(out["orphanExit"].get_number() == 3);
-    CHECK(out["orphanStop"].get_string() == "orphaned_pipe");
-    CHECK(out["bgRejected"].get_boolean() == true);
-    CHECK(out["timeoutRejected"].get_boolean() == true);
-    CHECK(out["timeoutMsg"].get_string().find("timed out") !=
-          std::string::npos);
-    CHECK(out["medLen"].get_number() == 120000);
-    CHECK(out["medTrunc"].get_boolean() == false);
-    CHECK(out["bigTrunc"].get_boolean() == true);
-    CHECK(out["bigHasSpill"].get_boolean() == true);
-    CHECK(out["spillReadable"].get_boolean() == true);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetString("okOutput") == "hello\n");
+    CHECK(out.GetInt64("okExit") == 0);
+    CHECK(out.GetString("okStop") == "exited");
+    CHECK(out.GetBool("okTrunc") == false);
+    CHECK(out.GetBool("okHasSpill") == false);
+    CHECK(out.GetString("okWallType") == "number");
+    CHECK(out.GetString("emptyOutput") == "");
+    CHECK(out.GetString("nonZeroOutput") == "bad\n");
+    CHECK(out.GetInt64("nonZeroExit") == 7);
+    CHECK(out.GetString("nonZeroStop") == "exited");
+    CHECK(out.GetString("orphanOutput").value_or("").find("orphan-ok") !=
+          std::string_view::npos);
+    CHECK(out.GetInt64("orphanExit") == 3);
+    CHECK(out.GetString("orphanStop") == "orphaned_pipe");
+    CHECK(out.GetBool("bgRejected") == true);
+    CHECK(out.GetBool("timeoutRejected") == true);
+    CHECK(out.GetString("timeoutMsg").value_or("").find("timed out") !=
+          std::string_view::npos);
+    CHECK(out.GetInt64("medLen") == 120000);
+    CHECK(out.GetBool("medTrunc") == false);
+    CHECK(out.GetBool("bigTrunc") == true);
+    CHECK(out.GetBool("bigHasSpill") == true);
+    CHECK(out.GetBool("spillReadable") == true);
   }
 }
 
@@ -1501,21 +1499,17 @@ TEST_CASE(
                                        .interrupt_settle_wait = 300ms},
                           }};
     const std::string pid_file = workspace.Path() + "/timeout_child.pid";
-    std::string args;
     const std::string code = "await tools.bash({ command: \"echo $$ > '" +
                              pid_file + "'; exec sleep 30\" });";
-    (void)glz::write_json(
-        glz::obj{"code", code, "timeout_ms", std::uint64_t{250}}, args);
-
-    const ToolOutcome r = RunCodemode(loop, pipeline, std::move(args));
+    const ToolOutcome r =
+        RunCodemode(loop, pipeline, MakeCodeArgs(code, std::uint64_t{250}));
     CAPTURE(r.content);
     CHECK_FALSE(r.success);
     CHECK(r.error.code == pike::ErrorCode::kTimeout);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "timed_out");
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "timed_out");
     }
     const pid_t child_pid = parse_pid_file(pid_file);
     REQUIRE(child_pid > 0);
@@ -1574,9 +1568,8 @@ TEST_CASE(
     CHECK(r.error.code == pike::ErrorCode::kCancelled);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "aborted");
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "aborted");
     }
     REQUIRE(child_pid > 0);
     CHECK(wait_pid_dead(child_pid));
@@ -1704,9 +1697,8 @@ TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
       CHECK(r.content.find("caught-oom-bug") == std::string::npos);
       REQUIRE(r.structured_json.has_value());
       if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == "memory_limit");
+        const auto details = pike::test::ParseJson(*r.structured_json);
+        CHECK(details.GetString("script_stop") == "memory_limit");
       }
     }
   }
@@ -1737,9 +1729,8 @@ TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
     CHECK(uncaught.content.find("RangeError") != std::string::npos);
     REQUIRE(uncaught.structured_json.has_value());
     if (uncaught.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *uncaught.structured_json));
-      CHECK(details["script_stop"].get_string() == "script_error");
+      const auto details = pike::test::ParseJson(*uncaught.structured_json);
+      CHECK(details.GetString("script_stop") == "script_error");
     }
   }
 
@@ -1762,9 +1753,8 @@ TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
       CHECK(r.content.find("worker output cap") != std::string::npos);
       REQUIRE(r.structured_json.has_value());
       if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["worker_output_truncated"].get_boolean() == true);
+        const auto details = pike::test::ParseJson(*r.structured_json);
+        CHECK(details.GetBool("worker_output_truncated") == true);
       }
     }
 
@@ -1787,9 +1777,8 @@ TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
       CHECK(r.content.find("worker output cap") != std::string::npos);
       REQUIRE(r.structured_json.has_value());
       if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["worker_output_truncated"].get_boolean() == true);
+        const auto details = pike::test::ParseJson(*r.structured_json);
+        CHECK(details.GetBool("worker_output_truncated") == true);
       }
     }
   }
@@ -1819,14 +1808,11 @@ TEST_CASE(
     };
     (void)loop.ScheduleTimerAfter(15ms, tick);
 
-    std::string args;
-    (void)glz::write_json(
-        glz::obj{"code",
-                 "text('before-catastrophic-regex');\n"
-                 "console.log('regex-started');\n"
-                 "return /^(a+)+$/.test('a'.repeat(32) + '!');\n",
-                 "timeout_ms", std::uint64_t{180}},
-        args);
+    std::string args = MakeCodeArgs(
+        "text('before-catastrophic-regex');\n"
+        "console.log('regex-started');\n"
+        "return /^(a+)+$/.test('a'.repeat(32) + '!');\n",
+        std::uint64_t{180});
     const std::vector<ToolCallRequest> calls{
         ToolCallRequest{
             .id = "cm_regex", .name = "codemode", .arguments = std::move(args)},
@@ -1856,9 +1842,8 @@ TEST_CASE(
     CHECK(r.content.find("regex-started") != std::string::npos);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "timed_out");
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "timed_out");
     }
   }
 
@@ -1921,14 +1906,8 @@ TEST_CASE(
           "');\n"
           "console.warn('partial-warn-" +
           std::string{c.label} + "');\n" + std::string{c.tail_code};
-      std::string args;
-      if (c.timeout_ms.has_value()) {
-        (void)glz::write_json(
-            glz::obj{"code", code, "timeout_ms", *c.timeout_ms}, args);
-      } else {
-        (void)glz::write_json(glz::obj{"code", code}, args);
-      }
-      const ToolOutcome r = RunCodemode(loop, pipeline, std::move(args));
+      const ToolOutcome r =
+          RunCodemode(loop, pipeline, MakeCodeArgs(code, c.timeout_ms));
       CAPTURE(r.content);
       CHECK_FALSE(r.success);
       CHECK(r.error.code == c.expected_err);
@@ -1948,13 +1927,12 @@ TEST_CASE(
 
       REQUIRE(r.structured_json.has_value());
       if (r.structured_json.has_value()) {
-        glz::generic details{};
-        REQUIRE(!glz::read_json(details, *r.structured_json));
-        CHECK(details["script_stop"].get_string() == c.expected_stop);
-        CHECK(details["nested_calls_total"].as<std::uint64_t>() >= 1U);
-        CHECK(details["nested_calls_ok"].as<std::uint64_t>() >= 1U);
+        const auto details = pike::test::ParseJson(*r.structured_json);
+        CHECK(details.GetString("script_stop") == c.expected_stop);
+        CHECK(details.GetUint64("nested_calls_total").value_or(0U) >= 1U);
+        CHECK(details.GetUint64("nested_calls_ok").value_or(0U) >= 1U);
         if (c.expected_stop == "timed_out") {
-          CHECK(details["nested_calls_cancelled"].as<std::uint64_t>() >= 1U);
+          CHECK(details.GetUint64("nested_calls_cancelled").value_or(0U) >= 1U);
         }
       }
     }
@@ -2022,12 +2000,11 @@ TEST_CASE(
     CHECK(*persisted == "kept");
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "aborted");
-      CHECK(details["nested_calls_total"].as<std::uint64_t>() == 2U);
-      CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
-      CHECK(details["nested_calls_cancelled"].as<std::uint64_t>() == 1U);
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "aborted");
+      CHECK(details.GetUint64("nested_calls_total") == 2U);
+      CHECK(details.GetUint64("nested_calls_ok") == 1U);
+      CHECK(details.GetUint64("nested_calls_cancelled") == 1U);
     }
   }
 
@@ -2049,31 +2026,26 @@ TEST_CASE(
     CHECK(def_r.error.code == pike::ErrorCode::kTimeout);
     REQUIRE(def_r.structured_json.has_value());
     if (def_r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *def_r.structured_json));
-      CHECK(details["script_stop"].get_string() == "timed_out");
-      CHECK(details["effective_timeout_ms"].as<std::uint64_t>() == 140U);
-      CHECK(details["timeout_clamped"].get_boolean() == false);
+      const auto details = pike::test::ParseJson(*def_r.structured_json);
+      CHECK(details.GetString("script_stop") == "timed_out");
+      CHECK(details.GetUint64("effective_timeout_ms") == 140U);
+      CHECK(details.GetBool("timeout_clamped") == false);
     }
 
     // Requesting timeout_ms > max_timeout_ms clamps and discloses.
-    std::string clamp_args;
-    (void)glz::write_json(glz::obj{"code", "return 'fast-clamped';",
-                                   "timeout_ms", std::uint64_t{999'999U}},
-                          clamp_args);
-    const ToolOutcome clamp_r =
-        RunCodemode(loop, pipeline, std::move(clamp_args));
+    const ToolOutcome clamp_r = RunCodemode(
+        loop, pipeline,
+        MakeCodeArgs("return 'fast-clamped';", std::uint64_t{999'999U}));
     CAPTURE(clamp_r.content);
     CHECK(clamp_r.success);
     CHECK(clamp_r.content.find("fast-clamped") != std::string::npos);
     CHECK(clamp_r.content.find("timeout clamped") != std::string::npos);
     REQUIRE(clamp_r.structured_json.has_value());
     if (clamp_r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *clamp_r.structured_json));
-      CHECK(details["timeout_clamped"].get_boolean() == true);
-      CHECK(details["effective_timeout_ms"].as<std::uint64_t>() == 180U);
-      CHECK(details["requested_timeout_ms"].as<std::uint64_t>() == 999'999U);
+      const auto details = pike::test::ParseJson(*clamp_r.structured_json);
+      CHECK(details.GetBool("timeout_clamped") == true);
+      CHECK(details.GetUint64("effective_timeout_ms") == 180U);
+      CHECK(details.GetUint64("requested_timeout_ms") == 999'999U);
     }
   }
 
@@ -2169,10 +2141,9 @@ TEST_CASE(
     CHECK(nested_cancelled);
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "worker_failed");
-      CHECK(details["nested_calls_cancelled"].get_number() == 1.0);
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "worker_failed");
+      CHECK(details.GetUint64("nested_calls_cancelled") == 1U);
     }
   }
 }
@@ -2222,22 +2193,24 @@ TEST_CASE(
     if (r.structured_json.has_value()) {
       CHECK(r.structured_json->find("LINE-0001") == std::string::npos);
       CHECK(r.structured_json->find("LINE-2500") == std::string::npos);
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "completed");
-      REQUIRE(details.contains("truncated"));
-      CHECK(details["truncated"].get_boolean() == true);
-      REQUIRE(details.contains("spill_path"));
-      CHECK(details["spill_path"].get_string() == *r.spilled_output_path);
-      REQUIRE(details.contains("total_lines"));
-      CHECK(details["total_lines"].as<std::uint64_t>() == 2500U);
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "completed");
+      REQUIRE(details.Contains("truncated"));
+      CHECK(details.GetBool("truncated") == true);
+      REQUIRE(details.Contains("spill_path"));
+      CHECK(details.GetString("spill_path") == *r.spilled_output_path);
+      REQUIRE(details.Contains("total_lines"));
+      CHECK(details.GetUint64("total_lines") == 2500U);
     }
 
     // Directly inspect the elided window of the spilled file using `read`.
-    std::string read_args;
-    (void)glz::write_json(
-        glz::obj{"path", *r.spilled_output_path, "offset", 500, "limit", 5},
-        read_args);
+    pike::json::Writer read_w;
+    read_w.BeginObject();
+    read_w.Field("path", *r.spilled_output_path);
+    read_w.Field("offset", 500);
+    read_w.Field("limit", 5);
+    read_w.EndObject();
+    const std::string read_args = read_w.Finish();
     const std::vector<ToolCallRequest> read_calls{
         ToolCallRequest{
             .id = "rd_spill", .name = "read", .arguments = read_args},
@@ -2275,12 +2248,13 @@ TEST_CASE(
     REQUIRE(def_r.spilled_output_path.has_value());
 
     // 2. Raising max_output_tokens to 20,000 keeps all 60,000 chars inline.
-    std::string raised_args;
-    (void)glz::write_json(glz::obj{"code", sixty_k_script, "max_output_tokens",
-                                   std::uint64_t{20'000U}},
-                          raised_args);
+    pike::json::Writer raised_w;
+    raised_w.BeginObject();
+    raised_w.Field("code", sixty_k_script);
+    raised_w.Field("max_output_tokens", std::uint64_t{20'000U});
+    raised_w.EndObject();
     const ToolOutcome raised_r =
-        RunCodemode(loop, pipeline, std::move(raised_args), "cm_60k_raised");
+        RunCodemode(loop, pipeline, raised_w.Finish(), "cm_60k_raised");
     CHECK(raised_r.success);
     CHECK_FALSE(raised_r.spilled_output_path.has_value());
     CHECK(raised_r.content.find("ROW-001-") != std::string::npos);
@@ -2288,26 +2262,25 @@ TEST_CASE(
     CHECK(raised_r.content.find("ROW-120-") != std::string::npos);
     REQUIRE(raised_r.structured_json.has_value());
     if (raised_r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *raised_r.structured_json));
-      CHECK(details["truncated"].get_boolean() == false);
+      const auto details = pike::test::ParseJson(*raised_r.structured_json);
+      CHECK(details.GetBool("truncated") == false);
     }
 
     // 3. Lowering max_output_tokens to 200 spills small 40-line output into
     //    pipeline fallback spill dir and `read` inspects it directly.
-    std::string small_args;
-    (void)glz::write_json(
-        glz::obj{"code",
-                 "const out = [];\n"
-                 "for (let i = 1; i <= 40; ++i) {\n"
-                 "  out.push('SMALL-' + String(i).padStart(2, '0') + '-' + "
-                 "'y'.repeat(70));\n"
-                 "}\n"
-                 "return out.join('\\n');\n",
-                 "max_output_tokens", std::uint64_t{200U}},
-        small_args);
+    pike::json::Writer small_w;
+    small_w.BeginObject();
+    small_w.Field("code",
+                  "const out = [];\n"
+                  "for (let i = 1; i <= 40; ++i) {\n"
+                  "  out.push('SMALL-' + String(i).padStart(2, '0') + '-' + "
+                  "'y'.repeat(70));\n"
+                  "}\n"
+                  "return out.join('\\n');\n");
+    small_w.Field("max_output_tokens", std::uint64_t{200U});
+    small_w.EndObject();
     const ToolOutcome low_r =
-        RunCodemode(loop, pipeline, std::move(small_args), "cm_low_budget");
+        RunCodemode(loop, pipeline, small_w.Finish(), "cm_low_budget");
     CAPTURE(low_r.content);
     CHECK(low_r.success);
     CHECK(low_r.content.find("SMALL-01-") != std::string::npos);
@@ -2315,15 +2288,16 @@ TEST_CASE(
     CHECK(low_r.content.find("SMALL-20-") == std::string::npos);
     REQUIRE(low_r.spilled_output_path.has_value());
 
-    std::string read_args;
-    (void)glz::write_json(
-        glz::obj{"path", *low_r.spilled_output_path, "offset", 20, "limit", 2},
-        read_args);
+    pike::json::Writer read_w;
+    read_w.BeginObject();
+    read_w.Field("path", *low_r.spilled_output_path);
+    read_w.Field("offset", 20);
+    read_w.Field("limit", 2);
+    read_w.EndObject();
     const auto read_outcomes = ExecuteBatchSync(
         loop, pipeline,
-        std::vector<ToolCallRequest>{{.id = "rd_low",
-                                      .name = "read",
-                                      .arguments = std::move(read_args)}});
+        std::vector<ToolCallRequest>{
+            {.id = "rd_low", .name = "read", .arguments = read_w.Finish()}});
     REQUIRE(read_outcomes.size() == 1U);
     CHECK(read_outcomes[0].success);
     CHECK(read_outcomes[0].content.find("SMALL-20-") != std::string::npos);
@@ -2378,12 +2352,11 @@ TEST_CASE(
     REQUIRE(r.spilled_output_path.has_value());
     REQUIRE(r.structured_json.has_value());
     if (r.structured_json.has_value()) {
-      glz::generic details{};
-      REQUIRE(!glz::read_json(details, *r.structured_json));
-      CHECK(details["script_stop"].get_string() == "script_error");
-      CHECK(details["truncated"].get_boolean() == true);
-      CHECK(details["spill_path"].get_string() == *r.spilled_output_path);
-      CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
+      const auto details = pike::test::ParseJson(*r.structured_json);
+      CHECK(details.GetString("script_stop") == "script_error");
+      CHECK(details.GetBool("truncated") == true);
+      CHECK(details.GetString("spill_path") == *r.spilled_output_path);
+      CHECK(details.GetUint64("nested_calls_ok") == 1U);
     }
   }
 }
@@ -2524,8 +2497,8 @@ TEST_CASE(
     {
       CHECK(updates.front().tool_call_id == "cm_prog_1");
       CHECK(updates.front().tool_name == "codemode");
-      CodemodeProgressWire first{};
-      REQUIRE(!glz::read_json(first, updates.front().progress_json));
+      const CodemodeProgressWire first =
+          pike::test::ParseCodemodeProgressJson(updates.front().progress_json);
       CHECK(first.nested_calls_total == 1U);
       CHECK(first.nested_calls_running == 1U);
       REQUIRE(first.calls.size() == 1U);
@@ -2549,8 +2522,8 @@ TEST_CASE(
     // Final flushed progress snapshot reflects all 24 settled calls, bounded
     // call window (<= 20, calls_truncated == true), and bounded error_preview.
     {
-      CodemodeProgressWire last{};
-      REQUIRE(!glz::read_json(last, updates.back().progress_json));
+      const CodemodeProgressWire last =
+          pike::test::ParseCodemodeProgressJson(updates.back().progress_json);
       CHECK(last.nested_calls_total == 24U);
       CHECK(last.nested_calls_running == 0U);
       CHECK(last.nested_calls_ok == 23U);
@@ -2574,8 +2547,8 @@ TEST_CASE(
     CHECK(r.structured_json->find("SECRET_FAST_BODY") == std::string::npos);
     CHECK(r.structured_json->find("SCRIPT_SECRET_RETURN_BODY") ==
           std::string::npos);
-    CodemodeDetailsWire details{};
-    REQUIRE(!glz::read_json(details, *r.structured_json));
+    const CodemodeDetailsWire details =
+        pike::test::ParseCodemodeDetailsJson(*r.structured_json);
     CHECK(details.script_stop == "completed");
     CHECK(details.wall_time_ms >= 100U);
     CHECK(details.budget_used.lines >= 1U);
@@ -2629,9 +2602,7 @@ TEST_CASE(
     };
     REQUIRE(pipeline.RegisterTool(std::move(hang_tool)).has_value());
 
-    std::string args;
-    (void)glz::write_json(
-        glz::obj{"code", "await tools.hang_tool({ k: 'v' });"}, args);
+    const std::string args = MakeCodeArgs("await tools.hang_tool({ k: 'v' });");
     const std::vector<ToolCallRequest> calls{
         {.id = "cm_prog_cancel", .name = "codemode", .arguments = args}};
 
@@ -2667,8 +2638,8 @@ TEST_CASE(
     CHECK_FALSE(outcomes[0].success);
     REQUIRE(updates.size() >= 2U);
 
-    CodemodeProgressWire last{};
-    REQUIRE(!glz::read_json(last, updates.back().progress_json));
+    const CodemodeProgressWire last =
+        pike::test::ParseCodemodeProgressJson(updates.back().progress_json);
     CHECK(last.nested_calls_total == 1U);
     CHECK(last.nested_calls_running == 0U);
     CHECK(last.nested_calls_cancelled == 1U);
@@ -2676,8 +2647,8 @@ TEST_CASE(
     CHECK(last.calls[0].status == "cancelled");
 
     REQUIRE(outcomes[0].structured_json.has_value());
-    CodemodeDetailsWire details{};
-    REQUIRE(!glz::read_json(details, *outcomes[0].structured_json));
+    const CodemodeDetailsWire details =
+        pike::test::ParseCodemodeDetailsJson(*outcomes[0].structured_json);
     CHECK(details.script_stop == "aborted");
     CHECK(details.nested_calls_cancelled == 1U);
     REQUIRE(details.calls.size() == 1U);
@@ -2707,9 +2678,7 @@ TEST_CASE(
     };
     REQUIRE(pipeline->RegisterTool(std::move(ping)).has_value());
 
-    std::string args;
-    (void)glz::write_json(glz::obj{"code", "return await tools.ping({});"},
-                          args);
+    const std::string args = MakeCodeArgs("return await tools.ping({});");
     const std::vector<ToolCallRequest> calls{
         {.id = "cm_prog_reentrant", .name = "codemode", .arguments = args}};
     (void)pipeline->StartBatch(calls, [](std::vector<ToolOutcome>) {});

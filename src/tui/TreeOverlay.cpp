@@ -156,7 +156,7 @@ std::string FormatToolCallPreview(std::string_view tool_name,
                 const std::size_t nl = rem.find('\n');
                 const std::string_view line =
                     nl == std::string_view::npos ? rem : rem.substr(0, nl);
-                const std::string_view trimmed = TrimAscii(line);
+                const std::string_view trimmed = pike::TrimAscii(line);
                 if (!trimmed.empty()) {
                   first_line = trimmed;
                   break;

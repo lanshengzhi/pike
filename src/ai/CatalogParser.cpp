@@ -1,9 +1,8 @@
 #include "CatalogParser.hpp"
 
 #include "AdapterCommon.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -21,16 +20,15 @@ namespace {
 constexpr std::chrono::milliseconds kDefaultCatalogConnectTimeout{1'500};
 constexpr std::chrono::milliseconds kDefaultCatalogTotalTimeout{10'000};
 
-std::optional<double> ParseJsonDouble(const glz::generic& val) noexcept {
-  if (val.is_number()) {
-    const double d = val.get<double>();
-    if (std::isfinite(d)) {
+std::optional<double> ParseJsonDouble(pike::json::View val) noexcept {
+  if (const auto d = val.AsDouble(); d.has_value()) {
+    if (std::isfinite(*d)) {
       return d;
     }
     return std::nullopt;
   }
-  if (val.is_string()) {
-    const std::string_view trimmed = TrimAscii(val.get<std::string>());
+  if (const auto s = val.AsString(); s.has_value()) {
+    const std::string_view trimmed = TrimAscii(*s);
     if (trimmed.empty()) {
       return std::nullopt;
     }
@@ -46,14 +44,20 @@ std::optional<double> ParseJsonDouble(const glz::generic& val) noexcept {
 }
 
 std::optional<std::int64_t> FindPositiveInt(
-    const glz::generic::object_t& obj,
+    pike::json::View obj,
     std::initializer_list<std::string_view> keys) noexcept {
   for (std::string_view key : keys) {
-    const auto it = obj.find(key);
-    if (it == obj.end()) {
+    const pike::json::View v = obj.Find(key);
+    if (!v) {
       continue;
     }
-    if (const auto d = ParseJsonDouble(it->second); d.has_value() && *d > 0.0) {
+    if (const auto i = v.AsInt64(); i.has_value()) {
+      if (*i > 0) {
+        return i;
+      }
+      continue;
+    }
+    if (const auto d = ParseJsonDouble(v); d.has_value() && *d > 0.0) {
       return static_cast<std::int64_t>(*d);
     }
   }
@@ -61,48 +65,37 @@ std::optional<std::int64_t> FindPositiveInt(
 }
 
 std::optional<std::string> FindNonEmptyString(
-    const glz::generic::object_t& obj,
-    std::initializer_list<std::string_view> keys) {
+    pike::json::View obj, std::initializer_list<std::string_view> keys) {
   for (std::string_view key : keys) {
-    const auto it = obj.find(key);
-    if (it != obj.end() && it->second.is_string()) {
-      const std::string& s = it->second.get<std::string>();
-      if (!s.empty()) {
-        return s;
-      }
+    if (const auto s = obj.GetString(key); s.has_value() && !s->empty()) {
+      return std::string{*s};
     }
   }
   return std::nullopt;
 }
 
 std::optional<std::vector<InputModality>> ExtractRemoteModalities(
-    const glz::generic::object_t& obj) {
-  const glz::generic::array_t* mod_arr = nullptr;
-  if (const auto it = obj.find("input_modalities");
-      it != obj.end() && it->second.is_array()) {
-    mod_arr = &it->second.get_array();
+    pike::json::View obj) {
+  pike::json::View mod_arr{};
+  if (const pike::json::View v = obj.Find("input_modalities"); v.IsArray()) {
+    mod_arr = v;
   }
-  if (mod_arr == nullptr) {
-    if (const auto mit = obj.find("modalities");
-        mit != obj.end() && mit->second.is_object()) {
-      const auto& mobj = mit->second.get_object();
-      if (const auto in_it = mobj.find("input");
-          in_it != mobj.end() && in_it->second.is_array()) {
-        mod_arr = &in_it->second.get_array();
+  if (!mod_arr) {
+    if (const pike::json::View mobj = obj.Find("modalities"); mobj.IsObject()) {
+      if (const pike::json::View in_v = mobj.Find("input"); in_v.IsArray()) {
+        mod_arr = in_v;
       }
     }
   }
-  if (mod_arr == nullptr) {
-    if (const auto ait = obj.find("architecture");
-        ait != obj.end() && ait->second.is_object()) {
-      const auto& aobj = ait->second.get_object();
-      if (const auto imit = aobj.find("input_modalities");
-          imit != aobj.end() && imit->second.is_array()) {
-        mod_arr = &imit->second.get_array();
-      } else if (const auto amod = aobj.find("modality");
-                 amod != aobj.end() && amod->second.is_string()) {
-        const std::string lower_mod =
-            ToLowerAscii(amod->second.get<std::string>());
+  if (!mod_arr) {
+    if (const pike::json::View aobj = obj.Find("architecture");
+        aobj.IsObject()) {
+      if (const pike::json::View im_v = aobj.Find("input_modalities");
+          im_v.IsArray()) {
+        mod_arr = im_v;
+      } else if (const auto amod = aobj.GetString("modality");
+                 amod.has_value()) {
+        const std::string lower_mod = ToLowerAscii(*amod);
         const auto arrow = lower_mod.find("->");
         const std::string_view in_part =
             arrow == std::string::npos
@@ -117,15 +110,16 @@ std::optional<std::vector<InputModality>> ExtractRemoteModalities(
     }
   }
 
-  if (mod_arr == nullptr) {
+  if (!mod_arr) {
     return std::nullopt;
   }
   std::vector<InputModality> out;
-  for (const glz::generic& item : *mod_arr) {
-    if (!item.is_string()) {
+  for (auto it = mod_arr.ArrayIter(); it.Next();) {
+    const auto s = it.Value().AsString();
+    if (!s.has_value()) {
       continue;
     }
-    if (const auto parsed = ParseInputModality(item.get<std::string>());
+    if (const auto parsed = ParseInputModality(*s);
         parsed.has_value() &&
         std::find(out.begin(), out.end(), *parsed) == out.end()) {
       out.push_back(*parsed);
@@ -138,23 +132,22 @@ std::optional<std::vector<InputModality>> ExtractRemoteModalities(
 }
 
 std::optional<std::vector<ThinkingLevel>> ExtractRemoteReasoning(
-    const glz::generic::object_t& obj, ProviderProtocol protocol) {
-  const glz::generic::array_t* explicit_levels = nullptr;
-  if (const auto it = obj.find("reasoning_levels");
-      it != obj.end() && it->second.is_array()) {
-    explicit_levels = &it->second.get_array();
-  } else if (const auto sit = obj.find("supported_reasoning_levels");
-             sit != obj.end() && sit->second.is_array()) {
-    explicit_levels = &sit->second.get_array();
+    pike::json::View obj, ProviderProtocol protocol) {
+  pike::json::View explicit_levels{};
+  if (const pike::json::View v = obj.Find("reasoning_levels"); v.IsArray()) {
+    explicit_levels = v;
+  } else if (const pike::json::View sv = obj.Find("supported_reasoning_levels");
+             sv.IsArray()) {
+    explicit_levels = sv;
   }
-  if (explicit_levels != nullptr) {
+  if (explicit_levels) {
     std::vector<ThinkingLevel> levels;
-    for (const glz::generic& item : *explicit_levels) {
-      if (!item.is_string()) {
+    for (auto it = explicit_levels.ArrayIter(); it.Next();) {
+      const auto s = it.Value().AsString();
+      if (!s.has_value()) {
         continue;
       }
-      const auto parsed =
-          ParseThinkingLevel(TrimAscii(item.get<std::string>()));
+      const auto parsed = ParseThinkingLevel(TrimAscii(*s));
       if (!parsed.has_value() || *parsed == ThinkingLevel::kOff) {
         continue;
       }
@@ -169,28 +162,26 @@ std::optional<std::vector<ThinkingLevel>> ExtractRemoteReasoning(
     return levels;
   }
 
-  if (const auto it = obj.find("thinking");
-      it != obj.end() && it->second.is_boolean()) {
-    return it->second.get<bool>() ? ThinkingLevelsUpTo(ThinkingLevel::kMax)
-                                  : std::vector<ThinkingLevel>{};
+  if (const auto thinking = obj.GetBool("thinking"); thinking.has_value()) {
+    return *thinking ? ThinkingLevelsUpTo(ThinkingLevel::kMax)
+                     : std::vector<ThinkingLevel>{};
   }
-  if (const auto it = obj.find("reasoning");
-      it != obj.end() && it->second.is_boolean()) {
+  if (const auto reasoning = obj.GetBool("reasoning"); reasoning.has_value()) {
     const ThinkingLevel cap =
         (protocol == ProviderProtocol::kAnthropicMessages ||
          protocol == ProviderProtocol::kGeminiGenerateContent)
             ? ThinkingLevel::kMax
             : ThinkingLevel::kHigh;
-    return it->second.get<bool>() ? ThinkingLevelsUpTo(cap)
-                                  : std::vector<ThinkingLevel>{};
+    return *reasoning ? ThinkingLevelsUpTo(cap) : std::vector<ThinkingLevel>{};
   }
-  if (const auto spit = obj.find("supported_parameters");
-      spit != obj.end() && spit->second.is_array()) {
-    for (const glz::generic& p : spit->second.get_array()) {
-      if (!p.is_string()) {
+  if (const pike::json::View sp = obj.Find("supported_parameters");
+      sp.IsArray()) {
+    for (auto it = sp.ArrayIter(); it.Next();) {
+      const auto s = it.Value().AsString();
+      if (!s.has_value()) {
         continue;
       }
-      const std::string lower = ToLowerAscii(p.get<std::string>());
+      const std::string lower = ToLowerAscii(*s);
       if (lower == "reasoning" || lower == "include_reasoning") {
         return ThinkingLevelsUpTo(ThinkingLevel::kHigh);
       }
@@ -200,23 +191,17 @@ std::optional<std::vector<ThinkingLevel>> ExtractRemoteReasoning(
   return std::nullopt;
 }
 
-std::optional<ModelPricing> ExtractRemotePricing(
-    const glz::generic::object_t& obj) {
-  const auto pit = obj.find("pricing");
-  if (pit == obj.end() || !pit->second.is_object()) {
+std::optional<ModelPricing> ExtractRemotePricing(pike::json::View obj) {
+  const pike::json::View pobj = obj.Find("pricing");
+  if (!pobj.IsObject()) {
     return std::nullopt;
   }
-  const auto& pobj = pit->second.get_object();
 
-  const auto in_pm_it = pobj.find("input_per_million");
-  const auto out_pm_it = pobj.find("output_per_million");
-  if (in_pm_it != pobj.end() || out_pm_it != pobj.end()) {
-    const auto in_pm = in_pm_it != pobj.end()
-                           ? ParseJsonDouble(in_pm_it->second)
-                           : std::nullopt;
-    const auto out_pm = out_pm_it != pobj.end()
-                            ? ParseJsonDouble(out_pm_it->second)
-                            : std::nullopt;
+  const pike::json::View in_pm_v = pobj.Find("input_per_million");
+  const pike::json::View out_pm_v = pobj.Find("output_per_million");
+  if (in_pm_v || out_pm_v) {
+    const auto in_pm = in_pm_v ? ParseJsonDouble(in_pm_v) : std::nullopt;
+    const auto out_pm = out_pm_v ? ParseJsonDouble(out_pm_v) : std::nullopt;
     if (!in_pm.has_value() && !out_pm.has_value()) {
       return std::nullopt;
     }
@@ -226,24 +211,25 @@ std::optional<ModelPricing> ExtractRemotePricing(
     ModelPricing pricing{};
     pricing.input_per_million = in_pm.value_or(0.0);
     pricing.output_per_million = out_pm.value_or(0.0);
-    if (const auto it = pobj.find("cache_read_per_million"); it != pobj.end()) {
-      if (const auto v = ParseJsonDouble(it->second);
-          v.has_value() && *v >= 0.0) {
-        pricing.cache_read_per_million = *v;
+    if (const pike::json::View cr_v = pobj.Find("cache_read_per_million");
+        cr_v) {
+      if (const auto val = ParseJsonDouble(cr_v);
+          val.has_value() && *val >= 0.0) {
+        pricing.cache_read_per_million = *val;
       }
     }
-    if (const auto it = pobj.find("cache_write_per_million");
-        it != pobj.end()) {
-      if (const auto v = ParseJsonDouble(it->second);
-          v.has_value() && *v >= 0.0) {
-        pricing.cache_write_per_million = *v;
+    if (const pike::json::View cw_v = pobj.Find("cache_write_per_million");
+        cw_v) {
+      if (const auto val = ParseJsonDouble(cw_v);
+          val.has_value() && *val >= 0.0) {
+        pricing.cache_write_per_million = *val;
       }
     }
-    if (const auto it = pobj.find("cache_write_1h_per_million");
-        it != pobj.end()) {
-      if (const auto v = ParseJsonDouble(it->second);
-          v.has_value() && *v >= 0.0) {
-        pricing.cache_write_1h_per_million = v;
+    if (const pike::json::View cw1h_v = pobj.Find("cache_write_1h_per_million");
+        cw1h_v) {
+      if (const auto val = ParseJsonDouble(cw1h_v);
+          val.has_value() && *val >= 0.0) {
+        pricing.cache_write_1h_per_million = val;
       }
     }
     return pricing;
@@ -251,16 +237,13 @@ std::optional<ModelPricing> ExtractRemotePricing(
 
   // OpenRouter per-token USD rates (`prompt`, `completion`, `input_cache_read`,
   // `input_cache_write`).
-  const auto prompt_it = pobj.find("prompt");
-  const auto comp_it = pobj.find("completion");
-  if (prompt_it == pobj.end() && comp_it == pobj.end()) {
+  const pike::json::View prompt_v = pobj.Find("prompt");
+  const pike::json::View comp_v = pobj.Find("completion");
+  if (!prompt_v && !comp_v) {
     return std::nullopt;
   }
-  const auto prompt_tok = prompt_it != pobj.end()
-                              ? ParseJsonDouble(prompt_it->second)
-                              : std::nullopt;
-  const auto comp_tok =
-      comp_it != pobj.end() ? ParseJsonDouble(comp_it->second) : std::nullopt;
+  const auto prompt_tok = prompt_v ? ParseJsonDouble(prompt_v) : std::nullopt;
+  const auto comp_tok = comp_v ? ParseJsonDouble(comp_v) : std::nullopt;
   if (!prompt_tok.has_value() && !comp_tok.has_value()) {
     return std::nullopt;
   }
@@ -271,16 +254,16 @@ std::optional<ModelPricing> ExtractRemotePricing(
   ModelPricing pricing{};
   pricing.input_per_million = prompt_tok.value_or(0.0) * kMillion;
   pricing.output_per_million = comp_tok.value_or(0.0) * kMillion;
-  if (const auto it = pobj.find("input_cache_read"); it != pobj.end()) {
-    if (const auto v = ParseJsonDouble(it->second);
-        v.has_value() && *v >= 0.0) {
-      pricing.cache_read_per_million = *v * kMillion;
+  if (const pike::json::View cr_v = pobj.Find("input_cache_read"); cr_v) {
+    if (const auto val = ParseJsonDouble(cr_v);
+        val.has_value() && *val >= 0.0) {
+      pricing.cache_read_per_million = *val * kMillion;
     }
   }
-  if (const auto it = pobj.find("input_cache_write"); it != pobj.end()) {
-    if (const auto v = ParseJsonDouble(it->second);
-        v.has_value() && *v >= 0.0) {
-      pricing.cache_write_per_million = *v * kMillion;
+  if (const pike::json::View cw_v = pobj.Find("input_cache_write"); cw_v) {
+    if (const auto val = ParseJsonDouble(cw_v);
+        val.has_value() && *val >= 0.0) {
+      pricing.cache_write_per_million = *val * kMillion;
     }
   }
   return pricing;
@@ -324,42 +307,40 @@ std::string ResolveModelsEndpointUrl(const ProviderRouteConfig& route) {
 std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
     std::string_view provider_name, ProviderProtocol protocol,
     std::string_view body) {
-  glz::generic root{};
-  if (glz::read_json(root, body)) {
+  const auto parsed = pike::json::ParseDoc(body);
+  if (!parsed.has_value()) {
     return std::nullopt;
   }
-  const glz::generic::array_t* arr = nullptr;
-  if (root.is_array()) {
-    arr = &root.get_array();
-  } else if (root.is_object()) {
-    const auto& obj = root.get_object();
-    if (const auto dit = obj.find("data");
-        dit != obj.end() && dit->second.is_array()) {
-      arr = &dit->second.get_array();
-    } else if (const auto mit = obj.find("models");
-               mit != obj.end() && mit->second.is_array()) {
-      arr = &mit->second.get_array();
+  const pike::json::View root = parsed->Root();
+  pike::json::View arr{};
+  if (root.IsArray()) {
+    arr = root;
+  } else if (root.IsObject()) {
+    if (const pike::json::View d = root.Find("data"); d.IsArray()) {
+      arr = d;
+    } else if (const pike::json::View m = root.Find("models"); m.IsArray()) {
+      arr = m;
     }
   }
-  if (arr == nullptr) {
+  if (!arr) {
     return std::nullopt;
   }
 
   std::vector<ParsedCatalogEntry> entries;
-  entries.reserve(arr->size());
-  for (const glz::generic& item : *arr) {
-    if (!item.is_object()) {
+  entries.reserve(arr.Size());
+  for (auto arr_it = arr.ArrayIter(); arr_it.Next();) {
+    const pike::json::View obj = arr_it.Value();
+    if (!obj.IsObject()) {
       continue;
     }
-    const auto& obj = item.get_object();
 
     if (protocol == ProviderProtocol::kGeminiGenerateContent) {
-      if (const auto sm = obj.find("supportedGenerationMethods");
-          sm != obj.end() && sm->second.is_array() &&
-          !sm->second.get_array().empty()) {
+      if (const pike::json::View sm = obj.Find("supportedGenerationMethods");
+          sm.IsArray() && sm.Size() > 0) {
         bool supports_generate = false;
-        for (const glz::generic& m : sm->second.get_array()) {
-          if (m.is_string() && m.get<std::string>() == "generateContent") {
+        for (auto m_it = sm.ArrayIter(); m_it.Next();) {
+          if (const auto s = m_it.Value().AsString();
+              s.has_value() && *s == "generateContent") {
             supports_generate = true;
             break;
           }
@@ -395,9 +376,7 @@ std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
         FindPositiveInt(obj, {"max_output_tokens", "max_completion_tokens",
                               "output_token_limit", "outputTokenLimit"})
             .value_or(0);
-    if (const auto tpit = obj.find("top_provider");
-        tpit != obj.end() && tpit->second.is_object()) {
-      const auto& tp = tpit->second.get_object();
+    if (const pike::json::View tp = obj.Find("top_provider"); tp.IsObject()) {
       if (ctx_win <= 0) {
         ctx_win = FindPositiveInt(tp, {"context_length", "context_window"})
                       .value_or(0);

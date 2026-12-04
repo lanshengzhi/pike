@@ -14,7 +14,7 @@ struct BudgetUsage {
   bool operator==(const BudgetUsage&) const = default;
 };
 
-// Strictly body-free SSOT wire struct serialized via Glaze into
+// Strictly body-free SSOT wire struct serialized via `pike::json` into
 // `ToolExecutionRecord::details_json` on every terminal and `detached` bash
 // outcome, and consumed directly by frontends (`RenderBashCard`).
 struct BashDetailsWire {

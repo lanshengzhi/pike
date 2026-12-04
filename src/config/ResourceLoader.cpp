@@ -3,8 +3,7 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
-
-#include <glaze/glaze.hpp>
+#include "pike/support/Json.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -36,9 +35,8 @@ void LoadThemeFile(const std::string& file_path, ResourceScope scope,
     });
     return;
   }
-  glz::generic parsed{};
-  if (const auto ec = glz::read_json(parsed, *content);
-      ec || !parsed.is_object()) {
+  const auto parsed = pike::json::ParseDoc(*content);
+  if (!parsed.has_value() || !parsed->Root().IsObject()) {
     diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kWarning,
         .scope = "theme",
@@ -48,11 +46,8 @@ void LoadThemeFile(const std::string& file_path, ResourceScope scope,
     return;
   }
   std::string name;
-  const auto& obj = parsed.get_object();
-  if (const auto it = obj.find("name"); it != obj.end() &&
-                                        it->second.is_string() &&
-                                        !it->second.get_string().empty()) {
-    name = it->second.get_string();
+  if (const auto n = parsed->Root().GetString("name"); n && !n->empty()) {
+    name = std::string{*n};
   } else {
     name = fs::path{file_path}.filename().string();
     if (name.ends_with(".json")) {
@@ -211,9 +206,8 @@ KeybindingsResource LoadKeybindings(
     });
     return kb;
   }
-  glz::generic parsed{};
-  if (const auto parse_ec = glz::read_json(parsed, *content);
-      parse_ec || !parsed.is_object()) {
+  const auto parsed = pike::json::ParseDoc(*content);
+  if (!parsed.has_value() || !parsed->Root().IsObject()) {
     diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kError,
         .scope = "keybindings",

@@ -4,7 +4,6 @@
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
@@ -17,6 +16,7 @@
 #include <pike/session/SessionMcpAttachment.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/HttpClient.hpp>
+#include <pike/support/Json.hpp>
 #include <pike/support/OffloadPool.hpp>
 #include <pike/tools/McpConfig.hpp>
 #include <pike/tools/ToolPipeline.hpp>
@@ -286,16 +286,15 @@ TEST_CASE(
                                      {.workspace_root = workspace.Path()}};
 
   auto extract_key = [](std::string_view body) -> std::optional<std::string> {
-    glz::generic doc{};
-    if (glz::read_json(doc, body) || !doc.is_object()) {
+    const auto doc = pike::json::Parse(body);
+    if (!doc.has_value() || !doc->IsObject()) {
       return std::nullopt;
     }
-    const auto& obj = doc.get_object();
-    const auto it = obj.find("prompt_cache_key");
-    if (it == obj.end() || !it->second.is_string()) {
+    const auto key = doc->GetString("prompt_cache_key");
+    if (!key.has_value()) {
       return std::nullopt;
     }
-    return it->second.get_string();
+    return std::string{*key};
   };
 
   // Two distinct sessions with identical system prompt & tools share one

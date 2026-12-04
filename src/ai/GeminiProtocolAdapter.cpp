@@ -47,66 +47,65 @@ std::string NormalizeGeminiModelId(std::string_view model) {
   return bare;
 }
 
-void SanitizeGeminiSchema(glz::generic& node) {
-  if (node.is_object()) {
-    auto& obj = node.get_object();
-    obj.erase("$schema");
-    obj.erase("additionalProperties");
-    for (auto& [k, v] : obj) {
+void SanitizeGeminiSchema(pike::json::Value& node) {
+  if (auto* obj = node.AsObject()) {
+    obj->erase("$schema");
+    obj->erase("additionalProperties");
+    for (auto& [k, v] : *obj) {
       (void)k;
       SanitizeGeminiSchema(v);
     }
-  } else if (node.is_array()) {
-    for (auto& el : node.get_array()) SanitizeGeminiSchema(el);
+  } else if (auto* arr = node.AsArray()) {
+    for (auto& el : *arr) SanitizeGeminiSchema(el);
   }
 }
 
-glz::generic BuildGeminiUserPart(const ContentBlock& block) {
+pike::json::Value BuildGeminiUserPart(const ContentBlock& block) {
   return std::visit(pike::Overloaded{
-                        [](const TextBlock& t) -> glz::generic {
-                          glz::generic::object_t obj;
+                        [](const TextBlock& t) -> pike::json::Value {
+                          pike::json::Object obj;
                           obj["text"] = t.text;
                           if (!t.signature.empty())
                             obj["thoughtSignature"] = t.signature;
-                          return obj;
+                          return pike::json::Value{std::move(obj)};
                         },
-                        [](const ImageBlock& img) -> glz::generic {
-                          glz::generic::object_t data;
+                        [](const ImageBlock& img) -> pike::json::Value {
+                          pike::json::Object data;
                           data["mimeType"] = img.mime_type.empty()
                                                  ? "image/png"
                                                  : img.mime_type;
                           data["data"] = img.data;
-                          glz::generic::object_t obj;
-                          obj["inlineData"].data = std::move(data);
-                          return obj;
+                          pike::json::Object obj;
+                          obj["inlineData"] = std::move(data);
+                          return pike::json::Value{std::move(obj)};
                         },
                     },
                     block);
 }
 
-glz::generic::array_t BuildGeminiAssistantParts(const ModelMessage& msg) {
-  glz::generic::array_t parts;
+pike::json::Array BuildGeminiAssistantParts(const ModelMessage& msg) {
+  pike::json::Array parts;
   std::string pending_sig;
   bool attached_sig = false;
   for (const AssistantBlock& b : msg.blocks) {
     std::visit(pike::Overloaded{
                    [&](const ThinkingBlock& th) {
                      if (!th.thinking.empty()) {
-                       glz::generic::object_t p;
+                       pike::json::Object p;
                        p["thought"] = true;
                        p["text"] = th.thinking;
                        if (!th.signature.empty()) {
                          p["thoughtSignature"] = th.signature;
                          attached_sig = true;
                        }
-                       parts.push_back(std::move(p));
+                       parts.push_back(pike::json::Value{std::move(p)});
                      } else if (!th.signature.empty()) {
                        pending_sig = th.signature;
                      }
                    },
                    [&](const TextBlock& t) {
                      if (t.text.empty() && t.signature.empty()) return;
-                     glz::generic::object_t p;
+                     pike::json::Object p;
                      p["text"] = t.text;
                      if (!t.signature.empty()) {
                        p["thoughtSignature"] = t.signature;
@@ -115,28 +114,28 @@ glz::generic::array_t BuildGeminiAssistantParts(const ModelMessage& msg) {
                        p["thoughtSignature"] = pending_sig;
                        attached_sig = true;
                      }
-                     parts.push_back(std::move(p));
+                     parts.push_back(pike::json::Value{std::move(p)});
                    },
                    [&](const ToolUseBlock& tu) {
-                     glz::generic::object_t fc;
+                     pike::json::Object fc;
                      if (!tu.id.empty()) fc["id"] = tu.id;
                      fc["name"] = tu.name;
                      fc["args"] = ParseObjectOrEmpty(tu.input_json);
-                     glz::generic::object_t p;
-                     p["functionCall"].data = std::move(fc);
+                     pike::json::Object p;
+                     p["functionCall"] = std::move(fc);
                      if (!pending_sig.empty() && !attached_sig) {
                        p["thoughtSignature"] = pending_sig;
                        attached_sig = true;
                      }
-                     parts.push_back(std::move(p));
+                     parts.push_back(pike::json::Value{std::move(p)});
                    },
                },
                b);
   }
   if (parts.empty()) {
-    glz::generic::object_t p;
+    pike::json::Object p;
     p["text"] = msg.content;
-    parts.push_back(std::move(p));
+    parts.push_back(pike::json::Value{std::move(p)});
   }
   return parts;
 }
@@ -147,39 +146,39 @@ class GeminiStreamDecoder final : public StreamDecoderBase {
 
   pike::Status FeedSseEvent(const pike::SseParser::Event& sse) {
     if (sse.data.empty() || sse.data == "[DONE]") return pike::Ok();
-    PIKE_ASSIGN_OR_RETURN(glz::generic doc, ParseSseJson(sse.data, "Gemini"));
-    const auto& obj = doc.get_object();
-    if (const auto* e = FindObj(obj, "error")) {
+    PIKE_ASSIGN_OR_RETURN(pike::json::Doc doc,
+                          ParseSseJson(sse.data, "Gemini"));
+    const pike::json::View obj = doc.Root();
+    if (const pike::json::View e = FindObj(obj, "error")) {
       return std::unexpected(
           detail::ClassifyStreamErrorFields(
-              FindStr(*e, "status").value_or(""),
-              FindStr(*e, "message").value_or("Gemini stream error"), "Gemini")
+              FindStr(e, "status").value_or(""),
+              FindStr(e, "message").value_or("Gemini stream error"), "Gemini")
               .WithPartialOutputEmitted(emitted_any_));
     }
-    if (const auto* u = FindObj(obj, "usageMetadata")) {
+    if (const pike::json::View u = FindObj(obj, "usageMetadata")) {
       saw_usage_ = true;
-      const std::int64_t prompt = FindInt64(*u, "promptTokenCount").value_or(0);
+      const std::int64_t prompt = FindInt64(u, "promptTokenCount").value_or(0);
       const std::int64_t cands =
-          FindInt64(*u, "candidatesTokenCount").value_or(0);
+          FindInt64(u, "candidatesTokenCount").value_or(0);
       const std::int64_t cached =
-          FindInt64(*u, "cachedContentTokenCount").value_or(0);
+          FindInt64(u, "cachedContentTokenCount").value_or(0);
       const std::int64_t thoughts =
-          FindInt64(*u, "thoughtsTokenCount").value_or(0);
+          FindInt64(u, "thoughtsTokenCount").value_or(0);
       usage_.cache_read = cached;
       usage_.input = std::max<std::int64_t>(0, prompt - cached);
       usage_.reasoning = thoughts;
       usage_.output = cands + thoughts;
     }
-    const auto cit = obj.find("candidates");
-    if (cit != obj.end() && cit->second.is_array() &&
-        !cit->second.get_array().empty() &&
-        cit->second.get_array().front().is_object()) {
-      const auto& cobj = cit->second.get_array().front().get_object();
-      if (const auto* content = FindObj(cobj, "content")) {
-        if (const auto pit = content->find("parts");
-            pit != content->end() && pit->second.is_array()) {
-          for (const glz::generic& p : pit->second.get_array()) {
-            if (p.is_object()) PIKE_TRY(ProcessPart(p.get_object()));
+    if (const pike::json::View cands_arr = obj.Find("candidates");
+        cands_arr.IsArray() && cands_arr.Size() > 0 &&
+        cands_arr.At(0).IsObject()) {
+      const pike::json::View cobj = cands_arr.At(0);
+      if (const pike::json::View content = FindObj(cobj, "content")) {
+        if (const pike::json::View parts = content.Find("parts");
+            parts.IsArray()) {
+          for (auto pit = parts.ArrayIter(); pit.Next();) {
+            if (pit.Value().IsObject()) PIKE_TRY(ProcessPart(pit.Value()));
           }
         }
       }
@@ -204,18 +203,18 @@ class GeminiStreamDecoder final : public StreamDecoderBase {
   }
 
  private:
-  pike::Status ProcessPart(const glz::generic::object_t& pobj) {
+  pike::Status ProcessPart(pike::json::View pobj) {
     const bool is_thought = FindBool(pobj, "thought");
     const std::string sig = FindStr(pobj, "thoughtSignature").value_or("");
-    if (const auto* fc = FindObj(pobj, "functionCall")) {
+    if (const pike::json::View fc = FindObj(pobj, "functionCall")) {
       if (!sig.empty()) Emit(ThinkingSignature{.signature = sig});
-      std::string name = FindStr(*fc, "name").value_or("");
-      std::string call_id = FindStr(*fc, "id").value_or(
+      std::string name = FindStr(fc, "name").value_or("");
+      std::string call_id = FindStr(fc, "id").value_or(
           "gemini_call_" + std::to_string(next_call_seq_++));
       std::string args = "{}";
-      if (const auto ait = fc->find("args"); ait != fc->end()) {
-        std::string dumped;
-        if (!pike::json::Write(ait->second, dumped)) args = std::move(dumped);
+      if (const pike::json::View a = fc.Find("args")) {
+        std::string dumped = a.AsRawJson();
+        if (!dumped.empty()) args = std::move(dumped);
       }
       PIKE_TRY(ConsumeToolBytes(args.size(),
                                 "Gemini stream functionCall arguments"));
@@ -254,35 +253,35 @@ pike::Result<std::string> EncodeGeminiRequestJson(
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "Gemini protocol adapter requires a non-empty model id");
   }
-  glz::generic::object_t root;
+  pike::json::Object root;
   if (!request.system.empty()) {
-    glz::generic::object_t tp;
+    pike::json::Object tp;
     tp["text"] = request.system;
-    glz::generic::array_t parts;
-    parts.push_back(std::move(tp));
-    glz::generic::object_t si;
-    si["parts"].data = std::move(parts);
-    root["systemInstruction"].data = std::move(si);
+    pike::json::Array parts;
+    parts.push_back(pike::json::Value{std::move(tp)});
+    pike::json::Object si;
+    si["parts"] = std::move(parts);
+    root["systemInstruction"] = std::move(si);
   }
   if (!request.tools.empty()) {
-    glz::generic::array_t decls;
+    pike::json::Array decls;
     decls.reserve(request.tools.size());
     for (const ToolSchema& t : request.tools) {
-      glz::generic params = ParseObjectOrEmpty(t.parameters_json, true);
+      pike::json::Value params = ParseObjectOrEmpty(t.parameters_json, true);
       SanitizeGeminiSchema(params);
-      glz::generic::object_t d;
+      pike::json::Object d;
       d["name"] = t.name;
       if (!t.description.empty()) d["description"] = t.description;
       d["parameters"] = std::move(params);
-      decls.push_back(std::move(d));
+      decls.push_back(pike::json::Value{std::move(d)});
     }
-    glz::generic::object_t grp;
-    grp["functionDeclarations"].data = std::move(decls);
-    glz::generic::array_t arr;
-    arr.push_back(std::move(grp));
-    root["tools"].data = std::move(arr);
+    pike::json::Object grp;
+    grp["functionDeclarations"] = std::move(decls);
+    pike::json::Array arr;
+    arr.push_back(pike::json::Value{std::move(grp)});
+    root["tools"] = std::move(arr);
   }
-  glz::generic::object_t gen;
+  pike::json::Object gen;
   if (request.sampling.temperature.has_value()) {
     gen["temperature"] = *request.sampling.temperature;
   }
@@ -291,12 +290,12 @@ pike::Result<std::string> EncodeGeminiRequestJson(
   }
   if (const std::int32_t budget = GeminiThinkingBudget(request.thinking);
       budget > 0) {
-    glz::generic::object_t tc;
+    pike::json::Object tc;
     tc["includeThoughts"] = true;
     tc["thinkingBudget"] = budget;
-    gen["thinkingConfig"].data = std::move(tc);
+    gen["thinkingConfig"] = std::move(tc);
   }
-  if (!gen.empty()) root["generationConfig"].data = std::move(gen);
+  if (!gen.empty()) root["generationConfig"] = std::move(gen);
 
   std::unordered_map<std::string, std::string> names_by_id;
   for (const ModelMessage& m : request.messages) {
@@ -309,10 +308,10 @@ pike::Result<std::string> EncodeGeminiRequestJson(
   }
   struct RoleParts {
     std::string role{};
-    glz::generic::array_t parts{};
+    pike::json::Array parts{};
   };
   std::vector<RoleParts> contents;
-  auto append = [&](std::string role, glz::generic::array_t parts) {
+  auto append = [&](std::string role, pike::json::Array parts) {
     if (parts.empty()) return;
     if (!contents.empty() && contents.back().role == role) {
       for (auto& p : parts) contents.back().parts.push_back(std::move(p));
@@ -322,29 +321,29 @@ pike::Result<std::string> EncodeGeminiRequestJson(
   };
   for (const ModelMessage& msg : request.messages) {
     if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-      glz::generic::array_t parts;
+      pike::json::Array parts;
       if (!msg.content_blocks.empty()) {
         for (const auto& cb : msg.content_blocks) {
           parts.push_back(BuildGeminiUserPart(cb));
         }
       } else {
-        glz::generic::object_t p;
+        pike::json::Object p;
         p["text"] = msg.content;
-        parts.push_back(std::move(p));
+        parts.push_back(pike::json::Value{std::move(p)});
       }
       append("user", std::move(parts));
     } else if (msg.role == MessageRole::kTool) {
-      glz::generic::array_t parts;
+      pike::json::Array parts;
       const auto it = names_by_id.find(msg.tool_call_id);
-      glz::generic::object_t payload;
+      pike::json::Object payload;
       payload["output"] = msg.content;
-      glz::generic::object_t fr;
+      pike::json::Object fr;
       if (!msg.tool_call_id.empty()) fr["id"] = msg.tool_call_id;
       fr["name"] = (it != names_by_id.end()) ? it->second : "tool";
-      fr["response"].data = std::move(payload);
-      glz::generic::object_t fp;
-      fp["functionResponse"].data = std::move(fr);
-      parts.push_back(std::move(fp));
+      fr["response"] = std::move(payload);
+      pike::json::Object fp;
+      fp["functionResponse"] = std::move(fr);
+      parts.push_back(pike::json::Value{std::move(fp)});
       for (const auto& cb : msg.content_blocks) {
         if (std::holds_alternative<ImageBlock>(cb)) {
           parts.push_back(BuildGeminiUserPart(cb));
@@ -355,15 +354,15 @@ pike::Result<std::string> EncodeGeminiRequestJson(
       append("model", BuildGeminiAssistantParts(msg));
     }
   }
-  glz::generic::array_t carr;
+  pike::json::Array carr;
   carr.reserve(contents.size());
   for (auto& rp : contents) {
-    glz::generic::object_t cobj;
-    cobj["role"].data = std::move(rp.role);
-    cobj["parts"].data = std::move(rp.parts);
-    carr.push_back(std::move(cobj));
+    pike::json::Object cobj;
+    cobj["role"] = std::move(rp.role);
+    cobj["parts"] = std::move(rp.parts);
+    carr.push_back(pike::json::Value{std::move(cobj)});
   }
-  root["contents"].data = std::move(carr);
+  root["contents"] = std::move(carr);
   return SerializeRoot(std::move(root), "Gemini");
 }
 

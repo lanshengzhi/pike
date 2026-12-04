@@ -15,12 +15,10 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <array>
 #include <cerrno>
@@ -82,24 +80,143 @@ namespace {
 
 namespace rw = rpc_wire;
 
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+namespace rpc_json {
 
-template <typename... Args>
-std::string ObjJson(Args&&... args) {
-  return pike::json::WriteOrEmpty<pike::json::kSkipNullOpts>(
-      glz::obj{std::forward<Args>(args)...});
-}
-
-std::optional<std::string> OptNonEmpty(std::string_view sv) {
-  return sv.empty() ? std::nullopt : std::optional<std::string>{sv};
-}
-
-glz::raw_json NullableJsonString(std::string_view sv) {
-  if (sv.empty()) {
-    return glz::raw_json{"null"};
+void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
+                      const std::string& s) {
+  if (!s.empty()) {
+    w.Field(key, std::string_view{s});
   }
-  return glz::raw_json{pike::json::WriteOrEmpty(sv)};
 }
+
+void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
+                      const std::optional<std::string>& opt) {
+  if (opt.has_value() && !opt->empty()) {
+    w.Field(key, *opt);
+  }
+}
+
+void WriteNullableString(pike::json::Writer& w, std::string_view key,
+                         std::string_view sv) {
+  if (sv.empty()) {
+    w.NullField(key);
+  } else {
+    w.Field(key, sv);
+  }
+}
+
+bool ReadStrField(pike::json::View obj, std::string_view key,
+                  std::string& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out.assign(*s);
+  return true;
+}
+
+bool ReadOptStrField(pike::json::View obj, std::string_view key,
+                     std::optional<std::string>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out.emplace(*s);
+  return true;
+}
+
+bool ReadBoolField(pike::json::View obj, std::string_view key, bool& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return false;
+  }
+  out = *b;
+  return true;
+}
+
+bool ReadOptBoolField(pike::json::View obj, std::string_view key,
+                      std::optional<bool>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return true;
+  }
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return false;
+  }
+  out = b;
+  return true;
+}
+
+bool ReadImagesField(pike::json::View obj, std::vector<rw::ImageWire>& out) {
+  const pike::json::View v = obj.Find("images");
+  if (!v) {
+    return true;
+  }
+  if (!v.IsArray()) {
+    return false;
+  }
+  out.reserve(v.Size());
+  for (auto it = v.ArrayIter(); it.Next();) {
+    const pike::json::View elem = it.Value();
+    if (!elem.IsObject()) {
+      return false;
+    }
+    rw::ImageWire img{};
+    if (!ReadStrField(elem, "type", img.type) ||
+        !ReadStrField(elem, "data", img.data) ||
+        !ReadStrField(elem, "mimeType", img.mimeType)) {
+      return false;
+    }
+    out.push_back(std::move(img));
+  }
+  return true;
+}
+
+bool ParseRequestWire(std::string_view trimmed, rw::RequestWire& req) {
+  auto doc = pike::json::ParseDoc(trimmed);
+  if (!doc.has_value()) {
+    return false;
+  }
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
+    return false;
+  }
+  return ReadOptStrField(root, "id", req.id) &&
+         ReadStrField(root, "type", req.type) &&
+         ReadStrField(root, "message", req.message) &&
+         ReadImagesField(root, req.images) &&
+         ReadOptStrField(root, "streamingBehavior", req.streamingBehavior) &&
+         ReadOptStrField(root, "parentSession", req.parentSession) &&
+         ReadOptStrField(root, "provider", req.provider) &&
+         ReadStrField(root, "modelId", req.modelId) &&
+         ReadStrField(root, "level", req.level) &&
+         ReadStrField(root, "mode", req.mode) &&
+         ReadOptStrField(root, "customInstructions", req.customInstructions) &&
+         ReadOptBoolField(root, "enabled", req.enabled) &&
+         ReadStrField(root, "command", req.command) &&
+         ReadBoolField(root, "excludeFromContext", req.excludeFromContext) &&
+         ReadOptStrField(root, "job_id", req.job_id) &&
+         ReadOptStrField(root, "outputPath", req.outputPath) &&
+         ReadStrField(root, "sessionPath", req.sessionPath) &&
+         ReadStrField(root, "entryId", req.entryId) &&
+         ReadOptStrField(root, "since", req.since) &&
+         ReadOptStrField(root, "name", req.name);
+}
+
+}  // namespace rpc_json
 
 std::optional<pike::config::QueueDeliveryMode> ParseCanonicalQueueMode(
     std::string_view raw) noexcept {
@@ -226,27 +343,56 @@ struct RpcSessionHost::Impl {
   }
 
   void EmitOk(const std::optional<std::string>& id, std::string_view command) {
-    EmitLine(ObjJson("id", id, "type", "response", "command", command,
-                     "success", true));
+    pike::json::Writer w;
+    w.BeginObject();
+    w.OptField("id", id);
+    w.Field("type", "response");
+    w.Field("command", command);
+    w.Field("success", true);
+    w.EndObject();
+    EmitLine(w.Finish());
   }
 
   void EmitOkRaw(const std::optional<std::string>& id, std::string_view command,
-                 std::string raw_data_json) {
-    EmitLine(ObjJson("id", id, "type", "response", "command", command,
-                     "success", true, "data",
-                     glz::raw_json{std::move(raw_data_json)}));
+                 std::string_view raw_data_json) {
+    pike::json::Writer w;
+    w.BeginObject();
+    w.OptField("id", id);
+    w.Field("type", "response");
+    w.Field("command", command);
+    w.Field("success", true);
+    w.RawField("data", raw_data_json);
+    w.EndObject();
+    EmitLine(w.Finish());
   }
 
-  template <typename... Args>
-  void EmitOkObj(const std::optional<std::string>& id, std::string_view command,
-                 Args&&... fields) {
-    EmitOkRaw(id, command, ObjJson(std::forward<Args>(fields)...));
+  template <typename Fn>
+  void EmitOkData(const std::optional<std::string>& id,
+                  std::string_view command, Fn&& write_data) {
+    pike::json::Writer w;
+    w.BeginObject();
+    w.OptField("id", id);
+    w.Field("type", "response");
+    w.Field("command", command);
+    w.Field("success", true);
+    w.BeginObject("data");
+    std::forward<Fn>(write_data)(w);
+    w.EndObject();
+    w.EndObject();
+    EmitLine(w.Finish());
   }
 
   void EmitError(const std::optional<std::string>& id, std::string_view command,
                  std::string_view message) {
-    EmitLine(ObjJson("id", id, "type", "response", "command", command,
-                     "success", false, "error", message));
+    pike::json::Writer w;
+    w.BeginObject();
+    w.OptField("id", id);
+    w.Field("type", "response");
+    w.Field("command", command);
+    w.Field("success", false);
+    w.Field("error", message);
+    w.EndObject();
+    EmitLine(w.Finish());
   }
 
   template <typename CmdT, typename OnOk>
@@ -272,8 +418,10 @@ struct RpcSessionHost::Impl {
 
   template <typename CmdT>
   void SubmitNotCancelled(const rw::RequestWire& req, CmdT&& cmd) {
-    SubmitAndReply(req, std::forward<CmdT>(cmd),
-                   [&]() { EmitOkObj(req.id, req.type, "cancelled", false); });
+    SubmitAndReply(req, std::forward<CmdT>(cmd), [&]() {
+      EmitOkData(req.id, req.type,
+                 [](pike::json::Writer& w) { w.Field("cancelled", false); });
+    });
   }
 
   [[nodiscard]] bool IsIdle() const noexcept {
@@ -322,7 +470,9 @@ struct RpcSessionHost::Impl {
     }
     const PendingPromptAck ack = std::move(*pending_prompt_ack);
     pending_prompt_ack.reset();
-    EmitOkObj(ack.id, ack.command, "disposition", ack.disposition);
+    EmitOkData(ack.id, ack.command, [&](pike::json::Writer& w) {
+      w.Field("disposition", ack.disposition);
+    });
   }
 
   void OnEvent(const pike::session::ReadModelEvent& event) {
@@ -370,15 +520,17 @@ struct RpcSessionHost::Impl {
               if (!payload.persist_error.empty()) {
                 EmitError(req.id, req.command, payload.persist_error);
               } else {
-                const auto exit_code =
-                    (!payload.record.cancelled && payload.record.exit_code >= 0)
-                        ? std::optional<std::int32_t>{payload.record.exit_code}
-                        : std::nullopt;
-                EmitOkObj(req.id, req.command, "output", payload.record.output,
-                          "exitCode", exit_code, "cancelled",
-                          payload.record.cancelled, "truncated",
-                          payload.record.truncated, "fullOutputPath",
-                          OptNonEmpty(payload.record.full_output_path));
+                EmitOkData(req.id, req.command, [&](pike::json::Writer& w) {
+                  w.Field("output", payload.record.output);
+                  if (!payload.record.cancelled &&
+                      payload.record.exit_code >= 0) {
+                    w.Field("exitCode", payload.record.exit_code);
+                  }
+                  w.Field("cancelled", payload.record.cancelled);
+                  w.Field("truncated", payload.record.truncated);
+                  rpc_json::WriteOptNonEmpty(w, "fullOutputPath",
+                                             payload.record.full_output_path);
+                });
               }
             }
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
@@ -425,7 +577,9 @@ struct RpcSessionHost::Impl {
       if (!res.has_value()) {
         EmitError(ack.id, ack.command, res.error().message);
       } else {
-        EmitOkObj(ack.id, ack.command, "disposition", ack.disposition);
+        EmitOkData(ack.id, ack.command, [&](pike::json::Writer& w) {
+          w.Field("disposition", ack.disposition);
+        });
       }
     }
   }
@@ -517,7 +671,10 @@ struct RpcSessionHost::Impl {
           .push_back(qp.text);
     }
     SubmitAndReply(req, pike::session::ClearQueuedPrompts{}, [&]() {
-      EmitOkObj(req.id, req.type, "steering", steering, "followUp", follow_up);
+      EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+        w.StrArrayField("steering", steering);
+        w.StrArrayField("followUp", follow_up);
+      });
     });
   }
 
@@ -531,39 +688,42 @@ struct RpcSessionHost::Impl {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
     const auto catalog = channel.Models().Catalog();
     const auto info = ResolveActiveModel(snap, catalog);
-    const std::optional<glz::raw_json> model =
-        info.has_value()
-            ? std::optional<glz::raw_json>{detail::EncodeWireModelJson(*info,
-                                                                       catalog)}
-            : std::nullopt;
-    std::vector<glz::raw_json> bg_jobs;
-    bg_jobs.reserve(snap.active_background_jobs.size());
-    for (const pike::session::ActiveBackgroundJob& job :
-         snap.active_background_jobs) {
-      bg_jobs.emplace_back(ObjJson(
-          "job_id", job.job_id, "tool_call_id", job.tool_call_id,
-          "display_command", job.display_command, "started_ms", job.started_ms,
-          "spill_path",
-          (job.spill_path.has_value() && !job.spill_path->empty())
-              ? job.spill_path
-              : std::nullopt,
-          "running", job.running, "auto_backgrounded", job.auto_backgrounded));
-    }
-    EmitOkObj(req.id, req.type, "model", model, "thinkingLevel",
-              snap.thinking_level, "isStreaming",
-              snap.status == pike::session::SessionStatus::kRunning,
-              "isCompacting",
-              snap.recovery.phase == pike::session::RecoveryPhase::kCompacting,
-              "steeringMode", detail::FormatWireQueueMode(snap.steering_mode),
-              "followUpMode", detail::FormatWireQueueMode(snap.follow_up_mode),
-              "sessionFile",
-              snap.persisted ? OptNonEmpty(snap.session_locator) : std::nullopt,
-              "sessionId", snap.session_id, "sessionName",
-              OptNonEmpty(snap.session_name), "autoCompactionEnabled",
-              snap.auto_compaction_enabled, "messageCount",
-              CountActiveMessages(snap), "pendingMessageCount",
-              snap.queued_prompts.size(), "turn_settled", snap.turn_settled(),
-              "quiescent", snap.quiescent(), "active_background_jobs", bg_jobs);
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      if (info.has_value()) {
+        w.RawField("model", detail::EncodeWireModelJson(*info, catalog));
+      }
+      w.Field("thinkingLevel", snap.thinking_level);
+      w.Field("isStreaming",
+              snap.status == pike::session::SessionStatus::kRunning);
+      w.Field("isCompacting",
+              snap.recovery.phase == pike::session::RecoveryPhase::kCompacting);
+      w.Field("steeringMode", detail::FormatWireQueueMode(snap.steering_mode));
+      w.Field("followUpMode", detail::FormatWireQueueMode(snap.follow_up_mode));
+      if (snap.persisted) {
+        rpc_json::WriteOptNonEmpty(w, "sessionFile", snap.session_locator);
+      }
+      w.Field("sessionId", snap.session_id);
+      rpc_json::WriteOptNonEmpty(w, "sessionName", snap.session_name);
+      w.Field("autoCompactionEnabled", snap.auto_compaction_enabled);
+      w.Field("messageCount", CountActiveMessages(snap));
+      w.Field("pendingMessageCount", snap.queued_prompts.size());
+      w.Field("turn_settled", snap.turn_settled());
+      w.Field("quiescent", snap.quiescent());
+      w.BeginArray("active_background_jobs");
+      for (const pike::session::ActiveBackgroundJob& job :
+           snap.active_background_jobs) {
+        w.BeginObject();
+        w.Field("job_id", job.job_id);
+        w.Field("tool_call_id", job.tool_call_id);
+        w.Field("display_command", job.display_command);
+        w.Field("started_ms", job.started_ms);
+        rpc_json::WriteOptNonEmpty(w, "spill_path", job.spill_path);
+        w.Field("running", job.running);
+        w.Field("auto_backgrounded", job.auto_backgrounded);
+        w.EndObject();
+      }
+      w.EndArray();
+    });
   }
 
   void CmdSetModel(const rw::RequestWire& req) {
@@ -612,32 +772,37 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    EmitOkObj(req.id, req.type, "model",
-              glz::raw_json{detail::EncodeWireModelJson(
-                  (*cycled)->model, channel.Models().Catalog())},
-              "thinkingLevel",
-              pike::ai::ThinkingLevelName((*cycled)->thinking_level),
-              "isScoped", (*cycled)->is_scoped);
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.RawField("model", detail::EncodeWireModelJson(
+                              (*cycled)->model, channel.Models().Catalog()));
+      w.Field("thinkingLevel",
+              pike::ai::ThinkingLevelName((*cycled)->thinking_level));
+      w.Field("isScoped", (*cycled)->is_scoped);
+    });
   }
 
   void CmdGetAvailableModels(const rw::RequestWire& req) {
     const auto catalog = channel.Models().Catalog();
-    std::vector<glz::raw_json> models;
     const auto avail = catalog.AvailableModels();
-    models.reserve(avail.size());
-    for (const pike::ai::ModelInfo& m : avail) {
-      if (m.kind == pike::ai::ModelKind::kChat) {
-        models.emplace_back(detail::EncodeWireModelJson(m, catalog));
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("models");
+      bool emitted_any = false;
+      for (const pike::ai::ModelInfo& m : avail) {
+        if (m.kind == pike::ai::ModelKind::kChat) {
+          w.Elem(pike::json::RawJson{detail::EncodeWireModelJson(m, catalog)});
+          emitted_any = true;
+        }
       }
-    }
-    if (models.empty() && channel.Models().Inference().IsMock()) {
-      pike::ai::ModelInfo fallback{};
-      fallback.id = "mock";
-      fallback.name = "mock";
-      fallback.provider = "mock";
-      models.emplace_back(detail::EncodeWireModelJson(fallback, catalog));
-    }
-    EmitOkObj(req.id, req.type, "models", models);
+      if (!emitted_any && channel.Models().Inference().IsMock()) {
+        pike::ai::ModelInfo fallback{};
+        fallback.id = "mock";
+        fallback.name = "mock";
+        fallback.provider = "mock";
+        w.Elem(pike::json::RawJson{
+            detail::EncodeWireModelJson(fallback, catalog)});
+      }
+      w.EndArray();
+    });
   }
 
   void CmdSetThinkingLevel(const rw::RequestWire& req) {
@@ -665,18 +830,22 @@ struct RpcSessionHost::Impl {
       EmitOkRaw(req.id, req.type, "null");
       return;
     }
-    EmitOkObj(req.id, req.type, "level", pike::ai::ThinkingLevelName(**cycled));
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.Field("level", pike::ai::ThinkingLevelName(**cycled));
+    });
   }
 
   void CmdGetAvailableThinkingLevels(const rw::RequestWire& req) {
     const auto catalog = channel.Models().Catalog();
     const auto active = ResolveActiveModel(channel.Snapshot(), catalog);
-    std::vector<std::string_view> levels;
-    for (const pike::ai::ThinkingLevel lvl :
-         pike::ai::AvailableThinkingLevels(active)) {
-      levels.push_back(pike::ai::ThinkingLevelName(lvl));
-    }
-    EmitOkObj(req.id, req.type, "levels", levels);
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("levels");
+      for (const pike::ai::ThinkingLevel lvl :
+           pike::ai::AvailableThinkingLevels(active)) {
+        w.Elem(pike::ai::ThinkingLevelName(lvl));
+      }
+      w.EndArray();
+    });
   }
 
   void CmdSetQueueMode(const rw::RequestWire& req) {
@@ -801,8 +970,10 @@ struct RpcSessionHost::Impl {
         req,
         pike::session::ForkSession{.entry_id = req.entryId, .at_entry = false},
         [&]() {
-          EmitOkObj(req.id, req.type, "text",
-                    channel.Snapshot().forked_editor_text, "cancelled", false);
+          EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+            w.Field("text", channel.Snapshot().forked_editor_text);
+            w.Field("cancelled", false);
+          });
         });
   }
 
@@ -811,13 +982,18 @@ struct RpcSessionHost::Impl {
   }
 
   void CmdGetForkMessages(const rw::RequestWire& req) {
-    std::vector<glz::raw_json> messages;
-    for (const pike::session::ForkableUserMessage& item :
-         pike::session::ListForkableUserMessages(channel.Snapshot())) {
-      messages.emplace_back(
-          ObjJson("entryId", item.entry_id, "text", item.text));
-    }
-    EmitOkObj(req.id, req.type, "messages", messages);
+    const auto forkable =
+        pike::session::ListForkableUserMessages(channel.Snapshot());
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("messages");
+      for (const pike::session::ForkableUserMessage& item : forkable) {
+        w.BeginObject();
+        w.Field("entryId", item.entry_id);
+        w.Field("text", item.text);
+        w.EndObject();
+      }
+      w.EndArray();
+    });
   }
 
   void CmdGetEntries(const rw::RequestWire& req) {
@@ -837,32 +1013,31 @@ struct RpcSessionHost::Impl {
         return;
       }
     }
-    std::vector<glz::raw_json> entries;
-    entries.reserve(snap.records.size() - start_idx);
-    for (std::size_t i = start_idx; i < snap.records.size(); ++i) {
-      const pike::session::ReadRecord& rec = snap.records[i];
-      entries.emplace_back(pike::session::EncodeSessionEntryJson(
-          rec.id, rec.parent_id, rec.timestamp, rec.record));
-    }
-    EmitOkObj(req.id, req.type, "entries", entries, "leafId",
-              NullableJsonString(snap.active_cursor));
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("entries");
+      for (std::size_t i = start_idx; i < snap.records.size(); ++i) {
+        const pike::session::ReadRecord& rec = snap.records[i];
+        w.Elem(pike::json::RawJson{pike::session::EncodeSessionEntryJson(
+            rec.id, rec.parent_id, rec.timestamp, rec.record)});
+      }
+      w.EndArray();
+      rpc_json::WriteNullableString(w, "leafId", snap.active_cursor);
+    });
   }
 
   void CmdGetTree(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    EmitOkObj(req.id, req.type, "tree",
-              glz::raw_json{detail::EncodeWireSessionTreeJson(snap)}, "leafId",
-              NullableJsonString(snap.active_cursor));
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.RawField("tree", detail::EncodeWireSessionTreeJson(snap));
+      rpc_json::WriteNullableString(w, "leafId", snap.active_cursor);
+    });
   }
 
   void CmdGetLastAssistantText(const rw::RequestWire& req) {
     const auto text =
         pike::session::ExtractLastAssistantText(channel.Snapshot());
-    glz::raw_json encoded{"null"};
-    if (text.has_value()) {
-      encoded = glz::raw_json{pike::json::WriteOrEmpty(*text)};
-    }
-    EmitOkObj(req.id, req.type, "text", encoded);
+    EmitOkData(req.id, req.type,
+               [&](pike::json::Writer& w) { w.NullableField("text", text); });
   }
 
   void CmdSetSessionName(const rw::RequestWire& req) {
@@ -876,38 +1051,48 @@ struct RpcSessionHost::Impl {
 
   void CmdGetMessages(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    std::vector<glz::raw_json> messages;
-    for (const pike::session::ReadRecord* rec :
-         pike::session::ActiveLineageRecords(snap)) {
-      if (!IsConversationMessage(rec->record)) {
-        continue;
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("messages");
+      for (const pike::session::ReadRecord* rec :
+           pike::session::ActiveLineageRecords(snap)) {
+        if (!IsConversationMessage(rec->record)) {
+          continue;
+        }
+        if (auto enc = pike::session::EncodeSessionMessageJson(rec->record, 0);
+            enc.has_value()) {
+          w.Elem(pike::json::RawJson{std::move(*enc)});
+        }
       }
-      if (auto enc = pike::session::EncodeSessionMessageJson(rec->record, 0);
-          enc.has_value()) {
-        messages.emplace_back(std::move(*enc));
-      }
-    }
-    EmitOkObj(req.id, req.type, "messages", messages);
+      w.EndArray();
+    });
   }
 
   void CmdGetCommands(const rw::RequestWire& req) {
     const pike::session::ReadModelBase& snap = channel.Snapshot();
-    std::vector<glz::raw_json> commands;
-    for (const pike::session::ResourceCommand& cmd :
-         pike::session::ListResourceCommands(snap)) {
-      commands.emplace_back(ObjJson(
-          "name", cmd.name, "description", OptNonEmpty(cmd.description),
-          "source",
-          cmd.source == pike::session::ResourceCommandSource::kSkill ? "skill"
-                                                                     : "prompt",
-          "sourceInfo",
-          glz::obj{"path", cmd.file_path, "source", "local", "scope",
-                   (!snap.cwd.empty() && cmd.file_path.starts_with(snap.cwd))
-                       ? "project"
-                       : "user",
-                   "origin", "top-level"}));
-    }
-    EmitOkObj(req.id, req.type, "commands", commands);
+    const auto cmds = pike::session::ListResourceCommands(snap);
+    EmitOkData(req.id, req.type, [&](pike::json::Writer& w) {
+      w.BeginArray("commands");
+      for (const pike::session::ResourceCommand& cmd : cmds) {
+        w.BeginObject();
+        w.Field("name", cmd.name);
+        rpc_json::WriteOptNonEmpty(w, "description", cmd.description);
+        w.Field("source",
+                cmd.source == pike::session::ResourceCommandSource::kSkill
+                    ? "skill"
+                    : "prompt");
+        w.BeginObject("sourceInfo");
+        w.Field("path", cmd.file_path);
+        w.Field("source", "local");
+        w.Field("scope",
+                (!snap.cwd.empty() && cmd.file_path.starts_with(snap.cwd))
+                    ? "project"
+                    : "user");
+        w.Field("origin", "top-level");
+        w.EndObject();
+        w.EndObject();
+      }
+      w.EndArray();
+    });
   }
 
   static const std::unordered_map<std::string_view, CommandHandler>&
@@ -958,7 +1143,7 @@ struct RpcSessionHost::Impl {
       return;
     }
     rw::RequestWire req{};
-    if (glz::read<kReadOpts>(req, trimmed)) {
+    if (!rpc_json::ParseRequestWire(trimmed, req)) {
       EmitError(std::nullopt, "parse", "Failed to parse command: invalid JSON");
       return;
     }

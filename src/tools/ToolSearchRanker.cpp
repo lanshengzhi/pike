@@ -1,6 +1,6 @@
 #include "ToolSearchRanker.hpp"
 
-#include <glaze/glaze.hpp>
+#include "pike/support/Json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -104,12 +104,12 @@ bool IsExactNameQuery(std::string_view normalized_query,
   return normalized.ends_with(suffix);
 }
 
-const glz::generic* ResolveLocalRef(std::string_view ref,
-                                    const glz::generic& root) {
+const pike::json::Value* ResolveLocalRef(std::string_view ref,
+                                         const pike::json::Value& root) {
   if (!ref.starts_with("#/")) {
     return nullptr;
   }
-  const glz::generic* current = &root;
+  const pike::json::Value* current = &root;
   std::size_t pos = 2;
   while (pos <= ref.size()) {
     const std::size_t slash = ref.find('/', pos);
@@ -133,15 +133,14 @@ const glz::generic* ResolveLocalRef(std::string_view ref,
       }
       key.push_back(raw_seg[i]);
     }
-    if (!current->is_object()) {
+    if (!current->IsObject()) {
       return nullptr;
     }
-    const auto& obj = current->get_object();
-    const auto it = obj.find(key);
-    if (it == obj.end()) {
+    const pike::json::Value* next = current->Find(key);
+    if (next == nullptr) {
       return nullptr;
     }
-    current = &it->second;
+    current = next;
     if (slash == std::string_view::npos) {
       break;
     }
@@ -150,39 +149,36 @@ const glz::generic* ResolveLocalRef(std::string_view ref,
   return current;
 }
 
-void CollectSchemaText(const glz::generic& schema, const glz::generic& root,
+void CollectSchemaText(const pike::json::Value& schema,
+                       const pike::json::Value& root,
                        std::vector<std::string>& parts,
-                       std::unordered_set<const glz::generic*>& seen) {
-  if (!schema.is_object()) {
+                       std::unordered_set<const pike::json::Value*>& seen) {
+  if (!schema.IsObject()) {
     return;
   }
-  const auto& obj = schema.get_object();
-  if (const auto it = obj.find("$ref");
-      it != obj.end() && it->second.is_string()) {
-    if (const glz::generic* target =
-            ResolveLocalRef(it->second.get_string(), root);
+  if (const auto ref = schema.GetString("$ref"); ref.has_value()) {
+    if (const pike::json::Value* target = ResolveLocalRef(*ref, root);
         target != nullptr && seen.insert(target).second) {
       CollectSchemaText(*target, root, parts, seen);
     }
   }
-  if (const auto it = obj.find("description");
-      it != obj.end() && it->second.is_string()) {
-    parts.push_back(it->second.get_string());
+  if (const auto desc = schema.GetString("description"); desc.has_value()) {
+    parts.emplace_back(*desc);
   }
-  if (const auto it = obj.find("properties");
-      it != obj.end() && it->second.is_object()) {
-    for (const auto& [prop_name, prop_schema] : it->second.get_object()) {
+  if (const pike::json::Object* props = schema.GetObject("properties");
+      props != nullptr) {
+    for (const auto& [prop_name, prop_schema] : *props) {
       parts.push_back(prop_name);
       CollectSchemaText(prop_schema, root, parts, seen);
     }
   }
-  if (const auto it = obj.find("items"); it != obj.end()) {
-    CollectSchemaText(it->second, root, parts, seen);
+  if (const pike::json::Value* items = schema.Find("items"); items != nullptr) {
+    CollectSchemaText(*items, root, parts, seen);
   }
   for (const std::string_view key : {"anyOf", "oneOf", "allOf"}) {
-    if (const auto it = obj.find(std::string{key});
-        it != obj.end() && it->second.is_array()) {
-      for (const glz::generic& variant : it->second.get_array()) {
+    if (const pike::json::Array* variants = schema.GetArray(key);
+        variants != nullptr) {
+      for (const pike::json::Value& variant : *variants) {
         CollectSchemaText(variant, root, parts, seen);
       }
     }
@@ -375,11 +371,9 @@ ToolSearchDocument CreateToolSearchDocument(
     parts.emplace_back(description);
   }
   if (!parameters_json.empty()) {
-    glz::generic root{};
-    if (!glz::read<glz::opts{.error_on_unknown_keys = false}>(
-            root, parameters_json)) {
-      std::unordered_set<const glz::generic*> seen{&root};
-      CollectSchemaText(root, root, parts, seen);
+    if (auto root = pike::json::Parse(parameters_json); root.has_value()) {
+      std::unordered_set<const pike::json::Value*> seen{&(*root)};
+      CollectSchemaText(*root, *root, parts, seen);
     }
   }
   std::string text;

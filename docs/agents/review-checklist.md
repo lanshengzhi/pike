@@ -1,6 +1,6 @@
 # Code Review Checklist (Judgement Calls)
 
-Consult this checklist during PR or diff review. Mechanical checks (formatting, headers, raw heap/FD calls, ignored `chmod`/`fchmod`/`RegisterFd`/`fcntl(F_SETFL)`, unredacted `glz::format_error` in CLI/frontend, direct `glz::write*`/`glz::to<glz::JSON>`/`glz::generic::dump()` outside `pike_json/JsonWrite.hpp`, orphan public/private headers, unreferenced public `*Config` fields, `shared_ptr<bool>` alive tokens) are already enforced by `scripts/check_architecture_rules.py` and `scripts/check_tidy.py`; focus review attention on these non-mechanical hazards:
+Consult this checklist during PR or diff review. Mechanical checks (formatting, headers, raw heap/FD calls, ignored `chmod`/`fchmod`/`RegisterFd`/`fcntl(F_SETFL)`, direct `<yyjson.h>` outside `src/support/Json.cpp`, orphan public/private headers, unreferenced public `*Config` fields, `shared_ptr<bool>` alive tokens) are already enforced by `scripts/check_architecture_rules.py` and `scripts/check_tidy.py`; focus review attention on these non-mechanical hazards:
 
 ## 1. RAII Member Destruction Order
 - When a struct/class owns a C handle or callback registration (`UniqueCurlEasy`, `UniqueCurlMulti`, subscriptions, timers) alongside state referenced by its cleanup callbacks (`handlers`, `request_headers`, `request_body`, maps), verify the handle is declared **last** so C++ reverse member destruction tears down the handle before any referenced state.

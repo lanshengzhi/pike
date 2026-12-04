@@ -6,12 +6,10 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <fcntl.h>
 #include <sys/random.h>
@@ -36,8 +34,6 @@ namespace pike::tools {
 
 namespace mcp_oauth_wire {
 
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-
 struct CredentialRecord {
   std::string server_url{};
   std::string access_token{};
@@ -46,10 +42,6 @@ struct CredentialRecord {
   std::string scope{};
   std::int64_t expires_at_unix_ms{0};
   std::string client_id{};
-};
-
-struct CredentialStoreWire {
-  std::vector<CredentialRecord> credentials{};
 };
 
 struct TokenResponseWire {
@@ -197,6 +189,50 @@ Result<std::string> ResolveCredentialStorePath(std::string explicit_path) {
               "PIKE_MCP_CREDENTIALS, PIKE_DATA_DIR, XDG_DATA_HOME, or HOME");
 }
 
+bool McpOAuthReadStrField(pike::json::View obj, std::string_view key,
+                          std::string& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return true;
+  const auto s = v.AsString();
+  if (!s.has_value()) return false;
+  out = std::string{*s};
+  return true;
+}
+
+bool McpOAuthReadOptStrField(pike::json::View obj, std::string_view key,
+                             std::optional<std::string>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) return true;
+  const auto s = v.AsString();
+  if (!s.has_value()) return false;
+  out = std::string{*s};
+  return true;
+}
+
+bool McpOAuthParseTokenWire(std::string_view body,
+                            mcp_oauth_wire::TokenResponseWire& out) {
+  auto doc = pike::json::ParseDoc(body);
+  if (!doc.has_value()) return false;
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) return false;
+  if (!McpOAuthReadOptStrField(root, "access_token", out.access_token) ||
+      !McpOAuthReadOptStrField(root, "refresh_token", out.refresh_token) ||
+      !McpOAuthReadOptStrField(root, "token_type", out.token_type) ||
+      !McpOAuthReadOptStrField(root, "scope", out.scope) ||
+      !McpOAuthReadOptStrField(root, "error", out.error) ||
+      !McpOAuthReadOptStrField(root, "error_description",
+                               out.error_description)) {
+    return false;
+  }
+  if (const pike::json::View exp = root.Find("expires_in");
+      exp && !exp.IsNull()) {
+    const auto n = exp.AsInt64();
+    if (!n.has_value()) return false;
+    out.expires_in = n;
+  }
+  return true;
+}
+
 Result<std::vector<CredentialRecord>> ReadCredentialStore(
     const std::string& path) {
   auto content = pike::ReadFileToString(path);
@@ -209,32 +245,84 @@ Result<std::vector<CredentialRecord>> ReadCredentialStore(
                                          "': " + content.error().message);
   }
   if (content->empty()) return std::vector<CredentialRecord>{};
-  mcp_oauth_wire::CredentialStoreWire wire;
-  if (const auto ec = glz::read<mcp_oauth_wire::kReadOpts>(wire, *content);
-      ec) {
-    return Fail(ErrorCode::kParseError,
-                "malformed MCP credential store '" + path +
-                    "': " + glz::format_error(ec, *content));
+  auto doc = pike::json::ParseDoc(*content);
+  if (!doc.has_value()) {
+    return Fail(ErrorCode::kParseError, "malformed MCP credential store '" +
+                                            path + "': " + doc.error().message);
   }
-  for (CredentialRecord& e : wire.credentials) {
-    if (e.server_url.empty()) {
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
+    return Fail(ErrorCode::kParseError, "malformed MCP credential store '" +
+                                            path + "': expected JSON object");
+  }
+  std::vector<CredentialRecord> credentials;
+  if (const pike::json::View creds_v = root.Find("credentials"); creds_v) {
+    if (!creds_v.IsArray()) {
       return Fail(ErrorCode::kParseError,
                   "malformed MCP credential store '" + path +
-                      "': entry is missing \"server_url\"");
+                      "': \"credentials\" must be an array");
     }
-    if (e.token_type.empty()) e.token_type = "Bearer";
+    credentials.reserve(creds_v.Size());
+    for (auto it = creds_v.ArrayIter(); it.Next();) {
+      const pike::json::View item = it.Value();
+      if (!item.IsObject()) {
+        return Fail(ErrorCode::kParseError,
+                    "malformed MCP credential store '" + path +
+                        "': credential entry must be an object");
+      }
+      CredentialRecord rec;
+      if (!McpOAuthReadStrField(item, "server_url", rec.server_url) ||
+          !McpOAuthReadStrField(item, "access_token", rec.access_token) ||
+          !McpOAuthReadStrField(item, "refresh_token", rec.refresh_token) ||
+          !McpOAuthReadStrField(item, "token_type", rec.token_type) ||
+          !McpOAuthReadStrField(item, "scope", rec.scope) ||
+          !McpOAuthReadStrField(item, "client_id", rec.client_id)) {
+        return Fail(ErrorCode::kParseError,
+                    "malformed MCP credential store '" + path +
+                        "': invalid credential string field");
+      }
+      if (const pike::json::View exp = item.Find("expires_at_unix_ms"); exp) {
+        const auto n = exp.AsInt64();
+        if (!n.has_value()) {
+          return Fail(ErrorCode::kParseError,
+                      "malformed MCP credential store '" + path +
+                          "': \"expires_at_unix_ms\" must be an integer");
+        }
+        rec.expires_at_unix_ms = *n;
+      }
+      if (rec.server_url.empty()) {
+        return Fail(ErrorCode::kParseError,
+                    "malformed MCP credential store '" + path +
+                        "': entry is missing \"server_url\"");
+      }
+      if (rec.token_type.empty()) rec.token_type = "Bearer";
+      credentials.push_back(std::move(rec));
+    }
   }
-  return std::move(wire.credentials);
+  return credentials;
 }
 
 Status WriteCredentialStore(const std::string& path,
                             const std::vector<CredentialRecord>& creds) {
-  mcp_oauth_wire::CredentialStoreWire wire{.credentials = creds};
-  std::string json;
-  if (const auto ec = pike::json::Write(wire, json); ec) {
-    return Fail(ErrorCode::kInternal,
-                "failed to encode MCP credential store: " +
-                    glz::format_error(ec, json));
+  pike::json::Writer w;
+  w.BeginObject();
+  w.BeginArray("credentials");
+  for (const CredentialRecord& c : creds) {
+    w.BeginObject();
+    w.Field("server_url", c.server_url);
+    w.Field("access_token", c.access_token);
+    w.Field("refresh_token", c.refresh_token);
+    w.Field("token_type", c.token_type);
+    w.Field("scope", c.scope);
+    w.Field("expires_at_unix_ms", c.expires_at_unix_ms);
+    w.Field("client_id", c.client_id);
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+  const std::string json = w.Finish();
+  if (json.empty()) {
+    return Fail(ErrorCode::kInternal, "failed to encode MCP credential store");
   }
   return pike::WriteFileAtomically(path, json,
                                    {.mode = 0600,
@@ -414,7 +502,7 @@ struct McpOAuthSession::Impl {
   Result<CredentialRecord> ParseTokenResponse(const FormResponse& resp,
                                               std::string prev_refresh) const {
     mcp_oauth_wire::TokenResponseWire wire;
-    const bool parsed = !glz::read<mcp_oauth_wire::kReadOpts>(wire, resp.body);
+    const bool parsed = McpOAuthParseTokenWire(resp.body, wire);
     if (resp.status < 200 || resp.status >= 300) {
       std::string msg =
           "OAuth token endpoint returned HTTP " + std::to_string(resp.status);

@@ -42,54 +42,53 @@ std::int32_t AnthropicThinkingBudget(ThinkingLevel level) noexcept {
   return i < kBudgets.size() ? kBudgets[i] : 0;
 }
 
-glz::generic MakeCacheControl(CacheRetention r) {
-  glz::generic::object_t cc;
+pike::json::Value MakeCacheControl(CacheRetention r) {
+  pike::json::Object cc;
   cc["type"] = "ephemeral";
   if (r == CacheRetention::kLong) cc["ttl"] = "1h";
-  return cc;
+  return pike::json::Value{std::move(cc)};
 }
 
-void InjectCacheControlOnLastBlock(glz::generic::array_t& arr,
-                                   CacheRetention r) {
+void InjectCacheControlOnLastBlock(pike::json::Array& arr, CacheRetention r) {
   if (r == CacheRetention::kNone) return;
   for (auto it = arr.rbegin(); it != arr.rend(); ++it) {
-    if (!it->is_object()) continue;
-    auto& obj = it->get_object();
-    const std::string t = FindStr(obj, "type").value_or("");
+    auto* obj = it->AsObject();
+    if (obj == nullptr) continue;
+    const std::string_view t = it->GetString("type").value_or("");
     if (t == "thinking" || t == "redacted_thinking") continue;
-    obj["cache_control"] = MakeCacheControl(r);
+    (*obj)["cache_control"] = MakeCacheControl(r);
     return;
   }
 }
 
-glz::generic MakeAnthropicTextBlock(std::string_view text) {
-  glz::generic::object_t obj;
+pike::json::Value MakeAnthropicTextBlock(std::string_view text) {
+  pike::json::Object obj;
   obj["type"] = "text";
   obj["text"] = std::string{text};
-  return obj;
+  return pike::json::Value{std::move(obj)};
 }
 
-glz::generic BuildAnthropicContentBlock(const ContentBlock& block) {
+pike::json::Value BuildAnthropicContentBlock(const ContentBlock& block) {
   return std::visit(
       pike::Overloaded{
           [](const TextBlock& t) { return MakeAnthropicTextBlock(t.text); },
-          [](const ImageBlock& img) -> glz::generic {
-            glz::generic::object_t src;
+          [](const ImageBlock& img) -> pike::json::Value {
+            pike::json::Object src;
             src["type"] = "base64";
             src["media_type"] =
                 img.mime_type.empty() ? "image/png" : img.mime_type;
             src["data"] = img.data;
-            glz::generic::object_t obj;
+            pike::json::Object obj;
             obj["type"] = "image";
-            obj["source"].data = std::move(src);
-            return obj;
+            obj["source"] = std::move(src);
+            return pike::json::Value{std::move(obj)};
           },
       },
       block);
 }
 
-glz::generic::array_t BuildAnthropicAssistantBlocks(const ModelMessage& msg) {
-  glz::generic::array_t arr;
+pike::json::Array BuildAnthropicAssistantBlocks(const ModelMessage& msg) {
+  pike::json::Array arr;
   for (const AssistantBlock& block : msg.blocks) {
     std::visit(pike::Overloaded{
                    [&](const TextBlock& t) {
@@ -98,26 +97,26 @@ glz::generic::array_t BuildAnthropicAssistantBlocks(const ModelMessage& msg) {
                    },
                    [&](const ThinkingBlock& th) {
                      if (th.signature.starts_with(kRedactedThinkingPrefix)) {
-                       glz::generic::object_t obj;
+                       pike::json::Object obj;
                        obj["type"] = "redacted_thinking";
                        obj["data"] =
                            th.signature.substr(kRedactedThinkingPrefix.size());
-                       arr.push_back(std::move(obj));
+                       arr.push_back(pike::json::Value{std::move(obj)});
                      } else if (!th.signature.empty()) {
-                       glz::generic::object_t obj;
+                       pike::json::Object obj;
                        obj["type"] = "thinking";
                        obj["thinking"] = th.thinking;
                        obj["signature"] = th.signature;
-                       arr.push_back(std::move(obj));
+                       arr.push_back(pike::json::Value{std::move(obj)});
                      }
                    },
                    [&](const ToolUseBlock& tu) {
-                     glz::generic::object_t obj;
+                     pike::json::Object obj;
                      obj["type"] = "tool_use";
                      obj["id"] = tu.id;
                      obj["name"] = tu.name;
                      obj["input"] = ParseObjectOrEmpty(tu.input_json);
-                     arr.push_back(std::move(obj));
+                     arr.push_back(pike::json::Value{std::move(obj)});
                    },
                },
                block);
@@ -132,24 +131,24 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
 
   pike::Status FeedSseEvent(const pike::SseParser::Event& sse) {
     if (sse.data.empty() || sse.name == "ping") return pike::Ok();
-    PIKE_ASSIGN_OR_RETURN(glz::generic doc,
+    PIKE_ASSIGN_OR_RETURN(pike::json::Doc doc,
                           ParseSseJson(sse.data, "Anthropic"));
-    const auto& obj = doc.get_object();
+    const pike::json::View obj = doc.Root();
     const std::string type = FindStr(obj, "type").value_or(sse.name);
 
     if (type == "error") {
-      const auto* e = FindObj(obj, "error");
+      const pike::json::View e = FindObj(obj, "error");
       return std::unexpected(
           detail::ClassifyStreamErrorFields(
-              e ? FindStr(*e, "type").value_or("") : "",
-              e ? FindStr(*e, "message").value_or("Anthropic stream error")
+              e ? FindStr(e, "type").value_or("") : "",
+              e ? FindStr(e, "message").value_or("Anthropic stream error")
                 : "Anthropic stream error",
               "Anthropic")
               .WithPartialOutputEmitted(emitted_any_));
     }
     if (type == "message_start") {
-      if (const auto* m = FindObj(obj, "message")) {
-        if (const auto* u = FindObj(*m, "usage")) ApplyUsage(*u);
+      if (const pike::json::View m = FindObj(obj, "message")) {
+        if (const pike::json::View u = FindObj(m, "usage")) ApplyUsage(u);
       }
       return pike::Ok();
     }
@@ -174,8 +173,8 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
       return pike::Ok();
     }
     if (type == "message_delta") {
-      if (const auto* d = FindObj(obj, "delta")) {
-        if (const auto sr = FindStr(*d, "stop_reason")) {
+      if (const pike::json::View d = FindObj(obj, "delta")) {
+        if (const auto sr = FindStr(d, "stop_reason")) {
           if (*sr == "tool_use")
             finish_reason_ = FinishReason::kToolCalls;
           else if (*sr == "max_tokens")
@@ -186,7 +185,7 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
             finish_reason_ = FinishReason::kStop;
         }
       }
-      if (const auto* u = FindObj(obj, "usage")) ApplyUsage(*u);
+      if (const pike::json::View u = FindObj(obj, "usage")) ApplyUsage(u);
       return pike::Ok();
     }
     if (type == "message_stop") return Finalize();
@@ -215,54 +214,54 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
     std::string type{}, tool_id{}, tool_name{}, tool_args{};
   };
 
-  void HandleBlockStart(const glz::generic::object_t& obj) {
+  void HandleBlockStart(pike::json::View obj) {
     const auto idx =
         static_cast<std::size_t>(FindInt64(obj, "index").value_or(0));
-    const auto* b = FindObj(obj, "content_block");
-    if (b == nullptr) return;
-    const std::string bt = FindStr(*b, "type").value_or("");
+    const pike::json::View b = FindObj(obj, "content_block");
+    if (!b) return;
+    const std::string bt = FindStr(b, "type").value_or("");
     BlockState& st = blocks_[idx];
     st.type = bt;
     if (bt == "tool_use") {
-      st.tool_id = FindStr(*b, "id").value_or("");
-      st.tool_name = FindStr(*b, "name").value_or("");
+      st.tool_id = FindStr(b, "id").value_or("");
+      st.tool_name = FindStr(b, "name").value_or("");
       Emit(ToolCallDelta{.index = idx, .id = st.tool_id, .name = st.tool_name});
     } else if (bt == "redacted_thinking") {
-      if (const auto d = FindStr(*b, "data")) {
+      if (const auto d = FindStr(b, "data")) {
         Emit(ThinkingSignature{.signature =
                                    std::string{kRedactedThinkingPrefix} + *d});
       }
     } else if (bt == "text") {
-      if (const auto t = FindStr(*b, "text"); t && !t->empty()) {
+      if (const auto t = FindStr(b, "text"); t && !t->empty()) {
         Emit(TextDelta{.text = *t});
       }
     } else if (bt == "thinking") {
-      if (const auto t = FindStr(*b, "thinking"); t && !t->empty()) {
+      if (const auto t = FindStr(b, "thinking"); t && !t->empty()) {
         Emit(ReasoningDelta{.text = *t});
       }
     }
   }
 
-  pike::Status HandleBlockDelta(const glz::generic::object_t& obj) {
+  pike::Status HandleBlockDelta(pike::json::View obj) {
     const auto idx =
         static_cast<std::size_t>(FindInt64(obj, "index").value_or(0));
-    const auto* d = FindObj(obj, "delta");
-    if (d == nullptr) return pike::Ok();
-    const std::string dt = FindStr(*d, "type").value_or("");
+    const pike::json::View d = FindObj(obj, "delta");
+    if (!d) return pike::Ok();
+    const std::string dt = FindStr(d, "type").value_or("");
     if (dt == "text_delta") {
-      if (const auto p = FindStr(*d, "text"); p && !p->empty()) {
+      if (const auto p = FindStr(d, "text"); p && !p->empty()) {
         Emit(TextDelta{.text = *p});
       }
     } else if (dt == "thinking_delta") {
-      if (const auto p = FindStr(*d, "thinking"); p && !p->empty()) {
+      if (const auto p = FindStr(d, "thinking"); p && !p->empty()) {
         Emit(ReasoningDelta{.text = *p});
       }
     } else if (dt == "signature_delta") {
-      if (const auto p = FindStr(*d, "signature"); p && !p->empty()) {
+      if (const auto p = FindStr(d, "signature"); p && !p->empty()) {
         Emit(ThinkingSignature{.signature = *p});
       }
     } else if (dt == "input_json_delta") {
-      if (const auto p = FindStr(*d, "partial_json")) {
+      if (const auto p = FindStr(d, "partial_json")) {
         PIKE_TRY(
             ConsumeToolBytes(p->size(), "Anthropic stream tool_use arguments"));
         BlockState& st = blocks_[idx];
@@ -276,7 +275,7 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
     return pike::Ok();
   }
 
-  void ApplyUsage(const glz::generic::object_t& u) {
+  void ApplyUsage(pike::json::View u) {
     saw_usage_ = true;
     if (const auto v = FindInt64(u, "input_tokens")) usage_.input = *v;
     if (const auto v = FindInt64(u, "output_tokens")) usage_.output = *v;
@@ -298,7 +297,7 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
         pike::ErrorCode::kInvalidArgument,
         "Anthropic protocol adapter requires a non-empty model id");
   }
-  glz::generic::object_t root;
+  pike::json::Object root;
   root["model"] = bare;
   root["stream"] = true;
 
@@ -306,10 +305,10 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
   std::int32_t max_tokens = request.sampling.max_tokens.value_or(8192);
   if (budget > 0) {
     max_tokens = std::max(max_tokens, budget + 4096);
-    glz::generic::object_t th;
+    pike::json::Object th;
     th["type"] = "enabled";
     th["budget_tokens"] = budget;
-    root["thinking"].data = std::move(th);
+    root["thinking"] = std::move(th);
   } else if (request.sampling.temperature.has_value()) {
     root["temperature"] = *request.sampling.temperature;
   }
@@ -317,20 +316,22 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
 
   const CacheRetention retention = request.cache.retention;
   if (!request.system.empty()) {
-    glz::generic sys_block = MakeAnthropicTextBlock(request.system);
+    pike::json::Value sys_block = MakeAnthropicTextBlock(request.system);
     if (retention != CacheRetention::kNone && request.cache.cache_system) {
-      sys_block.get_object()["cache_control"] = MakeCacheControl(retention);
+      if (auto* sobj = sys_block.AsObject()) {
+        (*sobj)["cache_control"] = MakeCacheControl(retention);
+      }
     }
-    glz::generic::array_t arr;
+    pike::json::Array arr;
     arr.push_back(std::move(sys_block));
-    root["system"].data = std::move(arr);
+    root["system"] = std::move(arr);
   }
   if (!request.tools.empty()) {
-    glz::generic::array_t arr;
+    pike::json::Array arr;
     arr.reserve(request.tools.size());
     for (std::size_t i = 0; i < request.tools.size(); ++i) {
       const ToolSchema& t = request.tools[i];
-      glz::generic::object_t tobj;
+      pike::json::Object tobj;
       tobj["name"] = t.name;
       if (!t.description.empty()) tobj["description"] = t.description;
       tobj["input_schema"] = ParseObjectOrEmpty(t.parameters_json, true);
@@ -338,26 +339,27 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
           request.cache.cache_tools) {
         tobj["cache_control"] = MakeCacheControl(retention);
       }
-      arr.push_back(std::move(tobj));
+      arr.push_back(pike::json::Value{std::move(tobj)});
     }
-    root["tools"].data = std::move(arr);
+    root["tools"] = std::move(arr);
   }
 
   std::set<std::size_t> breakpoints(request.cache.message_breakpoints.begin(),
                                     request.cache.message_breakpoints.end());
   struct EncodedMsg {
     std::string role{};
-    glz::generic::array_t blocks{};
+    pike::json::Array blocks{};
   };
   std::vector<EncodedMsg> encoded;
   encoded.reserve(request.messages.size());
-  auto push = [&](std::string role, glz::generic::array_t blocks, bool bp) {
+  auto push = [&](std::string role, pike::json::Array blocks, bool bp) {
     if (!encoded.empty() && encoded.back().role == role) {
       auto& prev = encoded.back().blocks;
       for (auto& b : blocks) prev.push_back(std::move(b));
-      if (bp && !prev.empty() && prev.back().is_object() &&
-          retention != CacheRetention::kNone) {
-        prev.back().get_object()["cache_control"] = MakeCacheControl(retention);
+      if (bp && !prev.empty() && retention != CacheRetention::kNone) {
+        if (auto* last_obj = prev.back().AsObject()) {
+          (*last_obj)["cache_control"] = MakeCacheControl(retention);
+        }
       }
       return;
     }
@@ -369,7 +371,7 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
     const ModelMessage& msg = request.messages[i];
     const bool bp = breakpoints.contains(i);
     if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-      glz::generic::array_t blocks;
+      pike::json::Array blocks;
       if (!msg.content_blocks.empty()) {
         for (const auto& cb : msg.content_blocks) {
           blocks.push_back(BuildAnthropicContentBlock(cb));
@@ -379,27 +381,27 @@ pike::Result<std::string> EncodeAnthropicRequestJson(
       }
       push("user", std::move(blocks), bp);
     } else if (msg.role == MessageRole::kTool) {
-      glz::generic::object_t tr;
+      pike::json::Object tr;
       tr["type"] = "tool_result";
       tr["tool_use_id"] = msg.tool_call_id;
       tr["content"] = detail::EncodeToolContent(msg, BuildAnthropicContentBlock,
                                                 MakeAnthropicTextBlock);
-      glz::generic::array_t blocks;
-      blocks.push_back(std::move(tr));
+      pike::json::Array blocks;
+      blocks.push_back(pike::json::Value{std::move(tr)});
       push("user", std::move(blocks), bp);
     } else if (msg.role == MessageRole::kAssistant) {
       push("assistant", BuildAnthropicAssistantBlocks(msg), bp);
     }
   }
-  glz::generic::array_t msgs;
+  pike::json::Array msgs;
   msgs.reserve(encoded.size());
   for (auto& m : encoded) {
-    glz::generic::object_t mobj;
-    mobj["role"].data = std::move(m.role);
-    mobj["content"].data = std::move(m.blocks);
-    msgs.push_back(std::move(mobj));
+    pike::json::Object mobj;
+    mobj["role"] = std::move(m.role);
+    mobj["content"] = std::move(m.blocks);
+    msgs.push_back(pike::json::Value{std::move(mobj)});
   }
-  root["messages"].data = std::move(msgs);
+  root["messages"] = std::move(msgs);
   return SerializeRoot(std::move(root), "Anthropic");
 }
 

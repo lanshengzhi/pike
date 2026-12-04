@@ -286,16 +286,22 @@ FetchContent_MakeAvailable(doctest)
 
 # ---- Serialization & Transport Dependencies ----
 
-# glaze (exception-free JSON reflection/parsing for provider wire protocols)
+# yyjson (pure C99 RFC-8259 JSON parser/serializer for pike_support).
+# Linked PRIVATE into pike_support; <yyjson.h> stays confined to Json.cpp.
+set(YYJSON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(YYJSON_BUILD_DOC OFF CACHE BOOL "" FORCE)
+set(YYJSON_BUILD_FUZZER OFF CACHE BOOL "" FORCE)
+set(YYJSON_BUILD_MISC OFF CACHE BOOL "" FORCE)
+set(YYJSON_INSTALL OFF CACHE BOOL "" FORCE)
 pike_declare_dependency(
-  glaze
-  GIT_REPOSITORY https://github.com/stephenberry/glaze.git
-  GIT_TAG        v9.1.0
+  yyjson
+  GIT_REPOSITORY https://github.com/ibireme/yyjson.git
+  GIT_TAG        0.13.0
   GIT_SHALLOW    TRUE
   SYSTEM
   EXCLUDE_FROM_ALL
 )
-FetchContent_MakeAvailable(glaze)
+FetchContent_MakeAvailable(yyjson)
 
 # libcurl (system): multi-socket HTTP/SSE transport for pike_support.
 # Header hygiene: <curl/curl.h> is confined to .cpp translation units.

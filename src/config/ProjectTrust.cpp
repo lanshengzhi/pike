@@ -5,10 +5,8 @@
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/FileLock.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <array>
 #include <cerrno>
@@ -89,22 +87,24 @@ pike::Result<std::map<std::string, std::optional<bool>>> ReadTrustMap(
         "failed to read trust store " + trust_path + ": " + read_err);
   }
 
-  const std::string& stripped = *content;
-  glz::generic parsed{};
-  if (const auto parse_ec = glz::read_json(parsed, stripped); parse_ec) {
+  const auto parsed = pike::json::ParseDoc(*content);
+  if (!parsed.has_value()) {
     return pike::Fail(pike::ErrorCode::kParseError,
                       "failed to parse trust store " + trust_path + ": " +
-                          glz::format_error(parse_ec, stripped));
+                          parsed.error().message);
   }
-  if (!parsed.is_object()) {
+  const pike::json::View root = parsed->Root();
+  if (!root.IsObject()) {
     return pike::Fail(
         pike::ErrorCode::kParseError,
         "invalid trust store " + trust_path + ": expected a JSON object");
   }
-  for (const auto& [key, value] : parsed.get_object()) {
-    if (value.is_boolean()) {
-      data[key] = value.get_boolean();
-    } else if (value.is_null()) {
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string key{it.Key()};
+    const pike::json::View value = it.Value();
+    if (const auto b = value.AsBool()) {
+      data[key] = b;
+    } else if (value.IsNull()) {
       data[key] = std::nullopt;
     } else {
       return pike::Fail(pike::ErrorCode::kParseError,
@@ -130,29 +130,18 @@ pike::Status WriteTrustMap(
   }
 
   // Deterministic sorted pretty JSON with trailing newline (matches pi).
-  std::string json = "{\n";
-  bool first = true;
+  pike::json::Writer writer;
+  writer.BeginObject();
   for (const auto& [key, val] : data) {
-    if (!first) {
-      json += ",\n";
-    }
-    first = false;
-    const std::string encoded_key = pike::json::WriteOrEmpty(key);
-    json += "  ";
-    json += encoded_key;
-    json += ": ";
-    if (!val.has_value()) {
-      json += "null";
-    } else {
-      json += *val ? "true" : "false";
-    }
+    writer.NullableField(key, val);
   }
-  if (!first) {
-    json += "\n";
-  } else {
-    json = "{";
+  writer.EndObject();
+  std::string json = writer.FinishPretty();
+  if (json.empty()) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "failed to serialize trust store " + trust_path);
   }
-  json += "}\n";
+  json.push_back('\n');
 
   return pike::WriteFileAtomically(trust_path, json,
                                    {.mode = 0644,

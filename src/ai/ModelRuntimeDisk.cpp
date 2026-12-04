@@ -25,7 +25,6 @@
 namespace pike::ai::detail {
 namespace {
 
-using pike::ToLowerAscii;
 using pike::TrimAscii;
 
 DeclaredModelEntry ConvertDeclaredModel(
@@ -220,7 +219,7 @@ bool IsOfflineEnv() noexcept {
   if (raw == nullptr || *raw == '\0') {
     return false;
   }
-  const std::string lower = ToLowerAscii(TrimAscii(raw));
+  const std::string lower = pike::ToLowerAscii(pike::TrimAscii(raw));
   return lower == "1" || lower == "true" || lower == "yes" || lower == "on";
 }
 
@@ -404,7 +403,7 @@ pike::Result<AddProviderResult> PersistAddProvider(
   std::string trimmed_env{};
   switch (request.auth_mode) {
     case ProviderAuthMode::kStoredKey: {
-      trimmed_key = std::string{TrimAscii(request.api_key)};
+      trimmed_key = std::string{pike::TrimAscii(request.api_key)};
       if (trimmed_key.empty()) {
         return pike::Fail(pike::ErrorCode::kInvalidArgument,
                           "API key must not be empty when using stored key "
@@ -413,7 +412,7 @@ pike::Result<AddProviderResult> PersistAddProvider(
       break;
     }
     case ProviderAuthMode::kEnvVar: {
-      trimmed_env = std::string{TrimAscii(request.api_key_env)};
+      trimmed_env = std::string{pike::TrimAscii(request.api_key_env)};
       PIKE_TRY(ValidateEnvVarName(trimmed_env));
       break;
     }
@@ -472,7 +471,7 @@ pike::Result<AddProviderResult> PersistAddProvider(
 
   std::optional<std::string> resolved_default_model{};
   if (request.default_model.has_value()) {
-    const std::string_view dm = TrimAscii(*request.default_model);
+    const std::string_view dm = pike::TrimAscii(*request.default_model);
     if (!dm.empty()) {
       if (dm.find('/') != std::string_view::npos) {
         resolved_default_model = std::string{dm};
@@ -520,7 +519,7 @@ pike::Result<std::string> PersistLoginProvider(
     const ResolvedDiskDirs& dirs, std::optional<bool> project_trusted,
     std::string_view name, std::string_view api_key) {
   PIKE_TRY(ValidateProviderName(name));
-  const std::string_view trimmed_key = TrimAscii(api_key);
+  const std::string_view trimmed_key = pike::TrimAscii(api_key);
   if (trimmed_key.empty()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "API key must not be empty");

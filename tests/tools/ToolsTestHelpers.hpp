@@ -1,7 +1,8 @@
 #pragma once
 
+#include "JsonTestHelpers.hpp"
+
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
@@ -84,14 +85,7 @@ inline Result<tools::McpHost> StartMcpHostSync(
 
 inline tools::bash_kernel::BashDetailsWire ParseBashDetailsJson(
     std::string_view json) {
-  glz::generic_u64 doc{};
-  INFO(json);
-  REQUIRE(!glz::read_json(doc, json));
-  REQUIRE(doc.is_object());
-  CHECK_FALSE(doc.contains("output"));
-  tools::bash_kernel::BashDetailsWire wire{};
-  REQUIRE(!glz::read_json(wire, json));
-  return wire;
+  return ParseBashDetailsValue(ParseJson(json));
 }
 
 inline tools::bash_kernel::BashDetailsWire ParseBashDetails(

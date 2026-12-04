@@ -1,32 +1,23 @@
 #include "Keybindings.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace pike::tui {
-
-// ---- Declarative keybindings Wire types -------------------------------------
-namespace keybindings_wire {
-
-using KeybindingList = std::vector<std::string>;
-using KeybindingValueWire = std::variant<std::string, KeybindingList>;
-
-}  // namespace keybindings_wire
 
 namespace {
 
@@ -351,32 +342,32 @@ std::vector<KeybindingDefinition> DefaultDefinitions() {
   return defs;
 }
 
-std::vector<std::string> NormalizeWireValue(
-    const keybindings_wire::KeybindingValueWire& wire_val) {
-  std::vector<std::string> keys;
-  std::visit(
-      [&](const auto& v) {
-        using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_same_v<T, std::string>) {
-          const std::string norm = NormalizeKeyId(v);
-          if (!norm.empty()) {
-            keys.push_back(norm);
-          }
-        } else if constexpr (std::is_same_v<T,
-                                            keybindings_wire::KeybindingList>) {
-          keys.reserve(v.size());
-          for (const std::string& item : v) {
-            const std::string norm = NormalizeKeyId(item);
-            if (!norm.empty()) {
-              keys.push_back(norm);
-            }
-          }
-        } else {
-          static_assert(false, "unhandled KeybindingValueWire alternative");
-        }
-      },
-      wire_val);
-  return keys;
+std::optional<std::vector<std::string>> ParseKeybindingValue(
+    pike::json::View value) {
+  if (const auto s = value.AsString(); s.has_value()) {
+    std::vector<std::string> keys;
+    const std::string norm = NormalizeKeyId(*s);
+    if (!norm.empty()) {
+      keys.push_back(norm);
+    }
+    return keys;
+  }
+  if (value.IsArray()) {
+    std::vector<std::string> keys;
+    keys.reserve(value.Size());
+    for (auto it = value.ArrayIter(); it.Next();) {
+      const auto item = it.Value().AsString();
+      if (!item.has_value()) {
+        return std::nullopt;
+      }
+      const std::string norm = NormalizeKeyId(*item);
+      if (!norm.empty()) {
+        keys.push_back(norm);
+      }
+    }
+    return keys;
+  }
+  return std::nullopt;
 }
 
 std::string FormatKeyWithModifiers(std::string_view base, bool shift, bool ctrl,
@@ -627,8 +618,8 @@ void KeybindingsManager::LoadFromJsonString(std::string_view json_text,
     return;
   }
 
-  std::map<std::string, glz::raw_json> raw_entries{};
-  if (const auto ec = glz::read_json(raw_entries, json_text); ec) {
+  auto doc = pike::json::ParseDoc(json_text);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
     constexpr std::string_view kErr =
         "invalid keybindings.json: expected JSON object";
     warnings_.emplace_back(kErr);
@@ -639,18 +630,23 @@ void KeybindingsManager::LoadFromJsonString(std::string_view json_text,
     return;
   }
 
+  std::map<std::string, pike::json::View, std::less<>> raw_entries;
+  for (auto it = doc->Root().ObjectIter(); it.Next();) {
+    raw_entries.insert_or_assign(std::string{it.Key()}, it.Value());
+  }
+
   for (const auto& [raw_key, raw_val] : raw_entries) {
     if (raw_key == "$schema") {
       continue;
     }
     if (IsSupportedKeybinding(raw_key)) {
-      keybindings_wire::KeybindingValueWire wire_val{};
-      if (const auto ec = glz::read_json(wire_val, raw_val.str); ec) {
+      auto parsed_keys = ParseKeybindingValue(raw_val);
+      if (!parsed_keys.has_value()) {
         warnings_.push_back("invalid value for keybindings.json key '" +
                             raw_key + "': expected key string or string array");
         continue;
       }
-      user_overrides_[raw_key] = NormalizeWireValue(wire_val);
+      user_overrides_[raw_key] = std::move(*parsed_keys);
       continue;
     }
     warnings_.push_back("unknown keybindings.json key '" + raw_key +

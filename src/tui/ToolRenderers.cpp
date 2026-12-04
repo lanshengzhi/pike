@@ -3,13 +3,13 @@
 #include "BuiltinToolCall.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
+#include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -17,9 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include "pike/support/StrFormat.hpp"
-
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -141,15 +140,6 @@ std::vector<std::string> RenderBoxedLines(
   return out;
 }
 
-namespace detail::edit_details_wire {
-
-struct EditDetailsWire {
-  std::optional<glz::raw_json> diff{};
-  std::optional<glz::raw_json> first_changed_line{};
-};
-
-}  // namespace detail::edit_details_wire
-
 namespace {
 
 constexpr std::size_t kReadPreviewLines = 10;
@@ -169,8 +159,6 @@ constexpr std::size_t kFallbackPreviewLines = 10;
 constexpr int kCollapsedArgsMaxChars = 100;
 constexpr std::size_t kMaxPairedIntraLineDiffRun = 16;
 constexpr std::size_t kMaxLcsDpCells = 4096;
-
-using JsonObject = std::map<std::string, glz::raw_json, std::less<>>;
 
 struct CardRenderCtx {
   int content_w{1};
@@ -228,16 +216,147 @@ std::optional<Int> ParseInteger(std::string_view text) {
   return value;
 }
 
-std::optional<JsonObject> ParseJsonObject(std::string_view json) {
+namespace tr_json {
+
+std::optional<pike::json::Doc> ParseJsonObjectDoc(std::string_view json) {
   if (TrimAscii(json).empty()) {
     return std::nullopt;
   }
-  JsonObject obj;
-  if (glz::read_json(obj, json)) {
+  auto doc = pike::json::ParseDoc(json);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
     return std::nullopt;
   }
-  return obj;
+  return std::move(*doc);
 }
+
+bool ReadStr(pike::json::View obj, std::string_view key, std::string& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out.assign(*s);
+  return true;
+}
+
+bool ReadOptStr(pike::json::View obj, std::string_view key,
+                std::optional<std::string>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out.emplace(*s);
+  return true;
+}
+
+bool ReadBool(pike::json::View obj, std::string_view key, bool& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return false;
+  }
+  out = *b;
+  return true;
+}
+
+bool ReadUint64(pike::json::View obj, std::string_view key,
+                std::uint64_t& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto val = v.AsUint64();
+  if (!val.has_value()) {
+    return false;
+  }
+  out = *val;
+  return true;
+}
+
+bool ReadOptUint64(pike::json::View obj, std::string_view key,
+                   std::optional<std::uint64_t>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return true;
+  }
+  const auto val = v.AsUint64();
+  if (!val.has_value()) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+bool ReadOptInt(pike::json::View obj, std::string_view key,
+                std::optional<int>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return true;
+  }
+  const auto val = v.AsInt64();
+  if (!val.has_value() ||
+      *val < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+      *val > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
+  out = static_cast<int>(*val);
+  return true;
+}
+
+bool ReadBudgetUsage(pike::json::View obj, std::string_view key,
+                     pike::tools::bash_kernel::BudgetUsage& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  if (!v.IsObject()) {
+    return false;
+  }
+  return ReadUint64(v, "lines", out.lines) &&
+         ReadUint64(v, "chars", out.chars) &&
+         ReadUint64(v, "est_tokens", out.est_tokens);
+}
+
+bool ReadCodemodeCalls(
+    pike::json::View obj, std::string_view key,
+    std::vector<pike::tools::codemode::CodemodeCallWire>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  if (!v.IsArray()) {
+    return false;
+  }
+  out.reserve(v.Size());
+  for (auto it = v.ArrayIter(); it.Next();) {
+    const pike::json::View elem = it.Value();
+    if (!elem.IsObject()) {
+      return false;
+    }
+    pike::tools::codemode::CodemodeCallWire call{};
+    if (!ReadUint64(elem, "id", call.id) || !ReadStr(elem, "name", call.name) ||
+        !ReadStr(elem, "args_preview", call.args_preview) ||
+        !ReadStr(elem, "status", call.status) ||
+        !ReadOptUint64(elem, "duration_ms", call.duration_ms) ||
+        !ReadOptStr(elem, "error_preview", call.error_preview)) {
+      return false;
+    }
+    out.push_back(std::move(call));
+  }
+  return true;
+}
+
+}  // namespace tr_json
 
 std::string FormatSafePath(const std::optional<std::string>& raw_path,
                            std::string_view empty_fallback = ".") {
@@ -983,25 +1102,17 @@ struct DecodedEditDetails {
 
 DecodedEditDetails DecodeEditDetails(std::string_view details_json) {
   DecodedEditDetails out{};
-  if (TrimAscii(details_json).empty()) {
+  const auto doc = tr_json::ParseJsonObjectDoc(details_json);
+  if (!doc.has_value()) {
     return out;
   }
-  detail::edit_details_wire::EditDetailsWire wire{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(wire,
-                                                           details_json)) {
-    return out;
+  const pike::json::View root = doc->Root();
+  if (const auto diff = root.GetString("diff"); diff.has_value()) {
+    out.diff.assign(*diff);
   }
-  if (wire.diff.has_value()) {
-    std::string diff;
-    if (!glz::read_json(diff, wire.diff->str)) {
-      out.diff = std::move(diff);
-    }
-  }
-  if (wire.first_changed_line.has_value()) {
-    std::int64_t line_num = 0;
-    if (!glz::read_json(line_num, wire.first_changed_line->str)) {
-      out.first_changed_line = line_num;
-    }
+  if (const auto line_num = root.GetInt64("first_changed_line");
+      line_num.has_value()) {
+    out.first_changed_line = line_num;
   }
   return out;
 }
@@ -1077,10 +1188,34 @@ std::optional<pike::tools::bash_kernel::BashDetailsWire> ParseBashCardDetails(
   if (details_json.empty()) {
     return std::nullopt;
   }
+  auto doc = pike::json::ParseDoc(details_json);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    return std::nullopt;
+  }
+  const pike::json::View root = doc->Root();
   pike::tools::bash_kernel::BashDetailsWire parsed{};
-  const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
-      parsed, details_json);
-  if (ec) {
+  if (!tr_json::ReadStr(root, "execution_stop", parsed.execution_stop) ||
+      !tr_json::ReadOptStr(root, "job_id", parsed.job_id) ||
+      !tr_json::ReadOptInt(root, "exit_code", parsed.exit_code) ||
+      !tr_json::ReadOptInt(root, "signal", parsed.signal) ||
+      !tr_json::ReadOptStr(root, "signal_name", parsed.signal_name) ||
+      !tr_json::ReadUint64(root, "wall_time_ms", parsed.wall_time_ms) ||
+      !tr_json::ReadOptUint64(root, "foreground_timeout_ms",
+                              parsed.foreground_timeout_ms) ||
+      !tr_json::ReadOptUint64(root, "requested_timeout_ms",
+                              parsed.requested_timeout_ms) ||
+      !tr_json::ReadBool(root, "orphaned_processes_killed",
+                         parsed.orphaned_processes_killed) ||
+      !tr_json::ReadBool(root, "truncated", parsed.truncated) ||
+      !tr_json::ReadBool(root, "binary", parsed.binary) ||
+      !tr_json::ReadBool(root, "lossy", parsed.lossy) ||
+      !tr_json::ReadUint64(root, "total_bytes", parsed.total_bytes) ||
+      !tr_json::ReadUint64(root, "total_lines", parsed.total_lines) ||
+      !tr_json::ReadUint64(root, "spill_elided_bytes",
+                           parsed.spill_elided_bytes) ||
+      !tr_json::ReadBudgetUsage(root, "budget_used", parsed.budget_used) ||
+      !tr_json::ReadOptStr(root, "spill_path", parsed.spill_path) ||
+      !tr_json::ReadOptStr(root, "spill_error", parsed.spill_error)) {
     return std::nullopt;
   }
   return parsed;
@@ -1383,12 +1518,37 @@ std::string FormatDurationMs(std::uint64_t ms) {
 
 std::optional<pike::tools::codemode::CodemodeDetailsWire>
 ParseCodemodeCardDetails(std::string_view details_json) {
-  if (TrimAscii(details_json).empty()) {
+  const auto doc = tr_json::ParseJsonObjectDoc(details_json);
+  if (!doc.has_value()) {
     return std::nullopt;
   }
+  const pike::json::View root = doc->Root();
   pike::tools::codemode::CodemodeDetailsWire parsed{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed,
-                                                           details_json)) {
+  if (!tr_json::ReadStr(root, "script_stop", parsed.script_stop) ||
+      !tr_json::ReadUint64(root, "wall_time_ms", parsed.wall_time_ms) ||
+      !tr_json::ReadUint64(root, "effective_timeout_ms",
+                           parsed.effective_timeout_ms) ||
+      !tr_json::ReadOptUint64(root, "requested_timeout_ms",
+                              parsed.requested_timeout_ms) ||
+      !tr_json::ReadBool(root, "timeout_clamped", parsed.timeout_clamped) ||
+      !tr_json::ReadBool(root, "exited_early", parsed.exited_early) ||
+      !tr_json::ReadBool(root, "worker_output_truncated",
+                         parsed.worker_output_truncated) ||
+      !tr_json::ReadBool(root, "truncated", parsed.truncated) ||
+      !tr_json::ReadUint64(root, "total_bytes", parsed.total_bytes) ||
+      !tr_json::ReadUint64(root, "total_lines", parsed.total_lines) ||
+      !tr_json::ReadBudgetUsage(root, "budget_used", parsed.budget_used) ||
+      !tr_json::ReadOptStr(root, "spill_path", parsed.spill_path) ||
+      !tr_json::ReadOptStr(root, "spill_error", parsed.spill_error) ||
+      !tr_json::ReadUint64(root, "nested_calls_total",
+                           parsed.nested_calls_total) ||
+      !tr_json::ReadUint64(root, "nested_calls_ok", parsed.nested_calls_ok) ||
+      !tr_json::ReadUint64(root, "nested_calls_failed",
+                           parsed.nested_calls_failed) ||
+      !tr_json::ReadUint64(root, "nested_calls_cancelled",
+                           parsed.nested_calls_cancelled) ||
+      !tr_json::ReadCodemodeCalls(root, "calls", parsed.calls) ||
+      !tr_json::ReadBool(root, "calls_truncated", parsed.calls_truncated)) {
     return std::nullopt;
   }
   return parsed;
@@ -1396,12 +1556,23 @@ ParseCodemodeCardDetails(std::string_view details_json) {
 
 std::optional<pike::tools::codemode::CodemodeProgressWire>
 ParseCodemodeCardProgress(std::string_view progress_json) {
-  if (TrimAscii(progress_json).empty()) {
+  const auto doc = tr_json::ParseJsonObjectDoc(progress_json);
+  if (!doc.has_value()) {
     return std::nullopt;
   }
+  const pike::json::View root = doc->Root();
   pike::tools::codemode::CodemodeProgressWire parsed{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed,
-                                                           progress_json)) {
+  if (!tr_json::ReadUint64(root, "nested_calls_total",
+                           parsed.nested_calls_total) ||
+      !tr_json::ReadUint64(root, "nested_calls_running",
+                           parsed.nested_calls_running) ||
+      !tr_json::ReadUint64(root, "nested_calls_ok", parsed.nested_calls_ok) ||
+      !tr_json::ReadUint64(root, "nested_calls_failed",
+                           parsed.nested_calls_failed) ||
+      !tr_json::ReadUint64(root, "nested_calls_cancelled",
+                           parsed.nested_calls_cancelled) ||
+      !tr_json::ReadCodemodeCalls(root, "calls", parsed.calls) ||
+      !tr_json::ReadBool(root, "calls_truncated", parsed.calls_truncated)) {
     return std::nullopt;
   }
   return parsed;
@@ -1712,22 +1883,28 @@ std::vector<std::string> RenderCodemodeCard(const ToolCardInput& input,
 
 std::vector<std::string> RenderGenericToolCard(const ToolCardInput& input,
                                                const CardRenderCtx& ctx) {
-  const std::optional<JsonObject> args = ParseJsonObject(input.arguments_json);
+  const auto args_doc = tr_json::ParseJsonObjectDoc(input.arguments_json);
+  std::map<std::string, pike::json::View, std::less<>> args;
+  if (args_doc.has_value()) {
+    for (auto it = args_doc->Root().ObjectIter(); it.Next();) {
+      args.insert_or_assign(std::string{it.Key()}, it.Value());
+    }
+  }
   const std::string safe_name = SanitizeUntrustedOneLine(input.tool_name);
   std::string header = ctx.theme.Fg(
       ThemeToken::kToolTitle,
       ctx.theme.Bold(safe_name.empty() ? std::string{"tool"} : safe_name));
 
   std::vector<std::string> out;
-  if (args.has_value() && !args->empty()) {
+  if (!args.empty()) {
     if (!ctx.expanded) {
       std::string pairs;
-      for (const auto& [k, v] : *args) {
+      for (const auto& [k, v] : args) {
         if (!pairs.empty()) {
           pairs.push_back(' ');
         }
-        pairs +=
-            SanitizeUntrustedOneLine(k) + "=" + SanitizeUntrustedOneLine(v.str);
+        pairs += SanitizeUntrustedOneLine(k) + "=" +
+                 SanitizeUntrustedOneLine(v.AsRawJson());
       }
       header +=
           " " + ctx.theme.Fg(ThemeToken::kMuted,
@@ -1735,13 +1912,14 @@ std::vector<std::string> RenderGenericToolCard(const ToolCardInput& input,
       AppendWrapped(out, header, ctx.content_w);
     } else {
       AppendWrapped(out, header, ctx.content_w);
-      for (const auto& [k, v] : *args) {
+      for (const auto& [k, v] : args) {
         const std::string safe_key = SanitizeUntrustedOneLine(k);
-        std::string decoded_str;
-        std::string val_text =
-            !glz::read_json(decoded_str, v.str)
-                ? ReplaceTabs(SanitizeUntrustedOutput(decoded_str))
-                : ReplaceTabs(SanitizeUntrustedOutput(v.str));
+        const auto decoded_str = v.AsString();
+        const std::string raw_fallback =
+            decoded_str.has_value() ? std::string{} : v.AsRawJson();
+        const std::string val_text = ReplaceTabs(SanitizeUntrustedOutput(
+            decoded_str.has_value() ? *decoded_str
+                                    : std::string_view{raw_fallback}));
         std::vector<std::string> val_lines = SplitLines(val_text);
         TrimTrailingEmptyLines(val_lines);
         if (val_lines.empty()) {

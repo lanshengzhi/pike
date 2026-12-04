@@ -2,11 +2,9 @@
 
 #include "CatalogParser.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -30,12 +29,9 @@
 
 namespace pike::ai {
 
-// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
 namespace model_catalog_cache_wire {
 
 constexpr std::uint32_t kCacheSchemaVersion = 1;
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-constexpr glz::opts kWriteOpts{.prettify = true};
 
 struct CachedModelWire {
   std::string id{};
@@ -62,6 +58,253 @@ struct CatalogCacheWire {
   std::uint32_t version{kCacheSchemaVersion};
   std::map<std::string, CachedProviderWire> providers{};
 };
+
+pike::Status ReadStringField(pike::json::View obj, std::string_view key,
+                             std::string& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return pike::Ok();
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected string for '" + std::string{key} + "'");
+  }
+  out = std::string{*s};
+  return pike::Ok();
+}
+
+pike::Status ReadBoolField(pike::json::View obj, std::string_view key,
+                           bool& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return pike::Ok();
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected boolean for '" + std::string{key} + "'");
+  }
+  out = *b;
+  return pike::Ok();
+}
+
+pike::Status ReadInt64Field(pike::json::View obj, std::string_view key,
+                            std::int64_t& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return pike::Ok();
+  const auto i = v.AsInt64();
+  if (!i.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected integer for '" + std::string{key} + "'");
+  }
+  out = *i;
+  return pike::Ok();
+}
+
+pike::Status ReadDoubleField(pike::json::View obj, std::string_view key,
+                             double& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return pike::Ok();
+  const auto d = v.AsDouble();
+  if (!d.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected number for '" + std::string{key} + "'");
+  }
+  out = *d;
+  return pike::Ok();
+}
+
+pike::Status ReadStringArrayField(pike::json::View obj, std::string_view key,
+                                  std::vector<std::string>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) return pike::Ok();
+  if (!v.IsArray()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected array for '" + std::string{key} + "'");
+  }
+  out.clear();
+  out.reserve(v.Size());
+  for (auto it = v.ArrayIter(); it.Next();) {
+    const auto s = it.Value().AsString();
+    if (!s.has_value()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "expected string element in '" + std::string{key} + "'");
+    }
+    out.emplace_back(*s);
+  }
+  return pike::Ok();
+}
+
+pike::Status ParsePricing(pike::json::View v,
+                          std::optional<ModelPricing>& out) {
+  if (!v || v.IsNull()) return pike::Ok();
+  if (!v.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected object for 'pricing'");
+  }
+  ModelPricing p{};
+  PIKE_TRY(ReadDoubleField(v, "input_per_million", p.input_per_million));
+  PIKE_TRY(ReadDoubleField(v, "output_per_million", p.output_per_million));
+  PIKE_TRY(
+      ReadDoubleField(v, "cache_read_per_million", p.cache_read_per_million));
+  PIKE_TRY(
+      ReadDoubleField(v, "cache_write_per_million", p.cache_write_per_million));
+  if (const pike::json::View cw1h = v.Find("cache_write_1h_per_million");
+      cw1h && !cw1h.IsNull()) {
+    const auto d = cw1h.AsDouble();
+    if (!d.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "expected number for 'cache_write_1h_per_million'");
+    }
+    p.cache_write_1h_per_million = d;
+  }
+  out = p;
+  return pike::Ok();
+}
+
+pike::Status ParsePromptCache(pike::json::View v,
+                              std::optional<PromptCacheMetadata>& out) {
+  if (!v || v.IsNull()) return pike::Ok();
+  if (!v.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected object for 'prompt_cache'");
+  }
+  PromptCacheMetadata pc{};
+  if (const pike::json::View sv = v.Find("short_ttl_seconds");
+      sv && !sv.IsNull()) {
+    const auto i = sv.AsInt64();
+    if (!i.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "expected integer for 'short_ttl_seconds'");
+    }
+    pc.short_ttl_seconds = i;
+  }
+  if (const pike::json::View lv = v.Find("long_ttl_seconds");
+      lv && !lv.IsNull()) {
+    const auto i = lv.AsInt64();
+    if (!i.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "expected integer for 'long_ttl_seconds'");
+    }
+    pc.long_ttl_seconds = i;
+  }
+  out = pc;
+  return pike::Ok();
+}
+
+pike::Status ParseCachedModel(pike::json::View v, CachedModelWire& out) {
+  if (!v.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected object for cached model entry");
+  }
+  PIKE_TRY(ReadStringField(v, "id", out.id));
+  PIKE_TRY(ReadStringField(v, "name", out.name));
+  PIKE_TRY(ReadStringField(v, "kind", out.kind));
+  PIKE_TRY(ReadStringArrayField(v, "input_modalities", out.input_modalities));
+  PIKE_TRY(
+      ReadBoolField(v, "has_explicit_modalities", out.has_explicit_modalities));
+  PIKE_TRY(ReadStringArrayField(v, "reasoning_levels", out.reasoning_levels));
+  PIKE_TRY(
+      ReadBoolField(v, "has_explicit_reasoning", out.has_explicit_reasoning));
+  PIKE_TRY(ReadInt64Field(v, "context_window", out.context_window));
+  PIKE_TRY(ReadInt64Field(v, "max_output_tokens", out.max_output_tokens));
+  PIKE_TRY(ParsePricing(v.Find("pricing"), out.pricing));
+  PIKE_TRY(ParsePromptCache(v.Find("prompt_cache"), out.prompt_cache));
+  return pike::Ok();
+}
+
+pike::Status ParseCatalogCache(pike::json::View root, CatalogCacheWire& out) {
+  if (!root.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected JSON object for model catalog cache");
+  }
+  if (const pike::json::View ver = root.Find("version"); ver) {
+    const auto u = ver.AsUint64();
+    if (!u.has_value() || *u > std::numeric_limits<std::uint32_t>::max()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "expected unsigned integer for 'version'");
+    }
+    out.version = static_cast<std::uint32_t>(*u);
+  }
+  if (const pike::json::View provs = root.Find("providers"); provs) {
+    if (!provs.IsObject()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "expected object for 'providers'");
+    }
+    for (auto pit = provs.ObjectIter(); pit.Next();) {
+      const pike::json::View pv = pit.Value();
+      if (!pv.IsObject()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "expected object for provider entry");
+      }
+      CachedProviderWire pw{};
+      PIKE_TRY(ReadStringField(pv, "endpoint_url", pw.endpoint_url));
+      PIKE_TRY(
+          ReadInt64Field(pv, "fetched_at_unix_sec", pw.fetched_at_unix_sec));
+      PIKE_TRY(ReadStringField(pv, "etag", pw.etag));
+      if (const pike::json::View mv = pv.Find("models"); mv) {
+        if (!mv.IsArray()) {
+          return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                            "expected array for 'models'");
+        }
+        pw.models.reserve(mv.Size());
+        for (auto mit = mv.ArrayIter(); mit.Next();) {
+          CachedModelWire mw{};
+          PIKE_TRY(ParseCachedModel(mit.Value(), mw));
+          pw.models.push_back(std::move(mw));
+        }
+      }
+      out.providers.emplace(std::string{pit.Key()}, std::move(pw));
+    }
+  }
+  return pike::Ok();
+}
+
+std::string WriteCatalogCachePretty(const CatalogCacheWire& wire) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("version", wire.version);
+  w.BeginObject("providers");
+  for (const auto& [prov_name, pw] : wire.providers) {
+    w.BeginObject(prov_name);
+    w.Field("endpoint_url", pw.endpoint_url);
+    w.Field("fetched_at_unix_sec", pw.fetched_at_unix_sec);
+    w.Field("etag", pw.etag);
+    w.BeginArray("models");
+    for (const CachedModelWire& mw : pw.models) {
+      w.BeginObject();
+      w.Field("id", mw.id);
+      w.Field("name", mw.name);
+      w.Field("kind", mw.kind);
+      w.StrArrayField("input_modalities", mw.input_modalities);
+      w.Field("has_explicit_modalities", mw.has_explicit_modalities);
+      w.StrArrayField("reasoning_levels", mw.reasoning_levels);
+      w.Field("has_explicit_reasoning", mw.has_explicit_reasoning);
+      w.Field("context_window", mw.context_window);
+      w.Field("max_output_tokens", mw.max_output_tokens);
+      if (mw.pricing.has_value()) {
+        w.BeginObject("pricing");
+        w.Field("input_per_million", mw.pricing->input_per_million);
+        w.Field("output_per_million", mw.pricing->output_per_million);
+        w.Field("cache_read_per_million", mw.pricing->cache_read_per_million);
+        w.Field("cache_write_per_million", mw.pricing->cache_write_per_million);
+        w.OptField("cache_write_1h_per_million",
+                   mw.pricing->cache_write_1h_per_million);
+        w.EndObject();
+      }
+      if (mw.prompt_cache.has_value()) {
+        w.BeginObject("prompt_cache");
+        w.OptField("short_ttl_seconds", mw.prompt_cache->short_ttl_seconds);
+        w.OptField("long_ttl_seconds", mw.prompt_cache->long_ttl_seconds);
+        w.EndObject();
+      }
+      w.EndObject();
+    }
+    w.EndArray();
+    w.EndObject();
+  }
+  w.EndObject();
+  w.EndObject();
+  return w.FinishPretty();
+}
 
 }  // namespace model_catalog_cache_wire
 
@@ -452,10 +695,8 @@ struct CatalogEngine::Impl {
       wire.providers.emplace(prov_name, std::move(pw));
     }
 
-    std::string json;
-    if (const auto ec =
-            pike::json::Write<model_catalog_cache_wire::kWriteOpts>(wire, json);
-        ec) {
+    std::string json = model_catalog_cache_wire::WriteCatalogCachePretty(wire);
+    if (json.empty()) {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "cannot serialize model catalog cache");
     }
@@ -1012,14 +1253,22 @@ CacheLoadReport CatalogEngine::LoadCache() {
     break;
   }
 
-  model_catalog_cache_wire::CatalogCacheWire wire{};
-  if (const auto ec = glz::read<model_catalog_cache_wire::kReadOpts>(wire, raw);
-      ec) {
+  const auto doc = pike::json::ParseDoc(raw);
+  if (!doc.has_value()) {
     return CacheLoadReport{
         .corrupted = true,
         .warning = "Ignoring corrupted model catalog cache '" +
-                   impl_->config.cache_path +
-                   "': " + glz::format_error(ec, raw),
+                   impl_->config.cache_path + "': " + doc.error().message,
+    };
+  }
+  model_catalog_cache_wire::CatalogCacheWire wire{};
+  if (const pike::Status st =
+          model_catalog_cache_wire::ParseCatalogCache(doc->Root(), wire);
+      !st.has_value()) {
+    return CacheLoadReport{
+        .corrupted = true,
+        .warning = "Ignoring corrupted model catalog cache '" +
+                   impl_->config.cache_path + "': " + st.error().message,
     };
   }
   if (wire.version != model_catalog_cache_wire::kCacheSchemaVersion) {

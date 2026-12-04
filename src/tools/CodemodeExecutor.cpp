@@ -1,10 +1,8 @@
 #include "CodemodeExecutor.hpp"
 
 #include "CodemodeRender.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -107,6 +105,215 @@ struct QueuedCall {
   std::string arguments_json{};
   bool read_only{false};
 };
+
+bool ExecJsonReadString(pike::json::View obj, std::string_view key,
+                        std::string& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out = std::string{*s};
+  return true;
+}
+
+bool ExecJsonReadOptString(pike::json::View obj, std::string_view key,
+                           std::optional<std::string>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  if (v.IsNull()) {
+    out.reset();
+    return true;
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return false;
+  }
+  out = std::string{*s};
+  return true;
+}
+
+bool ExecJsonReadBool(pike::json::View obj, std::string_view key, bool& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return false;
+  }
+  out = *b;
+  return true;
+}
+
+bool ExecJsonReadUint64(pike::json::View obj, std::string_view key,
+                        std::uint64_t& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  const auto u = v.AsUint64();
+  if (!u.has_value()) {
+    return false;
+  }
+  out = *u;
+  return true;
+}
+
+bool ExecJsonReadOptUint64(pike::json::View obj, std::string_view key,
+                           std::optional<std::uint64_t>& out) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return true;
+  }
+  if (v.IsNull()) {
+    out.reset();
+    return true;
+  }
+  const auto u = v.AsUint64();
+  if (!u.has_value()) {
+    return false;
+  }
+  out = u;
+  return true;
+}
+
+bool ParseWorkerToolCallWire(pike::json::View root, WorkerToolCallWire& out) {
+  return ExecJsonReadString(root, "type", out.type) &&
+         ExecJsonReadUint64(root, "call_id", out.call_id) &&
+         ExecJsonReadString(root, "name", out.name) &&
+         ExecJsonReadString(root, "arguments_json", out.arguments_json);
+}
+
+bool ParseWorkerOutputWire(pike::json::View root, WorkerOutputWire& out) {
+  return ExecJsonReadString(root, "type", out.type) &&
+         ExecJsonReadString(root, "channel", out.channel) &&
+         ExecJsonReadString(root, "level", out.level) &&
+         ExecJsonReadString(root, "text", out.text) &&
+         ExecJsonReadBool(root, "truncated", out.truncated);
+}
+
+bool ParseWorkerDiscoverWire(pike::json::View root, WorkerDiscoverWire& out) {
+  return ExecJsonReadString(root, "type", out.type) &&
+         ExecJsonReadUint64(root, "request_id", out.request_id) &&
+         ExecJsonReadString(root, "action", out.action) &&
+         ExecJsonReadString(root, "query", out.query) &&
+         ExecJsonReadOptUint64(root, "limit", out.limit) &&
+         ExecJsonReadOptString(root, "namespace_filter",
+                               out.namespace_filter) &&
+         ExecJsonReadString(root, "name", out.name);
+}
+
+bool ParseWorkerCompleteWire(pike::json::View root, WorkerCompleteWire& out) {
+  if (!ExecJsonReadString(root, "type", out.type) ||
+      !ExecJsonReadString(root, "script_stop", out.script_stop) ||
+      !ExecJsonReadOptString(root, "return_value", out.return_value) ||
+      !ExecJsonReadBool(root, "exited_early", out.exited_early) ||
+      !ExecJsonReadOptString(root, "error_message", out.error_message) ||
+      !ExecJsonReadOptString(root, "error_stack", out.error_stack) ||
+      !ExecJsonReadBool(root, "output_truncated_in_worker",
+                        out.output_truncated_in_worker)) {
+    return false;
+  }
+  if (const pike::json::View items = root.Find("text_items")) {
+    if (!items.IsArray()) {
+      return false;
+    }
+    out.text_items.clear();
+    out.text_items.reserve(items.Size());
+    for (auto it = items.ArrayIter(); it.Next();) {
+      const auto s = it.Value().AsString();
+      if (!s.has_value()) {
+        return false;
+      }
+      out.text_items.emplace_back(*s);
+    }
+  }
+  if (const pike::json::View entries = root.Find("console_entries")) {
+    if (!entries.IsArray()) {
+      return false;
+    }
+    out.console_entries.clear();
+    out.console_entries.reserve(entries.Size());
+    for (auto it = entries.ArrayIter(); it.Next();) {
+      const pike::json::View elem = it.Value();
+      if (!elem.IsObject()) {
+        return false;
+      }
+      ConsoleEntryWire entry{};
+      if (!ExecJsonReadString(elem, "level", entry.level) ||
+          !ExecJsonReadString(elem, "text", entry.text)) {
+        return false;
+      }
+      out.console_entries.push_back(std::move(entry));
+    }
+  }
+  return true;
+}
+
+std::string WriteHostCancelScriptWire(const HostCancelScriptWire& msg) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", msg.type);
+  w.EndObject();
+  return w.Finish();
+}
+
+std::string WriteHostToolResultWire(const HostToolResultWire& msg) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", msg.type);
+  w.Field("call_id", msg.call_id);
+  w.Field("ok", msg.ok);
+  w.Field("is_json", msg.is_json);
+  w.Field("value", msg.value);
+  w.EndObject();
+  return w.Finish();
+}
+
+std::string WriteHostDiscoverResultWire(const HostDiscoverResultWire& msg) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", msg.type);
+  w.Field("request_id", msg.request_id);
+  w.Field("ok", msg.ok);
+  w.Field("is_json", msg.is_json);
+  w.Field("value", msg.value);
+  w.EndObject();
+  return w.Finish();
+}
+
+std::string WriteHostStartScriptWire(const HostStartScriptWire& msg) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", msg.type);
+  w.Field("code", msg.code);
+  w.Field("timeout_ms", msg.timeout_ms);
+  w.Field("memory_limit_bytes", msg.memory_limit_bytes);
+  w.Field("max_stack_bytes", msg.max_stack_bytes);
+  w.Field("max_output_chars", msg.max_output_chars);
+  w.Field("max_output_items", msg.max_output_items);
+  w.Field("max_tool_calls", msg.max_tool_calls);
+  w.BeginArray("callable_tools");
+  for (const CallableToolEntryWire& tool : msg.callable_tools) {
+    w.BeginObject();
+    w.Field("raw_name", tool.raw_name);
+    w.Field("js_name", tool.js_name);
+    w.Field("namespace_name", tool.namespace_name);
+    w.Field("description", tool.description);
+    w.Field("exposure", tool.exposure);
+    w.Field("read_only", tool.read_only);
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+  return w.Finish();
+}
 
 }  // namespace
 
@@ -432,9 +639,9 @@ struct CodemodeExecutor::RunSession
     }
   }
 
-  void HandleToolCallFrame(std::string_view line) {
+  void HandleToolCallFrame(pike::json::View root) {
     WorkerToolCallWire msg{};
-    if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+    if (!ParseWorkerToolCallWire(root, msg)) {
       FailTransport("codemode worker sent malformed tool_call frame");
       return;
     }
@@ -448,8 +655,9 @@ struct CodemodeExecutor::RunSession
       if (CodemodeExecutor* exec = owner.Get();
           exec != nullptr && op != 0 && !exited) {
         if (!stdin_closed) {
-          std::string cancel_json;
-          if (!pike::json::Write(HostCancelScriptWire{}, cancel_json)) {
+          if (std::string cancel_json =
+                  WriteHostCancelScriptWire(HostCancelScriptWire{});
+              !cancel_json.empty()) {
             (void)QueueFrame(std::move(cancel_json));
           }
           stdin_closed = true;
@@ -553,8 +761,8 @@ struct CodemodeExecutor::RunSession
         .is_json = res.is_json,
         .value = std::move(res.value),
     };
-    std::string payload;
-    if (pike::json::Write<pike::json::kSkipNullOpts>(wire, payload)) {
+    std::string payload = WriteHostToolResultWire(wire);
+    if (payload.empty()) {
       FailTransport("failed to serialize codemode tool_result frame");
       return;
     }
@@ -654,9 +862,9 @@ struct CodemodeExecutor::RunSession
     worker_stderr.append(chunk.substr(0, avail));
   }
 
-  void HandleDiscoverFrame(std::string_view line) {
+  void HandleDiscoverFrame(pike::json::View root) {
     WorkerDiscoverWire msg{};
-    if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+    if (!ParseWorkerDiscoverWire(root, msg)) {
       FailTransport("codemode worker sent malformed discover frame");
       return;
     }
@@ -686,8 +894,8 @@ struct CodemodeExecutor::RunSession
         .is_json = res.is_json,
         .value = std::move(res.value),
     };
-    std::string payload;
-    if (pike::json::Write<pike::json::kSkipNullOpts>(reply, payload)) {
+    std::string payload = WriteHostDiscoverResultWire(reply);
+    if (payload.empty()) {
       FailTransport("failed to serialize codemode discover_result frame");
       return;
     }
@@ -695,14 +903,20 @@ struct CodemodeExecutor::RunSession
   }
 
   void HandleWorkerFrame(std::string_view line) {
+    const auto doc = pike::json::ParseDoc(line);
+    if (!doc.has_value() || !doc->Root().IsObject()) {
+      FailTransport("codemode worker sent malformed IPC JSON frame");
+      return;
+    }
+    const pike::json::View root = doc->Root();
     IpcEnvelopeHeaderWire header{};
-    if (glz::read<glz::opts{.error_on_unknown_keys = false}>(header, line)) {
+    if (!ExecJsonReadString(root, "type", header.type)) {
       FailTransport("codemode worker sent malformed IPC JSON frame");
       return;
     }
     if (header.type == "output") {
       WorkerOutputWire msg{};
-      if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+      if (!ParseWorkerOutputWire(root, msg)) {
         FailTransport("codemode worker sent malformed output frame");
         return;
       }
@@ -720,16 +934,16 @@ struct CodemodeExecutor::RunSession
       return;
     }
     if (header.type == "tool_call") {
-      HandleToolCallFrame(line);
+      HandleToolCallFrame(root);
       return;
     }
     if (header.type == "discover") {
-      HandleDiscoverFrame(line);
+      HandleDiscoverFrame(root);
       return;
     }
     if (header.type == "complete") {
       WorkerCompleteWire msg{};
-      if (glz::read<glz::opts{.error_on_unknown_keys = false}>(msg, line)) {
+      if (!ParseWorkerCompleteWire(root, msg)) {
         FailTransport("codemode worker sent malformed completion frame");
         return;
       }
@@ -784,8 +998,9 @@ struct CodemodeExecutor::RunSession
       return;
     }
     if (!stdin_closed) {
-      std::string cancel_json;
-      if (!pike::json::Write(HostCancelScriptWire{}, cancel_json)) {
+      if (std::string cancel_json =
+              WriteHostCancelScriptWire(HostCancelScriptWire{});
+          !cancel_json.empty()) {
         (void)QueueFrame(std::move(cancel_json));
       }
       stdin_closed = true;
@@ -1022,8 +1237,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         .max_tool_calls = effective_max_calls,
         .callable_tools = std::move(callable_tools),
     };
-    std::string payload;
-    if (pike::json::Write<pike::json::kSkipNullOpts>(start_msg, payload)) {
+    std::string payload = WriteHostStartScriptWire(start_msg);
+    if (payload.empty()) {
       session->FailTransport("failed to serialize codemode start message");
     } else {
       (void)session->QueueFrame(std::move(payload));

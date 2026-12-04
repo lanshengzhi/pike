@@ -1,8 +1,7 @@
 #include "AdapterCommon.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -43,45 +42,40 @@ ParsedErrorEnvelope ExtractErrorEnvelope(std::string_view body) {
   if (trimmed.empty()) {
     return out;
   }
-  glz::generic root{};
-  if (glz::read_json(root, trimmed)) {
+  const auto parsed = pike::json::ParseDoc(trimmed);
+  if (!parsed.has_value()) {
     return out;
   }
+  const pike::json::View root = parsed->Root();
 
-  const glz::generic::object_t* err_obj = nullptr;
-  if (root.is_object()) {
-    const auto& obj = root.get_object();
-    if (const auto it = obj.find("error");
-        it != obj.end() && it->second.is_object()) {
-      err_obj = &it->second.get_object();
+  pike::json::View err_obj{};
+  if (root.IsObject()) {
+    if (const pike::json::View inner = root.Find("error"); inner.IsObject()) {
+      err_obj = inner;
     } else {
-      err_obj = &obj;
+      err_obj = root;
     }
-  } else if (root.is_array() && !root.get_array().empty() &&
-             root.get_array().front().is_object()) {
-    const auto& first_obj = root.get_array().front().get_object();
-    if (const auto it = first_obj.find("error");
-        it != first_obj.end() && it->second.is_object()) {
-      err_obj = &it->second.get_object();
+  } else if (root.IsArray() && root.Size() > 0 && root.At(0).IsObject()) {
+    const pike::json::View first_obj = root.At(0);
+    if (const pike::json::View inner = first_obj.Find("error");
+        inner.IsObject()) {
+      err_obj = inner;
     }
   }
 
-  if (err_obj == nullptr) {
+  if (!err_obj) {
     return out;
   }
-  if (const auto it = err_obj->find("message");
-      it != err_obj->end() && it->second.is_string()) {
-    out.message = it->second.get<std::string>();
+  if (const auto msg = err_obj.GetString("message"); msg.has_value()) {
+    out.message = std::string{*msg};
   }
-  if (const auto it = err_obj->find("code");
-      it != err_obj->end() && it->second.is_string()) {
-    out.type_or_code = it->second.get<std::string>();
-  } else if (const auto tit = err_obj->find("type");
-             tit != err_obj->end() && tit->second.is_string()) {
-    out.type_or_code = tit->second.get<std::string>();
-  } else if (const auto sit = err_obj->find("status");
-             sit != err_obj->end() && sit->second.is_string()) {
-    out.type_or_code = sit->second.get<std::string>();
+  if (const auto code = err_obj.GetString("code"); code.has_value()) {
+    out.type_or_code = std::string{*code};
+  } else if (const auto type = err_obj.GetString("type"); type.has_value()) {
+    out.type_or_code = std::string{*type};
+  } else if (const auto status = err_obj.GetString("status");
+             status.has_value()) {
+    out.type_or_code = std::string{*status};
   }
   return out;
 }

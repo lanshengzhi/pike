@@ -1,11 +1,12 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
@@ -49,15 +50,16 @@ ToolOutcome RunTool(pike::EventLoop& loop, ToolPipeline& pipeline,
 
 ToolOutcome ReadSpill(pike::EventLoop& loop, ToolPipeline& pipeline,
                       std::string id, std::string_view spill_path) {
-  std::string args;
-  REQUIRE(!glz::write_json(glz::obj{"path", spill_path}, args));
-  return RunTool(loop, pipeline, std::move(id), "read", std::move(args));
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("path", spill_path);
+  w.EndObject();
+  return RunTool(loop, pipeline, std::move(id), "read", w.Finish());
 }
 
-glz::generic_u64 ParseJson(std::string_view text) {
-  glz::generic_u64 doc{};
-  REQUIRE(!glz::read_json(doc, text));
-  REQUIRE(doc.is_object());
+pike::json::Value ParseBashBgObject(std::string_view text) {
+  auto doc = pike::test::ParseJson(text);
+  REQUIRE(doc.IsObject());
   return doc;
 }
 
@@ -111,11 +113,11 @@ TEST_CASE("BashBackground: bash_stop tool exposure and schema gating") {
       }
     }
     REQUIRE(!stop_schema.empty());
-    const auto parsed = ParseJson(stop_schema);
-    REQUIRE(parsed.contains("properties"));
-    const auto& props = parsed["properties"];
-    CHECK(props.contains("id"));
-    CHECK(parsed["additionalProperties"].get_boolean() == false);
+    const auto parsed = ParseBashBgObject(stop_schema);
+    const auto* props = parsed.Find("properties");
+    REQUIRE(props != nullptr);
+    CHECK(props->Contains("id"));
+    CHECK(parsed.GetBool("additionalProperties") == false);
 
     const ToolOutcome empty_id =
         RunTool(loop, pipeline, "stop_empty", "bash_stop", R"({"id":"   "})");
@@ -624,9 +626,9 @@ TEST_CASE(
   CHECK(completed[0].summary.success == true);
   CHECK(completed[0].rendered_output.find("bg-orphan-ok") != std::string::npos);
   REQUIRE(!completed[0].summary.details_json.empty());
-  const auto det1 = ParseJson(completed[0].summary.details_json);
-  CHECK(det1["execution_stop"].get_string() == "orphaned_pipe");
-  CHECK(det1["orphaned_processes_killed"].get_boolean() == true);
+  const auto det1 = ParseBashBgObject(completed[0].summary.details_json);
+  CHECK(det1.GetString("execution_stop") == "orphaned_pipe");
+  CHECK(det1.GetBool("orphaned_processes_killed") == true);
 
   // Non-zero exit with orphaned pipe descendant.
   const ToolOutcome bg2 = RunTool(
@@ -788,9 +790,9 @@ TEST_CASE(
   CHECK(overflow.content.find("Command timed out after 0.1s") !=
         std::string::npos);
   REQUIRE(overflow.structured_json.has_value());
-  const auto det = ParseJson(*overflow.structured_json);
-  CHECK_FALSE(det.contains("output"));
-  CHECK(det["execution_stop"].get_string() == "timed_out");
+  const auto det = ParseBashBgObject(*overflow.structured_json);
+  CHECK_FALSE(det.Contains("output"));
+  CHECK(det.GetString("execution_stop") == "timed_out");
   CHECK(pipeline.ActiveBackgroundJobs().size() == 2U);
 
   // Stopping one job frees a slot so a new background job succeeds as bg_3.

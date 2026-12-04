@@ -24,74 +24,74 @@ using detail::SerializeRoot;
 using detail::StreamCompletionCallback;
 using detail::StreamEventCallback;
 
-glz::generic MakeCompatTextPart(std::string_view text) {
-  glz::generic::object_t obj;
+pike::json::Value MakeCompatTextPart(std::string_view text) {
+  pike::json::Object obj;
   obj["type"] = "text";
   obj["text"] = std::string{text};
-  return obj;
+  return pike::json::Value{std::move(obj)};
 }
 
-glz::generic BuildCompatContentPart(const ContentBlock& block) {
+pike::json::Value BuildCompatContentPart(const ContentBlock& block) {
   return std::visit(
       pike::Overloaded{
           [](const TextBlock& t) { return MakeCompatTextPart(t.text); },
-          [](const ImageBlock& img) -> glz::generic {
+          [](const ImageBlock& img) -> pike::json::Value {
             const std::string mime =
                 img.mime_type.empty() ? "image/png" : img.mime_type;
-            glz::generic::object_t url;
+            pike::json::Object url;
             url["url"] = "data:" + mime + ";base64," + img.data;
-            glz::generic::object_t obj;
+            pike::json::Object obj;
             obj["type"] = "image_url";
-            obj["image_url"].data = std::move(url);
-            return obj;
+            obj["image_url"] = std::move(url);
+            return pike::json::Value{std::move(obj)};
           },
       },
       block);
 }
 
-glz::generic BuildCompatMessage(const ModelMessage& msg) {
-  glz::generic::object_t mobj;
+pike::json::Value BuildCompatMessage(const ModelMessage& msg) {
+  pike::json::Object mobj;
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
     mobj["role"] = msg.role == MessageRole::kSystem ? "system" : "user";
     if (!msg.content_blocks.empty()) {
-      glz::generic::array_t parts;
+      pike::json::Array parts;
       for (const ContentBlock& cb : msg.content_blocks) {
         parts.push_back(BuildCompatContentPart(cb));
       }
-      mobj["content"].data = std::move(parts);
+      mobj["content"] = std::move(parts);
     } else {
       mobj["content"] = msg.content;
     }
-    return mobj;
+    return pike::json::Value{std::move(mobj)};
   }
   if (msg.role == MessageRole::kTool) {
     mobj["role"] = "tool";
     mobj["tool_call_id"] = msg.tool_call_id;
     mobj["content"] = detail::EncodeToolContent(msg, BuildCompatContentPart,
                                                 MakeCompatTextPart);
-    return mobj;
+    return pike::json::Value{std::move(mobj)};
   }
   mobj["role"] = "assistant";
   if (msg.blocks.empty()) {
     mobj["content"] = msg.content;
-    return mobj;
+    return pike::json::Value{std::move(mobj)};
   }
   std::string text, reasoning;
-  glz::generic::array_t calls;
+  pike::json::Array calls;
   for (const AssistantBlock& b : msg.blocks) {
     std::visit(pike::Overloaded{
                    [&](const TextBlock& t) { text += t.text; },
                    [&](const ThinkingBlock& th) { reasoning += th.thinking; },
                    [&](const ToolUseBlock& tu) {
-                     glz::generic::object_t fn;
+                     pike::json::Object fn;
                      fn["name"] = tu.name;
                      fn["arguments"] =
                          tu.input_json.empty() ? "{}" : tu.input_json;
-                     glz::generic::object_t tc;
+                     pike::json::Object tc;
                      tc["id"] = tu.id;
                      tc["type"] = "function";
-                     tc["function"].data = std::move(fn);
-                     calls.push_back(std::move(tc));
+                     tc["function"] = std::move(fn);
+                     calls.push_back(pike::json::Value{std::move(tc)});
                    },
                },
                b);
@@ -101,9 +101,9 @@ glz::generic BuildCompatMessage(const ModelMessage& msg) {
   } else {
     mobj["content"] = nullptr;
   }
-  if (!reasoning.empty()) mobj["reasoning_content"].data = std::move(reasoning);
-  if (!calls.empty()) mobj["tool_calls"].data = std::move(calls);
-  return mobj;
+  if (!reasoning.empty()) mobj["reasoning_content"] = std::move(reasoning);
+  if (!calls.empty()) mobj["tool_calls"] = std::move(calls);
+  return pike::json::Value{std::move(mobj)};
 }
 
 pike::Result<std::string> EncodeOpenAiCompatRequestJson(
@@ -118,12 +118,12 @@ pike::Result<std::string> EncodeOpenAiCompatRequestJson(
                       "OpenAI Chat Completions protocol adapter requires a "
                       "non-empty model id");
   }
-  glz::generic::object_t root;
+  pike::json::Object root;
   root["model"] = wire_model;
   root["stream"] = true;
-  glz::generic::object_t sopts;
+  pike::json::Object sopts;
   sopts["include_usage"] = true;
-  root["stream_options"].data = std::move(sopts);
+  root["stream_options"] = std::move(sopts);
   if (request.sampling.temperature.has_value()) {
     root["temperature"] = *request.sampling.temperature;
   }
@@ -137,32 +137,32 @@ pike::Result<std::string> EncodeOpenAiCompatRequestJson(
       allow_prompt_cache_key && !request.cache.routing_key.empty()) {
     root["prompt_cache_key"] = request.cache.routing_key.substr(0, 64);
   }
-  glz::generic::array_t msgs;
+  pike::json::Array msgs;
   msgs.reserve(request.messages.size() + (request.system.empty() ? 0 : 1));
   if (!request.system.empty()) {
-    glz::generic::object_t sys;
+    pike::json::Object sys;
     sys["role"] = "system";
     sys["content"] = request.system;
-    msgs.push_back(std::move(sys));
+    msgs.push_back(pike::json::Value{std::move(sys)});
   }
   for (const ModelMessage& m : request.messages) {
     msgs.push_back(BuildCompatMessage(m));
   }
-  root["messages"].data = std::move(msgs);
+  root["messages"] = std::move(msgs);
   if (!request.tools.empty()) {
-    glz::generic::array_t arr;
+    pike::json::Array arr;
     arr.reserve(request.tools.size());
     for (const ToolSchema& t : request.tools) {
-      glz::generic::object_t fn;
+      pike::json::Object fn;
       fn["name"] = t.name;
       if (!t.description.empty()) fn["description"] = t.description;
       fn["parameters"] = ParseObjectOrEmpty(t.parameters_json, true);
-      glz::generic::object_t tobj;
+      pike::json::Object tobj;
       tobj["type"] = "function";
-      tobj["function"].data = std::move(fn);
-      arr.push_back(std::move(tobj));
+      tobj["function"] = std::move(fn);
+      arr.push_back(pike::json::Value{std::move(tobj)});
     }
-    root["tools"].data = std::move(arr);
+    root["tools"] = std::move(arr);
   }
   return SerializeRoot(std::move(root), "OpenAI Chat Completions");
 }

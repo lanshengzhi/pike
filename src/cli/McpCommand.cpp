@@ -3,9 +3,9 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
-#include "pike_json/JsonWrite.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,31 +24,6 @@
 #include <vector>
 
 namespace pike::cli {
-
-namespace mcp_list_wire {
-
-struct McpListServerWire {
-  std::string name{};
-  std::string scope{};
-  std::string transport{};
-  bool enabled{true};
-  std::string state{};
-  std::string exposure{};
-  std::optional<std::string> description{};
-  std::optional<std::string> command{};
-  std::optional<std::vector<std::string>> args{};
-  std::optional<std::string> url{};
-  std::string source_path{};
-  std::optional<std::string> override_path{};
-  std::vector<std::string> tools{};
-  std::optional<std::string> error{};
-};
-
-struct McpListWire {
-  std::vector<McpListServerWire> servers{};
-};
-
-}  // namespace mcp_list_wire
 
 namespace {
 
@@ -238,45 +213,50 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
   }
 
   if (json_mode) {
-    mcp_list_wire::McpListWire list_wire;
-    list_wire.servers.reserve(cfg->servers.size());
+    pike::json::Writer w;
+    w.BeginObject();
+    w.BeginArray("servers");
     for (const pike::tools::McpServerDefinition& s : cfg->servers) {
-      mcp_list_wire::McpListServerWire item;
-      item.name = s.Name();
-      item.scope = std::string{ScopeName(s.scope)};
-      item.transport =
-          s.transport == pike::tools::McpTransport::kStdio ? "stdio" : "http";
-      item.enabled = s.enabled;
-      item.state = s.enabled ? "configured" : "disabled";
-      item.exposure =
-          std::string{pike::tools::ToolExposureToString(s.exposure)};
+      w.BeginObject();
+      w.Field("name", s.Name());
+      w.Field("scope", ScopeName(s.scope));
+      w.Field("transport", s.transport == pike::tools::McpTransport::kStdio
+                               ? "stdio"
+                               : "http");
+      w.Field("enabled", s.enabled);
+      w.Field("state", s.enabled ? "configured" : "disabled");
+      w.Field("exposure", pike::tools::ToolExposureToString(s.exposure));
       if (!s.description.empty()) {
-        item.description = s.description;
+        w.Field("description", s.description);
       }
       if (s.transport == pike::tools::McpTransport::kStdio) {
         if (!s.stdio.argv.empty()) {
-          item.command = s.stdio.argv[0];
-          std::vector<std::string> argv_tail;
-          if (s.stdio.argv.size() > 1) {
-            argv_tail.assign(s.stdio.argv.begin() + 1, s.stdio.argv.end());
+          w.Field("command", s.stdio.argv[0]);
+          w.BeginArray("args");
+          for (std::size_t i = 1; i < s.stdio.argv.size(); ++i) {
+            w.Elem(s.stdio.argv[i]);
           }
-          item.args = std::move(argv_tail);
+          w.EndArray();
         }
       } else {
-        item.url = s.http.url;
+        w.Field("url", s.http.url);
       }
-      item.source_path = s.source_path;
+      w.Field("source_path", s.source_path);
       if (!s.override_path.empty()) {
-        item.override_path = s.override_path;
+        w.Field("override_path", s.override_path);
       }
-      list_wire.servers.push_back(std::move(item));
+      w.BeginArray("tools");
+      w.EndArray();
+      w.EndObject();
     }
-    auto encoded = pike::json::Write(list_wire);
-    if (!encoded.has_value()) {
+    w.EndArray();
+    w.EndObject();
+    const std::string encoded = w.Finish();
+    if (encoded.empty()) {
       EmitErr("Error: failed to serialize MCP server list as JSON", err);
       return 1;
     }
-    EmitOut(*encoded, out);
+    EmitOut(encoded, out);
     return 0;
   }
 

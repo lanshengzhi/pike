@@ -160,7 +160,4 @@ target_compile_definitions(pike_compile_options
   INTERFACE
     PIKE_VERSION_STRING="${PROJECT_VERSION}"
     $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
-    $<$<CONFIG:Release,MinSizeRel>:GLZ_DEFAULT_OPTIMIZATION_SIZE>
-    $<$<CONFIG:Release,MinSizeRel>:GLZ_DISABLE_ALWAYS_INLINE>
-    $<$<CONFIG:Release,MinSizeRel>:GLZ_DISABLE_SIMD>
 )

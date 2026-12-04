@@ -1,3 +1,4 @@
+#include "JsonTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "McpHttpFixtures.hpp"
 #include "PikeE2ERunner.hpp"
@@ -5,9 +6,8 @@
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
@@ -79,25 +79,23 @@ std::string MakeTurnSse(const std::string& text,
   return sse;
 }
 
-std::optional<glz::generic> ReadJsonFile(const std::string& path) {
-  glz::generic doc{};
-  if (glz::read_json(doc, ReadFile(path))) {
+std::optional<pike::json::Value> ReadPrintJsonFile(const std::string& path) {
+  auto doc = pike::json::Parse(ReadFile(path));
+  if (!doc.has_value()) {
     return std::nullopt;
   }
-  return doc;
+  return std::move(*doc);
 }
 
-std::vector<glz::generic_u64> ParseJsonEvents(const std::string& text) {
-  std::vector<glz::generic_u64> docs;
+std::vector<pike::json::Value> ParseJsonEvents(const std::string& text) {
+  std::vector<pike::json::Value> docs;
   for (std::size_t pos = 0; pos < text.size();) {
     const std::size_t nl = text.find('\n', pos);
     const std::string line =
         nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos);
     pos = nl == std::string::npos ? text.size() : nl + 1;
     if (!line.empty()) {
-      glz::generic_u64 d{};
-      REQUIRE(!glz::read_json(d, line));
-      docs.push_back(std::move(d));
+      docs.push_back(pike::test::ParseJson(line));
     }
   }
   return docs;
@@ -125,10 +123,12 @@ TEST_CASE("Print mode E2E: the built-in mock produces an assistant message") {
   CHECK(result.stderr_text.empty());
   const auto events = ParseJsonEvents(result.stdout_text);
   CHECK(std::ranges::any_of(events, [](const auto& event) {
-    if (event["type"].get_string() != "message_update") return false;
-    const auto& update = event["assistantMessageEvent"];
-    return update["type"].get_string() == "text_delta" &&
-           !update["delta"].get_string().empty();
+    if (event.GetString("type") != "message_update") return false;
+    const auto* update = event.Find("assistantMessageEvent");
+    if (update == nullptr) return false;
+    const auto delta = update->GetString("delta");
+    return update->GetString("type") == "text_delta" && delta.has_value() &&
+           !delta->empty();
   }));
 }
 
@@ -266,10 +266,12 @@ TEST_CASE(
     CHECK(prompted.exit_code == 0);
     CHECK(prompted.stdout_text == hello);
     CHECK(prompted.stderr_text.empty());
-    const auto req = ReadJsonFile(capture.Path() + "/request-0.json");
+    const auto req = ReadPrintJsonFile(capture.Path() + "/request-0.json");
     REQUIRE(req.has_value());
-    CHECK((*req)["messages"].get_array().front()["content"].get_string() ==
-          "piped line\nsummarize");
+    const auto* msgs = req->GetArray("messages");
+    REQUIRE(msgs != nullptr);
+    REQUIRE(!msgs->empty());
+    CHECK(msgs->front().GetString("content") == "piped line\nsummarize");
     check_usage(RunPikeWithStreams({}, mock, {.stdout_tty = true}));
   }
 }
@@ -295,21 +297,25 @@ TEST_CASE(
       {.cwd = fx.workspace.Path(), .stdin_text = "piped ctx\n"});
   CHECK(multi.exit_code == 0);
   CHECK(multi.stdout_text == "second ans\n");
-  const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
-  const auto r1 = ReadJsonFile(fx.captures.Path() + "/request-1.json");
+  const auto r0 = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
+  const auto r1 = ReadPrintJsonFile(fx.captures.Path() + "/request-1.json");
   REQUIRE(r0.has_value());
   REQUIRE(r1.has_value());
-  CHECK((*r0)["messages"].get_array()[0]["content"].get_string() ==
+  const auto* r0_msgs = r0->GetArray("messages");
+  REQUIRE(r0_msgs != nullptr);
+  REQUIRE(!r0_msgs->empty());
+  CHECK((*r0_msgs)[0].GetString("content") ==
         "piped ctx\n<file name=\"one.txt\">\none body\n</file>\n"
         "<file name=\"two.txt\">\ntwo body\n</file>\nfirst prompt");
-  const auto& second_turn = (*r1)["messages"].get_array();
-  REQUIRE(second_turn.size() == 3);
-  CHECK(second_turn.front()["content"].get_string() ==
-        (*r0)["messages"].get_array().front()["content"].get_string());
-  CHECK(second_turn[1]["role"].get_string() == "assistant");
-  CHECK(second_turn[1]["content"].get_string() == "first ans");
-  CHECK(second_turn.back()["role"].get_string() == "user");
-  CHECK(second_turn.back()["content"].get_string() == "second prompt");
+  const auto* second_turn = r1->GetArray("messages");
+  REQUIRE(second_turn != nullptr);
+  REQUIRE(second_turn->size() == 3U);
+  CHECK(second_turn->front().GetString("content") ==
+        r0_msgs->front().GetString("content"));
+  CHECK((*second_turn)[1].GetString("role") == "assistant");
+  CHECK((*second_turn)[1].GetString("content") == "first ans");
+  CHECK(second_turn->back().GetString("role") == "user");
+  CHECK(second_turn->back().GetString("content") == "second prompt");
 }
 
 TEST_CASE(
@@ -370,22 +376,28 @@ TEST_CASE(
   const auto events = ParseJsonEvents(res.stdout_text);
   std::vector<std::string> completed_tools;
   for (const auto& event : events) {
-    if (event["type"].get_string() == "tool_execution_end") {
-      CHECK_FALSE(event["isError"].get_boolean());
-      completed_tools.push_back(event["toolCallId"].get_string());
+    if (event.GetString("type") == "tool_execution_end") {
+      CHECK(event.GetBool("isError") == false);
+      const auto id = event.GetString("toolCallId");
+      REQUIRE(id.has_value());
+      completed_tools.emplace_back(*id);
     }
   }
   CHECK(completed_tools == std::vector<std::string>{"c_rd", "c_ed", "c_sh"});
   CHECK(res.stderr_text.empty());
   CHECK(ReadFile(fx.workspace.Path() + "/note.txt") == "hello world\n");
 
-  const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
-  const auto r3 = ReadJsonFile(fx.captures.Path() + "/request-3.json");
+  const auto r0 = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
+  const auto r3 = ReadPrintJsonFile(fx.captures.Path() + "/request-3.json");
   REQUIRE(r0.has_value());
   REQUIRE(r3.has_value());
+  const auto* r0_tools = r0->GetArray("tools");
+  REQUIRE(r0_tools != nullptr);
   std::vector<std::string> tools;
-  for (const auto& t : (*r0)["tools"].get_array()) {
-    tools.push_back(t.get_string());
+  for (const auto& t : *r0_tools) {
+    const auto* s = t.AsString();
+    REQUIRE(s != nullptr);
+    tools.push_back(*s);
   }
   const auto has_tool = [&](std::string_view name) {
     return std::ranges::find(tools, name) != tools.end();
@@ -395,16 +407,18 @@ TEST_CASE(
   CHECK(has_tool("read"));
   CHECK(has_tool("edit"));
   CHECK(has_tool("bash"));
-  const auto& msgs3 = (*r3)["messages"].get_array();
-  REQUIRE(msgs3.size() == 7);
-  CHECK(msgs3[2]["content"].get_string().find("hello pike") !=
-        std::string::npos);
-  CHECK(msgs3[6]["content"].get_string() == "pike|true");
+  const auto* msgs3 = r3->GetArray("messages");
+  REQUIRE(msgs3 != nullptr);
+  REQUIRE(msgs3->size() == 7U);
+  CHECK((*msgs3)[2].GetString("content").value_or("").find("hello pike") !=
+        std::string_view::npos);
+  CHECK((*msgs3)[6].GetString("content") == "pike|true");
   CHECK(std::ranges::any_of(events, [](const auto& event) {
-    if (event["type"].get_string() != "message_update") return false;
-    const auto& update = event["assistantMessageEvent"];
-    return update["type"].get_string() == "text_delta" &&
-           update["delta"].get_string() == "Note fixed.";
+    if (event.GetString("type") != "message_update") return false;
+    const auto* update = event.Find("assistantMessageEvent");
+    if (update == nullptr) return false;
+    return update->GetString("type") == "text_delta" &&
+           update->GetString("delta") == "Note fixed.";
   }));
 }
 
@@ -435,9 +449,10 @@ TEST_CASE(
                 fx.workspace.Path());
     CHECK(ok.exit_code == 0);
     CHECK(ok.stdout_text == "MCP replied.\n");
-    const auto r1 = ReadJsonFile(fx.captures.Path() + "/request-1.json");
+    const auto r1 = ReadPrintJsonFile(fx.captures.Path() + "/request-1.json");
     REQUIRE(r1.has_value());
-    CHECK((*r1)["messages"].get_array()[2]["content"].get_string() ==
+    CHECK(pike::test::RequireAt(pike::test::RequireField(*r1, "messages"), 2U)
+              .GetString("content") ==
           R"({"name":"echo","arguments":{"text":"hello mcp"}})");
   }
 
@@ -496,9 +511,12 @@ TEST_CASE(
       CHECK(result.exit_code == 0);
       CHECK(result.stdout_text == "Refreshed.\n");
       CHECK(result.stderr_text.empty());
-      const auto request = ReadJsonFile(capture + "/request-1.json");
+      const auto request = ReadPrintJsonFile(capture + "/request-1.json");
       REQUIRE(request.has_value());
-      CHECK((*request)["messages"].get_array().back()["content"].get_string() ==
+      const auto* msgs = request->GetArray("messages");
+      REQUIRE(msgs != nullptr);
+      REQUIRE(!msgs->empty());
+      CHECK(msgs->back().GetString("content") ==
             R"(echo:{"text":"after refresh"})");
     };
 
@@ -538,28 +556,32 @@ TEST_CASE(
                  "HOME=" + root.Path() + "/home"},
                 ws);
     CHECK(r.exit_code == 0);
-    auto doc = ReadJsonFile(cap + "/request-0.json");
+    auto doc = ReadPrintJsonFile(cap + "/request-0.json");
     REQUIRE(doc.has_value());
-    return *doc;
+    return std::move(*doc);
   };
 
   SUBCASE("untrusted workspaces retain user resources and Context Files") {
     // 1. Untrusted: AGENTS.md + user skill load; project resources gated off.
     auto u = run_cap({"-p", "/hello world"}, root.Path() + "/c1");
-    CHECK(u["system"].get_string().find("WS_CTX") != std::string::npos);
-    CHECK(u["system"].get_string().find("user-s") != std::string::npos);
-    CHECK(u["system"].get_string().find("PROJ_APPEND") == std::string::npos);
-    CHECK(u["messages"].get_array()[0]["content"].get_string() ==
-          "/hello world");
+    const auto u_sys = u.GetString("system");
+    REQUIRE(u_sys.has_value());
+    CHECK(u_sys->find("WS_CTX") != std::string_view::npos);
+    CHECK(u_sys->find("user-s") != std::string_view::npos);
+    CHECK(u_sys->find("PROJ_APPEND") == std::string_view::npos);
+    CHECK(pike::test::RequireAt(pike::test::RequireField(u, "messages"), 0U)
+              .GetString("content") == "/hello world");
   }
 
   SUBCASE("Project Trust enables project resources and templates") {
     // 2. Trusted via -a: unlocks project append, skill, and template expansion.
     auto t = run_cap({"-p", "-a", "/hello world"}, root.Path() + "/c2");
-    CHECK(t["system"].get_string().find("PROJ_APPEND") != std::string::npos);
-    CHECK(t["system"].get_string().find("proj-s") != std::string::npos);
-    CHECK(t["messages"].get_array()[0]["content"].get_string() ==
-          "TMPL:world:def");
+    const auto t_sys = t.GetString("system");
+    REQUIRE(t_sys.has_value());
+    CHECK(t_sys->find("PROJ_APPEND") != std::string_view::npos);
+    CHECK(t_sys->find("proj-s") != std::string_view::npos);
+    CHECK(pike::test::RequireAt(pike::test::RequireField(t, "messages"), 0U)
+              .GetString("content") == "TMPL:world:def");
   }
 
   SUBCASE("explicit flags override discovered resources") {
@@ -570,10 +592,13 @@ TEST_CASE(
                       "CUSTOM_SYS", "--append-system-prompt", "APP1",
                       "--prompt-template", extra, "/extra val"},
                      root.Path() + "/c3");
-    CHECK(o["system"].get_string().find("CUSTOM_SYS") != std::string::npos);
-    CHECK(o["system"].get_string().find("APP1") != std::string::npos);
-    CHECK(o["system"].get_string().find("WS_CTX") == std::string::npos);
-    CHECK(o["messages"].get_array()[0]["content"].get_string() == "EXTRA:val");
+    const auto o_sys = o.GetString("system");
+    REQUIRE(o_sys.has_value());
+    CHECK(o_sys->find("CUSTOM_SYS") != std::string_view::npos);
+    CHECK(o_sys->find("APP1") != std::string_view::npos);
+    CHECK(o_sys->find("WS_CTX") == std::string_view::npos);
+    CHECK(pike::test::RequireAt(pike::test::RequireField(o, "messages"), 0U)
+              .GetString("content") == "EXTRA:val");
   }
 }
 
@@ -587,8 +612,8 @@ TEST_CASE(
     CHECK(res.exit_code == 0);
     const auto docs = ParseJsonEvents(res.stdout_text);
     REQUIRE(docs.size() >= 7);
-    CHECK(docs[0]["type"].get_string() == "session");
-    CHECK(docs[0]["version"].as<std::uint64_t>() == 3U);
+    CHECK(docs[0].GetString("type") == "session");
+    CHECK(docs[0].GetUint64("version") == 3U);
   }
 
   SUBCASE(
@@ -626,39 +651,49 @@ TEST_CASE(
     CHECK(res.exit_code == 0);
     const auto docs = ParseJsonEvents(res.stdout_text);
     REQUIRE_FALSE(docs.empty());
-    CHECK(docs[0]["type"].get_string() != "session");
+    CHECK(docs[0].GetString("type") != "session");
 
     bool saw_start = false, saw_tc_start = false, saw_tc_end = false,
          saw_settled = false;
     int verified_details = 0;
-    auto check_det = [&](const std::string& cid, const glz::generic_u64& det) {
-      std::string raw;
-      REQUIRE(!glz::write_json(det, raw));
+    auto check_det = [&](std::string_view cid, const pike::json::Value& det) {
+      const std::string raw = pike::json::Write(det);
       CHECK(raw.find("secret-body") == std::string::npos);
       CHECK(raw.find(kPngBase64Prefix) == std::string::npos);
       if (cid == "tc_txt") {
-        CHECK(det["page_stop"].get_string() == "line_limit_reached");
-        CHECK(det["next_read"]["offset"].as<std::int64_t>() == 2);
+        CHECK(det.GetString("page_stop") == "line_limit_reached");
+        CHECK(pike::test::RequireField(det, "next_read").GetInt64("offset") ==
+              2);
       } else if (cid == "tc_img") {
-        CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
+        CHECK(pike::test::RequireField(det, "image_meta")
+                  .GetString("mime_type") == "image/png");
       }
       ++verified_details;
     };
 
     for (const auto& d : docs) {
-      const std::string& t = d["type"].get_string();
+      const auto t_opt = d.GetString("type");
+      REQUIRE(t_opt.has_value());
+      const std::string_view t = *t_opt;
       saw_start = saw_start || t == "agent_start";
       saw_settled = saw_settled || t == "agent_settled";
       if (t == "message_update") {
-        const auto& at = d["assistantMessageEvent"]["type"].get_string();
+        const auto at = pike::test::RequireField(d, "assistantMessageEvent")
+                            .GetString("type");
         saw_tc_start = saw_tc_start || at == "toolcall_start";
         saw_tc_end = saw_tc_end || at == "toolcall_end";
       } else if (t == "tool_execution_end") {
-        check_det(d["toolCallId"].get_string(), d["result"]["details"]);
-      } else if (t == "message_end" &&
-                 d["message"]["role"].get_string() == "toolResult") {
-        check_det(d["message"]["toolCallId"].get_string(),
-                  d["message"]["details"]);
+        const auto cid = d.GetString("toolCallId");
+        REQUIRE(cid.has_value());
+        check_det(*cid, pike::test::RequireField(
+                            pike::test::RequireField(d, "result"), "details"));
+      } else if (t == "message_end") {
+        const auto& msg = pike::test::RequireField(d, "message");
+        if (msg.GetString("role") == "toolResult") {
+          const auto cid = msg.GetString("toolCallId");
+          REQUIRE(cid.has_value());
+          check_det(*cid, pike::test::RequireField(msg, "details"));
+        }
       }
     }
     CHECK(saw_start);
@@ -705,18 +740,21 @@ TEST_CASE(
     const auto docs = ParseJsonEvents(res.stdout_text);
     bool saw_codemode_end = false;
     for (const auto& d : docs) {
-      if (d["type"].get_string() == "tool_execution_end" &&
-          d["toolCallId"].get_string() == "tc_cm") {
+      if (d.GetString("type") == "tool_execution_end" &&
+          d.GetString("toolCallId") == "tc_cm") {
         saw_codemode_end = true;
-        CHECK(d["isError"].get_boolean() == false);
-        const auto& content = d["result"]["content"].get_array();
-        REQUIRE_FALSE(content.empty());
-        const std::string& text = content[0]["text"].get_string();
-        CHECK(text.find("42") != std::string::npos);
-        CHECK(text.find("<console_output>") != std::string::npos);
-        CHECK(text.find("e2e-log") != std::string::npos);
-        CHECK(d["result"]["details"]["script_stop"].get_string() ==
-              "completed");
+        CHECK(d.GetBool("isError") == false);
+        const auto& result_obj = pike::test::RequireField(d, "result");
+        const auto* content = result_obj.GetArray("content");
+        REQUIRE(content != nullptr);
+        REQUIRE_FALSE(content->empty());
+        const auto text = (*content)[0].GetString("text");
+        REQUIRE(text.has_value());
+        CHECK(text->find("42") != std::string_view::npos);
+        CHECK(text->find("<console_output>") != std::string_view::npos);
+        CHECK(text->find("e2e-log") != std::string_view::npos);
+        CHECK(pike::test::RequireField(result_obj, "details")
+                  .GetString("script_stop") == "completed");
       }
     }
     CHECK(saw_codemode_end);
@@ -731,12 +769,15 @@ TEST_CASE(
                 fx.workspace.Path());
     CAPTURE(excl.stderr_text);
     CHECK(excl.exit_code == 0);
-    const auto req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
+    const auto req = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
     REQUIRE(req.has_value());
     if (req.has_value()) {
-      const auto& tools = (*req)["tools"].get_array();
-      const bool has_codemode = std::ranges::any_of(
-          tools, [](const auto& t) { return t.get_string() == "codemode"; });
+      const auto* tools = req->GetArray("tools");
+      REQUIRE(tools != nullptr);
+      const bool has_codemode = std::ranges::any_of(*tools, [](const auto& t) {
+        const auto* s = t.AsString();
+        return s != nullptr && *s == "codemode";
+      });
       CHECK_FALSE(has_codemode);
     }
   }
@@ -752,15 +793,14 @@ TEST_CASE(
   WriteFile(fx.workspace.Path() + "/secret.txt",
             "SECRET_JSON_STREAM_DISK_BODY");
 
-  std::string code_args;
-  (void)glz::write_json(
-      glz::obj{
-          "code",
-          "const a = await tools.read({ path: 'secret.txt' });\n"
-          "const b = await tools.bash({ command: 'cat secret.txt' });\n"
-          "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + b.output.trim();\n",
-      },
-      code_args);
+  const std::string code_args =
+      pike::json::Write(pike::json::Value::MakeObject({
+          {"code",
+           "const a = await tools.read({ path: 'secret.txt' });\n"
+           "const b = await tools.bash({ command: 'cat secret.txt' });\n"
+           "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + "
+           "b.output.trim();\n"},
+      }));
 
   WriteFile(
       fx.scripts.Path() + "/turn-0.sse",
@@ -787,34 +827,39 @@ TEST_CASE(
   std::optional<CodemodeDetailsWire> terminal_details;
 
   for (const auto& d : docs) {
-    const std::string& type = d["type"].get_string();
+    const auto type_opt = d.GetString("type");
+    REQUIRE(type_opt.has_value());
+    const std::string_view type = *type_opt;
     if (type == "tool_execution_start") {
-      started_tools.push_back(d["toolName"].get_string());
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      started_tools.emplace_back(*tn);
     } else if (type == "tool_execution_update") {
-      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
-      CHECK(d["toolName"].get_string() == "codemode");
-      const auto& partial = d["partialResult"];
-      REQUIRE(partial.is_object());
-      REQUIRE(partial["content"].is_array());
-      CHECK(partial["content"].get_array().empty());
-      std::string det_raw;
-      REQUIRE(!glz::write_json(partial["details"], det_raw));
+      CHECK(d.GetString("toolCallId") == "tc_cm_prog");
+      CHECK(d.GetString("toolName") == "codemode");
+      const auto& partial = pike::test::RequireField(d, "partialResult");
+      REQUIRE(partial.IsObject());
+      const auto* partial_content = partial.GetArray("content");
+      REQUIRE(partial_content != nullptr);
+      CHECK(partial_content->empty());
+      const auto& det_val = pike::test::RequireField(partial, "details");
+      const std::string det_raw = pike::json::Write(det_val);
       CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
       CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
-      CodemodeProgressWire prog{};
-      REQUIRE(!glz::read_json(prog, det_raw));
-      progress_updates.push_back(std::move(prog));
+      progress_updates.push_back(
+          pike::test::ParseCodemodeProgressValue(det_val));
     } else if (type == "tool_execution_end") {
-      ended_tools.push_back(d["toolName"].get_string());
-      CHECK(d["toolCallId"].get_string() == "tc_cm_prog");
-      CHECK(d["isError"].get_boolean() == false);
-      std::string det_raw;
-      REQUIRE(!glz::write_json(d["result"]["details"], det_raw));
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      ended_tools.emplace_back(*tn);
+      CHECK(d.GetString("toolCallId") == "tc_cm_prog");
+      CHECK(d.GetBool("isError") == false);
+      const auto& det_val = pike::test::RequireField(
+          pike::test::RequireField(d, "result"), "details");
+      const std::string det_raw = pike::json::Write(det_val);
       CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
       CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
-      CodemodeDetailsWire det{};
-      REQUIRE(!glz::read_json(det, det_raw));
-      terminal_details = std::move(det);
+      terminal_details = pike::test::ParseCodemodeDetailsValue(det_val);
     }
   }
 
@@ -908,10 +953,12 @@ TEST_CASE(
   REQUIRE(res.exit_code == 0);
   const auto events = ParseJsonEvents(res.stdout_text);
   const auto it = std::ranges::find_if(events, [](const auto& ev) {
-    return ev["type"].get_string() == "message_start" &&
-           ev["message"]["role"].get_string() == "assistant";
+    if (ev.GetString("type") != "message_start") return false;
+    const auto* msg = ev.Find("message");
+    return msg != nullptr && msg->GetString("role") == "assistant";
   });
   REQUIRE(it != events.end());
-  CHECK((*it)["message"]["api"].get_string() == "anthropic-messages");
-  CHECK((*it)["message"]["provider"].get_string() == "local_anth");
+  const auto& msg = pike::test::RequireField(*it, "message");
+  CHECK(msg.GetString("api") == "anthropic-messages");
+  CHECK(msg.GetString("provider") == "local_anth");
 }

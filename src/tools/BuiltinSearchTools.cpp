@@ -1,9 +1,8 @@
 #include "BuiltinSearchTools.hpp"
 
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Utf8.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <dirent.h>
 #include <limits.h>
@@ -241,18 +240,15 @@ bool MatchGlobSimple(std::string_view pattern, std::string_view text,
   return prev[tlen] != 0;
 }
 
-std::string DecodeRgTextField(const glz::generic* obj) {
-  if (obj == nullptr || !obj->is_object()) {
+std::string DecodeRgTextField(pike::json::View obj) {
+  if (!obj.IsObject()) {
     return {};
   }
-  const auto& map = obj->get_object();
-  if (const auto it = map.find("text");
-      it != map.end() && it->second.is_string()) {
-    return it->second.get_string();
+  if (const auto text = obj.GetString("text"); text.has_value()) {
+    return std::string{*text};
   }
-  if (const auto it = map.find("bytes");
-      it != map.end() && it->second.is_string()) {
-    auto decoded = pike::Base64Decode(it->second.get_string());
+  if (const auto bytes = obj.GetString("bytes"); bytes.has_value()) {
+    auto decoded = pike::Base64Decode(*bytes);
     if (decoded.has_value()) {
       return std::move(*decoded);
     }
@@ -279,41 +275,45 @@ struct RgEventLine {
 };
 
 std::optional<RgEventLine> ParseRgEventLine(std::string_view line) {
-  glz::generic ev{};
-  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(ev, line) ||
-      !ev.is_object()) {
+  auto doc = pike::json::ParseDoc(line);
+  if (!doc.has_value()) {
     return std::nullopt;
   }
-  const auto& obj = ev.get_object();
-  const auto type_it = obj.find("type");
-  if (type_it == obj.end() || !type_it->second.is_string()) {
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
     return std::nullopt;
   }
-  const std::string& ev_type = type_it->second.get_string();
-  const bool is_match = (ev_type == "match");
-  if (!is_match && ev_type != "context") {
+  const auto ev_type = root.GetString("type");
+  if (!ev_type.has_value()) {
     return std::nullopt;
   }
-  const auto data_it = obj.find("data");
-  if (data_it == obj.end() || !data_it->second.is_object()) {
+  const bool is_match = (*ev_type == "match");
+  if (!is_match && *ev_type != "context") {
     return std::nullopt;
   }
-  const auto& data_obj = data_it->second.get_object();
-  const auto path_it = data_obj.find("path");
-  const auto ln_it = data_obj.find("line_number");
-  const auto lines_it = data_obj.find("lines");
-  if (path_it == data_obj.end() || ln_it == data_obj.end() ||
-      !ln_it->second.is_number() || lines_it == data_obj.end()) {
+  const pike::json::View data = root.Find("data");
+  if (!data.IsObject()) {
     return std::nullopt;
   }
-  std::string file_path = DecodeRgTextField(&path_it->second);
+  const pike::json::View path = data.Find("path");
+  const pike::json::View ln = data.Find("line_number");
+  const pike::json::View lines = data.Find("lines");
+  if (!path || !ln.IsNumber() || !lines) {
+    return std::nullopt;
+  }
+  const auto line_num = ln.AsUint64();
+  const std::uint64_t line_number =
+      line_num.has_value()
+          ? *line_num
+          : static_cast<std::uint64_t>(ln.AsDouble().value_or(0.0));
+  std::string file_path = DecodeRgTextField(path);
   if (file_path.empty()) {
     return std::nullopt;
   }
   return RgEventLine{
       .file_path = std::move(file_path),
-      .line_number = static_cast<std::uint64_t>(ln_it->second.get_number()),
-      .line_text = DecodeRgTextField(&lines_it->second),
+      .line_number = line_number,
+      .line_text = DecodeRgTextField(lines),
       .is_match = is_match,
   };
 }

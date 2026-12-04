@@ -1,13 +1,14 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include "LoopbackHttpServer.hpp"
 #include "PikeE2ERunner.hpp"
 #include "PtyHarness.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 
 #include <sys/stat.h>
 
@@ -29,26 +30,26 @@ using pike::test::TempDir;
 
 using pike::test::RunPikeOnLoop;
 
-glz::generic ListProviders(pike::EventLoop& loop,
-                           const std::vector<std::string>& env,
-                           const std::string& cwd) {
+pike::json::Value ListProviders(pike::EventLoop& loop,
+                                const std::vector<std::string>& env,
+                                const std::string& cwd) {
   const auto listed =
       RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, cwd);
   REQUIRE(listed.exit_code == 0);
   CHECK(listed.stderr_text.empty());
-  glz::generic doc;
-  REQUIRE_FALSE(glz::read_json(doc, listed.stdout_text));
-  REQUIRE(doc["providers"].is_array());
+  auto doc = pike::test::ParseJson(listed.stdout_text);
+  REQUIRE(doc.GetArray("providers") != nullptr);
   return doc;
 }
 
-const glz::generic* FindProvider(const glz::generic& listing,
-                                 std::string_view name) {
-  const auto& providers = listing["providers"].get_array();
-  const auto found = std::ranges::find_if(providers, [&](const auto& row) {
-    return row["name"].get_string() == name;
+const pike::json::Value* FindProvider(const pike::json::Value& listing,
+                                      std::string_view name) {
+  const auto* providers = listing.GetArray("providers");
+  REQUIRE(providers != nullptr);
+  const auto found = std::ranges::find_if(*providers, [&](const auto& row) {
+    return row.GetString("name") == name;
   });
-  return found == providers.end() ? nullptr : &*found;
+  return found == providers->end() ? nullptr : &*found;
 }
 
 }  // namespace
@@ -99,13 +100,15 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
 
   SUBCASE("lists inactive built-in presets without credentials") {
     const auto initial = list();
-    REQUIRE(initial["providers"].get_array().size() == 4);
+    const auto* providers = initial.GetArray("providers");
+    REQUIRE(providers != nullptr);
+    REQUIRE(providers->size() == 4);
     for (const char* name : {"anthropic", "openai", "gemini", "openrouter"}) {
       const auto* row = FindProvider(initial, name);
       REQUIRE(row != nullptr);
-      CHECK((*row)["is_preset"].get_boolean());
-      CHECK_FALSE((*row)["ready"].get_boolean());
-      CHECK((*row)["auth_source"].get_string() == "missing");
+      CHECK(row->GetBool("is_preset") == true);
+      CHECK(row->GetBool("ready") == false);
+      CHECK(row->GetString("auth_source") == "missing");
     }
   }
 
@@ -141,8 +144,8 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     const auto allowed = list();
     const auto* gateway = FindProvider(allowed, "lan_gw");
     REQUIRE(gateway != nullptr);
-    CHECK((*gateway)["configured"].get_boolean());
-    CHECK((*gateway)["base_url"].get_string() == "http://192.0.2.10:4000/v1");
+    CHECK(gateway->GetBool("configured") == true);
+    CHECK(gateway->GetString("base_url") == "http://192.0.2.10:4000/v1");
   }
 
   SUBCASE("a configured gateway can be used across CLI invocations") {
@@ -164,12 +167,12 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
         "adding a gateway keeps the key private and makes discovered models "
         "available offline") {
       const auto listing = list();
-      CHECK(listing["default_model"].get_string() == "local_gw/gw-alpha");
+      CHECK(listing.GetString("default_model") == "local_gw/gw-alpha");
       const auto* gateway = FindProvider(listing, "local_gw");
       REQUIRE(gateway != nullptr);
-      CHECK((*gateway)["ready"].get_boolean());
-      CHECK_FALSE((*gateway)["is_preset"].get_boolean());
-      CHECK((*gateway)["auth_source"].get_string() == "stored");
+      CHECK(gateway->GetBool("ready") == true);
+      CHECK(gateway->GetBool("is_preset") == false);
+      CHECK(gateway->GetString("auth_source") == "stored");
 
       CHECK(ReadFileOrEmpty(cfg_dir + "/config.json").find(secret) ==
             std::string::npos);
@@ -210,8 +213,8 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
                 .exit_code == 0);
       const auto listing = list();
       CHECK(FindProvider(listing, "local_gw") == nullptr);
-      CHECK_FALSE((listing.contains("default_model") &&
-                   !listing["default_model"].is_null()));
+      const auto* default_model = listing.Find("default_model");
+      CHECK_FALSE((default_model != nullptr && !default_model->IsNull()));
       CHECK(
           RunPikeOnLoop(loop, {"provider", "test", "local_gw"}, env, dir.Path())
               .exit_code == 1);
@@ -233,16 +236,16 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     const auto logged_in = list();
     const auto* active = FindProvider(logged_in, "openai");
     REQUIRE(active != nullptr);
-    CHECK((*active)["ready"].get_boolean());
-    CHECK((*active)["auth_source"].get_string() == "stored");
+    CHECK(active->GetBool("ready") == true);
+    CHECK(active->GetString("auth_source") == "stored");
 
     CHECK(RunPikeOnLoop(loop, {"provider", "logout", "openai"}, env, dir.Path())
               .exit_code == 0);
     const auto logged_out = list();
     const auto* inactive = FindProvider(logged_out, "openai");
     REQUIRE(inactive != nullptr);
-    CHECK_FALSE((*inactive)["ready"].get_boolean());
-    CHECK((*inactive)["auth_source"].get_string() == "missing");
+    CHECK(inactive->GetBool("ready") == false);
+    CHECK(inactive->GetString("auth_source") == "missing");
   }
 
   SUBCASE("rejects the unsupported skip-probe switch") {
@@ -267,9 +270,9 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     const auto configured = list();
     const auto* route = FindProvider(configured, "openrouter");
     REQUIRE(route != nullptr);
-    CHECK((*route)["configured"].get_boolean());
-    CHECK((*route)["base_url"].get_string() == "https://openrouter.ai/api/v1");
-    CHECK((*route)["protocol"].get_string() == "openai_chat_completions");
+    CHECK(route->GetBool("configured") == true);
+    CHECK(route->GetString("base_url") == "https://openrouter.ai/api/v1");
+    CHECK(route->GetString("protocol") == "openai_chat_completions");
 
     CHECK(RunPikeOnLoop(loop, {"provider", "remove", "openrouter"}, env,
                         dir.Path())
@@ -277,9 +280,9 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     const auto removed = list();
     const auto* preset = FindProvider(removed, "openrouter");
     REQUIRE(preset != nullptr);
-    CHECK((*preset)["is_preset"].get_boolean());
-    CHECK_FALSE((*preset)["configured"].get_boolean());
-    CHECK_FALSE((*preset)["ready"].get_boolean());
+    CHECK(preset->GetBool("is_preset") == true);
+    CHECK(preset->GetBool("configured") == false);
+    CHECK(preset->GetBool("ready") == false);
   }
 
   SUBCASE(
@@ -292,15 +295,14 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
         RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, dir.Path());
     REQUIRE(json_listed.exit_code == 0);
     CHECK(json_listed.stderr_text.find("bogus_protocol") != std::string::npos);
-    glz::generic doc;
-    REQUIRE_FALSE(glz::read_json(doc, json_listed.stdout_text));
+    const auto doc = pike::test::ParseJson(json_listed.stdout_text);
     const auto* broken = FindProvider(doc, "broken_gw");
     REQUIRE(broken != nullptr);
-    CHECK_FALSE((*broken)["ready"].get_boolean());
-    CHECK((*broken)["protocol"].get_string() == "bogus_protocol");
-    REQUIRE(broken->contains("missing_reason"));
-    CHECK((*broken)["missing_reason"].get_string().find("bogus_protocol") !=
-          std::string::npos);
+    CHECK(broken->GetBool("ready") == false);
+    CHECK(broken->GetString("protocol") == "bogus_protocol");
+    const auto missing_reason = broken->GetString("missing_reason");
+    REQUIRE(missing_reason.has_value());
+    CHECK(missing_reason->find("bogus_protocol") != std::string_view::npos);
 
     const auto text_listed =
         RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
@@ -371,7 +373,7 @@ TEST_CASE(
     CHECK(wizard.exit_code() == 0);
     CHECK(wizard.output().find("HTTP 200") != std::string::npos);
     const auto configured = ListProviders(loop, env, dir.Path());
-    CHECK(configured["default_model"].get_string() == "wiz_gw/wizard-model-2");
+    CHECK(configured.GetString("default_model") == "wiz_gw/wizard-model-2");
     CHECK(wizard.output().find("sk-wiz-secret") == std::string::npos);
     CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("sk-wiz-secret") ==
           std::string::npos);

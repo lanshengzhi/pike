@@ -1,7 +1,7 @@
 #include "ReadInternal.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
-#include "pike_json/JsonWrite.hpp"
 
 #include <array>
 #include <cstdint>
@@ -291,10 +291,105 @@ std::string FormatContinuationFooter(
       stop);
 }
 
+void WriteFileIdentity(pike::json::Writer& w, const FileIdentity& id) {
+  w.BeginObject("file_identity");
+  w.Field("dev", id.dev);
+  w.Field("ino", id.ino);
+  w.Field("size", id.size);
+  w.Field("mtime_ns", id.mtime_ns);
+  w.EndObject();
+}
+
+void WriteBudgetUsage(pike::json::Writer& w, const BudgetUsage& b) {
+  w.BeginObject("budget_used");
+  w.Field("lines", b.lines);
+  w.Field("chars", b.chars);
+  w.Field("est_tokens", b.est_tokens);
+  w.EndObject();
+}
+
+void WriteOptNextRead(pike::json::Writer& w,
+                      const std::optional<tool_wire::ReadWire>& next) {
+  if (!next.has_value()) {
+    return;
+  }
+  w.BeginObject("next_read");
+  w.OptField("path", next->path);
+  w.OptField("offset", next->offset);
+  w.OptField("limit", next->limit);
+  w.EndObject();
+}
+
+void WriteStructuredWire(pike::json::Writer& w,
+                         const render_wire::TextStructuredWire& wire) {
+  w.BeginObject();
+  w.Field("canonical_path", wire.canonical_path);
+  w.Field("file_kind", wire.file_kind);
+  WriteFileIdentity(w, wire.file_identity);
+  w.Field("page_hash", wire.page_hash);
+  w.Field("mutated_during_read", wire.mutated_during_read);
+  w.Field("encoding", wire.encoding);
+  w.Field("line_endings", wire.line_endings);
+  w.Field("bom", wire.bom);
+  w.Field("lossy", wire.lossy);
+  w.BeginObject("range_returned");
+  w.Field("start_line", wire.range_returned.start_line);
+  w.Field("end_line", wire.range_returned.end_line);
+  w.Field("line_count", wire.range_returned.line_count);
+  w.OptField("total_lines", wire.range_returned.total_lines);
+  w.Field("bytes_scanned", wire.range_returned.bytes_scanned);
+  w.Field("line_numbers_omitted", wire.range_returned.line_numbers_omitted);
+  w.Field("past_eof", wire.range_returned.past_eof);
+  w.EndObject();
+  w.Field("page_stop", wire.page_stop);
+  WriteBudgetUsage(w, wire.budget_used);
+  WriteOptNextRead(w, wire.next_read);
+  w.EndObject();
+}
+
+void WriteStructuredWire(pike::json::Writer& w,
+                         const render_wire::DirectoryStructuredWire& wire) {
+  w.BeginObject();
+  w.Field("canonical_path", wire.canonical_path);
+  w.Field("file_kind", wire.file_kind);
+  WriteFileIdentity(w, wire.file_identity);
+  w.Field("page_hash", wire.page_hash);
+  w.BeginObject("range_returned");
+  w.Field("start_entry", wire.range_returned.start_entry);
+  w.Field("end_entry", wire.range_returned.end_entry);
+  w.Field("entry_count", wire.range_returned.entry_count);
+  w.Field("total_entries", wire.range_returned.total_entries);
+  w.Field("past_end", wire.range_returned.past_end);
+  w.EndObject();
+  w.Field("page_stop", wire.page_stop);
+  WriteBudgetUsage(w, wire.budget_used);
+  WriteOptNextRead(w, wire.next_read);
+  w.EndObject();
+}
+
+void WriteStructuredWire(pike::json::Writer& w,
+                         const render_wire::ImageStructuredWire& wire) {
+  w.BeginObject();
+  w.Field("canonical_path", wire.canonical_path);
+  w.Field("file_kind", wire.file_kind);
+  WriteFileIdentity(w, wire.file_identity);
+  w.Field("page_hash", wire.page_hash);
+  w.Field("mutated_during_read", wire.mutated_during_read);
+  w.BeginObject("image_meta");
+  w.Field("mime_type", wire.image_meta.mime_type);
+  w.Field("width", wire.image_meta.width);
+  w.Field("height", wire.image_meta.height);
+  w.Field("byte_size", wire.image_meta.byte_size);
+  w.EndObject();
+  w.EndObject();
+}
+
 template <typename Wire>
 pike::Result<std::string> ToJson(const Wire& wire, const char* what) {
-  std::string json;
-  if (pike::json::Write(wire, json)) {
+  pike::json::Writer w;
+  WriteStructuredWire(w, wire);
+  std::string json = w.Finish();
+  if (json.empty()) {
     return pike::Fail(
         pike::ErrorCode::kInternal,
         pike::StrCat({"read: failed to serialize ", what, " details JSON"}));

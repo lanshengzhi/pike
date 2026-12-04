@@ -748,14 +748,12 @@ TEST_CASE(
         doctest::Approx(1000 * 3.0 / 1e6 + 200 * 15.0 / 1e6 + 500 * 0.3 / 1e6));
 
     const auto body = ParseJson(captured.back().body);
-    CHECK(body.get_object().at("model").get<std::string>() ==
-          "claude-sonnet-4");
+    CHECK(body.GetString("model") == "claude-sonnet-4");
     // Clamped from kMax (32000) to kMedium (8192).
-    CHECK(body.get_object()
-              .at("thinking")
-              .get_object()
-              .at("budget_tokens")
-              .get<double>() == doctest::Approx(8192));
+    const auto budget =
+        pike::test::RequireField(body, "thinking").GetDouble("budget_tokens");
+    REQUIRE(budget.has_value());
+    CHECK(*budget == doctest::Approx(8192));
   }
 
   // 2. OpenAI Responses: explicit free pricing yields $0.00 cost (distinct
@@ -811,17 +809,16 @@ TEST_CASE(
     CHECK_FALSE(col.usage->cost.has_value());
 
     const auto body = ParseJson(captured.back().body);
-    const auto& params = body.get_object()
-                             .at("tools")
-                             .get_array()[0]
-                             .get_object()
-                             .at("functionDeclarations")
-                             .get_array()[0]
-                             .get_object()
-                             .at("parameters")
-                             .get_object();
-    CHECK_FALSE(params.contains("$schema"));
-    CHECK_FALSE(params.contains("additionalProperties"));
+    const auto& params = pike::test::RequireField(
+        pike::test::RequireAt(
+            pike::test::RequireField(
+                pike::test::RequireAt(pike::test::RequireField(body, "tools"),
+                                      0U),
+                "functionDeclarations"),
+            0U),
+        "parameters");
+    CHECK_FALSE(params.Contains("$schema"));
+    CHECK_FALSE(params.Contains("additionalProperties"));
   }
 
   // 4. OpenAI Chat Completions: thinking clamped kMax -> kMedium, unknown
@@ -848,8 +845,7 @@ TEST_CASE(
     CHECK_FALSE(col.usage->cost.has_value());
 
     const auto body = ParseJson(captured.back().body);
-    CHECK(body.get_object().at("reasoning_effort").get<std::string>() ==
-          "medium");
+    CHECK(body.GetString("reasoning_effort") == "medium");
   }
 }
 
@@ -1558,14 +1554,17 @@ TEST_CASE(
         DriveTask(rt.Inference().Stream(req, {})).TakeOutcome().has_value());
     const auto captured =
         ParseJson(pike::test::ReadFile(cap_dir.Path() + "/request-0.json"));
-    CHECK(captured["thinking"].get_string() == "xhigh");
-    CHECK(captured["cache_retention"].get_string() == "long");
-    const auto& messages = captured["messages"].get_array();
-    REQUIRE(messages.size() == 2);
-    CHECK(messages[0]["content_blocks"].get_array()[0]["data"].get_string() ==
-          "iVBORw==");
-    CHECK(messages[1]["blocks"].get_array()[0]["signature"].get_string() ==
-          "sig-t");
+    CHECK(captured.GetString("thinking") == "xhigh");
+    CHECK(captured.GetString("cache_retention") == "long");
+    const auto* messages = captured.GetArray("messages");
+    REQUIRE(messages != nullptr);
+    REQUIRE(messages->size() == 2U);
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField((*messages)[0], "content_blocks"), 0U)
+              .GetString("data") == "iVBORw==");
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField((*messages)[1], "blocks"), 0U)
+              .GetString("signature") == "sig-t");
   }
 }
 
@@ -1687,28 +1686,38 @@ TEST_CASE(
     };
     REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
     const auto doc = ParseJson(last_body);
-    CHECK(static_cast<int>(doc["max_tokens"].get_number()) == 12288);
-    CHECK_FALSE(doc.get_object().contains("temperature"));
-    CHECK(doc["system"].get_array()[0]["cache_control"]["ttl"].get_string() ==
-          "1h");
-    CHECK_FALSE(
-        doc["tools"].get_array()[0].get_object().contains("cache_control"));
-    CHECK(doc["tools"].get_array()[1]["cache_control"]["ttl"].get_string() ==
-          "1h");
-    const auto& msgs = doc["messages"].get_array();
-    REQUIRE(msgs.size() == 3);
-    CHECK(msgs[0]["content"]
-              .get_array()[1]["cache_control"]["type"]
-              .get_string() == "ephemeral");
-    CHECK(msgs[1]["content"].get_array()[1]["type"].get_string() ==
-          "redacted_thinking");
-    CHECK(msgs[1]["content"].get_array()[1]["data"].get_string() ==
-          "enc_redacted");
-    const auto& tr = msgs[2]["content"].get_array();
-    REQUIRE(tr.size() == 2);
-    CHECK(tr[0]["tool_use_id"].get_string() == "tu_1");
-    CHECK(tr[1]["tool_use_id"].get_string() == "tu_2");
-    CHECK(tr[1]["cache_control"]["ttl"].get_string() == "1h");
+    CHECK(doc.GetInt64("max_tokens") == 12288);
+    CHECK_FALSE(doc.Contains("temperature"));
+    CHECK(
+        pike::test::RequireField(
+            pike::test::RequireAt(pike::test::RequireField(doc, "system"), 0U),
+            "cache_control")
+            .GetString("ttl") == "1h");
+    const auto& tools_val = pike::test::RequireField(doc, "tools");
+    CHECK_FALSE(pike::test::RequireAt(tools_val, 0U).Contains("cache_control"));
+    CHECK(pike::test::RequireField(pike::test::RequireAt(tools_val, 1U),
+                                   "cache_control")
+              .GetString("ttl") == "1h");
+    const auto* msgs = doc.GetArray("messages");
+    REQUIRE(msgs != nullptr);
+    REQUIRE(msgs->size() == 3U);
+    CHECK(pike::test::RequireField(
+              pike::test::RequireAt(
+                  pike::test::RequireField((*msgs)[0], "content"), 1U),
+              "cache_control")
+              .GetString("type") == "ephemeral");
+    const auto& msg1_blk1 = pike::test::RequireAt(
+        pike::test::RequireField((*msgs)[1], "content"), 1U);
+    CHECK(msg1_blk1.GetString("type") == "redacted_thinking");
+    CHECK(msg1_blk1.GetString("data") == "enc_redacted");
+    const auto* tr = (*msgs)[2].GetArray("content");
+    REQUIRE(tr != nullptr);
+    REQUIRE(tr->size() == 2U);
+    CHECK((*tr)[0].GetString("tool_use_id") == "tu_1");
+    CHECK((*tr)[1].GetString("tool_use_id") == "tu_2");
+    CHECK(
+        pike::test::RequireField((*tr)[1], "cache_control").GetString("ttl") ==
+        "1h");
   }
 
   SUBCASE(
@@ -1742,18 +1751,23 @@ TEST_CASE(
     };
     REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
     const auto doc = ParseJson(last_body);
-    CHECK(doc["store"].get_boolean() == false);
-    CHECK(doc["instructions"].get_string() == "System instructions");
-    CHECK(doc["prompt_cache_key"].get_string() == "pike-p-openai-42");
-    CHECK(doc["include"].get_array()[0].get_string() ==
-          "reasoning.encrypted_content");
-    const auto& input = doc["input"].get_array();
-    REQUIRE(input.size() == 5);
-    CHECK(input[0]["content"].get_array()[1]["image_url"].get_string() ==
-          "data:image/png;base64,BBBB");
-    CHECK(input[1]["encrypted_content"].get_string() == "gAAAA_encrypted");
-    CHECK(input[3]["call_id"].get_string() == "call_1");
-    CHECK(input[4]["output"].get_string() == "file data");
+    CHECK(doc.GetBool("store") == false);
+    CHECK(doc.GetString("instructions") == "System instructions");
+    CHECK(doc.GetString("prompt_cache_key") == "pike-p-openai-42");
+    const auto* inc0 =
+        pike::test::RequireAt(pike::test::RequireField(doc, "include"), 0U)
+            .AsString();
+    REQUIRE(inc0 != nullptr);
+    CHECK(*inc0 == "reasoning.encrypted_content");
+    const auto* input = doc.GetArray("input");
+    REQUIRE(input != nullptr);
+    REQUIRE(input->size() == 5U);
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField((*input)[0], "content"), 1U)
+              .GetString("image_url") == "data:image/png;base64,BBBB");
+    CHECK((*input)[1].GetString("encrypted_content") == "gAAAA_encrypted");
+    CHECK((*input)[3].GetString("call_id") == "call_1");
+    CHECK((*input)[4].GetString("output") == "file data");
 
     // Empty routing_key on OpenAI Responses must not fall back to session_id.
     InferenceRequest no_key_req;
@@ -1762,7 +1776,7 @@ TEST_CASE(
     no_key_req.messages = {
         ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
     REQUIRE(PumpTask(loop, rt.Inference().Stream(no_key_req, {})).has_value());
-    CHECK_FALSE(ParseJson(last_body).get_object().contains("prompt_cache_key"));
+    CHECK_FALSE(ParseJson(last_body).Contains("prompt_cache_key"));
   }
 
   SUBCASE(
@@ -1794,23 +1808,30 @@ TEST_CASE(
     };
     REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
     const auto doc = ParseJson(last_body);
-    CHECK(
-        doc["systemInstruction"]["parts"].get_array()[0]["text"].get_string() ==
-        "Be concise.");
-    const auto& contents = doc["contents"].get_array();
-    REQUIRE(contents.size() == 3);
-    CHECK(contents[0]["parts"]
-              .get_array()[1]["inlineData"]["mimeType"]
-              .get_string() == "image/png");
-    CHECK(
-        contents[1]["parts"].get_array()[0]["thoughtSignature"].get_string() ==
-        "thought_sig_1");
-    CHECK(
-        contents[1]["parts"].get_array()[1]["thoughtSignature"].get_string() ==
-        "text_sig_1");
-    CHECK(contents[2]["parts"]
-              .get_array()[0]["functionResponse"]["name"]
-              .get_string() == "read");
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField(
+                  pike::test::RequireField(doc, "systemInstruction"), "parts"),
+              0U)
+              .GetString("text") == "Be concise.");
+    const auto* contents = doc.GetArray("contents");
+    REQUIRE(contents != nullptr);
+    REQUIRE(contents->size() == 3U);
+    CHECK(pike::test::RequireField(
+              pike::test::RequireAt(
+                  pike::test::RequireField((*contents)[0], "parts"), 1U),
+              "inlineData")
+              .GetString("mimeType") == "image/png");
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField((*contents)[1], "parts"), 0U)
+              .GetString("thoughtSignature") == "thought_sig_1");
+    CHECK(pike::test::RequireAt(
+              pike::test::RequireField((*contents)[1], "parts"), 1U)
+              .GetString("thoughtSignature") == "text_sig_1");
+    CHECK(pike::test::RequireField(
+              pike::test::RequireAt(
+                  pike::test::RequireField((*contents)[2], "parts"), 0U),
+              "functionResponse")
+              .GetString("name") == "read");
   }
 
   SUBCASE(
@@ -1837,12 +1858,12 @@ TEST_CASE(
       };
       REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
       const auto doc = ParseJson(last_body);
-      CHECK(doc["model"].get_string() == "anthropic/claude-sonnet-4-5");
-      CHECK(doc["prompt_cache_key"].get_string() == "pike-p-compat-1");
+      CHECK(doc.GetString("model") == "anthropic/claude-sonnet-4-5");
+      CHECK(doc.GetString("prompt_cache_key") == "pike-p-compat-1");
       if (!expected.has_value()) {
-        CHECK_FALSE(doc.get_object().contains("reasoning_effort"));
+        CHECK_FALSE(doc.Contains("reasoning_effort"));
       } else {
-        CHECK(doc["reasoning_effort"].get_string() == *expected);
+        CHECK(doc.GetString("reasoning_effort") == *expected);
       }
     }
   }
@@ -2066,11 +2087,11 @@ TEST_CASE(
       const auto body = ParseJson(r.body);
       if (r.target == "/a/v1/chat/completions") {
         saw_a = true;
-        CHECK(body["prompt_cache_key"].get_string() == "pike-p-route-a");
+        CHECK(body.GetString("prompt_cache_key") == "pike-p-route-a");
       } else if (r.target == "/b/v1/chat/completions") {
         saw_b = true;
         // Empty CachePlan::routing_key must not fall back to session_id.
-        CHECK_FALSE(body.get_object().contains("prompt_cache_key"));
+        CHECK_FALSE(body.Contains("prompt_cache_key"));
       }
     }
     CHECK(saw_a);
@@ -2157,10 +2178,8 @@ TEST_CASE(
                          {}))
                 .has_value());
     REQUIRE(reqs.size() == 2);
-    CHECK_FALSE(
-        ParseJson(reqs[0].body).get_object().contains("prompt_cache_key"));
-    CHECK_FALSE(
-        ParseJson(reqs[1].body).get_object().contains("prompt_cache_key"));
+    CHECK_FALSE(ParseJson(reqs[0].body).Contains("prompt_cache_key"));
+    CHECK_FALSE(ParseJson(reqs[1].body).Contains("prompt_cache_key"));
   }
 }
 

@@ -43,7 +43,7 @@ find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 
 option(PIKE_UNITY_BUILD
   "Batch translation units via CMake unity builds for fast cold builds" ON)
-set(PIKE_UNITY_BATCH_SIZE "8" CACHE STRING
+set(PIKE_UNITY_BATCH_SIZE "16" CACHE STRING
   "Number of source files per unity translation unit (0 = all per target)")
 option(PIKE_USE_PCH
   "Share precompiled headers across Pike targets" ON)
@@ -51,21 +51,38 @@ option(PIKE_USE_PCH
 set(_PIKE_STD_PCH_HEADERS
   <algorithm>
   <array>
+  <atomic>
+  <cctype>
+  <cerrno>
+  <charconv>
   <chrono>
+  <cmath>
+  <concepts>
+  <coroutine>
+  <csignal>
   <cstddef>
   <cstdint>
   <cstdio>
+  <cstdlib>
   <cstring>
+  <ctime>
+  <deque>
   <expected>
   <filesystem>
   <functional>
+  <initializer_list>
+  <limits>
   <map>
   <memory>
   <optional>
+  <ranges>
   <set>
+  <span>
   <string>
   <string_view>
   <system_error>
+  <tuple>
+  <type_traits>
   <unordered_map>
   <unordered_set>
   <utility>
@@ -93,13 +110,6 @@ if(PIKE_USE_PCH)
   add_library(pike_pch_std STATIC "${_pike_pch_stub}")
   target_link_libraries(pike_pch_std PRIVATE pike_compile_options)
   target_precompile_headers(pike_pch_std PRIVATE ${_PIKE_STD_PCH_HEADERS})
-
-  add_library(pike_pch_glaze STATIC "${_pike_pch_stub}")
-  target_link_libraries(pike_pch_glaze PRIVATE pike_compile_options glaze::glaze)
-  target_precompile_headers(pike_pch_glaze PRIVATE
-    ${_PIKE_STD_PCH_HEADERS}
-    <glaze/glaze.hpp>
-  )
 endif()
 
 function(pike_enable_fast_build target pch_kind)
@@ -119,13 +129,10 @@ function(pike_enable_fast_build target pch_kind)
   if(PIKE_USE_PCH)
     if("${pch_kind}" STREQUAL "STD")
       target_precompile_headers(${target} REUSE_FROM pike_pch_std)
-    elseif("${pch_kind}" STREQUAL "GLAZE")
-      target_precompile_headers(${target} REUSE_FROM pike_pch_glaze)
     elseif("${pch_kind}" STREQUAL "TESTS")
       target_precompile_headers(${target} PRIVATE
         ${_PIKE_STD_PCH_HEADERS}
         <doctest/doctest.h>
-        <glaze/glaze.hpp>
       )
     endif()
   endif()
@@ -133,18 +140,12 @@ endfunction()
 
 # ---- Headless Core ----
 
-# Internal header-only Glaze serialization wrapper enforcing RFC-8259 control
-# character escaping (keeps third-party headers out of include/pike/).
-add_library(pike_json INTERFACE)
-target_include_directories(pike_json INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src/json)
-target_link_libraries(pike_json INTERFACE glaze::glaze)
-
 file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/support/*.cpp")
 add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pike_support
   PUBLIC pike_compile_options
-  PRIVATE CURL::libcurl
+  PRIVATE CURL::libcurl yyjson
 )
 pike_enable_fast_build(pike_support STD)
 
@@ -152,36 +153,34 @@ file(GLOB PIKE_CONFIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src
 add_library(pike_config STATIC ${PIKE_CONFIG_SOURCES})
 target_link_libraries(pike_config
   PUBLIC pike_support pike_compile_options
-  PRIVATE pike_json
 )
-pike_enable_fast_build(pike_config GLAZE)
+pike_enable_fast_build(pike_config STD)
 
 file(GLOB PIKE_AI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ai/*.cpp")
 add_library(pike_ai STATIC ${PIKE_AI_SOURCES})
 target_include_directories(pike_ai PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ai)
 target_link_libraries(pike_ai
   PUBLIC pike_support pike_compile_options
-  PRIVATE pike_config pike_json
+  PRIVATE pike_config
 )
-pike_enable_fast_build(pike_ai GLAZE)
+pike_enable_fast_build(pike_ai STD)
 
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
-  PRIVATE pike_config pike_json qjs
+  PRIVATE pike_config qjs
 )
-pike_enable_fast_build(pike_tools GLAZE)
+pike_enable_fast_build(pike_tools STD)
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
 add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
-  PRIVATE pike_json
 )
-pike_enable_fast_build(pike_session GLAZE)
+pike_enable_fast_build(pike_session STD)
 
 # ---- Frontends & Entry Point ----
 
@@ -198,18 +197,17 @@ add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
 target_include_directories(pike_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
 target_link_libraries(pike_cli
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
-  PRIVATE pike_json
 )
-pike_enable_fast_build(pike_cli GLAZE)
+pike_enable_fast_build(pike_cli STD)
 
 file(GLOB PIKE_TUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/*.cpp")
 add_library(pike_tui STATIC ${PIKE_TUI_SOURCES})
 target_include_directories(pike_tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tui)
 target_link_libraries(pike_tui
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
-  PRIVATE pike_json md4c
+  PRIVATE md4c
 )
-pike_enable_fast_build(pike_tui GLAZE)
+pike_enable_fast_build(pike_tui STD)
 
 add_executable(pike src/app/main.cpp)
 target_link_libraries(pike
@@ -259,7 +257,6 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
-    glaze::glaze
     doctest::doctest
     pike_compile_options
     ${PIKE_UTIL_LIBRARY}

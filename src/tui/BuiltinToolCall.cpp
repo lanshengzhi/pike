@@ -1,8 +1,7 @@
 #include "BuiltinToolCall.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <charconv>
 #include <cmath>
@@ -11,91 +10,21 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace pike::tui {
-
-// Named namespace (external linkage required by Glaze reflection). Each wire
-// field stores `glz::raw_json` so one tolerant pass extracts all valid fields
-// even when another field has a mismatched type (e.g. failed validation calls)
-// or historical JSONL encoding (`file_path`, stringified `offset`/`limit`).
-namespace detail::tool_call_wire {
-
-struct ReadCallWire {
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-  std::optional<glz::raw_json> offset{};
-  std::optional<glz::raw_json> limit{};
-};
-
-struct WriteCallWire {
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-  std::optional<glz::raw_json> content{};
-};
-
-struct EditCallWire {
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-};
-
-struct BashCallWire {
-  std::optional<glz::raw_json> command{};
-  std::optional<glz::raw_json> timeout{};
-};
-
-struct BashStopCallWire {
-  std::optional<glz::raw_json> id{};
-};
-
-struct GrepCallWire {
-  std::optional<glz::raw_json> pattern{};
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-  std::optional<glz::raw_json> glob{};
-  std::optional<glz::raw_json> limit{};
-};
-
-struct FindCallWire {
-  std::optional<glz::raw_json> pattern{};
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-  std::optional<glz::raw_json> limit{};
-};
-
-struct LsCallWire {
-  std::optional<glz::raw_json> path{};
-  std::optional<glz::raw_json> file_path{};
-  std::optional<glz::raw_json> limit{};
-};
-
-struct ToolSearchCallWire {
-  std::optional<glz::raw_json> query{};
-  std::optional<glz::raw_json> limit{};
-};
-
-struct CodemodeToolArgsWire {
-  std::optional<glz::raw_json> code{};
-  std::optional<glz::raw_json> timeout_ms{};
-  std::optional<glz::raw_json> max_output_tokens{};
-};
-
-constexpr glz::opts kTolerantReadOpts{.error_on_unknown_keys = false};
-
-}  // namespace detail::tool_call_wire
-
 namespace {
+namespace builtin_tc {
 
-template <typename Wire>
-Wire ReadWireTolerant(std::string_view arguments_json) {
-  Wire wire{};
+std::optional<pike::json::Doc> ParseArgsDoc(std::string_view arguments_json) {
   if (pike::TrimAscii(arguments_json).empty()) {
-    return wire;
+    return std::nullopt;
   }
-  if (glz::read<detail::tool_call_wire::kTolerantReadOpts>(wire,
-                                                           arguments_json)) {
-    return Wire{};
+  auto doc = pike::json::ParseDoc(arguments_json);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    return std::nullopt;
   }
-  return wire;
+  return std::move(*doc);
 }
 
 std::optional<std::int64_t> ParseInt64(std::string_view text) noexcept {
@@ -112,49 +41,6 @@ std::optional<std::int64_t> ParseInt64(std::string_view text) noexcept {
   return value;
 }
 
-std::optional<std::string> DecodeStringField(
-    const std::optional<glz::raw_json>& raw) {
-  if (!raw.has_value()) {
-    return std::nullopt;
-  }
-  std::string value;
-  if (glz::read_json(value, raw->str)) {
-    return std::nullopt;
-  }
-  return value;
-}
-
-std::optional<std::string> DecodePathField(
-    const std::optional<glz::raw_json>& path,
-    const std::optional<glz::raw_json>& legacy_file_path) {
-  if (auto p = DecodeStringField(path); p.has_value()) {
-    return p;
-  }
-  return DecodeStringField(legacy_file_path);
-}
-
-std::optional<std::int64_t> DecodeInt64Field(
-    const std::optional<glz::raw_json>& raw) {
-  if (!raw.has_value()) {
-    return std::nullopt;
-  }
-  std::int64_t int_val = 0;
-  if (!glz::read_json(int_val, raw->str)) {
-    return int_val;
-  }
-  double dbl_val = 0.0;
-  if (!glz::read_json(dbl_val, raw->str) && std::isfinite(dbl_val) &&
-      dbl_val >= -0x1p63 && dbl_val < 0x1p63 &&
-      std::trunc(dbl_val) == dbl_val) {
-    return static_cast<std::int64_t>(dbl_val);
-  }
-  std::string str_val;
-  if (!glz::read_json(str_val, raw->str)) {
-    return ParseInt64(pike::TrimAscii(str_val));
-  }
-  return std::nullopt;
-}
-
 std::optional<std::uint64_t> ParseUint64(std::string_view text) noexcept {
   if (text.empty()) {
     return std::nullopt;
@@ -169,116 +55,161 @@ std::optional<std::uint64_t> ParseUint64(std::string_view text) noexcept {
   return value;
 }
 
-std::optional<std::uint64_t> DecodeUint64Field(
-    const std::optional<glz::raw_json>& raw) {
-  if (!raw.has_value()) {
-    return std::nullopt;
-  }
-  std::uint64_t uint_val = 0;
-  if (!glz::read_json(uint_val, raw->str)) {
-    return uint_val;
-  }
-  double dbl_val = 0.0;
-  if (!glz::read_json(dbl_val, raw->str) && std::isfinite(dbl_val) &&
-      dbl_val >= 0.0 && dbl_val < 0x1p64 && std::trunc(dbl_val) == dbl_val) {
-    return static_cast<std::uint64_t>(dbl_val);
-  }
-  std::string str_val;
-  if (!glz::read_json(str_val, raw->str)) {
-    return ParseUint64(pike::TrimAscii(str_val));
+std::optional<std::string> DecodeStringField(pike::json::View obj,
+                                             std::string_view key) {
+  if (const auto s = obj.GetString(key); s.has_value()) {
+    return std::string{*s};
   }
   return std::nullopt;
 }
 
-std::optional<double> DecodeFiniteDoubleField(
-    const std::optional<glz::raw_json>& raw) {
-  if (!raw.has_value()) {
-    return std::nullopt;
+std::optional<std::string> DecodePathField(pike::json::View obj) {
+  if (auto p = DecodeStringField(obj, "path"); p.has_value()) {
+    return p;
   }
-  double value = 0.0;
-  if (glz::read_json(value, raw->str) || !std::isfinite(value)) {
-    return std::nullopt;
-  }
-  return value;
+  return DecodeStringField(obj, "file_path");
 }
 
+std::optional<std::int64_t> DecodeInt64Field(pike::json::View obj,
+                                             std::string_view key) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return std::nullopt;
+  }
+  if (const auto i = v.AsInt64(); i.has_value()) {
+    return i;
+  }
+  if (const auto d = v.AsDouble(); d.has_value() && std::isfinite(*d) &&
+                                   *d >= -0x1p63 && *d < 0x1p63 &&
+                                   std::trunc(*d) == *d) {
+    return static_cast<std::int64_t>(*d);
+  }
+  if (const auto s = v.AsString(); s.has_value()) {
+    return ParseInt64(pike::TrimAscii(*s));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t> DecodeUint64Field(pike::json::View obj,
+                                               std::string_view key) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return std::nullopt;
+  }
+  if (const auto u = v.AsUint64(); u.has_value()) {
+    return u;
+  }
+  if (const auto d = v.AsDouble(); d.has_value() && std::isfinite(*d) &&
+                                   *d >= 0.0 && *d < 0x1p64 &&
+                                   std::trunc(*d) == *d) {
+    return static_cast<std::uint64_t>(*d);
+  }
+  if (const auto s = v.AsString(); s.has_value()) {
+    return ParseUint64(pike::TrimAscii(*s));
+  }
+  return std::nullopt;
+}
+
+std::optional<double> DecodeFiniteDoubleField(pike::json::View obj,
+                                              std::string_view key) {
+  const pike::json::View v = obj.Find(key);
+  if (!v) {
+    return std::nullopt;
+  }
+  const auto d = v.AsDouble();
+  if (!d.has_value() || !std::isfinite(*d)) {
+    return std::nullopt;
+  }
+  return d;
+}
+
+}  // namespace builtin_tc
 }  // namespace
 
 DecodedToolCall DecodeBuiltinToolCall(std::string_view tool_name,
                                       std::string_view arguments_json) {
-  namespace w = detail::tool_call_wire;
-
   if (tool_name == "read") {
-    const auto wire = ReadWireTolerant<w::ReadCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return ReadToolCall{
-        .path = DecodePathField(wire.path, wire.file_path),
-        .offset = DecodeInt64Field(wire.offset),
-        .limit = DecodeInt64Field(wire.limit),
+        .path = builtin_tc::DecodePathField(root),
+        .offset = builtin_tc::DecodeInt64Field(root, "offset"),
+        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
     };
   }
   if (tool_name == "write") {
-    const auto wire = ReadWireTolerant<w::WriteCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return WriteToolCall{
-        .path = DecodePathField(wire.path, wire.file_path),
-        .content = DecodeStringField(wire.content),
+        .path = builtin_tc::DecodePathField(root),
+        .content = builtin_tc::DecodeStringField(root, "content"),
     };
   }
   if (tool_name == "edit") {
-    const auto wire = ReadWireTolerant<w::EditCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return EditToolCall{
-        .path = DecodePathField(wire.path, wire.file_path),
+        .path = builtin_tc::DecodePathField(root),
     };
   }
   if (tool_name == "bash") {
-    const auto wire = ReadWireTolerant<w::BashCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return BashToolCall{
-        .command = DecodeStringField(wire.command),
-        .timeout = DecodeFiniteDoubleField(wire.timeout),
+        .command = builtin_tc::DecodeStringField(root, "command"),
+        .timeout = builtin_tc::DecodeFiniteDoubleField(root, "timeout"),
     };
   }
   if (tool_name == "bash_stop") {
-    const auto wire = ReadWireTolerant<w::BashStopCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return BashStopToolCall{
-        .id = DecodeStringField(wire.id),
+        .id = builtin_tc::DecodeStringField(root, "id"),
     };
   }
   if (tool_name == "grep") {
-    const auto wire = ReadWireTolerant<w::GrepCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return GrepToolCall{
-        .pattern = DecodeStringField(wire.pattern),
-        .path = DecodePathField(wire.path, wire.file_path),
-        .glob = DecodeStringField(wire.glob),
-        .limit = DecodeInt64Field(wire.limit),
+        .pattern = builtin_tc::DecodeStringField(root, "pattern"),
+        .path = builtin_tc::DecodePathField(root),
+        .glob = builtin_tc::DecodeStringField(root, "glob"),
+        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
     };
   }
   if (tool_name == "find") {
-    const auto wire = ReadWireTolerant<w::FindCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return FindToolCall{
-        .pattern = DecodeStringField(wire.pattern),
-        .path = DecodePathField(wire.path, wire.file_path),
-        .limit = DecodeInt64Field(wire.limit),
+        .pattern = builtin_tc::DecodeStringField(root, "pattern"),
+        .path = builtin_tc::DecodePathField(root),
+        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
     };
   }
   if (tool_name == "ls") {
-    const auto wire = ReadWireTolerant<w::LsCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return LsToolCall{
-        .path = DecodePathField(wire.path, wire.file_path),
-        .limit = DecodeInt64Field(wire.limit),
+        .path = builtin_tc::DecodePathField(root),
+        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
     };
   }
   if (tool_name == "tool_search") {
-    const auto wire = ReadWireTolerant<w::ToolSearchCallWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return ToolSearchToolCall{
-        .query = DecodeStringField(wire.query),
-        .limit = DecodeInt64Field(wire.limit),
+        .query = builtin_tc::DecodeStringField(root, "query"),
+        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
     };
   }
   if (tool_name == "codemode") {
-    const auto wire = ReadWireTolerant<w::CodemodeToolArgsWire>(arguments_json);
+    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
+    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
     return CodemodeToolCall{
-        .code = DecodeStringField(wire.code),
-        .timeout_ms = DecodeUint64Field(wire.timeout_ms),
-        .max_output_tokens = DecodeUint64Field(wire.max_output_tokens),
+        .code = builtin_tc::DecodeStringField(root, "code"),
+        .timeout_ms = builtin_tc::DecodeUint64Field(root, "timeout_ms"),
+        .max_output_tokens =
+            builtin_tc::DecodeUint64Field(root, "max_output_tokens"),
     };
   }
   return GenericToolCall{};

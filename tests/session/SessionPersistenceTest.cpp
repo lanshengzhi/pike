@@ -1,10 +1,9 @@
+#include "JsonTestHelpers.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-
-#include <glaze/glaze.hpp>
 
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/session/ConversationRecord.hpp>
@@ -12,6 +11,7 @@
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/Json.hpp>
 #include <pike/tools/CodemodeDetailsWire.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
@@ -266,18 +266,15 @@ TEST_CASE(
       loop,
       {.workspace_root = workspace.Path(), .artifacts_dir = artifacts_dir}};
 
-  std::string cm_args;
-  (void)glz::write_json(
-      glz::obj{
-          "code",
-          "const f = await tools.read({ path: 'fixture.txt' });\n"
-          "const lines = [];\n"
-          "for (let i = 1; i <= 2500; ++i) {\n"
-          "  lines.push('PERSIST-LINE-' + String(i).padStart(4, '0'));\n"
-          "}\n"
-          "return f.trim() + '\\n' + lines.join('\\n');\n",
-      },
-      cm_args);
+  const std::string cm_args = pike::json::Write(pike::json::Value::MakeObject({
+      {"code",
+       "const f = await tools.read({ path: 'fixture.txt' });\n"
+       "const lines = [];\n"
+       "for (let i = 1; i <= 2500; ++i) {\n"
+       "  lines.push('PERSIST-LINE-' + String(i).padStart(4, '0'));\n"
+       "}\n"
+       "return f.trim() + '\\n' + lines.join('\\n');\n"},
+  }));
 
   std::string locator;
   CodemodeDetailsWire original_details{};
@@ -315,7 +312,8 @@ TEST_CASE(
     CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
           std::string::npos);
     CHECK(cm_rec->details_json.find("PERSIST-LINE-0001") == std::string::npos);
-    REQUIRE(!glz::read_json(original_details, cm_rec->details_json));
+    original_details =
+        pike::test::ParseCodemodeDetailsJson(cm_rec->details_json);
     CHECK(original_details.script_stop == "completed");
     CHECK(original_details.truncated);
     CHECK(original_details.total_lines >= 2500U);
@@ -351,8 +349,8 @@ TEST_CASE(
     CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
           std::string::npos);
     CHECK(cm_rec->details_json.find("PERSIST-LINE-0001") == std::string::npos);
-    CodemodeDetailsWire restored_details{};
-    REQUIRE(!glz::read_json(restored_details, cm_rec->details_json));
+    const CodemodeDetailsWire restored_details =
+        pike::test::ParseCodemodeDetailsJson(cm_rec->details_json);
     CHECK(restored_details == original_details);
   }
 }

@@ -55,7 +55,7 @@ struct CodemodeProgressWire {
   bool operator==(const CodemodeProgressWire&) const = default;
 };
 
-// Strictly body-free terminal SSOT wire struct serialized via Glaze into
+// Strictly body-free terminal SSOT wire struct serialized via `pike::json` into
 // `ToolOutcome::structured_json` -> `ToolExecutionRecord::details_json`,
 // persisted across JSONL Session Store save/reopen, and consumed directly by
 // frontends (`RenderCodemodeCard`, `--mode json`, `--mode rpc`).

@@ -4,7 +4,6 @@
 #include "VirtualTerminal.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/ProviderTypes.hpp>
@@ -12,6 +11,7 @@
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/RunOutcome.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/Json.hpp>
 #include <pike/tui/TuiApp.hpp>
 #include <pike/tui/TuiSession.hpp>
 
@@ -98,14 +98,12 @@ std::string MakeBashToolSse(std::string_view id, std::string_view args_json) {
 
 std::string MakeCodemodeArgs(std::string_view code,
                              std::optional<std::uint64_t> timeout_ms = {}) {
-  std::string args;
-  if (timeout_ms.has_value()) {
-    (void)glz::write_json(glz::obj{"code", code, "timeout_ms", *timeout_ms},
-                          args);
-  } else {
-    (void)glz::write_json(glz::obj{"code", code}, args);
-  }
-  return args;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.OptField("timeout_ms", timeout_ms);
+  w.EndObject();
+  return w.Finish();
 }
 
 std::string MakeCodemodeToolSse(std::string_view id, std::string_view code,

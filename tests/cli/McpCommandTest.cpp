@@ -1,9 +1,10 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include "pike/cli/McpCommand.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/McpConfig.hpp"
 
 #include <algorithm>
@@ -50,9 +51,10 @@ TEST_CASE(
 
   SUBCASE("lists no servers initially and prints CLI help") {
     CHECK(run({"list", "--json"}, &out, &err) == 0);
-    glz::generic doc{};
-    REQUIRE(!glz::read_json(doc, out));
-    CHECK(doc["servers"].get_array().empty());
+    const auto doc = pike::test::ParseJson(out);
+    const auto* servers = doc.GetArray("servers");
+    REQUIRE(servers != nullptr);
+    CHECK(servers->empty());
     CHECK(run({"help"}, &out, &err) == 0);
     CHECK(out.find("--bearer-token-env-var") != std::string::npos);
   }
@@ -94,16 +96,18 @@ TEST_CASE(
     // LoadMcpConfig and `pike mcp list --json` that every CLI-supplied option
     // persisted cleanly.
     const std::string mcp_json_path = ws + "/.pike/mcp.json";
-    glz::generic cfg_doc{};
-    REQUIRE(!glz::read_json(cfg_doc, pike::test::ReadFile(mcp_json_path)));
-    REQUIRE(cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].is_object());
-    auto& oauth_obj =
-        cfg_doc["mcp_servers"]["remote_oauth"]["oauth"].get_object();
-    oauth_obj["authorization_endpoint"] = "https://auth.example/authorize";
-    oauth_obj["token_endpoint"] = "https://auth.example/token";
-    std::string patched_json;
-    REQUIRE(!glz::write_json(cfg_doc, patched_json));
-    pike::test::WriteFile(mcp_json_path, patched_json);
+    auto cfg_doc = pike::test::ParseJson(pike::test::ReadFile(mcp_json_path));
+    auto* root_obj = cfg_doc.AsObject();
+    REQUIRE(root_obj != nullptr);
+    auto* servers_obj = (*root_obj)["mcp_servers"].AsObject();
+    REQUIRE(servers_obj != nullptr);
+    auto* remote_obj = (*servers_obj)["remote_oauth"].AsObject();
+    REQUIRE(remote_obj != nullptr);
+    auto* oauth_obj = (*remote_obj)["oauth"].AsObject();
+    REQUIRE(oauth_obj != nullptr);
+    (*oauth_obj)["authorization_endpoint"] = "https://auth.example/authorize";
+    (*oauth_obj)["token_endpoint"] = "https://auth.example/token";
+    pike::test::WriteFile(mcp_json_path, pike::json::Write(cfg_doc));
 
     const auto loaded_oauth = load();
     REQUIRE(loaded_oauth.has_value());
@@ -117,11 +121,11 @@ TEST_CASE(
     CHECK(remote.http.oauth->client_registration == "dcr");
 
     CHECK(run({"list", "--json"}, &out, &err) == 0);
-    glz::generic listed_doc{};
-    REQUIRE(!glz::read_json(listed_doc, out));
-    REQUIRE(listed_doc["servers"].get_array().size() == 1);
-    CHECK(listed_doc["servers"].get_array()[0]["name"].get_string() ==
-          "remote_oauth");
+    const auto listed_doc = pike::test::ParseJson(out);
+    const auto* listed_servers = listed_doc.GetArray("servers");
+    REQUIRE(listed_servers != nullptr);
+    REQUIRE(listed_servers->size() == 1);
+    CHECK((*listed_servers)[0].GetString("name") == "remote_oauth");
 
     // Persisting client_registration=cimd alongside client_id surfaces the
     // specific conflict from LoadMcpConfig, confirming registration mode is
@@ -140,9 +144,10 @@ TEST_CASE(
     REQUIRE(cleared.has_value());
     CHECK(cleared->servers.empty());
     CHECK(run({"list", "--json"}, &out, &err) == 0);
-    glz::generic doc{};
-    REQUIRE(!glz::read_json(doc, out));
-    CHECK(doc["servers"].get_array().empty());
+    const auto doc = pike::test::ParseJson(out);
+    const auto* servers = doc.GetArray("servers");
+    REQUIRE(servers != nullptr);
+    CHECK(servers->empty());
   }
 
   SUBCASE(
@@ -182,9 +187,10 @@ TEST_CASE(
     CHECK(run({"add", "user_stdio", "--disabled", "--", "/bin/echo", "hi"},
               &out, &err) == 0);
     CHECK(run({"list", "--json"}, &out, &err) == 0);
-    glz::generic doc{};
-    REQUIRE(!glz::read_json(doc, out));
-    CHECK(doc["servers"].get_array().size() == 2);
+    const auto doc = pike::test::ParseJson(out);
+    const auto* servers = doc.GetArray("servers");
+    REQUIRE(servers != nullptr);
+    CHECK(servers->size() == 2);
     CHECK(run({"logout", "local_http", "-l"}, &out, &err) == 0);
     CHECK(run({"logout", "user_stdio", "-l"}, &out, &err) == 1);
     CHECK_FALSE(err.empty());

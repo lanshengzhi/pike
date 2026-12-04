@@ -47,39 +47,38 @@ std::string_view ResponsesReasoningEffort(ThinkingLevel level) noexcept {
   return {};
 }
 
-glz::generic MakeResponsesTextPart(std::string_view type,
-                                   std::string_view text) {
-  glz::generic::object_t obj;
+pike::json::Value MakeResponsesTextPart(std::string_view type,
+                                        std::string_view text) {
+  pike::json::Object obj;
   obj["type"] = std::string{type};
   obj["text"] = std::string{text};
-  return obj;
+  return pike::json::Value{std::move(obj)};
 }
 
-glz::generic BuildResponsesInputPart(const ContentBlock& block) {
+pike::json::Value BuildResponsesInputPart(const ContentBlock& block) {
   return std::visit(
       pike::Overloaded{
           [](const TextBlock& t) {
             return MakeResponsesTextPart("input_text", t.text);
           },
-          [](const ImageBlock& img) -> glz::generic {
+          [](const ImageBlock& img) -> pike::json::Value {
             const std::string mime =
                 img.mime_type.empty() ? "image/png" : img.mime_type;
-            glz::generic::object_t obj;
+            pike::json::Object obj;
             obj["type"] = "input_image";
             obj["image_url"] = "data:" + mime + ";base64," + img.data;
-            return obj;
+            return pike::json::Value{std::move(obj)};
           },
       },
       block);
 }
 
-void AppendResponsesMessage(const ModelMessage& msg,
-                            glz::generic::array_t& items) {
+void AppendResponsesMessage(const ModelMessage& msg, pike::json::Array& items) {
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-    glz::generic::object_t item;
+    pike::json::Object item;
     item["type"] = "message";
     item["role"] = msg.role == MessageRole::kSystem ? "developer" : "user";
-    glz::generic::array_t content;
+    pike::json::Array content;
     if (!msg.content_blocks.empty()) {
       for (const ContentBlock& cb : msg.content_blocks) {
         content.push_back(BuildResponsesInputPart(cb));
@@ -87,32 +86,32 @@ void AppendResponsesMessage(const ModelMessage& msg,
     } else {
       content.push_back(MakeResponsesTextPart("input_text", msg.content));
     }
-    item["content"].data = std::move(content);
-    items.push_back(std::move(item));
+    item["content"] = std::move(content);
+    items.push_back(pike::json::Value{std::move(item)});
     return;
   }
   if (msg.role == MessageRole::kTool) {
-    glz::generic::object_t item;
+    pike::json::Object item;
     item["type"] = "function_call_output";
     item["call_id"] = msg.tool_call_id;
     item["output"] = detail::EncodeToolContent(
         msg, BuildResponsesInputPart, [](std::string_view t) {
           return MakeResponsesTextPart("input_text", t);
         });
-    items.push_back(std::move(item));
+    items.push_back(pike::json::Value{std::move(item)});
     return;
   }
   if (msg.role != MessageRole::kAssistant) return;
 
-  glz::generic::array_t text_parts;
+  pike::json::Array text_parts;
   auto flush_text = [&]() {
     if (text_parts.empty()) return;
-    glz::generic::object_t m;
+    pike::json::Object m;
     m["type"] = "message";
     m["role"] = "assistant";
-    m["content"].data = std::move(text_parts);
+    m["content"] = std::move(text_parts);
     text_parts.clear();
-    items.push_back(std::move(m));
+    items.push_back(pike::json::Value{std::move(m)});
   };
   if (msg.blocks.empty()) {
     text_parts.push_back(MakeResponsesTextPart("output_text", msg.content));
@@ -124,16 +123,16 @@ void AppendResponsesMessage(const ModelMessage& msg,
                    [&](const ThinkingBlock& th) {
                      if (th.signature.empty()) return;
                      flush_text();
-                     glz::generic::object_t r;
+                     pike::json::Object r;
                      r["type"] = "reasoning";
                      r["encrypted_content"] = th.signature;
-                     glz::generic::array_t summary;
+                     pike::json::Array summary;
                      if (!th.thinking.empty()) {
                        summary.push_back(
                            MakeResponsesTextPart("summary_text", th.thinking));
                      }
-                     r["summary"].data = std::move(summary);
-                     items.push_back(std::move(r));
+                     r["summary"] = std::move(summary);
+                     items.push_back(pike::json::Value{std::move(r)});
                    },
                    [&](const TextBlock& t) {
                      if (!t.text.empty()) {
@@ -143,13 +142,13 @@ void AppendResponsesMessage(const ModelMessage& msg,
                    },
                    [&](const ToolUseBlock& tu) {
                      flush_text();
-                     glz::generic::object_t fc;
+                     pike::json::Object fc;
                      fc["type"] = "function_call";
                      fc["call_id"] = tu.id;
                      fc["name"] = tu.name;
                      fc["arguments"] =
                          tu.input_json.empty() ? "{}" : tu.input_json;
-                     items.push_back(std::move(fc));
+                     items.push_back(pike::json::Value{std::move(fc)});
                    },
                },
                block);
@@ -163,18 +162,20 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
 
   pike::Status FeedSseEvent(const pike::SseParser::Event& sse) {
     if (sse.data.empty() || sse.data == "[DONE]") return pike::Ok();
-    PIKE_ASSIGN_OR_RETURN(glz::generic doc,
+    PIKE_ASSIGN_OR_RETURN(pike::json::Doc doc,
                           ParseSseJson(sse.data, "OpenAI Responses"));
-    const auto& obj = doc.get_object();
+    const pike::json::View obj = doc.Root();
     const std::string type = FindStr(obj, "type").value_or(sse.name);
 
     if (type == "error") {
-      const auto* e = FindObj(obj, "error");
-      return FailInnerError(e ? *e : obj);
+      const pike::json::View e = FindObj(obj, "error");
+      return FailInnerError(e ? e : obj);
     }
     if (type == "response.failed") {
-      if (const auto* r = FindObj(obj, "response")) {
-        if (const auto* e = FindObj(*r, "error")) return FailInnerError(*e);
+      if (const pike::json::View r = FindObj(obj, "response")) {
+        if (const pike::json::View e = FindObj(r, "error")) {
+          return FailInnerError(e);
+        }
       }
       return pike::Fail(pike::ErrorCode::kUpstreamServerError,
                         "OpenAI response failed")
@@ -196,15 +197,14 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
     if (type == "response.output_item.added") {
       const auto idx =
           static_cast<std::size_t>(FindInt64(obj, "output_index").value_or(0));
-      const auto* it = FindObj(obj, "item");
-      if (it != nullptr &&
-          FindStr(*it, "type").value_or("") == "function_call") {
+      const pike::json::View it = FindObj(obj, "item");
+      if (it && FindStr(it, "type").value_or("") == "function_call") {
         auto& fc = calls_[idx];
-        if (auto cid = FindStr(*it, "call_id"))
+        if (auto cid = FindStr(it, "call_id"))
           fc.id = std::move(*cid);
-        else if (auto id = FindStr(*it, "id"))
+        else if (auto id = FindStr(it, "id"))
           fc.id = std::move(*id);
-        if (auto nm = FindStr(*it, "name")) fc.name = std::move(*nm);
+        if (auto nm = FindStr(it, "name")) fc.name = std::move(*nm);
         Emit(ToolCallDelta{.index = idx, .id = fc.id, .name = fc.name});
       }
       return pike::Ok();
@@ -226,10 +226,10 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
     }
     if (type == "response.output_item.done") return HandleItemDone(obj);
     if (type == "response.completed" || type == "response.incomplete") {
-      if (const auto* r = FindObj(obj, "response")) {
-        if (const auto* u = FindObj(*r, "usage")) ParseUsage(*u);
-        if (const auto* inc = FindObj(*r, "incomplete_details")) {
-          const std::string reason = FindStr(*inc, "reason").value_or("");
+      if (const pike::json::View r = FindObj(obj, "response")) {
+        if (const pike::json::View u = FindObj(r, "usage")) ParseUsage(u);
+        if (const pike::json::View inc = FindObj(r, "incomplete_details")) {
+          const std::string reason = FindStr(inc, "reason").value_or("");
           if (reason == "max_output_tokens")
             finish_reason_ = FinishReason::kLength;
           else if (reason == "content_filter") {
@@ -262,7 +262,7 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
     std::string id{}, name{}, args{};
   };
 
-  pike::Status FailInnerError(const glz::generic::object_t& e) const {
+  pike::Status FailInnerError(pike::json::View e) const {
     const std::string code =
         FindStr(e, "code").value_or(FindStr(e, "type").value_or(""));
     const std::string msg =
@@ -272,22 +272,22 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
             .WithPartialOutputEmitted(emitted_any_));
   }
 
-  pike::Status HandleItemDone(const glz::generic::object_t& obj) {
+  pike::Status HandleItemDone(pike::json::View obj) {
     const auto idx =
         static_cast<std::size_t>(FindInt64(obj, "output_index").value_or(0));
-    const auto* it = FindObj(obj, "item");
-    if (it == nullptr) return pike::Ok();
-    const std::string itype = FindStr(*it, "type").value_or("");
+    const pike::json::View it = FindObj(obj, "item");
+    if (!it) return pike::Ok();
+    const std::string itype = FindStr(it, "type").value_or("");
     if (itype == "reasoning") {
-      if (const auto sig = FindStr(*it, "encrypted_content");
+      if (const auto sig = FindStr(it, "encrypted_content");
           sig && !sig->empty()) {
         Emit(ThinkingSignature{.signature = *sig});
       }
     } else if (itype == "function_call") {
       auto& fc = calls_[idx];
-      if (auto cid = FindStr(*it, "call_id")) fc.id = std::move(*cid);
-      if (auto nm = FindStr(*it, "name")) fc.name = std::move(*nm);
-      if (auto args = FindStr(*it, "arguments"); args && !args->empty()) {
+      if (auto cid = FindStr(it, "call_id")) fc.id = std::move(*cid);
+      if (auto nm = FindStr(it, "name")) fc.name = std::move(*nm);
+      if (auto args = FindStr(it, "arguments"); args && !args->empty()) {
         const std::size_t extra = args->size() > fc.args.size()
                                       ? (args->size() - fc.args.size())
                                       : 0U;
@@ -305,17 +305,16 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
     return pike::Ok();
   }
 
-  void ParseUsage(const glz::generic::object_t& u) {
+  void ParseUsage(pike::json::View u) {
     saw_usage_ = true;
     const std::int64_t total_in = FindInt64(u, "input_tokens").value_or(0);
     if (const auto v = FindInt64(u, "output_tokens")) usage_.output = *v;
     std::int64_t cached = 0;
-    if (const auto* d = FindObj(u, "input_tokens_details")) {
-      cached = FindInt64(*d, "cached_tokens").value_or(0);
+    if (const pike::json::View d = FindObj(u, "input_tokens_details")) {
+      cached = FindInt64(d, "cached_tokens").value_or(0);
     }
-    if (const auto* d = FindObj(u, "output_tokens_details")) {
-      if (const auto r = FindInt64(*d, "reasoning_tokens"))
-        usage_.reasoning = r;
+    if (const pike::json::View d = FindObj(u, "output_tokens_details")) {
+      if (const auto r = FindInt64(d, "reasoning_tokens")) usage_.reasoning = r;
     }
     usage_.cache_read = cached;
     usage_.input = std::max<std::int64_t>(0, total_in - cached);
@@ -332,13 +331,13 @@ pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
         pike::ErrorCode::kInvalidArgument,
         "OpenAI Responses protocol adapter requires a non-empty model id");
   }
-  glz::generic::object_t root;
+  pike::json::Object root;
   root["model"] = bare;
   root["store"] = false;
   root["stream"] = true;
-  glz::generic::array_t inc;
-  inc.push_back("reasoning.encrypted_content");
-  root["include"].data = std::move(inc);
+  pike::json::Array inc;
+  inc.push_back(pike::json::Value{"reasoning.encrypted_content"});
+  root["include"] = std::move(inc);
   if (!request.system.empty()) root["instructions"] = request.system;
   if (request.cache.retention != CacheRetention::kNone &&
       allow_prompt_cache_key && !request.cache.routing_key.empty()) {
@@ -352,31 +351,31 @@ pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
   }
   if (const std::string_view eff = ResponsesReasoningEffort(request.thinking);
       !eff.empty()) {
-    glz::generic::object_t r;
+    pike::json::Object r;
     r["effort"] = std::string{eff};
     r["summary"] = "auto";
-    root["reasoning"].data = std::move(r);
+    root["reasoning"] = std::move(r);
   } else if (request.sampling.temperature.has_value()) {
     root["temperature"] = *request.sampling.temperature;
   }
   if (!request.tools.empty()) {
-    glz::generic::array_t arr;
+    pike::json::Array arr;
     arr.reserve(request.tools.size());
     for (const ToolSchema& t : request.tools) {
-      glz::generic::object_t tobj;
+      pike::json::Object tobj;
       tobj["type"] = "function";
       tobj["name"] = t.name;
       if (!t.description.empty()) tobj["description"] = t.description;
       tobj["parameters"] = ParseObjectOrEmpty(t.parameters_json, true);
-      arr.push_back(std::move(tobj));
+      arr.push_back(pike::json::Value{std::move(tobj)});
     }
-    root["tools"].data = std::move(arr);
+    root["tools"] = std::move(arr);
   }
-  glz::generic::array_t input;
+  pike::json::Array input;
   for (const ModelMessage& msg : request.messages) {
     AppendResponsesMessage(msg, input);
   }
-  root["input"].data = std::move(input);
+  root["input"] = std::move(input);
   return SerializeRoot(std::move(root), "OpenAI Responses");
 }
 

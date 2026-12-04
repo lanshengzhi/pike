@@ -3,10 +3,9 @@
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
 #include <algorithm>
@@ -29,52 +28,18 @@ using pike::test::ScopedEnv;
 using pike::test::TempDir;
 using pike::test::TryWriteFile;
 
-bool IsResponseWithId(const glz::generic& doc, std::string_view id) {
-  if (!doc.is_object()) {
-    return false;
-  }
-  const auto& obj = doc.get_object();
-  const auto t = obj.find("type");
-  const auto i = obj.find("id");
-  return t != obj.end() && t->second.is_string() &&
-         t->second.get_string() == "response" && i != obj.end() &&
-         i->second.is_string() && i->second.get_string() == id;
+bool IsResponseWithId(const pike::json::Value& doc, std::string_view id) {
+  return doc.GetString("type") == "response" && doc.GetString("id") == id;
 }
 
-const glz::generic* FindResp(const std::vector<glz::generic>& docs,
-                             std::string_view id) {
+const pike::json::Value* FindResp(const std::vector<pike::json::Value>& docs,
+                                  std::string_view id) {
   for (const auto& doc : docs) {
     if (IsResponseWithId(doc, id)) {
       return &doc;
     }
   }
   return nullptr;
-}
-
-std::vector<glz::generic_u64> ReadU64Until(
-    RpcClient& proc, const std::function<bool(const glz::generic_u64&)>& pred) {
-  std::vector<glz::generic_u64> docs;
-  const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-  while (std::chrono::steady_clock::now() < dl) {
-    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         dl - std::chrono::steady_clock::now())
-                         .count();
-    if (rem <= 0) {
-      break;
-    }
-    auto line = proc.ReadNextLine(static_cast<int>(rem));
-    if (!line.has_value()) {
-      break;
-    }
-    glz::generic_u64 doc{};
-    REQUIRE(!glz::read_json(doc, *line));
-    const bool done = pred(doc);
-    docs.push_back(std::move(doc));
-    if (done) {
-      break;
-    }
-  }
-  return docs;
 }
 
 }  // namespace
@@ -93,8 +58,9 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
       tmp.Path());
 
   const auto read_through = [&](std::string_view id) {
-    auto events = proc.ReadUntil(
-        [&](const glz::generic& event) { return IsResponseWithId(event, id); });
+    auto events = proc.ReadUntil([&](const pike::json::Value& event) {
+      return IsResponseWithId(event, id);
+    });
     REQUIRE_FALSE(events.empty());
     REQUIRE(IsResponseWithId(events.back(), id));
     return events;
@@ -104,13 +70,14 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
     proc.SendLine(R"({"id":"initial","type":"get_state"})");
     const auto initial = read_through("initial");
     const auto& state = initial.back();
-    CHECK(state["command"].get_string() == "get_state");
-    CHECK(state["success"].get_boolean());
-    CHECK_FALSE(state["data"]["isStreaming"].get_boolean());
-    CHECK(state["data"]["pendingMessageCount"].get_number() == 0.0);
-    CHECK(state["data"]["steeringMode"].get_string() == "one-at-a-time");
-    CHECK(state["data"]["followUpMode"].get_string() == "one-at-a-time");
-    CHECK(state["data"]["autoCompactionEnabled"].get_boolean());
+    CHECK(state.GetString("command") == "get_state");
+    CHECK(state.GetBool("success") == true);
+    const auto& state_data = pike::test::RequireField(state, "data");
+    CHECK(state_data.GetBool("isStreaming") == false);
+    CHECK(state_data.GetUint64("pendingMessageCount") == 0U);
+    CHECK(state_data.GetString("steeringMode") == "one-at-a-time");
+    CHECK(state_data.GetString("followUpMode") == "one-at-a-time");
+    CHECK(state_data.GetBool("autoCompactionEnabled") == true);
 
     for (const char* request :
          {R"({"id":"name","type":"set_session_name","name":"RPC Test"})",
@@ -124,67 +91,78 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
     for (const char* id : {"name", "thinking", "steer", "compact"}) {
       const auto* response = FindResp(updates, id);
       REQUIRE(response != nullptr);
-      CHECK((*response)["success"].get_boolean());
+      CHECK(response->GetBool("success") == true);
     }
-    const auto& data = updates.back()["data"];
-    CHECK(data["sessionName"].get_string() == "RPC Test");
-    CHECK(data["thinkingLevel"].get_string() == "medium");
-    CHECK(data["steeringMode"].get_string() == "all");
-    CHECK(data["followUpMode"].get_string() == "one-at-a-time");
-    CHECK_FALSE(data["autoCompactionEnabled"].get_boolean());
+    const auto& data = pike::test::RequireField(updates.back(), "data");
+    CHECK(data.GetString("sessionName") == "RPC Test");
+    CHECK(data.GetString("thinkingLevel") == "medium");
+    CHECK(data.GetString("steeringMode") == "all");
+    CHECK(data.GetString("followUpMode") == "one-at-a-time");
+    CHECK(data.GetBool("autoCompactionEnabled") == false);
     for (const std::string_view type :
          {"session_info_changed", "thinking_level_changed"}) {
       CHECK(std::ranges::any_of(updates, [&](const auto& event) {
-        return event["type"].get_string() == type;
+        return event.GetString("type") == type;
       }));
     }
 
     proc.SendLine(
         R"({"id":"follow","type":"set_follow_up_mode","mode":"all"})");
-    CHECK(read_through("follow").back()["success"].get_boolean());
+    CHECK(read_through("follow").back().GetBool("success") == true);
     proc.SendLine(R"({"id":"follow_state","type":"get_state"})");
-    CHECK(read_through("follow_state")
-              .back()["data"]["followUpMode"]
-              .get_string() == "all");
+    const auto follow_state = read_through("follow_state");
+    CHECK(pike::test::RequireField(follow_state.back(), "data")
+              .GetString("followUpMode") == "all");
     proc.SendLine(
         R"({"id":"reset_follow","type":"set_follow_up_mode","mode":"one-at-a-time"})");
-    CHECK(read_through("reset_follow").back()["success"].get_boolean());
+    CHECK(read_through("reset_follow").back().GetBool("success") == true);
     proc.SendLine(R"({"id":"reset_state","type":"get_state"})");
     const auto reset = read_through("reset_state");
-    CHECK(reset.back()["data"]["steeringMode"].get_string() == "all");
-    CHECK(reset.back()["data"]["followUpMode"].get_string() == "one-at-a-time");
+    const auto& reset_data = pike::test::RequireField(reset.back(), "data");
+    CHECK(reset_data.GetString("steeringMode") == "all");
+    CHECK(reset_data.GetString("followUpMode") == "one-at-a-time");
   }
 
   SUBCASE("lists the available models, thinking levels, and prompt commands") {
     proc.SendLine(R"({"id":"models","type":"get_available_models"})");
     const auto models = read_through("models");
-    CHECK(models.back()["success"].get_boolean());
-    const auto& available = models.back()["data"]["models"].get_array();
-    REQUIRE(available.size() == 1);
-    CHECK(available.front()["contextWindow"].get_number() == 128000);
-    CHECK_FALSE(available.front().contains("cost"));
+    CHECK(models.back().GetBool("success") == true);
+    const auto* available =
+        pike::test::RequireField(models.back(), "data").GetArray("models");
+    REQUIRE(available != nullptr);
+    REQUIRE(available->size() == 1U);
+    CHECK(available->front().GetUint64("contextWindow") == 128000U);
+    CHECK_FALSE(available->front().Contains("cost"));
 
     proc.SendLine(
         R"({"id":"thinking","type":"get_available_thinking_levels"})");
     const auto thinking = read_through("thinking");
-    CHECK(thinking.back()["success"].get_boolean());
+    CHECK(thinking.back().GetBool("success") == true);
+    const auto* levels_arr =
+        pike::test::RequireField(thinking.back(), "data").GetArray("levels");
+    REQUIRE(levels_arr != nullptr);
     std::vector<std::string> levels;
-    for (const auto& level : thinking.back()["data"]["levels"].get_array()) {
-      levels.push_back(level.get_string());
+    for (const auto& level : *levels_arr) {
+      const auto* s = level.AsString();
+      REQUIRE(s != nullptr);
+      levels.push_back(*s);
     }
     CHECK(levels == std::vector<std::string>{"off", "low", "medium", "high"});
 
     proc.SendLine(R"({"id":"commands","type":"get_commands"})");
     const auto commands = read_through("commands");
-    CHECK(commands.back()["success"].get_boolean());
-    CHECK(std::ranges::any_of(
-        commands.back()["data"]["commands"].get_array(),
-        [&](const auto& command) {
-          return command["name"].get_string() == "greet" &&
-                 command["description"].get_string() == "Greeting" &&
-                 command["source"].get_string() == "prompt" &&
-                 command["sourceInfo"]["path"].get_string() == prompt_path;
-        }));
+    CHECK(commands.back().GetBool("success") == true);
+    const auto* cmd_arr =
+        pike::test::RequireField(commands.back(), "data").GetArray("commands");
+    REQUIRE(cmd_arr != nullptr);
+    CHECK(std::ranges::any_of(*cmd_arr, [&](const auto& command) {
+      const auto* source_info = command.Find("sourceInfo");
+      return command.GetString("name") == "greet" &&
+             command.GetString("description") == "Greeting" &&
+             command.GetString("source") == "prompt" &&
+             source_info != nullptr &&
+             source_info->GetString("path") == prompt_path;
+    }));
   }
 
   SUBCASE("rejects invalid requests without echoing malformed input") {
@@ -204,24 +182,24 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
          {"abbreviated", "uppercase", "bad_queue", "unknown", "unsupported"}) {
       const auto* response = FindResp(responses, id);
       REQUIRE(response != nullptr);
-      CHECK_FALSE((*response)["success"].get_boolean());
+      CHECK(response->GetBool("success") == false);
     }
     // extension_ui_response is accepted and ignored without emitting a
     // response frame or disrupting subsequent requests.
     CHECK(FindResp(responses, "ui-1") == nullptr);
     CHECK_FALSE(std::ranges::any_of(responses, [](const auto& event) {
-      return event.is_object() && event.contains("id") &&
-             event["id"].is_string() && event["id"].get_string() == "ui-1";
+      return event.GetString("id") == "ui-1";
     }));
     CHECK(responses.size() == 6U);
     const auto parse = std::ranges::find_if(responses, [](const auto& event) {
-      return event["type"].get_string() == "response" &&
-             event["command"].get_string() == "parse";
+      return event.GetString("type") == "response" &&
+             event.GetString("command") == "parse";
     });
     REQUIRE(parse != responses.end());
-    CHECK_FALSE((*parse)["success"].get_boolean());
-    CHECK((*parse)["error"].get_string().find("secret-token-xyz") ==
-          std::string::npos);
+    CHECK(parse->GetBool("success") == false);
+    const auto parse_err = parse->GetString("error");
+    REQUIRE(parse_err.has_value());
+    CHECK(parse_err->find("secret-token-xyz") == std::string_view::npos);
   }
 
   const auto [code, err] = proc.CloseStdinAndWait();
@@ -241,23 +219,23 @@ TEST_CASE(
 
   const auto prompt = [&](std::string_view setting) {
     proc.SendLine(setting);
-    const auto configured = proc.ReadUntil([](const glz::generic& event) {
+    const auto configured = proc.ReadUntil([](const pike::json::Value& event) {
       return IsResponseWithId(event, "retry");
     });
     REQUIRE_FALSE(configured.empty());
-    REQUIRE(configured.back()["success"].get_boolean());
+    REQUIRE(configured.back().GetBool("success") == true);
     proc.SendLine(R"({"id":"prompt","type":"prompt","message":"try once"})");
-    auto events = proc.ReadUntil([](const glz::generic& event) {
-      return event["type"].get_string() == "agent_settled";
+    auto events = proc.ReadUntil([](const pike::json::Value& event) {
+      return event.GetString("type") == "agent_settled";
     });
     REQUIRE_FALSE(events.empty());
-    CHECK(events.back()["type"].get_string() == "agent_settled");
+    CHECK(events.back().GetString("type") == "agent_settled");
     return events;
   };
   const auto no_retry_events =
       prompt(R"({"id":"retry","type":"set_auto_retry","enabled":false})");
   CHECK_FALSE(std::ranges::any_of(no_retry_events, [](const auto& event) {
-    const std::string& type = event["type"].get_string();
+    const auto type = event.GetString("type");
     return type == "auto_retry_start" || type == "auto_retry_end";
   }));
   std::error_code ec;
@@ -270,7 +248,7 @@ TEST_CASE(
   std::size_t retry_start_idx = retry_events.size();
   std::size_t retry_end_idx = retry_events.size();
   for (std::size_t i = 0; i < retry_events.size(); ++i) {
-    const std::string& type = retry_events[i]["type"].get_string();
+    const auto type = retry_events[i].GetString("type");
     if (type == "auto_retry_start" && retry_start_idx == retry_events.size()) {
       retry_start_idx = i;
     } else if (type == "auto_retry_end" &&
@@ -282,15 +260,18 @@ TEST_CASE(
   REQUIRE(retry_end_idx < retry_events.size());
   CHECK(retry_start_idx < retry_end_idx);
   const auto& retry_start = retry_events[retry_start_idx];
-  CHECK(retry_start["attempt"].get_number() == 1.0);
-  CHECK(retry_start["maxAttempts"].get_number() == 1.0);
-  CHECK(retry_start["delayMs"].get_number() >= 0.0);
-  CHECK(retry_start["errorMessage"].get_string() == "RateLimited");
+  CHECK(retry_start.GetInt64("attempt") == 1);
+  CHECK(retry_start.GetInt64("maxAttempts") == 1);
+  const auto delay_ms = retry_start.GetInt64("delayMs");
+  REQUIRE(delay_ms.has_value());
+  CHECK(*delay_ms >= 0);
+  CHECK(retry_start.GetString("errorMessage") == "RateLimited");
   const auto& retry_end = retry_events[retry_end_idx];
-  CHECK_FALSE(retry_end["success"].get_boolean());
-  CHECK(retry_end["attempt"].get_number() == 1.0);
-  CHECK(retry_end["finalError"].get_string().find("try again") !=
-        std::string::npos);
+  CHECK(retry_end.GetBool("success") == false);
+  CHECK(retry_end.GetInt64("attempt") == 1);
+  const auto final_err = retry_end.GetString("finalError");
+  REQUIRE(final_err.has_value());
+  CHECK(final_err->find("try again") != std::string_view::npos);
   const auto [code, err] = proc.CloseStdinAndWait();
   CHECK(code == 0);
   CHECK(err.empty());
@@ -308,29 +289,35 @@ TEST_CASE(
   // Prompt emits preflight response first, then full event stream +
   // agent_settled.
   proc.SendLine(R"({"id":"p1","type":"prompt","message":"say hello"})");
-  const auto pdocs = proc.ReadUntil([](const glz::generic& d) {
-    return d.is_object() && d["type"].get_string() == "agent_settled";
+  const auto pdocs = proc.ReadUntil([](const pike::json::Value& d) {
+    return d.GetString("type") == "agent_settled";
   });
   REQUIRE_FALSE(pdocs.empty());
   CHECK(IsResponseWithId(pdocs.front(), "p1"));
-  CHECK(pdocs.front()["data"]["disposition"].get_string() == "started");
+  CHECK(pike::test::RequireField(pdocs.front(), "data")
+            .GetString("disposition") == "started");
 
   bool saw_start = false, saw_entry = false, saw_pending = false,
        saw_end = false;
   std::string delta;
   for (const auto& d : pdocs) {
-    const std::string& t = d["type"].get_string();
+    const auto t = d.GetString("type");
     saw_start = saw_start || t == "agent_start";
     saw_entry = saw_entry || t == "entry_appended";
     saw_end = saw_end || t == "agent_end";
-    if (t == "message_start" &&
-        d["message"]["role"].get_string() == "assistant" &&
-        d["message"]["stopReason"].get_string() == "pending") {
-      saw_pending = true;
-    } else if (t == "message_update" && d.contains("assistantMessageEvent") &&
-               d["assistantMessageEvent"]["type"].get_string() ==
-                   "text_delta") {
-      delta += d["assistantMessageEvent"]["delta"].get_string();
+    if (t == "message_start") {
+      const auto* msg = d.Find("message");
+      if (msg != nullptr && msg->GetString("role") == "assistant" &&
+          msg->GetString("stopReason") == "pending") {
+        saw_pending = true;
+      }
+    } else if (t == "message_update") {
+      const auto* ev = d.Find("assistantMessageEvent");
+      if (ev != nullptr && ev->GetString("type") == "text_delta") {
+        if (const auto s = ev->GetString("delta")) {
+          delta += *s;
+        }
+      }
     }
   }
   CHECK(saw_start);
@@ -343,24 +330,29 @@ TEST_CASE(
   proc.SendLine(R"({"id":"p3","type":"get_messages"})");
   proc.SendLine(R"({"id":"p4","type":"get_state"})");
   const auto q = proc.ReadUntil(
-      [](const glz::generic& d) { return IsResponseWithId(d, "p4"); });
+      [](const pike::json::Value& d) { return IsResponseWithId(d, "p4"); });
   const auto* last_text = FindResp(q, "p2");
   REQUIRE(last_text != nullptr);
-  CHECK((*last_text)["data"]["text"].get_string().find("Hello, world") !=
-        std::string::npos);
+  CHECK(pike::test::RequireField(*last_text, "data")
+            .GetString("text")
+            .value_or("")
+            .find("Hello, world") != std::string_view::npos);
   const auto* messages = FindResp(q, "p3");
   REQUIRE(messages != nullptr);
   const auto* state = FindResp(q, "p4");
   REQUIRE(state != nullptr);
 
   // The first prompt adds a system message for Session Genesis.
-  const auto& history = (*messages)["data"]["messages"].get_array();
-  CHECK(history.size() == 3);
-  CHECK((*state)["data"]["messageCount"].get_number() == 3);
-  if (history.size() == 3) {
-    CHECK(history[0]["role"].get_string() == "system");
-    CHECK(history[1]["role"].get_string() == "user");
-    CHECK(history[2]["role"].get_string() == "assistant");
+  const auto* history =
+      pike::test::RequireField(*messages, "data").GetArray("messages");
+  REQUIRE(history != nullptr);
+  CHECK(history->size() == 3U);
+  CHECK(pike::test::RequireField(*state, "data").GetUint64("messageCount") ==
+        3U);
+  if (history->size() == 3U) {
+    CHECK((*history)[0].GetString("role") == "system");
+    CHECK((*history)[1].GetString("role") == "user");
+    CHECK((*history)[2].GetString("role") == "assistant");
   }
 
   const auto [code, err] = proc.CloseStdinAndWait();
@@ -384,13 +376,14 @@ TEST_CASE(
     proc.SendLine(
         R"({"id":"b1","type":"bash","command":"printf 'rpc-bash-ok'"})");
     const auto docs = proc.ReadUntil(
-        [](const glz::generic& d) { return IsResponseWithId(d, "b1"); });
+        [](const pike::json::Value& d) { return IsResponseWithId(d, "b1"); });
     const auto* b1 = FindResp(docs, "b1");
     REQUIRE(b1 != nullptr);
-    CHECK((*b1)["success"].get_boolean());
-    CHECK((*b1)["data"]["exitCode"].get_number() == 0.0);
-    CHECK((*b1)["data"]["output"].get_string().find("rpc-bash-ok") !=
-          std::string::npos);
+    CHECK(b1->GetBool("success") == true);
+    const auto& b1_data = pike::test::RequireField(*b1, "data");
+    CHECK(b1_data.GetInt64("exitCode") == 0);
+    CHECK(b1_data.GetString("output").value_or("").find("rpc-bash-ok") !=
+          std::string_view::npos);
     CHECK(proc.CloseStdinAndWait().first == 0);
   }
 
@@ -408,26 +401,42 @@ TEST_CASE(
       proc.SendLine(cmd);
     }
     const auto docs = proc.ReadUntil(
-        [](const glz::generic& d) { return IsResponseWithId(d, "i4"); });
+        [](const pike::json::Value& d) { return IsResponseWithId(d, "i4"); });
     const auto* i0 = FindResp(docs, "i0");
     REQUIRE(i0 != nullptr);
-    const std::string orig_session_id = (*i0)["data"]["sessionId"].get_string();
-    const std::string orig_session_file =
-        (*i0)["data"]["sessionFile"].get_string();
-    const double orig_msg_count = (*i0)["data"]["messageCount"].get_number();
+    const auto& i0_data = pike::test::RequireField(*i0, "data");
+    const std::string orig_session_id{
+        i0_data.GetString("sessionId").value_or("")};
+    const std::string orig_session_file{
+        i0_data.GetString("sessionFile").value_or("")};
+    const auto orig_msg_count_opt = i0_data.GetUint64("messageCount");
+    REQUIRE(orig_msg_count_opt.has_value());
+    const std::uint64_t orig_msg_count = *orig_msg_count_opt;
     REQUIRE_FALSE(orig_session_id.empty());
     REQUIRE_FALSE(orig_session_file.empty());
-    CHECK(orig_msg_count >= 1.0);
+    CHECK(orig_msg_count >= 1U);
 
-    const auto& entries =
-        (*FindResp(docs, "i1"))["data"]["entries"].get_array();
-    REQUIRE_FALSE(entries.empty());
-    const std::string last_id = entries.back()["id"].get_string();
-    CHECK((*FindResp(docs, "i2"))["data"]["leafId"].get_string() == last_id);
-    const auto& orig_messages =
-        (*FindResp(docs, "i3"))["data"]["messages"].get_array();
-    REQUIRE_FALSE(orig_messages.empty());
-    CHECK((*FindResp(docs, "i4"))["data"]["totalMessages"].get_number() >= 1.0);
+    const auto* i1 = FindResp(docs, "i1");
+    REQUIRE(i1 != nullptr);
+    const auto* entries =
+        pike::test::RequireField(*i1, "data").GetArray("entries");
+    REQUIRE(entries != nullptr);
+    REQUIRE_FALSE(entries->empty());
+    const std::string last_id{entries->back().GetString("id").value_or("")};
+    const auto* i2 = FindResp(docs, "i2");
+    REQUIRE(i2 != nullptr);
+    CHECK(pike::test::RequireField(*i2, "data").GetString("leafId") == last_id);
+    const auto* i3 = FindResp(docs, "i3");
+    REQUIRE(i3 != nullptr);
+    const auto* orig_messages =
+        pike::test::RequireField(*i3, "data").GetArray("messages");
+    REQUIRE(orig_messages != nullptr);
+    REQUIRE_FALSE(orig_messages->empty());
+    const auto* i4 = FindResp(docs, "i4");
+    REQUIRE(i4 != nullptr);
+    CHECK(pike::test::RequireField(*i4, "data")
+              .GetUint64("totalMessages")
+              .value_or(0U) >= 1U);
 
     proc.SendLine(R"({"id":"i1b","type":"get_entries","since":")" + last_id +
                   R"("})");
@@ -441,45 +450,62 @@ TEST_CASE(
         R"({"id":"i7","type":"set_session_name","name":"Fresh RPC"})");
     proc.SendLine(R"({"id":"i8","type":"get_state"})");
     const auto tail = proc.ReadUntil(
-        [](const glz::generic& d) { return IsResponseWithId(d, "i8"); });
-    CHECK((*FindResp(tail, "i1b"))["data"]["entries"].get_array().empty());
+        [](const pike::json::Value& d) { return IsResponseWithId(d, "i8"); });
+    const auto* i1b = FindResp(tail, "i1b");
+    REQUIRE(i1b != nullptr);
+    const auto* i1b_entries =
+        pike::test::RequireField(*i1b, "data").GetArray("entries");
+    REQUIRE(i1b_entries != nullptr);
+    CHECK(i1b_entries->empty());
     for (const char* ok : {"i5", "i5_state", "i5_msgs", "i6", "i6_state",
                            "i6_msgs", "i7", "i8"}) {
       const auto* resp = FindResp(tail, ok);
       REQUIRE(resp != nullptr);
-      CHECK((*resp)["success"].get_boolean());
+      CHECK(resp->GetBool("success") == true);
     }
 
     // clone produces a distinct persisted session with preserved history.
-    CHECK_FALSE((*FindResp(tail, "i5"))["data"]["cancelled"].get_boolean());
-    const auto& clone_state = (*FindResp(tail, "i5_state"))["data"];
-    const std::string cloned_session_id = clone_state["sessionId"].get_string();
-    const std::string cloned_session_file =
-        clone_state["sessionFile"].get_string();
+    CHECK(pike::test::RequireField(*FindResp(tail, "i5"), "data")
+              .GetBool("cancelled") == false);
+    const auto& clone_state =
+        pike::test::RequireField(*FindResp(tail, "i5_state"), "data");
+    const std::string cloned_session_id{
+        clone_state.GetString("sessionId").value_or("")};
+    const std::string cloned_session_file{
+        clone_state.GetString("sessionFile").value_or("")};
     CHECK_FALSE(cloned_session_id.empty());
     CHECK(cloned_session_id != orig_session_id);
     CHECK_FALSE(cloned_session_file.empty());
     CHECK(cloned_session_file != orig_session_file);
-    CHECK(clone_state["messageCount"].get_number() == orig_msg_count);
-    std::string cloned_msgs_raw;
-    REQUIRE(!glz::write_json((*FindResp(tail, "i5_msgs"))["data"]["messages"],
-                             cloned_msgs_raw));
+    CHECK(clone_state.GetUint64("messageCount") == orig_msg_count);
+    const std::string cloned_msgs_raw =
+        pike::json::Write(pike::test::RequireField(
+            pike::test::RequireField(*FindResp(tail, "i5_msgs"), "data"),
+            "messages"));
     CHECK(cloned_msgs_raw.find("rpc-bash-ok") != std::string::npos);
 
     // new_session switches to a fresh session identity with empty history.
-    CHECK_FALSE((*FindResp(tail, "i6"))["data"]["cancelled"].get_boolean());
-    const auto& fresh_state = (*FindResp(tail, "i6_state"))["data"];
-    const std::string fresh_session_id = fresh_state["sessionId"].get_string();
+    CHECK(pike::test::RequireField(*FindResp(tail, "i6"), "data")
+              .GetBool("cancelled") == false);
+    const auto& fresh_state =
+        pike::test::RequireField(*FindResp(tail, "i6_state"), "data");
+    const std::string fresh_session_id{
+        fresh_state.GetString("sessionId").value_or("")};
     CHECK_FALSE(fresh_session_id.empty());
     CHECK(fresh_session_id != orig_session_id);
     CHECK(fresh_session_id != cloned_session_id);
-    CHECK(fresh_state["messageCount"].get_number() == 0.0);
-    CHECK((*FindResp(tail, "i6_msgs"))["data"]["messages"].get_array().empty());
+    CHECK(fresh_state.GetUint64("messageCount") == 0U);
+    const auto* i6_msgs =
+        pike::test::RequireField(*FindResp(tail, "i6_msgs"), "data")
+            .GetArray("messages");
+    REQUIRE(i6_msgs != nullptr);
+    CHECK(i6_msgs->empty());
 
-    const auto& named_state = (*FindResp(tail, "i8"))["data"];
-    CHECK(named_state["sessionId"].get_string() == fresh_session_id);
-    CHECK(named_state["sessionName"].get_string() == "Fresh RPC");
-    CHECK(named_state["messageCount"].get_number() == 0.0);
+    const auto& named_state =
+        pike::test::RequireField(*FindResp(tail, "i8"), "data");
+    CHECK(named_state.GetString("sessionId") == fresh_session_id);
+    CHECK(named_state.GetString("sessionName") == "Fresh RPC");
+    CHECK(named_state.GetUint64("messageCount") == 0U);
     CHECK(proc.CloseStdinAndWait().first == 0);
   }
 }
@@ -498,11 +524,9 @@ TEST_CASE(
     REQUIRE(ch_res.has_value());
     auto ch = std::move(*ch_res);
 
-    std::vector<glz::generic> emitted;
+    std::vector<pike::json::Value> emitted;
     pike::cli::RpcSessionHost host(*ch, [&](std::string_view line) {
-      glz::generic d{};
-      REQUIRE(!glz::read_json(d, line));
-      emitted.push_back(std::move(d));
+      emitted.push_back(pike::test::ParseJson(line));
     });
     host.Start();
     host.HandleLine(R"({"id":"c1","type":"compact"})");
@@ -510,7 +534,7 @@ TEST_CASE(
     for (const auto& d : emitted) {
       if (IsResponseWithId(d, "c1")) {
         ++count;
-        CHECK_FALSE(d["success"].get_boolean());
+        CHECK(d.GetBool("success") == false);
       }
     }
     CHECK(count == 1);
@@ -526,8 +550,7 @@ TEST_CASE(
               ++callbacks_after_destroy;
               return;
             }
-            glz::generic d{};
-            REQUIRE(!glz::read_json(d, line));
+            const auto d = pike::test::ParseJson(line);
             if (IsResponseWithId(d, "d1")) {
               destroyed = true;
               h.reset();
@@ -553,9 +576,9 @@ TEST_CASE(
               ++callbacks_after_destroy;
               return;
             }
-            glz::generic d{};
-            REQUIRE(!glz::read_json(d, line));
-            if (d.contains("type") && d["type"].get_string() != "response") {
+            const auto d = pike::test::ParseJson(line);
+            const auto type = d.GetString("type");
+            if (type.has_value() && *type != "response") {
               destroyed = true;
               h.reset();
             }
@@ -592,12 +615,10 @@ TEST_CASE(
     REQUIRE(ch_res.has_value());
     auto ch = std::move(*ch_res);
 
-    std::vector<glz::generic> emitted;
+    std::vector<pike::json::Value> emitted;
     const pike::OpId done_op = ch->Loop().CreateOp();
     pike::cli::RpcSessionHost host(*ch, [&](std::string_view line) {
-      glz::generic d{};
-      REQUIRE(!glz::read_json(d, line));
-      emitted.push_back(std::move(d));
+      emitted.push_back(pike::test::ParseJson(line));
     });
     host.SetOnIdle([&]() { ch->Loop().Complete(done_op); });
     host.Start();
@@ -615,13 +636,13 @@ TEST_CASE(
     for (const char* id : {"a1", "a2"}) {
       const auto* r = FindResp(emitted, id);
       REQUIRE(r != nullptr);
-      CHECK((*r)["success"].get_boolean());
-      CHECK((*r)["command"].get_string() == "abort");
+      CHECK(r->GetBool("success") == true);
+      CHECK(r->GetString("command") == "abort");
     }
     bool saw_aborted = false;
     for (const auto& d : emitted) {
-      if (d["type"].get_string() == "agent_settled" &&
-          d["aborted"].get_boolean()) {
+      if (d.GetString("type") == "agent_settled" &&
+          d.GetBool("aborted") == true) {
         saw_aborted = true;
       }
     }
@@ -672,46 +693,56 @@ TEST_CASE(
        "PIKE_SESSION_DIR=" + fx.sessions.Path()},
       fx.workspace.Path());
   proc.SendLine(R"({"id":"p1","type":"prompt","message":"read both"})");
-  const auto run_docs = ReadU64Until(proc, [](const glz::generic_u64& d) {
-    return d.contains("type") && d["type"].get_string() == "agent_settled";
+  const auto run_docs = proc.ReadUntil([](const pike::json::Value& d) {
+    return d.GetString("type") == "agent_settled";
   });
   proc.SendLine(R"({"id":"m1","type":"get_messages"})");
-  const auto msg_docs = ReadU64Until(proc, [](const glz::generic_u64& d) {
-    return d.contains("id") && d["id"].get_string() == "m1";
-  });
+  const auto msg_docs = proc.ReadUntil(
+      [](const pike::json::Value& d) { return d.GetString("id") == "m1"; });
   CHECK(proc.CloseStdinAndWait().first == 0);
 
-  auto verify = [&](std::string_view cid, const glz::generic_u64& det) {
-    REQUIRE(det.is_object());
-    std::string raw;
-    REQUIRE(!glz::write_json(det, raw));
+  auto verify = [&](std::string_view cid, const pike::json::Value& det) {
+    REQUIRE(det.IsObject());
+    const std::string raw = pike::json::Write(det);
     CHECK(raw.find("unique-rpc-body-secret") == std::string::npos);
     CHECK(raw.find(kPngBase64Prefix) == std::string::npos);
-    CHECK(det["file_kind"].get_string() == "regular");
-    CHECK(det["page_hash"].get_string().size() == 16U);
+    CHECK(det.GetString("file_kind") == "regular");
+    const auto page_hash = det.GetString("page_hash");
+    REQUIRE(page_hash.has_value());
+    CHECK(page_hash->size() == 16U);
     if (cid == "rpc_txt") {
-      CHECK(det["page_stop"].get_string() == "line_limit_reached");
-      REQUIRE(det.contains("next_read"));
-      CHECK(det["next_read"]["offset"].as<std::int64_t>() == 3);
+      CHECK(det.GetString("page_stop") == "line_limit_reached");
+      const auto* next_read = det.Find("next_read");
+      REQUIRE(next_read != nullptr);
+      CHECK(next_read->GetInt64("offset") == 3);
     } else {
-      CHECK_FALSE(det.contains("data"));
-      CHECK(det["image_meta"]["mime_type"].get_string() == "image/png");
-      CHECK(det["image_meta"]["width"].as<std::uint64_t>() == 2U);
+      CHECK_FALSE(det.Contains("data"));
+      const auto& img_meta = pike::test::RequireField(det, "image_meta");
+      CHECK(img_meta.GetString("mime_type") == "image/png");
+      CHECK(img_meta.GetUint64("width") == 2U);
     }
   };
 
   int checked = 0;
   for (const auto& d : run_docs) {
-    if (d.contains("type") && d["type"].get_string() == "tool_execution_end") {
-      verify(d["toolCallId"].get_string(), d["result"]["details"]);
+    if (d.GetString("type") == "tool_execution_end") {
+      const auto cid = d.GetString("toolCallId");
+      REQUIRE(cid.has_value());
+      verify(*cid, pike::test::RequireField(
+                       pike::test::RequireField(d, "result"), "details"));
       ++checked;
     }
   }
   for (const auto& d : msg_docs) {
-    if (d.contains("id") && d["id"].get_string() == "m1") {
-      for (const auto& m : d["data"]["messages"].get_array()) {
-        if (m["role"].get_string() == "toolResult") {
-          verify(m["toolCallId"].get_string(), m["details"]);
+    if (d.GetString("id") == "m1") {
+      const auto* msgs =
+          pike::test::RequireField(d, "data").GetArray("messages");
+      REQUIRE(msgs != nullptr);
+      for (const auto& m : *msgs) {
+        if (m.GetString("role") == "toolResult") {
+          const auto cid = m.GetString("toolCallId");
+          REQUIRE(cid.has_value());
+          verify(*cid, pike::test::RequireField(m, "details"));
           ++checked;
         }
       }
@@ -761,26 +792,24 @@ TEST_CASE(
 
   proc.SendLine(R"({"id":"p1","type":"prompt","message":"launch bg"})");
   auto run_docs = proc.ReadUntil(
-      [](const glz::generic& doc) {
-        return doc.contains("type") &&
-               doc["type"].get_string() == "agent_settled";
+      [](const pike::json::Value& doc) {
+        return doc.GetString("type") == "agent_settled";
       },
       10000);
 
   REQUIRE_FALSE(run_docs.empty());
-  REQUIRE(run_docs.back()["type"].get_string() == "agent_settled");
+  REQUIRE(run_docs.back().GetString("type") == "agent_settled");
 
   SUBCASE("a detached job is reported while the prompt run is settled") {
     bool saw_bg_started = false;
-    for (const glz::generic& doc : run_docs) {
-      if (doc.contains("type") &&
-          doc["type"].get_string() == "background_job_started") {
+    for (const pike::json::Value& doc : run_docs) {
+      if (doc.GetString("type") == "background_job_started") {
         saw_bg_started = true;
-        CHECK(doc["job_id"].get_string() == "bg_1");
-        CHECK(doc["running"].get_boolean() == true);
-        CHECK(doc.contains("display_command"));
-        CHECK(doc.contains("started_ms"));
-        CHECK(doc.contains("spill_path"));
+        CHECK(doc.GetString("job_id") == "bg_1");
+        CHECK(doc.GetBool("running") == true);
+        CHECK(doc.Contains("display_command"));
+        CHECK(doc.Contains("started_ms"));
+        CHECK(doc.Contains("spill_path"));
       }
     }
     CHECK(saw_bg_started);
@@ -789,22 +818,20 @@ TEST_CASE(
     // false, and active_background_jobs contains bg_1.
     proc.SendLine(R"({"id":"s1","type":"get_state"})");
     auto state_docs = proc.ReadUntil(
-        [](const glz::generic& doc) {
-          return doc.contains("type") &&
-                 doc["type"].get_string() == "response" && doc.contains("id") &&
-                 doc["id"].get_string() == "s1";
+        [](const pike::json::Value& doc) {
+          return IsResponseWithId(doc, "s1");
         },
         5000);
     REQUIRE(!state_docs.empty());
-    const glz::generic& state_resp = state_docs.back();
-    REQUIRE(state_resp["success"].get_boolean());
-    CHECK(state_resp["data"]["turn_settled"].get_boolean() == true);
-    CHECK(state_resp["data"]["quiescent"].get_boolean() == false);
-    REQUIRE(state_resp["data"]["active_background_jobs"].is_array());
-    REQUIRE(state_resp["data"]["active_background_jobs"].get_array().size() ==
-            1U);
-    CHECK(state_resp["data"]["active_background_jobs"][0]["job_id"]
-              .get_string() == "bg_1");
+    const pike::json::Value& state_resp = state_docs.back();
+    REQUIRE(state_resp.GetBool("success") == true);
+    const auto& state_data = pike::test::RequireField(state_resp, "data");
+    CHECK(state_data.GetBool("turn_settled") == true);
+    CHECK(state_data.GetBool("quiescent") == false);
+    const auto* active_jobs = state_data.GetArray("active_background_jobs");
+    REQUIRE(active_jobs != nullptr);
+    REQUIRE(active_jobs->size() == 1U);
+    CHECK((*active_jobs)[0].GetString("job_id") == "bg_1");
   }
 
   SUBCASE(
@@ -814,34 +841,34 @@ TEST_CASE(
     proc.SendLine(
         R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
     auto stop_docs = proc.ReadUntil(
-        [](const glz::generic& doc) {
-          return doc.contains("type") &&
-                 doc["type"].get_string() == "background_job_finished";
+        [](const pike::json::Value& doc) {
+          return doc.GetString("type") == "background_job_finished";
         },
         10000);
     REQUIRE(!stop_docs.empty());
-    const glz::generic& fin = stop_docs.back();
-    CHECK(fin["job_id"].get_string() == "bg_1");
-    CHECK(fin["stopped_by_request"].get_boolean() == true);
-    REQUIRE(fin.contains("details"));
-    REQUIRE(fin["details"].is_object());
-    CHECK(fin["details"].contains("execution_stop"));
-    CHECK_FALSE(fin["details"].contains("output"));
+    const pike::json::Value& fin = stop_docs.back();
+    CHECK(fin.GetString("job_id") == "bg_1");
+    CHECK(fin.GetBool("stopped_by_request") == true);
+    const auto* fin_details = fin.Find("details");
+    REQUIRE(fin_details != nullptr);
+    REQUIRE(fin_details->IsObject());
+    CHECK(fin_details->Contains("execution_stop"));
+    CHECK_FALSE(fin_details->Contains("output"));
 
     // State is now quiescent.
     proc.SendLine(R"({"id":"s2","type":"get_state"})");
     auto state2_docs = proc.ReadUntil(
-        [](const glz::generic& doc) {
-          return doc.contains("type") &&
-                 doc["type"].get_string() == "response" && doc.contains("id") &&
-                 doc["id"].get_string() == "s2";
+        [](const pike::json::Value& doc) {
+          return IsResponseWithId(doc, "s2");
         },
         5000);
     REQUIRE(!state2_docs.empty());
-    CHECK(state2_docs.back()["data"]["quiescent"].get_boolean() == true);
-    CHECK(state2_docs.back()["data"]["active_background_jobs"]
-              .get_array()
-              .empty());
+    const auto& state2_data =
+        pike::test::RequireField(state2_docs.back(), "data");
+    CHECK(state2_data.GetBool("quiescent") == true);
+    const auto* jobs2 = state2_data.GetArray("active_background_jobs");
+    REQUIRE(jobs2 != nullptr);
+    CHECK(jobs2->empty());
   }
 
   auto [rc, err_text] = proc.CloseStdinAndWait();
@@ -861,18 +888,15 @@ TEST_CASE(
   REQUIRE(
       TryWriteFile(work.Path() + "/rpc_secret.txt", "SECRET_RPC_DISK_BODY"));
 
-  std::string code_args;
-  (void)glz::write_json(
-      glz::obj{
-          "code",
-          "const a = await tools.read({ path: 'rpc_secret.txt' });\n"
-          "const b = await tools.bash({ command: 'cat rpc_secret.txt' });\n"
-          "return 'RPC_FINAL_BODY:' + a.trim() + ':' + b.output.trim();\n",
-      },
-      code_args);
+  const std::string code_args =
+      pike::json::Write(pike::json::Value::MakeObject({
+          {"code",
+           "const a = await tools.read({ path: 'rpc_secret.txt' });\n"
+           "const b = await tools.bash({ command: 'cat rpc_secret.txt' });\n"
+           "return 'RPC_FINAL_BODY:' + a.trim() + ':' + b.output.trim();\n"},
+      }));
 
-  std::string escaped_args;
-  REQUIRE(!glz::write_json(code_args, escaped_args));
+  const std::string escaped_args = pike::json::QuoteString(code_args);
   const std::string turn0 =
       "data: {\"id\":\"chatcmpl-cm-0\",\"object\":\"chat.completion.chunk\","
       "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
@@ -896,49 +920,53 @@ TEST_CASE(
                  work.Path());
 
   proc.SendLine(R"({"id":"p_cm","type":"prompt","message":"run codemode"})");
-  auto docs = ReadU64Until(proc, [](const glz::generic_u64& doc) {
-    return doc.contains("type") && doc["type"].get_string() == "agent_settled";
+  auto docs = proc.ReadUntil([](const pike::json::Value& doc) {
+    return doc.GetString("type") == "agent_settled";
   });
   REQUIRE_FALSE(docs.empty());
-  REQUIRE(docs.back()["type"].get_string() == "agent_settled");
+  REQUIRE(docs.back().GetString("type") == "agent_settled");
 
   std::vector<std::string> started_tools;
   std::vector<std::string> ended_tools;
   std::vector<CodemodeProgressWire> progress_updates;
   std::optional<CodemodeDetailsWire> terminal_details;
 
-  for (const glz::generic_u64& d : docs) {
-    if (!d.contains("type")) {
+  for (const pike::json::Value& d : docs) {
+    const auto type_opt = d.GetString("type");
+    if (!type_opt.has_value()) {
       continue;
     }
-    const std::string& type = d["type"].get_string();
+    const std::string_view type = *type_opt;
     if (type == "tool_execution_start") {
-      started_tools.push_back(d["toolName"].get_string());
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      started_tools.emplace_back(*tn);
     } else if (type == "tool_execution_update") {
-      CHECK(d["toolCallId"].get_string() == "tc_rpc_cm");
-      CHECK(d["toolName"].get_string() == "codemode");
-      const auto& partial = d["partialResult"];
-      REQUIRE(partial.is_object());
-      REQUIRE(partial["content"].is_array());
-      CHECK(partial["content"].get_array().empty());
-      std::string det_raw;
-      REQUIRE(!glz::write_json(partial["details"], det_raw));
+      CHECK(d.GetString("toolCallId") == "tc_rpc_cm");
+      CHECK(d.GetString("toolName") == "codemode");
+      const auto& partial = pike::test::RequireField(d, "partialResult");
+      REQUIRE(partial.IsObject());
+      const auto* partial_content = partial.GetArray("content");
+      REQUIRE(partial_content != nullptr);
+      CHECK(partial_content->empty());
+      const auto& det_val = pike::test::RequireField(partial, "details");
+      const std::string det_raw = pike::json::Write(det_val);
       CHECK(det_raw.find("SECRET_RPC_DISK_BODY") == std::string::npos);
       CHECK(det_raw.find("RPC_FINAL_BODY") == std::string::npos);
-      CodemodeProgressWire prog{};
-      REQUIRE(!glz::read_json(prog, det_raw));
-      progress_updates.push_back(std::move(prog));
+      progress_updates.push_back(
+          pike::test::ParseCodemodeProgressValue(det_val));
     } else if (type == "tool_execution_end") {
-      ended_tools.push_back(d["toolName"].get_string());
-      CHECK(d["toolCallId"].get_string() == "tc_rpc_cm");
-      CHECK(d["isError"].get_boolean() == false);
-      std::string det_raw;
-      REQUIRE(!glz::write_json(d["result"]["details"], det_raw));
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      ended_tools.emplace_back(*tn);
+      CHECK(d.GetString("toolCallId") == "tc_rpc_cm");
+      CHECK(d.GetBool("isError") == false);
+      const auto& det_val = pike::test::RequireField(
+          pike::test::RequireField(d, "result"), "details");
+      const std::string det_raw = pike::json::Write(det_val);
       CHECK(det_raw.find("SECRET_RPC_DISK_BODY") == std::string::npos);
       CHECK(det_raw.find("RPC_FINAL_BODY") == std::string::npos);
-      CodemodeDetailsWire det{};
-      REQUIRE(!glz::read_json(det, det_raw));
-      terminal_details = std::move(det);
+      terminal_details = pike::test::ParseCodemodeDetailsValue(det_val);
     }
   }
 
@@ -984,8 +1012,9 @@ TEST_CASE(
       tmp.Path());
 
   const auto read_through = [&](std::string_view id) {
-    auto events = proc.ReadUntil(
-        [&](const glz::generic& event) { return IsResponseWithId(event, id); });
+    auto events = proc.ReadUntil([&](const pike::json::Value& event) {
+      return IsResponseWithId(event, id);
+    });
     REQUIRE_FALSE(events.empty());
     REQUIRE(IsResponseWithId(events.back(), id));
     return events;
@@ -993,13 +1022,15 @@ TEST_CASE(
 
   proc.SendLine(R"({"id":"models","type":"get_available_models"})");
   const auto models_resp = read_through("models");
-  REQUIRE(models_resp.back()["success"].get_boolean());
-  const auto& models = models_resp.back()["data"]["models"].get_array();
-  REQUIRE(models.size() == 4);
+  REQUIRE(models_resp.back().GetBool("success") == true);
+  const auto* models =
+      pike::test::RequireField(models_resp.back(), "data").GetArray("models");
+  REQUIRE(models != nullptr);
+  REQUIRE(models->size() == 4U);
 
-  auto find_model = [&](std::string_view id) -> const glz::generic* {
-    for (const auto& m : models) {
-      if (m["id"].get_string() == id) {
+  auto find_model = [&](std::string_view id) -> const pike::json::Value* {
+    for (const auto& m : *models) {
+      if (m.GetString("id") == id) {
         return &m;
       }
     }
@@ -1008,39 +1039,41 @@ TEST_CASE(
 
   const auto* anth = find_model("claude-demo");
   REQUIRE(anth != nullptr);
-  CHECK((*anth)["api"].get_string() == "anthropic-messages");
-  CHECK((*anth)["baseUrl"].get_string() == "https://api.anthropic.com");
+  CHECK(anth->GetString("api") == "anthropic-messages");
+  CHECK(anth->GetString("baseUrl") == "https://api.anthropic.com");
 
   const auto* oai = find_model("gpt-demo");
   REQUIRE(oai != nullptr);
-  CHECK((*oai)["api"].get_string() == "openai-responses");
-  CHECK((*oai)["baseUrl"].get_string() == "https://api.openai.com");
+  CHECK(oai->GetString("api") == "openai-responses");
+  CHECK(oai->GetString("baseUrl") == "https://api.openai.com");
 
   const auto* gem = find_model("gemini-demo");
   REQUIRE(gem != nullptr);
-  CHECK((*gem)["api"].get_string() == "google-generative-ai");
-  CHECK((*gem)["baseUrl"].get_string() ==
+  CHECK(gem->GetString("api") == "google-generative-ai");
+  CHECK(gem->GetString("baseUrl") ==
         "https://generativelanguage.googleapis.com");
 
   // Unconfigured non-preset "google" provider must NOT use a hardcoded
   // CLI-private fallback to "google-generative-ai".
   const auto* google = find_model("legacy-google");
   REQUIRE(google != nullptr);
-  CHECK((*google)["api"].get_string() == "openai-completions");
-  CHECK((*google)["baseUrl"].get_string().empty());
+  CHECK(google->GetString("api") == "openai-completions");
+  CHECK(google->GetString("baseUrl") == "");
 
   proc.SendLine(
       R"({"id":"set","type":"set_model","provider":"gemini","modelId":"gemini-demo"})");
   const auto set_resp = read_through("set");
-  REQUIRE(set_resp.back()["success"].get_boolean());
-  CHECK(set_resp.back()["data"]["api"].get_string() == "google-generative-ai");
+  REQUIRE(set_resp.back().GetBool("success") == true);
+  CHECK(pike::test::RequireField(set_resp.back(), "data").GetString("api") ==
+        "google-generative-ai");
 
   proc.SendLine(R"({"id":"state","type":"get_state"})");
   const auto state_resp = read_through("state");
-  REQUIRE(state_resp.back()["success"].get_boolean());
-  CHECK(state_resp.back()["data"]["model"]["id"].get_string() == "gemini-demo");
-  CHECK(state_resp.back()["data"]["model"]["api"].get_string() ==
-        "google-generative-ai");
+  REQUIRE(state_resp.back().GetBool("success") == true);
+  const auto& state_model = pike::test::RequireField(
+      pike::test::RequireField(state_resp.back(), "data"), "model");
+  CHECK(state_model.GetString("id") == "gemini-demo");
+  CHECK(state_model.GetString("api") == "google-generative-ai");
 
   auto [rc, err_text] = proc.CloseStdinAndWait();
   INFO("stderr=" << err_text);

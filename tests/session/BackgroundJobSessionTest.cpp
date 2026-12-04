@@ -1,8 +1,8 @@
+#include "JsonTestHelpers.hpp"
+#include "SessionTestFixture.hpp"
+
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
-#include "SessionTestFixture.hpp"
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
@@ -349,12 +349,12 @@ TEST_CASE(
     CHECK(!completion_delta->details_json.empty());
 
     // Verify details_json is strictly body-free and round-trips through JSONL.
-    glz::generic details_doc{};
-    REQUIRE(!glz::read_json(details_doc, completion_delta->details_json));
-    REQUIRE(details_doc.is_object());
-    CHECK(details_doc.get_object().contains("execution_stop"));
-    CHECK(details_doc.get_object().contains("job_id"));
-    CHECK_FALSE(details_doc.get_object().contains("output"));
+    const auto details_doc =
+        pike::test::ParseJson(completion_delta->details_json);
+    REQUIRE(details_doc.IsObject());
+    CHECK(details_doc.Contains("execution_stop"));
+    CHECK(details_doc.Contains("job_id"));
+    CHECK_FALSE(details_doc.Contains("output"));
 
     const std::string locator = coordinator.Snapshot().session_locator;
     REQUIRE(!locator.empty());
@@ -373,11 +373,10 @@ TEST_CASE(
               &stored.record);
           d != nullptr && d->kind == "background_job_completed") {
         found_reloaded_delta = true;
-        glz::generic reloaded_details{};
-        REQUIRE(!glz::read_json(reloaded_details, d->details_json));
-        REQUIRE(reloaded_details.is_object());
-        CHECK(reloaded_details.get_object().contains("job_id"));
-        CHECK_FALSE(reloaded_details.get_object().contains("output"));
+        const auto reloaded_details = pike::test::ParseJson(d->details_json);
+        REQUIRE(reloaded_details.IsObject());
+        CHECK(reloaded_details.Contains("job_id"));
+        CHECK_FALSE(reloaded_details.Contains("output"));
       }
     }
     CHECK(found_reloaded_delta);

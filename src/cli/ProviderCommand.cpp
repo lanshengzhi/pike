@@ -4,8 +4,8 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/ProviderTypes.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike_json/JsonWrite.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,28 +25,6 @@
 #include <vector>
 
 namespace pike::cli {
-
-namespace provider_list_wire {
-
-struct ProviderListItemWire {
-  std::string name{};
-  std::string protocol{};
-  std::string base_url{};
-  std::string endpoint_url{};
-  bool is_preset{false};
-  bool configured{false};
-  bool ready{false};
-  std::string auth_source{};
-  std::size_t model_count{0};
-  std::optional<std::string> missing_reason{};
-};
-
-struct ProviderListWire {
-  std::optional<std::string> default_model{};
-  std::vector<ProviderListItemWire> providers{};
-};
-
-}  // namespace provider_list_wire
 
 namespace {
 namespace provider_cmd {
@@ -423,35 +401,36 @@ int CmdList(std::span<const std::string_view> args) {
       catalog.ProviderStatuses();
 
   if (json_mode) {
-    provider_list_wire::ProviderListWire wire{
-        .default_model = default_model_str.empty()
-                             ? std::nullopt
-                             : std::optional<std::string>{default_model_str},
-    };
-    wire.providers.reserve(providers.size());
-    for (const pike::ai::ProviderStatus& st : providers) {
-      wire.providers.push_back(provider_list_wire::ProviderListItemWire{
-          .name = st.name,
-          .protocol = std::string{ProtocolWireName(st)},
-          .base_url = st.base_url,
-          .endpoint_url = st.endpoint_url,
-          .is_preset = st.is_preset,
-          .configured = st.configured,
-          .ready = st.ready,
-          .auth_source =
-              std::string{pike::ai::ProviderAuthSourceName(st.auth_source)},
-          .model_count = st.model_count,
-          .missing_reason = (!st.ready && !st.missing_reason.empty())
-                                ? std::optional<std::string>{st.missing_reason}
-                                : std::nullopt,
-      });
+    pike::json::Writer w;
+    w.BeginObject();
+    if (!default_model_str.empty()) {
+      w.Field("default_model", default_model_str);
     }
-    auto encoded = pike::json::Write(wire);
-    if (!encoded.has_value()) {
+    w.BeginArray("providers");
+    for (const pike::ai::ProviderStatus& st : providers) {
+      w.BeginObject();
+      w.Field("name", st.name);
+      w.Field("protocol", ProtocolWireName(st));
+      w.Field("base_url", st.base_url);
+      w.Field("endpoint_url", st.endpoint_url);
+      w.Field("is_preset", st.is_preset);
+      w.Field("configured", st.configured);
+      w.Field("ready", st.ready);
+      w.Field("auth_source", pike::ai::ProviderAuthSourceName(st.auth_source));
+      w.Field("model_count", st.model_count);
+      if (!st.ready && !st.missing_reason.empty()) {
+        w.Field("missing_reason", st.missing_reason);
+      }
+      w.EndObject();
+    }
+    w.EndArray();
+    w.EndObject();
+    const std::string encoded = w.Finish();
+    if (encoded.empty()) {
       EmitErr("Error: failed to serialize provider list as JSON");
       return 1;
     }
-    EmitOut(*encoded);
+    EmitOut(encoded);
     return 0;
   }
 

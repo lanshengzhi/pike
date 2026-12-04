@@ -185,9 +185,15 @@ else
   run_cmake_build --target pike_tests "${ALL_RUNTIME_TARGETS[@]}"
 fi
 
-# Export compile_commands.json to repo root for editor/agent tooling.
+# Export per-file, PCH-stripped compile_commands.json to repo root for editor/agent tooling.
 if [[ "${use_sanitize}" != "1" && -f "${BUILD_DIR}/compile_commands.json" ]]; then
-  ln -sfn "${BUILD_DIR}/compile_commands.json" "${REPO_ROOT}/compile_commands.json"
+  compdb_src="${BUILD_DIR}/compile_commands.json"
+  if [[ -f "${REPO_ROOT}/scripts/check_tidy.py" ]] && command -v python3 >/dev/null 2>&1; then
+    if prepared_compdb="$(python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${BUILD_DIR}" --export-compdb 2>/dev/null)" && [[ -f "${prepared_compdb}" ]]; then
+      compdb_src="${prepared_compdb}"
+    fi
+  fi
+  ln -sfn "${compdb_src}" "${REPO_ROOT}/compile_commands.json"
 fi
 
 build_dir_uses_clang() {

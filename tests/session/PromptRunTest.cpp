@@ -1,10 +1,10 @@
 #include "ImageTestData.hpp"
+#include "JsonTestHelpers.hpp"
 #include "SessionTestFixture.hpp"
 #include "TempSessionDir.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
@@ -696,11 +696,10 @@ TEST_CASE(
   CHECK(fail.content.find("Error[") == std::string::npos);
   CHECK(fail.error_code == "SubprocessFailed");
   CHECK(fail.details_json.find("oops") == std::string::npos);
-  glz::generic_u64 fail_det{};
-  REQUIRE(!glz::read_json(fail_det, fail.details_json));
-  CHECK_FALSE(fail_det.contains("output"));
-  CHECK(fail_det["execution_stop"].get_string() == "exited");
-  CHECK(fail_det["exit_code"].as<std::int64_t>() == 3);
+  const auto fail_det = pike::test::ParseJson(fail.details_json);
+  CHECK_FALSE(fail_det.Contains("output"));
+  CHECK(fail_det.GetString("execution_stop") == "exited");
+  CHECK(fail_det.GetInt64("exit_code") == 3);
 
   const ToolExecutionRecord& bad = tools.at("sh_bad");
   CHECK(bad.success == false);

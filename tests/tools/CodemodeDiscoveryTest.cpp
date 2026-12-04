@@ -1,11 +1,11 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
@@ -36,9 +36,11 @@ using pike::tools::ToolPipeline;
 using pike::tools::ToolSelectionOptions;
 
 std::string MakeDiscoveryCodeArgs(std::string_view code) {
-  std::string out;
-  (void)glz::write_json(glz::obj{"code", code}, out);
-  return out;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.EndObject();
+  return w.Finish();
 }
 
 ToolOutcome RunDiscoveryCode(pike::EventLoop& loop, ToolPipeline& pipeline,
@@ -188,33 +190,33 @@ TEST_CASE(
     )JS");
     REQUIRE(out.success);
 
-    glz::generic parsed{};
-    REQUIRE(
-        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
-    CHECK(parsed["isArray"].get_boolean() == true);
-    CHECK(parsed["isFrozen"].get_boolean() == true);
-    CHECK(parsed["itemFrozen"].get_boolean() == true);
-    CHECK(parsed["arrayMutated"].get_boolean() == false);
-    CHECK(parsed["itemMutated"].get_boolean() == false);
-    CHECK(parsed["hasRead"].get_boolean() == true);
-    CHECK(parsed["hasBash"].get_boolean() == true);
-    CHECK(parsed["hasInvoice"].get_boolean() == true);
-    CHECK(parsed["hasWidget"].get_boolean() == true);
-    CHECK(parsed["hasCodemode"].get_boolean() == false);
-    CHECK(parsed["hasToolSearch"].get_boolean() == false);
-    CHECK(parsed["hasEdit"].get_boolean() == false);
-    CHECK(parsed["hasBanned"].get_boolean() == false);
-    CHECK(parsed["hasHidden"].get_boolean() == false);
-    CHECK(parsed["hasModelOnly"].get_boolean() == false);
+    const auto parsed =
+        pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
+    CHECK(parsed.GetBool("isArray") == true);
+    CHECK(parsed.GetBool("isFrozen") == true);
+    CHECK(parsed.GetBool("itemFrozen") == true);
+    CHECK(parsed.GetBool("arrayMutated") == false);
+    CHECK(parsed.GetBool("itemMutated") == false);
+    CHECK(parsed.GetBool("hasRead") == true);
+    CHECK(parsed.GetBool("hasBash") == true);
+    CHECK(parsed.GetBool("hasInvoice") == true);
+    CHECK(parsed.GetBool("hasWidget") == true);
+    CHECK(parsed.GetBool("hasCodemode") == false);
+    CHECK(parsed.GetBool("hasToolSearch") == false);
+    CHECK(parsed.GetBool("hasEdit") == false);
+    CHECK(parsed.GetBool("hasBanned") == false);
+    CHECK(parsed.GetBool("hasHidden") == false);
+    CHECK(parsed.GetBool("hasModelOnly") == false);
 
-    CHECK(parsed["invoiceMeta"]["namespace"].get_string() == "crm");
-    CHECK(parsed["invoiceMeta"]["exposure"].get_string() == "deferred");
-    CHECK(parsed["invoiceMeta"]["read_only"].get_boolean() == true);
-    CHECK(parsed["widgetMeta"]["js_name"].get_string() ==
-          "acme_widget_inspect");
-    CHECK(parsed["widgetMeta"]["namespace"].get_string() == "acme-ns");
-    CHECK(parsed["widgetMeta"]["exposure"].get_string() == "direct");
-    CHECK(parsed["readNamespace"].get_string() == "builtin");
+    const auto& inv_meta = pike::test::RequireField(parsed, "invoiceMeta");
+    CHECK(inv_meta.GetString("namespace") == "crm");
+    CHECK(inv_meta.GetString("exposure") == "deferred");
+    CHECK(inv_meta.GetBool("read_only") == true);
+    const auto& widget_meta = pike::test::RequireField(parsed, "widgetMeta");
+    CHECK(widget_meta.GetString("js_name") == "acme_widget_inspect");
+    CHECK(widget_meta.GetString("namespace") == "acme-ns");
+    CHECK(widget_meta.GetString("exposure") == "direct");
+    CHECK(parsed.GetString("readNamespace") == "builtin");
   }
 
   SUBCASE(
@@ -259,26 +261,32 @@ TEST_CASE(
       return;
     }
 
-    glz::generic parsed{};
-    REQUIRE(
-        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
-    const auto& inv_names = parsed["invNames"].get_array();
-    REQUIRE(!inv_names.empty());
-    CHECK(inv_names[0].get_string() == "mcp__crm__lookup_invoice");
-    CHECK(parsed["invTop"]["namespace"].get_string() == "crm");
-    CHECK(parsed["invTop"]["exposure"].get_string() == "deferred");
-    CHECK(parsed["invTop"]["score"].get_number() > 0.0);
+    const auto parsed =
+        pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
+    const auto* inv_names = parsed.GetArray("invNames");
+    REQUIRE(inv_names != nullptr);
+    REQUIRE(!inv_names->empty());
+    REQUIRE((*inv_names)[0].AsString() != nullptr);
+    CHECK(*(*inv_names)[0].AsString() == "mcp__crm__lookup_invoice");
+    const auto& inv_top = pike::test::RequireField(parsed, "invTop");
+    CHECK(inv_top.GetString("namespace") == "crm");
+    CHECK(inv_top.GetString("exposure") == "deferred");
+    CHECK(inv_top.GetDouble("score").value_or(0.0) > 0.0);
 
-    CHECK(parsed["limitedCount"].get_number() == 1.0);
-    REQUIRE(parsed["nsCrmNames"].get_array().size() == 1U);
-    CHECK(parsed["nsCrmNames"].get_array()[0].get_string() ==
-          "mcp__crm__lookup_invoice");
-    REQUIRE(parsed["nsAliasNames"].get_array().size() == 1U);
-    CHECK(parsed["nsAliasNames"].get_array()[0].get_string() ==
-          "acme.widget-inspect");
-    CHECK(parsed["nsMissCount"].get_number() == 0.0);
-    CHECK(parsed["hiddenCount"].get_number() == 0.0);
-    CHECK(parsed["leakedCount"].get_number() == 0.0);
+    CHECK(parsed.GetInt64("limitedCount") == 1);
+    const auto* ns_crm = parsed.GetArray("nsCrmNames");
+    REQUIRE(ns_crm != nullptr);
+    REQUIRE(ns_crm->size() == 1U);
+    REQUIRE((*ns_crm)[0].AsString() != nullptr);
+    CHECK(*(*ns_crm)[0].AsString() == "mcp__crm__lookup_invoice");
+    const auto* ns_alias = parsed.GetArray("nsAliasNames");
+    REQUIRE(ns_alias != nullptr);
+    REQUIRE(ns_alias->size() == 1U);
+    REQUIRE((*ns_alias)[0].AsString() != nullptr);
+    CHECK(*(*ns_alias)[0].AsString() == "acme.widget-inspect");
+    CHECK(parsed.GetInt64("nsMissCount") == 0);
+    CHECK(parsed.GetInt64("hiddenCount") == 0);
+    CHECK(parsed.GetInt64("leakedCount") == 0);
 
     // Discovering via searchTools must NOT promote kDeferred tools into
     // top-level active tools (preserves Session Genesis / Cache Plan
@@ -322,14 +330,18 @@ TEST_CASE(
   )JS");
   REQUIRE(out.success);
 
-  glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
-  CHECK(parsed["foundName"].get_string() == "mcp__demo_srv__structured_ok");
-  CHECK(parsed["foundExposure"].get_string() == "deferred");
-  CHECK(parsed["sum"].get_number() == 7.0);
-  REQUIRE(parsed["items"].get_array().size() == 2U);
-  CHECK(parsed["items"].get_array()[0].get_string() == "a");
-  CHECK(parsed["items"].get_array()[1].get_string() == "b");
+  const auto parsed =
+      pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
+  CHECK(parsed.GetString("foundName") == "mcp__demo_srv__structured_ok");
+  CHECK(parsed.GetString("foundExposure") == "deferred");
+  CHECK(parsed.GetInt64("sum") == 7);
+  const auto* items = parsed.GetArray("items");
+  REQUIRE(items != nullptr);
+  REQUIRE(items->size() == 2U);
+  REQUIRE((*items)[0].AsString() != nullptr);
+  REQUIRE((*items)[1].AsString() != nullptr);
+  CHECK(*(*items)[0].AsString() == "a");
+  CHECK(*(*items)[1].AsString() == "b");
 
   // Still not promoted to top-level active tools!
   CHECK_FALSE(ContainsDiscoveryName(pipeline.ActiveToolNames(),
@@ -507,12 +519,15 @@ TEST_CASE(
       return;
     }
 
-    glz::generic parsed{};
-    REQUIRE(
-        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
+    const auto parsed =
+        pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
 
-    const std::string by_raw = parsed["byRaw"].get_string();
-    const std::string by_js = parsed["byJs"].get_string();
+    const auto by_raw_opt = parsed.GetString("byRaw");
+    const auto by_js_opt = parsed.GetString("byJs");
+    REQUIRE(by_raw_opt.has_value());
+    REQUIRE(by_js_opt.has_value());
+    const std::string by_raw{*by_raw_opt};
+    const std::string by_js{*by_js_opt};
     CHECK(by_raw == by_js);
     CHECK(by_raw.find("acme_query_rows") != std::string::npos);
     CHECK(by_raw.find("field") != std::string::npos);
@@ -532,7 +547,9 @@ TEST_CASE(
 
     // Nested bash exposes its programmatic return object and hides
     // `background`.
-    const std::string bash_decl = parsed["bashDecl"].get_string();
+    const auto bash_decl_opt = parsed.GetString("bashDecl");
+    REQUIRE(bash_decl_opt.has_value());
+    const std::string bash_decl{*bash_decl_opt};
     CHECK(bash_decl.find("bash") != std::string::npos);
     CHECK(bash_decl.find("command") != std::string::npos);
     CHECK(bash_decl.find("background") == std::string::npos);
@@ -540,7 +557,9 @@ TEST_CASE(
     CHECK(bash_decl.find("execution_stop") != std::string::npos);
 
     // Recursive $ref terminates cleanly and collapses the cycle to `unknown`.
-    const std::string tree_decl = parsed["treeDecl"].get_string();
+    const auto tree_decl_opt = parsed.GetString("treeDecl");
+    REQUIRE(tree_decl_opt.has_value());
+    const std::string tree_decl{*tree_decl_opt};
     CHECK(tree_decl.find("mcp__tree__walk") != std::string::npos);
     CHECK(tree_decl.find("id") != std::string::npos);
     CHECK(tree_decl.find("child") != std::string::npos);
@@ -548,7 +567,9 @@ TEST_CASE(
 
     // Schema with many repeated local $refs stays bounded and expands
     // referenced types cleanly without coupling to internal cap constants.
-    const std::string fanout_decl = parsed["fanoutDecl"].get_string();
+    const auto fanout_decl_opt = parsed.GetString("fanoutDecl");
+    REQUIRE(fanout_decl_opt.has_value());
+    const std::string fanout_decl{*fanout_decl_opt};
     CHECK_FALSE(fanout_decl.empty());
     CHECK(fanout_decl.size() < 16'384U);
     CHECK(fanout_decl.find("mcp__refs__fanout") != std::string::npos);
@@ -556,16 +577,19 @@ TEST_CASE(
     CHECK(fanout_decl.find("string") != std::string::npos);
 
     // Oversized schema stays bounded and degrades cleanly to `unknown`.
-    const std::string huge_decl = parsed["hugeDecl"].get_string();
+    const auto huge_decl_opt = parsed.GetString("hugeDecl");
+    REQUIRE(huge_decl_opt.has_value());
+    const std::string huge_decl{*huge_decl_opt};
     CHECK(huge_decl.size() < 16'384U);
     CHECK(huge_decl.find("mcp__big__mega_tool") != std::string::npos);
     CHECK(huge_decl.find("unknown") != std::string::npos);
 
     // All hidden/excluded/model-only/unknown tools reject.
+    const auto& rejected_obj = pike::test::RequireField(parsed, "rejected");
     for (const char* name :
          {"codemode", "tool_search", "edit", "mcp__x__hidden", "mcp__x__excl",
           "does_not_exist"}) {
-      CHECK(parsed["rejected"][name].get_boolean() == true);
+      CHECK(rejected_obj.GetBool(name) == true);
     }
   }
 
@@ -592,26 +616,31 @@ TEST_CASE(
       return;
     }
 
-    glz::generic parsed{};
-    const bool json_ok =
-        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content));
-    REQUIRE(json_ok);
-    if (!json_ok) {
+    const auto parsed_res =
+        pike::json::Parse(StripDiscoveryCompletedHeader(out.content));
+    REQUIRE(parsed_res.has_value());
+    if (!parsed_res.has_value()) {
       return;
     }
+    const auto& parsed = *parsed_res;
 
-    auto join_lines = [](const glz::generic& arr) {
+    auto join_lines = [](const pike::json::Value& arr) {
       std::string joined;
-      for (const glz::generic& line : arr.get_array()) {
+      const auto* vec = arr.AsArray();
+      REQUIRE(vec != nullptr);
+      for (const pike::json::Value& line : *vec) {
         if (!joined.empty()) {
           joined.push_back('\n');
         }
-        joined += line.get_string();
+        const auto* s = line.AsString();
+        REQUIRE(s != nullptr);
+        joined += *s;
       }
       return joined;
     };
 
-    const std::string builtin_ns = join_lines(parsed["builtinLines"]);
+    const std::string builtin_ns =
+        join_lines(pike::test::RequireField(parsed, "builtinLines"));
     CHECK(builtin_ns.find("read") != std::string::npos);
     CHECK(builtin_ns.find("bash") != std::string::npos);
     CHECK(builtin_ns.find("write") != std::string::npos);
@@ -619,13 +648,16 @@ TEST_CASE(
     CHECK(builtin_ns.find("codemode(") == std::string::npos);
     CHECK(builtin_ns.find("tool_search(") == std::string::npos);
 
-    const std::string acme_ns = join_lines(parsed["acmeLines"]);
-    CHECK(parsed["acmeAliasEq"].get_boolean() == true);
+    const std::string acme_ns =
+        join_lines(pike::test::RequireField(parsed, "acmeLines"));
+    CHECK(parsed.GetBool("acmeAliasEq") == true);
     CHECK(acme_ns.find("Acme analytics tools") != std::string::npos);
     CHECK(acme_ns.find("Filter before sorting.") != std::string::npos);
     CHECK(acme_ns.find("acme_query_rows") != std::string::npos);
 
-    const std::string unknown_err = parsed["unknownErr"].get_string();
+    const auto unknown_err_opt = parsed.GetString("unknownErr");
+    REQUIRE(unknown_err_opt.has_value());
+    const std::string unknown_err{*unknown_err_opt};
     CHECK(unknown_err.find("nonexistent_ns") != std::string::npos);
     CHECK(unknown_err.find("builtin") != std::string::npos);
   }
@@ -680,10 +712,11 @@ TEST_CASE(
     if (!out.success) {
       return;
     }
-    glz::generic parsed{};
-    REQUIRE(
-        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
-    const std::string decl = parsed["decl"].get_string();
+    const auto parsed =
+        pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
+    const auto decl_opt = parsed.GetString("decl");
+    REQUIRE(decl_opt.has_value());
+    const std::string decl{*decl_opt};
     CHECK(decl.find("nullable_count") != std::string::npos);
     CHECK(decl.find("null") != std::string::npos);
     CHECK(decl.find("choice") != std::string::npos);
@@ -694,12 +727,12 @@ TEST_CASE(
     CHECK(decl.find("remote") != std::string::npos);
     CHECK(decl.find("unknown") != std::string::npos);
     CHECK(decl.find("extra_map") != std::string::npos);
-    CHECK(parsed["emptyQueryLen"].get_number() == 0.0);
-    CHECK(parsed["zeroLimitLen"].get_number() == 0.0);
-    CHECK(parsed["badQueryRejected"].get_boolean() == true);
-    CHECK(parsed["badLimitRejected"].get_boolean() == true);
-    CHECK(parsed["emptyToolRejected"].get_boolean() == true);
-    CHECK(parsed["emptyNsRejected"].get_boolean() == true);
+    CHECK(parsed.GetInt64("emptyQueryLen") == 0);
+    CHECK(parsed.GetInt64("zeroLimitLen") == 0);
+    CHECK(parsed.GetBool("badQueryRejected") == true);
+    CHECK(parsed.GetBool("badLimitRejected") == true);
+    CHECK(parsed.GetBool("emptyToolRejected") == true);
+    CHECK(parsed.GetBool("emptyNsRejected") == true);
   }
 }
 
@@ -863,23 +896,23 @@ TEST_CASE(
   CAPTURE(out.content);
   REQUIRE(out.success);
 
-  glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
-  CHECK(parsed["hasAllowed"].get_boolean() == true);
-  CHECK(parsed["hasDenied"].get_boolean() == false);
-  CHECK(parsed["hasOther"].get_boolean() == false);
-  CHECK(parsed["hasRead"].get_boolean() == false);
-  CHECK(parsed["searchHasAllowed"].get_boolean() == true);
-  CHECK(parsed["searchHasDenied"].get_boolean() == false);
-  CHECK(parsed["searchHasOther"].get_boolean() == false);
-  CHECK(parsed["allowedDescHasName"].get_boolean() == true);
-  CHECK(parsed["allowedNsHasAllowed"].get_boolean() == true);
-  CHECK(parsed["allowedNsHasDenied"].get_boolean() == false);
-  CHECK(parsed["deniedDescribeRejected"].get_boolean() == true);
-  CHECK(parsed["otherDescribeRejected"].get_boolean() == true);
-  CHECK(parsed["otherNsRejected"].get_boolean() == true);
-  CHECK(parsed["allowedReply"].get_string() == "allowed-ok");
-  CHECK(parsed["otherPropRejected"].get_boolean() == true);
-  CHECK(parsed["otherRawRejected"].get_boolean() == true);
-  CHECK(parsed["deniedRawRejected"].get_boolean() == true);
+  const auto parsed =
+      pike::test::ParseJson(StripDiscoveryCompletedHeader(out.content));
+  CHECK(parsed.GetBool("hasAllowed") == true);
+  CHECK(parsed.GetBool("hasDenied") == false);
+  CHECK(parsed.GetBool("hasOther") == false);
+  CHECK(parsed.GetBool("hasRead") == false);
+  CHECK(parsed.GetBool("searchHasAllowed") == true);
+  CHECK(parsed.GetBool("searchHasDenied") == false);
+  CHECK(parsed.GetBool("searchHasOther") == false);
+  CHECK(parsed.GetBool("allowedDescHasName") == true);
+  CHECK(parsed.GetBool("allowedNsHasAllowed") == true);
+  CHECK(parsed.GetBool("allowedNsHasDenied") == false);
+  CHECK(parsed.GetBool("deniedDescribeRejected") == true);
+  CHECK(parsed.GetBool("otherDescribeRejected") == true);
+  CHECK(parsed.GetBool("otherNsRejected") == true);
+  CHECK(parsed.GetString("allowedReply") == "allowed-ok");
+  CHECK(parsed.GetBool("otherPropRejected") == true);
+  CHECK(parsed.GetBool("otherRawRejected") == true);
+  CHECK(parsed.GetBool("deniedRawRejected") == true);
 }

@@ -1,9 +1,8 @@
+#include "JsonTestHelpers.hpp"
 #include "SessionTestFixture.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
-
-#include <glaze/glaze.hpp>
 
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -13,6 +12,7 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -55,18 +55,16 @@ using pike::tools::ToolPipeline;
 
 StreamEvent CodemodeCall(std::string id, std::string_view code,
                          std::optional<std::uint64_t> timeout_ms = {}) {
-  std::string args;
-  if (timeout_ms.has_value()) {
-    (void)glz::write_json(glz::obj{"code", code, "timeout_ms", *timeout_ms},
-                          args);
-  } else {
-    (void)glz::write_json(glz::obj{"code", code}, args);
-  }
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.OptField("timeout_ms", timeout_ms);
+  w.EndObject();
   return ToolCall{
       .index = 0,
       .id = std::move(id),
       .name = "codemode",
-      .arguments = std::move(args),
+      .arguments = w.Finish(),
   };
 }
 
@@ -225,12 +223,11 @@ TEST_CASE(
     CHECK(cm_rec->details_json.find("partial-session-output") ==
           std::string::npos);
 
-    glz::generic details{};
-    REQUIRE(!glz::read_json(details, cm_rec->details_json));
-    CHECK(details["script_stop"].get_string() == "aborted");
-    CHECK(details["nested_calls_total"].as<std::uint64_t>() == 2U);
-    CHECK(details["nested_calls_ok"].as<std::uint64_t>() == 1U);
-    CHECK(details["nested_calls_cancelled"].as<std::uint64_t>() == 1U);
+    const auto details = pike::test::ParseJson(cm_rec->details_json);
+    CHECK(details.GetString("script_stop") == "aborted");
+    CHECK(details.GetUint64("nested_calls_total") == 2U);
+    CHECK(details.GetUint64("nested_calls_ok") == 1U);
+    CHECK(details.GetUint64("nested_calls_cancelled") == 1U);
   }
   REQUIRE(asst_rec != nullptr);
 }
@@ -293,9 +290,8 @@ TEST_CASE(
   CHECK(oom.content.find("[codemode memory_limit") != std::string::npos);
   CHECK(oom.content.find("before-session-oom") != std::string::npos);
   {
-    glz::generic details{};
-    REQUIRE(!glz::read_json(details, oom.details_json));
-    CHECK(details["script_stop"].get_string() == "memory_limit");
+    const auto details = pike::test::ParseJson(oom.details_json);
+    CHECK(details.GetString("script_stop") == "memory_limit");
   }
 
   const ToolExecutionRecord& big = records.at("cm_big");
@@ -310,19 +306,21 @@ TEST_CASE(
   CHECK(big.content.find("SESS-LINE-0500") == std::string::npos);
   CHECK(big.details_json.find("SESS-LINE-0001") == std::string::npos);
   {
-    glz::generic details{};
-    REQUIRE(!glz::read_json(details, big.details_json));
-    CHECK(details["script_stop"].get_string() == "completed");
-    CHECK(details["truncated"].get_boolean() == true);
-    CHECK(details["spill_path"].get_string() == big.spilled_output_path);
-    CHECK(details["total_lines"].as<std::uint64_t>() == 2500U);
+    const auto details = pike::test::ParseJson(big.details_json);
+    CHECK(details.GetString("script_stop") == "completed");
+    CHECK(details.GetBool("truncated") == true);
+    CHECK(details.GetString("spill_path") == big.spilled_output_path);
+    CHECK(details.GetUint64("total_lines") == 2500U);
   }
 
   // Verify the spilled session file can be read directly via `read`.
-  std::string read_args;
-  (void)glz::write_json(
-      glz::obj{"path", big.spilled_output_path, "offset", 500, "limit", 3},
-      read_args);
+  pike::json::Writer read_w;
+  read_w.BeginObject();
+  read_w.Field("path", big.spilled_output_path);
+  read_w.Field("offset", 500);
+  read_w.Field("limit", 3);
+  read_w.EndObject();
+  std::string read_args = read_w.Finish();
   const std::vector<pike::tools::ToolCallRequest> read_calls{
       {.id = "rd_sess_spill",
        .name = "read",
@@ -431,13 +429,13 @@ TEST_CASE(
     CHECK(tp.progress_json.find("SECRET_FILE_BODY_FROM_DISK") ==
           std::string::npos);
     CHECK(tp.progress_json.find("SCRIPT_OUTPUT_MARKER") == std::string::npos);
-    CodemodeProgressWire parsed{};
-    REQUIRE(!glz::read_json(parsed, tp.progress_json));
+    const CodemodeProgressWire parsed =
+        pike::test::ParseCodemodeProgressJson(tp.progress_json);
     CHECK(parsed.nested_calls_total >= 1U);
   }
   if (!progress_patches.empty()) {
-    CodemodeProgressWire last{};
-    REQUIRE(!glz::read_json(last, progress_patches.back().progress_json));
+    const CodemodeProgressWire last = pike::test::ParseCodemodeProgressJson(
+        progress_patches.back().progress_json);
     CHECK(last.nested_calls_total == 3U);
     CHECK(last.nested_calls_running == 0U);
     CHECK(last.nested_calls_ok == 3U);
@@ -469,8 +467,8 @@ TEST_CASE(
           std::string::npos);
     CHECK(cm_rec->details_json.find("SCRIPT_OUTPUT_MARKER") ==
           std::string::npos);
-    CodemodeDetailsWire details{};
-    REQUIRE(!glz::read_json(details, cm_rec->details_json));
+    const CodemodeDetailsWire details =
+        pike::test::ParseCodemodeDetailsJson(cm_rec->details_json);
     CHECK(details.script_stop == "completed");
     CHECK(details.nested_calls_total == 3U);
     CHECK(details.nested_calls_ok == 3U);

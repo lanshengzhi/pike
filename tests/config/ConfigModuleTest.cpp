@@ -347,13 +347,14 @@ TEST_CASE(
               .reasoning_levels->empty());
     const auto document =
         pike::test::ParseJson(pike::test::ReadFile(cdir + "/config.json"));
-    CHECK(document["custom_note"].get_string() == "keep");
-    CHECK(document["providers"].get_object().contains("keep"));
-    CHECK_FALSE(
-        document["providers"]["local_gw"].get_object().contains("api_key"));
-    CHECK(
-        document["providers"]["local_gw"]["prompt_cache_scope"].get_string() ==
-        "session");
+    CHECK(document.GetString("custom_note") == "keep");
+    const auto* providers = document.Find("providers");
+    REQUIRE(providers != nullptr);
+    CHECK(providers->Contains("keep"));
+    const auto* local_gw = providers->Find("local_gw");
+    REQUIRE(local_gw != nullptr);
+    CHECK_FALSE(local_gw->Contains("api_key"));
+    CHECK(local_gw->GetString("prompt_cache_scope") == "session");
 
     // Invalid prompt_cache_scope emits a warning diagnostic and resets to
     // default (std::nullopt).

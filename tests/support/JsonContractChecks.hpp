@@ -1,7 +1,8 @@
 #pragma once
 
+#include "pike/support/Json.hpp"
+
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <cstddef>
 #include <string>
@@ -41,13 +42,13 @@ inline bool IsJsonSchemaKeyword(std::string_view key) noexcept {
 // keys (e.g. `additionalProperties`, `anyOf`) are permitted while all keys
 // inside `"properties"` objects and `"required"` arrays must still be strict
 // `snake_case`.
-inline void CollectNonSnakeCaseKeys(const glz::generic& value,
+inline void CollectNonSnakeCaseKeys(const pike::json::Value& value,
                                     const std::string& path,
                                     bool allow_json_schema_keywords,
                                     bool inside_schema_properties,
                                     std::vector<std::string>& violations) {
-  if (value.is_object()) {
-    for (const auto& [key, child] : value.get_object()) {
+  if (const auto* obj = value.AsObject()) {
+    for (const auto& [key, child] : *obj) {
       const std::string child_path = path.empty() ? key : (path + "." + key);
       const bool key_allowed =
           IsSnakeCaseKey(key) ||
@@ -58,13 +59,16 @@ inline void CollectNonSnakeCaseKeys(const glz::generic& value,
       }
 
       if (allow_json_schema_keywords && !inside_schema_properties &&
-          key == "required" && child.is_array()) {
-        for (const auto& req : child.get_array()) {
-          if (req.is_string() && !IsSnakeCaseKey(req.get_string())) {
-            violations.push_back(child_path + "[" + req.get_string() + "]");
+          key == "required") {
+        if (const auto* arr = child.AsArray()) {
+          for (const auto& req : *arr) {
+            if (const auto* s = req.AsString();
+                s != nullptr && !IsSnakeCaseKey(*s)) {
+              violations.push_back(child_path + "[" + *s + "]");
+            }
           }
+          continue;
         }
-        continue;
       }
 
       const bool child_is_props = allow_json_schema_keywords &&
@@ -76,10 +80,9 @@ inline void CollectNonSnakeCaseKeys(const glz::generic& value,
     return;
   }
 
-  if (value.is_array()) {
-    const auto& arr = value.get_array();
-    for (std::size_t i = 0; i < arr.size(); ++i) {
-      CollectNonSnakeCaseKeys(arr[i], path + "[" + std::to_string(i) + "]",
+  if (const auto* arr = value.AsArray()) {
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+      CollectNonSnakeCaseKeys((*arr)[i], path + "[" + std::to_string(i) + "]",
                               allow_json_schema_keywords, false, violations);
     }
   }
@@ -88,26 +91,21 @@ inline void CollectNonSnakeCaseKeys(const glz::generic& value,
 // Compare the full JSON documents independently of formatting and key order.
 inline void CheckPersistedJson(std::string_view actual,
                                std::string_view expected) {
-  glz::generic_sorted actual_doc;
-  glz::generic_sorted expected_doc;
-  REQUIRE_FALSE(glz::read_json(actual_doc, actual));
-  REQUIRE_FALSE(glz::read_json(expected_doc, expected));
-  const auto actual_canonical = actual_doc.dump();
-  const auto expected_canonical = expected_doc.dump();
-  REQUIRE(actual_canonical.has_value());
-  REQUIRE(expected_canonical.has_value());
-  CHECK(*actual_canonical == *expected_canonical);
+  const auto actual_doc = pike::json::Parse(actual);
+  const auto expected_doc = pike::json::Parse(expected);
+  REQUIRE(actual_doc.has_value());
+  REQUIRE(expected_doc.has_value());
+  CHECK(pike::json::Write(*actual_doc) == pike::json::Write(*expected_doc));
 }
 
 inline void AssertJsonSnakeCase(std::string_view label, std::string_view json,
                                 bool allow_json_schema_keywords = false) {
-  glz::generic doc{};
-  const auto ec = glz::read_json(doc, json);
+  const auto doc = pike::json::Parse(json);
   INFO("label=" << label << " json=" << json);
-  REQUIRE(!ec);
+  REQUIRE(doc.has_value());
 
   std::vector<std::string> violations;
-  CollectNonSnakeCaseKeys(doc, "", allow_json_schema_keywords, false,
+  CollectNonSnakeCaseKeys(*doc, "", allow_json_schema_keywords, false,
                           violations);
   std::string joined;
   for (std::size_t i = 0; i < violations.size(); ++i) {

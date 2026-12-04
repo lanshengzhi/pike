@@ -3,12 +3,9 @@
 #include "McpToolSource.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/containers/ordered_map.hpp>
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,8 +29,45 @@
 namespace pike::tools {
 
 // ---- Declarative mcp.json Wire Structs --------------------------------------
-// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
 namespace mcp_config_wire {
+
+template <typename V>
+class OrderedStringMap {
+ public:
+  using Entry = std::pair<std::string, V>;
+  using Storage = std::vector<Entry>;
+  using Iterator = typename Storage::iterator;
+  using ConstIterator = typename Storage::const_iterator;
+
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+  Iterator begin() noexcept { return entries_.begin(); }
+  Iterator end() noexcept { return entries_.end(); }
+  ConstIterator begin() const noexcept { return entries_.begin(); }
+  ConstIterator end() const noexcept { return entries_.end(); }
+
+  Iterator find(std::string_view key) noexcept {
+    return std::find_if(entries_.begin(), entries_.end(),
+                        [key](const Entry& e) { return e.first == key; });
+  }
+  ConstIterator find(std::string_view key) const noexcept {
+    return std::find_if(entries_.begin(), entries_.end(),
+                        [key](const Entry& e) { return e.first == key; });
+  }
+
+  V& operator[](const std::string& key) {
+    if (auto it = find(key); it != entries_.end()) {
+      return it->second;
+    }
+    entries_.emplace_back(key, V{});
+    return entries_.back().second;
+  }
+
+  Iterator erase(Iterator it) { return entries_.erase(it); }
+
+ private:
+  Storage entries_{};
+};
 
 struct McpOAuthWire {
   std::optional<std::string> client_id{};
@@ -57,14 +91,14 @@ struct McpServerEntryWire {
   // Stdio transport fields.
   std::optional<std::string> command{};
   std::optional<std::vector<std::string>> args{};
-  std::optional<glz::ordered_map<std::string, std::string>> env{};
+  std::optional<OrderedStringMap<std::string>> env{};
   std::optional<std::string> cwd{};
   std::optional<double> max_frame_bytes{};
   std::optional<double> max_stderr_bytes{};
 
   // Streamable HTTP transport fields.
   std::optional<std::string> url{};
-  std::optional<glz::ordered_map<std::string, std::string>> headers{};
+  std::optional<OrderedStringMap<std::string>> headers{};
   std::optional<double> max_response_bytes{};
   std::optional<McpOAuthWire> oauth{};
 
@@ -77,33 +111,18 @@ struct McpServerEntryWire {
   // entries).
   std::optional<bool> enabled{};
   std::optional<std::string> exposure{};
-  std::optional<glz::ordered_map<std::string, std::string>> tool_exposure{};
+  std::optional<OrderedStringMap<std::string>> tool_exposure{};
   std::optional<std::string> description{};
 };
 
 struct McpConfigFileWire {
   std::optional<std::string> schema{};
-  std::optional<glz::ordered_map<std::string, McpServerEntryWire>>
-      mcp_servers{};
+  std::optional<OrderedStringMap<McpServerEntryWire>> mcp_servers{};
 };
 
 }  // namespace mcp_config_wire
 
-}  // namespace pike::tools
-
-template <>
-struct glz::meta<pike::tools::mcp_config_wire::McpConfigFileWire> {
-  using T = pike::tools::mcp_config_wire::McpConfigFileWire;
-  static constexpr auto value =  // NOLINT(readability-identifier-naming)
-      glz::object("$schema", &T::schema, "mcp_servers", &T::mcp_servers);
-};
-
-namespace pike::tools {
 namespace {
-
-constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
-constexpr glz::opts kPrettyWriteOpts{.skip_null_members = true,
-                                     .prettify = true};
 
 constexpr std::chrono::milliseconds kDefaultInitTimeout{10000};
 constexpr std::chrono::milliseconds kDefaultRequestTimeout{60000};
@@ -296,27 +315,213 @@ Status WriteConfigFileAtomic(const std::string& path,
                                     .label = "MCP config"});
 }
 
+Status McpConfigReadOptString(pike::json::View obj, std::string_view key,
+                              std::optional<std::string>& out,
+                              const std::string& path) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return Ok();
+  }
+  const auto s = v.AsString();
+  if (!s.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid MCP config " + path + ": field \"" + std::string{key} +
+                    "\" must be a string");
+  }
+  out = std::string{*s};
+  return Ok();
+}
+
+Status McpConfigReadOptBool(pike::json::View obj, std::string_view key,
+                            std::optional<bool>& out, const std::string& path) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return Ok();
+  }
+  const auto b = v.AsBool();
+  if (!b.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid MCP config " + path + ": field \"" + std::string{key} +
+                    "\" must be a boolean");
+  }
+  out = b;
+  return Ok();
+}
+
+Status McpConfigReadOptNumber(pike::json::View obj, std::string_view key,
+                              std::optional<double>& out,
+                              const std::string& path) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return Ok();
+  }
+  const auto d = v.AsDouble();
+  if (!d.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid MCP config " + path + ": field \"" + std::string{key} +
+                    "\" must be a number");
+  }
+  out = d;
+  return Ok();
+}
+
+Status McpConfigReadOptStringArray(pike::json::View obj, std::string_view key,
+                                   std::optional<std::vector<std::string>>& out,
+                                   const std::string& path) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return Ok();
+  }
+  if (!v.IsArray()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid MCP config " + path + ": field \"" + std::string{key} +
+                    "\" must be an array");
+  }
+  std::vector<std::string> items;
+  items.reserve(v.Size());
+  for (auto it = v.ArrayIter(); it.Next();) {
+    const auto s = it.Value().AsString();
+    if (!s.has_value()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid MCP config " + path + ": field \"" +
+                      std::string{key} + "\" items must be strings");
+    }
+    items.emplace_back(*s);
+  }
+  out = std::move(items);
+  return Ok();
+}
+
+Status McpConfigReadOptStringMap(
+    pike::json::View obj, std::string_view key,
+    std::optional<mcp_config_wire::OrderedStringMap<std::string>>& out,
+    const std::string& path) {
+  const pike::json::View v = obj.Find(key);
+  if (!v || v.IsNull()) {
+    return Ok();
+  }
+  if (!v.IsObject()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid MCP config " + path + ": field \"" + std::string{key} +
+                    "\" must be an object");
+  }
+  mcp_config_wire::OrderedStringMap<std::string> entries;
+  for (auto it = v.ObjectIter(); it.Next();) {
+    const auto s = it.Value().AsString();
+    if (!s.has_value()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid MCP config " + path + ": field \"" +
+                      std::string{key} + "\" values must be strings");
+    }
+    entries[std::string{it.Key()}] = std::string{*s};
+  }
+  out = std::move(entries);
+  return Ok();
+}
+
+Status McpConfigDecodeOAuthWire(pike::json::View obj,
+                                mcp_config_wire::McpOAuthWire& out,
+                                const std::string& path) {
+  if (!obj.IsObject()) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "invalid MCP config " + path + ": field \"oauth\" must be an object");
+  }
+  PIKE_TRY(McpConfigReadOptString(obj, "client_id", out.client_id, path));
+  PIKE_TRY(
+      McpConfigReadOptString(obj, "client_secret", out.client_secret, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "authorization_endpoint",
+                                  out.authorization_endpoint, path));
+  PIKE_TRY(
+      McpConfigReadOptString(obj, "token_endpoint", out.token_endpoint, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "scope", out.scope, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "resource", out.resource, path));
+  PIKE_TRY(
+      McpConfigReadOptNumber(obj, "callback_port", out.callback_port, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "callback_url", out.callback_url, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "client_name", out.client_name, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "client_registration",
+                                  out.client_registration, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "auth_server_metadata_url",
+                                  out.auth_server_metadata_url, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "authorize_timeout_ms",
+                                  out.authorize_timeout_ms, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "token_timeout_ms", out.token_timeout_ms,
+                                  path));
+  return Ok();
+}
+
+Status McpConfigDecodeServerEntryWire(pike::json::View obj,
+                                      mcp_config_wire::McpServerEntryWire& out,
+                                      const std::string& path) {
+  if (!obj.IsObject()) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "invalid MCP config " + path + ": server entry must be a JSON object");
+  }
+  PIKE_TRY(McpConfigReadOptString(obj, "type", out.type, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "command", out.command, path));
+  PIKE_TRY(McpConfigReadOptStringArray(obj, "args", out.args, path));
+  PIKE_TRY(McpConfigReadOptStringMap(obj, "env", out.env, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "cwd", out.cwd, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "max_frame_bytes", out.max_frame_bytes,
+                                  path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "max_stderr_bytes", out.max_stderr_bytes,
+                                  path));
+  PIKE_TRY(McpConfigReadOptString(obj, "url", out.url, path));
+  PIKE_TRY(McpConfigReadOptStringMap(obj, "headers", out.headers, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "max_response_bytes",
+                                  out.max_response_bytes, path));
+  if (const pike::json::View oauth_v = obj.Find("oauth");
+      oauth_v && !oauth_v.IsNull()) {
+    mcp_config_wire::McpOAuthWire oauth{};
+    PIKE_TRY(McpConfigDecodeOAuthWire(oauth_v, oauth, path));
+    out.oauth = std::move(oauth);
+  }
+  PIKE_TRY(McpConfigReadOptNumber(obj, "timeout", out.timeout, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "initialize_timeout_ms",
+                                  out.initialize_timeout_ms, path));
+  PIKE_TRY(McpConfigReadOptNumber(obj, "request_timeout_ms",
+                                  out.request_timeout_ms, path));
+  PIKE_TRY(McpConfigReadOptBool(obj, "enabled", out.enabled, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "exposure", out.exposure, path));
+  PIKE_TRY(
+      McpConfigReadOptStringMap(obj, "tool_exposure", out.tool_exposure, path));
+  PIKE_TRY(McpConfigReadOptString(obj, "description", out.description, path));
+  return Ok();
+}
+
 Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(
     std::string_view raw_content, const std::string& path) {
   const std::string_view content = StripUtf8Bom(raw_content);
-  if (const auto syntax_ec = glz::validate_json(content); syntax_ec) {
-    return Fail(ErrorCode::kParseError,
-                "failed to parse MCP config " + path + ": " +
-                    glz::format_error(syntax_ec, content));
+  auto doc = pike::json::ParseDoc(content);
+  if (!doc.has_value()) {
+    return Fail(ErrorCode::kParseError, "failed to parse MCP config " + path +
+                                            ": " + doc.error().message);
   }
-  const std::size_t first_non_ws = content.find_first_not_of(" \t\r\n");
-  if (first_non_ws == std::string_view::npos || content[first_non_ws] != '{') {
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
     return Fail(ErrorCode::kParseError,
                 "MCP config " + path + " must be a JSON object");
   }
 
   // Unknown extra fields are tolerated while known field types are strictly
-  // validated by declarative Wire Struct decoding.
+  // validated against the wire schema.
   mcp_config_wire::McpConfigFileWire wire{};
-  if (const auto ec = glz::read<kWireReadOpts>(wire, content); ec) {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        "invalid MCP config " + path + ": " + glz::format_error(ec, content));
+  PIKE_TRY(McpConfigReadOptString(root, "$schema", wire.schema, path));
+  if (const pike::json::View servers_v = root.Find("mcp_servers");
+      servers_v && !servers_v.IsNull()) {
+    if (!servers_v.IsObject()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid MCP config " + path +
+                      ": field \"mcp_servers\" must be an object");
+    }
+    auto& servers = wire.mcp_servers.emplace();
+    for (auto it = servers_v.ObjectIter(); it.Next();) {
+      mcp_config_wire::McpServerEntryWire entry{};
+      PIKE_TRY(McpConfigDecodeServerEntryWire(it.Value(), entry, path));
+      servers[std::string{it.Key()}] = std::move(entry);
+    }
   }
   return wire;
 }
@@ -468,7 +673,7 @@ Result<McpOAuthConfig> DecodeOAuthWire(const mcp_config_wire::McpOAuthWire& w,
 }
 
 Result<std::vector<std::pair<std::string, ToolExposure>>> DecodeToolExposureMap(
-    const glz::ordered_map<std::string, std::string>& wire_map) {
+    const mcp_config_wire::OrderedStringMap<std::string>& wire_map) {
   std::vector<std::pair<std::string, ToolExposure>> entries;
   entries.reserve(wire_map.size());
   for (const auto& [pattern, val] : wire_map) {
@@ -822,7 +1027,7 @@ Status ValidateNamespaceUniqueness(const McpConfig& config) {
   return Ok();
 }
 
-glz::ordered_map<std::string, mcp_config_wire::McpServerEntryWire>&
+mcp_config_wire::OrderedStringMap<mcp_config_wire::McpServerEntryWire>&
 EnsureServersMap(mcp_config_wire::McpConfigFileWire& wire) {
   if (!wire.mcp_servers.has_value()) {
     return wire.mcp_servers.emplace();
@@ -844,10 +1049,97 @@ Result<mcp_config_wire::McpConfigFileWire> ReadOrCreateConfigWire(
   return wire;
 }
 
+void McpConfigWriteOptNumber(pike::json::Writer& w, std::string_view key,
+                             const std::optional<double>& value) {
+  if (!value.has_value()) {
+    return;
+  }
+  const double v = *value;
+  if (std::isfinite(v) && std::trunc(v) == v && v >= -9007199254740992.0 &&
+      v <= 9007199254740992.0) {
+    w.Field(key, static_cast<std::int64_t>(v));
+  } else {
+    w.Field(key, v);
+  }
+}
+
+void McpConfigWriteOptStringMap(
+    pike::json::Writer& w, std::string_view key,
+    const std::optional<mcp_config_wire::OrderedStringMap<std::string>>& map) {
+  if (!map.has_value()) {
+    return;
+  }
+  w.BeginObject(key);
+  for (const auto& [k, v] : *map) {
+    w.Field(k, v);
+  }
+  w.EndObject();
+}
+
+void McpConfigWriteOAuthWire(pike::json::Writer& w,
+                             const mcp_config_wire::McpOAuthWire& o) {
+  w.BeginObject("oauth");
+  w.OptField("client_id", o.client_id);
+  w.OptField("client_secret", o.client_secret);
+  w.OptField("authorization_endpoint", o.authorization_endpoint);
+  w.OptField("token_endpoint", o.token_endpoint);
+  w.OptField("scope", o.scope);
+  w.OptField("resource", o.resource);
+  McpConfigWriteOptNumber(w, "callback_port", o.callback_port);
+  w.OptField("callback_url", o.callback_url);
+  w.OptField("client_name", o.client_name);
+  w.OptField("client_registration", o.client_registration);
+  w.OptField("auth_server_metadata_url", o.auth_server_metadata_url);
+  McpConfigWriteOptNumber(w, "authorize_timeout_ms", o.authorize_timeout_ms);
+  McpConfigWriteOptNumber(w, "token_timeout_ms", o.token_timeout_ms);
+  w.EndObject();
+}
+
+void McpConfigWriteServerEntryWire(
+    pike::json::Writer& w, std::string_view name,
+    const mcp_config_wire::McpServerEntryWire& entry) {
+  w.BeginObject(name);
+  w.OptField("type", entry.type);
+  w.OptField("command", entry.command);
+  if (entry.args.has_value()) {
+    w.StrArrayField("args", *entry.args);
+  }
+  McpConfigWriteOptStringMap(w, "env", entry.env);
+  w.OptField("cwd", entry.cwd);
+  McpConfigWriteOptNumber(w, "max_frame_bytes", entry.max_frame_bytes);
+  McpConfigWriteOptNumber(w, "max_stderr_bytes", entry.max_stderr_bytes);
+  w.OptField("url", entry.url);
+  McpConfigWriteOptStringMap(w, "headers", entry.headers);
+  McpConfigWriteOptNumber(w, "max_response_bytes", entry.max_response_bytes);
+  if (entry.oauth.has_value()) {
+    McpConfigWriteOAuthWire(w, *entry.oauth);
+  }
+  McpConfigWriteOptNumber(w, "timeout", entry.timeout);
+  McpConfigWriteOptNumber(w, "initialize_timeout_ms",
+                          entry.initialize_timeout_ms);
+  McpConfigWriteOptNumber(w, "request_timeout_ms", entry.request_timeout_ms);
+  w.OptField("enabled", entry.enabled);
+  w.OptField("exposure", entry.exposure);
+  McpConfigWriteOptStringMap(w, "tool_exposure", entry.tool_exposure);
+  w.OptField("description", entry.description);
+  w.EndObject();
+}
+
 Status WriteConfigWire(const std::string& path,
                        const mcp_config_wire::McpConfigFileWire& wire) {
-  std::string out;
-  if (const auto ec = pike::json::Write<kPrettyWriteOpts>(wire, out); ec) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.OptField("$schema", wire.schema);
+  if (wire.mcp_servers.has_value()) {
+    w.BeginObject("mcp_servers");
+    for (const auto& [name, entry] : *wire.mcp_servers) {
+      McpConfigWriteServerEntryWire(w, name, entry);
+    }
+    w.EndObject();
+  }
+  w.EndObject();
+  std::string out = w.FinishPretty();
+  if (out.empty()) {
     return Fail(ErrorCode::kInternal, "failed to serialize MCP config");
   }
   out.push_back('\n');

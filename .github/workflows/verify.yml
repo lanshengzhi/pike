@@ -147,9 +147,9 @@ jobs:
           PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
 
   release-lto:
-    # Clang Full LTO + -Oz + --strip-all release smoke leg (matches release.yml
-    # and CMakePresets.json "release" preset so LTO/strip regressions fail in PR CI).
-    name: clang · Release (Full LTO + -Oz)
+    # Clang ThinLTO + -Oz + --strip-all release smoke leg (matches CMakePresets.json
+    # "release" preset; release.yml enables -DPIKE_RELEASE_FULL_LTO=ON for final tarballs).
+    name: clang · Release (ThinLTO + -Oz)
     runs-on: ubuntu-24.04
     env:
       CC: clang-19
@@ -170,7 +170,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev
 
-      - name: Build Clang Release (Full LTO) and run E2E/codemode smoke tests
+      - name: Build Clang Release (ThinLTO) and run E2E/codemode smoke tests
         run: |
           ./scripts/check.sh "*PrintModeE2E*,*RpcModeE2E*,*Codemode*"
 

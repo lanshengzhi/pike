@@ -1,14 +1,13 @@
 #include "InternalProviderAdapter.hpp"
 #include "OpenAiStreamDecoder.hpp"
 #include "pike/ai/ModelRuntime.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -28,9 +27,6 @@ namespace pike::ai {
 // writes request-<n>.json so tests can verify thinking levels, CachePlan
 // breakpoints, multimodal content blocks, opaque signatures, and tool feedback
 // across turns offline (ADR-0001).
-//
-// Named (not anonymous): glaze's reflection instantiates cross-TU templates
-// over these types, which requires linkage.
 namespace mock_capture {
 
 struct CaptureContentBlock {
@@ -246,11 +242,63 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
     capture.messages.push_back(BuildCaptureMessage(message));
   }
 
-  std::string text;
-  if (const auto ec = pike::json::Write(capture, text)) {
-    return Fail(ErrorCode::kInternal,
-                "Failed to encode mock request capture: " +
-                    glz::format_error(ec, text));
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("model", capture.model);
+  w.Field("system", capture.system);
+  w.Field("thinking", capture.thinking);
+  w.Field("session_id", capture.session_id);
+  w.Field("cache_retention", capture.cache_retention);
+  w.BeginObject("cache");
+  w.Field("retention", capture.cache.retention);
+  w.Field("cache_system", capture.cache.cache_system);
+  w.Field("cache_tools", capture.cache.cache_tools);
+  w.BeginArray("message_breakpoints");
+  for (const std::size_t bp : capture.cache.message_breakpoints) {
+    w.Elem(bp);
+  }
+  w.EndArray();
+  w.Field("routing_key", capture.cache.routing_key);
+  w.EndObject();
+  w.StrArrayField("tools", capture.tools);
+  w.BeginArray("messages");
+  for (const CaptureMessage& msg : capture.messages) {
+    w.BeginObject();
+    w.Field("role", msg.role);
+    w.Field("content", msg.content);
+    w.Field("tool_call_id", msg.tool_call_id);
+    w.BeginArray("content_blocks");
+    for (const CaptureContentBlock& cb : msg.content_blocks) {
+      w.BeginObject();
+      w.Field("type", cb.type);
+      w.OptField("text", cb.text);
+      w.OptField("signature", cb.signature);
+      w.OptField("mime_type", cb.mime_type);
+      w.OptField("data", cb.data);
+      w.EndObject();
+    }
+    w.EndArray();
+    w.BeginArray("blocks");
+    for (const CaptureAssistantBlock& ab : msg.blocks) {
+      w.BeginObject();
+      w.Field("type", ab.type);
+      w.OptField("text", ab.text);
+      w.OptField("thinking", ab.thinking);
+      w.OptField("signature", ab.signature);
+      w.OptField("id", ab.id);
+      w.OptField("name", ab.name);
+      w.OptField("input_json", ab.input_json);
+      w.EndObject();
+    }
+    w.EndArray();
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+
+  const std::string text = w.Finish();
+  if (text.empty()) {
+    return Fail(ErrorCode::kInternal, "Failed to encode mock request capture");
   }
   const std::string path = dir + "/request-" + std::to_string(index) + ".json";
   pike::UniqueFile f = pike::OpenFile(path.c_str(), "wb");
@@ -564,15 +612,16 @@ std::unique_ptr<InternalMockAdapter> CreateInternalMockAdapter(
 
 namespace {
 
-void ParseMockModalities(const glz::generic::object_t& obj, ModelInfo& info) {
-  const auto it = obj.find("input_modalities");
-  if (it == obj.end() || !it->second.is_array()) {
+void ParseMockModalities(pike::json::View obj, ModelInfo& info) {
+  const pike::json::View arr = obj.Find("input_modalities");
+  if (!arr.IsArray()) {
     return;
   }
   info.input_modalities.clear();
-  for (const glz::generic& mod : it->second.get_array()) {
-    if (!mod.is_string()) continue;
-    if (const auto parsed_mod = ParseInputModality(mod.get<std::string>());
+  for (auto it = arr.ArrayIter(); it.Next();) {
+    const auto mod = it.Value().AsString();
+    if (!mod.has_value()) continue;
+    if (const auto parsed_mod = ParseInputModality(*mod);
         parsed_mod.has_value()) {
       info.input_modalities.push_back(*parsed_mod);
     }
@@ -582,60 +631,64 @@ void ParseMockModalities(const glz::generic::object_t& obj, ModelInfo& info) {
   }
 }
 
-void ParseMockReasoningLevels(const glz::generic::object_t& obj,
-                              ModelInfo& info) {
-  if (auto it = obj.find("reasoning_levels");
-      it != obj.end() && it->second.is_array()) {
-    for (const glz::generic& lvl : it->second.get_array()) {
-      if (!lvl.is_string()) continue;
-      const auto parsed_lvl = ParseThinkingLevel(lvl.get<std::string>());
+void ParseMockReasoningLevels(pike::json::View obj, ModelInfo& info) {
+  if (const pike::json::View arr = obj.Find("reasoning_levels");
+      arr.IsArray()) {
+    for (auto it = arr.ArrayIter(); it.Next();) {
+      const auto lvl = it.Value().AsString();
+      if (!lvl.has_value()) continue;
+      const auto parsed_lvl = ParseThinkingLevel(*lvl);
       if (!parsed_lvl.has_value() || *parsed_lvl == ThinkingLevel::kOff) {
         continue;
       }
       info.reasoning_levels.push_back(*parsed_lvl);
     }
   }
-  if (auto it = obj.find("reasoning");
-      it != obj.end() && it->second.is_boolean() && it->second.get<bool>() &&
-      info.reasoning_levels.empty()) {
+  if (const auto reasoning = obj.GetBool("reasoning");
+      reasoning.has_value() && *reasoning && info.reasoning_levels.empty()) {
     info.reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax);
   }
 }
 
-std::optional<ModelInfo> ParseSingleMockModel(const glz::generic& item) {
-  if (!item.is_object()) {
+std::optional<ModelInfo> ParseSingleMockModel(pike::json::View item) {
+  if (!item.IsObject()) {
     return std::nullopt;
   }
-  const auto& obj = item.get_object();
   ModelInfo info;
-  if (auto it = obj.find("id"); it != obj.end() && it->second.is_string()) {
-    info.id = it->second.get<std::string>();
+  if (const auto id = item.GetString("id"); id.has_value()) {
+    info.id = std::string{*id};
   }
   if (info.id.empty()) {
     return std::nullopt;
   }
-  if (auto it = obj.find("name"); it != obj.end() && it->second.is_string()) {
-    info.name = it->second.get<std::string>();
+  if (const auto name = item.GetString("name"); name.has_value()) {
+    info.name = std::string{*name};
   } else {
     info.name = info.id;
   }
-  if (auto it = obj.find("provider");
-      it != obj.end() && it->second.is_string()) {
-    info.provider = it->second.get<std::string>();
+  if (const auto provider = item.GetString("provider"); provider.has_value()) {
+    info.provider = std::string{*provider};
   } else {
     info.provider = "mock";
   }
-  if (auto it = obj.find("context_window");
-      it != obj.end() && it->second.is_number()) {
-    info.context_window = static_cast<std::int64_t>(it->second.get<double>());
+  if (const pike::json::View cw = item.Find("context_window"); cw) {
+    if (const auto i = cw.AsInt64(); i.has_value()) {
+      info.context_window = *i;
+    } else if (const auto d = cw.AsDouble();
+               d.has_value() && std::isfinite(*d)) {
+      info.context_window = static_cast<std::int64_t>(*d);
+    }
   }
-  if (auto it = obj.find("max_output_tokens");
-      it != obj.end() && it->second.is_number()) {
-    info.max_output_tokens =
-        static_cast<std::int64_t>(it->second.get<double>());
+  if (const pike::json::View mo = item.Find("max_output_tokens"); mo) {
+    if (const auto i = mo.AsInt64(); i.has_value()) {
+      info.max_output_tokens = *i;
+    } else if (const auto d = mo.AsDouble();
+               d.has_value() && std::isfinite(*d)) {
+      info.max_output_tokens = static_cast<std::int64_t>(*d);
+    }
   }
-  ParseMockModalities(obj, info);
-  ParseMockReasoningLevels(obj, info);
+  ParseMockModalities(item, info);
+  ParseMockReasoningLevels(item, info);
   return info;
 }
 
@@ -649,15 +702,14 @@ Result<std::vector<ModelInfo>> ParseMockModelsFromEnv() {
   if (first_non_ws != std::string::npos && json_text[first_non_ws] != '[') {
     PIKE_ASSIGN_OR_RETURN(json_text, ReadFile(raw));
   }
-  glz::generic parsed{};
-  if (const auto ec = glz::read_json(parsed, json_text);
-      ec || !parsed.is_array()) {
+  const auto parsed = pike::json::ParseDoc(json_text);
+  if (!parsed.has_value() || !parsed->Root().IsArray()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "PIKE_MOCK_MODELS must be a JSON array of model entries");
   }
   std::vector<ModelInfo> out;
-  for (const glz::generic& item : parsed.get_array()) {
-    if (auto model = ParseSingleMockModel(item); model.has_value()) {
+  for (auto it = parsed->Root().ArrayIter(); it.Next();) {
+    if (auto model = ParseSingleMockModel(it.Value()); model.has_value()) {
       out.push_back(std::move(*model));
     }
   }

@@ -1,11 +1,12 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 #include "ToolsTestHelpers.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <doctest/doctest.h>
-#include <glaze/glaze.hpp>
 
 #include <csignal>
 #include <filesystem>
@@ -35,10 +36,9 @@ ToolOutcome RunBash(pike::EventLoop& loop, ToolPipeline& pipeline,
   return outcomes[0];
 }
 
-glz::generic_u64 ParseJsonU64(std::string_view text) {
-  glz::generic_u64 doc{};
-  REQUIRE(!glz::read_json(doc, text));
-  REQUIRE(doc.is_object());
+pike::json::Value ParseBashKernelObject(std::string_view text) {
+  auto doc = pike::test::ParseJson(text);
+  REQUIRE(doc.IsObject());
   return doc;
 }
 
@@ -58,14 +58,14 @@ TEST_CASE(
       }
     }
     REQUIRE(!bash_schema.empty());
-    const auto schema = ParseJsonU64(bash_schema);
-    const auto& props = schema["properties"];
-    CHECK(props.contains("command"));
-    CHECK(props.contains("timeout"));
-    CHECK_FALSE(props.contains("background"));
-    CHECK_FALSE(props.contains("cwd"));
-    CHECK_FALSE(props.contains("description"));
-    CHECK_FALSE(props.contains("name"));
+    const auto schema = ParseBashKernelObject(bash_schema);
+    const auto& props = pike::test::RequireField(schema, "properties");
+    CHECK(props.Contains("command"));
+    CHECK(props.Contains("timeout"));
+    CHECK_FALSE(props.Contains("background"));
+    CHECK_FALSE(props.Contains("cwd"));
+    CHECK_FALSE(props.Contains("description"));
+    CHECK_FALSE(props.Contains("name"));
 
     const ToolOutcome rejected = RunBash(
         loop, pipeline, "bg_off", R"({"command":"echo hi","background":true})");
@@ -86,14 +86,14 @@ TEST_CASE(
       }
     }
     REQUIRE(!bash_schema.empty());
-    const auto schema = ParseJsonU64(bash_schema);
-    const auto& props = schema["properties"];
-    CHECK(props.contains("command"));
-    CHECK(props.contains("timeout"));
-    CHECK(props.contains("background"));
-    CHECK_FALSE(props.contains("cwd"));
-    CHECK_FALSE(props.contains("description"));
-    CHECK_FALSE(props.contains("name"));
+    const auto schema = ParseBashKernelObject(bash_schema);
+    const auto& props = pike::test::RequireField(schema, "properties");
+    CHECK(props.Contains("command"));
+    CHECK(props.Contains("timeout"));
+    CHECK(props.Contains("background"));
+    CHECK_FALSE(props.Contains("cwd"));
+    CHECK_FALSE(props.Contains("description"));
+    CHECK_FALSE(props.Contains("name"));
   }
 
   SUBCASE("empty/whitespace command and non-positive timeout fail pre-spawn") {

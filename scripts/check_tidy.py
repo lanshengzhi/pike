@@ -485,16 +485,13 @@ def main():
         action='store_true',
         help='Print periodic progress lines to stderr while running.',
     )
+    parser.add_argument(
+        '--export-compdb',
+        action='store_true',
+        help='Materialize the expanded, PCH-stripped compile_commands.json and print its path.',
+    )
     parser.add_argument('files', nargs='*', help='Optional specific .cpp files to check.')
     args = parser.parse_args()
-
-    clang_tidy = resolve_clang_tidy()
-    if clang_tidy is None:
-        print(
-            'FAIL: clang-tidy not found (set PIKE_CLANG_TIDY or install clang-tidy)',
-            file=sys.stderr,
-        )
-        return 1
 
     build_dir = resolve_build_dir(args.build_dir, 'PIKE_CLANG_TIDY_BUILD_DIR')
     if build_dir is None or not (build_dir / 'compile_commands.json').is_file():
@@ -505,6 +502,17 @@ def main():
         return 1
 
     compdb_dir = _prepare_tidy_compdb(build_dir)
+    if args.export_compdb:
+        print(compdb_dir / 'compile_commands.json')
+        return 0
+
+    clang_tidy = resolve_clang_tidy()
+    if clang_tidy is None:
+        print(
+            'FAIL: clang-tidy not found (set PIKE_CLANG_TIDY or install clang-tidy)',
+            file=sys.stderr,
+        )
+        return 1
 
     files = collect_files(args.files, args.changed, args.base, compdb_dir)
     if not files:

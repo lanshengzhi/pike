@@ -1,9 +1,7 @@
 #include "CodemodeRender.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -234,6 +232,18 @@ bash_kernel::BashOutputSummary ShapeScriptOutput(
   return shaper.Finish();
 }
 
+void WriteCodemodeCallWire(pike::json::Writer& w,
+                           const CodemodeCallWire& call) {
+  w.BeginObject();
+  w.Field("id", call.id);
+  w.Field("name", call.name);
+  w.Field("args_preview", call.args_preview);
+  w.Field("status", call.status);
+  w.OptField("duration_ms", call.duration_ms);
+  w.OptField("error_preview", call.error_preview);
+  w.EndObject();
+}
+
 std::string BuildDetailsJson(const ScriptRunResult& result,
                              const CallCounts& counts,
                              const bash_kernel::BashOutputSummary& shaped) {
@@ -261,11 +271,38 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
       .calls = std::move(calls),
       .calls_truncated = calls_truncated,
   };
-  std::string json;
-  if (pike::json::Write<pike::json::kSkipNullOpts>(details, json)) {
-    return "{}";
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("script_stop", details.script_stop);
+  w.Field("wall_time_ms", details.wall_time_ms);
+  w.Field("effective_timeout_ms", details.effective_timeout_ms);
+  w.OptField("requested_timeout_ms", details.requested_timeout_ms);
+  w.Field("timeout_clamped", details.timeout_clamped);
+  w.Field("exited_early", details.exited_early);
+  w.Field("worker_output_truncated", details.worker_output_truncated);
+  w.Field("truncated", details.truncated);
+  w.Field("total_bytes", details.total_bytes);
+  w.Field("total_lines", details.total_lines);
+  w.BeginObject("budget_used");
+  w.Field("lines", details.budget_used.lines);
+  w.Field("chars", details.budget_used.chars);
+  w.Field("est_tokens", details.budget_used.est_tokens);
+  w.EndObject();
+  w.OptField("spill_path", details.spill_path);
+  w.OptField("spill_error", details.spill_error);
+  w.Field("nested_calls_total", details.nested_calls_total);
+  w.Field("nested_calls_ok", details.nested_calls_ok);
+  w.Field("nested_calls_failed", details.nested_calls_failed);
+  w.Field("nested_calls_cancelled", details.nested_calls_cancelled);
+  w.BeginArray("calls");
+  for (const CodemodeCallWire& call : details.calls) {
+    WriteCodemodeCallWire(w, call);
   }
-  return json;
+  w.EndArray();
+  w.Field("calls_truncated", details.calls_truncated);
+  w.EndObject();
+  std::string json = w.Finish();
+  return json.empty() ? std::string{"{}"} : json;
 }
 
 }  // namespace
@@ -285,11 +322,22 @@ std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
       .calls = std::move(wire_calls),
       .calls_truncated = calls_truncated,
   };
-  std::string json;
-  if (pike::json::Write<pike::json::kSkipNullOpts>(progress, json)) {
-    return "{}";
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("nested_calls_total", progress.nested_calls_total);
+  w.Field("nested_calls_running", progress.nested_calls_running);
+  w.Field("nested_calls_ok", progress.nested_calls_ok);
+  w.Field("nested_calls_failed", progress.nested_calls_failed);
+  w.Field("nested_calls_cancelled", progress.nested_calls_cancelled);
+  w.BeginArray("calls");
+  for (const CodemodeCallWire& call : progress.calls) {
+    WriteCodemodeCallWire(w, call);
   }
-  return json;
+  w.EndArray();
+  w.Field("calls_truncated", progress.calls_truncated);
+  w.EndObject();
+  std::string json = w.Finish();
+  return json.empty() ? std::string{"{}"} : json;
 }
 
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,

@@ -2,8 +2,6 @@
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -11,6 +9,7 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -69,9 +68,11 @@ ToolCall MakeCall(std::string id, std::string name, std::string args) {
 }
 
 std::string MakeCodemodeArgs(std::string_view code) {
-  std::string out;
-  (void)glz::write_json(glz::obj{"code", code}, out);
-  return out;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.EndObject();
+  return w.Finish();
 }
 
 McpServerDefinition MakeFakeStdioServer(std::string name, std::string mode,
@@ -165,8 +166,8 @@ const ToolSchema* FindToolSchema(const std::vector<ToolSchema>& tools,
 std::string WriteProjectMcpJson(std::string_view server_name,
                                 std::string_view mode,
                                 std::string_view exposure) {
-  std::string bin_json;
-  (void)glz::write_json(std::string_view{PIKE_FAKE_MCP_SERVER_BIN}, bin_json);
+  const std::string bin_json =
+      pike::json::QuoteString(PIKE_FAKE_MCP_SERVER_BIN);
   return std::string{R"({"mcp_servers":{")"} + std::string{server_name} +
          R"(":{"command":)" + bin_json + R"(,"args":[")" + std::string{mode} +
          R"("],"exposure":")" + std::string{exposure} + R"("}}})";

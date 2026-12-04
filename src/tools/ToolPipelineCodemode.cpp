@@ -2,10 +2,8 @@
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <concepts>
@@ -21,16 +19,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
-template <>
-struct glz::meta<pike::tools::codemode::SearchToolHitWire> {
-  using T = pike::tools::codemode::SearchToolHitWire;
-  static constexpr auto value =  // NOLINT(readability-identifier-naming)
-      glz::object("name", &T::name, "js_name", &T::js_name, "namespace",
-                  &T::namespace_name, "description", &T::description,
-                  "exposure", &T::exposure, "read_only", &T::read_only, "score",
-                  &T::score);
-};
 
 namespace pike::tools {
 
@@ -134,8 +122,17 @@ codemode::NestedCallResult MapBashOutcomeForScript(
                           : std::nullopt,
         .wall_time_ms = outcome.wall_time_ms,
     };
-    std::string json;
-    if (pike::json::Write<pike::json::kSkipNullOpts>(wire, json)) {
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("output", wire.output);
+    w.Field("exit_code", wire.exit_code);
+    w.Field("execution_stop", wire.execution_stop);
+    w.Field("truncated", wire.truncated);
+    w.OptField("spill_path", wire.spill_path);
+    w.Field("wall_time_ms", wire.wall_time_ms);
+    w.EndObject();
+    std::string json = w.Finish();
+    if (json.empty()) {
       return codemode::NestedCallResult{
           .ok = false,
           .is_json = false,
@@ -457,8 +454,22 @@ codemode::DiscoverResult ToolPipeline::Impl::HandleCodemodeSearchTools(
     });
   }
 
-  std::string json;
-  if (pike::json::Write(hits, json)) {
+  pike::json::Writer w;
+  w.BeginArray();
+  for (const codemode::SearchToolHitWire& hit : hits) {
+    w.BeginObject();
+    w.Field("name", hit.name);
+    w.Field("js_name", hit.js_name);
+    w.Field("namespace", hit.namespace_name);
+    w.Field("description", hit.description);
+    w.Field("exposure", hit.exposure);
+    w.Field("read_only", hit.read_only);
+    w.Field("score", hit.score);
+    w.EndObject();
+  }
+  w.EndArray();
+  std::string json = w.Finish();
+  if (json.empty()) {
     return {
         .ok = false,
         .is_json = false,

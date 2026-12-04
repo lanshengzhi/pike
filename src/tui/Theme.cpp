@@ -1,20 +1,19 @@
 #include "Theme.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -496,6 +495,16 @@ constexpr const char* kLightThemeJson = R"json({
   }
 })json";
 
+std::optional<ColorValueWire> ParseColorValueWire(pike::json::View value) {
+  if (const auto s = value.AsString(); s.has_value()) {
+    return ColorValueWire{std::string{*s}};
+  }
+  if (const auto d = value.AsDouble(); d.has_value()) {
+    return ColorValueWire{*d};
+  }
+  return std::nullopt;
+}
+
 std::optional<ThemeColorEntry> ResolveColorValue(
     const ColorValueWire& val,
     const std::map<std::string, ColorValueWire>& vars, int depth = 0) {
@@ -942,29 +951,36 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
 pike::Result<Theme> Theme::LoadFromJsonString(
     std::string_view json_text, std::string_view label, bool true_color,
     std::vector<std::string>* warnings_out) {
-  std::map<std::string, glz::raw_json> raw_root{};
-  if (glz::validate_json(json_text) || glz::read_json(raw_root, json_text)) {
+  auto doc = pike::json::ParseDoc(json_text);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "invalid theme JSON in " + std::string{label});
   }
 
+  std::map<std::string, pike::json::View, std::less<>> raw_root;
+  for (auto it = doc->Root().ObjectIter(); it.Next();) {
+    raw_root.insert_or_assign(std::string{it.Key()}, it.Value());
+  }
+
   std::string theme_name{label};
   if (const auto it = raw_root.find("name"); it != raw_root.end()) {
-    std::string parsed_name;
-    if (glz::read_json(parsed_name, it->second.str)) {
+    const auto parsed_name = it->second.AsString();
+    if (!parsed_name.has_value()) {
       AppendWarning(warnings_out, "invalid value for theme key 'name' in " +
                                       std::string{label} + ": expected string");
-    } else if (!parsed_name.empty()) {
-      theme_name = std::move(parsed_name);
+    } else if (!parsed_name->empty()) {
+      theme_name.assign(*parsed_name);
     }
   }
 
   const auto colors_it = raw_root.find("colors");
-  std::map<std::string, glz::raw_json> raw_colors{};
-  if (colors_it == raw_root.end() ||
-      glz::read_json(raw_colors, colors_it->second.str)) {
+  if (colors_it == raw_root.end() || !colors_it->second.IsObject()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "theme \"" + theme_name + "\" missing colors object");
+  }
+  std::map<std::string, pike::json::View, std::less<>> raw_colors;
+  for (auto it = colors_it->second.ObjectIter(); it.Next();) {
+    raw_colors.insert_or_assign(std::string{it.Key()}, it.Value());
   }
 
   for (const auto& [key, _] : raw_root) {
@@ -992,39 +1008,43 @@ pike::Result<Theme> Theme::LoadFromJsonString(
   theme.name_ = theme_name;
 
   if (const auto it = raw_root.find("appearance"); it != raw_root.end()) {
-    std::string app;
-    if (glz::read_json(app, it->second.str)) {
+    const auto app = it->second.AsString();
+    if (!app.has_value()) {
       AppendWarning(warnings_out,
                     "invalid value for theme key 'appearance' in theme \"" +
                         theme_name + "\": expected 'dark' or 'light'");
-    } else if (app == "light") {
+    } else if (*app == "light") {
       theme.appearance_ = ThemeAppearance::kLight;
-    } else if (app == "dark") {
+    } else if (*app == "dark") {
       theme.appearance_ = ThemeAppearance::kDark;
     } else {
-      AppendWarning(warnings_out, "invalid theme appearance '" + app +
-                                      "' in theme \"" + theme.name_ +
+      AppendWarning(warnings_out, "invalid theme appearance '" +
+                                      std::string{*app} + "' in theme \"" +
+                                      theme.name_ +
                                       "\"; expected 'dark' or 'light'");
     }
   }
 
   std::map<std::string, ColorValueWire> vars;
   if (const auto it = raw_root.find("vars"); it != raw_root.end()) {
-    std::map<std::string, glz::raw_json> raw_vars{};
-    if (glz::read_json(raw_vars, it->second.str)) {
+    if (!it->second.IsObject()) {
       AppendWarning(warnings_out,
                     "invalid value for theme key 'vars' in theme \"" +
                         theme_name + "\": expected object");
     } else {
+      std::map<std::string, pike::json::View, std::less<>> raw_vars;
+      for (auto vit = it->second.ObjectIter(); vit.Next();) {
+        raw_vars.insert_or_assign(std::string{vit.Key()}, vit.Value());
+      }
       for (const auto& [vk, vv] : raw_vars) {
-        ColorValueWire val{};
-        if (glz::read_json(val, vv.str)) {
+        auto val = ParseColorValueWire(vv);
+        if (!val.has_value()) {
           AppendWarning(warnings_out,
                         "invalid value for theme var '" + vk + "' in theme \"" +
                             theme_name +
                             "\": expected color string or ANSI-256 index");
         } else {
-          vars.emplace(vk, std::move(val));
+          vars.emplace(vk, std::move(*val));
         }
       }
     }
@@ -1032,17 +1052,17 @@ pike::Result<Theme> Theme::LoadFromJsonString(
 
   std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)> resolved{};
   for (const TokenMeta& meta : kTokenMeta) {
-    const auto it = raw_colors.find(std::string{meta.name});
+    const auto it = raw_colors.find(meta.name);
     if (it == raw_colors.end()) {
       continue;
     }
-    ColorValueWire val{};
-    if (glz::read_json(val, it->second.str)) {
+    const auto val = ParseColorValueWire(it->second);
+    if (!val.has_value()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "invalid color for token \"" + std::string{meta.name} +
                             "\" in theme \"" + theme.name_ + "\"");
     }
-    const auto entry = ResolveColorValue(val, vars);
+    const auto entry = ResolveColorValue(*val, vars);
     if (!entry.has_value()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "invalid color for token \"" + std::string{meta.name} +

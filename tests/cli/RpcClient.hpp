@@ -143,7 +143,7 @@ class RpcClient {
     }
   }
 
-  std::optional<glz::generic> ReadNextJson(int timeout_ms = 5000) {
+  std::optional<pike::json::Value> ReadNextJson(int timeout_ms = 5000) {
     auto line = ReadNextLine(timeout_ms);
     if (!line.has_value()) {
       return std::nullopt;
@@ -151,10 +151,10 @@ class RpcClient {
     return ParseJson(*line);
   }
 
-  std::vector<glz::generic> ReadUntil(
-      const std::function<bool(const glz::generic&)>& pred,
+  std::vector<pike::json::Value> ReadUntil(
+      const std::function<bool(const pike::json::Value&)>& pred,
       int timeout_ms = 5000) {
-    std::vector<glz::generic> collected;
+    std::vector<pike::json::Value> collected;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (true) {

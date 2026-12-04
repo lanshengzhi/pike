@@ -1,11 +1,11 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include "../session/TempSessionDir.hpp"
 #include "PikeE2ERunner.hpp"
+#include "pike/support/Json.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -27,16 +27,16 @@ using pike::test::TempDir;
 using pike::test::RunPike;
 using pike::test::RunResult;
 
-std::optional<glz::generic> ReadJsonFile(const std::string& path) {
+std::optional<pike::json::Value> ReadJsonFile(const std::string& path) {
   const std::string text = ReadFileOrEmpty(path);
   if (text.empty()) {
     return std::nullopt;
   }
-  glz::generic doc{};
-  if (glz::read_json(doc, text)) {
+  auto doc = pike::json::Parse(text);
+  if (!doc.has_value()) {
     return std::nullopt;
   }
-  return doc;
+  return std::move(*doc);
 }
 
 std::vector<std::string> MockEnv(const std::string& session_dir,
@@ -120,14 +120,17 @@ TEST_CASE(
     const auto request =
         ReadJsonFile(resume_capture.Path() + "/request-0.json");
     REQUIRE(request.has_value());
-    const auto& messages = (*request)["messages"].get_array();
-    REQUIRE(messages.size() == 3);
-    CHECK(messages[0]["role"].get_string() == "user");
-    CHECK(messages[0]["content"].get_string() == "first prompt");
-    CHECK(messages[1]["role"].get_string() == "assistant");
-    CHECK(messages[1]["content"].get_string() + "\n" == first.stdout_text);
-    CHECK(messages[2]["role"].get_string() == "user");
-    CHECK(messages[2]["content"].get_string() == "second prompt");
+    const auto* messages = request->GetArray("messages");
+    REQUIRE(messages != nullptr);
+    REQUIRE(messages->size() == 3);
+    CHECK((*messages)[0].GetString("role") == "user");
+    CHECK((*messages)[0].GetString("content") == "first prompt");
+    CHECK((*messages)[1].GetString("role") == "assistant");
+    const auto assistant_content = (*messages)[1].GetString("content");
+    REQUIRE(assistant_content.has_value());
+    CHECK(std::string{*assistant_content} + "\n" == first.stdout_text);
+    CHECK((*messages)[2].GetString("role") == "user");
+    CHECK((*messages)[2].GetString("content") == "second prompt");
 
     TempDir continue_capture;
     const auto continued =
@@ -138,11 +141,12 @@ TEST_CASE(
     const auto continuation =
         ReadJsonFile(continue_capture.Path() + "/request-0.json");
     REQUIRE(continuation.has_value());
-    const auto& history = (*continuation)["messages"].get_array();
-    REQUIRE(history.size() == 5);
-    CHECK(history[0]["content"].get_string() == "first prompt");
-    CHECK(history[2]["content"].get_string() == "second prompt");
-    CHECK(history[4]["content"].get_string() == "third prompt");
+    const auto* history = continuation->GetArray("messages");
+    REQUIRE(history != nullptr);
+    REQUIRE(history->size() == 5);
+    CHECK((*history)[0].GetString("content") == "first prompt");
+    CHECK((*history)[2].GetString("content") == "second prompt");
+    CHECK((*history)[4].GetString("content") == "third prompt");
   }
 
   SUBCASE(
@@ -161,10 +165,11 @@ TEST_CASE(
       CHECK(opened.stderr_text.empty());
       const auto request = ReadJsonFile(capture.Path() + "/request-0.json");
       REQUIRE(request.has_value());
-      const auto& history = (*request)["messages"].get_array();
-      REQUIRE(history.size() == 3);
-      CHECK(history.front()["content"].get_string() == "first prompt");
-      CHECK(history.back()["content"].get_string() == "after export");
+      const auto* history = request->GetArray("messages");
+      REQUIRE(history != nullptr);
+      REQUIRE(history->size() == 3);
+      CHECK(history->front().GetString("content") == "first prompt");
+      CHECK(history->back().GetString("content") == "after export");
     }
 
     SUBCASE("import makes the session listable and delete removes it") {
@@ -216,11 +221,12 @@ TEST_CASE(
   const auto fork_request =
       ReadJsonFile(capture_fork.Path() + "/request-0.json");
   REQUIRE(fork_request.has_value());
-  const auto& fork_messages = (*fork_request)["messages"].get_array();
-  REQUIRE(fork_messages.size() == 3);
-  CHECK(fork_messages[0]["content"].get_string() == "origin prompt");
-  CHECK(fork_messages[1]["role"].get_string() == "assistant");
-  CHECK(fork_messages[2]["content"].get_string() == "forked prompt");
+  const auto* fork_messages = fork_request->GetArray("messages");
+  REQUIRE(fork_messages != nullptr);
+  REQUIRE(fork_messages->size() == 3);
+  CHECK((*fork_messages)[0].GetString("content") == "origin prompt");
+  CHECK((*fork_messages)[1].GetString("role") == "assistant");
+  CHECK((*fork_messages)[2].GetString("content") == "forked prompt");
 
   const auto listing = ListSessions(temp.path());
   REQUIRE(listing.size() == 2);
@@ -238,10 +244,10 @@ TEST_CASE(
   std::istringstream file{ReadFileOrEmpty(exported)};
   std::string line;
   REQUIRE(static_cast<bool>(std::getline(file, line)));
-  glz::generic header;
-  REQUIRE_FALSE(glz::read_json(header, line));
-  REQUIRE(header["parentSession"].is_string());
-  const auto& parent = header["parentSession"].get_string();
+  const auto header = pike::test::ParseJson(line);
+  const auto parent_sv = header.GetString("parentSession");
+  REQUIRE(parent_sv.has_value());
+  const std::string parent{*parent_sv};
   TempDir capture_parent;
   const auto resumed = RunPike({"-p", "--session", parent, "resume origin"},
                                MockEnv(temp.path(), capture_parent.Path()));
@@ -250,10 +256,11 @@ TEST_CASE(
   const auto origin_request =
       ReadJsonFile(capture_parent.Path() + "/request-0.json");
   REQUIRE(origin_request.has_value());
-  const auto& history = (*origin_request)["messages"].get_array();
-  REQUIRE(history.size() == 3);
-  CHECK(history.front()["content"].get_string() == "origin prompt");
-  CHECK(history.back()["content"].get_string() == "resume origin");
+  const auto* history = origin_request->GetArray("messages");
+  REQUIRE(history != nullptr);
+  REQUIRE(history->size() == 3);
+  CHECK(history->front().GetString("content") == "origin prompt");
+  CHECK(history->back().GetString("content") == "resume origin");
 }
 
 TEST_CASE(
@@ -286,10 +293,11 @@ TEST_CASE(
 
   const auto req = ReadJsonFile(capture.Path() + "/request-0.json");
   REQUIRE(req.has_value());
-  const auto& msgs = (*req)["messages"].get_array();
-  REQUIRE(msgs.size() == 3);
-  CHECK(msgs[0]["content"].get_string() == "first");
-  CHECK(msgs[2]["content"].get_string() == "second");
+  const auto* msgs = req->GetArray("messages");
+  REQUIRE(msgs != nullptr);
+  REQUIRE(msgs->size() == 3);
+  CHECK((*msgs)[0].GetString("content") == "first");
+  CHECK((*msgs)[2].GetString("content") == "second");
 
   const auto listed = ListSessions(temp.path());
   REQUIRE(listed.size() == 1);

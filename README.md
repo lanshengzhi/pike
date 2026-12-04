@@ -9,7 +9,7 @@
 - Linux (`epoll`, `eventfd`, `pidfd`, `timerfd`, POSIX)
 - CMake ≥ 3.25, Ninja, and a C++23 compiler (GCC ≥ 13, or Clang ≥ 19 with libstdc++)
 - System `libcurl` development headers (e.g. `libcurl4-openssl-dev`) and glibc `libutil`
-- Network on first configure only (`FetchContent` caches third-party sources in `$XDG_CACHE_HOME/pike-fetchcontent`, overridable via `-DFETCHCONTENT_BASE_DIR`); `ccache` and `ld.lld` are auto-detected
+- Network on first configure only (`FetchContent` caches third-party sources in `$XDG_CACHE_HOME/pike-fetchcontent`, overridable via `-DFETCHCONTENT_BASE_DIR`); `ccache`, `mold`, and `ld.lld` are auto-detected
 
 ## Build & Quick Start
 

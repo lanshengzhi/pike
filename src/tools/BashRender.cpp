@@ -1,7 +1,7 @@
 #include "BashRender.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
-#include "pike_json/JsonWrite.hpp"
 
 #include <csignal>
 #include <cstdint>
@@ -125,8 +125,33 @@ BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
 
 pike::Result<std::string> SerializeDetailsWireJson(
     const BashDetailsWire& wire) {
-  std::string json;
-  if (const auto ec = pike::json::Write(wire, json); ec) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("execution_stop", wire.execution_stop);
+  w.OptField("job_id", wire.job_id);
+  w.OptField("exit_code", wire.exit_code);
+  w.OptField("signal", wire.signal);
+  w.OptField("signal_name", wire.signal_name);
+  w.Field("wall_time_ms", wire.wall_time_ms);
+  w.OptField("foreground_timeout_ms", wire.foreground_timeout_ms);
+  w.OptField("requested_timeout_ms", wire.requested_timeout_ms);
+  w.Field("orphaned_processes_killed", wire.orphaned_processes_killed);
+  w.Field("truncated", wire.truncated);
+  w.Field("binary", wire.binary);
+  w.Field("lossy", wire.lossy);
+  w.Field("total_bytes", wire.total_bytes);
+  w.Field("total_lines", wire.total_lines);
+  w.Field("spill_elided_bytes", wire.spill_elided_bytes);
+  w.BeginObject("budget_used");
+  w.Field("lines", wire.budget_used.lines);
+  w.Field("chars", wire.budget_used.chars);
+  w.Field("est_tokens", wire.budget_used.est_tokens);
+  w.EndObject();
+  w.OptField("spill_path", wire.spill_path);
+  w.OptField("spill_error", wire.spill_error);
+  w.EndObject();
+  std::string json = w.Finish();
+  if (json.empty()) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "bash: failed to serialize details JSON");
   }

@@ -5,12 +5,11 @@
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/FileLock.hpp"
 #include "pike/support/FileUtils.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
+#include "pike/support/Json.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -18,19 +17,6 @@
 #include <utility>
 
 namespace pike::config {
-
-// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
-namespace provider_credentials_wire {
-
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-
-struct StoreWire {
-  std::uint32_t version{1};
-  std::map<std::string, ProviderCredential> providers{};
-};
-
-}  // namespace provider_credentials_wire
-
 namespace {
 
 constexpr std::string_view kStoreLabel = "provider credential store";
@@ -65,31 +51,89 @@ pike::Result<std::map<std::string, ProviderCredential>> ReadStoreUnlocked(
     return std::map<std::string, ProviderCredential>{};
   }
 
-  provider_credentials_wire::StoreWire wire{};
-  if (const auto ec =
-          glz::read<provider_credentials_wire::kReadOpts>(wire, stripped);
-      ec) {
+  const auto doc = pike::json::ParseDoc(stripped);
+  if (!doc.has_value()) {
     return pike::Fail(pike::ErrorCode::kParseError,
                       "malformed provider credential store '" + path +
-                          "': " + glz::format_error(ec, stripped));
+                          "': " + doc.error().message);
   }
-  return wire.providers;
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kParseError,
+                      "malformed provider credential store '" + path +
+                          "': expected a JSON object");
+  }
+  if (const pike::json::View ver = root.Find("version")) {
+    const auto num = ver.AsUint64();
+    if (!num.has_value() ||
+        *num > static_cast<std::uint64_t>(
+                   std::numeric_limits<std::uint32_t>::max())) {
+      return pike::Fail(pike::ErrorCode::kParseError,
+                        "malformed provider credential store '" + path +
+                            "': 'version' must be a uint32");
+    }
+  }
+  std::map<std::string, ProviderCredential> providers;
+  if (const pike::json::View providers_view = root.Find("providers")) {
+    if (!providers_view.IsObject()) {
+      return pike::Fail(pike::ErrorCode::kParseError,
+                        "malformed provider credential store '" + path +
+                            "': 'providers' must be a JSON object");
+    }
+    for (auto it = providers_view.ObjectIter(); it.Next();) {
+      const std::string provider_name{it.Key()};
+      const pike::json::View entry_view = it.Value();
+      if (!entry_view.IsObject()) {
+        return pike::Fail(pike::ErrorCode::kParseError,
+                          "malformed provider credential store '" + path +
+                              "': provider '" + provider_name +
+                              "' must be a JSON object");
+      }
+      ProviderCredential cred{};
+      if (const pike::json::View key_view = entry_view.Find("api_key")) {
+        const auto s = key_view.AsString();
+        if (!s.has_value()) {
+          return pike::Fail(pike::ErrorCode::kParseError,
+                            "malformed provider credential store '" + path +
+                                "': 'api_key' must be a string");
+        }
+        cred.api_key = std::string{*s};
+      }
+      if (const pike::json::View ts_view =
+              entry_view.Find("updated_at_unix_sec")) {
+        const auto n = ts_view.AsInt64();
+        if (!n.has_value()) {
+          return pike::Fail(pike::ErrorCode::kParseError,
+                            "malformed provider credential store '" + path +
+                                "': 'updated_at_unix_sec' must be an integer");
+        }
+        cred.updated_at_unix_sec = *n;
+      }
+      providers.insert_or_assign(provider_name, std::move(cred));
+    }
+  }
+  return providers;
 }
 
 pike::Status WriteStoreAtomicUnlocked(
     const std::string& path,
     const std::map<std::string, ProviderCredential>& providers) {
-  provider_credentials_wire::StoreWire wire{
-      .version = 1,
-      .providers = providers,
-  };
-  std::string json;
-  if (const auto ec =
-          pike::json::Write<glz::opts{.prettify = true}>(wire, json);
-      ec) {
+  pike::json::Writer writer;
+  writer.BeginObject();
+  writer.Field("version", std::uint32_t{1});
+  writer.BeginObject("providers");
+  for (const auto& [name, cred] : providers) {
+    writer.BeginObject(name);
+    writer.Field("api_key", cred.api_key);
+    writer.Field("updated_at_unix_sec", cred.updated_at_unix_sec);
+    writer.EndObject();
+  }
+  writer.EndObject();
+  writer.EndObject();
+  std::string json = writer.FinishPretty();
+  if (json.empty()) {
     return pike::Fail(pike::ErrorCode::kInternal,
-                      "failed to encode provider credential store: " +
-                          glz::format_error(ec, json));
+                      "failed to encode provider credential store");
   }
   json.push_back('\n');
   return pike::WriteFileAtomically(path, json,

@@ -6,12 +6,11 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/SseParser.hpp"
-#include "pike_json/JsonWrite.hpp"
 
-#include <glaze/glaze.hpp>
-
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,57 +23,57 @@
 
 namespace pike::ai::detail {
 
-inline std::optional<std::string> FindStr(const glz::generic::object_t& obj,
+inline std::optional<std::string> FindStr(pike::json::View obj,
                                           std::string_view key) {
-  if (const auto it = obj.find(key);
-      it != obj.end() && it->second.is_string()) {
-    return it->second.get<std::string>();
+  if (const auto s = obj.GetString(key); s.has_value()) {
+    return std::string{*s};
   }
   return std::nullopt;
 }
 
-inline const glz::generic::object_t* FindObj(const glz::generic::object_t& obj,
-                                             std::string_view key) {
-  if (const auto it = obj.find(key);
-      it != obj.end() && it->second.is_object()) {
-    return &it->second.get_object();
-  }
-  return nullptr;
+inline pike::json::View FindObj(pike::json::View obj, std::string_view key) {
+  const pike::json::View v = obj.Find(key);
+  return v.IsObject() ? v : pike::json::View{};
 }
 
-inline std::optional<std::int64_t> FindInt64(const glz::generic::object_t& obj,
+inline std::optional<std::int64_t> FindInt64(pike::json::View obj,
                                              std::string_view key) {
-  if (const auto it = obj.find(key);
-      it != obj.end() && it->second.is_number()) {
-    return static_cast<std::int64_t>(it->second.get<double>());
+  const pike::json::View v = obj.Find(key);
+  if (const auto i = v.AsInt64(); i.has_value()) {
+    return i;
+  }
+  if (const auto d = v.AsDouble(); d.has_value() && std::isfinite(*d)) {
+    return static_cast<std::int64_t>(*d);
   }
   return std::nullopt;
 }
 
-inline bool FindBool(const glz::generic::object_t& obj, std::string_view key) {
-  const auto it = obj.find(key);
-  return it != obj.end() && it->second.is_boolean() && it->second.get<bool>();
+inline bool FindBool(pike::json::View obj, std::string_view key) {
+  return obj.GetBool(key).value_or(false);
 }
 
-inline glz::generic ParseObjectOrEmpty(std::string_view json,
-                                       bool set_type_object = false) {
-  glz::generic out = glz::generic::object_t{};
-  if (!json.empty() && !glz::read_json(out, json) && out.is_object()) {
-    return out;
+inline pike::json::Value ParseObjectOrEmpty(std::string_view json,
+                                            bool set_type_object = false) {
+  if (!json.empty()) {
+    if (auto parsed = pike::json::Parse(json);
+        parsed.has_value() && parsed->IsObject()) {
+      return std::move(*parsed);
+    }
   }
-  out = glz::generic::object_t{};
-  if (set_type_object) out.get_object()["type"] = "object";
-  return out;
+  pike::json::Object obj;
+  if (set_type_object) {
+    obj["type"] = "object";
+  }
+  return pike::json::Value{std::move(obj)};
 }
 
-inline pike::Result<std::string> SerializeRoot(glz::generic::object_t&& root,
+inline pike::Result<std::string> SerializeRoot(pike::json::Object&& root,
                                                std::string_view label) {
-  std::string body;
-  glz::generic val = std::move(root);
-  if (const auto ec = pike::json::Write(val, body)) {
-    return pike::Fail(pike::ErrorCode::kInternal,
-                      "Failed to serialize " + std::string{label} +
-                          " request JSON: " + glz::format_error(ec, body));
+  std::string body = pike::json::Write(pike::json::Value{std::move(root)});
+  if (body.empty()) {
+    return pike::Fail(
+        pike::ErrorCode::kInternal,
+        "Failed to serialize " + std::string{label} + " request JSON");
   }
   return body;
 }
@@ -82,14 +81,13 @@ inline pike::Result<std::string> SerializeRoot(glz::generic::object_t&& root,
 // Encodes `msg.content_blocks` (prepending `msg.content` as a text part if
 // missing) or falls back to `msg.content` string.
 template <typename PartFn, typename TextPartFn>
-glz::generic EncodeToolContent(const ModelMessage& msg, const PartFn& make_part,
-                               const TextPartFn& make_text_part) {
+pike::json::Value EncodeToolContent(const ModelMessage& msg,
+                                    const PartFn& make_part,
+                                    const TextPartFn& make_text_part) {
   if (msg.content_blocks.empty()) {
-    glz::generic out;
-    out = msg.content;
-    return out;
+    return pike::json::Value{msg.content};
   }
-  glz::generic::array_t parts;
+  pike::json::Array parts;
   bool has_text = false;
   for (const ContentBlock& cb : msg.content_blocks) {
     if (std::holds_alternative<TextBlock>(cb)) has_text = true;
@@ -98,9 +96,7 @@ glz::generic EncodeToolContent(const ModelMessage& msg, const PartFn& make_part,
   if (!has_text && !msg.content.empty()) {
     parts.insert(parts.begin(), make_text_part(msg.content));
   }
-  glz::generic out;
-  out.data = std::move(parts);
-  return out;
+  return pike::json::Value{std::move(parts)};
 }
 
 class StreamDecoderBase {
@@ -120,17 +116,18 @@ class StreamDecoderBase {
     if (on_event_) on_event_(ev);
   }
 
-  pike::Result<glz::generic> ParseSseJson(std::string_view data,
-                                          std::string_view label) const {
-    glz::generic doc{};
-    if (const auto ec = glz::read_json(doc, data); ec || !doc.is_object()) {
+  pike::Result<pike::json::Doc> ParseSseJson(std::string_view data,
+                                             std::string_view label) const {
+    auto doc = pike::json::ParseDoc(data);
+    if (!doc.has_value() || !doc->Root().IsObject()) {
+      const std::string detail =
+          doc.has_value() ? "expected JSON object" : doc.error().message;
       return std::unexpected(pike::MakeError(pike::ErrorCode::kParseError,
                                              "Malformed " + std::string{label} +
-                                                 " SSE JSON payload: " +
-                                                 glz::format_error(ec, data))
+                                                 " SSE JSON payload: " + detail)
                                  .WithPartialOutputEmitted(emitted_any_));
     }
-    return doc;
+    return std::move(*doc);
   }
 
   pike::Status ConsumeToolBytes(std::size_t extra, std::string_view what) {

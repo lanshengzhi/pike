@@ -1,16 +1,16 @@
 #include "CodemodeDeclarations.hpp"
 
 #include "CodemodeProtocol.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike_json/JsonWrite.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -21,10 +21,9 @@ namespace pike::tools::codemode {
 namespace {
 
 constexpr std::string_view kIndent = "  ";
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 
 struct SchemaRenderContext {
-  const glz::generic* root{nullptr};
+  const pike::json::Value* root{nullptr};
   std::unordered_set<std::string> resolving{};
   std::size_t expansions{0};
   std::size_t max_ref_expansions{kMaxRefExpansions};
@@ -111,15 +110,15 @@ std::string UnescapeJsonPointer(std::string_view segment) {
   return key;
 }
 
-const glz::generic* ResolveLocalRef(std::string_view ref,
-                                    const glz::generic& root) {
+const pike::json::Value* ResolveLocalRef(std::string_view ref,
+                                         const pike::json::Value& root) {
   if (ref == "#") {
     return &root;
   }
   if (!ref.starts_with("#/")) {
     return nullptr;
   }
-  const glz::generic* current = &root;
+  const pike::json::Value* current = &root;
   std::size_t pos = 2U;
   while (pos <= ref.size()) {
     const std::size_t slash = ref.find('/', pos);
@@ -132,22 +131,20 @@ const glz::generic* ResolveLocalRef(std::string_view ref,
         return nullptr;
       }
       const std::string key = UnescapeJsonPointer(*decoded);
-      if (!current->is_object()) {
+      if (!current->IsObject()) {
         return nullptr;
       }
-      const auto& obj = current->get_object();
-      const auto it = obj.find(key);
-      if (it == obj.end()) {
+      current = current->Find(key);
+      if (current == nullptr) {
         return nullptr;
       }
-      current = &it->second;
     }
     if (slash == std::string_view::npos) {
       break;
     }
     pos = slash + 1U;
   }
-  if (current->is_boolean() || current->is_object()) {
+  if (current->IsBool() || current->IsObject()) {
     return current;
   }
   return nullptr;
@@ -175,23 +172,17 @@ bool IsJsIdentifier(std::string_view name) noexcept {
   return true;
 }
 
-std::string WriteJsonLiteral(const glz::generic& val) {
-  std::string out;
-  if (pike::json::Write(val, out)) {
-    return "unknown";
-  }
-  return out;
+std::string WriteJsonLiteral(const pike::json::Value& val) {
+  std::string out = pike::json::Write(val);
+  return out.empty() ? std::string{"unknown"} : out;
 }
 
 std::string PropertyKey(std::string_view name) {
   if (IsJsIdentifier(name)) {
     return std::string{name};
   }
-  std::string quoted;
-  if (pike::json::Write(name, quoted)) {
-    return "\"" + std::string{name} + "\"";
-  }
-  return quoted;
+  std::string quoted = pike::json::QuoteString(name);
+  return quoted.empty() ? ("\"" + std::string{name} + "\"") : quoted;
 }
 
 std::string SanitizeSingleLineComment(std::string_view raw) {
@@ -318,9 +309,9 @@ std::string UnionTypes(std::vector<std::string> types) {
   return out;
 }
 
-const glz::generic* FindField(const glz::generic::object_t& obj,
-                              std::string_view key) {
-  const auto it = obj.find(std::string{key});
+const pike::json::Value* FindField(const pike::json::Object& obj,
+                                   std::string_view key) noexcept {
+  const auto it = obj.find(key);
   return it == obj.end() ? nullptr : &it->second;
 }
 
@@ -328,40 +319,45 @@ std::string FormatNumberCompact(double v) {
   if (!std::isfinite(v)) {
     return {};
   }
-  std::string out;
-  if (pike::json::Write(v, out)) {
-    return {};
+  if (v == 0.0) {
+    return "0";
   }
-  return out;
+  constexpr double kMaxExactInt = 9007199254740992.0;  // 2^53
+  if (std::abs(v) <= kMaxExactInt && std::trunc(v) == v) {
+    return std::to_string(static_cast<std::int64_t>(v));
+  }
+  return pike::json::Write(pike::json::Value{v});
 }
 
-std::vector<const glz::generic::object_t*> CollectConstraintBranches(
-    const glz::generic::object_t& prop) {
+std::vector<const pike::json::Object*> CollectConstraintBranches(
+    const pike::json::Object& prop) {
   // Optional fields such as Pydantic `int | None` keep constraints inside the
   // single non-null branch of `anyOf`/`oneOf`.
-  std::vector<const glz::generic::object_t*> branches{&prop};
-  const glz::generic* variants = FindField(prop, "anyOf");
-  if (variants == nullptr || !variants->is_array()) {
+  std::vector<const pike::json::Object*> branches{&prop};
+  const pike::json::Value* variants = FindField(prop, "anyOf");
+  if (variants == nullptr || !variants->IsArray()) {
     variants = FindField(prop, "oneOf");
   }
-  if (variants == nullptr || !variants->is_array()) {
+  if (variants == nullptr || !variants->IsArray()) {
     return branches;
   }
-  const glz::generic::object_t* single_non_null = nullptr;
+  const pike::json::Object* single_non_null = nullptr;
   std::size_t non_null_count = 0U;
-  for (const glz::generic& v : variants->get_array()) {
-    if (!v.is_object()) {
+  for (const pike::json::Value& v : *variants->AsArray()) {
+    const pike::json::Object* vobj = v.AsObject();
+    if (vobj == nullptr) {
       ++non_null_count;
       continue;
     }
-    const auto& vobj = v.get_object();
-    const glz::generic* vtype = FindField(vobj, "type");
-    if (vtype != nullptr && vtype->is_string() &&
-        vtype->get_string() == "null") {
-      continue;
+    const pike::json::Value* vtype = FindField(*vobj, "type");
+    if (vtype != nullptr) {
+      if (const std::string* s = vtype->AsString();
+          s != nullptr && *s == "null") {
+        continue;
+      }
     }
     ++non_null_count;
-    single_non_null = &vobj;
+    single_non_null = vobj;
   }
   if (non_null_count == 1U && single_non_null != nullptr) {
     branches.push_back(single_non_null);
@@ -369,36 +365,36 @@ std::vector<const glz::generic::object_t*> CollectConstraintBranches(
   return branches;
 }
 
-bool HasIntegerType(const glz::generic::object_t& obj) {
-  const glz::generic* t = FindField(obj, "type");
+bool HasIntegerType(const pike::json::Object& obj) {
+  const pike::json::Value* t = FindField(obj, "type");
   if (t == nullptr) {
     return false;
   }
-  if (t->is_string()) {
-    return t->get_string() == "integer";
+  if (const std::string* s = t->AsString()) {
+    return *s == "integer";
   }
-  if (!t->is_array()) {
+  const pike::json::Array* arr = t->AsArray();
+  if (arr == nullptr) {
     return false;
   }
-  for (const glz::generic& item : t->get_array()) {
-    if (item.is_string() && item.get_string() == "integer") {
+  for (const pike::json::Value& item : *arr) {
+    if (const std::string* s = item.AsString();
+        s != nullptr && *s == "integer") {
       return true;
     }
   }
   return false;
 }
 
-std::optional<double> ReadNumericBound(const glz::generic::object_t& obj,
+std::optional<double> ReadNumericBound(const pike::json::Object& obj,
                                        std::string_view keyword) {
   auto is_true_bool = [&](std::string_view key) {
-    const glz::generic* f = FindField(obj, key);
-    return f != nullptr && f->is_boolean() && f->get_boolean();
+    const pike::json::Value* f = FindField(obj, key);
+    return f != nullptr && f->AsBool().value_or(false);
   };
   auto read_num = [&](std::string_view key) -> std::optional<double> {
-    const glz::generic* v = FindField(obj, key);
-    return (v != nullptr && v->is_number())
-               ? std::optional<double>{v->get_number()}
-               : std::nullopt;
+    const pike::json::Value* v = FindField(obj, key);
+    return v != nullptr ? v->AsDouble() : std::nullopt;
   };
   // Handle Draft-04 boolean exclusiveMinimum/exclusiveMaximum paired with
   // numeric minimum/maximum.
@@ -417,7 +413,7 @@ std::optional<double> ReadNumericBound(const glz::generic::object_t& obj,
   return read_num(keyword);
 }
 
-void AppendBoundTags(std::span<const glz::generic::object_t* const> branches,
+void AppendBoundTags(std::span<const pike::json::Object* const> branches,
                      std::span<const std::string_view> keywords, bool take_max,
                      std::vector<std::string>& tags) {
   for (const std::string_view kw : keywords) {
@@ -443,22 +439,22 @@ void AppendBoundTags(std::span<const glz::generic::object_t* const> branches,
 }
 
 void AppendScalarConstraintTags(
-    std::span<const glz::generic::object_t* const> branches,
+    std::span<const pike::json::Object* const> branches,
     std::vector<std::string>& tags) {
   constexpr auto kOtherKeywords =
       std::to_array<std::string_view>({"multipleOf", "pattern", "format"});
   for (const std::string_view kw : kOtherKeywords) {
     std::unordered_set<std::string> seen;
     for (const auto* b : branches) {
-      const glz::generic* v = FindField(*b, kw);
+      const pike::json::Value* v = FindField(*b, kw);
       if (v == nullptr) {
         continue;
       }
       std::string formatted;
-      if (v->is_string()) {
-        formatted = v->get_string();
-      } else if (v->is_number()) {
-        formatted = FormatNumberCompact(v->get_number());
+      if (const std::string* s = v->AsString()) {
+        formatted = *s;
+      } else if (const std::optional<double> d = v->AsDouble()) {
+        formatted = FormatNumberCompact(*d);
       }
       if (!formatted.empty() && seen.insert(formatted).second) {
         tags.push_back("@" + std::string{kw} + " " + formatted);
@@ -467,13 +463,13 @@ void AppendScalarConstraintTags(
   }
 }
 
-std::string RenderConstraintTags(const glz::generic& schema) {
-  if (!schema.is_object()) {
+std::string RenderConstraintTags(const pike::json::Value& schema) {
+  const pike::json::Object* prop = schema.AsObject();
+  if (prop == nullptr) {
     return {};
   }
-  const auto& prop = schema.get_object();
-  const std::vector<const glz::generic::object_t*> branches =
-      CollectConstraintBranches(prop);
+  const std::vector<const pike::json::Object*> branches =
+      CollectConstraintBranches(*prop);
 
   std::vector<std::string> tags;
   if (std::any_of(branches.begin(), branches.end(),
@@ -490,18 +486,18 @@ std::string RenderConstraintTags(const glz::generic& schema) {
   AppendScalarConstraintTags(branches, tags);
 
   for (const auto* b : branches) {
-    if (const glz::generic* u = FindField(*b, "uniqueItems");
-        u != nullptr && u->is_boolean() && u->get_boolean()) {
+    if (const pike::json::Value* u = FindField(*b, "uniqueItems");
+        u != nullptr && u->AsBool().value_or(false)) {
       tags.emplace_back("@uniqueItems");
       break;
     }
   }
-  if (const glz::generic* def = FindField(prop, "default");
-      def != nullptr && !def->is_null()) {
+  if (const pike::json::Value* def = FindField(*prop, "default");
+      def != nullptr && !def->IsNull()) {
     tags.push_back("@default " + WriteJsonLiteral(*def));
   }
-  if (const glz::generic* dep = FindField(prop, "deprecated");
-      dep != nullptr && dep->is_boolean() && dep->get_boolean()) {
+  if (const pike::json::Value* dep = FindField(*prop, "deprecated");
+      dep != nullptr && dep->AsBool().value_or(false)) {
     tags.emplace_back("@deprecated");
   }
 
@@ -518,35 +514,37 @@ std::string RenderConstraintTags(const glz::generic& schema) {
   return out;
 }
 
-std::string RenderSchemaNode(const glz::generic& schema,
+std::string RenderSchemaNode(const pike::json::Value& schema,
                              SchemaRenderContext& ctx);
 
-std::string RenderArrayType(const glz::generic::object_t& obj,
+std::string RenderArrayType(const pike::json::Object& obj,
                             SchemaRenderContext& ctx) {
-  if (const glz::generic* items = FindField(obj, "items");
-      items != nullptr && !items->is_array()) {
+  if (const pike::json::Value* items = FindField(obj, "items");
+      items != nullptr && !items->IsArray()) {
     return "Array<" + RenderSchemaNode(*items, ctx) + ">";
   }
-  const glz::generic* tuple = FindField(obj, "prefixItems");
-  if (tuple == nullptr || !tuple->is_array()) {
-    const glz::generic* items = FindField(obj, "items");
-    if (items != nullptr && items->is_array()) {
+  const pike::json::Value* tuple = FindField(obj, "prefixItems");
+  if (tuple == nullptr || !tuple->IsArray()) {
+    const pike::json::Value* items = FindField(obj, "items");
+    if (items != nullptr && items->IsArray()) {
       tuple = items;
     } else {
       tuple = nullptr;
     }
   }
-  if (tuple != nullptr && tuple->is_array() && !tuple->get_array().empty()) {
-    std::string out = "[";
-    const auto& arr = tuple->get_array();
-    for (std::size_t i = 0U; i < arr.size(); ++i) {
-      if (i > 0U) {
-        out += ", ";
+  if (tuple != nullptr) {
+    if (const pike::json::Array* arr = tuple->AsArray();
+        arr != nullptr && !arr->empty()) {
+      std::string out = "[";
+      for (std::size_t i = 0U; i < arr->size(); ++i) {
+        if (i > 0U) {
+          out += ", ";
+        }
+        out += RenderSchemaNode((*arr)[i], ctx);
       }
-      out += RenderSchemaNode(arr[i], ctx);
+      out.push_back(']');
+      return out;
     }
-    out.push_back(']');
-    return out;
   }
   return "unknown[]";
 }
@@ -563,20 +561,20 @@ std::string IndentMultiline(std::string_view text, std::string_view indent) {
   return out;
 }
 
-std::string RenderObjectType(const glz::generic::object_t& obj,
+std::string RenderObjectType(const pike::json::Object& obj,
                              SchemaRenderContext& ctx) {
-  const glz::generic* props_node = FindField(obj, "properties");
-  const glz::generic::object_t* props =
-      (props_node != nullptr && props_node->is_object())
-          ? &props_node->get_object()
-          : nullptr;
+  const pike::json::Value* props_node = FindField(obj, "properties");
+  const pike::json::Object* props =
+      props_node != nullptr ? props_node->AsObject() : nullptr;
 
   std::unordered_set<std::string> required;
-  if (const glz::generic* req_node = FindField(obj, "required");
-      req_node != nullptr && req_node->is_array()) {
-    for (const glz::generic& r : req_node->get_array()) {
-      if (r.is_string()) {
-        required.insert(r.get_string());
+  if (const pike::json::Value* req_node = FindField(obj, "required");
+      req_node != nullptr) {
+    if (const pike::json::Array* req_arr = req_node->AsArray()) {
+      for (const pike::json::Value& r : *req_arr) {
+        if (const std::string* s = r.AsString()) {
+          required.insert(*s);
+        }
       }
     }
   }
@@ -597,17 +595,20 @@ std::string RenderObjectType(const glz::generic::object_t& obj,
   bool any_comment = false;
 
   for (const std::string& name : prop_names) {
-    const glz::generic& prop_schema = props->find(name)->second;
+    const pike::json::Value& prop_schema = props->find(name)->second;
     const std::string_view opt = required.contains(name) ? "" : "?";
     members.push_back(PropertyKey(name) + std::string{opt} + ": " +
                       RenderSchemaNode(prop_schema, ctx) + ";");
 
     std::vector<std::string> prop_comments;
-    if (ctx.include_descriptions && prop_schema.is_object()) {
-      if (const glz::generic* desc =
-              FindField(prop_schema.get_object(), "description");
-          desc != nullptr && desc->is_string()) {
-        prop_comments = SplitTrimmedLines(desc->get_string());
+    if (ctx.include_descriptions) {
+      if (const pike::json::Object* prop_obj = prop_schema.AsObject()) {
+        if (const pike::json::Value* desc = FindField(*prop_obj, "description");
+            desc != nullptr) {
+          if (const std::string* s = desc->AsString()) {
+            prop_comments = SplitTrimmedLines(*s);
+          }
+        }
       }
     }
     if (ctx.include_tags) {
@@ -622,13 +623,13 @@ std::string RenderObjectType(const glz::generic::object_t& obj,
     comments.push_back(std::move(prop_comments));
   }
 
-  const glz::generic* additional = FindField(obj, "additionalProperties");
-  if (additional != nullptr &&
-      !(additional->is_boolean() && !additional->get_boolean())) {
-    const std::string val_type =
-        (additional->is_boolean() && additional->get_boolean())
-            ? std::string{"unknown"}
-            : RenderSchemaNode(*additional, ctx);
+  const pike::json::Value* additional = FindField(obj, "additionalProperties");
+  const std::optional<bool> additional_bool =
+      additional != nullptr ? additional->AsBool() : std::nullopt;
+  if (additional != nullptr && additional_bool != std::optional<bool>{false}) {
+    const std::string val_type = (additional_bool == std::optional<bool>{true})
+                                     ? std::string{"unknown"}
+                                     : RenderSchemaNode(*additional, ctx);
     members.push_back("[key: string]: " + val_type + ";");
   } else if (additional == nullptr && prop_names.empty()) {
     members.push_back("[key: string]: unknown;");
@@ -671,7 +672,7 @@ std::string RenderObjectType(const glz::generic::object_t& obj,
   return out;
 }
 
-std::string RenderTypedObject(const glz::generic::object_t& obj,
+std::string RenderTypedObject(const pike::json::Object& obj,
                               std::string_view type_name,
                               SchemaRenderContext& ctx) {
   if (type_name == "string") {
@@ -695,107 +696,126 @@ std::string RenderTypedObject(const glz::generic::object_t& obj,
   return "unknown";
 }
 
-std::string RenderSchemaNode(const glz::generic& schema,
+std::string RenderAllOfSchema(const pike::json::Array& all_arr,
+                              SchemaRenderContext& ctx) {
+  std::vector<std::string> parts;
+  for (const pike::json::Value& part : all_arr) {
+    std::string rendered = RenderSchemaNode(part, ctx);
+    if (rendered == "unknown") {
+      continue;
+    }
+    if (rendered.find(" | ") != std::string::npos) {
+      rendered = "(" + rendered + ")";
+    }
+    parts.push_back(std::move(rendered));
+  }
+  if (parts.empty()) {
+    return "unknown";
+  }
+  std::string out;
+  for (std::size_t i = 0U; i < parts.size(); ++i) {
+    if (i > 0U) {
+      out += " & ";
+    }
+    out += parts[i];
+  }
+  return out;
+}
+
+std::string RenderTypeNode(const pike::json::Object& obj,
+                           const pike::json::Value& type_node,
+                           SchemaRenderContext& ctx) {
+  if (const pike::json::Array* type_arr = type_node.AsArray()) {
+    std::vector<std::string> parts;
+    for (const pike::json::Value& entry : *type_arr) {
+      if (const std::string* s = entry.AsString()) {
+        parts.push_back(RenderTypedObject(obj, *s, ctx));
+      } else {
+        parts.emplace_back("unknown");
+      }
+    }
+    return UnionTypes(std::move(parts));
+  }
+  if (const std::string* s = type_node.AsString()) {
+    return RenderTypedObject(obj, *s, ctx);
+  }
+  return "unknown";
+}
+
+std::string RenderSchemaNode(const pike::json::Value& schema,
                              SchemaRenderContext& ctx) {
   if (ctx.depth >= kMaxSchemaRecursionDepth) {
     return "unknown";
   }
   const DepthScopeGuard depth_guard{ctx.depth};
 
-  if (schema.is_boolean()) {
-    return schema.get_boolean() ? "unknown" : "never";
+  if (const std::optional<bool> b = schema.AsBool()) {
+    return *b ? "unknown" : "never";
   }
-  if (!schema.is_object()) {
+  const pike::json::Object* obj_ptr = schema.AsObject();
+  if (obj_ptr == nullptr) {
     return "unknown";
   }
 
-  const auto& obj = schema.get_object();
+  const pike::json::Object& obj = *obj_ptr;
 
-  if (const glz::generic* ref_node = FindField(obj, "$ref");
-      ref_node != nullptr && ref_node->is_string()) {
-    const std::string& ref = ref_node->get_string();
-    if (ctx.root == nullptr || ctx.resolving.contains(ref) ||
-        ctx.expansions >= ctx.max_ref_expansions) {
-      return "unknown";
+  if (const pike::json::Value* ref_node = FindField(obj, "$ref");
+      ref_node != nullptr) {
+    if (const std::string* ref = ref_node->AsString()) {
+      if (ctx.root == nullptr || ctx.resolving.contains(*ref) ||
+          ctx.expansions >= ctx.max_ref_expansions) {
+        return "unknown";
+      }
+      const pike::json::Value* target = ResolveLocalRef(*ref, *ctx.root);
+      if (target == nullptr) {
+        return "unknown";
+      }
+      ++ctx.expansions;
+      ctx.resolving.insert(*ref);
+      const RefScopeGuard ref_guard{ctx.resolving, *ref};
+      return RenderSchemaNode(*target, ctx);
     }
-    const glz::generic* target = ResolveLocalRef(ref, *ctx.root);
-    if (target == nullptr) {
-      return "unknown";
-    }
-    ++ctx.expansions;
-    ctx.resolving.insert(ref);
-    const RefScopeGuard ref_guard{ctx.resolving, ref};
-    return RenderSchemaNode(*target, ctx);
   }
 
-  if (const glz::generic* c = FindField(obj, "const"); c != nullptr) {
+  if (const pike::json::Value* c = FindField(obj, "const"); c != nullptr) {
     return WriteJsonLiteral(*c);
   }
-  if (const glz::generic* en = FindField(obj, "enum");
-      en != nullptr && en->is_array()) {
-    std::vector<std::string> literals;
-    literals.reserve(en->get_array().size());
-    for (const glz::generic& item : en->get_array()) {
-      literals.push_back(WriteJsonLiteral(item));
+  if (const pike::json::Value* en = FindField(obj, "enum"); en != nullptr) {
+    if (const pike::json::Array* en_arr = en->AsArray()) {
+      std::vector<std::string> literals;
+      literals.reserve(en_arr->size());
+      for (const pike::json::Value& item : *en_arr) {
+        literals.push_back(WriteJsonLiteral(item));
+      }
+      return UnionTypes(std::move(literals));
     }
-    return UnionTypes(std::move(literals));
   }
 
-  const glz::generic* variants = FindField(obj, "anyOf");
-  if (variants == nullptr || !variants->is_array()) {
+  const pike::json::Value* variants = FindField(obj, "anyOf");
+  if (variants == nullptr || !variants->IsArray()) {
     variants = FindField(obj, "oneOf");
   }
-  if (variants != nullptr && variants->is_array()) {
-    std::vector<std::string> parts;
-    parts.reserve(variants->get_array().size());
-    for (const glz::generic& v : variants->get_array()) {
-      parts.push_back(RenderSchemaNode(v, ctx));
-    }
-    return UnionTypes(std::move(parts));
-  }
-
-  if (const glz::generic* all_of = FindField(obj, "allOf");
-      all_of != nullptr && all_of->is_array()) {
-    std::vector<std::string> parts;
-    for (const glz::generic& part : all_of->get_array()) {
-      std::string rendered = RenderSchemaNode(part, ctx);
-      if (rendered != "unknown") {
-        if (rendered.find(" | ") != std::string::npos) {
-          rendered = "(" + rendered + ")";
-        }
-        parts.push_back(std::move(rendered));
-      }
-    }
-    if (parts.empty()) {
-      return "unknown";
-    }
-    std::string out;
-    for (std::size_t i = 0U; i < parts.size(); ++i) {
-      if (i > 0U) {
-        out += " & ";
-      }
-      out += parts[i];
-    }
-    return out;
-  }
-
-  if (const glz::generic* type_node = FindField(obj, "type");
-      type_node != nullptr) {
-    if (type_node->is_array()) {
+  if (variants != nullptr) {
+    if (const pike::json::Array* var_arr = variants->AsArray()) {
       std::vector<std::string> parts;
-      for (const glz::generic& entry : type_node->get_array()) {
-        if (entry.is_string()) {
-          parts.push_back(RenderTypedObject(obj, entry.get_string(), ctx));
-        } else {
-          parts.emplace_back("unknown");
-        }
+      parts.reserve(var_arr->size());
+      for (const pike::json::Value& v : *var_arr) {
+        parts.push_back(RenderSchemaNode(v, ctx));
       }
       return UnionTypes(std::move(parts));
     }
-    if (type_node->is_string()) {
-      return RenderTypedObject(obj, type_node->get_string(), ctx);
+  }
+
+  if (const pike::json::Value* all_of = FindField(obj, "allOf");
+      all_of != nullptr) {
+    if (const pike::json::Array* all_arr = all_of->AsArray()) {
+      return RenderAllOfSchema(*all_arr, ctx);
     }
-    return "unknown";
+  }
+
+  if (const pike::json::Value* type_node = FindField(obj, "type");
+      type_node != nullptr) {
+    return RenderTypeNode(obj, *type_node, ctx);
   }
 
   if (FindField(obj, "properties") != nullptr ||
@@ -848,10 +868,11 @@ std::string RenderJsonSchemaAsTypeScript(std::string_view schema_json,
   if (pike::TrimAscii(schema_json).empty()) {
     return "unknown";
   }
-  glz::generic root{};
-  if (glz::read<kReadOpts>(root, schema_json)) {
+  const auto parsed = pike::json::Parse(schema_json);
+  if (!parsed.has_value()) {
     return "unknown";
   }
+  const pike::json::Value& root = *parsed;
 
   auto attempt = [&](bool include_tags, bool include_descriptions) {
     SchemaRenderContext ctx{
