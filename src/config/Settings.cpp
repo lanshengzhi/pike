@@ -1,11 +1,11 @@
 #include "pike/config/Settings.hpp"
 
-#include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -449,15 +449,16 @@ std::optional<pike::json::Doc> ReadConfigDoc(
   if (path.empty() || !fs::exists(fs::path{path}, ec) || ec) {
     return std::nullopt;
   }
-  std::string read_err;
-  const auto content = detail::ReadTextFile(path, read_err, /*strip_bom=*/true);
-  if (!content) {
+  auto raw = pike::ReadFileToString(path);
+  if (!raw) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to read " + std::string{scope_label} +
-                 " config.json: " + read_err);
+                 " config.json: " + raw.error().message);
     return std::nullopt;
   }
-  auto parsed = pike::json::ParseDoc(*content);
+  std::string_view content = *raw;
+  if (content.starts_with("\xEF\xBB\xBF")) content.remove_prefix(3);
+  auto parsed = pike::json::ParseDoc(content);
   if (!parsed) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to parse " + std::string{scope_label} +
@@ -692,7 +693,7 @@ std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
 }
 
 bool IsToolModifier(std::string_view entry) noexcept {
-  const std::string_view trimmed = detail::TrimAscii(entry);
+  const std::string_view trimmed = pike::TrimAscii(entry);
   return trimmed.size() > 1 &&
          (trimmed.front() == '+' || trimmed.front() == '-');
 }
@@ -703,15 +704,15 @@ std::vector<std::string> ApplyToolModifiers(
   std::vector<std::string> result;
   std::set<std::string> seen;
   for (const std::string& b : base) {
-    if (const std::string_view t = detail::TrimAscii(b);
+    if (const std::string_view t = pike::TrimAscii(b);
         !t.empty() && seen.insert(std::string{t}).second) {
       result.emplace_back(t);
     }
   }
   for (const std::string& raw : entries) {
-    const std::string_view trimmed = detail::TrimAscii(raw);
+    const std::string_view trimmed = pike::TrimAscii(raw);
     if (!IsToolModifier(trimmed)) continue;
-    const std::string name{detail::TrimAscii(trimmed.substr(1))};
+    const std::string name{pike::TrimAscii(trimmed.substr(1))};
     if (name.empty()) continue;
     if (trimmed.front() == '+') {
       if (seen.insert(name).second) result.push_back(name);
@@ -776,15 +777,15 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   std::error_code ec;
   pike::json::Value root{pike::json::Object{}};
   if (fs::exists(fs::path{config_path}, ec) && !ec) {
-    std::string read_err;
-    const auto content =
-        detail::ReadTextFile(config_path, read_err, /*strip_bom=*/true);
-    if (!content) {
+    auto raw = pike::ReadFileToString(config_path);
+    if (!raw) {
       return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to read config.json: " + read_err);
+                        "failed to read config.json: " + raw.error().message);
     }
-    if (!detail::TrimAscii(*content).empty()) {
-      auto parsed = pike::json::Parse(*content);
+    std::string_view content = *raw;
+    if (content.starts_with("\xEF\xBB\xBF")) content.remove_prefix(3);
+    if (!pike::TrimAscii(content).empty()) {
+      auto parsed = pike::json::Parse(content);
       if (!parsed) {
         return pike::Fail(
             pike::ErrorCode::kParseError,
