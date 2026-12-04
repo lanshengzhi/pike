@@ -13,25 +13,21 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
-#include <vector>
 
 namespace pike::ai {
 namespace {
 
-using detail::ActiveHttpStreams;
 using detail::FindBool;
 using detail::FindInt64;
 using detail::FindObj;
 using detail::FindStr;
-using detail::InternalProviderAdapter;
-using detail::LaunchDecoderStream;
-using detail::MakeSseRequest;
-using detail::ParseObjectOrEmpty;
+using detail::FinishRequestJson;
 using detail::ProtocolAdapterConfig;
-using detail::SerializeRoot;
-using detail::StreamCompletionCallback;
+using detail::ProtocolSpec;
 using detail::StreamDecoderBase;
-using detail::StreamEventCallback;
+using detail::StreamingProtocolAdapter;
+using detail::WriteObjectFieldOrEmpty;
+using detail::WriteSanitizedGeminiSchemaField;
 
 std::int32_t GeminiThinkingBudget(ThinkingLevel level) noexcept {
   static constexpr std::array<std::int32_t, 7> kBudgets = {
@@ -47,97 +43,126 @@ std::string NormalizeGeminiModelId(std::string_view model) {
   return bare;
 }
 
-void SanitizeGeminiSchema(pike::json::Value& node) {
-  if (auto* obj = node.AsObject()) {
-    obj->erase("$schema");
-    obj->erase("additionalProperties");
-    for (auto& [k, v] : *obj) {
-      (void)k;
-      SanitizeGeminiSchema(v);
-    }
-  } else if (auto* arr = node.AsArray()) {
-    for (auto& el : *arr) SanitizeGeminiSchema(el);
-  }
+void WriteGeminiUserPart(pike::json::Writer& w, const ContentBlock& block) {
+  std::visit(pike::Overloaded{
+                 [&](const TextBlock& t) {
+                   w.BeginObject();
+                   w.Field("text", t.text);
+                   if (!t.signature.empty()) {
+                     w.Field("thoughtSignature", t.signature);
+                   }
+                   w.EndObject();
+                 },
+                 [&](const ImageBlock& img) {
+                   w.BeginObject();
+                   w.BeginObject("inlineData");
+                   w.Field("mimeType", img.mime_type.empty()
+                                           ? std::string_view{"image/png"}
+                                           : std::string_view{img.mime_type});
+                   w.Field("data", img.data);
+                   w.EndObject();
+                   w.EndObject();
+                 },
+             },
+             block);
 }
 
-pike::json::Value BuildGeminiUserPart(const ContentBlock& block) {
-  return std::visit(pike::Overloaded{
-                        [](const TextBlock& t) -> pike::json::Value {
-                          pike::json::Object obj;
-                          obj["text"] = t.text;
-                          if (!t.signature.empty())
-                            obj["thoughtSignature"] = t.signature;
-                          return pike::json::Value{std::move(obj)};
-                        },
-                        [](const ImageBlock& img) -> pike::json::Value {
-                          pike::json::Object data;
-                          data["mimeType"] = img.mime_type.empty()
-                                                 ? "image/png"
-                                                 : img.mime_type;
-                          data["data"] = img.data;
-                          pike::json::Object obj;
-                          obj["inlineData"] = std::move(data);
-                          return pike::json::Value{std::move(obj)};
-                        },
-                    },
-                    block);
-}
-
-pike::json::Array BuildGeminiAssistantParts(const ModelMessage& msg) {
-  pike::json::Array parts;
+void WriteGeminiAssistantParts(pike::json::Writer& w, const ModelMessage& msg) {
   std::string pending_sig;
   bool attached_sig = false;
+  bool emitted_any = false;
   for (const AssistantBlock& b : msg.blocks) {
     std::visit(pike::Overloaded{
                    [&](const ThinkingBlock& th) {
                      if (!th.thinking.empty()) {
-                       pike::json::Object p;
-                       p["thought"] = true;
-                       p["text"] = th.thinking;
+                       w.BeginObject();
+                       w.Field("thought", true);
+                       w.Field("text", th.thinking);
                        if (!th.signature.empty()) {
-                         p["thoughtSignature"] = th.signature;
+                         w.Field("thoughtSignature", th.signature);
                          attached_sig = true;
                        }
-                       parts.push_back(pike::json::Value{std::move(p)});
+                       w.EndObject();
+                       emitted_any = true;
                      } else if (!th.signature.empty()) {
                        pending_sig = th.signature;
                      }
                    },
                    [&](const TextBlock& t) {
                      if (t.text.empty() && t.signature.empty()) return;
-                     pike::json::Object p;
-                     p["text"] = t.text;
+                     w.BeginObject();
+                     w.Field("text", t.text);
                      if (!t.signature.empty()) {
-                       p["thoughtSignature"] = t.signature;
+                       w.Field("thoughtSignature", t.signature);
                        attached_sig = true;
                      } else if (!pending_sig.empty() && !attached_sig) {
-                       p["thoughtSignature"] = pending_sig;
+                       w.Field("thoughtSignature", pending_sig);
                        attached_sig = true;
                      }
-                     parts.push_back(pike::json::Value{std::move(p)});
+                     w.EndObject();
+                     emitted_any = true;
                    },
                    [&](const ToolUseBlock& tu) {
-                     pike::json::Object fc;
-                     if (!tu.id.empty()) fc["id"] = tu.id;
-                     fc["name"] = tu.name;
-                     fc["args"] = ParseObjectOrEmpty(tu.input_json);
-                     pike::json::Object p;
-                     p["functionCall"] = std::move(fc);
+                     w.BeginObject();
+                     w.BeginObject("functionCall");
+                     if (!tu.id.empty()) w.Field("id", tu.id);
+                     w.Field("name", tu.name);
+                     WriteObjectFieldOrEmpty(w, "args", tu.input_json);
+                     w.EndObject();
                      if (!pending_sig.empty() && !attached_sig) {
-                       p["thoughtSignature"] = pending_sig;
+                       w.Field("thoughtSignature", pending_sig);
                        attached_sig = true;
                      }
-                     parts.push_back(pike::json::Value{std::move(p)});
+                     w.EndObject();
+                     emitted_any = true;
                    },
                },
                b);
   }
-  if (parts.empty()) {
-    pike::json::Object p;
-    p["text"] = msg.content;
-    parts.push_back(pike::json::Value{std::move(p)});
+  if (!emitted_any) {
+    w.BeginObject();
+    w.Field("text", msg.content);
+    w.EndObject();
   }
-  return parts;
+}
+
+void WriteGeminiMessageParts(
+    pike::json::Writer& w, const ModelMessage& msg,
+    const std::unordered_map<std::string, std::string>& names_by_id) {
+  if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
+    if (!msg.content_blocks.empty()) {
+      for (const ContentBlock& cb : msg.content_blocks) {
+        WriteGeminiUserPart(w, cb);
+      }
+    } else {
+      w.BeginObject();
+      w.Field("text", msg.content);
+      w.EndObject();
+    }
+  } else if (msg.role == MessageRole::kTool) {
+    const auto it = names_by_id.find(msg.tool_call_id);
+    w.BeginObject();
+    w.BeginObject("functionResponse");
+    if (!msg.tool_call_id.empty()) w.Field("id", msg.tool_call_id);
+    w.Field("name", (it != names_by_id.end()) ? std::string_view{it->second}
+                                              : std::string_view{"tool"});
+    w.BeginObject("response");
+    w.Field("output", msg.content);
+    w.EndObject();
+    w.EndObject();
+    w.EndObject();
+    for (const ContentBlock& cb : msg.content_blocks) {
+      if (std::holds_alternative<ImageBlock>(cb)) {
+        WriteGeminiUserPart(w, cb);
+      }
+    }
+  } else if (msg.role == MessageRole::kAssistant) {
+    WriteGeminiAssistantParts(w, msg);
+  }
+}
+
+std::string_view GeminiWireRole(MessageRole role) noexcept {
+  return role == MessageRole::kAssistant ? "model" : "user";
 }
 
 class GeminiStreamDecoder final : public StreamDecoderBase {
@@ -247,159 +272,105 @@ class GeminiStreamDecoder final : public StreamDecoderBase {
   std::size_t next_call_seq_{1};
 };
 
-pike::Result<std::string> EncodeGeminiRequestJson(
-    const InferenceRequest& request) {
-  if (NormalizeGeminiModelId(request.model).empty()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "Gemini protocol adapter requires a non-empty model id");
-  }
-  pike::json::Object root;
-  if (!request.system.empty()) {
-    pike::json::Object tp;
-    tp["text"] = request.system;
-    pike::json::Array parts;
-    parts.push_back(pike::json::Value{std::move(tp)});
-    pike::json::Object si;
-    si["parts"] = std::move(parts);
-    root["systemInstruction"] = std::move(si);
-  }
-  if (!request.tools.empty()) {
-    pike::json::Array decls;
-    decls.reserve(request.tools.size());
-    for (const ToolSchema& t : request.tools) {
-      pike::json::Value params = ParseObjectOrEmpty(t.parameters_json, true);
-      SanitizeGeminiSchema(params);
-      pike::json::Object d;
-      d["name"] = t.name;
-      if (!t.description.empty()) d["description"] = t.description;
-      d["parameters"] = std::move(params);
-      decls.push_back(pike::json::Value{std::move(d)});
-    }
-    pike::json::Object grp;
-    grp["functionDeclarations"] = std::move(decls);
-    pike::json::Array arr;
-    arr.push_back(pike::json::Value{std::move(grp)});
-    root["tools"] = std::move(arr);
-  }
-  pike::json::Object gen;
-  if (request.sampling.temperature.has_value()) {
-    gen["temperature"] = *request.sampling.temperature;
-  }
-  if (request.sampling.max_tokens.has_value()) {
-    gen["maxOutputTokens"] = *request.sampling.max_tokens;
-  }
-  if (const std::int32_t budget = GeminiThinkingBudget(request.thinking);
-      budget > 0) {
-    pike::json::Object tc;
-    tc["includeThoughts"] = true;
-    tc["thinkingBudget"] = budget;
-    gen["thinkingConfig"] = std::move(tc);
-  }
-  if (!gen.empty()) root["generationConfig"] = std::move(gen);
+struct GeminiProtocolTraits {
+  static constexpr ProviderProtocol kProtocol =
+      ProviderProtocol::kGeminiGenerateContent;
+  using Decoder = GeminiStreamDecoder;
 
-  std::unordered_map<std::string, std::string> names_by_id;
-  for (const ModelMessage& m : request.messages) {
-    for (const AssistantBlock& b : m.blocks) {
-      if (const auto* tu = std::get_if<ToolUseBlock>(&b);
-          tu != nullptr && !tu->id.empty() && !tu->name.empty()) {
-        names_by_id[tu->id] = tu->name;
-      }
-    }
+  static std::string BuildUrl(const InferenceRequest& request,
+                              const ProtocolAdapterConfig& config,
+                              const ProtocolSpec& spec) {
+    return detail::BuildEndpointUrl(
+        config.base_url, spec.default_base_url, spec.version_prefix,
+        "/models/" + NormalizeGeminiModelId(request.model) +
+            ":streamGenerateContent?alt=sse");
   }
-  struct RoleParts {
-    std::string role{};
-    pike::json::Array parts{};
-  };
-  std::vector<RoleParts> contents;
-  auto append = [&](std::string role, pike::json::Array parts) {
-    if (parts.empty()) return;
-    if (!contents.empty() && contents.back().role == role) {
-      for (auto& p : parts) contents.back().parts.push_back(std::move(p));
-      return;
-    }
-    contents.push_back({std::move(role), std::move(parts)});
-  };
-  for (const ModelMessage& msg : request.messages) {
-    if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-      pike::json::Array parts;
-      if (!msg.content_blocks.empty()) {
-        for (const auto& cb : msg.content_blocks) {
-          parts.push_back(BuildGeminiUserPart(cb));
-        }
-      } else {
-        pike::json::Object p;
-        p["text"] = msg.content;
-        parts.push_back(pike::json::Value{std::move(p)});
-      }
-      append("user", std::move(parts));
-    } else if (msg.role == MessageRole::kTool) {
-      pike::json::Array parts;
-      const auto it = names_by_id.find(msg.tool_call_id);
-      pike::json::Object payload;
-      payload["output"] = msg.content;
-      pike::json::Object fr;
-      if (!msg.tool_call_id.empty()) fr["id"] = msg.tool_call_id;
-      fr["name"] = (it != names_by_id.end()) ? it->second : "tool";
-      fr["response"] = std::move(payload);
-      pike::json::Object fp;
-      fp["functionResponse"] = std::move(fr);
-      parts.push_back(pike::json::Value{std::move(fp)});
-      for (const auto& cb : msg.content_blocks) {
-        if (std::holds_alternative<ImageBlock>(cb)) {
-          parts.push_back(BuildGeminiUserPart(cb));
-        }
-      }
-      append("user", std::move(parts));
-    } else if (msg.role == MessageRole::kAssistant) {
-      append("model", BuildGeminiAssistantParts(msg));
-    }
-  }
-  pike::json::Array carr;
-  carr.reserve(contents.size());
-  for (auto& rp : contents) {
-    pike::json::Object cobj;
-    cobj["role"] = std::move(rp.role);
-    cobj["parts"] = std::move(rp.parts);
-    carr.push_back(pike::json::Value{std::move(cobj)});
-  }
-  root["contents"] = std::move(carr);
-  return SerializeRoot(std::move(root), "Gemini");
-}
 
-class GeminiProtocolAdapter final : public InternalProviderAdapter {
- public:
-  GeminiProtocolAdapter(pike::HttpClient& http, ProtocolAdapterConfig config)
-      : config_(std::move(config)), streams_(http) {}
-
-  pike::Result<pike::OpId> StartStream(
-      const InferenceRequest& request, StreamEventCallback on_event,
-      StreamCompletionCallback on_complete) override {
-    if (config_.require_api_key && config_.api_key.empty()) {
+  static pike::Result<std::string> EncodeRequest(
+      const InferenceRequest& request, const ProtocolAdapterConfig&) {
+    if (NormalizeGeminiModelId(request.model).empty()) {
       return pike::Fail(
-          pike::ErrorCode::kAuthError,
-          "Missing Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY, or "
-          "configure providers.gemini.api_key_env in config.json");
+          pike::ErrorCode::kInvalidArgument,
+          "Gemini protocol adapter requires a non-empty model id");
     }
-    const std::string bare = NormalizeGeminiModelId(request.model);
-    PIKE_ASSIGN_OR_RETURN(std::string body, EncodeGeminiRequestJson(request));
-    auto req = MakeSseRequest(
-        config_,
-        detail::BuildEndpointUrl(
-            config_.base_url, "https://generativelanguage.googleapis.com",
-            "/v1beta", "/models/" + bare + ":streamGenerateContent?alt=sse"),
-        std::move(body), "x-goog-api-key", config_.api_key);
-    auto dec = std::make_shared<GeminiStreamDecoder>(
-        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
-    return LaunchDecoderStream(streams_, std::move(req), "Gemini",
-                               config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_complete));
+
+    pike::json::Writer w;
+    w.BeginObject();
+    if (!request.system.empty()) {
+      w.BeginObject("systemInstruction");
+      w.BeginArray("parts");
+      w.BeginObject();
+      w.Field("text", request.system);
+      w.EndObject();
+      w.EndArray();
+      w.EndObject();
+    }
+    if (!request.tools.empty()) {
+      w.BeginArray("tools");
+      w.BeginObject();
+      w.BeginArray("functionDeclarations");
+      for (const ToolSchema& t : request.tools) {
+        w.BeginObject();
+        w.Field("name", t.name);
+        if (!t.description.empty()) w.Field("description", t.description);
+        WriteSanitizedGeminiSchemaField(w, "parameters", t.parameters_json);
+        w.EndObject();
+      }
+      w.EndArray();
+      w.EndObject();
+      w.EndArray();
+    }
+    const std::int32_t budget = GeminiThinkingBudget(request.thinking);
+    if (request.sampling.temperature.has_value() ||
+        request.sampling.max_tokens.has_value() || budget > 0) {
+      w.BeginObject("generationConfig");
+      if (request.sampling.temperature.has_value()) {
+        w.Field("temperature", *request.sampling.temperature);
+      }
+      if (request.sampling.max_tokens.has_value()) {
+        w.Field("maxOutputTokens", *request.sampling.max_tokens);
+      }
+      if (budget > 0) {
+        w.BeginObject("thinkingConfig");
+        w.Field("includeThoughts", true);
+        w.Field("thinkingBudget", budget);
+        w.EndObject();
+      }
+      w.EndObject();
+    }
+
+    std::unordered_map<std::string, std::string> names_by_id;
+    for (const ModelMessage& m : request.messages) {
+      for (const AssistantBlock& b : m.blocks) {
+        if (const auto* tu = std::get_if<ToolUseBlock>(&b);
+            tu != nullptr && !tu->id.empty() && !tu->name.empty()) {
+          names_by_id[tu->id] = tu->name;
+        }
+      }
+    }
+
+    w.BeginArray("contents");
+    for (std::size_t i = 0; i < request.messages.size();) {
+      const std::string_view role = GeminiWireRole(request.messages[i].role);
+      std::size_t run_end = i + 1;
+      while (run_end < request.messages.size() &&
+             GeminiWireRole(request.messages[run_end].role) == role) {
+        ++run_end;
+      }
+      w.BeginObject();
+      w.Field("role", role);
+      w.BeginArray("parts");
+      for (std::size_t j = i; j < run_end; ++j) {
+        WriteGeminiMessageParts(w, request.messages[j], names_by_id);
+      }
+      w.EndArray();
+      w.EndObject();
+      i = run_end;
+    }
+    w.EndArray();
+    w.EndObject();
+    return FinishRequestJson(w, "Gemini");
   }
-
-  bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }
-
- private:
-  ProtocolAdapterConfig config_;
-  ActiveHttpStreams streams_;
 };
 
 }  // namespace
@@ -408,7 +379,8 @@ namespace detail {
 
 std::unique_ptr<InternalProviderAdapter> CreateGeminiProtocolAdapter(
     pike::HttpClient& http, ProtocolAdapterConfig config) {
-  return std::make_unique<GeminiProtocolAdapter>(http, std::move(config));
+  return std::make_unique<StreamingProtocolAdapter<GeminiProtocolTraits>>(
+      http, std::move(config));
 }
 
 }  // namespace detail

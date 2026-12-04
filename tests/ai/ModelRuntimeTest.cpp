@@ -2593,3 +2593,410 @@ TEST_CASE(
   CHECK(sel_default->provider == "first");
   CHECK(sel_default->model_key == "first/alpha");
 }
+
+TEST_CASE(
+    "ModelRuntime views: CatalogView and InferenceView convert cleanly to "
+    "ConstCatalogView and ConstInferenceView") {
+  ModelRuntime rt = ModelRuntime::CreateMock(MockScript{
+      .models = {ModelInfo{.id = "m1", .name = "M1", .provider = "mock"}},
+  });
+
+  auto check_const_catalog = [](ModelRuntime::ConstCatalogView view) {
+    CHECK(view.HasReadyProvider());
+    CHECK(view.AvailableModels().size() == 1U);
+    CHECK(view.DefaultModel() == "m1");
+  };
+  auto check_const_catalog_ref =
+      [](const ModelRuntime::ConstCatalogView& view) {
+        CHECK(view.IsOffline());
+        CHECK(view.ResolveModel("m1").has_value());
+      };
+  auto check_const_inference = [](ModelRuntime::ConstInferenceView view) {
+    CHECK(view.IsMock());
+    CHECK(view.RecordedRequests().empty());
+  };
+
+  auto cat_view = rt.Catalog();
+  auto inf_view = rt.Inference();
+  check_const_catalog(cat_view);
+  check_const_catalog_ref(cat_view);
+  check_const_inference(inf_view);
+}
+
+TEST_CASE(
+    "ModelRuntime::Providers().Probe and Refresh: CancelToken, coroutine "
+    "teardown, and owner destruction cancel cleanly") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  LoopbackHttpServer server(
+      loop, [](std::string_view) { return HttpResponseScript{.hang = true}; });
+  REQUIRE(server.ok());
+
+  RuntimeConfig cfg{};
+  cfg.providers["gw"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl(),
+      .api_key = "sk-gw",
+  };
+
+  SUBCASE("Probe cancels via CancelToken and coroutine teardown") {
+    ModelRuntime rt = ModelRuntime::FromConfig(http, cfg);
+    CancelSource cancel;
+    std::optional<pike::Result<pike::ai::ProviderProbeResult>> outcome;
+    auto op = pike::StartTask(
+        loop,
+        rt.Providers().Probe(pike::ai::SavedProviderTarget{.name = "gw"}, {},
+                             cancel.Token()),
+        [&outcome](pike::Result<pike::ai::ProviderProbeResult> r) {
+          outcome = std::move(r);
+        });
+    CHECK(http.InFlightCount() == 1U);
+    cancel.Cancel();
+    REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    REQUIRE(outcome.has_value());
+    REQUIRE_FALSE(outcome->has_value());
+    CHECK(outcome->error().code == ErrorCode::kCancelled);
+    CHECK(http.InFlightCount() == 0U);
+
+    auto op2 = pike::StartTask(
+        loop, rt.Providers().Probe(pike::ai::SavedProviderTarget{.name = "gw"}),
+        [](pike::Result<pike::ai::ProviderProbeResult>) {});
+    CHECK(http.InFlightCount() == 1U);
+    op2.Cancel();
+    CHECK(http.InFlightCount() == 0U);
+  }
+
+  SUBCASE("Destroying ModelRuntime while Refresh or Probe is hanging cancels") {
+    {
+      auto rt = std::make_optional(ModelRuntime::FromConfig(http, cfg));
+      std::optional<pike::Result<CatalogRefreshReport>> outcome;
+      auto op = pike::StartTask(
+          loop, rt->Catalog().Refresh(CatalogRefreshOptions{.provider = "gw"}),
+          [&outcome](pike::Result<CatalogRefreshReport> r) {
+            outcome = std::move(r);
+          });
+      CHECK(http.InFlightCount() == 1U);
+      rt.reset();
+      REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + std::chrono::seconds{2})
+                  .has_value());
+      REQUIRE(outcome.has_value());
+      REQUIRE_FALSE(outcome->has_value());
+      CHECK(http.InFlightCount() == 0U);
+    }
+    {
+      auto rt = std::make_optional(ModelRuntime::FromConfig(http, cfg));
+      std::optional<pike::Result<pike::ai::ProviderProbeResult>> outcome;
+      auto op = pike::StartTask(
+          loop,
+          rt->Providers().Probe(pike::ai::SavedProviderTarget{.name = "gw"}),
+          [&outcome](pike::Result<pike::ai::ProviderProbeResult> r) {
+            outcome = std::move(r);
+          });
+      CHECK(http.InFlightCount() == 1U);
+      rt.reset();
+      REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + std::chrono::seconds{2})
+                  .has_value());
+      REQUIRE(outcome.has_value());
+      REQUIRE_FALSE(outcome->has_value());
+      CHECK(http.InFlightCount() == 0U);
+    }
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime::FromConfig: protocol encoding edge cases for direct arena "
+    "serialization and OpenAI stream codec") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::string last_body;
+  LoopbackHttpServer server(
+      loop, [&last_body](std::string_view raw) -> HttpResponseScript {
+        const auto parsed = ParseRecordedRequest(raw);
+        last_body = parsed.body;
+        if (parsed.target == "/v1/messages") {
+          return sse::StreamBuilder{}
+              .AnthropicText(0, "ok")
+              .AnthropicMessageStop()
+              .Response();
+        }
+        if (parsed.target == "/v1/responses") {
+          return sse::StreamBuilder{}
+              .ResponsesTextDelta("ok")
+              .ResponsesCompleted()
+              .Response();
+        }
+        if (parsed.target.find(":streamGenerateContent") != std::string::npos) {
+          return sse::StreamBuilder{}
+              .GeminiCandidate(R"([{"text":"ok"}])", "STOP")
+              .Response();
+        }
+        return sse::StreamBuilder{}
+            .ChatDelta("ok", {}, "stop")
+            .ChatDone()
+            .Response();
+      });
+  REQUIRE(server.ok());
+
+  RuntimeConfig cfg{};
+  cfg.providers["ant"] = {
+      .protocol = ProviderProtocol::kAnthropicMessages,
+      .base_url = server.BaseUrl(),
+      .api_key = "sk-ant",
+  };
+  cfg.providers["oai"] = {
+      .protocol = ProviderProtocol::kOpenAiResponses,
+      .base_url = server.BaseUrl(),
+      .api_key = "sk-oai",
+  };
+  cfg.providers["gem"] = {
+      .protocol = ProviderProtocol::kGeminiGenerateContent,
+      .base_url = server.BaseUrl(),
+      .api_key = "sk-gem",
+  };
+  cfg.providers["gw"] = {
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl(),
+      .api_key = "sk-gw",
+  };
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  SUBCASE(
+      "Anthropic skips trailing thinking block for cache_control and prepends "
+      "tool fallback text for image-only tool_result") {
+    InferenceRequest req;
+    req.model = "ant/claude-sonnet-4";
+    req.cache = CachePlan{.retention = CacheRetention::kShort,
+                          .message_breakpoints = {0}};
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {TextBlock{.text = "visible"},
+                       ThinkingBlock{.thinking = "tail", .signature = "sig"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kTool,
+            .content = "fallback text",
+            .tool_call_id = "tu_img",
+            .content_blocks = {ImageBlock{.data = "AAAA",
+                                          .mime_type = "image/png"}},
+        },
+    };
+    REQUIRE(RunTaskSync(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    const auto* msgs = doc.GetArray("messages");
+    REQUIRE(msgs != nullptr);
+    REQUIRE(msgs->size() == 2U);
+    const auto* m0 = (*msgs)[0].GetArray("content");
+    REQUIRE(m0 != nullptr);
+    REQUIRE(m0->size() == 2U);
+    CHECK((*m0)[0].Contains("cache_control"));
+    CHECK_FALSE((*m0)[1].Contains("cache_control"));
+    const auto* tr_content =
+        pike::test::RequireAt(pike::test::RequireField((*msgs)[1], "content"),
+                              0U)
+            .GetArray("content");
+    REQUIRE(tr_content != nullptr);
+    REQUIRE(tr_content->size() == 2U);
+    CHECK((*tr_content)[0].GetString("text") == "fallback text");
+    CHECK((*tr_content)[1].GetString("type") == "image");
+  }
+
+  SUBCASE(
+      "OpenAI Responses truncates prompt_cache_key to 64 chars, sets 24h "
+      "retention, maps kSystem to developer, and encodes multimodal tool "
+      "output") {
+    InferenceRequest req;
+    req.model = "oai/gpt-5";
+    req.cache = CachePlan{.retention = CacheRetention::kLong,
+                          .routing_key = std::string(80, 'k')};
+    req.messages = {
+        ModelMessage{.role = MessageRole::kSystem, .content = "dev note"},
+        ModelMessage{
+            .role = MessageRole::kTool,
+            .content = "tool summary",
+            .tool_call_id = "call_m",
+            .content_blocks = {ImageBlock{.data = "BBBB",
+                                          .mime_type = "image/webp"}},
+        },
+    };
+    REQUIRE(RunTaskSync(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    CHECK(doc.GetString("prompt_cache_key") == std::string(64, 'k'));
+    CHECK(doc.GetString("prompt_cache_retention") == "24h");
+    const auto* input = doc.GetArray("input");
+    REQUIRE(input != nullptr);
+    REQUIRE(input->size() == 2U);
+    CHECK((*input)[0].GetString("role") == "developer");
+    const auto* out_arr = (*input)[1].GetArray("output");
+    REQUIRE(out_arr != nullptr);
+    REQUIRE(out_arr->size() == 2U);
+    CHECK((*out_arr)[0].GetString("text") == "tool summary");
+    CHECK((*out_arr)[1].GetString("image_url") ==
+          "data:image/webp;base64,BBBB");
+  }
+
+  SUBCASE(
+      "Gemini sanitizes nested schemas recursively and attaches pending "
+      "thoughtSignature onto functionCall") {
+    InferenceRequest req;
+    req.model = "gem/gemini-2.5-pro";
+    req.tools = {ToolSchema{
+        .name = "nested_tool",
+        .description = "Nested schema",
+        .parameters_json =
+            R"({"$schema":"x","type":"object","additionalProperties":false,"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}}}}}})",
+    }};
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {ThinkingBlock{.thinking = "",
+                                     .signature = "pending_sig"},
+                       ToolUseBlock{.id = "gc_9",
+                                    .name = "nested_tool",
+                                    .input_json = R"({"a":1})"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kTool,
+            .content = "ok",
+            .tool_call_id = "gc_9",
+            .content_blocks = {ImageBlock{.data = "CCCC",
+                                          .mime_type = "image/png"}},
+        },
+    };
+    REQUIRE(RunTaskSync(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    const auto& params = pike::test::RequireField(
+        pike::test::RequireAt(
+            pike::test::RequireField(
+                pike::test::RequireAt(pike::test::RequireField(doc, "tools"),
+                                      0U),
+                "functionDeclarations"),
+            0U),
+        "parameters");
+    CHECK_FALSE(params.Contains("$schema"));
+    CHECK_FALSE(params.Contains("additionalProperties"));
+    const auto& item_schema = pike::test::RequireField(
+        pike::test::RequireField(pike::test::RequireField(params, "properties"),
+                                 "items"),
+        "items");
+    CHECK_FALSE(item_schema.Contains("additionalProperties"));
+
+    const auto* contents = doc.GetArray("contents");
+    REQUIRE(contents != nullptr);
+    REQUIRE(contents->size() == 2U);
+    const auto& fc_part = pike::test::RequireAt(
+        pike::test::RequireField((*contents)[0], "parts"), 0U);
+    CHECK(fc_part.GetString("thoughtSignature") == "pending_sig");
+    const auto* tool_parts = (*contents)[1].GetArray("parts");
+    REQUIRE(tool_parts != nullptr);
+    REQUIRE(tool_parts->size() == 2U);
+    CHECK((*tool_parts)[0].Contains("functionResponse"));
+    CHECK((*tool_parts)[1].Contains("inlineData"));
+  }
+
+  SUBCASE(
+      "OpenAI Chat Completions emits null content for tool-only assistant and "
+      "decodes cost objects, reasoning_details, and invalid field errors") {
+    InferenceRequest req;
+    req.model = "gw/local-model";
+    req.messages = {
+        ModelMessage{
+            .role = MessageRole::kAssistant,
+            .blocks = {ThinkingBlock{.thinking = "step1"},
+                       ToolUseBlock{.id = "c1",
+                                    .name = "bash",
+                                    .input_json = R"({"cmd":"ls"})"}},
+        },
+        ModelMessage{
+            .role = MessageRole::kTool,
+            .content = "img output",
+            .tool_call_id = "c1",
+            .content_blocks = {ImageBlock{.data = "DDDD",
+                                          .mime_type = "image/png"}},
+        },
+    };
+    REQUIRE(RunTaskSync(loop, rt.Inference().Stream(req, {})).has_value());
+    const auto doc = ParseJson(last_body);
+    const auto* msgs = doc.GetArray("messages");
+    REQUIRE(msgs != nullptr);
+    REQUIRE(msgs->size() == 2U);
+    CHECK(pike::test::RequireField((*msgs)[0], "content").IsNull());
+    CHECK((*msgs)[0].GetString("reasoning_content") == "step1");
+    const auto* tc = (*msgs)[0].GetArray("tool_calls");
+    REQUIRE(tc != nullptr);
+    REQUIRE(tc->size() == 1U);
+    const auto* tool_content = (*msgs)[1].GetArray("content");
+    REQUIRE(tool_content != nullptr);
+    REQUIRE(tool_content->size() == 2U);
+    CHECK((*tool_content)[0].GetString("text") == "img output");
+
+    // Verify OpenAiStreamDecoder with cost object, cost_details,
+    // reasoning_details merge, and invalid field rejection.
+    {
+      const std::string sse_ok =
+          "data: {\"choices\":[{\"delta\":{\"reasoning_details\":["
+          "{\"type\":\"reasoning.text\",\"id\":\"r1\",\"text\":\"a\",\"index\":"
+          "0},"
+          "{\"type\":\"reasoning.text\",\"text\":\"b\",\"signature\":\"sig1\"},"
+          "{\"type\":\"reasoning.summary\",\"summary\":\"sum\"},"
+          "{\"type\":\"reasoning.encrypted\",\"data\":\"enc\"}"
+          "]}}]}\n\n"
+          "data: "
+          "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":"
+          "\"stop\"}],"
+          "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,"
+          "\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0.05,"
+          "\"cacheWrite\":0.01},"
+          "\"cost_details\":{\"upstream_inference_cost\":0.36}}}\n\n"
+          "data: [DONE]\n\n";
+      ModelRuntime mock_rt =
+          ModelRuntime::CreateMock(MockScript{.sse_replay = sse_ok});
+      StreamEventCollector col;
+      REQUIRE(RunTaskSync(
+                  loop, mock_rt.Inference().Stream(
+                            InferenceRequest{.model = "mock"}, col.Callback()))
+                  .has_value());
+      CHECK(col.text == "done");
+      CHECK_FALSE(col.thinking_signature.empty());
+      const auto sig_arr = ParseJson(col.thinking_signature);
+      REQUIRE(sig_arr.IsArray());
+      REQUIRE(sig_arr.AsArray()->size() == 3U);
+      CHECK((*sig_arr.AsArray())[0].GetString("text") == "ab");
+      CHECK((*sig_arr.AsArray())[0].GetString("signature") == "sig1");
+      REQUIRE(col.usage.has_value());
+      REQUIRE(col.usage->cost.has_value());
+      CHECK(col.usage->cost->cache_read == doctest::Approx(0.05));
+      CHECK(col.usage->cost->total == doctest::Approx(0.36));
+    }
+    {
+      const std::string sse_bad_cost_ignored =
+          "data: "
+          "{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":"
+          "\"stop\"}],"
+          "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":{"
+          "\"input\":\"not-a-number\"}}}\n\n"
+          "data: [DONE]\n\n";
+      ModelRuntime mock_rt = ModelRuntime::CreateMock(
+          MockScript{.sse_replay = sse_bad_cost_ignored});
+      StreamEventCollector col;
+      REQUIRE(RunTaskSync(
+                  loop, mock_rt.Inference().Stream(
+                            InferenceRequest{.model = "mock"}, col.Callback()))
+                  .has_value());
+      REQUIRE(col.usage.has_value());
+      CHECK_FALSE(col.usage->cost.has_value());
+    }
+    {
+      const std::string sse_bad_field =
+          "data: {\"choices\":[{\"delta\":{\"content\":12345}}]}\n\n";
+      ModelRuntime mock_rt =
+          ModelRuntime::CreateMock(MockScript{.sse_replay = sse_bad_field});
+      const Status st = RunTaskSync(
+          loop,
+          mock_rt.Inference().Stream(InferenceRequest{.model = "mock"}, {}));
+      REQUIRE_FALSE(st.has_value());
+      CHECK(st.error().code == ErrorCode::kParseError);
+    }
+  }
+}

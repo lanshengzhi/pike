@@ -1,9 +1,11 @@
 #pragma once
 
+#include "CatalogParser.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -11,10 +13,10 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace pike::ai::detail {
@@ -46,8 +48,8 @@ class CatalogEngine {
 
   CatalogEngine(const CatalogEngine&) = delete;
   CatalogEngine& operator=(const CatalogEngine&) = delete;
-  CatalogEngine(CatalogEngine&&) noexcept;
-  CatalogEngine& operator=(CatalogEngine&&) noexcept;
+  CatalogEngine(CatalogEngine&&) = delete;
+  CatalogEngine& operator=(CatalogEngine&&) = delete;
 
   void UpdateConfig(Config config);
 
@@ -83,8 +85,48 @@ class CatalogEngine {
       CatalogRefreshOptions options = {});
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  struct ProviderRemoteState {
+    std::string endpoint_url{};
+    std::int64_t fetched_at_unix_sec{0};
+    std::string etag{};
+    MetadataProvenance provenance{MetadataProvenance::kCached};
+    std::vector<ParsedCatalogEntry> entries{};
+  };
+
+  struct FetchSpec {
+    std::size_t result_index{0};
+    std::string provider_name{};
+    ProviderRouteConfig route{};
+    std::string endpoint_url{};
+    pike::HttpRequest request{};
+  };
+
+  [[nodiscard]] std::int64_t NowUnixSec() const;
+  [[nodiscard]] std::vector<std::string> AllKnownProviderNames() const;
+  [[nodiscard]] const ProviderRemoteState* ActiveRemoteFor(
+      std::string_view provider_name,
+      const std::string& current_endpoint) const;
+  [[nodiscard]] bool IsRemoteStale(const ProviderRemoteState* remote) const;
+  [[nodiscard]] std::vector<ModelInfo> AssembleProviderModels(
+      std::string_view provider_name, const ProviderRouteConfig& route) const;
+  void PrepareRefreshFetches(const std::vector<std::string>& targets,
+                             const CatalogRefreshOptions& options,
+                             std::vector<ProviderRefreshResult>& results,
+                             std::vector<FetchSpec>& fetches) const;
+  bool ApplyProviderRefreshResponse(
+      const std::string& prov_name, const ProviderRouteConfig& route,
+      const std::string& endpoint_url,
+      const pike::Result<pike::HttpResponse>& resp,
+      ProviderRefreshResult& slot);
+  [[nodiscard]] pike::AsyncOp StartRefreshTargets(
+      const std::vector<std::string>& targets, RefreshCallback on_complete,
+      CatalogRefreshOptions options);
+
+  pike::HttpClient& http_;
+  Config config_;
+  std::map<std::string, ProviderRemoteState> remote_by_provider_{};
+  pike::LifetimeOwner<CatalogEngine> lifetime_{this};
+  std::unordered_set<pike::OpId> active_refresh_ops_{};
 };
 
 }  // namespace pike::ai::detail

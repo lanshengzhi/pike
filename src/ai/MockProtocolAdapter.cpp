@@ -3,6 +3,7 @@
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/Overloaded.hpp"
 #include "pike/support/SseParser.hpp"
 #include "pike/support/UniqueFd.hpp"
 
@@ -15,70 +16,13 @@
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 
 namespace pike::ai {
-
-// Deterministic request capture for the CLI E2E seam: each Stream() call
-// writes request-<n>.json so tests can verify thinking levels, CachePlan
-// breakpoints, multimodal content blocks, opaque signatures, and tool feedback
-// across turns offline (ADR-0001).
-namespace mock_capture {
-
-struct CaptureContentBlock {
-  std::string type{};
-  std::optional<std::string> text{};
-  std::optional<std::string> signature{};
-  std::optional<std::string> mime_type{};
-  std::optional<std::string> data{};
-};
-
-struct CaptureAssistantBlock {
-  std::string type{};
-  std::optional<std::string> text{};
-  std::optional<std::string> thinking{};
-  std::optional<std::string> signature{};
-  std::optional<std::string> id{};
-  std::optional<std::string> name{};
-  std::optional<std::string> input_json{};
-};
-
-struct CaptureMessage {
-  std::string role{};
-  std::string content{};
-  std::string tool_call_id{};
-  std::vector<CaptureContentBlock> content_blocks{};
-  std::vector<CaptureAssistantBlock> blocks{};
-};
-
-struct CaptureCachePlan {
-  std::string retention{};
-  bool cache_system{true};
-  bool cache_tools{true};
-  std::vector<std::size_t> message_breakpoints{};
-  std::string routing_key{};
-};
-
-struct CaptureRequest {
-  std::string model{};
-  std::string system{};
-  std::string thinking{};
-  std::string session_id{};
-  std::string cache_retention{};
-  CaptureCachePlan cache{};
-  std::vector<std::string> tools{};
-  std::vector<CaptureMessage> messages{};
-};
-
-}  // namespace mock_capture
-
 namespace {
-
-using namespace mock_capture;
 
 Result<std::string> ReadFile(const char* path) {
   auto content = pike::ReadFileToString(path);
@@ -140,7 +84,7 @@ Result<std::size_t> ReplayRecordedSse(
   return emitted;
 }
 
-std::string_view CaptureRoleName(MessageRole role) {
+std::string_view CaptureRoleName(MessageRole role) noexcept {
   switch (role) {
     case MessageRole::kSystem:
       return "system";
@@ -154,140 +98,89 @@ std::string_view CaptureRoleName(MessageRole role) {
   return "user";
 }
 
-CaptureMessage BuildCaptureMessage(const ModelMessage& message) {
-  CaptureMessage wire{
-      .role = std::string{CaptureRoleName(message.role)},
-      .content = message.content,
-      .tool_call_id = message.tool_call_id,
-  };
-  wire.content_blocks.reserve(message.content_blocks.size());
-  for (const ContentBlock& block : message.content_blocks) {
-    std::visit(
-        [&wire](const auto& item) {
-          using T = std::decay_t<decltype(item)>;
-          if constexpr (std::is_same_v<T, TextBlock>) {
-            CaptureContentBlock entry{.type = "text", .text = item.text};
-            if (!item.signature.empty()) {
-              entry.signature = item.signature;
-            }
-            wire.content_blocks.push_back(std::move(entry));
-          } else if constexpr (std::is_same_v<T, ImageBlock>) {
-            wire.content_blocks.push_back(CaptureContentBlock{
-                .type = "image",
-                .mime_type = item.mime_type,
-                .data = item.data,
-            });
-          } else {
-            static_assert(false, "unhandled content block");
-          }
-        },
-        block);
-  }
-  wire.blocks.reserve(message.blocks.size());
-  for (const AssistantBlock& block : message.blocks) {
-    std::visit(
-        [&wire](const auto& item) {
-          using T = std::decay_t<decltype(item)>;
-          if constexpr (std::is_same_v<T, TextBlock>) {
-            CaptureAssistantBlock entry{.type = "text", .text = item.text};
-            if (!item.signature.empty()) {
-              entry.signature = item.signature;
-            }
-            wire.blocks.push_back(std::move(entry));
-          } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
-            CaptureAssistantBlock entry{.type = "thinking",
-                                        .thinking = item.thinking};
-            if (!item.signature.empty()) {
-              entry.signature = item.signature;
-            }
-            wire.blocks.push_back(std::move(entry));
-          } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
-            wire.blocks.push_back(CaptureAssistantBlock{
-                .type = "tool_use",
-                .id = item.id,
-                .name = item.name,
-                .input_json = item.input_json,
-            });
-          } else {
-            static_assert(false, "unhandled assistant block");
-          }
-        },
-        block);
-  }
-  return wire;
-}
-
+// Deterministic request capture for the CLI E2E seam: each Stream() call
+// writes request-<n>.json directly into yyjson's arena without intermediate
+// mirror structs (ADR-0001, ADR-0013).
 Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
                                  const InferenceRequest& request) {
-  CaptureRequest capture;
-  capture.model = request.model;
-  capture.system = request.system;
-  capture.thinking = std::string{ThinkingLevelName(request.thinking)};
-  capture.session_id = request.session_id;
-  capture.cache_retention =
-      std::string{CacheRetentionName(request.cache.retention)};
-  capture.cache.retention = capture.cache_retention;
-  capture.cache.cache_system = request.cache.cache_system;
-  capture.cache.cache_tools = request.cache.cache_tools;
-  capture.cache.message_breakpoints.assign(
-      request.cache.message_breakpoints.begin(),
-      request.cache.message_breakpoints.end());
-  capture.cache.routing_key = request.cache.routing_key;
-  capture.tools.reserve(request.tools.size());
-  for (const ToolSchema& tool : request.tools) {
-    capture.tools.push_back(tool.name);
-  }
-  capture.messages.reserve(request.messages.size());
-  for (const ModelMessage& message : request.messages) {
-    capture.messages.push_back(BuildCaptureMessage(message));
-  }
-
+  const std::string_view retention =
+      CacheRetentionName(request.cache.retention);
   pike::json::Writer w;
   w.BeginObject();
-  w.Field("model", capture.model);
-  w.Field("system", capture.system);
-  w.Field("thinking", capture.thinking);
-  w.Field("session_id", capture.session_id);
-  w.Field("cache_retention", capture.cache_retention);
+  w.Field("model", request.model);
+  w.Field("system", request.system);
+  w.Field("thinking", ThinkingLevelName(request.thinking));
+  w.Field("session_id", request.session_id);
+  w.Field("cache_retention", retention);
   w.BeginObject("cache");
-  w.Field("retention", capture.cache.retention);
-  w.Field("cache_system", capture.cache.cache_system);
-  w.Field("cache_tools", capture.cache.cache_tools);
+  w.Field("retention", retention);
+  w.Field("cache_system", request.cache.cache_system);
+  w.Field("cache_tools", request.cache.cache_tools);
   w.BeginArray("message_breakpoints");
-  for (const std::size_t bp : capture.cache.message_breakpoints) {
+  for (const std::size_t bp : request.cache.message_breakpoints) {
     w.Elem(bp);
   }
   w.EndArray();
-  w.Field("routing_key", capture.cache.routing_key);
+  w.Field("routing_key", request.cache.routing_key);
   w.EndObject();
-  w.StrArrayField("tools", capture.tools);
+  w.BeginArray("tools");
+  for (const ToolSchema& tool : request.tools) {
+    w.Elem(tool.name);
+  }
+  w.EndArray();
   w.BeginArray("messages");
-  for (const CaptureMessage& msg : capture.messages) {
+  for (const ModelMessage& msg : request.messages) {
     w.BeginObject();
-    w.Field("role", msg.role);
+    w.Field("role", CaptureRoleName(msg.role));
     w.Field("content", msg.content);
     w.Field("tool_call_id", msg.tool_call_id);
     w.BeginArray("content_blocks");
-    for (const CaptureContentBlock& cb : msg.content_blocks) {
+    for (const ContentBlock& block : msg.content_blocks) {
       w.BeginObject();
-      w.Field("type", cb.type);
-      w.OptField("text", cb.text);
-      w.OptField("signature", cb.signature);
-      w.OptField("mime_type", cb.mime_type);
-      w.OptField("data", cb.data);
+      std::visit(pike::Overloaded{
+                     [&](const TextBlock& t) {
+                       w.Field("type", "text");
+                       w.Field("text", t.text);
+                       if (!t.signature.empty()) {
+                         w.Field("signature", t.signature);
+                       }
+                     },
+                     [&](const ImageBlock& img) {
+                       w.Field("type", "image");
+                       w.Field("mime_type", img.mime_type);
+                       w.Field("data", img.data);
+                     },
+                 },
+                 block);
       w.EndObject();
     }
     w.EndArray();
     w.BeginArray("blocks");
-    for (const CaptureAssistantBlock& ab : msg.blocks) {
+    for (const AssistantBlock& block : msg.blocks) {
       w.BeginObject();
-      w.Field("type", ab.type);
-      w.OptField("text", ab.text);
-      w.OptField("thinking", ab.thinking);
-      w.OptField("signature", ab.signature);
-      w.OptField("id", ab.id);
-      w.OptField("name", ab.name);
-      w.OptField("input_json", ab.input_json);
+      std::visit(pike::Overloaded{
+                     [&](const TextBlock& t) {
+                       w.Field("type", "text");
+                       w.Field("text", t.text);
+                       if (!t.signature.empty()) {
+                         w.Field("signature", t.signature);
+                       }
+                     },
+                     [&](const ThinkingBlock& th) {
+                       w.Field("type", "thinking");
+                       w.Field("thinking", th.thinking);
+                       if (!th.signature.empty()) {
+                         w.Field("signature", th.signature);
+                       }
+                     },
+                     [&](const ToolUseBlock& tu) {
+                       w.Field("type", "tool_use");
+                       w.Field("id", tu.id);
+                       w.Field("name", tu.name);
+                       w.Field("input_json", tu.input_json);
+                     },
+                 },
+                 block);
       w.EndObject();
     }
     w.EndArray();

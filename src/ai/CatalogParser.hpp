@@ -23,9 +23,6 @@ struct ParsedCatalogEntry {
   bool has_explicit_reasoning{false};
 };
 
-[[nodiscard]] std::string ToLowerAscii(std::string_view s);
-[[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept;
-
 // Resolves the `/models` endpoint URL for `route` based on its wire protocol
 // and base URL (falling back to the protocol's default base URL).
 [[nodiscard]] std::string ResolveModelsEndpointUrl(
