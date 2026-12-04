@@ -1,8 +1,5 @@
 #include "ImageTestData.hpp"
-#include "JsonTestHelpers.hpp"
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -57,22 +54,18 @@ using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CountPatches;
+using pike::test::ErrorTurn;
 using pike::test::FindRecord;
+using pike::test::FindToolRecord;
 using pike::test::LastAssistantText;
 using pike::test::MakeMinimalPng;
+using pike::test::MakeToolCall;
 using pike::test::ReadFile;
 using pike::test::SessionTestFixture;
 using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
 using pike::test::WriteFile;
-
-ToolCall Call(std::string id, std::string name, std::string args) {
-  return {.index = 0,
-          .id = std::move(id),
-          .name = std::move(name),
-          .arguments = std::move(args)};
-}
 
 RecoveryConfig FastRecovery(std::chrono::milliseconds base,
                             std::chrono::milliseconds tick,
@@ -100,8 +93,8 @@ TEST_CASE(
     MockScript script;
     script.turns = {
         ToolTurn({TextDelta{.text = "Checking."},
-                  Call("c1", "read", R"({"path":"target.txt"})")}),
-        ToolTurn({Call(
+                  MakeToolCall("c1", "read", R"({"path":"target.txt"})")}),
+        ToolTurn({MakeToolCall(
             "c2", "edit",
             R"({"path":"target.txt","edits":[{"old_text":"before","new_text":"after"}]})")}),
         TextTurn("Updated target."),
@@ -144,7 +137,7 @@ TEST_CASE(
       "cleanly") {
     MockScript script;
     script.turns = {
-        ToolTurn({Call("bad", "read", R"({"path":"missing.txt"})")}),
+        ToolTurn({MakeToolCall("bad", "read", R"({"path":"missing.txt"})")}),
         TextTurn("handled error"),
     };
     SessionTestFixture::Run ok_run{
@@ -191,8 +184,8 @@ TEST_CASE(
                  .id = "c2",
                  .name = "bash",
                  .arguments_fragment = R"({"command":"true"})"},
-             Call("c1", "bash", R"({"command":"true"})"),
-             Call("c2", "bash", R"({"command":"true"})")}),
+             MakeToolCall("c1", "bash", R"({"command":"true"})"),
+             MakeToolCall("c2", "bash", R"({"command":"true"})")}),
         TextTurn("done"),
     };
     SessionTestFixture::Run run{loop,
@@ -231,6 +224,7 @@ TEST_CASE(
       "text-only models and models with unknown capabilities receive no "
       "images") {
     for (const bool known_text_only : {true, false}) {
+      CAPTURE(known_text_only);
       MockScript script;
       if (known_text_only) {
         script.models = {
@@ -238,8 +232,9 @@ TEST_CASE(
              .provider = "mock",
              .input_modalities = {pike::ai::InputModality::kText}}};
       }
-      script.turns = {ToolTurn({Call("img", "read", R"({"path":"pic.png"})")}),
-                      TextTurn("ok")};
+      script.turns = {
+          ToolTurn({MakeToolCall("img", "read", R"({"path":"pic.png"})")}),
+          TextTurn("ok")};
       SessionTestFixture::Run run{
           loop,
           pipeline,
@@ -265,8 +260,9 @@ TEST_CASE(
                       .provider = "mock",
                       .input_modalities = {pike::ai::InputModality::kText,
                                            pike::ai::InputModality::kImage}}};
-    vision.turns = {ToolTurn({Call("img", "read", R"({"path":"pic.png"})")}),
-                    TextTurn("ok")};
+    vision.turns = {
+        ToolTurn({MakeToolCall("img", "read", R"({"path":"pic.png"})")}),
+        TextTurn("ok")};
     SessionTestFixture::Run run{
         loop, pipeline, std::move(vision), "s-vis", {.model = "vis"}};
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
@@ -279,7 +275,7 @@ TEST_CASE(
   SUBCASE("model-invoked bash receives the session ID and model") {
     MockScript script{
         .turns = {
-            ToolTurn({Call(
+            ToolTurn({MakeToolCall(
                 "env", "bash",
                 R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
             TextTurn("ok")}};
@@ -288,12 +284,9 @@ TEST_CASE(
     REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
                                             SubmitPrompt{"check env"})
                 .has_value());
-    const auto* entry = FindRecord<ToolExecutionRecord>(
-        run.coordinator.Snapshot(),
-        [](const auto& tool) { return tool.tool_call_id == "env"; });
-    REQUIRE(entry != nullptr);
-    CHECK(std::get<ToolExecutionRecord>(entry->record).content ==
-          "s-env|mock-model");
+    const auto* rec = FindToolRecord(run.coordinator.Snapshot(), "env");
+    REQUIRE(rec != nullptr);
+    CHECK(rec->content == "s-env|mock-model");
   }
 
   SUBCASE("operator shell commands do not inherit the session ID or model") {
@@ -354,8 +347,9 @@ TEST_CASE(
 
   MockScript script;
   script.turns = {
-      ToolTurn({Call("ts", "tool_search", R"({"query":"customer order"})")}),
-      ToolTurn({Call("ord", "mcp__crm__lookup_order", "{}")}),
+      ToolTurn(
+          {MakeToolCall("ts", "tool_search", R"({"query":"customer order"})")}),
+      ToolTurn({MakeToolCall("ord", "mcp__crm__lookup_order", "{}")}),
       TextTurn("done 1"),
   };
   pike::test::TempSessionDir session_dir;
@@ -476,6 +470,7 @@ TEST_CASE(
   // without re-dumping unchanged sections or stale APPEND_V2 content.
   REQUIRE(req2.messages.size() == req1.messages.size() + 3);
   for (std::size_t i = 0; i < req1.messages.size(); ++i) {
+    CAPTURE(i);
     CHECK(req2.messages[i] == req1.messages[i]);
   }
   const std::string& removal_delta = req2.messages[5].content;
@@ -486,6 +481,7 @@ TEST_CASE(
   // Turn 4 after an unchanged reload appends no extra delta message.
   REQUIRE(req3.messages.size() == req2.messages.size() + 2);
   for (std::size_t i = 0; i < req2.messages.size(); ++i) {
+    CAPTURE(i);
     CHECK(req3.messages[i] == req2.messages[i]);
   }
 }
@@ -588,9 +584,8 @@ TEST_CASE(
     for (const auto code :
          {pike::ErrorCode::kNetworkError, pike::ErrorCode::kTimeout,
           pike::ErrorCode::kRateLimited}) {
-      MockScript s;
-      s.turns = {MockTurn{.terminal_error = pike::MakeError(code, "t")},
-                 TextTurn("ok")};
+      CAPTURE(code);
+      MockScript s{.turns = {ErrorTurn(code, "t"), TextTurn("ok")}};
       SessionTestFixture::Run r{
           loop,
           pipeline,
@@ -605,9 +600,8 @@ TEST_CASE(
     for (const auto code :
          {pike::ErrorCode::kAuthError, pike::ErrorCode::kUpstreamBadRequest,
           pike::ErrorCode::kCancelled}) {
-      MockScript s;
-      s.turns = {MockTurn{.terminal_error = pike::MakeError(code, "nt")},
-                 TextTurn("nope")};
+      CAPTURE(code);
+      MockScript s{.turns = {ErrorTurn(code, "nt"), TextTurn("nope")}};
       SessionTestFixture::Run r{
           loop,
           pipeline,
@@ -665,10 +659,11 @@ TEST_CASE(
 
   MockScript script;
   script.turns = {
-      MockTurn{.events = {Call("sh_fail", "bash",
-                               R"({"command":"echo oops; exit 3"})"),
-                          Call("sh_bad", "bash", R"({"command":"   "})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{
+          .events = {MakeToolCall("sh_fail", "bash",
+                                  R"({"command":"echo oops; exit 3"})"),
+                     MakeToolCall("sh_bad", "bash", R"({"command":"   "})"),
+                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "handled"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -681,16 +676,14 @@ TEST_CASE(
                                           SubmitPrompt{"run bash"})
               .has_value());
 
-  std::unordered_map<std::string, ToolExecutionRecord> tools;
-  for (const auto& entry : coordinator.Snapshot().records) {
-    if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
-      tools[tool->tool_call_id] = *tool;
-    }
-  }
-  REQUIRE(tools.contains("sh_fail"));
-  REQUIRE(tools.contains("sh_bad"));
+  const ToolExecutionRecord* fail_ptr =
+      FindToolRecord(coordinator.Snapshot(), "sh_fail");
+  const ToolExecutionRecord* bad_ptr =
+      FindToolRecord(coordinator.Snapshot(), "sh_bad");
+  REQUIRE(fail_ptr != nullptr);
+  REQUIRE(bad_ptr != nullptr);
 
-  const ToolExecutionRecord& fail = tools.at("sh_fail");
+  const ToolExecutionRecord& fail = *fail_ptr;
   CHECK(fail.success == false);
   CHECK(fail.content == "oops\nCommand exited with code 3");
   CHECK(fail.content.find("Error[") == std::string::npos);
@@ -701,7 +694,7 @@ TEST_CASE(
   CHECK(fail_det.GetString("execution_stop") == "exited");
   CHECK(fail_det.GetInt64("exit_code") == 3);
 
-  const ToolExecutionRecord& bad = tools.at("sh_bad");
+  const ToolExecutionRecord& bad = *bad_ptr;
   CHECK(bad.success == false);
   CHECK(bad.content.starts_with("Error[InvalidArgument]: "));
   CHECK(bad.error_code == "InvalidArgument");

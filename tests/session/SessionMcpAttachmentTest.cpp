@@ -1,4 +1,4 @@
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -26,7 +26,9 @@
 
 namespace {
 
+using pike::test::MakeFakeStdioMcpServer;
 using pike::test::TempDir;
+using pike::test::WaitForMcpStartup;
 
 using pike::ai::MockScript;
 using pike::ai::ModelRuntime;
@@ -89,30 +91,6 @@ struct McpSessionHarness {
   }
 };
 
-pike::tools::McpServerDefinition MakeFakeStdioServer(std::string name,
-                                                     std::string mode) {
-  pike::tools::McpServerDefinition def;
-  def.transport = pike::tools::McpTransport::kStdio;
-  def.scope = pike::tools::McpConfigScope::kExplicit;
-  def.source_path = "test";
-  def.exposure = pike::tools::ToolExposure::kDirect;
-  def.stdio.name = std::move(name);
-  def.stdio.argv = {pike::test::FakeMcpServerBin(), std::move(mode)};
-  return def;
-}
-
-pike::Status WaitForStartup(pike::EventLoop& loop, SessionMcpAttachment& mcp) {
-  std::optional<pike::Status> startup_status;
-  pike::AsyncOp watch = mcp.WatchStartup(
-      [&startup_status](pike::Status st) { startup_status = std::move(st); });
-  if (!startup_status.has_value() && watch.op != 0) {
-    PIKE_TRY(loop.RunUntil(watch.op,
-                           pike::EventLoop::Now() + std::chrono::seconds{5}));
-  }
-  REQUIRE(startup_status.has_value());
-  return *startup_status;
-}
-
 }  // namespace
 
 TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
@@ -122,10 +100,12 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
   SUBCASE("hosts explicit MCP servers and tears down cleanly via RAII") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-raii"),
-                   {MakeFakeStdioServer("demo", "normal")}, /*fail_fast=*/true)
+                   {MakeFakeStdioMcpServer("demo", "normal")},
+                   /*fail_fast=*/true)
                 .has_value());
 
-    CHECK(WaitForStartup(h.loop, *h.mcp).has_value());
+    CHECK(
+        WaitForMcpStartup(h.loop, *h.mcp, std::chrono::seconds{5}).has_value());
 
     std::optional<pike::Status> settled_status;
     const pike::AsyncOp settled_watch = h.mcp->WatchStartup(
@@ -154,7 +134,7 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
   SUBCASE("destruction cancels pending async MCP startup cleanly") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-slow"),
-                   {MakeFakeStdioServer("hang", "slow-init")},
+                   {MakeFakeStdioMcpServer("hang", "slow-init")},
                    /*fail_fast=*/false)
                 .has_value());
     std::optional<pike::Status> startup_status;
@@ -179,11 +159,12 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
       "WatchStartup preserves completed fail_fast errors for late watchers") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-fail-late"),
-                   {MakeFakeStdioServer("broken", "malformed-list")},
+                   {MakeFakeStdioMcpServer("broken", "malformed-list")},
                    /*fail_fast=*/true)
                 .has_value());
 
-    const pike::Status first_status = WaitForStartup(h.loop, *h.mcp);
+    const pike::Status first_status =
+        WaitForMcpStartup(h.loop, *h.mcp, std::chrono::seconds{5});
     REQUIRE_FALSE(first_status.has_value());
 
     std::optional<pike::Status> late_status;

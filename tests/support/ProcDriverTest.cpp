@@ -1,4 +1,5 @@
 #include "ProcTestHelpers.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -235,6 +236,7 @@ TEST_CASE(
 
   SUBCASE("cancellation or timeout stops descendants after the shell exits") {
     for (bool use_deadline : {false, true}) {
+      CAPTURE(use_deadline);
       Captured c;
       ProcDriver::SpawnConfig cfg{};
       if (use_deadline) cfg.deadline = EventLoop::Now() + 150ms;
@@ -861,9 +863,6 @@ TEST_CASE(
     CHECK(driver == nullptr);
 
     // Drain any background teardown timers/reaping cleanly.
-    const pike::OpId settle = loop.CreateOp();
-    (void)loop.ScheduleTimer(EventLoop::Now() + 50ms,
-                             [&] { loop.Complete(settle); });
-    REQUIRE(loop.RunUntil(settle, EventLoop::Now() + 2s).has_value());
+    REQUIRE(pike::test::PumpLoopFor(loop, 50ms, 2s).has_value());
   }
 }

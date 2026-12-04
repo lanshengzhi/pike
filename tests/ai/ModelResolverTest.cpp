@@ -182,11 +182,12 @@ TEST_CASE(
 }
 
 TEST_CASE("ModelResolver formats token counts for display") {
-  CHECK(FormatTokenCount(200000) == "200K");
-  CHECK(FormatTokenCount(128000) == "128K");
-  CHECK(FormatTokenCount(1000000) == "1M");
-  CHECK(FormatTokenCount(1500000) == "1.5M");
-  CHECK(FormatTokenCount(512) == "512");
-  CHECK(FormatTokenCount(0) == "—");
-  CHECK(FormatTokenCount(-1) == "—");
+  constexpr std::pair<std::int64_t, std::string_view> kCases[] = {
+      {200000, "200K"}, {128000, "128K"}, {1000000, "1M"}, {1500000, "1.5M"},
+      {512, "512"},     {0, "—"},         {-1, "—"},
+  };
+  for (const auto& [tokens, expected] : kCases) {
+    CAPTURE(tokens);
+    CHECK(FormatTokenCount(tokens) == expected);
+  }
 }

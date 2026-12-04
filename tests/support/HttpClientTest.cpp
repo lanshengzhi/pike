@@ -1,5 +1,4 @@
-#include "LoopbackHttpServer.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -27,28 +26,12 @@ using pike::ReadFileToString;
 using pike::ai::MockScript;
 using pike::ai::ModelRuntime;
 using pike::ai::StreamEvent;
+using pike::test::RunBufferedHttpSync;
+using pike::test::RunTaskSync;
 using pike::test::ScopedEnv;
+using pike::test::StreamEventCollector;
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
-
-pike::Result<pike::HttpResponse> RunBufferedSync(pike::EventLoop& loop,
-                                                 HttpClient& client,
-                                                 HttpRequest req,
-                                                 std::size_t max_bytes = 0) {
-  std::optional<pike::Result<pike::HttpResponse>> out;
-  auto op = client.StartBuffered(std::move(req), max_bytes,
-                                 [&](auto r) { out = std::move(r); });
-  if (!op.has_value()) {
-    return std::unexpected(op.error());
-  }
-  if (auto st = loop.RunUntil(*op, pike::EventLoop::Now() + 5s);
-      !st.has_value()) {
-    (void)client.Cancel(*op);
-    return std::unexpected(st.error());
-  }
-  REQUIRE(out.has_value());
-  return std::move(*out);
-}
 
 }  // namespace
 
@@ -75,7 +58,7 @@ TEST_CASE("HttpClient buffers responses up to the requested byte limit") {
   CHECK_FALSE(client->Tracing());
 
   SUBCASE("complete response includes body, status, and headers") {
-    const auto full = RunBufferedSync(
+    const auto full = RunBufferedHttpSync(
         loop, *client, {.method = "GET", .url = server.BaseUrl() + "/full"});
     REQUIRE(full.has_value());
     CHECK(full->http_status == 200);
@@ -85,7 +68,7 @@ TEST_CASE("HttpClient buffers responses up to the requested byte limit") {
   }
 
   SUBCASE("oversized response returns a truncated prefix") {
-    const auto capped = RunBufferedSync(
+    const auto capped = RunBufferedHttpSync(
         loop, *client, {.method = "GET", .url = server.BaseUrl() + "/cap"}, 8);
     REQUIRE(capped.has_value());
     CHECK(capped->truncated);
@@ -105,10 +88,10 @@ TEST_CASE("HttpClient can opt out of configured tracing") {
   REQUIRE(server.ok());
   HttpClient untraced = HttpClient::CreateUntraced(loop);
   CHECK_FALSE(untraced.Tracing());
-  REQUIRE(RunBufferedSync(loop, untraced,
-                          {.method = "POST",
-                           .url = server.BaseUrl() + "/tok",
-                           .body = "secret"})
+  REQUIRE(RunBufferedHttpSync(loop, untraced,
+                              {.method = "POST",
+                               .url = server.BaseUrl() + "/tok",
+                               .body = "secret"})
               .has_value());
   CHECK_FALSE(ReadFileToString(untraced_path).has_value());
 }
@@ -146,17 +129,12 @@ TEST_CASE("HttpClient records replayable traces with credentials redacted") {
   const ScopedEnv trace("PIKE_TRACE", path);
   pike::EventLoop loop;
 
-  const std::string payload =
-      "data: "
-      "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-      "\"trace\"},\"finish_reason\":null}]}\r\n\r\n"
-      "data: "
-      "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" "
-      "ok\"},\"finish_reason\":null}]}\r\n\r\n"
-      "data: [DONE]\r\n\r\n"
-      "data: "
-      "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-      "\"stop\"}]}\r\n\r\n";
+  const std::string payload = pike::test::sse::StreamBuilder{}
+                                  .ChatDelta("trace")
+                                  .ChatDelta(" ok")
+                                  .ChatDone()
+                                  .ChatDelta({}, {}, "stop")
+                                  .Build();
 
   LoopbackHttpServer server{
       loop, [&](std::string_view) {
@@ -195,6 +173,7 @@ TEST_CASE("HttpClient records replayable traces with credentials redacted") {
   for (std::string_view leaked :
        {"secret-tok", "secret-req-key", "secret-cookie", "secret-set-cookie",
         "secret-resp-key"}) {
+    CAPTURE(leaked);
     CHECK(contents->find(leaked) == std::string::npos);
   }
   CHECK(contents->find(": PIKE_TRACE response-header X-Request-Id: req-1\n") !=
@@ -202,30 +181,12 @@ TEST_CASE("HttpClient records replayable traces with credentials redacted") {
 
   ModelRuntime runtime =
       ModelRuntime::CreateMock(MockScript{.sse_replay = *contents});
-  std::string replayed_text;
-  bool saw_stop = false;
-  std::optional<pike::Status> replay_status;
-  auto replay_op = pike::StartTask(
-      loop,
-      runtime.Inference().Stream(
-          {},
-          [&](const StreamEvent& e) {
-            if (const auto* td = std::get_if<pike::ai::TextDelta>(&e)) {
-              replayed_text += td->text;
-            } else if (const auto* fin =
-                           std::get_if<pike::ai::StreamFinished>(&e)) {
-              saw_stop = (fin->reason == pike::ai::FinishReason::kStop);
-            }
-          }),
-      [&](pike::Status st) { replay_status = std::move(st); });
-  if (!replay_status.has_value() && replay_op.op != 0) {
-    REQUIRE(
-        loop.RunUntil(replay_op.op, pike::EventLoop::Now() + 5s).has_value());
-  }
+  StreamEventCollector collector;
+  const pike::Status replay_status =
+      RunTaskSync(loop, runtime.Inference().Stream({}, collector.Callback()));
   REQUIRE(replay_status.has_value());
-  REQUIRE(replay_status->has_value());
-  CHECK(replayed_text == "trace ok");
-  CHECK(saw_stop);
+  CHECK(collector.text == "trace ok");
+  CHECK(collector.finish == pike::ai::FinishReason::kStop);
 }
 
 TEST_CASE("HttpClient omits requests with record_trace=false from PIKE_TRACE") {
@@ -256,10 +217,10 @@ TEST_CASE("HttpClient omits requests with record_trace=false from PIKE_TRACE") {
   // 1. An untraced buffered request before any traced transfer completes
   //    normally without writing request/response bytes or opening .reqN files.
   const auto probe1 =
-      RunBufferedSync(loop, *client,
-                      {.method = "GET",
-                       .url = server.BaseUrl() + "/probe?step=1",
-                       .record_trace = false});
+      RunBufferedHttpSync(loop, *client,
+                          {.method = "GET",
+                           .url = server.BaseUrl() + "/probe?step=1",
+                           .record_trace = false});
   REQUIRE(probe1.has_value());
   CHECK(probe1->http_status == 200);
   CHECK(probe1->body == R"({"models":["probe-secret-model"]})");
@@ -313,10 +274,10 @@ TEST_CASE("HttpClient omits requests with record_trace=false from PIKE_TRACE") {
 
   // 4. A subsequent record_trace=true request takes .req1 without index gaps.
   const auto traced2 =
-      RunBufferedSync(loop, *client,
-                      {.method = "POST",
-                       .url = server.BaseUrl() + "/v1/messages?step=2",
-                       .body = R"({"step":2})"});
+      RunBufferedHttpSync(loop, *client,
+                          {.method = "POST",
+                           .url = server.BaseUrl() + "/v1/messages?step=2",
+                           .body = R"({"step":2})"});
   REQUIRE(traced2.has_value());
   CHECK(traced2->http_status == 200);
 
@@ -349,10 +310,10 @@ TEST_CASE(
     REQUIRE(client.has_value());
     REQUIRE(client->Tracing());
 
-    const auto resp = RunBufferedSync(loop, *client,
-                                      {.method = "GET",
-                                       .url = server.BaseUrl() + "/models",
-                                       .record_trace = false});
+    const auto resp = RunBufferedHttpSync(loop, *client,
+                                          {.method = "GET",
+                                           .url = server.BaseUrl() + "/models",
+                                           .record_trace = false});
     REQUIRE(resp.has_value());
     CHECK(resp->http_status == 200);
     CHECK(resp->body == "probe-body-payload");

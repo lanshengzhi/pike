@@ -1,4 +1,4 @@
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -26,33 +26,9 @@ using pike::EventLoop;
 using pike::Result;
 using pike::Status;
 using pike::Task;
+using pike::test::PumpLoopFor;
+using pike::test::RunTaskSync;
 using namespace std::chrono_literals;
-
-template <typename T>
-T RunTaskSync(EventLoop& loop, Task<T> task,
-              EventLoop::Milliseconds timeout = 5s) {
-  std::optional<T> out;
-  pike::AsyncOp op = pike::StartTask(
-      loop, std::move(task), [&out](T value) { out = std::move(value); });
-  if (!out.has_value()) {
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + timeout);
-    REQUIRE(pumped.has_value());
-  }
-  REQUIRE(out.has_value());
-  return std::move(*out);
-}
-
-void RunVoidTaskSync(EventLoop& loop, Task<void> task,
-                     EventLoop::Milliseconds timeout = 5s) {
-  bool done = false;
-  pike::AsyncOp op =
-      pike::StartTask(loop, std::move(task), [&done]() { done = true; });
-  if (!done) {
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + timeout);
-    REQUIRE(pumped.has_value());
-  }
-  REQUIRE(done);
-}
 
 Task<int> ImmediateAdd(int a, int b) { co_return a + b; }
 
@@ -187,7 +163,7 @@ TEST_CASE("Task completes without a return value") {
     dst = co_await ImmediateAdd(10, 32);
     co_return;
   };
-  RunVoidTaskSync(loop, assign_coro(side_effect));
+  RunTaskSync(loop, assign_coro(side_effect));
   CHECK(side_effect == 42);
 }
 
@@ -282,7 +258,7 @@ TEST_CASE(
     std::vector<Task<void>> void_tasks;
     void_tasks.push_back(DelayedVoid(loop, 10ms, 10, void_order));
     void_tasks.push_back(DelayedVoid(loop, 2ms, 20, void_order));
-    RunVoidTaskSync(loop, pike::WhenAll(std::move(void_tasks)));
+    RunTaskSync(loop, pike::WhenAll(std::move(void_tasks)));
     CHECK(void_order == std::vector<int>{20, 10});
   }
 
@@ -365,10 +341,7 @@ TEST_CASE(
     REQUIRE(loop.RunUntil(op_id, EventLoop::Now() + 5s).has_value());
 
     // Pump one extra tick so deferred post-suspend cleanup runs off-stack.
-    const pike::OpId drain = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(2ms,
-                                  [&loop, drain]() { loop.Complete(drain); });
-    REQUIRE(loop.RunUntil(drain, EventLoop::Now() + 5s).has_value());
+    REQUIRE(PumpLoopFor(loop, 2ms).has_value());
 
     CHECK(woke_once);
     CHECK_FALSE(woke_second_sleep);
