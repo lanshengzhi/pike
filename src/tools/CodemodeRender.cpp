@@ -12,41 +12,6 @@
 #include <utility>
 #include <vector>
 
-namespace pike::json {
-
-template <>
-struct JsonStruct<pike::tools::codemode::CodemodeCallWire> {
-  static constexpr auto Fields() noexcept {
-    using T = pike::tools::codemode::CodemodeCallWire;
-    return std::tuple{
-        Field("id", &T::id),
-        Field("name", &T::name),
-        Field("args_preview", &T::args_preview),
-        Field("status", &T::status),
-        Field("duration_ms", &T::duration_ms),
-        Field("error_preview", &T::error_preview),
-    };
-  }
-};
-
-template <>
-struct JsonStruct<pike::tools::codemode::CodemodeProgressWire> {
-  static constexpr auto Fields() noexcept {
-    using T = pike::tools::codemode::CodemodeProgressWire;
-    return std::tuple{
-        Field("nested_calls_total", &T::nested_calls_total),
-        Field("nested_calls_running", &T::nested_calls_running),
-        Field("nested_calls_ok", &T::nested_calls_ok),
-        Field("nested_calls_failed", &T::nested_calls_failed),
-        Field("nested_calls_cancelled", &T::nested_calls_cancelled),
-        Field("calls", &T::calls),
-        Field("calls_truncated", &T::calls_truncated),
-    };
-  }
-};
-
-}  // namespace pike::json
-
 namespace pike::tools::codemode {
 
 namespace {

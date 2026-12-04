@@ -1,9 +1,12 @@
 #pragma once
 
+#include "pike/support/JsonCodec.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace pike::tools::bash_kernel {
 
@@ -53,3 +56,46 @@ struct BashDetailsWire {
     std::optional<int> signal, std::optional<std::string_view> signal_name);
 
 }  // namespace pike::tools::bash_kernel
+
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BudgetUsage> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BudgetUsage;
+    return std::tuple{
+        Field("lines", &T::lines),
+        Field("chars", &T::chars),
+        Field("est_tokens", &T::est_tokens),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BashDetailsWire> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BashDetailsWire;
+    return std::tuple{
+        Field("execution_stop", &T::execution_stop),
+        Field("job_id", &T::job_id),
+        Field("exit_code", &T::exit_code),
+        Field("signal", &T::signal),
+        Field("signal_name", &T::signal_name),
+        Field("wall_time_ms", &T::wall_time_ms),
+        Field("foreground_timeout_ms", &T::foreground_timeout_ms),
+        Field("requested_timeout_ms", &T::requested_timeout_ms),
+        Field("orphaned_processes_killed", &T::orphaned_processes_killed),
+        Field("truncated", &T::truncated),
+        Field("binary", &T::binary),
+        Field("lossy", &T::lossy),
+        Field("total_bytes", &T::total_bytes),
+        Field("total_lines", &T::total_lines),
+        Field("spill_elided_bytes", &T::spill_elided_bytes),
+        Field("budget_used", &T::budget_used),
+        Field("spill_path", &T::spill_path),
+        Field("spill_error", &T::spill_error),
+    };
+  }
+};
+
+}  // namespace pike::json
