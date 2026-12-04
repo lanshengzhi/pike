@@ -1,8 +1,7 @@
 #include "pike/tui/TuiApp.hpp"
 
-#include "KeepAwake.hpp"
 #include "TerminalCapabilities.hpp"
-#include "TerminalSession.hpp"
+#include "TextLayout.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
@@ -29,8 +28,10 @@
 #include <string>
 #include <string_view>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -39,366 +40,405 @@ namespace pike::tui {
 namespace {
 
 constexpr std::chrono::hours kLifetime{24 * 365};
-constexpr auto kClipboardListTimeout = std::chrono::milliseconds{1000};
-constexpr auto kClipboardReadTimeout = std::chrono::milliseconds{2000};
-constexpr std::size_t kMaxClipboardListBytes = std::size_t{64} * 1024;
-constexpr std::size_t kMaxClipboardReadBytes = std::size_t{20} * 1024 * 1024;
+constexpr auto kClipListTimeout = std::chrono::milliseconds{1000};
+constexpr auto kClipReadTimeout = std::chrono::milliseconds{2000};
+constexpr std::size_t kMaxClipListBytes = std::size_t{64} * 1024;
+constexpr std::size_t kMaxClipReadBytes = std::size_t{20} * 1024 * 1024;
 
-using pike::ToLowerAscii;
+// ---- Terminal Size & Raw Mode (merged from TerminalSession) ---------------
 
-enum class ClipboardBackend : std::uint8_t {
-  kNone = 0,
-  kWayland,
-  kX11,
-};
-
-struct ClipboardEnvironment {
-  std::string wayland_display{};
-  std::string xdg_session_type{};
-  std::string display{};
-};
-
-struct SelectedClipboardMime {
-  enum class Kind : std::uint8_t {
-    kNone = 0,
-    kImage,
-    kText,
+TerminalSize QueryTerminalSize(int fd) {
+  TerminalSize out{80, 24};
+  winsize sz{};
+  const bool ok = ::ioctl(fd, TIOCGWINSZ, &sz) == 0;
+  auto env_pos = [](const char* k) -> int {
+    const char* v = std::getenv(k);
+    if (!v || !*v) return 0;
+    const auto p = ParseIntExact<int>(v);
+    return (p && *p > 0 && *p <= 10000) ? *p : 0;
   };
+  if (ok && sz.ws_col > 0)
+    out.columns = sz.ws_col;
+  else if (const int c = env_pos("COLUMNS"); c > 0)
+    out.columns = c;
+  if (ok && sz.ws_row > 0)
+    out.rows = sz.ws_row;
+  else if (const int r = env_pos("LINES"); r > 0)
+    out.rows = r;
+  return out;
+}
 
+class RawTerminal {
+ public:
+  RawTerminal() = default;
+  ~RawTerminal() { Restore(); }
+  RawTerminal(const RawTerminal&) = delete;
+  RawTerminal& operator=(const RawTerminal&) = delete;
+  RawTerminal(RawTerminal&& o) noexcept
+      : orig_(o.orig_),
+        raw_(o.raw_),
+        has_orig_(std::exchange(o.has_orig_, false)),
+        active_(std::exchange(o.active_, false)) {}
+  RawTerminal& operator=(RawTerminal&& o) noexcept {
+    if (this != &o) {
+      Restore();
+      orig_ = o.orig_;
+      raw_ = o.raw_;
+      has_orig_ = std::exchange(o.has_orig_, false);
+      active_ = std::exchange(o.active_, false);
+    }
+    return *this;
+  }
+
+  static pike::Result<RawTerminal> Enable() {
+    RawTerminal t;
+    if (::tcgetattr(STDIN_FILENO, &t.orig_) != 0) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        std::string{"cannot read terminal attributes: "} +
+                            std::strerror(errno));
+    }
+    t.raw_ = t.orig_;
+    ::cfmakeraw(&t.raw_);
+    t.raw_.c_cc[VMIN] = 1;
+    t.raw_.c_cc[VTIME] = 0;
+    if (::tcsetattr(STDIN_FILENO, TCSANOW, &t.raw_) != 0) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        std::string{"cannot enable raw terminal mode: "} +
+                            std::strerror(errno));
+    }
+    t.has_orig_ = t.active_ = true;
+    return t;
+  }
+
+  void Suspend() { Restore(); }
+  pike::Status Resume() {
+    if (!has_orig_ || active_) return pike::Ok();
+    if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw_) != 0) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        std::string{"cannot re-enable raw terminal mode: "} +
+                            std::strerror(errno));
+    }
+    active_ = true;
+    return pike::Ok();
+  }
+  void Restore() {
+    if (std::exchange(active_, false)) {
+      (void)::tcsetattr(STDIN_FILENO, TCSANOW, &orig_);
+    }
+  }
+
+ private:
+  termios orig_{};
+  termios raw_{};
+  bool has_orig_{false};
+  bool active_{false};
+};
+
+// ---- Idle-Sleep Inhibitor (merged from KeepAwake) -------------------------
+
+class KeepAwake {
+ public:
+  explicit KeepAwake(pike::EventLoop& loop) : procs_(loop) {}
+  ~KeepAwake() noexcept { Release(); }
+  KeepAwake(const KeepAwake&) = delete;
+  KeepAwake& operator=(const KeepAwake&) = delete;
+  KeepAwake(KeepAwake&&) = delete;
+  KeepAwake& operator=(KeepAwake&&) = delete;
+
+  [[nodiscard]] bool held() const noexcept { return held_; }
+  void Acquire() {
+    if (held_ || ::isatty(STDOUT_FILENO) != 1) return;
+    if (const char* raw = std::getenv("PIKE_KEEP_AWAKE"); raw && *raw) {
+      const auto l = pike::ToLowerAscii(raw);
+      if (l == "0" || l == "false" || l == "off") return;
+    }
+    held_ = true;
+    Spawn(!no_ask_unsupported_);
+  }
+  void Release() noexcept {
+    held_ = false;
+    if (const auto op = std::exchange(op_, 0); op != 0) (void)procs_.Cancel(op);
+  }
+
+ private:
+  static std::optional<const char*> FindExe(const char* a, const char* b) {
+    if (::access(a, X_OK) == 0) return a;
+    if (::access(b, X_OK) == 0) return b;
+    return std::nullopt;
+  }
+
+  void Spawn(bool no_ask) {
+    const auto inh =
+        FindExe("/usr/bin/systemd-inhibit", "/bin/systemd-inhibit");
+    const auto slp = FindExe("/usr/bin/sleep", "/bin/sleep");
+    if (!inh || !slp) return;
+    std::vector<std::string> argv{*inh};
+    if (no_ask) argv.emplace_back("--no-ask-password");
+    argv.insert(argv.end(),
+                {"--what=idle", "--mode=block", "--who=pike",
+                 "--why=pike is running a turn", *slp, "2147483647"});
+    pike::ProcDriver::SpawnConfig cfg{.retain_output = false};
+    auto sp =
+        procs_.Spawn(std::move(argv), cfg, {},
+                     [this](pike::OpId op, const pike::ProcDriver::Outcome& o) {
+                       if (op != op_) return;
+                       op_ = 0;
+                       if (held_ && with_no_ask_ && !no_ask_unsupported_ &&
+                           o.reason == pike::ProcDriver::ExitReason::kExited &&
+                           o.exit_code != 0) {
+                         no_ask_unsupported_ = true;
+                         Spawn(false);
+                       }
+                     });
+    if (sp) {
+      op_ = *sp;
+      with_no_ask_ = no_ask;
+    }
+  }
+
+  pike::ProcDriver procs_;
+  pike::OpId op_{0};
+  bool held_{false};
+  bool with_no_ask_{false};
+  bool no_ask_unsupported_{false};
+};
+
+// ---- Clipboard Helpers ----------------------------------------------------
+
+enum class ClipBackend : std::uint8_t { kNone = 0, kWayland, kX11 };
+
+struct SelectedMime {
+  enum class Kind : std::uint8_t { kNone = 0, kImage, kText };
   Kind kind{Kind::kNone};
-  // Raw target advertised by clipboard server (passed to --type / -t).
   std::string raw_target{};
-  // Normalized base MIME type (lowercased, parameters stripped).
   std::string mime_type{};
 };
 
-struct ClipboardCommandPlan {
-  ClipboardBackend backend{ClipboardBackend::kNone};
-  std::vector<std::string> list_targets_argv{};
-  bool allow_x11_fallback_on_spawn_failure{false};
+struct ClipPlan {
+  ClipBackend backend{ClipBackend::kNone};
+  std::vector<std::string> list_argv{};
+  bool x11_fallback{false};
 };
 
-std::string_view TrimAsciiView(std::string_view text) noexcept {
-  return pike::TrimAscii(text);
+bool ContainsIcase(std::string_view hay, std::string_view needle) {
+  return pike::ToLowerAscii(hay).find(pike::ToLowerAscii(needle)) !=
+         std::string::npos;
 }
 
-bool EqualsAsciiCaseInsensitive(std::string_view a,
-                                std::string_view b) noexcept {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(a[i])) !=
-        std::tolower(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
+std::string BaseMime(std::string_view m) {
+  const auto semi = m.find(';');
+  return pike::ToLowerAscii(
+      pike::TrimAscii(semi == std::string_view::npos ? m : m.substr(0, semi)));
 }
 
-bool ContainsAsciiCaseInsensitive(std::string_view haystack,
-                                  std::string_view needle) noexcept {
-  if (needle.empty()) {
-    return true;
-  }
-  if (haystack.size() < needle.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-    if (EqualsAsciiCaseInsensitive(haystack.substr(i, needle.size()), needle)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-std::string BaseMimeType(std::string_view mime_type) {
-  const std::size_t semi = mime_type.find(';');
-  const std::string_view base =
-      semi == std::string_view::npos ? mime_type : mime_type.substr(0, semi);
-  return ToLowerAscii(TrimAsciiView(base));
-}
-
-bool HasUtf8CharsetParam(std::string_view raw_target) {
-  std::size_t semi = raw_target.find(';');
-  while (semi != std::string_view::npos) {
-    const std::size_t next = raw_target.find(';', semi + 1);
-    const std::string_view param =
-        next == std::string_view::npos
-            ? raw_target.substr(semi + 1)
-            : raw_target.substr(semi + 1, next - (semi + 1));
-    std::string compact;
-    compact.reserve(param.size());
-    for (const char c : param) {
-      if (c != ' ' && c != '\t' && c != '"') {
-        compact.push_back(
-            static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+bool HasUtf8Charset(std::string_view raw) {
+  for (std::size_t semi = raw.find(';'); semi != std::string_view::npos;) {
+    const auto next = raw.find(';', semi + 1);
+    const auto p = next == std::string_view::npos
+                       ? raw.substr(semi + 1)
+                       : raw.substr(semi + 1, next - semi - 1);
+    std::string c;
+    for (const char ch : p) {
+      if (ch != ' ' && ch != '\t' && ch != '"') {
+        c.push_back(pike::ToLowerAsciiChar(ch));
       }
     }
-    if (compact == "charset=utf-8" || compact == "charset=utf8") {
-      return true;
-    }
+    if (c == "charset=utf-8" || c == "charset=utf8") return true;
     semi = next;
   }
   return false;
 }
 
-std::string FirstLineOrFallback(std::string_view text,
-                                std::string_view fallback) {
-  const std::size_t eol = text.find_first_of("\r\n");
-  const std::string_view first =
-      TrimAsciiView(eol == std::string_view::npos ? text : text.substr(0, eol));
-  return first.empty() ? std::string{fallback} : std::string{first};
-}
-
-ClipboardEnvironment ReadClipboardEnvironment() {
-  ClipboardEnvironment env;
-  if (const char* w = std::getenv("WAYLAND_DISPLAY"); w != nullptr) {
-    env.wayland_display = w;
-  }
-  if (const char* s = std::getenv("XDG_SESSION_TYPE"); s != nullptr) {
-    env.xdg_session_type = s;
-  }
-  if (const char* d = std::getenv("DISPLAY"); d != nullptr) {
-    env.display = d;
-  }
-  return env;
-}
-
-ClipboardBackend DetectClipboardBackend(
-    const ClipboardEnvironment& env) noexcept {
-  if (!env.wayland_display.empty() ||
-      EqualsAsciiCaseInsensitive(TrimAsciiView(env.xdg_session_type),
-                                 "wayland")) {
-    return ClipboardBackend::kWayland;
-  }
-  if (!env.display.empty()) {
-    return ClipboardBackend::kX11;
-  }
-  return ClipboardBackend::kNone;
-}
-
-std::vector<std::string> ParseClipboardTargetList(std::string_view raw_output) {
-  std::vector<std::string> out;
-  std::size_t pos = 0;
-  while (pos <= raw_output.size()) {
-    const std::size_t nl = raw_output.find('\n', pos);
-    const std::string_view line = nl == std::string_view::npos
-                                      ? raw_output.substr(pos)
-                                      : raw_output.substr(pos, nl - pos);
-    const std::string_view trimmed = TrimAsciiView(line);
-    if (!trimmed.empty()) {
-      out.emplace_back(trimmed);
-    }
-    if (nl == std::string_view::npos) {
-      break;
-    }
-    pos = nl + 1;
-  }
-  return out;
-}
-
-SelectedClipboardMime SelectPreferredClipboardMime(
-    const std::vector<std::string>& targets) {
-  struct NormalizedTarget {
+SelectedMime SelectClipboardMime(std::string_view raw_list) {
+  struct Target {
     std::string_view raw;
     std::string base;
   };
-  std::vector<NormalizedTarget> normalized;
-  normalized.reserve(targets.size());
-  for (const std::string& t : targets) {
-    if (const std::string_view trimmed = TrimAsciiView(t); !trimmed.empty()) {
-      normalized.push_back({.raw = trimmed, .base = BaseMimeType(trimmed)});
-    }
+  std::vector<Target> norm;
+  for (std::size_t pos = 0; pos <= raw_list.size();) {
+    const auto nl = raw_list.find('\n', pos);
+    const auto line = pike::TrimAscii(nl == std::string_view::npos
+                                          ? raw_list.substr(pos)
+                                          : raw_list.substr(pos, nl - pos));
+    if (!line.empty()) norm.push_back({line, BaseMime(line)});
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
   }
-  auto find_match = [&](auto&& pred) -> const NormalizedTarget* {
-    for (const NormalizedTarget& item : normalized) {
-      if (pred(item)) return &item;
+  auto find_if = [&](auto&& pred) -> const Target* {
+    for (const auto& t : norm) {
+      if (pred(t)) return &t;
     }
     return nullptr;
   };
-
-  constexpr std::array<std::string_view, 4> kPreferredImageMimes = {
-      "image/png", "image/jpeg", "image/webp", "image/gif"};
-  for (const std::string_view preferred : kPreferredImageMimes) {
-    if (const auto* hit = find_match(
-            [preferred](const auto& item) { return item.base == preferred; })) {
-      return {.kind = SelectedClipboardMime::Kind::kImage,
-              .raw_target = std::string{hit->raw},
-              .mime_type = hit->base};
+  for (const std::string_view img :
+       {"image/png", "image/jpeg", "image/webp", "image/gif"}) {
+    if (const auto* h = find_if([&](const auto& t) { return t.base == img; })) {
+      return {SelectedMime::Kind::kImage, std::string{h->raw}, h->base};
     }
   }
-  auto make_text = [](std::string_view raw) {
-    return SelectedClipboardMime{.kind = SelectedClipboardMime::Kind::kText,
-                                 .raw_target = std::string{raw},
-                                 .mime_type = "text/plain"};
+  auto text = [](std::string_view r) {
+    return SelectedMime{SelectedMime::Kind::kText, std::string{r},
+                        "text/plain"};
   };
-  if (const auto* hit = find_match([](const auto& item) {
-        return item.base == "text/plain" && HasUtf8CharsetParam(item.raw);
+  if (const auto* h = find_if([](const auto& t) {
+        return t.base == "text/plain" && HasUtf8Charset(t.raw);
       })) {
-    return make_text(hit->raw);
+    return text(h->raw);
   }
-  if (const auto* hit = find_match([](const auto& item) {
-        return EqualsAsciiCaseInsensitive(item.raw, "UTF8_STRING");
+  if (const auto* h = find_if([](const auto& t) {
+        return pike::ToLowerAscii(t.raw) == "utf8_string";
       })) {
-    return make_text(hit->raw);
+    return text(h->raw);
   }
-  if (const auto* hit = find_match(
-          [](const auto& item) { return item.base == "text/plain"; })) {
-    return make_text(hit->raw);
+  if (const auto* h =
+          find_if([](const auto& t) { return t.base == "text/plain"; })) {
+    return text(h->raw);
   }
-  for (const std::string_view atom : {"TEXT", "STRING"}) {
-    if (const auto* hit = find_match([atom](const auto& item) {
-          return EqualsAsciiCaseInsensitive(item.raw, atom);
-        })) {
-      return make_text(hit->raw);
+  for (const std::string_view a : {"text", "string"}) {
+    if (const auto* h = find_if(
+            [&](const auto& t) { return pike::ToLowerAscii(t.raw) == a; })) {
+      return text(h->raw);
     }
   }
   return {};
 }
 
-std::vector<std::string> ListClipboardTargetsArgv(ClipboardBackend backend) {
-  if (backend == ClipboardBackend::kWayland) {
-    return {"wl-paste", "--list-types"};
-  }
-  if (backend == ClipboardBackend::kX11) {
+std::vector<std::string> ListArgv(ClipBackend b) {
+  if (b == ClipBackend::kWayland) return {"wl-paste", "--list-types"};
+  if (b == ClipBackend::kX11) {
     return {"xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"};
   }
   return {};
 }
 
-ClipboardCommandPlan PlanClipboardProbe(const ClipboardEnvironment& env) {
-  const ClipboardBackend backend = DetectClipboardBackend(env);
-  if (backend == ClipboardBackend::kNone) {
-    return {};
-  }
-  return ClipboardCommandPlan{
-      .backend = backend,
-      .list_targets_argv = ListClipboardTargetsArgv(backend),
-      .allow_x11_fallback_on_spawn_failure =
-          backend == ClipboardBackend::kWayland && !env.display.empty(),
+ClipPlan PlanClipboard() {
+  auto env = [](const char* k) -> std::string_view {
+    const char* v = std::getenv(k);
+    return v ? std::string_view{v} : std::string_view{};
   };
+  const auto wl = env("WAYLAND_DISPLAY");
+  const auto sess =
+      pike::ToLowerAscii(pike::TrimAscii(env("XDG_SESSION_TYPE")));
+  const auto disp = env("DISPLAY");
+  const ClipBackend b = (!wl.empty() || sess == "wayland")
+                            ? ClipBackend::kWayland
+                        : !disp.empty() ? ClipBackend::kX11
+                                        : ClipBackend::kNone;
+  return b == ClipBackend::kNone
+             ? ClipPlan{}
+             : ClipPlan{b, ListArgv(b),
+                        b == ClipBackend::kWayland && !disp.empty()};
 }
 
-std::vector<std::string> BuildClipboardReadArgv(
-    ClipboardBackend backend, const SelectedClipboardMime& selection) {
-  if (selection.kind == SelectedClipboardMime::Kind::kNone) {
-    return {};
+std::vector<std::string> ReadArgv(ClipBackend b, const SelectedMime& sel) {
+  if (b == ClipBackend::kWayland) {
+    return sel.kind == SelectedMime::Kind::kImage
+               ? std::vector<std::string>{"wl-paste", "--type", sel.raw_target,
+                                          "--no-newline"}
+               : std::vector<std::string>{"wl-paste", "--no-newline"};
   }
-  if (backend == ClipboardBackend::kWayland) {
-    if (selection.kind == SelectedClipboardMime::Kind::kImage) {
-      return {"wl-paste", "--type", selection.raw_target, "--no-newline"};
-    }
-    return {"wl-paste", "--no-newline"};
-  }
-  if (backend == ClipboardBackend::kX11) {
-    if (selection.kind == SelectedClipboardMime::Kind::kImage) {
-      return {"xclip", "-selection",         "clipboard",
-              "-t",    selection.raw_target, "-o"};
-    }
-    return {"xclip", "-selection", "clipboard", "-o"};
+  if (b == ClipBackend::kX11) {
+    return sel.kind == SelectedMime::Kind::kImage
+               ? std::vector<std::string>{"xclip", "-selection",   "clipboard",
+                                          "-t",    sel.raw_target, "-o"}
+               : std::vector<std::string>{"xclip", "-selection", "clipboard",
+                                          "-o"};
   }
   return {};
 }
 
-std::vector<std::string> BuildX11TextFallbackArgv() {
-  return {"xsel", "--clipboard", "--output"};
-}
-
-bool IsEmptyClipboardOutput(ClipboardBackend backend, int exit_code,
-                            std::string_view stdout_data,
-                            std::string_view stderr_data) noexcept {
-  if (exit_code == 0) {
-    return stdout_data.empty();
+bool IsEmptyClip(ClipBackend b, int code, std::string_view out,
+                 std::string_view err) {
+  if (code == 0) return out.empty();
+  if (b == ClipBackend::kWayland) {
+    return ContainsIcase(err, "nothing is copied") ||
+           ContainsIcase(err, "no selection");
   }
-  if (backend == ClipboardBackend::kWayland) {
-    return ContainsAsciiCaseInsensitive(stderr_data, "nothing is copied") ||
-           ContainsAsciiCaseInsensitive(stderr_data, "no selection");
-  }
-  if (backend == ClipboardBackend::kX11) {
-    return ContainsAsciiCaseInsensitive(stderr_data, "target ") ||
-           ContainsAsciiCaseInsensitive(stderr_data, "not available") ||
-           ContainsAsciiCaseInsensitive(stderr_data, "can't convert") ||
-           ContainsAsciiCaseInsensitive(stderr_data, "selection is empty");
-  }
-  return false;
+  return b == ClipBackend::kX11 && (ContainsIcase(err, "target ") ||
+                                    ContainsIcase(err, "not available") ||
+                                    ContainsIcase(err, "can't convert") ||
+                                    ContainsIcase(err, "selection is empty"));
 }
 
 std::vector<std::string> SplitShellArgs(std::string_view cmd) {
   std::vector<std::string> out;
-  std::string current;
-  char quote = '\0';
-  for (std::size_t i = 0; i < cmd.size(); ++i) {
-    const char c = cmd[i];
-    if (quote != '\0') {
-      if (c == quote) {
-        quote = '\0';
-      } else {
-        current.push_back(c);
-      }
-      continue;
-    }
-    if (c == '\'' || c == '"') {
-      quote = c;
+  std::string cur;
+  char q = '\0';
+  for (const char c : cmd) {
+    if (q != '\0') {
+      if (c == q)
+        q = '\0';
+      else
+        cur.push_back(c);
+    } else if (c == '\'' || c == '"') {
+      q = c;
     } else if (c == ' ' || c == '\t') {
-      if (!current.empty()) {
-        out.push_back(std::move(current));
-        current.clear();
+      if (!cur.empty()) {
+        out.push_back(std::move(cur));
+        cur.clear();
       }
     } else {
-      current.push_back(c);
+      cur.push_back(c);
     }
   }
-  if (!current.empty()) {
-    out.push_back(std::move(current));
-  }
+  if (!cur.empty()) out.push_back(std::move(cur));
   return out;
 }
+
+// ---- Signal Helpers -------------------------------------------------------
+
+class ScopedSigAction {
+ public:
+  ScopedSigAction(int sig, void (*handler)(int)) noexcept : sig_(sig) {
+    struct sigaction act{};
+    act.sa_handler = handler;
+    sigemptyset(&act.sa_mask);
+    saved_ = ::sigaction(sig, &act, &prev_) == 0;
+  }
+  ~ScopedSigAction() noexcept {
+    if (saved_) (void)::sigaction(sig_, &prev_, nullptr);
+  }
+  ScopedSigAction(const ScopedSigAction&) = delete;
+  ScopedSigAction& operator=(const ScopedSigAction&) = delete;
+  ScopedSigAction(ScopedSigAction&&) = delete;
+  ScopedSigAction& operator=(ScopedSigAction&&) = delete;
+
+ private:
+  int sig_{0};
+  struct sigaction prev_{};
+  bool saved_{false};
+};
 
 sigset_t MakeTerminalSignalMask() noexcept {
   sigset_t mask{};
   sigemptyset(&mask);
-  sigaddset(&mask, SIGWINCH);
-  sigaddset(&mask, SIGTSTP);
-  sigaddset(&mask, SIGHUP);
-  sigaddset(&mask, SIGTERM);
-  sigaddset(&mask, SIGPIPE);
+  for (const int s : {SIGWINCH, SIGTSTP, SIGHUP, SIGTERM, SIGPIPE}) {
+    sigaddset(&mask, s);
+  }
   return mask;
 }
 
-// Blocks terminal lifecycle signals (SIGWINCH, SIGTSTP, SIGHUP, SIGTERM,
-// SIGPIPE) on the calling thread for its lifetime so any helper threads
-// spawned afterwards inherit the blocked mask and never steal process-directed
-// signals from signalfd.
 class ScopedTerminalSignalMask {
  public:
   ScopedTerminalSignalMask() noexcept : mask_(MakeTerminalSignalMask()) {
-    blocked_ = (::pthread_sigmask(SIG_BLOCK, &mask_, &previous_) == 0);
+    blocked_ = ::pthread_sigmask(SIG_BLOCK, &mask_, &prev_) == 0;
   }
-
   ~ScopedTerminalSignalMask() {
-    if (blocked_) {
-      // Drain any pending SIGPIPE generated after signalfd teardown so
-      // restoring `previous_` cannot raise SIGPIPE on exit.
-      if (sigismember(&previous_, SIGPIPE) == 0) {
-        sigset_t pipe_set{};
-        sigemptyset(&pipe_set);
-        sigaddset(&pipe_set, SIGPIPE);
-        sigset_t pending{};
-        sigemptyset(&pending);
-        if (::sigpending(&pending) == 0 &&
-            sigismember(&pending, SIGPIPE) == 1) {
-          const timespec zero{.tv_sec = 0, .tv_nsec = 0};
-          (void)::sigtimedwait(&pipe_set, nullptr, &zero);
-        }
+    if (!blocked_) return;
+    if (sigismember(&prev_, SIGPIPE) == 0) {
+      sigset_t ps{}, pending{};
+      sigemptyset(&ps);
+      sigaddset(&ps, SIGPIPE);
+      sigemptyset(&pending);
+      if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+        const timespec z{0, 0};
+        (void)::sigtimedwait(&ps, nullptr, &z);
       }
-      (void)::pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
     }
+    (void)::pthread_sigmask(SIG_SETMASK, &prev_, nullptr);
   }
-
   [[nodiscard]] bool blocked() const noexcept { return blocked_; }
   [[nodiscard]] const sigset_t& mask() const noexcept { return mask_; }
-
   ScopedTerminalSignalMask(const ScopedTerminalSignalMask&) = delete;
   ScopedTerminalSignalMask& operator=(const ScopedTerminalSignalMask&) = delete;
   ScopedTerminalSignalMask(ScopedTerminalSignalMask&&) = delete;
@@ -406,13 +446,10 @@ class ScopedTerminalSignalMask {
 
  private:
   sigset_t mask_{};
-  sigset_t previous_{};
+  sigset_t prev_{};
   bool blocked_{false};
 };
 
-// SIGWINCH, SIGTSTP, SIGHUP, SIGTERM, and SIGPIPE via signalfd keep resize,
-// suspend, and graceful termination on the single-threaded epoll EventLoop
-// (ADR-0001).
 class TerminalSignalWatcher {
  public:
   TerminalSignalWatcher(pike::EventLoop& loop,
@@ -420,12 +457,12 @@ class TerminalSignalWatcher {
                         std::move_only_function<void()> on_suspend,
                         std::move_only_function<void(int)> on_terminate)
       : loop_(loop) {
-    if (!signal_mask_.blocked()) {
+    if (!mask_.blocked()) {
       status_ = pike::Fail(pike::ErrorCode::kIoError,
                            "failed to block terminal lifecycle signals");
       return;
     }
-    fd_.Reset(::signalfd(-1, &signal_mask_.mask(), SFD_NONBLOCK | SFD_CLOEXEC));
+    fd_.Reset(::signalfd(-1, &mask_.mask(), SFD_NONBLOCK | SFD_CLOEXEC));
     if (!fd_) {
       status_ =
           pike::Fail(pike::ErrorCode::kIoError,
@@ -433,69 +470,57 @@ class TerminalSignalWatcher {
       return;
     }
     const int raw_fd = fd_.Get();
-    const pike::Status registered = loop.RegisterFd(
-        raw_fd, EPOLLIN,
-        [fd = raw_fd, on_resize = std::move(on_resize),
-         on_suspend = std::move(on_suspend),
-         on_terminate = std::move(on_terminate)](std::uint32_t) mutable {
-          bool saw_winch = false;
-          bool saw_tstp = false;
-          int term_signo = 0;
-          signalfd_siginfo info{};
-          while (::read(fd, &info, sizeof(info)) ==
-                 static_cast<ssize_t>(sizeof(info))) {
-            if (info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) {
-              if (term_signo == 0) {
-                term_signo = static_cast<int>(info.ssi_signo);
+    if (auto reg = loop.RegisterFd(
+            raw_fd, EPOLLIN,
+            [raw_fd, on_resize = std::move(on_resize),
+             on_suspend = std::move(on_suspend),
+             on_terminate = std::move(on_terminate)](std::uint32_t) mutable {
+              bool winch = false, tstp = false;
+              int term = 0;
+              signalfd_siginfo info{};
+              while (::read(raw_fd, &info, sizeof(info)) ==
+                     static_cast<ssize_t>(sizeof(info))) {
+                if (info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) {
+                  if (term == 0) term = static_cast<int>(info.ssi_signo);
+                } else if (info.ssi_signo == SIGTSTP) {
+                  tstp = true;
+                } else if (info.ssi_signo == SIGWINCH) {
+                  winch = true;
+                }
               }
-            } else if (info.ssi_signo == SIGTSTP) {
-              saw_tstp = true;
-            } else if (info.ssi_signo == SIGWINCH) {
-              saw_winch = true;
-            }
-          }
-          if (term_signo != 0) {
-            if (on_terminate) on_terminate(term_signo);
-          } else if (saw_tstp) {
-            if (on_suspend) on_suspend();
-          } else if (saw_winch) {
-            if (on_resize) on_resize();
-          }
-        });
-    if (!registered.has_value()) {
+              if (term != 0) {
+                if (on_terminate) on_terminate(term);
+              } else if (tstp) {
+                if (on_suspend) on_suspend();
+              } else if (winch && on_resize) {
+                on_resize();
+              }
+            });
+        !reg) {
       (void)fd_.Close();
-      status_ = registered;
+      status_ = std::move(reg);
     }
   }
-
-  [[nodiscard]] const pike::Status& status() const noexcept { return status_; }
-
   ~TerminalSignalWatcher() {
     if (fd_.Valid()) {
       (void)loop_.RemoveFd(fd_.Get());
       (void)fd_.Close();
     }
   }
-
-  // Drains queued signals after returning from an external editor or SIGTSTP
-  // suspend, returning any SIGHUP/SIGTERM that arrived in the meantime so
-  // termination is never silently dropped.
+  [[nodiscard]] const pike::Status& status() const noexcept { return status_; }
   [[nodiscard]] int DrainPending() const noexcept {
-    if (!fd_) {
-      return 0;
-    }
-    int term_signo = 0;
+    if (!fd_) return 0;
+    int term = 0;
     signalfd_siginfo info{};
     while (::read(fd_.Get(), &info, sizeof(info)) ==
            static_cast<ssize_t>(sizeof(info))) {
       if ((info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) &&
-          term_signo == 0) {
-        term_signo = static_cast<int>(info.ssi_signo);
+          term == 0) {
+        term = static_cast<int>(info.ssi_signo);
       }
     }
-    return term_signo;
+    return term;
   }
-
   TerminalSignalWatcher(const TerminalSignalWatcher&) = delete;
   TerminalSignalWatcher& operator=(const TerminalSignalWatcher&) = delete;
   TerminalSignalWatcher(TerminalSignalWatcher&&) = delete;
@@ -503,41 +528,32 @@ class TerminalSignalWatcher {
 
  private:
   pike::EventLoop& loop_;
-  ScopedTerminalSignalMask signal_mask_{};
+  ScopedTerminalSignalMask mask_{};
   pike::UniqueFd fd_{};
   pike::Status status_{pike::Ok()};
 };
 
-// Concrete POSIX TTY adapter implementing TerminalPort for RunTui.
+// ---- PosixTerminalPort ----------------------------------------------------
+
 class PosixTerminalPort final : public TerminalPort {
  public:
-  PosixTerminalPort(pike::EventLoop& loop, RawTerminal& raw_terminal,
+  PosixTerminalPort(pike::EventLoop& loop, RawTerminal& raw,
                     pike::OpId lifetime_op)
       : loop_(loop),
-        raw_terminal_(raw_terminal),
+        raw_(raw),
         keep_awake_(loop),
-        clipboard_procs_(loop),
+        clip_procs_(loop),
         lifetime_op_(lifetime_op) {}
 
-  PosixTerminalPort(const PosixTerminalPort&) = delete;
-  PosixTerminalPort& operator=(const PosixTerminalPort&) = delete;
-  PosixTerminalPort(PosixTerminalPort&&) = delete;
-  PosixTerminalPort& operator=(PosixTerminalPort&&) = delete;
-
-  ~PosixTerminalPort() override = default;
-
   void WriteOutput(std::string_view bytes) override {
-    std::size_t written = 0;
-    while (written < bytes.size()) {
-      const ssize_t chunk = ::write(STDOUT_FILENO, bytes.data() + written,
-                                    bytes.size() - written);
-      if (chunk < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
+    for (std::size_t off = 0; off < bytes.size();) {
+      const ssize_t n =
+          ::write(STDOUT_FILENO, bytes.data() + off, bytes.size() - off);
+      if (n < 0) {
+        if (errno == EINTR) continue;
         return;
       }
-      written += static_cast<std::size_t>(chunk);
+      off += static_cast<std::size_t>(n);
     }
   }
 
@@ -547,128 +563,89 @@ class PosixTerminalPort final : public TerminalPort {
 
   void ReadClipboardAsync(
       std::function<void(ClipboardPaste)> callback) override {
-    if (!callback) {
+    if (!callback) return;
+    const auto plan = PlanClipboard();
+    if (plan.backend == ClipBackend::kNone) {
+      clip_slot_.Cancel();
+      callback({.kind = ClipboardPaste::Kind::kUnavailable,
+                .error_message = "no Wayland or X11 display detected"});
       return;
     }
-    const ClipboardCommandPlan plan =
-        PlanClipboardProbe(ReadClipboardEnvironment());
-    if (plan.backend == ClipboardBackend::kNone) {
-      clipboard_slot_.Cancel();
-      callback(ClipboardPaste{
-          .kind = ClipboardPaste::Kind::kUnavailable,
-          .error_message = "no Wayland or X11 display detected",
-      });
-      return;
-    }
-    clipboard_slot_.Start(
+    clip_slot_.Start(
         loop_,
-        [&procs = clipboard_procs_, plan](pike::CancelToken token) {
-          return ReadClipboardTask(procs, plan, std::move(token));
+        [&p = clip_procs_, plan](pike::CancelToken tok) {
+          return ReadClipboardTask(p, plan, std::move(tok));
         },
         std::move(callback));
   }
 
   pike::Result<std::string> EditExternally(
       std::string_view editor_cmd, std::string_view initial_text) override {
-    const std::vector<std::string> parts = SplitShellArgs(editor_cmd);
+    const auto parts = SplitShellArgs(editor_cmd);
     if (parts.empty()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "invalid external editor command");
     }
-
-    std::string dir_tmpl = "/tmp/pike-editor-XXXXXX";
-    if (::mkdtemp(dir_tmpl.data()) == nullptr) {
+    std::string dir = "/tmp/pike-editor-XXXXXX";
+    if (::mkdtemp(dir.data()) == nullptr) {
       return pike::Fail(pike::ErrorCode::kIoError,
                         "failed to create temp dir for external editor");
     }
-    const std::string tmp_dir = dir_tmpl;
-    const std::string tmp_file = tmp_dir + "/prompt.md";
-    {
-      pike::UniqueFile f = pike::OpenFile(tmp_file.c_str(), "wb");
-      if (f == nullptr) {
-        std::error_code ec;
-        std::filesystem::remove_all(tmp_dir, ec);
-        return pike::Fail(pike::ErrorCode::kIoError,
-                          "failed to create temp file for external editor");
-      }
-      [[maybe_unused]] const std::size_t written =
-          std::fwrite(initial_text.data(), 1, initial_text.size(), f.get());
+    const std::string file = dir + "/prompt.md";
+    if (auto f = pike::OpenFile(file.c_str(), "wb")) {
+      (void)std::fwrite(initial_text.data(), 1, initial_text.size(), f.get());
       (void)pike::CloseFile(f);
+    } else {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "failed to create temp file for external editor");
     }
 
-    raw_terminal_.Suspend();
-
-    struct sigaction ignore_sig{};
-    ignore_sig.sa_handler = SIG_IGN;
-    sigemptyset(&ignore_sig.sa_mask);
-    struct sigaction prev_int{};
-    struct sigaction prev_quit{};
-    const bool saved_int = (::sigaction(SIGINT, &ignore_sig, &prev_int) == 0);
-    const bool saved_quit =
-        (::sigaction(SIGQUIT, &ignore_sig, &prev_quit) == 0);
-
-    const pid_t pid = ::fork();
+    raw_.Suspend();
     int exit_status = -1;
-    if (pid == 0) {
-      struct sigaction dfl{};
-      dfl.sa_handler = SIG_DFL;
-      sigemptyset(&dfl.sa_mask);
-      (void)::sigaction(SIGINT, &dfl, nullptr);
-      (void)::sigaction(SIGQUIT, &dfl, nullptr);
-      (void)::sigaction(SIGTSTP, &dfl, nullptr);
-      (void)::sigaction(SIGWINCH, &dfl, nullptr);
-      sigset_t empty_mask{};
-      sigemptyset(&empty_mask);
-      (void)::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
-
-      std::vector<std::string> args = parts;
-      args.push_back(tmp_file);
-      std::vector<char*> argv;
-      argv.reserve(args.size() + 1);
-      for (std::string& a : args) {
-        argv.push_back(a.data());
-      }
-      argv.push_back(nullptr);
-      ::execvp(argv[0], argv.data());
-      _exit(127);
-    } else if (pid > 0) {
-      int st = 0;
-      while (::waitpid(pid, &st, 0) < 0) {
-        if (errno != EINTR) break;
-      }
-      if (WIFEXITED(st)) {
-        exit_status = WEXITSTATUS(st);
+    {
+      ScopedSigAction ign_int(SIGINT, SIG_IGN);
+      ScopedSigAction ign_quit(SIGQUIT, SIG_IGN);
+      const pid_t pid = ::fork();
+      if (pid == 0) {
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        for (const int s : {SIGINT, SIGQUIT, SIGTSTP, SIGWINCH}) {
+          (void)::sigaction(s, &dfl, nullptr);
+        }
+        sigset_t empty{};
+        sigemptyset(&empty);
+        (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
+        auto args = parts;
+        args.push_back(file);
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+      } else if (pid > 0) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        if (WIFEXITED(st)) exit_status = WEXITSTATUS(st);
       }
     }
-
-    if (saved_quit) {
-      (void)::sigaction(SIGQUIT, &prev_quit, nullptr);
-    }
-    if (saved_int) {
-      (void)::sigaction(SIGINT, &prev_int, nullptr);
-    }
-    if (auto drain = drain_signals_) {
-      drain();
-    }
-
-    (void)raw_terminal_.Resume();
+    if (auto drain = drain_signals_) drain();
+    (void)raw_.Resume();
 
     std::string updated;
     bool loaded = false;
     if (exit_status == 0) {
-      if (auto content = pike::ReadFileToString(tmp_file);
-          content.has_value()) {
-        updated = std::move(*content);
-        if (updated.ends_with('\n')) {
-          updated.pop_back();
-        }
+      if (auto c = pike::ReadFileToString(file)) {
+        updated = std::move(*c);
+        if (updated.ends_with('\n')) updated.pop_back();
         loaded = true;
       }
     }
-
     std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-
+    std::filesystem::remove_all(dir, ec);
     if (exit_status != 0) {
       return pike::Fail(
           pike::ErrorCode::kIoError,
@@ -682,18 +659,14 @@ class PosixTerminalPort final : public TerminalPort {
   }
 
   void SetKeepAwake(bool active) override {
-    if (active) {
-      keep_awake_.Acquire();
-    } else {
-      keep_awake_.Release();
-    }
+    active ? keep_awake_.Acquire() : keep_awake_.Release();
   }
 
   void NotifyTurnComplete() override {
-    const std::string notify =
-        FormatCompletionNotification(::isatty(STDOUT_FILENO) == 1);
-    if (!notify.empty()) {
-      WriteOutput(notify);
+    if (const auto s =
+            FormatCompletionNotification(::isatty(STDOUT_FILENO) == 1);
+        !s.empty()) {
+      WriteOutput(s);
     }
   }
 
@@ -702,289 +675,199 @@ class PosixTerminalPort final : public TerminalPort {
   }
 
   void SuspendProcess() override {
-    if (suspending_) {
-      return;
-    }
+    if (suspending_) return;
     suspending_ = true;
-
-    const bool was_keep_awake = keep_awake_.held();
+    const bool was_ka = keep_awake_.held();
     keep_awake_.Release();
-    raw_terminal_.Suspend();
-
-    struct sigaction ignore_int{};
-    ignore_int.sa_handler = SIG_IGN;
-    sigemptyset(&ignore_int.sa_mask);
-    struct sigaction prev_int{};
-    const bool saved_int = (::sigaction(SIGINT, &ignore_int, &prev_int) == 0);
-
-    struct sigaction default_tstp{};
-    default_tstp.sa_handler = SIG_DFL;
-    sigemptyset(&default_tstp.sa_mask);
-    struct sigaction prev_tstp{};
-    const bool saved_tstp =
-        (::sigaction(SIGTSTP, &default_tstp, &prev_tstp) == 0);
-
-    sigset_t tstp_set{};
-    sigemptyset(&tstp_set);
-    sigaddset(&tstp_set, SIGTSTP);
-    sigset_t prev_mask{};
-    const bool changed_mask =
-        (::pthread_sigmask(SIG_UNBLOCK, &tstp_set, &prev_mask) == 0);
-
-    (void)::kill(0, SIGTSTP);
-
-    if (changed_mask) {
-      (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
+    raw_.Suspend();
+    {
+      ScopedSigAction ign_int(SIGINT, SIG_IGN);
+      ScopedSigAction dfl_tstp(SIGTSTP, SIG_DFL);
+      sigset_t ts{}, prev{};
+      sigemptyset(&ts);
+      sigaddset(&ts, SIGTSTP);
+      const bool unblocked = ::pthread_sigmask(SIG_UNBLOCK, &ts, &prev) == 0;
+      (void)::kill(0, SIGTSTP);
+      if (unblocked) (void)::pthread_sigmask(SIG_SETMASK, &prev, nullptr);
     }
-    if (saved_tstp) {
-      (void)::sigaction(SIGTSTP, &prev_tstp, nullptr);
-    }
-    if (saved_int) {
-      (void)::sigaction(SIGINT, &prev_int, nullptr);
-    }
-    if (auto drain = drain_signals_) {
-      drain();
-    }
-
-    (void)raw_terminal_.Resume();
-    if (was_keep_awake) {
-      keep_awake_.Acquire();
-    }
+    if (auto drain = drain_signals_) drain();
+    (void)raw_.Resume();
+    if (was_ka) keep_awake_.Acquire();
     suspending_ = false;
   }
 
-  void RequestExit(int /*code*/) override {
+  void RequestExit(int) override {
     keep_awake_.Release();
-    if (lifetime_op_ != 0) {
-      loop_.Complete(lifetime_op_);
-    }
+    if (lifetime_op_ != 0) loop_.Complete(lifetime_op_);
   }
 
  private:
-  static pike::ProcDriver::SpawnConfig MakeClipboardSpawnConfig(
-      std::chrono::milliseconds timeout, std::size_t max_bytes) {
-    pike::ProcDriver::SpawnConfig cfg;
-    cfg.max_output_bytes = max_bytes;
-    cfg.retain_output = true;
-    cfg.deadline = pike::EventLoop::Now() + timeout;
-    cfg.termination_grace = pike::EventLoop::Milliseconds{0};
-    cfg.working_directory = "/";
-    return cfg;
-  }
-
-  static std::string UnavailableClipboardHint(bool started_on_wayland,
-                                              ClipboardBackend backend) {
-    if (started_on_wayland && backend == ClipboardBackend::kX11) {
+  static std::string UnavailableHint(bool started_wl, ClipBackend b) {
+    if (started_wl && b == ClipBackend::kX11) {
       return "clipboard utility unavailable (install wl-clipboard, xclip, or "
              "xsel)";
     }
-    if (backend == ClipboardBackend::kWayland) {
-      return "clipboard utility unavailable (install wl-clipboard)";
-    }
-    return "clipboard utility unavailable (install xclip or xsel)";
+    return b == ClipBackend::kWayland
+               ? "clipboard utility unavailable (install wl-clipboard)"
+               : "clipboard utility unavailable (install xclip or xsel)";
   }
 
-  static ClipboardPaste MakeClipboardOutcomeError(
-      const pike::ProcDriver::Outcome& outcome, std::string_view context) {
-    if (outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
+  static ClipboardPaste MakeOutcomeError(const pike::ProcDriver::Outcome& o,
+                                         std::string_view ctx) {
+    if (o.reason == pike::ProcDriver::ExitReason::kTimeout) {
       return {.kind = ClipboardPaste::Kind::kError,
-              .error_message = std::string{context} + " timed out"};
+              .error_message = std::string{ctx} + " timed out"};
     }
-    if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
+    if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
       return {.kind = ClipboardPaste::Kind::kError,
-              .error_message = std::string{context} + " terminated by signal " +
-                               std::to_string(outcome.term_signal)};
+              .error_message = std::string{ctx} + " terminated by signal " +
+                               std::to_string(o.term_signal)};
     }
-    return {
-        .kind = ClipboardPaste::Kind::kError,
-        .error_message = FirstLineOrFallback(
-            outcome.stderr_data, std::string{context} + " exited with code " +
-                                     std::to_string(outcome.exit_code)),
-    };
+    const auto first = FirstLineTrimmed(o.stderr_data);
+    return {.kind = ClipboardPaste::Kind::kError,
+            .error_message = first.empty()
+                                 ? (std::string{ctx} + " exited with code " +
+                                    std::to_string(o.exit_code))
+                                 : std::string{first}};
   }
 
-  static auto AwaitClipboardCommand(pike::ProcDriver& procs,
-                                    std::vector<std::string> argv,
-                                    std::chrono::milliseconds timeout,
-                                    std::size_t max_bytes,
-                                    pike::CancelToken token) {
+  static auto AwaitClip(pike::ProcDriver& procs, std::vector<std::string> argv,
+                        std::chrono::milliseconds timeout,
+                        std::size_t max_bytes, pike::CancelToken tok) {
     return pike::AwaitAsyncOp<pike::Result<pike::ProcDriver::Outcome>>(
         [&procs, argv = std::move(argv), timeout,
-         max_bytes](auto on_complete) mutable -> pike::AsyncOp {
-          auto spawned = procs.Spawn(
-              std::move(argv), MakeClipboardSpawnConfig(timeout, max_bytes),
+         max_bytes](auto on_done) mutable -> pike::AsyncOp {
+          pike::ProcDriver::SpawnConfig cfg{
+              .max_output_bytes = max_bytes,
+              .retain_output = true,
+              .deadline = pike::EventLoop::Now() + timeout,
+              .termination_grace = pike::EventLoop::Milliseconds{0},
+              .working_directory = "/",
+          };
+          auto sp = procs.Spawn(
+              std::move(argv), std::move(cfg),
               [](pike::ProcDriver::Stream, std::string_view) {},
-              [cb = on_complete](
-                  pike::OpId,
-                  const pike::ProcDriver::Outcome& outcome) mutable {
-                cb(outcome);
+              [cb = on_done](pike::OpId,
+                             const pike::ProcDriver::Outcome& o) mutable {
+                cb(o);
               });
-          if (!spawned.has_value()) {
-            on_complete(
-                pike::Fail(spawned.error().code, spawned.error().message));
+          if (!sp) {
+            on_done(pike::Fail(sp.error().code, sp.error().message));
             return {};
           }
-          const pike::OpId op = *spawned;
-          return pike::AsyncOp{
-              .op = op,
-              .cancel = [&procs, op]() { (void)procs.Cancel(op); },
-          };
+          return {*sp, [&procs, op = *sp]() { (void)procs.Cancel(op); }};
         },
         []() -> pike::Result<pike::ProcDriver::Outcome> {
           return pike::ProcDriver::Outcome{
               .reason = pike::ProcDriver::ExitReason::kCancelled};
         },
-        std::move(token));
+        std::move(tok));
   }
 
-  static std::optional<ClipboardPaste> CheckClipboardOutcome(
-      const pike::Result<pike::ProcDriver::Outcome>& result,
-      ClipboardBackend backend, std::string_view context) {
-    if (!result.has_value()) {
+  static std::optional<ClipboardPaste> CheckOutcome(
+      const pike::Result<pike::ProcDriver::Outcome>& r, ClipBackend b,
+      std::string_view ctx) {
+    if (!r) {
       return ClipboardPaste{
           .kind = ClipboardPaste::Kind::kError,
-          .error_message =
-              std::string{pike::ErrorCodeName(result.error().code)} + ": " +
-              result.error().message,
-      };
+          .error_message = std::string{pike::ErrorCodeName(r.error().code)} +
+                           ": " + r.error().message};
     }
-    const pike::ProcDriver::Outcome& outcome = *result;
-    if (outcome.reason != pike::ProcDriver::ExitReason::kExited) {
-      return MakeClipboardOutcomeError(outcome, context);
+    if (r->reason != pike::ProcDriver::ExitReason::kExited) {
+      return MakeOutcomeError(*r, ctx);
     }
-    if (outcome.exit_code != 0) {
-      if (IsEmptyClipboardOutput(backend, outcome.exit_code,
-                                 outcome.stdout_data, outcome.stderr_data)) {
-        return ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty};
-      }
-      return MakeClipboardOutcomeError(outcome, context);
+    if (r->exit_code != 0) {
+      return IsEmptyClip(b, r->exit_code, r->stdout_data, r->stderr_data)
+                 ? ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty}
+                 : MakeOutcomeError(*r, ctx);
     }
-    if (outcome.stdout_truncated) {
+    if (r->stdout_truncated) {
       return ClipboardPaste{
           .kind = ClipboardPaste::Kind::kError,
-          .error_message = "clipboard content exceeds 20 MB limit",
-      };
+          .error_message = "clipboard content exceeds 20 MB limit"};
     }
     return std::nullopt;
   }
 
-  static ClipboardPaste MakeClipboardPayload(
-      std::string_view stdout_data, const SelectedClipboardMime& selected) {
-    if (stdout_data.empty()) {
-      return {.kind = ClipboardPaste::Kind::kEmpty};
+  static ClipboardPaste MakePayload(std::string_view data,
+                                    const SelectedMime& sel) {
+    if (data.empty()) return {.kind = ClipboardPaste::Kind::kEmpty};
+    if (sel.kind == SelectedMime::Kind::kImage) {
+      const auto* p = reinterpret_cast<const std::uint8_t*>(data.data());
+      return {.kind = ClipboardPaste::Kind::kImage,
+              .bytes = {p, p + data.size()},
+              .mime_type = sel.mime_type};
     }
-    if (selected.kind == SelectedClipboardMime::Kind::kImage) {
-      const auto* raw_ptr =
-          reinterpret_cast<const std::uint8_t*>(stdout_data.data());
-      return {
-          .kind = ClipboardPaste::Kind::kImage,
-          .bytes =
-              std::vector<std::uint8_t>(raw_ptr, raw_ptr + stdout_data.size()),
-          .mime_type = selected.mime_type,
-      };
-    }
-    return {
-        .kind = ClipboardPaste::Kind::kText,
-        .text = std::string{stdout_data},
-        .mime_type = selected.mime_type,
-    };
+    return {.kind = ClipboardPaste::Kind::kText,
+            .text = std::string{data},
+            .mime_type = sel.mime_type};
   }
 
   static pike::Task<ClipboardPaste> ReadClipboardTask(pike::ProcDriver& procs,
-                                                      ClipboardCommandPlan plan,
-                                                      pike::CancelToken token) {
-    const bool started_on_wayland = plan.backend == ClipboardBackend::kWayland;
-    ClipboardBackend backend = plan.backend;
-    auto probe = co_await AwaitClipboardCommand(
-        procs, std::move(plan.list_targets_argv), kClipboardListTimeout,
-        kMaxClipboardListBytes, token);
-
-    if (probe.has_value() &&
-        probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed &&
-        backend == ClipboardBackend::kWayland &&
-        plan.allow_x11_fallback_on_spawn_failure) {
-      backend = ClipboardBackend::kX11;
-      probe = co_await AwaitClipboardCommand(
-          procs, ListClipboardTargetsArgv(ClipboardBackend::kX11),
-          kClipboardListTimeout, kMaxClipboardListBytes, token);
+                                                      ClipPlan plan,
+                                                      pike::CancelToken tok) {
+    const bool started_wl = plan.backend == ClipBackend::kWayland;
+    ClipBackend b = plan.backend;
+    auto probe = co_await AwaitClip(procs, std::move(plan.list_argv),
+                                    kClipListTimeout, kMaxClipListBytes, tok);
+    if (probe && probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed &&
+        b == ClipBackend::kWayland && plan.x11_fallback) {
+      b = ClipBackend::kX11;
+      probe = co_await AwaitClip(procs, ListArgv(b), kClipListTimeout,
+                                 kMaxClipListBytes, tok);
     }
-
-    if (probe.has_value() &&
-        probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-      if (backend == ClipboardBackend::kX11) {
-        auto xsel = co_await AwaitClipboardCommand(
-            procs, BuildX11TextFallbackArgv(), kClipboardReadTimeout,
-            kMaxClipboardReadBytes, token);
-        if (xsel.has_value() &&
+    if (probe && probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      if (b == ClipBackend::kX11) {
+        auto xsel =
+            co_await AwaitClip(procs, {"xsel", "--clipboard", "--output"},
+                               kClipReadTimeout, kMaxClipReadBytes, tok);
+        if (xsel &&
             xsel->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
           co_return ClipboardPaste{
               .kind = ClipboardPaste::Kind::kUnavailable,
-              .error_message = UnavailableClipboardHint(started_on_wayland,
-                                                        ClipboardBackend::kX11),
-          };
+              .error_message = UnavailableHint(started_wl, b)};
         }
-        if (auto err = CheckClipboardOutcome(xsel, ClipboardBackend::kX11,
-                                             "clipboard read");
-            err.has_value()) {
+        if (auto err = CheckOutcome(xsel, b, "clipboard read")) {
           co_return std::move(*err);
         }
-        co_return MakeClipboardPayload(
-            xsel->stdout_data,
-            SelectedClipboardMime{.kind = SelectedClipboardMime::Kind::kText,
-                                  .mime_type = "text/plain"});
+        co_return MakePayload(xsel->stdout_data,
+                              {SelectedMime::Kind::kText, {}, "text/plain"});
       }
-      co_return ClipboardPaste{
-          .kind = ClipboardPaste::Kind::kUnavailable,
-          .error_message =
-              UnavailableClipboardHint(started_on_wayland, backend),
-      };
+      co_return ClipboardPaste{.kind = ClipboardPaste::Kind::kUnavailable,
+                               .error_message = UnavailableHint(started_wl, b)};
     }
-
-    if (auto err = CheckClipboardOutcome(probe, backend, "clipboard probe");
-        err.has_value()) {
+    if (auto err = CheckOutcome(probe, b, "clipboard probe")) {
       co_return std::move(*err);
     }
-    const SelectedClipboardMime selected = SelectPreferredClipboardMime(
-        ParseClipboardTargetList(probe->stdout_data));
-    if (selected.kind == SelectedClipboardMime::Kind::kNone) {
+    const auto sel = SelectClipboardMime(probe->stdout_data);
+    if (sel.kind == SelectedMime::Kind::kNone) {
       co_return ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty};
     }
-
-    auto read = co_await AwaitClipboardCommand(
-        procs, BuildClipboardReadArgv(backend, selected), kClipboardReadTimeout,
-        kMaxClipboardReadBytes, token);
-    if (read.has_value() &&
-        read->reason == pike::ProcDriver::ExitReason::kExited &&
-        read->exit_code != 0 && backend == ClipboardBackend::kX11 &&
-        selected.kind == SelectedClipboardMime::Kind::kText &&
-        !selected.raw_target.empty()) {
-      read = co_await AwaitClipboardCommand(
+    auto rd = co_await AwaitClip(procs, ReadArgv(b, sel), kClipReadTimeout,
+                                 kMaxClipReadBytes, tok);
+    if (rd && rd->reason == pike::ProcDriver::ExitReason::kExited &&
+        rd->exit_code != 0 && b == ClipBackend::kX11 &&
+        sel.kind == SelectedMime::Kind::kText && !sel.raw_target.empty()) {
+      rd = co_await AwaitClip(
           procs,
-          std::vector<std::string>{"xclip", "-selection", "clipboard", "-t",
-                                   selected.raw_target, "-o"},
-          kClipboardReadTimeout, kMaxClipboardReadBytes, token);
+          {"xclip", "-selection", "clipboard", "-t", sel.raw_target, "-o"},
+          kClipReadTimeout, kMaxClipReadBytes, tok);
     }
-
-    if (read.has_value() &&
-        read->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-      co_return ClipboardPaste{
-          .kind = ClipboardPaste::Kind::kUnavailable,
-          .error_message =
-              UnavailableClipboardHint(started_on_wayland, backend),
-      };
+    if (rd && rd->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      co_return ClipboardPaste{.kind = ClipboardPaste::Kind::kUnavailable,
+                               .error_message = UnavailableHint(started_wl, b)};
     }
-    if (auto err = CheckClipboardOutcome(read, backend, "clipboard read");
-        err.has_value()) {
+    if (auto err = CheckOutcome(rd, b, "clipboard read")) {
       co_return std::move(*err);
     }
-    co_return MakeClipboardPayload(read->stdout_data, selected);
+    co_return MakePayload(rd->stdout_data, sel);
   }
 
   pike::EventLoop& loop_;
-  RawTerminal& raw_terminal_;
+  RawTerminal& raw_;
   KeepAwake keep_awake_;
-  pike::ProcDriver clipboard_procs_;
-  pike::ActiveTaskSlot clipboard_slot_{};
+  pike::ProcDriver clip_procs_;
+  pike::ActiveTaskSlot clip_slot_{};
   pike::OpId lifetime_op_{0};
   std::function<void()> drain_signals_{};
   bool suspending_{false};
@@ -994,99 +877,78 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
                       const TuiOptions& options,
                       const std::shared_ptr<TuiSession*>& active_session) {
   auto raw = RawTerminal::Enable();
-  if (!raw.has_value()) {
+  if (!raw) {
     std::fprintf(stderr, "%s\n", pike::FormatError(raw.error()).c_str());
     return 2;
   }
-
-  const TerminalSize init_size = QueryTerminalSize(STDOUT_FILENO);
-
-  pike::EventLoop& loop = channel.Loop();
-  const pike::OpId lifetime_op = loop.CreateOp();
+  const auto init_sz = QueryTerminalSize(STDOUT_FILENO);
+  auto& loop = channel.Loop();
+  const auto lifetime_op = loop.CreateOp();
   PosixTerminalPort port{loop, *raw, lifetime_op};
-  TuiSession session{channel, port, options, init_size.columns, init_size.rows};
+  TuiSession session{channel, port, options, init_sz.columns, init_sz.rows};
 
   int signal_exit_code = 0;
   pike::Status pumped;
   {
-    auto sync_resize = [&session]() {
-      const TerminalSize sz = QueryTerminalSize(STDOUT_FILENO);
-      session.Resize(sz.columns, sz.rows);
-    };
-    auto on_terminate = [&session, &signal_exit_code](int signo) {
-      if (signal_exit_code == 0) {
-        signal_exit_code = 128 + signo;
-      }
+    auto on_term = [&session, &signal_exit_code](int signo) {
+      if (signal_exit_code == 0) signal_exit_code = 128 + signo;
       session.HandleEof(signal_exit_code);
     };
-    TerminalSignalWatcher signal_watcher{
-        loop, sync_resize, [&session]() { session.HandleSuspendSignal(); },
-        on_terminate};
-    if (!signal_watcher.status().has_value()) {
+    TerminalSignalWatcher watcher{
+        loop,
+        [&session]() {
+          const auto sz = QueryTerminalSize(STDOUT_FILENO);
+          session.Resize(sz.columns, sz.rows);
+        },
+        [&session]() { session.HandleSuspendSignal(); }, on_term};
+    if (!watcher.status()) {
       std::fprintf(stderr, "%s\n",
-                   pike::FormatError(signal_watcher.status().error()).c_str());
+                   pike::FormatError(watcher.status().error()).c_str());
       return 2;
     }
-
     session.Start();
-    if (active_session) {
-      *active_session = &session;
-    }
-
-    const pike::Status registered = loop.RegisterFd(
-        STDIN_FILENO, EPOLLIN,
-        [&session, &signal_watcher, on_terminate](std::uint32_t /*events*/) {
-          std::array<char, 4096> buffer{};
-          const ssize_t bytes =
-              ::read(STDIN_FILENO, buffer.data(), buffer.size());
-          if (bytes > 0) {
-            session.SendInputBytes(std::string_view(
-                buffer.data(), static_cast<std::size_t>(bytes)));
-          } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN &&
+    if (active_session) *active_session = &session;
+    if (auto reg = loop.RegisterFd(
+            STDIN_FILENO, EPOLLIN,
+            [&session, &watcher, on_term](std::uint32_t) {
+              std::array<char, 4096> buf{};
+              const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
+              if (n > 0) {
+                session.SendInputBytes(
+                    {buf.data(), static_cast<std::size_t>(n)});
+              } else if (n == 0 || (errno != EINTR && errno != EAGAIN &&
                                     errno != EWOULDBLOCK)) {
-            if (const int term_signo = signal_watcher.DrainPending();
-                term_signo != 0) {
-              on_terminate(term_signo);
-            } else {
-              session.HandleEof(bytes == 0 ? 0 : 1);
-            }
-          }
-        });
-    if (!registered.has_value()) {
-      if (active_session) {
-        *active_session = nullptr;
-      }
+                if (const int s = watcher.DrainPending(); s != 0)
+                  on_term(s);
+                else
+                  session.HandleEof(n == 0 ? 0 : 1);
+              }
+            });
+        !reg) {
+      if (active_session) *active_session = nullptr;
       session.Stop();
-      std::fprintf(stderr, "%s\n",
-                   pike::FormatError(registered.error()).c_str());
+      std::fprintf(stderr, "%s\n", pike::FormatError(reg.error()).c_str());
       return 2;
     }
-
-    port.SetDrainSignals([&signal_watcher, on_terminate]() {
-      if (const int term_signo = signal_watcher.DrainPending();
-          term_signo != 0) {
-        on_terminate(term_signo);
-      }
+    port.SetDrainSignals([&watcher, on_term]() {
+      if (const int s = watcher.DrainPending(); s != 0) on_term(s);
     });
-    if (const TerminalSize sz = QueryTerminalSize(STDOUT_FILENO);
-        sz.columns != init_size.columns || sz.rows != init_size.rows) {
+    if (const auto sz = QueryTerminalSize(STDOUT_FILENO);
+        sz.columns != init_sz.columns || sz.rows != init_sz.rows) {
       session.Resize(sz.columns, sz.rows);
     }
     pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
     (void)loop.RemoveFd(STDIN_FILENO);
     if (signal_exit_code == 0) {
-      if (const int term_signo = signal_watcher.DrainPending();
-          term_signo != 0) {
-        signal_exit_code = 128 + term_signo;
+      if (const int s = watcher.DrainPending(); s != 0) {
+        signal_exit_code = 128 + s;
       }
     }
     port.SetDrainSignals({});
   }
-  if (active_session) {
-    *active_session = nullptr;
-  }
+  if (active_session) *active_session = nullptr;
   session.Stop();
-  if (!pumped.has_value() && !session.ExitRequested()) {
+  if (!pumped && !session.ExitRequested()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
     return 1;
   }
@@ -1096,55 +958,48 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
-  // Block terminal lifecycle signals before SessionChannel::Open() spawns
-  // OffloadPool or library helper threads so every thread inherits the mask.
-  const ScopedTerminalSignalMask early_signal_mask;
-  if (!early_signal_mask.blocked()) {
+  const ScopedTerminalSignalMask early_mask;
+  if (!early_mask.blocked()) {
     std::fprintf(stderr, "failed to block terminal lifecycle signals\n");
     return 2;
   }
-  auto needs_trust_prompt = std::make_shared<bool>(false);
-  auto startup_trust_check = std::make_shared<bool>(true);
-  pike::frontend::SessionChannel::Options runtime_options = options.runtime;
-  runtime_options.resources.has_ui = true;
-  runtime_options.async_mcp_startup = true;
-  if (!runtime_options.resources.trust_prompt) {
-    runtime_options.resources.trust_prompt =
-        [needs_trust_prompt, startup_trust_check](
-            std::string_view /*cwd*/,
-            const std::vector<pike::config::ProjectTrustOption>& /*choices*/)
+  auto needs_trust = std::make_shared<bool>(false);
+  auto startup_check = std::make_shared<bool>(true);
+  auto rt_opts = options.runtime;
+  rt_opts.resources.has_ui = true;
+  rt_opts.async_mcp_startup = true;
+  if (!rt_opts.resources.trust_prompt) {
+    rt_opts.resources.trust_prompt =
+        [needs_trust, startup_check](
+            std::string_view,
+            const std::vector<pike::config::ProjectTrustOption>&)
         -> std::optional<pike::config::ProjectTrustOption> {
-      if (*startup_trust_check) {
-        *needs_trust_prompt = true;
-      }
+      if (*startup_check) *needs_trust = true;
       return std::nullopt;
     };
   }
   auto active_session = std::make_shared<TuiSession*>(nullptr);
   auto channel = pike::frontend::SessionChannel::Open(
-      std::move(runtime_options),
-      [active_session](std::string_view server_name, std::string_view url) {
-        if (*active_session != nullptr) {
-          (*active_session)->ShowOAuthPrompt(server_name, url);
+      std::move(rt_opts),
+      [active_session](std::string_view srv, std::string_view url) {
+        if (*active_session) {
+          (*active_session)->ShowOAuthPrompt(srv, url);
           return;
         }
         std::fprintf(stderr,
                      "MCP server '%.*s' requires OAuth authorization; open:\n"
                      "%.*s\n",
-                     static_cast<int>(server_name.size()), server_name.data(),
+                     static_cast<int>(srv.size()), srv.data(),
                      static_cast<int>(url.size()), url.data());
       });
-  *startup_trust_check = false;
-  if (!channel.has_value()) {
+  *startup_check = false;
+  if (!channel) {
     std::fprintf(stderr, "%s\n", pike::FormatError(channel.error()).c_str());
     return 2;
   }
-
-  TuiOptions controller_options = options;
-  if (*needs_trust_prompt) {
-    controller_options.prompt_project_trust_on_startup = true;
-  }
-  return RunTuiChannelLoop(**channel, controller_options, active_session);
+  auto ctrl_opts = options;
+  if (*needs_trust) ctrl_opts.prompt_project_trust_on_startup = true;
+  return RunTuiChannelLoop(**channel, ctrl_opts, active_session);
 }
 
 }  // namespace pike::tui

@@ -20,71 +20,61 @@
 namespace pike::tui {
 namespace {
 
-enum class WordCellClass : std::uint8_t {
-  kSpace = 0,
-  kWord,
-  kPunct,
-};
+enum class WordCellClass : std::uint8_t { kSpace = 0, kWord, kPunct };
 
 bool IsUtf8SpaceCodepoint(std::int32_t cp) {
-  if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' ||
-      cp == '\f') {
-    return true;
-  }
+  if (cp == ' ' || (cp >= '\t' && cp <= '\r')) return true;
   const UnicodeCategory cat = Category(cp);
   return cat == UnicodeCategory::kZs || cat == UnicodeCategory::kZl ||
          cat == UnicodeCategory::kZp;
 }
 
-WordCellClass ClassifyGrapheme(std::string_view grapheme, std::int32_t cp) {
-  if (grapheme.size() == 1) {
-    const unsigned char c = static_cast<unsigned char>(grapheme[0]);
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+WordCellClass ClassifyGrapheme(std::string_view g, std::int32_t cp) {
+  if (g.size() == 1) {
+    const auto c = static_cast<unsigned char>(g[0]);
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
       return WordCellClass::kSpace;
-    }
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '_') {
+    return (std::isalnum(c) != 0 || c == '_') ? WordCellClass::kWord
+                                              : WordCellClass::kPunct;
+  }
+  if (IsUtf8SpaceCodepoint(cp)) return WordCellClass::kSpace;
+  switch (Category(cp)) {
+    case UnicodeCategory::kLu:
+    case UnicodeCategory::kLl:
+    case UnicodeCategory::kLt:
+    case UnicodeCategory::kLm:
+    case UnicodeCategory::kLo:
+    case UnicodeCategory::kNd:
+    case UnicodeCategory::kNl:
+    case UnicodeCategory::kNo:
+    case UnicodeCategory::kPc:
       return WordCellClass::kWord;
-    }
-    return WordCellClass::kPunct;
+    default:
+      return WordCellClass::kPunct;
   }
-  if (IsUtf8SpaceCodepoint(cp)) {
-    return WordCellClass::kSpace;
-  }
-  const UnicodeCategory cat = Category(cp);
-  if (cat == UnicodeCategory::kLu || cat == UnicodeCategory::kLl ||
-      cat == UnicodeCategory::kLt || cat == UnicodeCategory::kLm ||
-      cat == UnicodeCategory::kLo || cat == UnicodeCategory::kNd ||
-      cat == UnicodeCategory::kNl || cat == UnicodeCategory::kNo ||
-      cat == UnicodeCategory::kPc) {
-    return WordCellClass::kWord;
-  }
-  return WordCellClass::kPunct;
 }
 
 void AppendLowercaseUtf8(std::string_view text, std::string& out) {
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    const unsigned char raw = static_cast<unsigned char>(text[pos]);
+  for (std::size_t pos = 0; pos < text.size();) {
+    const auto raw = static_cast<unsigned char>(text[pos]);
     if (raw < 0x80) {
       out.push_back(static_cast<char>(std::tolower(raw)));
       ++pos;
       continue;
     }
-    const Utf8Decoded decoded = DecodeUtf8(text.substr(pos));
-    if (decoded.bytes == 0 || decoded.codepoint < 0) {
+    const Utf8Decoded dec = DecodeUtf8(text.substr(pos));
+    if (dec.bytes == 0 || dec.codepoint < 0) {
       out.push_back(text[pos++]);
       continue;
     }
     std::array<char, 4> buf{};
-    const std::size_t enc_len =
-        EncodeUtf8(ToLower(decoded.codepoint), buf.data());
-    if (enc_len > 0) {
-      out.append(buf.data(), enc_len);
+    if (const std::size_t n = EncodeUtf8(ToLower(dec.codepoint), buf.data());
+        n > 0) {
+      out.append(buf.data(), n);
     } else {
-      out.append(text.substr(pos, decoded.bytes));
+      out.append(text.substr(pos, dec.bytes));
     }
-    pos += decoded.bytes;
+    pos += dec.bytes;
   }
 }
 
@@ -92,18 +82,12 @@ std::string NormalizeSearchQuery(std::string_view query) {
   std::string out;
   out.reserve(query.size());
   bool pending_space = false;
-  std::size_t pos = 0;
-  while (pos < query.size()) {
+  for (std::size_t pos = 0; pos < query.size();) {
     const Grapheme g = NextGrapheme(query, pos);
     if (IsUtf8SpaceCodepoint(g.first_cp)) {
-      if (!out.empty()) {
-        pending_space = true;
-      }
+      if (!out.empty()) pending_space = true;
     } else {
-      if (pending_space) {
-        out.push_back(' ');
-        pending_space = false;
-      }
+      if (std::exchange(pending_space, false)) out.push_back(' ');
       AppendLowercaseUtf8(query.substr(g.begin, g.end - g.begin), out);
     }
     pos = g.end;
@@ -113,31 +97,16 @@ std::string NormalizeSearchQuery(std::string_view query) {
 
 bool IsPrintableAsciiLine(std::string_view line) {
   return std::all_of(line.begin(), line.end(), [](char ch) {
-    const unsigned char u = static_cast<unsigned char>(ch);
+    const auto u = static_cast<unsigned char>(ch);
     return u >= 0x20 && u <= 0x7E;
   });
 }
 
-std::string RepeatHorizontalRule(int count) {
-  std::string out;
-  if (count > 0) {
-    out.reserve(static_cast<std::size_t>(count) * 3);
-    for (int i = 0; i < count; ++i) {
-      out += "─";
-    }
-  }
-  return out;
-}
-
 std::string TailFitToWidth(std::string_view text, int max_width) {
-  if (max_width <= 0) {
-    return {};
-  }
+  if (max_width <= 0) return {};
   const int w = VisibleWidth(text);
-  if (w <= max_width) {
-    return std::string{text};
-  }
-  return SliceByColumn(text, w - max_width, w).text;
+  return w <= max_width ? std::string{text}
+                        : SliceByColumn(text, w - max_width, w).text;
 }
 
 struct ScrollbarThumb {
@@ -145,63 +114,228 @@ struct ScrollbarThumb {
   int height{0};
 };
 
-ScrollbarThumb ComputeScrollbarThumb(int transcript_h, int total_transcript,
-                                     int scroll_top, int max_top) {
-  ScrollbarThumb thumb{.top = 0, .height = transcript_h};
-  if (total_transcript <= transcript_h || transcript_h <= 0 || max_top <= 0) {
-    return thumb;
+ScrollbarThumb ComputeScrollbarThumb(int viewport_h, int total, int scroll_top,
+                                     int max_top) {
+  if (total <= viewport_h || viewport_h <= 0 || max_top <= 0) {
+    return {0, viewport_h};
   }
-  thumb.height = std::max(
-      1, static_cast<int>(
-             std::lround((static_cast<double>(transcript_h) * transcript_h) /
-                         static_cast<double>(total_transcript))));
-  if (transcript_h > 1) {
-    thumb.height = std::min(thumb.height, transcript_h - 1);
-  }
-  const int track_range = std::max(1, transcript_h - thumb.height);
-  thumb.top = static_cast<int>(std::lround(
-      (static_cast<double>(scroll_top) / static_cast<double>(max_top)) *
-      static_cast<double>(track_range)));
-  return thumb;
+  int h =
+      std::max(1, static_cast<int>(std::lround(
+                      (static_cast<double>(viewport_h) * viewport_h) / total)));
+  if (viewport_h > 1) h = std::min(h, viewport_h - 1);
+  const int range = std::max(1, viewport_h - h);
+  const int top = static_cast<int>(
+      std::lround((static_cast<double>(scroll_top) / max_top) * range));
+  return {top, h};
 }
 
 std::string FormatScrollbarCell(const Theme* theme, bool on_thumb) {
   const char* glyph = on_thumb ? "┃" : "│";
-  if (theme == nullptr) {
-    return glyph;
-  }
-  return theme->Fg(
-      on_thumb ? ThemeToken::kScrollbarThumb : ThemeToken::kScrollbarTrack,
-      glyph);
+  return theme == nullptr ? std::string{glyph}
+                          : theme->Fg(on_thumb ? ThemeToken::kScrollbarThumb
+                                               : ThemeToken::kScrollbarTrack,
+                                      glyph);
 }
 
-std::string StyleSearchMatch(std::string_view plain_text, bool current,
+std::string StyleSearchMatch(std::string_view plain, bool current,
                              const Theme* theme) {
-  if (theme == nullptr) {
-    return current ? ("\x1b[1;7m" + std::string{plain_text} + "\x1b[22;27m")
-                   : ("\x1b[4m" + std::string{plain_text} + "\x1b[24m");
-  }
-  const std::string base = theme->BgSgr(ThemeToken::kSearchMatchBg) +
-                           theme->FgSgr(ThemeToken::kSearchMatchText);
-  if (current) {
-    return base + "\x1b[1;7m" + std::string{plain_text} + "\x1b[22;27m\x1b[0m";
-  }
-  return base + "\x1b[4m" + std::string{plain_text} + "\x1b[24m\x1b[0m";
+  const char* open = current ? "\x1b[1;7m" : "\x1b[4m";
+  const char* close = current ? "\x1b[22;27m" : "\x1b[24m";
+  if (theme == nullptr) return std::string{open} + std::string{plain} + close;
+  return theme->BgSgr(ThemeToken::kSearchMatchBg) +
+         theme->FgSgr(ThemeToken::kSearchMatchText) + open +
+         std::string{plain} + close + "\x1b[0m";
 }
 
-struct RowHighlightRange {
-  int start_col{0};
-  int end_col{0};
-  bool current{false};
+struct NormSelection {
+  int r0, c0, r1, c1;
 };
+
+NormSelection NormalizeSelection(const FullscreenViewport::TextSelection& s) {
+  NormSelection n{s.anchor_row, s.anchor_col, s.focus_row, s.focus_col};
+  if (n.r0 > n.r1 || (n.r0 == n.r1 && n.c0 > n.c1)) {
+    std::swap(n.r0, n.r1);
+    std::swap(n.c0, n.c1);
+  }
+  return n;
+}
+
+template <typename StyleFn>
+std::string SpliceSpan(std::string_view line, int start_col, int end_col,
+                       int clamp_w, int right_end, bool skip_if_empty,
+                       const StyleFn& style_fn) {
+  const ColumnRange a =
+      ExpandColumnRangeToGraphemes(line, start_col, end_col, clamp_w);
+  if (a.end_col <= a.start_col) return std::string{line};
+  const std::string plain_mid =
+      StripAnsi(SliceByColumn(line, a.start_col, a.end_col).text);
+  if (skip_if_empty && plain_mid.empty()) return std::string{line};
+  return SliceByColumn(line, 0, a.start_col).text + style_fn(plain_mid) +
+         SliceByColumn(line, a.end_col, right_end).text;
+}
+
+std::string ApplySelectionHighlight(
+    std::string_view line, int doc_row,
+    const FullscreenViewport::TextSelection& sel, int max_width,
+    const Theme* theme) {
+  if (!sel.HasRange()) return std::string{line};
+  const auto n = NormalizeSelection(sel);
+  if (doc_row < n.r0 || doc_row > n.r1) return std::string{line};
+  const int start = doc_row == n.r0 ? std::max(0, n.c0) : 0;
+  const int end =
+      doc_row == n.r1 ? std::clamp(n.c1, start, max_width) : max_width;
+  return SpliceSpan(
+      line, start, end, max_width, max_width, true, [&](const std::string& p) {
+        return theme != nullptr
+                   ? theme->Bg(ThemeToken::kSelectedBg, theme->Inverse(p))
+                   : ("\x1b[7m" + p + "\x1b[27m");
+      });
+}
+
+std::string MatchKey(const FullscreenViewport::SearchMatch& m) {
+  if (m.segments.empty()) return {};
+  const auto& f = m.segments.front();
+  const auto& l = m.segments.back();
+  return std::to_string(f.row) + ":" + std::to_string(f.start_col) + ":" +
+         std::to_string(l.row) + ":" + std::to_string(l.end_col);
+}
+
+std::string ApplySearchHighlightsForRow(
+    std::string_view line, int doc_row,
+    const std::vector<FullscreenViewport::SearchMatch>& matches,
+    int selected_index, int max_width, const Theme* theme) {
+  if (matches.empty() || selected_index < 0 || max_width <= 0) {
+    return std::string{line};
+  }
+  const auto it = std::lower_bound(
+      matches.begin(), matches.end(), doc_row, [](const auto& m, int row) {
+        return m.segments.empty() || m.segments.back().row < row;
+      });
+  struct Range {
+    int start, end;
+    bool current;
+  };
+  std::vector<Range> ranges;
+  for (auto cur = it; cur != matches.end(); ++cur) {
+    if (cur->segments.empty() || cur->segments.front().row > doc_row) break;
+    const bool is_cur =
+        static_cast<int>(cur - matches.begin()) == selected_index;
+    for (const auto& seg : cur->segments) {
+      if (seg.row != doc_row) continue;
+      const int s = std::clamp(seg.start_col, 0, max_width);
+      const int e = std::clamp(seg.end_col, 0, max_width);
+      if (e > s) ranges.push_back({s, e, is_cur});
+    }
+  }
+  if (ranges.empty()) return std::string{line};
+  std::sort(ranges.begin(), ranges.end(),
+            [](const Range& a, const Range& b) { return a.start > b.start; });
+  std::string out{line};
+  for (const auto& r : ranges) {
+    const int full_w = VisibleWidth(out);
+    const int cap_w = std::min(max_width, full_w);
+    out = SpliceSpan(out, std::min(r.start, cap_w), std::min(r.end, cap_w),
+                     cap_w, full_w, false, [&](const std::string& p) {
+                       return StyleSearchMatch(p, r.current, theme);
+                     });
+  }
+  return out;
+}
+
+void IndexSearchLine(std::string_view plain, int row,
+                     FullscreenViewport::SearchCorpus& corpus,
+                     bool& pending_sep) {
+  auto flush_sep = [&]() {
+    if (std::exchange(pending_sep, false)) corpus.text.push_back(' ');
+  };
+  if (IsPrintableAsciiLine(plain)) {
+    for (std::size_t i = 0; i < plain.size();) {
+      if (plain[i] == ' ') {
+        if (!corpus.text.empty()) pending_sep = true;
+        ++i;
+        continue;
+      }
+      std::size_t end = i + 1;
+      while (end < plain.size() && plain[end] != ' ') ++end;
+      flush_sep();
+      const std::size_t ts = corpus.text.size();
+      for (std::size_t k = i; k < end; ++k) {
+        corpus.text.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(plain[k]))));
+      }
+      corpus.spans.push_back({ts, corpus.text.size(), row, static_cast<int>(i),
+                              static_cast<int>(end), true});
+      i = end;
+    }
+    return;
+  }
+  int col = 0;
+  for (std::size_t pos = 0; pos < plain.size();) {
+    const Grapheme g = NextGrapheme(plain, pos);
+    if (IsUtf8SpaceCodepoint(g.first_cp)) {
+      if (!corpus.text.empty()) pending_sep = true;
+    } else {
+      flush_sep();
+      const std::size_t ts = corpus.text.size();
+      AppendLowercaseUtf8(plain.substr(g.begin, g.end - g.begin), corpus.text);
+      corpus.spans.push_back(
+          {ts, corpus.text.size(), row, col, col + g.width, false});
+    }
+    col += g.width;
+    pos = g.end;
+  }
+}
+
+std::vector<FullscreenViewport::SearchMatch> FindCorpusMatches(
+    const FullscreenViewport::SearchCorpus& corpus, std::string_view query) {
+  std::vector<FullscreenViewport::SearchMatch> matches;
+  if (query.empty() || corpus.text.empty()) return matches;
+  std::size_t span_idx = 0;
+  for (std::size_t pos = 0; pos <= corpus.text.size();) {
+    const std::size_t found = corpus.text.find(query, pos);
+    if (found == std::string::npos) break;
+    const std::size_t match_end = found + query.size();
+    while (span_idx < corpus.spans.size() &&
+           corpus.spans[span_idx].text_end <= found) {
+      ++span_idx;
+    }
+    FullscreenViewport::SearchMatch m;
+    for (std::size_t i = span_idx; i < corpus.spans.size(); ++i) {
+      const auto& sp = corpus.spans[i];
+      if (sp.text_start >= match_end) break;
+      if (sp.text_end <= found) continue;
+      const int sc =
+          sp.linear_columns
+              ? sp.start_col + static_cast<int>(std::max(found, sp.text_start) -
+                                                sp.text_start)
+              : sp.start_col;
+      const int ec = sp.linear_columns
+                         ? sp.start_col + static_cast<int>(
+                                              std::min(match_end, sp.text_end) -
+                                              sp.text_start)
+                         : sp.end_col;
+      if (!m.segments.empty() && m.segments.back().row == sp.row &&
+          sc <= m.segments.back().end_col) {
+        m.segments.back().end_col = std::max(m.segments.back().end_col, ec);
+      } else {
+        m.segments.push_back({sp.row, sc, ec});
+      }
+    }
+    while (span_idx < corpus.spans.size() &&
+           corpus.spans[span_idx].text_end <= match_end) {
+      ++span_idx;
+    }
+    if (!m.segments.empty()) matches.push_back(std::move(m));
+    pos = match_end;
+  }
+  return matches;
+}
 
 }  // namespace
 
 void FullscreenViewport::SetEnabled(bool enabled) {
   enabled_ = enabled;
-  if (!enabled_) {
-    ResetInteraction();
-  }
+  if (!enabled_) ResetInteraction();
 }
 
 void FullscreenViewport::ResetInteraction() {
@@ -212,36 +346,30 @@ void FullscreenViewport::ResetInteraction() {
 }
 
 void FullscreenViewport::ScrollBy(int delta_lines) {
-  if (!enabled_) {
-    return;
-  }
+  if (!enabled_) return;
   const int max_top = max_scroll_top();
   scroll_top_ = std::clamp(scroll_top_ + delta_lines, 0, max_top);
-  follow_end_ = (scroll_top_ >= max_top);
+  follow_end_ = scroll_top_ >= max_top;
 }
 
 void FullscreenViewport::ScrollPage(int direction) {
-  const int step = std::max(1, last_transcript_height_ - 2);
-  ScrollBy(direction * step);
+  ScrollBy(direction * std::max(1, last_transcript_height_ - 2));
 }
 
 void FullscreenViewport::ScrollHalfPage(int direction) {
-  const int step = std::max(1, last_transcript_height_ / 2);
-  ScrollBy(direction * step);
+  ScrollBy(direction * std::max(1, last_transcript_height_ / 2));
 }
 
 void FullscreenViewport::ScrollTo(int target_row, bool disable_follow) {
-  if (!enabled_) {
-    return;
-  }
+  if (!enabled_) return;
   const int max_top = max_scroll_top();
   scroll_top_ = std::clamp(target_row, 0, max_top);
-  follow_end_ = !disable_follow && (scroll_top_ >= max_top);
+  follow_end_ = !disable_follow && scroll_top_ >= max_top;
 }
 
 int FullscreenViewport::max_scroll_top() const noexcept {
-  const int total = static_cast<int>(last_transcript_lines_.size());
-  return std::max(0, total - std::max(1, last_transcript_height_));
+  return std::max(0, static_cast<int>(last_transcript_lines_.size()) -
+                         std::max(1, last_transcript_height_));
 }
 
 std::optional<int> FullscreenViewport::DocumentRowAt(
@@ -258,178 +386,105 @@ std::optional<int> FullscreenViewport::DocumentRowAt(
 }
 
 void FullscreenViewport::ScrollToTop() {
-  if (!enabled_) {
-    return;
-  }
+  if (!enabled_) return;
   scroll_top_ = 0;
-  follow_end_ = (static_cast<int>(last_transcript_lines_.size()) <=
-                 std::max(1, last_transcript_height_));
+  follow_end_ = max_scroll_top() == 0;
 }
 
 void FullscreenViewport::ScrollToBottom() {
-  if (!enabled_) {
-    return;
-  }
+  if (!enabled_) return;
   scroll_top_ = max_scroll_top();
   follow_end_ = true;
 }
 
-void FullscreenViewport::SetFlashMessage(std::string message) {
-  flash_message_ = std::move(message);
+bool FullscreenViewport::IsOnScrollbar(int x, int y) const noexcept {
+  return enabled_ && last_scrollbar_shown_ && x == width_ - 1 && y >= 0 &&
+         y < last_transcript_height_;
 }
 
-void FullscreenViewport::ClearFlashMessage() { flash_message_.clear(); }
-
-bool FullscreenViewport::IsOnScrollbar(int screen_x,
-                                       int screen_y) const noexcept {
-  return enabled_ && last_scrollbar_shown_ && screen_x == width_ - 1 &&
-         screen_y >= 0 && screen_y < last_transcript_height_;
+bool FullscreenViewport::IsPointInSearchBox(int x, int y) const noexcept {
+  const auto& r = search_.box_rect;
+  return search_.active && r.visible && x >= r.col && x < r.col + r.width &&
+         y >= r.row && y < r.row + r.height;
 }
 
-bool FullscreenViewport::IsPointInSearchBox(int screen_x,
-                                            int screen_y) const noexcept {
-  const SearchBoxRect& r = search_.box_rect;
-  return search_.active && r.visible && screen_x >= r.col &&
-         screen_x < r.col + r.width && screen_y >= r.row &&
-         screen_y < r.row + r.height;
-}
-
-int FullscreenViewport::SearchNavDirectionAt(int screen_x,
-                                             int screen_y) const noexcept {
-  const SearchBoxRect& r = search_.box_rect;
-  if (!search_.active || !r.visible || screen_y != r.row + 2) {
-    return 0;
-  }
-  if (r.prev_btn_start >= 0 && screen_x >= r.prev_btn_start &&
-      screen_x < r.prev_btn_end) {
+int FullscreenViewport::SearchNavDirectionAt(int x, int y) const noexcept {
+  const auto& r = search_.box_rect;
+  if (!search_.active || !r.visible || y != r.row + 2) return 0;
+  if (r.prev_btn_start >= 0 && x >= r.prev_btn_start && x < r.prev_btn_end) {
     return -1;
   }
-  if (r.next_btn_start >= 0 && screen_x >= r.next_btn_start &&
-      screen_x < r.next_btn_end) {
+  if (r.next_btn_start >= 0 && x >= r.next_btn_start && x < r.next_btn_end) {
     return 1;
   }
   return 0;
 }
 
-void FullscreenViewport::BeginSelection(int screen_x, int screen_y) {
-  if (!enabled_ || screen_y < 0 || screen_y >= last_transcript_height_) {
+void FullscreenViewport::BeginSelection(int x, int y) {
+  if (!enabled_ || y < 0 || y >= last_transcript_height_) {
     selection_.active = false;
     return;
   }
-  const int doc_row = scroll_top_ + screen_y;
-  selection_ = TextSelection{
-      .active = true,
-      .anchor_row = doc_row,
-      .anchor_col = std::max(0, screen_x),
-      .focus_row = doc_row,
-      .focus_col = std::max(0, screen_x),
-  };
+  const int row = scroll_top_ + y;
+  const int col = std::max(0, x);
+  selection_ = {true, row, col, row, col};
 }
 
-void FullscreenViewport::UpdateSelection(int screen_x, int screen_y) {
-  if (!selection_.active) {
-    return;
-  }
-  const int clamped_y =
-      std::clamp(screen_y, 0, std::max(0, last_transcript_height_ - 1));
-  selection_.focus_row = scroll_top_ + clamped_y;
-  selection_.focus_col = std::max(0, screen_x);
+void FullscreenViewport::UpdateSelection(int x, int y) {
+  if (!selection_.active) return;
+  selection_.focus_row =
+      scroll_top_ + std::clamp(y, 0, std::max(0, last_transcript_height_ - 1));
+  selection_.focus_col = std::max(0, x);
 }
 
-bool FullscreenViewport::SelectWordAt(int screen_x, int screen_y) {
+bool FullscreenViewport::SelectWordAt(int x, int y) {
   selection_.active = false;
-  if (!enabled_ || screen_x < 0 || screen_y < 0 ||
-      screen_y >= last_transcript_height_) {
-    return false;
-  }
-  const int doc_row = scroll_top_ + screen_y;
-  if (doc_row < 0 ||
-      doc_row >= static_cast<int>(last_transcript_lines_.size())) {
-    return false;
-  }
+  const auto doc_row = x >= 0 ? DocumentRowAt(y) : std::nullopt;
+  if (!doc_row) return false;
   const std::string& raw =
-      last_transcript_lines_[static_cast<std::size_t>(doc_row)];
-  if (IsImageLine(raw)) {
-    return false;
-  }
+      last_transcript_lines_[static_cast<std::size_t>(*doc_row)];
+  if (IsImageLine(raw)) return false;
   const std::string plain = StripAnsi(raw);
   struct CellSpan {
-    int start_col{0};
-    int end_col{0};
-    WordCellClass cls{WordCellClass::kSpace};
+    int start, end;
+    WordCellClass cls;
   };
   std::vector<CellSpan> cells;
-  int col = 0;
-  std::size_t pos = 0;
-  int hit_idx = -1;
-  while (pos < plain.size()) {
+  int col = 0, hit = -1;
+  for (std::size_t pos = 0; pos < plain.size();) {
     const Grapheme g = NextGrapheme(plain, pos);
-    const std::string_view cluster =
-        std::string_view{plain}.substr(g.begin, g.end - g.begin);
     if (g.width > 0) {
-      const int next_col = col + g.width;
-      if (screen_x >= col && screen_x < next_col) {
-        hit_idx = static_cast<int>(cells.size());
-      }
-      cells.push_back(CellSpan{
-          .start_col = col,
-          .end_col = next_col,
-          .cls = ClassifyGrapheme(cluster, g.first_cp),
-      });
-      col = next_col;
+      if (x >= col && x < col + g.width) hit = static_cast<int>(cells.size());
+      cells.push_back({col, col + g.width,
+                       ClassifyGrapheme(std::string_view{plain}.substr(
+                                            g.begin, g.end - g.begin),
+                                        g.first_cp)});
+      col += g.width;
     }
     pos = g.end;
   }
-  if (hit_idx < 0) {
-    return false;
+  if (hit < 0) return false;
+  const WordCellClass cls = cells[static_cast<std::size_t>(hit)].cls;
+  int l = hit, r = hit;
+  while (l > 0 && cells[static_cast<std::size_t>(l - 1)].cls == cls) --l;
+  while (static_cast<std::size_t>(r) + 1U < cells.size() &&
+         cells[static_cast<std::size_t>(r) + 1U].cls == cls) {
+    ++r;
   }
-  const WordCellClass target_cls = cells[static_cast<std::size_t>(hit_idx)].cls;
-  int left_idx = hit_idx;
-  while (left_idx > 0 &&
-         cells[static_cast<std::size_t>(left_idx) - 1].cls == target_cls) {
-    --left_idx;
-  }
-  int right_idx = hit_idx;
-  while (right_idx + 1 < static_cast<int>(cells.size()) &&
-         cells[static_cast<std::size_t>(right_idx) + 1].cls == target_cls) {
-    ++right_idx;
-  }
-  selection_ = TextSelection{
-      .active = true,
-      .anchor_row = doc_row,
-      .anchor_col = cells[static_cast<std::size_t>(left_idx)].start_col,
-      .focus_row = doc_row,
-      .focus_col = cells[static_cast<std::size_t>(right_idx)].end_col,
-  };
+  selection_ = {true, *doc_row, cells[static_cast<std::size_t>(l)].start,
+                *doc_row, cells[static_cast<std::size_t>(r)].end};
   return selection_.HasRange();
 }
 
-bool FullscreenViewport::SelectLineAt(int screen_y) {
+bool FullscreenViewport::SelectLineAt(int y) {
   selection_.active = false;
-  if (!enabled_ || screen_y < 0 || screen_y >= last_transcript_height_) {
-    return false;
-  }
-  const int doc_row = scroll_top_ + screen_y;
-  if (doc_row < 0 ||
-      doc_row >= static_cast<int>(last_transcript_lines_.size())) {
-    return false;
-  }
+  const auto doc_row = DocumentRowAt(y);
+  if (!doc_row) return false;
   const std::string& raw =
-      last_transcript_lines_[static_cast<std::size_t>(doc_row)];
-  if (IsImageLine(raw)) {
-    return false;
-  }
-  const int line_w = VisibleWidth(raw);
-  if (line_w <= 0) {
-    return false;
-  }
-  selection_ = TextSelection{
-      .active = true,
-      .anchor_row = doc_row,
-      .anchor_col = 0,
-      .focus_row = doc_row,
-      .focus_col = line_w,
-  };
+      last_transcript_lines_[static_cast<std::size_t>(*doc_row)];
+  const int w = IsImageLine(raw) ? 0 : VisibleWidth(raw);
+  if (w <= 0) return false;
+  selection_ = {true, *doc_row, 0, *doc_row, w};
   return true;
 }
 
@@ -441,349 +496,65 @@ std::optional<std::string> FullscreenViewport::FinishSelection() {
   return SelectedText();
 }
 
-void FullscreenViewport::ClearSelection() { selection_.active = false; }
-
 std::optional<std::string> FullscreenViewport::SelectedText() const {
   if (!selection_.HasRange() || last_transcript_lines_.empty()) {
     return std::nullopt;
   }
-  int r0 = selection_.anchor_row;
-  int c0 = selection_.anchor_col;
-  int r1 = selection_.focus_row;
-  int c1 = selection_.focus_col;
-  if (r0 > r1 || (r0 == r1 && c0 > c1)) {
-    std::swap(r0, r1);
-    std::swap(c0, c1);
-  }
-  const int total = static_cast<int>(last_transcript_lines_.size());
-  r0 = std::clamp(r0, 0, total - 1);
-  r1 = std::clamp(r1, 0, total - 1);
-
+  auto n = NormalizeSelection(selection_);
+  const int last = static_cast<int>(last_transcript_lines_.size()) - 1;
+  n.r0 = std::clamp(n.r0, 0, last);
+  n.r1 = std::clamp(n.r1, 0, last);
   std::string out;
-  for (int r = r0; r <= r1; ++r) {
-    if (r > r0) {
-      out.push_back('\n');
-    }
+  for (int r = n.r0; r <= n.r1; ++r) {
+    if (r > n.r0) out.push_back('\n');
     const std::string& raw =
         last_transcript_lines_[static_cast<std::size_t>(r)];
-    const int start_col = (r == r0) ? std::max(0, c0) : 0;
-    const int end_col = (r == r1) ? std::max(start_col, c1)
-                                  : std::max(width_, VisibleWidth(raw));
-    const ColumnRange aligned =
-        ExpandColumnRangeToGraphemes(raw, start_col, end_col);
+    const int sc = r == n.r0 ? std::max(0, n.c0) : 0;
+    const int ec =
+        r == n.r1 ? std::max(sc, n.c1) : std::max(width_, VisibleWidth(raw));
+    const ColumnRange a = ExpandColumnRangeToGraphemes(raw, sc, ec);
     std::string piece =
-        StripAnsi(SliceByColumn(raw, aligned.start_col, aligned.end_col).text);
-    while (!piece.empty() && piece.back() == ' ') {
-      piece.pop_back();
-    }
+        StripAnsi(SliceByColumn(raw, a.start_col, a.end_col).text);
+    while (!piece.empty() && piece.back() == ' ') piece.pop_back();
     out += piece;
   }
-  if (out.empty()) {
-    return std::nullopt;
-  }
-  return out;
-}
-
-std::string FullscreenViewport::ApplySelectionHighlight(
-    std::string_view line, int doc_row, const TextSelection& sel, int max_width,
-    const Theme* theme) {
-  if (!sel.HasRange()) {
-    return std::string{line};
-  }
-  int r0 = sel.anchor_row;
-  int c0 = sel.anchor_col;
-  int r1 = sel.focus_row;
-  int c1 = sel.focus_col;
-  if (r0 > r1 || (r0 == r1 && c0 > c1)) {
-    std::swap(r0, r1);
-    std::swap(c0, c1);
-  }
-  if (doc_row < r0 || doc_row > r1) {
-    return std::string{line};
-  }
-  const int start_col = (doc_row == r0) ? std::max(0, c0) : 0;
-  const int end_col =
-      (doc_row == r1) ? std::clamp(c1, start_col, max_width) : max_width;
-  const ColumnRange aligned =
-      ExpandColumnRangeToGraphemes(line, start_col, end_col, max_width);
-  if (aligned.end_col <= aligned.start_col) {
-    return std::string{line};
-  }
-  const SlicedSegment left = SliceByColumn(line, 0, aligned.start_col);
-  const SlicedSegment mid =
-      SliceByColumn(line, aligned.start_col, aligned.end_col);
-  const SlicedSegment right = SliceByColumn(line, aligned.end_col, max_width);
-  const std::string plain_mid = StripAnsi(mid.text);
-  if (plain_mid.empty()) {
-    return std::string{line};
-  }
-  const std::string highlighted =
-      theme != nullptr
-          ? theme->Bg(ThemeToken::kSelectedBg, theme->Inverse(plain_mid))
-          : ("\x1b[7m" + plain_mid + "\x1b[27m");
-  return left.text + highlighted + right.text;
-}
-
-std::string FullscreenViewport::MatchKey(const SearchMatch& match) {
-  if (match.segments.empty()) {
-    return {};
-  }
-  const SearchSegment& first = match.segments.front();
-  const SearchSegment& last = match.segments.back();
-  return std::to_string(first.row) + ":" + std::to_string(first.start_col) +
-         ":" + std::to_string(last.row) + ":" + std::to_string(last.end_col);
-}
-
-std::string FullscreenViewport::ApplySearchHighlightsForRow(
-    std::string_view line, int doc_row, const std::vector<SearchMatch>& matches,
-    int selected_index, int max_width, const Theme* theme) {
-  if (matches.empty() || selected_index < 0 || max_width <= 0) {
-    return std::string{line};
-  }
-  const auto it = std::lower_bound(matches.begin(), matches.end(), doc_row,
-                                   [](const SearchMatch& m, int row) {
-                                     return m.segments.empty() ||
-                                            m.segments.back().row < row;
-                                   });
-  std::vector<RowHighlightRange> ranges;
-  for (auto cur = it; cur != matches.end(); ++cur) {
-    if (cur->segments.empty() || cur->segments.front().row > doc_row) {
-      break;
-    }
-    const bool is_current =
-        (static_cast<int>(cur - matches.begin()) == selected_index);
-    for (const SearchSegment& seg : cur->segments) {
-      if (seg.row != doc_row) {
-        continue;
-      }
-      const int s = std::clamp(seg.start_col, 0, max_width);
-      const int e = std::clamp(seg.end_col, 0, max_width);
-      if (e > s) {
-        ranges.push_back(RowHighlightRange{
-            .start_col = s, .end_col = e, .current = is_current});
-      }
-    }
-  }
-  if (ranges.empty()) {
-    return std::string{line};
-  }
-  std::sort(ranges.begin(), ranges.end(),
-            [](const RowHighlightRange& a, const RowHighlightRange& b) {
-              return a.start_col > b.start_col;
-            });
-  std::string out{line};
-  for (const RowHighlightRange& r : ranges) {
-    const int full_w = VisibleWidth(out);
-    const int capped_w = std::min(max_width, full_w);
-    const int s = std::min(r.start_col, capped_w);
-    const int e = std::min(r.end_col, capped_w);
-    const ColumnRange aligned =
-        ExpandColumnRangeToGraphemes(out, s, e, capped_w);
-    if (aligned.end_col <= aligned.start_col) {
-      continue;
-    }
-    const SlicedSegment left = SliceByColumn(out, 0, aligned.start_col);
-    const SlicedSegment mid =
-        SliceByColumn(out, aligned.start_col, aligned.end_col);
-    const SlicedSegment right = SliceByColumn(out, aligned.end_col, full_w);
-    out = left.text + StyleSearchMatch(StripAnsi(mid.text), r.current, theme) +
-          right.text;
-  }
-  return out;
-}
-
-void FullscreenViewport::AppendSearchSeparator(SearchCorpus& corpus,
-                                               bool& pending_separator) {
-  if (!pending_separator) {
-    return;
-  }
-  corpus.text.push_back(' ');
-  pending_separator = false;
-}
-
-void FullscreenViewport::IndexAsciiSearchLine(std::string_view plain, int row,
-                                              SearchCorpus& corpus,
-                                              bool& pending_separator) {
-  std::size_t idx = 0;
-  int col = 0;
-  while (idx < plain.size()) {
-    if (plain[idx] == ' ') {
-      if (!corpus.text.empty()) {
-        pending_separator = true;
-      }
-      ++col;
-      ++idx;
-      continue;
-    }
-    std::size_t end = idx + 1;
-    while (end < plain.size() && plain[end] != ' ') {
-      ++end;
-    }
-    AppendSearchSeparator(corpus, pending_separator);
-    const std::size_t text_start = corpus.text.size();
-    for (std::size_t k = idx; k < end; ++k) {
-      corpus.text.push_back(static_cast<char>(
-          std::tolower(static_cast<unsigned char>(plain[k]))));
-    }
-    const std::size_t text_end = corpus.text.size();
-    const int len = static_cast<int>(end - idx);
-    corpus.spans.push_back(SearchSourceSpan{
-        .text_start = text_start,
-        .text_end = text_end,
-        .row = row,
-        .start_col = col,
-        .end_col = col + len,
-        .linear_columns = true,
-    });
-    col += len;
-    idx = end;
-  }
-}
-
-void FullscreenViewport::IndexUtf8SearchLine(std::string_view plain, int row,
-                                             SearchCorpus& corpus,
-                                             bool& pending_separator) {
-  std::size_t pos = 0;
-  int col = 0;
-  while (pos < plain.size()) {
-    const Grapheme g = NextGrapheme(plain, pos);
-    const std::string_view cluster = plain.substr(g.begin, g.end - g.begin);
-    if (IsUtf8SpaceCodepoint(g.first_cp)) {
-      if (!corpus.text.empty()) {
-        pending_separator = true;
-      }
-      col += g.width;
-      pos = g.end;
-      continue;
-    }
-    AppendSearchSeparator(corpus, pending_separator);
-    const std::size_t text_start = corpus.text.size();
-    AppendLowercaseUtf8(cluster, corpus.text);
-    const std::size_t text_end = corpus.text.size();
-    corpus.spans.push_back(SearchSourceSpan{
-        .text_start = text_start,
-        .text_end = text_end,
-        .row = row,
-        .start_col = col,
-        .end_col = col + g.width,
-        .linear_columns = false,
-    });
-    col += g.width;
-    pos = g.end;
-  }
-}
-
-std::vector<FullscreenViewport::SearchMatch>
-FullscreenViewport::FindCorpusMatches(const SearchCorpus& corpus,
-                                      std::string_view norm_query) {
-  std::vector<SearchMatch> matches;
-  if (norm_query.empty() || corpus.text.empty()) {
-    return matches;
-  }
-  std::size_t span_idx = 0;
-  std::size_t pos = 0;
-  while (pos <= corpus.text.size()) {
-    const std::size_t found = corpus.text.find(norm_query, pos);
-    if (found == std::string::npos) {
-      break;
-    }
-    const std::size_t match_end = found + norm_query.size();
-    while (span_idx < corpus.spans.size() &&
-           corpus.spans[span_idx].text_end <= found) {
-      ++span_idx;
-    }
-    SearchMatch m;
-    for (std::size_t idx = span_idx; idx < corpus.spans.size(); ++idx) {
-      const auto& sp = corpus.spans[idx];
-      if (sp.text_start >= match_end) {
-        break;
-      }
-      if (sp.text_end <= found) {
-        continue;
-      }
-      const int start_col =
-          sp.linear_columns
-              ? sp.start_col + static_cast<int>(std::max(found, sp.text_start) -
-                                                sp.text_start)
-              : sp.start_col;
-      const int end_col =
-          sp.linear_columns
-              ? sp.start_col +
-                    static_cast<int>(std::min(match_end, sp.text_end) -
-                                     sp.text_start)
-              : sp.end_col;
-      if (!m.segments.empty() && m.segments.back().row == sp.row &&
-          start_col <= m.segments.back().end_col) {
-        m.segments.back().end_col =
-            std::max(m.segments.back().end_col, end_col);
-      } else {
-        m.segments.push_back(SearchSegment{
-            .row = sp.row, .start_col = start_col, .end_col = end_col});
-      }
-    }
-    while (span_idx < corpus.spans.size() &&
-           corpus.spans[span_idx].text_end <= match_end) {
-      ++span_idx;
-    }
-    if (!m.segments.empty()) {
-      matches.push_back(std::move(m));
-    }
-    pos = match_end;
-  }
-  return matches;
+  return out.empty() ? std::nullopt
+                     : std::optional<std::string>{std::move(out)};
 }
 
 void FullscreenViewport::ScrollScrollbarToPointer(int screen_y) {
   const int total = static_cast<int>(last_transcript_lines_.size());
-  const int viewport_h = std::max(1, last_transcript_height_);
+  const int vh = std::max(1, last_transcript_height_);
   const int max_top = max_scroll_top();
-  if (total <= viewport_h || max_top <= 0) {
-    return;
-  }
-  const ScrollbarThumb thumb =
-      ComputeScrollbarThumb(viewport_h, total, scroll_top_, max_top);
-  const int max_thumb_offset = std::max(0, viewport_h - thumb.height);
-  const int thumb_offset =
-      std::clamp(screen_y - scrollbar_grab_offset_, 0, max_thumb_offset);
-  const int target = max_thumb_offset == 0
-                         ? 0
-                         : static_cast<int>(std::lround(
-                               (static_cast<double>(thumb_offset) /
-                                static_cast<double>(max_thumb_offset)) *
-                               static_cast<double>(max_top)));
-  ScrollTo(target);
+  if (total <= vh || max_top <= 0) return;
+  const auto thumb = ComputeScrollbarThumb(vh, total, scroll_top_, max_top);
+  const int max_off = std::max(0, vh - thumb.height);
+  const int off = std::clamp(screen_y - scrollbar_grab_offset_, 0, max_off);
+  ScrollTo(max_off == 0 ? 0
+                        : static_cast<int>(std::lround(
+                              (static_cast<double>(off) / max_off) * max_top)));
 }
 
-bool FullscreenViewport::BeginScrollbarDrag(int screen_x, int screen_y) {
-  if (!IsOnScrollbar(screen_x, screen_y)) {
-    return false;
-  }
+bool FullscreenViewport::BeginScrollbarDrag(int x, int y) {
+  if (!IsOnScrollbar(x, y)) return false;
   ClearSelection();
   scrollbar_dragging_ = true;
   const int total = static_cast<int>(last_transcript_lines_.size());
-  const int viewport_h = std::max(1, last_transcript_height_);
+  const int vh = std::max(1, last_transcript_height_);
   const int max_top = max_scroll_top();
-  if (total <= viewport_h || max_top <= 0) {
+  if (total <= vh || max_top <= 0) {
     scrollbar_grab_offset_ = 0;
     return true;
   }
-  const ScrollbarThumb thumb =
-      ComputeScrollbarThumb(viewport_h, total, scroll_top_, max_top);
-  const bool on_thumb =
-      (screen_y >= thumb.top && screen_y < thumb.top + thumb.height);
-  scrollbar_grab_offset_ =
-      on_thumb ? (screen_y - thumb.top) : (thumb.height / 2);
-  if (!on_thumb) {
-    ScrollScrollbarToPointer(screen_y);
-  }
+  const auto thumb = ComputeScrollbarThumb(vh, total, scroll_top_, max_top);
+  const bool on_thumb = y >= thumb.top && y < thumb.top + thumb.height;
+  scrollbar_grab_offset_ = on_thumb ? (y - thumb.top) : (thumb.height / 2);
+  if (!on_thumb) ScrollScrollbarToPointer(y);
   return true;
 }
 
-void FullscreenViewport::UpdateScrollbarDrag(int screen_y) {
-  if (!scrollbar_dragging_) {
-    return;
-  }
-  ScrollScrollbarToPointer(screen_y);
+void FullscreenViewport::UpdateScrollbarDrag(int y) {
+  if (scrollbar_dragging_) ScrollScrollbarToPointer(y);
 }
 
 void FullscreenViewport::EndScrollbarDrag() {
@@ -791,29 +562,19 @@ void FullscreenViewport::EndScrollbarDrag() {
   scrollbar_grab_offset_ = 0;
 }
 
-void FullscreenViewport::OpenSearch(std::string prev_key_label,
-                                    std::string next_key_label) {
-  if (!enabled_) {
-    return;
-  }
-  search_ = SearchState{};
-  search_.active = true;
-  search_.prev_key_label = prev_key_label.empty() ? std::string{"Unbound"}
-                                                  : std::move(prev_key_label);
-  search_.next_key_label = next_key_label.empty() ? std::string{"Unbound"}
-                                                  : std::move(next_key_label);
-  search_.anchor_row = scroll_top_;
+void FullscreenViewport::OpenSearch(std::string prev_key,
+                                    std::string next_key) {
+  if (!enabled_) return;
+  search_ = {.active = true,
+             .prev_key_label = prev_key.empty() ? std::string{"Unbound"}
+                                                : std::move(prev_key),
+             .next_key_label = next_key.empty() ? std::string{"Unbound"}
+                                                : std::move(next_key),
+             .anchor_row = scroll_top_};
 }
 
-void FullscreenViewport::CloseSearch() { search_ = SearchState{}; }
-
 void FullscreenViewport::SetSearchQuery(std::string query) {
-  if (!search_.active) {
-    return;
-  }
-  if (query == search_.query) {
-    return;
-  }
+  if (!search_.active || query == search_.query) return;
   if (search_.selected_index >= 0 &&
       search_.selected_index < static_cast<int>(search_.matches.size()) &&
       !search_.matches[static_cast<std::size_t>(search_.selected_index)]
@@ -830,77 +591,47 @@ void FullscreenViewport::SetSearchQuery(std::string query) {
   RefreshSearch();
 }
 
-void FullscreenViewport::NextSearchMatch() {
-  if (!search_.active || search_.query.empty()) {
-    return;
-  }
-  search_.selection_mode = SearchSelectionMode::kNext;
-  RefreshSearch();
-}
-
-void FullscreenViewport::PreviousSearchMatch() {
-  if (!search_.active || search_.query.empty()) {
-    return;
-  }
-  search_.selection_mode = SearchSelectionMode::kPrevious;
+void FullscreenViewport::StepSearch(SearchSelectionMode mode) {
+  if (!search_.active || search_.query.empty()) return;
+  search_.selection_mode = mode;
   RefreshSearch();
 }
 
 bool FullscreenViewport::RebuildSearchCorpusIfNeeded() {
-  const bool lines_changed =
-      !search_.has_corpus || (search_.cached_lines != last_transcript_lines_);
-  if (!lines_changed) {
+  if (search_.has_corpus && search_.cached_lines == last_transcript_lines_) {
     return false;
   }
   search_.cached_lines = last_transcript_lines_;
-  search_.corpus = SearchCorpus{};
-  bool pending_separator = false;
+  search_.corpus = {};
+  bool pending_sep = false;
   for (int row = 0; row < static_cast<int>(search_.cached_lines.size());
        ++row) {
     const std::string& raw =
         search_.cached_lines[static_cast<std::size_t>(row)];
     if (!IsImageLine(raw)) {
-      const std::string plain = StripAnsi(raw);
-      if (IsPrintableAsciiLine(plain)) {
-        IndexAsciiSearchLine(plain, row, search_.corpus, pending_separator);
-      } else {
-        IndexUtf8SearchLine(plain, row, search_.corpus, pending_separator);
-      }
+      IndexSearchLine(StripAnsi(raw), row, search_.corpus, pending_sep);
     }
-    if (!search_.corpus.text.empty()) {
-      pending_separator = true;
-    }
+    if (!search_.corpus.text.empty()) pending_sep = true;
   }
   search_.has_corpus = true;
   return true;
 }
 
 void FullscreenViewport::RefreshSearch() {
-  if (!search_.active) {
-    return;
-  }
+  if (!search_.active) return;
   const std::string norm = NormalizeSearchQuery(search_.query);
-  if (norm.empty()) {
-    search_.normalized_query.clear();
+  if (norm.empty() || last_transcript_lines_.empty()) {
+    if (norm.empty()) search_.normalized_query.clear();
     search_.matches.clear();
     search_.selected_index = -1;
     search_.selected_key.clear();
-    if (!last_transcript_lines_.empty()) {
+    if (norm.empty() && !last_transcript_lines_.empty()) {
       search_.selection_mode = SearchSelectionMode::kRetain;
     }
     return;
   }
-  if (last_transcript_lines_.empty()) {
-    search_.matches.clear();
-    search_.selected_index = -1;
-    search_.selected_key.clear();
-    return;
-  }
-
   const bool lines_changed = RebuildSearchCorpusIfNeeded();
-
-  const bool query_changed = (norm != search_.normalized_query);
-  const bool recomputed = lines_changed || query_changed;
+  const bool recomputed = lines_changed || norm != search_.normalized_query;
   if (recomputed) {
     search_.normalized_query = norm;
     search_.matches = FindCorpusMatches(search_.corpus, norm);
@@ -908,61 +639,56 @@ void FullscreenViewport::RefreshSearch() {
   if (!recomputed && search_.selection_mode == SearchSelectionMode::kRetain) {
     return;
   }
-
   const bool should_reveal =
-      (search_.selection_mode != SearchSelectionMode::kRetain);
+      search_.selection_mode != SearchSelectionMode::kRetain;
   const int count = static_cast<int>(search_.matches.size());
-  int exact_index = search_.selected_index;
+  int exact = search_.selected_index;
   if (recomputed) {
-    exact_index = -1;
+    exact = -1;
     if (!search_.selected_key.empty()) {
       for (int i = 0; i < count; ++i) {
         if (MatchKey(search_.matches[static_cast<std::size_t>(i)]) ==
             search_.selected_key) {
-          exact_index = i;
+          exact = i;
           break;
         }
       }
     }
   }
-
-  int next_selected = -1;
+  int next = -1;
   if (count > 0) {
-    if (search_.selection_mode == SearchSelectionMode::kQuery) {
-      const auto it = std::lower_bound(
-          search_.matches.begin(), search_.matches.end(), search_.anchor_row,
-          [](const SearchMatch& m, int anchor) {
-            return (m.segments.empty() ? 0 : m.segments.front().row) < anchor;
-          });
-      next_selected = (it != search_.matches.end())
-                          ? static_cast<int>(it - search_.matches.begin())
-                          : 0;
-    } else if (search_.selection_mode == SearchSelectionMode::kNext) {
-      const int base = exact_index >= 0
-                           ? exact_index
-                           : std::min(search_.selected_index, count - 1);
-      next_selected = base < 0 ? 0 : (base + 1) % count;
-    } else if (search_.selection_mode == SearchSelectionMode::kPrevious) {
-      const int base = exact_index >= 0
-                           ? exact_index
-                           : std::min(search_.selected_index, count - 1);
-      next_selected = base < 0 ? (count - 1) : (base - 1 + count) % count;
-    } else {
-      next_selected = exact_index >= 0
-                          ? exact_index
+    const int base =
+        exact >= 0 ? exact : std::min(search_.selected_index, count - 1);
+    switch (search_.selection_mode) {
+      case SearchSelectionMode::kQuery: {
+        const auto it = std::lower_bound(
+            search_.matches.begin(), search_.matches.end(), search_.anchor_row,
+            [](const SearchMatch& m, int anchor) {
+              return (m.segments.empty() ? 0 : m.segments.front().row) < anchor;
+            });
+        next = it != search_.matches.end()
+                   ? static_cast<int>(it - search_.matches.begin())
+                   : 0;
+        break;
+      }
+      case SearchSelectionMode::kNext:
+        next = base < 0 ? 0 : (base + 1) % count;
+        break;
+      case SearchSelectionMode::kPrevious:
+        next = base < 0 ? (count - 1) : (base - 1 + count) % count;
+        break;
+      case SearchSelectionMode::kRetain:
+        next = exact >= 0 ? exact
                           : std::clamp(search_.selected_index, 0, count - 1);
+        break;
     }
   }
-
-  search_.selected_index = next_selected;
+  search_.selected_index = next;
   search_.selected_key =
-      next_selected >= 0
-          ? MatchKey(search_.matches[static_cast<std::size_t>(next_selected)])
-          : std::string{};
+      next >= 0 ? MatchKey(search_.matches[static_cast<std::size_t>(next)])
+                : std::string{};
   search_.selection_mode = SearchSelectionMode::kRetain;
-  if (should_reveal) {
-    RevealActiveSearchMatch();
-  }
+  if (should_reveal) RevealActiveSearchMatch();
 }
 
 void FullscreenViewport::RevealActiveSearchMatch() {
@@ -970,19 +696,15 @@ void FullscreenViewport::RevealActiveSearchMatch() {
       search_.selected_index >= static_cast<int>(search_.matches.size())) {
     return;
   }
-  const int viewport_h = std::max(1, last_transcript_height_);
-  const SearchMatch& selected =
+  const auto& sel =
       search_.matches[static_cast<std::size_t>(search_.selected_index)];
-  if (selected.segments.empty()) {
-    return;
-  }
-  const int first_row = selected.segments.front().row;
-  const int last_row = selected.segments.back().row;
-  const int visible_bottom = scroll_top_ + viewport_h - 1;
-  int target = scroll_top_;
-  if (first_row < scroll_top_ || last_row > visible_bottom) {
-    target = first_row - viewport_h / 3;
-  }
+  if (sel.segments.empty()) return;
+  const int vh = std::max(1, last_transcript_height_);
+  const int first = sel.segments.front().row;
+  const int last = sel.segments.back().row;
+  const int target = (first < scroll_top_ || last > scroll_top_ + vh - 1)
+                         ? (first - vh / 3)
+                         : scroll_top_;
   ScrollTo(target, /*disable_follow=*/true);
 }
 
@@ -995,17 +717,12 @@ std::vector<std::string> FullscreenViewport::RenderTranscriptLines(
   if (scrollbar_mode_ == ScrollbarMode::kNever || width <= 1) {
     return render_transcript(width);
   }
-  // Predict scrollbar presence from the previous frame so steady-state
-  // rendering calls `render_transcript` once and hits its width cache.
-  const bool predicted_sb = last_scrollbar_shown_;
-  const int guessed_w = predicted_sb ? (width - 1) : width;
-  std::vector<std::string> lines = render_transcript(guessed_w);
-  const bool need_sb =
+  const bool pred = last_scrollbar_shown_;
+  auto lines = render_transcript(pred ? (width - 1) : width);
+  const bool need =
       transcript_h > 0 && static_cast<int>(lines.size()) > transcript_h;
-  if (need_sb != predicted_sb) {
-    return render_transcript(need_sb ? (width - 1) : width);
-  }
-  return lines;
+  return need != pred ? render_transcript(need ? (width - 1) : width)
+                      : std::move(lines);
 }
 
 int FullscreenViewport::ComposeTranscript(
@@ -1014,75 +731,63 @@ int FullscreenViewport::ComposeTranscript(
   last_transcript_lines_ = std::move(transcript_lines);
   last_transcript_height_ = transcript_h;
   width_ = width;
-
-  const int total_transcript = static_cast<int>(last_transcript_lines_.size());
-  const int max_top = std::max(0, total_transcript - transcript_h);
+  const int total = static_cast<int>(last_transcript_lines_.size());
+  const int max_top = std::max(0, total - transcript_h);
   if (follow_end_) {
     scroll_top_ = max_top;
   } else {
     scroll_top_ = std::clamp(scroll_top_, 0, max_top);
-    if (!search_.active) {
-      follow_end_ = (scroll_top_ >= max_top);
-    }
+    if (!search_.active) follow_end_ = scroll_top_ >= max_top;
   }
-  if (search_.active) {
-    RefreshSearch();
-  }
+  if (search_.active) RefreshSearch();
 
-  const bool show_scrollbar =
-      transcript_h > 0 && (scrollbar_mode_ == ScrollbarMode::kAlways ||
-                           (scrollbar_mode_ == ScrollbarMode::kAuto &&
-                            total_transcript > transcript_h));
-  last_scrollbar_shown_ = show_scrollbar;
-  const int content_width = show_scrollbar ? std::max(1, width - 1) : width;
-  const ScrollbarThumb thumb =
-      show_scrollbar ? ComputeScrollbarThumb(transcript_h, total_transcript,
-                                             scroll_top_, max_top)
-                     : ScrollbarThumb{};
-
+  const bool show_sb =
+      transcript_h > 0 &&
+      (scrollbar_mode_ == ScrollbarMode::kAlways ||
+       (scrollbar_mode_ == ScrollbarMode::kAuto && total > transcript_h));
+  last_scrollbar_shown_ = show_sb;
+  const int cw = show_sb ? std::max(1, width - 1) : width;
+  const auto thumb =
+      show_sb ? ComputeScrollbarThumb(transcript_h, total, scroll_top_, max_top)
+              : ScrollbarThumb{};
   for (int y = 0; y < transcript_h; ++y) {
     const int doc_row = scroll_top_ + y;
     std::string line;
-    if (doc_row < total_transcript) {
+    if (doc_row < total) {
       line = last_transcript_lines_[static_cast<std::size_t>(doc_row)];
       if (!IsImageLine(line)) {
         if (search_.active) {
           line = ApplySearchHighlightsForRow(line, doc_row, search_.matches,
-                                             search_.selected_index,
-                                             content_width, theme);
+                                             search_.selected_index, cw, theme);
         }
-        line = ApplySelectionHighlight(line, doc_row, selection_, content_width,
-                                       theme);
-        if (VisibleWidth(line) > content_width) {
-          line = SliceByColumn(line, 0, content_width).text;
-        }
+        line = ApplySelectionHighlight(line, doc_row, selection_, cw, theme);
+        if (VisibleWidth(line) > cw) line = SliceByColumn(line, 0, cw).text;
       }
     }
-    if (show_scrollbar && !IsImageLine(line)) {
-      const bool on_thumb = (y >= thumb.top && y < thumb.top + thumb.height);
-      line = PadToWidth(line, content_width) +
-             FormatScrollbarCell(theme, on_thumb);
+    if (show_sb && !IsImageLine(line)) {
+      line = PadToWidth(line, cw) +
+             FormatScrollbarCell(
+                 theme, y >= thumb.top && y < thumb.top + thumb.height);
     }
     screen_out.push_back(std::move(line));
   }
-  return content_width;
+  return cw;
 }
 
 void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
                                            int width, int height,
                                            int transcript_h, int content_width,
                                            bool overlay_active) {
-  search_.box_rect = SearchBoxRect{};
+  search_.box_rect = {};
   if (search_.active && !overlay_active && transcript_h > 0 && width > 0 &&
       content_width > 0) {
     const int box_w =
         std::clamp(std::max(32, (width * 2) / 5), 1, content_width);
     const int inner_w = std::max(0, box_w - 2);
-    const int right_margin = (content_width >= box_w + 2) ? 1 : 0;
-    const int box_col = std::max(0, content_width - box_w - right_margin);
+    const int box_col = std::max(
+        0, content_width - box_w - (content_width >= box_w + 2 ? 1 : 0));
     const int box_row =
         std::clamp(transcript_h >= 5 ? 1 : 0, 0, std::max(0, height - 3));
-
     std::vector<std::string> box_lines;
     if (box_w == 1) {
       box_lines = {"┌", "│", "└"};
@@ -1094,24 +799,20 @@ void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
                         : (std::to_string(search_.selected_index + 1) + "/" +
                            std::to_string(search_.matches.size()));
       }
-      const int result_space = std::max(0, inner_w - 3);
-      const std::string visible_result =
-          TruncateToWidth(count_str, result_space, "");
-      const std::string result_text =
-          visible_result.empty() ? std::string{}
-                                 : ("\x1b[2m " + visible_result + " \x1b[22m");
-      const int input_w = std::max(0, inner_w - VisibleWidth(result_text));
+      const std::string vis_res =
+          TruncateToWidth(count_str, std::max(0, inner_w - 3), "");
+      const std::string res_txt =
+          vis_res.empty() ? "" : ("\x1b[2m " + vis_res + " \x1b[22m");
+      const int input_w = std::max(0, inner_w - VisibleWidth(res_txt));
       std::string input_part;
       if (input_w > 0) {
         if (search_.query.empty()) {
           const std::string ph = TruncateToWidth("Find in transcript",
                                                  std::max(0, input_w - 1), "");
-          input_part = " " + (ph.empty() ? std::string{}
-                                         : ("\x1b[2m" + ph + "\x1b[22m"));
+          input_part = " " + (ph.empty() ? "" : ("\x1b[2m" + ph + "\x1b[22m"));
         } else {
-          const std::string fitted_q =
-              TailFitToWidth(search_.query, std::max(0, input_w - 1));
-          input_part = " " + fitted_q;
+          input_part =
+              " " + TailFitToWidth(search_.query, std::max(0, input_w - 1));
         }
       }
       input_part =
@@ -1120,82 +821,60 @@ void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
       std::string prev_btn = "↑ " + search_.prev_key_label;
       std::string next_btn = "↓ " + search_.next_key_label;
       std::string sep = " · ";
-      constexpr int kOuterGap = 1;
-      const int avail_controls = std::max(0, inner_w - kOuterGap * 2 - 1);
-      int controls_w =
+      const int avail_ctl = std::max(0, inner_w - 3);
+      int ctl_w =
           VisibleWidth(prev_btn) + VisibleWidth(sep) + VisibleWidth(next_btn);
-      if (controls_w > avail_controls) {
+      if (ctl_w > avail_ctl) {
         prev_btn = "↑";
         next_btn = "↓";
         sep = " ";
-        controls_w =
+        ctl_w =
             VisibleWidth(prev_btn) + VisibleWidth(sep) + VisibleWidth(next_btn);
       }
-      const bool show_btns = (controls_w <= avail_controls);
-      const int outer_gaps = show_btns ? kOuterGap * 2 : 0;
-      const int right_rule =
-          (show_btns && inner_w > controls_w + outer_gaps) ? 1 : 0;
-      const int left_rule = std::max(
-          0, inner_w - (show_btns ? controls_w : 0) - outer_gaps - right_rule);
+      const bool show_btns = ctl_w <= avail_ctl;
+      const int gaps = show_btns ? 2 : 0;
+      const int rr = (show_btns && inner_w > ctl_w + gaps) ? 1 : 0;
+      const int lr = std::max(0, inner_w - (show_btns ? ctl_w : 0) - gaps - rr);
       if (show_btns) {
-        const int prev_start = box_col + 1 + left_rule + kOuterGap;
-        const int prev_end = prev_start + VisibleWidth(prev_btn);
-        const int next_start = prev_end + VisibleWidth(sep);
-        const int next_end = next_start + VisibleWidth(next_btn);
-        search_.box_rect.prev_btn_start = prev_start;
-        search_.box_rect.prev_btn_end = prev_end;
-        search_.box_rect.next_btn_start = next_start;
-        search_.box_rect.next_btn_end = next_end;
+        search_.box_rect.prev_btn_start = box_col + 1 + lr + 1;
+        search_.box_rect.prev_btn_end =
+            search_.box_rect.prev_btn_start + VisibleWidth(prev_btn);
+        search_.box_rect.next_btn_start =
+            search_.box_rect.prev_btn_end + VisibleWidth(sep);
+        search_.box_rect.next_btn_end =
+            search_.box_rect.next_btn_start + VisibleWidth(next_btn);
       }
-
-      const std::string top_line = "┌" + RepeatHorizontalRule(inner_w) + "┐";
-      const std::string mid_line = "│" + input_part + result_text + "│";
-      const std::string bot_line =
-          "└" + RepeatHorizontalRule(left_rule) +
-          (show_btns ? (" " + prev_btn + sep + next_btn + " ")
-                     : std::string{}) +
-          RepeatHorizontalRule(right_rule) + "┘";
-      box_lines = {top_line, mid_line, bot_line};
+      box_lines = {"┌" + RepeatRule(inner_w) + "┐",
+                   "│" + input_part + res_txt + "│",
+                   "└" + RepeatRule(lr) +
+                       (show_btns ? (" " + prev_btn + sep + next_btn + " ")
+                                  : std::string{}) +
+                       RepeatRule(rr) + "┘"};
     }
-
     search_.box_rect.visible = true;
     search_.box_rect.row = box_row;
     search_.box_rect.col = box_col;
     search_.box_rect.width = box_w;
     search_.box_rect.height = 3;
-
-    OverlaySpec search_ov{
-        .lines = std::move(box_lines),
-        .width = box_w,
-        .max_height = 3,
-        .row = box_row,
-        .col = box_col,
-    };
-    CompositeOverlay(screen, search_ov, width, height, 0);
+    CompositeOverlay(screen, {std::move(box_lines), box_w, 3, box_row, box_col},
+                     width, height, 0);
   }
 
   if (!flash_message_.empty() && width > 0 && height > 0) {
-    const int flash_row =
+    const int row =
         search_.box_rect.visible
             ? std::min(search_.box_rect.row + search_.box_rect.height,
                        height - 1)
             : 0;
-    const int flash_right =
-        (flash_row < transcript_h && content_width > 0) ? content_width : width;
-    const std::string msg =
-        TruncateToWidth(" " + flash_message_ + " ", flash_right, "");
-    if (!msg.empty()) {
+    const int right =
+        (row < transcript_h && content_width > 0) ? content_width : width;
+    if (const std::string msg =
+            TruncateToWidth(" " + flash_message_ + " ", right, "");
+        !msg.empty()) {
       const std::string styled = "\x1b[7m" + msg + "\x1b[27m";
-      const int flash_w = VisibleWidth(styled);
-      const int flash_col = std::max(0, flash_right - flash_w);
-      OverlaySpec flash_ov{
-          .lines = {styled},
-          .width = flash_w,
-          .max_height = 1,
-          .row = flash_row,
-          .col = flash_col,
-      };
-      CompositeOverlay(screen, flash_ov, width, height, 0);
+      const int fw = VisibleWidth(styled);
+      CompositeOverlay(screen, {{styled}, fw, 1, row, std::max(0, right - fw)},
+                       width, height, 0);
     }
   }
 }

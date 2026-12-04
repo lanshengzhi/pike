@@ -13,22 +13,15 @@
 namespace pike::tui {
 
 struct RgbColor {
-  std::uint8_t r{0};
-  std::uint8_t g{0};
-  std::uint8_t b{0};
-
+  std::uint8_t r{0}, g{0}, b{0};
   bool operator==(const RgbColor&) const = default;
 };
 
-enum class ThemeAppearance : std::uint8_t {
-  kDark = 0,
-  kLight,
-};
+enum class ThemeAppearance : std::uint8_t { kDark = 0, kLight };
 
 struct TerminalColors {
   std::optional<RgbColor> foreground{};
   std::optional<RgbColor> background{};
-  // ANSI colors 0-15 from OSC 4 queries; populated when all 16 were reported.
   std::vector<RgbColor> palette{};
 };
 
@@ -93,49 +86,31 @@ enum class ThemeToken : std::uint8_t {
 };
 
 struct ThemeColorEntry {
-  enum class Kind : std::uint8_t {
-    kDefault = 0,
-    kRgb,
-    kAnsi256,
-  };
+  enum class Kind : std::uint8_t { kDefault = 0, kRgb, kAnsi256 };
   Kind kind{Kind::kDefault};
   RgbColor rgb{};
   std::uint8_t index{0};
-  bool dim{false};  // Used by fallback `system` theme for muted/dim tokens.
-
+  bool dim{false};
   bool operator==(const ThemeColorEntry&) const = default;
 };
 
 struct OscColorReply {
-  // -1 = foreground (OSC 10), -2 = background (OSC 11), 0..255 = palette (OSC
-  // 4)
   int target{0};
   std::optional<RgbColor> rgb{};
 };
 
-// Returns the OSC 10 + OSC 11 + OSC 4 (0..15) + DA1 sentinel query string.
 [[nodiscard]] std::string TerminalColorQuerySequence();
-
-// Parses a single OSC 10, 11, or 4 color response sequence.
 [[nodiscard]] std::optional<OscColorReply> ParseOscColorResponse(
     std::string_view seq);
-
-// Parses `#RGB`, `#RRGGBB`, `okhsl(h s% l%)`, or `oklch(l c h)` into sRGB.
 [[nodiscard]] std::optional<RgbColor> ParseColorString(std::string_view spec);
-
-// Converts OKHSL (h in degrees, s and l in 0..1) to sRGB.
 [[nodiscard]] RgbColor OkhslToRgb(double h, double s, double l);
-
-// Maps sRGB to the closest xterm 256-color palette index (16..255).
 [[nodiscard]] std::uint8_t RgbToAnsi256(RgbColor rgb);
-
-// Detects terminal appearance from background (and optional foreground) RGB.
 [[nodiscard]] ThemeAppearance DetectTerminalAppearance(
     RgbColor bg, std::optional<RgbColor> fg = std::nullopt);
 
 class Theme {
  public:
-  Theme();
+  Theme() = default;
 
   [[nodiscard]] static Theme Dark(bool true_color = true);
   [[nodiscard]] static Theme Light(bool true_color = true);
@@ -148,10 +123,6 @@ class Theme {
   [[nodiscard]] static pike::Result<Theme> LoadFromFile(
       std::string_view path, bool true_color = true,
       std::vector<std::string>* warnings_out = nullptr);
-
-  // Resolves a theme selector such as `"system"`, `"dark"`, `"light"`, a custom
-  // theme name from `available_themes`, or a dual `"light/dark"` spec using
-  // `appearance`. Falls back to `system` on error and appends a diagnostic.
   [[nodiscard]] static Theme Resolve(
       std::string_view selector,
       const std::vector<pike::config::ThemeResource>& available_themes,
@@ -165,7 +136,6 @@ class Theme {
   }
   [[nodiscard]] bool true_color() const noexcept { return true_color_; }
   void SetTrueColor(bool enabled) noexcept { true_color_ = enabled; }
-
   [[nodiscard]] const ThemeColorEntry& Entry(ThemeToken token) const noexcept {
     return colors_[static_cast<std::size_t>(token)];
   }

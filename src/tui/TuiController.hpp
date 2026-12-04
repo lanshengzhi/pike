@@ -3,7 +3,6 @@
 #include "Completion.hpp"
 #include "DifferentialRenderer.hpp"
 #include "GitStatus.hpp"
-#include "InputHistory.hpp"
 #include "Keybindings.hpp"
 #include "OverlayEngine.hpp"
 #include "PromptEditor.hpp"
@@ -75,13 +74,13 @@ class TuiController final {
   void HandleInputEvent(const InputEvent& event);
   void HandleResize(int columns, int rows);
   void HandleSuspendSignal();
-  void HandleEof(int exit_code = 0);
+  void HandleEof(int exit_code = 0) { RequestExit(exit_code); }
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
 
   [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
   [[nodiscard]] int ExitCode() const noexcept { return exit_code_; }
 
-  // ---- Direct overlay & command callbacks (zero virtual indirection) ----
+  // Direct overlay & command callbacks.
   void SelectModel(const std::string& model);
   void SelectDefaultModel(const std::string& provider,
                           const std::string& model_id);
@@ -120,9 +119,11 @@ class TuiController final {
   void SetTransientStatus(
       std::string message,
       pike::EventLoop::Milliseconds ttl = pike::EventLoop::Milliseconds{3000});
-  void Render();
+  void Render() { render_scheduler_.FlushNow(); }
 
  private:
+  friend struct TuiCommandOps;
+
   enum class StatusKind : std::uint8_t {
     kNone = 0,
     kTransient,
@@ -158,7 +159,6 @@ class TuiController final {
     int target_row{0};
   };
 
-  // ---- Shared command/theme helpers -------------------------------------
   bool SubmitCmd(pike::session::SessionCommand cmd);
   void SubmitCmdAndRender(pike::session::SessionCommand cmd);
   bool PersistSettings(pike::config::UserSettingsPatch patch,
@@ -166,11 +166,16 @@ class TuiController final {
   void ApplyResolvedTheme(std::string_view selector, bool full_redraw,
                           std::string* diag_out = nullptr);
 
-  // ---- Lifecycle, ReadModel, input, navigation & rendering --------------
   [[nodiscard]] const pike::config::Settings& EffectiveSettings()
-      const noexcept;
+      const noexcept {
+    return base_.resources.config_dir.empty() ? local_settings_
+                                              : base_.resources.settings;
+  }
   [[nodiscard]] ThemeAppearance CurrentTerminalAppearance() const noexcept;
   [[nodiscard]] bool HasZeroReadyProviders() const noexcept;
+  [[nodiscard]] bool WantTerminalProgress() const noexcept;
+  void CancelTimersAndOps(bool include_flash) noexcept;
+  void ResetClipboardState() noexcept;
   void ApplySettingsAndResources(bool is_reload);
   void HandleTerminalColorReply(std::string_view raw_seq);
   void HandleRunFinished(const pike::session::RunFinished& p);
@@ -186,7 +191,10 @@ class TuiController final {
   void OpenFullscreenSearch();
   void JumpToPrompt(int direction);
   void ShowFlash(std::string message);
-  void CancelFlashTimer();
+  void CancelFlashTimer() {
+    flash_timer_.Cancel();
+    renderer_.viewport().ClearFlashMessage();
+  }
   bool TryToggleCardAt(int screen_x, int screen_y);
   void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(std::string_view key_id);
@@ -196,7 +204,10 @@ class TuiController final {
 
   void AfterEditorEdit();
   void ClearEditor();
-  void ClearPendingImages() noexcept;
+  void ClearPendingImages() noexcept {
+    pending_images_.clear();
+    pending_image_meta_.clear();
+  }
   [[nodiscard]] pike::Status CopyToClipboard(std::string_view text);
   void SyncSizeFromPort();
   void ResumeFromTerminalHandoff();
@@ -218,14 +229,16 @@ class TuiController final {
   void ReportActionStatus(const pike::Status& status,
                           std::string success_message);
   void ClearStatus() noexcept;
-  void ClearStatusIf(StatusKind kind) noexcept;
-  void ClearTransientStatus() noexcept;
+  void ClearStatusIf(StatusKind kind) noexcept {
+    if (status_kind_ == kind) ClearStatus();
+  }
+  void ClearTransientStatus() noexcept {
+    ClearStatusIf(StatusKind::kTransient);
+  }
   void HandleCtrlC();
   void HandleEscape();
 
   void RefreshStartupHeader();
-  void RequestCoalescedRender();
-  void RequestResizeRender();
   void RenderFrameNow();
   void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
                  int width, int rows);
@@ -239,23 +252,16 @@ class TuiController final {
   void SyncSpinnerTimer();
   void ScheduleNextSpinnerTick();
 
-  // ---- Commands, settings, overlays & providers -------------------------
+  // Commands, settings, overlays & providers (implemented in TuiCommands.cpp).
   void DequeuePromptsToEditor();
   void CycleThinkingLevel();
   void CycleModel(int delta);
   void SelectModelByPattern(const std::string& pattern);
-  void AdmitFollowUp();
-  void SubmitEditor();
-  [[nodiscard]] bool IsPromptTemplateOrSkillInvocation(
-      std::string_view line) const;
   void SubmitPromptLine(const std::string& line,
                         pike::session::PromptDelivery delivery);
   void SubmitEditorPrompt(pike::session::PromptDelivery delivery);
   void HandleSlash(const std::string& line,
                    pike::session::PromptDelivery delivery);
-  void HandleThinkingSlash(const std::string& arg);
-  void HandleNameSlash(const std::string& arg);
-  void HandleTrustSlash(const std::string& arg);
   void ShowSessionStats();
   void HandleShell(std::string command, bool exclude_from_context);
   void InterruptRun();
@@ -270,11 +276,12 @@ class TuiController final {
   [[nodiscard]] std::vector<pike::ai::ModelInfo> AvailableChatModels() const;
   [[nodiscard]] std::vector<pike::ai::ModelInfo> BuildAvailableModelsList()
       const;
+  void SelectModelImpl(std::string_view provider, const std::string& model_id,
+                       bool save_default);
   void ApplyModelThinkingOverrideAfterSwitch(
       std::string_view chosen_provider, const std::string& model_id,
       const std::optional<pike::ai::ModelInfo>& chosen_info);
   [[nodiscard]] std::vector<SettingsItemSpec> BuildSettingsItems() const;
-  [[nodiscard]] SettingsOverlay BuildSettingsOverlayState() const;
   void RefreshSettingsOverlayIfOpen();
   void RefreshModelsAsync();
   void OpenModelSelector();
@@ -296,6 +303,8 @@ class TuiController final {
   [[nodiscard]] std::vector<pike::ai::ModelInfo> ScopedModelInfos() const;
   [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries()
       const;
+  void FailProviderAction(const pike::Error& err,
+                          ProviderOverlayMode return_mode);
   void RunProviderProbe(
       std::string probing_message, pike::ai::ProbeTarget target,
       std::function<void(TuiController&,

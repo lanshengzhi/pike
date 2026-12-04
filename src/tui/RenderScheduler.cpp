@@ -5,19 +5,16 @@
 #include <utility>
 
 namespace pike::tui {
-
 namespace {
 
 pike::EventLoop::Milliseconds RemainingWindow(
     pike::EventLoop::Deadline now, pike::EventLoop::Deadline last_at,
     pike::EventLoop::Milliseconds min_interval) {
   const auto elapsed = now - last_at;
-  if (elapsed >= min_interval) {
-    return pike::EventLoop::Milliseconds{0};
-  }
-  const auto remaining =
-      std::chrono::ceil<pike::EventLoop::Milliseconds>(min_interval - elapsed);
-  return std::max(pike::EventLoop::Milliseconds{1}, remaining);
+  if (elapsed >= min_interval) return pike::EventLoop::Milliseconds{0};
+  return std::max(
+      pike::EventLoop::Milliseconds{1},
+      std::chrono::ceil<pike::EventLoop::Milliseconds>(min_interval - elapsed));
 }
 
 }  // namespace
@@ -34,8 +31,8 @@ RenderScheduler::~RenderScheduler() {
 
 pike::EventLoop::Deadline RenderScheduler::CurrentTime() const {
   if (callbacks_.now) {
-    Clock now_fn = callbacks_.now;
-    return now_fn();
+    Clock fn = callbacks_.now;
+    return fn();
   }
   return pike::EventLoop::Now();
 }
@@ -43,40 +40,27 @@ pike::EventLoop::Deadline RenderScheduler::CurrentTime() const {
 void RenderScheduler::CancelPendingTimer() noexcept {
   ++timer_generation_;
   timer_fire_at_.reset();
-  if (timer_id_ != 0) {
-    const pike::OpId id = timer_id_;
-    timer_id_ = 0;
-    if (callbacks_.cancel_timer) {
-      CancelTimer cancel = callbacks_.cancel_timer;
-      cancel(id);
-    }
+  if (const pike::OpId id = std::exchange(timer_id_, 0);
+      id != 0 && callbacks_.cancel_timer) {
+    CancelTimer cancel = callbacks_.cancel_timer;
+    cancel(id);
   }
 }
 
 void RenderScheduler::ArmTimer(pike::EventLoop::Milliseconds delay,
                                pike::EventLoop::Deadline fire_at) {
-  if (!callbacks_.schedule_timer) {
-    ExecuteRender(pending_resize_);
-    return;
-  }
+  if (!callbacks_.schedule_timer) return ExecuteRender(pending_resize_);
   const std::uint64_t gen = ++timer_generation_;
   const auto weak = lifetime_.Weak();
   ScheduleTimer schedule = callbacks_.schedule_timer;
   const pike::OpId id = schedule(delay, [weak, gen]() {
-    RenderScheduler* self = weak.Get();
-    if (self == nullptr || gen != self->timer_generation_) {
-      return;
-    }
+    auto* self = weak.Get();
+    if (!self || gen != self->timer_generation_) return;
     self->timer_id_ = 0;
     self->timer_fire_at_.reset();
-    if (!self->dirty_) {
-      return;
-    }
-    self->ExecuteRender(self->pending_resize_);
+    if (self->dirty_) self->ExecuteRender(self->pending_resize_);
   });
-  if (!weak.Alive() || gen != timer_generation_) {
-    return;
-  }
+  if (!weak.Alive() || gen != timer_generation_) return;
   timer_id_ = id;
   timer_fire_at_ = fire_at;
 }
@@ -86,39 +70,23 @@ void RenderScheduler::ExecuteRender(bool is_resize) {
   pending_resize_ = false;
   const auto weak = lifetime_.Weak();
   CancelPendingTimer();
-  if (!weak.Alive()) {
-    return;
-  }
-
-  const pike::EventLoop::Deadline now = CurrentTime();
-  if (!weak.Alive()) {
-    return;
-  }
+  if (!weak.Alive()) return;
+  const auto now = CurrentTime();
+  if (!weak.Alive()) return;
   last_render_at_ = now;
-  if (is_resize) {
-    last_resize_at_ = now;
-  }
-
-  if (!callbacks_.on_render) {
-    return;
-  }
+  if (is_resize) last_resize_at_ = now;
+  if (!callbacks_.on_render) return;
   OnRender fn = callbacks_.on_render;
   in_render_ = true;
   fn();
-  if (!weak.Alive()) {
-    return;
-  }
+  if (!weak.Alive()) return;
   in_render_ = false;
-
   if (dirty_ && timer_id_ == 0) {
     const auto delay = min_interval_.count() > 0
                            ? min_interval_
                            : pike::EventLoop::Milliseconds{1};
-    const pike::EventLoop::Deadline rearm_at = CurrentTime() + delay;
-    if (!weak.Alive()) {
-      return;
-    }
-    ArmTimer(delay, rearm_at);
+    const auto rearm_at = CurrentTime() + delay;
+    if (weak.Alive()) ArmTimer(delay, rearm_at);
   }
 }
 
@@ -128,14 +96,11 @@ void RenderScheduler::Schedule() {
     return;
   }
   const auto weak = lifetime_.Weak();
-  const pike::EventLoop::Deadline now = CurrentTime();
-  if (!weak.Alive()) {
-    return;
-  }
-  if (!last_render_at_.has_value() || min_interval_.count() <= 0 ||
+  const auto now = CurrentTime();
+  if (!weak.Alive()) return;
+  if (!last_render_at_ || min_interval_.count() <= 0 ||
       (now - *last_render_at_) >= min_interval_) {
-    ExecuteRender(/*is_resize=*/false);
-    return;
+    return ExecuteRender(false);
   }
   dirty_ = true;
   if (timer_id_ == 0) {
@@ -151,26 +116,19 @@ void RenderScheduler::ScheduleResize() {
     return;
   }
   const auto weak = lifetime_.Weak();
-  const pike::EventLoop::Deadline now = CurrentTime();
-  if (!weak.Alive()) {
-    return;
-  }
-  if (!last_resize_at_.has_value() || min_interval_.count() <= 0 ||
+  const auto now = CurrentTime();
+  if (!weak.Alive()) return;
+  if (!last_resize_at_ || min_interval_.count() <= 0 ||
       (now - *last_resize_at_) >= min_interval_) {
-    ExecuteRender(/*is_resize=*/true);
-    return;
+    return ExecuteRender(true);
   }
   dirty_ = true;
   pending_resize_ = true;
   const auto delay = RemainingWindow(now, *last_resize_at_, min_interval_);
-  const pike::EventLoop::Deadline target = now + delay;
-  if (timer_id_ == 0 || !timer_fire_at_.has_value() ||
-      target < *timer_fire_at_) {
+  const auto target = now + delay;
+  if (timer_id_ == 0 || !timer_fire_at_ || target < *timer_fire_at_) {
     CancelPendingTimer();
-    if (!weak.Alive()) {
-      return;
-    }
-    ArmTimer(delay, target);
+    if (weak.Alive()) ArmTimer(delay, target);
   }
 }
 
@@ -179,14 +137,11 @@ void RenderScheduler::FlushNow() {
     dirty_ = true;
     return;
   }
-  ExecuteRender(/*is_resize=*/pending_resize_);
+  ExecuteRender(pending_resize_);
 }
 
 void RenderScheduler::FlushIfDirty() {
-  if (!dirty_ || in_render_) {
-    return;
-  }
-  ExecuteRender(/*is_resize=*/pending_resize_);
+  if (dirty_ && !in_render_) ExecuteRender(pending_resize_);
 }
 
 void RenderScheduler::Cancel() noexcept {
@@ -196,11 +151,9 @@ void RenderScheduler::Cancel() noexcept {
 }
 
 void RenderScheduler::Reset() noexcept {
-  dirty_ = false;
-  pending_resize_ = false;
   last_render_at_.reset();
   last_resize_at_.reset();
-  CancelPendingTimer();
+  Cancel();
 }
 
 }  // namespace pike::tui
