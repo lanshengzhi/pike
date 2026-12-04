@@ -1,9 +1,12 @@
 #pragma once
 
 #include "InlineImage.hpp"
+#include "Keybindings.hpp"
 #include "MarkdownRenderer.hpp"
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
+#include "pike/ai/ModelResolver.hpp"
+#include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 
@@ -17,6 +20,27 @@
 namespace pike::tui {
 
 [[nodiscard]] std::string FormatCompactCount(std::int64_t value);
+
+struct StartupHeaderOptions {
+  bool verbose{false};
+  bool expanded{false};
+  int output_pad{1};
+  std::string_view version{};
+  const std::vector<std::string>* startup_diagnostics{nullptr};
+  const std::vector<pike::ai::ScopedModel>* scoped_models{nullptr};
+  bool no_ready_providers{false};
+};
+
+[[nodiscard]] bool ShouldShowStartupHeader(
+    const pike::config::Settings& settings, bool verbose) noexcept;
+[[nodiscard]] bool ShouldShowStartupDetails(
+    const pike::config::Settings& settings, bool verbose) noexcept;
+[[nodiscard]] bool IsStartupHeaderExpanded(bool verbose,
+                                           bool expand_tools) noexcept;
+[[nodiscard]] std::vector<std::string> RenderStartupHeaderLines(
+    const pike::session::ReadModelBase& base,
+    const KeybindingsManager& keybindings, const Theme& theme, int width,
+    const StartupHeaderOptions& options = {});
 
 struct TranscriptNotice {
   enum class Kind : std::uint8_t {
@@ -41,8 +65,8 @@ struct LiveUserBashState {
 
 struct CardSpan {
   std::string record_id{};
-  int start_row{0};  // 0-based inclusive starting document row
-  int end_row{0};    // 0-based exclusive ending document row
+  int start_row{0};
+  int end_row{0};
   bool is_tool{false};
   bool is_thinking{false};
 };
@@ -63,8 +87,6 @@ struct TranscriptRenderOptions {
   const LiveUserBashState* live_user_bash{nullptr};
 };
 
-// Line-cached renderer for the active lineage of ConversationRecords plus
-// transient run notices (aborted, error, partial assistant, /session card).
 class TranscriptView {
  public:
   void ClearNotices() { notices_.clear(); }
@@ -74,35 +96,27 @@ class TranscriptView {
   void SetStartupHeaderLines(std::vector<std::string> lines) {
     startup_header_lines_ = std::move(lines);
   }
-
   void InvalidateAll() {
     cache_.clear();
     ++generation_;
   }
-
   void ToggleRecordExpanded(const std::string& record_id);
-  void ClearRecordOverrides();
+  void ClearRecordOverrides() { record_overrides_.clear(); }
   void ClearToolOverrides();
   void ClearThinkingOverrides();
 
   [[nodiscard]] std::vector<std::string> Render(
       const pike::session::ReadModelBase& base, int width, const Theme& theme,
       const TranscriptRenderOptions& options);
-
   [[nodiscard]] const TranscriptLayoutMeta& LastLayoutMeta() const noexcept {
     return last_layout_meta_;
   }
-
   [[nodiscard]] std::uint64_t cache_misses() const noexcept {
     return cache_misses_;
   }
 
  private:
-  enum class OverrideKind : std::uint8_t {
-    kUnknown = 0,
-    kTool,
-    kThinking,
-  };
+  enum class OverrideKind : std::uint8_t { kUnknown = 0, kTool, kThinking };
 
   struct CacheKey {
     int width{0};
@@ -116,10 +130,8 @@ class TranscriptView {
     std::string workspace_root{};
     ImageProtocol image_protocol{ImageProtocol::kNone};
     bool hyperlinks{false};
-
     bool operator==(const CacheKey&) const = default;
   };
-
   struct CachedEntry {
     CacheKey key{};
     std::vector<std::string> lines{};
@@ -131,11 +143,9 @@ class TranscriptView {
       const pike::session::ConversationRecord& record, int width,
       const Theme& theme, const TranscriptRenderOptions& options,
       std::string_view workspace_root, int* thinking_lines_out = nullptr);
-
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
                                         int width, const Theme& theme,
                                         const TranscriptRenderOptions& options);
-
   void AppendLiveTail(const pike::session::ReadModelBase& base, int width,
                       const Theme& theme,
                       const TranscriptRenderOptions& options,

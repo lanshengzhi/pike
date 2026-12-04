@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -41,6 +42,18 @@ void WipeSecretString(std::string& secret) noexcept;
                                                 int visible_rows) noexcept;
 [[nodiscard]] std::string MakeFullModelId(std::string_view provider,
                                           std::string_view id);
+[[nodiscard]] std::string KeyLabel(const KeybindingsManager* kb,
+                                   std::string_view action,
+                                   std::string_view fallback);
+[[nodiscard]] std::string Cursor(bool sel, const Theme& t,
+                                 std::string_view glyph = "→ ");
+[[nodiscard]] std::string Label(bool sel, std::string_view text, const Theme& t,
+                                bool dim = false);
+[[nodiscard]] std::string CheckMark(bool on, const Theme& t);
+[[nodiscard]] inline bool IsPlainText(const InputEvent& ev,
+                                      std::string_view text) noexcept {
+  return ev.key == Key::kText && !ev.ctrl && !ev.alt && ev.text == text;
+}
 
 template <typename Pred>
 [[nodiscard]] std::optional<std::size_t> FindIndexIf(std::size_t count,
@@ -51,25 +64,60 @@ template <typename Pred>
   return std::nullopt;
 }
 
+template <typename MakeTextFn>
+[[nodiscard]] std::vector<std::size_t> FuzzyFilterIndices(
+    std::size_t count, std::string_view query, const MakeTextFn& make_text) {
+  std::vector<std::size_t> out;
+  if (query.empty()) {
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) out.push_back(i);
+    return out;
+  }
+  std::vector<std::pair<double, std::size_t>> matches;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (const auto res = FuzzyMatch(query, make_text(i)); res.matches) {
+      matches.emplace_back(res.score, i);
+    }
+  }
+  std::stable_sort(matches.begin(), matches.end(),
+                   [](auto a, auto b) { return a.first < b.first; });
+  out.reserve(matches.size());
+  for (const auto& [_, idx] : matches) out.push_back(idx);
+  return out;
+}
+
+template <typename MakeTextFn>
+[[nodiscard]] std::vector<std::size_t> FilterPreserveOrder(
+    std::size_t count, std::string_view query, const MakeTextFn& make_text) {
+  std::vector<std::size_t> out;
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (query.empty() || FuzzyMatch(query, make_text(i)).matches) {
+      out.push_back(i);
+    }
+  }
+  return out;
+}
+
 class ModalFrame {
  public:
   ModalFrame(const Theme& theme, int screen_w, int screen_h,
              std::string_view title);
 
   [[nodiscard]] const Theme& theme() const noexcept { return theme_; }
-  [[nodiscard]] int box_w() const noexcept { return box_w_; }
   [[nodiscard]] int inner_w() const noexcept { return inner_w_; }
   [[nodiscard]] int max_h() const noexcept { return max_h_; }
   [[nodiscard]] int avail_body() const noexcept {
     return std::max(1, max_h_ - 4);
   }
 
-  void Row(std::string_view content);
-  void SelectedRow(std::string_view content);
   void ItemRow(bool selected, std::string_view content);
-  void Blank();
-  void Muted(std::string_view text);
-  void Dim(std::string_view text);
+  void Row(std::string_view content) { ItemRow(false, content); }
+  void Blank() { Row(""); }
+  void Muted(std::string_view text) {
+    Row(theme_.Fg(ThemeToken::kMuted, text));
+  }
+  void Dim(std::string_view text) { Row(theme_.Dim(text)); }
   void StatusBanner(std::string_view text, ThemeToken color);
   void InputRow(std::string_view label, std::string_view value,
                 ThemeToken label_color = ThemeToken::kAccent);
@@ -164,8 +212,7 @@ struct FilteredListState {
     const auto [start, end] = ComputeWindow(n, index, list_rows);
     for (int i = start; i < end; ++i) {
       const auto idx = static_cast<std::size_t>(i);
-      const bool sel = idx == index;
-      frame.ItemRow(sel, render_row(idx, sel));
+      frame.ItemRow(idx == index, render_row(idx, idx == index));
     }
     if (start > 0 || end < n) {
       frame.Muted("  (" + std::to_string(index + 1) + "/" + std::to_string(n) +
@@ -173,6 +220,13 @@ struct FilteredListState {
     }
   }
 };
+
+void DispatchStandardListKeys(FilteredListState& list, const OverlayKeyCtx& ctx,
+                              std::size_t count,
+                              const std::function<void()>& on_filter,
+                              bool esc_clears_filter = false,
+                              bool handle_ctrl_c = true,
+                              TextInputOptions input_opts = {});
 
 // ---- Domain Types & Overlay Variant States --------------------------------
 
@@ -201,19 +255,13 @@ enum class TreeNodeKind : std::uint8_t {
 };
 
 struct TreeNode {
-  std::string id{};
-  std::string parent_id{};
+  std::string id{}, parent_id{};
   TreeNodeKind kind{TreeNodeKind::kMetadata};
-  std::string role_tag{};
-  std::string display_text{};
-  std::string raw_copy_text{};
-  std::string searchable_text{};
+  std::string role_tag{}, display_text{}, raw_copy_text{}, searchable_text{};
   std::optional<std::string> label{};
-  std::string label_timestamp{};
-  std::string timestamp{};
+  std::string label_timestamp{}, timestamp{};
   std::int64_t timestamp_ms{0};
-  bool is_active_leaf{false};
-  bool on_active_branch{false};
+  bool is_active_leaf{false}, on_active_branch{false};
   bool hide_in_default_unless_leaf{false};
 };
 
@@ -227,16 +275,11 @@ struct BranchSwitchRequest {
     const pike::session::ReadModelBase& base);
 
 struct SelectorItem {
-  std::string label{};
-  std::string value{};
-  std::string detail{};
+  std::string label{}, value{}, detail{};
 };
 
 struct SettingsItemSpec {
-  std::string key{};
-  std::string label{};
-  std::string value{};
-  std::string description{};
+  std::string key{}, label{}, value{}, description{};
 };
 
 enum class SettingsSubmenuKind : std::uint8_t {
@@ -252,8 +295,7 @@ enum class SettingsSubmenuKind : std::uint8_t {
 struct ScopedModelRow {
   std::string full_id{};
   pike::ai::ModelInfo model{};
-  bool available{true};
-  bool enabled{true};
+  bool available{true}, enabled{true};
 };
 
 enum class ProviderOverlayMode : std::uint8_t {
@@ -271,22 +313,18 @@ enum class ProviderOverlayMode : std::uint8_t {
 
 struct ProviderOverlayEntry {
   pike::ai::ProviderStatus status{};
-  bool has_stored_key{false};
-  bool unreachable{false};
+  bool has_stored_key{false}, unreachable{false};
   std::string probe_note{};
   bool is_add_custom{false};
 };
 
 struct ProviderAddDraft {
-  std::string name{};
-  std::string base_url{};
+  std::string name{}, base_url{};
   pike::ai::ProviderProtocol protocol{
       pike::ai::ProviderProtocol::kOpenAiChatCompletions};
   pike::ai::ProviderAuthMode auth_mode{pike::ai::ProviderAuthMode::kStoredKey};
-  std::string api_key{};
-  std::string api_key_env{};
-  bool is_loopback{false};
-  bool needs_http_confirm{false};
+  std::string api_key{}, api_key_env{};
+  bool is_loopback{false}, needs_http_confirm{false};
   bool allow_insecure_http{false};
 };
 
@@ -299,8 +337,7 @@ enum class ProviderActionKind : std::uint8_t {
 
 struct ProviderOverlayAction {
   ProviderActionKind kind{ProviderActionKind::kSetApiKey};
-  std::string label{};
-  std::string detail{};
+  std::string label{}, detail{};
 };
 
 enum class SessionSortMode : std::uint8_t { kThreaded = 0, kRecent, kMessages };
@@ -335,33 +372,25 @@ struct SettingsOverlay {
   std::vector<SettingsItemSpec> items{};
   std::vector<std::string> available_themes{};
   std::vector<pike::ai::ModelInfo> available_models{};
-  std::string current_provider{};
-  std::string current_model_id{};
-  std::string default_provider{};
-  std::string default_model_id{};
+  std::string current_provider{}, current_model_id{};
+  std::string default_provider{}, default_model_id{};
   std::string global_default_thinking{"off"};
   std::map<std::string, std::string> model_thinking_levels{};
   ThemeAppearance terminal_appearance{ThemeAppearance::kDark};
   FilteredListState main{};
   SettingsSubmenuKind submenu{SettingsSubmenuKind::kNone};
   FilteredListState sub{};
-  std::string original_theme{"system"};
-  std::string single_theme{"system"};
-  std::string light_theme{"system"};
-  std::string dark_theme{"system"};
-  std::string selected_model_provider{};
-  std::string selected_model_id{};
+  std::string original_theme{"system"}, single_theme{"system"};
+  std::string light_theme{"system"}, dark_theme{"system"};
+  std::string selected_model_provider{}, selected_model_id{};
   std::vector<pike::ai::ThinkingLevel> selected_model_levels{};
   std::size_t saved_main_index{0};
 };
 
 struct ModelOverlay {
-  std::vector<pike::ai::ModelInfo> all_models{};
-  std::vector<pike::ai::ModelInfo> scoped_models{};
-  std::string current_provider{};
-  std::string current_model_id{};
-  std::string default_provider{};
-  std::string default_model_id{};
+  std::vector<pike::ai::ModelInfo> all_models{}, scoped_models{};
+  std::string current_provider{}, current_model_id{};
+  std::string default_provider{}, default_model_id{};
   bool scope_scoped{false};
   std::string refresh_status{};
   bool refresh_success{false};
@@ -426,13 +455,10 @@ struct SessionOverlay {
   std::vector<pike::session::SessionSummary> summaries{};
   std::vector<SessionRow> rows{};
   SessionSortMode sort_mode{SessionSortMode::kThreaded};
-  bool named_only{false};
-  bool show_path{false};
-  bool renaming{false};
+  bool named_only{false}, show_path{false}, renaming{false};
   std::string rename_target_path{};
   TextInputState rename_input{};
-  std::string pending_delete_path{};
-  std::string search_error{};
+  std::string pending_delete_path{}, search_error{};
   FilteredListState list{};
 };
 
@@ -450,8 +476,7 @@ struct TreeOverlay {
   struct FlatRow {
     std::size_t node_index{0};
     int indent{0};
-    bool show_connector{false};
-    bool is_last{false};
+    bool show_connector{false}, is_last{false};
     std::vector<GutterInfo> gutters{};
     bool is_virtual_root_child{false};
     std::size_t hidden_descendants{0};
@@ -470,13 +495,11 @@ struct TreeOverlay {
   TextInputState search{};
   std::size_t selected_index{0};
   std::string last_selected_id{};
-  bool multiple_roots{false};
-  bool show_timestamps{false};
+  bool multiple_roots{false}, show_timestamps{false};
   SubMode sub_mode{SubMode::kBrowse};
   std::string pending_target_id{};
   std::size_t summary_choice_index{0};
-  TextInputState summary_input{};
-  TextInputState label_input{};
+  TextInputState summary_input{}, label_input{};
 };
 
 using OverlayVariant =

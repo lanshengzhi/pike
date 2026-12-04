@@ -1,6 +1,5 @@
 #include "TuiController.hpp"
 
-#include "StartupHeader.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "Unicode.hpp"
@@ -14,11 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -75,14 +74,8 @@ ScrollbarMode ParseScrollbarMode(std::string_view value) {
 }
 
 int ParseWheelScrollLines(std::string_view value) {
-  if (value.empty() || value == "auto") return 0;
-  int v = 0;
-  const auto [ptr, ec] =
-      std::from_chars(value.data(), value.data() + value.size(), v);
-  return (ec == std::errc{} && ptr == value.data() + value.size() && v > 0 &&
-          v <= 50)
-             ? v
-             : 0;
+  const auto v = ParseIntExact<int>(value);
+  return (v && *v > 0 && *v <= 50) ? *v : 0;
 }
 
 std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
@@ -125,12 +118,8 @@ constexpr std::array<std::string_view, 10> kSpinnerFrames = {
 
 std::string FirstLineOrError(std::string_view text,
                              std::string_view fallback = {}) {
-  auto first_line = [](std::string_view s) {
-    const auto eol = s.find_first_of("\r\n");
-    return TrimAscii(eol == std::string_view::npos ? s : s.substr(0, eol));
-  };
-  if (auto l = first_line(text); !l.empty()) return l;
-  if (auto l = first_line(fallback); !l.empty()) return l;
+  if (auto l = FirstLineTrimmed(text); !l.empty()) return l;
+  if (auto l = FirstLineTrimmed(fallback); !l.empty()) return l;
   return "Error";
 }
 
@@ -143,29 +132,45 @@ bool HasTrailingTerminalAssistantRecord(
   return a && a->tool_calls.empty() && a->stop_reason == stop_reason;
 }
 
-std::string RepeatRule(int count) {
-  if (count <= 0) return {};
-  std::string out;
-  out.reserve(static_cast<std::size_t>(count) * 3);
-  for (int i = 0; i < count; ++i) out += "─";
-  return out;
+std::string OverflowTag(std::string_view dir, int hidden) {
+  return hidden > 0 ? (" " + std::string{dir} + " " + std::to_string(hidden) +
+                       " more ")
+                    : std::string{};
 }
 
-std::string CreateScrollBorderText(std::string_view dir, int hidden, int w) {
-  const int avail = std::max(0, w);
-  if (avail == 0) return {};
-  const std::string lbl =
-      " " + std::string{dir} + " " + std::to_string(hidden) + " more ";
+std::string IdleBorder(const Theme& theme, ThemeToken btok,
+                       std::string_view dir, int hidden, int width) {
+  if (width <= 0) return {};
+  if (hidden <= 0) return theme.Fg(btok, RepeatRule(width));
+  const std::string lbl = OverflowTag(dir, hidden);
   const int lw = VisibleWidth(lbl);
-  if (lw + 2 <= avail) {
-    const int left = (avail - lw) / 2;
-    return RepeatRule(left) + lbl + RepeatRule(avail - left - lw);
+  if (lw + 2 <= width) {
+    const int left = (width - lw) / 2;
+    return theme.Fg(btok,
+                    RepeatRule(left) + lbl + RepeatRule(width - left - lw));
   }
-  const std::string ind =
-      "─── " + std::string{dir} + " " + std::to_string(hidden) + " more ";
-  const int rem = avail - VisibleWidth(ind);
-  return rem >= 0 ? (ind + RepeatRule(rem))
-                  : TruncateToWidth(ind, avail, "...");
+  const std::string ind = "───" + lbl;
+  const int rem = width - VisibleWidth(ind);
+  return theme.Fg(btok, rem >= 0 ? (ind + RepeatRule(rem))
+                                 : TruncateToWidth(ind, width, "..."));
+}
+
+std::string FrameBorderWithStatus(const Theme& theme, ThemeToken btok,
+                                  int width, std::string_view dir, int hidden,
+                                  std::string_view styled_status, int sw) {
+  const std::string ov = OverflowTag(dir, hidden);
+  const int ov_w = ov.empty() ? 0 : VisibleWidth(ov);
+  const int ov_start = (width - ov_w) / 2;
+  if (!ov.empty() && ov_w + 2 <= width && ov_start - (sw + 4) >= 1) {
+    return theme.Fg(btok, "── ") + std::string{styled_status} +
+           theme.Fg(btok, " " + RepeatRule(ov_start - (sw + 4)) + ov +
+                              RepeatRule(width - ov_start - ov_w));
+  }
+  if (width >= sw + 5) {
+    return theme.Fg(btok, "── ") + std::string{styled_status} +
+           theme.Fg(btok, " " + RepeatRule(width - sw - 4));
+  }
+  return {};
 }
 
 std::string FormatActionKeyLabel(const KeybindingsManager& kb,
@@ -283,39 +288,11 @@ EmbeddedStatusSpec BuildEmbeddedStatus(const pike::session::ReadModelBase& base,
   return {};
 }
 
-// Unified border builder supporting optional centered scroll badge + left
-// status.
-std::string FrameBorderWithStatus(const Theme& theme, ThemeToken btok,
-                                  int width, std::string_view dir, int hidden,
-                                  std::string_view styled_status, int sw) {
-  const std::string ov =
-      hidden > 0
-          ? (" " + std::string{dir} + " " + std::to_string(hidden) + " more ")
-          : "";
-  const int ov_w = ov.empty() ? 0 : VisibleWidth(ov);
-  const int ov_start = (width - ov_w) / 2;
-  if (!ov.empty() && ov_w + 2 <= width && ov_start - (sw + 4) >= 1) {
-    return theme.Fg(btok, "── ") + std::string{styled_status} +
-           theme.Fg(btok, " " + RepeatRule(ov_start - (sw + 4)) + ov +
-                              RepeatRule(width - ov_start - ov_w));
-  }
-  if (width >= sw + 5) {
-    return theme.Fg(btok, "── ") + std::string{styled_status} +
-           theme.Fg(btok, " " + RepeatRule(width - sw - 4));
-  }
-  return {};
-}
-
 std::string BuildTopBorder(const Theme& theme, ThemeToken btok, int width,
                            int hidden_above, const EmbeddedStatusSpec& spec,
                            std::string_view spinner) {
   if (width <= 0) return {};
-  auto idle = [&]() {
-    return theme.Fg(btok, hidden_above > 0
-                              ? CreateScrollBorderText("↑", hidden_above, width)
-                              : RepeatRule(width));
-  };
-  if (!spec.active) return idle();
+  if (!spec.active) return IdleBorder(theme, btok, "↑", hidden_above, width);
   const std::string spin_only =
       TruncateToWidth(theme.Fg(spec.spinner_token, spinner), width, "");
   std::string status = TruncateToWidth(
@@ -324,18 +301,16 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken btok, int width,
                    TruncateToWidth(spec.text, std::max(1, width - 7), "")),
       std::max(1, width - 5), "");
   int sw = VisibleWidth(status);
-  if (sw == 0) return idle();
-  const std::string ov =
-      hidden_above > 0 ? (" ↑ " + std::to_string(hidden_above) + " more ") : "";
-  const int ov_start = (width - (ov.empty() ? 0 : VisibleWidth(ov))) / 2;
-  if (!ov.empty() && ov_start - (sw + 4) < 1) {
+  if (sw == 0) return IdleBorder(theme, btok, "↑", hidden_above, width);
+  const std::string ov = OverflowTag("↑", hidden_above);
+  if (!ov.empty() && ((width - VisibleWidth(ov)) / 2) - (sw + 4) < 1) {
     status = spin_only;
     sw = VisibleWidth(status);
   }
-  if (auto framed = FrameBorderWithStatus(theme, btok, width, "↑", hidden_above,
-                                          status, sw);
-      !framed.empty()) {
-    return framed;
+  if (auto f = FrameBorderWithStatus(theme, btok, width, "↑", hidden_above,
+                                     status, sw);
+      !f.empty()) {
+    return f;
   }
   sw = VisibleWidth(spin_only);
   const int pfx = std::min(3, std::max(0, width - sw));
@@ -347,50 +322,29 @@ std::string BuildBottomBorder(const Theme& theme, ThemeToken btok, int width,
                               int hidden_below, std::string_view status_msg) {
   if (width <= 0) return {};
   const std::string clean = OneLine(status_msg);
-  if (clean.empty()) {
-    return theme.Fg(btok, hidden_below > 0
-                              ? CreateScrollBorderText("↓", hidden_below, width)
-                              : RepeatRule(width));
-  }
-  const std::string ov =
-      hidden_below > 0 ? (" ↓ " + std::to_string(hidden_below) + " more ") : "";
+  if (clean.empty()) return IdleBorder(theme, btok, "↓", hidden_below, width);
+  auto try_fit = [&](int max_w, int hidden) -> std::string {
+    const std::string fit = TruncateToWidth(clean, max_w, "...");
+    const int sw = VisibleWidth(fit);
+    return sw > 0 ? FrameBorderWithStatus(theme, btok, width, "↓", hidden,
+                                          theme.Fg(ThemeToken::kDim, fit), sw)
+                  : std::string{};
+  };
+  const std::string ov = OverflowTag("↓", hidden_below);
   const int ov_w = ov.empty() ? 0 : VisibleWidth(ov);
   const int ov_start = (width - ov_w) / 2;
   if (!ov.empty() && ov_w + 2 <= width && ov_start - 5 >= 8) {
-    const std::string fit = TruncateToWidth(clean, ov_start - 5, "...");
-    if (const int sw = VisibleWidth(fit); sw > 0) {
-      if (auto framed =
-              FrameBorderWithStatus(theme, btok, width, "↓", hidden_below,
-                                    theme.Fg(ThemeToken::kDim, fit), sw);
-          !framed.empty()) {
-        return framed;
-      }
-    }
+    if (auto f = try_fit(ov_start - 5, hidden_below); !f.empty()) return f;
   }
   if (width >= 6) {
-    const std::string fit = TruncateToWidth(clean, width - 5, "...");
-    if (const int sw = VisibleWidth(fit); sw > 0) {
-      if (auto framed = FrameBorderWithStatus(
-              theme, btok, width, "↓", 0, theme.Fg(ThemeToken::kDim, fit), sw);
-          !framed.empty()) {
-        return framed;
-      }
-    }
+    if (auto f = try_fit(width - 5, 0); !f.empty()) return f;
   }
   return theme.Fg(ThemeToken::kDim, TruncateToWidth(clean, width));
 }
 
 bool SameSessionFile(std::string_view a, std::string_view b) {
-  if (a.empty() || b.empty()) return false;
-  if (a == b) return true;
-  std::error_code ea, eb;
-  const auto ca =
-      std::filesystem::weakly_canonical(std::filesystem::path{a}, ea);
-  const auto cb =
-      std::filesystem::weakly_canonical(std::filesystem::path{b}, eb);
-  return (!ea && !eb) ? (ca == cb)
-                      : (std::filesystem::path{a}.lexically_normal() ==
-                         std::filesystem::path{b}.lexically_normal());
+  return !a.empty() && !b.empty() &&
+         (a == b || CanonicalPathKey(a) == CanonicalPathKey(b));
 }
 
 std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
@@ -398,9 +352,7 @@ std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
   if (o.spawn_error && !o.spawn_error->message.empty()) {
     hint = o.spawn_error->message;
   } else if (!o.stderr_data.empty()) {
-    const auto nl = o.stderr_data.find('\n');
-    hint = TrimAscii(nl == std::string::npos ? o.stderr_data
-                                             : o.stderr_data.substr(0, nl));
+    hint = FirstLineTrimmed(o.stderr_data);
   } else if (o.reason == pike::ProcDriver::ExitReason::kTimeout) {
     hint = "trash timed out";
   } else if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
@@ -412,23 +364,129 @@ std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
   return hint;
 }
 
-constexpr std::array<std::string_view, 10> kScrollActionIds = {
-    "tui.alt_screen.page_up",
-    "tui.alt_screen.page_down",
-    "tui.alt_screen.half_page_up",
-    "tui.alt_screen.half_page_down",
-    "tui.alt_screen.line_up",
-    "tui.alt_screen.line_down",
-    "tui.alt_screen.top",
-    "tui.alt_screen.bottom",
-    "tui.alt_screen.previous_prompt",
-    "tui.alt_screen.next_prompt",
+struct ScrollOp {
+  std::string_view id;
+  bool reset_jump;
+  void (*run)(DifferentialRenderer&, TuiController&);
 };
+
+constexpr std::array<ScrollOp, 10> kScrollOps = {{
+    {"tui.alt_screen.page_up", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollPage(-1);
+     }},
+    {"tui.alt_screen.page_down", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollPage(1);
+     }},
+    {"tui.alt_screen.half_page_up", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollHalfPage(-1);
+     }},
+    {"tui.alt_screen.half_page_down", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollHalfPage(1);
+     }},
+    {"tui.alt_screen.line_up", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollBy(-1);
+     }},
+    {"tui.alt_screen.line_down", true,
+     [](DifferentialRenderer& r, TuiController&) { r.viewport().ScrollBy(1); }},
+    {"tui.alt_screen.top", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollToTop();
+     }},
+    {"tui.alt_screen.bottom", true,
+     [](DifferentialRenderer& r, TuiController&) {
+       r.viewport().ScrollToBottom();
+     }},
+    {"tui.alt_screen.previous_prompt", false, nullptr},
+    {"tui.alt_screen.next_prompt", false, nullptr},
+}};
 
 bool IsScrollActionKey(std::string_view key_id, const KeybindingsManager& kb) {
   return std::any_of(
-      kScrollActionIds.begin(), kScrollActionIds.end(),
-      [&](std::string_view id) { return kb.MatchesKeyId(key_id, id); });
+      kScrollOps.begin(), kScrollOps.end(),
+      [&](const ScrollOp& op) { return kb.MatchesKeyId(key_id, op.id); });
+}
+
+std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
+                             const std::optional<pike::ai::ModelInfo>& info,
+                             const Theme& theme, int width) {
+  const auto u = pike::session::ComputeSessionStats(base, info);
+  std::optional<double> cache_hit;
+  for (const auto& rec : base.records) {
+    if (const auto* a =
+            std::get_if<pike::session::AssistantTurnRecord>(&rec.record);
+        a && a->usage) {
+      const auto pt =
+          a->usage->input + a->usage->cache_read + a->usage->cache_write;
+      if (pt > 0) {
+        cache_hit = (static_cast<double>(a->usage->cache_read) /
+                     static_cast<double>(pt)) *
+                    100.0;
+      } else {
+        cache_hit.reset();
+      }
+    }
+  }
+  std::vector<std::string> parts;
+  if (u.input_tokens > 0)
+    parts.push_back("↑" + FormatFooterTokens(u.input_tokens));
+  if (u.output_tokens > 0)
+    parts.push_back("↓" + FormatFooterTokens(u.output_tokens));
+  if (u.cache_read_tokens > 0)
+    parts.push_back("R" + FormatFooterTokens(u.cache_read_tokens));
+  if (u.cache_write_tokens > 0)
+    parts.push_back("W" + FormatFooterTokens(u.cache_write_tokens));
+  if ((u.cache_read_tokens > 0 || u.cache_write_tokens > 0) && cache_hit) {
+    std::array<char, 32> b{};
+    std::snprintf(b.data(), b.size(), "CH%.1f%%", *cache_hit);
+    parts.emplace_back(b.data());
+  }
+  if (u.has_known_cost && u.total_cost_usd > 0.0) {
+    std::array<char, 32> b{};
+    std::snprintf(b.data(), b.size(), "$%.3f", u.total_cost_usd);
+    parts.emplace_back(b.data());
+  }
+  const std::string pre = JoinStrings(parts, " ");
+
+  std::string ctx;
+  ThemeToken ctok = ThemeToken::kDim;
+  if (u.context_window > 0) {
+    const std::string suf = base.auto_compaction_enabled ? " (auto)" : "";
+    if (u.context_tokens) {
+      const double pct = (static_cast<double>(*u.context_tokens) * 100.0) /
+                         static_cast<double>(u.context_window);
+      std::array<char, 32> b{};
+      std::snprintf(b.data(), b.size(), "%.1f%%", pct);
+      ctx = std::string{b.data()} + "/" + FormatFooterTokens(u.context_window) +
+            suf;
+      ctok = pct > 90.0
+                 ? ThemeToken::kError
+                 : (pct > 70.0 ? ThemeToken::kWarning : ThemeToken::kDim);
+    } else {
+      ctx = "?/" + FormatFooterTokens(u.context_window) + suf;
+    }
+  } else if (u.context_tokens) {
+    ctx = FormatFooterTokens(*u.context_tokens) + " ctx";
+  }
+
+  std::string left;
+  if (!pre.empty() && !ctx.empty()) {
+    left = ctok == ThemeToken::kDim
+               ? theme.Fg(ThemeToken::kDim, pre + " " + ctx)
+               : (theme.Fg(ThemeToken::kDim, pre + " ") + theme.Fg(ctok, ctx));
+  } else if (!pre.empty()) {
+    left = theme.Fg(ThemeToken::kDim, pre);
+  } else if (!ctx.empty()) {
+    left = theme.Fg(ctok, ctx);
+  }
+  if (VisibleWidth(left) > width) {
+    left = TruncateToWidth(left, width, theme.Fg(ThemeToken::kDim, "..."));
+  }
+  return left;
 }
 
 }  // namespace
@@ -471,18 +529,28 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
   }
 }
 
-TuiController::~TuiController() {
+TuiController::~TuiController() { CancelTimersAndOps(/*include_flash=*/false); }
+
+void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   render_scheduler_.Cancel();
   OnLiveStateStop();
   lifetime_.Invalidate();
   CancelPendingSessionDeletes();
   active_provider_op_.Cancel();
   active_model_refresh_op_.Cancel();
-  flash_timer_.Cancel();
+  if (include_flash)
+    CancelFlashTimer();
+  else
+    flash_timer_.Cancel();
   status_timer_.Cancel();
   esc_timer_.Cancel();
   progress_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
+}
+
+void TuiController::ResetClipboardState() noexcept {
+  clipboard_read_in_flight_ = false;
+  ++clipboard_paste_generation_;
 }
 
 bool TuiController::HasZeroReadyProviders() const noexcept {
@@ -491,6 +559,13 @@ bool TuiController::HasZeroReadyProviders() const noexcept {
   }
   if (!base_.model.empty() || !channel_.Snapshot().model.empty()) return false;
   return !channel_.Models().Catalog().HasReadyProvider();
+}
+
+bool TuiController::WantTerminalProgress() const noexcept {
+  return !exit_requested_ &&
+         EffectiveSettings().tui.terminal.show_terminal_progress &&
+         (base_.status == pike::session::SessionStatus::kRunning ||
+          base_.recovery.phase == pike::session::RecoveryPhase::kCompacting);
 }
 
 void TuiController::RefreshStartupHeader() {
@@ -524,8 +599,7 @@ void TuiController::Start() {
   last_escape_at_.reset();
   ClearStatus();
   ClearPendingImages();
-  clipboard_read_in_flight_ = false;
-  ++clipboard_paste_generation_;
+  ResetClipboardState();
   base_ = channel_.Snapshot();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -587,20 +661,9 @@ void TuiController::Start() {
 
 void TuiController::Stop() {
   render_scheduler_.FlushIfDirty();
-  render_scheduler_.Cancel();
-  lifetime_.Invalidate();
-  OnLiveStateStop();
-  CancelPendingSessionDeletes();
-  active_provider_op_.Cancel();
-  active_model_refresh_op_.Cancel();
-  CancelFlashTimer();
-  status_timer_.Cancel();
-  esc_timer_.Cancel();
-  progress_timer_.Cancel();
-  interrupt_retry_timer_.Cancel();
+  CancelTimersAndOps(/*include_flash=*/true);
   pending_model_refresh_after_reload_ = false;
-  clipboard_read_in_flight_ = false;
-  ++clipboard_paste_generation_;
+  ResetClipboardState();
   port_.SetKeepAwake(false);
   catalog_subscription_ = {};
   subscription_ = {};
@@ -625,12 +688,6 @@ void TuiController::ShowOAuthPrompt(std::string_view server_name,
   oauth_blocked_message_ = "MCP OAuth (" + srv + ")";
   UpdateProgramStatus();
   Render();
-}
-
-const pike::config::Settings& TuiController::EffectiveSettings()
-    const noexcept {
-  return base_.resources.config_dir.empty() ? local_settings_
-                                            : base_.resources.settings;
 }
 
 ThemeAppearance TuiController::CurrentTerminalAppearance() const noexcept {
@@ -761,8 +818,7 @@ void TuiController::HandleSessionReplaced(
   port_.SetKeepAwake(false);
   pending_prompt_.clear();
   ClearPendingImages();
-  clipboard_read_in_flight_ = false;
-  ++clipboard_paste_generation_;
+  ResetClipboardState();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
   ClearOAuthBlocked();
@@ -806,8 +862,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
     UpdateWindowTitle();
     SyncTerminalProgress();
     UpdateProgramStatus();
-    Render();
-    return;
+    return Render();
   }
   const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
   if (!patch) return;
@@ -987,27 +1042,37 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 (p.job.stopped_by_request ? " stopped" : " finished"));
             return false;
           },
-          [](const pike::session::AssistantTextDelta&) { return true; },
-          [](const pike::session::AssistantReasoningDelta&) { return true; },
-          [](const pike::session::ToolOutputDelta&) { return true; },
-          [](const pike::session::ToolProgressUpdated&) { return true; },
-          [](const pike::session::ToolPhaseChanged&) { return true; },
           [this](const pike::session::UserBashOutputDelta& p) {
             live_user_bash_.active = true;
             AppendBoundedUserBashTail(live_user_bash_.output, p.text);
             return true;
           },
-          [](const pike::session::RecoveryRetryCountdown&) { return true; },
-          [](const pike::session::ToolCompleted&) { return false; },
-          [](const pike::session::UserBashFinished&) { return false; },
-          [](const pike::session::QueuedPromptsChanged&) { return false; },
-          [](const pike::session::RecoveryRetryScheduled&) { return false; },
-          [](const pike::session::RecoveryRetryStarted&) { return false; },
+          [](const auto& p) {
+            using T = std::decay_t<decltype(p)>;
+            if constexpr (
+                std::is_same_v<T, pike::session::AssistantTextDelta> ||
+                std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+                std::is_same_v<T, pike::session::ToolOutputDelta> ||
+                std::is_same_v<T, pike::session::ToolProgressUpdated> ||
+                std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+                std::is_same_v<T, pike::session::RecoveryRetryCountdown>) {
+              return true;
+            } else if constexpr (
+                std::is_same_v<T, pike::session::ToolCompleted> ||
+                std::is_same_v<T, pike::session::UserBashFinished> ||
+                std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+                std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+                std::is_same_v<T, pike::session::RecoveryRetryStarted>) {
+              return false;
+            } else {
+              static_assert(false, "Unhandled ReadModelPatch payload type");
+            }
+          },
       },
       patch->payload);
 
   SyncSpinnerTimer();
-  coalesced ? RequestCoalescedRender() : Render();
+  coalesced ? render_scheduler_.Schedule() : Render();
 }
 
 // ---- Input, Single-Pass Key Dispatch & Navigation -------------------------
@@ -1016,7 +1081,7 @@ void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
   transcript_.InvalidateAll();
   RefreshStartupHeader();
-  RequestResizeRender();
+  render_scheduler_.ScheduleResize();
 }
 
 void TuiController::HandleSuspendSignal() {
@@ -1031,8 +1096,6 @@ void TuiController::HandleSuspendSignal() {
   ResumeFromTerminalHandoff();
   Render();
 }
-
-void TuiController::HandleEof(int exit_code) { RequestExit(exit_code); }
 
 void TuiController::HandleInputBytes(std::string_view bytes) {
   if (bytes.empty() || exit_requested_) return;
@@ -1070,8 +1133,7 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
       input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
       return;
     case Key::kTerminalProgramStatusReply:
-      renderer_.OnProgramStatusReply();
-      return;
+      return renderer_.OnProgramStatusReply();
     case Key::kTerminalColorScheme:
       terminal_appearance_hint_ = event.text == "light"
                                       ? ThemeAppearance::kLight
@@ -1142,7 +1204,10 @@ bool TuiController::HandleAppShortcutKey(std::string_view key_id) {
       {"app.editor.external", [](TuiController& c) { c.OpenExternalEditor(); }},
       {"app.message.copy",
        [](TuiController& c) { c.CopySelectionOrLastAssistant(); }},
-      {"app.message.follow_up", [](TuiController& c) { c.AdmitFollowUp(); }},
+      {"app.message.follow_up",
+       [](TuiController& c) {
+         c.SubmitEditorPrompt(pike::session::PromptDelivery::kFollowUp);
+       }},
       {"app.message.dequeue",
        [](TuiController& c) { c.DequeuePromptsToEditor(); }},
       {"app.clipboard.paste_image",
@@ -1174,7 +1239,7 @@ bool TuiController::HandleAppShortcutKey(std::string_view key_id) {
 void TuiController::HandleEditorKey(const InputEvent& event,
                                     std::string_view key_id) {
   if (keybindings_.MatchesKeyId(key_id, "tui.input.submit"))
-    return SubmitEditor();
+    return SubmitEditorPrompt(pike::session::PromptDelivery::kSteer);
   if (keybindings_.MatchesKeyId(key_id, "tui.input.tab")) {
     RefreshCompletion(/*allow_exact=*/true);
     return Render();
@@ -1221,27 +1286,22 @@ void TuiController::HandleEditorKey(const InputEvent& event,
       return AfterEditorEdit();
     }
   }
-  if (keybindings_.MatchesKeyId(key_id, "tui.editor.jump_forward") ||
-      keybindings_.MatchesKeyId(key_id, "tui.editor.jump_backward")) {
+  if (const bool fwd =
+          keybindings_.MatchesKeyId(key_id, "tui.editor.jump_forward");
+      fwd || keybindings_.MatchesKeyId(key_id, "tui.editor.jump_backward")) {
     overlays_.CloseCompletion();
-    jump_mode_ = keybindings_.MatchesKeyId(key_id, "tui.editor.jump_forward")
-                     ? JumpMode::kForward
-                     : JumpMode::kBackward;
+    jump_mode_ = fwd ? JumpMode::kForward : JumpMode::kBackward;
     return Render();
   }
-  if (keybindings_.MatchesKeyId(key_id, "tui.editor.page_up")) {
-    editor_.MovePageUp(editor_wrap_width_,
-                       EditorVisibleLineCap(renderer_.rows()));
+  if (const bool up = keybindings_.MatchesKeyId(key_id, "tui.editor.page_up");
+      up || keybindings_.MatchesKeyId(key_id, "tui.editor.page_down")) {
+    const int cap = EditorVisibleLineCap(renderer_.rows());
+    up ? editor_.MovePageUp(editor_wrap_width_, cap)
+       : editor_.MovePageDown(editor_wrap_width_, cap);
     return AfterEditorEdit();
   }
-  if (keybindings_.MatchesKeyId(key_id, "tui.editor.page_down")) {
-    editor_.MovePageDown(editor_wrap_width_,
-                         EditorVisibleLineCap(renderer_.rows()));
-    return AfterEditorEdit();
-  }
-  if (keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_up") ||
-      keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_down")) {
-    const bool up = keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_up");
+  if (const bool up = keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_up");
+      up || keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_down")) {
     if (up ? editor_.AtFirstVisualLine(editor_wrap_width_)
            : editor_.AtLastVisualLine(editor_wrap_width_)) {
       if (const auto rec =
@@ -1256,11 +1316,9 @@ void TuiController::HandleEditorKey(const InputEvent& event,
        : editor_.MoveDown(editor_wrap_width_);
     return AfterEditorEdit();
   }
-  if (event.key == Key::kPaste) {
-    editor_.InsertPaste(event.text);
-    AfterEditorEdit();
-  } else if (event.key == Key::kText) {
-    editor_.InsertText(event.text);
+  if (event.key == Key::kPaste || event.key == Key::kText) {
+    event.key == Key::kPaste ? editor_.InsertPaste(event.text)
+                             : editor_.InsertText(event.text);
     AfterEditorEdit();
   }
 }
@@ -1286,9 +1344,7 @@ void TuiController::OnKey(const InputEvent& event) {
     return Render();
   }
 
-  // Single-pass canonical key computation shared across all dispatch layers.
   const std::string key_id = CanonicalKeyId(event);
-
   if (!overlays_.IsModalOpen() &&
       keybindings_.MatchesKeyId(key_id, "tui.input.copy")) {
     if (const auto sel = renderer_.viewport().SelectedText();
@@ -1325,12 +1381,11 @@ void TuiController::DispatchKey(const InputEvent& event,
       keybindings_.MatchesKeyId(key_id, "app.clear") || event.IsCtrl('c');
   if (is_clear && overlays_.IsModalOpen() &&
       base_.status != pike::session::SessionStatus::kRunning &&
-      !HasActiveSpinnerWork()) {
-    if (overlays_.HandleKey(event, key_id, keybindings_, base_, *this)) {
-      last_escape_at_.reset();
-      last_ctrl_c_at_.reset();
-      return;
-    }
+      !HasActiveSpinnerWork() &&
+      overlays_.HandleKey(event, key_id, keybindings_, base_, *this)) {
+    last_escape_at_.reset();
+    last_ctrl_c_at_.reset();
+    return;
   }
   if (is_clear) {
     last_escape_at_.reset();
@@ -1353,6 +1408,10 @@ void TuiController::DispatchKey(const InputEvent& event,
 void TuiController::HandleMouse(const MouseEvent& m) {
   if (renderer_.mode() != TuiMode::kFullscreen) return;
   auto& vp = renderer_.viewport();
+  auto clear_clicks = [&]() {
+    last_left_click_.reset();
+    left_press_.Reset();
+  };
   if (m.kind == MouseEventKind::kWheel) {
     prompt_jump_cursor_.reset();
     vp.ScrollBy(m.wheel_delta * vp.wheel_step() * (m.alt ? 5 : 1));
@@ -1372,22 +1431,17 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   }
   if (vp.search_active() && m.kind == MouseEventKind::kPress && m.button == 0) {
     if (const int nav = vp.SearchNavDirectionAt(m.x, m.y); nav != 0) {
-      last_left_click_.reset();
-      left_press_.Reset();
+      clear_clicks();
       prompt_jump_cursor_.reset();
       nav < 0 ? vp.PreviousSearchMatch() : vp.NextSearchMatch();
       return Render();
     }
-    if (vp.IsPointInSearchBox(m.x, m.y)) {
-      last_left_click_.reset();
-      left_press_.Reset();
-      return;
-    }
+    if (vp.IsPointInSearchBox(m.x, m.y)) return clear_clicks();
   }
-  if (m.kind == MouseEventKind::kPress && m.button == 0) {
+  if (m.button != 0) return;
+  if (m.kind == MouseEventKind::kPress) {
     if (vp.BeginScrollbarDrag(m.x, m.y)) {
-      last_left_click_.reset();
-      left_press_.Reset();
+      clear_clicks();
       prompt_jump_cursor_.reset();
       return Render();
     }
@@ -1407,8 +1461,7 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     else
       (void)vp.SelectLineAt(m.y);
     Render();
-  } else if (m.kind == MouseEventKind::kDrag && m.button == 0 &&
-             left_press_.active) {
+  } else if (m.kind == MouseEventKind::kDrag && left_press_.active) {
     if (m.x != left_press_.x || m.y != left_press_.y) {
       left_press_.dragged = true;
       last_left_click_.reset();
@@ -1417,8 +1470,7 @@ void TuiController::HandleMouse(const MouseEvent& m) {
       vp.UpdateSelection(m.x, m.y);
       Render();
     }
-  } else if (m.kind == MouseEventKind::kRelease && m.button == 0 &&
-             left_press_.active) {
+  } else if (m.kind == MouseEventKind::kRelease && left_press_.active) {
     const auto press = left_press_;
     left_press_.Reset();
     if (press.click_count == 1 && !press.dragged && m.x == press.x &&
@@ -1473,12 +1525,12 @@ void TuiController::OpenFullscreenSearch() {
 bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
                                               std::string_view key_id) {
   auto& vp = renderer_.viewport();
-  if (keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_next") ||
+  if (const bool next =
+          keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_next");
+      next ||
       keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_previous")) {
     prompt_jump_cursor_.reset();
-    keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_next")
-        ? vp.NextSearchMatch()
-        : vp.PreviousSearchMatch();
+    next ? vp.NextSearchMatch() : vp.PreviousSearchMatch();
     Render();
     return true;
   }
@@ -1489,18 +1541,19 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
     return true;
   }
   if (IsScrollActionKey(key_id, keybindings_)) return false;
+  auto set_query = [&](std::string q) {
+    prompt_jump_cursor_.reset();
+    vp.SetSearchQuery(std::move(q));
+    Render();
+  };
   if (event.key == Key::kBackspace && !event.ctrl && !event.alt &&
       !event.super) {
     const auto& q = vp.search_query();
-    prompt_jump_cursor_.reset();
-    vp.SetSearchQuery(q.substr(0, PreviousCodepoint(q, q.size())));
-    Render();
+    set_query(q.substr(0, PreviousCodepoint(q, q.size())));
   } else if (keybindings_.MatchesKeyId(key_id,
                                        "tui.editor.delete_to_line_start") ||
              event.IsCtrl('u')) {
-    prompt_jump_cursor_.reset();
-    vp.SetSearchQuery({});
-    Render();
+    set_query({});
   } else if (keybindings_.MatchesKeyId(key_id,
                                        "tui.editor.delete_word_backward") ||
              event.IsCtrl('w')) {
@@ -1508,16 +1561,11 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
     std::size_t end = q.size();
     while (end > 0 && q[end - 1] == ' ') --end;
     while (end > 0 && q[end - 1] != ' ') --end;
-    prompt_jump_cursor_.reset();
-    vp.SetSearchQuery(std::string{q.substr(0, end)});
-    Render();
+    set_query(std::string{q.substr(0, end)});
   } else if ((event.key == Key::kText || event.key == Key::kPaste) &&
              !event.text.empty()) {
-    prompt_jump_cursor_.reset();
-    vp.SetSearchQuery(vp.search_query() + (event.key == Key::kPaste
-                                               ? OneLine(event.text)
-                                               : event.text));
-    Render();
+    set_query(vp.search_query() +
+              (event.key == Key::kPaste ? OneLine(event.text) : event.text));
   }
   return true;
 }
@@ -1529,8 +1577,7 @@ void TuiController::JumpToPrompt(int direction) {
     return ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
   }
   auto& vp = renderer_.viewport();
-  const int cur = vp.scroll_top();
-  const int max_top = vp.max_scroll_top();
+  const int cur = vp.scroll_top(), max_top = vp.max_scroll_top();
   int found = -1;
   if (prompt_jump_cursor_ && prompt_jump_cursor_->scroll_top == cur &&
       prompt_jump_cursor_->prompt_count == rows.size() &&
@@ -1581,11 +1628,6 @@ void TuiController::ShowFlash(std::string message) {
   });
 }
 
-void TuiController::CancelFlashTimer() {
-  flash_timer_.Cancel();
-  renderer_.viewport().ClearFlashMessage();
-}
-
 bool TuiController::HandleFullscreenScrollKey(const InputEvent& event,
                                               std::string_view key_id) {
   if (renderer_.mode() != TuiMode::kFullscreen || overlays_.IsModalOpen()) {
@@ -1599,38 +1641,13 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event,
   }
   if (vp.search_active() && HandleFullscreenSearchKey(event, key_id))
     return true;
-
-  struct ScrollOp {
-    std::string_view id;
-    bool reset_jump;
-    void (*run)(TuiController&);
-  };
-  static constexpr std::array<ScrollOp, 10> kOps = {{
-      {"tui.alt_screen.page_up", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollPage(-1); }},
-      {"tui.alt_screen.page_down", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollPage(1); }},
-      {"tui.alt_screen.half_page_up", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollHalfPage(-1); }},
-      {"tui.alt_screen.half_page_down", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollHalfPage(1); }},
-      {"tui.alt_screen.line_up", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollBy(-1); }},
-      {"tui.alt_screen.line_down", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollBy(1); }},
-      {"tui.alt_screen.top", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollToTop(); }},
-      {"tui.alt_screen.bottom", true,
-       [](TuiController& c) { c.renderer_.viewport().ScrollToBottom(); }},
-      {"tui.alt_screen.previous_prompt", false,
-       [](TuiController& c) { c.JumpToPrompt(-1); }},
-      {"tui.alt_screen.next_prompt", false,
-       [](TuiController& c) { c.JumpToPrompt(1); }},
-  }};
-  for (const auto& [id, reset_jump, run] : kOps) {
-    if (keybindings_.MatchesKeyId(key_id, id)) {
-      if (reset_jump) prompt_jump_cursor_.reset();
-      run(*this);
+  for (const auto& op : kScrollOps) {
+    if (keybindings_.MatchesKeyId(key_id, op.id)) {
+      if (op.reset_jump) prompt_jump_cursor_.reset();
+      if (op.run)
+        op.run(renderer_, *this);
+      else
+        JumpToPrompt(op.id == "tui.alt_screen.previous_prompt" ? -1 : 1);
       Render();
       return true;
     }
@@ -1653,11 +1670,6 @@ void TuiController::ClearEditor() {
   editor_scroll_ = 0;
   ResetHistoryCursor(history_cursor_, history_);
   overlays_.CloseCompletion();
-}
-
-void TuiController::ClearPendingImages() noexcept {
-  pending_images_.clear();
-  pending_image_meta_.clear();
 }
 
 void TuiController::StartClipboardPaste() {
@@ -1834,12 +1846,7 @@ void TuiController::UpdateWindowTitle() {
 }
 
 void TuiController::SyncTerminalProgress() {
-  const bool want =
-      !exit_requested_ &&
-      EffectiveSettings().tui.terminal.show_terminal_progress &&
-      (base_.status == pike::session::SessionStatus::kRunning ||
-       base_.recovery.phase == pike::session::RecoveryPhase::kCompacting);
-  if (want) {
+  if (WantTerminalProgress()) {
     if (!renderer_.terminal_progress_active())
       renderer_.SetTerminalProgress(true);
     if (!progress_timer_.Active()) ScheduleTerminalProgressKeepalive();
@@ -1855,14 +1862,9 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
   progress_timer_.ScheduleAfter(kProgressKeepaliveInterval, [weak]() {
     auto* self = weak.Get();
     if (!self) return;
-    if (self->exit_requested_ ||
-        !self->EffectiveSettings().tui.terminal.show_terminal_progress ||
-        (self->base_.status != pike::session::SessionStatus::kRunning &&
-         self->base_.recovery.phase !=
-             pike::session::RecoveryPhase::kCompacting)) {
-      if (self->renderer_.terminal_progress_active()) {
+    if (!self->WantTerminalProgress()) {
+      if (self->renderer_.terminal_progress_active())
         self->renderer_.SetTerminalProgress(false);
-      }
       return;
     }
     self->renderer_.SetTerminalProgress(true);
@@ -1908,12 +1910,6 @@ void TuiController::ClearStatus() noexcept {
   status_message_.clear();
   status_kind_ = StatusKind::kNone;
 }
-void TuiController::ClearStatusIf(StatusKind kind) noexcept {
-  if (status_kind_ == kind) ClearStatus();
-}
-void TuiController::ClearTransientStatus() noexcept {
-  ClearStatusIf(StatusKind::kTransient);
-}
 void TuiController::SetPersistentStatus(std::string message, StatusKind kind) {
   status_timer_.Cancel();
   status_message_ = std::move(message);
@@ -1942,7 +1938,7 @@ void TuiController::SetTransientStatus(std::string message,
     self->status_message_.clear();
     self->status_kind_ = StatusKind::kNone;
     self->last_ctrl_c_at_.reset();
-    if (!self->exit_requested_) self->RequestCoalescedRender();
+    if (!self->exit_requested_) self->render_scheduler_.Schedule();
   });
 }
 
@@ -2045,7 +2041,7 @@ void TuiController::OnLiveStateStart() {
   const auto weak = lifetime_.Weak();
   git_watcher_->Start(base_.cwd, [weak]() {
     if (auto* self = weak.Get(); self && !self->exit_requested_) {
-      self->RequestCoalescedRender();
+      self->render_scheduler_.Schedule();
     }
   });
   SyncSpinnerTimer();
@@ -2100,18 +2096,12 @@ void TuiController::ScheduleNextSpinnerTick() {
     }
     self->spinner_frame_index_ =
         (self->spinner_frame_index_ + 1) % kSpinnerFrames.size();
-    self->RequestCoalescedRender();
+    self->render_scheduler_.Schedule();
     if (self->HasActiveSpinnerWork() && !self->exit_requested_ &&
         !self->spinner_timer_.Active()) {
       self->ScheduleNextSpinnerTick();
     }
   });
-}
-
-void TuiController::Render() { render_scheduler_.FlushNow(); }
-void TuiController::RequestCoalescedRender() { render_scheduler_.Schedule(); }
-void TuiController::RequestResizeRender() {
-  render_scheduler_.ScheduleResize();
 }
 
 void TuiController::RenderFrameNow() {
@@ -2155,22 +2145,18 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   editor_wrap_width_ = layout_w;
 
   if (!base_.queued_prompts.empty()) {
-    for (const auto& qp : base_.queued_prompts) {
-      if (qp.delivery == pike::session::PromptDelivery::kSteer) {
+    for (const auto d : {pike::session::PromptDelivery::kSteer,
+                         pike::session::PromptDelivery::kFollowUp}) {
+      for (const auto& qp : base_.queued_prompts) {
+        if (qp.delivery != d) continue;
+        const std::string_view pfx =
+            d == pike::session::PromptDelivery::kSteer
+                ? " Steering: "
+                : (qp.synthetic ? " Background: " : " Follow-up: ");
         dock.push_back(theme_.Fg(
             ThemeToken::kDim,
             TruncateToWidth(
-                " Steering: " + OneLine(StripTerminalControls(qp.text)),
-                width)));
-      }
-    }
-    for (const auto& qp : base_.queued_prompts) {
-      if (qp.delivery == pike::session::PromptDelivery::kFollowUp) {
-        dock.push_back(theme_.Fg(
-            ThemeToken::kDim,
-            TruncateToWidth(
-                std::string{qp.synthetic ? " Background: " : " Follow-up: "} +
-                    OneLine(StripTerminalControls(qp.text)),
+                std::string{pfx} + OneLine(StripTerminalControls(qp.text)),
                 width)));
       }
     }
@@ -2249,89 +2235,6 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   for (auto& cl : comp_lines) dock.push_back(lpad + std::move(cl));
   for (auto& fl : BuildFooterLines(width)) dock.push_back(std::move(fl));
 }
-
-namespace {
-
-std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
-                             const std::optional<pike::ai::ModelInfo>& info,
-                             const Theme& theme, int width) {
-  const auto u = pike::session::ComputeSessionStats(base, info);
-  std::optional<double> cache_hit;
-  for (const auto& rec : base.records) {
-    if (const auto* a =
-            std::get_if<pike::session::AssistantTurnRecord>(&rec.record);
-        a && a->usage) {
-      const auto pt =
-          a->usage->input + a->usage->cache_read + a->usage->cache_write;
-      if (pt > 0) {
-        cache_hit = (static_cast<double>(a->usage->cache_read) /
-                     static_cast<double>(pt)) *
-                    100.0;
-      } else {
-        cache_hit.reset();
-      }
-    }
-  }
-  std::string pre;
-  auto add = [&](const std::string& tok) {
-    if (!pre.empty()) pre.push_back(' ');
-    pre += tok;
-  };
-  if (u.input_tokens > 0) add("↑" + FormatFooterTokens(u.input_tokens));
-  if (u.output_tokens > 0) add("↓" + FormatFooterTokens(u.output_tokens));
-  if (u.cache_read_tokens > 0)
-    add("R" + FormatFooterTokens(u.cache_read_tokens));
-  if (u.cache_write_tokens > 0)
-    add("W" + FormatFooterTokens(u.cache_write_tokens));
-  if ((u.cache_read_tokens > 0 || u.cache_write_tokens > 0) && cache_hit) {
-    std::array<char, 32> b{};
-    std::snprintf(b.data(), b.size(), "CH%.1f%%", *cache_hit);
-    add(b.data());
-  }
-  if (u.has_known_cost && u.total_cost_usd > 0.0) {
-    std::array<char, 32> b{};
-    std::snprintf(b.data(), b.size(), "$%.3f", u.total_cost_usd);
-    add(b.data());
-  }
-
-  std::string ctx;
-  ThemeToken ctok = ThemeToken::kDim;
-  if (u.context_window > 0) {
-    const std::string suf = base.auto_compaction_enabled ? " (auto)" : "";
-    if (u.context_tokens) {
-      const double pct = (static_cast<double>(*u.context_tokens) * 100.0) /
-                         static_cast<double>(u.context_window);
-      std::array<char, 32> b{};
-      std::snprintf(b.data(), b.size(), "%.1f%%", pct);
-      ctx = std::string{b.data()} + "/" + FormatFooterTokens(u.context_window) +
-            suf;
-      ctok = pct > 90.0
-                 ? ThemeToken::kError
-                 : (pct > 70.0 ? ThemeToken::kWarning : ThemeToken::kDim);
-    } else {
-      ctx = "?/" + FormatFooterTokens(u.context_window) + suf;
-    }
-  } else if (u.context_tokens) {
-    ctx = FormatFooterTokens(*u.context_tokens) + " ctx";
-  }
-
-  std::string left;
-  if (!pre.empty() && !ctx.empty()) {
-    left = ctok == ThemeToken::kDim
-               ? theme.Fg(ThemeToken::kDim, pre + " " + ctx)
-               : (theme.Fg(ThemeToken::kDim, pre + " ") + theme.Fg(ctok, ctx));
-  } else if (!pre.empty()) {
-    left = theme.Fg(ThemeToken::kDim, pre);
-  } else if (!ctx.empty()) {
-    left = theme.Fg(ctok, ctx);
-  }
-  if (VisibleWidth(left) > width) {
-    left = TruncateToWidth(left, width, theme.Fg(ThemeToken::kDim, "..."));
-  }
-  return left;
-}
-
-}  // namespace
 
 std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   width = std::max(1, width);
@@ -2509,11 +2412,10 @@ void TuiController::RenameSession(const std::string& path,
     res = pike::session::RenamePersistedSession(path, trimmed);
   }
   ReportActionStatus(res, "session named: " + trimmed);
-  if (overlays_.IsActive<SessionOverlay>()) {
+  if (overlays_.IsActive<SessionOverlay>())
     OpenSessionSelector(all_dirs, /*preserve_view=*/true);
-  } else {
+  else
     Render();
-  }
 }
 
 void TuiController::DeleteSession(const std::string& path, bool /*all_dirs*/) {
@@ -2567,9 +2469,59 @@ void TuiController::AcceptCompletion(const CompletionRequest& request,
   const auto ins = FormatCompletionInsertion(request, item);
   editor_.ReplaceRange(request.replace_begin, request.replace_end, ins.text,
                        ins.cursor_offset);
-  if (submit) return SubmitEditor();
+  if (submit) return SubmitEditorPrompt(pike::session::PromptDelivery::kSteer);
   RefreshCompletion(/*allow_exact=*/false);
   Render();
 }
 
 }  // namespace pike::tui::detail
+
+// ---- Public TuiSession Pimpl Wrapper --------------------------------------
+
+namespace pike::tui {
+
+struct TuiSession::Impl {
+  // Member order: renderer outlives controller (reverse destruction).
+  DifferentialRenderer renderer;
+  detail::TuiController controller;
+
+  Impl(pike::frontend::SessionChannel& channel, TerminalPort& port,
+       const TuiOptions& options, int columns, int rows)
+      : renderer([&port](std::string_view bytes) { port.WriteOutput(bytes); },
+                 TuiMode::kFullscreen),
+        controller(channel, renderer, port, options) {
+    renderer.SetSize(columns, rows);
+  }
+};
+
+TuiSession::TuiSession(pike::frontend::SessionChannel& channel,
+                       TerminalPort& port, const TuiOptions& options,
+                       int columns, int rows)
+    : impl_(std::make_unique<Impl>(channel, port, options, columns, rows)) {}
+TuiSession::~TuiSession() = default;
+void TuiSession::Start() { impl_->controller.Start(); }
+void TuiSession::Stop() { impl_->controller.Stop(); }
+void TuiSession::SendInputBytes(std::string_view bytes) {
+  impl_->controller.HandleInputBytes(bytes);
+}
+void TuiSession::Resize(int columns, int rows) {
+  impl_->controller.HandleResize(columns, rows);
+}
+void TuiSession::HandleEof(int exit_code) {
+  impl_->controller.HandleEof(exit_code);
+}
+void TuiSession::HandleSuspendSignal() {
+  impl_->controller.HandleSuspendSignal();
+}
+void TuiSession::ShowOAuthPrompt(std::string_view server_name,
+                                 std::string_view url) {
+  impl_->controller.ShowOAuthPrompt(server_name, url);
+}
+bool TuiSession::ExitRequested() const noexcept {
+  return impl_->controller.ExitRequested();
+}
+int TuiSession::ExitCode() const noexcept {
+  return impl_->controller.ExitCode();
+}
+
+}  // namespace pike::tui
