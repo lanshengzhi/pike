@@ -378,12 +378,10 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
             "\n");
     {
       auto rt = ModelRuntime::CreateMock({});
-      const auto& recs =
-          OpenDurableSession(loop, rt, pipe,
-                             SessionOpenSpec::Open(v1, sdir.path()),
-                             {.model = "mock-model"})
-              ->Snapshot()
-              .records;
+      auto c = OpenDurableSession(loop, rt, pipe,
+                                  SessionOpenSpec::Open(v1, sdir.path()),
+                                  {.model = "mock-model"});
+      const auto& recs = c->Snapshot().records;
       REQUIRE(recs.size() == 2);
       CHECK_FALSE(recs[0].id.empty());
       CHECK(recs[0].parent_id.empty());
