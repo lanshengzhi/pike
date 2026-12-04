@@ -269,7 +269,7 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
   for (const std::string& diag : channel.StartupDiagnostics()) {
     detail::WriteStderrLine("Warning: " + diag);
   }
-  for (const pike::session::ReadResourceDiagnostic& diag :
+  for (const pike::config::ResourceDiagnostic& diag :
        channel.Snapshot().resources.diagnostics) {
     if (diag.scope == "compaction" && !diag.message.empty()) {
       detail::WriteStderrLine("Warning: " + diag.message);

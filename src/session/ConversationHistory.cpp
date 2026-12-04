@@ -294,15 +294,6 @@ std::string ConversationHistory::SessionName() const {
   return pending_name_;
 }
 
-std::optional<std::string> ConversationHistory::LabelFor(
-    std::string_view record_id) const {
-  const auto it = labels_by_id_.find(std::string{record_id});
-  if (it == labels_by_id_.end()) {
-    return std::nullopt;
-  }
-  return it->second.first;
-}
-
 const HistoryEntry* ConversationHistory::Find(
     std::string_view record_id) const {
   const auto it = index_by_id_.find(record_id);
@@ -350,54 +341,6 @@ std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
     records.push_back(entry->record);
   }
   return records;
-}
-
-std::vector<SessionTreeNode> ConversationHistory::BuildTree() const {
-  std::unordered_map<std::string_view, std::vector<std::size_t>> children_by_id;
-  std::vector<std::size_t> root_indices;
-  for (std::size_t i = 0; i < entries_.size(); ++i) {
-    const HistoryEntry& entry = entries_[i];
-    if (entry.parent_id.empty() || entry.parent_id == entry.id ||
-        Find(entry.parent_id) == nullptr) {
-      root_indices.push_back(i);
-    } else {
-      children_by_id[entry.parent_id].push_back(i);
-    }
-  }
-
-  auto build_node = [&](auto&& self, std::size_t idx) -> SessionTreeNode {
-    const HistoryEntry& entry = entries_[idx];
-    SessionTreeNode node;
-    node.id = entry.id;
-    node.parent_id = entry.parent_id;
-    node.timestamp = entry.timestamp;
-    node.record = entry.record;
-    if (const auto it = labels_by_id_.find(entry.id);
-        it != labels_by_id_.end()) {
-      node.label = it->second.first;
-      node.label_timestamp = it->second.second;
-    }
-    if (const auto it = children_by_id.find(entry.id);
-        it != children_by_id.end()) {
-      std::vector<std::size_t> kids = it->second;
-      std::stable_sort(kids.begin(), kids.end(),
-                       [&](std::size_t a, std::size_t b) {
-                         return entries_[a].timestamp < entries_[b].timestamp;
-                       });
-      node.children.reserve(kids.size());
-      for (const std::size_t kid : kids) {
-        node.children.push_back(self(self, kid));
-      }
-    }
-    return node;
-  };
-
-  std::vector<SessionTreeNode> roots;
-  roots.reserve(root_indices.size());
-  for (const std::size_t root_idx : root_indices) {
-    roots.push_back(build_node(build_node, root_idx));
-  }
-  return roots;
 }
 
 SessionContextSettings ConversationHistory::ContextSettings() const {

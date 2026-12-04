@@ -154,7 +154,7 @@ class Theme {
   // `appearance`. Falls back to `system` on error and appends a diagnostic.
   [[nodiscard]] static Theme Resolve(
       std::string_view selector,
-      const std::vector<pike::session::ReadTheme>& available_themes,
+      const std::vector<pike::config::ThemeResource>& available_themes,
       const TerminalColors& terminal_colors, bool true_color,
       std::string* diagnostic_out = nullptr,
       std::optional<ThemeAppearance> appearance_hint = std::nullopt);

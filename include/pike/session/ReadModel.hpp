@@ -2,12 +2,18 @@
 
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/Diagnostics.hpp"
+#include "pike/config/PromptTemplates.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Settings.hpp"
+#include "pike/config/Skills.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/BackgroundJob.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,66 +52,6 @@ struct ReadLabel {
   bool operator==(const ReadLabel&) const = default;
 };
 
-struct ReadContextFile {
-  std::string path{};
-  bool operator==(const ReadContextFile&) const = default;
-};
-
-struct ReadSkill {
-  std::string name{};
-  std::string description{};
-  std::string file_path{};
-  std::string base_dir{};
-  bool disable_model_invocation{false};
-  bool operator==(const ReadSkill&) const = default;
-};
-
-struct ReadPromptTemplate {
-  std::string name{};
-  std::string description{};
-  std::string argument_hint{};
-  std::string file_path{};
-  bool operator==(const ReadPromptTemplate&) const = default;
-};
-
-struct ReadTheme {
-  std::string name{};
-  std::string file_path{};
-  bool operator==(const ReadTheme&) const = default;
-};
-
-struct ReadKeybindings {
-  std::string file_path{};
-  bool exists{false};
-  std::string raw_json{};
-  bool operator==(const ReadKeybindings&) const = default;
-};
-
-struct ReadResourceDiagnostic {
-  std::string severity{};  // "warning" | "error" | "collision"
-  std::string scope{};
-  std::string path{};
-  std::string message{};
-  bool operator==(const ReadResourceDiagnostic&) const = default;
-};
-
-struct ReadMcpServer {
-  std::string name{};
-  std::string scope{};  // "user" | "project" | "explicit"
-  std::string source_path{};
-  std::string override_path{};
-  std::string transport{};  // "stdio" | "http"
-  bool enabled{true};
-  std::string exposure{};  // "deferred" | "direct" | "hidden"
-  std::string state{};     // "connected" | "disabled" | "failed" | "needs-auth"
-  std::size_t tool_count{0};
-  bool has_resources{false};
-  std::string summary{};
-  std::string error_message{};
-  std::string authorization_url{};
-  bool operator==(const ReadMcpServer&) const = default;
-};
-
 // Projected configuration, Project Trust, and resource metadata owned by
 // SessionCoordinator and published atomically via ReadModelBase and
 // ResourcesReloaded.
@@ -115,13 +61,13 @@ struct ReadResources {
   bool has_trust_requiring_resources{false};
   bool enable_skill_commands{true};
   std::uint64_t reload_generation{0};
-  std::vector<ReadContextFile> context_files{};
-  std::vector<ReadSkill> skills{};
-  std::vector<ReadPromptTemplate> prompt_templates{};
-  std::vector<ReadTheme> themes{};
-  ReadKeybindings keybindings{};
+  std::vector<pike::config::ContextFile> context_files{};
+  std::vector<pike::config::Skill> skills{};
+  std::vector<pike::config::PromptTemplate> prompt_templates{};
+  std::vector<pike::config::ThemeResource> themes{};
+  pike::config::KeybindingsResource keybindings{};
   pike::config::Settings settings{};
-  std::vector<ReadResourceDiagnostic> diagnostics{};
+  std::vector<pike::config::ResourceDiagnostic> diagnostics{};
   bool operator==(const ReadResources&) const = default;
 };
 
@@ -223,7 +169,7 @@ struct ReadModelBase {
   // Resolved configuration, Project Trust, and resource metadata.
   ReadResources resources{};
   // Connected/configured MCP server statuses projected for `/mcp`.
-  std::vector<ReadMcpServer> mcp_servers{};
+  std::vector<pike::tools::McpServerSnapshot> mcp_servers{};
   std::string last_mcp_status{};
 
   // True when no Prompt Run is active and no queued message remains. A run
@@ -490,7 +436,7 @@ struct ResourcesReloaded {
 // Published when `/mcp` queries or mutates runtime MCP server state.
 struct McpStateUpdated {
   static constexpr std::string_view kKind = "mcp_state_updated";
-  std::vector<ReadMcpServer> servers{};
+  std::vector<pike::tools::McpServerSnapshot> servers{};
   std::string status_message{};
   bool operator==(const McpStateUpdated&) const = default;
 };

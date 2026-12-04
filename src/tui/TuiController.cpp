@@ -602,12 +602,12 @@ void TuiController::HandleMcpStateUpdated(
     SetTransientStatus(payload.status_message);
   }
   if (oauth_blocked_server_.has_value()) {
-    const bool still_needs_auth =
-        std::any_of(base_.mcp_servers.begin(), base_.mcp_servers.end(),
-                    [this](const pike::session::ReadMcpServer& srv) {
-                      return srv.name == *oauth_blocked_server_ &&
-                             srv.state == "needs-auth";
-                    });
+    const bool still_needs_auth = std::any_of(
+        base_.mcp_servers.begin(), base_.mcp_servers.end(),
+        [this](const pike::tools::McpServerSnapshot& srv) {
+          return srv.name == *oauth_blocked_server_ &&
+                 srv.state == pike::tools::McpServerState::kNeedsAuth;
+        });
     if (!still_needs_auth) {
       ClearOAuthBlocked();
       UpdateProgramStatus();

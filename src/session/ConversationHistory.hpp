@@ -24,16 +24,6 @@ struct HistoryEntry {
   ConversationRecord record{};
 };
 
-struct SessionTreeNode {
-  std::string id{};
-  std::string parent_id{};
-  std::string timestamp{};
-  ConversationRecord record{};
-  std::optional<std::string> label{};
-  std::string label_timestamp{};
-  std::vector<SessionTreeNode> children{};
-};
-
 struct SessionContextSettings {
   std::string provider{};
   std::string model_id{};
@@ -85,11 +75,8 @@ class ConversationHistory {
   [[nodiscard]] bool is_persisted() const noexcept {
     return store_ != nullptr && store_->is_persisted();
   }
-  [[nodiscard]] bool is_flushed() const noexcept { return session_committed_; }
 
   [[nodiscard]] std::string SessionName() const;
-  [[nodiscard]] std::optional<std::string> LabelFor(
-      std::string_view record_id) const;
   [[nodiscard]] const std::unordered_map<std::string,
                                          std::pair<std::string, std::string>>&
   ResolvedLabels() const noexcept {
@@ -101,7 +88,6 @@ class ConversationHistory {
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
-  [[nodiscard]] std::vector<SessionTreeNode> BuildTree() const;
   [[nodiscard]] SessionContextSettings ContextSettings() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;

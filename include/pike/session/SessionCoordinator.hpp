@@ -176,7 +176,8 @@ class McpRuntimePort {
 
   virtual ~McpRuntimePort() = default;
 
-  [[nodiscard]] virtual std::vector<ReadMcpServer> SnapshotServers() const = 0;
+  [[nodiscard]] virtual std::vector<pike::tools::McpServerSnapshot>
+  SnapshotServers() const = 0;
   [[nodiscard]] virtual std::string RenderServersSection() const = 0;
   [[nodiscard]] virtual bool HasTools() const noexcept = 0;
 

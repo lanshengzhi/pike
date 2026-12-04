@@ -50,7 +50,7 @@ using pike::test::TryWriteFileWithParents;
 
 std::size_t TotalMcpTools(const pike::session::ReadModelBase& snap) noexcept {
   std::size_t total = 0;
-  for (const pike::session::ReadMcpServer& srv : snap.mcp_servers) {
+  for (const pike::tools::McpServerSnapshot& srv : snap.mcp_servers) {
     total += srv.tool_count;
   }
   return total;
@@ -521,14 +521,16 @@ TEST_CASE(
                     .server = "demo",
                     .exposure = "direct"})
                 .has_value());
-    CHECK((*ch)->Snapshot().mcp_servers[0].exposure == "direct");
+    CHECK((*ch)->Snapshot().mcp_servers[0].exposure ==
+          pike::tools::ToolExposure::kDirect);
     REQUIRE(
         (*ch)
             ->Submit(pike::session::ManageMcp{
                 .action = pike::session::McpAction::kDisable, .server = "demo"})
             .has_value());
     CHECK(TotalMcpTools((*ch)->Snapshot()) == 0);
-    CHECK((*ch)->Snapshot().mcp_servers[0].state == "disabled");
+    CHECK((*ch)->Snapshot().mcp_servers[0].state ==
+          pike::tools::McpServerState::kDisabled);
   }
 
   SUBCASE(
@@ -562,7 +564,8 @@ TEST_CASE(
           std::get_if<pike::session::McpStateUpdated>(&patch->payload);
       if (state != nullptr && state->servers.size() == 1 &&
           state->servers.front().name == "demo" &&
-          state->servers.front().state == "connected") {
+          state->servers.front().state ==
+              pike::tools::McpServerState::kConnected) {
         (*ch)->Loop().Complete(ready);
       }
     });
@@ -573,7 +576,8 @@ TEST_CASE(
             .RunUntil(ready, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
     REQUIRE((*ch)->Snapshot().mcp_servers.size() == 1);
-    CHECK((*ch)->Snapshot().mcp_servers.front().state == "connected");
+    CHECK((*ch)->Snapshot().mcp_servers.front().state ==
+          pike::tools::McpServerState::kConnected);
     CHECK(TotalMcpTools((*ch)->Snapshot()) == 2);
   }
 
@@ -590,7 +594,8 @@ TEST_CASE(
         **ch2, pike::session::ReloadResources{}));
     REQUIRE((*ch2)->Snapshot().mcp_servers.size() == 1);
     CHECK((*ch2)->Snapshot().mcp_servers.front().name == "fast");
-    CHECK((*ch2)->Snapshot().mcp_servers.front().state == "connected");
+    CHECK((*ch2)->Snapshot().mcp_servers.front().state ==
+          pike::tools::McpServerState::kConnected);
     CHECK(TotalMcpTools((*ch2)->Snapshot()) == 2);
   }
 

@@ -327,16 +327,22 @@ void HandleScopedModelsToggleProvider(ScopedModelsOverlayState& s,
   host.OnApplyScopedModels(s.enabled_ids, /*persist=*/false);
 }
 
-std::string_view McpExposureNext(std::string_view current) noexcept {
-  if (current == "deferred") return "direct";
-  if (current == "direct") return "hidden";
+std::string_view McpExposureNext(pike::tools::ToolExposure current) noexcept {
+  if (current == pike::tools::ToolExposure::kDeferred) return "direct";
+  if (current == pike::tools::ToolExposure::kDirect) return "hidden";
   return "deferred";
 }
 
-ThemeToken McpStateToken(std::string_view state) noexcept {
-  if (state == "connected") return ThemeToken::kSuccess;
-  if (state == "needs-auth") return ThemeToken::kWarning;
-  if (state == "failed") return ThemeToken::kError;
+ThemeToken McpStateToken(pike::tools::McpServerState state) noexcept {
+  if (state == pike::tools::McpServerState::kConnected) {
+    return ThemeToken::kSuccess;
+  }
+  if (state == pike::tools::McpServerState::kNeedsAuth) {
+    return ThemeToken::kWarning;
+  }
+  if (state == pike::tools::McpServerState::kFailed) {
+    return ThemeToken::kError;
+  }
   return ThemeToken::kMuted;
 }
 
@@ -1079,7 +1085,7 @@ void OverlayController::HandleThinkingKey(const InputEvent& event,
 // ---- /mcp Overlay --------------------------------------------------------
 
 void OverlayController::OpenMcpOverlay(
-    std::vector<pike::session::ReadMcpServer> servers) {
+    std::vector<pike::tools::McpServerSnapshot> servers) {
   ResetSessionState();
   ResetSelectorOverlayStates();
   kind_ = OverlayKind::kMcp;
@@ -1091,7 +1097,7 @@ void OverlayController::OpenMcpOverlay(
 }
 
 void OverlayController::RefreshMcpOverlay(
-    std::vector<pike::session::ReadMcpServer> servers) {
+    std::vector<pike::tools::McpServerSnapshot> servers) {
   if (kind_ != OverlayKind::kMcp) {
     return;
   }
@@ -1108,7 +1114,12 @@ void OverlayController::RefreshMcpOverlay(
   for (std::size_t i = 0; i < mcp_.servers.size(); ++i) {
     const auto& srv = mcp_.servers[i];
     if (filter_.empty() ||
-        FuzzyMatch(filter_, srv.name + " " + srv.state + " " + srv.exposure)
+        FuzzyMatch(
+            filter_,
+            srv.name + " " +
+                std::string{pike::tools::McpServerStateToString(srv.state)} +
+                " " +
+                std::string{pike::tools::ToolExposureToString(srv.exposure)})
             .matches) {
       mcp_.visible_indices.push_back(i);
     }
@@ -1148,13 +1159,17 @@ void OverlayController::AppendMcpOverlayBody(std::vector<std::string>& lines,
       lines, mcp_.visible_indices.size(), selector_index_,
       std::max(1, avail_body - used), theme, inner_w,
       [&](std::size_t i, bool sel) {
-        const pike::session::ReadMcpServer& srv =
+        const pike::tools::McpServerSnapshot& srv =
             mcp_.servers[mcp_.visible_indices[i]];
+        const std::string state_name{
+            pike::tools::McpServerStateToString(srv.state)};
         const std::string state_str =
-            theme.Fg(McpStateToken(srv.state), "(" + srv.state + ")");
+            theme.Fg(McpStateToken(srv.state), "(" + state_name + ")");
         const std::string detail = theme.Fg(
             ThemeToken::kMuted,
-            "  " + srv.exposure + " tools=" + std::to_string(srv.tool_count));
+            "  " +
+                std::string{pike::tools::ToolExposureToString(srv.exposure)} +
+                " tools=" + std::to_string(srv.tool_count));
         const std::string err =
             srv.error_message.empty()
                 ? std::string{}
@@ -1216,7 +1231,7 @@ void OverlayController::HandleMcpOverlayKey(
       selector_index_ >= mcp_.visible_indices.size()) {
     return;
   }
-  const pike::session::ReadMcpServer& selected =
+  const pike::tools::McpServerSnapshot& selected =
       mcp_.servers[mcp_.visible_indices[selector_index_]];
   if (keybindings.Matches(event, "tui.select.confirm")) {
     const std::string action = selected.enabled ? "disable " : "enable ";

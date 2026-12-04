@@ -97,10 +97,10 @@ std::string ModelThinkingSummary(
 }
 
 std::vector<std::string> CollectAvailableThemeNames(
-    const std::vector<pike::session::ReadTheme>& custom_themes) {
+    const std::vector<pike::config::ThemeResource>& custom_themes) {
   std::vector<std::string> names{"system", "dark", "light"};
   std::vector<std::string> extras;
-  for (const pike::session::ReadTheme& t : custom_themes) {
+  for (const pike::config::ThemeResource& t : custom_themes) {
     if (!t.name.empty() && t.name != "system" && t.name != "dark" &&
         t.name != "light" &&
         std::find(extras.begin(), extras.end(), t.name) == extras.end()) {
