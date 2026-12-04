@@ -3,7 +3,6 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
-#include <cstdint>
 #include <map>
 #include <memory>
 #include <utility>
@@ -14,27 +13,25 @@ namespace {
 using pike::EventLoop;
 using pike::OpId;
 using pike::tui::RenderScheduler;
+using Ms = EventLoop::Milliseconds;
 
 struct FakeSchedulerEnv {
-  EventLoop::Deadline now{EventLoop::Deadline{EventLoop::Milliseconds{1000}}};
+  EventLoop::Deadline now{Ms{1000}};
   OpId next_timer_id{1};
-
   struct TimerEntry {
     EventLoop::Deadline fire_at{};
     EventLoop::TimerCallback cb{};
   };
-
   std::map<OpId, TimerEntry> timers{};
   std::vector<OpId> cancelled_ids{};
   int render_count{0};
-  std::vector<EventLoop::Deadline> render_times{};
   std::function<void()> on_render_hook{};
 
   RenderScheduler::Callbacks MakeCallbacks() {
-    return RenderScheduler::Callbacks{
+    return {
         .now = [this]() { return now; },
         .schedule_timer =
-            [this](EventLoop::Milliseconds delay, EventLoop::TimerCallback cb) {
+            [this](Ms delay, EventLoop::TimerCallback cb) {
               const OpId id = next_timer_id++;
               timers.emplace(
                   id, TimerEntry{.fire_at = now + delay, .cb = std::move(cb)});
@@ -48,15 +45,12 @@ struct FakeSchedulerEnv {
         .on_render =
             [this]() {
               ++render_count;
-              render_times.push_back(now);
-              if (on_render_hook) {
-                on_render_hook();
-              }
+              if (on_render_hook) on_render_hook();
             },
     };
   }
 
-  void AdvanceBy(EventLoop::Milliseconds delta) {
+  void AdvanceBy(Ms delta) {
     now += delta;
     while (true) {
       OpId due_id = 0;
@@ -67,15 +61,11 @@ struct FakeSchedulerEnv {
           earliest = entry.fire_at;
         }
       }
-      if (due_id == 0) {
-        break;
-      }
+      if (due_id == 0) break;
       auto it = timers.find(due_id);
       auto cb = std::move(it->second.cb);
       timers.erase(it);
-      if (cb) {
-        cb();
-      }
+      if (cb) cb();
     }
   }
 };
@@ -86,36 +76,28 @@ TEST_CASE(
     "RenderScheduler: leading-edge renders immediately and coalesces burst "
     "updates onto a single trailing 16 ms timer") {
   FakeSchedulerEnv env;
-  RenderScheduler scheduler{env.MakeCallbacks(), EventLoop::Milliseconds{16}};
+  RenderScheduler s{env.MakeCallbacks(), Ms{16}};
 
-  // Leading edge: first Schedule() renders immediately with 0 ms delay.
-  scheduler.Schedule();
+  s.Schedule();
   CHECK(env.render_count == 1);
   CHECK(env.timers.empty());
 
-  // Burst of 20 updates within the 16 ms window coalesces onto one timer.
-  env.AdvanceBy(EventLoop::Milliseconds{5});
-  for (int i = 0; i < 20; ++i) {
-    scheduler.Schedule();
-  }
+  env.AdvanceBy(Ms{5});
+  for (int i = 0; i < 20; ++i) s.Schedule();
   CHECK(env.render_count == 1);
   REQUIRE(env.timers.size() == 1);
-  CHECK(env.timers.begin()->second.fire_at ==
-        EventLoop::Deadline{EventLoop::Milliseconds{1016}});
+  CHECK(env.timers.begin()->second.fire_at == EventLoop::Deadline{Ms{1016}});
 
-  // Still inside window at +15 ms: no extra render yet.
-  env.AdvanceBy(EventLoop::Milliseconds{10});
+  env.AdvanceBy(Ms{10});
   CHECK(env.render_count == 1);
   CHECK(env.timers.size() == 1);
 
-  // At +16 ms: trailing frame flushes cleanly.
-  env.AdvanceBy(EventLoop::Milliseconds{1});
+  env.AdvanceBy(Ms{1});
   CHECK(env.render_count == 2);
   CHECK(env.timers.empty());
 
-  // After being idle >= 16 ms, the next Schedule() renders immediately again.
-  env.AdvanceBy(EventLoop::Milliseconds{20});
-  scheduler.Schedule();
+  env.AdvanceBy(Ms{20});
+  s.Schedule();
   CHECK(env.render_count == 3);
   CHECK(env.timers.empty());
 }
@@ -124,86 +106,73 @@ TEST_CASE(
     "RenderScheduler: FlushNow bypasses coalescing, cancels pending timer, "
     "and resets the 16 ms pacing window") {
   FakeSchedulerEnv env;
-  RenderScheduler scheduler{env.MakeCallbacks(), EventLoop::Milliseconds{16}};
+  RenderScheduler s{env.MakeCallbacks(), Ms{16}};
 
-  scheduler.Schedule();
+  s.Schedule();
   REQUIRE(env.render_count == 1);
 
-  env.AdvanceBy(EventLoop::Milliseconds{4});
-  scheduler.Schedule();
+  env.AdvanceBy(Ms{4});
+  s.Schedule();
   REQUIRE(env.timers.size() == 1);
 
-  // Interactive keystroke arrives 2 ms later: bypasses timer and renders now.
-  env.AdvanceBy(EventLoop::Milliseconds{2});
-  scheduler.FlushNow();
+  env.AdvanceBy(Ms{2});
+  s.FlushNow();
   CHECK(env.render_count == 2);
   CHECK(env.timers.empty());
   CHECK(env.cancelled_ids.size() == 1);
 
-  // Another streaming delta 5 ms after FlushNow() coalesces to FlushNow + 16ms.
-  env.AdvanceBy(EventLoop::Milliseconds{5});
-  scheduler.Schedule();
+  env.AdvanceBy(Ms{5});
+  s.Schedule();
   CHECK(env.render_count == 2);
   REQUIRE(env.timers.size() == 1);
-  CHECK(env.timers.begin()->second.fire_at ==
-        EventLoop::Deadline{EventLoop::Milliseconds{1022}});
+  CHECK(env.timers.begin()->second.fire_at == EventLoop::Deadline{Ms{1022}});
 }
 
 TEST_CASE(
     "RenderScheduler: ScheduleResize renders first resize immediately even "
     "right after a non-resize frame, while coalescing rapid resize bursts") {
   FakeSchedulerEnv env;
-  RenderScheduler scheduler{env.MakeCallbacks(), EventLoop::Milliseconds{16}};
+  RenderScheduler s{env.MakeCallbacks(), Ms{16}};
 
-  // Initial startup/typing frame at t=1000.
-  scheduler.FlushNow();
+  s.FlushNow();
   REQUIRE(env.render_count == 1);
 
-  // First resize 2 ms later renders immediately (independent resize pacing).
-  env.AdvanceBy(EventLoop::Milliseconds{2});
-  scheduler.ScheduleResize();
+  env.AdvanceBy(Ms{2});
+  s.ScheduleResize();
   CHECK(env.render_count == 2);
   CHECK(env.timers.empty());
 
-  // Rapid drag burst 4 ms later coalesces to t = 1002 + 16 = 1018.
-  env.AdvanceBy(EventLoop::Milliseconds{4});
-  scheduler.ScheduleResize();
-  scheduler.ScheduleResize();
+  env.AdvanceBy(Ms{4});
+  s.ScheduleResize();
+  s.ScheduleResize();
   CHECK(env.render_count == 2);
   REQUIRE(env.timers.size() == 1);
-  CHECK(env.timers.begin()->second.fire_at ==
-        EventLoop::Deadline{EventLoop::Milliseconds{1018}});
+  CHECK(env.timers.begin()->second.fire_at == EventLoop::Deadline{Ms{1018}});
 
-  env.AdvanceBy(EventLoop::Milliseconds{12});
+  env.AdvanceBy(Ms{12});
   CHECK(env.render_count == 3);
   CHECK(env.timers.empty());
 
-  // A pending streaming timer is also bypassed when a fresh resize arrives.
-  env.AdvanceBy(EventLoop::Milliseconds{20});
-  scheduler.FlushNow();
-  env.AdvanceBy(EventLoop::Milliseconds{3});
-  scheduler.Schedule();
+  env.AdvanceBy(Ms{20});
+  s.FlushNow();
+  env.AdvanceBy(Ms{3});
+  s.Schedule();
   REQUIRE(env.timers.size() == 1);
-  scheduler.ScheduleResize();
+  s.ScheduleResize();
   CHECK(env.render_count == 5);
   CHECK(env.timers.empty());
 
-  // When a non-resize FlushNow() + Schedule() arms a timer beyond
-  // last_resize_at + 16 ms, a resize burst shortens the timer to honor its
-  // own 16 ms deadline.
   const EventLoop::Deadline resize_at = env.now;
-  env.AdvanceBy(EventLoop::Milliseconds{10});
-  scheduler.FlushNow();  // t = resize_at + 10
-  env.AdvanceBy(EventLoop::Milliseconds{1});
-  scheduler.Schedule();  // arms timer for resize_at + 26
+  env.AdvanceBy(Ms{10});
+  s.FlushNow();
+  env.AdvanceBy(Ms{1});
+  s.Schedule();
   REQUIRE(env.timers.size() == 1);
-  CHECK(env.timers.begin()->second.fire_at ==
-        resize_at + EventLoop::Milliseconds{26});
+  CHECK(env.timers.begin()->second.fire_at == resize_at + Ms{26});
 
-  scheduler.ScheduleResize();  // must shorten to resize_at + 16
+  s.ScheduleResize();
   REQUIRE(env.timers.size() == 1);
-  CHECK(env.timers.begin()->second.fire_at ==
-        resize_at + EventLoop::Milliseconds{16});
+  CHECK(env.timers.begin()->second.fire_at == resize_at + Ms{16});
 }
 
 TEST_CASE(
@@ -213,117 +182,102 @@ TEST_CASE(
 
   SUBCASE(
       "FlushIfDirty flushes pending dirty frame once and no-ops when clean") {
-    RenderScheduler scheduler{env.MakeCallbacks(), EventLoop::Milliseconds{16}};
-    scheduler.FlushIfDirty();
+    RenderScheduler s{env.MakeCallbacks(), Ms{16}};
+    s.FlushIfDirty();
     CHECK(env.render_count == 0);
 
-    scheduler.Schedule();
+    s.Schedule();
     REQUIRE(env.render_count == 1);
-    scheduler.FlushIfDirty();
+    s.FlushIfDirty();
     CHECK(env.render_count == 1);
 
-    env.AdvanceBy(EventLoop::Milliseconds{3});
-    scheduler.Schedule();
+    env.AdvanceBy(Ms{3});
+    s.Schedule();
     REQUIRE(env.timers.size() == 1);
 
-    scheduler.FlushIfDirty();
+    s.FlushIfDirty();
     CHECK(env.render_count == 2);
     CHECK(env.timers.empty());
 
-    scheduler.FlushIfDirty();
+    s.FlushIfDirty();
     CHECK(env.render_count == 2);
   }
 
   SUBCASE(
       "Cancel and Reset clear pending timer and pacing state without render") {
-    RenderScheduler scheduler{env.MakeCallbacks(), EventLoop::Milliseconds{16}};
-    scheduler.Schedule();
+    RenderScheduler s{env.MakeCallbacks(), Ms{16}};
+    s.Schedule();
     REQUIRE(env.render_count == 1);
 
-    env.AdvanceBy(EventLoop::Milliseconds{4});
-    scheduler.Schedule();
+    env.AdvanceBy(Ms{4});
+    s.Schedule();
     REQUIRE(env.timers.size() == 1);
 
-    scheduler.Cancel();
+    s.Cancel();
     CHECK(env.timers.empty());
     CHECK(env.render_count == 1);
-    // Cancelled frame is no longer dirty.
-    scheduler.FlushIfDirty();
+    s.FlushIfDirty();
     CHECK(env.render_count == 1);
 
-    // Cancel preserves pacing window; Reset clears it so Schedule renders now.
-    scheduler.Schedule();
+    s.Schedule();
     CHECK(env.render_count == 1);
     REQUIRE(env.timers.size() == 1);
 
-    scheduler.Reset();
+    s.Reset();
     CHECK(env.timers.empty());
-    scheduler.Schedule();
+    s.Schedule();
     CHECK(env.render_count == 2);
   }
 
   SUBCASE("destructor cancels pending timer and tolerates re-entrant destroy") {
-    auto scheduler = std::make_unique<RenderScheduler>(
-        env.MakeCallbacks(), EventLoop::Milliseconds{16});
-    scheduler->Schedule();
-    env.AdvanceBy(EventLoop::Milliseconds{2});
-    scheduler->Schedule();
+    auto s = std::make_unique<RenderScheduler>(env.MakeCallbacks(), Ms{16});
+    s->Schedule();
+    env.AdvanceBy(Ms{2});
+    s->Schedule();
     REQUIRE(env.timers.size() == 1);
-
-    scheduler.reset();
+    s.reset();
     CHECK(env.timers.empty());
     CHECK(env.cancelled_ids.size() == 1);
 
-    // Re-entrant destruction inside on_render must not touch freed state.
-    auto reentrant = std::make_unique<RenderScheduler>(
-        env.MakeCallbacks(), EventLoop::Milliseconds{16});
+    // Re-entrant destruction inside on_render.
+    auto reentrant =
+        std::make_unique<RenderScheduler>(env.MakeCallbacks(), Ms{16});
     env.on_render_hook = [&reentrant]() { reentrant.reset(); };
     reentrant->FlushNow();
     CHECK(reentrant == nullptr);
     CHECK(env.render_count == 2);
     env.on_render_hook = {};
 
-    // Re-entrant destruction inside now() must not touch freed state.
-    std::unique_ptr<RenderScheduler> destroy_in_now;
-    destroy_in_now = std::make_unique<RenderScheduler>(
-        RenderScheduler::Callbacks{
-            .now =
-                [&]() {
-                  destroy_in_now.reset();
-                  return env.now;
-                },
-            .schedule_timer = env.MakeCallbacks().schedule_timer,
-            .cancel_timer = env.MakeCallbacks().cancel_timer,
-            .on_render = env.MakeCallbacks().on_render,
-        },
-        EventLoop::Milliseconds{16});
-    destroy_in_now->Schedule();
-    CHECK(destroy_in_now == nullptr);
+    // Re-entrant destruction inside now().
+    std::unique_ptr<RenderScheduler> in_now;
+    auto now_cbs = env.MakeCallbacks();
+    now_cbs.now = [&]() {
+      in_now.reset();
+      return env.now;
+    };
+    in_now = std::make_unique<RenderScheduler>(std::move(now_cbs), Ms{16});
+    in_now->Schedule();
+    CHECK(in_now == nullptr);
     CHECK(env.render_count == 2);
 
-    // Re-entrant destruction inside cancel_timer() must not touch freed state.
-    std::unique_ptr<RenderScheduler> destroy_in_cancel;
-    destroy_in_cancel = std::make_unique<RenderScheduler>(
-        RenderScheduler::Callbacks{
-            .now = env.MakeCallbacks().now,
-            .schedule_timer = env.MakeCallbacks().schedule_timer,
-            .cancel_timer =
-                [&](OpId id) {
-                  env.cancelled_ids.push_back(id);
-                  env.timers.erase(id);
-                  destroy_in_cancel.reset();
-                },
-            .on_render = env.MakeCallbacks().on_render,
-        },
-        EventLoop::Milliseconds{16});
-    destroy_in_cancel->ScheduleResize();
-    env.AdvanceBy(EventLoop::Milliseconds{10});
-    destroy_in_cancel->FlushNow();
-    env.AdvanceBy(EventLoop::Milliseconds{1});
-    destroy_in_cancel->Schedule();
+    // Re-entrant destruction inside cancel_timer().
+    std::unique_ptr<RenderScheduler> in_cancel;
+    auto cancel_cbs = env.MakeCallbacks();
+    cancel_cbs.cancel_timer = [&](OpId id) {
+      env.cancelled_ids.push_back(id);
+      env.timers.erase(id);
+      in_cancel.reset();
+    };
+    in_cancel =
+        std::make_unique<RenderScheduler>(std::move(cancel_cbs), Ms{16});
+    in_cancel->ScheduleResize();
+    env.AdvanceBy(Ms{10});
+    in_cancel->FlushNow();
+    env.AdvanceBy(Ms{1});
+    in_cancel->Schedule();
     REQUIRE(env.timers.size() == 1);
-    destroy_in_cancel->ScheduleResize();
-    CHECK(destroy_in_cancel == nullptr);
+    in_cancel->ScheduleResize();
+    CHECK(in_cancel == nullptr);
     CHECK(env.timers.empty());
   }
 }

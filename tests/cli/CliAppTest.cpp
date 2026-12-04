@@ -1,7 +1,9 @@
-#include <doctest/doctest.h>
-
+#include "TestDsl.hpp"
 #include "pike/cli/CliApp.hpp"
 
+#include <doctest/doctest.h>
+
+#include <array>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -13,11 +15,13 @@ namespace {
 using pike::cli::CliAction;
 using pike::cli::CliEnvironment;
 using pike::cli::ParsePikeCli;
+using pike::cli::SessionSubcommand;
+using pike::test::CheckContainsAll;
+using pike::test::CheckContainsNone;
 
 auto Parse(std::initializer_list<std::string_view> args,
            CliEnvironment env = {}) {
-  const std::vector<std::string_view> v(args);
-  return ParsePikeCli(v, env);
+  return ParsePikeCli(std::vector<std::string_view>(args), env);
 }
 
 }  // namespace
@@ -35,16 +39,13 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     auto h = Parse({"pike", "--help"});
     REQUIRE(h.has_value());
     CHECK(h->action == CliAction::kHelp);
-    for (std::string_view req :
-         {"Usage:", "--version", "--provider", "--model", "--api-key",
-          "--print", "--mode", "--list-models", "--agent-dir", "--fork",
-          "--approve", "Subcommands:", "provider", "mcp", "session"}) {
-      CHECK(h->output.find(req) != std::string::npos);
-    }
-    for (std::string_view gone :
-         {"--export", "--json", "pike exec", "--connect"}) {
-      CHECK(h->output.find(gone) == std::string::npos);
-    }
+    CheckContainsAll(
+        h->output,
+        {"Usage:", "--version", "--provider", "--model", "--api-key", "--print",
+         "--mode", "--list-models", "--agent-dir", "--fork", "--approve",
+         "Subcommands:", "provider", "mcp", "session"});
+    CheckContainsNone(h->output,
+                      {"--export", "--json", "pike exec", "--connect"});
   }
 
   SUBCASE("leading subcommands forward verbatim; non-leading stays prompt") {
@@ -66,26 +67,30 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     CHECK(p1->provider_args ==
           std::vector<std::string>{"add", "gw", "--no-auth"});
 
-    auto p2 = Parse({"pike", "-p", "provider"});
-    REQUIRE(p2.has_value());
-    CHECK(p2->action == CliAction::kPrint);
-    CHECK(p2->prompt_parts == std::vector<std::string>{"provider"});
-
-    auto p3 = Parse({"pike", "--verbose", "mcp", "status"});
-    REQUIRE(p3.has_value());
-    CHECK(p3->action == CliAction::kPrint);
-    CHECK(p3->prompt_parts == std::vector<std::string>{"mcp", "status"});
+    struct PromptRow {
+      std::vector<std::string_view> argv;
+      std::vector<std::string> expected;
+    };
+    for (const auto& row : std::array<PromptRow, 2>{
+             {{{"pike", "-p", "provider"}, {"provider"}},
+              {{"pike", "--verbose", "mcp", "status"}, {"mcp", "status"}}}}) {
+      CAPTURE(row.argv);
+      auto r = ParsePikeCli(row.argv);
+      REQUIRE(r.has_value());
+      CHECK(r->action == CliAction::kPrint);
+      CHECK(r->prompt_parts == row.expected);
+    }
 
     auto s1 = Parse({"pike", "session", "export", "in.jsonl", "out.jsonl"});
     REQUIRE(s1.has_value());
     CHECK(s1->action == CliAction::kSession);
-    CHECK(s1->session_cli.subcommand == pike::cli::SessionSubcommand::kExport);
+    CHECK(s1->session_cli.subcommand == SessionSubcommand::kExport);
     CHECK(s1->session_cli.target == "in.jsonl");
     CHECK(s1->session_cli.output_path == "out.jsonl");
 
     auto s2 = Parse({"pike", "session", "search", "ref", "--all", "--limit=5"});
     REQUIRE(s2.has_value());
-    CHECK(s2->session_cli.subcommand == pike::cli::SessionSubcommand::kSearch);
+    CHECK(s2->session_cli.subcommand == SessionSubcommand::kSearch);
     CHECK(s2->session_cli.all_workspaces);
     CHECK(s2->session_cli.limit == 5);
 
@@ -94,14 +99,14 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     REQUIRE(s3.has_value());
     CHECK(s3->action == CliAction::kSession);
     CHECK(s3->agent_dir == std::optional<std::string>{"/tmp/p"});
-    CHECK(s3->session_cli.subcommand == pike::cli::SessionSubcommand::kList);
+    CHECK(s3->session_cli.subcommand == SessionSubcommand::kList);
     CHECK(s3->session_cli.all_workspaces);
     CHECK(s3->session_cli.session_dir == "/tmp/s");
     CHECK(s3->session_cli.limit == 1U);
 
     auto s4 = Parse({"pike", "session", "rm", "abc", "--session-dir=/tmp/s"});
     REQUIRE(s4.has_value());
-    CHECK(s4->session_cli.subcommand == pike::cli::SessionSubcommand::kDelete);
+    CHECK(s4->session_cli.subcommand == SessionSubcommand::kDelete);
     CHECK(s4->session_cli.target == "abc");
     CHECK(s4->session_cli.session_dir == "/tmp/s");
 
@@ -192,8 +197,7 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     auto tui =
         Parse({"pike", "--resume", "--tui-mode", "regular", "--use-theme",
                "nord", "hi"},
-              CliEnvironment{
-                  .stdin_tty = true, .stdout_tty = true, .env_offline = "1"});
+              {.stdin_tty = true, .stdout_tty = true, .env_offline = "1"});
     REQUIRE(tui.has_value());
     CHECK(tui->action == CliAction::kTui);
     CHECK(tui->open_resume_picker);
@@ -213,8 +217,8 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     CHECK(rpc->action == CliAction::kRpc);
     CHECK_FALSE(rpc->runtime.async_mcp_startup);
 
-    auto lm1 = Parse({"pike", "--list-models", "sonnet"},
-                     CliEnvironment{.env_offline = "TRUE"});
+    auto lm1 =
+        Parse({"pike", "--list-models", "sonnet"}, {.env_offline = "TRUE"});
     REQUIRE(lm1.has_value());
     CHECK(lm1->action == CliAction::kModels);
     CHECK(lm1->list_models_search == std::optional<std::string>{"sonnet"});
@@ -226,34 +230,52 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     CHECK(lm2->list_models_all);
     CHECK(lm2->list_models_search == std::optional<std::string>{"coder"});
 
-    auto ok_key =
-        Parse({"pike", "-p", "--api-key", "sk", "--models", "openai/*"});
-    CHECK(ok_key.has_value());
+    CHECK(Parse({"pike", "-p", "--api-key", "sk", "--models", "openai/*"})
+              .has_value());
 
     using Mode = pike::session::SessionOpenSpec::Mode;
-    auto s_mem = Parse({"pike", "--no-session", "--session-id=id1"});
-    REQUIRE(s_mem.has_value());
-    CHECK(s_mem->runtime.session.mode == Mode::kInMemory);
-    CHECK(s_mem->runtime.session.session_id == "id1");
-
-    auto s_fork = Parse({"pike", "--fork", "src", "--session-dir", "/tmp/s"});
-    REQUIRE(s_fork.has_value());
-    CHECK(s_fork->runtime.session.mode == Mode::kFork);
-    CHECK(s_fork->runtime.session.session_arg == "src");
-    CHECK(s_fork->runtime.session.session_dir == "/tmp/s");
-
-    auto s_open = Parse({"pike", "--session", "abc", "-n", "  trimmed  "});
-    REQUIRE(s_open.has_value());
-    CHECK(s_open->runtime.session.mode == Mode::kOpen);
-    CHECK(s_open->runtime.session.name == "trimmed");
-
-    auto s_cont = Parse({"pike", "-c"});
-    REQUIRE(s_cont.has_value());
-    CHECK(s_cont->runtime.session.mode == Mode::kContinue);
-
-    auto s_id = Parse({"pike", "--session-id", "custom.id_1"});
-    REQUIRE(s_id.has_value());
-    CHECK(s_id->runtime.session.mode == Mode::kSessionId);
+    struct SessRow {
+      std::vector<std::string_view> argv;
+      Mode mode;
+      std::string_view arg{};
+      std::string_view id{};
+      std::string_view dir{};
+      std::string_view name{};
+    };
+    for (const auto& tc : std::array<SessRow, 5>{{
+             {{"pike", "--no-session", "--session-id=id1"},
+              Mode::kInMemory,
+              "",
+              "id1",
+              "",
+              ""},
+             {{"pike", "--fork", "src", "--session-dir", "/tmp/s"},
+              Mode::kFork,
+              "src",
+              "",
+              "/tmp/s",
+              ""},
+             {{"pike", "--session", "abc", "-n", "  trimmed  "},
+              Mode::kOpen,
+              "abc",
+              "",
+              "",
+              "trimmed"},
+             {{"pike", "-c"}, Mode::kContinue},
+             {{"pike", "--session-id", "custom.id_1"},
+              Mode::kSessionId,
+              "",
+              "custom.id_1"},
+         }}) {
+      CAPTURE(tc.argv);
+      auto r = ParsePikeCli(tc.argv);
+      REQUIRE(r.has_value());
+      CHECK(r->runtime.session.mode == tc.mode);
+      if (!tc.arg.empty()) CHECK(r->runtime.session.session_arg == tc.arg);
+      if (!tc.id.empty()) CHECK(r->runtime.session.session_id == tc.id);
+      if (!tc.dir.empty()) CHECK(r->runtime.session.session_dir == tc.dir);
+      if (!tc.name.empty()) CHECK(r->runtime.session.name == tc.name);
+    }
   }
 }
 
@@ -301,8 +323,8 @@ TEST_CASE("ParsePikeCli rejects invalid flags, values, and conflicts") {
       {"pike", "session", "delete"},
   };
   for (const auto& args : cases) {
-    auto res = ParsePikeCli(args);
     CAPTURE(args);
+    auto res = ParsePikeCli(args);
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
   }
@@ -310,30 +332,32 @@ TEST_CASE("ParsePikeCli rejects invalid flags, values, and conflicts") {
 
 TEST_CASE(
     "ParsePikeCli enables background jobs for interactive and RPC sessions") {
-  const std::array<std::string_view, 1> tui_args{"pike"};
-  auto tui = ParsePikeCli(
-      tui_args, CliEnvironment{.stdin_tty = true, .stdout_tty = true});
-  REQUIRE(tui.has_value());
-  CHECK(tui->action == CliAction::kTui);
-  CHECK(tui->runtime.background_tasks_enabled);
-
-  const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
-  auto rpc = ParsePikeCli(rpc_args);
-  REQUIRE(rpc.has_value());
-  CHECK(rpc->action == CliAction::kRpc);
-  CHECK(rpc->runtime.background_tasks_enabled);
-
-  const std::array<std::string_view, 3> print_args{"pike", "-p", "hello"};
-  auto pr = ParsePikeCli(print_args);
-  REQUIRE(pr.has_value());
-  CHECK(pr->action == CliAction::kPrint);
-  CHECK_FALSE(pr->runtime.background_tasks_enabled);
-
-  const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
-                                                  "hello"};
-  auto js = ParsePikeCli(json_args);
-  REQUIRE(js.has_value());
-  CHECK(js->action == CliAction::kPrint);
-  CHECK(js->json_mode);
-  CHECK_FALSE(js->runtime.background_tasks_enabled);
+  struct BgRow {
+    std::vector<std::string_view> argv;
+    CliEnvironment env;
+    CliAction action;
+    bool bg_enabled;
+    bool json_mode;
+  };
+  for (const auto& tc : std::array<BgRow, 4>{{
+           {{"pike"},
+            {.stdin_tty = true, .stdout_tty = true},
+            CliAction::kTui,
+            true,
+            false},
+           {{"pike", "--mode", "rpc"}, {}, CliAction::kRpc, true, false},
+           {{"pike", "-p", "hello"}, {}, CliAction::kPrint, false, false},
+           {{"pike", "--mode", "json", "hello"},
+            {},
+            CliAction::kPrint,
+            false,
+            true},
+       }}) {
+    CAPTURE(tc.argv);
+    auto r = ParsePikeCli(tc.argv, tc.env);
+    REQUIRE(r.has_value());
+    CHECK(r->action == tc.action);
+    CHECK(r->runtime.background_tasks_enabled == tc.bg_enabled);
+    CHECK(r->json_mode == tc.json_mode);
+  }
 }

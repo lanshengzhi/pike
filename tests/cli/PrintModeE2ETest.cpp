@@ -1,105 +1,52 @@
-#include "JsonTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 #include "McpHttpFixtures.hpp"
 #include "PikeE2ERunner.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 
 #include <doctest/doctest.h>
 
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/Json.hpp"
-#include "pike/tools/CodemodeDetailsWire.hpp"
-
 #include <algorithm>
-#include <optional>
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
+using pike::test::CheckContainsAll;
+using pike::test::CheckContainsNone;
+using pike::test::CreateDirectories;
+using pike::test::E2eWorkspace;
 using pike::test::HelloFixturePath;
+using pike::test::IsolatedCliEnv;
+using pike::test::Make2x2Png;
+using pike::test::MakeCodeArgs;
+using pike::test::MakeFakeProjectMcpJson;
+using pike::test::ParseJsonLines;
 using pike::test::ReadFile;
+using pike::test::ReadJsonFile;
+using pike::test::RequireAt;
+using pike::test::RequireField;
 using pike::test::RunPike;
+using pike::test::RunPikeOnLoop;
 using pike::test::RunPikeWithStreams;
 using pike::test::RunResult;
 using pike::test::RunStreamOptions;
 using pike::test::TempDir;
 using pike::test::TryWriteFileWithParents;
+using pike::test::VerifyCodemodeEventStream;
+using pike::test::VerifyReadToolDetails;
 using pike::test::WriteFile;
+using pike::test::sse::ChatTurn;
+using pike::test::sse::CodemodeTurn;
+using pike::test::sse::JsonResponse;
+using pike::test::sse::StreamBuilder;
+using pike::test::sse::ToolCallTurn;
+using pike::test::sse::WriteTurns;
 
-std::string PrintE2eJsonEscape(std::string_view value) {
-  std::string out;
-  for (const char c : value) {
-    if (c == '"') {
-      out += "\\\"";
-    } else if (c == '\\') {
-      out += "\\\\";
-    } else if (c == '\n') {
-      out += "\\n";
-    } else {
-      out += c;
-    }
-  }
-  return out;
-}
-
-struct ScriptedToolCall {
-  std::string id{};
-  std::string name{};
-  std::string arguments{};
-};
-
-std::string MakeTurnSse(const std::string& text,
-                        const std::vector<ScriptedToolCall>& calls,
-                        const std::string& finish_reason) {
-  std::string sse =
-      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\",\"created\":"
-      "1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":"
-      "{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n";
-  if (!text.empty()) {
-    sse +=
-        "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{"
-        "\"content\":\"" +
-        PrintE2eJsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
-  }
-  for (std::size_t i = 0; i < calls.size(); ++i) {
-    sse +=
-        "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{"
-        "\"tool_calls\":[{\"index\":" +
-        std::to_string(i) + ",\"id\":\"" + calls[i].id +
-        "\",\"type\":\"function\",\"function\":{\"name\":\"" + calls[i].name +
-        "\",\"arguments\":\"" + PrintE2eJsonEscape(calls[i].arguments) +
-        "\"}}]},\"finish_reason\":null}]}\n\n";
-  }
-  sse +=
-      "data: [DONE]\n\ndata: {\"id\":\"c0\",\"choices\":[{\"index\":0,"
-      "\"delta\":{},\"finish_reason\":\"" +
-      finish_reason + "\"}]}\n\n";
-  return sse;
-}
-
-std::optional<pike::json::Value> ReadPrintJsonFile(const std::string& path) {
-  auto doc = pike::json::Parse(ReadFile(path));
-  if (!doc.has_value()) {
-    return std::nullopt;
-  }
-  return std::move(*doc);
-}
-
-std::vector<pike::json::Value> ParseJsonEvents(const std::string& text) {
-  std::vector<pike::json::Value> docs;
-  for (std::size_t pos = 0; pos < text.size();) {
-    const std::size_t nl = text.find('\n', pos);
-    const std::string line =
-        nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos);
-    pos = nl == std::string::npos ? text.size() : nl + 1;
-    if (!line.empty()) {
-      docs.push_back(pike::test::ParseJson(line));
-    }
-  }
-  return docs;
-}
+constexpr std::string_view kHelloOut = "Hello, world \xf0\x9f\x8e\x89\n";
 
 }  // namespace
 
@@ -108,27 +55,27 @@ TEST_CASE(
     "reply") {
   for (const auto& args : {std::vector<std::string>{"-p", "say hello"},
                            std::vector<std::string>{"say hello"}}) {
-    const auto result = RunPike(
+    CAPTURE(args);
+    const auto res = RunPike(
         args, {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
-    CHECK(result.exit_code == 0);
-    CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
-    CHECK(result.stderr_text.empty());
+    CHECK(res.exit_code == 0);
+    CHECK(res.stdout_text == kHelloOut);
+    CHECK(res.stderr_text.empty());
   }
 }
 
 TEST_CASE("Print mode E2E: the built-in mock produces an assistant message") {
-  const auto result =
+  const auto res =
       RunPike({"--mode", "json", "--no-session", "hi"}, {"PIKE_PROVIDER=mock"});
-  CHECK(result.exit_code == 0);
-  CHECK(result.stderr_text.empty());
-  const auto events = ParseJsonEvents(result.stdout_text);
-  CHECK(std::ranges::any_of(events, [](const auto& event) {
-    if (event.GetString("type") != "message_update") return false;
-    const auto* update = event.Find("assistantMessageEvent");
-    if (update == nullptr) return false;
-    const auto delta = update->GetString("delta");
-    return update->GetString("type") == "text_delta" && delta.has_value() &&
-           !delta->empty();
+  CHECK(res.exit_code == 0);
+  CHECK(res.stderr_text.empty());
+  const auto events = ParseJsonLines(res.stdout_text);
+  CHECK(std::ranges::any_of(events, [](const auto& ev) {
+    if (ev.GetString("type") != "message_update") return false;
+    const auto* u = ev.Find("assistantMessageEvent");
+    const auto delta = u != nullptr ? u->GetString("delta") : std::nullopt;
+    return u != nullptr && u->GetString("type") == "text_delta" &&
+           delta.has_value() && !delta->empty();
   }));
 }
 
@@ -136,108 +83,120 @@ TEST_CASE(
     "Print mode E2E: invalid prompts and invocation options fail before "
     "inference") {
   const std::vector<std::string> mock{"PIKE_PROVIDER=mock"};
-  const auto invalid = [](const RunResult& result) {
-    CHECK(result.exit_code == 2);
-    CHECK(result.stdout_text.empty());
-    CHECK_FALSE(result.stderr_text.empty());
+  const std::string missing = "/nonexistent/pike-e2e-file";
+
+  struct InvalidRow {
+    const char* name;
+    std::vector<std::string> args;
+    std::vector<std::string> env;
+    std::string stdin_text{};
+    std::vector<std::string_view> stderr_has{};
+    std::vector<std::string_view> stderr_lacks{};
   };
-
-  SUBCASE("requires non-whitespace input when print mode is explicit") {
-    invalid(RunPike({"-p"}, mock));
-    invalid(RunPike({"-p", " \n\t "}, mock));
-    invalid(RunPike({"-p", ""}, mock, {}, " \n\t "));
-    const auto missing = RunPike({"-p", "--session", "s-missing"}, mock);
-    invalid(missing);
-    CHECK(missing.stderr_text.find("Error[NotFound]") == std::string::npos);
-  }
-
-  SUBCASE("rejects an unknown provider and invalid retry configuration") {
-    invalid(RunPike({"-p", "hi"}, {"PIKE_PROVIDER=bogus"}));
-    invalid(RunPike({"-p", "hi"},
-                    {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"}));
-  }
-
-  SUBCASE("validates session flags before opening prompt files") {
-    const std::string missing = "/nonexistent/pike-e2e-file";
-    const auto fork = RunPike(
-        {"-p", "--fork", "a", "--session", "b", "@" + missing, "go"}, mock);
-    invalid(fork);
-    CHECK(fork.stderr_text.find("--fork") != std::string::npos);
-    CHECK(fork.stderr_text.find(missing) == std::string::npos);
-    const auto resume = RunPike({"-p", "--resume", "@" + missing, "go"}, mock);
-    invalid(resume);
-    CHECK(resume.stderr_text.find("--resume") != std::string::npos);
-    CHECK(resume.stderr_text.find(missing) == std::string::npos);
-  }
-
-  SUBCASE("requires readable prompt files before opening the session") {
-    const std::string missing = "/nonexistent/pike-e2e-file";
-    const auto with_file = RunPike({"-p", "@" + missing, "go"}, mock);
-    invalid(with_file);
-    CHECK(with_file.stderr_text.find(missing) != std::string::npos);
-    const auto with_session =
-        RunPike({"-p", "--session", "s-missing", "@" + missing, "go"}, mock);
-    invalid(with_session);
-    CHECK(with_session.stderr_text.find(missing) != std::string::npos);
-    CHECK(with_session.stderr_text.find("Error[NotFound]") ==
-          std::string::npos);
-  }
-
-  SUBCASE("a non-interactive session needs a prompt and an existing session") {
-    const auto blank = RunPike({"--session", "s-missing", " \t "}, mock);
-    invalid(blank);
-    CHECK(blank.stderr_text.find("Error[NotFound]") == std::string::npos);
-    const auto absent = RunPike({"--session", "s-missing", "hello"}, mock);
-    invalid(absent);
-    CHECK(absent.stderr_text.find("Error[NotFound]") != std::string::npos);
+  const std::array<InvalidRow, 12> rows{{
+      {"bare -p", {"-p"}, mock},
+      {"whitespace arg", {"-p", " \n\t "}, mock},
+      {"whitespace stdin", {"-p", ""}, mock, " \n\t "},
+      {"-p missing session without prompt",
+       {"-p", "--session", "s-missing"},
+       mock,
+       {},
+       {},
+       {"Error[NotFound]"}},
+      {"unknown provider", {"-p", "hi"}, {"PIKE_PROVIDER=bogus"}},
+      {"negative retries",
+       {"-p", "hi"},
+       {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"}},
+      {"--fork + --session before @file",
+       {"-p", "--fork", "a", "--session", "b", "@" + missing, "go"},
+       mock,
+       {},
+       {"--fork"},
+       {missing}},
+      {"--resume in -p before @file",
+       {"-p", "--resume", "@" + missing, "go"},
+       mock,
+       {},
+       {"--resume"},
+       {missing}},
+      {"missing @file", {"-p", "@" + missing, "go"}, mock, {}, {missing}},
+      {"missing @file before session lookup",
+       {"-p", "--session", "s-missing", "@" + missing, "go"},
+       mock,
+       {},
+       {missing},
+       {"Error[NotFound]"}},
+      {"blank prompt with --session",
+       {"--session", "s-missing", " \t "},
+       mock,
+       {},
+       {},
+       {"Error[NotFound]"}},
+      {"non-existent --session with prompt",
+       {"--session", "s-missing", "hello"},
+       mock,
+       {},
+       {"Error[NotFound]"}},
+  }};
+  for (const auto& tc : rows) {
+    CAPTURE(tc.name);
+    const auto res = RunPike(tc.args, tc.env, {}, tc.stdin_text);
+    CHECK(res.exit_code == 2);
+    CHECK(res.stdout_text.empty());
+    CHECK_FALSE(res.stderr_text.empty());
+    for (std::string_view s : tc.stderr_has) {
+      CAPTURE(s);
+      CHECK(res.stderr_text.find(s) != std::string::npos);
+    }
+    for (std::string_view s : tc.stderr_lacks) {
+      CAPTURE(s);
+      CHECK(res.stderr_text.find(s) == std::string::npos);
+    }
   }
 }
 
 TEST_CASE("Print mode E2E: failed and Aborted runs keep stdout empty") {
-  const auto failed = [](const RunResult& result) {
-    CHECK(result.exit_code == 1);
-    CHECK(result.stdout_text.empty());
-    CHECK_FALSE(result.stderr_text.empty());
+  struct FailRow {
+    const char* name;
+    std::string prompt;
+    std::vector<std::string> env;
+    std::string_view needle;
   };
-
-  SUBCASE("reports a typed inference error") {
-    const auto result =
-        RunPike({"-p", "fail"},
-                {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock limit",
-                 "PIKE_RECOVERY_MAX_RETRIES=0"});
-    failed(result);
-    CHECK(result.stderr_text.find("Error[RateLimited]") != std::string::npos);
-  }
-
-  SUBCASE("reports that an error followed partial model output") {
-    const auto result =
-        RunPike({"-p", "fail"},
-                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-                 "PIKE_MOCK_ERROR=UpstreamServerError:mock 500"});
-    failed(result);
-    CHECK(result.stderr_text.find("partial_output=true") != std::string::npos);
-  }
-
-  SUBCASE("reports the scripted Interrupt detail on stderr") {
-    const auto result =
-        RunPike({"-p", "abort"},
-                {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=Cancelled:mock aborted",
-                 "PIKE_RECOVERY_MAX_RETRIES=0"});
-    failed(result);
-    CHECK(result.stderr_text.find("mock aborted") != std::string::npos);
+  for (const auto& tc : std::array<FailRow, 3>{{
+           {"typed error",
+            "fail",
+            {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock limit",
+             "PIKE_RECOVERY_MAX_RETRIES=0"},
+            "Error[RateLimited]"},
+           {"partial output then error",
+            "fail",
+            {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+             "PIKE_MOCK_ERROR=UpstreamServerError:mock 500"},
+            "partial_output=true"},
+           {"scripted interrupt",
+            "abort",
+            {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=Cancelled:mock aborted",
+             "PIKE_RECOVERY_MAX_RETRIES=0"},
+            "mock aborted"},
+       }}) {
+    CAPTURE(tc.name);
+    const auto res = RunPike({"-p", tc.prompt}, tc.env);
+    CHECK(res.exit_code == 1);
+    CHECK(res.stdout_text.empty());
+    CHECK_FALSE(res.stderr_text.empty());
+    CHECK(res.stderr_text.find(tc.needle) != std::string::npos);
   }
 }
 
 TEST_CASE(
     "Print mode E2E: non-interactive streams exit cleanly with output or "
     "usage") {
-  const std::string hello = "Hello, world \xf0\x9f\x8e\x89\n";
   const std::vector<std::string> mock{"PIKE_PROVIDER=mock",
                                       "PIKE_MOCK_SSE=" + HelloFixturePath()};
-  const auto check_usage = [](const RunResult& result) {
-    CHECK(result.exit_code == 0);
-    CHECK(result.stdout_text.find("Usage:") != std::string::npos);
-    CHECK(result.stderr_text.empty());
+  auto check_usage = [](const RunResult& r) {
+    CHECK(r.exit_code == 0);
+    CHECK(r.stdout_text.find("Usage:") != std::string::npos);
+    CHECK(r.stderr_text.empty());
   };
 
   SUBCASE("piped stdin and stdout display usage without a prompt") {
@@ -246,27 +205,25 @@ TEST_CASE(
 
   SUBCASE(
       "TTY input and piped output accept a prompt without waiting for stdin") {
-    const RunStreamOptions tty_input{.stdin_tty = true};
-    const auto prompted = RunPikeWithStreams({"say hello"}, mock, tty_input);
+    const RunStreamOptions tty_in{.stdin_tty = true};
+    const auto prompted = RunPikeWithStreams({"say hello"}, mock, tty_in);
     CHECK(prompted.exit_code == 0);
-    CHECK(prompted.stdout_text == hello);
+    CHECK(prompted.stdout_text == kHelloOut);
     CHECK(prompted.stderr_text.empty());
-    check_usage(RunPikeWithStreams({}, mock, tty_input));
-    CHECK(RunPikeWithStreams({"-p"}, mock, tty_input).exit_code == 2);
+    check_usage(RunPikeWithStreams({}, mock, tty_in));
+    CHECK(RunPikeWithStreams({"-p"}, mock, tty_in).exit_code == 2);
   }
 
   SUBCASE("piped input and TTY output prepend stdin to the prompt") {
     TempDir capture;
     auto env = mock;
     env.push_back("PIKE_MOCK_CAPTURE_DIR=" + capture.Path());
-    RunStreamOptions tty_output;
-    tty_output.stdout_tty = true;
-    tty_output.stdin_text = "piped line\n";
-    const auto prompted = RunPikeWithStreams({"summarize"}, env, tty_output);
+    const auto prompted = RunPikeWithStreams(
+        {"summarize"}, env, {.stdin_text = "piped line\n", .stdout_tty = true});
     CHECK(prompted.exit_code == 0);
-    CHECK(prompted.stdout_text == hello);
+    CHECK(prompted.stdout_text == kHelloOut);
     CHECK(prompted.stderr_text.empty());
-    const auto req = ReadPrintJsonFile(capture.Path() + "/request-0.json");
+    const auto req = ReadJsonFile(capture.Path() + "/request-0.json");
     REQUIRE(req.has_value());
     const auto* msgs = req->GetArray("messages");
     REQUIRE(msgs != nullptr);
@@ -279,17 +236,12 @@ TEST_CASE(
 TEST_CASE(
     "Print input: prompt files and stdin are included and only the final reply "
     "is printed") {
-  pike::test::E2eWorkspace fx;
-  const std::string f1 = fx.workspace.Path() + "/one.txt";
-  const std::string f2 = fx.workspace.Path() + "/two.txt";
-  WriteFile(f1, "one body\n");
-  WriteFile(f2, "two body\n");
+  E2eWorkspace fx;
+  WriteFile(fx.workspace.Path() + "/one.txt", "one body\n");
+  WriteFile(fx.workspace.Path() + "/two.txt", "two body\n");
+  WriteTurns(fx.scripts.Path(),
+             std::array{ChatTurn("first ans"), ChatTurn("second ans")});
 
-  // Multi-prompt + @files + piped stdin: only final answer printed.
-  WriteFile(fx.scripts.Path() + "/turn-0.sse",
-            MakeTurnSse("first ans", {}, "stop"));
-  WriteFile(fx.scripts.Path() + "/turn-1.sse",
-            MakeTurnSse("second ans", {}, "stop"));
   const RunResult multi = RunPikeWithStreams(
       {"-p", "@one.txt", "@two.txt", "first prompt", "--", "second prompt"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path(),
@@ -297,8 +249,8 @@ TEST_CASE(
       {.cwd = fx.workspace.Path(), .stdin_text = "piped ctx\n"});
   CHECK(multi.exit_code == 0);
   CHECK(multi.stdout_text == "second ans\n");
-  const auto r0 = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
-  const auto r1 = ReadPrintJsonFile(fx.captures.Path() + "/request-1.json");
+  const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
+  const auto r1 = ReadJsonFile(fx.captures.Path() + "/request-1.json");
   REQUIRE(r0.has_value());
   REQUIRE(r1.has_value());
   const auto* r0_msgs = r0->GetArray("messages");
@@ -321,10 +273,9 @@ TEST_CASE(
 TEST_CASE(
     "Print mode E2E: a length-truncated answer is printed and exits with an "
     "error") {
-  TempDir workspace;
-  TempDir len_sse;
+  TempDir workspace, len_sse;
   WriteFile(len_sse.Path() + "/turn-0.sse",
-            MakeTurnSse("partial ans", {}, "length"));
+            ChatTurn("partial ans", {}, "length"));
   const RunResult trunc =
       RunPike({"-p", "truncate"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + len_sse.Path()},
@@ -337,34 +288,29 @@ TEST_CASE(
 TEST_CASE(
     "Print mode E2E: multi-turn read/edit/bash loop and --tools / AI_AGENT "
     "env") {
-  pike::test::E2eWorkspace fx;
+  E2eWorkspace fx;
   WriteFile(fx.workspace.Path() + "/note.txt", "hello pike\n");
-  WriteFile(fx.scripts.Path() + "/turn-0.sse",
-            MakeTurnSse("Reading. ",
-                        {{.id = "c_rd",
-                          .name = "read",
-                          .arguments = R"({"path":"note.txt"})"}},
-                        "tool_calls"));
-  WriteFile(
-      fx.scripts.Path() + "/turn-1.sse",
-      MakeTurnSse(
-          "Editing. ",
-          {{.id = "c_ed",
-            .name = "edit",
-            .arguments =
-                R"({"path":"note.txt","edits":[{"old_text":"hello pike","new_text":"hello world"}]})"}},
-          "tool_calls"));
-  WriteFile(
-      fx.scripts.Path() + "/turn-2.sse",
-      MakeTurnSse(
-          "Verifying. ",
-          {{.id = "c_sh",
-            .name = "bash",
-            .arguments =
-                R"({"command":"grep -q 'hello world' note.txt && printf '%s|%s' \"$AI_AGENT\" \"$PIKE_CODING_AGENT\""})"}},
-          "tool_calls"));
-  WriteFile(fx.scripts.Path() + "/turn-3.sse",
-            MakeTurnSse("Note fixed.", {}, "stop"));
+  WriteTurns(
+      fx.scripts.Path(),
+      std::array{
+          ToolCallTurn({{.id = "c_rd",
+                         .name = "read",
+                         .arguments = R"({"path":"note.txt"})"}},
+                       "Reading. "),
+          ToolCallTurn(
+              {{.id = "c_ed",
+                .name = "edit",
+                .arguments =
+                    R"({"path":"note.txt","edits":[{"old_text":"hello pike","new_text":"hello world"}]})"}},
+              "Editing. "),
+          ToolCallTurn(
+              {{.id = "c_sh",
+                .name = "bash",
+                .arguments =
+                    R"({"command":"grep -q 'hello world' note.txt && printf '%s|%s' \"$AI_AGENT\" \"$PIKE_CODING_AGENT\""})"}},
+              "Verifying. "),
+          ChatTurn("Note fixed."),
+      });
 
   const RunResult res =
       RunPike({"--mode", "json", "--no-session", "--no-mcp", "--tools",
@@ -373,12 +319,12 @@ TEST_CASE(
                "PIKE_MOCK_CAPTURE_DIR=" + fx.captures.Path()},
               fx.workspace.Path());
   CHECK(res.exit_code == 0);
-  const auto events = ParseJsonEvents(res.stdout_text);
+  const auto events = ParseJsonLines(res.stdout_text);
   std::vector<std::string> completed_tools;
-  for (const auto& event : events) {
-    if (event.GetString("type") == "tool_execution_end") {
-      CHECK(event.GetBool("isError") == false);
-      const auto id = event.GetString("toolCallId");
+  for (const auto& ev : events) {
+    if (ev.GetString("type") == "tool_execution_end") {
+      CHECK(ev.GetBool("isError") == false);
+      const auto id = ev.GetString("toolCallId");
       REQUIRE(id.has_value());
       completed_tools.emplace_back(*id);
     }
@@ -387,8 +333,8 @@ TEST_CASE(
   CHECK(res.stderr_text.empty());
   CHECK(ReadFile(fx.workspace.Path() + "/note.txt") == "hello world\n");
 
-  const auto r0 = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
-  const auto r3 = ReadPrintJsonFile(fx.captures.Path() + "/request-3.json");
+  const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
+  const auto r3 = ReadJsonFile(fx.captures.Path() + "/request-3.json");
   REQUIRE(r0.has_value());
   REQUIRE(r3.has_value());
   const auto* r0_tools = r0->GetArray("tools");
@@ -399,26 +345,22 @@ TEST_CASE(
     REQUIRE(s != nullptr);
     tools.push_back(*s);
   }
-  const auto has_tool = [&](std::string_view name) {
-    return std::ranges::find(tools, name) != tools.end();
-  };
-  CHECK(has_tool("grep"));
-  CHECK_FALSE(has_tool("write"));
-  CHECK(has_tool("read"));
-  CHECK(has_tool("edit"));
-  CHECK(has_tool("bash"));
+  for (std::string_view expected : {"grep", "read", "edit", "bash"}) {
+    CAPTURE(expected);
+    CHECK(pike::test::ContainsName(tools, expected));
+  }
+  CHECK_FALSE(pike::test::ContainsName(tools, "write"));
   const auto* msgs3 = r3->GetArray("messages");
   REQUIRE(msgs3 != nullptr);
   REQUIRE(msgs3->size() == 7U);
   CHECK((*msgs3)[2].GetString("content").value_or("").find("hello pike") !=
         std::string_view::npos);
   CHECK((*msgs3)[6].GetString("content") == "pike|true");
-  CHECK(std::ranges::any_of(events, [](const auto& event) {
-    if (event.GetString("type") != "message_update") return false;
-    const auto* update = event.Find("assistantMessageEvent");
-    if (update == nullptr) return false;
-    return update->GetString("type") == "text_delta" &&
-           update->GetString("delta") == "Note fixed.";
+  CHECK(std::ranges::any_of(events, [](const auto& ev) {
+    if (ev.GetString("type") != "message_update") return false;
+    const auto* u = ev.Find("assistantMessageEvent");
+    return u != nullptr && u->GetString("type") == "text_delta" &&
+           u->GetString("delta") == "Note fixed.";
   }));
 }
 
@@ -426,20 +368,16 @@ TEST_CASE(
     "Print mode E2E: MCP stdio, bad config, Streamable-HTTP, and OAuth "
     "refresh") {
   SUBCASE("stdio server executes the announced tool") {
-    pike::test::E2eWorkspace fx;
+    E2eWorkspace fx;
     const std::string cfg = fx.sessions.Path() + "/mcp.json";
-    WriteFile(cfg,
-              std::string{R"({"mcp_servers":{"demo":{"command":")"} +
-                  PrintE2eJsonEscape(pike::test::FakeMcpServerBin()) +
-                  R"(","args":["normal"],"exposure":"direct","timeout":5}}})");
-    WriteFile(fx.scripts.Path() + "/turn-0.sse",
-              MakeTurnSse("",
-                          {{.id = "c_mcp",
-                            .name = "mcp__demo__echo",
-                            .arguments = R"({"text":"hello mcp"})"}},
-                          "tool_calls"));
-    WriteFile(fx.scripts.Path() + "/turn-1.sse",
-              MakeTurnSse("MCP replied.", {}, "stop"));
+    WriteFile(cfg, MakeFakeProjectMcpJson("demo", "normal", "direct"));
+    WriteTurns(fx.scripts.Path(),
+               std::array{
+                   ToolCallTurn({{.id = "c_mcp",
+                                  .name = "mcp__demo__echo",
+                                  .arguments = R"({"text":"hello mcp"})"}}),
+                   ChatTurn("MCP replied."),
+               });
 
     const RunResult ok =
         RunPike({"-p", "use mcp"},
@@ -449,15 +387,14 @@ TEST_CASE(
                 fx.workspace.Path());
     CHECK(ok.exit_code == 0);
     CHECK(ok.stdout_text == "MCP replied.\n");
-    const auto r1 = ReadPrintJsonFile(fx.captures.Path() + "/request-1.json");
+    const auto r1 = ReadJsonFile(fx.captures.Path() + "/request-1.json");
     REQUIRE(r1.has_value());
-    CHECK(pike::test::RequireAt(pike::test::RequireField(*r1, "messages"), 2U)
-              .GetString("content") ==
+    CHECK(RequireAt(RequireField(*r1, "messages"), 2U).GetString("content") ==
           R"({"name":"echo","arguments":{"text":"hello mcp"}})");
   }
 
   SUBCASE("invalid stdio configuration fails before inference") {
-    pike::test::E2eWorkspace fx;
+    E2eWorkspace fx;
     const std::string bad_cfg = fx.sessions.Path() + "/bad.json";
     WriteFile(
         bad_cfg,
@@ -470,7 +407,7 @@ TEST_CASE(
   }
 
   SUBCASE("Streamable-HTTP server and expired OAuth token refresh") {
-    pike::test::E2eWorkspace fx;
+    E2eWorkspace fx;
     pike::EventLoop loop;
     pike::testing::FakeMcpHttpServer server{
         loop, {.bearer_token = "fixture-new-access", .require_bearer = true}};
@@ -488,32 +425,30 @@ TEST_CASE(
         cfg,
         std::string{R"({"mcp_servers":{"demo":{"type":"http","url":")"} +
             server.McpUrl() +
-            R"(","exposure":"direct","timeout":5,"oauth":{"client_id":"e2e-client",)" +
-            R"("authorization_endpoint":")" + oauth.AuthorizationEndpoint() +
-            R"(","token_endpoint":")" + oauth.TokenEndpoint() +
-            R"(","scope":"tools.read"}}}})");
-    WriteFile(fx.scripts.Path() + "/turn-0.sse",
-              MakeTurnSse("",
-                          {{.id = "c_ref",
-                            .name = "mcp__demo__echo",
-                            .arguments = R"({"text":"after refresh"})"}},
-                          "tool_calls"));
-    WriteFile(fx.scripts.Path() + "/turn-1.sse",
-              MakeTurnSse("Refreshed.", {}, "stop"));
+            R"(","exposure":"direct","timeout":5,"oauth":{"client_id":"e2e-client","authorization_endpoint":")" +
+            oauth.AuthorizationEndpoint() + R"(","token_endpoint":")" +
+            oauth.TokenEndpoint() + R"(","scope":"tools.read"}}}})");
+    WriteTurns(fx.scripts.Path(),
+               std::array{
+                   ToolCallTurn({{.id = "c_ref",
+                                  .name = "mcp__demo__echo",
+                                  .arguments = R"({"text":"after refresh"})"}}),
+                   ChatTurn("Refreshed."),
+               });
 
-    const auto call = [&](const std::string& capture) {
-      const auto result = pike::test::RunPikeOnLoop(
+    auto call = [&](const std::string& capture) {
+      const auto res = RunPikeOnLoop(
           loop, {"-p", "--no-session", "call http mcp"},
           {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path(),
            "PIKE_MOCK_CAPTURE_DIR=" + capture, "PIKE_MCP_CONFIG=" + cfg,
            "PIKE_MCP_CREDENTIALS=" + creds},
           fx.workspace.Path());
-      CHECK(result.exit_code == 0);
-      CHECK(result.stdout_text == "Refreshed.\n");
-      CHECK(result.stderr_text.empty());
-      const auto request = ReadPrintJsonFile(capture + "/request-1.json");
-      REQUIRE(request.has_value());
-      const auto* msgs = request->GetArray("messages");
+      CHECK(res.exit_code == 0);
+      CHECK(res.stdout_text == "Refreshed.\n");
+      CHECK(res.stderr_text.empty());
+      const auto req = ReadJsonFile(capture + "/request-1.json");
+      REQUIRE(req.has_value());
+      const auto* msgs = req->GetArray("messages");
       REQUIRE(msgs != nullptr);
       REQUIRE(!msgs->empty());
       CHECK(msgs->back().GetString("content") ==
@@ -548,7 +483,7 @@ TEST_CASE(
                                   "---\ndescription: U\n---\nUBody."));
 
   auto run_cap = [&](std::vector<std::string> args, const std::string& cap) {
-    std::filesystem::create_directories(cap);
+    CreateDirectories(cap);
     const RunResult r =
         RunPike(std::move(args),
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
@@ -556,36 +491,31 @@ TEST_CASE(
                  "HOME=" + root.Path() + "/home"},
                 ws);
     CHECK(r.exit_code == 0);
-    auto doc = ReadPrintJsonFile(cap + "/request-0.json");
+    auto doc = ReadJsonFile(cap + "/request-0.json");
     REQUIRE(doc.has_value());
     return std::move(*doc);
   };
 
   SUBCASE("untrusted workspaces retain user resources and Context Files") {
-    // 1. Untrusted: AGENTS.md + user skill load; project resources gated off.
     auto u = run_cap({"-p", "/hello world"}, root.Path() + "/c1");
     const auto u_sys = u.GetString("system");
     REQUIRE(u_sys.has_value());
-    CHECK(u_sys->find("WS_CTX") != std::string_view::npos);
-    CHECK(u_sys->find("user-s") != std::string_view::npos);
+    CheckContainsAll(*u_sys, {"WS_CTX", "user-s"});
     CHECK(u_sys->find("PROJ_APPEND") == std::string_view::npos);
-    CHECK(pike::test::RequireAt(pike::test::RequireField(u, "messages"), 0U)
-              .GetString("content") == "/hello world");
+    CHECK(RequireAt(RequireField(u, "messages"), 0U).GetString("content") ==
+          "/hello world");
   }
 
   SUBCASE("Project Trust enables project resources and templates") {
-    // 2. Trusted via -a: unlocks project append, skill, and template expansion.
     auto t = run_cap({"-p", "-a", "/hello world"}, root.Path() + "/c2");
     const auto t_sys = t.GetString("system");
     REQUIRE(t_sys.has_value());
-    CHECK(t_sys->find("PROJ_APPEND") != std::string_view::npos);
-    CHECK(t_sys->find("proj-s") != std::string_view::npos);
-    CHECK(pike::test::RequireAt(pike::test::RequireField(t, "messages"), 0U)
-              .GetString("content") == "TMPL:world:def");
+    CheckContainsAll(*t_sys, {"PROJ_APPEND", "proj-s"});
+    CHECK(RequireAt(RequireField(t, "messages"), 0U).GetString("content") ==
+          "TMPL:world:def");
   }
 
   SUBCASE("explicit flags override discovered resources") {
-    // 3. Explicit CLI overrides.
     const std::string extra = root.Path() + "/extra.md";
     WriteFile(extra, "EXTRA:$1");
     auto o = run_cap({"-p", "-a", "-nc", "-ns", "-np", "--system-prompt",
@@ -594,11 +524,10 @@ TEST_CASE(
                      root.Path() + "/c3");
     const auto o_sys = o.GetString("system");
     REQUIRE(o_sys.has_value());
-    CHECK(o_sys->find("CUSTOM_SYS") != std::string_view::npos);
-    CHECK(o_sys->find("APP1") != std::string_view::npos);
+    CheckContainsAll(*o_sys, {"CUSTOM_SYS", "APP1"});
     CHECK(o_sys->find("WS_CTX") == std::string_view::npos);
-    CHECK(pike::test::RequireAt(pike::test::RequireField(o, "messages"), 0U)
-              .GetString("content") == "EXTRA:val");
+    CHECK(RequireAt(RequireField(o, "messages"), 0U).GetString("content") ==
+          "EXTRA:val");
   }
 }
 
@@ -610,7 +539,7 @@ TEST_CASE(
         RunPike({"--mode", "json", "say hello"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
     CHECK(res.exit_code == 0);
-    const auto docs = ParseJsonEvents(res.stdout_text);
+    const auto docs = ParseJsonLines(res.stdout_text);
     REQUIRE(docs.size() >= 7);
     CHECK(docs[0].GetString("type") == "session");
     CHECK(docs[0].GetUint64("version") == 3U);
@@ -618,29 +547,21 @@ TEST_CASE(
 
   SUBCASE(
       "ephemeral runs emit body-free read events without a session header") {
-    pike::test::E2eWorkspace fx;
+    E2eWorkspace fx;
     WriteFile(fx.workspace.Path() + "/hello.txt", "secret-body\nline2\n");
-    const std::string png{
-        "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
-        "\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01IDAT\x00\x00\x00"
-        "\x00\x00\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
-        58};
-    WriteFile(fx.workspace.Path() + "/dot.png", png);
-    // Independent known base64 prefix of the 8-byte PNG signature
-    // (\x89PNG\r\n\x1a\n).
-    constexpr std::string_view kPngBase64Prefix = "iVBORw0KGgo";
-
-    WriteFile(fx.scripts.Path() + "/turn-0.sse",
-              MakeTurnSse("Checking.",
-                          {{.id = "tc_txt",
-                            .name = "read",
-                            .arguments = R"({"path":"hello.txt","limit":1})"},
-                           {.id = "tc_img",
-                            .name = "read",
-                            .arguments = R"({"path":"dot.png"})"}},
-                          "tool_calls"));
-    WriteFile(fx.scripts.Path() + "/turn-1.sse",
-              MakeTurnSse("Done.", {}, "stop"));
+    WriteFile(fx.workspace.Path() + "/dot.png", Make2x2Png());
+    WriteTurns(
+        fx.scripts.Path(),
+        std::array{
+            ToolCallTurn({{.id = "tc_txt",
+                           .name = "read",
+                           .arguments = R"({"path":"hello.txt","limit":1})"},
+                          {.id = "tc_img",
+                           .name = "read",
+                           .arguments = R"({"path":"dot.png"})"}},
+                         "Checking."),
+            ChatTurn("Done."),
+        });
 
     const RunResult res = RunPike(
         {"--no-session", "--mode", "json", "read both"},
@@ -649,7 +570,7 @@ TEST_CASE(
          "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
         fx.workspace.Path());
     CHECK(res.exit_code == 0);
-    const auto docs = ParseJsonEvents(res.stdout_text);
+    const auto docs = ParseJsonLines(res.stdout_text);
     REQUIRE_FALSE(docs.empty());
     CHECK(docs[0].GetString("type") != "session");
 
@@ -657,17 +578,7 @@ TEST_CASE(
          saw_settled = false;
     int verified_details = 0;
     auto check_det = [&](std::string_view cid, const pike::json::Value& det) {
-      const std::string raw = pike::json::Write(det);
-      CHECK(raw.find("secret-body") == std::string::npos);
-      CHECK(raw.find(kPngBase64Prefix) == std::string::npos);
-      if (cid == "tc_txt") {
-        CHECK(det.GetString("page_stop") == "line_limit_reached");
-        CHECK(pike::test::RequireField(det, "next_read").GetInt64("offset") ==
-              2);
-      } else if (cid == "tc_img") {
-        CHECK(pike::test::RequireField(det, "image_meta")
-                  .GetString("mime_type") == "image/png");
-      }
+      VerifyReadToolDetails(cid, det, "tc_txt", "secret-body", 2);
       ++verified_details;
     };
 
@@ -678,21 +589,20 @@ TEST_CASE(
       saw_start = saw_start || t == "agent_start";
       saw_settled = saw_settled || t == "agent_settled";
       if (t == "message_update") {
-        const auto at = pike::test::RequireField(d, "assistantMessageEvent")
-                            .GetString("type");
+        const auto at =
+            RequireField(d, "assistantMessageEvent").GetString("type");
         saw_tc_start = saw_tc_start || at == "toolcall_start";
         saw_tc_end = saw_tc_end || at == "toolcall_end";
       } else if (t == "tool_execution_end") {
         const auto cid = d.GetString("toolCallId");
         REQUIRE(cid.has_value());
-        check_det(*cid, pike::test::RequireField(
-                            pike::test::RequireField(d, "result"), "details"));
+        check_det(*cid, RequireField(RequireField(d, "result"), "details"));
       } else if (t == "message_end") {
-        const auto& msg = pike::test::RequireField(d, "message");
+        const auto& msg = RequireField(d, "message");
         if (msg.GetString("role") == "toolResult") {
           const auto cid = msg.GetString("toolCallId");
           REQUIRE(cid.has_value());
-          check_det(*cid, pike::test::RequireField(msg, "details"));
+          check_det(*cid, RequireField(msg, "details"));
         }
       }
     }
@@ -717,16 +627,14 @@ TEST_CASE(
     "Print mode E2E: Script Execution runs codemode and honors "
     "--exclude-tools") {
   SUBCASE("executes codemode scripts and returns console output and result") {
-    pike::test::E2eWorkspace fx;
-    const std::string code_args =
-        R"({"code":"console.log('e2e-log'); const n = await Promise.resolve(21); return n * 2;"})";
-    WriteFile(fx.scripts.Path() + "/turn-0.sse",
-              MakeTurnSse(
-                  "Running script.",
-                  {{.id = "tc_cm", .name = "codemode", .arguments = code_args}},
-                  "tool_calls"));
-    WriteFile(fx.scripts.Path() + "/turn-1.sse",
-              MakeTurnSse("Script complete.", {}, "stop"));
+    E2eWorkspace fx;
+    WriteTurns(fx.scripts.Path(),
+               std::array{
+                   CodemodeTurn("tc_cm",
+                                "console.log('e2e-log'); const n = await "
+                                "Promise.resolve(21); return n * 2;"),
+                   ChatTurn("Script complete."),
+               });
 
     const RunResult res = RunPike(
         {"--no-session", "--mode", "json", "run codemode"},
@@ -737,31 +645,29 @@ TEST_CASE(
     CHECK(res.exit_code == 0);
     CHECK(res.stderr_text.empty());
 
-    const auto docs = ParseJsonEvents(res.stdout_text);
+    const auto docs = ParseJsonLines(res.stdout_text);
     bool saw_codemode_end = false;
     for (const auto& d : docs) {
       if (d.GetString("type") == "tool_execution_end" &&
           d.GetString("toolCallId") == "tc_cm") {
         saw_codemode_end = true;
         CHECK(d.GetBool("isError") == false);
-        const auto& result_obj = pike::test::RequireField(d, "result");
+        const auto& result_obj = RequireField(d, "result");
         const auto* content = result_obj.GetArray("content");
         REQUIRE(content != nullptr);
         REQUIRE_FALSE(content->empty());
         const auto text = (*content)[0].GetString("text");
         REQUIRE(text.has_value());
-        CHECK(text->find("42") != std::string_view::npos);
-        CHECK(text->find("<console_output>") != std::string_view::npos);
-        CHECK(text->find("e2e-log") != std::string_view::npos);
-        CHECK(pike::test::RequireField(result_obj, "details")
-                  .GetString("script_stop") == "completed");
+        CheckContainsAll(*text, {"42", "<console_output>", "e2e-log"});
+        CHECK(RequireField(result_obj, "details").GetString("script_stop") ==
+              "completed");
       }
     }
     CHECK(saw_codemode_end);
   }
 
   SUBCASE("--exclude-tools codemode removes codemode from declared tools") {
-    pike::test::E2eWorkspace fx;
+    E2eWorkspace fx;
     const RunResult excl =
         RunPike({"--no-session", "--exclude-tools", "codemode", "-p", "hi"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
@@ -769,47 +675,34 @@ TEST_CASE(
                 fx.workspace.Path());
     CAPTURE(excl.stderr_text);
     CHECK(excl.exit_code == 0);
-    const auto req = ReadPrintJsonFile(fx.captures.Path() + "/request-0.json");
+    const auto req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
     REQUIRE(req.has_value());
-    if (req.has_value()) {
-      const auto* tools = req->GetArray("tools");
-      REQUIRE(tools != nullptr);
-      const bool has_codemode = std::ranges::any_of(*tools, [](const auto& t) {
-        const auto* s = t.AsString();
-        return s != nullptr && *s == "codemode";
-      });
-      CHECK_FALSE(has_codemode);
-    }
+    const auto* tools = req->GetArray("tools");
+    REQUIRE(tools != nullptr);
+    CHECK_FALSE(std::ranges::any_of(*tools, [](const auto& t) {
+      const auto* s = t.AsString();
+      return s != nullptr && *s == "codemode";
+    }));
   }
 }
 
 TEST_CASE(
     "Print mode E2E: --mode json streams body-free Script Execution progress "
     "updates with zero orphan nested tool events") {
-  using pike::tools::codemode::CodemodeDetailsWire;
-  using pike::tools::codemode::CodemodeProgressWire;
-
-  pike::test::E2eWorkspace fx;
+  E2eWorkspace fx;
   WriteFile(fx.workspace.Path() + "/secret.txt",
             "SECRET_JSON_STREAM_DISK_BODY");
-
-  const std::string code_args =
-      pike::json::Write(pike::json::Value::MakeObject({
-          {"code",
-           "const a = await tools.read({ path: 'secret.txt' });\n"
-           "const b = await tools.bash({ command: 'cat secret.txt' });\n"
-           "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + "
-           "b.output.trim();\n"},
-      }));
-
-  WriteFile(
-      fx.scripts.Path() + "/turn-0.sse",
-      MakeTurnSse(
-          "Running codemode.",
-          {{.id = "tc_cm_prog", .name = "codemode", .arguments = code_args}},
-          "tool_calls"));
-  WriteFile(fx.scripts.Path() + "/turn-1.sse",
-            MakeTurnSse("All done.", {}, "stop"));
+  WriteTurns(
+      fx.scripts.Path(),
+      std::array{
+          CodemodeTurn(
+              "tc_cm_prog",
+              "const a = await tools.read({ path: 'secret.txt' });\n"
+              "const b = await tools.bash({ command: 'cat secret.txt' });\n"
+              "return 'FINAL_SCRIPT_VALUE:' + a.trim() + ':' + "
+              "b.output.trim();\n"),
+          ChatTurn("All done."),
+      });
 
   const RunResult res =
       RunPike({"--no-session", "--mode", "json", "run nested codemode"},
@@ -820,145 +713,54 @@ TEST_CASE(
   CHECK(res.exit_code == 0);
   CHECK(res.stderr_text.empty());
 
-  const auto docs = ParseJsonEvents(res.stdout_text);
-  std::vector<std::string> started_tools;
-  std::vector<std::string> ended_tools;
-  std::vector<CodemodeProgressWire> progress_updates;
-  std::optional<CodemodeDetailsWire> terminal_details;
-
-  for (const auto& d : docs) {
-    const auto type_opt = d.GetString("type");
-    REQUIRE(type_opt.has_value());
-    const std::string_view type = *type_opt;
-    if (type == "tool_execution_start") {
-      const auto tn = d.GetString("toolName");
-      REQUIRE(tn.has_value());
-      started_tools.emplace_back(*tn);
-    } else if (type == "tool_execution_update") {
-      CHECK(d.GetString("toolCallId") == "tc_cm_prog");
-      CHECK(d.GetString("toolName") == "codemode");
-      const auto& partial = pike::test::RequireField(d, "partialResult");
-      REQUIRE(partial.IsObject());
-      const auto* partial_content = partial.GetArray("content");
-      REQUIRE(partial_content != nullptr);
-      CHECK(partial_content->empty());
-      const auto& det_val = pike::test::RequireField(partial, "details");
-      const std::string det_raw = pike::json::Write(det_val);
-      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
-      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
-      progress_updates.push_back(
-          pike::test::ParseCodemodeProgressValue(det_val));
-    } else if (type == "tool_execution_end") {
-      const auto tn = d.GetString("toolName");
-      REQUIRE(tn.has_value());
-      ended_tools.emplace_back(*tn);
-      CHECK(d.GetString("toolCallId") == "tc_cm_prog");
-      CHECK(d.GetBool("isError") == false);
-      const auto& det_val = pike::test::RequireField(
-          pike::test::RequireField(d, "result"), "details");
-      const std::string det_raw = pike::json::Write(det_val);
-      CHECK(det_raw.find("SECRET_JSON_STREAM_DISK_BODY") == std::string::npos);
-      CHECK(det_raw.find("FINAL_SCRIPT_VALUE") == std::string::npos);
-      terminal_details = pike::test::ParseCodemodeDetailsValue(det_val);
-    }
-  }
-
-  CHECK(started_tools == std::vector<std::string>{"codemode"});
-  CHECK(ended_tools == std::vector<std::string>{"codemode"});
-  REQUIRE(progress_updates.size() >= 2U);
-  if (!progress_updates.empty()) {
-    const auto& last = progress_updates.back();
-    CHECK(last.nested_calls_total == 2U);
-    CHECK(last.nested_calls_running == 0U);
-    CHECK(last.nested_calls_ok == 2U);
-    REQUIRE(last.calls.size() == 2U);
-    CHECK(last.calls[0].name == "read");
-    CHECK(last.calls[1].name == "bash");
-  }
-  REQUIRE(terminal_details.has_value());
-  if (terminal_details.has_value()) {
-    CHECK(terminal_details->script_stop == "completed");
-    CHECK(terminal_details->nested_calls_total == 2U);
-    CHECK(terminal_details->nested_calls_ok == 2U);
-    CHECK(terminal_details->budget_used.lines >= 1U);
-    REQUIRE(terminal_details->calls.size() == 2U);
-    CHECK(terminal_details->calls[0].name == "read");
-    CHECK(terminal_details->calls[1].name == "bash");
-  }
+  const auto docs = ParseJsonLines(res.stdout_text);
+  VerifyCodemodeEventStream(
+      docs, "tc_cm_prog",
+      {"SECRET_JSON_STREAM_DISK_BODY", "FINAL_SCRIPT_VALUE"},
+      /*check_budget_lines=*/true);
 }
 
 TEST_CASE(
     "Print mode E2E: --mode json emits message_start wire api from "
     "ModelRuntime catalog") {
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
-  const std::string cfg_dir = dir.Path() + "/config";
+  IsolatedCliEnv cli;
+  REQUIRE_FALSE(cli.Root().empty());
 
   pike::EventLoop loop;
   pike::testing::LoopbackHttpServer server{
       loop, [](std::string_view req) -> pike::testing::HttpResponseScript {
         if (req.starts_with("GET ")) {
-          return pike::testing::HttpResponseScript{
-              .status = 200,
-              .headers = {{"Content-Type", "application/json"}},
-              .chunks =
-                  {R"({"data":[{"id":"claude-local","context_window":200000}]})"},
-          };
+          return JsonResponse(
+              R"({"data":[{"id":"claude-local","context_window":200000}]})");
         }
-        return pike::testing::HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "text/event-stream"}},
-            .chunks =
-                {"event: message_start\n"
-                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\","
-                 "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],"
-                 "\"model\":\"claude-local\",\"usage\":{\"input_tokens\":10,"
-                 "\"output_tokens\":0}}}\n\n"
-                 "event: content_block_start\n"
-                 "data: {\"type\":\"content_block_start\",\"index\":0,"
-                 "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
-                 "event: content_block_delta\n"
-                 "data: {\"type\":\"content_block_delta\",\"index\":0,"
-                 "\"delta\":{\"type\":\"text_delta\",\"text\":\"wire-ok\"}}\n\n"
-                 "event: content_block_stop\n"
-                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                 "event: message_delta\n"
-                 "data: {\"type\":\"message_delta\",\"delta\":"
-                 "{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":"
-                 "2}}\n\n"
-                 "event: message_stop\n"
-                 "data: {\"type\":\"message_stop\"}\n\n"},
-        };
+        return StreamBuilder{}
+            .AnthropicMessageStart(10)
+            .AnthropicText(0, "wire-ok")
+            .Event("content_block_stop",
+                   R"({"type":"content_block_stop","index":0})")
+            .AnthropicMessageDelta("end_turn", 2)
+            .AnthropicMessageStop()
+            .Response();
       }};
   REQUIRE(server.ok());
 
-  REQUIRE(TryWriteFileWithParents(
-      cfg_dir + "/config.json",
-      "{\"providers\":{\"local_anth\":{\"protocol\":\"anthropic_messages\","
-      "\"base_url\":\"" +
-          server.BaseUrl() + "\"}}}"));
+  cli.WriteConfig(
+      R"({"providers":{"local_anth":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() + R"("}}})");
 
-  const std::vector<std::string> env = {
-      "HOME=" + dir.Path(),
-      "PIKE_CONFIG_DIR=" + cfg_dir,
-      "PIKE_DATA_DIR=" + dir.Path() + "/data",
-      "PIKE_STATE_DIR=" + dir.Path() + "/state",
-      "PIKE_WORKSPACE=" + dir.Path(),
-  };
-
-  const auto res = pike::test::RunPikeOnLoop(
-      loop, {"--mode", "json", "--no-session", "--no-mcp", "hello"}, env,
-      dir.Path());
+  const auto res = RunPikeOnLoop(
+      loop, {"--mode", "json", "--no-session", "--no-mcp", "hello"}, cli.Env(),
+      cli.Root());
   INFO("stderr=" << res.stderr_text);
   REQUIRE(res.exit_code == 0);
-  const auto events = ParseJsonEvents(res.stdout_text);
+  const auto events = ParseJsonLines(res.stdout_text);
   const auto it = std::ranges::find_if(events, [](const auto& ev) {
     if (ev.GetString("type") != "message_start") return false;
     const auto* msg = ev.Find("message");
     return msg != nullptr && msg->GetString("role") == "assistant";
   });
   REQUIRE(it != events.end());
-  const auto& msg = pike::test::RequireField(*it, "message");
+  const auto& msg = RequireField(*it, "message");
   CHECK(msg.GetString("api") == "anthropic-messages");
   CHECK(msg.GetString("provider") == "local_anth");
 }

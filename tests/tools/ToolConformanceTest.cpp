@@ -1,288 +1,116 @@
 #include "JsonContractChecks.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
-#include <pike/support/EventLoop.hpp>
-#include <pike/support/Result.hpp>
-#include <pike/tools/ToolPipeline.hpp>
-
-#include "ToolsTestHelpers.hpp"
-
-#include <string>
+#include <array>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace {
 
-using pike::test::ReadFileOrEmpty;
-using pike::test::WriteFile;
-
-using pike::test::TempDir;
-
-using pike::tools::ToolCallRequest;
-using pike::tools::ToolOutcome;
-using pike::tools::ToolPipeline;
-
-std::string JoinPath(std::string_view base, std::string_view name) {
-  return std::string{base} + "/" + std::string{name};
-}
-
-std::string ConformanceJsonEscape(std::string_view text) {
-  std::string out;
-  out.reserve(text.size() + 8);
-  for (const char ch : text) {
-    switch (ch) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(ch);
-    }
-  }
-  return out;
-}
-
-std::string EditArgsJson(
-    std::string_view path,
-    std::vector<std::pair<std::string, std::string>> edits) {
-  std::string json =
-      R"({"path":")" + ConformanceJsonEscape(path) + R"(","edits":[)";
-  for (std::size_t i = 0; i < edits.size(); ++i) {
-    if (i != 0) {
-      json.push_back(',');
-    }
-    json += R"({"old_text":")" + ConformanceJsonEscape(edits[i].first) +
-            R"(","new_text":")" + ConformanceJsonEscape(edits[i].second) +
-            R"("})";
-  }
-  json += "]}";
-  return json;
-}
-
-ToolOutcome RunEdit(pike::EventLoop& loop, ToolPipeline& pipeline,
-                    const std::string& path,
-                    std::vector<std::pair<std::string, std::string>> edits) {
-  const std::vector<ToolCallRequest> calls{
-      ToolCallRequest{.id = "edit_call",
-                      .name = "edit",
-                      .arguments = EditArgsJson(path, std::move(edits))}};
-  std::vector<ToolOutcome> outcomes =
-      pike::test::ExecuteBatchSync(loop, pipeline, calls);
-  if (outcomes.empty()) {
-    return ToolOutcome{};
-  }
-  return std::move(outcomes.front());
-}
+using pike::test::MakeEditArgs;
+using pike::test::ToolHarness;
+using EditPair = std::pair<std::string_view, std::string_view>;
 
 }  // namespace
 
-TEST_CASE("edit conformance: fuzzy matching tolerates trailing whitespace") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "fuzzy.txt"),
-            "keep \t\nalpha\nbravo   \ncharlie\n");
-
-  const ToolOutcome outcome = RunEdit(loop, pipeline, "fuzzy.txt",
-                                      {{"bravo\ncharlie", "BRAVO\nCHARLIE"}});
-
-  CHECK(outcome.success == true);
-  // Untouched lines keep their exact bytes, including trailing whitespace.
-  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "fuzzy.txt")) ==
-        "keep \t\nalpha\nBRAVO\nCHARLIE\n");
-}
-
-TEST_CASE("edit conformance: fuzzy matching folds smart quotes and dashes") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "quotes.txt"),
-            "it\xE2\x80\x99s\xC2\xA0"
-            "a \xE2\x80\x94 dash\n");
-
-  const ToolOutcome outcome = RunEdit(loop, pipeline, "quotes.txt",
-                                      {{"it's a - dash", "it is one dash"}});
-
-  CHECK(outcome.success == true);
-  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "quotes.txt")) ==
-        "it is one dash\n");
-}
-
-TEST_CASE("edit conformance: fuzzy matching folds fullwidth forms and spaces") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  // Fullwidth "pike:" followed by an ideographic space.
-  WriteFile(JoinPath(workspace.Path(), "wide.txt"),
-            "\xEF\xBD\x90\xEF\xBD\x89\xEF\xBD\x8B\xEF\xBD\x85\xEF\xBC\x9A"
-            "\xE3\x80\x80name\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "wide.txt", {{"pike: name", "pike name"}});
-
-  CHECK(outcome.success == true);
-  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "wide.txt")) ==
-        "pike name\n");
-}
-
-TEST_CASE("edit conformance: CRLF files keep their line endings") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  const std::string path = JoinPath(workspace.Path(), "crlf.txt");
-  WriteFile(path, "a\r\nb\r\nc\r\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "crlf.txt", {{"b\nc", "B\nC"}});
-
-  CHECK(outcome.success == true);
-  CHECK(ReadFileOrEmpty(path) == "a\r\nB\r\nC\r\n");
-}
-
-TEST_CASE("edit conformance: a UTF-8 BOM survives edits") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  const std::string path = JoinPath(workspace.Path(), "bom.txt");
-  WriteFile(path, "\xEF\xBB\xBFhello\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "bom.txt", {{"hello", "bye"}});
-
-  CHECK(outcome.success == true);
-  CHECK(ReadFileOrEmpty(path) ==
-        "\xEF\xBB\xBF"
-        "bye\n");
-}
-
-TEST_CASE(
-    "edit conformance: fuzzy rewrite preserves untouched line bytes and CRLF") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  const std::string path = JoinPath(workspace.Path(), "mixed.txt");
-  WriteFile(path, "a\r\nkeep   \r\nb\r\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "mixed.txt", {{"keep\nb", "KEEP\nB"}});
-
-  CHECK(outcome.success == true);
-  CHECK(ReadFileOrEmpty(path) == "a\r\nKEEP\r\nB\r\n");
-}
-
-TEST_CASE("edit conformance: identical replacement is rejected") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "nochange.txt"), "same\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "nochange.txt", {{"same", "same"}});
-
-  CHECK(outcome.success == false);
-  CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "nochange.txt")) ==
-        "same\n");
-}
-
-TEST_CASE(
-    "edit conformance: missing text is rejected without modifying the file") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "missing.txt"), "present\n");
-
-  SUBCASE("single edit") {
-    const ToolOutcome outcome =
-        RunEdit(loop, pipeline, "missing.txt", {{"absent", "x"}});
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "missing.txt")) ==
-          "present\n");
-  }
-
-  SUBCASE("edit batch") {
-    const ToolOutcome outcome = RunEdit(loop, pipeline, "missing.txt",
-                                        {{"present", "x"}, {"absent", "y"}});
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "missing.txt")) ==
-          "present\n");
+TEST_CASE("edit conformance: fuzzy matching, CRLF, and BOM preservation") {
+  ToolHarness h;
+  struct PositiveCase {
+    std::string_view name;
+    std::string_view file;
+    std::string_view initial;
+    std::vector<EditPair> edits;
+    std::string_view expected;
+  };
+  const std::vector<PositiveCase> cases{
+      {"trailing whitespace",
+       "fuzzy.txt",
+       "keep \t\nalpha\nbravo   \ncharlie\n",
+       {{"bravo\ncharlie", "BRAVO\nCHARLIE"}},
+       "keep \t\nalpha\nBRAVO\nCHARLIE\n"},
+      {"smart quotes and dashes",
+       "quotes.txt",
+       "it\xE2\x80\x99s\xC2\xA0"
+       "a \xE2\x80\x94 dash\n",
+       {{"it's a - dash", "it is one dash"}},
+       "it is one dash\n"},
+      {"fullwidth forms and spaces",
+       "wide.txt",
+       "\xEF\xBD\x90\xEF\xBD\x89\xEF\xBD\x8B\xEF\xBD\x85\xEF\xBC\x9A"
+       "\xE3\x80\x80name\n",
+       {{"pike: name", "pike name"}},
+       "pike name\n"},
+      {"CRLF preservation",
+       "crlf.txt",
+       "a\r\nb\r\nc\r\n",
+       {{"b\nc", "B\nC"}},
+       "a\r\nB\r\nC\r\n"},
+      {"UTF-8 BOM survival",
+       "bom.txt",
+       "\xEF\xBB\xBFhello\n",
+       {{"hello", "bye"}},
+       "\xEF\xBB\xBF"
+       "bye\n"},
+      {"fuzzy rewrite keeps untouched bytes and CRLF",
+       "mixed.txt",
+       "a\r\nkeep   \r\nb\r\n",
+       {{"keep\nb", "KEEP\nB"}},
+       "a\r\nKEEP\r\nB\r\n"},
+  };
+  for (const auto& tc : cases) {
+    CAPTURE(tc.name);
+    h.Write(tc.file, tc.initial);
+    const auto out = h.Call("edit", MakeEditArgs(tc.file, tc.edits), "edit");
+    CHECK(out.success == true);
+    CHECK(h.ReadDisk(tc.file) == tc.expected);
   }
 }
 
-TEST_CASE(
-    "edit conformance: ambiguous text is rejected without modifying the file") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "dup.txt"), "dup dup\n");
-
-  SUBCASE("single edit") {
-    const ToolOutcome outcome =
-        RunEdit(loop, pipeline, "dup.txt", {{"dup", "x"}});
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "dup.txt")) ==
-          "dup dup\n");
+TEST_CASE("edit conformance: rejects invalid edits without modifying files") {
+  ToolHarness h;
+  struct NegativeCase {
+    std::string_view name;
+    std::string_view file;
+    std::string_view initial;
+    std::vector<EditPair> edits;
+  };
+  const std::vector<NegativeCase> cases{
+      {"identical replacement", "nochange.txt", "same\n", {{"same", "same"}}},
+      {"missing text single", "missing.txt", "present\n", {{"absent", "x"}}},
+      {"missing text batch",
+       "missing.txt",
+       "present\n",
+       {{"present", "x"}, {"absent", "y"}}},
+      {"ambiguous text single", "dup.txt", "dup dup\n", {{"dup", "x"}}},
+      {"ambiguous text batch",
+       "dup.txt",
+       "dup dup\n",
+       {{"dup", "1"}, {"dup", "2"}}},
+      {"overlapping edits",
+       "overlap.txt",
+       "abcdef\n",
+       {{"abc", "X"}, {"cde", "Y"}}},
+  };
+  for (const auto& tc : cases) {
+    CAPTURE(tc.name);
+    h.Write(tc.file, tc.initial);
+    const auto out = h.Call("edit", MakeEditArgs(tc.file, tc.edits), "edit");
+    CHECK(out.success == false);
+    CHECK(out.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(h.ReadDisk(tc.file) == tc.initial);
   }
-
-  SUBCASE("edit batch") {
-    const ToolOutcome outcome =
-        RunEdit(loop, pipeline, "dup.txt", {{"dup", "1"}, {"dup", "2"}});
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "dup.txt")) ==
-          "dup dup\n");
-  }
-}
-
-TEST_CASE(
-    "edit conformance: overlapping edits are rejected without modifying the "
-    "file") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  WriteFile(JoinPath(workspace.Path(), "overlap.txt"), "abcdef\n");
-
-  const ToolOutcome outcome =
-      RunEdit(loop, pipeline, "overlap.txt", {{"abc", "X"}, {"cde", "Y"}});
-
-  CHECK(outcome.success == false);
-  CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-  CHECK(ReadFileOrEmpty(JoinPath(workspace.Path(), "overlap.txt")) ==
-        "abcdef\n");
 }
 
 TEST_CASE("Built-in tool names and argument schemas use snake_case") {
-  TempDir workspace;
-  REQUIRE_FALSE(workspace.Path().empty());
-  pike::EventLoop loop;
-  pike::tools::ToolPipeline::Config cfg{};
-  cfg.workspace_root = workspace.Path();
-  pike::tools::ToolPipeline pipeline(loop, std::move(cfg));
-
-  // Activate every registered built-in tool (direct + deferred) so every
-  // built-in ToolSchema is validated.
-  const auto all_names = pipeline.AllToolNames();
+  ToolHarness h;
+  const auto all_names = h.pipeline.AllToolNames();
   REQUIRE(!all_names.empty());
-  pipeline.SetActiveTools(all_names);
+  h.pipeline.SetActiveTools(all_names);
 
-  const auto schemas = pipeline.ToolSchemas();
+  const auto schemas = h.pipeline.ToolSchemas();
   REQUIRE(!schemas.empty());
   for (const auto& schema : schemas) {
     INFO("tool=" << schema.name);

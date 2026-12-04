@@ -23,9 +23,12 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
+#include "pike/tui/TuiSession.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -499,6 +502,53 @@ inline testing::HttpResponseScript OpenAiChatReply(
       .ChatDelta({}, {}, "stop")
       .ChatDone()
       .Response(std::move(delays_ms));
+}
+
+struct ScriptedToolCall {
+  std::string id{};
+  std::string name{};
+  std::string arguments{};
+};
+
+inline std::string ChatTurn(std::string_view text,
+                            std::span<const ScriptedToolCall> calls = {},
+                            std::string_view finish_reason = "stop") {
+  StreamBuilder b;
+  if (!text.empty()) b.ChatDelta(text);
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    b.ChatToolCallDelta(static_cast<int>(i), calls[i].id, calls[i].name,
+                        calls[i].arguments);
+  }
+  return b.ChatDelta({}, {}, finish_reason).ChatDone().Build();
+}
+
+inline std::string ToolCallTurn(std::initializer_list<ScriptedToolCall> calls,
+                                std::string_view text = {}) {
+  return ChatTurn(text, std::span<const ScriptedToolCall>{calls}, "tool_calls");
+}
+
+inline std::string BashTurn(std::string id, std::string args_json) {
+  return ToolCallTurn({{.id = std::move(id),
+                        .name = "bash",
+                        .arguments = std::move(args_json)}});
+}
+
+inline std::string CodemodeTurn(std::string id, std::string_view code,
+                                std::optional<std::uint64_t> timeout_ms = {}) {
+  json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.OptField("timeout_ms", timeout_ms);
+  w.EndObject();
+  return ToolCallTurn(
+      {{.id = std::move(id), .name = "codemode", .arguments = w.Finish()}});
+}
+
+inline void WriteTurns(const std::string& dir,
+                       std::span<const std::string> turns) {
+  for (std::size_t i = 0; i < turns.size(); ++i) {
+    WriteFile(dir + "/turn-" + std::to_string(i) + ".sse", turns[i]);
+  }
 }
 
 }  // namespace sse
@@ -1107,5 +1157,1108 @@ inline Status WaitForMcpStartup(
   REQUIRE(status.has_value());
   return *status;
 }
+
+// ---- 5. Assertion, String, JSON & HTTP Helpers ----
+
+inline std::size_t CountSubstr(std::string_view hay, std::string_view needle) {
+  if (needle.empty()) return 0;
+  std::size_t n = 0;
+  for (std::size_t pos = 0;
+       (pos = hay.find(needle, pos)) != std::string_view::npos;
+       pos += needle.size()) {
+    ++n;
+  }
+  return n;
+}
+
+inline bool ContainsName(std::span<const std::string> names,
+                         std::string_view target) {
+  return std::ranges::find(names, target) != names.end();
+}
+
+inline void CheckContainsAll(std::string_view hay,
+                             std::initializer_list<std::string_view> needles) {
+  for (std::string_view needle : needles) {
+    CAPTURE(needle);
+    CHECK(hay.find(needle) != std::string_view::npos);
+  }
+}
+
+inline void CheckContainsNone(std::string_view hay,
+                              std::initializer_list<std::string_view> needles) {
+  for (std::string_view needle : needles) {
+    CAPTURE(needle);
+    CHECK(hay.find(needle) == std::string_view::npos);
+  }
+}
+
+inline void CheckBoolFields(
+    const json::Value& obj,
+    std::initializer_list<std::pair<std::string_view, bool>> expected) {
+  for (const auto& [key, val] : expected) {
+    CAPTURE(key);
+    CHECK(obj.GetBool(key) == val);
+  }
+}
+
+inline void CheckAllTrue(const json::Value& obj,
+                         std::initializer_list<std::string_view> keys) {
+  for (std::string_view key : keys) {
+    CAPTURE(key);
+    CHECK(obj.GetBool(key) == true);
+  }
+}
+
+inline std::string ExtractHeaderValue(std::string_view raw_req,
+                                      std::string_view header_name) {
+  std::string lower{raw_req};
+  std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  std::string needle{header_name};
+  std::ranges::transform(needle, needle.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  needle.push_back(':');
+  const auto pos = lower.find(needle);
+  if (pos == std::string::npos) return {};
+  auto start = pos + needle.size();
+  while (start < raw_req.size() && raw_req[start] == ' ') ++start;
+  const auto end = raw_req.find("\r\n", start);
+  return std::string{raw_req.substr(start, end == std::string_view::npos
+                                               ? std::string_view::npos
+                                               : end - start)};
+}
+
+inline std::optional<json::Value> ReadJsonFile(const std::string& path) {
+  const std::string text = ReadFileOrEmpty(path);
+  if (text.empty()) return std::nullopt;
+  auto doc = json::Parse(text);
+  return doc.has_value() ? std::optional<json::Value>{std::move(*doc)}
+                         : std::nullopt;
+}
+
+inline std::vector<json::Value> ParseJsonLines(std::string_view text) {
+  std::vector<json::Value> docs;
+  for (std::size_t pos = 0; pos < text.size();) {
+    const std::size_t nl = text.find('\n', pos);
+    const std::string_view line = nl == std::string_view::npos
+                                      ? text.substr(pos)
+                                      : text.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? text.size() : nl + 1;
+    if (!line.empty()) docs.push_back(ParseJson(line));
+  }
+  return docs;
+}
+
+inline std::string MakeCodeArgs(
+    std::string_view code, std::optional<std::uint64_t> timeout_ms = {},
+    std::optional<std::uint64_t> max_output_tokens = {}) {
+  json::Writer w;
+  w.BeginObject();
+  w.Field("code", code);
+  w.OptField("timeout_ms", timeout_ms);
+  w.OptField("max_output_tokens", max_output_tokens);
+  w.EndObject();
+  return w.Finish();
+}
+
+inline std::string MakeReadArgs(std::string_view path,
+                                std::optional<std::int64_t> offset = {},
+                                std::optional<std::int64_t> limit = {}) {
+  json::Writer w;
+  w.BeginObject();
+  w.Field("path", path);
+  w.OptField("offset", offset);
+  w.OptField("limit", limit);
+  w.EndObject();
+  return w.Finish();
+}
+
+inline std::string MakeEditArgs(
+    std::string_view path,
+    std::span<const std::pair<std::string_view, std::string_view>> edits) {
+  json::Writer w;
+  w.BeginObject();
+  w.Field("path", path);
+  w.Key("edits");
+  w.BeginArray();
+  for (const auto& [old_t, new_t] : edits) {
+    w.BeginObject();
+    w.Field("old_text", old_t);
+    w.Field("new_text", new_t);
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+  return w.Finish();
+}
+
+// ---- 6. ToolPipeline, Codemode & MCP Test Helpers ----
+
+template <typename ResultType, typename Start>
+ResultType RunOpSync(EventLoop& loop, Start start,
+                     std::chrono::milliseconds timeout, ResultType on_timeout) {
+  auto result = std::make_shared<std::optional<ResultType>>();
+  const auto started =
+      start([result](ResultType value) { result->emplace(std::move(value)); });
+  if (!result->has_value()) {
+    OpId op;
+    if constexpr (requires { started.op; }) {
+      op = started.op;
+    } else {
+      op = started;
+    }
+    (void)loop.RunUntil(op, EventLoop::Now() + timeout);
+  }
+  return std::move(*result).value_or(std::move(on_timeout));
+}
+
+inline std::vector<tools::ToolOutcome> ExecuteBatchSync(
+    EventLoop& loop, tools::ToolPipeline& pipeline,
+    std::span<const tools::ToolCallRequest> calls,
+    tools::ToolBatchContext context,
+    std::chrono::milliseconds timeout = std::chrono::seconds{60}) {
+  return RunOpSync(
+      loop,
+      [&](auto complete) {
+        return pipeline.StartBatch(calls, std::move(context),
+                                   std::move(complete));
+      },
+      timeout, std::vector<tools::ToolOutcome>{});
+}
+
+inline std::vector<tools::ToolOutcome> ExecuteBatchSync(
+    EventLoop& loop, tools::ToolPipeline& pipeline,
+    std::span<const tools::ToolCallRequest> calls,
+    std::chrono::milliseconds timeout = std::chrono::seconds{60}) {
+  return RunOpSync(
+      loop,
+      [&](auto complete) {
+        return pipeline.StartBatch(calls, std::move(complete));
+      },
+      timeout, std::vector<tools::ToolOutcome>{});
+}
+
+inline Result<tools::McpHost> StartMcpHostSync(
+    EventLoop& loop, tools::ToolPipeline& pipeline,
+    const tools::McpConfig& config, HttpClient* shared_http = nullptr,
+    tools::McpHost::OAuthPromptCallback on_oauth = {},
+    std::chrono::milliseconds timeout = std::chrono::seconds{30},
+    bool fail_fast = true) {
+  return RunOpSync<Result<tools::McpHost>>(
+      loop,
+      [&](auto complete) {
+        return tools::McpHost::Start(loop, pipeline, config,
+                                     std::move(complete),
+                                     {.shared_http = shared_http,
+                                      .on_oauth = std::move(on_oauth),
+                                      .fail_fast = fail_fast});
+      },
+      timeout, Fail(ErrorCode::kTimeout, "McpHost::Start timed out in test"));
+}
+
+inline tools::bash_kernel::BashDetailsWire ParseBashDetailsJson(
+    std::string_view json) {
+  return ParseBashDetailsValue(ParseJson(json));
+}
+
+inline tools::bash_kernel::BashDetailsWire ParseBashDetails(
+    const tools::ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  return ParseBashDetailsJson(*outcome.structured_json);
+}
+
+inline json::Value ToolDetails(const tools::ToolOutcome& outcome) {
+  REQUIRE(outcome.structured_json.has_value());
+  return ParseJson(*outcome.structured_json);
+}
+
+inline std::optional<ai::ToolSchema> FindToolSchema(
+    const tools::ToolPipeline& pipeline, std::string_view name) {
+  const auto schemas = pipeline.ToolSchemas();
+  const auto it = std::ranges::find(schemas, name, &ai::ToolSchema::name);
+  return it != schemas.end() ? std::optional<ai::ToolSchema>{*it}
+                             : std::nullopt;
+}
+
+inline json::Value ToolParameters(const tools::ToolPipeline& pipeline,
+                                  std::string_view name) {
+  const auto schema = FindToolSchema(pipeline, name);
+  REQUIRE(schema.has_value());
+  return ParseJson(schema->parameters_json);
+}
+
+inline std::string_view StripCodemodeHeader(std::string_view content) {
+  const std::size_t sep = content.find("\n\n");
+  REQUIRE(sep != std::string_view::npos);
+  const std::string_view header = content.substr(0U, sep);
+  CHECK(header.starts_with("[codemode completed in "));
+  CHECK(header.ends_with("ms]"));
+  return content.substr(sep + 2U);
+}
+
+inline tools::DynamicTool MakeStaticDynamicTool(
+    std::string name, std::string reply = "ok",
+    tools::ToolExposure exposure = tools::ToolExposure::kDirect,
+    bool read_only = true,
+    std::optional<tools::ToolNamespace> ns = std::nullopt,
+    std::string description = "test tool",
+    std::string parameters_json = R"({"type":"object"})",
+    std::optional<std::string> output_schema = std::nullopt) {
+  return {
+      .schema = {.name = std::move(name),
+                 .description = std::move(description),
+                 .parameters_json = std::move(parameters_json)},
+      .exposure = exposure,
+      .tool_namespace = std::move(ns),
+      .read_only = read_only,
+      .output_schema_json = std::move(output_schema),
+      .start = [reply = std::move(reply)](
+                   const tools::ToolCallRequest&,
+                   tools::DynamicTool::CompletionCallback done) -> AsyncOp {
+        done(tools::DynamicToolResult{.content = reply});
+        return {};
+      },
+  };
+}
+
+inline tools::DynamicTool MakeDelayedTool(
+    EventLoop& loop, std::string name, std::chrono::milliseconds delay,
+    std::string reply, bool read_only = true, bool fail_on_cancel = false,
+    std::function<void(const tools::ToolCallRequest&)> on_start = {},
+    std::function<void(const tools::ToolCallRequest&)> on_finish = {},
+    std::function<void()> on_cancel = {}) {
+  return {.schema = {.name = std::move(name),
+                     .description = "delayed tool",
+                     .parameters_json = R"({"type":"object"})"},
+          .read_only = read_only,
+          .start = [&loop, delay, reply = std::move(reply), fail_on_cancel,
+                    on_start = std::move(on_start),
+                    on_finish = std::move(on_finish),
+                    on_cancel = std::move(on_cancel)](
+                       const tools::ToolCallRequest& req,
+                       tools::DynamicTool::CompletionCallback done) -> AsyncOp {
+            if (on_start) on_start(req);
+            auto shared =
+                std::make_shared<tools::DynamicTool::CompletionCallback>(
+                    std::move(done));
+            const OpId tid = loop.ScheduleTimerAfter(
+                delay, [shared, reply, req, on_finish]() {
+                  if (on_finish) on_finish(req);
+                  if (*shared) {
+                    auto cb = std::move(*shared);
+                    cb(tools::DynamicToolResult{.content = reply});
+                  }
+                });
+            return AsyncOp{
+                .op = tid,
+                .cancel = [&loop, tid, shared, fail_on_cancel, on_cancel]() {
+                  const bool cancelled = loop.CancelTimer(tid);
+                  if (on_cancel && cancelled) on_cancel();
+                  if (fail_on_cancel && *shared) {
+                    auto cb = std::move(*shared);
+                    cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+                  } else {
+                    *shared = {};
+                  }
+                }};
+          }};
+}
+
+inline tools::McpServerDefinition MakeHttpMcpServer(
+    std::string name, std::string url,
+    tools::ToolExposure exposure = tools::ToolExposure::kDirect) {
+  tools::McpServerDefinition d;
+  d.transport = tools::McpTransport::kHttp;
+  d.exposure = exposure;
+  d.http = {.name = std::move(name),
+            .url = std::move(url),
+            .initialize_timeout = std::chrono::milliseconds{5000},
+            .request_timeout = std::chrono::milliseconds{5000}};
+  return d;
+}
+
+struct ToolHarness {
+  EventLoop loop{};
+  TempDir workspace{};
+  TempDir artifacts{};
+  tools::ToolPipeline pipeline;
+
+  static tools::ToolPipeline::Config ResolveConfig(
+      const std::string& ws, const std::string& art,
+      tools::ToolPipeline::Config cfg = {}, bool with_artifacts = false) {
+    if (cfg.workspace_root.empty()) cfg.workspace_root = ws;
+    if (with_artifacts && cfg.artifacts_dir.empty()) cfg.artifacts_dir = art;
+    return cfg;
+  }
+
+  explicit ToolHarness(tools::ToolPipeline::Config cfg = {},
+                       bool with_artifacts = false)
+      : pipeline(loop, ResolveConfig(workspace.Path(), artifacts.Path(),
+                                     std::move(cfg), with_artifacts)) {}
+
+  [[nodiscard]] std::string Path(std::string_view rel) const {
+    return workspace.Path() + "/" + std::string{rel};
+  }
+  void Write(std::string_view rel, std::string_view content) const {
+    WriteFileWithParents(Path(rel), content);
+  }
+  [[nodiscard]] std::string ReadDisk(std::string_view rel) const {
+    return ReadFile(Path(rel));
+  }
+
+  std::vector<tools::ToolOutcome> Batch(
+      std::span<const tools::ToolCallRequest> calls,
+      tools::ToolBatchContext ctx = {}) {
+    return ExecuteBatchSync(loop, pipeline, calls, std::move(ctx));
+  }
+  std::vector<tools::ToolOutcome> Batch(
+      std::initializer_list<tools::ToolCallRequest> calls,
+      tools::ToolBatchContext ctx = {}) {
+    return ExecuteBatchSync(loop, pipeline,
+                            std::span<const tools::ToolCallRequest>{calls},
+                            std::move(ctx));
+  }
+
+  tools::ToolOutcome Call(std::string name, std::string args,
+                          std::string id = "c1",
+                          tools::ToolBatchContext ctx = {}) {
+    const std::vector<tools::ToolCallRequest> calls{
+        {.id = std::move(id),
+         .name = std::move(name),
+         .arguments = std::move(args)}};
+    auto out = Batch(calls, std::move(ctx));
+    REQUIRE(out.size() == 1U);
+    return std::move(out.front());
+  }
+
+  tools::ToolOutcome Bash(std::string args, std::string id = "b1",
+                          tools::ToolBatchContext ctx = {}) {
+    return Call("bash", std::move(args), std::move(id), std::move(ctx));
+  }
+  tools::ToolOutcome Read(std::string args, std::string id = "r1",
+                          tools::ToolBatchContext ctx = {}) {
+    return Call("read", std::move(args), std::move(id), std::move(ctx));
+  }
+  tools::ToolOutcome ReadSpill(std::string_view spill_path,
+                               std::optional<std::int64_t> offset = {},
+                               std::optional<std::int64_t> limit = {},
+                               std::string id = "read_spill") {
+    return Read(MakeReadArgs(spill_path, offset, limit), std::move(id));
+  }
+  tools::ToolOutcome CodeRaw(std::string args, std::string id = "cm_1") {
+    return Call("codemode", std::move(args), std::move(id));
+  }
+  tools::ToolOutcome Code(std::string_view code, std::string id = "cm_1",
+                          std::optional<std::uint64_t> timeout_ms = {},
+                          std::optional<std::uint64_t> max_output_tokens = {}) {
+    return CodeRaw(MakeCodeArgs(code, timeout_ms, max_output_tokens),
+                   std::move(id));
+  }
+  json::Value CodeJson(std::string_view code, std::string id = "cm_1") {
+    const auto r = Code(code, std::move(id));
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    return ParseJson(StripCodemodeHeader(r.content));
+  }
+  [[nodiscard]] bool HasActive(std::string_view name) const {
+    return ContainsName(pipeline.ActiveToolNames(), name);
+  }
+  void Register(tools::DynamicTool tool) {
+    REQUIRE(pipeline.RegisterTool(std::move(tool)).has_value());
+  }
+};
+
+// ---- 7. CLI / E2E Shared Environment & Stream Verifiers ----
+
+struct IsolatedCliEnv {
+  TempDir root{};
+
+  [[nodiscard]] const std::string& Root() const noexcept { return root.Path(); }
+  [[nodiscard]] std::string ConfigDir() const {
+    return root.Path() + "/config";
+  }
+  [[nodiscard]] std::string DataDir() const { return root.Path() + "/data"; }
+  [[nodiscard]] std::string StateDir() const { return root.Path() + "/state"; }
+
+  [[nodiscard]] std::vector<std::string> Env(
+      std::vector<std::string> extra = {}) const {
+    std::vector<std::string> out{
+        "HOME=" + root.Path(),           "PIKE_CONFIG_DIR=" + ConfigDir(),
+        "PIKE_DATA_DIR=" + DataDir(),    "PIKE_STATE_DIR=" + StateDir(),
+        "PIKE_WORKSPACE=" + root.Path(),
+    };
+    for (auto& e : extra) out.push_back(std::move(e));
+    return out;
+  }
+
+  void WriteConfig(std::string_view json) const {
+    WriteFileWithParents(ConfigDir() + "/config.json", json);
+  }
+};
+
+inline std::string Make2x2Png() {
+  return {
+      "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00"
+      "\x02\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01IDAT\x00"
+      "\x00\x00\x00\x00\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      58};
+}
+
+inline void VerifyReadToolDetails(std::string_view cid, const json::Value& det,
+                                  std::string_view text_id,
+                                  std::string_view secret_needle,
+                                  std::int64_t expected_offset,
+                                  bool check_extended = false) {
+  REQUIRE(det.IsObject());
+  CheckContainsNone(json::Write(det), {secret_needle, "iVBORw0KGgo"});
+  if (check_extended) {
+    CHECK(det.GetString("file_kind") == "regular");
+    const auto hash = det.GetString("page_hash");
+    REQUIRE(hash.has_value());
+    CHECK(hash->size() == 16U);
+  }
+  if (cid == text_id) {
+    CHECK(det.GetString("page_stop") == "line_limit_reached");
+    CHECK(RequireField(det, "next_read").GetInt64("offset") == expected_offset);
+  } else {
+    if (check_extended) CHECK_FALSE(det.Contains("data"));
+    const auto& img_meta = RequireField(det, "image_meta");
+    CHECK(img_meta.GetString("mime_type") == "image/png");
+    if (check_extended) CHECK(img_meta.GetUint64("width") == 2U);
+  }
+}
+
+inline void VerifyCodemodeEventStream(
+    std::span<const json::Value> docs, std::string_view call_id,
+    std::initializer_list<std::string_view> forbidden_tokens,
+    bool check_budget_lines = false) {
+  std::vector<std::string> started_tools;
+  std::vector<std::string> ended_tools;
+  std::vector<tools::codemode::CodemodeProgressWire> progress_updates;
+  std::optional<tools::codemode::CodemodeDetailsWire> terminal_details;
+
+  for (const json::Value& d : docs) {
+    const auto type_opt = d.GetString("type");
+    REQUIRE(type_opt.has_value());
+    const std::string_view type = *type_opt;
+    if (type == "tool_execution_start") {
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      started_tools.emplace_back(*tn);
+    } else if (type == "tool_execution_update") {
+      CHECK(d.GetString("toolCallId") == call_id);
+      CHECK(d.GetString("toolName") == "codemode");
+      const auto& partial = RequireField(d, "partialResult");
+      REQUIRE(partial.IsObject());
+      const auto* partial_content = partial.GetArray("content");
+      REQUIRE(partial_content != nullptr);
+      CHECK(partial_content->empty());
+      const auto& det_val = RequireField(partial, "details");
+      CheckContainsNone(json::Write(det_val), forbidden_tokens);
+      progress_updates.push_back(ParseCodemodeProgressValue(det_val));
+    } else if (type == "tool_execution_end") {
+      const auto tn = d.GetString("toolName");
+      REQUIRE(tn.has_value());
+      ended_tools.emplace_back(*tn);
+      CHECK(d.GetString("toolCallId") == call_id);
+      CHECK(d.GetBool("isError") == false);
+      const auto& det_val = RequireField(RequireField(d, "result"), "details");
+      CheckContainsNone(json::Write(det_val), forbidden_tokens);
+      terminal_details = ParseCodemodeDetailsValue(det_val);
+    }
+  }
+
+  CHECK(started_tools == std::vector<std::string>{"codemode"});
+  CHECK(ended_tools == std::vector<std::string>{"codemode"});
+  REQUIRE(progress_updates.size() >= 2U);
+  const auto& last = progress_updates.back();
+  CHECK(last.nested_calls_total == 2U);
+  CHECK(last.nested_calls_running == 0U);
+  CHECK(last.nested_calls_ok == 2U);
+  REQUIRE(last.calls.size() == 2U);
+  CHECK(last.calls[0].name == "read");
+  CHECK(last.calls[1].name == "bash");
+  REQUIRE(terminal_details.has_value());
+  CHECK(terminal_details->script_stop == "completed");
+  CHECK(terminal_details->nested_calls_total == 2U);
+  CHECK(terminal_details->nested_calls_ok == 2U);
+  if (check_budget_lines) CHECK(terminal_details->budget_used.lines >= 1U);
+  REQUIRE(terminal_details->calls.size() == 2U);
+  CHECK(terminal_details->calls[0].name == "read");
+  CHECK(terminal_details->calls[1].name == "bash");
+}
+
+// ---- 8. VirtualTerminal & TuiHarness (ADR-0011 Public Seam) ----
+
+class VirtualTerminal final : public tui::TerminalPort {
+ public:
+  explicit VirtualTerminal(int cols = 80, int rows = 24)
+      : cols_(std::max(1, cols)), rows_(std::max(1, rows)) {
+    ClearGrid(main_grid_);
+    ClearGrid(alt_grid_);
+  }
+
+  void Resize(int cols, int rows) {
+    cols_ = std::max(1, cols);
+    rows_ = std::max(1, rows);
+    for (auto* g : {&main_grid_, &alt_grid_}) {
+      g->resize(static_cast<std::size_t>(rows_));
+      for (auto& line : *g) line.resize(static_cast<std::size_t>(cols_), " ");
+    }
+    row_ = std::clamp(row_, 0, rows_ - 1);
+    col_ = std::clamp(col_, 0, cols_ - 1);
+  }
+
+  void WriteOutput(std::string_view bytes) override {
+    raw_output_.append(bytes);
+    Feed(bytes);
+  }
+  [[nodiscard]] std::optional<tui::TerminalSize> QuerySize() const override {
+    return tui::TerminalSize{.columns = cols_, .rows = rows_};
+  }
+  void ReadClipboardAsync(
+      std::function<void(tui::ClipboardPaste)> cb) override {
+    ++clipboard_reads_;
+    if (cb) cb(next_paste_);
+  }
+  Result<std::string> EditExternally(std::string_view editor_cmd,
+                                     std::string_view initial_text) override {
+    alt_screen_during_edit_ = alt_screen_;
+    last_editor_cmd_ = std::string{editor_cmd};
+    last_editor_initial_ = std::string{initial_text};
+    if (on_edit_) on_edit_();
+    return edit_result_.value_or(std::string{initial_text});
+  }
+  void SetKeepAwake(bool active) override {
+    keep_awake_history_.push_back(active);
+  }
+  void NotifyTurnComplete() override { ++notify_count_; }
+  void SuspendProcess() override {
+    alt_screen_during_suspend_ = alt_screen_;
+    ++suspend_count_;
+    if (on_suspend_) on_suspend_();
+  }
+  void RequestExit(int code) override { exit_code_ = code; }
+
+  void SetNextPaste(tui::ClipboardPaste p) { next_paste_ = std::move(p); }
+  void SetEditResult(Result<std::string> r) { edit_result_ = std::move(r); }
+  void SetOnEdit(std::function<void()> hook) { on_edit_ = std::move(hook); }
+  void SetOnSuspend(std::function<void()> hook) {
+    on_suspend_ = std::move(hook);
+  }
+  void ClearRawOutput() { raw_output_.clear(); }
+
+  [[nodiscard]] int Columns() const noexcept { return cols_; }
+  [[nodiscard]] int Rows() const noexcept { return rows_; }
+  [[nodiscard]] bool AltScreen() const noexcept { return alt_screen_; }
+  [[nodiscard]] std::optional<bool> AltScreenDuringEdit() const noexcept {
+    return alt_screen_during_edit_;
+  }
+  [[nodiscard]] std::optional<bool> AltScreenDuringSuspend() const noexcept {
+    return alt_screen_during_suspend_;
+  }
+  [[nodiscard]] bool CursorVisible() const noexcept { return cursor_visible_; }
+  [[nodiscard]] int CursorRow() const noexcept { return row_; }
+  [[nodiscard]] int CursorCol() const noexcept { return col_; }
+  [[nodiscard]] const std::string& RawOutput() const noexcept {
+    return raw_output_;
+  }
+  [[nodiscard]] const std::vector<std::string>& OscPayloads() const noexcept {
+    return osc_payloads_;
+  }
+  [[nodiscard]] const std::vector<bool>& KeepAwakeHistory() const noexcept {
+    return keep_awake_history_;
+  }
+  [[nodiscard]] int NotifyCount() const noexcept { return notify_count_; }
+  [[nodiscard]] int SuspendCount() const noexcept { return suspend_count_; }
+  [[nodiscard]] int ClipboardReads() const noexcept { return clipboard_reads_; }
+  [[nodiscard]] std::optional<int> ExitCode() const noexcept {
+    return exit_code_;
+  }
+  [[nodiscard]] const std::string& LastEditorInitial() const noexcept {
+    return last_editor_initial_;
+  }
+  [[nodiscard]] std::string PlainStreamText() const { return plain_stream_; }
+
+  [[nodiscard]] std::string Row(int r) const {
+    const auto& g = ActiveGrid();
+    if (r < 0 || r >= static_cast<int>(g.size())) return {};
+    std::string line;
+    for (const auto& cell : g[static_cast<std::size_t>(r)]) line += cell;
+    while (!line.empty() && line.back() == ' ') line.pop_back();
+    return line;
+  }
+  [[nodiscard]] std::string ScreenText() const {
+    std::string out;
+    for (int r = 0; r < rows_; ++r) {
+      if (r > 0) out.push_back('\n');
+      out += Row(r);
+    }
+    return out;
+  }
+  [[nodiscard]] bool Contains(std::string_view needle) const {
+    return ScreenText().find(needle) != std::string::npos;
+  }
+  [[nodiscard]] bool HasOsc(std::string_view payload) const {
+    return std::ranges::find(osc_payloads_, payload) != osc_payloads_.end();
+  }
+  [[nodiscard]] std::size_t CountOscPrefix(std::string_view prefix) const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        osc_payloads_,
+        [&](const std::string& s) { return s.starts_with(prefix); }));
+  }
+  [[nodiscard]] std::string LastOscPrefix(std::string_view prefix) const {
+    for (auto it = osc_payloads_.rbegin(); it != osc_payloads_.rend(); ++it) {
+      if (it->starts_with(prefix)) return *it;
+    }
+    return {};
+  }
+  // Returns {row, display_col} (counting each UTF-8 codepoint before `needle`
+  // as 1 display cell; suitable for ASCII + box-drawing prefixes).
+  [[nodiscard]] std::optional<std::pair<int, int>> FindCell(
+      std::string_view needle) const {
+    for (int r = 0; r < rows_; ++r) {
+      const std::string line = Row(r);
+      const std::size_t pos = line.find(needle);
+      if (pos == std::string::npos) continue;
+      int cell = 0;
+      for (std::size_t i = 0; i < pos; ++cell) {
+        const auto ch = static_cast<unsigned char>(line[i]);
+        i += (ch < 0x80U)              ? 1U
+             : ((ch & 0xE0U) == 0xC0U) ? 2U
+             : ((ch & 0xF0U) == 0xE0U) ? 3U
+                                       : 4U;
+      }
+      return std::pair{r, cell};
+    }
+    return std::nullopt;
+  }
+
+  static std::string SgrMouse(int btn, int col_0, int row_0, char final_ch) {
+    return "\x1b[<" + std::to_string(btn) + ";" + std::to_string(col_0 + 1) +
+           ";" + std::to_string(row_0 + 1) + std::string(1, final_ch);
+  }
+  static std::string SgrClick(int col_0, int row_0, int clicks = 1) {
+    std::string s;
+    for (int i = 0; i < clicks; ++i) {
+      s += SgrMouse(0, col_0, row_0, 'M') + SgrMouse(0, col_0, row_0, 'm');
+    }
+    return s;
+  }
+  static std::string SgrDrag(int c0, int r0, int c1, int r1,
+                             bool release = true) {
+    std::string s = SgrMouse(0, c0, r0, 'M') + SgrMouse(32, c1, r1, 'M');
+    if (release) s += SgrMouse(0, c1, r1, 'm');
+    return s;
+  }
+
+ private:
+  using Grid = std::vector<std::vector<std::string>>;
+
+  Grid& ActiveGrid() noexcept { return alt_screen_ ? alt_grid_ : main_grid_; }
+  const Grid& ActiveGrid() const noexcept {
+    return alt_screen_ ? alt_grid_ : main_grid_;
+  }
+  void ClearGrid(Grid& g) {
+    g.assign(static_cast<std::size_t>(rows_),
+             std::vector<std::string>(static_cast<std::size_t>(cols_), " "));
+  }
+  void ScrollUp() {
+    auto& g = ActiveGrid();
+    if (g.empty()) return;
+    g.erase(g.begin());
+    g.emplace_back(static_cast<std::size_t>(cols_), " ");
+  }
+  void PutChar(std::string_view utf8_char) {
+    if (col_ >= cols_) {
+      col_ = 0;
+      if (row_ + 1 < rows_) {
+        ++row_;
+      } else {
+        ScrollUp();
+      }
+    }
+    ActiveGrid()[static_cast<std::size_t>(row_)]
+                [static_cast<std::size_t>(col_)] = std::string{utf8_char};
+    ++col_;
+    plain_stream_.append(utf8_char);
+  }
+  static std::vector<int> ParseParams(std::string_view params) {
+    std::vector<int> out;
+    int cur = 0;
+    bool has_digit = false;
+    for (const char ch : params) {
+      if (ch >= '0' && ch <= '9') {
+        cur = cur * 10 + (ch - '0');
+        has_digit = true;
+      } else if (ch == ';') {
+        out.push_back(has_digit ? cur : 0);
+        cur = 0;
+        has_digit = false;
+      }
+    }
+    if (has_digit || !params.empty()) out.push_back(has_digit ? cur : 0);
+    return out;
+  }
+  void HandleCsi(std::string_view body, char final_ch) {
+    const bool priv = !body.empty() && body[0] == '?';
+    if (priv) body.remove_prefix(1);
+    const auto params = ParseParams(body);
+    const auto param = [&](std::size_t idx, int def) {
+      return (idx >= params.size() || params[idx] == 0) ? def : params[idx];
+    };
+    if (priv) {
+      for (const int p : params) {
+        if (p == 1049) {
+          if (final_ch == 'h') {
+            alt_screen_ = true;
+            ClearGrid(alt_grid_);
+            row_ = col_ = 0;
+          } else if (final_ch == 'l') {
+            alt_screen_ = false;
+          }
+        } else if (p == 25) {
+          cursor_visible_ = (final_ch == 'h');
+        }
+      }
+      return;
+    }
+    switch (final_ch) {
+      case 'H':
+      case 'f':
+        row_ = std::clamp(param(0, 1) - 1, 0, rows_ - 1);
+        col_ = std::clamp(param(1, 1) - 1, 0, cols_ - 1);
+        break;
+      case 'A':
+        row_ = std::clamp(row_ - param(0, 1), 0, rows_ - 1);
+        break;
+      case 'B':
+        row_ = std::clamp(row_ + param(0, 1), 0, rows_ - 1);
+        break;
+      case 'C':
+        col_ = std::clamp(col_ + param(0, 1), 0, cols_ - 1);
+        break;
+      case 'D':
+        col_ = std::clamp(col_ - param(0, 1), 0, cols_ - 1);
+        break;
+      case 'G':
+        col_ = std::clamp(param(0, 1) - 1, 0, cols_ - 1);
+        break;
+      case 'J': {
+        const int mode = params.empty() ? 0 : params[0];
+        auto& g = ActiveGrid();
+        if (mode == 2 || mode == 3) {
+          ClearGrid(g);
+        } else if (mode == 0) {
+          for (int c = col_; c < cols_; ++c) {
+            g[static_cast<std::size_t>(row_)][static_cast<std::size_t>(c)] =
+                " ";
+          }
+          for (int r = row_ + 1; r < rows_; ++r) {
+            std::ranges::fill(g[static_cast<std::size_t>(r)], " ");
+          }
+        }
+        break;
+      }
+      case 'K': {
+        const int mode = params.empty() ? 0 : params[0];
+        auto& line = ActiveGrid()[static_cast<std::size_t>(row_)];
+        if (mode == 0) {
+          for (int c = col_; c < cols_; ++c) {
+            line[static_cast<std::size_t>(c)] = " ";
+          }
+        } else if (mode == 1) {
+          for (int c = 0; c <= std::min(col_, cols_ - 1); ++c) {
+            line[static_cast<std::size_t>(c)] = " ";
+          }
+        } else if (mode == 2) {
+          std::ranges::fill(line, " ");
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  void Feed(std::string_view bytes) {
+    std::string combined;
+    std::string_view input = bytes;
+    if (!pending_bytes_.empty()) {
+      combined = pending_bytes_ + std::string{bytes};
+      pending_bytes_.clear();
+      input = combined;
+    }
+    for (std::size_t i = 0; i < input.size();) {
+      const auto ch = static_cast<unsigned char>(input[i]);
+      if (ch == 0x1b) {
+        if (i + 1 >= input.size()) {
+          pending_bytes_.assign(input.substr(i));
+          break;
+        }
+        const char next = input[i + 1];
+        if (next == '[') {
+          std::size_t j = i + 2;
+          while (j < input.size() &&
+                 !(static_cast<unsigned char>(input[j]) >= 0x40 &&
+                   static_cast<unsigned char>(input[j]) <= 0x7e)) {
+            ++j;
+          }
+          if (j >= input.size()) {
+            pending_bytes_.assign(input.substr(i));
+            break;
+          }
+          HandleCsi(input.substr(i + 2, j - (i + 2)), input[j]);
+          i = j + 1;
+          continue;
+        }
+        if (next == ']' || next == '_' || next == 'P') {
+          std::size_t j = i + 2;
+          bool closed = false;
+          while (j < input.size()) {
+            if (next == ']' && input[j] == '\x07') {
+              osc_payloads_.emplace_back(input.substr(i + 2, j - (i + 2)));
+              i = j + 1;
+              closed = true;
+              break;
+            }
+            if (input[j] == 0x1b && j + 1 < input.size() &&
+                input[j + 1] == '\\') {
+              if (next == ']') {
+                osc_payloads_.emplace_back(input.substr(i + 2, j - (i + 2)));
+              }
+              i = j + 2;
+              closed = true;
+              break;
+            }
+            ++j;
+          }
+          if (closed) continue;
+          pending_bytes_.assign(input.substr(i));
+          break;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch == '\r') {
+        col_ = 0;
+        ++i;
+      } else if (ch == '\n') {
+        col_ = 0;
+        if (row_ + 1 < rows_) {
+          ++row_;
+        } else {
+          ScrollUp();
+        }
+        plain_stream_.push_back('\n');
+        ++i;
+      } else if (ch < 0x20) {
+        ++i;
+      } else {
+        const std::size_t len = (ch & 0xE0U) == 0xC0U   ? 2U
+                                : (ch & 0xF0U) == 0xE0U ? 3U
+                                : (ch & 0xF8U) == 0xF0U ? 4U
+                                                        : 1U;
+        if (i + len > input.size()) {
+          pending_bytes_.assign(input.substr(i));
+          break;
+        }
+        PutChar(input.substr(i, len));
+        i += len;
+      }
+    }
+  }
+
+  int cols_;
+  int rows_;
+  int row_{0};
+  int col_{0};
+  bool alt_screen_{false};
+  bool cursor_visible_{true};
+  Grid main_grid_{};
+  Grid alt_grid_{};
+  std::string raw_output_{};
+  std::string pending_bytes_{};
+  std::string plain_stream_{};
+  std::vector<std::string> osc_payloads_{};
+  std::vector<bool> keep_awake_history_{};
+  tui::ClipboardPaste next_paste_{};
+  std::optional<Result<std::string>> edit_result_{};
+  std::function<void()> on_edit_{};
+  std::function<void()> on_suspend_{};
+  std::optional<bool> alt_screen_during_edit_{};
+  std::optional<bool> alt_screen_during_suspend_{};
+  std::string last_editor_cmd_{};
+  std::string last_editor_initial_{};
+  int notify_count_{0};
+  int suspend_count_{0};
+  int clipboard_reads_{0};
+  std::optional<int> exit_code_{};
+};
+
+// Unified offline/live TuiSession test harness (ADR-0011).
+struct TuiHarness {
+  struct LiveTag {};
+
+  TempDir workspace{};
+  TempDir config_dir{};
+  TempDir data_dir{};
+  TempDir state_dir{};
+  TempDir sse_dir{};
+  std::string trace_path{state_dir.Path() + "/trace.sse"};
+  IsolatedProviderEnv provider_env{};
+  ScopedEnv env_agent_dir{"PIKE_AGENT_DIR", std::nullopt};
+  ScopedEnv env_config{"PIKE_CONFIG_DIR", config_dir.Path()};
+  ScopedEnv env_data{"PIKE_DATA_DIR", data_dir.Path()};
+  ScopedEnv env_state{"PIKE_STATE_DIR", state_dir.Path()};
+  ScopedEnv env_clear_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_clear_sse_dir{"PIKE_MOCK_SSE_DIR", std::nullopt};
+  std::optional<ScopedEnv> env_sse{};
+  std::optional<ScopedEnv> env_trace{};
+  VirtualTerminal vt;
+  std::unique_ptr<frontend::SessionChannel> channel;
+  std::unique_ptr<tui::TuiSession> session;
+
+  explicit TuiHarness(const std::vector<std::string>& sse_turns = {},
+                      tui::TuiOptions options = {}, int cols = 100,
+                      int rows = 30)
+      : vt(cols, rows) {
+    provider_env.provider.Set("mock");
+    provider_env.offline.Set("1");
+    if (sse_turns.size() <= 1U) {
+      const std::string p = sse_dir.Path() + "/turn-0.sse";
+      WriteFile(p,
+                sse_turns.empty() ? sse::ChatTurn("mock reply") : sse_turns[0]);
+      env_sse.emplace("PIKE_MOCK_SSE", p);
+    } else {
+      sse::WriteTurns(sse_dir.Path(), sse_turns);
+      env_sse.emplace("PIKE_MOCK_SSE_DIR", sse_dir.Path());
+    }
+    StartSession(std::move(options), cols, rows, /*offline=*/true, "tui-spec");
+  }
+
+  TuiHarness(LiveTag, std::string_view initial_config_json = {}, int cols = 120,
+             int rows = 36)
+      : vt(cols, rows) {
+    env_trace.emplace("PIKE_TRACE", trace_path);
+    if (!initial_config_json.empty()) {
+      WriteFile(config_dir.Path() + "/config.json", initial_config_json);
+    }
+    tui::TuiOptions opts;
+    opts.tui_mode = "fullscreen";
+    StartSession(std::move(opts), cols, rows, /*offline=*/false,
+                 "tui-live-providers");
+  }
+
+  ~TuiHarness() {
+    if (session) session->Stop();
+  }
+
+  void Type(std::string_view bytes) { session->SendInputBytes(bytes); }
+  void SubmitLine(std::string_view line) {
+    Type(line);
+    Type("\r");
+  }
+  template <typename Pred>
+  bool WaitUntil(Pred&& pred,
+                 std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+    return PumpUntil(channel->Loop(), std::forward<Pred>(pred), timeout);
+  }
+  void WaitQuiescent(std::string_view needle = {},
+                     std::chrono::milliseconds timeout = std::chrono::seconds{
+                         5}) {
+    REQUIRE(WaitUntil(
+        [&] {
+          return channel->Snapshot().quiescent() &&
+                 (needle.empty() || vt.Contains(needle));
+        },
+        timeout));
+  }
+  void SubmitAndWait(std::string_view line, std::string_view needle = {},
+                     std::chrono::milliseconds timeout = std::chrono::seconds{
+                         5}) {
+    SubmitLine(line);
+    WaitQuiescent(needle, timeout);
+  }
+  void AddNoAuthProvider(std::string name, std::string base_url) {
+    REQUIRE(channel->Models()
+                .Providers()
+                .Add({.name = std::move(name),
+                      .base_url = std::move(base_url),
+                      .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
+                      .auth_mode = ai::ProviderAuthMode::kNoAuth})
+                .has_value());
+  }
+  void RefreshCatalog(bool save_cache = true) {
+    CHECK(RunTaskSync(channel->Loop(),
+                      channel->Models().Catalog().Refresh(
+                          {.force_refresh = true, .save_cache = save_cache}))
+              .has_value());
+  }
+
+  struct Reopened {
+    std::unique_ptr<frontend::SessionChannel> channel;
+    VirtualTerminal vt;
+    std::unique_ptr<tui::TuiSession> session;
+    Reopened(std::unique_ptr<frontend::SessionChannel> ch,
+             const tui::TuiOptions& opts, int cols, int rows)
+        : channel(std::move(ch)),
+          vt(cols, rows),
+          session(std::make_unique<tui::TuiSession>(*channel, vt, opts, cols,
+                                                    rows)) {
+      session->Start();
+    }
+    ~Reopened() {
+      if (session) session->Stop();
+    }
+  };
+  std::unique_ptr<Reopened> ReopenPersisted(int cols, int rows) {
+    const std::string loc = channel->Snapshot().session_locator;
+    REQUIRE_FALSE(loc.empty());
+    tui::TuiOptions opts;
+    opts.runtime.session = session::SessionOpenSpec::Open(loc);
+    ApplyDefaults(opts, /*offline=*/true, "");
+    auto opened = frontend::SessionChannel::Open(opts.runtime);
+    REQUIRE(opened.has_value());
+    return std::make_unique<Reopened>(std::move(*opened), opts, cols, rows);
+  }
+
+ private:
+  void ApplyDefaults(tui::TuiOptions& options, bool offline,
+                     std::string_view default_name) {
+    if (!default_name.empty() &&
+        options.runtime.session.mode == session::SessionOpenSpec::Mode::kNew &&
+        options.runtime.session.name.empty() &&
+        options.runtime.session.session_arg.empty()) {
+      options.runtime.session =
+          session::SessionOpenSpec::New(std::string{default_name});
+    }
+    if (options.runtime.session.cwd.empty()) {
+      options.runtime.session.cwd = workspace.Path();
+    }
+    if (options.runtime.resources.cwd.empty()) {
+      options.runtime.resources.cwd = workspace.Path();
+    }
+    if (options.runtime.resources.config_dir.empty()) {
+      options.runtime.resources.config_dir = config_dir.Path();
+    }
+    options.runtime.resources.project_trust_override = true;
+    options.runtime.resources.has_ui = true;
+    options.runtime.tools.no_mcp = true;
+    options.runtime.offline = offline;
+    options.runtime.background_tasks_enabled = true;
+  }
+  void StartSession(tui::TuiOptions options, int cols, int rows, bool offline,
+                    std::string_view default_name) {
+    ApplyDefaults(options, offline, default_name);
+    auto opened = frontend::SessionChannel::Open(options.runtime);
+    REQUIRE(opened.has_value());
+    channel = std::move(*opened);
+    session =
+        std::make_unique<tui::TuiSession>(*channel, vt, options, cols, rows);
+    session->Start();
+  }
+};
 
 }  // namespace pike::test

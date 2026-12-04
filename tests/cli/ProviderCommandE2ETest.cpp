@@ -1,34 +1,30 @@
-#include "JsonTestHelpers.hpp"
-#include "TestUtils.hpp"
-
-#include <doctest/doctest.h>
-
 #include "LoopbackHttpServer.hpp"
 #include "PikeE2ERunner.hpp"
 #include "PtyHarness.hpp"
+#include "TestDsl.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Json.hpp"
 
+#include <doctest/doctest.h>
+
 #include <sys/stat.h>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace {
 
+using pike::test::CheckBoolFields;
+using pike::test::CheckContainsAll;
+using pike::test::IsolatedCliEnv;
+using pike::test::ParseJson;
 using pike::test::ReadFileOrEmpty;
-
-using pike::test::TempDir;
-
 using pike::test::RunPikeOnLoop;
+using pike::test::sse::JsonResponse;
 
 pike::json::Value ListProviders(pike::EventLoop& loop,
                                 const std::vector<std::string>& env,
@@ -37,7 +33,7 @@ pike::json::Value ListProviders(pike::EventLoop& loop,
       RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, cwd);
   REQUIRE(listed.exit_code == 0);
   CHECK(listed.stderr_text.empty());
-  auto doc = pike::test::ParseJson(listed.stdout_text);
+  auto doc = ParseJson(listed.stdout_text);
   REQUIRE(doc.GetArray("providers") != nullptr);
   return doc;
 }
@@ -55,16 +51,9 @@ const pike::json::Value* FindProvider(const pike::json::Value& listing,
 }  // namespace
 
 TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
-  const std::string cfg_dir = dir.Path() + "/config";
-  const std::string data_dir = dir.Path() + "/data";
-  const std::string state_dir = dir.Path() + "/state";
-  const std::vector<std::string> env = {
-      "HOME=" + dir.Path(),           "PIKE_CONFIG_DIR=" + cfg_dir,
-      "PIKE_DATA_DIR=" + data_dir,    "PIKE_STATE_DIR=" + state_dir,
-      "PIKE_WORKSPACE=" + dir.Path(),
-  };
+  IsolatedCliEnv cli;
+  REQUIRE_FALSE(cli.Root().empty());
+  const auto env = cli.Env();
 
   pike::EventLoop loop;
   pike::testing::RecordedHttpRequest probe;
@@ -76,27 +65,22 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
         probe = pike::testing::ParseRecordedRequest(req);
         ++probe_count;
         if (fail_probe) {
-          return pike::testing::HttpResponseScript{
-              .status = 401,
-              .status_text = "Unauthorized",
-              .headers = {{"Content-Type", "application/json"}},
-              .chunks = {R"({"error":{"message":"bad token"}})"},
-          };
+          return JsonResponse(R"({"error":{"message":"bad token"}})", 401, {},
+                              "Unauthorized");
         }
-        return pike::testing::HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "application/json"}},
-            .chunks = {R"({
-              "data": [
-                {"id": "gw-alpha", "context_window": 131072, "max_output_tokens": 16384},
-                {"id": "gw-beta"}
-              ]
-            })"},
-        };
+        return JsonResponse(R"({"data":[
+          {"id":"gw-alpha","context_window":131072,"max_output_tokens":16384},
+          {"id":"gw-beta"}
+        ]})");
       }};
   REQUIRE(server.ok());
 
-  const auto list = [&] { return ListProviders(loop, env, dir.Path()); };
+  auto run = [&](const std::vector<std::string>& args,
+                 const std::vector<std::string>& run_env,
+                 std::string_view stdin_text = {}) {
+    return RunPikeOnLoop(loop, args, run_env, cli.Root(), stdin_text);
+  };
+  auto list = [&] { return ListProviders(loop, env, cli.Root()); };
 
   SUBCASE("lists inactive built-in presets without credentials") {
     const auto initial = list();
@@ -104,29 +88,27 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     REQUIRE(providers != nullptr);
     REQUIRE(providers->size() == 4);
     for (const char* name : {"anthropic", "openai", "gemini", "openrouter"}) {
+      CAPTURE(name);
       const auto* row = FindProvider(initial, name);
       REQUIRE(row != nullptr);
-      CHECK(row->GetBool("is_preset") == true);
-      CHECK(row->GetBool("ready") == false);
+      CheckBoolFields(*row, {{"is_preset", true}, {"ready", false}});
       CHECK(row->GetString("auth_source") == "missing");
     }
   }
 
   SUBCASE("rejects an API key passed as a command-line argument") {
     const auto rejected =
-        RunPikeOnLoop(loop,
-                      {"provider", "add", "bad_gw", "--url",
-                       server.BaseUrl() + "/v1", "--api-key", "sk-leak"},
-                      env, dir.Path());
+        run({"provider", "add", "bad_gw", "--url", server.BaseUrl() + "/v1",
+             "--api-key", "sk-leak"},
+            env);
     CHECK(rejected.exit_code == 2);
     CHECK_FALSE(rejected.stderr_text.empty());
     CHECK(probe_count == 0);
-    const auto listing = list();
-    CHECK(FindProvider(listing, "bad_gw") == nullptr);
+    CHECK(FindProvider(list(), "bad_gw") == nullptr);
   }
 
   SUBCASE("requires explicit opt-in for plaintext HTTP outside loopback") {
-    const auto add_http = [&](bool allow) {
+    auto add_http = [&](bool allow) {
       std::vector<std::string> args{"provider",
                                     "add",
                                     "lan_gw",
@@ -135,27 +117,25 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
                                     "--api-key-env",
                                     "LAN_GW_KEY"};
       if (allow) args.push_back("--allow-insecure-http");
-      return RunPikeOnLoop(loop, args, env, dir.Path());
+      return run(args, env);
     };
     CHECK(add_http(false).exit_code == 2);
-    const auto rejected = list();
-    CHECK(FindProvider(rejected, "lan_gw") == nullptr);
+    CHECK(FindProvider(list(), "lan_gw") == nullptr);
     CHECK(add_http(true).exit_code == 0);
     const auto allowed = list();
-    const auto* gateway = FindProvider(allowed, "lan_gw");
-    REQUIRE(gateway != nullptr);
-    CHECK(gateway->GetBool("configured") == true);
-    CHECK(gateway->GetString("base_url") == "http://192.0.2.10:4000/v1");
+    const auto* gw = FindProvider(allowed, "lan_gw");
+    REQUIRE(gw != nullptr);
+    CHECK(gw->GetBool("configured") == true);
+    CHECK(gw->GetString("base_url") == "http://192.0.2.10:4000/v1");
   }
 
   SUBCASE("a configured gateway can be used across CLI invocations") {
     const std::string secret = "sk-e2e-live-secret-42";
-    const auto added = RunPikeOnLoop(
-        loop,
-        {"provider", "add", "local_gw", "--url", server.BaseUrl() + "/v1/",
-         "--protocol", "openai_chat_completions", "--api-key-stdin",
-         "--default-model", "gw-alpha"},
-        env, dir.Path(), secret + "\n");
+    const auto added =
+        run({"provider", "add", "local_gw", "--url", server.BaseUrl() + "/v1/",
+             "--protocol", "openai_chat_completions", "--api-key-stdin",
+             "--default-model", "gw-alpha"},
+            env, secret + "\n");
     REQUIRE(added.exit_code == 0);
     CHECK(added.stdout_text.find(secret) == std::string::npos);
     CHECK(added.stderr_text.find(secret) == std::string::npos);
@@ -168,68 +148,53 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
         "available offline") {
       const auto listing = list();
       CHECK(listing.GetString("default_model") == "local_gw/gw-alpha");
-      const auto* gateway = FindProvider(listing, "local_gw");
-      REQUIRE(gateway != nullptr);
-      CHECK(gateway->GetBool("ready") == true);
-      CHECK(gateway->GetBool("is_preset") == false);
-      CHECK(gateway->GetString("auth_source") == "stored");
+      const auto* gw = FindProvider(listing, "local_gw");
+      REQUIRE(gw != nullptr);
+      CheckBoolFields(*gw, {{"ready", true}, {"is_preset", false}});
+      CHECK(gw->GetString("auth_source") == "stored");
 
-      CHECK(ReadFileOrEmpty(cfg_dir + "/config.json").find(secret) ==
+      CHECK(ReadFileOrEmpty(cli.ConfigDir() + "/config.json").find(secret) ==
             std::string::npos);
-      const std::string path = pike::config::ProviderCredentialsPath(data_dir);
+      const std::string path =
+          pike::config::ProviderCredentialsPath(cli.DataDir());
       struct stat st{};
       REQUIRE(::stat(path.c_str(), &st) == 0);
       CHECK((st.st_mode & 0777) == 0600);
 
       const int before = probe_count;
-      const auto offline =
-          RunPikeOnLoop(loop, {"--list-models", "--offline"}, env, dir.Path());
+      const auto offline = run({"--list-models", "--offline"}, env);
       CHECK(offline.exit_code == 0);
-      CHECK(offline.stdout_text.find("gw-alpha") != std::string::npos);
-      CHECK(offline.stdout_text.find("gw-beta") != std::string::npos);
+      CheckContainsAll(offline.stdout_text, {"gw-alpha", "gw-beta"});
       CHECK(probe_count == before);
 
-      const auto text_table =
-          RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
+      const auto text_table = run({"provider", "list"}, env);
       CHECK(text_table.exit_code == 0);
-      CHECK(text_table.stdout_text.find("provider") != std::string::npos);
-      CHECK(text_table.stdout_text.find("endpoint") != std::string::npos);
-      CHECK(text_table.stdout_text.find("local_gw") != std::string::npos);
-      CHECK(text_table.stdout_text.find("ready") != std::string::npos);
-      CHECK(text_table.stdout_text.find("stored") != std::string::npos);
+      CheckContainsAll(text_table.stdout_text,
+                       {"provider", "endpoint", "local_gw", "ready", "stored"});
     }
 
     SUBCASE(
         "testing a saved gateway sends its key and reports gateway rejection") {
-      const auto accepted = RunPikeOnLoop(
-          loop, {"provider", "test", "local_gw"}, env, dir.Path());
+      const auto accepted = run({"provider", "test", "local_gw"}, env);
       CHECK(accepted.exit_code == 0);
-      CHECK(accepted.stdout_text.find("http_status: 200") != std::string::npos);
-      CHECK(accepted.stdout_text.find("latency:") != std::string::npos);
-      CHECK(accepted.stdout_text.find("models: 2") != std::string::npos);
-      CHECK(accepted.stdout_text.find("gw-alpha") != std::string::npos);
+      CheckContainsAll(
+          accepted.stdout_text,
+          {"http_status: 200", "latency:", "models: 2", "gw-alpha"});
       CHECK(probe.Header("Authorization") == "Bearer " + secret);
       fail_probe = true;
-      const auto rejected = RunPikeOnLoop(
-          loop, {"provider", "test", "local_gw"}, env, dir.Path());
+      const auto rejected = run({"provider", "test", "local_gw"}, env);
       CHECK(rejected.exit_code == 1);
       CHECK(rejected.stderr_text.find("401") != std::string::npos);
     }
 
     SUBCASE("removing the gateway clears its route, default model, and key") {
-      CHECK(RunPikeOnLoop(loop, {"provider", "remove", "local_gw"}, env,
-                          dir.Path())
-                .exit_code == 0);
+      CHECK(run({"provider", "remove", "local_gw"}, env).exit_code == 0);
       const auto listing = list();
       CHECK(FindProvider(listing, "local_gw") == nullptr);
-      const auto* default_model = listing.Find("default_model");
-      CHECK_FALSE((default_model != nullptr && !default_model->IsNull()));
-      CHECK(
-          RunPikeOnLoop(loop, {"provider", "test", "local_gw"}, env, dir.Path())
-              .exit_code == 1);
-      CHECK(RunPikeOnLoop(loop, {"provider", "remove", "local_gw"}, env,
-                          dir.Path())
-                .exit_code == 1);
+      const auto* def = listing.Find("default_model");
+      CHECK_FALSE((def != nullptr && !def->IsNull()));
+      CHECK(run({"provider", "test", "local_gw"}, env).exit_code == 1);
+      CHECK(run({"provider", "remove", "local_gw"}, env).exit_code == 1);
     }
   }
 
@@ -237,9 +202,8 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
       "logging in activates a preset and logging out returns it to missing "
       "credentials") {
     const std::string secret = "sk-openai-preset-token";
-    const auto login =
-        RunPikeOnLoop(loop, {"provider", "login", "openai", "--api-key-stdin"},
-                      env, dir.Path(), secret + "\n");
+    const auto login = run({"provider", "login", "openai", "--api-key-stdin"},
+                           env, secret + "\n");
     REQUIRE(login.exit_code == 0);
     CHECK(login.stdout_text.find(secret) == std::string::npos);
     const auto logged_in = list();
@@ -248,8 +212,7 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     CHECK(active->GetBool("ready") == true);
     CHECK(active->GetString("auth_source") == "stored");
 
-    CHECK(RunPikeOnLoop(loop, {"provider", "logout", "openai"}, env, dir.Path())
-              .exit_code == 0);
+    CHECK(run({"provider", "logout", "openai"}, env).exit_code == 0);
     const auto logged_out = list();
     const auto* inactive = FindProvider(logged_out, "openai");
     REQUIRE(inactive != nullptr);
@@ -258,10 +221,9 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
   }
 
   SUBCASE("rejects the unsupported skip-probe switch") {
-    const auto rejected = RunPikeOnLoop(
-        loop,
+    const auto rejected = run(
         {"provider", "add", "openrouter", "--api-key-stdin", "--skip-probe"},
-        env, dir.Path(), "sk-or-preset-key\n");
+        env, "sk-or-preset-key\n");
     CHECK(rejected.exit_code == 2);
     CHECK_FALSE(rejected.stderr_text.empty());
   }
@@ -269,11 +231,8 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
   SUBCASE(
       "adding a preset uses its default route and removing it leaves the "
       "preset available") {
-    auto offline_env = env;
-    offline_env.push_back("PIKE_OFFLINE=1");
-    const auto added = RunPikeOnLoop(
-        loop, {"provider", "add", "openrouter", "--api-key-stdin"}, offline_env,
-        dir.Path(), "sk-or-preset-key\n");
+    const auto added = run({"provider", "add", "openrouter", "--api-key-stdin"},
+                           cli.Env({"PIKE_OFFLINE=1"}), "sk-or-preset-key\n");
     REQUIRE(added.exit_code == 0);
     CHECK(added.stdout_text.find("sk-or-preset-key") == std::string::npos);
     const auto configured = list();
@@ -283,28 +242,24 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     CHECK(route->GetString("base_url") == "https://openrouter.ai/api/v1");
     CHECK(route->GetString("protocol") == "openai_chat_completions");
 
-    CHECK(RunPikeOnLoop(loop, {"provider", "remove", "openrouter"}, env,
-                        dir.Path())
-              .exit_code == 0);
+    CHECK(run({"provider", "remove", "openrouter"}, env).exit_code == 0);
     const auto removed = list();
     const auto* preset = FindProvider(removed, "openrouter");
     REQUIRE(preset != nullptr);
-    CHECK(preset->GetBool("is_preset") == true);
-    CHECK(preset->GetBool("configured") == false);
-    CHECK(preset->GetBool("ready") == false);
+    CheckBoolFields(
+        *preset,
+        {{"is_preset", true}, {"configured", false}, {"ready", false}});
   }
 
   SUBCASE(
       "surfaces an invalid config.json protocol as unready without guessing") {
-    REQUIRE(pike::test::TryWriteFileWithParents(
-        cfg_dir + "/config.json",
-        R"({"providers":{"broken_gw":{"protocol":"bogus_protocol","base_url":"http://127.0.0.1:4000/v1","models":[{"id":"broken-model"}]}}})"));
+    cli.WriteConfig(
+        R"({"providers":{"broken_gw":{"protocol":"bogus_protocol","base_url":"http://127.0.0.1:4000/v1","models":[{"id":"broken-model"}]}}})");
 
-    const auto json_listed =
-        RunPikeOnLoop(loop, {"provider", "list", "--json"}, env, dir.Path());
+    const auto json_listed = run({"provider", "list", "--json"}, env);
     REQUIRE(json_listed.exit_code == 0);
     CHECK(json_listed.stderr_text.find("bogus_protocol") != std::string::npos);
-    const auto doc = pike::test::ParseJson(json_listed.stdout_text);
+    const auto doc = ParseJson(json_listed.stdout_text);
     const auto* broken = FindProvider(doc, "broken_gw");
     REQUIRE(broken != nullptr);
     CHECK(broken->GetBool("ready") == false);
@@ -313,16 +268,12 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
     REQUIRE(missing_reason.has_value());
     CHECK(missing_reason->find("bogus_protocol") != std::string_view::npos);
 
-    const auto text_listed =
-        RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
+    const auto text_listed = run({"provider", "list"}, env);
     REQUIRE(text_listed.exit_code == 0);
-    CHECK(text_listed.stdout_text.find("No ready providers configured") !=
-          std::string::npos);
-    CHECK(text_listed.stdout_text.find("broken_gw") != std::string::npos);
-    CHECK(text_listed.stdout_text.find("bogus_protocol") != std::string::npos);
+    CheckContainsAll(text_listed.stdout_text, {"No ready providers configured",
+                                               "broken_gw", "bogus_protocol"});
 
-    const auto tested =
-        RunPikeOnLoop(loop, {"provider", "test", "broken_gw"}, env, dir.Path());
+    const auto tested = run({"provider", "test", "broken_gw"}, env);
     CHECK(tested.exit_code == 1);
     CHECK(tested.stderr_text.find("bogus_protocol") != std::string::npos);
   }
@@ -332,38 +283,27 @@ TEST_CASE(
     "ProviderCommand interactive add wizard supports custom gateway, live "
     "/models probe, default model selection, and non-loopback HTTP "
     "confirmation") {
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
+  IsolatedCliEnv cli;
+  REQUIRE_FALSE(cli.Root().empty());
 
   pike::EventLoop loop;
   pike::testing::RecordedHttpRequest probe;
   pike::testing::LoopbackHttpServer server{
       loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
         probe = pike::testing::ParseRecordedRequest(req);
-        return pike::testing::HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "application/json"}},
-            .chunks =
-                {R"({"data":[{"id":"wizard-model-1"},{"id":"wizard-model-2"}]})"},
-        };
+        return JsonResponse(
+            R"({"data":[{"id":"wizard-model-1"},{"id":"wizard-model-2"}]})");
       }};
   REQUIRE(server.ok());
 
-  const std::string config_dir = dir.Path() + "/config";
-  const std::vector<std::string> env{
-      "HOME=" + dir.Path(),
-      "PIKE_CONFIG_DIR=" + config_dir,
-      "PIKE_DATA_DIR=" + dir.Path() + "/data",
-      "PIKE_STATE_DIR=" + dir.Path() + "/state",
-  };
+  const auto env = cli.Env();
   const std::vector<std::string> args{"provider", "add"};
   constexpr int kTimeoutMs = 5'000;
 
   SUBCASE(
       "probes a custom gateway without exposing the key and saves the selected "
       "model") {
-    auto wizard = pike::test::OpenPtySession(args, env, dir.Path());
-    // Scripted input must never be echoed by the PTY line discipline.
+    auto wizard = pike::test::OpenPtySession(args, env, cli.Root());
     REQUIRE(wizard.DisableEcho());
     REQUIRE(
         wizard.WaitFor("Select provider preset or custom gateway", kTimeoutMs));
@@ -381,15 +321,15 @@ TEST_CASE(
     INFO(wizard.output());
     CHECK(wizard.exit_code() == 0);
     CHECK(wizard.output().find("HTTP 200") != std::string::npos);
-    const auto configured = ListProviders(loop, env, dir.Path());
-    CHECK(configured.GetString("default_model") == "wiz_gw/wizard-model-2");
+    CHECK(ListProviders(loop, env, cli.Root()).GetString("default_model") ==
+          "wiz_gw/wizard-model-2");
     CHECK(wizard.output().find("sk-wiz-secret") == std::string::npos);
-    CHECK(ReadFileOrEmpty(config_dir + "/config.json").find("sk-wiz-secret") ==
-          std::string::npos);
+    CHECK(ReadFileOrEmpty(cli.ConfigDir() + "/config.json")
+              .find("sk-wiz-secret") == std::string::npos);
   }
 
   SUBCASE("declining insecure HTTP leaves the gateway unconfigured") {
-    auto declined = pike::test::OpenPtySession(args, env, dir.Path());
+    auto declined = pike::test::OpenPtySession(args, env, cli.Root());
     REQUIRE(declined.WaitFor("Select provider preset or custom gateway",
                              kTimeoutMs));
     REQUIRE(declined.Write("5\nbad_remote\nhttp://198.51.100.9:4000/v1\n"));
@@ -397,7 +337,7 @@ TEST_CASE(
     REQUIRE(declined.Write("n\n"));
     REQUIRE(declined.WaitExit(kTimeoutMs));
     CHECK(declined.exit_code() == 1);
-    const auto listing = ListProviders(loop, env, dir.Path());
-    CHECK(FindProvider(listing, "bad_remote") == nullptr);
+    CHECK(FindProvider(ListProviders(loop, env, cli.Root()), "bad_remote") ==
+          nullptr);
   }
 }
