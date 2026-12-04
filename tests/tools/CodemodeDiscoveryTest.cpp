@@ -916,3 +916,101 @@ TEST_CASE(
   CHECK(parsed.GetBool("otherRawRejected") == true);
   CHECK(parsed.GetBool("deniedRawRejected") == true);
 }
+
+TEST_CASE(
+    "Codemode discovery: zero-copy constraint tags, Draft-04/06 bounds, "
+    "Pydantic nullable branches, and escaping") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const std::string constraint_schema = R"JSON({
+    "type": "object",
+    "$defs": {
+      "Named Item": { "type": "string", "minLength": 2, "maxLength": 16 }
+    },
+    "properties": {
+      "draft4_excl": {
+        "type": "number",
+        "minimum": 0,
+        "exclusiveMinimum": true,
+        "maximum": 10,
+        "exclusiveMaximum": true,
+        "multipleOf": 0.5
+      },
+      "draft6_excl": {
+        "type": "integer",
+        "exclusiveMinimum": 1,
+        "exclusiveMaximum": 99,
+        "deprecated": true
+      },
+      "pydantic_opt": {
+        "anyOf": [
+          { "type": "integer", "minimum": 3, "maximum": 50 },
+          { "type": "null" }
+        ],
+        "default": 10
+      },
+      "items_set": {
+        "type": "array",
+        "items": { "type": "string" },
+        "minItems": 1,
+        "maxItems": 8,
+        "uniqueItems": true
+      },
+      "x-pattern": {
+        "type": "string",
+        "pattern": "^[a-z]+$",
+        "format": "slug",
+        "description": "Pattern with */ terminator"
+      },
+      "uri_ref": { "$ref": "#/$defs/Named%20Item" },
+      "always_ok": true,
+      "never_ok": false
+    },
+    "required": ["draft4_excl", "x-pattern"]
+  })JSON";
+
+  REQUIRE(pipeline
+              .RegisterTool(MakeStaticDynamicTool(
+                  "mcp__tags__check",
+                  "Check */ comment escaping and constraint tags.",
+                  constraint_schema, ToolExposure::kDeferred,
+                  ToolNamespace{.name = "tags"}))
+              .has_value());
+
+  const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
+    return await describeTool("mcp__tags__check");
+  )JS");
+  CAPTURE(out.content);
+  REQUIRE(out.success);
+
+  const std::string decl{StripDiscoveryCompletedHeader(out.content)};
+  // Draft-04 boolean exclusiveMinimum/exclusiveMaximum rewrites bounds.
+  CHECK(decl.find("@exclusiveMinimum 0") != std::string::npos);
+  CHECK(decl.find("@exclusiveMaximum 10") != std::string::npos);
+  CHECK(decl.find("@multipleOf 0.5") != std::string::npos);
+  // Draft-06 numeric bounds + @integer + @deprecated.
+  CHECK(decl.find("@integer") != std::string::npos);
+  CHECK(decl.find("@exclusiveMinimum 1") != std::string::npos);
+  CHECK(decl.find("@exclusiveMaximum 99") != std::string::npos);
+  CHECK(decl.find("@deprecated") != std::string::npos);
+  // Pydantic nullable anyOf pulls bounds from single non-null branch.
+  CHECK(decl.find("@minimum 3") != std::string::npos);
+  CHECK(decl.find("@maximum 50") != std::string::npos);
+  CHECK(decl.find("@default 10") != std::string::npos);
+  // Array constraints.
+  CHECK(decl.find("@minItems 1") != std::string::npos);
+  CHECK(decl.find("@maxItems 8") != std::string::npos);
+  CHECK(decl.find("@uniqueItems") != std::string::npos);
+  // Non-identifier key quoting, pattern/format tags, and doc comment escaping.
+  CHECK(decl.find("\"x-pattern\": string;") != std::string::npos);
+  CHECK(decl.find("@pattern ^[a-z]+$") != std::string::npos);
+  CHECK(decl.find("@format slug") != std::string::npos);
+  CHECK(decl.find("*\\/") != std::string::npos);
+  // URI-decoded $ref and boolean schemas.
+  CHECK(decl.find("uri_ref?: string;") != std::string::npos);
+  CHECK(decl.find("always_ok?: unknown;") != std::string::npos);
+  CHECK(decl.find("never_ok?: never;") != std::string::npos);
+}

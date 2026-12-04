@@ -1,18 +1,58 @@
 #include "CodemodeRender.hpp"
 
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::tools::codemode::CodemodeCallWire> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::codemode::CodemodeCallWire;
+    return std::tuple{
+        Field("id", &T::id),
+        Field("name", &T::name),
+        Field("args_preview", &T::args_preview),
+        Field("status", &T::status),
+        Field("duration_ms", &T::duration_ms),
+        Field("error_preview", &T::error_preview),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::codemode::CodemodeProgressWire> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::codemode::CodemodeProgressWire;
+    return std::tuple{
+        Field("nested_calls_total", &T::nested_calls_total),
+        Field("nested_calls_running", &T::nested_calls_running),
+        Field("nested_calls_ok", &T::nested_calls_ok),
+        Field("nested_calls_failed", &T::nested_calls_failed),
+        Field("nested_calls_cancelled", &T::nested_calls_cancelled),
+        Field("calls", &T::calls),
+        Field("calls_truncated", &T::calls_truncated),
+    };
+  }
+};
+
+}  // namespace pike::json
 
 namespace pike::tools::codemode {
 
 namespace {
+
+static_assert(pike::json::IsValidWireStruct<CodemodeCallWire>());
+static_assert(pike::json::IsValidWireStruct<CodemodeProgressWire>());
 
 // UTF-8 encoding of U+2192 RIGHTWARDS ARROW ('→').
 constexpr std::string_view kRightArrow = "\xE2\x86\x92";
@@ -232,18 +272,6 @@ bash_kernel::BashOutputSummary ShapeScriptOutput(
   return shaper.Finish();
 }
 
-void WriteCodemodeCallWire(pike::json::Writer& w,
-                           const CodemodeCallWire& call) {
-  w.BeginObject();
-  w.Field("id", call.id);
-  w.Field("name", call.name);
-  w.Field("args_preview", call.args_preview);
-  w.Field("status", call.status);
-  w.OptField("duration_ms", call.duration_ms);
-  w.OptField("error_preview", call.error_preview);
-  w.EndObject();
-}
-
 std::string BuildDetailsJson(const ScriptRunResult& result,
                              const CallCounts& counts,
                              const bash_kernel::BashOutputSummary& shaped) {
@@ -294,11 +322,7 @@ std::string BuildDetailsJson(const ScriptRunResult& result,
   w.Field("nested_calls_ok", details.nested_calls_ok);
   w.Field("nested_calls_failed", details.nested_calls_failed);
   w.Field("nested_calls_cancelled", details.nested_calls_cancelled);
-  w.BeginArray("calls");
-  for (const CodemodeCallWire& call : details.calls) {
-    WriteCodemodeCallWire(w, call);
-  }
-  w.EndArray();
+  pike::json::ToJsonField(w, "calls", details.calls);
   w.Field("calls_truncated", details.calls_truncated);
   w.EndObject();
   std::string json = w.Finish();
@@ -322,21 +346,7 @@ std::string BuildProgressWireJson(std::span<const NestedCallSummary> calls) {
       .calls = std::move(wire_calls),
       .calls_truncated = calls_truncated,
   };
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("nested_calls_total", progress.nested_calls_total);
-  w.Field("nested_calls_running", progress.nested_calls_running);
-  w.Field("nested_calls_ok", progress.nested_calls_ok);
-  w.Field("nested_calls_failed", progress.nested_calls_failed);
-  w.Field("nested_calls_cancelled", progress.nested_calls_cancelled);
-  w.BeginArray("calls");
-  for (const CodemodeCallWire& call : progress.calls) {
-    WriteCodemodeCallWire(w, call);
-  }
-  w.EndArray();
-  w.Field("calls_truncated", progress.calls_truncated);
-  w.EndObject();
-  std::string json = w.Finish();
+  std::string json = pike::json::ToJsonString(progress);
   return json.empty() ? std::string{"{}"} : json;
 }
 

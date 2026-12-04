@@ -1,26 +1,17 @@
 #pragma once
 
+#include "pike/support/JsonCodec.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
-
-namespace pike::tools::tool_wire {
-
-// Single authoritative Wire Struct for the `codemode` tool contract: drives
-// JSON Schema derivation and argument parsing (`ToolWireSchemas.cpp`) with no
-// mirror structs or provider-specific grammar channels (ADR-0005, ADR-0012).
-struct CodemodeWire {
-  std::optional<std::string> code{};
-  std::optional<std::uint64_t> timeout_ms{};
-  std::optional<std::uint64_t> max_output_tokens{};
-};
-
-}  // namespace pike::tools::tool_wire
 
 namespace pike::tools::codemode {
 
@@ -75,67 +66,51 @@ enum class ScriptStop : std::uint8_t {
   kWorkerFailed,
 };
 
+inline constexpr std::array<std::pair<ScriptStop, std::string_view>, 8>
+    kScriptStopNames{{
+        {ScriptStop::kCompleted, "completed"},
+        {ScriptStop::kScriptError, "script_error"},
+        {ScriptStop::kStalled, "stalled"},
+        {ScriptStop::kMemoryLimit, "memory_limit"},
+        {ScriptStop::kCallLimitExceeded, "call_limit_exceeded"},
+        {ScriptStop::kTimedOut, "timed_out"},
+        {ScriptStop::kAborted, "aborted"},
+        {ScriptStop::kWorkerFailed, "worker_failed"},
+    }};
+
 [[nodiscard]] constexpr std::string_view ScriptStopName(
     ScriptStop stop) noexcept {
-  switch (stop) {
-    case ScriptStop::kCompleted:
-      return "completed";
-    case ScriptStop::kScriptError:
-      return "script_error";
-    case ScriptStop::kStalled:
-      return "stalled";
-    case ScriptStop::kMemoryLimit:
-      return "memory_limit";
-    case ScriptStop::kCallLimitExceeded:
-      return "call_limit_exceeded";
-    case ScriptStop::kTimedOut:
-      return "timed_out";
-    case ScriptStop::kAborted:
-      return "aborted";
-    case ScriptStop::kWorkerFailed:
-      return "worker_failed";
+  for (const auto& [code, name] : kScriptStopNames) {
+    if (code == stop) {
+      return name;
+    }
   }
   return "worker_failed";
 }
 
 [[nodiscard]] constexpr ScriptStop ParseScriptStopName(
     std::string_view name) noexcept {
-  if (name == "completed") {
-    return ScriptStop::kCompleted;
-  }
-  if (name == "script_error") {
-    return ScriptStop::kScriptError;
-  }
-  if (name == "stalled") {
-    return ScriptStop::kStalled;
-  }
-  if (name == "memory_limit") {
-    return ScriptStop::kMemoryLimit;
-  }
-  if (name == "call_limit_exceeded") {
-    return ScriptStop::kCallLimitExceeded;
-  }
-  if (name == "timed_out") {
-    return ScriptStop::kTimedOut;
-  }
-  if (name == "aborted") {
-    return ScriptStop::kAborted;
+  for (const auto& [code, wire_name] : kScriptStopNames) {
+    if (wire_name == name) {
+      return code;
+    }
   }
   return ScriptStop::kWorkerFailed;
 }
 
 // ---- Framed NDJSON Host <-> Worker Wire Structs (snake_case SSOT) ----------
-// Each message carries a `type` discriminator so downstream tickets (#67-#69)
-// add `tool_call`, `tool_result`, and `discover` messages without changing the
-// framing or transport layer.
-
-struct IpcEnvelopeHeaderWire {
-  std::string type{};
-};
 
 struct ConsoleEntryWire {
   std::string level{};
   std::string text{};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = ConsoleEntryWire;
+    return std::tuple{
+        pike::json::Field("level", &T::level),
+        pike::json::Field("text", &T::text),
+    };
+  }
 };
 
 struct CallableToolEntryWire {
@@ -145,6 +120,18 @@ struct CallableToolEntryWire {
   std::string description{};
   std::string exposure{"direct"};
   bool read_only{false};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = CallableToolEntryWire;
+    return std::tuple{
+        pike::json::Field("raw_name", &T::raw_name),
+        pike::json::Field("js_name", &T::js_name),
+        pike::json::Field("namespace_name", &T::namespace_name),
+        pike::json::Field("description", &T::description),
+        pike::json::Field("exposure", &T::exposure),
+        pike::json::Field("read_only", &T::read_only),
+    };
+  }
 };
 
 struct HostStartScriptWire {
@@ -157,6 +144,21 @@ struct HostStartScriptWire {
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
   std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
   std::vector<CallableToolEntryWire> callable_tools{};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = HostStartScriptWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("code", &T::code),
+        pike::json::Field("timeout_ms", &T::timeout_ms),
+        pike::json::Field("memory_limit_bytes", &T::memory_limit_bytes),
+        pike::json::Field("max_stack_bytes", &T::max_stack_bytes),
+        pike::json::Field("max_output_chars", &T::max_output_chars),
+        pike::json::Field("max_output_items", &T::max_output_items),
+        pike::json::Field("max_tool_calls", &T::max_tool_calls),
+        pike::json::Field("callable_tools", &T::callable_tools),
+    };
+  }
 };
 
 struct WorkerToolCallWire {
@@ -164,6 +166,16 @@ struct WorkerToolCallWire {
   std::uint64_t call_id{0};
   std::string name{};
   std::string arguments_json{"{}"};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = WorkerToolCallWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("call_id", &T::call_id),
+        pike::json::Field("name", &T::name),
+        pike::json::Field("arguments_json", &T::arguments_json),
+    };
+  }
 };
 
 // Incremental output frame streamed from worker to host as `text()` or
@@ -175,6 +187,17 @@ struct WorkerOutputWire {
   std::string level{};    // populated when channel == "console"
   std::string text{};
   bool truncated{false};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = WorkerOutputWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("channel", &T::channel),
+        pike::json::Field("level", &T::level),
+        pike::json::Field("text", &T::text),
+        pike::json::Field("truncated", &T::truncated),
+    };
+  }
 };
 
 struct HostToolResultWire {
@@ -183,9 +206,20 @@ struct HostToolResultWire {
   bool ok{false};
   bool is_json{false};
   std::string value{};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = HostToolResultWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("call_id", &T::call_id),
+        pike::json::Field("ok", &T::ok),
+        pike::json::Field("is_json", &T::is_json),
+        pike::json::Field("value", &T::value),
+    };
+  }
 };
 
-// ---- Discovery IPC frames (#69) --------------------------------------------
+// ---- Discovery IPC frames --------------------------------------------------
 
 struct WorkerDiscoverWire {
   std::string type{"discover"};
@@ -196,6 +230,19 @@ struct WorkerDiscoverWire {
   std::optional<std::uint64_t> limit{};
   std::optional<std::string> namespace_filter{};
   std::string name{};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = WorkerDiscoverWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("request_id", &T::request_id),
+        pike::json::Field("action", &T::action),
+        pike::json::Field("query", &T::query),
+        pike::json::Field("limit", &T::limit),
+        pike::json::Field("namespace_filter", &T::namespace_filter),
+        pike::json::Field("name", &T::name),
+    };
+  }
 };
 
 struct HostDiscoverResultWire {
@@ -204,6 +251,17 @@ struct HostDiscoverResultWire {
   bool ok{false};
   bool is_json{false};
   std::string value{};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = HostDiscoverResultWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("request_id", &T::request_id),
+        pike::json::Field("ok", &T::ok),
+        pike::json::Field("is_json", &T::is_json),
+        pike::json::Field("value", &T::value),
+    };
+  }
 };
 
 struct SearchToolHitWire {
@@ -214,6 +272,19 @@ struct SearchToolHitWire {
   std::string exposure{"direct"};
   bool read_only{false};
   double score{0.0};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = SearchToolHitWire;
+    return std::tuple{
+        pike::json::Field("name", &T::name),
+        pike::json::Field("js_name", &T::js_name),
+        pike::json::Field("namespace", &T::namespace_name),
+        pike::json::Field("description", &T::description),
+        pike::json::Field("exposure", &T::exposure),
+        pike::json::Field("read_only", &T::read_only),
+        pike::json::Field("score", &T::score),
+    };
+  }
 };
 
 // Programmatic return object for nested `bash` inside `codemode` (ADR-0012).
@@ -224,10 +295,26 @@ struct NestedBashResultWire {
   bool truncated{false};
   std::optional<std::string> spill_path{};
   std::uint64_t wall_time_ms{0};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = NestedBashResultWire;
+    return std::tuple{
+        pike::json::Field("output", &T::output),
+        pike::json::Field("exit_code", &T::exit_code),
+        pike::json::Field("execution_stop", &T::execution_stop),
+        pike::json::Field("truncated", &T::truncated),
+        pike::json::Field("spill_path", &T::spill_path),
+        pike::json::Field("wall_time_ms", &T::wall_time_ms),
+    };
+  }
 };
 
 struct HostCancelScriptWire {
   std::string type{"cancel"};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{pike::json::Field("type", &HostCancelScriptWire::type)};
+  }
 };
 
 struct WorkerCompleteWire {
@@ -240,7 +327,36 @@ struct WorkerCompleteWire {
   std::optional<std::string> error_message{};
   std::optional<std::string> error_stack{};
   bool output_truncated_in_worker{false};
+
+  static constexpr auto JsonFields() noexcept {
+    using T = WorkerCompleteWire;
+    return std::tuple{
+        pike::json::Field("type", &T::type),
+        pike::json::Field("script_stop", &T::script_stop),
+        pike::json::Field("text_items", &T::text_items),
+        pike::json::Field("console_entries", &T::console_entries),
+        pike::json::Field("return_value", &T::return_value),
+        pike::json::Field("exited_early", &T::exited_early),
+        pike::json::Field("error_message", &T::error_message),
+        pike::json::Field("error_stack", &T::error_stack),
+        pike::json::Field("output_truncated_in_worker",
+                          &T::output_truncated_in_worker),
+    };
+  }
 };
+
+static_assert(pike::json::IsValidWireStruct<ConsoleEntryWire>());
+static_assert(pike::json::IsValidWireStruct<CallableToolEntryWire>());
+static_assert(pike::json::IsValidWireStruct<HostStartScriptWire>());
+static_assert(pike::json::IsValidWireStruct<WorkerToolCallWire>());
+static_assert(pike::json::IsValidWireStruct<WorkerOutputWire>());
+static_assert(pike::json::IsValidWireStruct<HostToolResultWire>());
+static_assert(pike::json::IsValidWireStruct<WorkerDiscoverWire>());
+static_assert(pike::json::IsValidWireStruct<HostDiscoverResultWire>());
+static_assert(pike::json::IsValidWireStruct<SearchToolHitWire>());
+static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
+static_assert(pike::json::IsValidWireStruct<HostCancelScriptWire>());
+static_assert(pike::json::IsValidWireStruct<WorkerCompleteWire>());
 
 enum class NestedCallStatus : std::uint8_t {
   kRunning = 0,

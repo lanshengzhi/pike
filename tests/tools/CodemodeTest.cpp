@@ -2687,3 +2687,126 @@ TEST_CASE(
     CHECK(pipeline == nullptr);
   }
 }
+
+TEST_CASE(
+    "Codemode: multi-chunk IPC framing and prelude edge cases "
+    "(BigInt/circular/Proxy/intrinsics)") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  SUBCASE(
+      "large >128KiB script and >128KiB nested tool payload frame cleanly") {
+    std::string large_reply(140'000U, 'Z');
+    pike::tools::DynamicTool big_echo;
+    big_echo.schema = {.name = "big_echo",
+                       .description = "Returns a large payload",
+                       .parameters_json = R"({"type":"object"})"};
+    big_echo.read_only = true;
+    big_echo.start = [large_reply](
+                         const ToolCallRequest&,
+                         pike::tools::DynamicTool::CompletionCallback done)
+        -> pike::AsyncOp {
+      done(pike::tools::DynamicToolResult{.content = large_reply});
+      return {};
+    };
+    REQUIRE(pipeline.RegisterTool(std::move(big_echo)).has_value());
+
+    // Pad script > 130 KiB so Host -> Worker start frame spans multiple pipe
+    // chunks, and Worker -> Host + Host -> Worker tool_result also spans
+    // multiple pipe chunks.
+    std::string script = "const pad = \"";
+    script.append(135'000U, 'A');
+    script += R"(";
+      const got = await tools.big_echo({});
+      return { padLen: pad.length, gotLen: got.length, endsZ: got.endsWith("ZZZ") };
+    )";
+    const ToolOutcome r = RunCode(loop, pipeline, script);
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    const auto out = pike::test::ParseJson(StripCompletedHeader(r.content));
+    CHECK(out.GetInt64("padLen") == 135'000);
+    CHECK(out.GetInt64("gotLen") == 140'000);
+    CHECK(out.GetBool("endsZ") == true);
+  }
+
+  SUBCASE(
+      "prelude freezes hidden intrinsic prototypes, tools Proxy traps, "
+      "and formats BigInt and circular graphs") {
+    const ToolOutcome r = RunCode(loop, pipeline, R"JS(
+      function throwsTypeError(fn) {
+        try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+      }
+      const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+      const asyncFnProto = Object.getPrototypeOf(async function() {});
+      const genFnProto = Object.getPrototypeOf(function*() {});
+      const asyncGenFnProto = Object.getPrototypeOf(async function*() {});
+      const strIterProto = Object.getPrototypeOf(""[Symbol.iterator]());
+      const mapIterProto = Object.getPrototypeOf((new Map())[Symbol.iterator]());
+      const setIterProto = Object.getPrototypeOf((new Set())[Symbol.iterator]());
+      const reIterProto = Object.getPrototypeOf("".matchAll(/a/g));
+
+      const cyclic = { label: "loop", count: 42n };
+      cyclic.self = cyclic;
+      text(cyclic);
+      console.log("bigint:", 99n);
+
+      return {
+        typedArrayProtoFrozen: Object.isFrozen(typedArrayProto),
+        asyncFnCtorFrozen: Object.isFrozen(asyncFnProto.constructor),
+        genFnCtorFrozen: Object.isFrozen(genFnProto.constructor),
+        asyncGenFnCtorFrozen: Object.isFrozen(asyncGenFnProto.constructor),
+        strIterFrozen: Object.isFrozen(strIterProto),
+        mapIterFrozen: Object.isFrozen(mapIterProto),
+        setIterFrozen: Object.isFrozen(setIterProto),
+        reIterFrozen: Object.isFrozen(reIterProto),
+        toolsThenUndef: tools.then === undefined,
+        toolsToJsonUndef: tools.toJSON === undefined,
+        toolsSetBlocked: throwsTypeError(() => { tools.x = 1; }),
+        toolsDeleteBlocked: throwsTypeError(() => { delete tools.read; }),
+        toolsDefineBlocked: throwsTypeError(() => {
+          Object.defineProperty(tools, "x", { value: 1 });
+        }),
+        toolsSetProtoBlocked: throwsTypeError(() => {
+          Object.setPrototypeOf(tools, {});
+        }),
+      };
+    )JS");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    CHECK(r.content.find("[Circular]") != std::string::npos);
+    CHECK(r.content.find("\"42n\"") != std::string::npos);
+    CHECK(r.content.find("[log] bigint: 99") != std::string::npos);
+
+    // Extract the second text item (the return value JSON) from rendered
+    // output.
+    const std::size_t marker = r.content.find("==> text 2/2 <==\n");
+    REQUIRE(marker != std::string::npos);
+    const std::size_t json_start =
+        marker + std::string_view{"==> text 2/2 <==\n"}.size();
+    const std::size_t console_start =
+        r.content.find("\n\n<console_output>", json_start);
+    REQUIRE(console_start != std::string::npos);
+    const auto out = pike::test::ParseJson(std::string_view{r.content}.substr(
+        json_start, console_start - json_start));
+    for (const std::string_view key : {
+             std::string_view{"typedArrayProtoFrozen"},
+             std::string_view{"asyncFnCtorFrozen"},
+             std::string_view{"genFnCtorFrozen"},
+             std::string_view{"asyncGenFnCtorFrozen"},
+             std::string_view{"strIterFrozen"},
+             std::string_view{"mapIterFrozen"},
+             std::string_view{"setIterFrozen"},
+             std::string_view{"reIterFrozen"},
+             std::string_view{"toolsThenUndef"},
+             std::string_view{"toolsToJsonUndef"},
+             std::string_view{"toolsSetBlocked"},
+             std::string_view{"toolsDeleteBlocked"},
+             std::string_view{"toolsDefineBlocked"},
+             std::string_view{"toolsSetProtoBlocked"},
+         }) {
+      CAPTURE(key);
+      CHECK(out.GetBool(key) == true);
+    }
+  }
+}

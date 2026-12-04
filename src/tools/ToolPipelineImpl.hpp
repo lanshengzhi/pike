@@ -85,12 +85,14 @@ struct ToolPipeline::Impl {
 
   // ---- Codemode bridging & discovery (src/tools/ToolPipelineCodemode.cpp)
   // ----
+  [[nodiscard]] std::optional<codemode::ToolMetadataView>
+  ResolveCodemodeToolView(std::string_view raw_name) const;
   [[nodiscard]] pike::Status CheckNestedVisibility(std::string_view name) const;
   [[nodiscard]] bool IsNestedToolReadOnly(std::string_view name) const;
+  [[nodiscard]] std::vector<codemode::ToolMetadataView>
+  CollectCallableToolViews() const;
   [[nodiscard]] std::vector<codemode::CallableToolEntryWire>
   CollectCallableToolsForCodemode() const;
-  [[nodiscard]] std::optional<codemode::ToolDeclarationInput>
-  BuildToolDeclarationInput(std::string_view raw_name) const;
   [[nodiscard]] std::string BuildCodemodeToolDescription() const;
   [[nodiscard]] codemode::DiscoverResult HandleCodemodeSearchTools(
       const codemode::DiscoverRequest& req) const;

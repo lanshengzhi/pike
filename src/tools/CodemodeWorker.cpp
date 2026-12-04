@@ -2,6 +2,8 @@
 
 #include "CodemodeProtocol.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
+#include "pike/support/PipeFramer.hpp"
 
 #include <fcntl.h>
 #include <quickjs.h>
@@ -16,8 +18,6 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -75,69 +75,36 @@ constexpr std::string_view kPreludeSource = R"JS(
   const ProxyCtor = Proxy;
   const ReflectObj = Reflect;
 
-  function hasOwn(obj, key) {
-    return hasOwnProp.call(obj, key);
-  }
+  const hasOwn = (obj, key) => hasOwnProp.call(obj, key);
+  const defineRO = (obj, key, value, enumerable) =>
+    defineProperty(obj, key, { value, writable: false, enumerable, configurable: false });
 
   function safeStringify(value, space) {
-    try {
-      const fast = stringify(
-        value,
-        function(_key, val) {
-          return typeof val === "bigint" ? val.toString() + "n" : val;
-        },
-        space
-      );
-      if (typeof fast === "string") {
-        return fast;
-      }
-    } catch (_err) {
-      // Retry below with cycle tracking for circular graphs.
-    }
-    const seen = new SetCtor();
-    try {
-      const out = stringify(
-        value,
-        function(_key, val) {
-          if (typeof val === "bigint") {
-            return val.toString() + "n";
+    for (let trackCycles = 0; trackCycles < 2; ++trackCycles) {
+      const seen = trackCycles ? new SetCtor() : null;
+      try {
+        const out = stringify(value, function(_k, v) {
+          if (typeof v === "bigint") return v.toString() + "n";
+          if (seen && typeof v === "object" && v !== null) {
+            if (seen.has(v)) return "[Circular]";
+            seen.add(v);
           }
-          if (typeof val === "object" && val !== null) {
-            if (seen.has(val)) {
-              return "[Circular]";
-            }
-            seen.add(val);
-          }
-          return val;
-        },
-        space
-      );
-      if (typeof out === "string") {
-        return out;
+          return v;
+        }, space);
+        if (typeof out === "string") return out;
+      } catch (_err) {
+        // Retry with cycle tracking on first failure, fall back below on second.
       }
-    } catch (_err) {
-      // Fall back to String coercion below.
     }
-    try {
-      return StringCtor(value);
-    } catch (_err) {
-      return "[Unprintable]";
-    }
+    try { return StringCtor(value); } catch (_err) { return "[Unprintable]"; }
   }
 
   function formatValue(value, pretty) {
-    if (typeof value === "string") {
-      return value;
-    }
-    if (value === undefined) {
-      return "undefined";
-    }
-    if (value === null) {
-      return "null";
-    }
     const t = typeof value;
-    if (t === "number" || t === "boolean" || t === "bigint" ||
-        t === "symbol" || t === "function") {
+    if (t === "string") return value;
+    if (value === undefined) return "undefined";
+    if (value === null) return "null";
+    if (t === "number" || t === "boolean" || t === "bigint" || t === "symbol" || t === "function") {
       return StringCtor(value);
     }
     if (value instanceof ErrorCtor) {
@@ -146,41 +113,31 @@ constexpr std::string_view kPreludeSource = R"JS(
     return safeStringify(value, pretty ? 2 : 0);
   }
 
-  function text(value) {
-    __emitText(formatValue(value, true));
-  }
+  const text = freeze(function text(value) { __emitText(formatValue(value, true)); });
+  const exit = freeze(function exit() { __triggerExit(); });
 
-  function exit() {
-    __triggerExit();
-  }
-
-  function makeConsoleMethod(level) {
-    return freeze(function(...args) {
+  const consoleObj = {};
+  const consoleLevels = ["log", "info", "warn", "error", "debug"];
+  for (let i = 0; i < consoleLevels.length; ++i) {
+    const level = consoleLevels[i];
+    consoleObj[level] = freeze(function(...args) {
       const parts = [];
-      for (let i = 0; i < args.length; ++i) {
-        parts.push(formatValue(args[i], false));
-      }
+      for (let j = 0; j < args.length; ++j) parts.push(formatValue(args[j], false));
       __emitConsole(level, parts.join(" "));
     });
   }
+  freeze(consoleObj);
 
-  const consoleObj = freeze({
-    log: makeConsoleMethod("log"),
-    info: makeConsoleMethod("info"),
-    warn: makeConsoleMethod("warn"),
-    error: makeConsoleMethod("error"),
-    debug: makeConsoleMethod("debug"),
-  });
-
-  // ---- Frozen `tools` object behind a near-match typo-hinting Proxy --------
+  // ---- Single-pass build of `tools`, suggestion index, and `ALL_TOOLS` -----
   const callableEntries = parseJson(__callableToolsJson || "[]");
   const rawToolsTarget = createObj(null);
   const suggestionNames = [];
   const seenSuggestion = new SetCtor();
+  const pendingAliases = [];
+  const allToolsList = [];
 
   function addSuggestionName(name) {
-    if (typeof name === "string" && name.length > 0 &&
-        !seenSuggestion.has(name)) {
+    if (typeof name === "string" && name.length > 0 && !seenSuggestion.has(name)) {
       seenSuggestion.add(name);
       suggestionNames.push(name);
     }
@@ -197,69 +154,57 @@ constexpr std::string_view kPreludeSource = R"JS(
     });
   }
 
-  // Pass 1: mount every exact raw name so tools["<raw>"] always resolves.
   for (let i = 0; i < callableEntries.length; ++i) {
     const entry = callableEntries[i];
     const rawName = entry && entry.raw_name;
-    if (typeof rawName !== "string" || rawName.length === 0) {
-      continue;
-    }
+    if (typeof rawName !== "string" || rawName.length === 0) continue;
+    const jsName = (typeof entry.js_name === "string" && entry.js_name.length > 0)
+      ? entry.js_name : rawName;
     if (!hasOwn(rawToolsTarget, rawName)) {
-      defineProperty(rawToolsTarget, rawName, {
-        value: makeToolFn(rawName),
-        writable: false,
-        enumerable: true,
-        configurable: false,
-      });
+      defineRO(rawToolsTarget, rawName, makeToolFn(rawName), true);
       if (typeof entry.js_name === "string" && entry.js_name.length > 0) {
         addSuggestionName(entry.js_name);
       }
       addSuggestionName(rawName);
     }
+    if (jsName !== rawName) pendingAliases.push([jsName, rawName]);
+    allToolsList.push(freeze({
+      name: rawName,
+      js_name: jsName,
+      namespace: typeof entry.namespace_name === "string" ? entry.namespace_name : "",
+      description: typeof entry.description === "string" ? entry.description : "",
+      exposure: (typeof entry.exposure === "string" && entry.exposure.length > 0)
+        ? entry.exposure : "direct",
+      read_only: Boolean(entry.read_only),
+    }));
   }
-
-  // Pass 2: mount normalized js_name aliases (first-come on collisions).
-  for (let i = 0; i < callableEntries.length; ++i) {
-    const entry = callableEntries[i];
-    const rawName = entry && entry.raw_name;
-    const jsName = entry && entry.js_name;
-    if (typeof rawName !== "string" || typeof jsName !== "string" ||
-        jsName.length === 0 || jsName === rawName) {
-      continue;
-    }
+  // Mount normalized js_name aliases after all raw names (first-come wins).
+  for (let i = 0; i < pendingAliases.length; ++i) {
+    const jsName = pendingAliases[i][0];
+    const rawName = pendingAliases[i][1];
     if (!hasOwn(rawToolsTarget, jsName) && hasOwn(rawToolsTarget, rawName)) {
-      defineProperty(rawToolsTarget, jsName, {
-        value: rawToolsTarget[rawName],
-        writable: false,
-        enumerable: true,
-        configurable: false,
-      });
+      defineRO(rawToolsTarget, jsName, rawToolsTarget[rawName], true);
       addSuggestionName(jsName);
     }
   }
   freeze(rawToolsTarget);
+  const frozenAllTools = freeze(allToolsList);
 
   function levenshtein(a, b) {
-    const m = a.length;
-    const n = b.length;
+    const m = a.length, n = b.length;
     if (m === 0) return n;
     if (n === 0) return m;
-    let prev = new ArrayCtor(n + 1);
-    let curr = new ArrayCtor(n + 1);
+    let prev = new ArrayCtor(n + 1), curr = new ArrayCtor(n + 1);
     for (let j = 0; j <= n; ++j) prev[j] = j;
     for (let i = 1; i <= m; ++i) {
       curr[0] = i;
       const ca = a.charCodeAt(i - 1);
       for (let j = 1; j <= n; ++j) {
-        const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-        const del = prev[j] + 1;
-        const ins = curr[j - 1] + 1;
-        const sub = prev[j - 1] + cost;
+        const del = prev[j] + 1, ins = curr[j - 1] + 1;
+        const sub = prev[j - 1] + (ca === b.charCodeAt(j - 1) ? 0 : 1);
         curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
       }
-      const tmp = prev;
-      prev = curr;
-      curr = tmp;
+      const tmp = prev; prev = curr; curr = tmp;
     }
     return prev[n];
   }
@@ -269,8 +214,7 @@ constexpr std::string_view kPreludeSource = R"JS(
     let start = -1;
     for (let i = 0; i <= s.length; ++i) {
       const ch = i < s.length ? s.charCodeAt(i) : 0;
-      const isAlnum = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57);
-      if (isAlnum) {
+      if ((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)) {
         if (start < 0) start = i;
       } else if (start >= 0) {
         tokens.push(s.slice(start, i));
@@ -298,266 +242,59 @@ constexpr std::string_view kPreludeSource = R"JS(
         const cTokens = splitTokens(cand);
         let shared = 0;
         for (let qi = 0; qi < qTokens.length; ++qi) {
-          for (let ci = 0; ci < cTokens.length; ++ci) {
-            if (qTokens[qi] === cTokens[ci]) {
-              ++shared;
-              break;
-            }
-          }
+          if (cTokens.includes(qTokens[qi])) ++shared;
         }
         const dist = levenshtein(q, cand);
-        const maxLen = MathObj.max(q.length, cand.length);
-        const maxDist = MathObj.max(2, MathObj.floor(maxLen * 0.45));
+        const maxDist = MathObj.max(2, MathObj.floor(MathObj.max(q.length, cand.length) * 0.45));
         if (shared > 0 || dist <= maxDist) {
           score = shared * 150 + MathObj.max(0, 400 - dist * 60);
         }
       }
-      if (score > 0) {
-        scored.push({ name, score, idx: i });
-      }
+      if (score > 0) scored.push({ name, score, idx: i });
     }
     scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-    const top = [];
-    for (let i = 0; i < scored.length && top.length < 5; ++i) {
-      top.push(scored[i].name);
-    }
-    return top;
+    return scored.slice(0, 5).map((item) => item.name);
   }
 
+  const rejectTrap = () => false;
   const toolsProxy = new ProxyCtor(rawToolsTarget, {
     get(target, prop, receiver) {
-      if (typeof prop === "symbol") {
-        return ReflectObj.get(target, prop, receiver);
-      }
-      if (hasOwn(target, prop)) {
-        return target[prop];
-      }
-      if (prop === "then" || prop === "toJSON") {
-        return undefined;
-      }
+      if (typeof prop === "symbol") return ReflectObj.get(target, prop, receiver);
+      if (hasOwn(target, prop)) return target[prop];
+      if (prop === "then" || prop === "toJSON") return undefined;
       const suggestions = rankNearMatches(prop);
       if (suggestions.length > 0) {
         throw new TypeErrorCtor(
-          "Unknown tool '" + prop + "'. Did you mean: " +
-          suggestions.join(", ") + "?"
+          "Unknown tool '" + prop + "'. Did you mean: " + suggestions.join(", ") + "?"
         );
       }
       const preview = suggestionNames.slice(0, 10);
       const suffix = preview.length > 0
-        ? " Available tools: " + preview.join(", ") +
-          (suggestionNames.length > 10 ? ", ..." : "")
+        ? " Available tools: " + preview.join(", ") + (suggestionNames.length > 10 ? ", ..." : "")
         : " No callable tools are available.";
       throw new TypeErrorCtor("Unknown tool '" + prop + "'." + suffix);
     },
-    set() {
-      return false;
-    },
-    defineProperty() {
-      return false;
-    },
-    deleteProperty() {
-      return false;
-    },
-    setPrototypeOf() {
-      return false;
-    },
+    set: rejectTrap,
+    defineProperty: rejectTrap,
+    deleteProperty: rejectTrap,
+    setPrototypeOf: rejectTrap,
   });
 
-  delete globalThis.eval;
-
-  const roDesc = (value) => ({
-    value,
-    writable: false,
-    enumerable: false,
-    configurable: false,
-  });
-  defineProperty(globalThis, "text", roDesc(freeze(text)));
-  defineProperty(globalThis, "exit", roDesc(freeze(exit)));
-  defineProperty(globalThis, "console", roDesc(consoleObj));
-
-  // Override-mistake-safe prototype hardening: convert commonly assigned data
-  // properties to accessors that reject mutation on the prototype itself while
-  // allowing normal own-property assignment on user instances.
-  const overrideProps = [
-    "constructor",
-    "toString",
-    "valueOf",
-    "toLocaleString",
-    "hasOwnProperty",
-    "isPrototypeOf",
-    "propertyIsEnumerable",
-    "name",
-    "message",
-    "stack",
-    "toJSON",
-  ];
-
-  function hardenPrototype(proto) {
-    if (!proto || (typeof proto !== "object" && typeof proto !== "function")) {
-      return;
-    }
-    for (let i = 0; i < overrideProps.length; ++i) {
-      const key = overrideProps[i];
-      const desc = getOwnPropertyDescriptor(proto, key);
-      if (!desc || !desc.configurable || !("value" in desc)) {
-        continue;
-      }
-      const originalValue = desc.value;
-      defineProperty(proto, key, {
-        get() {
-          return originalValue;
-        },
-        set(v) {
-          if (this === proto) {
-            throw new TypeErrorCtor(
-              "Cannot assign to read only property '" + key + "'"
-            );
-          }
-          defineProperty(this, key, {
-            value: v,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        },
-        enumerable: desc.enumerable,
-        configurable: false,
-      });
-    }
-    freeze(proto);
-  }
-
-  const asyncFnProto = getPrototypeOf(async function() {});
-  const genFnProto = getPrototypeOf(function*() {});
-  const asyncGenFnProto = getPrototypeOf(async function*() {});
-  const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
-  const arrayIterProto = getPrototypeOf([][Symbol.iterator]());
-  const stringIterProto = getPrototypeOf(""[Symbol.iterator]());
-  const mapIterProto = getPrototypeOf((new Map())[Symbol.iterator]());
-  const setIterProto = getPrototypeOf((new Set())[Symbol.iterator]());
-  const regexpIterProto = getPrototypeOf("".matchAll(/a/g));
-  const iterProto = getPrototypeOf(arrayIterProto);
-  const genProto = genFnProto.prototype;
-  const asyncGenProto = asyncGenFnProto.prototype;
-  const asyncIterProto = getPrototypeOf(asyncGenProto);
-
-  const protosToHarden = [
-    Object.prototype,
-    Function.prototype,
-    Array.prototype,
-    String.prototype,
-    Number.prototype,
-    Boolean.prototype,
-    Symbol.prototype,
-    BigInt.prototype,
-    Date.prototype,
-    RegExp.prototype,
-    Error.prototype,
-    TypeError.prototype,
-    RangeError.prototype,
-    SyntaxError.prototype,
-    ReferenceError.prototype,
-    URIError.prototype,
-    EvalError.prototype,
-    AggregateError.prototype,
-    typeof InternalError !== "undefined" ? InternalError.prototype : null,
-    typeof SuppressedError !== "undefined" ? SuppressedError.prototype : null,
-    Map.prototype,
-    Set.prototype,
-    WeakMap.prototype,
-    WeakSet.prototype,
-    Promise.prototype,
-    ArrayBuffer.prototype,
-    typeof SharedArrayBuffer !== "undefined" ? SharedArrayBuffer.prototype : null,
-    DataView.prototype,
-    typedArrayProto,
-    Int8Array.prototype,
-    Uint8Array.prototype,
-    Uint8ClampedArray.prototype,
-    Int16Array.prototype,
-    Uint16Array.prototype,
-    Int32Array.prototype,
-    Uint32Array.prototype,
-    typeof Float16Array !== "undefined" ? Float16Array.prototype : null,
-    Float32Array.prototype,
-    Float64Array.prototype,
-    BigInt64Array.prototype,
-    BigUint64Array.prototype,
-    typeof Iterator !== "undefined" ? Iterator.prototype : null,
-    typeof DisposableStack !== "undefined" ? DisposableStack.prototype : null,
-    typeof AsyncDisposableStack !== "undefined" ? AsyncDisposableStack.prototype : null,
-    asyncFnProto,
-    genFnProto,
-    asyncGenFnProto,
-    arrayIterProto,
-    stringIterProto,
-    mapIterProto,
-    setIterProto,
-    regexpIterProto,
-    iterProto,
-    genProto,
-    asyncGenProto,
-    asyncIterProto,
-  ];
-  for (let i = 0; i < protosToHarden.length; ++i) {
-    hardenPrototype(protosToHarden[i]);
-  }
-
-  freeze(asyncFnProto.constructor);
-  freeze(genFnProto.constructor);
-  freeze(asyncGenFnProto.constructor);
-  // ---- Frozen discovery globals (`ALL_TOOLS`, `searchTools`, `describeTool`,
-  //      `describeNamespace`) (#69) ------------------------------------------
-  const allToolsList = [];
-  for (let i = 0; i < callableEntries.length; ++i) {
-    const entry = callableEntries[i];
-    const rawName = entry && entry.raw_name;
-    if (typeof rawName !== "string" || rawName.length === 0) {
-      continue;
-    }
-    const jsName = (typeof entry.js_name === "string" && entry.js_name.length > 0)
-      ? entry.js_name
-      : rawName;
-    const nsName = typeof entry.namespace_name === "string"
-      ? entry.namespace_name
-      : "";
-    const desc = typeof entry.description === "string" ? entry.description : "";
-    const exposure = typeof entry.exposure === "string" && entry.exposure.length > 0
-      ? entry.exposure
-      : "direct";
-    allToolsList.push(freeze({
-      name: rawName,
-      js_name: jsName,
-      namespace: nsName,
-      description: desc,
-      exposure,
-      read_only: Boolean(entry.read_only),
-    }));
-  }
-  const frozenAllTools = freeze(allToolsList);
-
+  // ---- Discovery globals (`searchTools`, `describeTool`, `describeNamespace`)
   const searchToolsFn = freeze(function searchTools(query, options) {
     if (typeof query !== "string") {
-      return PromiseCtor.reject(
-        new TypeErrorCtor("searchTools: query must be a string")
-      );
+      return PromiseCtor.reject(new TypeErrorCtor("searchTools: query must be a string"));
     }
     const req = { query };
     if (options !== undefined && options !== null) {
       if (typeof options !== "object" || ArrayCtor.isArray(options)) {
-        return PromiseCtor.reject(
-          new TypeErrorCtor("searchTools: options must be an object")
-        );
+        return PromiseCtor.reject(new TypeErrorCtor("searchTools: options must be an object"));
       }
       if (options.limit !== undefined) {
-        if (typeof options.limit !== "number" ||
-            !NumberCtor.isFinite(options.limit) ||
-            options.limit < 0 ||
-            MathObj.floor(options.limit) !== options.limit) {
+        if (typeof options.limit !== "number" || !NumberCtor.isFinite(options.limit) ||
+            options.limit < 0 || MathObj.floor(options.limit) !== options.limit) {
           return PromiseCtor.reject(
-            new TypeErrorCtor(
-              "searchTools: options.limit must be a non-negative integer"
-            )
+            new TypeErrorCtor("searchTools: options.limit must be a non-negative integer")
           );
         }
         req.limit = options.limit;
@@ -574,91 +311,110 @@ constexpr std::string_view kPreludeSource = R"JS(
     return __discover("search_tools", stringify(req));
   });
 
-  const describeToolFn = freeze(function describeTool(name) {
-    if (typeof name !== "string" || name.length === 0) {
-      return PromiseCtor.reject(
-        new TypeErrorCtor("describeTool: name must be a non-empty string")
-      );
+  function makeNameDiscover(fnName, action) {
+    return freeze(function(name) {
+      if (typeof name !== "string" || name.length === 0) {
+        return PromiseCtor.reject(new TypeErrorCtor(fnName + ": name must be a non-empty string"));
+      }
+      return __discover(action, stringify({ name }));
+    });
+  }
+
+  delete globalThis.eval;
+  defineRO(globalThis, "text", text, false);
+  defineRO(globalThis, "exit", exit, false);
+  defineRO(globalThis, "console", consoleObj, false);
+  defineRO(globalThis, "tools", toolsProxy, true);
+  defineRO(globalThis, "ALL_TOOLS", frozenAllTools, true);
+  defineRO(globalThis, "searchTools", searchToolsFn, true);
+  defineRO(globalThis, "describeTool", makeNameDiscover("describeTool", "describe_tool"), true);
+  defineRO(globalThis, "describeNamespace",
+           makeNameDiscover("describeNamespace", "describe_namespace"), true);
+
+  // ---- Override-mistake-safe prototype hardening & full global lockdown ----
+  const overrideProps = [
+    "constructor", "toString", "valueOf", "toLocaleString", "hasOwnProperty",
+    "isPrototypeOf", "propertyIsEnumerable", "name", "message", "stack", "toJSON",
+  ];
+  const hardened = new SetCtor();
+
+  function hardenChain(p) {
+    while (p && (typeof p === "object" || typeof p === "function")) {
+      if (hardened.has(p)) break;
+      hardened.add(p);
+      for (let i = 0; i < overrideProps.length; ++i) {
+        const key = overrideProps[i];
+        const desc = getOwnPropertyDescriptor(p, key);
+        if (!desc || !desc.configurable || !("value" in desc)) continue;
+        const originalValue = desc.value;
+        const proto = p;
+        defineProperty(proto, key, {
+          get() { return originalValue; },
+          set(v) {
+            if (this === proto) {
+              throw new TypeErrorCtor("Cannot assign to read only property '" + key + "'");
+            }
+            defineProperty(this, key, {
+              value: v, writable: true, enumerable: true, configurable: true,
+            });
+          },
+          enumerable: desc.enumerable,
+          configurable: false,
+        });
+      }
+      freeze(p);
+      const next = getPrototypeOf(p);
+      if (!next || next === p) break;
+      p = next;
     }
-    return __discover("describe_tool", stringify({ name }));
-  });
+  }
 
-  const describeNamespaceFn = freeze(function describeNamespace(name) {
-    if (typeof name !== "string" || name.length === 0) {
-      return PromiseCtor.reject(
-        new TypeErrorCtor("describeNamespace: name must be a non-empty string")
-      );
-    }
-    return __discover("describe_namespace", stringify({ name }));
-  });
+  // Harden hidden intrinsics not directly reachable via globalThis[name].prototype.
+  const hiddenFnProtos = [
+    getPrototypeOf(async function() {}),
+    getPrototypeOf(function*() {}),
+    getPrototypeOf(async function*() {}),
+  ];
+  for (let i = 0; i < hiddenFnProtos.length; ++i) {
+    const fp = hiddenFnProtos[i];
+    hardenChain(fp);
+    hardenChain(fp.prototype);
+    freeze(fp.constructor);
+  }
+  const hiddenIters = [
+    [][Symbol.iterator](),
+    ""[Symbol.iterator](),
+    (new Map())[Symbol.iterator](),
+    (new Set())[Symbol.iterator](),
+    "".matchAll(/a/g),
+  ];
+  for (let i = 0; i < hiddenIters.length; ++i) {
+    hardenChain(getPrototypeOf(hiddenIters[i]));
+  }
 
-  defineProperty(globalThis, "tools", {
-    value: toolsProxy,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  defineProperty(globalThis, "ALL_TOOLS", {
-    value: frozenAllTools,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  defineProperty(globalThis, "searchTools", {
-    value: searchToolsFn,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  defineProperty(globalThis, "describeTool", {
-    value: describeToolFn,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  defineProperty(globalThis, "describeNamespace", {
-    value: describeNamespaceFn,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-
-  // Harden every installed global constructor/object and its prototype chain
-  // (including runtime-installed built-ins and sandbox helper functions).
+  // Harden every installed global constructor/object and its full prototype chain.
   const globalNames = getOwnPropertyNames(globalThis);
   for (let i = 0; i < globalNames.length; ++i) {
     const name = globalNames[i];
-    if (name === "globalThis" || name === "tools") {
-      continue;
-    }
+    if (name === "globalThis" || name === "tools") continue;
     const desc = getOwnPropertyDescriptor(globalThis, name);
-    if (desc && "value" in desc) {
-      const val = desc.value;
-      if (val && (typeof val === "object" || typeof val === "function")) {
-        const protoDesc = getOwnPropertyDescriptor(val, "prototype");
-        if (protoDesc && "value" in protoDesc) {
-          let p = protoDesc.value;
-          while (p && (typeof p === "object" || typeof p === "function")) {
-            hardenPrototype(p);
-            const next = getPrototypeOf(p);
-            if (!next || next === p) {
-              break;
-            }
-            p = next;
-          }
-        }
-        freeze(val);
+    if (!desc || !("value" in desc)) continue;
+    const val = desc.value;
+    if (val && (typeof val === "object" || typeof val === "function")) {
+      const protoDesc = getOwnPropertyDescriptor(val, "prototype");
+      if (protoDesc && "value" in protoDesc) hardenChain(protoDesc.value);
+      const ctorProto = getPrototypeOf(val);
+      if (ctorProto && ctorProto !== Function.prototype && ctorProto !== Object.prototype) {
+        freeze(ctorProto);
       }
+      freeze(val);
     }
   }
   freeze(globalThis);
 
   return freeze({
     formatReturn(value) {
-      if (value === undefined) {
-        return undefined;
-      }
-      return formatValue(value, true);
+      return value === undefined ? undefined : formatValue(value, true);
     },
   });
 })
@@ -784,6 +540,7 @@ struct PendingCallPromise {
 };
 
 struct WorkerState {
+  pike::PipeFramer* ipc_framer{nullptr};
   std::chrono::steady_clock::time_point deadline{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
@@ -797,7 +554,6 @@ struct WorkerState {
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_discovers{};
   std::deque<std::string> pending_host_frames{};
-  std::string stdin_buffer{};
   bool stdin_nonblocking{false};
   bool output_truncated{false};
   bool output_truncated_notified{false};
@@ -843,284 +599,92 @@ bool SetStdinNonBlocking(bool enable) noexcept {
   return ::fcntl(STDIN_FILENO, F_SETFL, next) == 0;
 }
 
-std::optional<std::string> ReadLineBlocking(std::string& buffer,
-                                            std::size_t max_bytes) {
+bool IsCancelFrame(std::string_view line) {
+  const auto doc = pike::json::ParseDoc(line);
+  return doc.has_value() && doc->Root().IsObject() &&
+         doc->Root().GetString("type") ==
+             std::optional<std::string_view>{"cancel"};
+}
+
+pike::Status FeedStdinChunk(pike::PipeFramer& framer, std::string_view chunk,
+                            std::deque<std::string>& out_frames,
+                            bool& out_cancelled, bool check_cancel) {
+  return framer.Feed(chunk, [&](std::string_view line) -> pike::Status {
+    if (check_cancel && IsCancelFrame(line)) {
+      out_cancelled = true;
+      return pike::Fail(pike::ErrorCode::kCancelled, "cancelled");
+    }
+    out_frames.emplace_back(line);
+    return pike::Ok();
+  });
+}
+
+bool ReadStdinBlockingFrame(pike::PipeFramer& framer,
+                            std::deque<std::string>& out_frames,
+                            bool& out_cancelled, bool check_cancel) {
   std::array<char, kReadChunkBytes> chunk{};
-  for (;;) {
-    if (const std::size_t nl = buffer.find('\n'); nl != std::string::npos) {
-      std::size_t end = nl;
-      if (end > 0U && buffer[end - 1U] == '\r') {
-        --end;
-      }
-      std::string line = buffer.substr(0, end);
-      buffer.erase(0, nl + 1U);
-      return line;
-    }
-    if (buffer.size() >= max_bytes) {
-      return std::nullopt;
-    }
+  while (out_frames.empty() && !out_cancelled) {
     const ssize_t n = ::read(STDIN_FILENO, chunk.data(), chunk.size());
     if (n > 0) {
-      const auto count = static_cast<std::size_t>(n);
-      if (buffer.size() + count > max_bytes) {
-        return std::nullopt;
+      const pike::Status st = FeedStdinChunk(
+          framer, std::string_view{chunk.data(), static_cast<std::size_t>(n)},
+          out_frames, out_cancelled, check_cancel);
+      if (out_cancelled) {
+        return true;
       }
-      buffer.append(chunk.data(), count);
+      if (!st.has_value()) {
+        return false;
+      }
       continue;
     }
     if (n == 0) {
-      return std::nullopt;
+      return false;
     }
     if (errno == EINTR) {
       continue;
     }
-    return std::nullopt;
-  }
-}
-
-bool WriteAll(int fd, std::string_view data) noexcept {
-  std::size_t offset = 0U;
-  while (offset < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
-    if (n > 0) {
-      offset += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
     return false;
   }
   return true;
 }
 
-bool WorkerJsonReadString(pike::json::View obj, std::string_view key,
-                          std::string& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return true;
-  }
-  const auto s = v.AsString();
-  if (!s.has_value()) {
-    return false;
-  }
-  out = std::string{*s};
-  return true;
-}
-
-bool WorkerJsonReadOptString(pike::json::View obj, std::string_view key,
-                             std::optional<std::string>& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return true;
-  }
-  if (v.IsNull()) {
-    out.reset();
-    return true;
-  }
-  const auto s = v.AsString();
-  if (!s.has_value()) {
-    return false;
-  }
-  out = std::string{*s};
-  return true;
-}
-
-bool WorkerJsonReadBool(pike::json::View obj, std::string_view key, bool& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return true;
-  }
-  const auto b = v.AsBool();
-  if (!b.has_value()) {
-    return false;
-  }
-  out = *b;
-  return true;
-}
-
-bool WorkerJsonReadUint64(pike::json::View obj, std::string_view key,
-                          std::uint64_t& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return true;
-  }
-  const auto u = v.AsUint64();
-  if (!u.has_value()) {
-    return false;
-  }
-  out = *u;
-  return true;
-}
-
-bool WorkerJsonReadOptUint64(pike::json::View obj, std::string_view key,
-                             std::optional<std::uint64_t>& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return true;
-  }
-  if (v.IsNull()) {
-    out.reset();
-    return true;
-  }
-  const auto u = v.AsUint64();
-  if (!u.has_value()) {
-    return false;
-  }
-  out = u;
-  return true;
-}
-
-bool ParseWorkerDiscoverPayload(std::string_view raw, WorkerDiscoverWire& out) {
-  const auto doc = pike::json::ParseDoc(raw);
-  if (!doc.has_value() || !doc->Root().IsObject()) {
-    return false;
-  }
-  const pike::json::View root = doc->Root();
-  return WorkerJsonReadString(root, "type", out.type) &&
-         WorkerJsonReadUint64(root, "request_id", out.request_id) &&
-         WorkerJsonReadString(root, "action", out.action) &&
-         WorkerJsonReadString(root, "query", out.query) &&
-         WorkerJsonReadOptUint64(root, "limit", out.limit) &&
-         WorkerJsonReadOptString(root, "namespace_filter",
-                                 out.namespace_filter) &&
-         WorkerJsonReadString(root, "name", out.name);
-}
-
-bool ParseHostDiscoverResultWire(pike::json::View root,
-                                 HostDiscoverResultWire& out) {
-  return WorkerJsonReadString(root, "type", out.type) &&
-         WorkerJsonReadUint64(root, "request_id", out.request_id) &&
-         WorkerJsonReadBool(root, "ok", out.ok) &&
-         WorkerJsonReadBool(root, "is_json", out.is_json) &&
-         WorkerJsonReadString(root, "value", out.value);
-}
-
-bool ParseHostToolResultWire(pike::json::View root, HostToolResultWire& out) {
-  return WorkerJsonReadString(root, "type", out.type) &&
-         WorkerJsonReadUint64(root, "call_id", out.call_id) &&
-         WorkerJsonReadBool(root, "ok", out.ok) &&
-         WorkerJsonReadBool(root, "is_json", out.is_json) &&
-         WorkerJsonReadString(root, "value", out.value);
-}
-
-bool ParseHostStartScriptWire(std::string_view raw, HostStartScriptWire& out) {
-  const auto doc = pike::json::ParseDoc(raw);
-  if (!doc.has_value() || !doc->Root().IsObject()) {
-    return false;
-  }
-  const pike::json::View root = doc->Root();
-  if (!WorkerJsonReadString(root, "type", out.type) ||
-      !WorkerJsonReadString(root, "code", out.code) ||
-      !WorkerJsonReadUint64(root, "timeout_ms", out.timeout_ms) ||
-      !WorkerJsonReadUint64(root, "memory_limit_bytes",
-                            out.memory_limit_bytes) ||
-      !WorkerJsonReadUint64(root, "max_stack_bytes", out.max_stack_bytes) ||
-      !WorkerJsonReadUint64(root, "max_output_chars", out.max_output_chars) ||
-      !WorkerJsonReadUint64(root, "max_output_items", out.max_output_items) ||
-      !WorkerJsonReadUint64(root, "max_tool_calls", out.max_tool_calls)) {
-    return false;
-  }
-  if (const pike::json::View tools = root.Find("callable_tools")) {
-    if (!tools.IsArray()) {
-      return false;
-    }
-    out.callable_tools.clear();
-    out.callable_tools.reserve(tools.Size());
-    for (auto it = tools.ArrayIter(); it.Next();) {
-      const pike::json::View elem = it.Value();
-      if (!elem.IsObject()) {
-        return false;
-      }
-      CallableToolEntryWire entry{};
-      if (!WorkerJsonReadString(elem, "raw_name", entry.raw_name) ||
-          !WorkerJsonReadString(elem, "js_name", entry.js_name) ||
-          !WorkerJsonReadString(elem, "namespace_name", entry.namespace_name) ||
-          !WorkerJsonReadString(elem, "description", entry.description) ||
-          !WorkerJsonReadString(elem, "exposure", entry.exposure) ||
-          !WorkerJsonReadBool(elem, "read_only", entry.read_only)) {
-        return false;
-      }
-      out.callable_tools.push_back(std::move(entry));
-    }
-  }
-  return true;
-}
-
-std::string WriteCallableToolsJson(
-    const std::vector<CallableToolEntryWire>& tools) {
-  pike::json::Writer w;
-  w.BeginArray();
-  for (const CallableToolEntryWire& tool : tools) {
-    w.BeginObject();
-    w.Field("raw_name", tool.raw_name);
-    w.Field("js_name", tool.js_name);
-    w.Field("namespace_name", tool.namespace_name);
-    w.Field("description", tool.description);
-    w.Field("exposure", tool.exposure);
-    w.Field("read_only", tool.read_only);
-    w.EndObject();
-  }
-  w.EndArray();
-  return w.Finish();
-}
-
-void EmitCompleteFrame(const WorkerCompleteWire& msg) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", msg.type);
-  w.Field("script_stop", msg.script_stop);
-  w.StrArrayField("text_items", msg.text_items);
-  w.BeginArray("console_entries");
-  for (const ConsoleEntryWire& entry : msg.console_entries) {
-    w.BeginObject();
-    w.Field("level", entry.level);
-    w.Field("text", entry.text);
-    w.EndObject();
-  }
-  w.EndArray();
-  w.OptField("return_value", msg.return_value);
-  w.Field("exited_early", msg.exited_early);
-  w.OptField("error_message", msg.error_message);
-  w.OptField("error_stack", msg.error_stack);
-  w.Field("output_truncated_in_worker", msg.output_truncated_in_worker);
-  w.EndObject();
-  std::string payload = w.Finish();
+template <typename WireT>
+bool EmitWireFrame(pike::PipeFramer& framer, const WireT& msg) {
+  const std::string payload = pike::json::ToJsonString(msg);
   if (payload.empty()) {
-    return;
+    return false;
   }
-  payload.push_back('\n');
-  (void)WriteAll(STDOUT_FILENO, payload);
-}
-
-bool EmitOutputFrame(const WorkerOutputWire& msg) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", msg.type);
-  w.Field("channel", msg.channel);
-  w.Field("level", msg.level);
-  w.Field("text", msg.text);
-  w.Field("truncated", msg.truncated);
-  w.EndObject();
-  std::string payload = w.Finish();
-  if (payload.empty()) {
-    return true;
+  if (!framer.EnqueueLine(payload).has_value()) {
+    framer.ClearOutbound();
+    return false;
   }
-  payload.push_back('\n');
-  return WriteAll(STDOUT_FILENO, payload);
+  const auto flushed = framer.FlushToFd(STDOUT_FILENO);
+  if (!flushed.has_value() || !*flushed) {
+    framer.ClearOutbound();
+    return false;
+  }
+  return true;
 }
 
 void PollStdinNonBlocking(WorkerState& state) {
-  if (!state.stdin_nonblocking || state.cancelled) {
+  if (!state.stdin_nonblocking || state.cancelled ||
+      state.ipc_framer == nullptr) {
     return;
   }
   std::array<char, kReadChunkBytes> chunk{};
   for (;;) {
     const ssize_t n = ::read(STDIN_FILENO, chunk.data(), chunk.size());
     if (n > 0) {
-      const auto count = static_cast<std::size_t>(n);
-      if (state.stdin_buffer.size() + count <= kMaxIpcFrameBytes) {
-        state.stdin_buffer.append(chunk.data(), count);
+      const pike::Status st = FeedStdinChunk(
+          *state.ipc_framer,
+          std::string_view{chunk.data(), static_cast<std::size_t>(n)},
+          state.pending_host_frames, state.cancelled, /*check_cancel=*/true);
+      if (state.cancelled) {
+        return;
+      }
+      if (!st.has_value()) {
+        // Oversized line cleared by PipeFramer; ignore and keep draining.
+        continue;
       }
       continue;
     }
@@ -1136,34 +700,6 @@ void PollStdinNonBlocking(WorkerState& state) {
     }
     state.cancelled = true;
     return;
-  }
-  std::size_t pos = 0U;
-  while (pos < state.stdin_buffer.size()) {
-    const std::size_t nl = state.stdin_buffer.find('\n', pos);
-    if (nl == std::string::npos) {
-      break;
-    }
-    std::size_t end = nl;
-    if (end > pos && state.stdin_buffer[end - 1U] == '\r') {
-      --end;
-    }
-    const std::string_view line =
-        std::string_view{state.stdin_buffer}.substr(pos, end - pos);
-    pos = nl + 1U;
-    if (line.empty()) {
-      continue;
-    }
-    if (const auto doc = pike::json::ParseDoc(line);
-        doc.has_value() && doc->Root().IsObject() &&
-        doc->Root().GetString("type") ==
-            std::optional<std::string_view>{"cancel"}) {
-      state.cancelled = true;
-      break;
-    }
-    state.pending_host_frames.emplace_back(line);
-  }
-  if (pos > 0U) {
-    state.stdin_buffer.erase(0, pos);
   }
 }
 
@@ -1182,18 +718,12 @@ bool ShouldInterrupt(WorkerState& state) {
 
 int JsInterruptHandler(JSContext* /*ctx*/, void* opaque) {
   auto* state = static_cast<WorkerState*>(opaque);
-  if (state == nullptr) {
-    return 0;
-  }
-  return ShouldInterrupt(*state) ? 1 : 0;
+  return (state != nullptr && ShouldInterrupt(*state)) ? 1 : 0;
 }
 
 bool TryRecordOutput(WorkerState& state, std::string_view text) {
-  if (state.total_output_items >= state.max_output_items) {
-    state.output_truncated = true;
-    return false;
-  }
-  if (state.total_output_chars >= state.max_output_chars) {
+  if (state.total_output_items >= state.max_output_items ||
+      state.total_output_chars >= state.max_output_chars) {
     state.output_truncated = true;
     return false;
   }
@@ -1214,8 +744,7 @@ std::string ClampOutputChunk(WorkerState& state, std::string_view raw) {
   return std::string{raw.substr(0, static_cast<std::size_t>(remaining))};
 }
 
-JSValue ThrowUncatchableCancel(JSContext* ctx, WorkerState& state) {
-  state.cancelled = true;
+JSValue ThrowUncatchableError(JSContext* ctx) {
   JSValue err = JS_NewError(ctx);
   if (!JS_IsException(err)) {
     JS_SetUncatchableError(ctx, err);
@@ -1224,18 +753,47 @@ JSValue ThrowUncatchableCancel(JSContext* ctx, WorkerState& state) {
   return JS_EXCEPTION;
 }
 
+JSValue ThrowUncatchableCancel(JSContext* ctx, WorkerState& state) {
+  state.cancelled = true;
+  return ThrowUncatchableError(ctx);
+}
+
 void NotifyOutputTruncatedOnce(WorkerState& state) {
-  if (!state.output_truncated || state.output_truncated_notified) {
+  if (!state.output_truncated || state.output_truncated_notified ||
+      state.ipc_framer == nullptr) {
     return;
   }
   state.output_truncated_notified = true;
-  (void)EmitOutputFrame(WorkerOutputWire{
-      .type = "output",
-      .channel = "truncated",
-      .level = {},
-      .text = {},
-      .truncated = true,
-  });
+  (void)EmitWireFrame(*state.ipc_framer,
+                      WorkerOutputWire{.type = "output",
+                                       .channel = "truncated",
+                                       .level = {},
+                                       .text = {},
+                                       .truncated = true});
+}
+
+JSValue EmitOutputChunk(JSContext* ctx, WorkerState& state,
+                        std::string_view channel, std::string level,
+                        std::string_view raw) {
+  std::string piece = ClampOutputChunk(state, raw);
+  if (TryRecordOutput(state, piece)) {
+    const bool truncated_here = state.output_truncated;
+    if (truncated_here) {
+      state.output_truncated_notified = true;
+    }
+    if (state.ipc_framer == nullptr ||
+        !EmitWireFrame(*state.ipc_framer,
+                       WorkerOutputWire{.type = "output",
+                                        .channel = std::string{channel},
+                                        .level = std::move(level),
+                                        .text = std::move(piece),
+                                        .truncated = truncated_here})) {
+      return ThrowUncatchableCancel(ctx, state);
+    }
+  } else {
+    NotifyOutputTruncatedOnce(state);
+  }
+  return JS_UNDEFINED;
 }
 
 JSValue NativeEmitText(JSContext* ctx, JSValueConst /*this_val*/, int argc,
@@ -1248,25 +806,7 @@ JSValue NativeEmitText(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   if (!str.Valid()) {
     return JS_EXCEPTION;
   }
-  std::string piece = ClampOutputChunk(*state, str.View());
-  if (TryRecordOutput(*state, piece)) {
-    const bool truncated_here = state->output_truncated;
-    if (truncated_here) {
-      state->output_truncated_notified = true;
-    }
-    if (!EmitOutputFrame(WorkerOutputWire{
-            .type = "output",
-            .channel = "text",
-            .level = {},
-            .text = std::move(piece),
-            .truncated = truncated_here,
-        })) {
-      return ThrowUncatchableCancel(ctx, *state);
-    }
-  } else {
-    NotifyOutputTruncatedOnce(*state);
-  }
-  return JS_UNDEFINED;
+  return EmitOutputChunk(ctx, *state, "text", {}, str.View());
 }
 
 JSValue NativeEmitConsole(JSContext* ctx, JSValueConst /*this_val*/, int argc,
@@ -1280,25 +820,7 @@ JSValue NativeEmitConsole(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   if (!level.Valid() || !body.Valid()) {
     return JS_EXCEPTION;
   }
-  std::string piece = ClampOutputChunk(*state, body.View());
-  if (TryRecordOutput(*state, piece)) {
-    const bool truncated_here = state->output_truncated;
-    if (truncated_here) {
-      state->output_truncated_notified = true;
-    }
-    if (!EmitOutputFrame(WorkerOutputWire{
-            .type = "output",
-            .channel = "console",
-            .level = level.Copy(),
-            .text = std::move(piece),
-            .truncated = truncated_here,
-        })) {
-      return ThrowUncatchableCancel(ctx, *state);
-    }
-  } else {
-    NotifyOutputTruncatedOnce(*state);
-  }
-  return JS_UNDEFINED;
+  return EmitOutputChunk(ctx, *state, "console", level.Copy(), body.View());
 }
 
 JSValue NativeTriggerExit(JSContext* ctx, JSValueConst /*this_val*/,
@@ -1307,12 +829,30 @@ JSValue NativeTriggerExit(JSContext* ctx, JSValueConst /*this_val*/,
   if (state != nullptr) {
     state->exited_early = true;
   }
-  JSValue err = JS_NewError(ctx);
-  if (!JS_IsException(err)) {
-    JS_SetUncatchableError(ctx, err);
-    return JS_Throw(ctx, err);
+  return ThrowUncatchableError(ctx);
+}
+
+template <typename WireT>
+JSValue DispatchHostRequest(
+    JSContext* ctx, WorkerState& state, std::uint64_t id, const WireT& wire,
+    std::unordered_map<std::uint64_t, PendingCallPromise>& pending_map) {
+  std::array<JSValue, 2> resolving_funcs{JS_UNDEFINED, JS_UNDEFINED};
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs.data());
+  if (JS_IsException(promise)) {
+    return JS_EXCEPTION;
   }
-  return JS_EXCEPTION;
+  JsVal resolve_fn{ctx, resolving_funcs[0]};
+  JsVal reject_fn{ctx, resolving_funcs[1]};
+
+  if (state.ipc_framer == nullptr || !EmitWireFrame(*state.ipc_framer, wire)) {
+    JS_FreeValue(ctx, promise);
+    return ThrowUncatchableCancel(ctx, state);
+  }
+  pending_map.emplace(id, PendingCallPromise{
+                              .resolve = std::move(resolve_fn),
+                              .reject = std::move(reject_fn),
+                          });
+  return promise;
 }
 
 JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
@@ -1323,12 +863,7 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   }
   if (state->tool_calls_started >= state->max_tool_calls) {
     state->call_limit_exceeded = true;
-    JSValue err = JS_NewError(ctx);
-    if (!JS_IsException(err)) {
-      JS_SetUncatchableError(ctx, err);
-      return JS_Throw(ctx, err);
-    }
-    return JS_EXCEPTION;
+    return ThrowUncatchableError(ctx);
   }
   const JsCString name{ctx, argv[0]};
   const JsCString args_json{ctx, argv[1]};
@@ -1336,52 +871,15 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst /*this_val*/, int argc,
     return JS_EXCEPTION;
   }
 
-  std::array<JSValue, 2> resolving_funcs{JS_UNDEFINED, JS_UNDEFINED};
-  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs.data());
-  if (JS_IsException(promise)) {
-    return JS_EXCEPTION;
-  }
-  JsVal resolve_fn{ctx, resolving_funcs[0]};
-  JsVal reject_fn{ctx, resolving_funcs[1]};
-
   const std::uint64_t call_id = state->next_call_id++;
   ++state->tool_calls_started;
-
-  WorkerToolCallWire wire{
+  const WorkerToolCallWire wire{
       .type = "tool_call",
       .call_id = call_id,
       .name = name.Copy(),
       .arguments_json = args_json.Copy(),
   };
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", wire.type);
-  w.Field("call_id", wire.call_id);
-  w.Field("name", wire.name);
-  w.Field("arguments_json", wire.arguments_json);
-  w.EndObject();
-  std::string payload = w.Finish();
-  if (payload.empty()) {
-    JS_FreeValue(ctx, promise);
-    return JS_ThrowInternalError(ctx, "failed to serialize tool_call frame");
-  }
-  payload.push_back('\n');
-  if (!WriteAll(STDOUT_FILENO, payload)) {
-    state->cancelled = true;
-    JS_FreeValue(ctx, promise);
-    JSValue err = JS_NewError(ctx);
-    if (!JS_IsException(err)) {
-      JS_SetUncatchableError(ctx, err);
-      return JS_Throw(ctx, err);
-    }
-    return JS_EXCEPTION;
-  }
-
-  state->pending_calls.emplace(call_id, PendingCallPromise{
-                                            .resolve = std::move(resolve_fn),
-                                            .reject = std::move(reject_fn),
-                                        });
-  return promise;
+  return DispatchHostRequest(ctx, *state, call_id, wire, state->pending_calls);
 }
 
 JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
@@ -1396,106 +894,54 @@ JSValue NativeDiscover(JSContext* ctx, JSValueConst /*this_val*/, int argc,
     return JS_EXCEPTION;
   }
 
-  WorkerDiscoverWire wire{};
-  if (!ParseWorkerDiscoverPayload(payload_json.View(), wire)) {
+  auto parsed = pike::json::FromJsonString<WorkerDiscoverWire>(
+      payload_json.View(),
+      {.unknown_keys = pike::json::UnknownKeyPolicy::kIgnore});
+  if (!parsed.has_value()) {
     return JS_ThrowTypeError(ctx, "invalid discovery arguments");
   }
-
-  std::array<JSValue, 2> resolving_funcs{JS_UNDEFINED, JS_UNDEFINED};
-  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs.data());
-  if (JS_IsException(promise)) {
-    return JS_EXCEPTION;
-  }
-  JsVal resolve_fn{ctx, resolving_funcs[0]};
-  JsVal reject_fn{ctx, resolving_funcs[1]};
-
   const std::uint64_t request_id = state->next_discover_id++;
-  wire.type = "discover";
-  wire.request_id = request_id;
-  wire.action = action.Copy();
-
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", wire.type);
-  w.Field("request_id", wire.request_id);
-  w.Field("action", wire.action);
-  w.Field("query", wire.query);
-  w.OptField("limit", wire.limit);
-  w.OptField("namespace_filter", wire.namespace_filter);
-  w.Field("name", wire.name);
-  w.EndObject();
-  std::string payload = w.Finish();
-  if (payload.empty()) {
-    JS_FreeValue(ctx, promise);
-    return JS_ThrowInternalError(ctx, "failed to serialize discover frame");
-  }
-  payload.push_back('\n');
-  if (!WriteAll(STDOUT_FILENO, payload)) {
-    state->cancelled = true;
-    JS_FreeValue(ctx, promise);
-    JSValue err = JS_NewError(ctx);
-    if (!JS_IsException(err)) {
-      JS_SetUncatchableError(ctx, err);
-      return JS_Throw(ctx, err);
-    }
-    return JS_EXCEPTION;
-  }
-
-  state->pending_discovers.emplace(request_id,
-                                   PendingCallPromise{
-                                       .resolve = std::move(resolve_fn),
-                                       .reject = std::move(reject_fn),
-                                   });
-  return promise;
+  parsed->type = "discover";
+  parsed->request_id = request_id;
+  parsed->action = action.Copy();
+  return DispatchHostRequest(ctx, *state, request_id, *parsed,
+                             state->pending_discovers);
 }
 
 void SettlePendingPromise(JSContext* ctx, PendingCallPromise pending, bool ok,
                           bool is_json, const std::string& value,
                           const char* parse_filename) {
-  if (ok) {
-    if (is_json) {
-      const JsVal parsed{
-          ctx, JS_ParseJSON(ctx, value.c_str(), value.size(), parse_filename)};
-      if (JS_IsException(parsed.Get())) {
-        const JsVal exc{ctx, JS_GetException(ctx)};
-        (void)exc;
-        const JsVal err_obj{ctx, JS_NewError(ctx)};
-        if (!JS_IsException(err_obj.Get())) {
-          constexpr std::string_view kParseMsg =
-              "Failed to parse structured JSON host response";
-          (void)JS_SetPropertyStr(
-              ctx, err_obj.Get(), "message",
-              JS_NewStringLen(ctx, kParseMsg.data(), kParseMsg.size()));
-        }
-        JSValueConst arg = err_obj.Get();
-        const JsVal ret{
-            ctx, JS_Call(ctx, pending.reject.Get(), JS_UNDEFINED, 1, &arg)};
-        (void)ret;
-        return;
-      }
-      JSValueConst arg = parsed.Get();
-      const JsVal ret{
-          ctx, JS_Call(ctx, pending.resolve.Get(), JS_UNDEFINED, 1, &arg)};
-      (void)ret;
-      return;
-    }
-    const JsVal str_val{ctx, JS_NewStringLen(ctx, value.data(), value.size())};
-    JSValueConst arg = str_val.Get();
-    const JsVal ret{ctx,
-                    JS_Call(ctx, pending.resolve.Get(), JS_UNDEFINED, 1, &arg)};
+  auto call_one = [&](JSValueConst fn, JSValueConst arg) {
+    const JsVal ret{ctx, JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg)};
     (void)ret;
+  };
+  auto reject_with_msg = [&](std::string_view msg) {
+    const JsVal err_obj{ctx, JS_NewError(ctx)};
+    if (!JS_IsException(err_obj.Get())) {
+      (void)JS_SetPropertyStr(ctx, err_obj.Get(), "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()));
+    }
+    call_one(pending.reject.Get(), err_obj.Get());
+  };
+
+  if (!ok) {
+    reject_with_msg(value);
     return;
   }
-
-  const JsVal err_obj{ctx, JS_NewError(ctx)};
-  if (!JS_IsException(err_obj.Get())) {
-    (void)JS_SetPropertyStr(ctx, err_obj.Get(), "message",
-                            JS_NewStringLen(ctx, value.data(), value.size()));
+  if (is_json) {
+    const JsVal parsed{
+        ctx, JS_ParseJSON(ctx, value.c_str(), value.size(), parse_filename)};
+    if (JS_IsException(parsed.Get())) {
+      const JsVal exc{ctx, JS_GetException(ctx)};
+      (void)exc;
+      reject_with_msg("Failed to parse structured JSON host response");
+      return;
+    }
+    call_one(pending.resolve.Get(), parsed.Get());
+    return;
   }
-  JSValueConst arg = err_obj.Get();
-  const JsVal ret{ctx,
-                  JS_Call(ctx, pending.reject.Get(), JS_UNDEFINED, 1, &arg)};
-  (void)ret;
+  const JsVal str_val{ctx, JS_NewStringLen(ctx, value.data(), value.size())};
+  call_one(pending.resolve.Get(), str_val.Get());
 }
 
 void ProcessHostFrame(JSContext* ctx, WorkerState& state,
@@ -1505,44 +951,44 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
     return;
   }
   const pike::json::View root = doc->Root();
-  IpcEnvelopeHeaderWire header{};
-  if (!WorkerJsonReadString(root, "type", header.type)) {
+  const std::optional<std::string_view> frame_type = root.GetString("type");
+  if (!frame_type.has_value()) {
     return;
   }
-  if (header.type == "cancel") {
+  if (*frame_type == "cancel") {
     state.cancelled = true;
     return;
   }
-  if (header.type == "discover_result") {
-    HostDiscoverResultWire msg{};
-    if (!ParseHostDiscoverResultWire(root, msg)) {
+  if (*frame_type == "discover_result") {
+    const auto msg = pike::json::FromJson<HostDiscoverResultWire>(root);
+    if (!msg.has_value()) {
       return;
     }
-    const auto it = state.pending_discovers.find(msg.request_id);
+    const auto it = state.pending_discovers.find(msg->request_id);
     if (it == state.pending_discovers.end()) {
       return;
     }
     PendingCallPromise pending = std::move(it->second);
     state.pending_discovers.erase(it);
-    SettlePendingPromise(ctx, std::move(pending), msg.ok, msg.is_json,
-                         msg.value, "<discover-result>");
+    SettlePendingPromise(ctx, std::move(pending), msg->ok, msg->is_json,
+                         msg->value, "<discover-result>");
     return;
   }
-  if (header.type != "tool_result") {
+  if (*frame_type != "tool_result") {
     return;
   }
-  HostToolResultWire msg{};
-  if (!ParseHostToolResultWire(root, msg)) {
+  const auto msg = pike::json::FromJson<HostToolResultWire>(root);
+  if (!msg.has_value()) {
     return;
   }
-  const auto it = state.pending_calls.find(msg.call_id);
+  const auto it = state.pending_calls.find(msg->call_id);
   if (it == state.pending_calls.end()) {
     return;
   }
   PendingCallPromise pending = std::move(it->second);
   state.pending_calls.erase(it);
-  SettlePendingPromise(ctx, std::move(pending), msg.ok, msg.is_json, msg.value,
-                       "<tool-result>");
+  SettlePendingPromise(ctx, std::move(pending), msg->ok, msg->is_json,
+                       msg->value, "<tool-result>");
 }
 
 std::string FilterStackTrace(std::string_view raw_stack) {
@@ -1930,27 +1376,28 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
 }
 
 WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
-                                 std::string initial_stdin_buffer) {
+                                 pike::PipeFramer& ipc_framer,
+                                 std::deque<std::string> initial_host_frames) {
   WorkerCompleteWire reply{};
+  const auto or_default = [](std::uint64_t v, std::uint64_t def) noexcept {
+    return v > 0U ? v : def;
+  };
   WorkerState state{};
+  state.ipc_framer = &ipc_framer;
   state.deadline = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds{start.timeout_ms};
-  state.memory_limit_bytes = start.memory_limit_bytes > 0U
-                                 ? start.memory_limit_bytes
-                                 : kDefaultMemoryLimitBytes;
-  state.max_output_chars = start.max_output_chars > 0U
-                               ? start.max_output_chars
-                               : kDefaultWorkerMaxOutputChars;
-  state.max_output_items = start.max_output_items > 0U
-                               ? start.max_output_items
-                               : kDefaultWorkerMaxOutputItems;
-  state.max_tool_calls =
-      start.max_tool_calls > 0U ? start.max_tool_calls : kDefaultMaxToolCalls;
-  state.stdin_buffer = std::move(initial_stdin_buffer);
+  state.memory_limit_bytes =
+      or_default(start.memory_limit_bytes, kDefaultMemoryLimitBytes);
+  state.max_output_chars =
+      or_default(start.max_output_chars, kDefaultWorkerMaxOutputChars);
+  state.max_output_items =
+      or_default(start.max_output_items, kDefaultWorkerMaxOutputItems);
+  state.max_tool_calls = or_default(start.max_tool_calls, kDefaultMaxToolCalls);
+  state.pending_host_frames = std::move(initial_host_frames);
   state.stdin_nonblocking = SetStdinNonBlocking(true);
 
-  std::string callable_tools_json =
-      WriteCallableToolsJson(start.callable_tools);
+  const std::string callable_tools_json =
+      pike::json::ToJsonString(start.callable_tools);
   if (callable_tools_json.empty()) {
     SetWorkerError(reply, "failed to serialize callable tools for prelude");
     return reply;
@@ -1965,9 +1412,8 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
                     static_cast<std::size_t>(state.memory_limit_bytes));
   // ASan substantially inflates C stack frames inside QuickJS; keep generous
   // headroom under sanitize builds while preserving normal stack limits.
-  const std::uint64_t req_stack = start.max_stack_bytes > 0U
-                                      ? start.max_stack_bytes
-                                      : kDefaultMaxStackBytes;
+  const std::uint64_t req_stack =
+      or_default(start.max_stack_bytes, kDefaultMaxStackBytes);
   std::size_t effective_stack_bytes =
       kAddressSanitizerActive
           ? std::max<std::size_t>(static_cast<std::size_t>(req_stack),
@@ -2141,15 +1587,13 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
         break;
       }
       state.stdin_nonblocking = !SetStdinNonBlocking(false);
-      const auto next_line =
-          ReadLineBlocking(state.stdin_buffer, kMaxIpcFrameBytes);
+      const bool got_frame = ReadStdinBlockingFrame(
+          ipc_framer, state.pending_host_frames, state.cancelled,
+          /*check_cancel=*/true);
       state.stdin_nonblocking = SetStdinNonBlocking(true);
-      if (!next_line.has_value()) {
+      if (!got_frame) {
         state.cancelled = true;
         break;
-      }
-      if (!next_line->empty()) {
-        state.pending_host_frames.push_back(*next_line);
       }
     }
 
@@ -2165,24 +1609,35 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
 int RunCodemodeWorkerProcess() noexcept {
   ApplyWorkerHardening();
 
-  std::string stdin_buffer;
-  const auto first_line = ReadLineBlocking(stdin_buffer, kMaxIpcFrameBytes);
-  if (!first_line.has_value()) {
+  pike::PipeFramer ipc_framer{pike::PipeFramerLimits{
+      .max_inbound_line_bytes = kMaxIpcFrameBytes,
+      .max_outbound_bytes = kMaxIpcFrameBytes,
+      .skip_empty_lines = true,
+  }};
+  std::deque<std::string> pending_frames;
+  bool dummy_cancelled = false;
+  if (!ReadStdinBlockingFrame(ipc_framer, pending_frames, dummy_cancelled,
+                              /*check_cancel=*/false) ||
+      pending_frames.empty()) {
     return 1;
   }
 
-  HostStartScriptWire start{};
-  if (!ParseHostStartScriptWire(*first_line, start) || start.type != "start") {
+  const std::string first_line = std::move(pending_frames.front());
+  pending_frames.pop_front();
+
+  const auto start =
+      pike::json::FromJsonString<HostStartScriptWire>(first_line);
+  if (!start.has_value() || start->type != "start") {
     WorkerCompleteWire err{};
     err.script_stop = std::string{ScriptStopName(ScriptStop::kWorkerFailed)};
     err.error_message = "codemode worker received invalid start frame";
-    EmitCompleteFrame(err);
+    (void)EmitWireFrame(ipc_framer, err);
     return 2;
   }
 
   const WorkerCompleteWire reply =
-      ExecuteScript(start, std::move(stdin_buffer));
-  EmitCompleteFrame(reply);
+      ExecuteScript(*start, ipc_framer, std::move(pending_frames));
+  (void)EmitWireFrame(ipc_framer, reply);
   return 0;
 }
 

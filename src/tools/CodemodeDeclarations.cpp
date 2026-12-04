@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -23,8 +25,8 @@ namespace {
 constexpr std::string_view kIndent = "  ";
 
 struct SchemaRenderContext {
-  const pike::json::Value* root{nullptr};
-  std::unordered_set<std::string> resolving{};
+  pike::json::View root{};
+  std::unordered_set<std::string_view> resolving{};
   std::size_t expansions{0};
   std::size_t max_ref_expansions{kMaxRefExpansions};
   std::size_t depth{0};
@@ -33,10 +35,11 @@ struct SchemaRenderContext {
 };
 
 struct RefScopeGuard {
-  std::unordered_set<std::string>& set;
-  std::string key;
-  RefScopeGuard(std::unordered_set<std::string>& s, std::string k)
-      : set(s), key(std::move(k)) {}
+  std::unordered_set<std::string_view>& set;
+  std::string_view key;
+  RefScopeGuard(std::unordered_set<std::string_view>& s,
+                std::string_view k) noexcept
+      : set(s), key(k) {}
   ~RefScopeGuard() { set.erase(key); }
   RefScopeGuard(const RefScopeGuard&) = delete;
   RefScopeGuard& operator=(const RefScopeGuard&) = delete;
@@ -67,9 +70,9 @@ int HexDigitValue(char c) noexcept {
   return -1;
 }
 
-std::optional<std::string> DecodeUriSegment(std::string_view raw) {
-  std::string out;
-  out.reserve(raw.size());
+std::optional<std::string> DecodeJsonPointerSegment(std::string_view raw) {
+  std::string decoded;
+  decoded.reserve(raw.size());
   for (std::size_t i = 0U; i < raw.size(); ++i) {
     if (raw[i] == '%') {
       if (i + 2U >= raw.size()) {
@@ -80,45 +83,40 @@ std::optional<std::string> DecodeUriSegment(std::string_view raw) {
       if (hi < 0 || lo < 0) {
         return std::nullopt;
       }
-      out.push_back(static_cast<char>((hi << 4) | lo));
+      decoded.push_back(static_cast<char>((hi << 4) | lo));
       i += 2U;
       continue;
     }
-    out.push_back(raw[i]);
+    decoded.push_back(raw[i]);
+  }
+  std::string out;
+  out.reserve(decoded.size());
+  for (std::size_t i = 0U; i < decoded.size(); ++i) {
+    if (decoded[i] == '~' && i + 1U < decoded.size()) {
+      if (decoded[i + 1U] == '1') {
+        out.push_back('/');
+        ++i;
+        continue;
+      }
+      if (decoded[i + 1U] == '0') {
+        out.push_back('~');
+        ++i;
+        continue;
+      }
+    }
+    out.push_back(decoded[i]);
   }
   return out;
 }
 
-std::string UnescapeJsonPointer(std::string_view segment) {
-  std::string key;
-  key.reserve(segment.size());
-  for (std::size_t i = 0U; i < segment.size(); ++i) {
-    if (segment[i] == '~' && i + 1U < segment.size()) {
-      if (segment[i + 1U] == '1') {
-        key.push_back('/');
-        ++i;
-        continue;
-      }
-      if (segment[i + 1U] == '0') {
-        key.push_back('~');
-        ++i;
-        continue;
-      }
-    }
-    key.push_back(segment[i]);
-  }
-  return key;
-}
-
-const pike::json::Value* ResolveLocalRef(std::string_view ref,
-                                         const pike::json::Value& root) {
+pike::json::View ResolveLocalRef(std::string_view ref, pike::json::View root) {
   if (ref == "#") {
-    return &root;
+    return root;
   }
   if (!ref.starts_with("#/")) {
-    return nullptr;
+    return {};
   }
-  const pike::json::Value* current = &root;
+  pike::json::View current = root;
   std::size_t pos = 2U;
   while (pos <= ref.size()) {
     const std::size_t slash = ref.find('/', pos);
@@ -126,17 +124,21 @@ const pike::json::Value* ResolveLocalRef(std::string_view ref,
                                          ? ref.substr(pos)
                                          : ref.substr(pos, slash - pos);
     if (!raw_seg.empty()) {
-      const std::optional<std::string> decoded = DecodeUriSegment(raw_seg);
-      if (!decoded.has_value()) {
-        return nullptr;
+      if (!current.IsObject()) {
+        return {};
       }
-      const std::string key = UnescapeJsonPointer(*decoded);
-      if (!current->IsObject()) {
-        return nullptr;
+      if (raw_seg.find_first_of("%~") == std::string_view::npos) {
+        current = current.Find(raw_seg);
+      } else {
+        const std::optional<std::string> key =
+            DecodeJsonPointerSegment(raw_seg);
+        if (!key.has_value()) {
+          return {};
+        }
+        current = current.Find(*key);
       }
-      current = current->Find(key);
-      if (current == nullptr) {
-        return nullptr;
+      if (!current) {
+        return {};
       }
     }
     if (slash == std::string_view::npos) {
@@ -144,10 +146,8 @@ const pike::json::Value* ResolveLocalRef(std::string_view ref,
     }
     pos = slash + 1U;
   }
-  if (current->IsBool() || current->IsObject()) {
-    return current;
-  }
-  return nullptr;
+  return (current.IsBool() || current.IsObject()) ? current
+                                                  : pike::json::View{};
 }
 
 bool IsJsIdentifier(std::string_view name) noexcept {
@@ -158,22 +158,20 @@ bool IsJsIdentifier(std::string_view name) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
            c == '$';
   };
-  auto is_part = [&](unsigned char c) noexcept {
-    return is_start(c) || (c >= '0' && c <= '9');
-  };
   if (!is_start(static_cast<unsigned char>(name.front()))) {
     return false;
   }
   for (std::size_t i = 1U; i < name.size(); ++i) {
-    if (!is_part(static_cast<unsigned char>(name[i]))) {
+    const auto c = static_cast<unsigned char>(name[i]);
+    if (!is_start(c) && !(c >= '0' && c <= '9')) {
       return false;
     }
   }
   return true;
 }
 
-std::string WriteJsonLiteral(const pike::json::Value& val) {
-  std::string out = pike::json::Write(val);
+std::string WriteJsonLiteral(pike::json::View val) {
+  std::string out = val.AsRawJson();
   return out.empty() ? std::string{"unknown"} : out;
 }
 
@@ -189,7 +187,7 @@ std::string SanitizeSingleLineComment(std::string_view raw) {
   std::string out;
   out.reserve(raw.size());
   for (std::size_t i = 0U; i < raw.size(); ++i) {
-    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    const auto c = static_cast<unsigned char>(raw[i]);
     if (c == '\r' || c == '\n') {
       out += "\\n";
       continue;
@@ -246,7 +244,7 @@ std::string FormatDocComment(std::string_view description,
     }
     escaped.push_back(trimmed[i]);
   }
-  std::vector<std::string> lines;
+  std::vector<std::string_view> lines;
   std::size_t pos = 0U;
   while (pos <= escaped.size()) {
     const std::size_t nl = escaped.find('\n', pos);
@@ -257,25 +255,25 @@ std::string FormatDocComment(std::string_view description,
     if (!line.empty() && line.back() == '\r') {
       line.remove_suffix(1U);
     }
-    lines.emplace_back(line);
+    lines.push_back(line);
     if (nl == std::string_view::npos) {
       break;
     }
     pos = nl + 1U;
   }
   if (lines.size() == 1U) {
-    return std::string{indent} + "/** " + lines[0] + " */\n";
+    return std::string{indent} + "/** " + std::string{lines[0]} + " */\n";
   }
   std::string out;
   out.append(indent);
   out += "/**\n";
-  for (const std::string& line : lines) {
+  for (const std::string_view line : lines) {
     out.append(indent);
     if (line.empty()) {
       out += " *\n";
     } else {
       out += " * ";
-      out += line;
+      out.append(line);
       out.push_back('\n');
     }
   }
@@ -309,12 +307,6 @@ std::string UnionTypes(std::vector<std::string> types) {
   return out;
 }
 
-const pike::json::Value* FindField(const pike::json::Object& obj,
-                                   std::string_view key) noexcept {
-  const auto it = obj.find(key);
-  return it == obj.end() ? nullptr : &it->second;
-}
-
 std::string FormatNumberCompact(double v) {
   if (!std::isfinite(v)) {
     return {};
@@ -326,134 +318,149 @@ std::string FormatNumberCompact(double v) {
   if (std::abs(v) <= kMaxExactInt && std::trunc(v) == v) {
     return std::to_string(static_cast<std::int64_t>(v));
   }
-  return pike::json::Write(pike::json::Value{v});
+  std::array<char, 64> buf{};
+  const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+  if (ec == std::errc{}) {
+    return std::string{buf.data(), ptr};
+  }
+  return {};
 }
 
-std::vector<const pike::json::Object*> CollectConstraintBranches(
-    const pike::json::Object& prop) {
-  // Optional fields such as Pydantic `int | None` keep constraints inside the
-  // single non-null branch of `anyOf`/`oneOf`.
-  std::vector<const pike::json::Object*> branches{&prop};
-  const pike::json::Value* variants = FindField(prop, "anyOf");
-  if (variants == nullptr || !variants->IsArray()) {
-    variants = FindField(prop, "oneOf");
+// Optional fields such as Pydantic `int | None` keep constraints inside the
+// single non-null branch of `anyOf`/`oneOf`.
+struct ConstraintBranches {
+  std::array<pike::json::View, 2> items{};
+  std::size_t count{0};
+
+  [[nodiscard]] std::span<const pike::json::View> Span() const noexcept {
+    return {items.data(), count};
   }
-  if (variants == nullptr || !variants->IsArray()) {
-    return branches;
+};
+
+ConstraintBranches CollectConstraintBranches(pike::json::View prop) noexcept {
+  ConstraintBranches out{};
+  out.items[out.count++] = prop;
+  pike::json::View variants = prop.Find("anyOf");
+  if (!variants.IsArray()) {
+    variants = prop.Find("oneOf");
   }
-  const pike::json::Object* single_non_null = nullptr;
+  if (!variants.IsArray()) {
+    return out;
+  }
+  pike::json::View single_non_null{};
   std::size_t non_null_count = 0U;
-  for (const pike::json::Value& v : *variants->AsArray()) {
-    const pike::json::Object* vobj = v.AsObject();
-    if (vobj == nullptr) {
+  for (auto it = variants.ArrayIter(); it.Next();) {
+    const pike::json::View v = it.Value();
+    if (!v.IsObject()) {
       ++non_null_count;
       continue;
     }
-    const pike::json::Value* vtype = FindField(*vobj, "type");
-    if (vtype != nullptr) {
-      if (const std::string* s = vtype->AsString();
-          s != nullptr && *s == "null") {
-        continue;
-      }
+    if (v.GetString("type") == std::optional<std::string_view>{"null"}) {
+      continue;
     }
     ++non_null_count;
-    single_non_null = vobj;
+    single_non_null = v;
   }
-  if (non_null_count == 1U && single_non_null != nullptr) {
-    branches.push_back(single_non_null);
+  if (non_null_count == 1U && single_non_null) {
+    out.items[out.count++] = single_non_null;
   }
-  return branches;
+  return out;
 }
 
-bool HasIntegerType(const pike::json::Object& obj) {
-  const pike::json::Value* t = FindField(obj, "type");
-  if (t == nullptr) {
+bool HasIntegerType(pike::json::View obj) noexcept {
+  const pike::json::View t = obj.Find("type");
+  if (!t) {
     return false;
   }
-  if (const std::string* s = t->AsString()) {
+  if (const auto s = t.AsString()) {
     return *s == "integer";
   }
-  const pike::json::Array* arr = t->AsArray();
-  if (arr == nullptr) {
+  if (!t.IsArray()) {
     return false;
   }
-  for (const pike::json::Value& item : *arr) {
-    if (const std::string* s = item.AsString();
-        s != nullptr && *s == "integer") {
+  for (auto it = t.ArrayIter(); it.Next();) {
+    if (it.Value().AsString() == std::optional<std::string_view>{"integer"}) {
       return true;
     }
   }
   return false;
 }
 
-std::optional<double> ReadNumericBound(const pike::json::Object& obj,
-                                       std::string_view keyword) {
-  auto is_true_bool = [&](std::string_view key) {
-    const pike::json::Value* f = FindField(obj, key);
-    return f != nullptr && f->AsBool().value_or(false);
-  };
-  auto read_num = [&](std::string_view key) -> std::optional<double> {
-    const pike::json::Value* v = FindField(obj, key);
-    return v != nullptr ? v->AsDouble() : std::nullopt;
-  };
+struct BoundRule {
+  std::string_view keyword;
+  std::string_view draft4_bool_key;
+  std::string_view draft4_num_key;
+  bool take_max;
+};
+
+constexpr std::array<BoundRule, 8> kBoundRules{{
+    {"minimum", "exclusiveMinimum", {}, true},
+    {"exclusiveMinimum", "exclusiveMinimum", "minimum", true},
+    {"minLength", {}, {}, true},
+    {"minItems", {}, {}, true},
+    {"maximum", "exclusiveMaximum", {}, false},
+    {"exclusiveMaximum", "exclusiveMaximum", "maximum", false},
+    {"maxLength", {}, {}, false},
+    {"maxItems", {}, {}, false},
+}};
+
+constexpr std::array<std::string_view, 3> kScalarConstraintKeywords{
+    "multipleOf", "pattern", "format"};
+
+std::optional<double> ReadNumericBound(pike::json::View obj,
+                                       const BoundRule& rule) noexcept {
   // Handle Draft-04 boolean exclusiveMinimum/exclusiveMaximum paired with
   // numeric minimum/maximum.
-  if (keyword == "minimum" && is_true_bool("exclusiveMinimum")) {
-    return std::nullopt;
+  if (!rule.draft4_bool_key.empty() &&
+      obj.GetBool(rule.draft4_bool_key).value_or(false)) {
+    return rule.draft4_num_key.empty() ? std::nullopt
+                                       : obj.GetDouble(rule.draft4_num_key);
   }
-  if (keyword == "exclusiveMinimum" && is_true_bool("exclusiveMinimum")) {
-    return read_num("minimum");
-  }
-  if (keyword == "maximum" && is_true_bool("exclusiveMaximum")) {
-    return std::nullopt;
-  }
-  if (keyword == "exclusiveMaximum" && is_true_bool("exclusiveMaximum")) {
-    return read_num("maximum");
-  }
-  return read_num(keyword);
+  return obj.GetDouble(rule.keyword);
 }
 
-void AppendBoundTags(std::span<const pike::json::Object* const> branches,
-                     std::span<const std::string_view> keywords, bool take_max,
-                     std::vector<std::string>& tags) {
-  for (const std::string_view kw : keywords) {
+std::string RenderConstraintTags(pike::json::View schema) {
+  if (!schema.IsObject()) {
+    return {};
+  }
+  const ConstraintBranches branch_set = CollectConstraintBranches(schema);
+  const std::span<const pike::json::View> branches = branch_set.Span();
+
+  std::vector<std::string> tags;
+  if (std::ranges::any_of(branches, HasIntegerType)) {
+    tags.emplace_back("@integer");
+  }
+
+  for (const BoundRule& rule : kBoundRules) {
     std::optional<double> best;
-    for (const auto* b : branches) {
-      const auto val = ReadNumericBound(*b, kw);
+    for (const pike::json::View b : branches) {
+      const auto val = ReadNumericBound(b, rule);
       if (!val.has_value()) {
         continue;
       }
-      if (!best.has_value()) {
-        best = val;
-      } else {
-        best = take_max ? std::max(*best, *val) : std::min(*best, *val);
-      }
+      best = !best.has_value() ? val
+                               : (rule.take_max ? std::max(*best, *val)
+                                                : std::min(*best, *val));
     }
     if (best.has_value()) {
       const std::string num = FormatNumberCompact(*best);
       if (!num.empty()) {
-        tags.push_back("@" + std::string{kw} + " " + num);
+        tags.push_back("@" + std::string{rule.keyword} + " " + num);
       }
     }
   }
-}
 
-void AppendScalarConstraintTags(
-    std::span<const pike::json::Object* const> branches,
-    std::vector<std::string>& tags) {
-  constexpr auto kOtherKeywords =
-      std::to_array<std::string_view>({"multipleOf", "pattern", "format"});
-  for (const std::string_view kw : kOtherKeywords) {
+  for (const std::string_view kw : kScalarConstraintKeywords) {
     std::unordered_set<std::string> seen;
-    for (const auto* b : branches) {
-      const pike::json::Value* v = FindField(*b, kw);
-      if (v == nullptr) {
+    for (const pike::json::View b : branches) {
+      const pike::json::View v = b.Find(kw);
+      if (!v) {
         continue;
       }
       std::string formatted;
-      if (const std::string* s = v->AsString()) {
-        formatted = *s;
-      } else if (const std::optional<double> d = v->AsDouble()) {
+      if (const auto s = v.AsString()) {
+        formatted.assign(*s);
+      } else if (const auto d = v.AsDouble()) {
         formatted = FormatNumberCompact(*d);
       }
       if (!formatted.empty() && seen.insert(formatted).second) {
@@ -461,43 +468,17 @@ void AppendScalarConstraintTags(
       }
     }
   }
-}
 
-std::string RenderConstraintTags(const pike::json::Value& schema) {
-  const pike::json::Object* prop = schema.AsObject();
-  if (prop == nullptr) {
-    return {};
+  if (std::ranges::any_of(branches, [](pike::json::View b) {
+        return b.GetBool("uniqueItems").value_or(false);
+      })) {
+    tags.emplace_back("@uniqueItems");
   }
-  const std::vector<const pike::json::Object*> branches =
-      CollectConstraintBranches(*prop);
-
-  std::vector<std::string> tags;
-  if (std::any_of(branches.begin(), branches.end(),
-                  [](const auto* b) { return HasIntegerType(*b); })) {
-    tags.emplace_back("@integer");
+  if (const pike::json::View def = schema.Find("default");
+      def && !def.IsNull()) {
+    tags.push_back("@default " + WriteJsonLiteral(def));
   }
-
-  constexpr auto kLowerBounds = std::to_array<std::string_view>(
-      {"minimum", "exclusiveMinimum", "minLength", "minItems"});
-  constexpr auto kUpperBounds = std::to_array<std::string_view>(
-      {"maximum", "exclusiveMaximum", "maxLength", "maxItems"});
-  AppendBoundTags(branches, kLowerBounds, /*take_max=*/true, tags);
-  AppendBoundTags(branches, kUpperBounds, /*take_max=*/false, tags);
-  AppendScalarConstraintTags(branches, tags);
-
-  for (const auto* b : branches) {
-    if (const pike::json::Value* u = FindField(*b, "uniqueItems");
-        u != nullptr && u->AsBool().value_or(false)) {
-      tags.emplace_back("@uniqueItems");
-      break;
-    }
-  }
-  if (const pike::json::Value* def = FindField(*prop, "default");
-      def != nullptr && !def->IsNull()) {
-    tags.push_back("@default " + WriteJsonLiteral(*def));
-  }
-  if (const pike::json::Value* dep = FindField(*prop, "deprecated");
-      dep != nullptr && dep->AsBool().value_or(false)) {
+  if (schema.GetBool("deprecated").value_or(false)) {
     tags.emplace_back("@deprecated");
   }
 
@@ -514,37 +495,29 @@ std::string RenderConstraintTags(const pike::json::Value& schema) {
   return out;
 }
 
-std::string RenderSchemaNode(const pike::json::Value& schema,
-                             SchemaRenderContext& ctx);
+std::string RenderSchemaNode(pike::json::View schema, SchemaRenderContext& ctx);
 
-std::string RenderArrayType(const pike::json::Object& obj,
-                            SchemaRenderContext& ctx) {
-  if (const pike::json::Value* items = FindField(obj, "items");
-      items != nullptr && !items->IsArray()) {
-    return "Array<" + RenderSchemaNode(*items, ctx) + ">";
+std::string RenderArrayType(pike::json::View obj, SchemaRenderContext& ctx) {
+  if (const pike::json::View items = obj.Find("items");
+      items && !items.IsArray()) {
+    return "Array<" + RenderSchemaNode(items, ctx) + ">";
   }
-  const pike::json::Value* tuple = FindField(obj, "prefixItems");
-  if (tuple == nullptr || !tuple->IsArray()) {
-    const pike::json::Value* items = FindField(obj, "items");
-    if (items != nullptr && items->IsArray()) {
-      tuple = items;
-    } else {
-      tuple = nullptr;
-    }
+  pike::json::View tuple = obj.Find("prefixItems");
+  if (!tuple.IsArray()) {
+    const pike::json::View items = obj.Find("items");
+    tuple = items.IsArray() ? items : pike::json::View{};
   }
-  if (tuple != nullptr) {
-    if (const pike::json::Array* arr = tuple->AsArray();
-        arr != nullptr && !arr->empty()) {
-      std::string out = "[";
-      for (std::size_t i = 0U; i < arr->size(); ++i) {
-        if (i > 0U) {
-          out += ", ";
-        }
-        out += RenderSchemaNode((*arr)[i], ctx);
+  if (tuple.IsArray() && tuple.Size() > 0U) {
+    std::string out = "[";
+    std::size_t idx = 0U;
+    for (auto it = tuple.ArrayIter(); it.Next(); ++idx) {
+      if (idx > 0U) {
+        out += ", ";
       }
-      out.push_back(']');
-      return out;
+      out += RenderSchemaNode(it.Value(), ctx);
     }
+    out.push_back(']');
+    return out;
   }
   return "unknown[]";
 }
@@ -561,54 +534,44 @@ std::string IndentMultiline(std::string_view text, std::string_view indent) {
   return out;
 }
 
-std::string RenderObjectType(const pike::json::Object& obj,
-                             SchemaRenderContext& ctx) {
-  const pike::json::Value* props_node = FindField(obj, "properties");
-  const pike::json::Object* props =
-      props_node != nullptr ? props_node->AsObject() : nullptr;
+std::string RenderObjectType(pike::json::View obj, SchemaRenderContext& ctx) {
+  const pike::json::View props_node = obj.Find("properties");
 
-  std::unordered_set<std::string> required;
-  if (const pike::json::Value* req_node = FindField(obj, "required");
-      req_node != nullptr) {
-    if (const pike::json::Array* req_arr = req_node->AsArray()) {
-      for (const pike::json::Value& r : *req_arr) {
-        if (const std::string* s = r.AsString()) {
-          required.insert(*s);
-        }
+  std::unordered_set<std::string_view> required;
+  if (const pike::json::View req_node = obj.Find("required");
+      req_node.IsArray()) {
+    for (auto it = req_node.ArrayIter(); it.Next();) {
+      if (const auto s = it.Value().AsString()) {
+        required.insert(*s);
       }
     }
   }
 
-  std::vector<std::string> prop_names;
-  if (props != nullptr) {
-    prop_names.reserve(props->size());
-    for (const auto& [key, _val] : *props) {
-      prop_names.push_back(key);
+  std::vector<std::pair<std::string_view, pike::json::View>> props;
+  if (props_node.IsObject()) {
+    props.reserve(props_node.Size());
+    for (auto it = props_node.ObjectIter(); it.Next();) {
+      props.emplace_back(it.Key(), it.Value());
     }
-    std::sort(prop_names.begin(), prop_names.end());
+    std::ranges::sort(
+        props, [](const auto& a, const auto& b) { return a.first < b.first; });
   }
 
   std::vector<std::string> members;
-  members.reserve(prop_names.size() + 1U);
+  members.reserve(props.size() + 1U);
   std::vector<std::vector<std::string>> comments;
-  comments.reserve(prop_names.size());
+  comments.reserve(props.size());
   bool any_comment = false;
 
-  for (const std::string& name : prop_names) {
-    const pike::json::Value& prop_schema = props->find(name)->second;
+  for (const auto& [name, prop_schema] : props) {
     const std::string_view opt = required.contains(name) ? "" : "?";
     members.push_back(PropertyKey(name) + std::string{opt} + ": " +
                       RenderSchemaNode(prop_schema, ctx) + ";");
 
     std::vector<std::string> prop_comments;
-    if (ctx.include_descriptions) {
-      if (const pike::json::Object* prop_obj = prop_schema.AsObject()) {
-        if (const pike::json::Value* desc = FindField(*prop_obj, "description");
-            desc != nullptr) {
-          if (const std::string* s = desc->AsString()) {
-            prop_comments = SplitTrimmedLines(*s);
-          }
-        }
+    if (ctx.include_descriptions && prop_schema.IsObject()) {
+      if (const auto desc = prop_schema.GetString("description")) {
+        prop_comments = SplitTrimmedLines(*desc);
       }
     }
     if (ctx.include_tags) {
@@ -623,15 +586,15 @@ std::string RenderObjectType(const pike::json::Object& obj,
     comments.push_back(std::move(prop_comments));
   }
 
-  const pike::json::Value* additional = FindField(obj, "additionalProperties");
+  const pike::json::View additional = obj.Find("additionalProperties");
   const std::optional<bool> additional_bool =
-      additional != nullptr ? additional->AsBool() : std::nullopt;
-  if (additional != nullptr && additional_bool != std::optional<bool>{false}) {
+      additional ? additional.AsBool() : std::nullopt;
+  if (additional && additional_bool != std::optional<bool>{false}) {
     const std::string val_type = (additional_bool == std::optional<bool>{true})
                                      ? std::string{"unknown"}
-                                     : RenderSchemaNode(*additional, ctx);
+                                     : RenderSchemaNode(additional, ctx);
     members.push_back("[key: string]: " + val_type + ";");
-  } else if (additional == nullptr && prop_names.empty()) {
+  } else if (!additional && props.empty()) {
     members.push_back("[key: string]: unknown;");
   }
 
@@ -652,7 +615,7 @@ std::string RenderObjectType(const pike::json::Object& obj,
   }
 
   std::string out = "{\n";
-  for (std::size_t i = 0U; i < prop_names.size(); ++i) {
+  for (std::size_t i = 0U; i < props.size(); ++i) {
     for (const std::string& line : comments[i]) {
       out.append(kIndent);
       out += "// ";
@@ -663,7 +626,7 @@ std::string RenderObjectType(const pike::json::Object& obj,
     out += IndentMultiline(members[i], kIndent);
     out.push_back('\n');
   }
-  for (std::size_t i = prop_names.size(); i < members.size(); ++i) {
+  for (std::size_t i = props.size(); i < members.size(); ++i) {
     out.append(kIndent);
     out += IndentMultiline(members[i], kIndent);
     out.push_back('\n');
@@ -672,20 +635,20 @@ std::string RenderObjectType(const pike::json::Object& obj,
   return out;
 }
 
-std::string RenderTypedObject(const pike::json::Object& obj,
-                              std::string_view type_name,
+std::string RenderTypedObject(pike::json::View obj, std::string_view type_name,
                               SchemaRenderContext& ctx) {
-  if (type_name == "string") {
-    return "string";
-  }
-  if (type_name == "number" || type_name == "integer") {
-    return "number";
-  }
-  if (type_name == "boolean") {
-    return "boolean";
-  }
-  if (type_name == "null") {
-    return "null";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 5>
+      kPrimitiveTypes{{
+          {"string", "string"},
+          {"number", "number"},
+          {"integer", "number"},
+          {"boolean", "boolean"},
+          {"null", "null"},
+      }};
+  for (const auto& [json_type, ts_type] : kPrimitiveTypes) {
+    if (type_name == json_type) {
+      return std::string{ts_type};
+    }
   }
   if (type_name == "array") {
     return RenderArrayType(obj, ctx);
@@ -696,11 +659,12 @@ std::string RenderTypedObject(const pike::json::Object& obj,
   return "unknown";
 }
 
-std::string RenderAllOfSchema(const pike::json::Array& all_arr,
+std::string RenderAllOfSchema(pike::json::View all_arr,
                               SchemaRenderContext& ctx) {
   std::vector<std::string> parts;
-  for (const pike::json::Value& part : all_arr) {
-    std::string rendered = RenderSchemaNode(part, ctx);
+  parts.reserve(all_arr.Size());
+  for (auto it = all_arr.ArrayIter(); it.Next();) {
+    std::string rendered = RenderSchemaNode(it.Value(), ctx);
     if (rendered == "unknown") {
       continue;
     }
@@ -722,13 +686,13 @@ std::string RenderAllOfSchema(const pike::json::Array& all_arr,
   return out;
 }
 
-std::string RenderTypeNode(const pike::json::Object& obj,
-                           const pike::json::Value& type_node,
+std::string RenderTypeNode(pike::json::View obj, pike::json::View type_node,
                            SchemaRenderContext& ctx) {
-  if (const pike::json::Array* type_arr = type_node.AsArray()) {
+  if (type_node.IsArray()) {
     std::vector<std::string> parts;
-    for (const pike::json::Value& entry : *type_arr) {
-      if (const std::string* s = entry.AsString()) {
+    parts.reserve(type_node.Size());
+    for (auto it = type_node.ArrayIter(); it.Next();) {
+      if (const auto s = it.Value().AsString()) {
         parts.push_back(RenderTypedObject(obj, *s, ctx));
       } else {
         parts.emplace_back("unknown");
@@ -736,13 +700,13 @@ std::string RenderTypeNode(const pike::json::Object& obj,
     }
     return UnionTypes(std::move(parts));
   }
-  if (const std::string* s = type_node.AsString()) {
+  if (const auto s = type_node.AsString()) {
     return RenderTypedObject(obj, *s, ctx);
   }
   return "unknown";
 }
 
-std::string RenderSchemaNode(const pike::json::Value& schema,
+std::string RenderSchemaNode(pike::json::View schema,
                              SchemaRenderContext& ctx) {
   if (ctx.depth >= kMaxSchemaRecursionDepth) {
     return "unknown";
@@ -752,89 +716,73 @@ std::string RenderSchemaNode(const pike::json::Value& schema,
   if (const std::optional<bool> b = schema.AsBool()) {
     return *b ? "unknown" : "never";
   }
-  const pike::json::Object* obj_ptr = schema.AsObject();
-  if (obj_ptr == nullptr) {
+  if (!schema.IsObject()) {
     return "unknown";
   }
 
-  const pike::json::Object& obj = *obj_ptr;
-
-  if (const pike::json::Value* ref_node = FindField(obj, "$ref");
-      ref_node != nullptr) {
-    if (const std::string* ref = ref_node->AsString()) {
-      if (ctx.root == nullptr || ctx.resolving.contains(*ref) ||
-          ctx.expansions >= ctx.max_ref_expansions) {
-        return "unknown";
-      }
-      const pike::json::Value* target = ResolveLocalRef(*ref, *ctx.root);
-      if (target == nullptr) {
-        return "unknown";
-      }
-      ++ctx.expansions;
-      ctx.resolving.insert(*ref);
-      const RefScopeGuard ref_guard{ctx.resolving, *ref};
-      return RenderSchemaNode(*target, ctx);
+  if (const auto ref = schema.GetString("$ref")) {
+    if (!ctx.root || ctx.resolving.contains(*ref) ||
+        ctx.expansions >= ctx.max_ref_expansions) {
+      return "unknown";
     }
-  }
-
-  if (const pike::json::Value* c = FindField(obj, "const"); c != nullptr) {
-    return WriteJsonLiteral(*c);
-  }
-  if (const pike::json::Value* en = FindField(obj, "enum"); en != nullptr) {
-    if (const pike::json::Array* en_arr = en->AsArray()) {
-      std::vector<std::string> literals;
-      literals.reserve(en_arr->size());
-      for (const pike::json::Value& item : *en_arr) {
-        literals.push_back(WriteJsonLiteral(item));
-      }
-      return UnionTypes(std::move(literals));
+    const pike::json::View target = ResolveLocalRef(*ref, ctx.root);
+    if (!target) {
+      return "unknown";
     }
+    ++ctx.expansions;
+    ctx.resolving.insert(*ref);
+    const RefScopeGuard ref_guard{ctx.resolving, *ref};
+    return RenderSchemaNode(target, ctx);
   }
 
-  const pike::json::Value* variants = FindField(obj, "anyOf");
-  if (variants == nullptr || !variants->IsArray()) {
-    variants = FindField(obj, "oneOf");
+  if (const pike::json::View c = schema.Find("const")) {
+    return WriteJsonLiteral(c);
   }
-  if (variants != nullptr) {
-    if (const pike::json::Array* var_arr = variants->AsArray()) {
-      std::vector<std::string> parts;
-      parts.reserve(var_arr->size());
-      for (const pike::json::Value& v : *var_arr) {
-        parts.push_back(RenderSchemaNode(v, ctx));
-      }
-      return UnionTypes(std::move(parts));
+  if (const pike::json::View en = schema.Find("enum"); en.IsArray()) {
+    std::vector<std::string> literals;
+    literals.reserve(en.Size());
+    for (auto it = en.ArrayIter(); it.Next();) {
+      literals.push_back(WriteJsonLiteral(it.Value()));
     }
+    return UnionTypes(std::move(literals));
   }
 
-  if (const pike::json::Value* all_of = FindField(obj, "allOf");
-      all_of != nullptr) {
-    if (const pike::json::Array* all_arr = all_of->AsArray()) {
-      return RenderAllOfSchema(*all_arr, ctx);
+  pike::json::View variants = schema.Find("anyOf");
+  if (!variants.IsArray()) {
+    variants = schema.Find("oneOf");
+  }
+  if (variants.IsArray()) {
+    std::vector<std::string> parts;
+    parts.reserve(variants.Size());
+    for (auto it = variants.ArrayIter(); it.Next();) {
+      parts.push_back(RenderSchemaNode(it.Value(), ctx));
     }
+    return UnionTypes(std::move(parts));
   }
 
-  if (const pike::json::Value* type_node = FindField(obj, "type");
-      type_node != nullptr) {
-    return RenderTypeNode(obj, *type_node, ctx);
+  if (const pike::json::View all_of = schema.Find("allOf"); all_of.IsArray()) {
+    return RenderAllOfSchema(all_of, ctx);
   }
 
-  if (FindField(obj, "properties") != nullptr ||
-      FindField(obj, "additionalProperties") != nullptr ||
-      FindField(obj, "required") != nullptr) {
-    return RenderObjectType(obj, ctx);
+  if (const pike::json::View type_node = schema.Find("type")) {
+    return RenderTypeNode(schema, type_node, ctx);
   }
-  if (FindField(obj, "items") != nullptr ||
-      FindField(obj, "prefixItems") != nullptr) {
-    return RenderArrayType(obj, ctx);
+
+  if (schema.Contains("properties") ||
+      schema.Contains("additionalProperties") || schema.Contains("required")) {
+    return RenderObjectType(schema, ctx);
+  }
+  if (schema.Contains("items") || schema.Contains("prefixItems")) {
+    return RenderArrayType(schema, ctx);
   }
   return "unknown";
 }
 
-std::string RenderReturnType(const ToolDeclarationInput& tool,
+std::string RenderReturnType(const ToolMetadataView& tool,
                              std::size_t max_chars) {
   if (tool.return_type_override.has_value() &&
       !tool.return_type_override->empty()) {
-    return *tool.return_type_override;
+    return std::string{*tool.return_type_override};
   }
   if (tool.output_schema_json.has_value() &&
       !pike::TrimAscii(*tool.output_schema_json).empty()) {
@@ -843,11 +791,11 @@ std::string RenderReturnType(const ToolDeclarationInput& tool,
   return "string";
 }
 
-std::string RenderMemberBlock(const ToolDeclarationInput& tool,
+std::string RenderMemberBlock(const ToolMetadataView& tool,
                               std::size_t input_max_chars) {
   std::string out = FormatDocComment(tool.description, kIndent);
-  if (!tool.raw_name.empty() && !tool.js_name.empty() &&
-      tool.raw_name != tool.js_name) {
+  const std::string js_name = NormalizeCodemodeIdentifier(tool.raw_name);
+  if (!tool.raw_name.empty() && tool.raw_name != js_name) {
     out.append(kIndent);
     out += "// raw name: tools[\"";
     out += SanitizeSingleLineComment(tool.raw_name);
@@ -868,45 +816,35 @@ std::string RenderJsonSchemaAsTypeScript(std::string_view schema_json,
   if (pike::TrimAscii(schema_json).empty()) {
     return "unknown";
   }
-  const auto parsed = pike::json::Parse(schema_json);
-  if (!parsed.has_value()) {
+  const auto doc = pike::json::ParseDoc(schema_json);
+  if (!doc.has_value()) {
     return "unknown";
   }
-  const pike::json::Value& root = *parsed;
+  const pike::json::View root = doc->Root();
 
-  auto attempt = [&](bool include_tags, bool include_descriptions) {
+  constexpr std::array<std::pair<bool, bool>, 3> kDegradePasses{{
+      {true, true},
+      {false, true},
+      {false, false},
+  }};
+  for (const auto& [include_tags, include_descriptions] : kDegradePasses) {
     SchemaRenderContext ctx{
-        .root = &root,
+        .root = root,
         .max_ref_expansions = max_ref_expansions,
         .include_tags = include_tags,
         .include_descriptions = include_descriptions,
     };
-    return RenderSchemaNode(root, ctx);
-  };
-
-  std::string full = attempt(/*include_tags=*/true,
-                             /*include_descriptions=*/true);
-  if (max_chars == 0U || full.size() <= max_chars) {
-    return full;
-  }
-  std::string untagged = attempt(/*include_tags=*/false,
-                                 /*include_descriptions=*/true);
-  if (untagged.size() <= max_chars) {
-    return untagged;
-  }
-  std::string bare = attempt(/*include_tags=*/false,
-                             /*include_descriptions=*/false);
-  if (bare.size() <= max_chars) {
-    return bare;
+    std::string rendered = RenderSchemaNode(root, ctx);
+    if (max_chars == 0U || rendered.size() <= max_chars) {
+      return rendered;
+    }
   }
   return "unknown";
 }
 
-std::string RenderToolSignature(const ToolDeclarationInput& tool,
+std::string RenderToolSignature(const ToolMetadataView& tool,
                                 std::size_t input_max_chars) {
-  const std::string ident = !tool.js_name.empty()
-                                ? tool.js_name
-                                : NormalizeCodemodeIdentifier(tool.raw_name);
+  const std::string ident = NormalizeCodemodeIdentifier(tool.raw_name);
   const std::string input = pike::TrimAscii(tool.input_schema_json).empty()
                                 ? std::string{"unknown"}
                                 : RenderJsonSchemaAsTypeScript(
@@ -915,12 +853,12 @@ std::string RenderToolSignature(const ToolDeclarationInput& tool,
   return ident + "(args: " + input + "): Promise<" + ret + ">;";
 }
 
-std::string RenderToolDescription(const ToolDeclarationInput& tool,
+std::string RenderToolDescription(const ToolMetadataView& tool,
                                   std::size_t input_max_chars) {
   std::string out;
   if (!tool.namespace_name.empty()) {
-    out += "// namespace: " + tool.namespace_name + " (" +
-           (tool.is_deferred ? "deferred" : "direct") +
+    out += "// namespace: " + std::string{tool.namespace_name} + " (" +
+           (tool.IsDeferred() ? "deferred" : "direct") +
            (tool.read_only ? ", read_only" : "") + ")\n";
   }
   out += "declare const tools: {\n";
@@ -929,32 +867,31 @@ std::string RenderToolDescription(const ToolDeclarationInput& tool,
   return out;
 }
 
-std::string RenderNamespaceDescription(
-    const NamespaceDeclarationInfo& ns,
-    std::span<const ToolDeclarationInput> tools, std::size_t max_chars) {
-  std::string header = "// namespace: " + ns.name + " (" +
-                       std::to_string(tools.size()) +
-                       (tools.size() == 1U ? " tool)\n" : " tools)\n");
+std::string RenderNamespaceDescription(const NamespaceDeclarationInfo& ns,
+                                       std::span<const ToolMetadataView> tools,
+                                       std::size_t max_chars) {
+  std::string out = "// namespace: " + std::string{ns.name} + " (" +
+                    std::to_string(tools.size()) +
+                    (tools.size() == 1U ? " tool)\n" : " tools)\n");
   if (!pike::TrimAscii(ns.description).empty()) {
     for (const std::string& line : SplitTrimmedLines(ns.description)) {
-      header += "// " + line + "\n";
+      out += "// " + line + "\n";
     }
   }
   if (!pike::TrimAscii(ns.instructions).empty()) {
-    header += "// instructions:\n";
+    out += "// instructions:\n";
     for (const std::string& line : SplitTrimmedLines(ns.instructions)) {
-      header += "//   " + line + "\n";
+      out += "//   " + line + "\n";
     }
   }
 
-  std::string out = header;
   out += "declare const tools: {\n";
   std::size_t omitted = 0U;
+  const std::size_t per_tool_budget =
+      max_chars > 0U
+          ? std::min<std::size_t>(kDefaultInputSchemaMaxChars, max_chars / 2U)
+          : kDefaultInputSchemaMaxChars;
   for (std::size_t i = 0U; i < tools.size(); ++i) {
-    const std::size_t per_tool_budget =
-        max_chars > 0U
-            ? std::min<std::size_t>(kDefaultInputSchemaMaxChars, max_chars / 2U)
-            : kDefaultInputSchemaMaxChars;
     std::string block = RenderMemberBlock(tools[i], per_tool_budget);
     if (max_chars > 0U && i > 0U &&
         out.size() + block.size() + 96U > max_chars) {
@@ -973,7 +910,7 @@ std::string RenderNamespaceDescription(
 }
 
 std::string RenderCodemodeToolDescription(
-    std::span<const ToolDeclarationInput> direct_tools,
+    std::span<const ToolMetadataView> direct_tools,
     std::size_t inline_max_chars) {
   std::string out =
       "Execute JavaScript inside a stateless, process-isolated QuickJS "
@@ -1018,7 +955,7 @@ std::string RenderCodemodeToolDescription(
           ? std::min<std::size_t>(2'000U, inline_max_chars / 2U)
           : 2'000U;
   for (std::size_t i = 0U; i < direct_tools.size(); ++i) {
-    if (direct_tools[i].is_deferred) {
+    if (direct_tools[i].IsDeferred()) {
       continue;
     }
     const std::string sig = RenderToolSignature(direct_tools[i], per_tool_cap);
@@ -1029,7 +966,7 @@ std::string RenderCodemodeToolDescription(
     if (inline_max_chars > 0U && included > 0U &&
         block.size() + member.size() + 120U > inline_max_chars) {
       for (std::size_t j = i; j < direct_tools.size(); ++j) {
-        if (!direct_tools[j].is_deferred) {
+        if (!direct_tools[j].IsDeferred()) {
           ++omitted;
         }
       }
