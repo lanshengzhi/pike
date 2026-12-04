@@ -1,6 +1,6 @@
 #include "BuiltinToolCall.hpp"
 
-#include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <charconv>
@@ -10,207 +10,248 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
+
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::tui::ReadToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::ReadToolCall;
+    return std::tuple{
+        Field("path", &T::path),
+        Field("offset", &T::offset),
+        Field("limit", &T::limit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::WriteToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::WriteToolCall;
+    return std::tuple{
+        Field("path", &T::path),
+        Field("content", &T::content),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::EditToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::EditToolCall;
+    return std::tuple{Field("path", &T::path)};
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::BashToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::BashToolCall;
+    return std::tuple{
+        Field("command", &T::command),
+        Field("timeout", &T::timeout),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::BashStopToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::BashStopToolCall;
+    return std::tuple{Field("id", &T::id)};
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::GrepToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::GrepToolCall;
+    return std::tuple{
+        Field("pattern", &T::pattern),
+        Field("path", &T::path),
+        Field("glob", &T::glob),
+        Field("limit", &T::limit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::FindToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::FindToolCall;
+    return std::tuple{
+        Field("pattern", &T::pattern),
+        Field("path", &T::path),
+        Field("limit", &T::limit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::LsToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::LsToolCall;
+    return std::tuple{
+        Field("path", &T::path),
+        Field("limit", &T::limit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::ToolSearchToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::ToolSearchToolCall;
+    return std::tuple{
+        Field("query", &T::query),
+        Field("limit", &T::limit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tui::CodemodeToolCall> {
+  static constexpr auto Fields() {
+    using T = pike::tui::CodemodeToolCall;
+    return std::tuple{
+        Field("code", &T::code),
+        Field("timeout_ms", &T::timeout_ms),
+        Field("max_output_tokens", &T::max_output_tokens),
+    };
+  }
+};
+
+}  // namespace pike::json
 
 namespace pike::tui {
 namespace {
-namespace builtin_tc {
 
-std::optional<pike::json::Doc> ParseArgsDoc(std::string_view arguments_json) {
-  if (pike::TrimAscii(arguments_json).empty()) {
-    return std::nullopt;
+constexpr pike::json::DecodePolicy kTolerantDecodePolicy{
+    .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
+    .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
+};
+
+template <typename CallT>
+CallT DecodeTolerant(pike::json::View root) {
+  CallT call{};
+  if (root.IsObject()) {
+    (void)pike::json::FromJson(root, call, kTolerantDecodePolicy);
   }
-  auto doc = pike::json::ParseDoc(arguments_json);
-  if (!doc.has_value() || !doc->Root().IsObject()) {
-    return std::nullopt;
-  }
-  return std::move(*doc);
+  return call;
 }
 
-std::optional<std::int64_t> ParseInt64(std::string_view text) noexcept {
-  if (text.empty()) {
-    return std::nullopt;
+void ApplyLegacyPathFallback(pike::json::View root,
+                             std::optional<std::string>& path) {
+  if (!path.has_value() && root.IsObject()) {
+    if (const auto legacy = root.GetString("file_path"); legacy.has_value()) {
+      path.emplace(*legacy);
+    }
   }
-  std::int64_t value = 0;
-  const char* begin = text.data();
-  const char* end = begin + text.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  if (ec != std::errc{} || ptr != end) {
-    return std::nullopt;
-  }
-  return value;
 }
 
-std::optional<std::uint64_t> ParseUint64(std::string_view text) noexcept {
-  if (text.empty()) {
-    return std::nullopt;
+template <typename IntT>
+void ApplyLegacyIntFallback(pike::json::View root, std::string_view key,
+                            std::optional<IntT>& out) {
+  if (out.has_value() || !root.IsObject()) {
+    return;
   }
-  std::uint64_t value = 0;
-  const char* begin = text.data();
-  const char* end = begin + text.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  if (ec != std::errc{} || ptr != end) {
-    return std::nullopt;
-  }
-  return value;
-}
-
-std::optional<std::string> DecodeStringField(pike::json::View obj,
-                                             std::string_view key) {
-  if (const auto s = obj.GetString(key); s.has_value()) {
-    return std::string{*s};
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string> DecodePathField(pike::json::View obj) {
-  if (auto p = DecodeStringField(obj, "path"); p.has_value()) {
-    return p;
-  }
-  return DecodeStringField(obj, "file_path");
-}
-
-std::optional<std::int64_t> DecodeInt64Field(pike::json::View obj,
-                                             std::string_view key) {
-  const pike::json::View v = obj.Find(key);
+  const pike::json::View v = root.Find(key);
   if (!v) {
-    return std::nullopt;
+    return;
   }
-  if (const auto i = v.AsInt64(); i.has_value()) {
-    return i;
-  }
-  if (const auto d = v.AsDouble(); d.has_value() && std::isfinite(*d) &&
-                                   *d >= -0x1p63 && *d < 0x1p63 &&
-                                   std::trunc(*d) == *d) {
-    return static_cast<std::int64_t>(*d);
+  if (const auto d = v.AsDouble();
+      d.has_value() && std::isfinite(*d) && std::trunc(*d) == *d) {
+    if constexpr (std::is_signed_v<IntT>) {
+      if (*d >= -0x1p63 && *d < 0x1p63) {
+        out = static_cast<IntT>(*d);
+        return;
+      }
+    } else {
+      if (*d >= 0.0 && *d < 0x1p64) {
+        out = static_cast<IntT>(*d);
+        return;
+      }
+    }
   }
   if (const auto s = v.AsString(); s.has_value()) {
-    return ParseInt64(pike::TrimAscii(*s));
+    const std::string_view trimmed = pike::TrimAscii(*s);
+    IntT val{};
+    const auto [ptr, ec] =
+        std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
+    if (!trimmed.empty() && ec == std::errc{} &&
+        ptr == trimmed.data() + trimmed.size()) {
+      out = val;
+    }
   }
-  return std::nullopt;
 }
 
-std::optional<std::uint64_t> DecodeUint64Field(pike::json::View obj,
-                                               std::string_view key) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return std::nullopt;
-  }
-  if (const auto u = v.AsUint64(); u.has_value()) {
-    return u;
-  }
-  if (const auto d = v.AsDouble(); d.has_value() && std::isfinite(*d) &&
-                                   *d >= 0.0 && *d < 0x1p64 &&
-                                   std::trunc(*d) == *d) {
-    return static_cast<std::uint64_t>(*d);
-  }
-  if (const auto s = v.AsString(); s.has_value()) {
-    return ParseUint64(pike::TrimAscii(*s));
-  }
-  return std::nullopt;
-}
-
-std::optional<double> DecodeFiniteDoubleField(pike::json::View obj,
-                                              std::string_view key) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) {
-    return std::nullopt;
-  }
-  const auto d = v.AsDouble();
-  if (!d.has_value() || !std::isfinite(*d)) {
-    return std::nullopt;
-  }
-  return d;
-}
-
-}  // namespace builtin_tc
 }  // namespace
 
 DecodedToolCall DecodeBuiltinToolCall(std::string_view tool_name,
                                       std::string_view arguments_json) {
+  std::optional<pike::json::Doc> doc;
+  if (!pike::TrimAscii(arguments_json).empty()) {
+    if (auto parsed = pike::json::ParseDoc(arguments_json);
+        parsed.has_value() && parsed->Root().IsObject()) {
+      doc.emplace(std::move(*parsed));
+    }
+  }
+  const pike::json::View root = doc ? doc->Root() : pike::json::View{};
+
   if (tool_name == "read") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return ReadToolCall{
-        .path = builtin_tc::DecodePathField(root),
-        .offset = builtin_tc::DecodeInt64Field(root, "offset"),
-        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
-    };
+    auto call = DecodeTolerant<ReadToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    ApplyLegacyIntFallback(root, "offset", call.offset);
+    ApplyLegacyIntFallback(root, "limit", call.limit);
+    return call;
   }
   if (tool_name == "write") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return WriteToolCall{
-        .path = builtin_tc::DecodePathField(root),
-        .content = builtin_tc::DecodeStringField(root, "content"),
-    };
+    auto call = DecodeTolerant<WriteToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    return call;
   }
   if (tool_name == "edit") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return EditToolCall{
-        .path = builtin_tc::DecodePathField(root),
-    };
+    auto call = DecodeTolerant<EditToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    return call;
   }
   if (tool_name == "bash") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return BashToolCall{
-        .command = builtin_tc::DecodeStringField(root, "command"),
-        .timeout = builtin_tc::DecodeFiniteDoubleField(root, "timeout"),
-    };
+    return DecodeTolerant<BashToolCall>(root);
   }
   if (tool_name == "bash_stop") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return BashStopToolCall{
-        .id = builtin_tc::DecodeStringField(root, "id"),
-    };
+    return DecodeTolerant<BashStopToolCall>(root);
   }
   if (tool_name == "grep") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return GrepToolCall{
-        .pattern = builtin_tc::DecodeStringField(root, "pattern"),
-        .path = builtin_tc::DecodePathField(root),
-        .glob = builtin_tc::DecodeStringField(root, "glob"),
-        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
-    };
+    auto call = DecodeTolerant<GrepToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    ApplyLegacyIntFallback(root, "limit", call.limit);
+    return call;
   }
   if (tool_name == "find") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return FindToolCall{
-        .pattern = builtin_tc::DecodeStringField(root, "pattern"),
-        .path = builtin_tc::DecodePathField(root),
-        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
-    };
+    auto call = DecodeTolerant<FindToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    ApplyLegacyIntFallback(root, "limit", call.limit);
+    return call;
   }
   if (tool_name == "ls") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return LsToolCall{
-        .path = builtin_tc::DecodePathField(root),
-        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
-    };
+    auto call = DecodeTolerant<LsToolCall>(root);
+    ApplyLegacyPathFallback(root, call.path);
+    ApplyLegacyIntFallback(root, "limit", call.limit);
+    return call;
   }
   if (tool_name == "tool_search") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return ToolSearchToolCall{
-        .query = builtin_tc::DecodeStringField(root, "query"),
-        .limit = builtin_tc::DecodeInt64Field(root, "limit"),
-    };
+    auto call = DecodeTolerant<ToolSearchToolCall>(root);
+    ApplyLegacyIntFallback(root, "limit", call.limit);
+    return call;
   }
   if (tool_name == "codemode") {
-    const auto doc = builtin_tc::ParseArgsDoc(arguments_json);
-    const pike::json::View root = doc ? doc->Root() : pike::json::View{};
-    return CodemodeToolCall{
-        .code = builtin_tc::DecodeStringField(root, "code"),
-        .timeout_ms = builtin_tc::DecodeUint64Field(root, "timeout_ms"),
-        .max_output_tokens =
-            builtin_tc::DecodeUint64Field(root, "max_output_tokens"),
-    };
+    auto call = DecodeTolerant<CodemodeToolCall>(root);
+    ApplyLegacyIntFallback(root, "timeout_ms", call.timeout_ms);
+    ApplyLegacyIntFallback(root, "max_output_tokens", call.max_output_tokens);
+    return call;
   }
   return GenericToolCall{};
 }
@@ -218,10 +259,8 @@ DecodedToolCall DecodeBuiltinToolCall(std::string_view tool_name,
 std::string FormatReadRange(const ReadToolCall& call) {
   const bool has_offset = call.offset.has_value() && *call.offset != 0;
   const bool has_limit = call.limit.has_value() && *call.limit > 0;
-  if (!has_offset && !has_limit) {
-    return {};
-  }
-  if (call.limit.has_value() && *call.limit < 0) {
+  if ((!has_offset && !has_limit) ||
+      (call.limit.has_value() && *call.limit < 0)) {
     return {};
   }
   const std::int64_t start = has_offset ? *call.offset : 1;
@@ -234,20 +273,16 @@ std::string FormatReadRange(const ReadToolCall& call) {
     const auto lim = static_cast<std::uint64_t>(*call.limit);
     const std::int64_t end =
         (lim >= mag) ? -1 : (start + static_cast<std::int64_t>(lim - 1U));
-    if (end == start) {
-      return ":" + std::to_string(start);
-    }
-    return ":" + std::to_string(start) + ".." + std::to_string(end);
+    return end == start
+               ? (":" + std::to_string(start))
+               : (":" + std::to_string(start) + ".." + std::to_string(end));
   }
   std::string out = ":" + std::to_string(start);
-  if (!has_limit) {
+  if (!has_limit ||
+      *call.limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
     return out;
   }
-  if (*call.limit - 1 > std::numeric_limits<std::int64_t>::max() - start) {
-    return out;
-  }
-  const std::int64_t end = start + (*call.limit - 1);
-  return out + "-" + std::to_string(end);
+  return out + "-" + std::to_string(start + (*call.limit - 1));
 }
 
 }  // namespace pike::tui

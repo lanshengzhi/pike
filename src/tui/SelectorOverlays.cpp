@@ -584,7 +584,7 @@ void OverlayController::AppendModelOverlayBody(
 void OverlayController::HandleModelKey(const InputEvent& event,
                                        const KeybindingsManager& keybindings,
                                        OverlayHost& host) {
-  if (event.key == Key::kCtrlC) {
+  if (event.IsCtrl('c')) {
     if (!filter_.empty()) {
       filter_.clear();
       RebuildModelVisible(model_, filter_);
@@ -833,7 +833,7 @@ void OverlayController::AppendScopedModelsOverlayBody(
 void OverlayController::HandleScopedModelsOverlayKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     OverlayHost& host) {
-  if (event.key == Key::kCtrlC) {
+  if (event.IsCtrl('c')) {
     if (!filter_.empty()) {
       filter_.clear();
       selector_index_ = 0;
@@ -1004,7 +1004,7 @@ void OverlayController::AppendThinkingOverlayBody(
 void OverlayController::HandleThinkingKey(const InputEvent& event,
                                           const KeybindingsManager& keybindings,
                                           OverlayHost& host) {
-  if (event.key == Key::kCtrlC) {
+  if (event.IsCtrl('c')) {
     if (!filter_.empty()) {
       filter_.clear();
       thinking_.visible_indices.clear();
@@ -1170,8 +1170,7 @@ void OverlayController::HandleMcpOverlayKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     const pike::session::ReadModelBase& /*base*/, OverlayHost& host) {
   if (mcp_.search_active) {
-    if (event.key == Key::kCtrlC ||
-        keybindings.Matches(event, "tui.select.cancel")) {
+    if (event.IsCtrl('c') || keybindings.Matches(event, "tui.select.cancel")) {
       if (!filter_.empty()) {
         filter_.clear();
         RefreshMcpOverlay(mcp_.servers);
@@ -1189,8 +1188,7 @@ void OverlayController::HandleMcpOverlayKey(
     }
   }
 
-  if (event.key == Key::kCtrlC ||
-      keybindings.Matches(event, "tui.select.cancel")) {
+  if (event.IsCtrl('c') || keybindings.Matches(event, "tui.select.cancel")) {
     if (!filter_.empty()) {
       filter_.clear();
       mcp_.search_active = false;

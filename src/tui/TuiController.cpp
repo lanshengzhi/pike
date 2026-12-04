@@ -1254,7 +1254,7 @@ void TuiController::OnKey(const InputEvent& event) {
   }
 
   const bool is_clear =
-      keybindings_.Matches(event, "app.clear") || event.key == Key::kCtrlC;
+      keybindings_.Matches(event, "app.clear") || event.IsCtrl('c');
   bool cleared_ctrl_c_hint = false;
   if (!is_clear && last_ctrl_c_at_.has_value()) {
     last_ctrl_c_at_.reset();
@@ -1273,7 +1273,7 @@ void TuiController::OnKey(const InputEvent& event) {
 
 void TuiController::DispatchKey(const InputEvent& event) {
   const bool is_clear =
-      keybindings_.Matches(event, "app.clear") || event.key == Key::kCtrlC;
+      keybindings_.Matches(event, "app.clear") || event.IsCtrl('c');
   if (is_clear && overlays_.IsModalOpen() &&
       base_.status != pike::session::SessionStatus::kRunning &&
       !HasActiveSpinnerWork()) {

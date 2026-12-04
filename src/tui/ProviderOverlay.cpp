@@ -971,7 +971,7 @@ void OverlayController::AppendProviderOverlayBody(
 void OverlayController::HandleProviderOverlayKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     OverlayHost& host) {
-  if (event.key == Key::kCtrlC) {
+  if (event.IsCtrl('c')) {
     Close();
     host.OnRequestRender();
     return;

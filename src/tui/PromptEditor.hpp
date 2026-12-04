@@ -139,9 +139,13 @@ class PromptEditor {
   void PruneOrphanedPastes();
   void PushUndoSnapshot();
   void PushKill(std::string deleted, bool prepend, bool accumulate);
+  bool DeleteRange(std::size_t begin, std::size_t end, bool to_kill_ring,
+                   bool prepend_kill);
+  void InsertTopKillEntry();
   [[nodiscard]] std::string MaterializeKillEntry(const KillEntry& entry);
   void ResetActionState(LastAction next = LastAction::kNone);
   bool MoveVisualLines(int wrap_width, int delta_lines);
+  bool JumpTo(std::string_view ch, bool forward);
 
   std::string text_{};
   std::size_t cursor_{0};

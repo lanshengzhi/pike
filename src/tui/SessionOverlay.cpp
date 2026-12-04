@@ -179,12 +179,12 @@ bool EraseLastWordFromBuffer(std::string& buffer) {
 
 bool ApplyLineBufferEdit(std::string& buffer, const InputEvent& event,
                          const KeybindingsManager& keybindings) {
-  if (event.key == Key::kCtrlU) {
+  if (event.IsCtrl('u')) {
     if (buffer.empty()) return false;
     buffer.clear();
     return true;
   }
-  if (event.key == Key::kCtrlW ||
+  if (event.IsCtrl('w') ||
       (event.key == Key::kBackspace && (event.alt || event.ctrl)) ||
       keybindings.Matches(event, "tui.editor.delete_word_backward")) {
     return EraseLastWordFromBuffer(buffer);
@@ -816,8 +816,7 @@ void HandleSessionDeleteConfirmKey(SessionOverlayState& session,
                                    const InputEvent& event,
                                    const KeybindingsManager& keybindings,
                                    OverlayHost& host) {
-  if (keybindings.Matches(event, "app.session.delete") ||
-      event.key == Key::kCtrlD ||
+  if (keybindings.Matches(event, "app.session.delete") || event.IsCtrl('d') ||
       keybindings.Matches(event, "tui.select.confirm")) {
     const std::string path = session.pending_delete_path;
     const bool all_dirs = session.all_dirs;

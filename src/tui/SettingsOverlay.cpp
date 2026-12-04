@@ -686,7 +686,7 @@ void HandleSettingsSubmenuKey(SettingsOverlayState& s, std::size_t& main_index,
   const std::vector<SubmenuOption> opts = ActiveSubmenuOptions(s);
   const bool searchable = IsSearchableSettingsSubmenu(s.submenu);
 
-  if (event.key == Key::kCtrlC && !s.submenu_filter.empty() && searchable) {
+  if (event.IsCtrl('c') && !s.submenu_filter.empty() && searchable) {
     s.submenu_filter.clear();
     s.submenu_index = 0;
     PreviewHighlightedTheme(s, ActiveSubmenuOptions(s), host);
@@ -808,8 +808,7 @@ void OverlayController::HandleSettingsKey(const InputEvent& event,
   }
   const std::vector<std::size_t> visible =
       FilteredSettingsItemIndices(settings_.items, filter_);
-  if (event.key == Key::kCtrlC ||
-      keybindings.Matches(event, "tui.select.cancel")) {
+  if (event.IsCtrl('c') || keybindings.Matches(event, "tui.select.cancel")) {
     if (!filter_.empty()) {
       filter_.clear();
       selector_index_ = 0;

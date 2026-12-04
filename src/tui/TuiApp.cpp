@@ -4,9 +4,11 @@
 #include "TerminalCapabilities.hpp"
 #include "TerminalSession.hpp"
 #include "pike/frontend/SessionChannel.hpp"
-#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/ActiveTaskSlot.hpp"
+#include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Task.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/tui/TuiSession.hpp"
 
@@ -205,69 +207,51 @@ SelectedClipboardMime SelectPreferredClipboardMime(
   std::vector<NormalizedTarget> normalized;
   normalized.reserve(targets.size());
   for (const std::string& t : targets) {
-    const std::string_view trimmed = TrimAsciiView(t);
-    if (!trimmed.empty()) {
-      normalized.push_back(NormalizedTarget{
-          .raw = trimmed,
-          .base = BaseMimeType(trimmed),
-      });
+    if (const std::string_view trimmed = TrimAsciiView(t); !trimmed.empty()) {
+      normalized.push_back({.raw = trimmed, .base = BaseMimeType(trimmed)});
     }
   }
+  auto find_match = [&](auto&& pred) -> const NormalizedTarget* {
+    for (const NormalizedTarget& item : normalized) {
+      if (pred(item)) return &item;
+    }
+    return nullptr;
+  };
 
   constexpr std::array<std::string_view, 4> kPreferredImageMimes = {
-      "image/png",
-      "image/jpeg",
-      "image/webp",
-      "image/gif",
-  };
+      "image/png", "image/jpeg", "image/webp", "image/gif"};
   for (const std::string_view preferred : kPreferredImageMimes) {
-    for (const NormalizedTarget& item : normalized) {
-      if (item.base == preferred) {
-        return SelectedClipboardMime{
-            .kind = SelectedClipboardMime::Kind::kImage,
-            .raw_target = std::string{item.raw},
-            .mime_type = item.base,
-        };
-      }
+    if (const auto* hit = find_match(
+            [preferred](const auto& item) { return item.base == preferred; })) {
+      return {.kind = SelectedClipboardMime::Kind::kImage,
+              .raw_target = std::string{hit->raw},
+              .mime_type = hit->base};
     }
   }
-
-  for (const NormalizedTarget& item : normalized) {
-    if (item.base == "text/plain" && HasUtf8CharsetParam(item.raw)) {
-      return SelectedClipboardMime{
-          .kind = SelectedClipboardMime::Kind::kText,
-          .raw_target = std::string{item.raw},
-          .mime_type = "text/plain",
-      };
-    }
+  auto make_text = [](std::string_view raw) {
+    return SelectedClipboardMime{.kind = SelectedClipboardMime::Kind::kText,
+                                 .raw_target = std::string{raw},
+                                 .mime_type = "text/plain"};
+  };
+  if (const auto* hit = find_match([](const auto& item) {
+        return item.base == "text/plain" && HasUtf8CharsetParam(item.raw);
+      })) {
+    return make_text(hit->raw);
   }
-  for (const NormalizedTarget& item : normalized) {
-    if (EqualsAsciiCaseInsensitive(item.raw, "UTF8_STRING")) {
-      return SelectedClipboardMime{
-          .kind = SelectedClipboardMime::Kind::kText,
-          .raw_target = std::string{item.raw},
-          .mime_type = "text/plain",
-      };
-    }
+  if (const auto* hit = find_match([](const auto& item) {
+        return EqualsAsciiCaseInsensitive(item.raw, "UTF8_STRING");
+      })) {
+    return make_text(hit->raw);
   }
-  for (const NormalizedTarget& item : normalized) {
-    if (item.base == "text/plain") {
-      return SelectedClipboardMime{
-          .kind = SelectedClipboardMime::Kind::kText,
-          .raw_target = std::string{item.raw},
-          .mime_type = "text/plain",
-      };
-    }
+  if (const auto* hit = find_match(
+          [](const auto& item) { return item.base == "text/plain"; })) {
+    return make_text(hit->raw);
   }
-  for (const std::string_view fallback_atom : {"TEXT", "STRING"}) {
-    for (const NormalizedTarget& item : normalized) {
-      if (EqualsAsciiCaseInsensitive(item.raw, fallback_atom)) {
-        return SelectedClipboardMime{
-            .kind = SelectedClipboardMime::Kind::kText,
-            .raw_target = std::string{item.raw},
-            .mime_type = "text/plain",
-        };
-      }
+  for (const std::string_view atom : {"TEXT", "STRING"}) {
+    if (const auto* hit = find_match([atom](const auto& item) {
+          return EqualsAsciiCaseInsensitive(item.raw, atom);
+        })) {
+      return make_text(hit->raw);
     }
   }
   return {};
@@ -540,14 +524,7 @@ class PosixTerminalPort final : public TerminalPort {
   PosixTerminalPort(PosixTerminalPort&&) = delete;
   PosixTerminalPort& operator=(PosixTerminalPort&&) = delete;
 
-  ~PosixTerminalPort() override {
-    lifetime_.Invalidate();
-    ++clipboard_generation_;
-    if (clipboard_op_.has_value()) {
-      (void)clipboard_procs_.Cancel(*clipboard_op_);
-      clipboard_op_.reset();
-    }
-  }
+  ~PosixTerminalPort() override = default;
 
   void WriteOutput(std::string_view bytes) override {
     std::size_t written = 0;
@@ -573,24 +550,22 @@ class PosixTerminalPort final : public TerminalPort {
     if (!callback) {
       return;
     }
-    if (clipboard_op_.has_value()) {
-      (void)clipboard_procs_.Cancel(*clipboard_op_);
-      clipboard_op_.reset();
-    }
-    const std::uint64_t gen = ++clipboard_generation_;
-    const ClipboardEnvironment env = ReadClipboardEnvironment();
-    const ClipboardCommandPlan plan = PlanClipboardProbe(env);
+    const ClipboardCommandPlan plan =
+        PlanClipboardProbe(ReadClipboardEnvironment());
     if (plan.backend == ClipboardBackend::kNone) {
+      clipboard_slot_.Cancel();
       callback(ClipboardPaste{
           .kind = ClipboardPaste::Kind::kUnavailable,
           .error_message = "no Wayland or X11 display detected",
       });
       return;
     }
-    StartClipboardProbe(plan.backend,
-                        plan.backend == ClipboardBackend::kWayland,
-                        plan.allow_x11_fallback_on_spawn_failure,
-                        plan.list_targets_argv, gen, std::move(callback));
+    clipboard_slot_.Start(
+        loop_,
+        [&procs = clipboard_procs_, plan](pike::CancelToken token) {
+          return ReadClipboardTask(procs, plan, std::move(token));
+        },
+        std::move(callback));
   }
 
   pike::Result<std::string> EditExternally(
@@ -809,241 +784,207 @@ class PosixTerminalPort final : public TerminalPort {
     return "clipboard utility unavailable (install xclip or xsel)";
   }
 
-  void DeliverClipboardOutcomeError(
-      const pike::ProcDriver::Outcome& outcome, std::string_view context,
-      const std::function<void(ClipboardPaste)>& cb) {
+  static ClipboardPaste MakeClipboardOutcomeError(
+      const pike::ProcDriver::Outcome& outcome, std::string_view context) {
     if (outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
-      cb(ClipboardPaste{
-          .kind = ClipboardPaste::Kind::kError,
-          .error_message = std::string{context} + " timed out",
-      });
-      return;
+      return {.kind = ClipboardPaste::Kind::kError,
+              .error_message = std::string{context} + " timed out"};
     }
     if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
-      cb(ClipboardPaste{
-          .kind = ClipboardPaste::Kind::kError,
-          .error_message = std::string{context} + " terminated by signal " +
-                           std::to_string(outcome.term_signal),
-      });
-      return;
+      return {.kind = ClipboardPaste::Kind::kError,
+              .error_message = std::string{context} + " terminated by signal " +
+                               std::to_string(outcome.term_signal)};
     }
-    cb(ClipboardPaste{
+    return {
         .kind = ClipboardPaste::Kind::kError,
         .error_message = FirstLineOrFallback(
             outcome.stderr_data, std::string{context} + " exited with code " +
                                      std::to_string(outcome.exit_code)),
-    });
+    };
   }
 
-  void SpawnClipboardCommand(
-      ClipboardBackend backend, std::string_view context,
-      std::vector<std::string> argv, std::chrono::milliseconds timeout,
-      std::size_t max_bytes, std::uint64_t gen,
-      std::function<void(ClipboardPaste)> cb,
-      std::move_only_function<void()> on_spawn_failed,
-      std::move_only_function<void(std::string_view)> on_stdout,
-      std::move_only_function<bool()> on_nonzero_exit = {}) {
-    auto spawned = clipboard_procs_.Spawn(
-        std::move(argv), MakeClipboardSpawnConfig(timeout, max_bytes),
-        [](pike::ProcDriver::Stream, std::string_view) {},
-        [self = lifetime_.Weak(), backend, context = std::string{context}, gen,
-         cb, on_spawn_failed = std::move(on_spawn_failed),
-         on_stdout = std::move(on_stdout),
-         on_nonzero_exit = std::move(on_nonzero_exit)](
-            pike::OpId op, const pike::ProcDriver::Outcome& outcome) mutable {
-          auto* host = self.Get();
-          if (host == nullptr || gen != host->clipboard_generation_) {
-            return;
+  static auto AwaitClipboardCommand(pike::ProcDriver& procs,
+                                    std::vector<std::string> argv,
+                                    std::chrono::milliseconds timeout,
+                                    std::size_t max_bytes,
+                                    pike::CancelToken token) {
+    return pike::AwaitAsyncOp<pike::Result<pike::ProcDriver::Outcome>>(
+        [&procs, argv = std::move(argv), timeout,
+         max_bytes](auto on_complete) mutable -> pike::AsyncOp {
+          auto spawned = procs.Spawn(
+              std::move(argv), MakeClipboardSpawnConfig(timeout, max_bytes),
+              [](pike::ProcDriver::Stream, std::string_view) {},
+              [cb = on_complete](
+                  pike::OpId,
+                  const pike::ProcDriver::Outcome& outcome) mutable {
+                cb(outcome);
+              });
+          if (!spawned.has_value()) {
+            on_complete(
+                pike::Fail(spawned.error().code, spawned.error().message));
+            return {};
           }
-          if (host->clipboard_op_.has_value() && *host->clipboard_op_ == op) {
-            host->clipboard_op_.reset();
-          }
-          if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
-            return;
-          }
-          if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-            if (on_spawn_failed) {
-              on_spawn_failed();
-            }
-            return;
-          }
-          if (outcome.reason != pike::ProcDriver::ExitReason::kExited) {
-            host->DeliverClipboardOutcomeError(outcome, context, cb);
-            return;
-          }
-          if (outcome.exit_code != 0) {
-            if (on_nonzero_exit && on_nonzero_exit()) {
-              return;
-            }
-            if (IsEmptyClipboardOutput(backend, outcome.exit_code,
-                                       outcome.stdout_data,
-                                       outcome.stderr_data)) {
-              cb(ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty});
-            } else {
-              host->DeliverClipboardOutcomeError(outcome, context, cb);
-            }
-            return;
-          }
-          if (outcome.stdout_truncated) {
-            cb(ClipboardPaste{
-                .kind = ClipboardPaste::Kind::kError,
-                .error_message = "clipboard content exceeds 20 MB limit",
-            });
-            return;
-          }
-          on_stdout(outcome.stdout_data);
-        });
-    if (!spawned.has_value()) {
-      cb(ClipboardPaste{
+          const pike::OpId op = *spawned;
+          return pike::AsyncOp{
+              .op = op,
+              .cancel = [&procs, op]() { (void)procs.Cancel(op); },
+          };
+        },
+        []() -> pike::Result<pike::ProcDriver::Outcome> {
+          return pike::ProcDriver::Outcome{
+              .reason = pike::ProcDriver::ExitReason::kCancelled};
+        },
+        std::move(token));
+  }
+
+  static std::optional<ClipboardPaste> CheckClipboardOutcome(
+      const pike::Result<pike::ProcDriver::Outcome>& result,
+      ClipboardBackend backend, std::string_view context) {
+    if (!result.has_value()) {
+      return ClipboardPaste{
           .kind = ClipboardPaste::Kind::kError,
           .error_message =
-              std::string{pike::ErrorCodeName(spawned.error().code)} + ": " +
-              spawned.error().message,
-      });
-      return;
+              std::string{pike::ErrorCodeName(result.error().code)} + ": " +
+              result.error().message,
+      };
     }
-    clipboard_op_ = *spawned;
+    const pike::ProcDriver::Outcome& outcome = *result;
+    if (outcome.reason != pike::ProcDriver::ExitReason::kExited) {
+      return MakeClipboardOutcomeError(outcome, context);
+    }
+    if (outcome.exit_code != 0) {
+      if (IsEmptyClipboardOutput(backend, outcome.exit_code,
+                                 outcome.stdout_data, outcome.stderr_data)) {
+        return ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty};
+      }
+      return MakeClipboardOutcomeError(outcome, context);
+    }
+    if (outcome.stdout_truncated) {
+      return ClipboardPaste{
+          .kind = ClipboardPaste::Kind::kError,
+          .error_message = "clipboard content exceeds 20 MB limit",
+      };
+    }
+    return std::nullopt;
   }
 
-  void StartClipboardProbe(ClipboardBackend backend, bool started_on_wayland,
-                           bool allow_x11_fallback,
-                           std::vector<std::string> argv, std::uint64_t gen,
-                           std::function<void(ClipboardPaste)> callback) {
-    SpawnClipboardCommand(
-        backend, "clipboard probe", std::move(argv), kClipboardListTimeout,
-        kMaxClipboardListBytes, gen, callback,
-        [this, backend, started_on_wayland, allow_x11_fallback, gen,
-         callback]() {
-          if (backend == ClipboardBackend::kWayland && allow_x11_fallback) {
-            StartClipboardProbe(
-                ClipboardBackend::kX11, started_on_wayland,
-                /*allow_x11_fallback=*/false,
-                ListClipboardTargetsArgv(ClipboardBackend::kX11), gen,
-                callback);
-            return;
-          }
-          if (backend == ClipboardBackend::kX11) {
-            StartXselTextFallback(started_on_wayland, gen, callback);
-            return;
-          }
-          callback(ClipboardPaste{
-              .kind = ClipboardPaste::Kind::kUnavailable,
-              .error_message =
-                  UnavailableClipboardHint(started_on_wayland, backend),
-          });
-        },
-        [this, backend, started_on_wayland, gen,
-         callback](std::string_view stdout_data) {
-          const std::vector<std::string> targets =
-              ParseClipboardTargetList(stdout_data);
-          const SelectedClipboardMime selected =
-              SelectPreferredClipboardMime(targets);
-          if (selected.kind == SelectedClipboardMime::Kind::kNone) {
-            callback(ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty});
-            return;
-          }
-          StartClipboardPayloadRead(backend, started_on_wayland, selected, gen,
-                                    callback);
-        });
+  static ClipboardPaste MakeClipboardPayload(
+      std::string_view stdout_data, const SelectedClipboardMime& selected) {
+    if (stdout_data.empty()) {
+      return {.kind = ClipboardPaste::Kind::kEmpty};
+    }
+    if (selected.kind == SelectedClipboardMime::Kind::kImage) {
+      const auto* raw_ptr =
+          reinterpret_cast<const std::uint8_t*>(stdout_data.data());
+      return {
+          .kind = ClipboardPaste::Kind::kImage,
+          .bytes =
+              std::vector<std::uint8_t>(raw_ptr, raw_ptr + stdout_data.size()),
+          .mime_type = selected.mime_type,
+      };
+    }
+    return {
+        .kind = ClipboardPaste::Kind::kText,
+        .text = std::string{stdout_data},
+        .mime_type = selected.mime_type,
+    };
   }
 
-  void StartClipboardPayloadRead(ClipboardBackend backend,
-                                 bool started_on_wayland,
-                                 SelectedClipboardMime selected,
-                                 std::uint64_t gen,
-                                 std::function<void(ClipboardPaste)> callback,
-                                 bool allow_x11_target_retry = true) {
-    std::vector<std::string> argv =
-        (backend == ClipboardBackend::kX11 && !allow_x11_target_retry &&
-         !selected.raw_target.empty())
-            ? std::vector<std::string>{"xclip",
-                                       "-selection",
-                                       "clipboard",
-                                       "-t",
-                                       selected.raw_target,
-                                       "-o"}
-            : BuildClipboardReadArgv(backend, selected);
-    const bool can_retry_x11_target =
-        allow_x11_target_retry && backend == ClipboardBackend::kX11 &&
-        selected.kind == SelectedClipboardMime::Kind::kText &&
-        !selected.raw_target.empty();
-    SpawnClipboardCommand(
-        backend, "clipboard read", std::move(argv), kClipboardReadTimeout,
-        kMaxClipboardReadBytes, gen, callback,
-        [callback, started_on_wayland, backend]() {
-          callback(ClipboardPaste{
-              .kind = ClipboardPaste::Kind::kUnavailable,
-              .error_message =
-                  UnavailableClipboardHint(started_on_wayland, backend),
-          });
-        },
-        [callback, selected](std::string_view stdout_data) {
-          if (stdout_data.empty()) {
-            callback(ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty});
-            return;
-          }
-          if (selected.kind == SelectedClipboardMime::Kind::kImage) {
-            const auto* raw_ptr =
-                reinterpret_cast<const std::uint8_t*>(stdout_data.data());
-            std::vector<std::uint8_t> bytes(raw_ptr,
-                                            raw_ptr + stdout_data.size());
-            callback(ClipboardPaste{
-                .kind = ClipboardPaste::Kind::kImage,
-                .bytes = std::move(bytes),
-                .mime_type = selected.mime_type,
-            });
-            return;
-          }
-          callback(ClipboardPaste{
-              .kind = ClipboardPaste::Kind::kText,
-              .text = std::string{stdout_data},
-              .mime_type = selected.mime_type,
-          });
-        },
-        [this, backend, started_on_wayland, selected, gen, callback,
-         can_retry_x11_target]() -> bool {
-          if (!can_retry_x11_target) {
-            return false;
-          }
-          StartClipboardPayloadRead(backend, started_on_wayland, selected, gen,
-                                    callback,
-                                    /*allow_x11_target_retry=*/false);
-          return true;
-        });
-  }
+  static pike::Task<ClipboardPaste> ReadClipboardTask(pike::ProcDriver& procs,
+                                                      ClipboardCommandPlan plan,
+                                                      pike::CancelToken token) {
+    const bool started_on_wayland = plan.backend == ClipboardBackend::kWayland;
+    ClipboardBackend backend = plan.backend;
+    auto probe = co_await AwaitClipboardCommand(
+        procs, std::move(plan.list_targets_argv), kClipboardListTimeout,
+        kMaxClipboardListBytes, token);
 
-  void StartXselTextFallback(bool started_on_wayland, std::uint64_t gen,
-                             std::function<void(ClipboardPaste)> callback) {
-    SpawnClipboardCommand(
-        ClipboardBackend::kX11, "clipboard read", BuildX11TextFallbackArgv(),
-        kClipboardReadTimeout, kMaxClipboardReadBytes, gen, callback,
-        [callback, started_on_wayland]() {
-          callback(ClipboardPaste{
+    if (probe.has_value() &&
+        probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed &&
+        backend == ClipboardBackend::kWayland &&
+        plan.allow_x11_fallback_on_spawn_failure) {
+      backend = ClipboardBackend::kX11;
+      probe = co_await AwaitClipboardCommand(
+          procs, ListClipboardTargetsArgv(ClipboardBackend::kX11),
+          kClipboardListTimeout, kMaxClipboardListBytes, token);
+    }
+
+    if (probe.has_value() &&
+        probe->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      if (backend == ClipboardBackend::kX11) {
+        auto xsel = co_await AwaitClipboardCommand(
+            procs, BuildX11TextFallbackArgv(), kClipboardReadTimeout,
+            kMaxClipboardReadBytes, token);
+        if (xsel.has_value() &&
+            xsel->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+          co_return ClipboardPaste{
               .kind = ClipboardPaste::Kind::kUnavailable,
               .error_message = UnavailableClipboardHint(started_on_wayland,
                                                         ClipboardBackend::kX11),
-          });
-        },
-        [callback](std::string_view stdout_data) {
-          if (stdout_data.empty()) {
-            callback(ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty});
-            return;
-          }
-          callback(ClipboardPaste{
-              .kind = ClipboardPaste::Kind::kText,
-              .text = std::string{stdout_data},
-              .mime_type = "text/plain",
-          });
-        });
+          };
+        }
+        if (auto err = CheckClipboardOutcome(xsel, ClipboardBackend::kX11,
+                                             "clipboard read");
+            err.has_value()) {
+          co_return std::move(*err);
+        }
+        co_return MakeClipboardPayload(
+            xsel->stdout_data,
+            SelectedClipboardMime{.kind = SelectedClipboardMime::Kind::kText,
+                                  .mime_type = "text/plain"});
+      }
+      co_return ClipboardPaste{
+          .kind = ClipboardPaste::Kind::kUnavailable,
+          .error_message =
+              UnavailableClipboardHint(started_on_wayland, backend),
+      };
+    }
+
+    if (auto err = CheckClipboardOutcome(probe, backend, "clipboard probe");
+        err.has_value()) {
+      co_return std::move(*err);
+    }
+    const SelectedClipboardMime selected = SelectPreferredClipboardMime(
+        ParseClipboardTargetList(probe->stdout_data));
+    if (selected.kind == SelectedClipboardMime::Kind::kNone) {
+      co_return ClipboardPaste{.kind = ClipboardPaste::Kind::kEmpty};
+    }
+
+    auto read = co_await AwaitClipboardCommand(
+        procs, BuildClipboardReadArgv(backend, selected), kClipboardReadTimeout,
+        kMaxClipboardReadBytes, token);
+    if (read.has_value() &&
+        read->reason == pike::ProcDriver::ExitReason::kExited &&
+        read->exit_code != 0 && backend == ClipboardBackend::kX11 &&
+        selected.kind == SelectedClipboardMime::Kind::kText &&
+        !selected.raw_target.empty()) {
+      read = co_await AwaitClipboardCommand(
+          procs,
+          std::vector<std::string>{"xclip", "-selection", "clipboard", "-t",
+                                   selected.raw_target, "-o"},
+          kClipboardReadTimeout, kMaxClipboardReadBytes, token);
+    }
+
+    if (read.has_value() &&
+        read->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      co_return ClipboardPaste{
+          .kind = ClipboardPaste::Kind::kUnavailable,
+          .error_message =
+              UnavailableClipboardHint(started_on_wayland, backend),
+      };
+    }
+    if (auto err = CheckClipboardOutcome(read, backend, "clipboard read");
+        err.has_value()) {
+      co_return std::move(*err);
+    }
+    co_return MakeClipboardPayload(read->stdout_data, selected);
   }
 
   pike::EventLoop& loop_;
   RawTerminal& raw_terminal_;
   KeepAwake keep_awake_;
   pike::ProcDriver clipboard_procs_;
-  pike::LifetimeOwner<PosixTerminalPort> lifetime_{this};
-  std::optional<pike::OpId> clipboard_op_{};
-  std::uint64_t clipboard_generation_{0};
+  pike::ActiveTaskSlot clipboard_slot_{};
   pike::OpId lifetime_op_{0};
   std::function<void()> drain_signals_{};
   bool suspending_{false};

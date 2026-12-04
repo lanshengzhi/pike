@@ -2,6 +2,7 @@
 
 #include "Theme.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -38,6 +39,31 @@ struct OutputLayout {
 [[nodiscard]] std::vector<std::string> RenderBoxedLines(
     const std::vector<std::string>& content_lines, int width, int pad,
     ThemeToken bg_token, std::string_view default_fg_sgr, const Theme& theme);
+
+// Options for the shared execution-output renderer used by tool cards (`bash`,
+// `codemode`, `read`, etc.) and `!` user bash records in `TranscriptView`.
+struct ExecutionOutputOptions {
+  std::size_t preview_lines{20};
+  bool expanded{false};
+  bool tail_window{false};  // true: show last N wrapped visual lines
+  bool emit_expand_hint{true};
+  std::optional<ThemeToken> line_token{ThemeToken::kToolOutput};
+  std::string_view line_prefix{};
+  std::string_view hidden_unit{"more lines"};
+};
+
+struct ExecutionOutputSummary {
+  std::size_t total_visual_lines{0};
+  std::size_t hidden_lines{0};
+  bool exceeded_preview{false};
+};
+
+// Appends width-wrapped, preview-bounded execution output lines (either head-
+// or tail-windowed) with optional `Ctrl+O` expand hints.
+ExecutionOutputSummary AppendExecutionOutput(
+    std::vector<std::string>& out, const std::vector<std::string>& lines,
+    int content_w, const Theme& theme,
+    const ExecutionOutputOptions& options = {});
 
 // Execution lifecycle state governing the tool card background token.
 enum class ToolCardState : std::uint8_t {
