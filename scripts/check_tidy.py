@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,8 +16,167 @@ import time
 from _common import ROOT, changed_paths, parallel_results, resolve_build_dir
 
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
+_UNITY_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+\.cpp)"\s*$', re.MULTILINE)
 _CACHE_SCHEMA_VERSION = 'v1'
 _AUTO_PROGRESS_THRESHOLD = 8
+
+
+def _is_pch_header_arg(arg):
+    base = pathlib.Path(arg).name
+    return 'cmake_pch' in base or base.endswith('.pch') or base.endswith('.gch')
+
+
+def _strip_pch_flags(tokens):
+    """Remove compiler launcher wrappers and PCH flags for standalone clang-tidy."""
+    out = []
+    i = 0
+    n = len(tokens)
+    # Unwrap leading ccache/sccache (plus KEY=VALUE config args) so clang-tidy
+    # always sees the real compiler driver at tokens[0].
+    if i < n and pathlib.Path(tokens[i]).name in ('ccache', 'sccache'):
+        i += 1
+        while i < n and '=' in tokens[i] and not tokens[i].startswith('-'):
+            i += 1
+    while i < n:
+        tok = tokens[i]
+        if tok == '-Winvalid-pch' or tok.startswith('-fpch-'):
+            i += 1
+            continue
+        if tok == '-Xclang' and i + 1 < n and tokens[i + 1] == '-fno-pch-timestamp':
+            i += 2
+            continue
+        if tok == '-include-pch' and i + 1 < n:
+            i += 2
+            continue
+        if tok == '-include' and i + 1 < n and _is_pch_header_arg(tokens[i + 1]):
+            i += 2
+            continue
+        if (
+            tok == '-Xclang'
+            and i + 3 < n
+            and tokens[i + 1] in ('-include-pch', '-include')
+            and tokens[i + 2] == '-Xclang'
+            and (tokens[i + 1] == '-include-pch' or _is_pch_header_arg(tokens[i + 3]))
+        ):
+            i += 4
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _entry_tokens(entry):
+    if isinstance(entry.get('arguments'), list) and entry['arguments']:
+        return [str(a) for a in entry['arguments']]
+    cmd = entry.get('command', '')
+    return shlex.split(cmd) if cmd else []
+
+
+def _is_unity_entry_file(raw_path):
+    norm = raw_path.replace('\\', '/')
+    return '/Unity/unity_' in norm and norm.endswith(('.cxx', '.cpp'))
+
+
+def _prepare_tidy_compdb(build_dir, root=None):
+    """Return a compdb directory with per-.cpp entries and no PCH flags.
+
+    When CMake unity builds or precompiled headers are enabled, compile_commands.json
+    lists generated unity_*.cxx wrappers and/or -include-pch flags pointing to .pch
+    artifacts that may not be built yet (e.g. configure-only static-analysis CI).
+    Expand unity files back to their underlying .cpp sources and strip PCH flags into
+    <build_dir>/.clang-tidy-compdb/compile_commands.json so clang-tidy works
+    identically in every configuration.
+    """
+    if build_dir is None:
+        return None
+    build_path = pathlib.Path(build_dir)
+    cc_path = build_path / 'compile_commands.json'
+    if not cc_path.is_file():
+        return build_path
+    try:
+        entries = json.loads(cc_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return build_path
+
+    needs_rewrite = any(
+        _is_unity_entry_file(e.get('file', ''))
+        or 'cmake_pch' in (e.get('file', '') + ' ' + e.get('command', ''))
+        or '-include-pch' in e.get('command', '')
+        for e in entries
+    )
+    if not needs_rewrite:
+        return build_path
+
+    base_root = (root or ROOT).resolve()
+    expanded = []
+    seen_files = set()
+    for entry in entries:
+        raw_file = entry.get('file', '')
+        if not raw_file:
+            continue
+        file_name = pathlib.Path(raw_file).name
+        if 'cmake_pch' in file_name or file_name == 'pike_pch_stub.cpp':
+            continue
+        tokens = _strip_pch_flags(_entry_tokens(entry))
+        if not tokens:
+            continue
+        directory = entry.get('directory', str(base_root))
+        if _is_unity_entry_file(raw_file):
+            unity_path = pathlib.Path(raw_file)
+            if not unity_path.is_absolute():
+                unity_path = (pathlib.Path(directory) / unity_path).resolve()
+            try:
+                unity_text = unity_path.read_text(encoding='utf-8')
+            except OSError:
+                continue
+            for m in _UNITY_INCLUDE_RE.finditer(unity_text):
+                src_raw = m.group(1)
+                src_path = pathlib.Path(src_raw)
+                if not src_path.is_absolute():
+                    src_path = (unity_path.parent / src_path).resolve()
+                else:
+                    src_path = src_path.resolve()
+                src_str = str(src_path)
+                if src_str in seen_files:
+                    continue
+                seen_files.add(src_str)
+                per_tokens = [
+                    src_str if (t == raw_file or t == str(unity_path)) else t
+                    for t in tokens
+                ]
+                expanded.append({
+                    'directory': directory,
+                    'command': shlex.join(per_tokens),
+                    'file': src_str,
+                })
+        else:
+            src_path = pathlib.Path(raw_file)
+            if not src_path.is_absolute():
+                src_path = (pathlib.Path(directory) / src_path).resolve()
+            else:
+                src_path = src_path.resolve()
+            src_str = str(src_path)
+            if src_str in seen_files:
+                continue
+            seen_files.add(src_str)
+            expanded.append({
+                'directory': directory,
+                'command': shlex.join(tokens),
+                'file': src_str,
+            })
+
+    out_dir = build_path / '.clang-tidy-compdb'
+    out_path = out_dir / 'compile_commands.json'
+    serialized = json.dumps(expanded, indent=2) + '\n'
+    try:
+        if not out_path.is_file() or out_path.read_text(encoding='utf-8') != serialized:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix('.tmp')
+            tmp_path.write_text(serialized, encoding='utf-8')
+            tmp_path.replace(out_path)
+    except OSError:
+        return build_path
+    return out_dir
 
 
 def resolve_clang_tidy():
@@ -344,7 +504,9 @@ def main():
         )
         return 1
 
-    files = collect_files(args.files, args.changed, args.base, build_dir)
+    compdb_dir = _prepare_tidy_compdb(build_dir)
+
+    files = collect_files(args.files, args.changed, args.base, compdb_dir)
     if not files:
         print('PASS: clang-tidy (0 files)')
         return 0
@@ -363,7 +525,7 @@ def main():
         file_hash_memo = {}
         tidy_cfg_path = ROOT / '.clang-tidy'
         tidy_cfg_hash = _file_sha256(tidy_cfg_path, file_hash_memo)
-        cc_map = _load_compile_commands(build_dir)
+        cc_map = _load_compile_commands(compdb_dir)
         forward_graph, _ = _build_include_graphs()
         for path in files:
             resolved = path.resolve()
@@ -408,7 +570,7 @@ def main():
             use_cache = False
 
     def run_one(path):
-        cmd = [clang_tidy, '-p', str(build_dir), '--quiet', str(path)]
+        cmd = [clang_tidy, '-p', str(compdb_dir), '--quiet', str(path)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         return path, res.returncode, res.stdout, res.stderr
 

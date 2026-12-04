@@ -30,7 +30,7 @@
     },
     {
       "name": "release",
-      "displayName": "Release (Clang Full LTO)",
+      "displayName": "Release (Clang ThinLTO)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {

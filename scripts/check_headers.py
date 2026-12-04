@@ -25,10 +25,22 @@ def _extract_command_tokens(entry):
 def _extract_compiler(tokens):
     if not tokens:
         return None
-    first = tokens[0]
-    if pathlib.Path(first).name == 'ccache' and len(tokens) >= 2:
-        return tokens[1]
-    return first
+    idx = 0
+    # Unwrap `cmake -E env [KEY=VAL ...] <launcher/compiler>` if present.
+    if (
+        len(tokens) >= 3
+        and pathlib.Path(tokens[0]).name == 'cmake'
+        and tokens[1] == '-E'
+        and tokens[2] == 'env'
+    ):
+        idx = 3
+        while idx < len(tokens) and '=' in tokens[idx] and not tokens[idx].startswith('-'):
+            idx += 1
+    if idx < len(tokens) and pathlib.Path(tokens[idx]).name in ('ccache', 'sccache'):
+        idx += 1
+        while idx < len(tokens) and '=' in tokens[idx] and not tokens[idx].startswith('-'):
+            idx += 1
+    return tokens[idx] if idx < len(tokens) else tokens[0]
 
 
 def _extract_include_flags(tokens):
@@ -73,6 +85,12 @@ def resolve_compiler_and_includes(build_dir, explicit_cxx):
                 for entry in entries:
                     file_path = entry.get('file', '').replace('\\', '/')
                     if '/src/support/' in file_path and file_path.endswith('.cpp'):
+                        chosen = entry
+                        break
+            if chosen is None:
+                for entry in entries:
+                    file_path = entry.get('file', '').replace('\\', '/')
+                    if 'pike_support.dir/Unity/' in file_path:
                         chosen = entry
                         break
             if chosen is None:

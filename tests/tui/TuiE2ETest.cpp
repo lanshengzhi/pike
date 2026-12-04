@@ -23,7 +23,7 @@ using pike::test::TempDir;
 using pike::test::VirtualTerminal;
 using pike::test::WriteFile;
 
-std::string JsonEscape(std::string_view value) {
+std::string TuiE2eJsonEscape(std::string_view value) {
   std::string out;
   for (const char c : value) {
     if (c == '"' || c == '\\') {
@@ -56,7 +56,7 @@ std::string MakeTurnSse(const std::string& text,
     sse +=
         "data: {\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{"
         "\"content\":\"" +
-        JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
+        TuiE2eJsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
   }
   for (std::size_t i = 0; i < calls.size(); ++i) {
     sse +=
@@ -64,7 +64,7 @@ std::string MakeTurnSse(const std::string& text,
         "\"tool_calls\":[{\"index\":" +
         std::to_string(i) + ",\"id\":\"" + calls[i].id +
         "\",\"type\":\"function\",\"function\":{\"name\":\"" + calls[i].name +
-        "\",\"arguments\":\"" + JsonEscape(calls[i].arguments) +
+        "\",\"arguments\":\"" + TuiE2eJsonEscape(calls[i].arguments) +
         "\"}}]},\"finish_reason\":null}]}\n\n";
   }
   sse +=

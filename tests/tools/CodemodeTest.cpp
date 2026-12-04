@@ -46,8 +46,8 @@ std::optional<pike::ai::ToolSchema> FindSchema(const ToolPipeline& pipeline,
   return std::nullopt;
 }
 
-bool ContainsName(const std::vector<std::string>& names,
-                  std::string_view target) {
+bool ContainsCodemodeName(const std::vector<std::string>& names,
+                          std::string_view target) {
   return std::ranges::find(names, target) != names.end();
 }
 
@@ -115,11 +115,11 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
   SUBCASE("active by default alongside built-in tools with standard schema") {
     ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
     CHECK(pipeline.HasTool("codemode"));
-    CHECK(ContainsName(pipeline.ActiveToolNames(), "codemode"));
-    CHECK(ContainsName(pipeline.ActiveToolNames(), "read"));
-    CHECK(ContainsName(pipeline.ActiveToolNames(), "bash"));
-    CHECK(ContainsName(pipeline.ActiveToolNames(), "edit"));
-    CHECK(ContainsName(pipeline.ActiveToolNames(), "write"));
+    CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
+    CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "read"));
+    CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "bash"));
+    CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "edit"));
+    CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "write"));
     CHECK_FALSE(pike::tools::BuiltinToolPromptSnippet("codemode").empty());
 
     const auto schema = FindSchema(pipeline, "codemode");
@@ -154,7 +154,7 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
           loop,
           {.workspace_root = workspace.Path(),
            .selection = ToolSelectionOptions{.exclude_tools = {"codemode"}}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
       CHECK_FALSE(FindSchema(pipeline, "codemode").has_value());
     }
     {
@@ -162,7 +162,7 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
           loop,
           {.workspace_root = workspace.Path(),
            .selection = ToolSelectionOptions{.no_builtin_tools = true}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
     }
     {
       ToolPipeline pipeline{loop,
@@ -170,14 +170,14 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
                              .selection = ToolSelectionOptions{
                                  .no_builtin_tools = true,
                                  .cli_tools = std::vector<std::string>{"*"}}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
     }
     {
       ToolPipeline pipeline{
           loop,
           {.workspace_root = workspace.Path(),
            .selection = ToolSelectionOptions{.no_tools = true}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
     }
     {
       ToolPipeline pipeline{
@@ -185,8 +185,8 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
           {.workspace_root = workspace.Path(),
            .selection = ToolSelectionOptions{
                .cli_tools = std::vector<std::string>{"-codemode"}}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
-      CHECK(ContainsName(pipeline.ActiveToolNames(), "read"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK(ContainsCodemodeName(pipeline.ActiveToolNames(), "read"));
     }
     {
       ToolPipeline pipeline{
@@ -195,7 +195,7 @@ TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
            .selection = ToolSelectionOptions{
                .settings_default_tools =
                    std::vector<std::string>{"read", "bash"}}}};
-      CHECK_FALSE(ContainsName(pipeline.ActiveToolNames(), "codemode"));
+      CHECK_FALSE(ContainsCodemodeName(pipeline.ActiveToolNames(), "codemode"));
     }
   }
 }

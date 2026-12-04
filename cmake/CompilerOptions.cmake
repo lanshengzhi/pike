@@ -7,19 +7,43 @@ add_compile_options(
   $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
 )
 
-# Prefer a version-matched ld.lld for Clang (required for ThinLTO bitcode
-# compatibility when e.g. clang-19 runs alongside system lld-18).
+# Prefer mold for fast non-LTO linking (Debug/Sanitize/GCC) when installed,
+# and a version-matched ld.lld for Clang LTO bitcode compatibility (e.g.
+# clang-19 alongside system lld-18).
+find_program(PIKE_MOLD_PROGRAM mold)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   string(REGEX MATCH "^[0-9]+" _pike_clang_major "${CMAKE_CXX_COMPILER_VERSION}")
   find_program(PIKE_LLD_PROGRAM NAMES "ld.lld-${_pike_clang_major}" ld.lld)
-  if(PIKE_LLD_PROGRAM)
+  if(PIKE_MOLD_PROGRAM AND PIKE_LLD_PROGRAM)
+    add_link_options(
+      $<$<CONFIG:Release,MinSizeRel>:--ld-path=${PIKE_LLD_PROGRAM}>
+      $<$<NOT:$<CONFIG:Release,MinSizeRel>>:--ld-path=${PIKE_MOLD_PROGRAM}>
+    )
+  elseif(PIKE_LLD_PROGRAM)
     add_link_options("--ld-path=${PIKE_LLD_PROGRAM}")
+  elseif(PIKE_MOLD_PROGRAM)
+    add_link_options("--ld-path=${PIKE_MOLD_PROGRAM}")
   endif()
 else()
   find_program(PIKE_LLD_PROGRAM ld.lld)
-  if(PIKE_LLD_PROGRAM)
+  if(PIKE_MOLD_PROGRAM)
+    add_link_options(-fuse-ld=mold)
+  elseif(PIKE_LLD_PROGRAM)
     add_link_options(-fuse-ld=lld)
   endif()
+endif()
+
+# Normalize source paths across worktrees so ccache shares objects reliably and
+# backtraces stay concise in every build configuration.
+add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=)
+
+# Emit compact line-table debug info (-g1) in Debug builds by default to halve
+# DWARF generation and object I/O while preserving file:line backtraces and
+# sanitizer symbolization. Set -DPIKE_FULL_DEBUG_INFO=ON for full variable DWARF.
+option(PIKE_FULL_DEBUG_INFO
+  "Emit full DWARF debug info (-g) in Debug builds instead of line tables (-g1)" OFF)
+if(NOT PIKE_FULL_DEBUG_INFO)
+  add_compile_options($<$<CONFIG:Debug>:-g1>)
 endif()
 
 # ---- Release / MinSizeRel binary-size optimization ----
@@ -28,6 +52,9 @@ endif()
 # libraries inherit section splitting, unwind-table removal, and path stripping.
 # Exceptions are disabled globally (-fno-exceptions), so .eh_frame tables are
 # unused at runtime.
+option(PIKE_RELEASE_FULL_LTO
+  "Use single-threaded Full LTO in Release/MinSizeRel instead of parallel ThinLTO" OFF)
+
 add_compile_options(
   $<$<CONFIG:Release,MinSizeRel>:-ffunction-sections>
   $<$<CONFIG:Release,MinSizeRel>:-fdata-sections>
@@ -39,7 +66,6 @@ add_compile_options(
   $<$<CONFIG:Release,MinSizeRel>:-fmerge-all-constants>
   $<$<CONFIG:Release,MinSizeRel>:-fomit-frame-pointer>
   $<$<CONFIG:Release,MinSizeRel>:-fno-ident>
-  $<$<CONFIG:Release,MinSizeRel>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=>
 )
 add_link_options(
   $<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>
@@ -53,9 +79,18 @@ add_link_options(
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<CONFIG:Release,MinSizeRel>:-Oz>)
   if(PIKE_LLD_PROGRAM)
-    add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=full>)
+    if(PIKE_RELEASE_FULL_LTO)
+      add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=full>)
+      add_link_options($<$<CONFIG:Release,MinSizeRel>:-flto=full>)
+    else()
+      add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=thin>)
+      add_link_options(
+        $<$<CONFIG:Release,MinSizeRel>:-flto=thin>
+        $<$<CONFIG:Release,MinSizeRel>:-Wl,--thinlto-jobs=all>
+        $<$<CONFIG:Release,MinSizeRel>:-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/.thinlto-cache>
+      )
+    endif()
     add_link_options(
-      $<$<CONFIG:Release,MinSizeRel>:-flto=full>
       $<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>
       $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-enable-merge-functions>
       $<$<CONFIG:Release,MinSizeRel>:-Wl,-mllvm,-mergefunc-use-aliases>
@@ -64,9 +99,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     )
   endif()
 else()
-  # GCC GIMPLE LTO is incompatible with ld.lld; keep -Os + --gc-sections + lld.
+  # GCC GIMPLE LTO is incompatible with ld.lld; keep -Os + --gc-sections + fast linker.
   add_compile_options($<$<CONFIG:Release,MinSizeRel>:-Os>)
-  if(PIKE_LLD_PROGRAM)
+  if(PIKE_MOLD_PROGRAM OR PIKE_LLD_PROGRAM)
     add_link_options($<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>)
   endif()
 endif()

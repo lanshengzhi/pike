@@ -35,18 +35,19 @@ using pike::tools::ToolOutcome;
 using pike::tools::ToolPipeline;
 using pike::tools::ToolSelectionOptions;
 
-std::string MakeCodeArgs(std::string_view code) {
+std::string MakeDiscoveryCodeArgs(std::string_view code) {
   std::string out;
   (void)glz::write_json(glz::obj{"code", code}, out);
   return out;
 }
 
-ToolOutcome RunCode(pike::EventLoop& loop, ToolPipeline& pipeline,
-                    std::string_view code, std::string id = "cm_disc_1") {
+ToolOutcome RunDiscoveryCode(pike::EventLoop& loop, ToolPipeline& pipeline,
+                             std::string_view code,
+                             std::string id = "cm_disc_1") {
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = std::move(id),
                       .name = "codemode",
-                      .arguments = MakeCodeArgs(code)},
+                      .arguments = MakeDiscoveryCodeArgs(code)},
   };
   auto outcomes = ExecuteBatchSync(loop, pipeline, calls);
   REQUIRE(outcomes.size() == 1U);
@@ -88,12 +89,12 @@ McpServerDefinition MakeFakeMcpServerDef(std::string name, std::string mode,
   return def;
 }
 
-bool ContainsName(const std::vector<std::string>& names,
-                  std::string_view target) {
+bool ContainsDiscoveryName(const std::vector<std::string>& names,
+                           std::string_view target) {
   return std::ranges::find(names, target) != names.end();
 }
 
-std::string_view StripCompletedHeader(std::string_view content) {
+std::string_view StripDiscoveryCompletedHeader(std::string_view content) {
   const std::size_t sep = content.find("\n\n");
   REQUIRE(sep != std::string_view::npos);
   const std::string_view header = content.substr(0U, sep);
@@ -153,7 +154,7 @@ TEST_CASE(
   pipeline.ApplyMcpAutoActivation(/*has_deferred_mcp=*/true);
 
   SUBCASE("ALL_TOOLS is frozen and exposes callable direct + deferred tools") {
-    const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
       const names = ALL_TOOLS.map(t => t.name);
       const invoice = ALL_TOOLS.find(t => t.name === "mcp__crm__lookup_invoice");
       const widget = ALL_TOOLS.find(t => t.name === "acme.widget-inspect");
@@ -188,7 +189,8 @@ TEST_CASE(
     REQUIRE(out.success);
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+    REQUIRE(
+        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
     CHECK(parsed["isArray"].get_boolean() == true);
     CHECK(parsed["isFrozen"].get_boolean() == true);
     CHECK(parsed["itemFrozen"].get_boolean() == true);
@@ -219,9 +221,10 @@ TEST_CASE(
       "searchTools ranks matching tools with limit and namespace filters "
       "without promoting deferred tools") {
     const std::vector<std::string> active_before = pipeline.ActiveToolNames();
-    CHECK_FALSE(ContainsName(active_before, "mcp__crm__lookup_invoice"));
+    CHECK_FALSE(
+        ContainsDiscoveryName(active_before, "mcp__crm__lookup_invoice"));
 
-    const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
       const invHits = await searchTools("customer invoice");
       const limited = await searchTools("file", { limit: 1 });
       const nsCrm = await searchTools("invoice", { namespace: "crm" });
@@ -257,7 +260,8 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+    REQUIRE(
+        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
     const auto& inv_names = parsed["invNames"].get_array();
     REQUIRE(!inv_names.empty());
     CHECK(inv_names[0].get_string() == "mcp__crm__lookup_invoice");
@@ -299,10 +303,10 @@ TEST_CASE(
 
   // Confirm the MCP tools are registered as kDeferred (not in active tools).
   CHECK(pipeline.HasTool("mcp__demo_srv__structured_ok"));
-  CHECK_FALSE(
-      ContainsName(pipeline.ActiveToolNames(), "mcp__demo_srv__structured_ok"));
+  CHECK_FALSE(ContainsDiscoveryName(pipeline.ActiveToolNames(),
+                                    "mcp__demo_srv__structured_ok"));
 
-  const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+  const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
     const hits = await searchTools("structured object", { namespace: "demo-srv" });
     const match = hits.find(h => h.name === "mcp__demo_srv__structured_ok");
     if (!match) {
@@ -319,7 +323,7 @@ TEST_CASE(
   REQUIRE(out.success);
 
   glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+  REQUIRE(!glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
   CHECK(parsed["foundName"].get_string() == "mcp__demo_srv__structured_ok");
   CHECK(parsed["foundExposure"].get_string() == "deferred");
   CHECK(parsed["sum"].get_number() == 7.0);
@@ -328,8 +332,8 @@ TEST_CASE(
   CHECK(parsed["items"].get_array()[1].get_string() == "b");
 
   // Still not promoted to top-level active tools!
-  CHECK_FALSE(
-      ContainsName(pipeline.ActiveToolNames(), "mcp__demo_srv__structured_ok"));
+  CHECK_FALSE(ContainsDiscoveryName(pipeline.ActiveToolNames(),
+                                    "mcp__demo_srv__structured_ok"));
 
   host.Stop();
 }
@@ -479,7 +483,7 @@ TEST_CASE(
 
   SUBCASE(
       "raw + normalized names, $defs expansion, bash contract, and errors") {
-    const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
       const byRaw = await describeTool("acme.query-rows");
       const byJs = await describeTool("acme_query_rows");
       const bashDecl = await describeTool("bash");
@@ -504,7 +508,8 @@ TEST_CASE(
     }
 
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+    REQUIRE(
+        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
 
     const std::string by_raw = parsed["byRaw"].get_string();
     const std::string by_js = parsed["byJs"].get_string();
@@ -565,7 +570,7 @@ TEST_CASE(
   }
 
   SUBCASE("describeNamespace renders builtin and MCP namespaces with aliases") {
-    const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
       const builtinNs = await describeNamespace("builtin");
       const acmeNs = await describeNamespace("acme");
       const acmeAliasNs = await describeNamespace("acme-alias");
@@ -589,7 +594,7 @@ TEST_CASE(
 
     glz::generic parsed{};
     const bool json_ok =
-        !glz::read_json(parsed, StripCompletedHeader(out.content));
+        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content));
     REQUIRE(json_ok);
     if (!json_ok) {
       return;
@@ -649,7 +654,7 @@ TEST_CASE(
                     ToolExposure::kDeferred, ToolNamespace{.name = "combo"}))
                 .has_value());
 
-    const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+    const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
       const decl = await describeTool("mcp__combo__inspect");
       const emptyQuery = await searchTools("   ");
       const zeroLimit = await searchTools("read", { limit: 0 });
@@ -676,7 +681,8 @@ TEST_CASE(
       return;
     }
     glz::generic parsed{};
-    REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+    REQUIRE(
+        !glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
     const std::string decl = parsed["decl"].get_string();
     CHECK(decl.find("nullable_count") != std::string::npos);
     CHECK(decl.find("null") != std::string::npos);
@@ -746,7 +752,8 @@ TEST_CASE(
   const auto search_outcomes = ExecuteBatchSync(loop, pipeline, search_calls);
   REQUIRE(search_outcomes.size() == 1U);
   REQUIRE(search_outcomes[0].success);
-  CHECK(ContainsName(pipeline.ActiveToolNames(), "mcp__demo__structured_ok"));
+  CHECK(ContainsDiscoveryName(pipeline.ActiveToolNames(),
+                              "mcp__demo__structured_ok"));
 
   const std::string desc_after_search = find_codemode_desc();
   CHECK(desc_after_search == desc_initial);
@@ -809,7 +816,7 @@ TEST_CASE(
               /*read_only=*/true, std::nullopt, "secret-reply"))
           .has_value());
 
-  const ToolOutcome out = RunCode(loop, pipeline, R"JS(
+  const ToolOutcome out = RunDiscoveryCode(loop, pipeline, R"JS(
     const names = ALL_TOOLS.map(t => t.name);
     const searchHits = await searchTools("deferred MCP tool");
     const hitNames = searchHits.map(h => h.name);
@@ -857,7 +864,7 @@ TEST_CASE(
   REQUIRE(out.success);
 
   glz::generic parsed{};
-  REQUIRE(!glz::read_json(parsed, StripCompletedHeader(out.content)));
+  REQUIRE(!glz::read_json(parsed, StripDiscoveryCompletedHeader(out.content)));
   CHECK(parsed["hasAllowed"].get_boolean() == true);
   CHECK(parsed["hasDenied"].get_boolean() == false);
   CHECK(parsed["hasOther"].get_boolean() == false);

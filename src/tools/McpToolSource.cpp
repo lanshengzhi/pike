@@ -21,7 +21,7 @@ namespace pike::tools {
 namespace {
 
 constexpr std::size_t kMaxMcpToolNameLength = 64;
-constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+constexpr glz::opts kMcpToolArgsReadOpts{.error_on_unknown_keys = false};
 
 std::string SanitizeIdentifierChars(std::string_view text) {
   std::string out;
@@ -41,7 +41,8 @@ Result<glz::generic> ParseObjectArgs(std::string_view arguments_json) {
     return obj;
   }
   glz::generic doc{};
-  if (const auto ec = glz::read<kReadOpts>(doc, arguments_json); ec) {
+  if (const auto ec = glz::read<kMcpToolArgsReadOpts>(doc, arguments_json);
+      ec) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "invalid arguments JSON: " + glz::format_error(ec, arguments_json));

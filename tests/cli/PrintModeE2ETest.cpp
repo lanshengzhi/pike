@@ -28,7 +28,7 @@ using pike::test::TempDir;
 using pike::test::TryWriteFileWithParents;
 using pike::test::WriteFile;
 
-std::string JsonEscape(std::string_view value) {
+std::string PrintE2eJsonEscape(std::string_view value) {
   std::string out;
   for (const char c : value) {
     if (c == '"') {
@@ -61,7 +61,7 @@ std::string MakeTurnSse(const std::string& text,
     sse +=
         "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{"
         "\"content\":\"" +
-        JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
+        PrintE2eJsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
   }
   for (std::size_t i = 0; i < calls.size(); ++i) {
     sse +=
@@ -69,7 +69,7 @@ std::string MakeTurnSse(const std::string& text,
         "\"tool_calls\":[{\"index\":" +
         std::to_string(i) + ",\"id\":\"" + calls[i].id +
         "\",\"type\":\"function\",\"function\":{\"name\":\"" + calls[i].name +
-        "\",\"arguments\":\"" + JsonEscape(calls[i].arguments) +
+        "\",\"arguments\":\"" + PrintE2eJsonEscape(calls[i].arguments) +
         "\"}}]},\"finish_reason\":null}]}\n\n";
   }
   sse +=
@@ -416,7 +416,7 @@ TEST_CASE(
     const std::string cfg = fx.sessions.Path() + "/mcp.json";
     WriteFile(cfg,
               std::string{R"({"mcp_servers":{"demo":{"command":")"} +
-                  JsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
+                  PrintE2eJsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
                   R"(","args":["normal"],"exposure":"direct","timeout":5}}})");
     WriteFile(fx.scripts.Path() + "/turn-0.sse",
               MakeTurnSse("",

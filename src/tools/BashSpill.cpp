@@ -62,7 +62,7 @@ bool WriteAllFd(int fd, std::string_view data, int& out_errno) noexcept {
 constexpr std::size_t kCopyBufferBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kLineAlignScanBytes = 64ULL * 1024U;
 
-constexpr bool IsUtf8Continuation(unsigned char byte) noexcept {
+constexpr bool IsSpillUtf8Continuation(unsigned char byte) noexcept {
   return (byte & 0xC0U) == 0x80U;
 }
 
@@ -119,11 +119,12 @@ std::uint64_t AlignHeadEnd(int fd, std::uint64_t target,
   std::array<char, 1> next_byte{};
   std::size_t next_got = 0U;
   if (PreadAll(fd, capped, next_byte, next_got, err_no) && next_got == 1U &&
-      IsUtf8Continuation(static_cast<unsigned char>(next_byte[0]))) {
+      IsSpillUtf8Continuation(static_cast<unsigned char>(next_byte[0]))) {
     std::size_t cut = got;
     std::size_t backed = 0U;
-    while (cut > 0U && backed < 3U &&
-           IsUtf8Continuation(static_cast<unsigned char>(window[cut - 1U]))) {
+    while (
+        cut > 0U && backed < 3U &&
+        IsSpillUtf8Continuation(static_cast<unsigned char>(window[cut - 1U]))) {
       --cut;
       ++backed;
     }
@@ -157,7 +158,7 @@ std::uint64_t AlignTailStart(int fd, std::uint64_t desired,
   // Mega-line without newline: skip at most 3 UTF-8 continuation bytes.
   std::size_t skip = 0U;
   while (skip < got && skip < 3U &&
-         IsUtf8Continuation(static_cast<unsigned char>(window[skip]))) {
+         IsSpillUtf8Continuation(static_cast<unsigned char>(window[skip]))) {
     ++skip;
   }
   return desired + skip;
@@ -504,7 +505,7 @@ bool RollingSpillSink::Compact() {
 
 namespace {
 
-constexpr std::string_view kEmDash = "\xE2\x80\x94";
+constexpr std::string_view kSpillEmDash = "\xE2\x80\x94";
 
 std::uint64_t CeilingTokens(std::uint64_t token_quarters) noexcept {
   return (token_quarters + 3U) / 4U;
@@ -568,7 +569,7 @@ std::string FormatTruncationHint(std::uint64_t kept_lines,
            FormatByteSize(total_bytes) + ").";
   }
   if (spill_path.has_value() && !spill_path->empty()) {
-    note += " Full output: " + *spill_path + " " + std::string{kEmDash} +
+    note += " Full output: " + *spill_path + " " + std::string{kSpillEmDash} +
             " use read(path=\"" + *spill_path +
             "\", offset=" + std::to_string(hint_offset) +
             ", limit=" + std::to_string(hint_limit) + ") to inspect.]";
@@ -721,8 +722,9 @@ void OutputShaper::AppendToCurrentLine(std::string_view seg) {
     std::string_view tail_in = seg;
     if (tail_in.size() > max_tail_bytes) {
       std::size_t start = tail_in.size() - max_tail_bytes;
-      while (start < tail_in.size() &&
-             IsUtf8Continuation(static_cast<unsigned char>(tail_in[start]))) {
+      while (
+          start < tail_in.size() &&
+          IsSpillUtf8Continuation(static_cast<unsigned char>(tail_in[start]))) {
         ++start;
       }
       tail_in = tail_in.substr(start);

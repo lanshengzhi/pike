@@ -7,11 +7,16 @@ cmake_minimum_required(VERSION 3.25)
 # Must be set before project() so compiler checks and targets use ccache.
 find_program(PIKE_CCACHE_PROGRAM ccache)
 if(PIKE_CCACHE_PROGRAM)
+  set(_pike_ccache_launcher
+    "${PIKE_CCACHE_PROGRAM}"
+    "sloppiness=pch_defines,time_macros,include_file_mtime,include_file_ctime"
+    "hash_dir=false"
+  )
   if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
-    set(CMAKE_C_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+    set(CMAKE_C_COMPILER_LAUNCHER ${_pike_ccache_launcher})
   endif()
   if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${_pike_ccache_launcher})
   endif()
 endif()
 
@@ -34,6 +39,98 @@ include(cmake/ArchitectureBoundary.cmake)
 # Only test harnesses (`PikeE2ERunner.hpp`) allocate PTYs via openpty().
 find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 
+# ---- Build-Speed Optimizations (Unity Build + Shared Precompiled Headers) ----
+
+option(PIKE_UNITY_BUILD
+  "Batch translation units via CMake unity builds for fast cold builds" ON)
+set(PIKE_UNITY_BATCH_SIZE "8" CACHE STRING
+  "Number of source files per unity translation unit (0 = all per target)")
+option(PIKE_USE_PCH
+  "Share precompiled headers across Pike targets" ON)
+
+set(_PIKE_STD_PCH_HEADERS
+  <algorithm>
+  <array>
+  <chrono>
+  <cstddef>
+  <cstdint>
+  <cstdio>
+  <cstring>
+  <expected>
+  <filesystem>
+  <functional>
+  <map>
+  <memory>
+  <optional>
+  <set>
+  <string>
+  <string_view>
+  <system_error>
+  <unordered_map>
+  <unordered_set>
+  <utility>
+  <variant>
+  <vector>
+)
+
+if(PIKE_USE_PCH)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Instantiate templates inside the PCH once and omit embedded PCH timestamps
+    # so ccache achieves deterministic cache hits across clean rebuilds.
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:CXX>:-fpch-instantiate-templates>
+      $<$<COMPILE_LANGUAGE:CXX>:-Xclang>
+      $<$<COMPILE_LANGUAGE:CXX>:-fno-pch-timestamp>
+    )
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND PIKE_CCACHE_PROGRAM)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+  endif()
+  set(_pike_pch_stub "${CMAKE_BINARY_DIR}/generated/pike_pch_stub.cpp")
+  if(NOT EXISTS "${_pike_pch_stub}")
+    file(WRITE "${_pike_pch_stub}" "// Empty anchor TU for shared PCH generation.\n")
+  endif()
+
+  add_library(pike_pch_std STATIC "${_pike_pch_stub}")
+  target_link_libraries(pike_pch_std PRIVATE pike_compile_options)
+  target_precompile_headers(pike_pch_std PRIVATE ${_PIKE_STD_PCH_HEADERS})
+
+  add_library(pike_pch_glaze STATIC "${_pike_pch_stub}")
+  target_link_libraries(pike_pch_glaze PRIVATE pike_compile_options glaze::glaze)
+  target_precompile_headers(pike_pch_glaze PRIVATE
+    ${_PIKE_STD_PCH_HEADERS}
+    <glaze/glaze.hpp>
+  )
+endif()
+
+function(pike_enable_fast_build target pch_kind)
+  if(PIKE_UNITY_BUILD)
+    set_target_properties(${target} PROPERTIES
+      UNITY_BUILD ON
+      UNITY_BUILD_BATCH_SIZE "${PIKE_UNITY_BATCH_SIZE}"
+    )
+    # GCC treats unity-#included .cpp files as headers for -Wsubobject-linkage,
+    # falsely flagging PImpl structs holding anonymous-namespace types.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(${target} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-subobject-linkage>
+      )
+    endif()
+  endif()
+  if(PIKE_USE_PCH)
+    if("${pch_kind}" STREQUAL "STD")
+      target_precompile_headers(${target} REUSE_FROM pike_pch_std)
+    elseif("${pch_kind}" STREQUAL "GLAZE")
+      target_precompile_headers(${target} REUSE_FROM pike_pch_glaze)
+    elseif("${pch_kind}" STREQUAL "TESTS")
+      target_precompile_headers(${target} PRIVATE
+        ${_PIKE_STD_PCH_HEADERS}
+        <doctest/doctest.h>
+        <glaze/glaze.hpp>
+      )
+    endif()
+  endif()
+endfunction()
+
 # ---- Headless Core ----
 
 # Internal header-only Glaze serialization wrapper enforcing RFC-8259 control
@@ -49,6 +146,7 @@ target_link_libraries(pike_support
   PUBLIC pike_compile_options
   PRIVATE CURL::libcurl
 )
+pike_enable_fast_build(pike_support STD)
 
 file(GLOB PIKE_CONFIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/config/*.cpp")
 add_library(pike_config STATIC ${PIKE_CONFIG_SOURCES})
@@ -56,6 +154,7 @@ target_link_libraries(pike_config
   PUBLIC pike_support pike_compile_options
   PRIVATE pike_json
 )
+pike_enable_fast_build(pike_config GLAZE)
 
 file(GLOB PIKE_AI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ai/*.cpp")
 add_library(pike_ai STATIC ${PIKE_AI_SOURCES})
@@ -64,6 +163,7 @@ target_link_libraries(pike_ai
   PUBLIC pike_support pike_compile_options
   PRIVATE pike_config pike_json
 )
+pike_enable_fast_build(pike_ai GLAZE)
 
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
@@ -72,6 +172,7 @@ target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
   PRIVATE pike_config pike_json qjs
 )
+pike_enable_fast_build(pike_tools GLAZE)
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
 add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
@@ -80,6 +181,7 @@ target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
   PRIVATE pike_json
 )
+pike_enable_fast_build(pike_session GLAZE)
 
 # ---- Frontends & Entry Point ----
 
@@ -89,6 +191,7 @@ target_include_directories(pike_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(pike_frontend
   PUBLIC pike_session pike_support pike_compile_options
 )
+pike_enable_fast_build(pike_frontend STD)
 
 file(GLOB PIKE_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/*.cpp")
 add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
@@ -97,6 +200,7 @@ target_link_libraries(pike_cli
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
   PRIVATE pike_json
 )
+pike_enable_fast_build(pike_cli GLAZE)
 
 file(GLOB PIKE_TUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/*.cpp")
 add_library(pike_tui STATIC ${PIKE_TUI_SOURCES})
@@ -105,11 +209,13 @@ target_link_libraries(pike_tui
   PUBLIC pike_frontend pike_session pike_support pike_compile_options
   PRIVATE pike_json md4c
 )
+pike_enable_fast_build(pike_tui GLAZE)
 
 add_executable(pike src/app/main.cpp)
 target_link_libraries(pike
   PRIVATE pike_cli pike_tui pike_support pike_compile_options
 )
+pike_enable_fast_build(pike STD)
 target_link_options(pike
   PRIVATE $<$<CONFIG:Release,MinSizeRel>:-Wl,--strip-all>
 )
@@ -121,14 +227,22 @@ install(TARGETS pike RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 add_executable(pike_fake_mcp_server tests/support/FakeMcpServer.cpp)
 target_link_libraries(pike_fake_mcp_server PRIVATE pike_compile_options)
+pike_enable_fast_build(pike_fake_mcp_server STD)
 
 add_executable(pike_fake_mcp_http_server tests/support/FakeMcpHttpServer.cpp)
 target_link_libraries(pike_fake_mcp_http_server PRIVATE pike_compile_options)
+pike_enable_fast_build(pike_fake_mcp_http_server STD)
 
 file(GLOB_RECURSE PIKE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*Test.cpp")
 add_executable(pike_tests
   tests/test_main.cpp
   ${PIKE_TEST_SOURCES}
+)
+# tests/test_main.cpp defines DOCTEST_CONFIG_IMPLEMENT; keep it out of unity
+# batches and PCH pre-inclusion of <doctest/doctest.h>.
+set_source_files_properties(tests/test_main.cpp PROPERTIES
+  SKIP_UNITY_BUILD_INCLUSION ON
+  SKIP_PRECOMPILE_HEADERS ON
 )
 target_include_directories(pike_tests
   PRIVATE
@@ -150,6 +264,7 @@ target_link_libraries(pike_tests
     pike_compile_options
     ${PIKE_UTIL_LIBRARY}
 )
+pike_enable_fast_build(pike_tests TESTS)
 
 # ---- Automated Architecture Boundary Verification ----
 pike_verify_architecture_boundaries(
@@ -158,6 +273,7 @@ pike_verify_architecture_boundaries(
 target_compile_definitions(pike_tests
   PRIVATE
     DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    DOCTEST_COUNTER=__COUNTER__
     PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
     PIKE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"

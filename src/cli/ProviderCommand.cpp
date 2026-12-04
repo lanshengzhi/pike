@@ -49,6 +49,7 @@ struct ProviderListWire {
 }  // namespace provider_list_wire
 
 namespace {
+namespace provider_cmd {
 
 using pike::ToLowerAscii;
 using pike::TrimAscii;
@@ -1237,21 +1238,22 @@ int CmdTest(std::span<const std::string_view> args) {
   return 0;
 }
 
+}  // namespace provider_cmd
 }  // namespace
 
 int RunProviderCommand(std::span<const std::string_view> args) {
   if (args.empty() || args[0] == "-h" || args[0] == "--help") {
-    EmitOut(kHelpText);
+    provider_cmd::EmitOut(provider_cmd::kHelpText);
     return 0;
   }
   using Handler = int (*)(std::span<const std::string_view>);
   constexpr std::array<std::pair<std::string_view, Handler>, 6> kSubs = {{
-      {"list", CmdList},
-      {"add", CmdAdd},
-      {"login", CmdLogin},
-      {"logout", CmdLogout},
-      {"remove", CmdRemove},
-      {"test", CmdTest},
+      {"list", provider_cmd::CmdList},
+      {"add", provider_cmd::CmdAdd},
+      {"login", provider_cmd::CmdLogin},
+      {"logout", provider_cmd::CmdLogout},
+      {"remove", provider_cmd::CmdRemove},
+      {"test", provider_cmd::CmdTest},
   }};
   const std::string_view sub = args[0];
   for (const auto& [name, fn] : kSubs) {
@@ -1259,8 +1261,9 @@ int RunProviderCommand(std::span<const std::string_view> args) {
       return fn(args.subspan(1));
     }
   }
-  EmitErr("Error: unknown 'pike provider' subcommand '" + std::string{sub} +
-          "'. Expected list, add, remove, login, logout, or test.");
+  provider_cmd::EmitErr(
+      "Error: unknown 'pike provider' subcommand '" + std::string{sub} +
+      "'. Expected list, add, remove, login, logout, or test.");
   return 2;
 }
 

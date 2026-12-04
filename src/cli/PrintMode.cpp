@@ -35,10 +35,6 @@ namespace {
 
 using pike::HasNonWhitespace;
 
-std::string_view TrimWhitespace(std::string_view text) {
-  return pike::TrimAscii(text);
-}
-
 std::string ExpandTilde(const std::string& path) {
   if (path.empty() || path.front() != '~') {
     return path;
@@ -119,7 +115,7 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
 
   BuiltPrompts built;
   std::string first_prompt;
-  const std::string_view stdin_text = TrimWhitespace(stdin_content);
+  const std::string_view stdin_text = pike::TrimAscii(stdin_content);
   if (!stdin_text.empty()) {
     first_prompt.append(stdin_text.data(), stdin_text.size());
     AppendLineBreak(first_prompt);

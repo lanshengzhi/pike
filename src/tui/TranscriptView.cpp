@@ -236,7 +236,7 @@ std::vector<std::string> TranscriptView::Render(
 
 namespace {
 
-constexpr int kBashPreviewLines = 20;
+constexpr int kTranscriptBashPreviewLines = 20;
 constexpr std::string_view kOsc133ZoneStart = "\x1b]133;A\x07";
 constexpr std::string_view kOsc133ZoneEnd = "\x1b]133;B\x07";
 constexpr std::string_view kOsc133ZoneFinal = "\x1b]133;C\x07";
@@ -479,10 +479,12 @@ UserBashOutputPreview AppendUserBashOutputLines(std::vector<std::string>& out,
   }
 
   preview.exceeded_preview =
-      visual_lines.size() > static_cast<std::size_t>(kBashPreviewLines);
+      visual_lines.size() >
+      static_cast<std::size_t>(kTranscriptBashPreviewLines);
   const std::size_t visual_start =
       (!expand_tools && preview.exceeded_preview)
-          ? (visual_lines.size() - static_cast<std::size_t>(kBashPreviewLines))
+          ? (visual_lines.size() -
+             static_cast<std::size_t>(kTranscriptBashPreviewLines))
           : 0;
   preview.hidden_lines = visual_start;
 

@@ -29,7 +29,7 @@ std::string JoinPath(std::string_view base, std::string_view name) {
   return std::string{base} + "/" + std::string{name};
 }
 
-std::string JsonEscape(std::string_view text) {
+std::string ConformanceJsonEscape(std::string_view text) {
   std::string out;
   out.reserve(text.size() + 8);
   for (const char ch : text) {
@@ -59,13 +59,15 @@ std::string JsonEscape(std::string_view text) {
 std::string EditArgsJson(
     std::string_view path,
     std::vector<std::pair<std::string, std::string>> edits) {
-  std::string json = R"({"path":")" + JsonEscape(path) + R"(","edits":[)";
+  std::string json =
+      R"({"path":")" + ConformanceJsonEscape(path) + R"(","edits":[)";
   for (std::size_t i = 0; i < edits.size(); ++i) {
     if (i != 0) {
       json.push_back(',');
     }
-    json += R"({"old_text":")" + JsonEscape(edits[i].first) +
-            R"(","new_text":")" + JsonEscape(edits[i].second) + R"("})";
+    json += R"({"old_text":")" + ConformanceJsonEscape(edits[i].first) +
+            R"(","new_text":")" + ConformanceJsonEscape(edits[i].second) +
+            R"("})";
   }
   json += "]}";
   return json;

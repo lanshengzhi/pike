@@ -60,7 +60,9 @@ jobs:
           PIKE_BUILD_DIR: build/release
           PIKE_BUILD_TYPE: Release
           PIKE_SKIP_FORMAT_CHECK: "1"
-        run: ./scripts/check.sh
+        run: |
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DPIKE_RELEASE_FULL_LTO=ON
+          ./scripts/check.sh
 
       - name: Verify binary version
         run: |

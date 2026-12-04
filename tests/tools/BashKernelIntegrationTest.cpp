@@ -35,7 +35,7 @@ ToolOutcome RunBash(pike::EventLoop& loop, ToolPipeline& pipeline,
   return outcomes[0];
 }
 
-glz::generic_u64 ParseJson(std::string_view text) {
+glz::generic_u64 ParseJsonU64(std::string_view text) {
   glz::generic_u64 doc{};
   REQUIRE(!glz::read_json(doc, text));
   REQUIRE(doc.is_object());
@@ -58,7 +58,7 @@ TEST_CASE(
       }
     }
     REQUIRE(!bash_schema.empty());
-    const auto schema = ParseJson(bash_schema);
+    const auto schema = ParseJsonU64(bash_schema);
     const auto& props = schema["properties"];
     CHECK(props.contains("command"));
     CHECK(props.contains("timeout"));
@@ -86,7 +86,7 @@ TEST_CASE(
       }
     }
     REQUIRE(!bash_schema.empty());
-    const auto schema = ParseJson(bash_schema);
+    const auto schema = ParseJsonU64(bash_schema);
     const auto& props = schema["properties"];
     CHECK(props.contains("command"));
     CHECK(props.contains("timeout"));
