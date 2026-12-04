@@ -1,6 +1,5 @@
 #include "ToolWireSchemas.hpp"
 
-#include "BashPrepare.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -579,40 +578,32 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
   return pike::Fail(pike::ErrorCode::kInternal, "unreachable tool kind");
 }
 
+pike::Status ValidateJsonObject(std::string_view raw_json, pike::ErrorCode code,
+                                const std::string& parse_prefix,
+                                const std::string& non_obj_msg) {
+  auto doc = pike::json::ParseDoc(raw_json);
+  if (!doc.has_value()) {
+    return pike::Fail(code, parse_prefix + doc.error().message);
+  }
+  if (!doc->Root().IsObject()) return pike::Fail(code, non_obj_msg);
+  return pike::Ok();
+}
+
 pike::Status ValidateDynamicArgumentsJson(std::string_view tool_name,
                                           std::string_view raw_arguments) {
-  const std::string_view arguments =
-      raw_arguments.empty() ? std::string_view{"{}"} : raw_arguments;
-  auto doc = pike::json::ParseDoc(arguments);
-  if (!doc.has_value()) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        std::string{tool_name} +
-            ": arguments are not valid JSON: " + doc.error().message);
-  }
-  if (!doc->Root().IsObject()) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        std::string{tool_name} + ": arguments must be a JSON object");
-  }
-  return pike::Ok();
+  return ValidateJsonObject(
+      raw_arguments.empty() ? std::string_view{"{}"} : raw_arguments,
+      pike::ErrorCode::kToolValidationFailed,
+      std::string{tool_name} + ": arguments are not valid JSON: ",
+      std::string{tool_name} + ": arguments must be a JSON object");
 }
 
 pike::Status ValidateDynamicParametersSchema(std::string_view tool_name,
                                              std::string_view schema_json) {
-  auto doc = pike::json::ParseDoc(schema_json);
-  if (!doc.has_value()) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "dynamic tool '" + std::string{tool_name} +
-            "' has an invalid parameters schema: " + doc.error().message);
-  }
-  if (!doc->Root().IsObject()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "dynamic tool '" + std::string{tool_name} +
-                          "' parameters schema must be a JSON object");
-  }
-  return pike::Ok();
+  const std::string p = "dynamic tool '" + std::string{tool_name} + "'";
+  return ValidateJsonObject(schema_json, pike::ErrorCode::kInvalidArgument,
+                            p + " has an invalid parameters schema: ",
+                            p + " parameters schema must be a JSON object");
 }
 
 }  // namespace pike::tools::detail

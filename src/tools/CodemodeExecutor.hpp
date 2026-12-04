@@ -13,43 +13,22 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace pike::tools::codemode {
 
-// Programmatic result returned from the host Tool Pipeline back to the JS
-// sandbox for a single nested tool invocation.
-struct NestedCallResult {
+// Programmatic response returned from host Tool Pipeline to the JS sandbox for
+// nested tool calls and discovery queries.
+struct HostReply {
   bool ok{false};
   bool is_json{false};
   std::string value{};
 };
 
-// Host-side read-only discovery query issued by sandbox discovery globals
-// (`searchTools`, `describeTool`, `describeNamespace`).
-struct DiscoverRequest {
-  std::string action{};
-  std::string query{};
-  std::optional<std::uint64_t> limit{};
-  std::optional<std::string> namespace_filter{};
-  std::string name{};
-};
-
-struct DiscoverResult {
-  bool ok{false};
-  bool is_json{false};
-  std::string value{};
-};
-
-// Host-side dispatch contract injected by `ToolPipeline::Impl` per script run.
-// Isolates `CodemodeExecutor` from `ToolPipeline` internals and keeps IPC
-// dispatch cleanly extensible for #68-#70.
 struct NestedCallHost {
-  using NestedCompletionCallback =
-      std::move_only_function<void(NestedCallResult)>;
+  using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
 
   std::vector<CallableToolEntryWire> callable_tools{};
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
@@ -59,11 +38,9 @@ struct NestedCallHost {
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
       pike::CancelToken cancel_token, NestedCompletionCallback on_complete)>
       start_call{};
-  std::function<DiscoverResult(const DiscoverRequest&)> handle_discover{};
+  std::function<HostReply(const WorkerDiscoverWire&)> handle_discover{};
 };
 
-// Host-side process-isolated QuickJS-ng Script Execution driver running on the
-// single-threaded EventLoop over ProcDriver bidirectional non-blocking pipes.
 class CodemodeExecutor {
  public:
   using CompletionCallback = std::move_only_function<void(ToolOutcome)>;
@@ -107,7 +84,6 @@ class CodemodeExecutor {
   ToolPipeline::ProgressObserver progress_observer_{};
   std::string fallback_spill_dir_{};
   std::vector<std::weak_ptr<RunSession>> active_sessions_{};
-  // Declared last so reverse member destruction invalidates weak handles first.
   pike::LifetimeOwner<CodemodeExecutor> lifetime_{this};
 };
 
