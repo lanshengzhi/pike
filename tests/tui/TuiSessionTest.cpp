@@ -36,6 +36,16 @@ using pike::tui::ClipboardPaste;
 using pike::tui::TuiOptions;
 using pike::tui::TuiSession;
 
+std::size_t CountSubstr(std::string_view hay, std::string_view needle) {
+  std::size_t n = 0;
+  std::size_t pos = 0;
+  while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+    ++n;
+    pos += needle.size();
+  }
+  return n;
+}
+
 std::string MakeTextSse(std::string_view text) {
   return "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
          std::string{text} +
@@ -1626,4 +1636,240 @@ TEST_CASE(
   h.Type("\x13");
   CHECK(h.channel->Models().Catalog().ScopedModels().size() == 1);
   h.Type("\x1b[27u");
+}
+
+TEST_CASE(
+    "TuiSession: coalesces streaming deltas at 16 ms while bypassing for "
+    "keystrokes and flushing on RunFinished") {
+  SUBCASE("40 synchronous SSE deltas coalesce into minimal sync frames") {
+    std::string sse;
+    for (int i = 0; i < 40; ++i) {
+      sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok" +
+             std::to_string(i) + " \"},\"finish_reason\":null}]}\n\n";
+    }
+    sse +=
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+        "\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+
+    TuiHarness h{{sse}};
+    h.Type("burst stream");
+    h.vt.ClearRawOutput();
+    h.Type("\r");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("tok39");
+    }));
+
+    const std::size_t sync_frames =
+        CountSubstr(h.vt.RawOutput(), "\x1b[?2026h");
+    CHECK(sync_frames <= 8);
+    CHECK(h.vt.Contains("tok0"));
+    CHECK(h.vt.Contains("tok39"));
+  }
+
+  SUBCASE("keystroke bypasses pending coalesced stream frame immediately") {
+    LiveTuiHarness h{R"({"providers":{}})"};
+    pike::testing::LoopbackHttpServer server{
+        h.channel->Loop(),
+        [](std::string_view req) -> pike::testing::HttpResponseScript {
+          if (req.starts_with("GET /v1/models")) {
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "application/json"}},
+                .chunks = {R"({"data":[{"id":"stream-model"}]})"},
+            };
+          }
+          if (req.starts_with("POST /v1/chat/completions")) {
+            std::string burst;
+            for (int i = 0; i < 30; ++i) {
+              burst +=
+                  "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                  "\"seg" +
+                  std::to_string(i) + " \"},\"finish_reason\":null}]}\n\n";
+            }
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "text/event-stream"}},
+                .chunks =
+                    {
+                        std::move(burst),
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{"
+                        "\"content\":\"FINAL_MARKER\"},\"finish_reason\":null}]"
+                        "}\n\n"
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                        "\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n",
+                    },
+                .chunk_delays_ms = {0, 120},
+            };
+          }
+          return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+        }};
+    REQUIRE(server.ok());
+
+    auto added =
+        h.channel->Models().Providers().Add(pike::ai::AddProviderRequest{
+            .name = "localstream",
+            .base_url = server.BaseUrl() + "/v1",
+            .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+            .auth_mode = pike::ai::ProviderAuthMode::kNoAuth,
+        });
+    REQUIRE(added.has_value());
+    bool refresh_done = false;
+    auto op = pike::StartTask(
+        h.channel->Loop(),
+        h.channel->Models().Catalog().Refresh(pike::ai::CatalogRefreshOptions{
+            .force_refresh = true, .save_cache = false}),
+        [&](pike::Result<pike::ai::CatalogRefreshReport> res) {
+          CHECK(res.has_value());
+          refresh_done = true;
+        });
+    REQUIRE(
+        pike::test::PumpUntil(h.channel->Loop(), [&] { return refresh_done; }));
+    op.Cancel();
+    REQUIRE(
+        h.channel
+            ->Submit(pike::session::SessionCommand{pike::session::SwitchModel{
+                .model = "localstream/stream-model"}})
+            .has_value());
+
+    h.SubmitLine("hello stream");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().streaming_text.find("seg29") !=
+             std::string::npos;
+    }));
+
+    // Even if the 30-delta burst is coalesced behind the 16 ms timer, typing
+    // a key must bypass coalescing and echo synchronously in this call.
+    h.vt.ClearRawOutput();
+    h.Type("Z");
+    CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[?2026h") == 1);
+    CHECK(h.vt.Contains("Z"));
+    CHECK(h.vt.Contains("seg29"));
+
+    // Stream completion flushes FINAL_MARKER synchronously on RunFinished
+    // without waiting for a trailing 16 ms coalescing timer.
+    REQUIRE(pike::test::PumpUntil(
+        h.channel->Loop(), [&] { return h.channel->Snapshot().quiescent(); }));
+    CHECK(h.vt.Contains("FINAL_MARKER"));
+  }
+}
+
+TEST_CASE(
+    "TuiSession: regular mode freezes above-viewport scrollback during "
+    "streaming and avoids rewriting unchanged dock rows") {
+  // Stream >40 lines (exceeding the 24-row viewport) followed by a Markdown
+  // table whose later row widens column 0, plus turn commit (OSC 133).
+  std::string sse;
+  auto push_delta = [&](std::string_view text) {
+    std::string escaped;
+    for (const char ch : text) {
+      if (ch == '\n') {
+        escaped += "\\n";
+      } else if (ch == '"' || ch == '\\') {
+        escaped.push_back('\\');
+        escaped.push_back(ch);
+      } else {
+        escaped.push_back(ch);
+      }
+    }
+    sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+           escaped + "\"},\"finish_reason\":null}]}\n\n";
+  };
+
+  push_delta("| ColA | ColB |\n| --- | --- |\n");
+  for (int i = 0; i < 30; ++i) {
+    push_delta("| r" + std::to_string(i) + " | v" + std::to_string(i) + " |\n");
+  }
+  // Wide final table row forces earlier above-viewport table rows to widen.
+  push_delta("| much_wider_column_a_value_0123456789 | tail_sentinel |\n");
+  sse +=
+      "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+      "\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+
+  TuiOptions opts;
+  opts.tui_mode = "regular";
+  TuiHarness h{{sse}, opts, 80, 24};
+  REQUIRE_FALSE(h.vt.AltScreen());
+
+  h.Type("stream regular");
+  h.vt.ClearRawOutput();
+  h.Type("\r");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("tail_sentinel");
+  }));
+
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2J") == 0);
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[3J") == 0);
+  CHECK(h.vt.Contains("tail_sentinel"));
+
+  // Typing a single character in regular mode rewrites only the changed editor
+  // row rather than erasing the unchanged bottom border and footer rows.
+  h.vt.ClearRawOutput();
+  h.Type("x");
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2K") == 1);
+  CHECK(h.vt.Contains("x"));
+
+  // Explicit width change still triggers deterministic clear-and-replay.
+  h.vt.ClearRawOutput();
+  h.vt.Resize(100, 24);
+  h.session->Resize(100, 24);
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2J") == 1);
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[3J") == 1);
+  CHECK(h.vt.Contains("tail_sentinel"));
+}
+
+TEST_CASE(
+    "TuiSession: cold start clears once and Ctrl+C status embeds in bottom "
+    "border without shifting transcript") {
+  std::string long_reply;
+  for (int i = 0; i < 35; ++i) {
+    long_reply += "transcript-line-" + std::to_string(i) + "\\n";
+  }
+  TuiHarness h{{MakeTextSse(long_reply)}, {}, 100, 30};
+
+  // Cold start enters alt-screen and clears exactly once inside the first sync
+  // frame (no eager pre-frame \x1b[2J\x1b[H).
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2J") == 1);
+
+  h.SubmitLine("fill viewport");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("transcript-line-34");
+  }));
+
+  h.Type("draft prompt text");
+  REQUIRE(h.vt.Contains("draft prompt text"));
+
+  // Pressing Ctrl+C clears the editor and embeds the exit hint in the bottom
+  // border without changing Dock height or redrawing the transcript.
+  h.vt.ClearRawOutput();
+  h.Type("\x03");
+  CHECK(h.vt.Contains("Press Ctrl+C again to exit"));
+  CHECK_FALSE(h.vt.Contains("draft prompt text"));
+  CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2K") <= 3);
+  CHECK(h.vt.RawOutput().size() < 700);
+
+  // Even a non-rendering key (Enter on empty editor) clears the Ctrl+C hint
+  // immediately instead of leaving it stuck on screen.
+  h.Type("\r");
+  CHECK_FALSE(h.vt.Contains("Press Ctrl+C again to exit"));
+
+  // Pressing Ctrl+C again and typing clears the hint immediately.
+  h.Type("\x03");
+  REQUIRE(h.vt.Contains("Press Ctrl+C again to exit"));
+  h.Type("a");
+  CHECK_FALSE(h.vt.Contains("Press Ctrl+C again to exit"));
+  CHECK(h.vt.Contains("a"));
+
+  // Pressing Ctrl+C again without a second press auto-clears after the 500 ms
+  // double-press window expires.
+  h.Type("\x03");
+  REQUIRE(h.vt.Contains("Press Ctrl+C again to exit"));
+  REQUIRE(pike::test::PumpUntil(
+      h.channel->Loop(),
+      [&] { return !h.vt.Contains("Press Ctrl+C again to exit"); },
+      std::chrono::milliseconds{1500}));
+  CHECK_FALSE(h.session->ExitRequested());
 }

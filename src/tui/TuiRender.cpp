@@ -299,6 +299,58 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
          theme.Fg(border_token, RepeatRule(suffix_w));
 }
 
+std::string BuildBottomBorder(const Theme& theme, ThemeToken border_token,
+                              int width, int hidden_below,
+                              std::string_view status_message) {
+  if (width <= 0) {
+    return {};
+  }
+  const std::string clean_status = OneLine(status_message);
+  if (clean_status.empty()) {
+    const std::string border =
+        hidden_below > 0 ? CreateScrollBorderText("↓", hidden_below, width)
+                         : RepeatRule(width);
+    return theme.Fg(border_token, border);
+  }
+
+  const std::string overflow_label =
+      hidden_below > 0 ? (" ↓ " + std::to_string(hidden_below) + " more ")
+                       : std::string{};
+  const int overflow_w =
+      overflow_label.empty() ? 0 : VisibleWidth(overflow_label);
+  const int overflow_start = (width - overflow_w) / 2;
+
+  if (!overflow_label.empty() && overflow_w + 2 <= width) {
+    const int max_left_status_w = overflow_start - 5;
+    if (max_left_status_w >= 8) {
+      const std::string fit_msg =
+          TruncateToWidth(clean_status, max_left_status_w, "...");
+      const int status_w = VisibleWidth(fit_msg);
+      const int left_block_w = 3 + status_w + 1;
+      if (status_w > 0 && overflow_start - left_block_w >= 1) {
+        return theme.Fg(border_token, "── ") +
+               theme.Fg(ThemeToken::kDim, fit_msg) +
+               theme.Fg(border_token,
+                        " " + RepeatRule(overflow_start - left_block_w) +
+                            overflow_label +
+                            RepeatRule(width - overflow_start - overflow_w));
+      }
+    }
+  }
+
+  if (width >= 6) {
+    const std::string fit_msg = TruncateToWidth(clean_status, width - 5, "...");
+    const int status_w = VisibleWidth(fit_msg);
+    if (status_w > 0 && width >= status_w + 5) {
+      return theme.Fg(border_token, "── ") +
+             theme.Fg(ThemeToken::kDim, fit_msg) +
+             theme.Fg(border_token, " " + RepeatRule(width - status_w - 4));
+    }
+  }
+
+  return theme.Fg(ThemeToken::kDim, TruncateToWidth(clean_status, width));
+}
+
 std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
                              const std::optional<GitStatusWatcher>& git_watcher,
                              int width, const Theme& theme) {
@@ -578,7 +630,7 @@ void TuiController::OnLiveStateStart() {
   git_watcher_->Start(base_.cwd, [weak]() {
     if (TuiController* self = weak.Get();
         self != nullptr && !self->exit_requested_) {
-      self->Render();
+      self->RequestCoalescedRender();
     }
   });
   SyncSpinnerTimer();
@@ -682,7 +734,7 @@ void TuiController::ScheduleNextSpinnerTick() {
         }
         self->spinner_frame_index_ =
             (self->spinner_frame_index_ + 1) % kSpinnerFrames.size();
-        self->Render();
+        self->RequestCoalescedRender();
         if (self->HasActiveSpinnerWork() && !self->exit_requested_ &&
             !self->spinner_timer_.has_value()) {
           self->ScheduleNextSpinnerTick();
@@ -690,7 +742,16 @@ void TuiController::ScheduleNextSpinnerTick() {
       });
 }
 
-void TuiController::Render() {
+void TuiController::Render() { render_scheduler_.FlushNow(); }
+
+void TuiController::RequestCoalescedRender() { render_scheduler_.Schedule(); }
+
+void TuiController::RequestResizeRender() {
+  render_scheduler_.ScheduleResize();
+}
+
+void TuiController::RenderFrameNow() {
+  ++render_generation_;
   const int width = renderer_.columns();
   const int rows = renderer_.rows();
   const int content_w =
@@ -828,10 +889,8 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
 
   const int hidden_below =
       std::max(0, total_lines - (editor_scroll_ + rendered_count));
-  const std::string bottom_border =
-      hidden_below > 0 ? CreateScrollBorderText("↓", hidden_below, width)
-                       : RepeatRule(width);
-  dock.push_back(theme_.Fg(border_token, bottom_border));
+  dock.push_back(BuildBottomBorder(theme_, border_token, width, hidden_below,
+                                   status_message_));
   return visible_lines + chip_lines;
 }
 
@@ -862,10 +921,6 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
     }
   }
 
-  if (!status_message_.empty()) {
-    dock.push_back(theme_.Fg(ThemeToken::kDim,
-                             TruncateToWidth(OneLine(status_message_), width)));
-  }
   for (std::string& fline : BuildFooterLines(width)) {
     dock.push_back(std::move(fline));
   }

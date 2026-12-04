@@ -25,6 +25,7 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tui/RenderScheduler.hpp"
 #include "pike/tui/TuiApp.hpp"
 #include "pike/tui/TuiSession.hpp"
 
@@ -213,6 +214,7 @@ class TuiController final : public OverlayHost {
   void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(const InputEvent& event);
   void HandleEditorKey(const InputEvent& event);
+  void DispatchKey(const InputEvent& event);
   void OnKey(const InputEvent& event);
 
   void AfterEditorEdit();
@@ -236,7 +238,26 @@ class TuiController final : public OverlayHost {
   void StopTerminalProgressKeepalive();
   [[nodiscard]] ProgramStatus ComputeProgramStatus() const;
   void UpdateProgramStatus();
+  enum class StatusKind : std::uint8_t {
+    kNone = 0,
+    kTransient,
+    kPersistent,
+    kNoReadyProviders,
+    kOAuthRequired,
+  };
+
   void ClearOAuthBlocked();
+  void SetTransientStatus(
+      std::string message,
+      pike::EventLoop::Milliseconds ttl = pike::EventLoop::Milliseconds{3000});
+  void SetPersistentStatus(std::string message,
+                           StatusKind kind = StatusKind::kPersistent);
+  void ReportActionStatus(const pike::Status& status,
+                          std::string success_message);
+  void ClearStatus() noexcept;
+  void ClearStatusIf(StatusKind kind) noexcept;
+  void ClearTransientStatus() noexcept;
+  void CancelStatusTimer() noexcept;
   void HandleCtrlC();
   void HandleEscape();
 
@@ -244,6 +265,9 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] bool HasZeroReadyProviders() const noexcept;
   void RefreshStartupHeader();
   void Render();
+  void RequestCoalescedRender();
+  void RequestResizeRender();
+  void RenderFrameNow();
   void AppendQueuedDock(std::vector<std::string>& dock, int width);
   [[nodiscard]] std::string FormatPendingImageChips() const;
   int AppendEditorDock(std::vector<std::string>& dock,
@@ -364,6 +388,9 @@ class TuiController final : public OverlayHost {
   std::string active_theme_selector_{"system"};
   bool user_cleared_scoped_models_{false};
   std::string status_message_{};
+  StatusKind status_kind_{StatusKind::kNone};
+  pike::OpId status_timer_id_{0};
+  std::uint64_t status_generation_{0};
   std::string pending_prompt_{};
   TerminalInputParser input_parser_{};
   PromptEditor editor_{};
@@ -459,6 +486,11 @@ class TuiController final : public OverlayHost {
   pike::CancelSlot active_provider_op_{};
   std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
   std::unordered_map<std::string, std::string> provider_probe_notes_{};
+
+  // Declared last so its destructor cancels any pending frame timer before
+  // controller state is torn down (reverse member destruction order).
+  std::uint64_t render_generation_{0};
+  RenderScheduler render_scheduler_;
 };
 
 }  // namespace pike::tui::detail

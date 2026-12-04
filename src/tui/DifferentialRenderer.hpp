@@ -161,6 +161,7 @@ class DifferentialRenderer {
   void AppendKeyboardProtocolTeardown(std::string& out);
   void AppendStatusTeardown(std::string& out);
   void EnableModifyOtherKeysIfNeeded();
+  void ResetRegularCache() noexcept;
 
   OutputSink output_sink_{};
   TuiMode mode_{TuiMode::kFullscreen};
@@ -188,6 +189,12 @@ class DifferentialRenderer {
   std::set<std::uint32_t> previous_kitty_ids_{};
   int hardware_cursor_row_{0};
   int hardware_cursor_col_{0};
+
+  // Cached width-clipped transcript lines for regular mode so unchanged lines
+  // skip per-frame VisibleWidth/SliceByColumn scans.
+  int regular_cache_width_{0};
+  std::vector<std::string> regular_raw_transcript_{};
+  std::vector<std::string> regular_clipped_transcript_{};
 
   FullscreenViewport viewport_{};
 };

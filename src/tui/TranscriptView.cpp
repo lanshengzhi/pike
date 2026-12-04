@@ -841,6 +841,9 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
   AppendAssistantThinkingAndText(
       base.streaming_reasoning, base.streaming_text, width, theme, options,
       /*collapse_hidden_thinking=*/false, assistant_tail);
+  if (!assistant_tail.empty()) {
+    assistant_tail.front().insert(0, kOsc133ZoneStart);
+  }
   AppendLiveBlock(lines, std::move(assistant_tail));
 
   for (const pike::session::ActiveToolExecution& tool : base.active_tools) {

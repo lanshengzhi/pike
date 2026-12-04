@@ -229,10 +229,9 @@ void TuiController::CopySelectedTextIfEnabled() {
   const auto selected = viewport.FinishSelection();
   if (selected.has_value() && !selected->empty() && viewport.copy_on_select()) {
     auto copied = CopyToClipboard(*selected);
-    status_message_ = copied.has_value()
-                          ? "copied selection (" +
-                                std::to_string(selected->size()) + " bytes)"
-                          : ResultMessage(copied.error());
+    ReportActionStatus(
+        copied,
+        "copied selection (" + std::to_string(selected->size()) + " bytes)");
   }
 }
 

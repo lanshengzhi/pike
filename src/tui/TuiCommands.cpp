@@ -166,7 +166,7 @@ std::string ExecuteJobsSlash(const pike::session::ReadModelBase& base,
 
 void TuiController::DequeuePromptsToEditor() {
   if (base_.queued_prompts.empty()) {
-    status_message_ = "no queued prompts to restore";
+    SetTransientStatus("no queued prompts to restore");
     Render();
     return;
   }
@@ -179,7 +179,7 @@ void TuiController::DequeuePromptsToEditor() {
     combined += qp.text;
   }
   if (combined.empty()) {
-    status_message_ = "no user queued prompts to restore";
+    SetTransientStatus("no user queued prompts to restore");
     Render();
     return;
   }
@@ -189,12 +189,12 @@ void TuiController::DequeuePromptsToEditor() {
   auto cleared = channel_.Submit(
       pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
   if (!cleared.has_value()) {
-    status_message_ = ResultMessage(cleared.error());
+    SetPersistentStatus(ResultMessage(cleared.error()));
     Render();
     return;
   }
   editor_.SetText(std::move(combined), kEditorEnd);
-  status_message_ = "restored queued prompts to editor";
+  SetTransientStatus("restored queued prompts to editor");
   Render();
 }
 
@@ -202,10 +202,10 @@ void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
   auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = level}});
   if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
+    SetPersistentStatus(ResultMessage(res.error()));
   } else {
-    status_message_ =
-        "thinking=" + std::string{pike::ai::ThinkingLevelName(level)};
+    SetTransientStatus("thinking=" +
+                       std::string{pike::ai::ThinkingLevelName(level)});
   }
   Render();
 }
@@ -213,12 +213,12 @@ void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
 void TuiController::CycleThinkingLevel() {
   auto cycled = channel_.CycleThinkingLevel();
   if (!cycled.has_value()) {
-    status_message_ = ResultMessage(cycled.error());
+    SetPersistentStatus(ResultMessage(cycled.error()));
   } else if (!cycled->has_value()) {
-    status_message_ = "model does not support thinking levels";
+    SetTransientStatus("model does not support thinking levels");
   } else {
-    status_message_ =
-        "thinking=" + std::string{pike::ai::ThinkingLevelName(**cycled)};
+    SetTransientStatus("thinking=" +
+                       std::string{pike::ai::ThinkingLevelName(**cycled)});
   }
   Render();
 }
@@ -226,25 +226,25 @@ void TuiController::CycleThinkingLevel() {
 void TuiController::CycleModel(int delta) {
   auto cycled = channel_.CycleModel(/*backward=*/delta < 0);
   if (!cycled.has_value()) {
-    status_message_ = ResultMessage(cycled.error());
+    SetPersistentStatus(ResultMessage(cycled.error()));
     Render();
     return;
   }
   if (!cycled->has_value()) {
-    status_message_ = channel_.Models().Catalog().ScopedModels().empty()
-                          ? "only one model available"
-                          : "only one model in scope";
+    SetTransientStatus(channel_.Models().Catalog().ScopedModels().empty()
+                           ? "only one model available"
+                           : "only one model in scope");
     Render();
     return;
   }
   const pike::frontend::SessionChannel::ModelCycleResult& res = **cycled;
-  status_message_ = "model=" + res.model.id;
+  std::string msg = "model=" + res.model.id;
   if (res.model.SupportsReasoning() &&
       res.thinking_level != pike::ai::ThinkingLevel::kOff) {
-    status_message_ +=
-        " (thinking=" +
-        std::string{pike::ai::ThinkingLevelName(res.thinking_level)} + ")";
+    msg += " (thinking=" +
+           std::string{pike::ai::ThinkingLevelName(res.thinking_level)} + ")";
   }
+  SetTransientStatus(std::move(msg));
   overlays_.Close();
   Render();
 }
@@ -270,9 +270,9 @@ void TuiController::ApplyModelThinkingOverrideAfterSwitch(
   auto th_res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = effective}});
   if (th_res.has_value()) {
-    status_message_ +=
-        " (thinking=" + std::string{pike::ai::ThinkingLevelName(effective)} +
-        ")";
+    SetTransientStatus(status_message_ + " (thinking=" +
+                       std::string{pike::ai::ThinkingLevelName(effective)} +
+                       ")");
   }
 }
 
@@ -280,9 +280,9 @@ void TuiController::SelectModel(const std::string& model) {
   auto submitted = channel_.Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = model}});
   if (!submitted.has_value()) {
-    status_message_ = ResultMessage(submitted.error());
+    SetPersistentStatus(ResultMessage(submitted.error()));
   } else {
-    status_message_ = "model=" + model;
+    SetTransientStatus("model=" + model);
     std::optional<pike::ai::ModelInfo> chosen_info = CurrentModelInfo();
     std::string chosen_provider;
     if (chosen_info.has_value() && chosen_info->id == model) {
@@ -311,7 +311,7 @@ void TuiController::OnSelectDefaultModel(const std::string& provider,
   auto submitted = channel_.Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = model_id}});
   if (!submitted.has_value()) {
-    status_message_ = ResultMessage(submitted.error());
+    SetPersistentStatus(ResultMessage(submitted.error()));
     overlays_.Close();
     Render();
     return;
@@ -331,14 +331,14 @@ void TuiController::OnSelectDefaultModel(const std::string& provider,
   pike::config::UserSettingsPatch patch;
   patch.default_provider = eff_provider;
   patch.default_model = model_id;
-  status_message_ = "model=" + model_id + " (saved as default)";
+  SetTransientStatus("model=" + model_id + " (saved as default)");
   ApplyModelThinkingOverrideAfterSwitch(eff_provider, model_id, chosen_info);
 
   if (!base_.resources.config_dir.empty()) {
     auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
-      status_message_ = ResultMessage(updated.error());
+      SetPersistentStatus(ResultMessage(updated.error()));
     }
   } else {
     local_settings_.tui.default_provider = eff_provider;
@@ -356,7 +356,7 @@ void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
   auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = level}});
   if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
+    SetPersistentStatus(ResultMessage(res.error()));
     Render();
     return;
   }
@@ -380,12 +380,12 @@ void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
   } else {
     patch.default_thinking = level_name;
   }
-  status_message_ = "thinking=" + level_name + " (saved as default)";
+  SetTransientStatus("thinking=" + level_name + " (saved as default)");
   if (!base_.resources.config_dir.empty()) {
     auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
-      status_message_ = ResultMessage(updated.error());
+      SetPersistentStatus(ResultMessage(updated.error()));
     }
   } else if (has_model_override) {
     local_settings_.tui.model_thinking_levels[model_key] = level_name;
@@ -420,17 +420,17 @@ void TuiController::OnApplyScopedModels(
     pike::config::UserSettingsPatch patch;
     if (!enabled_model_ids.has_value()) {
       patch.clear_enabled_models = true;
-      status_message_ = "saved scoped models: all enabled";
+      SetTransientStatus("saved scoped models: all enabled");
     } else {
       patch.enabled_models = *enabled_model_ids;
-      status_message_ = "saved " + std::to_string(enabled_model_ids->size()) +
-                        " scoped model(s)";
+      SetTransientStatus("saved " + std::to_string(enabled_model_ids->size()) +
+                         " scoped model(s)");
     }
     if (!base_.resources.config_dir.empty()) {
       auto updated = channel_.Submit(pike::session::SessionCommand{
           pike::session::UpdateUserSettings{.patch = std::move(patch)}});
       if (!updated.has_value()) {
-        status_message_ = ResultMessage(updated.error());
+        SetPersistentStatus(ResultMessage(updated.error()));
       }
     } else {
       local_settings_.enabled_models = enabled_model_ids.has_value()
@@ -438,10 +438,10 @@ void TuiController::OnApplyScopedModels(
                                            : std::vector<std::string>{};
     }
   } else {
-    status_message_ = enabled_model_ids.has_value()
-                          ? std::to_string(enabled_model_ids->size()) +
-                                " scoped model(s) active"
-                          : std::string{"all models enabled"};
+    SetTransientStatus(enabled_model_ids.has_value()
+                           ? std::to_string(enabled_model_ids->size()) +
+                                 " scoped model(s) active"
+                           : std::string{"all models enabled"});
   }
   Render();
 }
@@ -467,7 +467,7 @@ void TuiController::OnApplyTheme(const std::string& theme_selector) {
     auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
-      status_message_ = ResultMessage(updated.error());
+      SetPersistentStatus(ResultMessage(updated.error()));
       Render();
       return;
     }
@@ -483,7 +483,7 @@ void TuiController::OnApplyTheme(const std::string& theme_selector) {
   transcript_.InvalidateAll();
   RefreshStartupHeader();
   renderer_.RequestFullRedraw();
-  status_message_ = "theme=" + active_theme_selector_;
+  SetTransientStatus("theme=" + active_theme_selector_);
 
   if (overlays_.Kind() == OverlayKind::kSettings) {
     const pike::config::Settings& eff = EffectiveSettings();
@@ -510,7 +510,7 @@ void TuiController::OnSetModelThinkingLevel(
     auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
-      status_message_ = ResultMessage(updated.error());
+      SetPersistentStatus(ResultMessage(updated.error()));
       Render();
       return;
     }
@@ -523,7 +523,7 @@ void TuiController::OnSetModelThinkingLevel(
 
   if (level.has_value()) {
     const std::string level_name{pike::ai::ThinkingLevelName(*level)};
-    status_message_ = key + " thinking=" + level_name;
+    SetTransientStatus(key + " thinking=" + level_name);
     std::string cur_provider{CurrentProviderName()};
     std::string cur_id{CurrentActiveModel()};
     if (const auto info = CurrentModelInfo(); info.has_value()) {
@@ -536,7 +536,7 @@ void TuiController::OnSetModelThinkingLevel(
           pike::session::SetThinkingLevel{.level = *level}});
     }
   } else {
-    status_message_ = "cleared thinking override for " + key;
+    SetTransientStatus("cleared thinking override for " + key);
   }
 
   if (overlays_.Kind() == OverlayKind::kSettings) {
@@ -554,7 +554,7 @@ void TuiController::SelectModelByPattern(const std::string& pattern) {
     const auto res =
         pike::ai::ResolveCliModel(pattern, available, std::nullopt);
     if (!res.error.empty()) {
-      status_message_ = res.error;
+      SetPersistentStatus(res.error);
       Render();
       return;
     }
@@ -651,11 +651,13 @@ void TuiController::SubmitPromptLine(const std::string& line,
   std::vector<pike::ai::ImageBlock> images = std::move(pending_images_);
   std::vector<PendingImageMeta> image_meta = std::move(pending_image_meta_);
   ClearEditor();
-  status_message_ = queued
-                        ? (delivery == pike::session::PromptDelivery::kFollowUp
-                               ? "follow-up queued"
-                               : "steering queued")
-                        : std::string{};
+  if (queued) {
+    SetTransientStatus(delivery == pike::session::PromptDelivery::kFollowUp
+                           ? "follow-up queued"
+                           : "steering queued");
+  } else {
+    ClearStatus();
+  }
   const std::uint64_t prompt_runs_before = base_.prompt_runs;
   pike::session::SessionCommand submit_command{pike::session::SubmitPrompt{
       .prompt = line, .images = std::move(images), .delivery = delivery}};
@@ -669,7 +671,7 @@ void TuiController::SubmitPromptLine(const std::string& line,
       pending_images_ = std::move(
           std::get<pike::session::SubmitPrompt>(submit_command).images);
       pending_image_meta_ = std::move(image_meta);
-      status_message_ = ResultMessage(submitted.error());
+      SetPersistentStatus(ResultMessage(submitted.error()));
     }
     RefreshCompletion(/*allow_exact=*/false);
     Render();
@@ -708,7 +710,7 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
     return true;
   }
   if (command == "/help") {
-    status_message_ = FormatSlashHelpLine();
+    SetTransientStatus(FormatSlashHelpLine());
     ClearEditor();
     Render();
     return true;
@@ -740,8 +742,8 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
     } else if (const auto parsed = pike::ai::ParseThinkingLevel(argument)) {
       SetThinkingLevel(*parsed);
     } else {
-      status_message_ =
-          "usage: /thinking [off|minimal|low|medium|high|xhigh|max]";
+      SetTransientStatus(
+          "usage: /thinking [off|minimal|low|medium|high|xhigh|max]");
       Render();
     }
     return true;
@@ -749,14 +751,17 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
   if (command == "/name") {
     ClearEditor();
     if (argument.empty()) {
-      status_message_ = base_.session_name.empty()
-                            ? "session has no name (use /name <name>)"
-                            : "session name: " + base_.session_name;
+      SetTransientStatus(base_.session_name.empty()
+                             ? "session has no name (use /name <name>)"
+                             : "session name: " + base_.session_name);
     } else {
       auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::SetSessionName{.name = argument}});
-      status_message_ = res.has_value() ? "session named: " + argument
-                                        : ResultMessage(res.error());
+      if (res.has_value()) {
+        SetTransientStatus("session named: " + argument);
+      } else {
+        SetPersistentStatus(ResultMessage(res.error()));
+      }
     }
     Render();
     return true;
@@ -768,7 +773,7 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
   }
   if (command == "/jobs") {
     ClearEditor();
-    status_message_ = ExecuteJobsSlash(base_, channel_, argument);
+    SetTransientStatus(ExecuteJobsSlash(base_, channel_, argument));
     Render();
     return true;
   }
@@ -802,7 +807,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
       auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::SwitchBranch{.record_id = target}});
       if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
+        SetPersistentStatus(ResultMessage(res.error()));
       }
       Render();
     }
@@ -816,7 +821,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
       auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::ForkSession{.entry_id = argument, .at_entry = false}});
       if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
+        SetPersistentStatus(ResultMessage(res.error()));
         Render();
       }
     }
@@ -827,7 +832,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
     auto res = channel_.Submit(
         pike::session::SessionCommand{pike::session::CloneSession{}});
     if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
+      SetPersistentStatus(ResultMessage(res.error()));
       Render();
     }
     return true;
@@ -840,14 +845,14 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   if (command == "/import") {
     ClearEditor();
     if (argument.empty()) {
-      status_message_ = "usage: /import <path.jsonl>";
+      SetTransientStatus("usage: /import <path.jsonl>");
       Render();
       return true;
     }
     auto res = channel_.Submit(pike::session::SessionCommand{
         pike::session::ImportSession{.input_path = argument}});
     if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
+      SetPersistentStatus(ResultMessage(res.error()));
       Render();
     }
     return true;
@@ -857,7 +862,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
     auto res = channel_.Submit(pike::session::SessionCommand{
         pike::session::ExportSession{.output_path = argument}});
     if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
+      SetPersistentStatus(ResultMessage(res.error()));
     }
     Render();
     return true;
@@ -866,8 +871,11 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
     ClearEditor();
     auto submitted = channel_.Submit(pike::session::SessionCommand{
         pike::session::CompactSession{.instructions = argument}});
-    status_message_ = submitted.has_value() ? "compaction boundary recorded"
-                                            : ResultMessage(submitted.error());
+    if (submitted.has_value()) {
+      SetTransientStatus("compaction boundary recorded");
+    } else {
+      SetPersistentStatus(ResultMessage(submitted.error()));
+    }
     Render();
     return true;
   }
@@ -878,7 +886,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
         pike::session::SessionCommand{pike::session::ReloadResources{}});
     if (!res.has_value()) {
       pending_model_refresh_after_reload_ = false;
-      status_message_ = ResultMessage(res.error());
+      SetPersistentStatus(ResultMessage(res.error()));
     }
     Render();
     return true;
@@ -891,15 +899,15 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
     }
     const auto action = ParseProjectTrustAction(argument);
     if (!action.has_value()) {
-      status_message_ =
-          "usage: /trust [approve|parent|session|deny|deny_session|clear]";
+      SetTransientStatus(
+          "usage: /trust [approve|parent|session|deny|deny_session|clear]");
       Render();
       return true;
     }
     auto res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetProjectTrust{.action = *action}});
     if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
+      SetPersistentStatus(ResultMessage(res.error()));
     }
     Render();
     return true;
@@ -948,7 +956,7 @@ void TuiController::HandleSlash(const std::string& line,
       spec != nullptr) {
     if (!spec->allow_while_running &&
         base_.status == pike::session::SessionStatus::kRunning) {
-      status_message_ = "a run is active; Esc/Ctrl+C interrupts";
+      SetTransientStatus("a run is active; Esc/Ctrl+C interrupts");
       Render();
       return;
     }
@@ -963,7 +971,7 @@ void TuiController::HandleSlash(const std::string& line,
     SubmitPromptLine(line, delivery);
     return;
   }
-  status_message_ = "unknown command " + command;
+  SetTransientStatus("unknown command " + command);
   ClearEditor();
   Render();
 }
@@ -1020,8 +1028,8 @@ void TuiController::ShowSessionStats() {
       .title = "Session statistics",
       .body = std::move(body),
   });
-  status_message_ = "session " + base_.session_id +
-                    "  records=" + std::to_string(base_.records.size());
+  SetTransientStatus("session " + base_.session_id +
+                     "  records=" + std::to_string(base_.records.size()));
   Render();
 }
 
@@ -1051,9 +1059,9 @@ void TuiController::HandleMcpSubcommand(const std::string& argument) {
     } else if (sub == "exposure") {
       const std::size_t sp2 = rest.find_first_of(" \t");
       if (sp2 == std::string::npos) {
-        status_message_ =
+        SetTransientStatus(
             "usage: /mcp exposure <server> "
-            "<deferred|direct|hidden>";
+            "<deferred|direct|hidden>");
         Render();
         return;
       }
@@ -1061,16 +1069,16 @@ void TuiController::HandleMcpSubcommand(const std::string& argument) {
       mcp_cmd.server = rest.substr(0, sp2);
       mcp_cmd.exposure = TrimAscii(rest.substr(sp2 + 1));
     } else {
-      status_message_ =
+      SetTransientStatus(
           "usage: /mcp [status|reconnect [srv]|enable <srv>|disable "
-          "<srv>|exposure <srv> <mode>|logout <srv>]";
+          "<srv>|exposure <srv> <mode>|logout <srv>]");
       Render();
       return;
     }
   }
   auto res = channel_.Submit(pike::session::SessionCommand{std::move(mcp_cmd)});
   if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
+    SetPersistentStatus(ResultMessage(res.error()));
   }
   Render();
 }
@@ -1079,24 +1087,24 @@ void TuiController::HandleShell(std::string command,
                                 bool exclude_from_context) {
   command = TrimAscii(command);
   if (command.empty()) {
-    status_message_ = "usage: !<shell command> or !!<shell command>";
+    SetTransientStatus("usage: !<shell command> or !!<shell command>");
     Render();
     return;
   }
   if (base_.status != pike::session::SessionStatus::kIdle) {
-    status_message_ = "a run is active; Esc/Ctrl+C interrupts";
+    SetTransientStatus("a run is active; Esc/Ctrl+C interrupts");
     Render();
     return;
   }
   ClearEditor();
-  status_message_ = "running shell command";
+  SetTransientStatus("running shell command");
   const std::string cmd_copy = command;
   auto submitted =
       channel_.Submit(pike::session::SessionCommand{pike::session::RunUserBash{
           .command = std::move(command),
           .exclude_from_context = exclude_from_context}});
   if (!submitted.has_value()) {
-    status_message_ = ResultMessage(submitted.error());
+    SetPersistentStatus(ResultMessage(submitted.error()));
   } else {
     OnUserBashStarted(cmd_copy, exclude_from_context);
   }
@@ -1104,11 +1112,11 @@ void TuiController::HandleShell(std::string command,
 }
 
 void TuiController::InterruptRun() {
-  status_message_ = "stopping";
+  ClearTransientStatus();
   auto submitted = channel_.Submit(
       pike::session::SessionCommand{pike::session::InterruptRun{}});
   if (!submitted.has_value()) {
-    status_message_ = ResultMessage(submitted.error());
+    SetPersistentStatus(ResultMessage(submitted.error()));
   }
   Render();
   if (base_.status == pike::session::SessionStatus::kRunning &&
@@ -1130,7 +1138,7 @@ void TuiController::SwitchSession(const std::string& session_path_or_id) {
   auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::ResumeSession{.session_path_or_id = session_path_or_id}});
   if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
+    SetPersistentStatus(ResultMessage(res.error()));
     Render();
   }
 }
@@ -1139,7 +1147,7 @@ void TuiController::StartNewSession() {
   auto res = channel_.Submit(
       pike::session::SessionCommand{pike::session::NewSession{}});
   if (!res.has_value()) {
-    status_message_ = ResultMessage(res.error());
+    SetPersistentStatus(ResultMessage(res.error()));
     Render();
   }
 }
@@ -1219,8 +1227,8 @@ void TuiController::RefreshModelsAsync() {
             }
             self->active_model_refresh_op_.Clear(gen);
             if (!res.has_value()) {
-              self->status_message_ =
-                  "model refresh failed: " + res.error().message;
+              self->SetPersistentStatus("model refresh failed: " +
+                                        res.error().message);
               if (!*in_sync) {
                 std::vector<pike::ai::ModelInfo> avail =
                     self->BuildAvailableModelsList();
@@ -1817,7 +1825,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
     auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = plan.patch}});
     if (!updated.has_value()) {
-      status_message_ = ResultMessage(updated.error());
+      SetPersistentStatus(ResultMessage(updated.error()));
       Render();
       return;
     }
@@ -1847,7 +1855,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
     transcript_.InvalidateAll();
     renderer_.RequestFullRedraw();
   }
-  status_message_ = plan.next_status;
+  SetTransientStatus(plan.next_status);
   const pike::config::Settings& eff = EffectiveSettings();
   overlays_.RefreshSettingsOverlay(BuildSettingsItems(),
                                    eff.tui.model_thinking_levels,
@@ -1863,7 +1871,7 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
                                  std::string{channel_.SessionDir()},
                                  std::string{channel_.WorkspaceRoot()});
   if (!sessions.has_value()) {
-    status_message_ = ResultMessage(sessions.error());
+    SetPersistentStatus(ResultMessage(sessions.error()));
   } else {
     list = std::move(*sessions);
   }
@@ -1897,7 +1905,7 @@ void TuiController::OpenForkSelector() {
   }
   if (items.empty()) {
     overlays_.Close();
-    status_message_ = "no user messages to fork";
+    SetTransientStatus("no user messages to fork");
   } else {
     overlays_.OpenSelector(OverlayKind::kFork, std::move(items));
   }

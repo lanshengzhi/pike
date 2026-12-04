@@ -99,7 +99,11 @@ void TuiController::OpenProviderOverlay(std::string initial_login_provider) {
 void TuiController::FinishProviderOverlayUpdate(std::string status_banner,
                                                 bool is_error, bool is_success,
                                                 bool return_to_list) {
-  status_message_ = status_banner;
+  if (is_error) {
+    SetPersistentStatus(status_banner);
+  } else {
+    SetTransientStatus(status_banner);
+  }
   RefreshStartupHeader();
   if (overlays_.Kind() == OverlayKind::kProvider) {
     overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
@@ -114,9 +118,8 @@ void TuiController::OnCatalogUpdated() {
     return;
   }
   RefreshStartupHeader();
-  if (!HasZeroReadyProviders() &&
-      status_message_.starts_with("No providers configured")) {
-    status_message_.clear();
+  if (!HasZeroReadyProviders()) {
+    ClearStatusIf(StatusKind::kNoReadyProviders);
   }
   if (overlays_.Kind() == OverlayKind::kModel) {
     std::vector<pike::ai::ModelInfo> scoped;
@@ -147,7 +150,7 @@ void TuiController::OnProviderLogin(const std::string& name,
     return;
   }
   if (!saved.has_value()) {
-    status_message_ = ResultMessage(saved.error());
+    SetPersistentStatus(ResultMessage(saved.error()));
     overlays_.SetProviderError(saved.error().message,
                                ProviderOverlayMode::kActions);
     Render();
@@ -197,7 +200,7 @@ void TuiController::OnProviderLogout(const std::string& name) {
     return;
   }
   if (!removed.has_value()) {
-    status_message_ = ResultMessage(removed.error());
+    SetPersistentStatus(ResultMessage(removed.error()));
     overlays_.SetProviderError(removed.error().message,
                                ProviderOverlayMode::kActions);
     Render();
@@ -217,7 +220,7 @@ void TuiController::OnProviderRemove(const std::string& name) {
     return;
   }
   if (!removed.has_value()) {
-    status_message_ = ResultMessage(removed.error());
+    SetPersistentStatus(ResultMessage(removed.error()));
     overlays_.SetProviderError(removed.error().message,
                                ProviderOverlayMode::kActions);
     Render();
@@ -291,7 +294,7 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
       }
       active_provider_op_.Clear(gen);
       if (!saved.has_value()) {
-        status_message_ = ResultMessage(saved.error());
+        SetPersistentStatus(ResultMessage(saved.error()));
         overlays_.SetProviderError(saved.error().message,
                                    ProviderOverlayMode::kList);
         Render();
@@ -338,8 +341,8 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
             self->active_provider_op_.Clear(gen);
             if (!res.has_value() || !res->ok) {
               const std::string err = ExtractProbeFailure(res);
-              self->status_message_ =
-                  "Probe failed for " + draft.name + ": " + err;
+              self->SetPersistentStatus("Probe failed for " + draft.name +
+                                        ": " + err);
               self->overlays_.SetProviderError("Probe failed: " + err,
                                                ProviderOverlayMode::kAddUrl);
               self->Render();
@@ -361,7 +364,7 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
               return;
             }
             if (!saved.has_value()) {
-              self->status_message_ = ResultMessage(saved.error());
+              self->SetPersistentStatus(ResultMessage(saved.error()));
               self->overlays_.SetProviderError(saved.error().message,
                                                ProviderOverlayMode::kList);
               self->Render();
