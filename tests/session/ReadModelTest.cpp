@@ -1,5 +1,4 @@
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 

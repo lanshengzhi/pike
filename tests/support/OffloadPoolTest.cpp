@@ -1,4 +1,4 @@
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -36,33 +36,8 @@ using pike::OffloadPool;
 using pike::Result;
 using pike::Status;
 using pike::Task;
+using pike::test::RunTaskSync;
 using namespace std::chrono_literals;
-
-template <typename T>
-T RunTaskSync(EventLoop& loop, Task<T> task,
-              EventLoop::Milliseconds timeout = 5s) {
-  std::optional<T> out;
-  pike::AsyncOp op = pike::StartTask(
-      loop, std::move(task), [&out](T value) { out = std::move(value); });
-  if (!out.has_value()) {
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + timeout);
-    REQUIRE(pumped.has_value());
-  }
-  REQUIRE(out.has_value());
-  return std::move(*out);
-}
-
-void RunVoidTaskSync(EventLoop& loop, Task<void> task,
-                     EventLoop::Milliseconds timeout = 5s) {
-  bool done = false;
-  pike::AsyncOp op =
-      pike::StartTask(loop, std::move(task), [&done]() { done = true; });
-  if (!done) {
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + timeout);
-    REQUIRE(pumped.has_value());
-  }
-  REQUIRE(done);
-}
 
 }  // namespace
 
@@ -106,13 +81,14 @@ TEST_CASE(
         RunTaskSync(loop, pike::WhenAll(std::move(fanout)));
     REQUIRE(squares.size() == 16);
     for (int i = 0; i < 16; ++i) {
+      CAPTURE(i);
       CHECK(squares[static_cast<std::size_t>(i)] == i * i);
     }
   }
 
   SUBCASE("work without a result still completes") {
     std::atomic<int> void_runs{0};
-    RunVoidTaskSync(loop, pool->Run([&void_runs]() {
+    RunTaskSync(loop, pool->Run([&void_runs]() {
       void_runs.fetch_add(1, std::memory_order_relaxed);
     }));
     CHECK(void_runs.load(std::memory_order_relaxed) == 1);

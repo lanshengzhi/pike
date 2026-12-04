@@ -1,5 +1,4 @@
-#include "LoopbackHttpServer.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -51,55 +50,22 @@ using pike::ai::SavedProviderTarget;
 using pike::ai::StreamEvent;
 using pike::ai::TextDelta;
 using pike::ai::ThinkingLevel;
+using pike::test::IsolatedConfigEnv;
+using pike::test::IsolatedProviderEnv;
 using pike::test::ReadFileOrEmpty;
+using pike::test::RunTaskSync;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
 using pike::test::TryWriteFileWithParents;
-
-struct IsolatedProviderEnv {
-  ScopedEnv ant{"ANTHROPIC_API_KEY", std::nullopt};
-  ScopedEnv oai{"OPENAI_API_KEY", std::nullopt};
-  ScopedEnv gem{"GEMINI_API_KEY", std::nullopt};
-  ScopedEnv goo{"GOOGLE_API_KEY", std::nullopt};
-  ScopedEnv or_key{"OPENROUTER_API_KEY", std::nullopt};
-  ScopedEnv prov{"PIKE_PROVIDER", std::nullopt};
-  ScopedEnv offline{"PIKE_OFFLINE", std::nullopt};
-};
-
-OpenOptions MakeDiskOptions(const TempDir& dir) {
-  return OpenOptions{
-      .cwd = dir.Path(),
-      .config_dir = dir.Path() + "/config",
-      .data_dir = dir.Path() + "/data",
-      .state_dir = dir.Path() + "/state",
-  };
-}
-
-template <typename T>
-T RunTaskSync(EventLoop& loop, Task<T> task,
-              std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
-  std::optional<T> out;
-  const pike::OpId op = loop.CreateOp();
-  auto handle = pike::StartTask(loop, std::move(task), [&](T value) {
-    out.emplace(std::move(value));
-    loop.Complete(op);
-  });
-  if (!out.has_value()) {
-    REQUIRE(loop.RunUntil(op, EventLoop::Now() + timeout).has_value());
-  }
-  handle.Cancel();
-  REQUIRE(out.has_value());
-  return std::move(*out);
-}
+namespace sse = pike::test::sse;
 
 }  // namespace
 
 TEST_CASE(
     "ModelRuntime::Open: disk config, 0600 credentials, invalid protocol, "
     "overrides, and PIKE_PROVIDER=mock") {
-  IsolatedProviderEnv env;
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
+  IsolatedConfigEnv env;
+  REQUIRE_FALSE(env.Root().empty());
 
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
@@ -110,25 +76,13 @@ TEST_CASE(
     pike::testing::LoopbackHttpServer server{
         loop, [](std::string_view req) -> pike::testing::HttpResponseScript {
           if (req.find("POST /v1/chat/completions") != std::string_view::npos) {
-            return {
-                .status = 200,
-                .headers = {{"Content-Type", "text/event-stream"}},
-                .chunks =
-                    {
-                        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,"
-                        "\"delta\":{\"content\":\"ok from valid\"},"
-                        "\"finish_reason\":null}]}\n\n",
-                        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,"
-                        "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: [DONE]\n\n",
-                    },
-            };
+            return sse::OpenAiChatReply("ok from valid");
           }
           return {.status = 404};
         }};
     REQUIRE(server.ok());
 
-    const OpenOptions opts = MakeDiskOptions(dir);
+    const OpenOptions opts = env.MakeOpenOptions();
     REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
                                     R"({
           "http_idle_timeout_ms": 2500,
@@ -241,18 +195,11 @@ TEST_CASE(
       "http_idle_timeout_ms, Project Trust, and PIKE_PROVIDER=mock") {
     pike::testing::LoopbackHttpServer server{
         loop, [](std::string_view) -> pike::testing::HttpResponseScript {
-          return {
-              .status = 200,
-              .headers = {{"Content-Type", "text/event-stream"}},
-              .chunks = {"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,"
-                         "\"delta\":{\"content\":\"slow\"},"
-                         "\"finish_reason\":null}]}\n\n"},
-              .chunk_delays_ms = {300},
-          };
+          return sse::StreamBuilder{}.ChatDelta("slow").Response({300});
         }};
     REQUIRE(server.ok());
 
-    OpenOptions opts = MakeDiskOptions(dir);
+    OpenOptions opts = env.MakeOpenOptions();
     REQUIRE(TryWriteFileWithParents(opts.config_dir + "/config.json",
                                     R"({
           "http_idle_timeout_ms": 60,
@@ -363,13 +310,12 @@ TEST_CASE(
     "ModelRuntime::Providers: Add/Login/Logout/Remove/Reload persist "
     "atomically, hot-reload, broadcast CatalogUpdated, and reject non-disk "
     "instances") {
-  IsolatedProviderEnv env;
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
+  IsolatedConfigEnv env;
+  REQUIRE_FALSE(env.Root().empty());
 
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
-  const OpenOptions opts = MakeDiskOptions(dir);
+  const OpenOptions opts = env.MakeOpenOptions();
 
   SUBCASE(
       "Add, Login, Logout, and Remove persist atomically, keep config.json "
@@ -564,7 +510,10 @@ TEST_CASE(
     ModelRuntime from_cfg = ModelRuntime::FromConfig(http, {});
     ModelRuntime mock_rt = ModelRuntime::CreateMock({});
 
-    for (ModelRuntime* rt : {&from_cfg, &mock_rt}) {
+    for (const auto& [label, rt] :
+         std::vector<std::pair<std::string_view, ModelRuntime*>>{
+             {"FromConfig", &from_cfg}, {"CreateMock", &mock_rt}}) {
+      CAPTURE(label);
       auto add_res = rt->Providers().Add(AddProviderRequest{
           .name = "gw",
           .base_url = "http://127.0.0.1:4000/v1",
@@ -798,11 +747,10 @@ TEST_CASE(
 TEST_CASE(
     "ModelRuntime::Providers::Probe: saved & candidate targets, "
     "record_trace = false, cache persistence, 401, and validation") {
-  IsolatedProviderEnv env;
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
+  IsolatedConfigEnv env;
+  REQUIRE_FALSE(env.Root().empty());
 
-  const std::string trace_path = dir.Path() + "/probe-trace.sse";
+  const std::string trace_path = env.Root() + "/probe-trace.sse";
   ScopedEnv trace_env{"PIKE_TRACE", trace_path};
 
   EventLoop loop;
@@ -814,33 +762,19 @@ TEST_CASE(
   bool return_401 = false;
   pike::testing::LoopbackHttpServer server{
       loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
-        std::string lower{req};
-        std::transform(
-            lower.begin(), lower.end(), lower.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        last_auth.clear();
-        if (const auto pos = lower.find("authorization:");
-            pos != std::string::npos) {
-          const auto end = req.find("\r\n", pos);
-          last_auth = std::string{req.substr(pos + 14, end - (pos + 14))};
-        }
+        last_auth =
+            pike::testing::ParseRecordedRequest(req).Header("authorization");
         if (return_401) {
-          return {.status = 401,
-                  .status_text = "Unauthorized",
-                  .headers = {{"Content-Type", "application/json"}},
-                  .chunks = {R"({"error":{"message":"invalid key"}})"}};
+          return sse::JsonResponse(R"({"error":{"message":"invalid key"}})",
+                                   401, {}, "Unauthorized");
         }
-        return {
-            .status = 200,
-            .headers = {{"Content-Type", "application/json"},
-                        {"ETag", "\"p1\""}},
-            .chunks =
-                {R"({"data":[{"id":"m1","context_window":131072},{"id":"m2"},{"id":"m3"},{"id":"m4"},{"id":"m5"},{"id":"m6"}]})"},
-        };
+        return sse::JsonResponse(
+            R"({"data":[{"id":"m1","context_window":131072},{"id":"m2"},{"id":"m3"},{"id":"m4"},{"id":"m5"},{"id":"m6"}]})",
+            200, {{"ETag", "\"p1\""}});
       }};
   REQUIRE(server.ok());
 
-  const OpenOptions opts = MakeDiskOptions(dir);
+  const OpenOptions opts = env.MakeOpenOptions();
   auto rt_res = ModelRuntime::Open(http, opts);
   REQUIRE(rt_res.has_value());
   ModelRuntime rt = std::move(*rt_res);
@@ -1064,13 +998,12 @@ TEST_CASE(
     "ModelRuntime::Catalog::PrepareForExecution: warm 0ms cache, stale "
     "background ETag 304, bounded cold probe, offline zero-network, and "
     "zero-ready-provider error") {
-  IsolatedProviderEnv env;
-  TempDir dir;
-  REQUIRE_FALSE(dir.Path().empty());
+  IsolatedConfigEnv env;
+  REQUIRE_FALSE(env.Root().empty());
 
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
-  const OpenOptions base_opts = MakeDiskOptions(dir);
+  const OpenOptions base_opts = env.MakeOpenOptions();
 
   SUBCASE("fails cleanly with actionable error when zero providers are ready") {
     auto rt_res = ModelRuntime::Open(http, base_opts);
@@ -1100,39 +1033,21 @@ TEST_CASE(
     pike::testing::LoopbackHttpServer server{
         loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
           ++requests;
-          last_inm.clear();
-          std::string lower{req};
-          std::transform(lower.begin(), lower.end(), lower.begin(),
-                         [](unsigned char c) {
-                           return static_cast<char>(std::tolower(c));
-                         });
-          if (const auto pos = lower.find("if-none-match:");
-              pos != std::string::npos) {
-            last_inm = std::string{
-                req.substr(pos + 14, req.find("\r\n", pos) - (pos + 14))};
-          }
+          last_inm =
+              pike::testing::ParseRecordedRequest(req).Header("if-none-match");
           if (slow_response) {
-            return {
-                .status = 200,
-                .headers = {{"Content-Type", "application/json"}},
-                .chunks = {R"({"data":[{"id":"slow-model"}]})"},
-                .chunk_delays_ms = {chunk_delay_ms > 0 ? chunk_delay_ms : 500},
-            };
+            auto resp = sse::JsonResponse(R"({"data":[{"id":"slow-model"}]})");
+            resp.chunk_delays_ms = {chunk_delay_ms > 0 ? chunk_delay_ms : 500};
+            return resp;
           }
           if (return_304) {
-            return {
-                .status = 304,
-                .status_text = "Not Modified",
-                .headers = {{"ETag", "\"e1\""}},
-            };
+            return {.status = 304,
+                    .status_text = "Not Modified",
+                    .headers = {{"ETag", "\"e1\""}}};
           }
-          return {
-              .status = 200,
-              .headers = {{"Content-Type", "application/json"},
-                          {"ETag", "\"e1\""}},
-              .chunks =
-                  {R"({"data":[{"id":"live-coder","context_window":131072}]})"},
-          };
+          return sse::JsonResponse(
+              R"({"data":[{"id":"live-coder","context_window":131072}]})", 200,
+              {{"ETag", "\"e1\""}});
         }};
     REQUIRE(server.ok());
 

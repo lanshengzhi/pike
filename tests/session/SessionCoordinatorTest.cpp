@@ -1,7 +1,4 @@
-#include "LoopbackHttpServer.hpp"
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -64,25 +61,21 @@ using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::CapturedStream;
+using pike::test::ErrorTurn;
+using pike::test::FindToolRecord;
+using pike::test::IsolatedConfigEnv;
+using pike::test::MakeFakeStdioMcpServer;
 using pike::test::ManualStreamRuntime;
+using pike::test::PumpLoopFor;
 using pike::test::ReadFile;
+using pike::test::RunTaskSync;
 using pike::test::SessionTestFixture;
 using pike::test::StreamRecorder;
+using pike::test::SubmitAndWaitPatch;
 using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
 using pike::test::WriteFile;
-
-pike::testing::HttpResponseScript OpenAiReply(std::string_view text) {
-  return {
-      .status = 200,
-      .headers = {{"Content-Type", "text/event-stream"}},
-      .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                 std::string{text} +
-                 "\"},\"finish_reason\":null}]}\n\n"
-                 "data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                 "\"finish_reason\":\"stop\"}]}\n\n"}};
-}
 
 }  // namespace
 
@@ -199,10 +192,11 @@ TEST_CASE(
   pike::EventLoop loop;
   TempDir workspace;
   std::vector<std::string> requests;
-  pike::testing::LoopbackHttpServer server{loop, [&](std::string_view req) {
-                                             requests.emplace_back(req);
-                                             return OpenAiReply("answer");
-                                           }};
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) {
+        requests.emplace_back(req);
+        return pike::test::sse::OpenAiChatReply("answer");
+      }};
   REQUIRE(server.ok());
   auto http = pike::HttpClient::Create(loop);
   REQUIRE(http.has_value());
@@ -258,7 +252,7 @@ TEST_CASE(
     const std::size_t sep = raw.find("\r\n\r\n");
     bodies.emplace_back(sep == std::string_view::npos ? raw
                                                       : raw.substr(sep + 4));
-    return OpenAiReply("ok");
+    return pike::test::sse::OpenAiChatReply("ok");
   });
   REQUIRE(server.ok());
   auto http = pike::HttpClient::Create(loop);
@@ -654,16 +648,12 @@ TEST_CASE(
     const std::string gate = workspace.Path() + "/initialize.gate";
     const std::string ready = workspace.Path() + "/initialize.pid";
     WriteFile(gate, "open");
-    pike::tools::McpServerDefinition server;
-    server.transport = pike::tools::McpTransport::kStdio;
-    server.scope = pike::tools::McpConfigScope::kExplicit;
-    server.stdio.name = "demo";
-    server.stdio.argv = {pike::test::FakeMcpServerBin(), "gate-init", gate,
-                         ready};
     pike::session::SessionMcpAttachment mcp{
         loop,
         {.mode = pike::session::SessionMcpMode::kExplicitOnly},
-        {std::move(server)}};
+        {MakeFakeStdioMcpServer("demo", "gate-init",
+                                pike::tools::ToolExposure::kDirect,
+                                {gate, ready})}};
 
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
@@ -800,25 +790,13 @@ TEST_CASE(
         loop, adapter, pipe, "s-offload", std::move(cfg));
     auto& coord = *owned_coord;
 
-    pike::OpId reload_op = loop.CreateOp();
-    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev);
-          p != nullptr &&
-          std::holds_alternative<pike::session::ResourcesReloaded>(
-              p->payload) &&
-          reload_op != 0) {
-        loop.Complete(reload_op);
-      }
-    });
-    REQUIRE(coord
-                .Submit(SessionCommand{pike::session::SetProjectTrust{
+    REQUIRE(SubmitAndWaitPatch<pike::session::ResourcesReloaded>(
+                loop, coord,
+                SessionCommand{pike::session::SetProjectTrust{
                     .action =
-                        pike::session::ProjectTrustAction::kTrustSessionOnly}})
+                        pike::session::ProjectTrustAction::kTrustSessionOnly}},
+                std::chrono::seconds{5})
                 .has_value());
-    REQUIRE(loop.RunUntil(reload_op,
-                          pike::EventLoop::Now() + std::chrono::seconds{5})
-                .has_value());
-    reload_op = 0;
     CHECK(coord.Snapshot().resources.project_trusted);
     CHECK(coord.Snapshot().resources.prompt_templates.size() == 1);
 
@@ -826,7 +804,6 @@ TEST_CASE(
                 .has_value());
     REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
     CHECK_FALSE(coord.HasActiveWork());
-    sub.Reset();
   }
 }
 
@@ -889,31 +866,17 @@ TEST_CASE(
   CHECK(coordinator.Snapshot().last_outcome ==
         pike::session::RunOutcome::kAborted);
 
-  bool saw_record = false;
-  for (const auto& stored : coordinator.Snapshot().records) {
-    if (const auto* tool =
-            std::get_if<pike::session::ToolExecutionRecord>(&stored.record)) {
-      if (tool->tool_call_id == "c_trap_bash") {
-        saw_record = true;
-        CHECK_FALSE(tool->success);
-        CHECK(tool->error_code == "Cancelled");
-        CHECK(tool->content.find("Error[") == std::string::npos);
-        CHECK(tool->content.find("partial-before-abort\n") !=
-              std::string::npos);
-        CHECK(tool->content.ends_with("Command aborted"));
-        CHECK(tool->details_json.find(R"("execution_stop":"aborted")") !=
-              std::string::npos);
-      }
-    }
-  }
-  CHECK(saw_record);
+  const auto* tool = FindToolRecord(coordinator.Snapshot(), "c_trap_bash");
+  REQUIRE(tool != nullptr);
+  CHECK_FALSE(tool->success);
+  CHECK(tool->error_code == "Cancelled");
+  CHECK(tool->content.find("Error[") == std::string::npos);
+  CHECK(tool->content.find("partial-before-abort\n") != std::string::npos);
+  CHECK(tool->content.ends_with("Command aborted"));
+  CHECK(tool->details_json.find(R"("execution_stop":"aborted")") !=
+        std::string::npos);
 
-  const pike::OpId reap_marker = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{650},
-                                [&] { loop.Complete(reap_marker); });
-  REQUIRE(loop.RunUntil(reap_marker,
-                        pike::EventLoop::Now() + std::chrono::seconds{5})
-              .has_value());
+  REQUIRE(PumpLoopFor(loop, std::chrono::milliseconds{650}).has_value());
 }
 
 TEST_CASE(
@@ -1068,10 +1031,8 @@ TEST_CASE(
   SUBCASE(
       "a provider failure without Interrupt resolves to Error while a layer-0 "
       "cancellation resolves to Aborted") {
-    MockScript err_script;
-    err_script.turns = {
-        MockTurn{.terminal_error = pike::MakeError(
-                     pike::ErrorCode::kUpstreamServerError, "500")}};
+    MockScript err_script{
+        .turns = {ErrorTurn(pike::ErrorCode::kUpstreamServerError, "500")}};
     SessionCoordinator::Config no_retry;
     no_retry.model = "mock-model";
     no_retry.recovery.max_retries = 0;
@@ -1085,10 +1046,8 @@ TEST_CASE(
     CHECK(err_run.coordinator.Snapshot().last_error_code ==
           "UpstreamServerError");
 
-    MockScript cancel_script;
-    cancel_script.turns = {
-        MockTurn{.terminal_error = pike::MakeError(pike::ErrorCode::kCancelled,
-                                                   "transfer cancelled")}};
+    MockScript cancel_script{.turns = {ErrorTurn(pike::ErrorCode::kCancelled,
+                                                 "transfer cancelled")}};
     SessionTestFixture::Run cancel_run{loop, pipeline, std::move(cancel_script),
                                        "s-cancel-err", no_retry};
     const auto cancel_res = pike::test::SubmitPromptAndWait(
@@ -1199,29 +1158,15 @@ TEST_CASE(
       "live CatalogUpdated refreshes unknown context window and handles "
       "provider hot-add and removal") {
     pike::EventLoop loop;
-    TempDir dir;
-    const std::string cfg_dir = dir.Path() + "/config";
-    const std::string data_dir = dir.Path() + "/data";
-    const std::string state_dir = dir.Path() + "/state";
-    std::filesystem::create_directories(cfg_dir);
-    std::filesystem::create_directories(data_dir);
-    std::filesystem::create_directories(state_dir);
-
-    pike::test::ScopedEnv c1{"ANTHROPIC_API_KEY", std::nullopt};
-    pike::test::ScopedEnv c2{"OPENAI_API_KEY", std::nullopt};
-    pike::test::ScopedEnv c3{"GEMINI_API_KEY", std::nullopt};
-    pike::test::ScopedEnv c4{"GOOGLE_API_KEY", std::nullopt};
-    pike::test::ScopedEnv c5{"OPENROUTER_API_KEY", std::nullopt};
-    pike::test::ScopedEnv e_prov{"PIKE_PROVIDER", std::nullopt};
+    IsolatedConfigEnv env;
+    pike::test::CreateDirectories(env.ConfigDir());
+    pike::test::CreateDirectories(env.DataDir());
+    pike::test::CreateDirectories(env.StateDir());
 
     pike::testing::LoopbackHttpServer server{
         loop, [](std::string_view) -> pike::testing::HttpResponseScript {
-          return {
-              .status = 200,
-              .headers = {{"Content-Type", "application/json"}},
-              .chunks =
-                  {R"({"data":[{"id":"custom-gw-model","context_window":131072}]})"},
-          };
+          return pike::test::sse::JsonResponse(
+              R"({"data":[{"id":"custom-gw-model","context_window":131072}]})");
         }};
     REQUIRE(server.ok());
 
@@ -1241,7 +1186,7 @@ TEST_CASE(
       rcfg.default_model = "gw/custom-gw-model";
       auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
 
-      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
+      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = env.Root()}};
       auto owned = pike::test::OpenInMemorySession(
           loop, models, pipeline, "s-live-meta",
           {.model = "gw/custom-gw-model", .provider = "gw"});
@@ -1251,19 +1196,11 @@ TEST_CASE(
       CHECK(coord.CurrentModelInfo()->context_window == 0);
       CHECK(has_unknown_ctx_diag(coord.Snapshot()));
 
-      std::optional<pike::Result<pike::ai::CatalogRefreshReport>> refreshed;
-      auto op = pike::StartTask(
+      const auto refreshed = RunTaskSync(
           loop,
           models.Catalog().Refresh(
-              {.provider = "gw", .force_refresh = true, .save_cache = false}),
-          [&](auto r) { refreshed = std::move(r); });
-      if (!refreshed.has_value() && op.op != 0) {
-        REQUIRE(loop.RunUntil(op.op,
-                              pike::EventLoop::Now() + std::chrono::seconds{5})
-                    .has_value());
-      }
+              {.provider = "gw", .force_refresh = true, .save_cache = false}));
       REQUIRE(refreshed.has_value());
-      REQUIRE(refreshed->has_value());
 
       REQUIRE(coord.CurrentModelInfo().has_value());
       CHECK(coord.CurrentModelInfo()->context_window == 131072);
@@ -1274,18 +1211,14 @@ TEST_CASE(
     // coordinator's active model, and destroying the coordinator before
     // ModelRuntime unsubscribes cleanly.
     {
-      auto opened_rt = ModelRuntime::Open(*http, pike::ai::OpenOptions{
-                                                     .cwd = dir.Path(),
-                                                     .config_dir = cfg_dir,
-                                                     .data_dir = data_dir,
-                                                     .state_dir = state_dir,
-                                                     .project_trusted = false,
-                                                     .allow_env_mock = false,
-                                                 });
+      auto open_opts = env.MakeOpenOptions();
+      open_opts.project_trusted = false;
+      open_opts.allow_env_mock = false;
+      auto opened_rt = ModelRuntime::Open(*http, open_opts);
       REQUIRE(opened_rt.has_value());
       ModelRuntime models = std::move(*opened_rt);
 
-      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = dir.Path()}};
+      pike::tools::ToolPipeline pipeline{loop, {.workspace_root = env.Root()}};
       auto owned =
           pike::test::OpenInMemorySession(loop, models, pipeline, "s-hot-sync");
       auto& coord = *owned;

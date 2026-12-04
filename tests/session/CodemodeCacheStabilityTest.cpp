@@ -1,5 +1,4 @@
-#include "SessionTestFixture.hpp"
-#include "TestPaths.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -50,79 +49,23 @@ using pike::session::SessionMcpOptions;
 using pike::session::SessionOpenSpec;
 using pike::session::SubmitPrompt;
 using pike::session::ToolExecutionRecord;
+using pike::test::CodemodeCall;
+using pike::test::FindToolRecord;
+using pike::test::MakeFakeProjectMcpJson;
+using pike::test::MakeFakeStdioMcpServer;
+using pike::test::MakeToolCall;
+using pike::test::SubmitAndWaitPatch;
 using pike::test::SubmitPromptAndWait;
 using pike::test::TempDir;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
+using pike::test::WaitForMcpStartup;
 using pike::test::WriteFile;
 using pike::tools::McpConfigScope;
 using pike::tools::McpServerDefinition;
 using pike::tools::McpTransport;
 using pike::tools::ToolExposure;
 using pike::tools::ToolPipeline;
-
-ToolCall MakeCall(std::string id, std::string name, std::string args) {
-  return ToolCall{.index = 0,
-                  .id = std::move(id),
-                  .name = std::move(name),
-                  .arguments = std::move(args)};
-}
-
-std::string MakeCodemodeArgs(std::string_view code) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("code", code);
-  w.EndObject();
-  return w.Finish();
-}
-
-McpServerDefinition MakeFakeStdioServer(std::string name, std::string mode,
-                                        ToolExposure exposure) {
-  McpServerDefinition def;
-  def.transport = McpTransport::kStdio;
-  def.scope = McpConfigScope::kExplicit;
-  def.source_path = "test";
-  def.exposure = exposure;
-  def.stdio.name = std::move(name);
-  def.stdio.argv = {pike::test::FakeMcpServerBin(), std::move(mode)};
-  return def;
-}
-
-pike::Status WaitForMcpStartup(pike::EventLoop& loop,
-                               SessionMcpAttachment& mcp) {
-  std::optional<pike::Status> status;
-  pike::AsyncOp watch =
-      mcp.WatchStartup([&status](pike::Status st) { status = std::move(st); });
-  if (!status.has_value() && watch.op != 0) {
-    PIKE_TRY(loop.RunUntil(watch.op,
-                           pike::EventLoop::Now() + std::chrono::seconds{10}));
-  }
-  REQUIRE(status.has_value());
-  return *status;
-}
-
-pike::Status ReloadAndWait(pike::EventLoop& loop,
-                           SessionCoordinator& coordinator) {
-  const pike::OpId done_op = loop.CreateOp();
-  bool reloaded = false;
-  [[maybe_unused]] auto sub = coordinator.Subscribe(
-      [&loop, done_op, &reloaded](const ReadModelEvent& ev) {
-        const auto* patch = std::get_if<ReadModelPatch>(&ev);
-        if (patch == nullptr) {
-          return;
-        }
-        if (std::holds_alternative<ResourcesReloaded>(patch->payload)) {
-          reloaded = true;
-          loop.Complete(done_op);
-        }
-      });
-  PIKE_TRY(coordinator.Submit(SessionCommand{ReloadResources{}}));
-  if (!reloaded) {
-    PIKE_TRY(loop.RunUntil(done_op,
-                           pike::EventLoop::Now() + std::chrono::seconds{10}));
-  }
-  return pike::Ok();
-}
 
 const SessionGenesisRecord* FindGenesis(const ReadModelBase& snap) {
   for (const auto& rec : snap.records) {
@@ -164,16 +107,6 @@ const ToolSchema* FindToolSchema(const std::vector<ToolSchema>& tools,
   return nullptr;
 }
 
-std::string WriteProjectMcpJson(std::string_view server_name,
-                                std::string_view mode,
-                                std::string_view exposure) {
-  const std::string bin_json =
-      pike::json::QuoteString(pike::test::FakeMcpServerBin());
-  return std::string{R"({"mcp_servers":{")"} + std::string{server_name} +
-         R"(":{"command":)" + bin_json + R"(,"args":[")" + std::string{mode} +
-         R"("],"exposure":")" + std::string{exposure} + R"("}}})";
-}
-
 }  // namespace
 
 TEST_CASE(
@@ -203,12 +136,11 @@ TEST_CASE(
   script.turns = {
       // Prompt 1: discover & execute deferred MCP tool inside codemode directly
       // without running top-level tool_search.
-      ToolTurn(
-          {MakeCall("cm_1", "codemode", MakeCodemodeArgs(codemode_script))}),
+      ToolTurn({CodemodeCall("cm_1", codemode_script)}),
       TextTurn("codemode finished"),
       // Prompt 2: top-level tool_search activates the deferred MCP tool.
-      ToolTurn({MakeCall("ts_1", "tool_search",
-                         R"({"query":"structured object"})")}),
+      ToolTurn({MakeToolCall("ts_1", "tool_search",
+                             R"({"query":"structured object"})")}),
       TextTurn("search finished"),
   };
   auto adapter = ModelRuntime::CreateMock(std::move(script));
@@ -218,7 +150,7 @@ TEST_CASE(
   SessionMcpAttachment mcp{
       loop,
       std::move(mcp_opts),
-      {MakeFakeStdioServer("demo", "structured", ToolExposure::kDeferred)}};
+      {MakeFakeStdioMcpServer("demo", "structured", ToolExposure::kDeferred)}};
 
   SessionCoordinator::Config sess_cfg;
   sess_cfg.model = "mock-model";
@@ -301,6 +233,7 @@ TEST_CASE(
   CHECK(req3.system == req0.system);
   REQUIRE(req3.tools.size() == req0.tools.size() + 2U);
   for (std::size_t i = 0U; i < req0.tools.size(); ++i) {
+    CAPTURE(i);
     CHECK(req3.tools[i] == req0.tools[i]);
   }
   CHECK(FindToolSchema(req3.tools, "mcp__demo__structured_ok") != nullptr);
@@ -349,8 +282,7 @@ TEST_CASE(
       TextTurn("baseline reply"),
       // Prompt 2: after adding deferred MCP server via reload, codemode
       // discovers and calls it immediately.
-      ToolTurn({MakeCall("cm_after_reload", "codemode",
-                         MakeCodemodeArgs(discover_and_call))}),
+      ToolTurn({CodemodeCall("cm_after_reload", discover_and_call)}),
       TextTurn("used deferred server"),
       // Prompt 3: after replacing with a direct MCP server via reload.
       TextTurn("direct server visible"),
@@ -403,8 +335,10 @@ TEST_CASE(
   // ReloadResources.
   const std::string mcp_json_path = workspace.Path() + "/.pike/mcp.json";
   WriteFile(mcp_json_path,
-            WriteProjectMcpJson("srv_deferred", "structured", "deferred"));
-  REQUIRE(ReloadAndWait(loop, *coord).has_value());
+            MakeFakeProjectMcpJson("srv_deferred", "structured", "deferred"));
+  REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(
+              loop, *coord, SessionCommand{ReloadResources{}})
+              .has_value());
 
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 2"}).has_value());
@@ -422,6 +356,7 @@ TEST_CASE(
   CHECK(req_t2_after.system == req_t1.system);
   REQUIRE(req_t2.tools.size() >= req_t1.tools.size());
   for (std::size_t i = 0U; i < req_t1.tools.size(); ++i) {
+    CAPTURE(i);
     CHECK(req_t2.tools[i] == req_t1.tools[i]);
   }
   CHECK(FindToolSchema(req_t2.tools, "mcp__srv_deferred__structured_ok") ==
@@ -449,8 +384,10 @@ TEST_CASE(
 
   // Mid-session update 2: replace with a kDirect MCP server via reload.
   WriteFile(mcp_json_path,
-            WriteProjectMcpJson("srv_direct", "normal", "direct"));
-  REQUIRE(ReloadAndWait(loop, *coord).has_value());
+            MakeFakeProjectMcpJson("srv_direct", "normal", "direct"));
+  REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(
+              loop, *coord, SessionCommand{ReloadResources{}})
+              .has_value());
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 3"}).has_value());
 
@@ -461,18 +398,22 @@ TEST_CASE(
   CHECK(req_t3.system == req_t1.system);
   // Frozen prefix tools (including codemode!) remain byte-identical!
   for (std::size_t i = 0U; i < req_t1.tools.size(); ++i) {
+    CAPTURE(i);
     CHECK(req_t3.tools[i] == req_t1.tools[i]);
   }
   CHECK(FindToolSchema(req_t3.tools, "mcp__srv_direct__echo") != nullptr);
   // Earlier compiled messages remain byte-identical!
   for (std::size_t i = 0U; i < req_t2_after.messages.size(); ++i) {
+    CAPTURE(i);
     CHECK(req_t3.messages[i] == req_t2_after.messages[i]);
   }
 
   // Mid-session update 3: remove MCP config via reload -> direct tools removed
   // solely via append-only RuntimeContextDeltaRecord::removed_tools.
   REQUIRE(::unlink(mcp_json_path.c_str()) == 0);
-  REQUIRE(ReloadAndWait(loop, *coord).has_value());
+  REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(
+              loop, *coord, SessionCommand{ReloadResources{}})
+              .has_value());
   REQUIRE(
       SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 4"}).has_value());
 
@@ -487,6 +428,7 @@ TEST_CASE(
   CHECK(*cm_t4 == *FindToolSchema(genesis_t1.frozen_tools, "codemode"));
   // Earlier compiled messages remain byte-identical!
   for (std::size_t i = 0U; i < req_t3.messages.size(); ++i) {
+    CAPTURE(i);
     CHECK(req_t4.messages[i] == req_t3.messages[i]);
   }
 

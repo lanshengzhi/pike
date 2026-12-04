@@ -122,6 +122,7 @@ TEST_CASE(
         [&](const SseParser::Event& e) { ev2.push_back({e.name, e.data}); },
         48};
     for (int i = 0; i < 10; ++i) {
+      CAPTURE(i);
       REQUIRE(p2.Feed("data: small\n\n"));
     }
     CHECK(ev2.size() == 10);

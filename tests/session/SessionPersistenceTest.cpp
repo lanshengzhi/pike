@@ -1,7 +1,4 @@
-#include "JsonTestHelpers.hpp"
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -29,10 +26,13 @@ using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionOpenSpec;
 using pike::session::SubmitPrompt;
+using pike::test::CodemodeCall;
+using pike::test::FindToolRecord;
 using pike::test::OpenDurableSession;
 using pike::test::SubmitPromptAndWait;
 using pike::test::TempDir;
 using pike::test::TextTurn;
+using pike::test::ToolTurn;
 
 }  // namespace
 
@@ -165,10 +165,16 @@ TEST_CASE(
 }
 
 TEST_CASE("SessionDirectory validates session IDs and isolates workspaces") {
-  CHECK(pike::session::IsValidSessionId("abc-123_def.0"));
-  CHECK_FALSE(pike::session::IsValidSessionId(""));
-  CHECK_FALSE(pike::session::IsValidSessionId("../escape"));
-  CHECK_FALSE(pike::session::IsValidSessionId("-leading-dash"));
+  constexpr std::pair<std::string_view, bool> kSessionIdCases[] = {
+      {"abc-123_def.0", true},
+      {"", false},
+      {"../escape", false},
+      {"-leading-dash", false},
+  };
+  for (const auto& [id, valid] : kSessionIdCases) {
+    CAPTURE(id);
+    CHECK(pike::session::IsValidSessionId(id) == valid);
+  }
 
   pike::EventLoop loop;
   TempDir ws_a;
@@ -266,30 +272,20 @@ TEST_CASE(
       loop,
       {.workspace_root = workspace.Path(), .artifacts_dir = artifacts_dir}};
 
-  const std::string cm_args = pike::json::Write(pike::json::Value::MakeObject({
-      {"code",
-       "const f = await tools.read({ path: 'fixture.txt' });\n"
-       "const lines = [];\n"
-       "for (let i = 1; i <= 2500; ++i) {\n"
-       "  lines.push('PERSIST-LINE-' + String(i).padStart(4, '0'));\n"
-       "}\n"
-       "return f.trim() + '\\n' + lines.join('\\n');\n"},
-  }));
+  const std::string cm_code =
+      "const f = await tools.read({ path: 'fixture.txt' });\n"
+      "const lines = [];\n"
+      "for (let i = 1; i <= 2500; ++i) {\n"
+      "  lines.push('PERSIST-LINE-' + String(i).padStart(4, '0'));\n"
+      "}\n"
+      "return f.trim() + '\\n' + lines.join('\\n');\n";
 
   std::string locator;
   CodemodeDetailsWire original_details{};
   {
-    MockScript script;
-    script.turns = {
-        MockTurn{
-            .events = {ToolCall{.index = 0,
-                                .id = "cm_persist_1",
-                                .name = "codemode",
-                                .arguments = cm_args},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-        MockTurn{.events = {TextDelta{.text = "persisted-codemode-reply"},
-                            StreamFinished{.reason = FinishReason::kStop}}},
-    };
+    MockScript script{
+        .turns = {ToolTurn({CodemodeCall("cm_persist_1", cm_code)}),
+                  TextTurn("persisted-codemode-reply")}};
     auto adapter = ModelRuntime::CreateMock(std::move(script));
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
@@ -300,14 +296,8 @@ TEST_CASE(
     locator = coord->Snapshot().session_locator;
     REQUIRE_FALSE(locator.empty());
 
-    const ToolExecutionRecord* cm_rec = nullptr;
-    for (const auto& entry : coord->Snapshot().records) {
-      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record)) {
-        if (tr->tool_call_id == "cm_persist_1") {
-          cm_rec = tr;
-        }
-      }
-    }
+    const ToolExecutionRecord* cm_rec =
+        FindToolRecord(coord->Snapshot(), "cm_persist_1");
     REQUIRE(cm_rec != nullptr);
     CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
           std::string::npos);
@@ -337,14 +327,8 @@ TEST_CASE(
         OpenDurableSession(loop, adapter, pipeline,
                            SessionOpenSpec::Open(locator, session_dir.path()),
                            {.model = "mock-model"});
-    const ToolExecutionRecord* cm_rec = nullptr;
-    for (const auto& entry : reopened->Snapshot().records) {
-      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record)) {
-        if (tr->tool_call_id == "cm_persist_1") {
-          cm_rec = tr;
-        }
-      }
-    }
+    const ToolExecutionRecord* cm_rec =
+        FindToolRecord(reopened->Snapshot(), "cm_persist_1");
     REQUIRE(cm_rec != nullptr);
     CHECK(cm_rec->details_json.find("SENSITIVE_DISK_BODY_DATA") ==
           std::string::npos);
@@ -378,11 +362,8 @@ TEST_CASE(
   std::string locator;
 
   {
-    MockScript script;
-    script.turns = {
-        MockTurn{.events = {TextDelta{.text = reply_with_controls},
-                            StreamFinished{.reason = FinishReason::kStop}}}};
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
+    auto adapter = ModelRuntime::CreateMock(
+        MockScript{.turns = {TextTurn(reply_with_controls)}});
     auto coord = OpenDurableSession(
         loop, adapter, pipeline,
         SessionOpenSpec::New("control escape persistence", session_dir.path()),

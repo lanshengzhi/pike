@@ -1,5 +1,5 @@
 #include "JsonContractChecks.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -16,9 +16,19 @@
 namespace {
 
 using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
+using pike::test::CreateDirectories;
 using pike::test::TempDir;
 
 namespace fs = std::filesystem;
+
+void WriteMode0600(const std::string& path, std::string_view payload) {
+  pike::UniqueFd fd{::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600)};
+  REQUIRE(fd.Valid());
+  REQUIRE(::write(fd.Get(), payload.data(), payload.size()) ==
+          static_cast<ssize_t>(payload.size()));
+  REQUIRE(fd.Close() == 0);
+  REQUIRE(::chmod(path.c_str(), 0600) == 0);
+}
 
 }  // namespace
 
@@ -111,18 +121,24 @@ TEST_CASE(
   }
 
   SUBCASE("rejects empty directory, provider name, or credential value") {
-    const pike::config::ProviderCredentialStore empty_store{""};
-    const auto bad_dir = empty_store.Set("openai", "sk-1");
-    CHECK_FALSE(bad_dir.has_value());
-    CHECK(bad_dir.error().code == pike::ErrorCode::kInvalidArgument);
-
-    const auto bad_name = store.Set("", "sk-1");
-    CHECK_FALSE(bad_name.has_value());
-    CHECK(bad_name.error().code == pike::ErrorCode::kInvalidArgument);
-
-    const auto bad_key = store.Set("openai", "");
-    CHECK_FALSE(bad_key.has_value());
-    CHECK(bad_key.error().code == pike::ErrorCode::kInvalidArgument);
+    struct InvalidArgCase {
+      std::string_view label;
+      std::string dir;
+      std::string provider;
+      std::string key;
+    };
+    const InvalidArgCase cases[] = {
+        {"empty directory", "", "openai", "sk-1"},
+        {"empty provider name", data_dir, "", "sk-1"},
+        {"empty credential value", data_dir, "openai", ""},
+    };
+    for (const auto& tc : cases) {
+      CAPTURE(tc.label);
+      const pike::config::ProviderCredentialStore s{tc.dir};
+      const auto res = s.Set(tc.provider, tc.key);
+      CHECK_FALSE(res.has_value());
+      CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
+    }
   }
 }
 
@@ -139,6 +155,7 @@ TEST_CASE(
 
     for (const mode_t bad_mode : {mode_t{0644}, mode_t{0640}, mode_t{0604},
                                   mode_t{0660}, mode_t{0601}}) {
+      CAPTURE(bad_mode);
       REQUIRE(::chmod(store.path().c_str(), bad_mode) == 0);
 
       const auto loaded = store.LoadAll();
@@ -176,21 +193,13 @@ TEST_CASE(
 
   SUBCASE(
       "rejects symlink pointing to a 0600 target file and dangling symlinks") {
-    std::error_code ec;
-    fs::create_directories(fs::path{data_dir}, ec);
-    REQUIRE(!ec);
+    CreateDirectories(data_dir);
 
     // Valid 0600 regular file outside store path.
     const std::string target_path = tmp.Path() + "/real-creds.json";
-    const int fd =
-        ::open(target_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    REQUIRE(fd >= 0);
-    const std::string payload =
-        R"({"version":1,"providers":{"openai":{"api_key":"sk-linked","updated_at_unix_sec":1}}})";
-    REQUIRE(::write(fd, payload.data(), payload.size()) ==
-            static_cast<ssize_t>(payload.size()));
-    REQUIRE(::close(fd) == 0);
-    REQUIRE(::chmod(target_path.c_str(), 0600) == 0);
+    WriteMode0600(
+        target_path,
+        R"({"version":1,"providers":{"openai":{"api_key":"sk-linked","updated_at_unix_sec":1}}})");
 
     REQUIRE(::symlink(target_path.c_str(), store.path().c_str()) == 0);
 
@@ -219,13 +228,12 @@ TEST_CASE(
     const auto dangling_set = store.Set("openai", "sk-nope");
     REQUIRE_FALSE(dangling_set.has_value());
     CHECK(dangling_set.error().code == pike::ErrorCode::kPermissionDenied);
+    std::error_code ec;
     CHECK_FALSE(fs::exists(fs::path{dangling_target}, ec));
   }
 
   SUBCASE("rejects non-regular file at credential store path") {
-    std::error_code ec;
-    fs::create_directories(fs::path{store.path()}, ec);
-    REQUIRE(!ec);
+    CreateDirectories(store.path());
     REQUIRE(::chmod(store.path().c_str(), 0700) == 0);
 
     const auto loaded = store.LoadAll();
@@ -238,17 +246,8 @@ TEST_CASE(
   }
 
   SUBCASE("rejects malformed JSON in a 0600 store file") {
-    std::error_code ec;
-    fs::create_directories(fs::path{data_dir}, ec);
-    REQUIRE(!ec);
-    const int fd =
-        ::open(store.path().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    REQUIRE(fd >= 0);
-    const std::string broken = "{ broken json";
-    REQUIRE(::write(fd, broken.data(), broken.size()) ==
-            static_cast<ssize_t>(broken.size()));
-    REQUIRE(::close(fd) == 0);
-    REQUIRE(::chmod(store.path().c_str(), 0600) == 0);
+    CreateDirectories(data_dir);
+    WriteMode0600(store.path(), "{ broken json");
 
     const auto loaded = store.LoadAll();
     REQUIRE_FALSE(loaded.has_value());

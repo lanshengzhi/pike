@@ -62,6 +62,7 @@ TEST_CASE("Json escapes all RFC-8259 ASCII control characters") {
   }
   const std::string quoted = QuoteString(ctrl);
   for (const char ch : quoted) {
+    CAPTURE(static_cast<unsigned int>(static_cast<unsigned char>(ch)));
     CHECK(static_cast<unsigned char>(ch) >= 0x20U);
   }
   const auto decoded = Parse(quoted);
@@ -75,6 +76,7 @@ TEST_CASE("Json escapes all RFC-8259 ASCII control characters") {
   w.EndObject();
   const std::string out = w.Finish();
   for (const char ch : out) {
+    CAPTURE(static_cast<unsigned int>(static_cast<unsigned char>(ch)));
     CHECK(static_cast<unsigned char>(ch) >= 0x20U);
   }
   const auto parsed = Parse(out);

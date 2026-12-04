@@ -1,6 +1,5 @@
 #include "JsonContractChecks.hpp"
-#include "JsonTestHelpers.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -23,25 +22,15 @@
 
 namespace {
 
+using pike::test::CanonicalPath;
 using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
+using pike::test::CreateDirectories;
+using pike::test::IsolatedConfigEnv;
 using pike::test::ReadFileOrEmpty;
 using pike::test::ScopedEnv;
 using pike::test::TempDir;
 using pike::test::WriteFileWithParents;
 namespace fs = std::filesystem;
-
-void CreateDirectories(const fs::path& path) {
-  std::error_code ec;
-  fs::create_directories(path, ec);
-  REQUIRE_FALSE(ec);
-}
-
-std::string CanonicalPath(const fs::path& path) {
-  std::error_code ec;
-  auto resolved = fs::canonical(path, ec);
-  REQUIRE_FALSE(ec);
-  return resolved.string();
-}
 
 }  // namespace
 
@@ -189,6 +178,7 @@ TEST_CASE(
     CHECK(w.merged.default_model == std::optional<std::string>{"gpt-5"});
     REQUIRE(w.diagnostics.size() == 5);
     for (const auto& diagnostic : w.diagnostics) {
+      CAPTURE(diagnostic.message);
       CHECK(diagnostic.severity == pike::config::DiagnosticSeverity::kWarning);
       CHECK(diagnostic.scope == "config");
       CHECK(diagnostic.path == cdir + "/config.json");
@@ -386,45 +376,52 @@ TEST_CASE(
 TEST_CASE(
     "Project Trust resolves ancestor decisions, overrides, and persists "
     "cleanly") {
-  TempDir tmp;
-  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-  const std::string cdir = tmp.Path() + "/cfg";
-  const std::string parent = tmp.Path() + "/repos";
+  IsolatedConfigEnv env;
+  const std::string cdir = env.ConfigDir();
+  const std::string parent = env.Root() + "/repos";
   const std::string proj = parent + "/app";
   CreateDirectories(proj);
 
   CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(proj));
-  WriteFileWithParents(tmp.Path() + "/home/.agents/skills/u/SKILL.md",
+  WriteFileWithParents(env.HomeDir() + "/.agents/skills/u/SKILL.md",
                        "---\ndescription: u\n---\nb");
-  CHECK_FALSE(
-      pike::config::HasTrustRequiringProjectResources(tmp.Path() + "/home"));
+  CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(env.HomeDir()));
 
   WriteFileWithParents(proj + "/.pike/config.json",
                        R"({"default_model":"gpt-5"})");
   CHECK(pike::config::HasTrustRequiringProjectResources(proj));
-  CHECK_FALSE(pike::config::ResolveProjectTrust(
-                  {.cwd = proj, .config_dir = cdir, .has_ui = false})
-                  .trusted);
-  CHECK(
-      pike::config::ResolveProjectTrust(
-          {.cwd = proj,
-           .config_dir = cdir,
-           .default_project_trust = pike::config::DefaultProjectTrust::kAlways})
-          .trusted);
-  CHECK(
-      pike::config::ResolveProjectTrust(
-          {.cwd = proj,
-           .config_dir = cdir,
-           .trust_override = true,
-           .default_project_trust = pike::config::DefaultProjectTrust::kNever})
-          .trusted);
-  CHECK_FALSE(
-      pike::config::ResolveProjectTrust(
-          {.cwd = proj,
-           .config_dir = cdir,
-           .trust_override = false,
-           .default_project_trust = pike::config::DefaultProjectTrust::kAlways})
-          .trusted);
+
+  struct TrustCase {
+    std::string_view label;
+    pike::config::ResolveProjectTrustOptions opts;
+    bool expected;
+  };
+  const TrustCase pre_store_cases[] = {
+      {"headless default untrusted",
+       {.cwd = proj, .config_dir = cdir, .has_ui = false},
+       false},
+      {"default_project_trust=always",
+       {.cwd = proj,
+        .config_dir = cdir,
+        .default_project_trust = pike::config::DefaultProjectTrust::kAlways},
+       true},
+      {"trust_override=true beats never",
+       {.cwd = proj,
+        .config_dir = cdir,
+        .trust_override = true,
+        .default_project_trust = pike::config::DefaultProjectTrust::kNever},
+       true},
+      {"trust_override=false beats always",
+       {.cwd = proj,
+        .config_dir = cdir,
+        .trust_override = false,
+        .default_project_trust = pike::config::DefaultProjectTrust::kAlways},
+       false},
+  };
+  for (const auto& tc : pre_store_cases) {
+    CAPTURE(tc.label);
+    CHECK(pike::config::ResolveProjectTrust(tc.opts).trusted == tc.expected);
+  }
 
   pike::config::ProjectTrustStore store{cdir};
   REQUIRE(store.Set(parent, pike::config::TrustDecision::kTrusted).has_value());
@@ -451,10 +448,9 @@ TEST_CASE(
 TEST_CASE(
     "Context File discovery selects nearest overrides and tracks system prompt "
     "changes") {
-  TempDir tmp;
-  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-  const std::string cdir = tmp.Path() + "/cfg";
-  const std::string repo = tmp.Path() + "/repo";
+  IsolatedConfigEnv env;
+  const std::string cdir = env.ConfigDir();
+  const std::string repo = env.Root() + "/repo";
   const std::string sub = repo + "/pkg";
   CreateDirectories(repo + "/.git");
 
@@ -479,10 +475,9 @@ TEST_CASE(
 }
 
 TEST_CASE("Skill loading obeys Project Trust and expands slash commands") {
-  TempDir tmp;
-  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-  const std::string cdir = tmp.Path() + "/cfg";
-  const std::string repo = tmp.Path() + "/repo";
+  IsolatedConfigEnv env;
+  const std::string cdir = env.ConfigDir();
+  const std::string repo = env.Root() + "/repo";
   const std::string sub = repo + "/pkg";
   CreateDirectories(repo + "/.git");
 
@@ -515,11 +510,9 @@ TEST_CASE("Skill loading obeys Project Trust and expands slash commands") {
 TEST_CASE(
     "Prompt Template discovery obeys Project Trust and expands positional "
     "arguments") {
-  TempDir tmp;
-  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-  const std::string cdir = tmp.Path() + "/cfg";
-  const std::string repo = tmp.Path() + "/repo";
-  const std::string sub = repo + "/pkg";
+  IsolatedConfigEnv env;
+  const std::string cdir = env.ConfigDir();
+  const std::string sub = env.Root() + "/repo/pkg";
 
   WriteFileWithParents(
       cdir + "/prompts/rev.md",
@@ -538,21 +531,17 @@ TEST_CASE(
 TEST_CASE(
     "ResourceLoader reloads project settings and Skill directories after "
     "Project Trust changes") {
-  TempDir tmp;
-  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
-  const std::string cdir = tmp.Path() + "/cfg";
-  const std::string repo = tmp.Path() + "/repo";
-  const std::string sub = repo + "/pkg";
+  IsolatedConfigEnv env;
+  const std::string cdir = env.ConfigDir();
+  const std::string sub = env.Root() + "/repo/pkg";
 
   WriteFileWithParents(cdir + "/extra-skills/ue/SKILL.md",
                        "---\ndescription: UE\n---\nb");
   WriteFileWithParents(sub + "/.pike/extra-skills/pe/SKILL.md",
                        "---\ndescription: PE\n---\nb");
-  WriteFileWithParents(cdir + "/config.json",
-                       R"({"skill_dirs":["extra-skills"]})");
-  WriteFileWithParents(
-      sub + "/.pike/config.json",
-      R"({"default_model":"proj-m","skill_dirs":["extra-skills"]})");
+  env.WriteUserConfig(R"({"skill_dirs":["extra-skills"]})");
+  env.WriteProjectConfig(
+      R"({"default_model":"proj-m","skill_dirs":["extra-skills"]})", sub);
 
   pike::config::ResourceLoader loader({.cwd = sub, .config_dir = cdir});
   auto s1 = loader.Reload();
@@ -560,9 +549,7 @@ TEST_CASE(
   CHECK_FALSE(s1->trust.trusted);
   CHECK_FALSE(s1->settings.merged.default_model.has_value());
 
-  REQUIRE(pike::config::ProjectTrustStore{cdir}
-              .Set(sub, pike::config::TrustDecision::kTrusted)
-              .has_value());
+  env.TrustProject(pike::config::TrustDecision::kTrusted, sub);
   auto s2 = loader.Reload();
   REQUIRE(s2.has_value());
   CHECK(s2->trust.trusted);

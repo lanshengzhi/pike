@@ -1,4 +1,4 @@
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -371,9 +371,7 @@ TEST_CASE(
 
     // Let both connections establish so the transfers are genuinely in
     // flight, then destroy the driver before any terminal outcome.
-    const pike::OpId warmup = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(50ms, [&] { loop.Complete(warmup); });
-    REQUIRE(loop.RunUntil(warmup, EventLoop::Now() + 5s).has_value());
+    REQUIRE(pike::test::PumpLoopFor(loop, 50ms).has_value());
     CHECK(!log_a.completed);
     CHECK(!log_b.completed);
     CHECK(driver.InFlightCount() == 2);

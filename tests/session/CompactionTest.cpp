@@ -1,6 +1,4 @@
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -47,6 +45,7 @@ using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
 using pike::test::BashCall;
 using pike::test::Boundaries;
+using pike::test::ErrorTurn;
 using pike::test::ManualStreamRuntime;
 using pike::test::OpenDurableSession;
 using pike::test::OpenInMemorySession;
@@ -54,6 +53,7 @@ using pike::test::SessionTestFixture;
 using pike::test::SubmitPromptAndWait;
 using pike::test::TextTurn;
 using pike::test::ToolTurn;
+using pike::test::UsageTurn;
 
 std::string FirstUserRecordId(const pike::session::ReadModelBase& snap) {
   for (const auto& entry : snap.records) {
@@ -199,13 +199,15 @@ TEST_CASE(
         {.id = "opaque", .provider = "gw", .context_window = 0},
         {.id = "known", .provider = "gw", .context_window = 128000},
     };
-    MockTurn overflow;
-    overflow.terminal_error =
-        pike::MakeError(pike::ErrorCode::kContextLengthExceeded, "too long");
     script.turns = {
-        TextTurn("ans 1"),        TextTurn("ans 2"),     TextTurn("SUM-1"),
-        TextTurn("ans 3"),        TextTurn("SUM-2"),     std::move(overflow),
-        TextTurn("REACTIVE-SUM"), TextTurn("recovered"),
+        TextTurn("ans 1"),
+        TextTurn("ans 2"),
+        TextTurn("SUM-1"),
+        TextTurn("ans 3"),
+        TextTurn("SUM-2"),
+        ErrorTurn(pike::ErrorCode::kContextLengthExceeded, "too long"),
+        TextTurn("REACTIVE-SUM"),
+        TextTurn("recovered"),
     };
     auto adapter = ModelRuntime::CreateMock(std::move(script));
 
@@ -264,11 +266,9 @@ TEST_CASE(
   }
 
   SUBCASE("disabled auto-compaction leaves overflow terminal") {
-    MockScript script;
-    MockTurn overflow;
-    overflow.terminal_error =
-        pike::MakeError(pike::ErrorCode::kContextLengthExceeded, "too long");
-    script.turns = {std::move(overflow)};
+    MockScript script{
+        .turns = {
+            ErrorTurn(pike::ErrorCode::kContextLengthExceeded, "too long")}};
     auto adapter = ModelRuntime::CreateMock(std::move(script));
     SessionCoordinator::Config cfg;
     cfg.model = "mock-model";
@@ -409,6 +409,7 @@ TEST_CASE(
     // Every earlier message stays byte-identical (strict append-only KV
     // prefix).
     for (std::size_t i = 0; i < req_after_tool.messages.size(); ++i) {
+      CAPTURE(i);
       CHECK(req_final.messages[i] == req_after_tool.messages[i]);
     }
     bool saw_verbatim_tool = false;
@@ -426,21 +427,14 @@ TEST_CASE(
     }
     CHECK(saw_verbatim_tool);
     // Single trailing message breakpoint on every non-empty request.
-    for (const auto& req : adapter.Inference().RecordedRequests()) {
+    for (std::size_t idx = 0;
+         idx < adapter.Inference().RecordedRequests().size(); ++idx) {
+      CAPTURE(idx);
+      const auto& req = adapter.Inference().RecordedRequests()[idx];
       REQUIRE(req.cache.message_breakpoints.size() == 1);
       CHECK(req.cache.message_breakpoints[0] == req.messages.size() - 1);
     }
   }
-
-  auto make_usage_turn = [](std::string text, pike::ai::TokenUsage usage) {
-    MockTurn t;
-    t.events = {
-        TextDelta{.text = std::move(text)},
-        usage,
-        pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
-    };
-    return t;
-  };
 
   SUBCASE(
       "proactive compaction anchors on provider-measured TokenUsage and resets "
@@ -451,21 +445,21 @@ TEST_CASE(
     };
     script.turns = {
         // Tiny text, but provider reports 85,000 total tokens (> 100K - 16K).
-        make_usage_turn("first reply",
-                        pike::ai::TokenUsage{
-                            .input = 5'000,
-                            .output = 1'000,
-                            .cache_read = 79'000,
-                            .total_tokens = 85'000,
-                        }),
+        UsageTurn("first reply",
+                  pike::ai::TokenUsage{
+                      .input = 5'000,
+                      .output = 1'000,
+                      .cache_read = 79'000,
+                      .total_tokens = 85'000,
+                  }),
         TextTurn("MEASURED SUMMARY"),
         // Post-compaction turn returns small measured usage (no re-compact).
-        make_usage_turn("second reply",
-                        pike::ai::TokenUsage{
-                            .input = 500,
-                            .output = 100,
-                            .total_tokens = 600,
-                        }),
+        UsageTurn("second reply",
+                  pike::ai::TokenUsage{
+                      .input = 500,
+                      .output = 100,
+                      .total_tokens = 600,
+                  }),
         TextTurn("third reply"),
     };
     auto adapter = ModelRuntime::CreateMock(std::move(script));
@@ -512,17 +506,14 @@ TEST_CASE(
     };
     script.turns = {
         // 650K tokens on big-1m: exceeds 1M - 400K (600K) override threshold.
-        make_usage_turn(
-            "big turn 1",
-            pike::ai::TokenUsage{.input = 650'000, .total_tokens = 650'000}),
+        UsageTurn("big turn 1", pike::ai::TokenUsage{.input = 650'000,
+                                                     .total_tokens = 650'000}),
         TextTurn("BIG MODEL SUMMARY"),
-        make_usage_turn(
-            "big turn 2",
-            pike::ai::TokenUsage{.input = 20'000, .total_tokens = 20'000}),
+        UsageTurn("big turn 2", pike::ai::TokenUsage{.input = 20'000,
+                                                     .total_tokens = 20'000}),
         // After switching to ordinary-1m, 650K does NOT exceed 1M - 16K.
-        make_usage_turn(
-            "ord turn 1",
-            pike::ai::TokenUsage{.input = 650'000, .total_tokens = 650'000}),
+        UsageTurn("ord turn 1", pike::ai::TokenUsage{.input = 650'000,
+                                                     .total_tokens = 650'000}),
         TextTurn("ord turn 2"),
     };
     auto adapter = ModelRuntime::CreateMock(std::move(script));
