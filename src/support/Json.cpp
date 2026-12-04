@@ -1,4 +1,5 @@
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 
 #include <yyjson.h>
 
@@ -545,9 +546,19 @@ View Doc::Root() const noexcept {
 struct Writer::State {
   UniqueMutDoc doc{yyjson_mut_doc_new(nullptr)};
   std::vector<yyjson_mut_val*> stack{};
+  yyjson_mut_val* pending_key{nullptr};
+
+  void SetKey(std::string_view key) {
+    if (!stack.empty()) {
+      pending_key = yyjson_mut_strncpy(doc.get(), key.data(), key.size());
+    }
+  }
 
   void AttachRootOrElem(yyjson_mut_val* val) {
-    if (stack.empty()) {
+    if (pending_key != nullptr && !stack.empty()) {
+      yyjson_mut_val* k = std::exchange(pending_key, nullptr);
+      yyjson_mut_obj_add(stack.back(), k, val);
+    } else if (stack.empty()) {
       yyjson_mut_doc_set_root(doc.get(), val);
     } else {
       yyjson_mut_arr_append(stack.back(), val);
@@ -555,6 +566,7 @@ struct Writer::State {
   }
 
   void AttachField(std::string_view key, yyjson_mut_val* val) {
+    pending_key = nullptr;
     if (stack.empty()) {
       return;
     }
@@ -575,6 +587,7 @@ void Writer::BeginObject() {
 }
 
 void Writer::EndObject() {
+  state_->pending_key = nullptr;
   if (!state_->stack.empty()) {
     state_->stack.pop_back();
   }
@@ -587,10 +600,13 @@ void Writer::BeginArray() {
 }
 
 void Writer::EndArray() {
+  state_->pending_key = nullptr;
   if (!state_->stack.empty()) {
     state_->stack.pop_back();
   }
 }
+
+void Writer::Key(std::string_view key) { state_->SetKey(key); }
 
 void Writer::BeginObject(std::string_view key) {
   yyjson_mut_val* obj = yyjson_mut_obj(state_->doc.get());
@@ -762,5 +778,96 @@ std::string QuoteString(std::string_view text) {
       doc.get(), yyjson_mut_strncpy(doc.get(), text.data(), text.size()));
   return WriteMutDoc(doc.get(), YYJSON_WRITE_NOFLAG);
 }
+
+namespace detail {
+
+std::string FormatPath(const PathNode* node) {
+  std::vector<const PathNode*> chain;
+  for (const PathNode* cur = node; cur != nullptr; cur = cur->parent) {
+    chain.push_back(cur);
+  }
+  std::string out;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const PathNode* seg = *it;
+    if (seg->index.has_value()) {
+      out.push_back('[');
+      out += std::to_string(*seg->index);
+      out.push_back(']');
+    } else if (!seg->key.empty()) {
+      if (!out.empty()) {
+        out.push_back('.');
+      }
+      out.append(seg->key);
+    }
+  }
+  return out;
+}
+
+std::string FieldErrorPrefix(const PathNode* path) {
+  const std::string formatted = FormatPath(path);
+  if (formatted.empty()) {
+    return {};
+  }
+  return "field '" + formatted + "': ";
+}
+
+void RecordWarning(const DecodePolicy& policy, DecodeWarningKind kind,
+                   const PathNode* path, std::string_view key,
+                   std::string message) {
+  if (policy.warnings != nullptr) {
+    policy.warnings->push_back(DecodeWarning{
+        .kind = kind,
+        .path = FormatPath(path),
+        .key = std::string{key},
+        .message = std::move(message),
+    });
+  }
+}
+
+Status CheckUnknownKeys(View obj, std::span<const std::string_view> known_keys,
+                        const DecodePolicy& policy, const PathNode* path,
+                        bool is_root) {
+  if (policy.unknown_keys == UnknownKeyPolicy::kIgnore) {
+    return Ok();
+  }
+  for (auto it = obj.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    if (is_root && std::ranges::find(policy.ignored_root_keys, key) !=
+                       policy.ignored_root_keys.end()) {
+      continue;
+    }
+    const bool allowed_by_gate = !is_root ||
+                                 policy.include_root_field == nullptr ||
+                                 policy.include_root_field(key);
+    const bool known = allowed_by_gate &&
+                       std::ranges::find(known_keys, key) != known_keys.end();
+    if (known) {
+      continue;
+    }
+    const PathNode unknown_path{.parent = path, .key = key};
+    const std::string full = FormatPath(&unknown_path);
+    std::string msg = "unknown JSON key '" + full + "'";
+    if (policy.unknown_keys == UnknownKeyPolicy::kReject) {
+      return Fail(ErrorCode::kInvalidArgument, std::move(msg));
+    }
+    RecordWarning(policy, DecodeWarningKind::kUnknownKey, &unknown_path, key,
+                  std::move(msg));
+  }
+  return Ok();
+}
+
+void WriteSchemaType(Writer& writer, std::string_view type_name,
+                     bool nullable) {
+  if (!nullable) {
+    writer.Field("type", type_name);
+    return;
+  }
+  writer.BeginArray("type");
+  writer.Elem(type_name);
+  writer.Elem("null");
+  writer.EndArray();
+}
+
+}  // namespace detail
 
 }  // namespace pike::json

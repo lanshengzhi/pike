@@ -274,6 +274,7 @@ class Writer {
   void EndArray();
 
   // Named container fields inside the current object.
+  void Key(std::string_view key);
   void BeginObject(std::string_view key);
   void BeginArray(std::string_view key);
 

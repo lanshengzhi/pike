@@ -125,3 +125,34 @@ TEST_CASE(
   CHECK_FALSE(malformed.has_value());
   CHECK(malformed.error().code == pike::ErrorCode::kInvalidArgument);
 }
+
+TEST_CASE("Json Writer Key binds subsequent element or container to object") {
+  Writer w;
+  w.BeginObject();
+  w.Key("num");
+  w.Elem(42);
+  w.Key("nil");
+  w.NullElem();
+  w.Key("obj");
+  w.BeginObject();
+  w.Key("flag");
+  w.Elem(true);
+  w.EndObject();
+  w.Key("arr");
+  w.BeginArray();
+  w.Elem("a");
+  w.Elem("b");
+  w.EndArray();
+  w.EndObject();
+
+  const auto doc = ParseDoc(w.Finish());
+  REQUIRE(doc.has_value());
+  const View root = doc->Root();
+  CHECK(root.GetInt64("num") == 42);
+  CHECK(root.Find("nil").IsNull());
+  CHECK(root.Find("obj").GetBool("flag") == true);
+  REQUIRE(root.Find("arr").IsArray());
+  CHECK(root.Find("arr").Size() == 2U);
+  CHECK(root.Find("arr").At(0).AsString() == "a");
+  CHECK(root.Find("arr").At(1).AsString() == "b");
+}
