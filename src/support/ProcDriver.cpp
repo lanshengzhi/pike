@@ -1,5 +1,8 @@
 #include "pike/support/ProcDriver.hpp"
 
+#include "pike/support/ScopedLoopTimer.hpp"
+#include "pike/support/UniqueFd.hpp"
+
 #include <sys/epoll.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -35,52 +38,13 @@ constexpr std::size_t kMaxDrainPerDispatchBytes = std::size_t{64} * 1024;
 // stopped before exec and the spawn is abandoned.
 constexpr std::chrono::seconds kExecConfirmTimeout{10};
 
-struct PipePair {
-  int read_fd{-1};
-  int write_fd{-1};
-};
-
-void CloseFd(int& fd) noexcept {
-  if (fd >= 0) {
-    close(fd);
-    fd = -1;
-  }
-}
-
 // RAII owner for a freshly created pipe. Every Spawn setup exit (success,
 // exec failure, registration failure) is a normal scope exit, so the
-// destructor reliably reclaims whatever has not been handed over through
-// Release() to the child or the reactor registry.
+// destructor reliably reclaims whatever has not been handed over to the child
+// or the reactor registry.
 struct OwnedPipe {
-  int read_fd{-1};
-  int write_fd{-1};
-
-  ~OwnedPipe() {
-    CloseFd(read_fd);
-    CloseFd(write_fd);
-  }
-  OwnedPipe() = default;
-  OwnedPipe(const OwnedPipe&) = delete;
-  OwnedPipe& operator=(const OwnedPipe&) = delete;
-  OwnedPipe(OwnedPipe&& other) noexcept
-      : read_fd(std::exchange(other.read_fd, -1)),
-        write_fd(std::exchange(other.write_fd, -1)) {}
-  OwnedPipe& operator=(OwnedPipe&& other) noexcept {
-    if (this != &other) {
-      CloseFd(read_fd);
-      CloseFd(write_fd);
-      read_fd = std::exchange(other.read_fd, -1);
-      write_fd = std::exchange(other.write_fd, -1);
-    }
-    return *this;
-  }
-
-  [[nodiscard]] PipePair Release() noexcept {
-    PipePair pair{.read_fd = read_fd, .write_fd = write_fd};
-    read_fd = -1;
-    write_fd = -1;
-    return pair;
-  }
+  UniqueFd read_fd{};
+  UniqueFd write_fd{};
 };
 
 Result<OwnedPipe> MakePipe(int flags) {
@@ -89,11 +53,58 @@ Result<OwnedPipe> MakePipe(int flags) {
     const int err = errno;
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
-  OwnedPipe pipe;
-  pipe.read_fd = fds[0];
-  pipe.write_fd = fds[1];
-  return pipe;
+  return OwnedPipe{.read_fd = UniqueFd{fds[0]}, .write_fd = UniqueFd{fds[1]}};
 }
+
+// Move-only RAII owner for a POSIX descriptor optionally registered on
+// EventLoop. Always unregisters before closing so a reused fd number can never
+// be shadowed by a stale epoll watch entry.
+class WatchedFd {
+ public:
+  explicit WatchedFd(EventLoop& loop) noexcept : loop_(&loop) {}
+  ~WatchedFd() noexcept { Close(); }
+  WatchedFd(const WatchedFd&) = delete;
+  WatchedFd& operator=(const WatchedFd&) = delete;
+  WatchedFd(WatchedFd&&) = delete;
+  WatchedFd& operator=(WatchedFd&&) = delete;
+
+  void Assign(UniqueFd fd) noexcept {
+    Close();
+    fd_ = std::move(fd);
+  }
+
+  [[nodiscard]] Status Register(std::uint32_t events,
+                                EventLoop::FdCallback cb) {
+    if (!fd_.Valid() || registered_) {
+      return Ok();
+    }
+    Status st = loop_->RegisterFd(fd_.Get(), events, std::move(cb));
+    if (st.has_value()) {
+      registered_ = true;
+    }
+    return st;
+  }
+
+  void Unregister() noexcept {
+    if (fd_.Valid() && registered_) {
+      (void)loop_->RemoveFd(fd_.Get());
+      registered_ = false;
+    }
+  }
+
+  void Close() noexcept {
+    Unregister();
+    (void)fd_.Close();
+  }
+
+  [[nodiscard]] int Get() const noexcept { return fd_.Get(); }
+  [[nodiscard]] bool Valid() const noexcept { return fd_.Valid(); }
+
+ private:
+  EventLoop* loop_;
+  UniqueFd fd_{};
+  bool registered_{false};
+};
 
 // Reads the exec-status pipe once it is reported readable: a zero-length
 // read means exec succeeded (CLOEXEC closed the child's copy); a payload is
@@ -253,7 +264,7 @@ class ReapEntry {
     if (const Status reg = loop.RegisterFd(
             pidfd, EPOLLIN, [entry](std::uint32_t) { entry->OnReady(); });
         !reg.has_value()) {
-      CloseFd(entry->pidfd_);
+      (void)entry->pidfd_.Close();
       // The caller still owns the unreaped child and will kill it before
       // handing it to the timer fallback. Do not consume its wait status.
       entry->reaped_ = true;
@@ -273,7 +284,7 @@ class ReapEntry {
     // only the descriptor is closed and an already-exited child is reaped.
     // Every handoff SIGKILLs the child, so one missed here still dies
     // promptly and is reaped by init once this process exits.
-    CloseFd(pidfd_);
+    (void)pidfd_.Close();
     ReapBestEffort();
   }
 
@@ -310,11 +321,11 @@ class ReapEntry {
   void ReapedCleanup(int status) {
     reaped_ = true;
     wait_status_ = status;
-    if (pidfd_ >= 0) {
+    if (pidfd_.Valid()) {
       // Deregister before the hook: the hook may finalize the operation
       // and release the last owner of this entry.
-      (void)loop_.RemoveFd(pidfd_);
-      CloseFd(pidfd_);
+      (void)loop_.RemoveFd(pidfd_.Get());
+      (void)pidfd_.Close();
     }
     // Run the hook last, moved to a local so it outlives a `this` released
     // by the callback.
@@ -345,7 +356,7 @@ class ReapEntry {
 
   EventLoop& loop_;
   pid_t pid_;
-  int pidfd_;
+  UniqueFd pidfd_;
   bool reaped_{false};
   int wait_status_{-1};
   Hook hook_{};
@@ -421,19 +432,30 @@ Error ProcDriver::Outcome::SpawnError(std::string_view fallback_prefix) const {
 }
 
 struct ProcDriver::Child {
+  explicit Child(EventLoop& loop) noexcept
+      : exec_read(loop),
+        out_read(loop),
+        err_read(loop),
+        in_write(loop),
+        exec_confirm_timer(loop),
+        deadline_timer(loop),
+        grace_timer(loop),
+        orphan_drain_timer(loop),
+        deferred_finish_timer(loop) {}
+
   pid_t pid{-1};
   std::string executable{};
   ChildState state{ChildState::kConfirmingExec};
-  int exec_read{-1};
-  int out_read{-1};
-  int err_read{-1};
-  int in_write{-1};
+  WatchedFd exec_read;
+  WatchedFd out_read;
+  WatchedFd err_read;
+  WatchedFd in_write;
   OpId op{0};
-  OpId exec_confirm_timer_op{0};
-  OpId timer_op{0};
-  OpId grace_timer_op{0};
-  OpId orphan_drain_timer_op{0};
-  OpId deferred_finish_timer_op{0};
+  ScopedLoopTimer exec_confirm_timer;
+  ScopedLoopTimer deadline_timer;
+  ScopedLoopTimer grace_timer;
+  ScopedLoopTimer orphan_drain_timer;
+  ScopedLoopTimer deferred_finish_timer;
   SpawnConfig config{};
   OutputCallback on_output{};
   ExitCallback on_exit{};
@@ -445,12 +467,9 @@ struct ProcDriver::Child {
   bool err_truncated{false};
   bool out_eof{false};
   bool err_eof{false};
-  bool out_registered{false};
-  bool err_registered{false};
   bool termination_started{false};
   bool sigkill_sent{false};
   bool orphaned_pipe{false};
-  bool stdin_write_registered{false};
   bool spawn_failed{false};
   int exec_errno{0};
   std::optional<Error> spawn_error{};
@@ -463,55 +482,6 @@ ProcDriver::~ProcDriver() {
   lifetime_.Invalidate();
   for (auto& [op, child] : children_) {
     (void)op;
-    // Hand the pipe registrations and timers back to the loop before
-    // closing descriptors: a stale entry would shadow its reused fd number
-    // for a later driver on this loop, and a live deadline or grace timer
-    // would fire into a dead one.
-    if (child->exec_confirm_timer_op != 0) {
-      (void)loop_.CancelTimer(child->exec_confirm_timer_op);
-      child->exec_confirm_timer_op = 0;
-    }
-    if (child->timer_op != 0) {
-      (void)loop_.CancelTimer(child->timer_op);
-      child->timer_op = 0;
-    }
-    if (child->grace_timer_op != 0) {
-      (void)loop_.CancelTimer(child->grace_timer_op);
-      child->grace_timer_op = 0;
-    }
-    if (child->orphan_drain_timer_op != 0) {
-      (void)loop_.CancelTimer(child->orphan_drain_timer_op);
-      child->orphan_drain_timer_op = 0;
-    }
-    if (child->deferred_finish_timer_op != 0) {
-      (void)loop_.CancelTimer(child->deferred_finish_timer_op);
-      child->deferred_finish_timer_op = 0;
-    }
-    if (child->exec_read >= 0) {
-      (void)loop_.RemoveFd(child->exec_read);
-      CloseFd(child->exec_read);
-    }
-    if (child->out_read >= 0) {
-      if (child->out_registered) {
-        (void)loop_.RemoveFd(child->out_read);
-        child->out_registered = false;
-      }
-      CloseFd(child->out_read);
-    }
-    if (child->err_read >= 0) {
-      if (child->err_registered) {
-        (void)loop_.RemoveFd(child->err_read);
-        child->err_registered = false;
-      }
-      CloseFd(child->err_read);
-    }
-    if (child->in_write >= 0) {
-      if (child->stdin_write_registered) {
-        (void)loop_.RemoveFd(child->in_write);
-        child->stdin_write_registered = false;
-      }
-      CloseFd(child->in_write);
-    }
     if (child->reaper) {
       // The pidfd registration stays with the loop: the reaper reaps the
       // child on a later dispatch even though this driver is gone. Clear
@@ -523,12 +493,12 @@ ProcDriver::~ProcDriver() {
       KillProcessGroup(child->pid);
     }
   }
-  // Destruction never waits for a child to exit: SIGKILL does not
-  // guarantee a prompt exit (e.g. a child in uninterruptible sleep), and
-  // blocking on it here would stall the reactor thread. The loop-held
-  // registrations keep the reapers alive until they reap on later
-  // dispatches; reapers still pending when the loop tears down close their
-  // pidfd and best-effort reap an already-exited child.
+  // Destroying each Child cancels all ScopedLoopTimers and unregisters and
+  // closes all WatchedFds before returning. Destruction never waits for a
+  // child to exit: SIGKILL does not guarantee a prompt exit (e.g. a child in
+  // uninterruptible sleep), and blocking on it here would stall the reactor
+  // thread. Loop-held registrations keep the reapers alive until they reap on
+  // later dispatches.
   children_.clear();
 }
 
@@ -724,14 +694,17 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       ::pthread_sigmask(SIG_BLOCK, &all_signals, &saved_signals) == 0;
   const CaughtSignals caught_signals = CollectCaughtSignals();
 
+  const int in_read_fd = in_pipe.read_fd.Get();
+  const int out_write_fd = out_pipe.write_fd.Get();
+  const int err_write_fd =
+      config.merge_stderr ? out_pipe.write_fd.Get() : err_pipe.write_fd.Get();
+  const int exec_write_fd = exec_pipe.write_fd.Get();
+
   const pid_t pid = fork();
   if (pid == 0) {
-    const int err_write_fd =
-        config.merge_stderr ? out_pipe.write_fd : err_pipe.write_fd;
-    ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_write_fd,
-                exec_pipe.write_fd, parent_pid, caught_signals,
-                config.working_directory, argv_ptrs.data(),
-                has_custom_env ? envp_ptrs.data() : nullptr);
+    ExecInChild(in_read_fd, out_write_fd, err_write_fd, exec_write_fd,
+                parent_pid, caught_signals, config.working_directory,
+                argv_ptrs.data(), has_custom_env ? envp_ptrs.data() : nullptr);
   }
   const int fork_errno = errno;
   if (sigmask_saved) {
@@ -744,10 +717,10 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
 
   // The child holds its own copies; the parent only reads/writes its pipe ends.
-  CloseFd(out_pipe.write_fd);
-  CloseFd(err_pipe.write_fd);
-  CloseFd(exec_pipe.write_fd);
-  CloseFd(in_pipe.read_fd);
+  out_pipe.write_fd.Reset();
+  err_pipe.write_fd.Reset();
+  exec_pipe.write_fd.Reset();
+  in_pipe.read_fd.Reset();
 
   // Open the pidfd before confirming exec so every post-fork exit path —
   // failed exec, pump refusal, registration failure — can hand the child
@@ -766,44 +739,34 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   // (ADR-0001): watch exec_pipe.read_fd alongside the child's pidfd, arm a
   // confirmation deadline timer, and register stdout/stderr once exec succeeds.
   const OpId op = loop_.CreateOp();
-  auto child = std::make_unique<Child>();
+  auto child = std::make_unique<Child>(loop_);
   child->pid = pid;
   child->executable = argv[0];
   child->state = ChildState::kConfirmingExec;
-  child->exec_read = exec_pipe.Release().read_fd;
-  child->out_read = out_pipe.Release().read_fd;
+  child->exec_read.Assign(std::move(exec_pipe.read_fd));
+  child->out_read.Assign(std::move(out_pipe.read_fd));
   if (config.merge_stderr) {
-    child->err_read = -1;
     child->err_eof = true;
   } else {
-    child->err_read = err_pipe.Release().read_fd;
+    child->err_read.Assign(std::move(err_pipe.read_fd));
   }
   if (config.stdin_pipe) {
-    child->in_write = in_pipe.Release().write_fd;
+    child->in_write.Assign(std::move(in_pipe.write_fd));
   }
   child->op = op;
   child->config = std::move(config);
   child->on_output = std::move(on_output);
   child->on_exit = std::move(on_exit);
 
-  bool exec_registered = false;
   auto fail_spawn = [&](Error error) -> Result<OpId> {
     KillProcessGroup(pid);
-    if (child->exec_read >= 0) {
-      if (exec_registered) {
-        (void)loop_.RemoveFd(child->exec_read);
-      }
-      CloseFd(child->exec_read);
-    }
-    CloseFd(child->out_read);
-    CloseFd(child->err_read);
-    CloseFd(child->in_write);
     if (child->reaper) {
       // The pidfd registration stays live in the loop but detached from
       // this op: the reactor reaps the killed child on a later dispatch
       // without ever calling back into a driver that rejected the spawn.
       child->reaper->ClearHook();
     }
+    child.reset();
     loop_.Complete(op);
     return std::unexpected(std::move(error));
   };
@@ -818,19 +781,17 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
   child->reaper = std::move(*reaper);
 
-  if (const Status reg =
-          loop_.RegisterFd(child->exec_read, EPOLLIN,
-                           [this, op](std::uint32_t) { OnExecReadable(op); });
+  if (const Status reg = child->exec_read.Register(
+          EPOLLIN, [this, op](std::uint32_t) { OnExecReadable(op); });
       !reg.has_value()) {
     return fail_spawn(reg.error());
   }
-  exec_registered = true;
 
-  child->exec_confirm_timer_op = loop_.ScheduleTimerAfter(
+  child->exec_confirm_timer.ScheduleAfter(
       kExecConfirmTimeout, [this, op] { OnExecConfirmTimeout(op); });
   if (child->config.deadline.has_value()) {
-    child->timer_op = loop_.ScheduleTimer(*child->config.deadline,
-                                          [this, op] { OnDeadline(op); });
+    child->deadline_timer.Schedule(*child->config.deadline,
+                                   [this, op] { OnDeadline(op); });
   }
 
   children_.emplace(op, std::move(child));
@@ -844,7 +805,7 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
                 "ProcDriver::WriteStdin: unknown operation");
   }
   Child& child = *it->second;
-  if (child.in_write < 0) {
+  if (!child.in_write.Valid()) {
     if (child.config.stdin_pipe) {
       return Fail(ErrorCode::kCancelled,
                   "ProcDriver::WriteStdin: child stdin is closed");
@@ -856,8 +817,8 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
 
   std::size_t written = 0;
   while (written < data.size()) {
-    const ssize_t n = WriteNoSigpipe(child.in_write, data.data() + written,
-                                     data.size() - written);
+    const ssize_t n = WriteNoSigpipe(
+        child.in_write.Get(), data.data() + written, data.size() - written);
     if (n > 0) {
       written += static_cast<std::size_t>(n);
       continue;
@@ -878,8 +839,9 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
       // pending and already carries an exec/chdir errno, surface that
       // structured spawn failure instead of a generic EPIPE.
       CloseChildStdin(op);
-      if (child.state == ChildState::kConfirmingExec && child.exec_read >= 0) {
-        const int exec_status = DecodeExecStatus(child.exec_read);
+      if (child.state == ChildState::kConfirmingExec &&
+          child.exec_read.Valid()) {
+        const int exec_status = DecodeExecStatus(child.exec_read.Get());
         if (exec_status > 0) {
           Error err = MakeExecFailedError(child.executable, exec_status);
           AbortConfirmingPipesAndTimers(op, child);
@@ -936,17 +898,8 @@ Status ProcDriver::ArmStdinWritable(OpId op) {
     return Fail(ErrorCode::kNotFound,
                 "ProcDriver::ArmStdinWritable: unknown operation");
   }
-  Child& child = *it->second;
-  if (child.in_write < 0 || child.stdin_write_registered) {
-    return Ok();
-  }
-  Status registered =
-      loop_.RegisterFd(child.in_write, EPOLLOUT,
-                       [this, op](std::uint32_t) { OnStdinWritable(op); });
-  if (registered.has_value()) {
-    child.stdin_write_registered = true;
-  }
-  return registered;
+  return it->second->in_write.Register(
+      EPOLLOUT, [this, op](std::uint32_t) { OnStdinWritable(op); });
 }
 
 void ProcDriver::OnStdinWritable(OpId op) {
@@ -956,13 +909,10 @@ void ProcDriver::OnStdinWritable(OpId op) {
     return;
   }
   Child& child = *it->second;
-  if (child.in_write < 0) {
+  if (!child.in_write.Valid()) {
     return;
   }
-  if (child.stdin_write_registered) {
-    (void)loop_.RemoveFd(child.in_write);
-    child.stdin_write_registered = false;
-  }
+  child.in_write.Unregister();
   // Move the callback out before invoking it: it may re-enter the driver and
   // finalize this child or destroy ProcDriver (which destroys the member).
   StdinWritableCallback callback = std::move(child.on_stdin_writable);
@@ -987,11 +937,7 @@ void ProcDriver::CloseChildStdin(OpId op) {
     return;
   }
   Child& child = *it->second;
-  if (child.in_write >= 0 && child.stdin_write_registered) {
-    (void)loop_.RemoveFd(child.in_write);
-    child.stdin_write_registered = false;
-  }
-  CloseFd(child.in_write);
+  child.in_write.Close();
   child.on_stdin_writable = nullptr;
 }
 
@@ -1032,14 +978,8 @@ void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
   }
   child.termination_started = true;
   child.pending_reason = reason;
-  if (child.timer_op != 0) {
-    (void)loop_.CancelTimer(child.timer_op);
-    child.timer_op = 0;
-  }
-  if (child.orphan_drain_timer_op != 0) {
-    (void)loop_.CancelTimer(child.orphan_drain_timer_op);
-    child.orphan_drain_timer_op = 0;
-  }
+  child.deadline_timer.Reset();
+  child.orphan_drain_timer.Reset();
   if (child.state == ChildState::kConfirmingExec) {
     AbortConfirmingPipesAndTimers(op, child);
     if (child.reaper && child.reaper->Reaped()) {
@@ -1053,8 +993,8 @@ void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
   // (which inherited the pipes) stay alive and must not outlive the op.
   if (child.config.termination_grace > EventLoop::Milliseconds{0}) {
     SignalProcessGroup(child.pid, SIGTERM);
-    child.grace_timer_op = loop_.ScheduleTimerAfter(
-        child.config.termination_grace, [this, op] { OnGraceExpired(op); });
+    child.grace_timer.ScheduleAfter(child.config.termination_grace,
+                                    [this, op] { OnGraceExpired(op); });
   } else {
     child.sigkill_sent = true;
     KillProcessGroup(child.pid);
@@ -1068,7 +1008,6 @@ void ProcDriver::OnGraceExpired(OpId op) {
     return;
   }
   Child& child = *it->second;
-  child.grace_timer_op = 0;
   if (!child.sigkill_sent) {
     child.sigkill_sent = true;
     KillProcessGroup(child.pid);
@@ -1081,7 +1020,6 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   if (it == children_.end()) {
     return;
   }
-  it->second->orphan_drain_timer_op = 0;
   if (it->second->termination_started || it->second->spawn_failed ||
       (it->second->out_eof && it->second->err_eof)) {
     TryFinish(op);
@@ -1092,14 +1030,14 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   // any bytes buffered by the exiting shell or descendant before expiry are
   // captured. Re-validate through `children_` after each drain because output
   // callbacks may cancel or finalize the operation.
-  if (!it->second->out_eof && it->second->out_read >= 0) {
+  if (!it->second->out_eof && it->second->out_read.Valid()) {
     DrainStream(op, Stream::kStdout);
     it = children_.find(op);
     if (it == children_.end()) {
       return;
     }
   }
-  if (!it->second->err_eof && it->second->err_read >= 0) {
+  if (!it->second->err_eof && it->second->err_read.Valid()) {
     DrainStream(op, Stream::kStderr);
     it = children_.find(op);
     if (it == children_.end()) {
@@ -1119,20 +1057,8 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
     KillProcessGroup(child.pid);
   }
   child.orphaned_pipe = true;
-  if (child.out_read >= 0) {
-    if (child.out_registered) {
-      (void)loop_.RemoveFd(child.out_read);
-      child.out_registered = false;
-    }
-    CloseFd(child.out_read);
-  }
-  if (child.err_read >= 0) {
-    if (child.err_registered) {
-      (void)loop_.RemoveFd(child.err_read);
-      child.err_registered = false;
-    }
-    CloseFd(child.err_read);
-  }
+  child.out_read.Close();
+  child.err_read.Close();
   child.out_eof = true;
   child.err_eof = true;
   TryFinish(op);
@@ -1144,19 +1070,15 @@ void ProcDriver::OnExecReadable(OpId op) {
     return;
   }
   Child& child = *it->second;
-  if (child.state != ChildState::kConfirmingExec || child.exec_read < 0) {
+  if (child.state != ChildState::kConfirmingExec || !child.exec_read.Valid()) {
     return;
   }
-  const int exec_status = DecodeExecStatus(child.exec_read);
+  const int exec_status = DecodeExecStatus(child.exec_read.Get());
   if (exec_status < 0) {
     return;  // Spurious readiness; level-triggered epoll refires.
   }
-  (void)loop_.RemoveFd(child.exec_read);
-  CloseFd(child.exec_read);
-  if (child.exec_confirm_timer_op != 0) {
-    (void)loop_.CancelTimer(child.exec_confirm_timer_op);
-    child.exec_confirm_timer_op = 0;
-  }
+  child.exec_read.Close();
+  child.exec_confirm_timer.Reset();
   if (exec_status != 0) {
     FailExecConfirmation(op, exec_status,
                          MakeExecFailedError(child.executable, exec_status));
@@ -1164,23 +1086,21 @@ void ProcDriver::OnExecReadable(OpId op) {
   }
 
   child.state = ChildState::kRunning;
-  if (const Status reg = loop_.RegisterFd(
-          child.out_read, EPOLLIN,
+  if (const Status reg = child.out_read.Register(
+          EPOLLIN,
           [this, op](std::uint32_t) { DrainStream(op, Stream::kStdout); });
       !reg.has_value()) {
     FailExecConfirmation(op, 0, reg.error());
     return;
   }
-  child.out_registered = true;
-  if (child.err_read >= 0) {
-    if (const Status reg = loop_.RegisterFd(
-            child.err_read, EPOLLIN,
+  if (child.err_read.Valid()) {
+    if (const Status reg = child.err_read.Register(
+            EPOLLIN,
             [this, op](std::uint32_t) { DrainStream(op, Stream::kStderr); });
         !reg.has_value()) {
       FailExecConfirmation(op, 0, reg.error());
       return;
     }
-    child.err_registered = true;
   }
   TryFinish(op);
 }
@@ -1191,7 +1111,6 @@ void ProcDriver::OnExecConfirmTimeout(OpId op) {
     return;
   }
   Child& child = *it->second;
-  child.exec_confirm_timer_op = 0;
   if (child.state != ChildState::kConfirmingExec) {
     return;
   }
@@ -1204,40 +1123,13 @@ void ProcDriver::OnExecConfirmTimeout(OpId op) {
 }
 
 void ProcDriver::AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept {
-  if (child.exec_confirm_timer_op != 0) {
-    (void)loop_.CancelTimer(child.exec_confirm_timer_op);
-    child.exec_confirm_timer_op = 0;
-  }
-  if (child.exec_read >= 0) {
-    (void)loop_.RemoveFd(child.exec_read);
-    CloseFd(child.exec_read);
-  }
-  if (child.timer_op != 0) {
-    (void)loop_.CancelTimer(child.timer_op);
-    child.timer_op = 0;
-  }
-  if (child.grace_timer_op != 0) {
-    (void)loop_.CancelTimer(child.grace_timer_op);
-    child.grace_timer_op = 0;
-  }
-  if (child.orphan_drain_timer_op != 0) {
-    (void)loop_.CancelTimer(child.orphan_drain_timer_op);
-    child.orphan_drain_timer_op = 0;
-  }
-  if (child.out_read >= 0) {
-    if (child.out_registered) {
-      (void)loop_.RemoveFd(child.out_read);
-      child.out_registered = false;
-    }
-    CloseFd(child.out_read);
-  }
-  if (child.err_read >= 0) {
-    if (child.err_registered) {
-      (void)loop_.RemoveFd(child.err_read);
-      child.err_registered = false;
-    }
-    CloseFd(child.err_read);
-  }
+  child.exec_confirm_timer.Reset();
+  child.deadline_timer.Reset();
+  child.grace_timer.Reset();
+  child.orphan_drain_timer.Reset();
+  child.exec_read.Close();
+  child.out_read.Close();
+  child.err_read.Close();
   CloseChildStdin(op);
   child.out_eof = true;
   child.err_eof = true;
@@ -1249,16 +1141,11 @@ void ProcDriver::AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept {
 }
 
 void ProcDriver::ScheduleDeferredFinish(OpId op, Child& child) noexcept {
-  if (child.deferred_finish_timer_op != 0) {
+  if (child.deferred_finish_timer.Active()) {
     return;
   }
-  child.deferred_finish_timer_op =
-      loop_.ScheduleTimerAfter(EventLoop::Milliseconds{0}, [this, op] {
-        if (const auto found = children_.find(op); found != children_.end()) {
-          found->second->deferred_finish_timer_op = 0;
-        }
-        TryFinish(op);
-      });
+  child.deferred_finish_timer.ScheduleAfter(EventLoop::Milliseconds{0},
+                                            [this, op] { TryFinish(op); });
 }
 
 void ProcDriver::FailExecConfirmation(OpId op, int err_no, Error error) {
@@ -1289,7 +1176,8 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
       return;
     }
     Child& child = *it->second;
-    const int fd = stream == Stream::kStdout ? child.out_read : child.err_read;
+    const int fd =
+        (stream == Stream::kStdout ? child.out_read : child.err_read).Get();
     if (fd < 0) {
       return;
     }
@@ -1366,21 +1254,13 @@ void ProcDriver::OnStreamEof(OpId op, Stream stream) {
     return;
   }
   Child& child = *it->second;
-  int& fd = stream == Stream::kStdout ? child.out_read : child.err_read;
+  WatchedFd& pipe = stream == Stream::kStdout ? child.out_read : child.err_read;
   bool& eof = stream == Stream::kStdout ? child.out_eof : child.err_eof;
-  bool& registered =
-      stream == Stream::kStdout ? child.out_registered : child.err_registered;
   if (eof) {
     return;
   }
   eof = true;
-  if (fd >= 0) {
-    if (registered) {
-      (void)loop_.RemoveFd(fd);
-      registered = false;
-    }
-    CloseFd(fd);
-  }
+  pipe.Close();
   TryFinish(op);
 }
 
@@ -1390,7 +1270,6 @@ void ProcDriver::OnDeadline(OpId op) {
     return;
   }
   Child& child = *it->second;
-  child.timer_op = 0;
   if (child.termination_started || child.spawn_failed) {
     TryFinish(op);
     return;
@@ -1415,10 +1294,10 @@ void ProcDriver::TryFinish(OpId op) {
   if (!child.termination_started && !child.spawn_failed &&
       !child.orphaned_pipe &&
       child.config.orphan_pipe_drain_window.has_value() &&
-      child.orphan_drain_timer_op == 0) {
+      !child.orphan_drain_timer.Active()) {
     const EventLoop::Milliseconds delay = std::max(
         EventLoop::Milliseconds{0}, *child.config.orphan_pipe_drain_window);
-    child.orphan_drain_timer_op = loop_.ScheduleTimerAfter(
+    child.orphan_drain_timer.ScheduleAfter(
         delay, [this, op] { OnOrphanPipeDrainExpired(op); });
   }
 }
@@ -1435,37 +1314,6 @@ void ProcDriver::Finalize(OpId op) {
   // release the last owner of this driver, after which member access would
   // dangle.
   EventLoop& loop = loop_;
-  if (child->exec_confirm_timer_op != 0) {
-    (void)loop.CancelTimer(child->exec_confirm_timer_op);
-    child->exec_confirm_timer_op = 0;
-  }
-  if (child->exec_read >= 0) {
-    (void)loop.RemoveFd(child->exec_read);
-    CloseFd(child->exec_read);
-  }
-  if (child->timer_op != 0) {
-    (void)loop.CancelTimer(child->timer_op);
-    child->timer_op = 0;
-  }
-  if (child->grace_timer_op != 0) {
-    (void)loop.CancelTimer(child->grace_timer_op);
-    child->grace_timer_op = 0;
-  }
-  if (child->orphan_drain_timer_op != 0) {
-    (void)loop.CancelTimer(child->orphan_drain_timer_op);
-    child->orphan_drain_timer_op = 0;
-  }
-  if (child->deferred_finish_timer_op != 0) {
-    (void)loop.CancelTimer(child->deferred_finish_timer_op);
-    child->deferred_finish_timer_op = 0;
-  }
-  if (child->in_write >= 0) {
-    if (child->stdin_write_registered) {
-      (void)loop.RemoveFd(child->in_write);
-      child->stdin_write_registered = false;
-    }
-    CloseFd(child->in_write);
-  }
 
   Outcome outcome;
   outcome.stdout_data = std::move(child->out_data);
@@ -1493,6 +1341,9 @@ void ProcDriver::Finalize(OpId op) {
   }
 
   ExitCallback on_exit = std::move(child->on_exit);
+  // Release all remaining WatchedFds and ScopedLoopTimers before user exit
+  // callbacks run.
+  child.reset();
   if (on_exit) {
     on_exit(op, outcome);
   }
