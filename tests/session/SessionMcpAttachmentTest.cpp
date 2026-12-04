@@ -19,13 +19,15 @@ struct McpSessionHarness {
   std::string ws{};
   explicit McpSessionHarness(std::string r) : ws(std::move(r)) {}
   Status Open(SessionOpenSpec spec, std::vector<McpServerDefinition> srvs,
-              bool fail_fast) {
+              bool fail_fast, SessionMcpOptions opts = {}) {
     pipeline = std::make_unique<ToolPipeline>(
         loop,
         ToolPipeline::Config{.workspace_root = ws, .offload_pool = pool.get()});
-    mcp = std::make_unique<SessionMcpAttachment>(
-        loop, SessionMcpOptions{.mode = SessionMcpMode::kExplicitOnly},
-        std::move(srvs));
+    if (opts.mode == SessionMcpMode::kDisabled) {
+      opts.mode = SessionMcpMode::kExplicitOnly;
+    }
+    mcp = std::make_unique<SessionMcpAttachment>(loop, std::move(opts),
+                                                 std::move(srvs));
     spec.cwd = ws;
     PIKE_ASSIGN_OR_RETURN(coordinator, SessionCoordinator::Open(
                                            loop, models, *pipeline,
@@ -103,5 +105,52 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
     CHECK(h.mcp->WatchStartup([&](Status s) { late = std::move(s); }).op == 0);
     REQUIRE(late.has_value());
     CheckErr(*late, first.error().code);
+  }
+
+  SUBCASE("re-entrant destruction inside WatchStartup and on_diagnostic") {
+    {
+      McpSessionHarness h{ws.Path()};
+      REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-reentrant-watch"),
+                     {MakeFakeStdioMcpServer("demo", "normal")}, true)
+                  .has_value());
+      bool cb_fired = false;
+      auto watch = h.mcp->WatchStartup([&](Status s) {
+        cb_fired = true;
+        CHECK(s.has_value());
+        h.coordinator.reset();
+        h.mcp.reset();
+      });
+      REQUIRE(watch.op != 0);
+      REQUIRE(h.loop.RunUntil(watch.op, EventLoop::Now() + 5s).has_value());
+      CHECK(cb_fired);
+      CHECK(h.mcp == nullptr);
+    }
+
+    {
+      TempDir cfg_dir;
+      WriteFile(cfg_dir.Path() + "/mcp.json", "{invalid json");
+      McpSessionHarness h{ws.Path()};
+      std::string seen_diag;
+      std::string payload_after_dtor;
+      std::string owned_tag(128, 'd');
+      SessionMcpOptions opts{
+          .mode = SessionMcpMode::kDiscoverConfig,
+          .default_config_dir = cfg_dir.Path(),
+          .on_diagnostic =
+              [&h, &seen_diag, &payload_after_dtor,
+               tag = std::move(owned_tag)](std::string msg) {
+                seen_diag = std::move(msg);
+                h.coordinator.reset();
+                h.mcp.reset();
+                payload_after_dtor = tag;
+              },
+      };
+      REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-reentrant-diag"), {}, false,
+                     std::move(opts))
+                  .has_value());
+      CHECK_FALSE(seen_diag.empty());
+      CHECK(payload_after_dtor.size() == 128U);
+      CHECK(h.mcp == nullptr);
+    }
   }
 }

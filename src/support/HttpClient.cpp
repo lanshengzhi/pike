@@ -1,5 +1,6 @@
 #include "pike/support/HttpClient.hpp"
 
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -366,6 +367,7 @@ struct HttpClient::Impl {
   Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
+    lifetime.Invalidate();
     // In-flight transfers resolve through the same public contract as any
     // other abort: on_complete fires exactly once per started transfer with
     // kCancelled, then the RunUntil pump is released. Contexts move to a
@@ -516,8 +518,13 @@ struct HttpClient::Impl {
   // ---- Completion handling ----
 
   void DrainCompletions() {
+    const WeakHandle<Impl> weak = lifetime.Weak();
     int msgs_left = 0;
-    while (CURLMsg* msg = curl_multi_info_read(multi.get(), &msgs_left)) {
+    while (weak.Alive()) {
+      CURLMsg* msg = curl_multi_info_read(multi.get(), &msgs_left);
+      if (msg == nullptr) {
+        break;
+      }
       if (msg->msg != CURLMSG_DONE) {
         continue;
       }
@@ -561,10 +568,11 @@ struct HttpClient::Impl {
     auto on_complete = std::move(req->handlers.on_complete);
     requests.erase(op);
 
+    EventLoop& loop_ref = loop;
     if (on_complete) {
       on_complete(op, result);
     }
-    loop.Complete(op);
+    loop_ref.Complete(op);
   }
 
   // ---- easy-handle callbacks (must not detach the easy handle) ----
@@ -740,6 +748,7 @@ struct HttpClient::Impl {
   std::map<CURL*, OpId> easy_to_op{};
   std::map<OpId, std::unique_ptr<RequestCtx>> requests{};
   UniqueCurlMulti multi{};
+  LifetimeOwner<Impl> lifetime{this};
 };
 
 Result<HttpClient> HttpClient::Create(EventLoop& loop) {

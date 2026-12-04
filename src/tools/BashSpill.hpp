@@ -1,10 +1,13 @@
 #pragma once
 
 #include "BashKernelTypes.hpp"
+#include "ReadKernel.hpp"
+#include "pike/support/UniqueFd.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,8 +61,122 @@ class OutputShaper {
       const noexcept;
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  struct Sanitizer {
+    enum class EscapeState : std::uint8_t {
+      kGround = 0,
+      kEsc,
+      kEscIntermediate,
+      kCsi,
+      kOsc,
+      kOscEsc,
+    };
+
+    std::string Feed(std::string_view raw_chunk,
+                     std::string* live_delta = nullptr);
+    std::string Flush(std::string* live_delta = nullptr);
+    void FlushPendingLine(std::string& emitted, std::string* live_delta);
+    void ProcessDecodedUtf8(std::string_view utf8, std::string& emitted,
+                            std::string* live_delta);
+    void ProcessGroundByte(unsigned char byte, std::string& emitted,
+                           std::string* live_delta);
+    void ProcessEscByte(unsigned char byte, std::string& emitted,
+                        std::string* live_delta);
+
+    read_kernel::DecodeState decode_state{
+        .encoding = read_kernel::TextEncoding::kUtf8,
+        .strip_leading_bom = false,
+    };
+    EscapeState esc_state{EscapeState::kGround};
+    std::size_t esc_len{0};
+    std::string current_line{};
+    std::size_t live_emitted_len{0};
+    bool pending_cr{false};
+    bool binary{false};
+    std::uint64_t total_bytes{0};
+  };
+
+  struct RollingSpillSink {
+    explicit RollingSpillSink(RollingSpillConfig cfg);
+
+    bool FailErrno(std::string_view prefix, int err_no);
+    bool WriteAllToFd(int raw_fd, std::string_view data);
+    bool Materialize(std::string_view initial_content);
+    void Append(std::string_view data);
+    void MarkBinary() noexcept;
+    void Finish() noexcept;
+    bool Compact();
+
+    RollingSpillConfig config{};
+    pike::UniqueFd fd{};
+    std::optional<std::string> spill_path{};
+    std::optional<std::string> spill_error{};
+    bool materialized{false};
+    bool binary{false};
+    std::uint64_t file_size{0};
+    std::uint64_t spill_elided_bytes{0};
+    std::uint64_t preserved_head_end{0};
+    std::uint64_t prev_marker_bytes{0};
+  };
+
+  struct ShapedLine {
+    std::uint64_t line_number{0};
+    std::string text{};
+    std::uint64_t chars{0};
+    std::uint64_t token_quarters{0};
+    bool had_newline{false};
+  };
+
+  struct LineWindow {
+    std::deque<ShapedLine> lines{};
+    std::uint64_t chars{0};
+    std::uint64_t quarters{0};
+
+    void Push(ShapedLine line);
+    ShapedLine PopFront();
+    void Clear() noexcept;
+  };
+
+  void ResetMegaLine() noexcept;
+  [[nodiscard]] BashOutputSummary MakeBinarySummary() const;
+  void ConsumeSanitized(std::string_view sanitized);
+  void AppendToCurrentLine(std::string_view seg);
+  void CommitCurrentLine(bool had_newline);
+  void TriggerOverflow();
+  void PushOverflowLine(ShapedLine line);
+  [[nodiscard]] BashOutputSummary BuildSummary(bool include_live_pending) const;
+
+  BashBudget budget_{};
+  std::uint64_t max_token_quarters_{0};
+  std::uint64_t head_max_lines_{0};
+  std::uint64_t tail_max_lines_{0};
+  std::uint64_t head_max_chars_{0};
+  std::uint64_t tail_max_chars_{0};
+  std::uint64_t head_max_quarters_{0};
+  std::uint64_t tail_max_quarters_{0};
+  Sanitizer sanitizer_{};
+  RollingSpillSink spill_;
+  std::string in_memory_raw_{};
+  LineWindow head_{};
+  LineWindow tail_{};
+  bool overflowed_{false};
+  bool head_full_{false};
+  bool flushed_{false};
+  bool finished_{false};
+  std::uint64_t total_lines_{0};
+  bool cur_line_active_{false};
+  std::string cur_line_head_{};
+  std::string recycled_line_buf_{};
+  std::uint64_t cur_line_head_chars_{0};
+  std::uint64_t cur_line_head_quarters_{0};
+  std::uint64_t cur_line_total_chars_{0};
+  std::uint64_t cur_line_total_quarters_{0};
+  bool first_line_was_mega_{false};
+  bool first_line_had_newline_{false};
+  std::string first_line_mega_head_{};
+  std::uint64_t first_line_total_chars_{0};
+  std::string mega_line_tail_{};
+  std::uint64_t mega_line_tail_chars_{0};
+  std::uint64_t mega_line_tail_quarters_{0};
 };
 
 }  // namespace pike::tools::bash_kernel

@@ -3,14 +3,19 @@
 #include "BashSpill.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pike::tools::bash_kernel {
@@ -78,8 +83,64 @@ class BashExecutor {
       bool reset_ids = true);
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  struct StopWaiter;
+  struct Execution;
+
+  [[nodiscard]] bool CanAdopt() const noexcept;
+  [[nodiscard]] static BackgroundJobSnapshot MakeSnapshot(
+      const Execution& exec);
+  void EmitLiveChunk(const Execution& exec, ToolOutputStream stream,
+                     const std::string& text);
+  void ScheduleHardTimeout(const std::shared_ptr<Execution>& exec,
+                           std::uint64_t timeout_ms);
+  static void HandleOutput(const pike::WeakHandle<BashExecutor>& owner,
+                           const std::shared_ptr<Execution>& exec,
+                           pike::ProcDriver::Stream stream,
+                           std::string_view data);
+  static void HandleExit(const pike::WeakHandle<BashExecutor>& owner,
+                         const std::shared_ptr<Execution>& exec,
+                         const pike::ProcDriver::Outcome& outcome);
+  static void RequestInterrupt(const pike::WeakHandle<BashExecutor>& owner,
+                               const std::shared_ptr<Execution>& exec);
+  static void HandleDetachWindowExpired(
+      const pike::WeakHandle<BashExecutor>& owner,
+      const std::shared_ptr<Execution>& exec);
+  static void DeliverForegroundOutcome(const std::shared_ptr<Execution>& exec,
+                                       bash_kernel::BashOutcome bash_outcome);
+  static void CompleteForeground(BashExecutor* cur,
+                                 const std::shared_ptr<Execution>& exec,
+                                 bash_kernel::ExecutionStop stop,
+                                 std::string extra_note = {});
+  void CompleteDetached(const std::shared_ptr<Execution>& exec,
+                        const pike::ProcDriver::Outcome& outcome);
+  [[nodiscard]] pike::AsyncOp StartBashInternal(
+      const ToolCallRequest& request, const BashArgs& args,
+      const BashSessionEnv& bash_env, bool allow_background,
+      bool emit_output_observer, bash_kernel::BashBudget budget,
+      ToolCallback on_complete, RawBashCallback on_raw_complete);
+  [[nodiscard]] static pike::Task<pike::Result<BackgroundJobCompleted>>
+  StopJobCoroutine(pike::WeakHandle<BashExecutor> owner, std::string job_id);
+  [[nodiscard]] static pike::Task<std::vector<BackgroundJobCompleted>>
+  StopAllJobsCoroutine(pike::WeakHandle<BashExecutor> owner);
+
+  pike::EventLoop& loop_;
+  BashConfig config_{};
+  std::size_t max_jobs_{bash_kernel::kDefaultMaxBackgroundJobs};
+  std::string workspace_root_{};
+  std::string artifacts_dir_{};
+  std::string fallback_spill_dir_{};
+  std::uint64_t next_job_seq_{1U};
+  std::uint64_t next_waiter_id_{1U};
+  ToolPipeline::OutputObserver output_observer_{};
+  ToolPipeline::BackgroundJobStartedObserver on_started_{};
+  ToolPipeline::BackgroundJobCompletedObserver on_completed_{};
+  std::unordered_map<pike::OpId, std::shared_ptr<Execution>>
+      foreground_executions_{};
+  std::unordered_map<std::string, std::shared_ptr<Execution>> running_jobs_{};
+  std::unordered_map<std::string, BackgroundJobCompleted> finished_jobs_{};
+  pike::ProcDriver procs_;
+  // Declared last so LifetimeOwner invalidates before procs_/timers tear down.
+  pike::LifetimeOwner<BashExecutor> lifetime_{this};
 };
 
 }  // namespace pike::tools::detail

@@ -152,6 +152,8 @@ class ActiveTaskSlot {
     if (ActiveTaskSlot* self = weak.Get();
         self != nullptr && self->IsCurrent(gen)) {
       self->AttachOp(gen, std::move(op));
+    } else {
+      op.Cancel();
     }
     return gen;
   }

@@ -207,12 +207,14 @@ struct EmptyRec {
 struct EdgeRec {
   std::int32_t small_signed{0};
   std::uint32_t small_unsigned{0};
+  float narrow_float{0.0f};
   std::optional<std::string> req_non_null{}, req_nullable{};
   ModeKind mode{ModeKind::kFast};
   static constexpr auto JsonFields() {
     return std::tuple{
         Field("small_signed", &EdgeRec::small_signed),
         Field("small_unsigned", &EdgeRec::small_unsigned),
+        Field("narrow_float", &EdgeRec::narrow_float),
         Field("req_non_null", &EdgeRec::req_non_null, {.required = true}),
         Field("req_nullable", &EdgeRec::req_nullable,
               {.required = true, .nullable = true}),
@@ -528,13 +530,16 @@ TEST_CASE("JsonCodec: round-trip, containers, policies, constraints, schema") {
         {R"({"req_non_null":"a","req_nullable":null,"small_signed":3000000000})",
          R"({"req_non_null":"a","req_nullable":null,"small_unsigned":5000000000})",
          R"({"req_non_null":"a","req_nullable":null,"small_unsigned":-1})",
+         R"({"req_non_null":"a","req_nullable":null,"narrow_float":1e300})",
+         R"({"req_non_null":"a","req_nullable":null,"narrow_float":-1e300})",
          R"({"req_non_null":null,"req_nullable":null})"}) {
       CAPTURE(bad);
       CHECK_FALSE(FromJsonString<EdgeRec>(bad).has_value());
     }
-    const auto ok =
-        FromJsonString<EdgeRec>(R"({"req_non_null":"ok","req_nullable":null})");
+    const auto ok = FromJsonString<EdgeRec>(
+        R"({"req_non_null":"ok","req_nullable":null,"narrow_float":1.5})");
     REQUIRE(ok.has_value());
+    CHECK(ok->narrow_float == doctest::Approx(1.5f));
     CHECK(ok->req_non_null == "ok");
     CHECK_FALSE(ok->req_nullable.has_value());
     CheckHas(ToPrettyJsonString(*ok), "\n");

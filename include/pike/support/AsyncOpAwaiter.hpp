@@ -145,14 +145,19 @@ class AsyncOpAwaiter {
     state_ = state;
 
     auto on_complete = [state](ResultT result) {
-      if (state->done) {
+      // Keep SharedState alive on the stack even if clearing `op` destroys the
+      // active `on_complete` closure mid-call.
+      // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+      auto self = state;
+      if (self->done) {
         return;
       }
-      state->done = true;
-      state->op = {};
-      state->result.emplace(std::move(result));
-      if (!state->suspending && !state->detached && state->awaiting) {
-        const auto handle = std::exchange(state->awaiting, {});
+      self->done = true;
+      self->result.emplace(std::move(result));
+      AsyncOp old_op = std::exchange(self->op, {});
+      old_op = {};
+      if (!self->suspending && !self->detached && self->awaiting) {
+        const auto handle = std::exchange(self->awaiting, {});
         handle.resume();
       }
     };
@@ -174,25 +179,28 @@ class AsyncOpAwaiter {
     state->op = std::move(op);
     if (token_.CanBeCancelled()) {
       cancel_reg_ = token_.OnCancel([state]() {
-        if (state->done || state->detached) {
+        // Keep SharedState alive on the stack across `inner.Cancel()`.
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+        auto self = state;
+        if (self->done || self->detached) {
           return;
         }
-        if (state->cancel_mode == AsyncCancelMode::kGracefulSettle) {
-          if (state->cancel_requested) {
+        if (self->cancel_mode == AsyncCancelMode::kGracefulSettle) {
+          if (self->cancel_requested) {
             return;
           }
-          state->cancel_requested = true;
-          AsyncOp inner = std::exchange(state->op, {});
+          self->cancel_requested = true;
+          AsyncOp inner = std::exchange(self->op, {});
           inner.Cancel();
           return;
         }
-        state->done = true;
-        state->result.emplace(detail::InvokeAbortResult<ResultT>(
-            state->make_cancelled, AsyncAbortReason::kCancelled));
-        AsyncOp inner = std::exchange(state->op, {});
+        self->done = true;
+        self->result.emplace(detail::InvokeAbortResult<ResultT>(
+            self->make_cancelled, AsyncAbortReason::kCancelled));
+        AsyncOp inner = std::exchange(self->op, {});
         inner.Cancel();
-        if (!state->suspending && !state->detached && state->awaiting) {
-          const auto handle = std::exchange(state->awaiting, {});
+        if (!self->suspending && !self->detached && self->awaiting) {
+          const auto handle = std::exchange(self->awaiting, {});
           handle.resume();
         }
       });

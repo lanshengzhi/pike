@@ -237,4 +237,34 @@ TEST_CASE("HttpClient: header lookup, buffering, tracing, and redaction") {
     CHECK(ReadFileToString(opath).value_or("") == ": PIKE_TRACE v1\n");
     CHECK_FALSE(ReadFileToString(opath + ".req1").has_value());
   }
+
+  SUBCASE("destroying HttpClient inside on_complete settles safely") {
+    EventLoop loop;
+    LoopbackHttpServer srv{loop, [](std::string_view) {
+                             return HttpResponseScript{.chunks = {"ok"}};
+                           }};
+    REQUIRE(srv.ok());
+    auto cli = std::make_unique<HttpClient>(HttpClient::CreateUntraced(loop));
+    int ok_count = 0;
+    int cancel_count = 0;
+    auto on_done = [&](OpId, const HttpTransferResult& r) {
+      if (r.ok()) {
+        ++ok_count;
+      } else if (r.error.code == ErrorCode::kCancelled) {
+        ++cancel_count;
+      }
+      cli.reset();
+    };
+    auto op1 = cli->Start({.method = "GET", .url = srv.BaseUrl() + "/a"},
+                          {.on_complete = on_done});
+    auto op2 = cli->Start({.method = "GET", .url = srv.BaseUrl() + "/b"},
+                          {.on_complete = on_done});
+    REQUIRE(op1.has_value());
+    REQUIRE(op2.has_value());
+    REQUIRE(loop.RunUntil(*op1, EventLoop::Now() + 5s).has_value());
+    REQUIRE(loop.RunUntil(*op2, EventLoop::Now() + 5s).has_value());
+    CHECK(cli == nullptr);
+    CHECK(ok_count >= 1);
+    CHECK(ok_count + cancel_count == 2);
+  }
 }

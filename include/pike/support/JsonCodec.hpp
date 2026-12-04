@@ -3,7 +3,6 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
@@ -219,13 +218,61 @@ struct PathNode {
 
 std::string FormatPath(const PathNode* node);
 std::string FieldErrorPrefix(const PathNode* path);
-void RecordWarning(const DecodePolicy& policy, DecodeWarningKind kind,
-                   const PathNode* path, std::string_view key,
-                   std::string message);
-Status CheckUnknownKeys(View obj, std::span<const std::string_view> known_keys,
-                        const DecodePolicy& policy, const PathNode* path,
-                        bool is_root);
+[[gnu::noinline]] Status FailField(const PathNode* path,
+                                   std::string_view reason);
+[[gnu::noinline]] Status FailMissingRequired(const PathNode* path);
+[[gnu::noinline]] Status PrefixFieldError(Status st, const PathNode* path);
+[[gnu::noinline]] Status HandleDecodeFailure(Status st,
+                                             const DecodePolicy& policy,
+                                             const PathNode* path,
+                                             std::string_view key);
+[[gnu::noinline]] void RecordWarning(const DecodePolicy& policy,
+                                     DecodeWarningKind kind,
+                                     const PathNode* path, std::string_view key,
+                                     std::string message);
+[[gnu::noinline]] Status CheckUnknownKeys(
+    View obj, std::span<const std::string_view> known_keys,
+    const DecodePolicy& policy, const PathNode* path, bool is_root);
+[[gnu::noinline]] Status CheckSignedIntConstraints(std::int64_t n,
+                                                   const FieldOptions& opts,
+                                                   const PathNode* path);
+[[gnu::noinline]] Status CheckUnsignedIntConstraints(std::uint64_t u,
+                                                     const FieldOptions& opts,
+                                                     const PathNode* path);
+[[gnu::noinline]] Status CheckFloatConstraints(double d,
+                                               const FieldOptions& opts,
+                                               const PathNode* path);
+[[gnu::noinline]] Status CheckStringConstraints(const std::string& value,
+                                                const FieldOptions& opts,
+                                                const PathNode* path);
+[[gnu::noinline]] Status CheckArraySizeConstraints(std::size_t count,
+                                                   const FieldOptions& opts,
+                                                   const PathNode* path);
+Status DecodeBoolScalar(View view, bool& out, const PathNode* path);
+Status DecodeSignedIntScalar(View view, std::int64_t& out, std::int64_t min_v,
+                             std::int64_t max_v, const PathNode* path);
+Status DecodeUnsignedIntScalar(View view, std::uint64_t& out,
+                               std::uint64_t max_v, const PathNode* path);
+Status DecodeDoubleScalar(View view, double& out, const PathNode* path);
+Status DecodeFloatScalar(View view, float& out, const PathNode* path);
+Status DecodeStringScalar(View view, std::string& out, const PathNode* path);
 void WriteSchemaType(Writer& writer, std::string_view type_name, bool nullable);
+[[gnu::noinline]] void WriteStringSchema(Writer& writer,
+                                         const FieldOptions& opts);
+[[gnu::noinline]] void WriteBoolSchema(Writer& writer,
+                                       const FieldOptions& opts);
+[[gnu::noinline]] void WriteIntSchema(Writer& writer, const FieldOptions& opts);
+[[gnu::noinline]] void WriteNumberSchema(Writer& writer,
+                                         const FieldOptions& opts);
+[[gnu::noinline]] void WriteArraySchemaHeader(Writer& writer,
+                                              const FieldOptions& opts);
+[[gnu::noinline]] void WriteMapSchemaHeader(Writer& writer,
+                                            const FieldOptions& opts);
+[[gnu::noinline]] void WriteStructSchemaHeader(Writer& writer, bool is_root,
+                                               const FieldOptions& outer_opts);
+[[gnu::noinline]] void WriteStructSchemaFooter(
+    Writer& writer, std::span<const std::string_view> required, bool is_root,
+    const SchemaOptions& options);
 
 template <typename FieldT>
 consteval bool ValidateSingleField(const FieldT& field) noexcept {
@@ -269,70 +316,37 @@ consteval bool ValidateSingleField(const FieldT& field) noexcept {
   return true;
 }
 
+constexpr FieldOptions kDefaultFieldOptions{};
+
+consteval bool HasDecodeOptions(const FieldOptions& opts) noexcept {
+  return opts.required || opts.nullable || opts.non_empty ||
+         opts.minimum.has_value() || opts.maximum.has_value() ||
+         opts.min_number.has_value() || opts.max_number.has_value() ||
+         opts.min_items.has_value() || opts.max_items.has_value() ||
+         !opts.allowed_values.empty();
+}
+
 template <typename BaseT>
 Status CheckFieldConstraints(const BaseT& value, const FieldOptions& opts,
                              const PathNode* path) {
   if constexpr (SignedIntType<BaseT>) {
-    const auto n = static_cast<std::int64_t>(value);
-    if (opts.minimum.has_value() && n < *opts.minimum) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) +
-                      "must be >= " + std::to_string(*opts.minimum));
-    }
-    if (opts.maximum.has_value() && n > *opts.maximum) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) +
-                      "must be <= " + std::to_string(*opts.maximum));
-    }
+    return CheckSignedIntConstraints(static_cast<std::int64_t>(value), opts,
+                                     path);
   } else if constexpr (UnsignedIntType<BaseT>) {
-    const auto u = static_cast<std::uint64_t>(value);
-    if (opts.minimum.has_value() && *opts.minimum > 0 &&
-        u < static_cast<std::uint64_t>(*opts.minimum)) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) +
-                      "must be >= " + std::to_string(*opts.minimum));
-    }
-    if (opts.maximum.has_value() &&
-        (*opts.maximum < 0 || u > static_cast<std::uint64_t>(*opts.maximum))) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) +
-                      "must be <= " + std::to_string(*opts.maximum));
-    }
+    return CheckUnsignedIntConstraints(static_cast<std::uint64_t>(value), opts,
+                                       path);
   } else if constexpr (std::floating_point<BaseT>) {
-    const auto d = static_cast<double>(value);
-    if (opts.min_number.has_value() && d < *opts.min_number) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "number below minimum");
-    }
-    if (opts.max_number.has_value() && d > *opts.max_number) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "number above maximum");
-    }
+    return CheckFloatConstraints(static_cast<double>(value), opts, path);
   } else if constexpr (std::same_as<BaseT, std::string>) {
-    if (opts.non_empty && value.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be a non-empty string");
-    }
-    if (!opts.allowed_values.empty() &&
-        std::ranges::find(opts.allowed_values, std::string_view{value}) ==
-            opts.allowed_values.end()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          FieldErrorPrefix(path) + "value '" + value + "' is not allowed");
-    }
+    return CheckStringConstraints(value, opts, path);
   } else if constexpr (IsVector<BaseT>::value) {
-    if (opts.min_items.has_value() && value.size() < *opts.min_items) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must contain at least " +
-                      std::to_string(*opts.min_items) + " item(s)");
-    }
-    if (opts.max_items.has_value() && value.size() > *opts.max_items) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must contain at most " +
-                      std::to_string(*opts.max_items) + " item(s)");
-    }
+    return CheckArraySizeConstraints(value.size(), opts, path);
+  } else {
+    (void)value;
+    (void)opts;
+    (void)path;
+    return Ok();
   }
-  return Ok();
 }
 
 }  // namespace detail
@@ -512,58 +526,34 @@ void EncodeValue(Writer& writer, const T& value) {
 template <typename T>
 Status DecodeScalar(View view, T& out, const PathNode* path) {
   if constexpr (std::same_as<T, bool>) {
-    const auto b = view.AsBool();
-    if (!b.has_value()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be a boolean");
-    }
-    out = *b;
-    return Ok();
+    return DecodeBoolScalar(view, out, path);
   } else if constexpr (SignedIntType<T>) {
-    const auto n = view.AsInt64();
-    if (!n.has_value()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be an integer");
-    }
-    if constexpr (sizeof(T) < sizeof(std::int64_t)) {
-      if (*n < static_cast<std::int64_t>(std::numeric_limits<T>::min()) ||
-          *n > static_cast<std::int64_t>(std::numeric_limits<T>::max())) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    FieldErrorPrefix(path) + "integer out of range");
-      }
-    }
-    out = static_cast<T>(*n);
+    std::int64_t n = 0;
+    PIKE_TRY(DecodeSignedIntScalar(
+        view, n, static_cast<std::int64_t>(std::numeric_limits<T>::min()),
+        static_cast<std::int64_t>(std::numeric_limits<T>::max()), path));
+    out = static_cast<T>(n);
     return Ok();
   } else if constexpr (UnsignedIntType<T>) {
-    const auto u = view.AsUint64();
-    if (!u.has_value()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be a non-negative integer");
-    }
-    if constexpr (sizeof(T) < sizeof(std::uint64_t)) {
-      if (*u > static_cast<std::uint64_t>(std::numeric_limits<T>::max())) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    FieldErrorPrefix(path) + "integer out of range");
-      }
-    }
-    out = static_cast<T>(*u);
+    std::uint64_t u = 0;
+    PIKE_TRY(DecodeUnsignedIntScalar(
+        view, u, static_cast<std::uint64_t>(std::numeric_limits<T>::max()),
+        path));
+    out = static_cast<T>(u);
     return Ok();
+  } else if constexpr (std::same_as<T, float>) {
+    return DecodeFloatScalar(view, out, path);
   } else if constexpr (std::floating_point<T>) {
-    const auto d = view.AsDouble();
-    if (!d.has_value() || !std::isfinite(*d)) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be a finite number");
+    double d = 0.0;
+    PIKE_TRY(DecodeDoubleScalar(view, d, path));
+    const auto narrowed = static_cast<T>(d);
+    if (!std::isfinite(narrowed)) {
+      return FailField(path, "number out of range");
     }
-    out = static_cast<T>(*d);
+    out = narrowed;
     return Ok();
   } else if constexpr (std::same_as<T, std::string>) {
-    const auto s = view.AsString();
-    if (!s.has_value()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FieldErrorPrefix(path) + "must be a string");
-    }
-    out.assign(*s);
-    return Ok();
+    return DecodeStringScalar(view, out, path);
   } else {
     static_assert(sizeof(T) == 0, "unsupported scalar type for FromJson");
   }
@@ -573,8 +563,7 @@ template <typename VecT>
 Status DecodeVector(View view, VecT& out, const DecodePolicy& policy,
                     const PathNode* path) {
   if (!view.IsArray()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                FieldErrorPrefix(path) + "must be an array");
+    return FailField(path, "must be an array");
   }
   using ElemT = typename IsVector<VecT>::ElemType;
   VecT items;
@@ -585,12 +574,12 @@ Status DecodeVector(View view, VecT& out, const DecodePolicy& policy,
     ElemT elem{};
     Status st = DecodeValue(it.Value(), elem, policy, &elem_path, false);
     if (!st.has_value()) {
-      if (policy.invalid_fields == InvalidFieldPolicy::kWarnAndKeepDefault) {
-        RecordWarning(policy, DecodeWarningKind::kInvalidField, &elem_path, {},
-                      std::move(st.error().message));
-        continue;
+      Status handled = HandleDecodeFailure(std::move(st), policy, &elem_path,
+                                           std::string_view{});
+      if (!handled.has_value()) {
+        return handled;
       }
-      return st;
+      continue;
     }
     items.push_back(std::move(elem));
   }
@@ -602,8 +591,7 @@ template <typename MapT>
 Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
                        const PathNode* path) {
   if (!view.IsObject()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                FieldErrorPrefix(path) + "must be a JSON object");
+    return FailField(path, "must be a JSON object");
   }
   using MappedT = typename IsStringMap<MapT>::MappedType;
   MapT entries = policy.merge_maps ? out : MapT{};
@@ -620,12 +608,12 @@ Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
     }
     Status st = DecodeValue(it.Value(), mapped, policy, &entry_path, false);
     if (!st.has_value()) {
-      if (policy.invalid_fields == InvalidFieldPolicy::kWarnAndKeepDefault) {
-        RecordWarning(policy, DecodeWarningKind::kInvalidField, &entry_path,
-                      key, std::move(st.error().message));
-        continue;
+      Status handled =
+          HandleDecodeFailure(std::move(st), policy, &entry_path, key);
+      if (!handled.has_value()) {
+        return handled;
       }
-      return st;
+      continue;
     }
     entries.insert_or_assign(std::move(key_str), std::move(mapped));
   }
@@ -633,36 +621,31 @@ Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
   return Ok();
 }
 
-template <typename StructT, typename MemberT>
-Status DecodeStructFieldStrict(View obj, StructT& out,
-                               const FieldDescriptor<StructT, MemberT>& field,
-                               const DecodePolicy& policy,
-                               const PathNode* field_path) {
-  const View val = obj.Find(field.key);
+template <typename MemberT>
+Status DecodeTypedFieldStrict(View obj, MemberT& dest, std::string_view key,
+                              const FieldOptions& options,
+                              Status (*custom_decode)(View, MemberT&),
+                              const DecodePolicy& policy,
+                              const PathNode* field_path) {
+  const View val = obj.Find(key);
   if (!val) {
-    if (field.options.required) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "missing required field '" + FormatPath(field_path) + "'");
+    if (options.required) {
+      return FailMissingRequired(field_path);
     }
     return Ok();
   }
 
-  MemberT& dest = out.*(field.member);
-  if (field.custom_decode != nullptr) {
-    Status st = field.custom_decode(val, dest);
+  if (custom_decode != nullptr) {
+    Status st = custom_decode(val, dest);
     if (!st.has_value()) {
-      const std::string prefix = FieldErrorPrefix(field_path);
-      if (!prefix.empty()) {
-        return Fail(st.error().code, prefix + st.error().message);
-      }
+      return PrefixFieldError(std::move(st), field_path);
     }
-    return st;
+    return Ok();
   }
   if (val.IsNull()) {
     if constexpr (IsOptional<MemberT>::value) {
-      if (field.options.required && !field.options.nullable) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    FieldErrorPrefix(field_path) + "must not be null");
+      if (options.required && !options.nullable) {
+        return FailField(field_path, "must not be null");
       }
       dest.reset();
       return Ok();
@@ -673,15 +656,10 @@ Status DecodeStructFieldStrict(View obj, StructT& out,
       dest = RawJson{"null"};
       return Ok();
     } else {
-      if (!field.options.nullable) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    FieldErrorPrefix(field_path) + "must not be null");
+      if (!options.nullable) {
+        return FailField(field_path, "must not be null");
       }
-      if constexpr (std::default_initializable<StructT>) {
-        dest = StructT{}.*(field.member);
-      } else {
-        dest = MemberT{};
-      }
+      dest = MemberT{};
       return Ok();
     }
   }
@@ -690,7 +668,7 @@ Status DecodeStructFieldStrict(View obj, StructT& out,
     using InnerT = UnwrapOptional<MemberT>;
     InnerT candidate{};
     PIKE_TRY(DecodeValue(val, candidate, policy, field_path, false));
-    PIKE_TRY(CheckFieldConstraints(candidate, field.options, field_path));
+    PIKE_TRY(CheckFieldConstraints(candidate, options, field_path));
     dest = std::move(candidate);
     return Ok();
   } else if constexpr (JsonWireStruct<MemberT> || IsStringMap<MemberT>::value) {
@@ -698,30 +676,28 @@ Status DecodeStructFieldStrict(View obj, StructT& out,
   } else {
     MemberT candidate{};
     PIKE_TRY(DecodeValue(val, candidate, policy, field_path, false));
-    PIKE_TRY(CheckFieldConstraints(candidate, field.options, field_path));
+    PIKE_TRY(CheckFieldConstraints(candidate, options, field_path));
     dest = std::move(candidate);
     return Ok();
   }
 }
 
-template <typename StructT, typename MemberT>
-Status DecodeStructField(View obj, StructT& out,
-                         const FieldDescriptor<StructT, MemberT>& field,
-                         const DecodePolicy& policy, const PathNode* path,
-                         bool is_root) {
+template <typename MemberT>
+[[gnu::noinline]] Status DecodeTypedField(
+    View obj, MemberT& dest, std::string_view key, const FieldOptions& options,
+    Status (*custom_decode)(View, MemberT&), const DecodePolicy& policy,
+    const PathNode* path, bool is_root) {
   if (is_root && policy.include_root_field != nullptr &&
-      !policy.include_root_field(field.key)) {
+      !policy.include_root_field(key)) {
     return Ok();
   }
-  const PathNode field_path{.parent = path, .key = field.key};
-  Status st = DecodeStructFieldStrict(obj, out, field, policy, &field_path);
-  if (!st.has_value() &&
-      policy.invalid_fields == InvalidFieldPolicy::kWarnAndKeepDefault) {
-    RecordWarning(policy, DecodeWarningKind::kInvalidField, &field_path,
-                  field.key, std::move(st.error().message));
-    return Ok();
+  const PathNode field_path{.parent = path, .key = key};
+  Status st = DecodeTypedFieldStrict(obj, dest, key, options, custom_decode,
+                                     policy, &field_path);
+  if (!st.has_value()) {
+    return HandleDecodeFailure(std::move(st), policy, &field_path, key);
   }
-  return st;
+  return Ok();
 }
 
 template <JsonWireStruct T>
@@ -731,26 +707,60 @@ Status DecodeStruct(View view, T& out, const DecodePolicy& policy,
                 "Wire Struct field descriptor table has empty or duplicate "
                 "keys or invalid constraints");
   if (!view.IsObject()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                FieldErrorPrefix(path) + "must be a JSON object");
+    return FailField(path, "must be a JSON object");
   }
 
   constexpr auto kTable = GetFieldTable<T>();
   constexpr auto kKeys = WireStructKeys<T>();
   PIKE_TRY(CheckUnknownKeys(view, kKeys, policy, path, is_root));
 
+  constexpr std::size_t kCount = std::tuple_size_v<decltype(kTable)>;
   Status status = Ok();
-  std::apply(
-      [&](const auto&... field) {
-        (([&] {
-           if (!status.has_value()) {
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    (([&] {
+       if (!status.has_value()) {
+         return;
+       }
+       constexpr auto kField = std::get<Is>(kTable);
+       using MemberT = typename decltype(kField)::MemberType;
+       if constexpr (kField.options.nullable &&
+                     kField.custom_decode == nullptr &&
+                     !IsOptional<MemberT>::value &&
+                     !std::same_as<MemberT, Value> &&
+                     !std::same_as<MemberT, RawJson> &&
+                     std::default_initializable<T>) {
+         if (!is_root || policy.include_root_field == nullptr ||
+             policy.include_root_field(kField.key)) {
+           if (const View val = view.Find(kField.key); val && val.IsNull()) {
+             out.*(kField.member) = T{}.*(kField.member);
              return;
            }
-           status = DecodeStructField(view, out, field, policy, path, is_root);
-         }()),
-         ...);
-      },
-      kTable);
+         }
+       }
+       if constexpr (HasDecodeOptions(kField.options)) {
+         constexpr FieldOptions kDecodeOpts{
+             .required = kField.options.required,
+             .nullable = kField.options.nullable,
+             .non_empty = kField.options.non_empty,
+             .minimum = kField.options.minimum,
+             .maximum = kField.options.maximum,
+             .min_number = kField.options.min_number,
+             .max_number = kField.options.max_number,
+             .min_items = kField.options.min_items,
+             .max_items = kField.options.max_items,
+             .allowed_values = kField.options.allowed_values,
+         };
+         status = DecodeTypedField(view, out.*(kField.member), kField.key,
+                                   kDecodeOpts, kField.custom_decode, policy,
+                                   path, is_root);
+       } else {
+         status = DecodeTypedField(view, out.*(kField.member), kField.key,
+                                   kDefaultFieldOptions, kField.custom_decode,
+                                   policy, path, is_root);
+       }
+     }()),
+     ...);
+  }(std::make_index_sequence<kCount>{});
   return status;
 }
 
@@ -760,12 +770,9 @@ Status DecodeValue(View view, T& out, const DecodePolicy& policy,
   if constexpr (HasJsonValueCodec<T>) {
     Status st = JsonValueCodec<T>::Decode(view, out);
     if (!st.has_value()) {
-      const std::string prefix = FieldErrorPrefix(path);
-      if (!prefix.empty()) {
-        return Fail(st.error().code, prefix + st.error().message);
-      }
+      return PrefixFieldError(std::move(st), path);
     }
-    return st;
+    return Ok();
   } else if constexpr (IsOptional<T>::value) {
     if (view.IsNull()) {
       out.reset();
@@ -802,11 +809,7 @@ void WriteStructSchemaBody(Writer& writer, const SchemaOptions& options,
   static_assert(IsValidWireStruct<T>(),
                 "Wire Struct field descriptor table has empty or duplicate "
                 "keys or invalid constraints");
-  WriteSchemaType(writer, "object", !is_root && outer_opts.nullable);
-  if (!is_root && !outer_opts.description.empty()) {
-    writer.Field("description", outer_opts.description);
-  }
-  writer.BeginObject("properties");
+  WriteStructSchemaHeader(writer, is_root, outer_opts);
   constexpr auto kTable = GetFieldTable<T>();
   std::vector<std::string_view> required;
   std::apply(
@@ -828,15 +831,7 @@ void WriteStructSchemaBody(Writer& writer, const SchemaOptions& options,
          ...);
       },
       kTable);
-  writer.EndObject();
-  writer.BeginArray("required");
-  for (const std::string_view req : required) {
-    writer.Elem(req);
-  }
-  writer.EndArray();
-  if (!is_root || !options.additional_properties) {
-    writer.Field("additionalProperties", false);
-  }
+  WriteStructSchemaFooter(writer, required, is_root, options);
 }
 
 template <typename T>
@@ -845,69 +840,21 @@ void WriteValueSchema(Writer& writer, const FieldOptions& opts) {
   if constexpr (HasCustomJsonSchema<BaseT>) {
     JsonValueCodec<BaseT>::WriteSchema(writer, opts);
   } else if constexpr (std::same_as<BaseT, std::string>) {
-    WriteSchemaType(writer, "string", opts.nullable);
-    if (opts.non_empty) {
-      writer.Field("minLength", std::uint64_t{1});
-    }
-    if (!opts.allowed_values.empty()) {
-      writer.BeginArray("enum");
-      for (const std::string_view allowed : opts.allowed_values) {
-        writer.Elem(allowed);
-      }
-      writer.EndArray();
-    }
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
+    WriteStringSchema(writer, opts);
   } else if constexpr (std::same_as<BaseT, bool>) {
-    WriteSchemaType(writer, "boolean", opts.nullable);
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
+    WriteBoolSchema(writer, opts);
   } else if constexpr (IntType<BaseT>) {
-    WriteSchemaType(writer, "integer", opts.nullable);
-    if (opts.minimum.has_value()) {
-      writer.Field("minimum", *opts.minimum);
-    }
-    if (opts.maximum.has_value()) {
-      writer.Field("maximum", *opts.maximum);
-    }
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
+    WriteIntSchema(writer, opts);
   } else if constexpr (std::floating_point<BaseT>) {
-    WriteSchemaType(writer, "number", opts.nullable);
-    if (opts.min_number.has_value()) {
-      writer.Field("minimum", *opts.min_number);
-    }
-    if (opts.max_number.has_value()) {
-      writer.Field("maximum", *opts.max_number);
-    }
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
+    WriteNumberSchema(writer, opts);
   } else if constexpr (IsVector<BaseT>::value) {
     using ElemT = typename IsVector<BaseT>::ElemType;
-    WriteSchemaType(writer, "array", opts.nullable);
-    if (opts.min_items.has_value()) {
-      writer.Field("minItems", static_cast<std::uint64_t>(*opts.min_items));
-    }
-    if (opts.max_items.has_value()) {
-      writer.Field("maxItems", static_cast<std::uint64_t>(*opts.max_items));
-    }
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
-    writer.BeginObject("items");
+    WriteArraySchemaHeader(writer, opts);
     WriteValueSchema<ElemT>(writer, FieldOptions{});
     writer.EndObject();
   } else if constexpr (IsStringMap<BaseT>::value) {
     using MappedT = typename IsStringMap<BaseT>::MappedType;
-    WriteSchemaType(writer, "object", opts.nullable);
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
-    writer.BeginObject("additionalProperties");
+    WriteMapSchemaHeader(writer, opts);
     WriteValueSchema<MappedT>(writer, FieldOptions{});
     writer.EndObject();
   } else if constexpr (JsonWireStruct<BaseT>) {

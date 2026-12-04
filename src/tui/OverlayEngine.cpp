@@ -9,6 +9,8 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/support/StringUtils.hpp"
 
+#include <string.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -119,7 +121,9 @@ bool EraseLastWord(std::string& buf) {
 // ---- Shared Modal Primitives ----------------------------------------------
 
 void WipeSecretString(std::string& secret) noexcept {
-  for (char& ch : secret) ch = '\0';
+  if (!secret.empty()) {
+    ::explicit_bzero(secret.data(), secret.size());
+  }
   secret.clear();
 }
 

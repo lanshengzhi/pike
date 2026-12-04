@@ -2381,6 +2381,7 @@ struct SessionMcpAttachment::Impl {
   void FinishStartup(Status status) {
     last_startup_status = status;
     auto waiters = std::exchange(startup_waiters, {});
+    pike::EventLoop& loop_ref = loop;
     for (const auto& w : waiters) {
       if (w->cancelled) {
         continue;
@@ -2390,7 +2391,7 @@ struct SessionMcpAttachment::Impl {
         cb(status);
       }
       if (w->op != 0) {
-        loop.Complete(w->op);
+        loop_ref.Complete(w->op);
       }
     }
   }
@@ -2434,8 +2435,12 @@ struct SessionMcpAttachment::Impl {
   }
 
   void ReportNonFatalStartupFailure(const std::string& msg) {
-    if (options.on_diagnostic) {
-      options.on_diagnostic(msg);
+    const auto weak = lifetime.Weak();
+    if (auto on_diag = options.on_diagnostic) {
+      on_diag(msg);
+    }
+    if (!weak.Alive()) {
+      return;
     }
     if (coordinator != nullptr) {
       (void)coordinator->Submit(SessionCommand{ManageMcp{
@@ -2450,10 +2455,17 @@ struct SessionMcpAttachment::Impl {
       last_startup_status = Ok();
       return Ok();
     }
+    const auto weak = lifetime.Weak();
     if (startup_slot.Active()) {
       startup_slot.Cancel();
+      if (!weak.Alive()) {
+        return Ok();
+      }
       FinishStartup(
           Fail(ErrorCode::kCancelled, "MCP startup superseded by restart"));
+      if (!weak.Alive()) {
+        return Ok();
+      }
     }
     last_startup_status.reset();
     auto cfg = BuildMcpConfig(project_trusted);
@@ -2463,7 +2475,9 @@ struct SessionMcpAttachment::Impl {
         return std::unexpected(std::move(cfg.error()));
       }
       ReportNonFatalStartupFailure(cfg.error().message);
-      last_startup_status = Ok();
+      if (weak.Alive()) {
+        last_startup_status = Ok();
+      }
       return Ok();
     }
     if (cfg->servers.empty()) {
@@ -2471,7 +2485,6 @@ struct SessionMcpAttachment::Impl {
       return Ok();
     }
     const std::uint64_t gen = startup_slot.Begin();
-    const auto weak = lifetime.Weak();
     std::optional<pike::Error> sync_error;
     sync_start_error = &sync_error;
     pike::AsyncOp op = pike::tools::McpHost::Start(
@@ -2504,6 +2517,9 @@ struct SessionMcpAttachment::Impl {
               return;
             }
             self->ReportNonFatalStartupFailure(res.error().message);
+            if (!weak.Alive()) {
+              return;
+            }
             self->FinishStartup(Ok());
             return;
           }
@@ -2519,6 +2535,9 @@ struct SessionMcpAttachment::Impl {
                 .action = McpAction::kSync,
                 .status_message =
                     coord_detail::FormatMcpStartupStatus(snapshots)}});
+          }
+          if (!weak.Alive()) {
+            return;
           }
           self->FinishStartup(Ok());
         },

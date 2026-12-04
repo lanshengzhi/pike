@@ -474,12 +474,12 @@ class McpStdioClient final : public McpToolSource {
   static pike::Task<McpResult<void>> RunStart(
       pike::WeakHandle<McpStdioClient> owner) {
     McpStdioClient* self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     auto res = co_await McpPeer::InitializeAndDiscover(
         self->peer_.Weak(), self->MakeExchange(), self->MakeNotify(),
         self->config_.initialize_timeout, self->config_.request_timeout);
     self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     if (!res.has_value()) {
       self->FailClient(std::move(res.error()));
       co_return std::unexpected(self->TerminalErrorOrFallback());
@@ -817,11 +817,11 @@ class McpHttpClient final : public McpToolSource {
   static pike::Task<McpResult<void>> RunNotify(
       pike::WeakHandle<McpHttpClient> owner, std::string frame) {
     McpHttpClient* self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     auto resp = co_await PostWithAuthRetry(
         owner, std::move(frame), self->config_.request_timeout, true, true);
     self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     if (!resp.has_value()) co_return std::unexpected(std::move(resp.error()));
     if (resp->http_status == 200 || resp->http_status == 202 ||
         resp->http_status == 204) {
@@ -870,7 +870,7 @@ class McpHttpClient final : public McpToolSource {
   static pike::Task<McpResult<void>> RunStart(
       pike::WeakHandle<McpHttpClient> owner) {
     McpHttpClient* self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     if (self->config_.oauth.has_value()) {
       auto opened = co_await pike::AwaitAsyncOp<
           McpResult<std::unique_ptr<McpOAuthSession>>>(
@@ -881,7 +881,7 @@ class McpHttpClient final : public McpToolSource {
                 self->config_.credential_store_path, self->presenter_);
           });
       self = owner.Get();
-      if (self == nullptr) co_return McpResult<void>{};
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
       if (!opened.has_value()) {
         co_return std::unexpected(std::move(opened.error()));
       }
@@ -891,7 +891,7 @@ class McpHttpClient final : public McpToolSource {
         self->peer_.Weak(), self->MakeExchange(), self->MakeNotify(),
         self->config_.initialize_timeout, self->config_.request_timeout);
     self = owner.Get();
-    if (self == nullptr) co_return McpResult<void>{};
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
     if (!res.has_value()) {
       McpProtocolError err = std::move(res.error());
       self->FailClient(err);

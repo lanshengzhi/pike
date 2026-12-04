@@ -782,6 +782,40 @@ std::string FieldErrorPrefix(const PathNode* path) {
   return "field '" + formatted + "': ";
 }
 
+Status FailField(const PathNode* path, std::string_view reason) {
+  return Fail(ErrorCode::kInvalidArgument,
+              FieldErrorPrefix(path) + std::string{reason});
+}
+
+Status FailMissingRequired(const PathNode* path) {
+  return Fail(ErrorCode::kInvalidArgument,
+              "missing required field '" + FormatPath(path) + "'");
+}
+
+Status PrefixFieldError(Status st, const PathNode* path) {
+  if (st.has_value()) {
+    return st;
+  }
+  const std::string prefix = FieldErrorPrefix(path);
+  if (!prefix.empty()) {
+    return Fail(st.error().code, prefix + st.error().message);
+  }
+  return st;
+}
+
+Status HandleDecodeFailure(Status st, const DecodePolicy& policy,
+                           const PathNode* path, std::string_view key) {
+  if (st.has_value()) {
+    return Ok();
+  }
+  if (policy.invalid_fields == InvalidFieldPolicy::kWarnAndKeepDefault) {
+    RecordWarning(policy, DecodeWarningKind::kInvalidField, path, key,
+                  std::move(st.error().message));
+    return Ok();
+  }
+  return st;
+}
+
 void RecordWarning(const DecodePolicy& policy, DecodeWarningKind kind,
                    const PathNode* path, std::string_view key,
                    std::string message) {
@@ -827,6 +861,131 @@ Status CheckUnknownKeys(View obj, std::span<const std::string_view> known_keys,
   return Ok();
 }
 
+Status CheckSignedIntConstraints(std::int64_t n, const FieldOptions& opts,
+                                 const PathNode* path) {
+  if (opts.minimum.has_value() && n < *opts.minimum) {
+    return FailField(path, "must be >= " + std::to_string(*opts.minimum));
+  }
+  if (opts.maximum.has_value() && n > *opts.maximum) {
+    return FailField(path, "must be <= " + std::to_string(*opts.maximum));
+  }
+  return Ok();
+}
+
+Status CheckUnsignedIntConstraints(std::uint64_t u, const FieldOptions& opts,
+                                   const PathNode* path) {
+  if (opts.minimum.has_value() && *opts.minimum > 0 &&
+      u < static_cast<std::uint64_t>(*opts.minimum)) {
+    return FailField(path, "must be >= " + std::to_string(*opts.minimum));
+  }
+  if (opts.maximum.has_value() &&
+      (*opts.maximum < 0 || u > static_cast<std::uint64_t>(*opts.maximum))) {
+    return FailField(path, "must be <= " + std::to_string(*opts.maximum));
+  }
+  return Ok();
+}
+
+Status CheckFloatConstraints(double d, const FieldOptions& opts,
+                             const PathNode* path) {
+  if (opts.min_number.has_value() && d < *opts.min_number) {
+    return FailField(path, "number below minimum");
+  }
+  if (opts.max_number.has_value() && d > *opts.max_number) {
+    return FailField(path, "number above maximum");
+  }
+  return Ok();
+}
+
+Status CheckStringConstraints(const std::string& value,
+                              const FieldOptions& opts, const PathNode* path) {
+  if (opts.non_empty && value.empty()) {
+    return FailField(path, "must be a non-empty string");
+  }
+  if (!opts.allowed_values.empty() &&
+      std::ranges::find(opts.allowed_values, std::string_view{value}) ==
+          opts.allowed_values.end()) {
+    return FailField(path, "value '" + value + "' is not allowed");
+  }
+  return Ok();
+}
+
+Status CheckArraySizeConstraints(std::size_t count, const FieldOptions& opts,
+                                 const PathNode* path) {
+  if (opts.min_items.has_value() && count < *opts.min_items) {
+    return FailField(path, "must contain at least " +
+                               std::to_string(*opts.min_items) + " item(s)");
+  }
+  if (opts.max_items.has_value() && count > *opts.max_items) {
+    return FailField(path, "must contain at most " +
+                               std::to_string(*opts.max_items) + " item(s)");
+  }
+  return Ok();
+}
+
+Status DecodeBoolScalar(View view, bool& out, const PathNode* path) {
+  const auto b = view.AsBool();
+  if (!b.has_value()) {
+    return FailField(path, "must be a boolean");
+  }
+  out = *b;
+  return Ok();
+}
+
+Status DecodeSignedIntScalar(View view, std::int64_t& out, std::int64_t min_v,
+                             std::int64_t max_v, const PathNode* path) {
+  const auto n = view.AsInt64();
+  if (!n.has_value()) {
+    return FailField(path, "must be an integer");
+  }
+  if (*n < min_v || *n > max_v) {
+    return FailField(path, "integer out of range");
+  }
+  out = *n;
+  return Ok();
+}
+
+Status DecodeUnsignedIntScalar(View view, std::uint64_t& out,
+                               std::uint64_t max_v, const PathNode* path) {
+  const auto u = view.AsUint64();
+  if (!u.has_value()) {
+    return FailField(path, "must be a non-negative integer");
+  }
+  if (*u > max_v) {
+    return FailField(path, "integer out of range");
+  }
+  out = *u;
+  return Ok();
+}
+
+Status DecodeDoubleScalar(View view, double& out, const PathNode* path) {
+  const auto d = view.AsDouble();
+  if (!d.has_value() || !std::isfinite(*d)) {
+    return FailField(path, "must be a finite number");
+  }
+  out = *d;
+  return Ok();
+}
+
+Status DecodeFloatScalar(View view, float& out, const PathNode* path) {
+  double d = 0.0;
+  PIKE_TRY(DecodeDoubleScalar(view, d, path));
+  const auto narrowed = static_cast<float>(d);
+  if (!std::isfinite(narrowed)) {
+    return FailField(path, "number out of range");
+  }
+  out = narrowed;
+  return Ok();
+}
+
+Status DecodeStringScalar(View view, std::string& out, const PathNode* path) {
+  const auto s = view.AsString();
+  if (!s.has_value()) {
+    return FailField(path, "must be a string");
+  }
+  out.assign(*s);
+  return Ok();
+}
+
 void WriteSchemaType(Writer& writer, std::string_view type_name,
                      bool nullable) {
   if (!nullable) {
@@ -837,6 +996,101 @@ void WriteSchemaType(Writer& writer, std::string_view type_name,
   writer.Elem(type_name);
   writer.Elem("null");
   writer.EndArray();
+}
+
+void WriteStringSchema(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "string", opts.nullable);
+  if (opts.non_empty) {
+    writer.Field("minLength", std::uint64_t{1});
+  }
+  if (!opts.allowed_values.empty()) {
+    writer.BeginArray("enum");
+    for (const std::string_view allowed : opts.allowed_values) {
+      writer.Elem(allowed);
+    }
+    writer.EndArray();
+  }
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+}
+
+void WriteBoolSchema(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "boolean", opts.nullable);
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+}
+
+void WriteIntSchema(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "integer", opts.nullable);
+  if (opts.minimum.has_value()) {
+    writer.Field("minimum", *opts.minimum);
+  }
+  if (opts.maximum.has_value()) {
+    writer.Field("maximum", *opts.maximum);
+  }
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+}
+
+void WriteNumberSchema(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "number", opts.nullable);
+  if (opts.min_number.has_value()) {
+    writer.Field("minimum", *opts.min_number);
+  }
+  if (opts.max_number.has_value()) {
+    writer.Field("maximum", *opts.max_number);
+  }
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+}
+
+void WriteArraySchemaHeader(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "array", opts.nullable);
+  if (opts.min_items.has_value()) {
+    writer.Field("minItems", static_cast<std::uint64_t>(*opts.min_items));
+  }
+  if (opts.max_items.has_value()) {
+    writer.Field("maxItems", static_cast<std::uint64_t>(*opts.max_items));
+  }
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+  writer.BeginObject("items");
+}
+
+void WriteMapSchemaHeader(Writer& writer, const FieldOptions& opts) {
+  WriteSchemaType(writer, "object", opts.nullable);
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+  writer.BeginObject("additionalProperties");
+}
+
+void WriteStructSchemaHeader(Writer& writer, bool is_root,
+                             const FieldOptions& outer_opts) {
+  WriteSchemaType(writer, "object", !is_root && outer_opts.nullable);
+  if (!is_root && !outer_opts.description.empty()) {
+    writer.Field("description", outer_opts.description);
+  }
+  writer.BeginObject("properties");
+}
+
+void WriteStructSchemaFooter(Writer& writer,
+                             std::span<const std::string_view> required,
+                             bool is_root, const SchemaOptions& options) {
+  writer.EndObject();
+  writer.BeginArray("required");
+  for (const std::string_view req : required) {
+    writer.Elem(req);
+  }
+  writer.EndArray();
+  if (!is_root || !options.additional_properties) {
+    writer.Field("additionalProperties", false);
+  }
 }
 
 }  // namespace detail

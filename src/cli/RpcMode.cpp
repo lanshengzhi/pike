@@ -601,7 +601,7 @@ struct RpcSessionHost::Impl {
   Impl& operator=(Impl&&) = delete;
 
   void EmitLine(std::string_view line) {
-    if (write_line) write_line(line);
+    if (auto fn = write_line) fn(line);
   }
 
   template <typename Fn>

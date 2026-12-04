@@ -369,6 +369,34 @@ TEST_CASE("AsyncOpAwaiter: sync/async, cancel modes, WeakHandle, teardown") {
     CHECK(cc == 1);
     CHECK_FALSE(comp);
   }
+
+  SUBCASE("on_complete stays safe when clearing state->op destroys callback") {
+    struct OwnedCallback {
+      std::move_only_function<void(int)> done{};
+      bool destroyed{false};
+      bool* destroyed_out{nullptr};
+      ~OwnedCallback() {
+        if (destroyed_out != nullptr) *destroyed_out = true;
+      }
+    };
+    bool cb_destroyed = false;
+    auto t = [](EventLoop& ev, bool& destroyed_flag) -> Task<int> {
+      co_return co_await AwaitAsyncOp<int>([&ev, &destroyed_flag](
+                                               auto done) -> AsyncOp {
+        auto holder = std::make_unique<OwnedCallback>();
+        holder->done = std::move(done);
+        holder->destroyed_out = &destroyed_flag;
+        OwnedCallback* raw = holder.get();
+        const OpId tid = ev.ScheduleTimerAfter(1ms, [raw] { raw->done(314); });
+        return {.cancel = [&ev, tid, h = std::move(holder)]() mutable {
+          (void)ev.CancelTimer(tid);
+          h.reset();
+        }};
+      });
+    }(loop, cb_destroyed);
+    CHECK(Pump(loop, std::move(t)) == 314);
+    CHECK(cb_destroyed);
+  }
 }
 
 TEST_CASE(
@@ -545,6 +573,48 @@ TEST_CASE(
     rep.Cancel();
     CHECK(rc == 1);
     CHECK_FALSE(rep.Active());
+
+    // Coroutine synchronously cancelling, replacing, or destroying the slot
+    // before suspending must have its returned live AsyncOp cancelled cleanly.
+    for (int mode = 0; mode < 3; ++mode) {
+      CAPTURE(mode);
+      auto owned = std::make_unique<ActiveTaskSlot>();
+      int orphan_cancels = 0;
+      int replacement_cancels = 0;
+      bool completed = false;
+      auto make_coro = [](int m, std::unique_ptr<ActiveTaskSlot>& slot_ref,
+                          int& orphan_ref, int& repl_ref) -> Task<void> {
+        if (m == 0) {
+          slot_ref->Cancel();
+        } else if (m == 1) {
+          slot_ref->Replace({.cancel = [&repl_ref] { ++repl_ref; }});
+        } else {
+          slot_ref.reset();
+        }
+        (void)co_await AwaitAsyncOp<int>([&orphan_ref](auto) -> AsyncOp {
+          return {.cancel = [&orphan_ref] { ++orphan_ref; }};
+        });
+      };
+      (void)owned->Start(
+          loop,
+          [&](CancelToken) {
+            return make_coro(mode, owned, orphan_cancels, replacement_cancels);
+          },
+          [&] { completed = true; });
+      CHECK(orphan_cancels == 1);
+      CHECK_FALSE(completed);
+      if (mode == 1) {
+        REQUIRE(owned != nullptr);
+        CHECK(owned->Active());
+        owned->Cancel();
+        CHECK(replacement_cancels == 1);
+      } else if (mode == 0) {
+        REQUIRE(owned != nullptr);
+        CHECK_FALSE(owned->Active());
+      } else {
+        CHECK(owned == nullptr);
+      }
+    }
   }
 }
 

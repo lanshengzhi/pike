@@ -418,24 +418,30 @@ TEST_CASE("RPC mode E2E: prompt history, persisted bash/clone/new, RpcHost") {
         std::unique_ptr<cli::RpcSessionHost> h;
         bool dead = false;
         int after = 0;
-        h = std::make_unique<cli::RpcSessionHost>(*ch, [&](std::string_view l) {
-          if (dead) {
-            ++after;
-            return;
-          }
-          const auto d = ParseJson(l);
-          const auto t = d.GetString("type");
-          if (tc.non_resp ? (t && *t != "response")
-                          : IsRpcResponseWithId(d, "d1")) {
-            dead = true;
-            h.reset();
-          }
-        });
+        std::string observed_tag;
+        std::string heap_tag(128, 'r');
+        h = std::make_unique<cli::RpcSessionHost>(
+            *ch, [&h, &dead, &after, &observed_tag, &tc,
+                  tag = std::move(heap_tag)](std::string_view l) {
+              if (dead) {
+                ++after;
+                return;
+              }
+              const auto d = ParseJson(l);
+              const auto t = d.GetString("type");
+              if (tc.non_resp ? (t && *t != "response")
+                              : IsRpcResponseWithId(d, "d1")) {
+                dead = true;
+                h.reset();
+                observed_tag = tag;
+              }
+            });
         h->Start();
         h->HandleLine(tc.line);
         CHECK(dead);
         CHECK(h == nullptr);
         CHECK(after == 0);
+        CHECK(observed_tag.size() == 128U);
         CHECK(ch->Snapshot().settled());
       }
     }
