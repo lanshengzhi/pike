@@ -240,8 +240,8 @@ TEST_CASE(
 TEST_CASE(
     "ModelRuntime::CreateMock: builders, SSE replay, and RecordedRequests "
     "without EventLoop or HttpClient") {
-  const auto sse = pike::ReadFileToString(std::string{PIKE_TEST_FIXTURE_DIR} +
-                                          "/mock_openai_hello.sse");
+  const auto sse = pike::ReadFileToString(
+      std::string{pike::test::TestFixtureDir()} + "/mock_openai_hello.sse");
   REQUIRE(sse.has_value());
 
   ModelRuntime runtime = ModelRuntime::CreateMock(MockScript{
@@ -1444,7 +1444,7 @@ TEST_CASE(
     "exhaustion, MockScriptFromEnv, and PIKE_MOCK_CAPTURE_DIR") {
   SUBCASE("replays reasoning, signatures, and provider cost from SSE fixture") {
     const auto rich =
-        pike::ReadFileToString(std::string{PIKE_TEST_FIXTURE_DIR} +
+        pike::ReadFileToString(std::string{pike::test::TestFixtureDir()} +
                                "/mock_openai_reasoning_usage.sse");
     REQUIRE(rich.has_value());
     ModelRuntime rt = ModelRuntime::CreateMock(MockScript{.sse_replay = *rich});

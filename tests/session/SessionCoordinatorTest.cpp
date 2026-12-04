@@ -658,7 +658,8 @@ TEST_CASE(
     server.transport = pike::tools::McpTransport::kStdio;
     server.scope = pike::tools::McpConfigScope::kExplicit;
     server.stdio.name = "demo";
-    server.stdio.argv = {PIKE_FAKE_MCP_SERVER_BIN, "gate-init", gate, ready};
+    server.stdio.argv = {pike::test::FakeMcpServerBin(), "gate-init", gate,
+                         ready};
     pike::session::SessionMcpAttachment mcp{
         loop,
         {.mode = pike::session::SessionMcpMode::kExplicitOnly},

@@ -1,4 +1,5 @@
 #include "SessionTestFixture.hpp"
+#include "TestPaths.hpp"
 
 #include <doctest/doctest.h>
 
@@ -83,7 +84,7 @@ McpServerDefinition MakeFakeStdioServer(std::string name, std::string mode,
   def.source_path = "test";
   def.exposure = exposure;
   def.stdio.name = std::move(name);
-  def.stdio.argv = {PIKE_FAKE_MCP_SERVER_BIN, std::move(mode)};
+  def.stdio.argv = {pike::test::FakeMcpServerBin(), std::move(mode)};
   return def;
 }
 
@@ -167,7 +168,7 @@ std::string WriteProjectMcpJson(std::string_view server_name,
                                 std::string_view mode,
                                 std::string_view exposure) {
   const std::string bin_json =
-      pike::json::QuoteString(PIKE_FAKE_MCP_SERVER_BIN);
+      pike::json::QuoteString(pike::test::FakeMcpServerBin());
   return std::string{R"({"mcp_servers":{")"} + std::string{server_name} +
          R"(":{"command":)" + bin_json + R"(,"args":[")" + std::string{mode} +
          R"("],"exposure":")" + std::string{exposure} + R"("}}})";

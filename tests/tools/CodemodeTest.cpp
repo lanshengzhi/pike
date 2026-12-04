@@ -857,7 +857,7 @@ TEST_CASE(
       def.tool_exposure.emplace_back("fail_tool",
                                      pike::tools::ToolExposure::kHidden);
       def.stdio = {.name = "def",
-                   .argv = {PIKE_FAKE_MCP_SERVER_BIN, "normal"},
+                   .argv = {pike::test::FakeMcpServerBin(), "normal"},
                    .initialize_timeout = 5000ms,
                    .request_timeout = 5000ms};
       mcp_cfg.servers.push_back(std::move(def));
@@ -867,7 +867,7 @@ TEST_CASE(
       blocked.transport = pike::tools::McpTransport::kStdio;
       blocked.exposure = pike::tools::ToolExposure::kDeferred;
       blocked.stdio = {.name = "blocked",
-                       .argv = {PIKE_FAKE_MCP_SERVER_BIN, "normal"},
+                       .argv = {pike::test::FakeMcpServerBin(), "normal"},
                        .initialize_timeout = 5000ms,
                        .request_timeout = 5000ms};
       mcp_cfg.servers.push_back(std::move(blocked));
@@ -1197,7 +1197,7 @@ TEST_CASE(
     srv.transport = pike::tools::McpTransport::kStdio;
     srv.exposure = pike::tools::ToolExposure::kDeferred;
     srv.stdio = {.name = "st",
-                 .argv = {PIKE_FAKE_MCP_SERVER_BIN, "structured"},
+                 .argv = {pike::test::FakeMcpServerBin(), "structured"},
                  .initialize_timeout = 5000ms,
                  .request_timeout = 5000ms};
     cfg.servers.push_back(std::move(srv));

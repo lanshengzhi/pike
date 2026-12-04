@@ -87,7 +87,7 @@ McpServerDefinition MakeFakeMcpServerDef(std::string name, std::string mode,
   def.source_path = "test";
   def.exposure = exposure;
   def.stdio.name = std::move(name);
-  def.stdio.argv = {PIKE_FAKE_MCP_SERVER_BIN, std::move(mode)};
+  def.stdio.argv = {pike::test::FakeMcpServerBin(), std::move(mode)};
   return def;
 }
 

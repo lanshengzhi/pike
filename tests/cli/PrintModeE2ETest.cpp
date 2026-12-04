@@ -430,7 +430,7 @@ TEST_CASE(
     const std::string cfg = fx.sessions.Path() + "/mcp.json";
     WriteFile(cfg,
               std::string{R"({"mcp_servers":{"demo":{"command":")"} +
-                  PrintE2eJsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
+                  PrintE2eJsonEscape(pike::test::FakeMcpServerBin()) +
                   R"(","args":["normal"],"exposure":"direct","timeout":5}}})");
     WriteFile(fx.scripts.Path() + "/turn-0.sse",
               MakeTurnSse("",

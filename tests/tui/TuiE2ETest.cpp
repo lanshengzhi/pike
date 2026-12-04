@@ -352,7 +352,7 @@ TEST_CASE("TUI E2E: slow MCP startup leaves the terminal responsive to exit") {
   TempDir config{"/tmp/pike-tui-async-mcp-XXXXXX"};
   const std::string mcp_path = config.Path() + "/mcp.json";
   WriteFile(mcp_path, std::string{R"({"mcp_servers":{"slow":{"command":")"} +
-                          PIKE_FAKE_MCP_SERVER_BIN +
+                          pike::test::FakeMcpServerBin() +
                           R"(","args":["slow-init"],"exposure":"direct"}}})");
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_MCP_CONFIG=" + mcp_path);

@@ -7,10 +7,27 @@ cmake_minimum_required(VERSION 3.25)
 # Must be set before project() so compiler checks and targets use ccache.
 find_program(PIKE_CCACHE_PROGRAM ccache)
 if(PIKE_CCACHE_PROGRAM)
+  # Rewrite absolute paths inside source/build trees to relative paths so
+  # ccache shares PCH and Unity objects across git worktrees and build dirs.
+  set(_pike_ccache_base_dir "${CMAKE_SOURCE_DIR}")
+  string(FIND "${CMAKE_BINARY_DIR}/" "${CMAKE_SOURCE_DIR}/" _pike_bin_in_src)
+  if(NOT _pike_bin_in_src EQUAL 0)
+    execute_process(
+      COMMAND "${PIKE_CCACHE_PROGRAM}" --version
+      OUTPUT_VARIABLE _pike_ccache_ver_out
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(_pike_ccache_ver_out MATCHES "ccache version ([0-9]+\\.[0-9]+)"
+       AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL "4.10")
+      set(_pike_ccache_base_dir "${CMAKE_SOURCE_DIR}:${CMAKE_BINARY_DIR}")
+    endif()
+  endif()
   set(_pike_ccache_launcher
     "${PIKE_CCACHE_PROGRAM}"
     "sloppiness=pch_defines,time_macros,include_file_mtime,include_file_ctime"
     "hash_dir=false"
+    "base_dir=${_pike_ccache_base_dir}"
   )
   if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
     set(CMAKE_C_COMPILER_LAUNCHER ${_pike_ccache_launcher})
@@ -271,12 +288,12 @@ target_compile_definitions(pike_tests
   PRIVATE
     DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
     DOCTEST_COUNTER=__COUNTER__
-    PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
-    PIKE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"
-    PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-    PIKE_FAKE_MCP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_server>"
-    PIKE_FAKE_MCP_HTTP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_http_server>"
+)
+# Keep worktree/build-directory path macros confined to tests/test_main.cpp so
+# all test translation units stay path-independent and share ccache across worktrees.
+set_source_files_properties(tests/test_main.cpp PROPERTIES
+  COMPILE_DEFINITIONS
+    "PIKE_E2E_PIKE_BIN=\"$<TARGET_FILE:pike>\";PIKE_TEST_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\";PIKE_FAKE_MCP_SERVER_BIN=\"$<TARGET_FILE:pike_fake_mcp_server>\""
 )
 # Keep pike_tests decoupled from pike and the fake MCP fixture servers so
 # `--target pike_tests` skips relinking `pike` during unit-only L1 runs

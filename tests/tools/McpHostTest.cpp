@@ -1,4 +1,5 @@
 #include "McpHttpFixtures.hpp"
+#include "TestPaths.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <doctest/doctest.h>
@@ -36,7 +37,7 @@ McpServerDefinition StdioServer(std::string name, std::string mode,
   d.transport = McpTransport::kStdio;
   d.exposure = exp;
   d.stdio = {.name = std::move(name),
-             .argv = {PIKE_FAKE_MCP_SERVER_BIN, std::move(mode)},
+             .argv = {pike::test::FakeMcpServerBin(), std::move(mode)},
              .initialize_timeout = 5000ms,
              .request_timeout = 5000ms};
   return d;

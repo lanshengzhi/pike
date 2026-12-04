@@ -1,5 +1,7 @@
 #pragma once
 
+#include "TestPaths.hpp"
+
 #include <doctest/doctest.h>
 
 #include "pike/support/EventLoop.hpp"
@@ -167,7 +169,7 @@ bool PumpUntil(EventLoop& loop, Predicate predicate,
 }
 
 inline std::string HelloFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
+  return std::string{TestFixtureDir()} + "/mock_openai_hello.sse";
 }
 
 }  // namespace pike::test

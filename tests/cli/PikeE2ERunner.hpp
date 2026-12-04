@@ -37,7 +37,7 @@ struct E2eWorkspace {
   if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
     ::_exit(127);
   }
-  std::vector<std::string> argv_storage{PIKE_E2E_PIKE_BIN};
+  std::vector<std::string> argv_storage{pike::test::PikeBin()};
   argv_storage.insert(argv_storage.end(), args.begin(), args.end());
   std::vector<char*> argv;
   argv.reserve(argv_storage.size() + 1);
@@ -52,7 +52,7 @@ struct E2eWorkspace {
     envp.push_back(const_cast<char*>(value.c_str()));
   }
   envp.push_back(nullptr);
-  ::execve(PIKE_E2E_PIKE_BIN, argv.data(), envp.data());
+  ::execve(pike::test::PikeBin(), argv.data(), envp.data());
   ::_exit(127);
 }
 
@@ -249,7 +249,7 @@ inline RunResult RunPikeOnLoop(EventLoop& loop,
                                const std::string& cwd,
                                std::string_view stdin_text = {}) {
   ProcDriver driver{loop};
-  std::vector<std::string> argv{PIKE_E2E_PIKE_BIN};
+  std::vector<std::string> argv{pike::test::PikeBin()};
   argv.insert(argv.end(), args.begin(), args.end());
   ProcDriver::SpawnConfig config;
   config.working_directory = cwd;

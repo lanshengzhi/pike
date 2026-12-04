@@ -49,6 +49,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev clang-19 clang-tidy-19
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pike-fetchcontent
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/Dependencies.cmake') }}
+
       - name: Configure compile_commands.json
         run: cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - name: Check public header self-containment (Clang)
@@ -108,10 +114,36 @@ jobs:
 
       - name: Isolate shared dependency cache (cold start)
         if: matrix.cache == 'cold'
-        run: echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
+        run: |
+          echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
+
+      - name: Cache FetchContent dependencies
+        if: matrix.cache != 'cold'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pike-fetchcontent
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Cache ccache objects
+        if: matrix.cache != 'cold'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-verify-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-verify-${{ matrix.compiler }}-${{ matrix.build_type }}-
+
+      - name: Configure ccache size
+        if: matrix.cache != 'cold'
+        run: ccache -M 2G -z
 
       - name: Build and verify (3x flake sentinel)
         run: ./scripts/check.sh
+
+      - name: Report ccache stats
+        if: matrix.cache != 'cold'
+        run: ccache -s
 
       - name: Check public header self-containment (GCC)
         if: matrix.compiler == 'gcc' && matrix.cache == 'warm' && matrix.build_type == 'Debug'
@@ -138,6 +170,23 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev
 
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pike-fetchcontent
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-sanitize-gcc-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-sanitize-gcc-
+
+      - name: Configure ccache size
+        run: ccache -M 2G -z
+
       - name: Sanitized verification loop
         # Separate build tree so the sanitizer flags never leak into the
         # default configure; check.sh builds and tests it incrementally.
@@ -145,6 +194,9 @@ jobs:
           cmake -S . -B build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON
           PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
+
+      - name: Report ccache stats
+        run: ccache -s
 
   release-lto:
     # Clang ThinLTO + -Oz + --strip-all release smoke leg (matches CMakePresets.json
@@ -170,9 +222,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev
 
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pike-fetchcontent
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-release-lto-clang-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-release-lto-clang-
+
+      - name: Configure ccache size
+        run: ccache -M 2G -z
+
       - name: Build Clang Release (ThinLTO) and run E2E/codemode smoke tests
         run: |
           ./scripts/check.sh "*PrintModeE2E*,*RpcModeE2E*,*Codemode*"
+
+      - name: Report ccache stats
+        run: ccache -s
 
       - name: Report stripped binary size and version
         run: |

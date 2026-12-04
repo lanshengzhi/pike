@@ -116,9 +116,9 @@ std::string MakeFakeMcpJson(std::string_view server_name,
                             std::string_view args_json,
                             std::string_view exposure = "direct") {
   return std::string{R"({"mcp_servers":{")"} + std::string{server_name} +
-         R"(":{"command":")" + PIKE_FAKE_MCP_SERVER_BIN + R"(","args":[)" +
-         std::string{args_json} + R"(],"exposure":")" + std::string{exposure} +
-         R"("}}})";
+         R"(":{"command":")" + pike::test::FakeMcpServerBin() +
+         R"(","args":[)" + std::string{args_json} + R"(],"exposure":")" +
+         std::string{exposure} + R"("}}})";
 }
 
 // Runs a LoopbackHttpServer on a dedicated EventLoop thread so tests can
