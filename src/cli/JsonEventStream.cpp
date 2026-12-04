@@ -57,17 +57,6 @@ struct JsonStruct<pike::tools::BackgroundJobSummary> {
   }
 };
 
-template <>
-struct JsonStruct<pike::ai::ModelPricing> {
-  static constexpr auto Fields() noexcept {
-    using T = pike::ai::ModelPricing;
-    return std::make_tuple(Field("input", &T::input_per_million),
-                           Field("output", &T::output_per_million),
-                           Field("cacheRead", &T::cache_read_per_million),
-                           Field("cacheWrite", &T::cache_write_per_million));
-  }
-};
-
 }  // namespace pike::json
 
 namespace pike::cli::detail {
@@ -587,7 +576,15 @@ void WriteWireModelJson(pike::json::Writer& w, const pike::ai::ModelInfo& m,
   w.EndArray();
   w.Field("contextWindow", m.context_window);
   w.Field("maxTokens", m.max_output_tokens);
-  if (m.pricing) pike::json::ToJsonField(w, "cost", *m.pricing);
+  if (m.pricing) {
+    w.Key("cost");
+    w.BeginObject();
+    w.Field("input", m.pricing->input_per_million);
+    w.Field("output", m.pricing->output_per_million);
+    w.Field("cacheRead", m.pricing->cache_read_per_million);
+    w.Field("cacheWrite", m.pricing->cache_write_per_million);
+    w.EndObject();
+  }
   w.EndObject();
 }
 
