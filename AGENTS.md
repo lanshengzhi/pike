@@ -17,6 +17,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 - **`bash` tool, `Command Execution`, `Background Job`, `Output Spill`, or `Execution Stop`:** Read [ADR-0010](./docs/adr/0010-stateless-auto-backgrounding-bash-kernel-and-rolling-spill.md).
 - **Testing seams, `Terminal Port`, or `tests/` rules:** Read [ADR-0011](./docs/adr/0011-public-seam-testing-and-zero-private-test-includes.md).
 - **`codemode` tool, `Script Execution`, or `Script Stop`:** Read [ADR-0012](./docs/adr/0012-process-isolated-quickjs-codemode-sandbox.md).
+- **`Wire Struct` JSON codec, schema derivation, or boundary serialization:** Read [ADR-0013](./docs/adr/0013-compile-time-wire-struct-codec.md).
 - **Dependencies or FetchContent cache:** Read [cmake/Dependencies.cmake](./cmake/Dependencies.cmake) (immutable tag-keyed cross-worktree cache).
 
 ## Verification Loop
