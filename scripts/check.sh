@@ -68,6 +68,7 @@ if [[ "${run_lint}" == "1" ]]; then
     progress_log "script self-tests"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_bench_live.py"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_bench_offline.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_sh.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_tidy.py"
   fi
