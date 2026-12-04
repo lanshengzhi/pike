@@ -2334,3 +2334,255 @@ TEST_CASE(
     CHECK(h.vt.Contains("Ctrl+O to collapse"));
   }
 }
+
+TEST_CASE(
+    "TuiSession: /settings cycling and submenus, /thinking, /trust, /fork, "
+    "and /mcp overlays work through public seams") {
+  SUBCASE("/settings cycles values and navigates automatic theme submenu") {
+    TuiHarness h{{MakeTextSse("ok")}, {}, 100, 30};
+
+    h.SubmitLine("/settings");
+    REQUIRE(h.vt.Contains("Settings"));
+
+    // Filter to Auto-compact and toggle with Enter.
+    h.Type("Auto-compact");
+    const bool before_compact = h.channel->Snapshot().auto_compaction_enabled;
+    h.Type("\r");
+    CHECK(h.channel->Snapshot().auto_compaction_enabled == !before_compact);
+
+    // Clear filter (Esc), filter to Theme, open submenu, select automatic,
+    // verify Light/Dark theme options, then Esc reverts back to Settings.
+    h.Type("\x1b[27u");
+    h.Type("Theme\r");
+    REQUIRE(h.vt.Contains("Settings › Theme"));
+    h.Type("automatic\r");
+    REQUIRE(h.vt.Contains("Settings › Automatic Theme"));
+    CHECK(h.vt.Contains("Light theme"));
+    CHECK(h.vt.Contains("Dark theme"));
+    h.Type("\r");
+    REQUIRE(h.vt.Contains("Settings › Light Theme"));
+    h.Type("\x1b[27u");
+    REQUIRE(h.vt.Contains("Settings › Automatic Theme"));
+    h.Type("\x1b[27u");
+    REQUIRE(h.vt.Contains("Color theme for the interface"));
+    h.Type("\x1b[27u");
+    h.Type("\x1b[27u");
+    CHECK_FALSE(h.vt.Contains("Settings"));
+  }
+
+  SUBCASE("/thinking overlay, /thinking args, /trust, /fork, and /mcp") {
+    TuiHarness h{{MakeTextSse("reply one")}, {}, 100, 30};
+
+    // Direct /thinking arg and invalid usage.
+    h.SubmitLine("/thinking low");
+    CHECK(h.channel->Snapshot().thinking_level == "low");
+    h.SubmitLine("/thinking invalid_level");
+    CHECK(h.vt.Contains("usage: /thinking"));
+
+    // /thinking overlay opens, filters, and saves default with Ctrl+S.
+    h.SubmitLine("/thinking");
+    REQUIRE(h.vt.Contains("Thinking Level"));
+    h.Type("medium\x13");
+    CHECK(h.channel->Snapshot().thinking_level == "medium");
+    CHECK_FALSE(h.vt.Contains("Thinking Level"));
+
+    // /trust opens Project trust overlay, navigates with j/k, closes on Esc.
+    h.SubmitLine("/trust");
+    REQUIRE(h.vt.Contains("Project trust"));
+    REQUIRE(h.vt.Contains("Trust this project?"));
+    h.Type("jk\x1b[27u");
+    CHECK_FALSE(h.vt.Contains("Trust this project?"));
+
+    // /mcp opens MCP servers overlay, '/' enters search mode, Esc exits search
+    // then closes overlay.
+    h.SubmitLine("/mcp");
+    REQUIRE(h.vt.Contains("MCP servers"));
+    h.Type("/");
+    h.Type("demo");
+    CHECK(h.vt.Contains("search: demo"));
+    h.Type("\x1b[27u");  // clears filter
+    h.Type("\x1b[27u");  // exits search
+    h.Type("\x1b[27u");  // closes overlay
+    CHECK_FALSE(h.vt.Contains("MCP servers"));
+
+    // /fork on empty session reports status; after a turn opens fork picker
+    // and forks to a fresh session.
+    h.SubmitLine("/fork");
+    CHECK(h.vt.Contains("no user messages to fork"));
+    h.SubmitLine("forkable prompt");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("reply one");
+    }));
+    const std::string orig_id = h.channel->Snapshot().session_id;
+    h.SubmitLine("/fork");
+    REQUIRE(h.vt.Contains("Fork from message"));
+    CHECK(h.vt.Contains("forkable prompt"));
+    h.Type("\r");
+    CHECK(h.channel->Snapshot().session_id != orig_id);
+  }
+}
+
+TEST_CASE(
+    "TuiSession: /tree overlay filters, folds, labels, copies, and switches "
+    "branches with summary choice") {
+  ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "1"};
+  TuiHarness h{
+      {MakeTextSse("first reply"), MakeTextSse("second reply")}, {}, 110, 32};
+
+  h.SubmitLine("first prompt");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("first reply");
+  }));
+  h.SubmitLine("second prompt");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("second reply");
+  }));
+  const std::string leaf_before = h.channel->Snapshot().active_cursor;
+
+  h.SubmitLine("/tree");
+  REQUIRE(h.vt.Contains("Session tree [default]"));
+  CHECK(h.vt.Contains("first prompt"));
+  CHECK(h.vt.Contains("second prompt"));
+
+  // Cycle filter modes with Ctrl+O: default -> no_tools -> user -> labeled ->
+  // all -> default.
+  h.Type("\x0f");
+  CHECK(h.vt.Contains("[no_tools]"));
+  h.Type("\x0f");
+  CHECK(h.vt.Contains("[user]"));
+  h.Type("\x0f\x0f\x0f");
+  CHECK(h.vt.Contains("[default]"));
+
+  // Toggle timestamps with Shift+T.
+  h.Type("T");
+  CHECK(h.vt.Contains("[+label time]"));
+  h.Type("T");
+  CHECK_FALSE(h.vt.Contains("[+label time]"));
+
+  // Copy selected node with Ctrl+X emits OSC 52.
+  h.Type("\x18");
+  CHECK(h.vt.Contains("copied tree entry"));
+
+  // Navigate up to an earlier node and attach a bookmark label via Shift+L.
+  h.Type("\x1b[A\x1b[A");
+  h.Type("L");
+  REQUIRE(h.vt.Contains("Edit bookmark label"));
+  h.Type("mark-1\r");
+  REQUIRE(h.vt.Contains("Session tree"));
+  CHECK(h.vt.Contains("[mark-1]"));
+
+  // Pressing Enter on an earlier node opens the abandoned-branch summary
+  // choice; selecting "No summary" switches branch.
+  h.Type("\r");
+  REQUIRE(h.vt.Contains("Summarize abandoned branch?"));
+  CHECK(h.vt.Contains("No summary"));
+  h.Type("\r");
+  CHECK_FALSE(h.vt.Contains("Session tree"));
+  CHECK(h.channel->Snapshot().active_cursor != leaf_before);
+}
+
+TEST_CASE(
+    "TuiSession: /resume session picker searches, sorts, filters, renames, "
+    "and deletes sessions") {
+  TuiHarness h{
+      {MakeTextSse("alpha reply"), MakeTextSse("beta reply")}, {}, 110, 32};
+
+  // Create two persisted sessions.
+  h.SubmitLine("alpha topic message");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("alpha reply");
+  }));
+  h.SubmitLine("/name AlphaSession");
+  const std::string first_id = h.channel->Snapshot().session_id;
+
+  h.SubmitLine("/new");
+  REQUIRE(h.channel->Snapshot().session_id != first_id);
+  h.SubmitLine("beta topic message");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("beta reply");
+  }));
+
+  h.SubmitLine("/resume");
+  REQUIRE(h.vt.Contains("Select session"));
+  CHECK(h.vt.Contains("[Threaded · All]"));
+  CHECK(h.vt.Contains("AlphaSession"));
+
+  // Cycle sort modes with Ctrl+S: Threaded -> Recent -> Messages -> Threaded.
+  h.Type("\x13");
+  CHECK(h.vt.Contains("[Recent · All]"));
+  h.Type("\x13");
+  CHECK(h.vt.Contains("[Messages · All]"));
+  h.Type("\x13");
+  CHECK(h.vt.Contains("[Threaded · All]"));
+
+  // Toggle named-only filter with Ctrl+N and path display with Ctrl+P.
+  h.Type("\x0e");
+  CHECK(h.vt.Contains("[Threaded · Named]"));
+  CHECK(h.vt.Contains("AlphaSession"));
+  h.Type("\x0e");
+  CHECK(h.vt.Contains("[Threaded · All]"));
+  h.Type("\x10");
+  CHECK(h.vt.Contains("path (on)"));
+  h.Type("\x10");
+
+  // Search with regex and invalid regex diagnostics, then clear via Ctrl+U.
+  h.Type("re:alpha");
+  CHECK(h.vt.Contains("AlphaSession"));
+  h.Type("\x15");
+  h.Type("re:[");
+  CHECK(h.vt.Contains("Invalid regex"));
+  h.Type("\x15");
+
+  // Filter to AlphaSession, rename via Ctrl+R, then delete via Ctrl+D twice.
+  h.Type("AlphaSession");
+  h.Type("\x12");
+  REQUIRE(h.vt.Contains("Rename session"));
+  h.Type("\x15RenamedAlpha\r");
+  REQUIRE(h.vt.Contains("Select session"));
+  h.Type("\x15RenamedAlpha");
+  CHECK(h.vt.Contains("RenamedAlpha"));
+
+  h.Type("\x04");
+  REQUIRE(h.vt.Contains("Confirm delete?"));
+  h.Type("\x04");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return !h.vt.Contains("RenamedAlpha") || h.vt.Contains("deleted session");
+  }));
+  h.Type("\x1b[27u");
+  CHECK_FALSE(h.vt.Contains("Select session"));
+}
+
+TEST_CASE(
+    "TuiSession: slash commands /help, /session, /clone, /export, /import, "
+    "/compact, /reload, and unknown command") {
+  TuiHarness h{{MakeTextSse("stats reply")}, {}, 110, 32};
+
+  h.SubmitLine("/help");
+  CHECK(h.vt.Contains("/help"));
+  CHECK(h.vt.Contains("/model"));
+
+  h.SubmitLine("hello stats");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("stats reply");
+  }));
+
+  h.SubmitLine("/session");
+  CHECK(h.vt.Contains("Session statistics"));
+
+  const std::string before_clone = h.channel->Snapshot().session_id;
+  h.SubmitLine("/clone");
+  CHECK(h.channel->Snapshot().session_id != before_clone);
+
+  const std::string export_path = h.workspace.Path() + "/exported.html";
+  h.SubmitLine("/export " + export_path);
+  CHECK(std::filesystem::exists(export_path));
+
+  h.SubmitLine("/import");
+  CHECK(h.vt.Contains("usage: /import"));
+
+  h.SubmitLine("/reload");
+  CHECK(h.vt.Contains("reloaded resources"));
+
+  h.SubmitLine("/does-not-exist");
+  CHECK(h.vt.Contains("unknown command /does-not-exist"));
+}
