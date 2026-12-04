@@ -1718,6 +1718,7 @@ TEST_CASE(
     req.model = "oai/gpt-5.2-codex";
     req.system = "System instructions";
     req.session_id = "sess-openai-42";
+    req.cache.routing_key = "pike-p-openai-42";
     req.thinking = ThinkingLevel::kHigh;
     req.messages = {
         ModelMessage{
@@ -1743,7 +1744,7 @@ TEST_CASE(
     const auto doc = ParseJson(last_body);
     CHECK(doc["store"].get_boolean() == false);
     CHECK(doc["instructions"].get_string() == "System instructions");
-    CHECK(doc["prompt_cache_key"].get_string() == "sess-openai-42");
+    CHECK(doc["prompt_cache_key"].get_string() == "pike-p-openai-42");
     CHECK(doc["include"].get_array()[0].get_string() ==
           "reasoning.encrypted_content");
     const auto& input = doc["input"].get_array();
@@ -1753,6 +1754,15 @@ TEST_CASE(
     CHECK(input[1]["encrypted_content"].get_string() == "gAAAA_encrypted");
     CHECK(input[3]["call_id"].get_string() == "call_1");
     CHECK(input[4]["output"].get_string() == "file data");
+
+    // Empty routing_key on OpenAI Responses must not fall back to session_id.
+    InferenceRequest no_key_req;
+    no_key_req.model = "oai/gpt-5.2-codex";
+    no_key_req.session_id = "sess-openai-42";
+    no_key_req.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+    REQUIRE(PumpTask(loop, rt.Inference().Stream(no_key_req, {})).has_value());
+    CHECK_FALSE(ParseJson(last_body).get_object().contains("prompt_cache_key"));
   }
 
   SUBCASE(
@@ -1823,11 +1833,12 @@ TEST_CASE(
                                     .content = "solve"}},
           .thinking = level,
           .session_id = "compat-sess-1",
+          .cache = CachePlan{.routing_key = "pike-p-compat-1"},
       };
       REQUIRE(PumpTask(loop, rt.Inference().Stream(req, {})).has_value());
       const auto doc = ParseJson(last_body);
       CHECK(doc["model"].get_string() == "anthropic/claude-sonnet-4-5");
-      CHECK(doc["prompt_cache_key"].get_string() == "compat-sess-1");
+      CHECK(doc["prompt_cache_key"].get_string() == "pike-p-compat-1");
       if (!expected.has_value()) {
         CHECK_FALSE(doc.get_object().contains("reasoning_effort"));
       } else {
@@ -2022,7 +2033,10 @@ TEST_CASE(
     auto op_a = pike::StartTask(
         loop,
         rt.Inference().Stream(
-            InferenceRequest{.model = "local_a/m", .session_id = "sess-a"},
+            InferenceRequest{
+                .model = "local_a/m",
+                .session_id = "sess-a",
+                .cache = CachePlan{.routing_key = "pike-p-route-a"}},
             [&](const StreamEvent& e) {
               if (const auto* t = std::get_if<TextDelta>(&e)) oa += t->text;
             }),
@@ -2032,11 +2046,11 @@ TEST_CASE(
         });
     auto op_b = pike::StartTask(
         loop,
-        rt.Inference().Stream(InferenceRequest{.model = "local_b/m"},
-                              [&](const StreamEvent& e) {
-                                if (const auto* t = std::get_if<TextDelta>(&e))
-                                  ob += t->text;
-                              }),
+        rt.Inference().Stream(
+            InferenceRequest{.model = "local_b/m", .session_id = "sess-b"},
+            [&](const StreamEvent& e) {
+              if (const auto* t = std::get_if<TextDelta>(&e)) ob += t->text;
+            }),
         [&](Status st) {
           CHECK(st.has_value());
           if (--rem == 0) loop.Complete(done);
@@ -2052,14 +2066,101 @@ TEST_CASE(
       const auto body = ParseJson(r.body);
       if (r.target == "/a/v1/chat/completions") {
         saw_a = true;
-        CHECK(body["prompt_cache_key"].get_string() == "sess-a");
+        CHECK(body["prompt_cache_key"].get_string() == "pike-p-route-a");
       } else if (r.target == "/b/v1/chat/completions") {
         saw_b = true;
+        // Empty CachePlan::routing_key must not fall back to session_id.
         CHECK_FALSE(body.get_object().contains("prompt_cache_key"));
       }
     }
     CHECK(saw_a);
     CHECK(saw_b);
+  }
+
+  SUBCASE(
+      "prompt_cache_scope=off suppresses prompt_cache_key on OpenAI Chat and "
+      "Responses routes") {
+    std::vector<RecordedHttpRequest> reqs;
+    LoopbackHttpServer srv(loop, [&](std::string_view raw) {
+      auto rec = ParseRecordedRequest(raw);
+      const bool is_responses =
+          rec.target.find("/responses") != std::string::npos;
+      reqs.push_back(std::move(rec));
+      return HttpResponseScript{
+          .headers = {{"Content-Type", "text/event-stream"}},
+          .chunks =
+              {is_responses
+                   ? std::string{"event: response.completed\n"
+                                 "data: {\"type\":\"response.completed\","
+                                 "\"response\":{\"status\":\"completed\"}}\n\n"}
+                   : std::
+                         string{"data: "
+                                "{\"choices\":[{\"delta\":{\"content\":\"ok\"},"
+                                "\"finish_reason\":\"stop\"}]}\n\n"
+                                "data: [DONE]\n\n"}},
+      };
+    });
+    REQUIRE(srv.ok());
+    RuntimeConfig cfg{};
+    cfg.providers["chat_off"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = srv.BaseUrl() + "/chat/v1",
+        .prompt_cache_scope = pike::ai::PromptCacheScope::kOff,
+    };
+    cfg.providers["resp_off"] = {
+        .protocol = ProviderProtocol::kOpenAiResponses,
+        .base_url = srv.BaseUrl() + "/resp/v1",
+        .prompt_cache_scope = pike::ai::PromptCacheScope::kOff,
+    };
+    cfg.providers["chat_sess"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = srv.BaseUrl() + "/sess/v1",
+        .prompt_cache_scope = pike::ai::PromptCacheScope::kSession,
+    };
+    cfg.default_provider = "chat_sess";
+    cfg.default_model = "chat_sess/m";
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    CHECK(rt.Catalog().PromptCacheScopeFor("chat_off/m") ==
+          pike::ai::PromptCacheScope::kOff);
+    CHECK(rt.Catalog().PromptCacheScopeFor("resp_off/m") ==
+          pike::ai::PromptCacheScope::kOff);
+    CHECK(rt.Catalog().PromptCacheScopeFor("chat_sess/m") ==
+          pike::ai::PromptCacheScope::kSession);
+    // Empty spec, bare model via default_provider, and slash-containing model
+    // with explicit provider_hint all resolve identically to ResolveRoute.
+    CHECK(rt.Catalog().PromptCacheScopeFor("") ==
+          pike::ai::PromptCacheScope::kSession);
+    CHECK(rt.Catalog().PromptCacheScopeFor("bare-model") ==
+          pike::ai::PromptCacheScope::kSession);
+    CHECK(rt.Catalog().PromptCacheScopeFor("org/slash-model", "chat_sess") ==
+          pike::ai::PromptCacheScope::kSession);
+    CHECK(rt.Catalog().PromptCacheScopeFor("unknown/m") ==
+          pike::ai::PromptCacheScope::kPrefix);
+
+    REQUIRE(PumpTask(loop,
+                     rt.Inference().Stream(
+                         InferenceRequest{
+                             .model = "chat_off/m",
+                             .messages = {ModelMessage{
+                                 .role = MessageRole::kUser, .content = "hi"}},
+                             .cache = CachePlan{.routing_key = "pike-p-abc"}},
+                         {}))
+                .has_value());
+    REQUIRE(PumpTask(loop,
+                     rt.Inference().Stream(
+                         InferenceRequest{
+                             .model = "resp_off/m",
+                             .messages = {ModelMessage{
+                                 .role = MessageRole::kUser, .content = "hi"}},
+                             .cache = CachePlan{.routing_key = "pike-p-abc"}},
+                         {}))
+                .has_value());
+    REQUIRE(reqs.size() == 2);
+    CHECK_FALSE(
+        ParseJson(reqs[0].body).get_object().contains("prompt_cache_key"));
+    CHECK_FALSE(
+        ParseJson(reqs[1].body).get_object().contains("prompt_cache_key"));
   }
 }
 

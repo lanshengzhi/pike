@@ -31,6 +31,7 @@ class ContextCompiler {
     std::vector<pike::ai::ToolSchema> fallback_tools{};
     std::string session_id{};
     pike::ai::CacheRetention cache_retention{pike::ai::CacheRetention::kShort};
+    pike::ai::PromptCacheScope cache_scope{pike::ai::PromptCacheScope::kPrefix};
   };
 
   [[nodiscard]] pike::ai::InferenceRequest Compile(

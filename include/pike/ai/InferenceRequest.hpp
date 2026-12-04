@@ -47,6 +47,42 @@ enum class CacheRetention : std::uint8_t {
   return std::nullopt;
 }
 
+// Routing-key scope for OpenAI `prompt_cache_key` projection (GLOSSARY:
+// Cache Routing Key; ADR-0002).
+enum class PromptCacheScope : std::uint8_t {
+  kPrefix = 0,
+  kSession,
+  kOff,
+};
+
+[[nodiscard]] constexpr std::string_view PromptCacheScopeName(
+    PromptCacheScope scope) noexcept {
+  switch (scope) {
+    case PromptCacheScope::kPrefix:
+      return "prefix";
+    case PromptCacheScope::kSession:
+      return "session";
+    case PromptCacheScope::kOff:
+      return "off";
+  }
+  return "prefix";
+}
+
+[[nodiscard]] inline std::optional<PromptCacheScope> ParsePromptCacheScope(
+    std::string_view name) noexcept {
+  using ai_detail::EqualsIgnoreCase;
+  if (EqualsIgnoreCase(name, "prefix")) {
+    return PromptCacheScope::kPrefix;
+  }
+  if (EqualsIgnoreCase(name, "session")) {
+    return PromptCacheScope::kSession;
+  }
+  if (EqualsIgnoreCase(name, "off")) {
+    return PromptCacheScope::kOff;
+  }
+  return std::nullopt;
+}
+
 // Provider-neutral prompt-cache breakpoint plan computed by ContextCompiler
 // and projected onto provider-native cache primitives (e.g., Anthropic
 // `cache_control` breakpoints and OpenAI `prompt_cache_key`).
@@ -55,6 +91,9 @@ struct CachePlan {
   bool cache_system{true};
   bool cache_tools{true};
   std::vector<std::size_t> message_breakpoints{};
+  // Deterministic sticky-routing identifier projected onto OpenAI
+  // `prompt_cache_key` (empty omits `prompt_cache_key`).
+  std::string routing_key{};
 
   bool operator==(const CachePlan&) const = default;
 };

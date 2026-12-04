@@ -718,6 +718,8 @@ struct ModelRuntime::Impl {
         .require_api_key = auth.required,
         .extra_headers = route.extra_headers,
         .pricing = pricing,
+        .allow_prompt_cache_key =
+            route.prompt_cache_scope != PromptCacheScope::kOff,
         .connect_timeout = config.connect_timeout,
         .total_timeout = config.total_timeout,
         .idle_timeout = transport_idle,
@@ -869,6 +871,33 @@ struct ModelRuntime::Impl {
       }
     }
     return {};
+  }
+
+  [[nodiscard]] PromptCacheScope PromptCacheScopeFor(
+      std::string_view spec, std::string_view provider_hint = {}) const {
+    if (is_mock || !catalog.has_value()) {
+      return PromptCacheScope::kPrefix;
+    }
+    std::string provider;
+    const auto resolved =
+        spec.empty() ? ResolveRoute(spec)
+                     : ResolveRouteExplicit(
+                           spec, provider_hint.empty()
+                                     ? std::string_view{default_provider}
+                                     : provider_hint);
+    if (resolved.has_value() && !resolved->provider.empty()) {
+      provider = resolved->provider;
+    } else if (!provider_hint.empty()) {
+      provider = std::string{provider_hint};
+    } else {
+      provider = ExtractProviderPrefix(spec);
+    }
+    if (provider.empty()) {
+      return PromptCacheScope::kPrefix;
+    }
+    const auto route = catalog->EffectiveRoute(provider);
+    return route.has_value() ? route->prompt_cache_scope
+                             : PromptCacheScope::kPrefix;
   }
 
   [[nodiscard]] static std::optional<ThinkingLevel> ClampOptionalThinking(
@@ -2460,6 +2489,12 @@ std::string ModelRuntime::ConstCatalogView::ExtractProviderPrefix(
   return impl_ != nullptr ? impl_->ExtractProviderPrefix(spec) : std::string{};
 }
 
+PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  return impl_ != nullptr ? impl_->PromptCacheScopeFor(spec, provider_hint)
+                          : PromptCacheScope::kPrefix;
+}
+
 std::vector<ThinkingLevel>
 ModelRuntime::ConstCatalogView::AvailableThinkingLevels(
     std::string_view model) const {
@@ -2575,6 +2610,11 @@ ProviderWireInfo ModelRuntime::CatalogView::ResolveWireInfo(
 std::string ModelRuntime::CatalogView::ExtractProviderPrefix(
     std::string_view spec) const {
   return ConstCatalogView{*this}.ExtractProviderPrefix(spec);
+}
+
+PromptCacheScope ModelRuntime::CatalogView::PromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  return ConstCatalogView{*this}.PromptCacheScopeFor(spec, provider_hint);
 }
 
 std::vector<ThinkingLevel> ModelRuntime::CatalogView::AvailableThinkingLevels(

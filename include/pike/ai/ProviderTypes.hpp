@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/support/Result.hpp"
@@ -102,6 +103,7 @@ struct ProviderRouteConfig {
   std::string api_key{};
   std::string stored_api_key{};
   std::map<std::string, std::string> extra_headers{};
+  PromptCacheScope prompt_cache_scope{PromptCacheScope::kPrefix};
 };
 
 enum class ProviderAuthMode : std::uint8_t {

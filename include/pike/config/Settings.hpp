@@ -68,6 +68,9 @@ struct ProviderEndpointConfig {
   std::string base_url{};
   std::string api_key_env{};
   std::map<std::string, std::string> extra_headers{};
+  // Optional per-provider OpenAI `prompt_cache_key` routing scope:
+  // "prefix" (default), "session", or "off".
+  std::optional<std::string> prompt_cache_scope{};
   std::vector<DeclaredModelConfig> models{};
 
   bool operator==(const ProviderEndpointConfig&) const = default;

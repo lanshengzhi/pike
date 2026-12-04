@@ -886,6 +886,7 @@ struct SessionCoordinator::Impl::PromptRun
         .fallback_tools = host.Pipeline().ToolSchemas(),
         .session_id = std::string{host.History().session_id()},
         .cache_retention = pike::ai::CacheRetention::kShort,
+        .cache_scope = host.EffectivePromptCacheScope(),
     };
   }
 

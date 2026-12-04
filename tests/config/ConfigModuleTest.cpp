@@ -312,6 +312,7 @@ TEST_CASE(
         .protocol = "openai_chat_completions",
         .base_url = "http://127.0.0.1:4000/v1",
         .api_key_env = "GW_TOK",
+        .prompt_cache_scope = "session",
         .models = {
             {.id = "gw-pro",
              .context_window = 200000,
@@ -350,10 +351,29 @@ TEST_CASE(
     CHECK(document["providers"].get_object().contains("keep"));
     CHECK_FALSE(
         document["providers"]["local_gw"].get_object().contains("api_key"));
+    CHECK(
+        document["providers"]["local_gw"]["prompt_cache_scope"].get_string() ==
+        "session");
 
+    // Invalid prompt_cache_scope emits a warning diagnostic and resets to
+    // default (std::nullopt).
+    WriteFileWithParents(
+        cdir + "/config.json",
+        R"({"providers":{"bad_scope":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","prompt_cache_scope":"bogus"}}})");
+    const auto bad = pike::config::LoadSettings(pdir, cdir, false);
+    REQUIRE(bad.merged.providers.contains("bad_scope"));
+    CHECK_FALSE(
+        bad.merged.providers.at("bad_scope").prompt_cache_scope.has_value());
+    CHECK(std::ranges::any_of(bad.diagnostics, [](const auto& d) {
+      return d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.message.find("prompt_cache_scope") != std::string::npos;
+    }));
+
+    // Restore original config before testing provider removal.
+    REQUIRE(pike::config::UpdateUserSettings(cdir, patch).has_value());
     pike::config::UserSettingsPatch rm;
     rm.providers["local_gw"] = std::nullopt;
-    rm.providers["keep"] = std::nullopt;
+    rm.providers["bad_scope"] = std::nullopt;
     rm.clear_default_model = true;
     REQUIRE(pike::config::UpdateUserSettings(cdir, rm).has_value());
     const auto after = pike::config::LoadSettings(pdir, cdir, false);

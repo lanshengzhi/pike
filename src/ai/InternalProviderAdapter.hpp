@@ -46,6 +46,7 @@ struct ProtocolAdapterConfig {
   std::string anthropic_version{"2023-06-01"};
   std::map<std::string, std::string> extra_headers{};
   std::optional<ModelPricing> pricing{};
+  bool allow_prompt_cache_key{true};
   std::chrono::milliseconds connect_timeout{10'000};
   std::chrono::milliseconds total_timeout{300'000};
   std::chrono::milliseconds idle_timeout{120'000};

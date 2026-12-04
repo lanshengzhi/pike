@@ -4,6 +4,7 @@
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
+#include <glaze/glaze.hpp>
 
 #include <pike/ai/ModelRuntime.hpp>
 #include <pike/ai/StreamEvent.hpp>
@@ -235,13 +236,123 @@ TEST_CASE(
 
   REQUIRE(requests.size() == 2);
   CHECK(requests[0].find("\"model\":\"model-a\"") != std::string::npos);
-  CHECK(requests[0].find("\"prompt_cache_key\":\"s-router\"") !=
+  CHECK(requests[0].find("\"prompt_cache_key\":\"pike-p-") !=
+        std::string::npos);
+  CHECK(requests[0].find("\"prompt_cache_key\":\"s-router\"") ==
         std::string::npos);
   CHECK(requests[1].find("\"model\":\"model-b\"") != std::string::npos);
   CHECK_FALSE(coord.Submit(SessionCommand{SwitchModel{.model = "missing/m"}})
                   .has_value());
   // Failed switch preserves previous model and metadata.
   CHECK(coord.Snapshot().model == "local/model-b");
+}
+
+TEST_CASE(
+    "SessionCoordinator: prompt_cache_scope controls prefix, session, and off "
+    "routing keys") {
+  pike::EventLoop loop;
+  pike::test::TempDir workspace;
+
+  std::vector<std::string> bodies;
+  pike::testing::LoopbackHttpServer server(loop, [&](std::string_view raw) {
+    const std::size_t sep = raw.find("\r\n\r\n");
+    bodies.emplace_back(sep == std::string_view::npos ? raw
+                                                      : raw.substr(sep + 4));
+    return OpenAiReply("ok");
+  });
+  REQUIRE(server.ok());
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  pike::ai::RuntimeConfig rcfg;
+  rcfg.providers["pref"] = {
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/pref/v1",
+      .prompt_cache_scope = pike::ai::PromptCacheScope::kPrefix,
+  };
+  rcfg.providers["sess"] = {
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/sess/v1",
+      .prompt_cache_scope = pike::ai::PromptCacheScope::kSession,
+  };
+  rcfg.providers["off"] = {
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/off/v1",
+      .prompt_cache_scope = pike::ai::PromptCacheScope::kOff,
+  };
+  rcfg.default_model = "pref/m";
+  auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  auto extract_key = [](std::string_view body) -> std::optional<std::string> {
+    glz::generic doc{};
+    if (glz::read_json(doc, body) || !doc.is_object()) {
+      return std::nullopt;
+    }
+    const auto& obj = doc.get_object();
+    const auto it = obj.find("prompt_cache_key");
+    if (it == obj.end() || !it->second.is_string()) {
+      return std::nullopt;
+    }
+    return it->second.get_string();
+  };
+
+  // Two distinct sessions with identical system prompt & tools share one
+  // deterministic prefix routing key and keep it across turns.
+  auto s1 = pike::test::OpenInMemorySession(
+      loop, models, pipeline, "session-alpha",
+      {.system_prompt = "Shared system", .model = "pref/m"});
+  auto s2 = pike::test::OpenInMemorySession(
+      loop, models, pipeline, "session-beta",
+      {.system_prompt = "Shared system", .model = "pref/m"});
+  auto s3 = pike::test::OpenInMemorySession(
+      loop, models, pipeline, "session-gamma",
+      {.system_prompt = "Different system", .model = "pref/m"});
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s1, SubmitPrompt{"turn 1"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s1, SubmitPrompt{"turn 2"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s2, SubmitPrompt{"fresh"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s3, SubmitPrompt{"other"})
+              .has_value());
+
+  // Session-scoped provider emits the session_id; off-scoped omits the field.
+  auto s_sess = pike::test::OpenInMemorySession(
+      loop, models, pipeline, "session-isolated",
+      {.system_prompt = "Shared system", .model = "sess/m"});
+  auto s_off = pike::test::OpenInMemorySession(
+      loop, models, pipeline, "session-off",
+      {.system_prompt = "Shared system", .model = "off/m"});
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s_sess, SubmitPrompt{"hi"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, *s_off, SubmitPrompt{"hi"})
+              .has_value());
+
+  REQUIRE(bodies.size() == 6);
+  const auto k1_t1 = extract_key(bodies[0]);
+  const auto k1_t2 = extract_key(bodies[1]);
+  const auto k2 = extract_key(bodies[2]);
+  const auto k3 = extract_key(bodies[3]);
+  const auto k_sess = extract_key(bodies[4]);
+  const auto k_off = extract_key(bodies[5]);
+
+  REQUIRE(k1_t1.has_value());
+  if (k1_t1.has_value()) {
+    CHECK_FALSE(k1_t1->empty());
+    CHECK(k1_t1->size() <= 64);
+    CHECK(*k1_t1 != "session-alpha");
+    CHECK(k1_t2 == k1_t1);
+    CHECK(k2 == k1_t1);
+  }
+  REQUIRE(k3.has_value());
+  if (k3.has_value() && k1_t1.has_value()) {
+    CHECK(*k3 != *k1_t1);
+  }
+  CHECK(k_sess == std::optional<std::string>{"session-isolated"});
+  CHECK_FALSE(k_off.has_value());
 }
 
 TEST_CASE(

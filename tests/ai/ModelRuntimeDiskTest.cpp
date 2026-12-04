@@ -272,7 +272,7 @@ TEST_CASE(
     // Project-local .pike/config.json is gated by saved Project Trust.
     REQUIRE(TryWriteFileWithParents(
         opts.cwd + "/.pike/config.json",
-        R"({"providers":{"proj_gw":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4123/v1"}}})"));
+        R"({"providers":{"proj_gw":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4123/v1","prompt_cache_scope":"off"},"sess_gw":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4123/v1","prompt_cache_scope":"session"}}})"));
 
     {
       ScopedEnv offline_env{"PIKE_OFFLINE", "true"};
@@ -283,6 +283,8 @@ TEST_CASE(
       auto rt_res = ModelRuntime::Open(http, custom);
       REQUIRE(rt_res.has_value());
       CHECK(rt_res->Catalog().IsOffline());
+      CHECK(rt_res->Catalog().PromptCacheScopeFor("gw/alpha") ==
+            pike::ai::PromptCacheScope::kPrefix);
       CHECK(rt_res->Catalog().FindProvider("proj_gw") == std::nullopt);
       const auto gw = rt_res->Catalog().FindProvider("gw");
       REQUIRE(gw.has_value());
@@ -312,6 +314,10 @@ TEST_CASE(
       auto trusted_rt = ModelRuntime::Open(http, opts);
       REQUIRE(trusted_rt.has_value());
       CHECK(trusted_rt->Catalog().FindProvider("proj_gw").has_value());
+      CHECK(trusted_rt->Catalog().PromptCacheScopeFor("proj_gw/m") ==
+            pike::ai::PromptCacheScope::kOff);
+      CHECK(trusted_rt->Catalog().PromptCacheScopeFor("sess_gw/m") ==
+            pike::ai::PromptCacheScope::kSession);
     }
 
     // PIKE_PROVIDER=mock opens mock runtime when allow_env_mock is true, and is
@@ -712,6 +718,7 @@ TEST_CASE(
             "legacy_gw": {
               "protocol": "openai_chat_completions",
               "base_url": "http://127.0.0.1:18080/v1",
+              "prompt_cache_scope": "session",
               "extra_headers": {
                 "Authorization": "Bearer sk-legacy-secret",
                 "X-Custom-Header": "keep-me"
@@ -733,6 +740,9 @@ TEST_CASE(
     CHECK(saved_cfg->find("Authorization") == std::string::npos);
     CHECK(saved_cfg->find("X-Custom-Header") != std::string::npos);
     CHECK(saved_cfg->find("keep-me") != std::string::npos);
+    CHECK(saved_cfg->find("\"prompt_cache_scope\"") != std::string::npos);
+    CHECK(rt.Catalog().PromptCacheScopeFor("legacy_gw/m") ==
+          pike::ai::PromptCacheScope::kSession);
   }
 
   SUBCASE(

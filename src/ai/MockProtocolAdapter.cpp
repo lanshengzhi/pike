@@ -64,6 +64,7 @@ struct CaptureCachePlan {
   bool cache_system{true};
   bool cache_tools{true};
   std::vector<std::size_t> message_breakpoints{};
+  std::string routing_key{};
 };
 
 struct CaptureRequest {
@@ -235,6 +236,7 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   capture.cache.message_breakpoints.assign(
       request.cache.message_breakpoints.begin(),
       request.cache.message_breakpoints.end());
+  capture.cache.routing_key = request.cache.routing_key;
   capture.tools.reserve(request.tools.size());
   for (const ToolSchema& tool : request.tools) {
     capture.tools.push_back(tool.name);

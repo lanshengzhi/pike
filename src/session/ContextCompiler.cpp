@@ -2,6 +2,7 @@
 
 #include "ContextWindow.hpp"
 #include "ConversationHistory.hpp"
+#include "pike/support/Sha256.hpp"
 
 #include <cstddef>
 #include <string>
@@ -158,16 +159,65 @@ void MergeUserMessage(pike::ai::ModelMessage& dst, pike::ai::ModelMessage src) {
   }
 }
 
+std::string ComputePrefixRoutingKey(
+    std::string_view system, const std::vector<pike::ai::ToolSchema>& tools) {
+  if (system.empty() && tools.empty()) {
+    return {};
+  }
+  auto append_field = [](std::string& out, std::string_view tag,
+                         std::string_view value) {
+    out.append(tag);
+    out.push_back(':');
+    out.append(std::to_string(value.size()));
+    out.push_back(':');
+    out.append(value);
+    out.push_back('\n');
+  };
+
+  std::size_t reserve_bytes = system.size() + 32;
+  for (const pike::ai::ToolSchema& t : tools) {
+    reserve_bytes +=
+        t.name.size() + t.description.size() + t.parameters_json.size() + 48;
+  }
+  std::string canonical;
+  canonical.reserve(reserve_bytes);
+  append_field(canonical, "s", system);
+  for (const pike::ai::ToolSchema& t : tools) {
+    append_field(canonical, "tn", t.name);
+    append_field(canonical, "td", t.description);
+    append_field(canonical, "tp", t.parameters_json);
+  }
+  return "pike-p-" + pike::Sha256Hex(canonical).substr(0, 32);
+}
+
 pike::ai::CachePlan ComputeCachePlan(
+    std::string_view system,
     const std::vector<pike::ai::ModelMessage>& messages,
-    const std::vector<pike::ai::ToolSchema>& tools,
-    pike::ai::CacheRetention retention) {
+    const std::vector<pike::ai::ToolSchema>& tools, std::string_view session_id,
+    pike::ai::CacheRetention retention, pike::ai::PromptCacheScope scope) {
   pike::ai::CachePlan plan;
   plan.retention = retention;
   plan.cache_system = true;
   plan.cache_tools = !tools.empty();
 
-  if (retention == pike::ai::CacheRetention::kNone || messages.empty()) {
+  if (retention == pike::ai::CacheRetention::kNone) {
+    return plan;
+  }
+
+  switch (scope) {
+    case pike::ai::PromptCacheScope::kPrefix:
+      plan.routing_key = ComputePrefixRoutingKey(system, tools);
+      break;
+    case pike::ai::PromptCacheScope::kSession:
+      if (!session_id.empty()) {
+        plan.routing_key = std::string{session_id.substr(0, 64)};
+      }
+      break;
+    case pike::ai::PromptCacheScope::kOff:
+      break;
+  }
+
+  if (messages.empty()) {
     return plan;
   }
 
@@ -290,9 +340,10 @@ pike::ai::InferenceRequest CompileEntries(
     }
   }
 
-  // 4. Compute CachePlan breakpoint.
-  request.cache = ComputeCachePlan(request.messages, request.tools,
-                                   options.cache_retention);
+  // 4. Compute CachePlan breakpoint and routing key.
+  request.cache = ComputeCachePlan(
+      request.system, request.messages, request.tools, request.session_id,
+      options.cache_retention, options.cache_scope);
   return request;
 }
 

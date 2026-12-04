@@ -107,7 +107,8 @@ glz::generic BuildCompatMessage(const ModelMessage& msg) {
 }
 
 pike::Result<std::string> EncodeOpenAiCompatRequestJson(
-    const InferenceRequest& request, std::string_view provider_prefix) {
+    const InferenceRequest& request, std::string_view provider_prefix,
+    bool allow_prompt_cache_key) {
   const std::string wire_model =
       provider_prefix.empty()
           ? request.model
@@ -133,8 +134,8 @@ pike::Result<std::string> EncodeOpenAiCompatRequestJson(
     root["reasoning_effort"] = std::string{ThinkingLevelName(request.thinking)};
   }
   if (request.cache.retention != CacheRetention::kNone &&
-      !request.session_id.empty()) {
-    root["prompt_cache_key"] = request.session_id.substr(0, 64);
+      allow_prompt_cache_key && !request.cache.routing_key.empty()) {
+    root["prompt_cache_key"] = request.cache.routing_key.substr(0, 64);
   }
   glz::generic::array_t msgs;
   msgs.reserve(request.messages.size() + (request.system.empty() ? 0 : 1));
@@ -182,7 +183,8 @@ class OpenAiChatProtocolAdapter final : public InternalProviderAdapter {
     }
     PIKE_ASSIGN_OR_RETURN(
         std::string body,
-        EncodeOpenAiCompatRequestJson(request, config_.provider_name));
+        EncodeOpenAiCompatRequestJson(request, config_.provider_name,
+                                      config_.allow_prompt_cache_key));
     const std::string auth =
         config_.api_key.empty() ? "" : ("Bearer " + config_.api_key);
     auto req =

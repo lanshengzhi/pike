@@ -3,6 +3,7 @@
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike_json/JsonWrite.hpp"
 
 #include <glaze/glaze.hpp>
@@ -36,6 +37,7 @@ struct ProviderEndpointWriteWire {
   std::optional<std::string> base_url{};
   std::optional<std::string> api_key_env{};
   std::optional<std::map<std::string, std::string>> extra_headers{};
+  std::optional<std::string> prompt_cache_scope{};
   std::optional<std::vector<DeclaredModelConfig>> models{};
 };
 
@@ -605,6 +607,22 @@ Settings DecodeSettings(const glz::generic::object_t& obj,
                                                 scope_label, diagnostics);
     }
   }
+  for (auto& [pname, cfg] : out.providers) {
+    if (!cfg.prompt_cache_scope.has_value()) {
+      continue;
+    }
+    std::string norm = pike::ToLowerAscii(*cfg.prompt_cache_scope);
+    if (settings_codec::OneOf(norm, {"prefix", "session", "off"})) {
+      cfg.prompt_cache_scope = std::move(norm);
+    } else {
+      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
+               "invalid " + std::string{scope_label} +
+                   " config.json key 'providers." + pname +
+                   ".prompt_cache_scope': expected 'prefix', 'session', or "
+                   "'off'");
+      cfg.prompt_cache_scope.reset();
+    }
+  }
   SanitizeSettings(out);
   return out;
 }
@@ -703,6 +721,9 @@ pike::Result<glz::generic> SerializeProviderEndpointToJson(
   }
   if (!cfg.extra_headers.empty()) {
     wire.extra_headers = cfg.extra_headers;
+  }
+  if (cfg.prompt_cache_scope.has_value() && !cfg.prompt_cache_scope->empty()) {
+    wire.prompt_cache_scope = cfg.prompt_cache_scope;
   }
   if (!cfg.models.empty()) {
     wire.models = cfg.models;

@@ -279,6 +279,14 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
   RuntimeConfig& cfg = out.runtime_config;
   for (const auto& [name, ep] : loaded.merged.providers) {
     const auto parsed = ParseProviderProtocol(ep.protocol);
+    PromptCacheScope cache_scope = PromptCacheScope::kPrefix;
+    if (ep.prompt_cache_scope.has_value()) {
+      if (const auto parsed_scope =
+              ParsePromptCacheScope(*ep.prompt_cache_scope);
+          parsed_scope.has_value()) {
+        cache_scope = *parsed_scope;
+      }
+    }
     ProviderRouteConfig route{
         .protocol = parsed,
         .protocol_name = parsed.has_value()
@@ -287,6 +295,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
         .base_url = ep.base_url,
         .api_key_env = ep.api_key_env,
         .extra_headers = ep.extra_headers,
+        .prompt_cache_scope = cache_scope,
     };
     cfg.providers.emplace(name, std::move(route));
 

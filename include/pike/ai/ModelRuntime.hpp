@@ -357,6 +357,8 @@ class ModelRuntime {
         std::string_view provider) const;
     [[nodiscard]] std::string ExtractProviderPrefix(
         std::string_view spec) const;
+    [[nodiscard]] PromptCacheScope PromptCacheScopeFor(
+        std::string_view spec, std::string_view provider_hint = {}) const;
     [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
         std::string_view model) const;
     [[nodiscard]] std::vector<ModelInfo> FilterModels(
@@ -404,6 +406,8 @@ class ModelRuntime {
         std::string_view provider) const;
     [[nodiscard]] std::string ExtractProviderPrefix(
         std::string_view spec) const;
+    [[nodiscard]] PromptCacheScope PromptCacheScopeFor(
+        std::string_view spec, std::string_view provider_hint = {}) const;
     [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
         std::string_view model) const;
     [[nodiscard]] std::vector<ModelInfo> FilterModels(

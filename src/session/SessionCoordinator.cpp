@@ -914,6 +914,11 @@ CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   return config.compaction.ResolvedForModel(provider, model_id);
 }
 
+pike::ai::PromptCacheScope SessionCoordinator::Impl::EffectivePromptCacheScope()
+    const {
+  return models.Catalog().PromptCacheScopeFor(config.model, config.provider);
+}
+
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
   const auto weak = lifetime.Weak();

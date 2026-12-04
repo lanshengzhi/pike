@@ -325,7 +325,7 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
 };
 
 pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
-    const InferenceRequest& request) {
+    const InferenceRequest& request, bool allow_prompt_cache_key) {
   const std::string bare = detail::StripProviderPrefix(request.model, "openai");
   if (bare.empty()) {
     return pike::Fail(
@@ -341,8 +341,8 @@ pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
   root["include"].data = std::move(inc);
   if (!request.system.empty()) root["instructions"] = request.system;
   if (request.cache.retention != CacheRetention::kNone &&
-      !request.session_id.empty()) {
-    root["prompt_cache_key"] = request.session_id.substr(0, 64);
+      allow_prompt_cache_key && !request.cache.routing_key.empty()) {
+    root["prompt_cache_key"] = request.cache.routing_key.substr(0, 64);
     if (request.cache.retention == CacheRetention::kLong) {
       root["prompt_cache_retention"] = "24h";
     }
@@ -396,7 +396,8 @@ class OpenAiResponsesProtocolAdapter final : public InternalProviderAdapter {
                         "config.json");
     }
     PIKE_ASSIGN_OR_RETURN(std::string body,
-                          EncodeOpenAiResponsesRequestJson(request));
+                          EncodeOpenAiResponsesRequestJson(
+                              request, config_.allow_prompt_cache_key));
     const std::string auth =
         config_.api_key.empty() ? "" : ("Bearer " + config_.api_key);
     auto req = MakeSseRequest(

@@ -63,8 +63,12 @@ The standardized, product-neutral model input consisting of system instructions,
 _Avoid_: Session history, conversation record variant
 
 **Cache Plan**:
-The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime and stable prefix breakpoints across system instructions, tool declarations, and conversation messages.
+The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime, stable prefix breakpoints across system instructions, tool declarations, and conversation messages, and the resolved Cache Routing Key.
 _Avoid_: Implicit provider heuristic, scattered cache flags
+
+**Cache Routing Key**:
+The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions with identical frozen instructions and tool declarations while preventing mid-session replica drift), session-isolated (partitioned per session), or disabled (omitted).
+_Avoid_: Hardcoded endpoint URL checks, adapter-side session-id fallback
 
 **Model Runtime**:
 The single concrete runtime module in `pike_ai` that owns provider configuration, `Provider Credential Store` resolution, live onboarding probes, `Model Catalog` lifecycle, stream idle-timeout enforcement, and direct inference dispatch across headless CLI, live sessions, and offline mock runs.
@@ -95,7 +99,7 @@ The built-in deterministic internal Provider Adapter mounted via `Model Runtime`
 _Avoid_: External mock server, test-only stub, outer virtual test double
 
 **Session Affinity**:
-The association of inference requests with a session so that an upstream provider can recognize turns belonging to that session for prompt caching and routing.
+The association of inference requests with a session identity for correlation and, when a provider route selects session-scoped cache routing, per-session upstream prompt-cache isolation.
 _Avoid_: Session metadata, auth token
 
 ### Session Lifecycle and Queuing
