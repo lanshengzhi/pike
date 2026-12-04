@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -375,12 +376,16 @@ sigset_t MakeTerminalSignalMask() noexcept {
   sigemptyset(&mask);
   sigaddset(&mask, SIGWINCH);
   sigaddset(&mask, SIGTSTP);
+  sigaddset(&mask, SIGHUP);
+  sigaddset(&mask, SIGTERM);
+  sigaddset(&mask, SIGPIPE);
   return mask;
 }
 
-// Blocks SIGWINCH and SIGTSTP on the calling thread for its lifetime so any
-// helper threads spawned afterwards inherit the blocked mask and never steal
-// process-directed signals from signalfd.
+// Blocks terminal lifecycle signals (SIGWINCH, SIGTSTP, SIGHUP, SIGTERM,
+// SIGPIPE) on the calling thread for its lifetime so any helper threads
+// spawned afterwards inherit the blocked mask and never steal process-directed
+// signals from signalfd.
 class ScopedTerminalSignalMask {
  public:
   ScopedTerminalSignalMask() noexcept : mask_(MakeTerminalSignalMask()) {
@@ -389,6 +394,20 @@ class ScopedTerminalSignalMask {
 
   ~ScopedTerminalSignalMask() {
     if (blocked_) {
+      // Drain any pending SIGPIPE generated after signalfd teardown so
+      // restoring `previous_` cannot raise SIGPIPE on exit.
+      if (sigismember(&previous_, SIGPIPE) == 0) {
+        sigset_t pipe_set{};
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        sigset_t pending{};
+        sigemptyset(&pending);
+        if (::sigpending(&pending) == 0 &&
+            sigismember(&pending, SIGPIPE) == 1) {
+          const timespec zero{.tv_sec = 0, .tv_nsec = 0};
+          (void)::sigtimedwait(&pipe_set, nullptr, &zero);
+        }
+      }
       (void)::pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
     }
   }
@@ -407,38 +426,53 @@ class ScopedTerminalSignalMask {
   bool blocked_{false};
 };
 
-// SIGWINCH and SIGTSTP via signalfd keep resize and background-suspend
-// handling on the single-threaded epoll EventLoop (ADR-0001).
+// SIGWINCH, SIGTSTP, SIGHUP, SIGTERM, and SIGPIPE via signalfd keep resize,
+// suspend, and graceful termination on the single-threaded epoll EventLoop
+// (ADR-0001).
 class TerminalSignalWatcher {
  public:
   TerminalSignalWatcher(pike::EventLoop& loop,
                         std::move_only_function<void()> on_resize,
-                        std::move_only_function<void()> on_suspend)
+                        std::move_only_function<void()> on_suspend,
+                        std::move_only_function<void(int)> on_terminate)
       : loop_(loop) {
     if (!signal_mask_.blocked()) {
+      status_ = pike::Fail(pike::ErrorCode::kIoError,
+                           "failed to block terminal lifecycle signals");
       return;
     }
     fd_.Reset(::signalfd(-1, &signal_mask_.mask(), SFD_NONBLOCK | SFD_CLOEXEC));
     if (!fd_) {
+      status_ =
+          pike::Fail(pike::ErrorCode::kIoError,
+                     std::string{"signalfd failed: "} + std::strerror(errno));
       return;
     }
     const int raw_fd = fd_.Get();
     const pike::Status registered = loop.RegisterFd(
         raw_fd, EPOLLIN,
         [fd = raw_fd, on_resize = std::move(on_resize),
-         on_suspend = std::move(on_suspend)](std::uint32_t) mutable {
+         on_suspend = std::move(on_suspend),
+         on_terminate = std::move(on_terminate)](std::uint32_t) mutable {
           bool saw_winch = false;
           bool saw_tstp = false;
+          int term_signo = 0;
           signalfd_siginfo info{};
           while (::read(fd, &info, sizeof(info)) ==
                  static_cast<ssize_t>(sizeof(info))) {
-            if (info.ssi_signo == SIGTSTP) {
+            if (info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) {
+              if (term_signo == 0) {
+                term_signo = static_cast<int>(info.ssi_signo);
+              }
+            } else if (info.ssi_signo == SIGTSTP) {
               saw_tstp = true;
             } else if (info.ssi_signo == SIGWINCH) {
               saw_winch = true;
             }
           }
-          if (saw_tstp) {
+          if (term_signo != 0) {
+            if (on_terminate) on_terminate(term_signo);
+          } else if (saw_tstp) {
             if (on_suspend) on_suspend();
           } else if (saw_winch) {
             if (on_resize) on_resize();
@@ -446,8 +480,11 @@ class TerminalSignalWatcher {
         });
     if (!registered.has_value()) {
       (void)fd_.Close();
+      status_ = registered;
     }
   }
+
+  [[nodiscard]] const pike::Status& status() const noexcept { return status_; }
 
   ~TerminalSignalWatcher() {
     if (fd_.Valid()) {
@@ -456,14 +493,23 @@ class TerminalSignalWatcher {
     }
   }
 
-  void DrainPending() const noexcept {
+  // Drains queued signals after returning from an external editor or SIGTSTP
+  // suspend, returning any SIGHUP/SIGTERM that arrived in the meantime so
+  // termination is never silently dropped.
+  [[nodiscard]] int DrainPending() const noexcept {
     if (!fd_) {
-      return;
+      return 0;
     }
+    int term_signo = 0;
     signalfd_siginfo info{};
     while (::read(fd_.Get(), &info, sizeof(info)) ==
            static_cast<ssize_t>(sizeof(info))) {
+      if ((info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) &&
+          term_signo == 0) {
+        term_signo = static_cast<int>(info.ssi_signo);
+      }
     }
+    return term_signo;
   }
 
   TerminalSignalWatcher(const TerminalSignalWatcher&) = delete;
@@ -475,6 +521,7 @@ class TerminalSignalWatcher {
   pike::EventLoop& loop_;
   ScopedTerminalSignalMask signal_mask_{};
   pike::UniqueFd fd_{};
+  pike::Status status_{pike::Ok()};
 };
 
 // Concrete POSIX TTY adapter implementing TerminalPort for RunTui.
@@ -1023,52 +1070,83 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
   const pike::OpId lifetime_op = loop.CreateOp();
   PosixTerminalPort port{loop, *raw, lifetime_op};
   TuiSession session{channel, port, options, init_size.columns, init_size.rows};
-  session.Start();
-  if (active_session) {
-    *active_session = &session;
-  }
 
-  const pike::Status registered = loop.RegisterFd(
-      STDIN_FILENO, EPOLLIN, [&session](std::uint32_t /*events*/) {
-        std::array<char, 4096> buffer{};
-        const ssize_t bytes =
-            ::read(STDIN_FILENO, buffer.data(), buffer.size());
-        if (bytes > 0) {
-          session.SendInputBytes(
-              std::string_view(buffer.data(), static_cast<std::size_t>(bytes)));
-        } else if (bytes == 0) {
-          session.HandleEof(0);
-        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-          session.HandleEof(1);
-        }
-      });
-  if (!registered.has_value()) {
-    if (active_session) {
-      *active_session = nullptr;
-    }
-    session.Stop();
-    std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
-    return 2;
-  }
-
+  int signal_exit_code = 0;
   pike::Status pumped;
   {
     auto sync_resize = [&session]() {
       const TerminalSize sz = QueryTerminalSize(STDOUT_FILENO);
       session.Resize(sz.columns, sz.rows);
     };
+    auto on_terminate = [&session, &signal_exit_code](int signo) {
+      if (signal_exit_code == 0) {
+        signal_exit_code = 128 + signo;
+      }
+      session.HandleEof(signal_exit_code);
+    };
     TerminalSignalWatcher signal_watcher{
-        loop, sync_resize, [&session]() { session.HandleSuspendSignal(); }};
-    port.SetDrainSignals(
-        [&signal_watcher]() { signal_watcher.DrainPending(); });
+        loop, sync_resize, [&session]() { session.HandleSuspendSignal(); },
+        on_terminate};
+    if (!signal_watcher.status().has_value()) {
+      std::fprintf(stderr, "%s\n",
+                   pike::FormatError(signal_watcher.status().error()).c_str());
+      return 2;
+    }
+
+    session.Start();
+    if (active_session) {
+      *active_session = &session;
+    }
+
+    const pike::Status registered = loop.RegisterFd(
+        STDIN_FILENO, EPOLLIN,
+        [&session, &signal_watcher, on_terminate](std::uint32_t /*events*/) {
+          std::array<char, 4096> buffer{};
+          const ssize_t bytes =
+              ::read(STDIN_FILENO, buffer.data(), buffer.size());
+          if (bytes > 0) {
+            session.SendInputBytes(std::string_view(
+                buffer.data(), static_cast<std::size_t>(bytes)));
+          } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN &&
+                                    errno != EWOULDBLOCK)) {
+            if (const int term_signo = signal_watcher.DrainPending();
+                term_signo != 0) {
+              on_terminate(term_signo);
+            } else {
+              session.HandleEof(bytes == 0 ? 0 : 1);
+            }
+          }
+        });
+    if (!registered.has_value()) {
+      if (active_session) {
+        *active_session = nullptr;
+      }
+      session.Stop();
+      std::fprintf(stderr, "%s\n",
+                   pike::FormatError(registered.error()).c_str());
+      return 2;
+    }
+
+    port.SetDrainSignals([&signal_watcher, on_terminate]() {
+      if (const int term_signo = signal_watcher.DrainPending();
+          term_signo != 0) {
+        on_terminate(term_signo);
+      }
+    });
     if (const TerminalSize sz = QueryTerminalSize(STDOUT_FILENO);
         sz.columns != init_size.columns || sz.rows != init_size.rows) {
       session.Resize(sz.columns, sz.rows);
     }
     pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
+    (void)loop.RemoveFd(STDIN_FILENO);
+    if (signal_exit_code == 0) {
+      if (const int term_signo = signal_watcher.DrainPending();
+          term_signo != 0) {
+        signal_exit_code = 128 + term_signo;
+      }
+    }
     port.SetDrainSignals({});
   }
-  (void)loop.RemoveFd(STDIN_FILENO);
   if (active_session) {
     *active_session = nullptr;
   }
@@ -1077,15 +1155,19 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
     std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
     return 1;
   }
-  return session.ExitCode();
+  return signal_exit_code != 0 ? signal_exit_code : session.ExitCode();
 }
 
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
-  // Block SIGWINCH/SIGTSTP before SessionChannel::Open() spawns OffloadPool
-  // or library helper threads so every thread inherits the blocked mask.
+  // Block terminal lifecycle signals before SessionChannel::Open() spawns
+  // OffloadPool or library helper threads so every thread inherits the mask.
   const ScopedTerminalSignalMask early_signal_mask;
+  if (!early_signal_mask.blocked()) {
+    std::fprintf(stderr, "failed to block terminal lifecycle signals\n");
+    return 2;
+  }
   auto needs_trust_prompt = std::make_shared<bool>(false);
   auto startup_trust_check = std::make_shared<bool>(true);
   pike::frontend::SessionChannel::Options runtime_options = options.runtime;

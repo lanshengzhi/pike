@@ -537,7 +537,6 @@ namespace {
 [[noreturn]] void ExecInChild(
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
     pid_t parent_pid, const CaughtSignals& caught_signals,
-    const sigset_t* saved_sigmask,
     const std::optional<std::string>& working_directory, char* const* argv_ptrs,
     char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
@@ -598,9 +597,12 @@ namespace {
     ::environ = envp_ptrs;
   }
   ResetCaughtSignalsToDefault(caught_signals);
-  if (saved_sigmask != nullptr) {
-    (void)::sigprocmask(SIG_SETMASK, saved_sigmask, nullptr);
-  }
+  // Start every child with an empty signal mask so parent signalfd masks
+  // (e.g., SIGTERM/SIGHUP/SIGTSTP/SIGWINCH/SIGPIPE in TUI mode) never block
+  // signal delivery inside spawned subprocesses.
+  sigset_t empty_mask{};
+  sigemptyset(&empty_mask);
+  (void)::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
   execvp(argv_ptrs[0], argv_ptrs);
   const int exec_errno = errno;
   const ssize_t ignored = write(exec_write_fd, &exec_errno, sizeof(exec_errno));
@@ -728,7 +730,6 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
         config.merge_stderr ? out_pipe.write_fd : err_pipe.write_fd;
     ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_write_fd,
                 exec_pipe.write_fd, parent_pid, caught_signals,
-                sigmask_saved ? &saved_signals : nullptr,
                 config.working_directory, argv_ptrs.data(),
                 has_custom_env ? envp_ptrs.data() : nullptr);
   }

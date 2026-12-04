@@ -1873,3 +1873,29 @@ TEST_CASE(
       std::chrono::milliseconds{1500}));
   CHECK_FALSE(h.session->ExitRequested());
 }
+
+TEST_CASE(
+    "TuiSession: requests Kitty keyboard flags without key-release reporting "
+    "and pops on Stop") {
+  TuiHarness h;
+
+  // Startup pushes flags 5 (disambiguate + alternate keys), omitting flag 2
+  // (report event types / key releases) so abrupt disconnects do not leave
+  // shells flooded with `;1:3u` sequences.
+  CHECK(h.vt.RawOutput().find("\x1b[>5u\x1b[?u") != std::string::npos);
+  CHECK(h.vt.RawOutput().find("\x1b[>7u") == std::string::npos);
+
+  // Confirming Kitty keyboard mode keeps shifted/disambiguated keys working
+  // while still defensively discarding any `:3` key-release events. Interleave
+  // a release for 'b' (98) between 'a' and 'c' so processing releases would
+  // visibly insert 'b' ("abc") instead of "ac".
+  h.Type("\x1b[?5u\x1b[?1;2c");
+  h.Type("a\x1b[98;1:3uc");
+  CHECK(h.vt.Contains("ac"));
+  CHECK_FALSE(h.vt.Contains("abc"));
+  CHECK_FALSE(h.vt.Contains("1:3u"));
+
+  h.vt.ClearRawOutput();
+  h.session->Stop();
+  CHECK(h.vt.RawOutput().find("\x1b[<u") != std::string::npos);
+}

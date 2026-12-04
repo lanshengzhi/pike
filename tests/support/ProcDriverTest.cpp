@@ -470,6 +470,25 @@ TEST_CASE(
     CHECK(g_usr1_hits == 1);
   }
 
+  SUBCASE("unblocks parent-blocked signals in spawned children") {
+    EventLoop loop;
+    ProcDriver procs(loop);
+    SignalGuard sg;
+    sigset_t term_mask{};
+    sigemptyset(&term_mask);
+    sigaddset(&term_mask, SIGTERM);
+    REQUIRE(::pthread_sigmask(SIG_BLOCK, &term_mask, nullptr) == 0);
+
+    Captured cap;
+    auto sp = procs.Spawn({"/bin/sh", "-c", "kill -TERM $$; printf leaked"}, {},
+                          {}, CaptureExit(cap));
+    REQUIRE(sp.has_value());
+    REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
+    CHECK(cap.outcome.reason == ProcDriver::ExitReason::kSignaled);
+    CHECK(cap.outcome.term_signal == SIGTERM);
+    CHECK(cap.outcome.stdout_data.empty());
+  }
+
   SUBCASE(
       "file descriptor exhaustion fails cleanly without leaking descriptors or "
       "children") {

@@ -28,7 +28,11 @@ constexpr std::string_view kEnableMouse = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 constexpr std::string_view kDisableMouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 constexpr std::string_view kEnablePaste = "\x1b[?2004h";
 constexpr std::string_view kDisablePaste = "\x1b[?2004l";
-constexpr std::string_view kPushKittyKeyboard = "\x1b[>7u\x1b[?u";
+// Flags 5 = 1 (disambiguate escape codes) | 4 (report alternate keys).
+// Omit bit 1 (2 = report event types): Pike discards all key-release events,
+// and enabling release reporting floods shells with `;1:3u` on every keyup if
+// an SSH connection drops before teardown reaches the local terminal.
+constexpr std::string_view kPushKittyKeyboard = "\x1b[>5u\x1b[?u";
 constexpr std::string_view kPopKittyKeyboard = "\x1b[<u";
 constexpr std::string_view kDeviceAttributesQuery = "\x1b[c";
 constexpr std::string_view kEnableModifyOtherKeys = "\x1b[>4;2m";

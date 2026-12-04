@@ -391,3 +391,89 @@ TEST_CASE("TUI E2E: widening the terminal repaints the full viewport") {
   REQUIRE(screen.WaitExit(5000));
   CHECK(screen.process.exit_code() == 0);
 }
+
+TEST_CASE("TUI E2E: SIGTERM and SIGHUP cleanly restore terminal modes") {
+  for (const int signo : {SIGTERM, SIGHUP}) {
+    CAPTURE(signo);
+    TempDir config{"/tmp/pike-tui-sig-config-XXXXXX"};
+    PtyScreen screen{{}, TuiEnv(config)};
+    REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+      return vt.AltScreen() && vt.Contains("type a prompt");
+    }));
+    CHECK(screen.process.output().find("\x1b[>5u\x1b[?u") != std::string::npos);
+    CHECK(screen.process.output().find("\x1b[>7u") == std::string::npos);
+
+    REQUIRE(screen.process.Signal(signo));
+    REQUIRE(screen.WaitExit(5000));
+    CHECK(screen.process.exit_code() == 128 + signo);
+    CHECK_FALSE(screen.vt.AltScreen());
+    CHECK(screen.vt.CursorVisible());
+    CHECK(screen.process.output().find("\x1b[<u") != std::string::npos);
+  }
+}
+
+TEST_CASE("TUI E2E: closing the PTY master exits with SIGHUP status") {
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    CAPTURE(attempt);
+    TempDir config{"/tmp/pike-tui-hangup-config-XXXXXX"};
+    PtyScreen screen{{}, TuiEnv(config)};
+    REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+      return vt.AltScreen() && vt.Contains("type a prompt");
+    }));
+
+    screen.process.CloseMaster();
+    REQUIRE(screen.WaitExit(5000));
+    CHECK(screen.process.exit_code() == 128 + SIGHUP);
+  }
+}
+
+TEST_CASE(
+    "TUI E2E: SIGTERM during external editor handoff still triggers clean "
+    "exit") {
+  TempDir config{"/tmp/pike-tui-ed-sig-config-XXXXXX"};
+  const std::string ready_path = config.Path() + "/editor-ready";
+  const std::string release_path = config.Path() + "/editor-release";
+  const std::string editor_script = config.Path() + "/blocking-editor.sh";
+  WriteFile(editor_script,
+            "#!/bin/sh\n"
+            ": > \"" +
+                ready_path +
+                "\"\n"
+                "i=0\n"
+                "while [ ! -e \"" +
+                release_path +
+                "\" ] && [ \"$i\" -lt 200 ]; do\n"
+                "  sleep 0.02\n"
+                "  i=$((i + 1))\n"
+                "done\n");
+  REQUIRE(::chmod(editor_script.c_str(), 0700) == 0);
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("EDITOR=" + editor_script);
+  PtyScreen screen{{}, env};
+  REQUIRE(screen.WaitUntil([](const VirtualTerminal& vt) {
+    return vt.AltScreen() && vt.Contains("type a prompt");
+  }));
+
+  REQUIRE(screen.Write("\x07"));
+  REQUIRE(screen.WaitUntil(
+      [&](const VirtualTerminal& vt) {
+        std::error_code ec;
+        return !vt.AltScreen() && std::filesystem::exists(ready_path, ec);
+      },
+      5000));
+  const std::size_t output_before_release = screen.process.output().size();
+
+  REQUIRE(screen.process.Signal(SIGTERM));
+  WriteFile(release_path, "go\n");
+
+  REQUIRE(screen.WaitExit(5000));
+  CHECK(screen.process.exit_code() == 128 + SIGTERM);
+  CHECK_FALSE(screen.vt.AltScreen());
+  CHECK(screen.vt.CursorVisible());
+  CHECK(screen.process.output().find("\x1b[<u") != std::string::npos);
+  const std::string_view after_release =
+      std::string_view{screen.process.output()}.substr(output_before_release);
+  CHECK(after_release.find("\x1b[?1049h") == std::string_view::npos);
+  CHECK(after_release.find("\x1b[>5u") == std::string_view::npos);
+}

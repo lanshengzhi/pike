@@ -838,6 +838,9 @@ void TuiController::HandleSuspendSignal() {
   renderer_.Suspend();
   port_.SuspendProcess();
   suspending_ = false;
+  if (exit_requested_) {
+    return;
+  }
   ResumeFromTerminalHandoff();
   Render();
 }
@@ -1520,6 +1523,9 @@ void TuiController::OpenExternalEditor() {
   render_scheduler_.Cancel();
   renderer_.Suspend();
   auto edited = port_.EditExternally(editor_cmd, editor_.ExpandedText());
+  if (exit_requested_) {
+    return;
+  }
   ResumeFromTerminalHandoff();
   if (!edited.has_value()) {
     SetPersistentStatus(ResultMessage(edited.error()));

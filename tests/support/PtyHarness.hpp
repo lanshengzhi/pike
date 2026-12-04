@@ -124,6 +124,20 @@ class PtyProcess {
     return ::ioctl(master_, TIOCSWINSZ, &window) == 0;
   }
 
+  [[nodiscard]] bool Signal(int sig) const {
+    return pid_ > 0 && !reaped_ && ::kill(pid_, sig) == 0;
+  }
+
+  // Closes the PTY master end to simulate an abrupt terminal/SSH hangup
+  // (triggers both PTY EOF/EPOLLHUP and SIGHUP to the foreground process
+  // group).
+  void CloseMaster() {
+    if (master_ >= 0) {
+      (void)::close(master_);
+      master_ = -1;
+    }
+  }
+
   // Pump a loopback peer while waiting for an interactive prompt.
   [[nodiscard]] bool WaitForOnLoop(EventLoop& loop, std::string_view needle,
                                    EventLoop::Deadline deadline) {
