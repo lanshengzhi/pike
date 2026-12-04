@@ -1,5 +1,7 @@
 #include "Unicode.hpp"
 
+#include "pike/support/Utf8.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -31,8 +33,16 @@ constexpr int kIcbLinker = 1;
 constexpr int kIcbConsonant = 2;
 constexpr int kIcbExtend = 3;
 
-constexpr bool IsUtf8Cont(unsigned char ch) noexcept {
-  return (ch & 0xC0U) == 0x80U;
+bool IsEmojiModifierOrPresentation(std::int32_t cp) noexcept {
+  return cp == 0xFE0F || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+}
+
+bool IsRegionalIndicator(std::int32_t cp) noexcept {
+  return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+}
+
+bool IsLikelyEmojiBase(std::int32_t cp) noexcept {
+  return (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF);
 }
 
 bool GraphemeBreakSimple(int lbc, int tbc) noexcept {
@@ -65,6 +75,40 @@ bool GraphemeBreakSimple(int lbc, int tbc) noexcept {
 
 }  // namespace
 
+std::size_t PreviousCodepoint(std::string_view text,
+                              std::size_t index) noexcept {
+  if (index == 0U) {
+    return 0U;
+  }
+  index = std::min(index, text.size());
+  --index;
+  while (index > 0U && pike::utf8::IsContinuationByte(
+                           static_cast<unsigned char>(text[index]))) {
+    --index;
+  }
+  return index;
+}
+
+std::size_t NextCodepoint(std::string_view text, std::size_t index) noexcept {
+  if (index >= text.size()) {
+    return text.size();
+  }
+  ++index;
+  while (index < text.size() && pike::utf8::IsContinuationByte(
+                                    static_cast<unsigned char>(text[index]))) {
+    ++index;
+  }
+  return index;
+}
+
+std::size_t CountCodepoints(std::string_view text) noexcept {
+  std::size_t count = 0U;
+  for (std::size_t i = 0U; i < text.size(); i = NextCodepoint(text, i)) {
+    ++count;
+  }
+  return count;
+}
+
 Utf8Decoded DecodeUtf8(std::string_view text) noexcept {
   if (text.empty()) {
     return {};
@@ -81,7 +125,7 @@ Utf8Decoded DecodeUtf8(std::string_view text) noexcept {
       return {};
     }
     const auto b1 = static_cast<unsigned char>(text[1]);
-    if (!IsUtf8Cont(b1)) {
+    if (!pike::utf8::IsContinuationByte(b1)) {
       return {};
     }
     return {.codepoint =
@@ -94,7 +138,8 @@ Utf8Decoded DecodeUtf8(std::string_view text) noexcept {
     }
     const auto b1 = static_cast<unsigned char>(text[1]);
     const auto b2 = static_cast<unsigned char>(text[2]);
-    if (!IsUtf8Cont(b1) || !IsUtf8Cont(b2)) {
+    if (!pike::utf8::IsContinuationByte(b1) ||
+        !pike::utf8::IsContinuationByte(b2)) {
       return {};
     }
     if (b0 == 0xEDU && b1 > 0x9FU) {
@@ -113,7 +158,9 @@ Utf8Decoded DecodeUtf8(std::string_view text) noexcept {
   const auto b1 = static_cast<unsigned char>(text[1]);
   const auto b2 = static_cast<unsigned char>(text[2]);
   const auto b3 = static_cast<unsigned char>(text[3]);
-  if (!IsUtf8Cont(b1) || !IsUtf8Cont(b2) || !IsUtf8Cont(b3)) {
+  if (!pike::utf8::IsContinuationByte(b1) ||
+      !pike::utf8::IsContinuationByte(b2) ||
+      !pike::utf8::IsContinuationByte(b3)) {
     return {};
   }
   if (b0 == 0xF0U && b1 < 0x90U) {
@@ -233,6 +280,75 @@ bool GraphemeBreakStateful(std::int32_t c1, std::int32_t c2,
 
   state = state_bc + (state_icb << 8);
   return break_permitted;
+}
+
+Grapheme NextGrapheme(std::string_view text, std::size_t pos) noexcept {
+  Grapheme g{.begin = pos, .end = pos, .width = 0, .first_cp = -1};
+  if (pos >= text.size()) {
+    return g;
+  }
+  const Utf8Decoded first = DecodeUtf8(text.substr(pos));
+  if (first.bytes == 0U || first.codepoint < 0) {
+    g.end = pos + 1U;
+    g.width = 1;
+    g.first_cp = static_cast<unsigned char>(text[pos]);
+    return g;
+  }
+  const std::int32_t first_cp = first.codepoint;
+  g.first_cp = first_cp;
+
+  std::size_t cur = pos + first.bytes;
+  std::int32_t prev_cp = first_cp;
+  std::int32_t state = 0;
+
+  int width = 0;
+  if (first_cp == '\t') {
+    width = 1;
+  } else if (first_cp < 0x20 || first_cp == 0x7F) {
+    width = 0;
+  } else {
+    width = CharWidth(first_cp);
+    if (width < 0) {
+      width = 0;
+    }
+  }
+
+  bool has_vs16 = false;
+  bool has_zwj = false;
+  const bool is_ri = IsRegionalIndicator(first_cp);
+
+  while (cur < text.size() && text[cur] != '\x1b' && text[cur] != '\n' &&
+         text[cur] != '\r') {
+    const Utf8Decoded next = DecodeUtf8(text.substr(cur));
+    if (next.bytes == 0U || next.codepoint < 0) {
+      break;
+    }
+    const std::int32_t next_cp = next.codepoint;
+    if (GraphemeBreakStateful(prev_cp, next_cp, state)) {
+      break;
+    }
+    if (next_cp == 0xFE0F) {
+      has_vs16 = true;
+    } else if (next_cp == 0x200D) {
+      has_zwj = true;
+    } else if (IsEmojiModifierOrPresentation(next_cp)) {
+      width = std::max(width, 2);
+    }
+    cur += next.bytes;
+    prev_cp = next_cp;
+  }
+
+  if ((has_vs16 &&
+       (IsLikelyEmojiBase(first_cp) || first_cp == 0x203C ||
+        first_cp == 0x2049 || first_cp == 0x2122 || first_cp == 0x2139 ||
+        (first_cp >= 0x2194 && first_cp <= 0x21AA))) ||
+      has_zwj || (is_ri && cur > pos + first.bytes)) {
+    width = std::max(width, 2);
+  }
+
+  g.end = cur;
+  g.width = width;
+  return g;
 }
 
 }  // namespace pike::tui

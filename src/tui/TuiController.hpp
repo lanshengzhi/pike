@@ -31,7 +31,6 @@
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,53 +94,6 @@ class TuiController final : public OverlayHost {
   // writing raw lines to stderr while RawTerminal is active.
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
 
-  // Deterministic test hooks for double-press windows, keepalive interval, and
-  // fullscreen flash auto-dismiss duration.
-  void SetClockForTest(std::function<pike::EventLoop::Deadline()> clock);
-  void SetProgressKeepaliveIntervalForTest(
-      pike::EventLoop::Milliseconds interval);
-  void SetFlashDurationForTest(pike::EventLoop::Milliseconds duration);
-  void SetTrashCommandForTest(std::string command) {
-    trash_command_ = std::move(command);
-  }
-  void SetTrashTimeoutForTest(pike::EventLoop::Milliseconds timeout) {
-    trash_timeout_ = timeout;
-  }
-
-  // Read-only observability accessors (used by unit tests and thin POSIX
-  // shell).
-  [[nodiscard]] std::string_view StatusMessage() const noexcept {
-    return status_message_;
-  }
-  [[nodiscard]] std::string_view EditorText() const noexcept {
-    return editor_.text();
-  }
-  [[nodiscard]] std::size_t EditorCursor() const noexcept {
-    return editor_.cursor();
-  }
-  [[nodiscard]] std::string EditorExpandedText() const {
-    return editor_.ExpandedText();
-  }
-  [[nodiscard]] const pike::session::ReadModelBase& State() const noexcept {
-    return base_;
-  }
-  [[nodiscard]] const OverlayController& Overlays() const noexcept {
-    return overlays_;
-  }
-  [[nodiscard]] OverlayController& Overlays() noexcept { return overlays_; }
-  [[nodiscard]] const TranscriptView& Transcript() const noexcept {
-    return transcript_;
-  }
-  [[nodiscard]] const Theme& ActiveTheme() const noexcept { return theme_; }
-  [[nodiscard]] bool ExpandTools() const noexcept { return expand_tools_; }
-  [[nodiscard]] bool HideThinking() const noexcept { return hide_thinking_; }
-  [[nodiscard]] const std::vector<pike::ai::ImageBlock>& PendingImages()
-      const noexcept {
-    return pending_images_;
-  }
-  [[nodiscard]] bool ClipboardReadInFlight() const noexcept {
-    return clipboard_read_in_flight_;
-  }
   [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
   [[nodiscard]] int ExitCode() const noexcept { return exit_code_; }
 
@@ -231,7 +183,6 @@ class TuiController final : public OverlayHost {
   void RequestExit(int code);
 
   // ---- Terminal status protocols & suspend/exit controls ----------------
-  [[nodiscard]] pike::EventLoop::Deadline Now() const;
   void UpdateWindowTitle();
   void SyncTerminalProgress();
   void ScheduleTerminalProgressKeepalive();
@@ -421,8 +372,6 @@ class TuiController final : public OverlayHost {
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
 
   // ---- Terminal status protocols & suspend/exit state -------------------
-  std::function<pike::EventLoop::Deadline()> clock_{};
-  pike::EventLoop::Milliseconds progress_keepalive_interval_{1000};
   bool terminal_progress_timer_active_{false};
   pike::OpId terminal_progress_timer_id_{0};
   std::uint64_t terminal_progress_generation_{0};
@@ -455,7 +404,6 @@ class TuiController final : public OverlayHost {
     std::size_t prompt_count{0};
     int target_row{0};
   };
-  pike::EventLoop::Milliseconds flash_duration_{1000};
   pike::OpId flash_timer_id_{0};
   std::uint64_t flash_generation_{0};
   std::optional<MouseClickState> last_left_click_{};
@@ -477,8 +425,6 @@ class TuiController final : public OverlayHost {
 
   // ---- Async `/resume` trash subprocess state ---------------------------
   pike::ProcDriver session_trash_procs_;
-  std::string trash_command_{"trash"};
-  pike::EventLoop::Milliseconds trash_timeout_{5000};
   std::uint64_t session_delete_generation_{0};
   std::unordered_set<std::string> in_flight_delete_paths_{};
 

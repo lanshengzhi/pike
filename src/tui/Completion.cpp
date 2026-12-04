@@ -482,11 +482,6 @@ std::vector<WorkspaceScanCacheEntry>& WorkspaceScanCache() {
   return cache;
 }
 
-std::uint64_t& WorkspaceWalkCounter() noexcept {
-  static std::uint64_t count = 0;
-  return count;
-}
-
 void CollectDirectoryEntry(const std::filesystem::directory_entry& entry,
                            const PendingDirectory& current,
                            std::vector<CachedWorkspaceEntry>& out,
@@ -541,7 +536,6 @@ const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
     return nullptr;
   }
 
-  ++WorkspaceWalkCounter();
   std::vector<CachedWorkspaceEntry> scanned;
   std::vector<PendingDirectory> stack;
   stack.push_back(
@@ -593,15 +587,6 @@ const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
       .entries = std::move(scanned),
   });
   return &cache.back().entries;
-}
-
-void ClearFileCompletionCacheForTest() noexcept {
-  WorkspaceScanCache().clear();
-  WorkspaceWalkCounter() = 0;
-}
-
-std::uint64_t FileCompletionWalkCountForTest() noexcept {
-  return WorkspaceWalkCounter();
 }
 
 std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,

@@ -2035,3 +2035,50 @@ TEST_CASE(
   h.session->Stop();
   CHECK(h.vt.RawOutput().find("\x1b[<u") != std::string::npos);
 }
+
+TEST_CASE(
+    "TuiSession: Unicode grapheme width, multi-script case-folding search, and "
+    "multi-byte UTF-8 editor stepping") {
+  // Transcript covers CJK wide glyphs, combining diacritic (e + U+0301),
+  // ZWJ emoji sequence, regional indicator flag, Greek/Cyrillic/Latin-Extended
+  // uppercase letters (Ω, Д, Ä) that fold to lowercase via Unicode ToLower.
+  const std::string reply =
+      "alpha 日本語 e\xCC\x81 \xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9"
+      "\xE2\x80\x8D\xF0\x9F\x91\xA7 \xF0\x9F\x87\xBA\xF0\x9F\x87\xB8 "
+      "\xCE\xA9-\xD0\x94-\xC3\x84-end";
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{{MakeTextSse(reply)}, opts, 80, 18};
+
+  // Multi-byte UTF-8 editor stepping: type multi-byte chars, move left across
+  // two codepoints, insert an ASCII marker, backspace one multi-byte char, and
+  // submit so the exact resulting string appears in the transcript.
+  // Input: "Aé中🚀B" -> Left, Left (before 🚀), Backspace (deletes 中),
+  // type "!", result should be "Aé!🚀B".
+  h.Type(
+      "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80"
+      "B");
+  h.Type("\x1b[D\x1b[D\x7f!");
+  h.Type("\r");
+
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() && h.vt.Contains("-end");
+  }));
+  CHECK(
+      h.vt.Contains("A\xC3\xA9!\xF0\x9F\x9A\x80"
+                    "B"));
+  CHECK_FALSE(h.vt.Contains("\xE4\xB8\xAD"));
+  CHECK(h.vt.Contains("日本語"));
+
+  // Open fullscreen transcript search (Shift+Ctrl+F) and query lowercase Greek,
+  // Cyrillic, and Latin-Extended ("ω-д-ä") to match uppercase "Ω-Д-Ä".
+  h.Type("\x1b[102;6u");
+  REQUIRE(h.vt.Contains("Find in transcript"));
+  h.Type("\xCF\x89-\xD0\xB4-\xC3\xA4");
+  CHECK(h.vt.Contains("1/1"));
+
+  // Backspace in the search input steps cleanly by whole UTF-8 codepoint
+  // (removes 'ä' = 2 bytes, leaving "ω-д-") and still matches.
+  h.Type("\x7f");
+  CHECK(h.vt.Contains("1/1"));
+}

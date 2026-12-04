@@ -2,6 +2,7 @@
 
 #include "TextLayout.hpp"
 #include "Unicode.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,8 +19,6 @@ namespace {
 
 constexpr std::size_t kLargePasteLineThreshold = 10;
 constexpr std::size_t kLargePasteCharThreshold = 1000;
-
-bool IsContinuation(unsigned char byte) { return (byte & 0xC0) == 0x80; }
 
 bool IsHorizontalWhitespaceByte(char c) {
   return c == ' ' || c == '\t' || c == '\r';
@@ -119,14 +118,6 @@ std::size_t CountLines(std::string_view text) {
   }
   return 1 +
          static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
-}
-
-std::size_t CountCodepoints(std::string_view text) {
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < text.size(); i = NextCodepoint(text, i)) {
-    ++count;
-  }
-  return count;
 }
 
 struct PasteMarkerSpan {
@@ -380,30 +371,6 @@ bool MarkerContainsPosition(const std::vector<PasteMarkerSpan>& markers,
 
 }  // namespace
 
-std::size_t PreviousCodepoint(std::string_view text, std::size_t index) {
-  if (index == 0) {
-    return 0;
-  }
-  index = std::min(index, text.size());
-  --index;
-  while (index > 0 && IsContinuation(static_cast<unsigned char>(text[index]))) {
-    --index;
-  }
-  return index;
-}
-
-std::size_t NextCodepoint(std::string_view text, std::size_t index) {
-  if (index >= text.size()) {
-    return text.size();
-  }
-  ++index;
-  while (index < text.size() &&
-         IsContinuation(static_cast<unsigned char>(text[index]))) {
-    ++index;
-  }
-  return index;
-}
-
 int DisplayWidth(std::string_view text) { return VisibleWidth(text); }
 
 EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
@@ -480,7 +447,8 @@ int AdjustEditorScroll(int scroll, int cursor_line, int visible_lines,
 void PromptEditor::SnapCursor() {
   cursor_ = std::min(cursor_, text_.size());
   while (cursor_ > 0 && cursor_ < text_.size() &&
-         IsContinuation(static_cast<unsigned char>(text_[cursor_]))) {
+         pike::utf8::IsContinuationByte(
+             static_cast<unsigned char>(text_[cursor_]))) {
     --cursor_;
   }
   if (const auto marker = FindValidPasteMarker(

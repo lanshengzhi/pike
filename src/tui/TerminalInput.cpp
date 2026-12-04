@@ -1,7 +1,10 @@
 #include "TerminalInput.hpp"
 
 #include "TerminalCapabilities.hpp"
+#include "Unicode.hpp"
+#include "pike/support/Utf8.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -17,16 +20,6 @@ constexpr int kKittyFunctionalPuaStart = 57344;
 constexpr int kKittyFunctionalPuaEnd = 63743;
 constexpr std::string_view kBracketedPasteStart = "\x1b[200~";
 constexpr std::string_view kBracketedPasteEnd = "\x1b[201~";
-
-std::size_t Utf8SequenceLength(unsigned char lead) {
-  if (lead < 0x80) return 1;
-  if ((lead & 0xE0) == 0xC0) return 2;
-  if ((lead & 0xF0) == 0xE0) return 3;
-  if ((lead & 0xF8) == 0xF0) return 4;
-  return 1;
-}
-
-bool IsContinuation(unsigned char byte) { return (byte & 0xC0) == 0x80; }
 
 std::vector<std::string_view> SplitByChar(std::string_view text, char sep) {
   std::vector<std::string_view> parts;
@@ -61,22 +54,12 @@ bool AppendUtf8Codepoint(int cp, std::string& out) {
   if (cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
     return false;
   }
-  const auto u = static_cast<std::uint32_t>(cp);
-  if (u <= 0x7Fu) {
-    out.push_back(static_cast<char>(u));
-  } else if (u <= 0x7FFu) {
-    out.push_back(static_cast<char>(0xC0u | (u >> 6u)));
-    out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
-  } else if (u <= 0xFFFFu) {
-    out.push_back(static_cast<char>(0xE0u | (u >> 12u)));
-    out.push_back(static_cast<char>(0x80u | ((u >> 6u) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
-  } else {
-    out.push_back(static_cast<char>(0xF0u | (u >> 18u)));
-    out.push_back(static_cast<char>(0x80u | ((u >> 12u) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | ((u >> 6u) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
+  std::array<char, 4> buf{};
+  const std::size_t n = EncodeUtf8(static_cast<std::int32_t>(cp), buf.data());
+  if (n == 0U) {
+    return false;
   }
+  out.append(buf.data(), n);
   return true;
 }
 
@@ -1047,12 +1030,13 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
 bool ConsumeUtf8Char(std::string_view pending, std::size_t& index,
                      std::string& text) {
   const std::size_t length =
-      Utf8SequenceLength(static_cast<unsigned char>(pending[index]));
+      pike::utf8::SequenceLength(static_cast<unsigned char>(pending[index]));
   if (index + length > pending.size()) {
     return false;
   }
   for (std::size_t offset = 1; offset < length; ++offset) {
-    if (!IsContinuation(static_cast<unsigned char>(pending[index + offset]))) {
+    if (!pike::utf8::IsContinuationByte(
+            static_cast<unsigned char>(pending[index + offset]))) {
       text.push_back(pending[index]);
       ++index;
       return true;

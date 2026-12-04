@@ -13,13 +13,6 @@ namespace pike::tui {
 // Sentinel meaning "place the caret at the end of the buffer".
 inline constexpr std::size_t kEditorEnd = std::string::npos;
 
-// UTF-8 byte helpers. Invalid bytes count as one code point so editing always
-// makes forward progress.
-[[nodiscard]] std::size_t PreviousCodepoint(std::string_view text,
-                                            std::size_t index);
-[[nodiscard]] std::size_t NextCodepoint(std::string_view text,
-                                        std::size_t index);
-
 // Terminal column width of a UTF-8 fragment (0 for combining glyphs).
 [[nodiscard]] int DisplayWidth(std::string_view text);
 

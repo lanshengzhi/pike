@@ -531,7 +531,7 @@ class PosixTerminalPort final : public TerminalPort {
                     pike::OpId lifetime_op)
       : loop_(loop),
         raw_terminal_(raw_terminal),
-        keep_awake_(loop, MakeKeepAwakeConfig()),
+        keep_awake_(loop),
         clipboard_procs_(loop),
         lifetime_op_(lifetime_op) {}
 
@@ -1035,12 +1035,6 @@ class PosixTerminalPort final : public TerminalPort {
               .mime_type = "text/plain",
           });
         });
-  }
-
-  static KeepAwakeConfig MakeKeepAwakeConfig() {
-    KeepAwakeConfig cfg;
-    cfg.is_tty = (::isatty(STDOUT_FILENO) == 1);
-    return cfg;
   }
 
   pike::EventLoop& loop_;

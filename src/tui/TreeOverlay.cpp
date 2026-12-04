@@ -5,8 +5,10 @@
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,17 +48,7 @@ struct ToolCallSummary {
 using pike::HasNonWhitespace;
 
 std::string BoundedUtf8Prefix(std::string_view text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) {
-    return std::string{text};
-  }
-  if (max_bytes == 0) {
-    return {};
-  }
-  std::size_t cut = max_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0U) == 0x80U) {
-    --cut;
-  }
-  return std::string{text.substr(0, cut)};
+  return std::string{text.substr(0, pike::utf8::SafeCutHead(text, max_bytes))};
 }
 
 std::string ExtractTextFromContentBlocks(

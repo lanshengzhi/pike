@@ -108,8 +108,4 @@ struct ExtraSlashCommand {
     std::string_view prefix, const std::string& workspace_root,
     const FileSearchLimits& limits);
 
-// Deterministic test hooks for workspace completion scan caching.
-void ClearFileCompletionCacheForTest() noexcept;
-[[nodiscard]] std::uint64_t FileCompletionWalkCountForTest() noexcept;
-
 }  // namespace pike::tui

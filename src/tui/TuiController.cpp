@@ -1,6 +1,7 @@
 #include "TuiController.hpp"
 
 #include "StartupHeader.hpp"
+#include "Unicode.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -165,7 +166,6 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
           options.runtime.resources.project_trust_override.has_value()),
       session_trash_procs_(channel_.Loop()),
       render_scheduler_(RenderScheduler::Callbacks{
-          .now = [this]() { return Now(); },
           .schedule_timer =
               [this](pike::EventLoop::Milliseconds delay,
                      pike::EventLoop::TimerCallback cb) {
@@ -1547,21 +1547,6 @@ void TuiController::RequestExit(int code) {
 
 // ---- Terminal status protocols & suspend/exit controls -------------------
 
-void TuiController::SetClockForTest(
-    std::function<pike::EventLoop::Deadline()> clock) {
-  clock_ = std::move(clock);
-}
-
-void TuiController::SetProgressKeepaliveIntervalForTest(
-    pike::EventLoop::Milliseconds interval) {
-  progress_keepalive_interval_ =
-      interval.count() > 0 ? interval : pike::EventLoop::Milliseconds{1};
-}
-
-pike::EventLoop::Deadline TuiController::Now() const {
-  return clock_ ? clock_() : pike::EventLoop::Now();
-}
-
 void TuiController::UpdateWindowTitle() {
   const std::string_view cwd_base = PathBasename(base_.cwd);
   std::string title = "pike";
@@ -1601,8 +1586,9 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
   terminal_progress_timer_active_ = true;
   const std::uint64_t generation = terminal_progress_generation_;
   const auto weak = lifetime_.Weak();
+  constexpr pike::EventLoop::Milliseconds kProgressKeepaliveInterval{1000};
   terminal_progress_timer_id_ = channel_.Loop().ScheduleTimerAfter(
-      progress_keepalive_interval_, [weak, generation]() {
+      kProgressKeepaliveInterval, [weak, generation]() {
         TuiController* self = weak.Get();
         if (self == nullptr ||
             generation != self->terminal_progress_generation_) {
@@ -1756,7 +1742,7 @@ void TuiController::HandleCtrlC() {
     Render();
     return;
   }
-  const pike::EventLoop::Deadline now = Now();
+  const pike::EventLoop::Deadline now = pike::EventLoop::Now();
   if (last_ctrl_c_at_.has_value() &&
       (now - *last_ctrl_c_at_) < kDoublePressWindow) {
     last_ctrl_c_at_.reset();
@@ -1800,7 +1786,7 @@ void TuiController::HandleEscape() {
     last_escape_at_.reset();
     return;
   }
-  const pike::EventLoop::Deadline now = Now();
+  const pike::EventLoop::Deadline now = pike::EventLoop::Now();
   if (last_escape_at_.has_value() &&
       (now - *last_escape_at_) < kDoublePressWindow) {
     last_escape_at_.reset();
@@ -2017,22 +2003,17 @@ void TuiController::OnDeleteSession(const std::string& path,
     Render();
     return;
   }
-  if (trash_command_.empty()) {
-    FinishDeleteSessionFallback(path, {});
-    return;
-  }
-
-  std::vector<std::string> argv;
-  argv.push_back(trash_command_);
+  std::vector<std::string> argv{"trash"};
   if (path.starts_with('-')) {
     argv.emplace_back("--");
   }
   argv.push_back(path);
 
+  constexpr pike::EventLoop::Milliseconds kTrashTimeout{5000};
   pike::ProcDriver::SpawnConfig cfg;
   cfg.max_output_bytes = 4096;
   cfg.retain_output = true;
-  cfg.deadline = pike::EventLoop::Now() + trash_timeout_;
+  cfg.deadline = pike::EventLoop::Now() + kTrashTimeout;
   cfg.termination_grace = pike::EventLoop::Milliseconds{250};
 
   in_flight_delete_paths_.insert(path);

@@ -2,6 +2,8 @@
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -174,7 +176,8 @@ void AppendBoundedUserBashTail(std::string& output, std::string_view chunk) {
     drop = nl + 1;
   } else {
     while (drop < output.size() &&
-           (static_cast<unsigned char>(output[drop]) & 0xC0u) == 0x80u) {
+           pike::utf8::IsContinuationByte(
+               static_cast<unsigned char>(output[drop]))) {
       ++drop;
     }
   }

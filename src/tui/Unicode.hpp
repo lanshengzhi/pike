@@ -46,6 +46,21 @@ struct Utf8Decoded {
   std::size_t bytes{0};
 };
 
+struct Grapheme {
+  std::size_t begin{0};
+  std::size_t end{0};
+  int width{0};
+  std::int32_t first_cp{-1};
+};
+
+// UTF-8 byte stepping helpers. Invalid bytes count as one code point so
+// editing and navigation always make forward progress.
+[[nodiscard]] std::size_t PreviousCodepoint(std::string_view text,
+                                            std::size_t index) noexcept;
+[[nodiscard]] std::size_t NextCodepoint(std::string_view text,
+                                        std::size_t index) noexcept;
+[[nodiscard]] std::size_t CountCodepoints(std::string_view text) noexcept;
+
 // Decodes one UTF-8 codepoint from the start of `text`.
 // Returns {.codepoint = -1, .bytes = 0} on empty or invalid UTF-8 input.
 [[nodiscard]] Utf8Decoded DecodeUtf8(std::string_view text) noexcept;
@@ -67,6 +82,11 @@ struct Utf8Decoded {
 // utf8proc_grapheme_break_stateful.
 [[nodiscard]] bool GraphemeBreakStateful(std::int32_t c1, std::int32_t c2,
                                          std::int32_t& state) noexcept;
+
+// Reads the next UAX #29 grapheme cluster starting at `pos` (stopping before
+// ESC/CR/LF continuation bytes) and computes its terminal display width.
+[[nodiscard]] Grapheme NextGrapheme(std::string_view text,
+                                    std::size_t pos) noexcept;
 
 namespace unicode_detail {
 

@@ -4,7 +4,6 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -62,20 +61,12 @@ struct TerminalCapabilities {
   bool operator==(const TerminalCapabilities&) const = default;
 };
 
-using EnvLookup = std::function<std::optional<std::string>(std::string_view)>;
-
-// Parses PIKE_PROGRAM_STATUS ("1" -> force enable, "0" -> force disable, else
-// auto). `env_lookup` defaults to `std::getenv` when empty.
-[[nodiscard]] ProgramStatusOverride ParseProgramStatusOverride(
-    EnvLookup env_lookup = {});
-
 // Detects terminal capabilities from environment variables and config.json,
 // honoring PIKE_IMAGE_PROTOCOL, PIKE_TRUE_COLOR, PIKE_HYPERLINKS,
 // PIKE_CLIPBOARD_OSC52, PIKE_HARDWARE_CURSOR, PIKE_CLEAR_ON_SHRINK,
-// PIKE_TUI_ESC_TIMEOUT, and PIKE_PROGRAM_STATUS. `env_lookup` defaults to
-// `std::getenv` when empty.
+// PIKE_TUI_ESC_TIMEOUT, and PIKE_PROGRAM_STATUS.
 [[nodiscard]] TerminalCapabilities DetectTerminalCapabilities(
-    const pike::config::Settings& settings, EnvLookup env_lookup = {});
+    const pike::config::Settings& settings);
 
 // Builds an OSC 0 window title sequence (`\x1b]0;<sanitized>\x07`), replacing
 // C0/DEL/C1 control characters with spaces so untrusted session titles cannot
@@ -105,7 +96,6 @@ using EnvLookup = std::function<std::optional<std::string>(std::string_view)>;
 // tmux DCS-wrapped OSC 9), or an empty string when notifications are disabled
 // (non-TTY, `TERM=dumb`, or `PIKE_NOTIFY=off`). Honors `PIKE_NOTIFY` (`auto`,
 // `bel`, `osc9`, `off`).
-[[nodiscard]] std::string FormatCompletionNotification(
-    bool is_tty, EnvLookup env_lookup = {});
+[[nodiscard]] std::string FormatCompletionNotification(bool is_tty);
 
 }  // namespace pike::tui
