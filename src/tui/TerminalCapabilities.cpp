@@ -1,9 +1,10 @@
 #include "TerminalCapabilities.hpp"
 
+#include "Unicode.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -18,10 +19,6 @@ constexpr std::size_t kMaxProgramStatusMessageBytes = 2048;
 constexpr std::size_t kMaxProgramStatusAppLength = 32;
 constexpr int kDefaultEscapeTimeoutMs = 10;
 constexpr int kDefaultSshEscapeTimeoutMs = 100;
-
-bool IsUtf8Continuation(unsigned char byte) noexcept {
-  return (byte & 0xC0u) == 0x80u;
-}
 
 // Replaces each contiguous run of C0 (0x00..0x1F), DEL (0x7F), and C1
 // (U+0080..U+009F in UTF-8 or raw 0x80..0x9F bytes) with a single space while
@@ -51,42 +48,16 @@ std::string ReplaceControlCharacters(std::string_view text) {
       continue;
     }
 
-    if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1 < text.size()) {
-      const auto b1 = static_cast<unsigned char>(text[i + 1]);
-      if (IsUtf8Continuation(b1)) {
-        if (b0 == 0xC2u && b1 <= 0x9Fu) {
-          emit_space();
-        } else {
-          out.append(text.substr(i, 2));
-          in_control_run = false;
-        }
-        i += 2;
-        continue;
-      }
-    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2 < text.size()) {
-      const auto b1 = static_cast<unsigned char>(text[i + 1]);
-      const auto b2 = static_cast<unsigned char>(text[i + 2]);
-      const bool valid_lead =
-          !(b0 == 0xE0u && b1 < 0xA0u) && !(b0 == 0xEDu && b1 >= 0xA0u);
-      if (valid_lead && IsUtf8Continuation(b1) && IsUtf8Continuation(b2)) {
-        out.append(text.substr(i, 3));
+    const Utf8Decoded decoded = DecodeUtf8(text.substr(i));
+    if (decoded.bytes > 0U) {
+      if (decoded.codepoint >= 0x80 && decoded.codepoint <= 0x9F) {
+        emit_space();
+      } else {
+        out.append(text.substr(i, decoded.bytes));
         in_control_run = false;
-        i += 3;
-        continue;
       }
-    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3 < text.size()) {
-      const auto b1 = static_cast<unsigned char>(text[i + 1]);
-      const auto b2 = static_cast<unsigned char>(text[i + 2]);
-      const auto b3 = static_cast<unsigned char>(text[i + 3]);
-      const bool valid_lead =
-          !(b0 == 0xF0u && b1 < 0x90u) && !(b0 == 0xF4u && b1 > 0x8Fu);
-      if (valid_lead && IsUtf8Continuation(b1) && IsUtf8Continuation(b2) &&
-          IsUtf8Continuation(b3)) {
-        out.append(text.substr(i, 4));
-        in_control_run = false;
-        i += 4;
-        continue;
-      }
+      i += decoded.bytes;
+      continue;
     }
 
     if (b0 >= 0x80u && b0 <= 0x9Fu) {
@@ -108,38 +79,6 @@ std::string_view TrimAsciiSpaces(std::string_view text) noexcept {
     text.remove_suffix(1);
   }
   return text;
-}
-
-std::string_view TruncateUtf8Bytes(std::string_view text,
-                                   std::size_t max_bytes) noexcept {
-  if (text.size() <= max_bytes) {
-    return text;
-  }
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    std::size_t len = 1;
-    if (b0 < 0x80u) {
-      len = 1;
-    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < text.size() &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1]))) {
-      len = 2;
-    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < text.size() &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1])) &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 2]))) {
-      len = 3;
-    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < text.size() &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1])) &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 2])) &&
-               IsUtf8Continuation(static_cast<unsigned char>(text[i + 3]))) {
-      len = 4;
-    }
-    if (i + len > max_bytes) {
-      break;
-    }
-    i += len;
-  }
-  return text.substr(0, i);
 }
 
 bool IsValidProgramStatusApp(std::string_view app) noexcept {
@@ -188,44 +127,29 @@ std::string_view ProgramStatusBlockedKindName(
   return "auth";
 }
 
-std::string ToLower(std::string_view value) {
-  std::string out;
-  out.reserve(value.size());
-  for (const char c : value) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
-
-std::optional<std::string> ReadEnv(const EnvLookup& lookup,
-                                   std::string_view key) {
-  if (lookup) {
-    return lookup(key);
-  }
-  const std::string owned{key};
-  const char* val = std::getenv(owned.c_str());
+std::optional<std::string_view> ReadEnv(const char* key) noexcept {
+  const char* val = std::getenv(key);
   if (val == nullptr) {
     return std::nullopt;
   }
-  return std::string{val};
+  return std::string_view{val};
 }
 
-std::string ReadEnvLower(const EnvLookup& lookup, std::string_view key) {
-  const auto val = ReadEnv(lookup, key);
-  return val.has_value() ? ToLower(*val) : std::string{};
+std::string ReadEnvLower(const char* key) {
+  const auto val = ReadEnv(key);
+  return val.has_value() ? pike::ToLowerAscii(*val) : std::string{};
 }
 
-bool HasNonEmptyEnv(const EnvLookup& lookup, std::string_view key) {
-  const auto val = ReadEnv(lookup, key);
+bool HasNonEmptyEnv(const char* key) noexcept {
+  const auto val = ReadEnv(key);
   return val.has_value() && !val->empty();
 }
 
-std::optional<bool> ParseBoolOverride(const std::optional<std::string>& raw) {
+std::optional<bool> ParseBoolOverride(std::optional<std::string_view> raw) {
   if (!raw.has_value() || raw->empty()) {
     return std::nullopt;
   }
-  const std::string lower = ToLower(*raw);
+  const std::string lower = pike::ToLowerAscii(*raw);
   if (lower == "1" || lower == "true") {
     return true;
   }
@@ -236,11 +160,11 @@ std::optional<bool> ParseBoolOverride(const std::optional<std::string>& raw) {
 }
 
 std::optional<ImageProtocol> ParseImageOverride(
-    const std::optional<std::string>& raw) {
+    std::optional<std::string_view> raw) {
   if (!raw.has_value() || raw->empty()) {
     return std::nullopt;
   }
-  const std::string lower = ToLower(*raw);
+  const std::string lower = pike::ToLowerAscii(*raw);
   if (lower == "kitty") {
     return ImageProtocol::kKitty;
   }
@@ -253,8 +177,7 @@ std::optional<ImageProtocol> ParseImageOverride(
   return std::nullopt;
 }
 
-bool IsKittyCapableTerminal(const EnvLookup& env_lookup,
-                            std::string_view term_program,
+bool IsKittyCapableTerminal(std::string_view term_program,
                             std::string_view term) {
   if (term_program == "rex" || term_program == "kitty" ||
       term_program == "ghostty" || term_program == "wezterm" ||
@@ -262,33 +185,29 @@ bool IsKittyCapableTerminal(const EnvLookup& env_lookup,
     return true;
   }
   if (term_program == "orca" &&
-      ReadEnvLower(env_lookup, "ORCA_IMAGE_PROTOCOL") == "kitty") {
+      ReadEnvLower("ORCA_IMAGE_PROTOCOL") == "kitty") {
     return true;
   }
-  return HasNonEmptyEnv(env_lookup, "KITTY_WINDOW_ID") ||
+  return HasNonEmptyEnv("KITTY_WINDOW_ID") ||
          term.find("ghostty") != std::string_view::npos ||
-         HasNonEmptyEnv(env_lookup, "GHOSTTY_RESOURCES_DIR") ||
-         HasNonEmptyEnv(env_lookup, "WEZTERM_PANE") ||
-         HasNonEmptyEnv(env_lookup, "WARP_SESSION_ID") ||
-         HasNonEmptyEnv(env_lookup, "WARP_TERMINAL_SESSION_UUID");
+         HasNonEmptyEnv("GHOSTTY_RESOURCES_DIR") ||
+         HasNonEmptyEnv("WEZTERM_PANE") || HasNonEmptyEnv("WARP_SESSION_ID") ||
+         HasNonEmptyEnv("WARP_TERMINAL_SESSION_UUID");
 }
 
-bool IsModernHyperlinkTerminal(const EnvLookup& env_lookup,
-                               std::string_view term_program,
+bool IsModernHyperlinkTerminal(std::string_view term_program,
                                std::string_view term) {
-  return HasNonEmptyEnv(env_lookup, "WT_SESSION") ||
-         term_program == "alacritty" || term.starts_with("alacritty") ||
-         HasNonEmptyEnv(env_lookup, "ALACRITTY_WINDOW_ID") ||
-         term_program == "vscode" || term_program == "zed";
+  return HasNonEmptyEnv("WT_SESSION") || term_program == "alacritty" ||
+         term.starts_with("alacritty") ||
+         HasNonEmptyEnv("ALACRITTY_WINDOW_ID") || term_program == "vscode" ||
+         term_program == "zed";
 }
 
-void DetectBaseCapabilities(const EnvLookup& env_lookup,
-                            TerminalCapabilities& caps) {
-  const std::string term_program = ReadEnvLower(env_lookup, "TERM_PROGRAM");
-  const std::string term_emulator =
-      ReadEnvLower(env_lookup, "TERMINAL_EMULATOR");
-  const std::string term = ReadEnvLower(env_lookup, "TERM");
-  const std::string color_term = ReadEnvLower(env_lookup, "COLORTERM");
+void DetectBaseCapabilities(TerminalCapabilities& caps) {
+  const std::string term_program = ReadEnvLower("TERM_PROGRAM");
+  const std::string term_emulator = ReadEnvLower("TERMINAL_EMULATOR");
+  const std::string term = ReadEnvLower("TERM");
+  const std::string color_term = ReadEnvLower("COLORTERM");
   const bool has_truecolor_hint =
       color_term == "truecolor" || color_term == "24bit" ||
       (term.size() >= 7 && term.ends_with("-direct"));
@@ -296,7 +215,7 @@ void DetectBaseCapabilities(const EnvLookup& env_lookup,
   // Auto-detect base terminal capabilities.
   // Multiplexers (`tmux` / `screen`) disable images and hyperlinks cleanly,
   // matching the conservative default fallback.
-  if (HasNonEmptyEnv(env_lookup, "TMUX") || term.starts_with("tmux") ||
+  if (HasNonEmptyEnv("TMUX") || term.starts_with("tmux") ||
       term.starts_with("screen")) {
     caps.images = ImageProtocol::kNone;
     caps.true_color = has_truecolor_hint;
@@ -307,16 +226,16 @@ void DetectBaseCapabilities(const EnvLookup& env_lookup,
     caps.images = ImageProtocol::kKitty;
     caps.true_color = has_truecolor_hint;
     caps.hyperlinks = true;
-  } else if (IsKittyCapableTerminal(env_lookup, term_program, term)) {
+  } else if (IsKittyCapableTerminal(term_program, term)) {
     caps.images = ImageProtocol::kKitty;
     caps.true_color = true;
     caps.hyperlinks = true;
-  } else if (HasNonEmptyEnv(env_lookup, "ITERM_SESSION_ID") ||
+  } else if (HasNonEmptyEnv("ITERM_SESSION_ID") ||
              term_program == "iterm.app") {
     caps.images = ImageProtocol::kITerm2;
     caps.true_color = true;
     caps.hyperlinks = true;
-  } else if (IsModernHyperlinkTerminal(env_lookup, term_program, term)) {
+  } else if (IsModernHyperlinkTerminal(term_program, term)) {
     caps.images = ImageProtocol::kNone;
     caps.true_color = true;
     caps.hyperlinks = true;
@@ -331,26 +250,21 @@ void DetectBaseCapabilities(const EnvLookup& env_lookup,
   }
 }
 
-bool TerminalSupportsOsc9(const EnvLookup& env_lookup) {
+bool TerminalSupportsOsc9() {
   // Kitty consumes unsupported OSC 9 including its BEL terminator, so detect
   // OSC 9 support positively instead of assuming every modern terminal has it.
-  const std::string term_program = ReadEnvLower(env_lookup, "TERM_PROGRAM");
+  const std::string term_program = ReadEnvLower("TERM_PROGRAM");
   if (term_program == "iterm.app" || term_program == "ghostty" ||
       term_program == "wezterm" || term_program == "warpterminal") {
     return true;
   }
-  return HasNonEmptyEnv(env_lookup, "GHOSTTY_RESOURCES_DIR") ||
-         HasNonEmptyEnv(env_lookup, "GHOSTTY_BIN_DIR") ||
-         HasNonEmptyEnv(env_lookup, "WEZTERM_EXECUTABLE") ||
-         HasNonEmptyEnv(env_lookup, "WEZTERM_PANE");
+  return HasNonEmptyEnv("GHOSTTY_RESOURCES_DIR") ||
+         HasNonEmptyEnv("GHOSTTY_BIN_DIR") ||
+         HasNonEmptyEnv("WEZTERM_EXECUTABLE") || HasNonEmptyEnv("WEZTERM_PANE");
 }
 
-}  // namespace
-
-ProgramStatusOverride ParseProgramStatusOverride(EnvLookup env_lookup) {
-  const std::optional<std::string> raw =
-      ReadEnv(env_lookup, "PIKE_PROGRAM_STATUS");
-  if (raw.has_value()) {
+ProgramStatusOverride ParseProgramStatusOverride() noexcept {
+  if (const auto raw = ReadEnv("PIKE_PROGRAM_STATUS"); raw.has_value()) {
     if (*raw == "1") {
       return ProgramStatusOverride::kForceEnable;
     }
@@ -361,60 +275,57 @@ ProgramStatusOverride ParseProgramStatusOverride(EnvLookup env_lookup) {
   return ProgramStatusOverride::kAuto;
 }
 
+}  // namespace
+
 TerminalCapabilities DetectTerminalCapabilities(
-    const pike::config::Settings& settings, EnvLookup env_lookup) {
+    const pike::config::Settings& settings) {
   TerminalCapabilities caps;
-  DetectBaseCapabilities(env_lookup, caps);
+  DetectBaseCapabilities(caps);
 
   // Apply config.json overrides (when not "auto").
   if (settings.tui.terminal.images.has_value() &&
-      ToLower(*settings.tui.terminal.images) != "auto") {
-    if (const auto parsed = ParseImageOverride(settings.tui.terminal.images)) {
+      pike::ToLowerAscii(*settings.tui.terminal.images) != "auto") {
+    if (const auto parsed = ParseImageOverride(*settings.tui.terminal.images)) {
       caps.images = *parsed;
     }
   }
   if (settings.tui.terminal.true_color.has_value() &&
-      ToLower(*settings.tui.terminal.true_color) != "auto") {
+      pike::ToLowerAscii(*settings.tui.terminal.true_color) != "auto") {
     if (const auto parsed =
-            ParseBoolOverride(settings.tui.terminal.true_color)) {
+            ParseBoolOverride(*settings.tui.terminal.true_color)) {
       caps.true_color = *parsed;
     }
   }
   if (settings.tui.terminal.hyperlinks.has_value() &&
-      ToLower(*settings.tui.terminal.hyperlinks) != "auto") {
+      pike::ToLowerAscii(*settings.tui.terminal.hyperlinks) != "auto") {
     if (const auto parsed =
-            ParseBoolOverride(settings.tui.terminal.hyperlinks)) {
+            ParseBoolOverride(*settings.tui.terminal.hyperlinks)) {
       caps.hyperlinks = *parsed;
     }
   }
 
   // Apply explicit PIKE_* env overrides (highest precedence).
-  if (const auto img =
-          ParseImageOverride(ReadEnv(env_lookup, "PIKE_IMAGE_PROTOCOL"))) {
+  if (const auto img = ParseImageOverride(ReadEnv("PIKE_IMAGE_PROTOCOL"))) {
     caps.images = *img;
   }
-  if (const auto tc =
-          ParseBoolOverride(ReadEnv(env_lookup, "PIKE_TRUE_COLOR"))) {
+  if (const auto tc = ParseBoolOverride(ReadEnv("PIKE_TRUE_COLOR"))) {
     caps.true_color = *tc;
   }
-  if (const auto hl =
-          ParseBoolOverride(ReadEnv(env_lookup, "PIKE_HYPERLINKS"))) {
+  if (const auto hl = ParseBoolOverride(ReadEnv("PIKE_HYPERLINKS"))) {
     caps.hyperlinks = *hl;
   }
 
   // OSC 52 clipboard: enabled by default so clipboard copies stay strictly
   // non-blocking on the single-threaded reactor (disable via
   // PIKE_CLIPBOARD_OSC52=0).
-  if (const auto osc52 =
-          ParseBoolOverride(ReadEnv(env_lookup, "PIKE_CLIPBOARD_OSC52"))) {
+  if (const auto osc52 = ParseBoolOverride(ReadEnv("PIKE_CLIPBOARD_OSC52"))) {
     caps.clipboard_osc52 = *osc52;
   } else {
     caps.clipboard_osc52 = true;
   }
 
   // Hardware cursor.
-  if (const auto hc =
-          ParseBoolOverride(ReadEnv(env_lookup, "PIKE_HARDWARE_CURSOR"))) {
+  if (const auto hc = ParseBoolOverride(ReadEnv("PIKE_HARDWARE_CURSOR"))) {
     caps.hardware_cursor = *hc;
   } else if (settings.tui.show_hardware_cursor.has_value()) {
     caps.hardware_cursor = *settings.tui.show_hardware_cursor;
@@ -423,30 +334,28 @@ TerminalCapabilities DetectTerminalCapabilities(
   }
 
   // Clear on shrink.
-  if (const auto cos =
-          ParseBoolOverride(ReadEnv(env_lookup, "PIKE_CLEAR_ON_SHRINK"))) {
+  if (const auto cos = ParseBoolOverride(ReadEnv("PIKE_CLEAR_ON_SHRINK"))) {
     caps.clear_on_shrink = *cos;
   } else {
     caps.clear_on_shrink = settings.tui.terminal.clear_on_shrink;
   }
 
   // Escape sequence reassembly timeout.
-  caps.escape_timeout_ms = (HasNonEmptyEnv(env_lookup, "SSH_CONNECTION") ||
-                            HasNonEmptyEnv(env_lookup, "SSH_TTY"))
-                               ? kDefaultSshEscapeTimeoutMs
-                               : kDefaultEscapeTimeoutMs;
-  if (const auto raw_timeout = ReadEnv(env_lookup, "PIKE_TUI_ESC_TIMEOUT");
-      raw_timeout.has_value() && !raw_timeout->empty()) {
+  caps.escape_timeout_ms =
+      (HasNonEmptyEnv("SSH_CONNECTION") || HasNonEmptyEnv("SSH_TTY"))
+          ? kDefaultSshEscapeTimeoutMs
+          : kDefaultEscapeTimeoutMs;
+  if (const char* raw_timeout = std::getenv("PIKE_TUI_ESC_TIMEOUT");
+      raw_timeout != nullptr && raw_timeout[0] != '\0') {
     char* end = nullptr;
-    const long parsed = std::strtol(raw_timeout->c_str(), &end, 10);
-    if (end != raw_timeout->c_str() && *end == '\0' && parsed > 0 &&
-        parsed <= 5000) {
+    const long parsed = std::strtol(raw_timeout, &end, 10);
+    if (end != raw_timeout && *end == '\0' && parsed > 0 && parsed <= 5000) {
       caps.escape_timeout_ms = static_cast<int>(parsed);
     }
   }
 
   // OSC 7501 program status protocol override.
-  caps.program_status_override = ParseProgramStatusOverride(env_lookup);
+  caps.program_status_override = ParseProgramStatusOverride();
 
   return caps;
 }
@@ -493,8 +402,8 @@ std::string FormatProgramStatus(const ProgramStatus& status) {
   }
   const std::string sanitized = ReplaceControlCharacters(status.message);
   const std::string_view trimmed = TrimAsciiSpaces(sanitized);
-  const std::string_view truncated =
-      TruncateUtf8Bytes(trimmed, kMaxProgramStatusMessageBytes);
+  const std::string_view truncated = trimmed.substr(
+      0U, pike::utf8::SafeCutHead(trimmed, kMaxProgramStatusMessageBytes));
   if (!truncated.empty()) {
     const std::span<const std::uint8_t> bytes(
         reinterpret_cast<const std::uint8_t*>(truncated.data()),
@@ -517,14 +426,14 @@ pike::Result<std::string> FormatOsc52Clipboard(std::string_view text) {
   return "\x1b]52;c;" + encoded + "\x07";
 }
 
-std::string FormatCompletionNotification(bool is_tty, EnvLookup env_lookup) {
+std::string FormatCompletionNotification(bool is_tty) {
   if (!is_tty) {
     return {};
   }
-  if (ReadEnvLower(env_lookup, "TERM") == "dumb") {
+  if (ReadEnvLower("TERM") == "dumb") {
     return {};
   }
-  const std::string configured = ReadEnvLower(env_lookup, "PIKE_NOTIFY");
+  const std::string configured = ReadEnvLower("PIKE_NOTIFY");
   if (configured == "off") {
     return {};
   }
@@ -534,7 +443,7 @@ std::string FormatCompletionNotification(bool is_tty, EnvLookup env_lookup) {
   // In tmux DCS passthrough, the inner leading ESC is doubled.
   constexpr std::string_view kTmuxOsc9 =
       "\x1bPtmux;\x1b\x1b]9;pike: ready\x07\x1b\\";
-  const bool in_tmux = HasNonEmptyEnv(env_lookup, "TMUX");
+  const bool in_tmux = HasNonEmptyEnv("TMUX");
 
   if (configured == "bel") {
     return std::string{kBel};
@@ -546,7 +455,7 @@ std::string FormatCompletionNotification(bool is_tty, EnvLookup env_lookup) {
   if (in_tmux) {
     return std::string{kBel};
   }
-  return std::string{TerminalSupportsOsc9(env_lookup) ? kOsc9 : kBel};
+  return std::string{TerminalSupportsOsc9() ? kOsc9 : kBel};
 }
 
 }  // namespace pike::tui

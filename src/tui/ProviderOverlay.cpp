@@ -3,6 +3,7 @@
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,15 +57,7 @@ void WipeString(std::string& secret) noexcept {
 }
 
 std::string MaskSecretForDisplay(std::string_view secret) {
-  std::size_t codepoints = 0;
-  for (std::size_t i = 0; i < secret.size();) {
-    const std::size_t next = NextCodepoint(secret, i);
-    if (next <= i) {
-      break;
-    }
-    i = next;
-    ++codepoints;
-  }
+  const std::size_t codepoints = CountCodepoints(secret);
   std::string out;
   out.reserve(codepoints * 3);
   for (std::size_t i = 0; i < codepoints; ++i) {

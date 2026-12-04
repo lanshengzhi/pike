@@ -2,6 +2,7 @@
 
 #include "pike/support/StringUtils.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -13,35 +14,28 @@
 namespace pike::tui {
 namespace {
 
-using pike::ToLowerAscii;
+constexpr std::array<const char*, 2> kInhibitCandidates = {
+    "/usr/bin/systemd-inhibit",
+    "/bin/systemd-inhibit",
+};
+constexpr std::array<const char*, 2> kSleepCandidates = {
+    "/usr/bin/sleep",
+    "/bin/sleep",
+};
 
-std::optional<std::string> ReadEnv(const EnvLookup& lookup,
-                                   std::string_view key) {
-  if (lookup) {
-    return lookup(key);
-  }
-  const std::string owned{key};
-  const char* val = std::getenv(owned.c_str());
-  if (val == nullptr) {
-    return std::nullopt;
-  }
-  return std::string{val};
-}
-
-std::optional<std::string> ResolveAbsoluteExecutable(
-    const std::vector<std::string>& candidates) {
-  for (const std::string& path : candidates) {
-    if (!path.empty() && path.front() == '/' &&
-        ::access(path.c_str(), X_OK) == 0) {
-      return path;
+std::optional<std::string_view> ResolveAbsoluteExecutable(
+    const std::array<const char*, 2>& candidates) noexcept {
+  for (const char* path : candidates) {
+    if (::access(path, X_OK) == 0) {
+      return std::string_view{path};
     }
   }
   return std::nullopt;
 }
 
-std::vector<std::string> DefaultInhibitArgv(std::string_view inhibit_path,
-                                            std::string_view sleep_path,
-                                            bool use_no_ask_password) {
+std::vector<std::string> BuildInhibitArgv(std::string_view inhibit_path,
+                                          std::string_view sleep_path,
+                                          bool use_no_ask_password) {
   std::vector<std::string> argv;
   argv.reserve(8);
   argv.emplace_back(inhibit_path);
@@ -60,21 +54,19 @@ std::vector<std::string> DefaultInhibitArgv(std::string_view inhibit_path,
 
 }  // namespace
 
-KeepAwake::KeepAwake(pike::EventLoop& loop, KeepAwakeConfig config)
-    : procs_(loop), config_(std::move(config)) {}
+KeepAwake::KeepAwake(pike::EventLoop& loop) : procs_(loop) {}
 
 KeepAwake::~KeepAwake() noexcept { Release(); }
 
 bool KeepAwake::IsEnabled() const {
-  const bool tty = config_.is_tty.value_or(::isatty(STDOUT_FILENO) == 1);
-  if (!tty) {
+  if (::isatty(STDOUT_FILENO) != 1) {
     return false;
   }
-  const auto raw = ReadEnv(config_.env_lookup, "PIKE_KEEP_AWAKE");
-  if (!raw.has_value() || raw->empty()) {
+  const char* raw = std::getenv("PIKE_KEEP_AWAKE");
+  if (raw == nullptr || raw[0] == '\0') {
     return true;
   }
-  const std::string lower = ToLowerAscii(*raw);
+  const std::string lower = pike::ToLowerAscii(raw);
   return lower != "0" && lower != "false" && lower != "off";
 }
 
@@ -96,21 +88,14 @@ void KeepAwake::Release() noexcept {
 }
 
 void KeepAwake::SpawnInhibitor(bool use_no_ask_password) {
-  const auto inhibit_path =
-      ResolveAbsoluteExecutable(config_.inhibit_candidates);
-  const auto sleep_path = ResolveAbsoluteExecutable(config_.sleep_candidates);
+  const auto inhibit_path = ResolveAbsoluteExecutable(kInhibitCandidates);
+  const auto sleep_path = ResolveAbsoluteExecutable(kSleepCandidates);
   if (!inhibit_path.has_value() || !sleep_path.has_value()) {
     return;
   }
 
   std::vector<std::string> argv =
-      config_.argv_builder
-          ? config_.argv_builder(*inhibit_path, *sleep_path,
-                                 use_no_ask_password)
-          : DefaultInhibitArgv(*inhibit_path, *sleep_path, use_no_ask_password);
-  if (argv.empty() || argv.front().empty() || argv.front().front() != '/') {
-    return;
-  }
+      BuildInhibitArgv(*inhibit_path, *sleep_path, use_no_ask_password);
 
   pike::ProcDriver::SpawnConfig spawn_cfg;
   spawn_cfg.retain_output = false;
@@ -124,7 +109,6 @@ void KeepAwake::SpawnInhibitor(bool use_no_ask_password) {
   }
   active_op_ = *spawned;
   spawned_with_no_ask_password_ = use_no_ask_password;
-  ++spawn_count_;
 }
 
 void KeepAwake::OnChildExit(pike::OpId op,

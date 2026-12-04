@@ -1,6 +1,7 @@
 #include "TuiController.hpp"
 
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -103,13 +104,9 @@ std::optional<FullscreenScrollAction> MatchFullscreenScrollAction(
   return std::nullopt;
 }
 
-}  // namespace
+constexpr pike::EventLoop::Milliseconds kFlashDuration{1000};
 
-void TuiController::SetFlashDurationForTest(
-    pike::EventLoop::Milliseconds duration) {
-  flash_duration_ =
-      duration.count() > 0 ? duration : pike::EventLoop::Milliseconds{1};
-}
+}  // namespace
 
 void TuiController::HandleMouse(const MouseEvent& m) {
   if (renderer_.mode() != TuiMode::kFullscreen) {
@@ -166,7 +163,7 @@ void TuiController::HandleMouse(const MouseEvent& m) {
       Render();
       return;
     }
-    const pike::EventLoop::Deadline now = Now();
+    const pike::EventLoop::Deadline now = pike::EventLoop::Now();
     int click_count = 1;
     if (last_left_click_.has_value() &&
         (now - last_left_click_->timestamp) <= kMultiClickWindow &&
@@ -386,7 +383,7 @@ void TuiController::ShowFlash(std::string message) {
   const std::uint64_t generation = flash_generation_;
   const auto weak = lifetime_.Weak();
   flash_timer_id_ =
-      channel_.Loop().ScheduleTimerAfter(flash_duration_, [weak, generation]() {
+      channel_.Loop().ScheduleTimerAfter(kFlashDuration, [weak, generation]() {
         TuiController* self = weak.Get();
         if (self == nullptr || generation != self->flash_generation_) {
           return;

@@ -20,44 +20,6 @@
 namespace pike::tui {
 namespace {
 
-struct DisplayGrapheme {
-  std::size_t begin{0};
-  std::size_t end{0};
-  int width{0};
-  std::int32_t first_cp{-1};
-};
-
-DisplayGrapheme NextDisplayGrapheme(std::string_view text, std::size_t pos) {
-  DisplayGrapheme g{.begin = pos, .end = pos, .width = 0, .first_cp = -1};
-  if (pos >= text.size()) {
-    return g;
-  }
-  const Utf8Decoded first = DecodeUtf8(text.substr(pos));
-  if (first.bytes == 0 || first.codepoint < 0) {
-    return {.begin = pos,
-            .end = pos + 1,
-            .width = 1,
-            .first_cp = static_cast<unsigned char>(text[pos])};
-  }
-  g.first_cp = first.codepoint;
-  std::size_t cur = pos + first.bytes;
-  std::int32_t prev_cp = g.first_cp;
-  std::int32_t state = 0;
-  while (cur < text.size() && text[cur] != '\x1b' && text[cur] != '\n' &&
-         text[cur] != '\r') {
-    const Utf8Decoded next = DecodeUtf8(text.substr(cur));
-    if (next.bytes == 0 || next.codepoint < 0 ||
-        GraphemeBreakStateful(prev_cp, next.codepoint, state)) {
-      break;
-    }
-    cur += next.bytes;
-    prev_cp = next.codepoint;
-  }
-  g.end = cur;
-  g.width = VisibleWidth(text.substr(g.begin, g.end - g.begin));
-  return g;
-}
-
 enum class WordCellClass : std::uint8_t {
   kSpace = 0,
   kWord,
@@ -132,7 +94,7 @@ std::string NormalizeSearchQuery(std::string_view query) {
   bool pending_space = false;
   std::size_t pos = 0;
   while (pos < query.size()) {
-    const DisplayGrapheme g = NextDisplayGrapheme(query, pos);
+    const Grapheme g = NextGrapheme(query, pos);
     if (IsUtf8SpaceCodepoint(g.first_cp)) {
       if (!out.empty()) {
         pending_space = true;
@@ -401,7 +363,7 @@ bool FullscreenViewport::SelectWordAt(int screen_x, int screen_y) {
   std::size_t pos = 0;
   int hit_idx = -1;
   while (pos < plain.size()) {
-    const DisplayGrapheme g = NextDisplayGrapheme(plain, pos);
+    const Grapheme g = NextGrapheme(plain, pos);
     const std::string_view cluster =
         std::string_view{plain}.substr(g.begin, g.end - g.begin);
     if (g.width > 0) {
@@ -684,7 +646,7 @@ void FullscreenViewport::IndexUtf8SearchLine(std::string_view plain, int row,
   std::size_t pos = 0;
   int col = 0;
   while (pos < plain.size()) {
-    const DisplayGrapheme g = NextDisplayGrapheme(plain, pos);
+    const Grapheme g = NextGrapheme(plain, pos);
     const std::string_view cluster = plain.substr(g.begin, g.end - g.begin);
     if (IsUtf8SpaceCodepoint(g.first_cp)) {
       if (!corpus.text.empty()) {

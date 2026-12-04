@@ -3,6 +3,7 @@
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <regex.h>
