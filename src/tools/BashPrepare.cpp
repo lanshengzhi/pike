@@ -1,5 +1,7 @@
 #include "BashPrepare.hpp"
 
+#include "pike/support/StringUtils.hpp"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -57,21 +59,7 @@ bool DefaultIsExecutable(std::string_view path) noexcept {
   return ::access(path_str.c_str(), X_OK) == 0;
 }
 
-bool IsAsciiWhitespace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' ||
-         ch == '\r';
-}
-
 bool IsHorizontalSpace(char ch) noexcept { return ch == ' ' || ch == '\t'; }
-
-bool HasNonWhitespace(std::string_view text) noexcept {
-  for (const char ch : text) {
-    if (!IsAsciiWhitespace(ch)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 std::uint64_t SecondsToClampedMs(double secs) noexcept {
   constexpr double kSafeMaxSeconds = 1e14;
@@ -330,13 +318,13 @@ ChildEnv BuildChildEnv(const BashSessionEnv& session_env) {
 
 }  // namespace
 
-pike::Status ValidateBashWireSemantics(const tool_wire::BashWire& wire) {
-  if (!wire.command.has_value() || !HasNonWhitespace(*wire.command)) {
+pike::Status ValidateBashSemantics(const BashArgs& args) {
+  if (!pike::HasNonWhitespace(args.command)) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "bash: command must be a non-empty string");
   }
-  if (wire.timeout.has_value()) {
-    const double secs = *wire.timeout;
+  if (args.timeout.has_value()) {
+    const double secs = *args.timeout;
     if (!std::isfinite(secs) || secs <= 0.0) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
@@ -359,39 +347,34 @@ std::string StripLeadingWorkspaceCdForDisplay(std::string_view command,
 }
 
 pike::Result<BashRequest> PrepareBashRequest(
-    const tool_wire::BashWire& wire, const BashPrepareConfig& config,
+    const BashArgs& args, const BashPrepareConfig& config,
     const BashSessionEnv& session_env) {
-  if (!config.background_tasks_enabled && wire.background.has_value()) {
+  if (!config.background_tasks_enabled && args.background.has_value()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "bash: 'background' parameter is not enabled in this "
                       "session mode");
   }
-  PIKE_TRY(ValidateBashWireSemantics(wire));
-  if (!wire.command.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "bash: command must be a non-empty string");
-  }
-  const std::string& raw_cmd = *wire.command;
+  PIKE_TRY(ValidateBashSemantics(args));
 
   PIKE_ASSIGN_OR_RETURN(ShellSpec shell, ResolveBashShell());
 
   BashRequest request{
-      .raw_command = raw_cmd,
-      .display_command =
-          StripLeadingWorkspaceCdForDisplay(raw_cmd, config.workspace_root),
+      .raw_command = args.command,
+      .display_command = StripLeadingWorkspaceCdForDisplay(
+          args.command, config.workspace_root),
       .workspace_root = config.workspace_root,
       .shell = std::move(shell),
       .child_env = BuildChildEnv(session_env),
-      .background_requested = wire.background.value_or(false),
+      .background_requested = args.background.value_or(false),
   };
 
   if (request.background_requested) {
-    if (wire.timeout.has_value()) {
-      request.background_hard_timeout_ms = SecondsToClampedMs(*wire.timeout);
+    if (args.timeout.has_value()) {
+      request.background_hard_timeout_ms = SecondsToClampedMs(*args.timeout);
     }
   } else {
-    if (wire.timeout.has_value()) {
-      const std::uint64_t req_ms = SecondsToClampedMs(*wire.timeout);
+    if (args.timeout.has_value()) {
+      const std::uint64_t req_ms = SecondsToClampedMs(*args.timeout);
       if (req_ms > kMaxForegroundYieldMs) {
         request.foreground_timeout_ms = kMaxForegroundYieldMs;
         request.requested_timeout_ms = req_ms;

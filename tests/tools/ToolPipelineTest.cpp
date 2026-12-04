@@ -263,6 +263,34 @@ TEST_CASE("ToolPipeline publishes schemas by tool name") {
   pipeline.SetActiveTools({"read", "grep", "find", "ls"});
   const auto grep = ToolParameters(pipeline, "grep");
   CHECK(pike::test::RequireField(grep, "properties").Contains("ignore_case"));
+  CHECK(pike::test::RequireField(pike::test::RequireField(grep, "properties"),
+                                 "limit")
+            .GetInt64("minimum") == 1);
+  CHECK(pike::test::RequireField(pike::test::RequireField(grep, "properties"),
+                                 "context")
+            .GetInt64("minimum") == 0);
+  CHECK(grep.GetBool("additionalProperties") == false);
+
+  const auto find = ToolParameters(pipeline, "find");
+  CHECK(pike::test::RequireField(pike::test::RequireField(find, "properties"),
+                                 "limit")
+            .GetInt64("minimum") == 1);
+  CHECK(find.GetBool("additionalProperties") == false);
+
+  const auto ls = ToolParameters(pipeline, "ls");
+  CHECK(pike::test::RequireField(pike::test::RequireField(ls, "properties"),
+                                 "limit")
+            .GetInt64("minimum") == 1);
+  CHECK(ls.GetBool("additionalProperties") == false);
+  const auto* ls_req = ls.GetArray("required");
+  REQUIRE(ls_req != nullptr);
+  CHECK(ls_req->empty());
+
+  CHECK(pike::test::RequireField(pike::test::RequireField(edit, "properties"),
+                                 "edits")
+            .GetInt64("minItems") == 1);
+  CHECK(edit.GetBool("additionalProperties") == false);
+  CHECK(schema_json->GetBool("additionalProperties") == false);
 }
 
 TEST_CASE(
@@ -872,6 +900,31 @@ TEST_CASE(
           std::string::npos);
   }
 
+  SUBCASE("slices single mega-line UTF-8/CJK output cleanly on codepoints") {
+    ToolPipeline mega_pipe{loop,
+                           {.workspace_root = workspace.Path(),
+                            .bash = {.max_output_lines = 40U,
+                                     .max_output_chars = 128U,
+                                     .max_output_est_tokens = 64U}}};
+    const ToolOutcome mega = RunOne(
+        loop, mega_pipe, "mega_cjk", "bash",
+        R"({"command":"python3 -c 'import sys; sys.stdout.write(\"HEAD-\" + \"漢字\" * 300 + \"-TAIL\\n\")'"})");
+    REQUIRE(mega.success);
+    CHECK(mega.content.find("HEAD-") != std::string::npos);
+    CHECK(mega.content.find("chars omitted from line 1 ...]") !=
+          std::string::npos);
+    CHECK(mega.content.find("-TAIL\n") != std::string::npos);
+    CHECK(mega.content.find("\xEF\xBF\xBD") == std::string::npos);
+    REQUIRE(mega.spilled_output_path.has_value());
+    const auto det = ParseBashDetails(mega);
+    CHECK(det.truncated);
+    CHECK_FALSE(det.lossy);
+    CHECK(det.total_lines == 1U);
+    CHECK(det.budget_used.lines == 1U);
+    CHECK(det.budget_used.chars <= 128U);
+    CHECK(det.budget_used.est_tokens <= 64U);
+  }
+
   SUBCASE(
       "reports spill failure while preserving a successful command outcome") {
     const std::string blocker = JoinPath(workspace.Path(), "not_a_dir");
@@ -976,6 +1029,38 @@ TEST_CASE("ToolPipeline lists, finds, and searches workspace files") {
                 .has_value());
     REQUIRE(cancelled.size() == 2);
     CHECK(cancelled[0].error.code == pike::ErrorCode::kCancelled);
+  }
+
+  SUBCASE("spills large grep output to session artifacts when threshold hits") {
+    TempDir artifacts;
+    std::string big_file;
+    big_file.reserve(4000);
+    for (int i = 0; i < 60; ++i) {
+      big_file += "MATCH_TOKEN_line_" + std::to_string(i) + "_" +
+                  std::string(40, 'z') + "\n";
+    }
+    WriteFile(JoinPath(workspace.Path(), "big_grep.txt"), big_file);
+    ToolPipeline spill_pipe{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .artifacts_dir = artifacts.Path(),
+         .spillover_threshold_bytes = 512U,
+         .bash_session_env = {.session_id = "sess-grep-spill"},
+         .offload_pool = pool_res->get()}};
+    const ToolOutcome grep_out =
+        RunOne(loop, spill_pipe, "grep_spill_1", "grep",
+               R"({"pattern":"MATCH_TOKEN_line_","path":"big_grep.txt"})");
+    REQUIRE(grep_out.success);
+    REQUIRE(grep_out.spilled_output_path.has_value());
+    CHECK(grep_out.spilled_output_path->starts_with(artifacts.Path()));
+    CHECK(grep_out.raw_byte_size > 512U);
+    CHECK(grep_out.content.find("MATCH_TOKEN_line_0_") != std::string::npos);
+    CHECK(grep_out.content.find("MATCH_TOKEN_line_59_") != std::string::npos);
+    CHECK(grep_out.content.find("bytes / ") != std::string::npos);
+    CHECK(grep_out.content.find("full output saved at ") != std::string::npos);
+    const std::string spilled = ReadFile(*grep_out.spilled_output_path);
+    CHECK(spilled.size() == grep_out.raw_byte_size);
+    CHECK(spilled.find("MATCH_TOKEN_line_30_") != std::string::npos);
   }
 }
 

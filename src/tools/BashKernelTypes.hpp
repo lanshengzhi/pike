@@ -11,25 +11,21 @@
 #include <variant>
 #include <vector>
 
-namespace pike::tools::tool_wire {
+namespace pike::tools::bash_kernel {
 
-// Single authoritative wire struct for the `bash` tool contract: drives JSON
-// Schema derivation and argument parsing (`ToolWireSchemas.cpp`), and request
+// Single authoritative Wire Struct for the `bash` tool contract: drives JSON
+// Schema derivation, argument parsing (`ToolWireSchemas.cpp`), and request
 // preparation (`BashPrepare.cpp`).
-struct BashWire {
-  std::optional<std::string> command{};
+struct BashArgs {
+  std::string command{};
   std::optional<double> timeout{};
   std::optional<bool> background{};
 };
 
-// Single authoritative wire struct for the `bash_stop` companion tool.
-struct BashStopWire {
-  std::optional<std::string> id{};
+// Single authoritative Wire Struct for the `bash_stop` companion tool.
+struct BashStopArgs {
+  std::string id{};
 };
-
-}  // namespace pike::tools::tool_wire
-
-namespace pike::tools::bash_kernel {
 
 constexpr std::uint64_t kDefaultForegroundYieldMs = 120'000U;
 constexpr std::uint64_t kMaxForegroundYieldMs = 1'800'000U;

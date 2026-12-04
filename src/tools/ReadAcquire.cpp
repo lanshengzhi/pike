@@ -126,10 +126,8 @@ bool DirEntryLess(const DirectoryEntry& a, const DirectoryEntry& b) noexcept {
   if (a_dir != b_dir) return a_dir;
   const std::size_t n = std::min(a.name.size(), b.name.size());
   for (std::size_t i = 0U; i < n; ++i) {
-    const auto lc = static_cast<unsigned char>(
-        std::tolower(static_cast<unsigned char>(a.name[i])));
-    const auto rc = static_cast<unsigned char>(
-        std::tolower(static_cast<unsigned char>(b.name[i])));
+    const char lc = pike::ToLowerAsciiChar(a.name[i]);
+    const char rc = pike::ToLowerAsciiChar(b.name[i]);
     if (lc != rc) return lc < rc;
   }
   return a.name.size() != b.name.size() ? a.name.size() < b.name.size()

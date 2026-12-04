@@ -3,6 +3,7 @@
 #include "BashKernelTypes.hpp"
 #include "BashSanitizer.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +53,15 @@ struct RollingSpillConfig {
 // Formats a byte count into a compact human-readable size (e.g. 512B, 1.5K,
 // 12K, 32M).
 [[nodiscard]] std::string FormatByteSize(std::uint64_t bytes);
+
+// Applies >16 KiB (or `config.spillover_threshold_bytes`) artifact spillover
+// when `config.artifacts_dir` is non-empty. Writes `raw_output` to
+// `<artifacts_dir>/<session_id>/<call_id>.log`, populates
+// `outcome.spilled_output_path` and `outcome.raw_byte_size`, and replaces
+// `outcome.content` with 6 KiB head + omission notice + 6 KiB tail.
+void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
+                          const ToolPipeline::Config& config,
+                          std::string_view session_id);
 
 // Single-owner, disk-driven rolling spill sink:
 // - Writes sanitized UTF-8 incrementally to `<spill_dir>/<file_stem>.log`
@@ -127,12 +137,15 @@ class OutputShaper {
 
   // Feeds raw process bytes through `BashSanitizer`, updates bounded inline
   // buffers and disk spill, and returns newly sanitized UTF-8 text suitable for
-  // live `OutputObserver` forwarding (empty once binary mode triggers).
-  [[nodiscard]] std::string FeedRaw(std::string_view raw_chunk);
+  // live `OutputObserver` forwarding when `capture_live` is true (empty once
+  // binary mode triggers).
+  [[nodiscard]] std::string FeedRaw(std::string_view raw_chunk,
+                                    bool capture_live = true);
 
   // Flushes trailing partial bytes from `BashSanitizer` at EOF and returns any
-  // final sanitized text for live `OutputObserver` forwarding. Idempotent.
-  [[nodiscard]] std::string FlushLive();
+  // final sanitized text for live `OutputObserver` forwarding when
+  // `capture_live` is true. Idempotent.
+  [[nodiscard]] std::string FlushLive(bool capture_live = true);
 
   // Eagerly materializes the spill file with all sanitized output buffered so
   // far (hook for background detach). No-op when binary.
@@ -165,6 +178,32 @@ class OutputShaper {
     bool line_capped{false};
   };
 
+  struct LineWindow {
+    std::deque<ShapedLine> lines{};
+    std::uint64_t chars{0};
+    std::uint64_t quarters{0};
+
+    void Push(ShapedLine line) {
+      chars += line.chars;
+      quarters += line.token_quarters;
+      lines.push_back(std::move(line));
+    }
+
+    ShapedLine PopFront() {
+      ShapedLine front = std::move(lines.front());
+      chars -= front.chars;
+      quarters -= front.token_quarters;
+      lines.pop_front();
+      return front;
+    }
+
+    void Clear() noexcept {
+      lines.clear();
+      chars = 0U;
+      quarters = 0U;
+    }
+  };
+
   void ConsumeSanitized(std::string_view sanitized);
   void AppendToCurrentLine(std::string_view seg);
   void CommitCurrentLine(bool had_newline);
@@ -191,20 +230,12 @@ class OutputShaper {
   bool any_line_capped_{false};
   std::uint64_t total_lines_{0};
 
-  // Pre-overflow line list (transferred to head_/tail_ on overflow).
-  std::vector<ShapedLine> pre_overflow_lines_{};
-  std::uint64_t pre_overflow_chars_{0};
-  std::uint64_t pre_overflow_quarters_{0};
-
-  // Post-overflow bounded 1/8 head + 7/8 tail windows.
-  std::vector<ShapedLine> head_lines_{};
-  std::uint64_t head_chars_{0};
-  std::uint64_t head_quarters_{0};
+  // Unified rolling line windows: `head_` holds all pre-overflow lines and
+  // transitions in-place into the 1/8 head + 7/8 `tail_` windows on overflow.
+  LineWindow head_{};
   bool head_full_{false};
-
-  std::deque<ShapedLine> tail_lines_{};
-  std::uint64_t tail_chars_{0};
-  std::uint64_t tail_quarters_{0};
+  LineWindow tail_{};
+  std::string recycled_line_buf_{};
 
   // In-progress current line state (bounded to O(inline_budget) RAM).
   std::string cur_line_head_{};

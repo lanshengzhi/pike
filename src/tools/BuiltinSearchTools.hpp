@@ -7,49 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <optional>
 #include <string>
-#include <string_view>
 
 namespace pike::tools::detail {
 
-inline constexpr std::size_t kDefaultMaxLines = 2000;
-inline constexpr std::size_t kDefaultMaxBytes = std::size_t{50} * 1024;
-inline constexpr std::size_t kGrepMaxLineLength = 500;
 inline constexpr std::size_t kDefaultGrepLimit = 100;
 inline constexpr std::size_t kDefaultFindLimit = 1000;
 inline constexpr std::size_t kDefaultLsLimit = 500;
-
-enum class TruncatedBy : std::uint8_t { kNone = 0, kLines, kBytes };
-
-struct TruncationResult {
-  std::string content{};
-  bool truncated{false};
-  TruncatedBy truncated_by{TruncatedBy::kNone};
-  std::size_t total_lines{0};
-  std::size_t total_bytes{0};
-  std::size_t output_lines{0};
-  std::size_t output_bytes{0};
-  bool last_line_partial{false};
-  bool first_line_exceeds_limit{false};
-  std::size_t max_lines{kDefaultMaxLines};
-  std::size_t max_bytes{kDefaultMaxBytes};
-};
-
-[[nodiscard]] std::string FormatSize(std::size_t bytes);
-
-[[nodiscard]] TruncationResult TruncateHead(
-    std::string_view content, std::size_t max_lines = kDefaultMaxLines,
-    std::size_t max_bytes = kDefaultMaxBytes);
-
-struct LineTruncation {
-  std::string text{};
-  bool was_truncated{false};
-};
-
-[[nodiscard]] LineTruncation TruncateLine(
-    std::string_view line, std::size_t max_chars = kGrepMaxLineLength);
 
 struct GrepParams {
   std::string pattern{};

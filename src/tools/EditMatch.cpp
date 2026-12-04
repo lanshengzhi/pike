@@ -24,21 +24,12 @@ struct TextReplacement {
   std::size_t index{0};
   std::size_t length{0};
   std::string new_text{};
+  std::size_t edit_index{0};
 };
-
-struct TextMatch {
-  bool found{false};
-  std::size_t index{0};
-  std::size_t length{0};
-};
-
-[[nodiscard]] bool IsAsciiSpace(char32_t cp) noexcept {
-  return cp == U' ' || (cp >= U'\t' && cp <= U'\r');
-}
 
 // Whitespace stripped from line ends by the fuzzy view (Unicode WhiteSpace).
 [[nodiscard]] bool IsTrimmedWhitespace(char32_t cp) noexcept {
-  if (IsAsciiSpace(cp)) {
+  if (cp <= 0x7FU && pike::IsAsciiSpace(static_cast<char>(cp))) {
     return true;
   }
   return cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
@@ -51,10 +42,8 @@ struct TextMatch {
   if (cp >= 0xFF01 && cp <= 0xFF5E) {
     return cp - 0xFEE0;
   }
-  if (cp == 0x3000 || cp == 0x00A0 || cp == 0x202F || cp == 0x205F) {
-    return U' ';
-  }
-  if (cp >= 0x2002 && cp <= 0x200A) {
+  if (cp == 0x3000 || cp == 0x00A0 || cp == 0x202F || cp == 0x205F ||
+      (cp >= 0x2002 && cp <= 0x200A)) {
     return U' ';
   }
   if (cp >= 0x2018 && cp <= 0x201B) {
@@ -69,29 +58,18 @@ struct TextMatch {
   return cp;
 }
 
-[[nodiscard]] bool DecodeUtf8(std::string_view text, std::size_t& index,
-                              char32_t& code_point) noexcept {
-  return DecodeNext(text, index, code_point);
-}
-
-void AppendUtf8(std::string& out, char32_t code_point) {
-  AppendCodepoint(out, code_point);
-}
-
 // Drops trailing whole-code-point whitespace from an encoded line.
 void TrimTrailingWhitespace(std::string& line) {
   while (!line.empty()) {
     std::size_t start = line.size() - 1;
-    while (start > 0 &&
-           (static_cast<unsigned char>(line[start]) & 0xC0U) == 0x80U) {
+    while (start > 0 && pike::utf8::IsContinuationByte(
+                            static_cast<unsigned char>(line[start]))) {
       --start;
     }
     std::size_t cursor = start;
     char32_t code_point = 0;
-    if (!DecodeUtf8(line, cursor, code_point) || cursor != line.size()) {
-      return;
-    }
-    if (!IsTrimmedWhitespace(code_point)) {
+    if (!DecodeNext(line, cursor, code_point) || cursor != line.size() ||
+        !IsTrimmedWhitespace(code_point)) {
       return;
     }
     line.resize(start);
@@ -379,37 +357,23 @@ void AppendWithLineEnding(std::string& out, std::string_view text,
          ". The replacements produced identical content.";
 }
 
-struct MatchedEdit {
-  std::size_t edit_index{0};
-  std::size_t index{0};
-  std::size_t length{0};
-  std::string new_text{};
-};
-
-bool HasUtf8Bom(std::string_view text) noexcept {
-  return text.size() >= kUtf8Bom.size() &&
-         text.substr(0, kUtf8Bom.size()) == kUtf8Bom;
-}
-
 // Verbatim match first; otherwise look for the folded target in the folded
 // view.
-[[nodiscard]] TextMatch FindText(std::string_view content,
-                                 std::string_view fuzzy_content,
-                                 std::string_view old_text,
-                                 std::string_view fuzzy_old_text) {
+[[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> FindText(
+    std::string_view content, std::string_view fuzzy_content,
+    std::string_view old_text, std::string_view fuzzy_old_text) {
   if (old_text.empty()) {
-    return TextMatch{};
+    return std::nullopt;
   }
-  const std::size_t exact = content.find(old_text);
-  if (exact != std::string_view::npos) {
-    return TextMatch{.found = true, .index = exact, .length = old_text.size()};
+  if (const std::size_t exact = content.find(old_text);
+      exact != std::string_view::npos) {
+    return std::pair{exact, old_text.size()};
   }
-  const std::size_t hit = fuzzy_content.find(fuzzy_old_text);
-  if (fuzzy_old_text.empty() || hit == std::string_view::npos) {
-    return TextMatch{};
+  if (const std::size_t hit = fuzzy_content.find(fuzzy_old_text);
+      !fuzzy_old_text.empty() && hit != std::string_view::npos) {
+    return std::pair{hit, fuzzy_old_text.size()};
   }
-  return TextMatch{
-      .found = true, .index = hit, .length = fuzzy_old_text.size()};
+  return std::nullopt;
 }
 
 std::string NormalizeLineEndingsToLf(std::string_view text) {
@@ -439,7 +403,7 @@ std::string NormalizeForFuzzyMatch(std::string_view text) {
   while (index < text.size()) {
     const std::size_t start = index;
     char32_t code_point = 0;
-    if (!DecodeUtf8(text, index, code_point)) {
+    if (!DecodeNext(text, index, code_point)) {
       index = start + 1;
       line.push_back(text[start]);
       continue;
@@ -451,7 +415,7 @@ std::string NormalizeForFuzzyMatch(std::string_view text) {
       out.push_back('\n');
       continue;
     }
-    AppendUtf8(line, FoldCodePoint(code_point));
+    AppendCodepoint(line, FoldCodePoint(code_point));
   }
   TrimTrailingWhitespace(line);
   out.append(line);
@@ -463,9 +427,8 @@ std::string NormalizeForFuzzyMatch(std::string_view text) {
 pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
                                      std::span<const EditPair> edits,
                                      std::string_view display_path) {
-  const bool has_bom = HasUtf8Bom(raw_file);
-  const std::string_view original =
-      has_bom ? raw_file.substr(kUtf8Bom.size()) : raw_file;
+  const bool has_bom = raw_file.starts_with(kUtf8Bom);
+  const std::string_view original = pike::StripUtf8BomView(raw_file);
   const std::string content = NormalizeLineEndingsToLf(original);
   const std::size_t total_edits = edits.size();
 
@@ -506,12 +469,12 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
   const std::string_view base_content =
       used_fuzzy ? std::string_view{fuzzy_content} : std::string_view{content};
 
-  std::vector<MatchedEdit> matched;
-  matched.reserve(total_edits);
+  std::vector<TextReplacement> replacements;
+  replacements.reserve(total_edits);
   for (std::size_t i = 0; i < total_edits; ++i) {
-    const TextMatch match =
+    const auto match =
         FindText(base_content, fuzzy_content, old_texts[i], fuzzy_old_texts[i]);
-    if (!match.found) {
+    if (!match.has_value()) {
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                         NotFoundMessage(display_path, i, total_edits));
     }
@@ -522,31 +485,26 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
           pike::ErrorCode::kToolExecutionFailed,
           DuplicateMessage(display_path, i, total_edits, occurrences));
     }
-    matched.push_back(MatchedEdit{.edit_index = i,
-                                  .index = match.index,
-                                  .length = match.length,
-                                  .new_text = new_texts[i]});
+    replacements.push_back(TextReplacement{.index = match->first,
+                                           .length = match->second,
+                                           .new_text = new_texts[i],
+                                           .edit_index = i});
   }
 
-  std::sort(matched.begin(), matched.end(),
-            [](const MatchedEdit& lhs, const MatchedEdit& rhs) {
+  std::sort(replacements.begin(), replacements.end(),
+            [](const TextReplacement& lhs, const TextReplacement& rhs) {
               return lhs.index < rhs.index;
             });
-  for (std::size_t i = 1; i < matched.size(); ++i) {
-    const MatchedEdit& previous = matched[i - 1];
-    if (previous.index + previous.length > matched[i].index) {
+  for (std::size_t i = 1; i < replacements.size(); ++i) {
+    const TextReplacement& previous = replacements[i - 1];
+    if (previous.index + previous.length > replacements[i].index) {
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                         OverlapMessage(display_path, previous.edit_index,
-                                       matched[i].edit_index));
+                                       replacements[i].edit_index));
     }
   }
 
-  std::vector<TextReplacement> replacements;
-  replacements.reserve(matched.size());
-  for (const MatchedEdit& edit : matched) {
-    replacements.push_back(TextReplacement{
-        .index = edit.index, .length = edit.length, .new_text = edit.new_text});
-  }
+  const std::size_t edit_count = replacements.size();
   if (used_fuzzy) {
     std::optional<std::vector<TextReplacement>> widened =
         WidenReplacementsToLines(content, fuzzy_content, replacements);
@@ -584,7 +542,7 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
   return EditPlan{.updated = std::move(updated),
                   .old_text = content,
                   .new_text = std::move(new_text),
-                  .edit_count = matched.size()};
+                  .edit_count = edit_count};
 }
 
 }  // namespace pike::tools::detail

@@ -77,13 +77,13 @@ bool DynamicToolMatchesNamespace(const DynamicTool& dyn,
 
 template <typename StartFn>
 auto AwaitRawBash(StartFn&& start_fn, pike::CancelToken token) {
-  return detail::AwaitAsyncOp<pike::Result<bash_kernel::BashOutcome>>(
+  return pike::AwaitAsyncOp<pike::Result<bash_kernel::BashOutcome>>(
       std::forward<StartFn>(start_fn),
       []() -> pike::Result<bash_kernel::BashOutcome> {
         return bash_kernel::BashOutcome{
             .stop = bash_kernel::Aborted{.still_stopping = false}};
       },
-      std::move(token), detail::AsyncCancelMode::kGracefulSettle);
+      std::move(token), pike::AsyncCancelMode::kGracefulSettle);
 }
 
 std::string FormatToolErrorForScript(const ToolOutcome& outcome) {

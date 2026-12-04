@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 
 #include <concepts>
@@ -11,24 +12,43 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
 
-namespace pike::tools::tool_wire {
+namespace pike::tools::read_kernel {
 
-// Single authoritative wire struct for the `read` tool contract: drives JSON
-// Schema derivation, argument parsing (`ToolWireSchemas.cpp`), and replayable
-// `next_read` serialization (`ReadRender.cpp`).
-struct ReadWire {
-  std::optional<std::string> path{};
+// Single authoritative Wire Struct for the `read` tool contract: drives JSON
+// Schema derivation, argument parsing (`ToolWireSchemas.cpp`), execution
+// (`BuiltinFileTools.cpp`), and replayable `next_read` serialization
+// (`ReadRender.cpp`).
+struct ReadArgs {
+  std::string path{};
   std::optional<std::int64_t> offset{};
   std::optional<std::uint64_t> limit{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field(
+            "path", &ReadArgs::path,
+            {.description =
+                 "Path to the file or directory to read (relative or absolute)",
+             .required = true}),
+        pike::json::Field(
+            "offset", &ReadArgs::offset,
+            {.description =
+                 "1-based line number or directory entry to start reading from "
+                 "(default: 1; negative counts backwards from EOF for files)"}),
+        pike::json::Field(
+            "limit", &ReadArgs::limit,
+            {.description =
+                 "Maximum number of lines or directory entries to read "
+                 "(default: 2000)",
+             .minimum = 0}),
+    };
+  }
 };
-
-}  // namespace pike::tools::tool_wire
-
-namespace pike::tools::read_kernel {
 
 constexpr std::size_t kPeekChunkBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kDefaultLineLimit = 2000U;

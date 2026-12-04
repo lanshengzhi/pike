@@ -1,9 +1,9 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include "BashRender.hpp"
+#include "BashSpill.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
-#include "OutputSpillover.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
@@ -38,23 +38,11 @@ namespace {
 
 std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries, bool background_tasks_enabled) {
-  auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                           sv.front() == '\r' || sv.front() == '\n')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                           sv.back() == '\r' || sv.back() == '\n')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
   std::vector<std::string> explicit_base;
   bool has_explicit = false;
   bool has_modifier = false;
   for (const std::string& raw : entries) {
-    const std::string_view trimmed = trim_ascii(raw);
+    const std::string_view trimmed = pike::TrimAscii(raw);
     if (trimmed.empty()) {
       continue;
     }
@@ -670,14 +658,23 @@ bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
   return call.dynamic != nullptr && call.dynamic->read_only;
 }
 
-using detail::AsyncCancelMode;
-
 template <typename StartFn>
-auto AwaitAsyncTool(ToolCallRequest request, StartFn&& start_fn,
-                    pike::CancelToken token,
-                    AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate) {
-  return detail::AwaitAsyncOp<ToolOutcome>(
+auto AwaitAsyncTool(
+    ToolCallRequest request, StartFn&& start_fn, pike::CancelToken token,
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+  return pike::AwaitAsyncOp<ToolOutcome>(
       std::forward<StartFn>(start_fn),
+      [request = std::move(request)]() { return CancelledOutcome(request); },
+      std::move(token), cancel_mode);
+}
+
+template <typename OwnerT, typename StartFn>
+auto AwaitOwnedAsyncTool(
+    pike::WeakHandle<OwnerT> owner, ToolCallRequest request, StartFn&& start_fn,
+    pike::CancelToken token,
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+  return pike::AwaitAsyncOp<ToolOutcome>(
+      std::move(owner), std::forward<StartFn>(start_fn),
       [request = std::move(request)]() { return CancelledOutcome(request); },
       std::move(token), cancel_mode);
 }
@@ -760,8 +757,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
       },
       std::move(token));
   if (Impl* cur = owner.Get(); cur != nullptr && outcome.success && is_grep) {
-    detail::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
-                                 session_id_copy);
+    bash_kernel::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
+                                      session_id_copy);
   }
   co_return outcome;
 }
@@ -830,24 +827,17 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
 
     case detail::ToolKind::kCodemode: {
       const std::string parent_id = call.request.id;
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [owner = std::move(owner), &call, parent_id,
-           bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(call.request));
-              }
-              return {};
-            }
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), call.request,
+          [&call, parent_id, bash_env](
+              Impl& cur, SingleToolCallback done) -> pike::AsyncOp {
             codemode::NestedCallHost host =
-                cur->BuildCodemodeHost(parent_id, bash_env);
-            return cur->codemode_executor.StartScript(
+                cur.BuildCodemodeHost(parent_id, bash_env);
+            return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
                 bash_env.session_id, std::move(host), std::move(done));
           },
-          std::move(token), AsyncCancelMode::kGracefulSettle);
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
     }
 
     case detail::ToolKind::kGrep:
@@ -856,39 +846,25 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                        std::move(token));
 
     case detail::ToolKind::kBash:
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [owner = std::move(owner), &call,
-           &bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(call.request));
-              }
-              return {};
-            }
-            return cur->bash_executor.StartBash(
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), call.request,
+          [&call, &bash_env](Impl& cur,
+                             SingleToolCallback done) -> pike::AsyncOp {
+            return cur.bash_executor.StartBash(
                 call.request, std::get<detail::BashArgs>(call.args), bash_env,
                 std::move(done));
           },
-          std::move(token), AsyncCancelMode::kGracefulSettle);
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
 
     case detail::ToolKind::kBashStop: {
       const auto& stop_args = std::get<detail::BashStopArgs>(call.args);
       const ToolCallRequest req = call.request;
       const std::string target_id = stop_args.id;
-      co_return co_await AwaitAsyncTool(
-          req,
-          [owner = std::move(owner), req,
-           target_id](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(req));
-              }
-              return {};
-            }
-            return cur->bash_executor.StartStopJob(
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), req,
+          [req, target_id](Impl& cur,
+                           SingleToolCallback done) -> pike::AsyncOp {
+            return cur.bash_executor.StartStopJob(
                 target_id, [req, done = std::move(done)](
                                pike::Result<detail::BashExecutor::StopResult>
                                    res) mutable {
