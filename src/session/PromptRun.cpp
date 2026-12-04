@@ -1,25 +1,8 @@
-#include "SessionCoordinatorImpl.hpp"
+#include "SessionInternal.hpp"
 
-#include "CompactionRunner.hpp"
-#include "ContextCompaction.hpp"
-#include "ContextCompiler.hpp"
-#include "ContextWindow.hpp"
-#include "ConversationHistory.hpp"
-#include "GeneratedId.hpp"
-#include "PromptRunHost.hpp"
-#include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/ModelRuntime.hpp"
-#include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ContextFiles.hpp"
-#include "pike/session/ConversationRecord.hpp"
-#include "pike/session/ReadModel.hpp"
-#include "RunOutcomeInternal.hpp"
-#include "pike/support/CancelToken.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/Result.hpp"
-#include "pike/support/Task.hpp"
-#include "pike/tools/ToolPipeline.hpp"
+#include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -31,23 +14,18 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::session {
-namespace {
+namespace prun_detail {
 
 constexpr std::string_view kRemovedSectionsPrefix =
     "Removed system prompt sections: ";
 
-enum class RecoveryAction : std::uint8_t {
-  kFail = 0,
-  kRetry,
-  kCompact,
-};
+enum class RecoveryAction : std::uint8_t { kFail = 0, kRetry, kCompact };
 
 struct RecoveryDecision {
   RecoveryAction action{RecoveryAction::kFail};
@@ -56,58 +34,37 @@ struct RecoveryDecision {
   std::uint32_t retry_budget{0};
 };
 
-RecoveryConfig NormalizeRecoveryConfig(RecoveryConfig config) noexcept {
+RecoveryConfig NormalizeRecoveryConfig(RecoveryConfig cfg) noexcept {
   constexpr auto kZero = std::chrono::milliseconds{0};
   constexpr auto kOne = std::chrono::milliseconds{1};
-  if (config.base_retry_delay < kZero) {
-    config.base_retry_delay = kZero;
-  }
-  if (config.max_retry_delay < config.base_retry_delay) {
-    config.max_retry_delay = config.base_retry_delay;
-  }
-  if (config.countdown_tick < kOne) {
-    config.countdown_tick = kOne;
-  }
-  return config;
+  cfg.base_retry_delay = std::max(cfg.base_retry_delay, kZero);
+  cfg.max_retry_delay = std::max(cfg.max_retry_delay, cfg.base_retry_delay);
+  cfg.countdown_tick = std::max(cfg.countdown_tick, kOne);
+  return cfg;
 }
 
 bool IsTransientError(pike::ErrorCode code) noexcept {
-  switch (code) {
-    case pike::ErrorCode::kRateLimited:
-    case pike::ErrorCode::kNetworkError:
-    case pike::ErrorCode::kTimeout:
-    case pike::ErrorCode::kUpstreamServerError:
-      return true;
-    case pike::ErrorCode::kCancelled:
-    default:
-      return false;
-  }
+  return code == pike::ErrorCode::kRateLimited ||
+         code == pike::ErrorCode::kNetworkError ||
+         code == pike::ErrorCode::kTimeout ||
+         code == pike::ErrorCode::kUpstreamServerError;
 }
 
-bool IsContextOverflowError(pike::ErrorCode code) noexcept {
-  return code == pike::ErrorCode::kContextLengthExceeded;
-}
-
-std::chrono::milliseconds ComputeRetryDelay(const RecoveryConfig& config,
+std::chrono::milliseconds ComputeRetryDelay(const RecoveryConfig& cfg,
                                             const pike::Error& error,
                                             std::uint32_t attempt) noexcept {
   if (error.retry_after_ms > 0) {
     constexpr auto kMaxMs = std::chrono::milliseconds::max().count();
-    const auto capped = std::min<std::uint64_t>(
-        error.retry_after_ms, static_cast<std::uint64_t>(kMaxMs));
-    return std::chrono::milliseconds{static_cast<std::int64_t>(capped)};
+    return std::chrono::milliseconds{
+        static_cast<std::int64_t>(std::min<std::uint64_t>(
+            error.retry_after_ms, static_cast<std::uint64_t>(kMaxMs)))};
   }
-
-  std::chrono::milliseconds delay = config.base_retry_delay;
+  auto delay = cfg.base_retry_delay;
   if (delay <= std::chrono::milliseconds{0}) {
     return delay;
   }
-  for (std::uint32_t i = 1; i < attempt && delay < config.max_retry_delay;
-       ++i) {
-    delay *= 2;
-    if (delay > config.max_retry_delay) {
-      delay = config.max_retry_delay;
-    }
+  for (std::uint32_t i = 1; i < attempt && delay < cfg.max_retry_delay; ++i) {
+    delay = std::min(delay * 2, cfg.max_retry_delay);
   }
   return delay;
 }
@@ -122,8 +79,7 @@ std::string NormalizeOutcome(const pike::tools::ToolOutcome& outcome) {
                      std::string{pike::ErrorCodeName(outcome.error.code)} +
                      "]: " + outcome.error.message;
   if (!outcome.content.empty()) {
-    text += '\n';
-    text += outcome.content;
+    text += '\n' + outcome.content;
   }
   return text;
 }
@@ -135,11 +91,6 @@ std::uint64_t CeilMs(std::chrono::steady_clock::duration duration) noexcept {
   const auto ns =
       std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
   return static_cast<std::uint64_t>((ns + 999'999) / 1'000'000);
-}
-
-bool IsValidSectionTagChar(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  return std::isalnum(uc) != 0 || c == '_' || c == '-';
 }
 
 std::optional<std::string_view> TryMatchSectionOpenTag(std::string_view text,
@@ -154,7 +105,8 @@ std::optional<std::string_view> TryMatchSectionOpenTag(std::string_view text,
   }
   const std::string_view name = text.substr(pos + 1, gt - (pos + 1));
   for (const char ch : name) {
-    if (!IsValidSectionTagChar(ch)) {
+    if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_' &&
+        ch != '-') {
       return std::nullopt;
     }
   }
@@ -164,37 +116,27 @@ std::optional<std::string_view> TryMatchSectionOpenTag(std::string_view text,
 std::vector<pike::config::SystemPromptSection> ParsePromptSectionsFromRendered(
     std::string_view rendered) {
   std::vector<pike::config::SystemPromptSection> sections;
-  if (rendered.empty()) {
-    return sections;
-  }
-
   std::size_t cursor = 0;
   std::size_t preamble_end = std::string_view::npos;
-
   while (cursor < rendered.size()) {
     const auto open_tag = TryMatchSectionOpenTag(rendered, cursor);
-    if (!open_tag.has_value()) {
+    if (!open_tag) {
       const std::size_t sep = rendered.find("\n\n<", cursor);
       if (sep == std::string_view::npos) {
         if (sections.empty()) {
-          sections.push_back(pike::config::SystemPromptSection{
-              .name = "preamble",
-              .text = std::string{rendered.substr(cursor)},
-          });
+          sections.push_back({.name = "preamble",
+                              .text = std::string{rendered.substr(cursor)}});
         }
         break;
       }
       if (sections.empty() && preamble_end == std::string_view::npos) {
         preamble_end = sep;
-        sections.push_back(pike::config::SystemPromptSection{
-            .name = "preamble",
-            .text = std::string{rendered.substr(0, preamble_end)},
-        });
+        sections.push_back(
+            {.name = "preamble", .text = std::string{rendered.substr(0, sep)}});
       }
       cursor = sep + 2;
       continue;
     }
-
     const std::string close_marker = "\n</" + std::string{*open_tag} + ">";
     std::size_t search_from = cursor + open_tag->size() + 3;
     std::size_t close_pos = std::string_view::npos;
@@ -203,36 +145,27 @@ std::vector<pike::config::SystemPromptSection> ParsePromptSectionsFromRendered(
       if (cand == std::string_view::npos) {
         break;
       }
-      const std::size_t after_close = cand + close_marker.size();
-      if (after_close == rendered.size() ||
-          rendered.substr(after_close).starts_with("\n\n") ||
-          rendered[after_close] == '\n') {
+      const std::size_t after = cand + close_marker.size();
+      if (after == rendered.size() || rendered[after] == '\n') {
         close_pos = cand;
         break;
       }
       search_from = cand + 1;
     }
-
     if (close_pos == std::string_view::npos) {
       break;
     }
-
     const std::size_t block_end = close_pos + close_marker.size();
-    std::string_view full_block = rendered.substr(cursor, block_end - cursor);
     if (*open_tag == "preamble") {
-      const std::size_t inner_start = open_tag->size() + 3;
-      const std::size_t inner_len = close_pos - (cursor + inner_start);
-      sections.push_back(pike::config::SystemPromptSection{
-          .name = "preamble",
-          .text = std::string{rendered.substr(cursor + inner_start, inner_len)},
-      });
+      const std::size_t inner = open_tag->size() + 3;
+      sections.push_back({.name = "preamble",
+                          .text = std::string{rendered.substr(
+                              cursor + inner, close_pos - (cursor + inner))}});
     } else {
-      sections.push_back(pike::config::SystemPromptSection{
-          .name = std::string{*open_tag},
-          .text = std::string{full_block},
-      });
+      sections.push_back(
+          {.name = std::string{*open_tag},
+           .text = std::string{rendered.substr(cursor, block_end - cursor)}});
     }
-
     cursor = block_end;
     while (cursor < rendered.size() && rendered[cursor] == '\n') {
       ++cursor;
@@ -241,28 +174,20 @@ std::vector<pike::config::SystemPromptSection> ParsePromptSectionsFromRendered(
   return sections;
 }
 
-void UpsertPromptSection(
-    std::vector<pike::config::SystemPromptSection>& sections,
-    pike::config::SystemPromptSection updated) {
-  for (pike::config::SystemPromptSection& existing : sections) {
-    if (existing.name == updated.name) {
-      existing.text = std::move(updated.text);
-      return;
-    }
-  }
-  sections.push_back(std::move(updated));
-}
-
 void ApplyPromptDeltaContentToSections(
     std::vector<pike::config::SystemPromptSection>& sections,
     std::string_view content) {
-  for (pike::config::SystemPromptSection& parsed :
-       ParsePromptSectionsFromRendered(content)) {
-    UpsertPromptSection(sections, std::move(parsed));
+  for (auto& parsed : ParsePromptSectionsFromRendered(content)) {
+    const auto it =
+        std::find_if(sections.begin(), sections.end(),
+                     [&](const auto& s) { return s.name == parsed.name; });
+    if (it != sections.end()) {
+      it->text = std::move(parsed.text);
+    } else {
+      sections.push_back(std::move(parsed));
+    }
   }
-
-  std::size_t pos = 0;
-  while (pos < content.size()) {
+  for (std::size_t pos = 0; pos < content.size();) {
     const std::size_t nl = content.find('\n', pos);
     const std::string_view line = nl == std::string_view::npos
                                       ? content.substr(pos)
@@ -285,10 +210,7 @@ void ApplyPromptDeltaContentToSections(
         item.remove_suffix(1);
       }
       if (!item.empty()) {
-        std::erase_if(sections,
-                      [&](const pike::config::SystemPromptSection& s) {
-                        return s.name == item;
-                      });
+        std::erase_if(sections, [&](const auto& s) { return s.name == item; });
       }
     }
   }
@@ -298,9 +220,8 @@ std::string FormatSystemPromptSectionDeltas(
     const std::vector<pike::config::SystemPromptSectionDelta>& deltas) {
   std::string out;
   std::vector<std::string> removed_ids;
-
-  for (const pike::config::SystemPromptSectionDelta& d : deltas) {
-    if (!d.value.has_value()) {
+  for (const auto& d : deltas) {
+    if (!d.value) {
       if (!d.name.empty()) {
         removed_ids.push_back(d.name);
       }
@@ -313,12 +234,9 @@ std::string FormatSystemPromptSectionDeltas(
     if (d.value->starts_with(open_prefix)) {
       out += *d.value;
     } else {
-      out += open_prefix;
-      out += *d.value;
-      out += "\n</" + d.name + ">";
+      out += open_prefix + *d.value + "\n</" + d.name + ">";
     }
   }
-
   if (!removed_ids.empty()) {
     if (!out.empty()) {
       out += "\n\n";
@@ -339,13 +257,12 @@ struct ActiveLineageToolState {
   std::unordered_set<std::string> active_set{};
 
   void AddTools(const std::vector<pike::ai::ToolSchema>& tools) {
-    for (const pike::ai::ToolSchema& t : tools) {
+    for (const auto& t : tools) {
       if (!t.name.empty() && active_set.insert(t.name).second) {
         ordered_names.push_back(t.name);
       }
     }
   }
-
   void RemoveTools(const std::vector<std::string>& removed) {
     for (const std::string& name : removed) {
       if (active_set.erase(name) > 0) {
@@ -360,7 +277,7 @@ ActiveLineageToolState CollectActiveLineageTools(
   ActiveLineageToolState state;
   bool saw_genesis = false;
   for (const HistoryEntry* entry : lineage) {
-    if (entry == nullptr) {
+    if (!entry) {
       continue;
     }
     if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record)) {
@@ -375,6 +292,25 @@ ActiveLineageToolState CollectActiveLineageTools(
     }
   }
   return state;
+}
+
+std::vector<std::string> ComputeRemovedTools(
+    const ActiveLineageToolState& lineage_tools,
+    const std::vector<pike::ai::ToolSchema>& current_tools) {
+  std::unordered_set<std::string_view> current_names;
+  current_names.reserve(current_tools.size());
+  for (const auto& t : current_tools) {
+    if (!t.name.empty()) {
+      current_names.insert(t.name);
+    }
+  }
+  std::vector<std::string> removed;
+  for (const std::string& prev : lineage_tools.ordered_names) {
+    if (!current_names.contains(prev)) {
+      removed.push_back(prev);
+    }
+  }
+  return removed;
 }
 
 struct StreamedTurn {
@@ -399,18 +335,7 @@ struct StreamedTurn {
   std::optional<pike::ai::TokenUsage> usage{};
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
 
-  void Reset() {
-    text.clear();
-    text_signature.clear();
-    reasoning.clear();
-    signature.clear();
-    blocks.clear();
-    tool_slots.clear();
-    tool_calls.clear();
-    tool_thought_signatures.clear();
-    usage.reset();
-    finish_reason = pike::ai::FinishReason::kStop;
-  }
+  void Reset() { *this = StreamedTurn{}; }
 
   std::string CapturePrecedingThoughtSignature() const {
     for (std::size_t i = blocks.size(); i > 0; --i) {
@@ -425,45 +350,38 @@ struct StreamedTurn {
     return {};
   }
 
-  PendingToolSlot* FindSlotForDelta(std::size_t call_index) noexcept {
-    for (PendingToolSlot& slot : tool_slots) {
-      if (!slot.finalized && slot.call_index == call_index) {
-        return &slot;
-      }
+  pike::ai::ThinkingBlock& EnsureWritableThinkingBlock() {
+    const auto* back =
+        blocks.empty() ? nullptr
+                       : std::get_if<pike::ai::ThinkingBlock>(&blocks.back());
+    if (!back || (back->thinking.empty() && !back->signature.empty())) {
+      blocks.emplace_back(pike::ai::ThinkingBlock{});
     }
-    return nullptr;
+    return std::get<pike::ai::ThinkingBlock>(blocks.back());
   }
 
-  PendingToolSlot* FindUnfinalizedSlotForCall(std::string_view id) noexcept {
-    if (!id.empty()) {
-      for (PendingToolSlot& slot : tool_slots) {
-        if (!slot.finalized && slot.id == id) {
-          return &slot;
-        }
-      }
+  pike::ai::TextBlock& EnsureTextBlock() {
+    if (blocks.empty() ||
+        !std::holds_alternative<pike::ai::TextBlock>(blocks.back())) {
+      blocks.emplace_back(pike::ai::TextBlock{});
     }
-    for (PendingToolSlot& slot : tool_slots) {
-      if (!slot.finalized) {
-        return &slot;
-      }
-    }
-    return nullptr;
+    return std::get<pike::ai::TextBlock>(blocks.back());
   }
 
   std::vector<pike::ai::AssistantBlock> BuildFinalizedBlocks() const {
-    std::unordered_set<std::size_t> unfinalized_positions;
-    for (const PendingToolSlot& slot : tool_slots) {
-      if (!slot.finalized) {
-        unfinalized_positions.insert(slot.block_pos);
+    std::unordered_set<std::size_t> unfinalized;
+    for (const auto& s : tool_slots) {
+      if (!s.finalized) {
+        unfinalized.insert(s.block_pos);
       }
     }
-    if (unfinalized_positions.empty()) {
+    if (unfinalized.empty()) {
       return blocks;
     }
     std::vector<pike::ai::AssistantBlock> filtered;
     filtered.reserve(blocks.size());
     for (std::size_t i = 0; i < blocks.size(); ++i) {
-      if (!unfinalized_positions.contains(i)) {
+      if (!unfinalized.contains(i)) {
         filtered.push_back(blocks[i]);
       }
     }
@@ -472,124 +390,97 @@ struct StreamedTurn {
 
   void ApplyEvent(const pike::ai::StreamEvent& event) {
     std::visit(
-        [this](const auto& item) {
-          using T = std::decay_t<decltype(item)>;
-          if constexpr (std::is_same_v<T, pike::ai::TextDelta>) {
-            text += item.text;
-            if (blocks.empty() ||
-                !std::holds_alternative<pike::ai::TextBlock>(blocks.back())) {
-              blocks.emplace_back(pike::ai::TextBlock{});
-            }
-            std::get<pike::ai::TextBlock>(blocks.back()).text += item.text;
-          } else if constexpr (std::is_same_v<T, pike::ai::TextSignature>) {
-            text_signature += item.signature;
-            if (blocks.empty() ||
-                !std::holds_alternative<pike::ai::TextBlock>(blocks.back())) {
-              blocks.emplace_back(pike::ai::TextBlock{});
-            }
-            std::get<pike::ai::TextBlock>(blocks.back()).signature +=
-                item.signature;
-          } else if constexpr (std::is_same_v<T, pike::ai::ReasoningDelta>) {
-            reasoning += item.text;
-            const bool need_new_thinking =
-                blocks.empty() ||
-                !std::holds_alternative<pike::ai::ThinkingBlock>(
-                    blocks.back()) ||
-                (std::get<pike::ai::ThinkingBlock>(blocks.back())
-                     .thinking.empty() &&
-                 !std::get<pike::ai::ThinkingBlock>(blocks.back())
-                      .signature.empty());
-            if (need_new_thinking) {
-              blocks.emplace_back(pike::ai::ThinkingBlock{});
-            }
-            std::get<pike::ai::ThinkingBlock>(blocks.back()).thinking +=
-                item.text;
-          } else if constexpr (std::is_same_v<T, pike::ai::ThinkingSignature>) {
-            signature += item.signature;
-            if (item.signature.starts_with("redacted_thinking:")) {
-              blocks.emplace_back(pike::ai::ThinkingBlock{
-                  .thinking = {},
-                  .signature = item.signature,
-              });
-              return;
-            }
-            const bool need_new_sig_block =
-                blocks.empty() ||
-                !std::holds_alternative<pike::ai::ThinkingBlock>(
-                    blocks.back()) ||
-                (std::get<pike::ai::ThinkingBlock>(blocks.back())
-                     .thinking.empty() &&
-                 !std::get<pike::ai::ThinkingBlock>(blocks.back())
-                      .signature.empty());
-            if (need_new_sig_block) {
-              blocks.emplace_back(pike::ai::ThinkingBlock{});
-            }
-            std::get<pike::ai::ThinkingBlock>(blocks.back()).signature +=
-                item.signature;
-          } else if constexpr (std::is_same_v<T, pike::ai::ToolCallDelta>) {
-            if (PendingToolSlot* existing = FindSlotForDelta(item.index);
-                existing != nullptr) {
-              if (existing->id.empty() && !item.id.empty()) {
-                existing->id = item.id;
+        pike::Overloaded{
+            [&](const pike::ai::TextDelta& item) {
+              text += item.text;
+              EnsureTextBlock().text += item.text;
+            },
+            [&](const pike::ai::TextSignature& item) {
+              text_signature += item.signature;
+              EnsureTextBlock().signature += item.signature;
+            },
+            [&](const pike::ai::ReasoningDelta& item) {
+              reasoning += item.text;
+              EnsureWritableThinkingBlock().thinking += item.text;
+            },
+            [&](const pike::ai::ThinkingSignature& item) {
+              signature += item.signature;
+              if (item.signature.starts_with("redacted_thinking:")) {
+                blocks.emplace_back(
+                    pike::ai::ThinkingBlock{.signature = item.signature});
+              } else {
+                EnsureWritableThinkingBlock().signature += item.signature;
               }
-              if (existing->name.empty() && !item.name.empty()) {
-                existing->name = item.name;
+            },
+            [&](const pike::ai::ToolCallDelta& item) {
+              for (PendingToolSlot& s : tool_slots) {
+                if (!s.finalized && s.call_index == item.index) {
+                  if (s.id.empty() && !item.id.empty()) {
+                    s.id = item.id;
+                  }
+                  if (s.name.empty() && !item.name.empty()) {
+                    s.name = item.name;
+                  }
+                  s.arguments += item.arguments_fragment;
+                  blocks[s.block_pos] = pike::ai::ToolUseBlock{
+                      .id = s.id, .name = s.name, .input_json = s.arguments};
+                  return;
+                }
               }
-              existing->arguments += item.arguments_fragment;
-              auto& blk =
-                  std::get<pike::ai::ToolUseBlock>(blocks[existing->block_pos]);
-              blk.id = existing->id;
-              blk.name = existing->name;
-              blk.input_json = existing->arguments;
-              return;
-            }
-            std::string thought_sig = CapturePrecedingThoughtSignature();
-            const std::size_t block_pos = blocks.size();
-            blocks.emplace_back(pike::ai::ToolUseBlock{
-                .id = item.id,
-                .name = item.name,
-                .input_json = item.arguments_fragment,
-            });
-            tool_slots.push_back(PendingToolSlot{
-                .call_index = item.index,
-                .block_pos = block_pos,
-                .id = item.id,
-                .name = item.name,
-                .arguments = item.arguments_fragment,
-                .thought_signature = std::move(thought_sig),
-                .finalized = false,
-            });
-          } else if constexpr (std::is_same_v<T, pike::ai::ToolCall>) {
-            if (PendingToolSlot* slot = FindUnfinalizedSlotForCall(item.id);
-                slot != nullptr) {
-              slot->finalized = true;
-              slot->id = item.id;
-              slot->name = item.name;
-              slot->arguments = item.arguments;
-              blocks[slot->block_pos] = pike::ai::ToolUseBlock{
+              std::string thought_sig = CapturePrecedingThoughtSignature();
+              const std::size_t pos = blocks.size();
+              blocks.emplace_back(pike::ai::ToolUseBlock{
                   .id = item.id,
                   .name = item.name,
-                  .input_json = item.arguments,
-              };
-              tool_calls.push_back(item);
-              tool_thought_signatures.push_back(slot->thought_signature);
-              return;
-            }
-            std::string thought_sig = CapturePrecedingThoughtSignature();
-            blocks.emplace_back(pike::ai::ToolUseBlock{
-                .id = item.id,
-                .name = item.name,
-                .input_json = item.arguments,
-            });
-            tool_calls.push_back(item);
-            tool_thought_signatures.push_back(std::move(thought_sig));
-          } else if constexpr (std::is_same_v<T, pike::ai::TokenUsage>) {
-            usage = item;
-          } else if constexpr (std::is_same_v<T, pike::ai::StreamFinished>) {
-            finish_reason = item.reason;
-          } else {
-            static_assert(false, "unhandled stream event");
-          }
+                  .input_json = item.arguments_fragment});
+              tool_slots.push_back(
+                  {.call_index = item.index,
+                   .block_pos = pos,
+                   .id = item.id,
+                   .name = item.name,
+                   .arguments = item.arguments_fragment,
+                   .thought_signature = std::move(thought_sig)});
+            },
+            [&](const pike::ai::ToolCall& item) {
+              PendingToolSlot* slot = nullptr;
+              if (!item.id.empty()) {
+                for (auto& s : tool_slots) {
+                  if (!s.finalized && s.id == item.id) {
+                    slot = &s;
+                    break;
+                  }
+                }
+              }
+              if (!slot) {
+                for (auto& s : tool_slots) {
+                  if (!s.finalized) {
+                    slot = &s;
+                    break;
+                  }
+                }
+              }
+              pike::ai::ToolUseBlock use_blk{.id = item.id,
+                                             .name = item.name,
+                                             .input_json = item.arguments};
+              if (slot) {
+                slot->finalized = true;
+                slot->id = item.id;
+                slot->name = item.name;
+                slot->arguments = item.arguments;
+                blocks[slot->block_pos] = std::move(use_blk);
+                tool_calls.push_back(item);
+                tool_thought_signatures.push_back(slot->thought_signature);
+              } else {
+                std::string thought_sig = CapturePrecedingThoughtSignature();
+                blocks.emplace_back(std::move(use_blk));
+                tool_calls.push_back(item);
+                tool_thought_signatures.push_back(std::move(thought_sig));
+              }
+            },
+            [&](const pike::ai::TokenUsage& item) { usage = item; },
+            [&](const pike::ai::StreamFinished& item) {
+              finish_reason = item.reason;
+            },
         },
         event);
   }
@@ -605,45 +496,72 @@ std::vector<pike::ai::ContentBlock> BuildUserContentBlocks(
   if (!text.empty()) {
     blocks.push_back(pike::ai::TextBlock{.text = text});
   }
-  for (const pike::ai::ImageBlock& img : images) {
+  for (const auto& img : images) {
     blocks.push_back(img);
   }
   return blocks;
 }
 
-}  // namespace
+AssistantTurnRecord BuildAssistantTurnRecord(
+    const SessionCoordinator::Config& cfg, const StreamedTurn& turn,
+    pike::ai::ThinkingLevel thinking, std::string_view stop_reason,
+    std::string error_message = {}) {
+  AssistantTurnRecord rec{
+      .text = turn.text,
+      .text_signature = turn.text_signature,
+      .reasoning = turn.reasoning,
+      .reasoning_signature = turn.signature,
+      .provider = cfg.provider,
+      .model = cfg.model,
+      .thinking_level = std::string{pike::ai::ThinkingLevelName(thinking)},
+      .usage = turn.usage,
+      .stop_reason = std::string{stop_reason},
+      .error_message = std::move(error_message),
+      .timestamp_ms = detail::NowMs(),
+      .blocks = turn.BuildFinalizedBlocks(),
+  };
+  rec.tool_calls.reserve(turn.tool_calls.size());
+  for (std::size_t i = 0; i < turn.tool_calls.size(); ++i) {
+    const auto& c = turn.tool_calls[i];
+    rec.tool_calls.push_back({
+        .id = c.id,
+        .name = c.name,
+        .arguments = c.arguments,
+        .thought_signature = i < turn.tool_thought_signatures.size()
+                                 ? turn.tool_thought_signatures[i]
+                                 : std::string{},
+    });
+  }
+  return rec;
+}
 
-// C++23 `pike::Task<void>` coroutine state machine governing one admitted
-// Prompt Run across `SessionGenesisRecord` prefix freezing, streaming turns,
-// tool batches, `RuntimeContextDeltaRecord` updates, Steering/Follow-Up queues,
-// `RecoveryPolicy` retry countdowns, proactive/overflow compaction, and
-// terminal `RunOutcome` publication (ADR-0001, ADR-0003).
+}  // namespace prun_detail
+
 struct SessionCoordinator::Impl::PromptRun
     : std::enable_shared_from_this<PromptRun> {
-  PromptRun(PromptRunHost& host_ref, std::string prompt_in,
+  using Host = SessionCoordinator::Impl;
+
+  PromptRun(Host& host_ref, std::string prompt_in,
             std::vector<pike::ai::ImageBlock> images_in = {})
-      : host_handle(host_ref.WeakHost()),
-        user_prompt(std::move(prompt_in)),
-        user_images(std::move(images_in)),
+      : host_handle(host_ref.lifetime.Weak()),
         prompt_record(UserPromptRecord{
-            .text = user_prompt,
-            .content_blocks = BuildUserContentBlocks(user_prompt, user_images),
+            .text = prompt_in,
+            .content_blocks =
+                prun_detail::BuildUserContentBlocks(prompt_in, images_in),
             .timestamp_ms = detail::NowMs(),
         }),
-        recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
+        recovery_config(
+            prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
-  PromptRun(PromptRunHost& host_ref, RuntimeContextDeltaRecord synthetic_record)
-      : host_handle(host_ref.WeakHost()),
-        user_prompt(synthetic_record.content),
-        prompt_record(ConversationRecord{std::move(synthetic_record)}),
-        recovery_config(NormalizeRecoveryConfig(host_ref.Config().recovery)),
+  PromptRun(Host& host_ref, RuntimeContextDeltaRecord synthetic_record)
+      : host_handle(host_ref.lifetime.Weak()),
+        prompt_record(std::move(synthetic_record)),
+        recovery_config(
+            prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
-  pike::WeakHandle<PromptRunHost> host_handle;
-  std::string user_prompt;
-  std::vector<pike::ai::ImageBlock> user_images{};
-
+  pike::WeakHandle<Host> host_handle;
   ConversationRecord prompt_record;
   std::optional<SessionGenesisRecord> pending_genesis{};
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
@@ -659,7 +577,7 @@ struct SessionCoordinator::Impl::PromptRun
   std::uint32_t proactive_compactions_used{0};
 
   pike::ai::InferenceRequest current_request{};
-  StreamedTurn streamed{};
+  prun_detail::StreamedTurn streamed{};
 
   pike::CancelSource run_cancel{};
   pike::CancelSource retry_cancel{};
@@ -668,235 +586,169 @@ struct SessionCoordinator::Impl::PromptRun
   bool retry_aborted{false};
   bool finished{false};
 
-  static bool IsInterruptRequested(const PromptRunHost& host) noexcept {
-    return host.IsInterruptRequested();
-  }
-
-  pike::Status CommitSingle(PromptRunHost& host,
-                            const ConversationRecord& record) {
-    PIKE_ASSIGN_OR_RETURN(std::string id, host.CommitRecord(record));
-    (void)id;
+  pike::Status CommitSingle(Host& host, const ConversationRecord& record) {
+    PIKE_TRY(host.CommitRecord(record));
     ++committed_records;
     return pike::Ok();
   }
 
   pike::Status FlushPendingAndAppend(
-      PromptRunHost& host, std::span<const ConversationRecord> extra_records) {
+      Host& host, std::span<const ConversationRecord> extra_records) {
     std::vector<ConversationRecord> batch;
     batch.reserve(3 + extra_records.size());
-
-    std::optional<std::size_t> genesis_slot;
-    std::vector<pike::config::SystemPromptSection> gen_secs;
-    if (pending_genesis.has_value()) {
+    std::optional<std::size_t> genesis_slot, delta_slot;
+    std::vector<pike::config::SystemPromptSection> gen_secs, delta_secs;
+    if (pending_genesis) {
       genesis_slot = batch.size();
-      gen_secs = std::move(pending_genesis_sections);
-      pending_genesis_sections.clear();
-      batch.push_back(ConversationRecord{std::move(*pending_genesis)});
+      gen_secs = std::exchange(pending_genesis_sections, {});
+      batch.push_back(std::move(*pending_genesis));
       pending_genesis.reset();
     }
-
-    std::optional<std::size_t> delta_slot;
-    std::vector<pike::config::SystemPromptSection> delta_secs;
-    if (pending_delta.has_value()) {
+    if (pending_delta) {
       delta_slot = batch.size();
-      delta_secs = std::move(pending_delta_sections);
-      pending_delta_sections.clear();
-      batch.push_back(ConversationRecord{std::move(*pending_delta)});
+      delta_secs = std::exchange(pending_delta_sections, {});
+      batch.push_back(std::move(*pending_delta));
       pending_delta.reset();
     }
-
     if (prompt_pending) {
       prompt_pending = false;
       batch.push_back(prompt_record);
     }
-
-    for (const ConversationRecord& rec : extra_records) {
-      batch.push_back(rec);
-    }
-
+    batch.insert(batch.end(), extra_records.begin(), extra_records.end());
     if (batch.empty()) {
       return pike::Ok();
     }
-
-    PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
-                          host.CommitRecords(batch));
+    PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch));
     committed_records += ids.size();
-
-    if (genesis_slot.has_value() && *genesis_slot < ids.size() &&
-        !gen_secs.empty()) {
+    if (genesis_slot && *genesis_slot < ids.size() && !gen_secs.empty()) {
       host.RecordPromptSections(ids[*genesis_slot], std::move(gen_secs));
     }
-    if (delta_slot.has_value() && *delta_slot < ids.size() &&
-        !delta_secs.empty()) {
+    if (delta_slot && *delta_slot < ids.size() && !delta_secs.empty()) {
       host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
     }
     return pike::Ok();
   }
 
-  pike::Status CommitPendingPrefixAndPrompt(PromptRunHost& host) {
-    return FlushPendingAndAppend(host, {});
-  }
-
-  pike::Status Commit(PromptRunHost& host, ConversationRecord record) {
-    return FlushPendingAndAppend(
-        host, std::span<const ConversationRecord>{&record, 1});
+  pike::Status Commit(Host& host, ConversationRecord record) {
+    return FlushPendingAndAppend(host, {&record, 1});
   }
 
   static std::vector<pike::config::SystemPromptSection>
-  ResolveActivePromptSections(const PromptRunHost& host,
+  ResolveActivePromptSections(const Host& host,
                               const std::vector<const HistoryEntry*>& lineage) {
     std::vector<pike::config::SystemPromptSection> sections;
     bool saw_genesis = false;
     for (const HistoryEntry* entry : lineage) {
-      if (entry == nullptr) {
+      if (!entry) {
         continue;
       }
-      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record)) {
-        if (!saw_genesis) {
-          saw_genesis = true;
-          if (const auto* cached = host.FindPromptSections(entry->id);
-              cached != nullptr) {
-            sections = *cached;
-          } else {
-            sections = ParsePromptSectionsFromRendered(g->frozen_system_prompt);
-          }
-        }
+      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record);
+          g && !saw_genesis) {
+        saw_genesis = true;
+        const auto* cached = host.FindPromptSections(entry->id);
+        sections = cached ? *cached
+                          : prun_detail::ParsePromptSectionsFromRendered(
+                                g->frozen_system_prompt);
       } else if (const auto* d =
-                     std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
-        if (d->kind == "resources_reload" && !d->content.empty()) {
-          if (const auto* cached = host.FindPromptSections(entry->id);
-              cached != nullptr) {
-            sections = *cached;
-          } else {
-            ApplyPromptDeltaContentToSections(sections, d->content);
-          }
+                     std::get_if<RuntimeContextDeltaRecord>(&entry->record);
+                 d && d->kind == "resources_reload" && !d->content.empty()) {
+        if (const auto* cached = host.FindPromptSections(entry->id)) {
+          sections = *cached;
+        } else {
+          prun_detail::ApplyPromptDeltaContentToSections(sections, d->content);
         }
       }
     }
     return sections;
   }
 
-  // Stages SessionGenesisRecord (if none exists on the active branch) or a
-  // RuntimeContextDeltaRecord (when `/reload` or `/mcp` added/removed tools or
-  // updated system prompt sections since genesis) without mutating frozen
-  // prefixes.
-  void StagePrefixRecords(PromptRunHost& host) {
+  void StagePrefixRecords(Host& host) {
     pending_genesis.reset();
     pending_genesis_sections.clear();
     pending_delta.reset();
     pending_delta_sections.clear();
 
-    const std::vector<const HistoryEntry*> lineage =
-        host.History().ActiveLineage();
+    const auto lineage = host.history.ActiveLineage();
     const SessionGenesisRecord* genesis = nullptr;
     std::string latest_system;
-
     for (const HistoryEntry* entry : lineage) {
-      if (entry == nullptr) {
+      if (!entry) {
         continue;
       }
-      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record)) {
-        if (genesis == nullptr) {
-          genesis = g;
-          latest_system = g->frozen_system_prompt;
-        }
+      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record);
+          g && !genesis) {
+        genesis = g;
+        latest_system = g->frozen_system_prompt;
       } else if (const auto* d =
-                     std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
-        if (d->kind == "resources_reload" && !d->content.empty()) {
-          latest_system = d->content;
-        }
+                     std::get_if<RuntimeContextDeltaRecord>(&entry->record);
+                 d && d->kind == "resources_reload" && !d->content.empty()) {
+        latest_system = d->content;
       }
     }
 
-    const std::vector<pike::ai::ToolSchema> current_tools =
-        host.Pipeline().ToolSchemas();
-    const std::string effective_system_prompt =
-        !host.Config().system_prompt.empty()
-            ? host.Config().system_prompt
+    const auto current_tools = host.pipeline.ToolSchemas();
+    const std::string effective_system =
+        !host.config.system_prompt.empty()
+            ? host.config.system_prompt
             : pike::config::RenderSystemPromptSections(
-                  host.Config().system_prompt_sections);
-
-    if (genesis == nullptr) {
-      pending_genesis_sections = host.Config().system_prompt_sections;
+                  host.config.system_prompt_sections);
+    if (!genesis) {
+      pending_genesis_sections = host.config.system_prompt_sections;
       pending_genesis = SessionGenesisRecord{
-          .frozen_system_prompt = effective_system_prompt,
+          .frozen_system_prompt = effective_system,
           .frozen_tools = current_tools,
           .timestamp_ms = detail::NowMs(),
       };
       return;
     }
 
-    const ActiveLineageToolState lineage_tools =
-        CollectActiveLineageTools(lineage);
-
-    std::unordered_set<std::string_view> current_tool_names;
-    current_tool_names.reserve(current_tools.size());
-    std::vector<pike::ai::ToolSchema> newly_added_tools;
-    for (const pike::ai::ToolSchema& t : current_tools) {
-      if (t.name.empty()) {
-        continue;
-      }
-      current_tool_names.insert(t.name);
-      if (!lineage_tools.active_set.contains(t.name)) {
-        newly_added_tools.push_back(t);
+    const auto lineage_tools = prun_detail::CollectActiveLineageTools(lineage);
+    std::vector<pike::ai::ToolSchema> newly_added;
+    for (const auto& t : current_tools) {
+      if (!t.name.empty() && !lineage_tools.active_set.contains(t.name)) {
+        newly_added.push_back(t);
       }
     }
-
-    std::vector<std::string> newly_removed_tools;
-    for (const std::string& prev_name : lineage_tools.ordered_names) {
-      if (!current_tool_names.contains(prev_name)) {
-        newly_removed_tools.push_back(prev_name);
-      }
-    }
+    auto newly_removed =
+        prun_detail::ComputeRemovedTools(lineage_tools, current_tools);
 
     std::string delta_content;
-    if (!host.Config().system_prompt_sections.empty()) {
-      const std::vector<pike::config::SystemPromptSection> prev_sections =
-          ResolveActivePromptSections(host, lineage);
-      if (!prev_sections.empty()) {
-        const auto section_deltas = pike::config::DiffSystemPromptSections(
-            prev_sections, host.Config().system_prompt_sections);
-        delta_content = FormatSystemPromptSectionDeltas(section_deltas);
-      } else if (!effective_system_prompt.empty() &&
-                 effective_system_prompt != latest_system) {
-        delta_content = effective_system_prompt;
+    if (!host.config.system_prompt_sections.empty()) {
+      const auto prev = ResolveActivePromptSections(host, lineage);
+      if (!prev.empty()) {
+        delta_content = prun_detail::FormatSystemPromptSectionDeltas(
+            pike::config::DiffSystemPromptSections(
+                prev, host.config.system_prompt_sections));
+      } else if (!effective_system.empty() &&
+                 effective_system != latest_system) {
+        delta_content = effective_system;
       }
       if (!delta_content.empty()) {
-        pending_delta_sections = host.Config().system_prompt_sections;
+        pending_delta_sections = host.config.system_prompt_sections;
       }
-    } else if (!effective_system_prompt.empty() &&
-               effective_system_prompt != latest_system) {
-      delta_content = effective_system_prompt;
+    } else if (!effective_system.empty() && effective_system != latest_system) {
+      delta_content = effective_system;
     }
 
-    if (!delta_content.empty() || !newly_added_tools.empty() ||
-        !newly_removed_tools.empty()) {
+    if (!delta_content.empty() || !newly_added.empty() ||
+        !newly_removed.empty()) {
       pending_delta = RuntimeContextDeltaRecord{
           .kind = "resources_reload",
           .content = std::move(delta_content),
-          .added_tools = std::move(newly_added_tools),
+          .added_tools = std::move(newly_added),
           .timestamp_ms = detail::NowMs(),
-          .removed_tools = std::move(newly_removed_tools),
+          .removed_tools = std::move(newly_removed),
       };
     }
-  }
-
-  static ContextCompiler::Options MakeCompilerOptions(PromptRunHost& host) {
-    return ContextCompiler::Options{
-        .fallback_tools = host.Pipeline().ToolSchemas(),
-        .session_id = std::string{host.History().session_id()},
-        .cache_retention = pike::ai::CacheRetention::kShort,
-        .cache_scope = host.EffectivePromptCacheScope(),
-    };
   }
 
   std::vector<ConversationRecord> CollectStagedRecords() const {
     std::vector<ConversationRecord> extra;
     extra.reserve(3);
-    if (pending_genesis.has_value()) {
+    if (pending_genesis) {
       extra.push_back(*pending_genesis);
     }
-    if (pending_delta.has_value()) {
+    if (pending_delta) {
       extra.push_back(*pending_delta);
     }
     if (prompt_pending) {
@@ -906,93 +758,82 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   pike::ai::InferenceRequest BuildTurnRequest(
-      PromptRunHost& host, std::span<const ConversationRecord> extra) const {
+      Host& host, std::span<const ConversationRecord> extra) const {
     const ContextCompiler compiler;
-    const ContextCompiler::Options opts = MakeCompilerOptions(host);
-
+    const ContextCompiler::Options opts{
+        .fallback_tools = host.pipeline.ToolSchemas(),
+        .session_id = std::string{host.history.session_id()},
+        .cache_retention = pike::ai::CacheRetention::kShort,
+        .cache_scope = host.EffectivePromptCacheScope(),
+    };
     pike::ai::InferenceRequest req;
     if (!extra.empty()) {
-      std::vector<ConversationRecord> staged = host.History().ActiveRecords();
+      auto staged = host.history.ActiveRecords();
       staged.insert(staged.end(), extra.begin(), extra.end());
-      req = compiler.Compile(host.Config().system_prompt, staged,
-                             host.Config().model, opts);
+      req = compiler.Compile(host.config.system_prompt, staged,
+                             host.config.model, opts);
     } else {
-      req = compiler.Compile(host.Config().system_prompt, host.History(),
-                             host.Config().model, opts);
+      req = compiler.Compile(host.config.system_prompt, host.history,
+                             host.config.model, opts);
     }
-    req.thinking = host.Config().thinking;
+    req.thinking = host.config.thinking;
     return req;
   }
 
-  pike::ai::InferenceRequest BuildTurnRequest(PromptRunHost& host) const {
-    const std::vector<ConversationRecord> extra = CollectStagedRecords();
-    return BuildTurnRequest(host, extra);
+  pike::ai::InferenceRequest BuildTurnRequest(Host& host) const {
+    return BuildTurnRequest(host, CollectStagedRecords());
   }
 
-  RecoveryDecision DecideRecovery(const PromptRunHost& host,
-                                  const pike::Error& error) const noexcept {
-    RecoveryDecision decision;
+  prun_detail::RecoveryDecision DecideRecovery(
+      const Host& host, const pike::Error& error) const noexcept {
+    prun_detail::RecoveryDecision d;
     if (error.partial_output_emitted) {
-      return decision;
+      return d;
     }
-    if (IsContextOverflowError(error.code)) {
-      if (host.Config().compaction.enabled &&
+    if (error.code == pike::ErrorCode::kContextLengthExceeded) {
+      if (host.config.compaction.enabled &&
           compactions_used < recovery_config.max_compactions) {
-        decision.action = RecoveryAction::kCompact;
+        d.action = prun_detail::RecoveryAction::kCompact;
       }
-      return decision;
+      return d;
     }
-    if (host.Config().auto_retry_enabled && IsTransientError(error.code) &&
+    if (host.config.auto_retry_enabled &&
+        prun_detail::IsTransientError(error.code) &&
         retries_used < recovery_config.max_retries) {
-      decision.action = RecoveryAction::kRetry;
-      decision.attempt = retries_used + 1;
-      decision.retry_budget = recovery_config.max_retries;
-      decision.delay =
-          ComputeRetryDelay(recovery_config, error, decision.attempt);
+      d.action = prun_detail::RecoveryAction::kRetry;
+      d.attempt = retries_used + 1;
+      d.retry_budget = recovery_config.max_retries;
+      d.delay =
+          prun_detail::ComputeRetryDelay(recovery_config, error, d.attempt);
     }
-    return decision;
-  }
-
-  static void ProjectStreamEvent(PromptRunHost& host,
-                                 const pike::ai::StreamEvent& event) {
-    if (const auto* text = std::get_if<pike::ai::TextDelta>(&event)) {
-      host.Publish(AssistantTextDelta{.text = text->text});
-    } else if (const auto* reasoning =
-                   std::get_if<pike::ai::ReasoningDelta>(&event)) {
-      host.Publish(AssistantReasoningDelta{.text = reasoning->text});
-    }
+    return d;
   }
 
   pike::Task<pike::Result<bool>> ExecuteCompaction(bool force,
                                                    std::string reason) {
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
       co_return false;
     }
     if (force) {
-      if (const pike::Status st = CommitPendingPrefixAndPrompt(*host);
-          !st.has_value()) {
+      if (const auto st = FlushPendingAndAppend(*host, {}); !st) {
         co_return std::unexpected(st.error());
       }
     }
     auto self = shared_from_this();
     const bool will_retry = (reason == "overflow");
     co_return co_await RunCompactionCommit(
-        compaction.config(), host->History(), host->Inference(),
-        CompactionRunSpec{
-            .reason = std::move(reason),
-            .model = host->Config().model,
-            .system_prompt = host->Config().system_prompt,
-            .fallback_tools = host->Pipeline().ToolSchemas(),
-            .custom_instructions = {},
-            .force = force,
-            .will_retry_on_success = will_retry,
-            .nothing_to_compact_error = {},
-        },
+        compaction.config(), host->history, host->models.Inference(),
+        {.reason = std::move(reason),
+         .model = host->config.model,
+         .system_prompt = host->config.system_prompt,
+         .fallback_tools = host->pipeline.ToolSchemas(),
+         .force = force,
+         .will_retry_on_success = will_retry},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
-          PromptRunHost* live = self->host_handle.Get();
-          if (live == nullptr || self->finished) {
+          Host* live = self->host_handle.Get();
+          if (!live || self->finished) {
             return pike::Fail(pike::ErrorCode::kCancelled,
                               "session closed during compaction");
           }
@@ -1000,8 +841,7 @@ struct SessionCoordinator::Impl::PromptRun
                        : self->CommitSingle(*live, rec);
         },
         [self](ReadModelPatchPayload payload) {
-          if (PromptRunHost* live = self->host_handle.Get();
-              live != nullptr && !self->finished) {
+          if (Host* live = self->host_handle.Get(); live && !self->finished) {
             live->Publish(std::move(payload));
           }
         },
@@ -1009,28 +849,22 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   pike::Task<pike::Status> MaybeProactiveCompact() {
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
-      co_return pike::Ok();
-    }
-    if (!compaction.ProactiveEnabled() ||
+    Host* host = host_handle.Get();
+    if (!host || finished || !compaction.ProactiveEnabled() ||
         proactive_compactions_used >=
             compaction.config().max_proactive_compactions) {
       co_return pike::Ok();
     }
-    const std::vector<ConversationRecord> staged_extra = CollectStagedRecords();
-    const pike::ai::InferenceRequest probe =
-        BuildTurnRequest(*host, staged_extra);
-    if (!compaction.ShouldCompact(host->History(), staged_extra, probe)) {
+    const auto staged = CollectStagedRecords();
+    if (!compaction.ShouldCompact(host->history, staged,
+                                  BuildTurnRequest(*host, staged))) {
       co_return pike::Ok();
     }
     host->Publish(CompactionStarted{
         .reason = "threshold",
-        .error_code = {},
-        .compaction_attempt = proactive_compactions_used + 1,
-    });
-    auto compacted = co_await ExecuteCompaction(/*force=*/false, "threshold");
-    if (!compacted.has_value()) {
+        .compaction_attempt = proactive_compactions_used + 1});
+    auto compacted = co_await ExecuteCompaction(false, "threshold");
+    if (!compacted) {
       co_return std::unexpected(std::move(compacted.error()));
     }
     if (*compacted) {
@@ -1039,39 +873,33 @@ struct SessionCoordinator::Impl::PromptRun
     co_return pike::Ok();
   }
 
-  // Sleeps through `decision.delay` in `countdown_tick` increments using
-  // `pike::Sleep`, publishing `RecoveryRetryCountdown` patches and aborting
-  // immediately on either `InterruptRun` or `AbortRetry`.
-  pike::Task<bool> WaitRetryBackoff(const RecoveryDecision& decision,
+  pike::Task<bool> WaitRetryBackoff(const prun_detail::RecoveryDecision& dec,
                                     const pike::Error& in_flight) {
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
       co_return false;
     }
-    const std::uint64_t delay_ms =
-        static_cast<std::uint64_t>(decision.delay.count());
+    const auto delay_ms = static_cast<std::uint64_t>(dec.delay.count());
     host->Publish(RecoveryRetryScheduled{
-        .attempt = decision.attempt,
-        .budget = decision.retry_budget,
+        .attempt = dec.attempt,
+        .budget = dec.retry_budget,
         .delay_ms = delay_ms,
         .remaining_ms = delay_ms,
         .error_code = std::string{ErrorCodeName(in_flight.code)},
     });
-
-    if (IsInterruptRequested(*host) || run_cancel.IsCancelled()) {
+    if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
       co_return false;
     }
 
     retry_cancel = pike::CancelSource{};
     retry_aborted = false;
     waiting_retry = true;
-
-    const auto retry_at = pike::EventLoop::Now() + decision.delay;
+    const auto retry_at = pike::EventLoop::Now() + dec.delay;
     std::uint64_t last_remaining = delay_ms;
 
     while (true) {
       host = host_handle.Get();
-      if (host == nullptr || finished || IsInterruptRequested(*host) ||
+      if (!host || finished || host->IsInterruptRequested() ||
           run_cancel.IsCancelled() || retry_aborted) {
         waiting_retry = false;
         co_return false;
@@ -1080,47 +908,32 @@ struct SessionCoordinator::Impl::PromptRun
       if (now >= retry_at) {
         break;
       }
-
-      auto step = recovery_config.countdown_tick;
-      const auto remaining =
+      const auto rem_dur =
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_at - now);
-      if (remaining < step) {
-        step = remaining;
-      }
-      if (step < std::chrono::milliseconds{1}) {
-        step = std::chrono::milliseconds{1};
-      }
-
-      const pike::Status slept =
-          co_await pike::Sleep(host->Loop(), step, retry_cancel.Token());
+      const auto step =
+          std::max(std::chrono::milliseconds{1},
+                   std::min(recovery_config.countdown_tick, rem_dur));
+      const auto slept =
+          co_await pike::Sleep(host->loop, step, retry_cancel.Token());
       host = host_handle.Get();
-      if (host == nullptr || finished) {
-        waiting_retry = false;
-        co_return false;
-      }
-      if (!slept.has_value() || IsInterruptRequested(*host) ||
+      if (!host || finished || !slept || host->IsInterruptRequested() ||
           run_cancel.IsCancelled() || retry_aborted) {
         waiting_retry = false;
         co_return false;
       }
-
       const auto after = pike::EventLoop::Now();
       if (after < retry_at) {
         const std::uint64_t rem =
-            std::min(CeilMs(retry_at - after), last_remaining);
+            std::min(prun_detail::CeilMs(retry_at - after), last_remaining);
         if (rem < last_remaining) {
           last_remaining = rem;
-          host->Publish(RecoveryRetryCountdown{
-              .attempt = decision.attempt,
-              .remaining_ms = rem,
-          });
+          host->Publish(RecoveryRetryCountdown{.attempt = dec.attempt,
+                                               .remaining_ms = rem});
         }
       } else {
         if (last_remaining > 0) {
-          host->Publish(RecoveryRetryCountdown{
-              .attempt = decision.attempt,
-              .remaining_ms = 0,
-          });
+          host->Publish(RecoveryRetryCountdown{.attempt = dec.attempt,
+                                               .remaining_ms = 0});
         }
         break;
       }
@@ -1128,78 +941,44 @@ struct SessionCoordinator::Impl::PromptRun
 
     waiting_retry = false;
     host = host_handle.Get();
-    if (host == nullptr || finished) {
+    if (!host || finished) {
       co_return false;
     }
-    host->Publish(RecoveryRetryStarted{.attempt = decision.attempt});
+    host->Publish(RecoveryRetryStarted{.attempt = dec.attempt});
     co_return true;
   }
 
-  bool TryDrainQueued(PromptRunHost& host, PromptDelivery delivery,
+  bool TryDrainQueued(Host& host, PromptDelivery delivery,
                       pike::Status& out_err) {
-    const std::vector<QueuedPrompt> queued = host.TakeQueuedPrompts(delivery);
+    const auto queued = host.TakeQueuedPrompts(delivery);
     if (queued.empty()) {
       return false;
     }
     std::vector<ConversationRecord> batch;
     batch.reserve(queued.size());
-    for (const QueuedPrompt& item : queued) {
+    for (const auto& item : queued) {
       if (item.synthetic) {
-        batch.push_back(ConversationRecord{RuntimeContextDeltaRecord{
-            .kind = item.synthetic_kind.empty()
-                        ? std::string{"background_job_completed"}
-                        : item.synthetic_kind,
+        batch.push_back(RuntimeContextDeltaRecord{
+            .kind = item.synthetic_kind.empty() ? "background_job_completed"
+                                                : item.synthetic_kind,
             .content = item.text,
             .timestamp_ms = detail::NowMs(),
-            .details_json = item.details_json,
-        }});
+            .details_json = item.details_json});
       } else {
-        batch.push_back(ConversationRecord{UserPromptRecord{
+        batch.push_back(UserPromptRecord{
             .text = item.text,
-            .content_blocks = BuildUserContentBlocks(item.text, item.images),
-            .timestamp_ms = detail::NowMs(),
-        }});
+            .content_blocks =
+                prun_detail::BuildUserContentBlocks(item.text, item.images),
+            .timestamp_ms = detail::NowMs()});
       }
     }
     out_err = FlushPendingAndAppend(host, batch);
     return true;
   }
 
-  pike::Status CommitAssistantTurn(PromptRunHost& host,
-                                   StreamedTurn& turn_data) {
-    AssistantTurnRecord assistant_record{
-        .text = turn_data.text,
-        .text_signature = turn_data.text_signature,
-        .reasoning = turn_data.reasoning,
-        .reasoning_signature = turn_data.signature,
-        .provider = host.Config().provider,
-        .model = host.Config().model,
-        .thinking_level =
-            std::string{pike::ai::ThinkingLevelName(current_request.thinking)},
-        .usage = turn_data.usage,
-        .stop_reason = std::string{FormatStopReason(turn_data.finish_reason,
-                                                    RunOutcome::kCompleted)},
-        .timestamp_ms = detail::NowMs(),
-        .blocks = turn_data.BuildFinalizedBlocks(),
-    };
-    assistant_record.tool_calls.reserve(turn_data.tool_calls.size());
-    for (std::size_t i = 0; i < turn_data.tool_calls.size(); ++i) {
-      const pike::ai::ToolCall& call = turn_data.tool_calls[i];
-      assistant_record.tool_calls.push_back(ToolCallRecord{
-          .id = call.id,
-          .name = call.name,
-          .arguments = call.arguments,
-          .thought_signature = i < turn_data.tool_thought_signatures.size()
-                                   ? turn_data.tool_thought_signatures[i]
-                                   : std::string{},
-      });
-    }
-    return Commit(host, ConversationRecord{std::move(assistant_record)});
-  }
-
   pike::Task<bool> StreamTurnWithRecovery() {
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
       co_return false;
     }
     auto self = shared_from_this();
@@ -1208,60 +987,61 @@ struct SessionCoordinator::Impl::PromptRun
 
     while (!finished) {
       host = host_handle.Get();
-      if (host == nullptr) {
+      if (!host) {
         co_return false;
       }
       streamed.Reset();
-      pike::Status stream_st = co_await host->Inference().Stream(
+      auto stream_st = co_await host->models.Inference().Stream(
           current_request,
           [self](const pike::ai::StreamEvent& event) {
-            PromptRunHost* live = self->host_handle.Get();
-            if (live == nullptr || self->finished) {
+            Host* live = self->host_handle.Get();
+            if (!live || self->finished) {
               return;
             }
-            ProjectStreamEvent(*live, event);
+            if (const auto* t = std::get_if<pike::ai::TextDelta>(&event)) {
+              live->Publish(AssistantTextDelta{.text = t->text});
+            } else if (const auto* r =
+                           std::get_if<pike::ai::ReasoningDelta>(&event)) {
+              live->Publish(AssistantReasoningDelta{.text = r->text});
+            }
             self->streamed.ApplyEvent(event);
           },
           run_cancel.Token());
-
       host = host_handle.Get();
-      if (host == nullptr || finished) {
+      if (!host || finished) {
         co_return false;
       }
-      if (stream_st.has_value()) {
+      if (stream_st) {
         co_return true;
       }
 
       const pike::Error err = std::move(stream_st.error());
-      const RecoveryDecision decision = DecideRecovery(*host, err);
-
-      if (decision.action == RecoveryAction::kRetry) {
+      const auto decision = DecideRecovery(*host, err);
+      if (decision.action == prun_detail::RecoveryAction::kRetry) {
         ++retries_used;
-        const bool ready_to_retry = co_await WaitRetryBackoff(decision, err);
+        const bool ready = co_await WaitRetryBackoff(decision, err);
         host = host_handle.Get();
-        if (host == nullptr || finished) {
+        if (!host || finished) {
           co_return false;
         }
-        if (!ready_to_retry) {
+        if (!ready) {
           Finish(*host, std::unexpected(err));
           co_return false;
         }
         continue;
       }
-
-      if (decision.action == RecoveryAction::kCompact) {
+      if (decision.action == prun_detail::RecoveryAction::kCompact) {
         ++compactions_used;
         host->Publish(CompactionStarted{
             .reason = "overflow",
             .error_code = std::string{ErrorCodeName(err.code)},
-            .compaction_attempt = compactions_used,
-        });
-        auto compacted = co_await ExecuteCompaction(/*force=*/true, "overflow");
+            .compaction_attempt = compactions_used});
+        auto compacted = co_await ExecuteCompaction(true, "overflow");
         host = host_handle.Get();
-        if (host == nullptr || finished) {
+        if (!host || finished) {
           co_return false;
         }
-        if (!compacted.has_value()) {
+        if (!compacted) {
           Finish(*host, std::unexpected(std::move(compacted.error())));
           co_return false;
         }
@@ -1275,110 +1055,33 @@ struct SessionCoordinator::Impl::PromptRun
         current_request = BuildTurnRequest(*host);
         continue;
       }
-
       Finish(*host, std::unexpected(err));
       co_return false;
     }
-
     co_return false;
-  }
-
-  bool HandleTurnWithoutToolCalls(PromptRunHost& host, std::size_t& turn) {
-    pike::Status queue_st = pike::Ok();
-    if (TryDrainQueued(host, PromptDelivery::kSteer, queue_st)) {
-      if (!queue_st.has_value()) {
-        Finish(host, std::unexpected(queue_st.error()));
-        return false;
-      }
-      ++turn;
-      return true;
-    }
-    if (TryDrainQueued(host, PromptDelivery::kFollowUp, queue_st)) {
-      if (!queue_st.has_value()) {
-        Finish(host, std::unexpected(queue_st.error()));
-        return false;
-      }
-      ++turn;
-      return true;
-    }
-    if (const pike::Status st = FlushPendingAndAppend(host, {});
-        !st.has_value()) {
-      Finish(host, std::unexpected(st.error()));
-      return false;
-    }
-    const pike::ai::FinishReason fr = streamed.finish_reason;
-    streamed.Reset();
-    Finish(host, fr);
-    return false;
-  }
-
-  bool CommitToolSearchDelta(PromptRunHost& host) {
-    std::vector<pike::ai::ToolSchema> added_tools =
-        host.TakePendingToolsAdded();
-    const ActiveLineageToolState lineage_tools =
-        CollectActiveLineageTools(host.History().ActiveLineage());
-    const std::vector<pike::ai::ToolSchema> current_tools =
-        host.Pipeline().ToolSchemas();
-    std::unordered_set<std::string_view> current_names;
-    current_names.reserve(current_tools.size());
-    for (const pike::ai::ToolSchema& t : current_tools) {
-      if (!t.name.empty()) {
-        current_names.insert(t.name);
-      }
-    }
-    std::vector<std::string> removed_tools;
-    for (const std::string& prev_name : lineage_tools.ordered_names) {
-      if (!current_names.contains(prev_name)) {
-        removed_tools.push_back(prev_name);
-      }
-    }
-
-    if (added_tools.empty() && removed_tools.empty()) {
-      return true;
-    }
-    RuntimeContextDeltaRecord tools_delta{
-        .kind = "tool_search",
-        .added_tools = std::move(added_tools),
-        .timestamp_ms = detail::NowMs(),
-        .removed_tools = std::move(removed_tools),
-    };
-    if (const pike::Status st = Commit(host, std::move(tools_delta));
-        !st.has_value()) {
-      Finish(host, std::unexpected(st.error()));
-      return false;
-    }
-    return true;
   }
 
   pike::Task<bool> ExecuteAndCommitToolBatch() {
     std::vector<pike::tools::ToolCallRequest> batch;
     batch.reserve(streamed.tool_calls.size());
-    for (const pike::ai::ToolCall& call : streamed.tool_calls) {
-      batch.push_back(pike::tools::ToolCallRequest{
-          .id = call.id,
-          .name = call.name,
-          .arguments = call.arguments,
-      });
+    for (const auto& c : streamed.tool_calls) {
+      batch.push_back({.id = c.id, .name = c.name, .arguments = c.arguments});
     }
     streamed.Reset();
 
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
       co_return false;
     }
-
-    pike::tools::ToolBatchContext batch_ctx = host->BeginToolBatch();
-    std::vector<pike::tools::ToolOutcome> executed =
-        co_await host->Pipeline().ExecuteBatch(batch, std::move(batch_ctx),
-                                               run_cancel.Token());
+    auto executed = co_await host->pipeline.ExecuteBatch(
+        batch, host->BeginToolBatch(), run_cancel.Token());
     host = host_handle.Get();
-    if (host == nullptr || finished) {
+    if (!host || finished) {
       co_return false;
     }
 
     std::vector<ConversationRecord> batch_records;
     batch_records.reserve(batch.size());
-
     for (std::size_t i = 0; i < batch.size(); ++i) {
       const pike::tools::ToolOutcome outcome =
           i < executed.size()
@@ -1390,57 +1093,68 @@ struct SessionCoordinator::Impl::PromptRun
                     .error = pike::MakeError(pike::ErrorCode::kInternal,
                                              "missing tool outcome"),
                 };
-      const std::string normalized = NormalizeOutcome(outcome);
-      ToolExecutionRecord record{
+      const std::string normalized = prun_detail::NormalizeOutcome(outcome);
+      ToolExecutionRecord rec{
           .tool_call_id = outcome.tool_call_id,
           .tool_name = outcome.name,
           .arguments_json = batch[i].arguments,
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
-          .details_json = outcome.structured_json.value_or(std::string{}),
-          .spilled_output_path =
-              outcome.spilled_output_path.value_or(std::string{}),
+          .details_json = outcome.structured_json.value_or(""),
+          .spilled_output_path = outcome.spilled_output_path.value_or(""),
           .raw_byte_size = outcome.raw_byte_size > 0 ? outcome.raw_byte_size
                                                      : normalized.size(),
           .timestamp_ms = detail::NowMs(),
       };
       if (!outcome.success) {
-        record.error_code =
-            std::string{pike::ErrorCodeName(outcome.error.code)};
-        record.error_message = outcome.error.message;
+        rec.error_code = std::string{pike::ErrorCodeName(outcome.error.code)};
+        rec.error_message = outcome.error.message;
       }
-      batch_records.push_back(ConversationRecord{std::move(record)});
+      batch_records.push_back(std::move(rec));
     }
-
-    if (const pike::Status st = FlushPendingAndAppend(*host, batch_records);
-        !st.has_value()) {
+    if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
     }
 
-    co_return CommitToolSearchDelta(*host);
+    auto added_tools = host->TakePendingToolsAdded();
+    auto removed_tools = prun_detail::ComputeRemovedTools(
+        prun_detail::CollectActiveLineageTools(host->history.ActiveLineage()),
+        host->pipeline.ToolSchemas());
+    if (!added_tools.empty() || !removed_tools.empty()) {
+      if (const auto st =
+              Commit(*host,
+                     RuntimeContextDeltaRecord{
+                         .kind = "tool_search",
+                         .added_tools = std::move(added_tools),
+                         .timestamp_ms = detail::NowMs(),
+                         .removed_tools = std::move(removed_tools)});
+          !st) {
+        Finish(*host, std::unexpected(st.error()));
+        co_return false;
+      }
+    }
+    co_return true;
   }
 
   pike::Task<void> RunCoroutine() {
     auto self = shared_from_this();
     (void)self;
-
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr || finished) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
       co_return;
     }
-
     StagePrefixRecords(*host);
     prompt_pending = true;
 
-    if (!host->History().ActiveLineage().empty()) {
-      const pike::Status compact_st = co_await MaybeProactiveCompact();
+    if (!host->history.ActiveLineage().empty()) {
+      const auto compact_st = co_await MaybeProactiveCompact();
       host = host_handle.Get();
-      if (host == nullptr || finished) {
+      if (!host || finished) {
         co_return;
       }
-      if (!compact_st.has_value()) {
+      if (!compact_st) {
         Finish(*host, std::unexpected(compact_st.error()));
         co_return;
       }
@@ -1449,89 +1163,101 @@ struct SessionCoordinator::Impl::PromptRun
 
     std::size_t turn = 1;
     bool steering_boundary = false;
-
     while (!finished) {
       host = host_handle.Get();
-      if (host == nullptr) {
+      if (!host) {
         co_return;
       }
-      if (IsInterruptRequested(*host) || run_cancel.IsCancelled()) {
+      if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
         Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
                                  "prompt run interrupted"));
         co_return;
       }
-
       if (steering_boundary) {
         steering_boundary = false;
         pike::Status steer_st = pike::Ok();
         if (TryDrainQueued(*host, PromptDelivery::kSteer, steer_st) &&
-            !steer_st.has_value()) {
+            !steer_st) {
           Finish(*host, std::unexpected(steer_st.error()));
           co_return;
         }
       }
-
       if (turn > 1) {
-        const pike::Status compact_st = co_await MaybeProactiveCompact();
+        const auto compact_st = co_await MaybeProactiveCompact();
         host = host_handle.Get();
-        if (host == nullptr || finished) {
+        if (!host || finished) {
           co_return;
         }
-        if (!compact_st.has_value()) {
+        if (!compact_st) {
           Finish(*host, std::unexpected(compact_st.error()));
           co_return;
         }
       }
-
       if (!(co_await StreamTurnWithRecovery())) {
         co_return;
       }
       host = host_handle.Get();
-      if (host == nullptr || finished) {
+      if (!host || finished) {
         co_return;
       }
 
       retries_used = 0;
-      if (const pike::Status committed = CommitAssistantTurn(*host, streamed);
-          !committed.has_value()) {
+      const auto committed =
+          Commit(*host, prun_detail::BuildAssistantTurnRecord(
+                            host->config, streamed, current_request.thinking,
+                            FormatStopReason(streamed.finish_reason,
+                                             RunOutcome::kCompleted)));
+      if (!committed) {
         Finish(*host, std::unexpected(committed.error()));
         co_return;
       }
 
       if (streamed.tool_calls.empty()) {
-        if (HandleTurnWithoutToolCalls(*host, turn)) {
+        pike::Status qst = pike::Ok();
+        if (TryDrainQueued(*host, PromptDelivery::kSteer, qst) ||
+            TryDrainQueued(*host, PromptDelivery::kFollowUp, qst)) {
+          if (!qst) {
+            Finish(*host, std::unexpected(qst.error()));
+            co_return;
+          }
+          ++turn;
           continue;
         }
+        if (const auto st = FlushPendingAndAppend(*host, {}); !st) {
+          Finish(*host, std::unexpected(st.error()));
+          co_return;
+        }
+        const auto fr = streamed.finish_reason;
+        streamed.Reset();
+        Finish(*host, fr);
         co_return;
       }
 
       if (!(co_await ExecuteAndCommitToolBatch())) {
         co_return;
       }
-
       steering_boundary = true;
       ++turn;
     }
   }
 
   void Start() {
-    PromptRunHost* host = host_handle.Get();
-    if (host == nullptr) {
+    Host* host = host_handle.Get();
+    if (!host) {
       return;
     }
-    const std::shared_ptr<PromptRun> self = shared_from_this();
-    pike::AsyncOp op = pike::StartTask(host->Loop(), RunCoroutine());
+    const auto self = shared_from_this();
+    pike::AsyncOp op = pike::StartTask(host->loop, RunCoroutine());
     if (!self->finished) {
       self->task_op = std::move(op);
     }
   }
 
   void Cancel() {
-    if (finished) {
-      return;
+    if (!finished) {
+      retry_cancel.Cancel();
+      run_cancel.Cancel();
     }
-    retry_cancel.Cancel();
-    run_cancel.Cancel();
   }
 
   void AbortRetryOnly() {
@@ -1549,8 +1275,7 @@ struct SessionCoordinator::Impl::PromptRun
     task_op.Cancel();
   }
 
-  void Finish(PromptRunHost& host,
-              pike::Result<pike::ai::FinishReason> result) {
+  void Finish(Host& host, pike::Result<pike::ai::FinishReason> result) {
     if (finished) {
       return;
     }
@@ -1558,101 +1283,69 @@ struct SessionCoordinator::Impl::PromptRun
     waiting_retry = false;
 
     RunFinished finish_patch{};
-    std::optional<pike::Error> terminal_error{};
-    if (result.has_value()) {
+    std::optional<pike::Error> terminal_error;
+    if (result) {
       finish_patch.outcome = RunOutcome::kCompleted;
       finish_patch.finish_reason = *result;
     } else {
-      const pike::Error& error = result.error();
+      const pike::Error& err = result.error();
       finish_patch.outcome =
-          ClassifyRunOutcome(error, IsInterruptRequested(host));
-      finish_patch.error_code = std::string{ErrorCodeName(error.code)};
-      finish_patch.error_message = error.message;
-      terminal_error = error;
+          ClassifyRunOutcome(err, host.IsInterruptRequested());
+      finish_patch.error_code = std::string{ErrorCodeName(err.code)};
+      finish_patch.error_message = err.message;
+      terminal_error = err;
     }
     host.OnPromptRunFinished(this, std::move(terminal_error));
 
-    // Aborted and failed turns persist stop_reason and error_message on the
-    // assistant entry unless this was an empty session failing before any
-    // output or committed record.
-    if (!result.has_value()) {
+    if (!result) {
       const bool has_partial = !streamed.text.empty() ||
                                !streamed.reasoning.empty() ||
                                !streamed.tool_calls.empty();
       if (committed_records > 0 || has_partial ||
-          !host.History().entries().empty()) {
-        const pike::ai::ThinkingLevel effective_thinking =
-            !current_request.messages.empty() ? current_request.thinking
-                                              : host.Config().thinking;
-        AssistantTurnRecord failed_turn{
-            .text = streamed.text,
-            .text_signature = streamed.text_signature,
-            .reasoning = streamed.reasoning,
-            .reasoning_signature = streamed.signature,
-            .provider = host.Config().provider,
-            .model = host.Config().model,
-            .thinking_level =
-                std::string{pike::ai::ThinkingLevelName(effective_thinking)},
-            .usage = streamed.usage,
-            .stop_reason = std::string{FormatStopReason(
-                finish_patch.finish_reason, finish_patch.outcome)},
-            .error_message = finish_patch.error_message,
-            .timestamp_ms = detail::NowMs(),
-            .blocks = streamed.BuildFinalizedBlocks(),
-        };
-        failed_turn.tool_calls.reserve(streamed.tool_calls.size());
-        for (std::size_t i = 0; i < streamed.tool_calls.size(); ++i) {
-          const pike::ai::ToolCall& call = streamed.tool_calls[i];
-          failed_turn.tool_calls.push_back(ToolCallRecord{
-              .id = call.id,
-              .name = call.name,
-              .arguments = call.arguments,
-              .thought_signature = i < streamed.tool_thought_signatures.size()
-                                       ? streamed.tool_thought_signatures[i]
-                                       : std::string{},
-          });
-        }
-        (void)Commit(host, ConversationRecord{std::move(failed_turn)});
+          !host.history.entries().empty()) {
+        const auto eff_thinking = !current_request.messages.empty()
+                                      ? current_request.thinking
+                                      : host.config.thinking;
+        (void)Commit(host, prun_detail::BuildAssistantTurnRecord(
+                               host.config, streamed, eff_thinking,
+                               FormatStopReason(finish_patch.finish_reason,
+                                                finish_patch.outcome),
+                               finish_patch.error_message));
       }
     }
-
     host.Publish(finish_patch);
   }
 };
 
 void SessionCoordinator::Impl::StartPromptRun(
     std::string_view user_prompt, std::vector<pike::ai::ImageBlock> images) {
-  const std::shared_ptr<PromptRun> run = std::make_shared<PromptRun>(
-      *this, std::string{user_prompt}, std::move(images));
+  auto run = std::make_shared<PromptRun>(*this, std::string{user_prompt},
+                                         std::move(images));
   active_run = run;
   run->Start();
 }
 
 void SessionCoordinator::Impl::StartSyntheticPromptRun(
     RuntimeContextDeltaRecord record) {
-  const std::shared_ptr<PromptRun> run =
-      std::make_shared<PromptRun>(*this, std::move(record));
+  auto run = std::make_shared<PromptRun>(*this, std::move(record));
   active_run = run;
   run->Start();
 }
 
 void SessionCoordinator::Impl::CancelActiveRun() {
-  if (active_run != nullptr) {
-    const std::shared_ptr<PromptRun> run = active_run;
+  if (auto run = active_run) {
     run->Cancel();
   }
 }
 
 void SessionCoordinator::Impl::ShutdownActiveRun() {
-  if (active_run != nullptr) {
-    const std::shared_ptr<PromptRun> run = std::move(active_run);
+  if (auto run = std::move(active_run)) {
     run->Shutdown();
   }
 }
 
 void SessionCoordinator::Impl::AbortActiveRetry() {
-  if (active_run != nullptr) {
-    const std::shared_ptr<PromptRun> run = active_run;
+  if (auto run = active_run) {
     run->AbortRetryOnly();
   }
 }

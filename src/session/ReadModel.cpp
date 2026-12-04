@@ -1,22 +1,22 @@
-#include "pike/session/ReadModel.hpp"
+#include "SessionInternal.hpp"
 
-#include "ContextWindow.hpp"
+#include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::session {
-namespace {
+namespace rm_detail {
 
 void AppendTail(std::string& tail, std::string_view text) {
   if (text.empty()) {
@@ -33,33 +33,13 @@ void AppendTail(std::string& tail, std::string_view text) {
 }
 
 ActiveToolExecution* FindActiveTool(ReadModelBase& base,
-                                    std::string_view tool_call_id) {
+                                    std::string_view id) noexcept {
   for (ActiveToolExecution& tool : base.active_tools) {
-    if (tool.tool_call_id == tool_call_id) {
+    if (tool.tool_call_id == id) {
       return &tool;
     }
   }
   return nullptr;
-}
-
-void RemoveActiveTool(ReadModelBase& base, std::string_view tool_call_id) {
-  for (auto it = base.active_tools.begin(); it != base.active_tools.end();
-       ++it) {
-    if (it->tool_call_id == tool_call_id) {
-      base.active_tools.erase(it);
-      return;
-    }
-  }
-}
-
-void RemoveActiveBackgroundJob(ReadModelBase& base, std::string_view job_id) {
-  for (auto it = base.active_background_jobs.begin();
-       it != base.active_background_jobs.end(); ++it) {
-    if (it->job_id == job_id) {
-      base.active_background_jobs.erase(it);
-      return;
-    }
-  }
 }
 
 void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
@@ -68,7 +48,7 @@ void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
   const auto it = std::find_if(
       labels.begin(), labels.end(),
       [&](const ReadLabel& item) { return item.target_id == target_id; });
-  if (!label.has_value() || label->empty()) {
+  if (!label || label->empty()) {
     if (it != labels.end()) {
       labels.erase(it);
     }
@@ -78,9 +58,9 @@ void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
     it->label = *label;
     it->timestamp = std::string{timestamp};
   } else {
-    labels.push_back(ReadLabel{.target_id = std::string{target_id},
-                               .label = *label,
-                               .timestamp = std::string{timestamp}});
+    labels.push_back({.target_id = std::string{target_id},
+                      .label = *label,
+                      .timestamp = std::string{timestamp}});
   }
 }
 
@@ -107,266 +87,296 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
     }
   }
   base.lineage.push_back(record_id);
-  base.records.push_back(ReadRecord{
-      .id = std::move(record_id),
-      .parent_id = std::move(parent_id),
-      .record = std::move(record),
-      .timestamp = std::move(timestamp),
-  });
+  base.records.push_back({.id = std::move(record_id),
+                          .parent_id = std::move(parent_id),
+                          .record = std::move(record),
+                          .timestamp = std::move(timestamp)});
 }
 
-void ApplyRecordAppendedPatch(ReadModelBase& next,
-                              const RecordAppended& value) {
-  next.active_cursor = value.record_id;
-  AppendRecord(next, value.record_id, value.parent_id, value.record,
-               value.timestamp);
-  if (std::holds_alternative<CompactionBoundaryRecord>(value.record)) {
-    next.recovery.phase = RecoveryPhase::kIdle;
-    next.recovery.retry_remaining_ms = 0;
-    next.recovery.error_code.clear();
-    ++next.recovery.compaction_count;
-  }
-}
-
-void ApplyToolOutputDeltaPatch(ReadModelBase& next,
-                               const ToolOutputDelta& value) {
-  ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
-  if (tool == nullptr) {
-    return;
-  }
-  if (value.stream == ReadToolStream::kStdout) {
-    AppendTail(tool->stdout_tail, value.text);
-  } else {
-    AppendTail(tool->stderr_tail, value.text);
-  }
-}
-
-void ApplyToolProgressUpdatedPatch(ReadModelBase& next,
-                                   const ToolProgressUpdated& value) {
-  if (ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
-      tool != nullptr) {
-    tool->progress_json = value.progress_json;
-  }
-}
-
-void ApplyToolPhaseChangedPatch(ReadModelBase& next,
-                                const ToolPhaseChanged& value) {
-  if (ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
-      tool != nullptr) {
-    tool->running = value.running;
+void AccumulateStatsUsage(
+    const pike::ai::TokenUsage& u, SessionStats& stats,
+    std::string_view record_model,
+    const std::optional<pike::ai::ModelInfo>& active_model) noexcept {
+  stats.input_tokens += u.input;
+  stats.output_tokens += u.output;
+  stats.cache_read_tokens += u.cache_read;
+  stats.cache_write_tokens += u.cache_write;
+  const std::int64_t sum = u.input + u.output + u.cache_read + u.cache_write;
+  stats.total_tokens += sum > 0 ? sum : u.total_tokens;
+  if (u.cost) {
+    stats.total_cost_usd += u.cost->total;
+    stats.has_known_cost = true;
+  } else if (active_model && active_model->pricing &&
+             (record_model.empty() || active_model->id.empty() ||
+              record_model == active_model->id)) {
+    const pike::ai::ModelPricing& p = *active_model->pricing;
+    const std::int64_t write_1h =
+        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
+    const std::int64_t write_5m =
+        std::max<std::int64_t>(0, u.cache_write - write_1h);
+    const double rate_1h =
+        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
+    stats.total_cost_usd +=
+        (static_cast<double>(u.input) * p.input_per_million +
+         static_cast<double>(u.output) * p.output_per_million +
+         static_cast<double>(u.cache_read) * p.cache_read_per_million +
+         static_cast<double>(write_5m) * p.cache_write_per_million +
+         static_cast<double>(write_1h) * rate_1h) /
+        1'000'000.0;
+    stats.has_known_cost = true;
   }
 }
 
-void ApplySettingsChangedPatch(ReadModelBase& next,
-                               const SessionSettingsChanged& value) {
-  if (value.provider.has_value()) {
-    next.provider = *value.provider;
-  }
-  if (value.model.has_value()) {
-    next.model = *value.model;
-  }
-  if (value.thinking_level.has_value()) {
-    next.thinking_level = *value.thinking_level;
-  }
-  if (value.steering_mode.has_value()) {
-    next.steering_mode = *value.steering_mode;
-  }
-  if (value.follow_up_mode.has_value()) {
-    next.follow_up_mode = *value.follow_up_mode;
-  }
-  if (value.auto_compaction_enabled.has_value()) {
-    next.auto_compaction_enabled = *value.auto_compaction_enabled;
-  }
-  if (value.auto_retry_enabled.has_value()) {
-    next.auto_retry_enabled = *value.auto_retry_enabled;
-  }
-  if (value.session_locator.has_value()) {
-    next.session_locator = *value.session_locator;
-  }
-  if (value.user_settings.has_value()) {
-    next.resources.settings = *value.user_settings;
-    next.resources.enable_skill_commands =
-        value.user_settings->tui.enable_skill_commands;
-  }
+}  // namespace rm_detail
+
+// ---- RunOutcome -------------------------------------------------------------
+
+RunOutcome ClassifyRunOutcome(const pike::Error& terminal_error,
+                              bool interrupt_requested) noexcept {
+  return (interrupt_requested ||
+          terminal_error.code == pike::ErrorCode::kCancelled)
+             ? RunOutcome::kAborted
+             : RunOutcome::kError;
 }
 
-void ApplyRunFinishedPatch(ReadModelBase& next, const RunFinished& value) {
-  next.status = SessionStatus::kIdle;
-  next.streaming_text.clear();
-  next.streaming_reasoning.clear();
-  next.active_tools.clear();
-  next.interrupt_requested = false;
-  next.recovery.phase = RecoveryPhase::kIdle;
-  next.recovery.retry_remaining_ms = 0;
-  next.last_outcome = value.outcome;
-  if (value.outcome == RunOutcome::kError) {
-    next.last_error_code = value.error_code;
-    next.last_error_message = value.error_message;
-    next.recovery.error_code = value.error_code;
-  } else {
-    next.last_error_code.clear();
-    next.last_error_message.clear();
-    next.recovery.error_code.clear();
+std::string_view FormatStopReason(pike::ai::FinishReason reason,
+                                  RunOutcome outcome) noexcept {
+  switch (outcome) {
+    case RunOutcome::kAborted:
+      return "aborted";
+    case RunOutcome::kError:
+      return "error";
+    case RunOutcome::kCompleted:
+      break;
   }
-}
-
-void ApplySessionReplacedPatch(ReadModelBase& next,
-                               const SessionReplaced& value) {
-  next.session_id = value.session_id;
-  next.session_timestamp = value.session_timestamp;
-  next.session_locator = value.session_locator;
-  next.session_dir = value.session_dir;
-  next.cwd = value.cwd;
-  next.parent_session = value.parent_session;
-  next.session_name = value.session_name;
-  next.provider = value.provider;
-  next.model = value.model;
-  next.thinking_level = value.thinking_level;
-  next.persisted = value.persisted;
-  next.status = SessionStatus::kIdle;
-  next.active_cursor = value.active_cursor;
-  next.lineage = value.lineage;
-  next.records = value.records;
-  next.labels = value.labels;
-  next.prompt.clear();
-  next.streaming_text.clear();
-  next.streaming_reasoning.clear();
-  next.active_tools.clear();
-  next.active_background_jobs.clear();
-  next.recovery = ReadRecoveryState{};
-  next.queued_prompts.clear();
-  next.interrupt_requested = false;
-  next.last_outcome = RunOutcome::kCompleted;
-  next.last_error_code.clear();
-  next.last_error_message.clear();
-  next.forked_editor_text = value.forked_editor_text;
-}
-
-void ApplyRecoveryRetryCountdownPatch(ReadModelBase& next,
-                                      const RecoveryRetryCountdown& value) {
-  if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {
-    next.recovery.retry_attempt = value.attempt;
-    next.recovery.retry_remaining_ms = value.remaining_ms;
+  switch (reason) {
+    case pike::ai::FinishReason::kStop:
+      return "stop";
+    case pike::ai::FinishReason::kLength:
+      return "length";
+    case pike::ai::FinishReason::kToolCalls:
+      return "tool_calls";
+    case pike::ai::FinishReason::kContentFilter:
+      return "error";
   }
+  return "stop";
 }
 
-void ApplyResourcesReloadedPatch(ReadModelBase& next,
-                                 const ResourcesReloaded& value) {
-  next.resources = value.resources;
-  const pike::config::Settings& merged = value.resources.settings;
-  next.steering_mode =
-      std::string{pike::config::QueueDeliveryModeName(merged.steering_mode)};
-  next.follow_up_mode =
-      std::string{pike::config::QueueDeliveryModeName(merged.follow_up_mode)};
-  next.auto_compaction_enabled = merged.compaction.enabled;
-  next.auto_retry_enabled = merged.retry.enabled;
-  if (value.thinking_level.has_value()) {
-    next.thinking_level = *value.thinking_level;
-  }
-}
-
-}  // namespace
+// ---- ReadModel projections --------------------------------------------------
 
 void ApplyReadModelPatchInPlace(ReadModelBase& next,
                                 const ReadModelPatch& patch) {
+  auto clear_transient = [&]() {
+    next.streaming_text.clear();
+    next.streaming_reasoning.clear();
+    next.active_tools.clear();
+  };
+  auto clear_error = [&]() {
+    next.last_error_code.clear();
+    next.last_error_message.clear();
+  };
   next.revision = patch.revision;
   std::visit(
-      [&next](const auto& value) {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, PromptAdmitted>) {
-          next.status = SessionStatus::kRunning;
-          next.prompt = value.prompt;
-          next.streaming_text.clear();
-          next.streaming_reasoning.clear();
-          next.active_tools.clear();
-          next.recovery = ReadRecoveryState{};
-          ++next.prompt_runs;
-          next.interrupt_requested = false;
-          next.last_error_code.clear();
-          next.last_error_message.clear();
-        } else if constexpr (std::is_same_v<T, QueuedPromptsChanged>) {
-          next.queued_prompts = value.prompts;
-        } else if constexpr (std::is_same_v<T, AssistantTextDelta>) {
-          next.streaming_text += value.text;
-        } else if constexpr (std::is_same_v<T, AssistantReasoningDelta>) {
-          next.streaming_reasoning += value.text;
-        } else if constexpr (std::is_same_v<T, RecordAppended>) {
-          ApplyRecordAppendedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, ToolStarted>) {
-          RemoveActiveTool(next, value.tool.tool_call_id);
-          next.active_tools.push_back(value.tool);
-        } else if constexpr (std::is_same_v<T, ToolOutputDelta>) {
-          ApplyToolOutputDeltaPatch(next, value);
-        } else if constexpr (std::is_same_v<T, ToolProgressUpdated>) {
-          ApplyToolProgressUpdatedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, ToolPhaseChanged>) {
-          ApplyToolPhaseChangedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, ToolCompleted>) {
-          RemoveActiveTool(next, value.tool_call_id);
-          next.active_cursor = value.record_id;
-          AppendRecord(next, value.record_id, value.parent_id, value.record,
-                       value.timestamp);
-        } else if constexpr (std::is_same_v<T, BackgroundJobStarted>) {
-          RemoveActiveBackgroundJob(next, value.job.job_id);
-          next.active_background_jobs.push_back(value.job);
-        } else if constexpr (std::is_same_v<T, BackgroundJobFinished>) {
-          RemoveActiveBackgroundJob(next, value.job.job_id);
-        } else if constexpr (std::is_same_v<T, UserBashOutputDelta> ||
-                             std::is_same_v<T, UserBashFinished>) {
-          // Transient output/completion signal streamed to live observers;
-          // durable history updates arrive via RecordAppended.
-        } else if constexpr (std::is_same_v<T, BranchSwitched>) {
-          next.active_cursor = value.active_cursor;
-          next.lineage = value.lineage;
-        } else if constexpr (std::is_same_v<T, InterruptRequested>) {
-          next.interrupt_requested = true;
-        } else if constexpr (std::is_same_v<T, RecoveryRetryScheduled>) {
-          next.recovery.phase = RecoveryPhase::kRetryScheduled;
-          next.recovery.retry_attempt = value.attempt;
-          next.recovery.retry_budget = value.budget;
-          next.recovery.retry_delay_ms = value.delay_ms;
-          next.recovery.retry_remaining_ms = value.remaining_ms;
-          next.recovery.error_code = value.error_code;
-          // Output from the failed attempt is not part of the retried stream.
-          next.streaming_text.clear();
-          next.streaming_reasoning.clear();
-        } else if constexpr (std::is_same_v<T, RecoveryRetryCountdown>) {
-          ApplyRecoveryRetryCountdownPatch(next, value);
-        } else if constexpr (std::is_same_v<T, RecoveryRetryStarted>) {
-          next.recovery.phase = RecoveryPhase::kIdle;
-          next.recovery.retry_remaining_ms = 0;
-        } else if constexpr (std::is_same_v<T, CompactionStarted>) {
-          next.recovery.phase = RecoveryPhase::kCompacting;
-          next.recovery.retry_remaining_ms = 0;
-          next.recovery.error_code = value.error_code;
-        } else if constexpr (std::is_same_v<T, CompactionFinished>) {
-          next.recovery.phase = RecoveryPhase::kIdle;
-          next.recovery.retry_remaining_ms = 0;
-          next.recovery.error_code.clear();
-        } else if constexpr (std::is_same_v<T, SessionSettingsChanged>) {
-          ApplySettingsChangedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, RunFinished>) {
-          ApplyRunFinishedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, SessionReplaced>) {
-          ApplySessionReplacedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, SessionExported>) {
-          next.last_export_path = value.output_path;
-        } else if constexpr (std::is_same_v<T, ResourcesReloaded>) {
-          ApplyResourcesReloadedPatch(next, value);
-        } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
-          next.mcp_servers = value.servers;
-          next.last_mcp_status = value.status_message;
-        } else if constexpr (std::is_same_v<T, SessionClosed>) {
-          next.status = SessionStatus::kClosed;
-          next.streaming_text.clear();
-          next.streaming_reasoning.clear();
-          next.active_tools.clear();
-          next.active_background_jobs.clear();
-          next.recovery.phase = RecoveryPhase::kIdle;
-          next.recovery.retry_remaining_ms = 0;
-        } else {
-          static_assert(false, "unhandled read model patch");
-        }
+      pike::Overloaded{
+          [&](const PromptAdmitted& v) {
+            next.status = SessionStatus::kRunning;
+            next.prompt = v.prompt;
+            clear_transient();
+            next.recovery = ReadRecoveryState{};
+            ++next.prompt_runs;
+            next.interrupt_requested = false;
+            clear_error();
+          },
+          [&](const QueuedPromptsChanged& v) {
+            next.queued_prompts = v.prompts;
+          },
+          [&](const AssistantTextDelta& v) { next.streaming_text += v.text; },
+          [&](const AssistantReasoningDelta& v) {
+            next.streaming_reasoning += v.text;
+          },
+          [&](const RecordAppended& v) {
+            next.active_cursor = v.record_id;
+            rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
+                                    v.timestamp);
+            if (std::holds_alternative<CompactionBoundaryRecord>(v.record)) {
+              next.recovery.phase = RecoveryPhase::kIdle;
+              next.recovery.retry_remaining_ms = 0;
+              next.recovery.error_code.clear();
+              ++next.recovery.compaction_count;
+            }
+          },
+          [&](const ToolStarted& v) {
+            std::erase_if(next.active_tools, [&](const ActiveToolExecution& t) {
+              return t.tool_call_id == v.tool.tool_call_id;
+            });
+            next.active_tools.push_back(v.tool);
+          },
+          [&](const ToolOutputDelta& v) {
+            if (auto* t = rm_detail::FindActiveTool(next, v.tool_call_id)) {
+              rm_detail::AppendTail(v.stream == ReadToolStream::kStdout
+                                        ? t->stdout_tail
+                                        : t->stderr_tail,
+                                    v.text);
+            }
+          },
+          [&](const ToolProgressUpdated& v) {
+            if (auto* t = rm_detail::FindActiveTool(next, v.tool_call_id)) {
+              t->progress_json = v.progress_json;
+            }
+          },
+          [&](const ToolPhaseChanged& v) {
+            if (auto* t = rm_detail::FindActiveTool(next, v.tool_call_id)) {
+              t->running = v.running;
+            }
+          },
+          [&](const ToolCompleted& v) {
+            std::erase_if(next.active_tools, [&](const ActiveToolExecution& t) {
+              return t.tool_call_id == v.tool_call_id;
+            });
+            next.active_cursor = v.record_id;
+            rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
+                                    v.timestamp);
+          },
+          [&](const BackgroundJobStarted& v) {
+            std::erase_if(next.active_background_jobs,
+                          [&](const pike::tools::BackgroundJobSnapshot& j) {
+                            return j.job_id == v.job.job_id;
+                          });
+            next.active_background_jobs.push_back(v.job);
+          },
+          [&](const BackgroundJobFinished& v) {
+            std::erase_if(next.active_background_jobs,
+                          [&](const pike::tools::BackgroundJobSnapshot& j) {
+                            return j.job_id == v.job.job_id;
+                          });
+          },
+          [](const UserBashOutputDelta&) {},
+          [](const UserBashFinished&) {},
+          [&](const BranchSwitched& v) {
+            next.active_cursor = v.active_cursor;
+            next.lineage = v.lineage;
+          },
+          [&](const InterruptRequested&) { next.interrupt_requested = true; },
+          [&](const RecoveryRetryScheduled& v) {
+            next.recovery.phase = RecoveryPhase::kRetryScheduled;
+            next.recovery.retry_attempt = v.attempt;
+            next.recovery.retry_budget = v.budget;
+            next.recovery.retry_delay_ms = v.delay_ms;
+            next.recovery.retry_remaining_ms = v.remaining_ms;
+            next.recovery.error_code = v.error_code;
+            next.streaming_text.clear();
+            next.streaming_reasoning.clear();
+          },
+          [&](const RecoveryRetryCountdown& v) {
+            if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {
+              next.recovery.retry_attempt = v.attempt;
+              next.recovery.retry_remaining_ms = v.remaining_ms;
+            }
+          },
+          [&](const RecoveryRetryStarted&) {
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+          },
+          [&](const CompactionStarted& v) {
+            next.recovery.phase = RecoveryPhase::kCompacting;
+            next.recovery.retry_remaining_ms = 0;
+            next.recovery.error_code = v.error_code;
+          },
+          [&](const CompactionFinished&) {
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+            next.recovery.error_code.clear();
+          },
+          [&](const SessionSettingsChanged& v) {
+            auto assign = [](auto& dst, const auto& opt) {
+              if (opt.has_value()) {
+                dst = *opt;
+              }
+            };
+            assign(next.provider, v.provider);
+            assign(next.model, v.model);
+            assign(next.thinking_level, v.thinking_level);
+            assign(next.steering_mode, v.steering_mode);
+            assign(next.follow_up_mode, v.follow_up_mode);
+            assign(next.auto_compaction_enabled, v.auto_compaction_enabled);
+            assign(next.auto_retry_enabled, v.auto_retry_enabled);
+            assign(next.session_locator, v.session_locator);
+            if (v.user_settings) {
+              next.resources.settings = *v.user_settings;
+              next.resources.enable_skill_commands =
+                  v.user_settings->tui.enable_skill_commands;
+            }
+          },
+          [&](const RunFinished& v) {
+            next.status = SessionStatus::kIdle;
+            clear_transient();
+            next.interrupt_requested = false;
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+            next.last_outcome = v.outcome;
+            if (v.outcome == RunOutcome::kError) {
+              next.last_error_code = v.error_code;
+              next.last_error_message = v.error_message;
+              next.recovery.error_code = v.error_code;
+            } else {
+              clear_error();
+              next.recovery.error_code.clear();
+            }
+          },
+          [&](const SessionReplaced& v) {
+            next.session_id = v.session_id;
+            next.session_timestamp = v.session_timestamp;
+            next.session_locator = v.session_locator;
+            next.session_dir = v.session_dir;
+            next.cwd = v.cwd;
+            next.parent_session = v.parent_session;
+            next.session_name = v.session_name;
+            next.provider = v.provider;
+            next.model = v.model;
+            next.thinking_level = v.thinking_level;
+            next.persisted = v.persisted;
+            next.status = SessionStatus::kIdle;
+            next.active_cursor = v.active_cursor;
+            next.lineage = v.lineage;
+            next.records = v.records;
+            next.labels = v.labels;
+            next.prompt.clear();
+            clear_transient();
+            next.active_background_jobs.clear();
+            next.recovery = ReadRecoveryState{};
+            next.queued_prompts.clear();
+            next.interrupt_requested = false;
+            next.last_outcome = RunOutcome::kCompleted;
+            clear_error();
+            next.forked_editor_text = v.forked_editor_text;
+          },
+          [&](const SessionExported& v) {
+            next.last_export_path = v.output_path;
+          },
+          [&](const ResourcesReloaded& v) {
+            next.resources = v.resources;
+            const auto& m = v.resources.settings;
+            next.steering_mode = std::string{
+                pike::config::QueueDeliveryModeName(m.steering_mode)};
+            next.follow_up_mode = std::string{
+                pike::config::QueueDeliveryModeName(m.follow_up_mode)};
+            next.auto_compaction_enabled = m.compaction.enabled;
+            next.auto_retry_enabled = m.retry.enabled;
+            if (v.thinking_level) {
+              next.thinking_level = *v.thinking_level;
+            }
+          },
+          [&](const McpStateUpdated& v) {
+            next.mcp_servers = v.servers;
+            next.last_mcp_status = v.status_message;
+          },
+          [&](const SessionClosed&) {
+            next.status = SessionStatus::kClosed;
+            clear_transient();
+            next.active_background_jobs.clear();
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+          },
       },
       patch.payload);
 }
@@ -408,155 +418,104 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
   return out;
 }
 
-namespace {
-
-using pike::TrimAscii;
-
-void AccumulateStatsUsage(
-    const pike::ai::TokenUsage& u, SessionStats& stats,
-    std::string_view record_model,
-    const std::optional<pike::ai::ModelInfo>& active_model) noexcept {
-  stats.input_tokens += u.input;
-  stats.output_tokens += u.output;
-  stats.cache_read_tokens += u.cache_read;
-  stats.cache_write_tokens += u.cache_write;
-  const std::int64_t component_sum =
-      u.input + u.output + u.cache_read + u.cache_write;
-  stats.total_tokens += component_sum > 0 ? component_sum : u.total_tokens;
-  if (u.cost.has_value()) {
-    stats.total_cost_usd += u.cost->total;
-    stats.has_known_cost = true;
-  } else if (active_model.has_value() && active_model->pricing.has_value() &&
-             (record_model.empty() || active_model->id.empty() ||
-              record_model == active_model->id)) {
-    // Only apply active_model pricing fallback when the record has no explicit
-    // cost AND was not produced by a different model id (prevents repricing
-    // historical turns after a model switch).
-    const pike::ai::ModelPricing& p = *active_model->pricing;
-    const std::int64_t write_1h =
-        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
-    const std::int64_t write_5m =
-        std::max<std::int64_t>(0, u.cache_write - write_1h);
-    const double rate_1h =
-        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
-    stats.total_cost_usd +=
-        (static_cast<double>(u.input) * p.input_per_million +
-         static_cast<double>(u.output) * p.output_per_million +
-         static_cast<double>(u.cache_read) * p.cache_read_per_million +
-         static_cast<double>(write_5m) * p.cache_write_per_million +
-         static_cast<double>(write_1h) * rate_1h) /
-        1'000'000.0;
-    stats.has_known_cost = true;
-  }
-}
-
-void AccumulateRecordStats(
-    const ConversationRecord& record, SessionStats& stats,
+SessionStats ComputeSessionStats(
+    const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model) {
-  std::visit(
-      [&stats, &active_model](const auto& rec) {
-        using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          ++stats.user_messages;
-          ++stats.total_messages;
-        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          ++stats.assistant_messages;
-          ++stats.total_messages;
-          if (!rec.tool_calls.empty()) {
-            stats.tool_calls +=
-                static_cast<std::int64_t>(rec.tool_calls.size());
-          } else {
-            for (const pike::ai::AssistantBlock& blk : rec.blocks) {
-              if (std::holds_alternative<pike::ai::ToolUseBlock>(blk)) {
-                ++stats.tool_calls;
+  SessionStats stats;
+  if (active_model) {
+    stats.context_window = active_model->context_window;
+  }
+  for (const ReadRecord& entry : base.records) {
+    std::visit(
+        pike::Overloaded{
+            [&](const UserPromptRecord&) {
+              ++stats.user_messages;
+              ++stats.total_messages;
+            },
+            [&](const AssistantTurnRecord& rec) {
+              ++stats.assistant_messages;
+              ++stats.total_messages;
+              if (!rec.tool_calls.empty()) {
+                stats.tool_calls +=
+                    static_cast<std::int64_t>(rec.tool_calls.size());
+              } else {
+                for (const pike::ai::AssistantBlock& blk : rec.blocks) {
+                  if (std::holds_alternative<pike::ai::ToolUseBlock>(blk)) {
+                    ++stats.tool_calls;
+                  }
+                }
               }
-            }
-          }
-          if (rec.usage.has_value()) {
-            AccumulateStatsUsage(*rec.usage, stats, rec.model, active_model);
-          }
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          ++stats.tool_results;
-          ++stats.total_messages;
-        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          ++stats.bash_commands;
-          ++stats.total_messages;
-        } else if constexpr (std::is_same_v<T, UsageRecord>) {
-          AccumulateStatsUsage(rec.usage, stats, rec.model, active_model);
-        } else if constexpr (std::is_same_v<T, BranchSummaryRecord> ||
-                             std::is_same_v<T, CompactionBoundaryRecord>) {
-          if (rec.usage.has_value()) {
-            AccumulateStatsUsage(*rec.usage, stats, {}, active_model);
-          }
-        } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
-                             std::is_same_v<T, RuntimeContextDeltaRecord> ||
-                             std::is_same_v<T, ModelChangeRecord> ||
-                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                             std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord>) {
-          // Non-message bookkeeping.
-        } else {
-          static_assert(false, "unhandled conversation record");
-        }
-      },
-      record);
-}
-
-std::optional<std::int64_t> FindLastActiveContextTokens(
-    const ReadModelBase& base) {
+              if (rec.usage) {
+                rm_detail::AccumulateStatsUsage(*rec.usage, stats, rec.model,
+                                                active_model);
+              }
+            },
+            [&](const ToolExecutionRecord&) {
+              ++stats.tool_results;
+              ++stats.total_messages;
+            },
+            [&](const UserBashRecord&) {
+              ++stats.bash_commands;
+              ++stats.total_messages;
+            },
+            [&](const UsageRecord& rec) {
+              rm_detail::AccumulateStatsUsage(rec.usage, stats, rec.model,
+                                              active_model);
+            },
+            [&](const BranchSummaryRecord& rec) {
+              if (rec.usage) {
+                rm_detail::AccumulateStatsUsage(*rec.usage, stats, {},
+                                                active_model);
+              }
+            },
+            [&](const CompactionBoundaryRecord& rec) {
+              if (rec.usage) {
+                rm_detail::AccumulateStatsUsage(*rec.usage, stats, {},
+                                                active_model);
+              }
+            },
+            [](const SessionGenesisRecord&) {},
+            [](const RuntimeContextDeltaRecord&) {},
+            [](const ModelChangeRecord&) {},
+            [](const ThinkingLevelChangeRecord&) {},
+            [](const LabelRecord&) {},
+            [](const SessionInfoRecord&) {},
+        },
+        entry.record);
+  }
   const auto lineage = ActiveLineageRecords(base);
   for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
     if (std::holds_alternative<CompactionBoundaryRecord>((*it)->record)) {
       break;
     }
     const auto* asst = std::get_if<AssistantTurnRecord>(&(*it)->record);
-    if (asst == nullptr || !asst->usage.has_value()) {
+    if (!asst || !asst->usage || asst->stop_reason == "aborted" ||
+        asst->stop_reason == "error") {
       continue;
     }
-    if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
-      continue;
+    if (const std::int64_t tokens =
+            detail::CalculateContextTokens(*asst->usage);
+        tokens > 0) {
+      stats.context_tokens = tokens;
+      break;
     }
-    const std::int64_t tokens = detail::CalculateContextTokens(*asst->usage);
-    if (tokens > 0) {
-      return tokens;
-    }
   }
-  return std::nullopt;
-}
-
-}  // namespace
-
-SessionStats ComputeSessionStats(
-    const ReadModelBase& base,
-    const std::optional<pike::ai::ModelInfo>& active_model) {
-  SessionStats stats;
-  if (active_model.has_value()) {
-    stats.context_window = active_model->context_window;
-  }
-  for (const ReadRecord& entry : base.records) {
-    AccumulateRecordStats(entry.record, stats, active_model);
-  }
-  stats.context_tokens = FindLastActiveContextTokens(base);
   return stats;
 }
 
 std::optional<std::string> ExtractLastAssistantText(const ReadModelBase& base) {
   const auto records = ActiveLineageRecords(base);
   for (auto it = records.rbegin(); it != records.rend(); ++it) {
-    const auto* assistant = std::get_if<AssistantTurnRecord>(&(*it)->record);
-    if (assistant == nullptr) {
+    const auto* asst = std::get_if<AssistantTurnRecord>(&(*it)->record);
+    if (!asst) {
       continue;
     }
-    const std::string_view trimmed = TrimAscii(assistant->text);
-    // Skip messages without text from a turn that did not end normally
-    // (aborted, error, or tool-call-only turns).
-    if (assistant->stop_reason != "stop" && trimmed.empty()) {
+    const std::string_view trimmed = pike::TrimAscii(asst->text);
+    if (asst->stop_reason != "stop" && trimmed.empty()) {
       continue;
     }
-    if (trimmed.empty()) {
-      return std::nullopt;
-    }
-    return std::string{trimmed};
+    return trimmed.empty() ? std::nullopt
+                           : std::optional<std::string>{std::string{trimmed}};
   }
   return std::nullopt;
 }
@@ -565,13 +524,9 @@ std::vector<ForkableUserMessage> ListForkableUserMessages(
     const ReadModelBase& base) {
   std::vector<ForkableUserMessage> out;
   for (const ReadRecord& rec : base.records) {
-    if (const auto* user = std::get_if<UserPromptRecord>(&rec.record)) {
-      if (!user->text.empty()) {
-        out.push_back(ForkableUserMessage{
-            .entry_id = rec.id,
-            .text = user->text,
-        });
-      }
+    if (const auto* user = std::get_if<UserPromptRecord>(&rec.record);
+        user && !user->text.empty()) {
+      out.push_back({.entry_id = rec.id, .text = user->text});
     }
   }
   return out;
@@ -582,27 +537,114 @@ std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
   out.reserve(base.resources.prompt_templates.size() +
               (base.resources.enable_skill_commands
                    ? base.resources.skills.size()
-                   : std::size_t{0}));
+                   : 0U));
   for (const pike::config::PromptTemplate& pt :
        base.resources.prompt_templates) {
-    out.push_back(ResourceCommand{
-        .name = pt.name,
-        .description = pt.description,
-        .file_path = pt.file_path,
-        .source = ResourceCommandSource::kPrompt,
-    });
+    out.push_back({.name = pt.name,
+                   .description = pt.description,
+                   .file_path = pt.file_path,
+                   .source = ResourceCommandSource::kPrompt});
   }
   if (base.resources.enable_skill_commands) {
-    for (const pike::config::Skill& skill : base.resources.skills) {
-      out.push_back(ResourceCommand{
-          .name = "skill:" + skill.name,
-          .description = skill.description,
-          .file_path = skill.file_path,
-          .source = ResourceCommandSource::kSkill,
-      });
+    for (const pike::config::Skill& s : base.resources.skills) {
+      out.push_back({.name = "skill:" + s.name,
+                     .description = s.description,
+                     .file_path = s.file_path,
+                     .source = ResourceCommandSource::kSkill});
     }
   }
   return out;
+}
+
+// ---- ReadModelBroker --------------------------------------------------------
+
+ReadModelBroker::ReadModelBroker(ReadModelBase initial_state)
+    : state_(std::move(initial_state)) {}
+
+ReadModelBroker::~ReadModelBroker() { lifetime_.Invalidate(); }
+
+void ReadModelBroker::DrainOutbox() {
+  const auto self = lifetime_.Weak();
+  notifying_ = true;
+  while (!outbox_.empty()) {
+    ReadModelPatch next = std::move(outbox_.front());
+    outbox_.pop_front();
+    Notify(next);
+    if (!self.Alive()) {
+      return;
+    }
+  }
+  notifying_ = false;
+  std::erase_if(subscribers_, [](const std::unique_ptr<Subscriber>& sub) {
+    return sub->unsubscribed;
+  });
+}
+
+void ReadModelBroker::Publish(ReadModelPatchPayload payload) {
+  ReadModelPatch patch{.revision = state_.revision + 1,
+                       .payload = std::move(payload)};
+  ApplyReadModelPatchInPlace(state_, patch);
+  outbox_.push_back(std::move(patch));
+  if (!notifying_) {
+    DrainOutbox();
+  }
+}
+
+void ReadModelBroker::Notify(const ReadModelPatch& patch) {
+  const auto self = lifetime_.Weak();
+  for (std::size_t i = 0; i < subscribers_.size(); ++i) {
+    Subscriber* sub = subscribers_[i].get();
+    if (sub->unsubscribed || patch.revision <= sub->notified_revision) {
+      continue;
+    }
+    sub->notified_revision = patch.revision;
+    if (sub->live) {
+      auto live_cb = sub->live;
+      live_cb(ReadModelEvent{patch});
+      if (!self.Alive()) {
+        return;
+      }
+    }
+  }
+}
+
+std::uint64_t ReadModelBroker::Subscribe(
+    std::function<void(const ReadModelEvent&)> live) {
+  auto sub = std::make_unique<Subscriber>();
+  sub->id = next_subscription_id_++;
+  sub->live = std::move(live);
+  sub->notified_revision = state_.revision;
+  const std::uint64_t id = sub->id;
+  subscribers_.push_back(std::move(sub));
+  if (Subscriber& reg = *subscribers_.back(); reg.live) {
+    const auto self = lifetime_.Weak();
+    auto live_cb = reg.live;
+    const bool was_notifying = notifying_;
+    notifying_ = true;
+    live_cb(ReadModelEvent{state_});
+    if (!self.Alive()) {
+      return id;
+    }
+    notifying_ = was_notifying;
+    if (!notifying_) {
+      DrainOutbox();
+    }
+  }
+  return id;
+}
+
+void ReadModelBroker::Unsubscribe(std::uint64_t id) noexcept {
+  for (auto it = subscribers_.begin(); it != subscribers_.end(); ++it) {
+    if ((*it)->id != id) {
+      continue;
+    }
+    (*it)->unsubscribed = true;
+    (*it)->live = {};
+    if (!notifying_) {
+      subscribers_.erase(it);
+    }
+    return;
+  }
 }
 
 }  // namespace pike::session

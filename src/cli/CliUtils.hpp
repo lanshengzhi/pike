@@ -1,22 +1,25 @@
 #pragma once
 
-#include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -89,7 +92,7 @@ template <typename IntT>
 [[nodiscard]] inline std::optional<std::uint16_t> ParsePortNumber(
     std::string_view text) noexcept {
   const auto port = ParseUnsignedInt<std::uint32_t>(text);
-  return (port.has_value() && *port >= 1U && *port <= 65535U)
+  return (port && *port >= 1U && *port <= 65535U)
              ? std::optional<std::uint16_t>{static_cast<std::uint16_t>(*port)}
              : std::nullopt;
 }
@@ -100,22 +103,30 @@ template <typename IntT>
       1, static_cast<std::int64_t>(std::llround(seconds * 1000.0)))};
 }
 
-// Terminal column width for ASCII + UTF-8 em-dash (`—` = 1 cell).
+[[nodiscard]] inline pike::Result<std::string> ReadAllFromFd(
+    int fd, std::string_view label = "stdin") {
+  std::string content;
+  std::array<char, 8192> buf{};
+  while (true) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n > 0) {
+      content.append(buf.data(), static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      return content;
+    } else if (errno != EINTR) {
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          pike::StrCat({"failed to read ", label, ": ", std::strerror(errno)}));
+    }
+  }
+}
+
 [[nodiscard]] inline std::size_t DisplayWidth(std::string_view text) noexcept {
   std::size_t width = 0;
   for (const char ch : text) {
     if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) ++width;
   }
   return width;
-}
-
-[[nodiscard]] inline std::string PadRight(std::string_view text,
-                                          std::size_t width) {
-  std::string out{text};
-  if (const std::size_t w = DisplayWidth(text); w < width) {
-    out.append(width - w, ' ');
-  }
-  return out;
 }
 
 [[nodiscard]] inline std::vector<std::string> FormatTableLines(
@@ -135,54 +146,16 @@ template <typename IntT>
     std::string line{indent};
     for (std::size_t c = 0; c < cols && c < row.size(); ++c) {
       if (c > 0) line += "  ";
-      line +=
-          (pad_last_col || c + 1 < cols) ? PadRight(row[c], widths[c]) : row[c];
+      line += row[c];
+      if (pad_last_col || c + 1 < cols) {
+        if (const std::size_t w = DisplayWidth(row[c]); w < widths[c]) {
+          line.append(widths[c] - w, ' ');
+        }
+      }
     }
     lines.push_back(std::move(line));
   }
   return lines;
-}
-
-[[nodiscard]] inline std::string_view ProtocolDisplayName(
-    const pike::ai::ProviderStatus& st) noexcept {
-  if (st.protocol.has_value())
-    return pike::ai::ProviderProtocolName(*st.protocol);
-  return !st.protocol_name.empty() ? std::string_view{st.protocol_name}
-                                   : std::string_view{"<invalid>"};
-}
-
-inline void EmitInactiveProviders(
-    std::span<const pike::ai::ProviderStatus> statuses,
-    bool include_auth_and_url, bool dim_ansi) {
-  std::vector<std::vector<std::string>> rows;
-  bool any_invalid_protocol = false;
-  for (const pike::ai::ProviderStatus& st : statuses) {
-    if (st.ready) continue;
-    any_invalid_protocol |= !st.protocol.has_value();
-    std::string tail =
-        include_auth_and_url
-            ? pike::StrCat(
-                  {pike::ai::ProviderAuthSourceName(st.auth_source), "  ",
-                   st.base_url,
-                   st.missing_reason.empty()
-                       ? ""
-                       : pike::StrCat({"  (", st.missing_reason, ")"})})
-            : st.missing_reason;
-    rows.push_back({st.name, st.is_preset ? "preset" : "configured",
-                    std::string{ProtocolDisplayName(st)}, std::move(tail)});
-  }
-  if (rows.empty()) return;
-  EmitOut("");
-  EmitOut(any_invalid_protocol
-              ? "Inactive providers (missing credentials or invalid "
-                "configuration):"
-              : "Inactive providers (missing credentials):");
-  for (std::string& line : FormatTableLines(rows, "  ", false)) {
-    while (line.size() >= 2 && line.ends_with("  ")) {
-      line.resize(line.size() - 2);
-    }
-    EmitOut(dim_ansi ? ("\x1b[2m" + line + "\x1b[0m") : line);
-  }
 }
 
 enum class ArgKind : std::uint8_t {
@@ -195,11 +168,8 @@ enum class ArgErrorStyle : std::uint8_t { kTopLevel = 0, kSubcommand };
 
 struct ArgSpec {
   using Callback = std::function<pike::Status(std::string_view)>;
-  std::string_view long_name{};
-  std::string_view short_name{};
-  std::string_view alt_name{};
-  std::string_view value_name{};
-  std::string_view description{};
+  std::string_view long_name{}, short_name{}, alt_name{}, value_name{},
+      description{};
   ArgKind kind{ArgKind::kFlag};
   bool* flag_target{nullptr};
   std::optional<std::string>* opt_target{nullptr};
@@ -213,7 +183,6 @@ struct ArgSpec {
             .short_name = s,
             .alt_name = alt,
             .description = d,
-            .kind = ArgKind::kFlag,
             .flag_target = target};
   }
   static ArgSpec FlagCb(std::string_view l, Callback cb,
@@ -221,7 +190,6 @@ struct ArgSpec {
     return {.long_name = l,
             .short_name = s,
             .description = d,
-            .kind = ArgKind::kFlag,
             .callback = std::move(cb)};
   }
   static ArgSpec Opt(std::string_view l, std::optional<std::string>* target,
@@ -254,17 +222,13 @@ struct ArgSpec {
 };
 
 struct ParseArgsConfig {
-  bool allow_equals{true};
-  bool allow_dashdash{false};
-  bool stop_on_help{true};
-  bool stop_on_version{false};
-  bool allow_positionals{true};
+  bool allow_equals{true}, allow_dashdash{false}, stop_on_help{true},
+      stop_on_version{false}, allow_positionals{true};
   ArgErrorStyle error_style{ArgErrorStyle::kSubcommand};
 };
 
 struct ParseArgsOutcome {
-  bool help_requested{false};
-  bool version_requested{false};
+  bool help_requested{false}, version_requested{false};
   std::vector<std::string> positionals{};
 };
 
@@ -279,43 +243,41 @@ inline void AppendHelpRow(std::string& out, std::string_view left,
 }
 
 inline pike::Status ApplyArgValue(const ArgSpec& spec, std::string_view val) {
-  if (spec.opt_target != nullptr) *spec.opt_target = std::string{val};
-  if (spec.str_target != nullptr) *spec.str_target = std::string{val};
-  if (spec.multi_target != nullptr) spec.multi_target->emplace_back(val);
+  if (spec.opt_target) *spec.opt_target = std::string{val};
+  if (spec.str_target) *spec.str_target = std::string{val};
+  if (spec.multi_target) spec.multi_target->emplace_back(val);
   return spec.callback ? spec.callback(val) : pike::Ok();
 }
 
-[[nodiscard]] inline pike::Result<bool> TryMatchArgSpec(
-    std::span<const std::string_view> args, std::size_t& i,
-    std::span<const ArgSpec> specs, const ParseArgsConfig& cfg) {
-  const std::string_view arg = args[i];
+inline pike::Result<bool> TryMatchArgSpec(
+    std::string_view arg, std::span<const std::string_view> args,
+    std::size_t& i, std::span<const ArgSpec> specs,
+    const ParseArgsConfig& cfg) {
   for (const ArgSpec& spec : specs) {
     const bool exact = (!spec.long_name.empty() && arg == spec.long_name) ||
                        (!spec.short_name.empty() && arg == spec.short_name) ||
                        (!spec.alt_name.empty() && arg == spec.alt_name);
     if (exact) {
-      if (spec.flag_target != nullptr) *spec.flag_target = true;
+      if (spec.flag_target) *spec.flag_target = true;
       if (spec.kind == ArgKind::kFlag) {
         if (spec.callback) PIKE_TRY(spec.callback({}));
-        return true;
-      }
-      if (spec.kind == ArgKind::kOptionalValue) {
+      } else if (spec.kind == ArgKind::kOptionalValue) {
         if (i + 1 < args.size() && !args[i + 1].starts_with('-') &&
             !args[i + 1].starts_with('@')) {
           PIKE_TRY(ApplyArgValue(spec, args[++i]));
         } else if (spec.callback) {
           PIKE_TRY(spec.callback({}));
         }
-        return true;
+      } else {
+        if (i + 1 >= args.size()) {
+          return pike::Fail(
+              pike::ErrorCode::kInvalidArgument,
+              cfg.error_style == ArgErrorStyle::kTopLevel
+                  ? pike::StrCat({"Error: Option '", arg, "' requires a value"})
+                  : pike::StrCat({"Error: missing value for ", arg}));
+        }
+        PIKE_TRY(ApplyArgValue(spec, args[++i]));
       }
-      if (i + 1 >= args.size()) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            cfg.error_style == ArgErrorStyle::kTopLevel
-                ? pike::StrCat({"Error: Option '", arg, "' requires a value"})
-                : pike::StrCat({"Error: missing value for ", arg}));
-      }
-      PIKE_TRY(ApplyArgValue(spec, args[++i]));
       return true;
     }
     if (cfg.allow_equals && spec.kind != ArgKind::kFlag &&
@@ -323,7 +285,7 @@ inline pike::Status ApplyArgValue(const ArgSpec& spec, std::string_view val) {
         arg.size() > spec.long_name.size() &&
         arg[spec.long_name.size()] == '=') {
       const std::string_view val = arg.substr(spec.long_name.size() + 1);
-      if (spec.flag_target != nullptr) *spec.flag_target = true;
+      if (spec.flag_target) *spec.flag_target = true;
       if (spec.kind != ArgKind::kOptionalValue || !val.empty() ||
           spec.callback) {
         PIKE_TRY(ApplyArgValue(spec, val));
@@ -369,8 +331,8 @@ inline pike::Status ApplyArgValue(const ArgSpec& spec, std::string_view val) {
       outcome.positionals.emplace_back(arg);
       continue;
     }
-    PIKE_ASSIGN_OR_RETURN(const bool matched,
-                          TryMatchArgSpec(args, i, specs, cfg));
+    PIKE_ASSIGN_OR_RETURN(bool matched,
+                          TryMatchArgSpec(arg, args, i, specs, cfg));
     if (!matched) return fail_unknown(arg);
   }
   return outcome;

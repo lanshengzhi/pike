@@ -1,10 +1,10 @@
-#include "JsonlSessionCodec.hpp"
+#include "SessionInternal.hpp"
 
-#include "GeneratedId.hpp"
-#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
+#include "pike/support/Overloaded.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <fcntl.h>
@@ -13,11 +13,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -34,11 +37,9 @@
 #include <variant>
 #include <vector>
 
-namespace pike::session::detail::jsonl_codec {
-namespace {
+namespace pike::session::detail::codec_detail {
 
-constexpr std::size_t kMaxHeaderScanBytes =
-    std::size_t{1024} * std::size_t{1024};
+constexpr std::size_t kMaxHeaderScanBytes = std::size_t{1024} * 1024U;
 constexpr std::size_t kHeaderReadChunkBytes = 4096U;
 constexpr std::string_view kPikeDetailsKey = "_pike";
 constexpr std::string_view kRawDetailsKey = "_raw_details";
@@ -47,11 +48,20 @@ constexpr pike::json::DecodePolicy kLenientPolicy{
     .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
     .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
 };
-
 constexpr pike::json::DecodePolicy kMetaDecodePolicy{
     .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
     .invalid_fields = pike::json::InvalidFieldPolicy::kFail,
 };
+
+std::uint64_t NextEntropy64() noexcept {
+  static std::atomic<std::uint64_t> counter{0};
+  const std::uint64_t seq =
+      counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL;
+  std::uint64_t value = static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  value ^= static_cast<std::uint64_t>(::getpid()) << 32U;
+  return Mix64(value ^ seq);
+}
 
 std::optional<std::int64_t> TryViewInt64(pike::json::View view) noexcept {
   if (!view) {
@@ -61,19 +71,18 @@ std::optional<std::int64_t> TryViewInt64(pike::json::View view) noexcept {
     return view.AsInt64();
   }
   if (view.IsUint()) {
-    if (const auto u = view.AsUint64();
-        u.has_value() && *u <= static_cast<std::uint64_t>(
-                                   std::numeric_limits<std::int64_t>::max())) {
+    const auto u = view.AsUint64();
+    if (u && *u <= static_cast<std::uint64_t>(
+                       std::numeric_limits<std::int64_t>::max())) {
       return static_cast<std::int64_t>(*u);
     }
     return std::nullopt;
   }
   if (view.IsNumber()) {
-    if (const auto d = view.AsDouble(); d.has_value()) {
-      constexpr double kBound = 9223372036854775808.0;
-      if (std::isfinite(*d) && *d >= -kBound && *d < kBound) {
-        return static_cast<std::int64_t>(*d);
-      }
+    constexpr double kBound = 9223372036854775808.0;
+    if (const auto d = view.AsDouble();
+        d && std::isfinite(*d) && *d >= -kBound && *d < kBound) {
+      return static_cast<std::int64_t>(*d);
     }
   }
   return std::nullopt;
@@ -84,8 +93,6 @@ std::int64_t ViewInt64(pike::json::View view,
   return TryViewInt64(view).value_or(fallback);
 }
 
-// Pike-specific metadata embedded inside standard JSONL `details._pike`
-// objects without polluting top-level entry fields.
 struct PikeToolResultMetaWire {
   std::string arguments_json{};
   std::string error_code{};
@@ -98,7 +105,6 @@ struct PikeToolResultMetaWire {
            error_message.empty() && spilled_output_path.empty() &&
            raw_byte_size == 0;
   }
-
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     return std::make_tuple(
@@ -118,7 +124,6 @@ struct PikeCompactionMetaWire {
   [[nodiscard]] bool Empty() const noexcept {
     return compacted_record_count == 0 && kept_record_count == 0;
   }
-
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     return std::make_tuple(
@@ -130,9 +135,7 @@ struct PikeCompactionMetaWire {
 
 struct PikeBranchSummaryMetaWire {
   std::string source_branch_id{};
-
   [[nodiscard]] bool Empty() const noexcept { return source_branch_id.empty(); }
-
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     return std::make_tuple(Field("source_branch_id",
@@ -140,48 +143,45 @@ struct PikeBranchSummaryMetaWire {
   }
 };
 
-}  // namespace
-}  // namespace pike::session::detail::jsonl_codec
+}  // namespace pike::session::detail::codec_detail
 
-// Non-intrusive JsonCodec descriptors directly on authoritative session types
-// (zero mirror DTO structs; ADR-0013).
+// Non-intrusive JsonCodec descriptors directly on authoritative session types.
 namespace pike::json {
 
 template <>
 struct JsonValueCodec<pike::ai::TokenUsage> {
   static Status Decode(View view, pike::ai::TokenUsage& out) {
-    using pike::session::detail::jsonl_codec::TryViewInt64;
-    using pike::session::detail::jsonl_codec::ViewInt64;
+    using pike::session::detail::codec_detail::TryViewInt64;
+    using pike::session::detail::codec_detail::ViewInt64;
     if (!view.IsObject()) {
       return Fail(ErrorCode::kInvalidArgument, "usage must be an object");
     }
-    out = pike::ai::TokenUsage{
-        .input = ViewInt64(view.Find("input"), 0),
-        .output = ViewInt64(view.Find("output"), 0),
-        .cache_read = ViewInt64(view.Find("cacheRead"), 0),
-        .cache_write = ViewInt64(view.Find("cacheWrite"), 0),
+    out = {
+        .input = ViewInt64(view.Find("input")),
+        .output = ViewInt64(view.Find("output")),
+        .cache_read = ViewInt64(view.Find("cacheRead")),
+        .cache_write = ViewInt64(view.Find("cacheWrite")),
         .cache_write_1h = TryViewInt64(view.Find("cacheWrite1h")),
         .reasoning = TryViewInt64(view.Find("reasoning")),
-        .total_tokens = ViewInt64(view.Find("totalTokens"), 0),
+        .total_tokens = ViewInt64(view.Find("totalTokens")),
     };
     if (const View cost = view.Find("cost"); cost.IsObject()) {
-      auto finite_double = [&cost](std::string_view k) -> double {
+      auto finite = [&cost](std::string_view k) -> double {
         const double v = cost.GetDouble(k).value_or(0.0);
         return std::isfinite(v) ? v : 0.0;
       };
-      out.cost = pike::ai::TokenCost{
-          .input = finite_double("input"),
-          .output = finite_double("output"),
-          .cache_read = finite_double("cacheRead"),
-          .cache_write = finite_double("cacheWrite"),
-          .total = finite_double("total"),
+      out.cost = {
+          .input = finite("input"),
+          .output = finite("output"),
+          .cache_read = finite("cacheRead"),
+          .cache_write = finite("cacheWrite"),
+          .total = finite("total"),
           .total_from_provider =
               cost.GetBool("totalFromProvider").value_or(false),
       };
     }
     return Ok();
   }
-
   static void Encode(Writer& writer, const pike::ai::TokenUsage& val) {
     pike::session::WriteTokenUsageJson(writer, val, false);
   }
@@ -210,8 +210,9 @@ struct JsonStruct<pike::session::ModelChangeRecord> {
 template <>
 struct JsonStruct<pike::session::ThinkingLevelChangeRecord> {
   static constexpr auto Fields() noexcept {
-    using T = pike::session::ThinkingLevelChangeRecord;
-    return std::make_tuple(Field("thinkingLevel", &T::thinking_level));
+    return std::make_tuple(
+        Field("thinkingLevel",
+              &pike::session::ThinkingLevelChangeRecord::thinking_level));
   }
 };
 
@@ -259,8 +260,8 @@ struct JsonStruct<pike::session::LabelRecord> {
 template <>
 struct JsonStruct<pike::session::SessionInfoRecord> {
   static constexpr auto Fields() noexcept {
-    using T = pike::session::SessionInfoRecord;
-    return std::make_tuple(Field("name", &T::name));
+    return std::make_tuple(
+        Field("name", &pike::session::SessionInfoRecord::name));
   }
 };
 
@@ -279,8 +280,128 @@ struct JsonStruct<pike::session::UserBashRecord> {
 }  // namespace pike::json
 
 namespace pike::session::detail {
-namespace {
-namespace codec = jsonl_codec;
+
+std::uint64_t Mix64(std::uint64_t value) noexcept {
+  value += 0x9e3779b97f4a7c15ULL;
+  value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+  return value ^ (value >> 31U);
+}
+
+std::int64_t NowMs() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string FormatIsoTimestampMs(std::int64_t epoch_ms) {
+  std::int64_t seconds = epoch_ms / 1000;
+  std::int64_t millis = epoch_ms % 1000;
+  if (millis < 0) {
+    millis += 1000;
+    --seconds;
+  }
+  const auto sec_time = static_cast<std::time_t>(seconds);
+  std::tm utc{};
+  if (::gmtime_r(&sec_time, &utc) == nullptr) {
+    return "1970-01-01T00:00:00.000Z";
+  }
+  std::array<char, 80> buf{};
+  std::snprintf(buf.data(), buf.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
+                utc.tm_min, utc.tm_sec, static_cast<int>(millis));
+  return std::string{buf.data()};
+}
+
+std::optional<std::int64_t> ParseIsoTimestampMs(std::string_view iso) {
+  if (iso.size() < 20) {
+    return std::nullopt;
+  }
+  auto parse_digits = [&](std::size_t pos, std::size_t len, int& out) -> bool {
+    if (pos + len > iso.size()) {
+      return false;
+    }
+    int v = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+      const char c = iso[pos + i];
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+  };
+  int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
+  if (!parse_digits(0, 4, year) || iso[4] != '-' || !parse_digits(5, 2, mon) ||
+      iso[7] != '-' || !parse_digits(8, 2, day) ||
+      (iso[10] != 'T' && iso[10] != 't' && iso[10] != ' ') ||
+      !parse_digits(11, 2, hour) || iso[13] != ':' ||
+      !parse_digits(14, 2, min) || iso[16] != ':' ||
+      !parse_digits(17, 2, sec)) {
+    return std::nullopt;
+  }
+  int millis = 0;
+  std::size_t idx = 19;
+  if (idx < iso.size() && iso[idx] == '.') {
+    ++idx;
+    for (int scale = 100;
+         idx < iso.size() && iso[idx] >= '0' && iso[idx] <= '9'; ++idx) {
+      if (scale > 0) {
+        millis += (iso[idx] - '0') * scale;
+        scale /= 10;
+      }
+    }
+  }
+  int tz_offset_sec = 0;
+  if (idx < iso.size() && (iso[idx] == '+' || iso[idx] == '-')) {
+    const int sign = iso[idx] == '+' ? 1 : -1;
+    int tz_h = 0, tz_m = 0;
+    if (parse_digits(idx + 1, 2, tz_h) && idx + 5 <= iso.size()) {
+      const std::size_t m_pos =
+          (idx + 3 < iso.size() && iso[idx + 3] == ':') ? idx + 4 : idx + 3;
+      if (parse_digits(m_pos, 2, tz_m)) {
+        tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60);
+      }
+    }
+  }
+  std::tm utc{};
+  utc.tm_year = year - 1900;
+  utc.tm_mon = mon - 1;
+  utc.tm_mday = day;
+  utc.tm_hour = hour;
+  utc.tm_min = min;
+  utc.tm_sec = sec;
+  const std::time_t epoch_sec = ::timegm(&utc);
+  if (epoch_sec == static_cast<std::time_t>(-1) && year != 1969) {
+    return std::nullopt;
+  }
+  return (static_cast<std::int64_t>(epoch_sec) - tz_offset_sec) * 1000 + millis;
+}
+
+std::string GenerateSessionId() {
+  const auto ms = static_cast<std::uint64_t>(NowMs());
+  const std::uint64_t r1 = codec_detail::NextEntropy64();
+  const std::uint64_t r2 = codec_detail::NextEntropy64();
+  std::array<char, 64> buf{};
+  std::snprintf(buf.data(), buf.size(), "%08x-%04x-%04x-%04x-%012llx",
+                static_cast<std::uint32_t>((ms >> 16U) & 0xFFFFFFFFULL),
+                static_cast<std::uint16_t>(ms & 0xFFFFULL),
+                static_cast<std::uint16_t>(0x7000U | (r1 & 0x0FFFU)),
+                static_cast<std::uint16_t>(0x8000U | ((r1 >> 16U) & 0x3FFFU)),
+                static_cast<unsigned long long>(r2 & 0xFFFFFFFFFFFFULL));
+  return std::string{buf.data()};
+}
+
+std::string GenerateShortHexId() {
+  std::array<char, 9> hex{};
+  std::snprintf(hex.data(), hex.size(), "%08x",
+                static_cast<std::uint32_t>(codec_detail::NextEntropy64()));
+  return std::string{hex.data()};
+}
+
+namespace codec_detail {
+
 namespace fs = std::filesystem;
 
 std::string_view TrimLine(std::string_view line) noexcept {
@@ -316,15 +437,13 @@ void WriteEntryEnvelope(pike::json::Writer& writer, std::string_view type,
 void WriteRawJsonOrEmptyObjectField(pike::json::Writer& writer,
                                     std::string_view key,
                                     std::string_view raw) {
-  if (!raw.empty() && pike::json::ParseDoc(raw).has_value()) {
-    writer.RawField(key, raw);
-  } else {
-    writer.RawField(key, "{}");
-  }
+  writer.RawField(key, (!raw.empty() && pike::json::ParseDoc(raw).has_value())
+                           ? raw
+                           : "{}");
 }
 
 std::string UnwrapViewStringOrRaw(pike::json::View view) {
-  if (const auto s = view.AsString(); s.has_value()) {
+  if (const auto s = view.AsString()) {
     return std::string{*s};
   }
   return view.AsRawJson();
@@ -348,19 +467,19 @@ void WriteDetailsField(pike::json::Writer& writer, std::string_view key,
   writer.BeginObject(key);
   if (!details_json.empty()) {
     if (auto doc = pike::json::ParseDoc(details_json);
-        doc.has_value() && doc->Root().IsObject()) {
+        doc && doc->Root().IsObject()) {
       for (auto it = doc->Root().ObjectIter(); it.Next();) {
-        if (it.Key() != codec::kPikeDetailsKey) {
+        if (it.Key() != kPikeDetailsKey) {
           writer.RawField(it.Key(), it.Value().AsRawJson());
         }
       }
-    } else if (doc.has_value()) {
-      writer.RawField(codec::kRawDetailsKey, details_json);
+    } else if (doc) {
+      writer.RawField(kRawDetailsKey, details_json);
     } else {
-      writer.Field(codec::kRawDetailsKey, details_json);
+      writer.Field(kRawDetailsKey, details_json);
     }
   }
-  pike::json::ToJsonField(writer, codec::kPikeDetailsKey, meta);
+  pike::json::ToJsonField(writer, kPikeDetailsKey, meta);
   writer.EndObject();
 }
 
@@ -382,11 +501,11 @@ MetaWire DecodeDetailsWithPikeMeta(pike::json::View details_view,
   rem_writer.BeginObject();
   for (auto it = details_view.ObjectIter(); it.Next();) {
     const std::string_view key = it.Key();
-    if (key == codec::kPikeDetailsKey) {
+    if (key == kPikeDetailsKey) {
       pike_view = it.Value();
       continue;
     }
-    if (key == codec::kRawDetailsKey) {
+    if (key == kRawDetailsKey) {
       raw_details_view = it.Value();
     }
     ++remaining_count;
@@ -395,16 +514,14 @@ MetaWire DecodeDetailsWithPikeMeta(pike::json::View details_view,
   rem_writer.EndObject();
   if (pike_view) {
     MetaWire parsed{};
-    if (pike::json::FromJson(pike_view, parsed, codec::kMetaDecodePolicy)
+    if (pike::json::FromJson(pike_view, parsed, kMetaDecodePolicy)
             .has_value()) {
       meta = std::move(parsed);
     }
   }
   if (remaining_count == 1 && raw_details_view) {
     out_details_json = UnwrapViewStringOrRaw(raw_details_view);
-    return meta;
-  }
-  if (remaining_count > 0) {
+  } else if (remaining_count > 0) {
     out_details_json = rem_writer.Finish();
   }
   return meta;
@@ -431,17 +548,14 @@ std::vector<pike::ai::ToolSchema> DecodeToolSchemas(pike::json::View view) {
   out.reserve(view.Size());
   for (auto it = view.ArrayIter(); it.Next();) {
     const pike::json::View item = it.Value();
-    if (!item.IsObject()) {
-      continue;
-    }
-    const std::string_view name = item.GetString("name").value_or("");
+    const std::string_view name =
+        item.IsObject() ? item.GetString("name").value_or("") : "";
     if (name.empty()) {
       continue;
     }
     std::string params_json;
-    if (const pike::json::View params = item.Find("parameters");
-        params && !params.IsNull()) {
-      params_json = params.AsRawJson();
+    if (const pike::json::View p = item.Find("parameters"); p && !p.IsNull()) {
+      params_json = p.AsRawJson();
     }
     out.push_back({
         .name = std::string{name},
@@ -457,7 +571,7 @@ void DecodeContentBlocks(pike::json::View content, std::string& out_text,
   if (!content || content.IsNull()) {
     return;
   }
-  if (const auto s = content.AsString(); s.has_value()) {
+  if (const auto s = content.AsString()) {
     out_text = std::string{*s};
     return;
   }
@@ -498,25 +612,16 @@ void DecodeContentBlocks(pike::json::View content, std::string& out_text,
   }
 }
 
-std::string_view EncodeStopReason(std::string_view r) noexcept {
-  return r == "tool_calls" ? "toolUse" : (r.empty() ? "stop" : r);
-}
-
-std::string DecodeStopReason(std::string_view r) {
-  return r == "toolUse" ? "tool_calls" : (r.empty() ? "stop" : std::string{r});
-}
-
-std::string_view InferAssistantApi(std::string_view provider) noexcept {
-  if (provider == "anthropic") {
-    return "anthropic-messages";
+void WriteTextOrThinkingBlock(pike::json::Writer& w, std::string_view type,
+                              std::string_view val_key, std::string_view val,
+                              std::string_view sig_key, std::string_view sig) {
+  w.BeginObject();
+  w.Field("type", type);
+  w.Field(val_key, val);
+  if (!sig.empty()) {
+    w.Field(sig_key, sig);
   }
-  if (provider == "google" || provider == "gemini") {
-    return "google-generative-ai";
-  }
-  if (provider == "openai") {
-    return "openai-responses";
-  }
-  return provider.empty() ? "pike" : provider;
+  w.EndObject();
 }
 
 void WriteGenesisObject(pike::json::Writer& writer,
@@ -533,14 +638,17 @@ void WriteGenesisObject(pike::json::Writer& writer,
   writer.EndObject();
 }
 
-const ToolCallRecord* FindToolCallMeta(
-    std::span<const ToolCallRecord> tool_calls, std::string_view id) noexcept {
-  for (const ToolCallRecord& tc : tool_calls) {
-    if (tc.id == id) {
-      return &tc;
-    }
+std::string_view InferAssistantApi(std::string_view provider) noexcept {
+  if (provider == "anthropic") {
+    return "anthropic-messages";
   }
-  return nullptr;
+  if (provider == "google" || provider == "gemini") {
+    return "google-generative-ai";
+  }
+  if (provider == "openai") {
+    return "openai-responses";
+  }
+  return provider.empty() ? "pike" : provider;
 }
 
 void WriteAssistantObject(pike::json::Writer& writer,
@@ -552,57 +660,40 @@ void WriteAssistantObject(pike::json::Writer& writer,
   if (!rec.blocks.empty()) {
     for (const pike::ai::AssistantBlock& blk : rec.blocks) {
       std::visit(
-          [&writer, &rec](const auto& item) {
-            using T = std::decay_t<decltype(item)>;
-            if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-              writer.BeginObject();
-              writer.Field("type", "text");
-              writer.Field("text", item.text);
-              if (!item.signature.empty()) {
-                writer.Field("textSignature", item.signature);
-              }
-              writer.EndObject();
-            } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
-              writer.BeginObject();
-              writer.Field("type", "thinking");
-              writer.Field("thinking", item.thinking);
-              if (!item.signature.empty()) {
-                writer.Field("thinkingSignature", item.signature);
-              }
-              writer.EndObject();
-            } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
-              const ToolCallRecord* meta =
-                  FindToolCallMeta(rec.tool_calls, item.id);
-              WriteToolCallBlockJson(
-                  writer, item.id, item.name, item.input_json,
-                  meta != nullptr ? std::string_view{meta->thought_signature}
-                                  : std::string_view{},
-                  meta != nullptr ? std::string_view{meta->tool_namespace}
-                                  : std::string_view{});
-            } else {
-              static_assert(false, "unhandled assistant block");
-            }
+          pike::Overloaded{
+              [&](const pike::ai::TextBlock& item) {
+                WriteTextOrThinkingBlock(writer, "text", "text", item.text,
+                                         "textSignature", item.signature);
+              },
+              [&](const pike::ai::ThinkingBlock& item) {
+                WriteTextOrThinkingBlock(writer, "thinking", "thinking",
+                                         item.thinking, "thinkingSignature",
+                                         item.signature);
+              },
+              [&](const pike::ai::ToolUseBlock& item) {
+                const ToolCallRecord* meta = nullptr;
+                for (const ToolCallRecord& tc : rec.tool_calls) {
+                  if (tc.id == item.id) {
+                    meta = &tc;
+                    break;
+                  }
+                }
+                WriteToolCallBlockJson(
+                    writer, item.id, item.name, item.input_json,
+                    meta ? std::string_view{meta->thought_signature} : "",
+                    meta ? std::string_view{meta->tool_namespace} : "");
+              },
           },
           blk);
     }
   } else {
     if (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) {
-      writer.BeginObject();
-      writer.Field("type", "thinking");
-      writer.Field("thinking", rec.reasoning);
-      if (!rec.reasoning_signature.empty()) {
-        writer.Field("thinkingSignature", rec.reasoning_signature);
-      }
-      writer.EndObject();
+      WriteTextOrThinkingBlock(writer, "thinking", "thinking", rec.reasoning,
+                               "thinkingSignature", rec.reasoning_signature);
     }
     if (!rec.text.empty() || !rec.text_signature.empty()) {
-      writer.BeginObject();
-      writer.Field("type", "text");
-      writer.Field("text", rec.text);
-      if (!rec.text_signature.empty()) {
-        writer.Field("textSignature", rec.text_signature);
-      }
-      writer.EndObject();
+      WriteTextOrThinkingBlock(writer, "text", "text", rec.text,
+                               "textSignature", rec.text_signature);
     }
     for (const ToolCallRecord& tc : rec.tool_calls) {
       WriteToolCallBlockJson(writer, tc.id, tc.name, tc.arguments,
@@ -620,7 +711,11 @@ void WriteAssistantObject(pike::json::Writer& writer,
     writer.Key("usage");
     WriteTokenUsageJson(writer, *rec.usage, false);
   }
-  writer.Field("stopReason", EncodeStopReason(rec.stop_reason));
+  writer.Field("stopReason", rec.stop_reason == "tool_calls"
+                                 ? "toolUse"
+                                 : (rec.stop_reason.empty()
+                                        ? "stop"
+                                        : std::string_view{rec.stop_reason}));
   if (!rec.error_message.empty()) {
     writer.Field("errorMessage", rec.error_message);
   }
@@ -641,109 +736,106 @@ bool IsMessageBearingRecord(const ConversationRecord& record) noexcept {
 bool WriteMessageObject(pike::json::Writer& writer,
                         const ConversationRecord& record,
                         std::int64_t fallback_ts_ms) {
+  auto ts_for = [fallback_ts_ms](std::int64_t ts) {
+    return ts != 0 ? ts : fallback_ts_ms;
+  };
   return std::visit(
-      [&writer, fallback_ts_ms](const auto& rec) -> bool {
-        using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
-          WriteGenesisObject(writer, rec, fallback_ts_ms);
-          return true;
-        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
-          writer.BeginObject();
-          writer.Field("role", "system");
-          writer.Field("content", rec.content);
-          if (!rec.kind.empty()) {
-            writer.Field("deltaKind", rec.kind);
-          }
-          if (!rec.added_tools.empty()) {
-            WriteToolSchemasField(writer, "toolsAdded", rec.added_tools);
-          }
-          if (!rec.removed_tools.empty()) {
-            writer.BeginArray("toolsRemoved");
-            for (const std::string& n : rec.removed_tools) {
-              writer.BeginObject();
-              writer.Field("name", n);
-              writer.EndObject();
-            }
-            writer.EndArray();
-          }
-          if (!rec.details_json.empty()) {
-            if (auto doc = pike::json::ParseDoc(rec.details_json);
-                doc.has_value() && doc->Root().IsObject() &&
-                doc->Root().Size() > 0) {
-              writer.RawField("details", doc->Root().AsRawJson());
-            }
-          }
-          writer.Field("timestamp", rec.timestamp_ms != 0 ? rec.timestamp_ms
-                                                          : fallback_ts_ms);
-          writer.EndObject();
-          return true;
-        } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          writer.BeginObject();
-          writer.Field("role", "user");
-          if (!rec.content_blocks.empty()) {
-            writer.Key("content");
-            WriteContentBlocksJson(writer, rec.content_blocks, true);
-          } else {
-            writer.Field("content", rec.text);
-          }
-          writer.Field("timestamp", rec.timestamp_ms != 0 ? rec.timestamp_ms
-                                                          : fallback_ts_ms);
-          writer.EndObject();
-          return true;
-        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          WriteAssistantObject(writer, rec, fallback_ts_ms);
-          return true;
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          const codec::PikeToolResultMetaWire meta{
-              .arguments_json = rec.arguments_json,
-              .error_code = rec.error_code,
-              .error_message = rec.error_message,
-              .spilled_output_path = rec.spilled_output_path,
-              .raw_byte_size = rec.raw_byte_size,
-          };
-          writer.BeginObject();
-          writer.Field("role", "toolResult");
-          writer.Field("toolCallId", rec.tool_call_id);
-          writer.Field("toolName", rec.tool_name);
-          if (!rec.content_blocks.empty()) {
-            writer.Key("content");
-            WriteContentBlocksJson(writer, rec.content_blocks, true);
-          } else {
-            writer.BeginArray("content");
+      pike::Overloaded{
+          [&](const SessionGenesisRecord& rec) {
+            WriteGenesisObject(writer, rec, fallback_ts_ms);
+            return true;
+          },
+          [&](const RuntimeContextDeltaRecord& rec) {
             writer.BeginObject();
-            writer.Field("type", "text");
-            writer.Field("text", rec.content);
+            writer.Field("role", "system");
+            writer.Field("content", rec.content);
+            if (!rec.kind.empty()) {
+              writer.Field("deltaKind", rec.kind);
+            }
+            if (!rec.added_tools.empty()) {
+              WriteToolSchemasField(writer, "toolsAdded", rec.added_tools);
+            }
+            if (!rec.removed_tools.empty()) {
+              writer.BeginArray("toolsRemoved");
+              for (const std::string& n : rec.removed_tools) {
+                writer.BeginObject();
+                writer.Field("name", n);
+                writer.EndObject();
+              }
+              writer.EndArray();
+            }
+            if (!rec.details_json.empty()) {
+              if (auto doc = pike::json::ParseDoc(rec.details_json);
+                  doc && doc->Root().IsObject() && doc->Root().Size() > 0) {
+                writer.RawField("details", doc->Root().AsRawJson());
+              }
+            }
+            writer.Field("timestamp", ts_for(rec.timestamp_ms));
             writer.EndObject();
-            writer.EndArray();
-          }
-          WriteDetailsField(writer, "details", rec.details_json, meta);
-          writer.Field("isError", !rec.success);
-          writer.Field("timestamp", rec.timestamp_ms != 0 ? rec.timestamp_ms
-                                                          : fallback_ts_ms);
-          writer.EndObject();
-          return true;
-        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          writer.BeginObject();
-          writer.Field("role", "bashExecution");
-          pike::json::ToJsonFields(writer, rec);
-          if (rec.exclude_from_context) {
-            writer.Field("excludeFromContext", true);
-          }
-          writer.Field("timestamp", rec.timestamp_ms != 0 ? rec.timestamp_ms
-                                                          : fallback_ts_ms);
-          writer.EndObject();
-          return true;
-        } else if constexpr (std::is_same_v<T, ModelChangeRecord> ||
-                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                             std::is_same_v<T, UsageRecord> ||
-                             std::is_same_v<T, BranchSummaryRecord> ||
-                             std::is_same_v<T, CompactionBoundaryRecord> ||
-                             std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord>) {
-          return false;
-        } else {
-          static_assert(false, "unhandled conversation record");
-        }
+            return true;
+          },
+          [&](const UserPromptRecord& rec) {
+            writer.BeginObject();
+            writer.Field("role", "user");
+            if (!rec.content_blocks.empty()) {
+              writer.Key("content");
+              WriteContentBlocksJson(writer, rec.content_blocks, true);
+            } else {
+              writer.Field("content", rec.text);
+            }
+            writer.Field("timestamp", ts_for(rec.timestamp_ms));
+            writer.EndObject();
+            return true;
+          },
+          [&](const AssistantTurnRecord& rec) {
+            WriteAssistantObject(writer, rec, fallback_ts_ms);
+            return true;
+          },
+          [&](const ToolExecutionRecord& rec) {
+            const PikeToolResultMetaWire meta{
+                .arguments_json = rec.arguments_json,
+                .error_code = rec.error_code,
+                .error_message = rec.error_message,
+                .spilled_output_path = rec.spilled_output_path,
+                .raw_byte_size = rec.raw_byte_size,
+            };
+            writer.BeginObject();
+            writer.Field("role", "toolResult");
+            writer.Field("toolCallId", rec.tool_call_id);
+            writer.Field("toolName", rec.tool_name);
+            if (!rec.content_blocks.empty()) {
+              writer.Key("content");
+              WriteContentBlocksJson(writer, rec.content_blocks, true);
+            } else {
+              writer.BeginArray("content");
+              WriteTextOrThinkingBlock(writer, "text", "text", rec.content, "",
+                                       "");
+              writer.EndArray();
+            }
+            WriteDetailsField(writer, "details", rec.details_json, meta);
+            writer.Field("isError", !rec.success);
+            writer.Field("timestamp", ts_for(rec.timestamp_ms));
+            writer.EndObject();
+            return true;
+          },
+          [&](const UserBashRecord& rec) {
+            writer.BeginObject();
+            writer.Field("role", "bashExecution");
+            pike::json::ToJsonFields(writer, rec);
+            if (rec.exclude_from_context) {
+              writer.Field("excludeFromContext", true);
+            }
+            writer.Field("timestamp", ts_for(rec.timestamp_ms));
+            writer.EndObject();
+            return true;
+          },
+          [](const ModelChangeRecord&) { return false; },
+          [](const ThinkingLevelChangeRecord&) { return false; },
+          [](const UsageRecord&) { return false; },
+          [](const BranchSummaryRecord&) { return false; },
+          [](const CompactionBoundaryRecord&) { return false; },
+          [](const LabelRecord&) { return false; },
+          [](const SessionInfoRecord&) { return false; },
       },
       record);
 }
@@ -752,7 +844,7 @@ std::string ExtractSystemSectionsText(pike::json::View msg) {
   std::string text;
   if (const pike::json::View content = msg.Find("content");
       content && !content.IsNull()) {
-    if (const auto s = content.AsString(); s.has_value()) {
+    if (const auto s = content.AsString()) {
       text = std::string{*s};
     } else if (content.IsArray()) {
       for (auto it = content.ArrayIter(); it.Next();) {
@@ -773,13 +865,12 @@ std::string ExtractSystemSectionsText(pike::json::View msg) {
   if (!sections.IsObject()) {
     return text;
   }
-  std::map<std::string_view, pike::json::View> sorted_sections;
+  std::map<std::string_view, pike::json::View> sorted;
   for (auto it = sections.ObjectIter(); it.Next();) {
-    sorted_sections.insert_or_assign(it.Key(), it.Value());
+    sorted.insert_or_assign(it.Key(), it.Value());
   }
-  for (const auto& [_, val] : sorted_sections) {
-    if (const auto piece = val.AsString();
-        piece.has_value() && !piece->empty()) {
+  for (const auto& [_, val] : sorted) {
+    if (const auto piece = val.AsString(); piece && !piece->empty()) {
       if (!text.empty()) {
         text += "\n\n";
       }
@@ -794,35 +885,37 @@ SessionGenesisRecord DecodeSystemAsGenesis(pike::json::View msg,
   return {
       .frozen_system_prompt = ExtractSystemSectionsText(msg),
       .frozen_tools = DecodeToolSchemas(msg.Find("toolsAdded")),
-      .timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms)};
-}
-
-std::optional<pike::ai::TokenUsage> DecodeOptionalUsage(pike::json::View view) {
-  pike::ai::TokenUsage u{};
-  if (view && pike::json::FromJson(view, u).has_value()) {
-    return u;
-  }
-  return std::nullopt;
+      .timestamp_ms = ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
+  };
 }
 
 AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
                                            std::int64_t fallback_ts_ms) {
+  std::optional<pike::ai::TokenUsage> usage;
+  if (pike::ai::TokenUsage u{};
+      msg.Find("usage") &&
+      pike::json::FromJson(msg.Find("usage"), u).has_value()) {
+    usage = std::move(u);
+  }
+  const std::string_view raw_stop =
+      msg.GetString("stopReason").value_or("stop");
   AssistantTurnRecord rec{
       .provider = std::string{msg.GetString("provider").value_or("")},
       .model = std::string{msg.GetString("model").value_or("")},
       .thinking_level =
           std::string{msg.GetString("thinkingLevel").value_or("")},
-      .usage = DecodeOptionalUsage(msg.Find("usage")),
-      .stop_reason =
-          DecodeStopReason(msg.GetString("stopReason").value_or("stop")),
+      .usage = std::move(usage),
+      .stop_reason = raw_stop == "toolUse"
+                         ? "tool_calls"
+                         : (raw_stop.empty() ? "stop" : std::string{raw_stop}),
       .error_message = std::string{msg.GetString("errorMessage").value_or("")},
-      .timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
+      .timestamp_ms = ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
   };
   const pike::json::View content = msg.Find("content");
   if (!content || content.IsNull()) {
     return rec;
   }
-  if (const auto s = content.AsString(); s.has_value()) {
+  if (const auto s = content.AsString()) {
     rec.text = std::string{*s};
     return rec;
   }
@@ -888,23 +981,21 @@ std::optional<ConversationRecord> DecodeMessage(pike::json::View msg,
   }
   const std::string_view role = msg.GetString("role").value_or("");
   if (role == "system") {
-    const pike::json::View tools_removed_view = msg.Find("toolsRemoved");
-    const bool has_removed =
-        tools_removed_view.IsArray() && tools_removed_view.Size() > 0;
+    const pike::json::View removed_v = msg.Find("toolsRemoved");
+    const bool has_removed = removed_v.IsArray() && removed_v.Size() > 0;
     const auto delta_kind = msg.GetString("deltaKind");
-    if (!delta_kind.has_value() && !has_removed && !saw_genesis) {
+    if (!delta_kind && !has_removed && !saw_genesis) {
       saw_genesis = true;
       return ConversationRecord{DecodeSystemAsGenesis(msg, fallback_ts_ms)};
     }
     std::vector<std::string> removed_tools;
     if (has_removed) {
-      for (auto it = tools_removed_view.ArrayIter(); it.Next();) {
+      for (auto it = removed_v.ArrayIter(); it.Next();) {
         const pike::json::View item = it.Value();
-        if (const auto s = item.AsString(); s.has_value() && !s->empty()) {
+        if (const auto s = item.AsString(); s && !s->empty()) {
           removed_tools.emplace_back(*s);
         } else if (item.IsObject()) {
-          if (const auto n = item.GetString("name");
-              n.has_value() && !n->empty()) {
+          if (const auto n = item.GetString("name"); n && !n->empty()) {
             removed_tools.emplace_back(*n);
           }
         }
@@ -918,15 +1009,14 @@ std::optional<ConversationRecord> DecodeMessage(pike::json::View msg,
         .kind = std::string{delta_kind.value_or("system_delta")},
         .content = ExtractSystemSectionsText(msg),
         .added_tools = DecodeToolSchemas(msg.Find("toolsAdded")),
-        .timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
+        .timestamp_ms = ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
         .removed_tools = std::move(removed_tools),
         .details_json = std::move(details_json),
     }};
   }
   if (role == "user") {
-    UserPromptRecord rec{
-        .timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
-    };
+    UserPromptRecord rec{.timestamp_ms =
+                             ViewInt64(msg.Find("timestamp"), fallback_ts_ms)};
     DecodeContentBlocks(msg.Find("content"), rec.text, rec.content_blocks);
     return ConversationRecord{std::move(rec)};
   }
@@ -938,9 +1028,9 @@ std::optional<ConversationRecord> DecodeMessage(pike::json::View msg,
         .tool_call_id = std::string{msg.GetString("toolCallId").value_or("")},
         .tool_name = std::string{msg.GetString("toolName").value_or("")},
         .success = !msg.GetBool("isError").value_or(false),
-        .timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
+        .timestamp_ms = ViewInt64(msg.Find("timestamp"), fallback_ts_ms),
     };
-    const auto meta = DecodeDetailsWithPikeMeta<codec::PikeToolResultMetaWire>(
+    const auto meta = DecodeDetailsWithPikeMeta<PikeToolResultMetaWire>(
         msg.Find("details"), rec.details_json);
     rec.arguments_json = meta.arguments_json;
     rec.error_code = meta.error_code;
@@ -952,13 +1042,13 @@ std::optional<ConversationRecord> DecodeMessage(pike::json::View msg,
   }
   if (role == "bashExecution") {
     UserBashRecord rec{};
-    (void)pike::json::FromJson(msg, rec, codec::kLenientPolicy);
+    (void)pike::json::FromJson(msg, rec, kLenientPolicy);
     rec.exit_code =
-        static_cast<std::int32_t>(codec::ViewInt64(msg.Find("exitCode"), 0));
+        static_cast<std::int32_t>(ViewInt64(msg.Find("exitCode"), 0));
     rec.success = !rec.cancelled && rec.exit_code == 0;
     rec.exclude_from_context =
         msg.GetBool("excludeFromContext").value_or(false);
-    rec.timestamp_ms = codec::ViewInt64(msg.Find("timestamp"), fallback_ts_ms);
+    rec.timestamp_ms = ViewInt64(msg.Find("timestamp"), fallback_ts_ms);
     return ConversationRecord{std::move(rec)};
   }
   return std::nullopt;
@@ -967,7 +1057,7 @@ std::optional<ConversationRecord> DecodeMessage(pike::json::View msg,
 template <typename RecordT>
 ConversationRecord DecodeWireRecord(pike::json::View e) {
   RecordT rec{};
-  (void)pike::json::FromJson(e, rec, codec::kLenientPolicy);
+  (void)pike::json::FromJson(e, rec, kLenientPolicy);
   return ConversationRecord{std::move(rec)};
 }
 
@@ -994,21 +1084,20 @@ std::optional<ConversationRecord> DecodeEntry(pike::json::View e,
   }
   if (type == LabelRecord::kKind) {
     LabelRecord rec{};
-    (void)pike::json::FromJson(e, rec, codec::kLenientPolicy);
-    if (rec.label.has_value() && rec.label->empty()) {
+    (void)pike::json::FromJson(e, rec, kLenientPolicy);
+    if (rec.label && rec.label->empty()) {
       rec.label.reset();
     }
     return ConversationRecord{std::move(rec)};
   }
   if (type == CompactionBoundaryRecord::kKind) {
     CompactionBoundaryRecord rec{};
-    (void)pike::json::FromJson(e, rec, codec::kLenientPolicy);
-    rec.tokens_before = codec::ViewInt64(e.Find("tokensBefore"), 0);
-    if (const pike::json::View sys_msg = e.Find("systemMessage");
-        sys_msg.IsObject()) {
-      rec.system_checkpoint = DecodeSystemAsGenesis(sys_msg, fallback_ts_ms);
+    (void)pike::json::FromJson(e, rec, kLenientPolicy);
+    rec.tokens_before = ViewInt64(e.Find("tokensBefore"), 0);
+    if (const pike::json::View sys = e.Find("systemMessage"); sys.IsObject()) {
+      rec.system_checkpoint = DecodeSystemAsGenesis(sys, fallback_ts_ms);
     }
-    const auto meta = DecodeDetailsWithPikeMeta<codec::PikeCompactionMetaWire>(
+    const auto meta = DecodeDetailsWithPikeMeta<PikeCompactionMetaWire>(
         e.Find("details"), rec.details_json);
     rec.compacted_record_count = meta.compacted_record_count;
     rec.kept_record_count = meta.kept_record_count;
@@ -1016,11 +1105,10 @@ std::optional<ConversationRecord> DecodeEntry(pike::json::View e,
   }
   if (type == BranchSummaryRecord::kKind) {
     BranchSummaryRecord rec{};
-    (void)pike::json::FromJson(e, rec, codec::kLenientPolicy);
-    const auto meta =
-        DecodeDetailsWithPikeMeta<codec::PikeBranchSummaryMetaWire>(
-            e.Find("details"), rec.details_json);
-    rec.source_branch_id = meta.source_branch_id;
+    (void)pike::json::FromJson(e, rec, kLenientPolicy);
+    rec.source_branch_id = DecodeDetailsWithPikeMeta<PikeBranchSummaryMetaWire>(
+                               e.Find("details"), rec.details_json)
+                               .source_branch_id;
     return ConversationRecord{std::move(rec)};
   }
   return std::nullopt;
@@ -1032,13 +1120,12 @@ std::optional<SessionHeader> ParseHeader(pike::json::View e,
     return std::nullopt;
   }
   SessionHeader hdr{.version = 1, .cwd = std::string{fallback_cwd}};
-  (void)pike::json::FromJson(e, hdr, codec::kLenientPolicy);
+  (void)pike::json::FromJson(e, hdr, kLenientPolicy);
   if (hdr.id.empty()) {
     return std::nullopt;
   }
-  hdr.version = static_cast<int>(
-      std::clamp<std::int64_t>(codec::ViewInt64(e.Find("version"), 1), 1,
-                               std::numeric_limits<int>::max()));
+  hdr.version = static_cast<int>(std::clamp<std::int64_t>(
+      ViewInt64(e.Find("version"), 1), 1, std::numeric_limits<int>::max()));
   return hdr;
 }
 
@@ -1047,16 +1134,14 @@ std::string GenerateDeterministicV1Id(
     std::unordered_set<std::string>& used_ids) {
   std::uint64_t hash = 14695981039346656037ULL;
   for (const char ch : session_id) {
-    hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
-    hash *= 1099511628211ULL;
+    hash = (hash ^ static_cast<unsigned char>(ch)) * 1099511628211ULL;
   }
   hash ^= entry_index;
   for (std::uint64_t attempt = 0; attempt < 1000; ++attempt) {
-    const auto mixed = static_cast<std::uint32_t>(Mix64(hash + attempt));
     std::array<char, 9> hex{};
-    std::snprintf(hex.data(), hex.size(), "%08x", mixed);
-    std::string candidate{hex.data()};
-    if (used_ids.insert(candidate).second) {
+    std::snprintf(hex.data(), hex.size(), "%08x",
+                  static_cast<std::uint32_t>(Mix64(hash + attempt)));
+    if (std::string candidate{hex.data()}; used_ids.insert(candidate).second) {
       return candidate;
     }
   }
@@ -1076,14 +1161,14 @@ bool PathsAlias(std::string_view a, std::string_view b) {
   return fs::equivalent(fs::path{a}, fs::path{b}, ec) && !ec;
 }
 
-}  // namespace
+}  // namespace codec_detail
 
 std::string EncodeSessionHeaderLine(const SessionHeader& header) {
   SessionHeader out = header;
   if (out.version <= 0) {
     out.version = kCurrentSessionVersion;
   }
-  out.timestamp = ResolveTimestamp(out.timestamp);
+  out.timestamp = codec_detail::ResolveTimestamp(out.timestamp);
   pike::json::Writer writer;
   writer.BeginObject();
   writer.Field("type", "session");
@@ -1108,33 +1193,29 @@ Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
     return Fail(errno == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
                 "Failed to open session file '" + path + "'");
   }
-
   std::string line_buf;
-  std::array<char, codec::kHeaderReadChunkBytes> chunk{};
+  std::array<char, codec_detail::kHeaderReadChunkBytes> chunk{};
   std::size_t scanned = 0;
   auto try_line =
       [&](std::string_view trimmed) -> std::optional<Result<SessionHeader>> {
-    if (trimmed.empty()) {
+    if (trimmed.empty() || !trimmed.starts_with('{')) {
       return std::nullopt;
     }
-    if (trimmed.starts_with('{')) {
-      if (auto doc = pike::json::ParseDoc(trimmed);
-          doc.has_value() && doc->Root().IsObject()) {
-        if (auto hdr = ParseHeader(doc->Root()); hdr.has_value()) {
-          return std::move(*hdr);
-        }
-        return Fail(ErrorCode::kParseError,
-                    "Session file '" + path +
-                        "' does not begin with a valid session header");
+    if (auto doc = pike::json::ParseDoc(trimmed);
+        doc && doc->Root().IsObject()) {
+      if (auto hdr = codec_detail::ParseHeader(doc->Root())) {
+        return std::move(*hdr);
       }
+      return Fail(ErrorCode::kParseError,
+                  "Session file '" + path +
+                      "' does not begin with a valid session header");
     }
     return std::nullopt;
   };
-
-  while (scanned < codec::kMaxHeaderScanBytes) {
-    const ssize_t n =
-        ::read(fd.Get(), chunk.data(),
-               std::min(chunk.size(), codec::kMaxHeaderScanBytes - scanned));
+  while (scanned < codec_detail::kMaxHeaderScanBytes) {
+    const ssize_t n = ::read(
+        fd.Get(), chunk.data(),
+        std::min(chunk.size(), codec_detail::kMaxHeaderScanBytes - scanned));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -1154,15 +1235,14 @@ Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
         break;
       }
       line_buf.append(piece.substr(0, nl));
-      if (auto res = try_line(TrimLine(line_buf)); res.has_value()) {
+      if (auto res = try_line(codec_detail::TrimLine(line_buf))) {
         return std::move(*res);
       }
       line_buf.clear();
       piece.remove_prefix(nl + 1);
     }
   }
-
-  if (auto res = try_line(TrimLine(line_buf)); res.has_value()) {
+  if (auto res = try_line(codec_detail::TrimLine(line_buf))) {
     return std::move(*res);
   }
   return Fail(ErrorCode::kParseError,
@@ -1182,17 +1262,6 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
   std::unordered_set<std::string> used_ids;
   std::unordered_map<std::string, std::string> skipped_parent_remap;
 
-  auto resolve_parent = [&](std::string parent) -> std::string {
-    for (std::size_t hops = 0; !parent.empty() && hops < 128; ++hops) {
-      const auto it = skipped_parent_remap.find(parent);
-      if (it == skipped_parent_remap.end()) {
-        break;
-      }
-      parent = it->second;
-    }
-    return parent;
-  };
-
   while (pos < content.size()) {
     const std::size_t nl = content.find('\n', pos);
     const std::string_view raw_line = nl == std::string_view::npos
@@ -1200,20 +1269,19 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
                                           : content.substr(pos, nl - pos);
     pos = nl == std::string_view::npos ? content.size() : nl + 1;
 
-    const std::string_view line = TrimLine(raw_line);
+    const std::string_view line = codec_detail::TrimLine(raw_line);
     if (line.empty() || !line.starts_with('{')) {
       continue;
     }
-
     auto doc = pike::json::ParseDoc(line);
-    if (!doc.has_value() || !doc->Root().IsObject()) {
+    if (!doc || !doc->Root().IsObject()) {
       continue;
     }
     const pike::json::View e = doc->Root();
 
     if (!saw_header) {
-      auto hdr = ParseHeader(e, fallback_cwd);
-      if (!hdr.has_value()) {
+      auto hdr = codec_detail::ParseHeader(e, fallback_cwd);
+      if (!hdr) {
         return Fail(ErrorCode::kParseError, "Invalid session header in '" +
                                                 std::string{file_path} + "'");
       }
@@ -1233,18 +1301,25 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
     std::string id{e.GetString("id").value_or("")};
     std::string parent_id;
     if (snap.header.version < 2 && id.empty()) {
-      id = GenerateDeterministicV1Id(snap.header.id, raw_entry_index, used_ids);
+      id = codec_detail::GenerateDeterministicV1Id(snap.header.id,
+                                                   raw_entry_index, used_ids);
       parent_id = prev_v1_id;
     } else {
       if (id.empty()) {
-        id = GenerateDeterministicV1Id(snap.header.id, raw_entry_index,
-                                       used_ids);
+        id = codec_detail::GenerateDeterministicV1Id(snap.header.id,
+                                                     raw_entry_index, used_ids);
       } else {
         used_ids.insert(id);
       }
       parent_id = std::string{e.GetString("parentId").value_or("")};
     }
-    parent_id = resolve_parent(std::move(parent_id));
+    for (std::size_t hops = 0; !parent_id.empty() && hops < 128; ++hops) {
+      const auto it = skipped_parent_remap.find(parent_id);
+      if (it == skipped_parent_remap.end()) {
+        break;
+      }
+      parent_id = it->second;
+    }
     prev_v1_id = id;
 
     const std::string ts{e.GetString("timestamp").value_or("")};
@@ -1252,12 +1327,11 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
         ParseIsoTimestampMs(ts).value_or(snap.summary.updated_ms);
     snap.summary.updated_ms = std::max(snap.summary.updated_ms, ms);
 
-    auto decoded = DecodeEntry(e, ms, saw_genesis);
-    if (!decoded.has_value()) {
+    auto decoded = codec_detail::DecodeEntry(e, ms, saw_genesis);
+    if (!decoded) {
       skipped_parent_remap.emplace(id, parent_id);
       continue;
     }
-
     if (snap.summary.first_message.empty()) {
       if (const auto* u = std::get_if<UserPromptRecord>(&*decoded)) {
         snap.summary.first_message = SanitizeSessionName(u->text);
@@ -1269,8 +1343,7 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
     if (IsCountedMessageRecord(*decoded)) {
       ++snap.summary.message_count;
     }
-
-    snap.records.push_back(StoredRecord{
+    snap.records.push_back({
         .id = std::move(id),
         .parent_id = std::move(parent_id),
         .seq = next_seq++,
@@ -1285,7 +1358,6 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
                                             std::string{file_path} +
                                             "' has no valid session header");
   }
-
   snap.summary.record_count = snap.records.size();
   snap.summary.title = !snap.summary.name.empty() ? snap.summary.name
                                                   : snap.summary.first_message;
@@ -1301,7 +1373,6 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
   PIKE_ASSIGN_OR_RETURN(std::string content, pike::ReadFileToString(resolved));
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
                         ParseJsonlContent(content, resolved, fallback_cwd));
-
   if (snap.summary.created_ms == 0) {
     struct stat st{};
     if (::stat(resolved.c_str(), &st) == 0) {
@@ -1319,6 +1390,7 @@ Result<std::string> ExportSnapshotToJsonlFile(
     const SessionHeader& header, std::span<const StoredRecord> records,
     std::string_view default_cwd, std::string_view output_path,
     std::string_view source_session_path) {
+  namespace fs = std::filesystem;
   const std::string base_cwd = default_cwd.empty() ? CurrentWorkingDirectory()
                                                    : NormalizePath(default_cwd);
   const std::string sid = header.id.empty() ? "session" : header.id;
@@ -1326,17 +1398,15 @@ Result<std::string> ExportSnapshotToJsonlFile(
       output_path.empty()
           ? (fs::path{base_cwd} / ("pike-session-" + sid + ".jsonl")).string()
           : NormalizePath(output_path, base_cwd);
-
   if (!source_session_path.empty() &&
-      PathsAlias(target_path, source_session_path)) {
+      codec_detail::PathsAlias(target_path, source_session_path)) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "export output path must not overwrite the active session file");
   }
-
   std::error_code ec;
-  const fs::path parent = fs::path{target_path}.parent_path();
-  if (!parent.empty()) {
+  if (const fs::path parent = fs::path{target_path}.parent_path();
+      !parent.empty()) {
     fs::create_directories(parent, ec);
     if (ec) {
       return Fail(ErrorCode::kIoError, "Failed to create export directory '" +
@@ -1344,7 +1414,6 @@ Result<std::string> ExportSnapshotToJsonlFile(
                                            "': " + ec.message());
     }
   }
-
   SessionHeader out_hdr = header;
   out_hdr.version = kCurrentSessionVersion;
   if (out_hdr.cwd.empty()) {
@@ -1353,7 +1422,6 @@ Result<std::string> ExportSnapshotToJsonlFile(
   if (out_hdr.timestamp.empty()) {
     out_hdr.timestamp = FormatIsoTimestampMs(NowMs());
   }
-
   std::string body = EncodeSessionHeaderLine(out_hdr);
   body.push_back('\n');
   for (const StoredRecord& rec : records) {
@@ -1363,7 +1431,6 @@ Result<std::string> ExportSnapshotToJsonlFile(
     body += EncodeSessionEntryLine(rec.id, rec.parent_id, ts, rec.record);
     body.push_back('\n');
   }
-
   PIKE_TRY(pike::WriteFileAtomically(
       target_path, body,
       {.mode = 0600, .fsync = false, .label = "export file"}));
@@ -1380,6 +1447,11 @@ bool IsCountedMessageRecord(const ConversationRecord& record) noexcept {
 }  // namespace pike::session::detail
 
 namespace pike::session {
+
+std::string_view ConversationRecordKind(
+    const ConversationRecord& record) noexcept {
+  return kConversationRecordKinds[record.index()];
+}
 
 void WriteTokenUsageJson(pike::json::Writer& writer,
                          const pike::ai::TokenUsage& usage,
@@ -1413,26 +1485,23 @@ void WriteContentBlocksJson(pike::json::Writer& writer,
                             bool include_text_signature) {
   writer.BeginArray();
   for (const pike::ai::ContentBlock& blk : blocks) {
-    std::visit(
-        [&writer, include_text_signature](const auto& item) {
-          using T = std::decay_t<decltype(item)>;
-          writer.BeginObject();
-          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-            writer.Field("type", "text");
-            writer.Field("text", item.text);
-            if (include_text_signature && !item.signature.empty()) {
-              writer.Field("textSignature", item.signature);
-            }
-          } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-            writer.Field("type", "image");
-            writer.Field("data", item.data);
-            writer.Field("mimeType", item.mime_type);
-          } else {
-            static_assert(false, "unhandled content block");
-          }
-          writer.EndObject();
-        },
-        blk);
+    std::visit(pike::Overloaded{
+                   [&](const pike::ai::TextBlock& item) {
+                     detail::codec_detail::WriteTextOrThinkingBlock(
+                         writer, "text", "text", item.text, "textSignature",
+                         include_text_signature
+                             ? std::string_view{item.signature}
+                             : "");
+                   },
+                   [&](const pike::ai::ImageBlock& item) {
+                     writer.BeginObject();
+                     writer.Field("type", "image");
+                     writer.Field("data", item.data);
+                     writer.Field("mimeType", item.mime_type);
+                     writer.EndObject();
+                   },
+               },
+               blk);
   }
   writer.EndArray();
 }
@@ -1446,7 +1515,8 @@ void WriteToolCallBlockJson(pike::json::Writer& writer, std::string_view id,
   writer.Field("type", "toolCall");
   writer.Field("id", id);
   writer.Field("name", name);
-  detail::WriteRawJsonOrEmptyObjectField(writer, "arguments", arguments_json);
+  detail::codec_detail::WriteRawJsonOrEmptyObjectField(writer, "arguments",
+                                                       arguments_json);
   if (!thought_signature.empty()) {
     writer.Field("thoughtSignature", thought_signature);
   }
@@ -1460,59 +1530,48 @@ void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
                            std::string_view parent_id,
                            std::string_view timestamp,
                            const ConversationRecord& record) {
+  using namespace detail::codec_detail;
   const std::int64_t fallback_ts_ms =
       detail::ParseIsoTimestampMs(timestamp).value_or(detail::NowMs());
-  const std::string ts = detail::ResolveTimestamp(timestamp);
+  const std::string ts = ResolveTimestamp(timestamp);
 
   writer.BeginObject();
-  if (detail::IsMessageBearingRecord(record)) {
-    detail::WriteEntryEnvelope(writer, "message", id, parent_id, ts);
+  if (IsMessageBearingRecord(record)) {
+    WriteEntryEnvelope(writer, "message", id, parent_id, ts);
     writer.Key("message");
-    (void)detail::WriteMessageObject(writer, record, fallback_ts_ms);
+    (void)WriteMessageObject(writer, record, fallback_ts_ms);
     writer.EndObject();
     return;
   }
-
   std::visit(
       [&](const auto& rec) {
         using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
-                      std::is_same_v<T, RuntimeContextDeltaRecord> ||
-                      std::is_same_v<T, UserPromptRecord> ||
-                      std::is_same_v<T, AssistantTurnRecord> ||
-                      std::is_same_v<T, ToolExecutionRecord> ||
-                      std::is_same_v<T, UserBashRecord>) {
-          detail::WriteEntryEnvelope(writer, "message", id, parent_id, ts);
-        } else if constexpr (std::is_same_v<T, ModelChangeRecord> ||
-                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                             std::is_same_v<T, UsageRecord> ||
-                             std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord>) {
-          detail::WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
+        if constexpr (std::is_same_v<T, ModelChangeRecord> ||
+                      std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                      std::is_same_v<T, UsageRecord> ||
+                      std::is_same_v<T, LabelRecord> ||
+                      std::is_same_v<T, SessionInfoRecord>) {
+          WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
           pike::json::ToJsonFields(writer, rec);
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
-          detail::WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
+          WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
           pike::json::ToJsonFields(writer, rec);
-          detail::WriteDetailsField(
-              writer, "details", rec.details_json,
-              detail::jsonl_codec::PikeBranchSummaryMetaWire{
-                  .source_branch_id = rec.source_branch_id});
+          WriteDetailsField(writer, "details", rec.details_json,
+                            PikeBranchSummaryMetaWire{
+                                .source_branch_id = rec.source_branch_id});
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
-          detail::WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
+          WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
           pike::json::ToJsonFields(writer, rec);
           if (rec.system_checkpoint.has_value()) {
             writer.Key("systemMessage");
-            detail::WriteGenesisObject(writer, *rec.system_checkpoint,
-                                       fallback_ts_ms);
+            WriteGenesisObject(writer, *rec.system_checkpoint, fallback_ts_ms);
           }
-          detail::WriteDetailsField(
+          WriteDetailsField(
               writer, "details", rec.details_json,
-              detail::jsonl_codec::PikeCompactionMetaWire{
+              PikeCompactionMetaWire{
                   .compacted_record_count = rec.compacted_record_count,
                   .kept_record_count = rec.kept_record_count,
               });
-        } else {
-          static_assert(false, "unhandled conversation record");
         }
       },
       record);
@@ -1522,7 +1581,7 @@ void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
 bool WriteSessionMessageJson(pike::json::Writer& writer,
                              const ConversationRecord& record,
                              std::int64_t fallback_ts_ms) {
-  return detail::WriteMessageObject(
+  return detail::codec_detail::WriteMessageObject(
       writer, record, fallback_ts_ms != 0 ? fallback_ts_ms : detail::NowMs());
 }
 
@@ -1548,7 +1607,7 @@ std::string EncodeSessionEntryJson(std::string_view id,
 
 std::optional<std::string> EncodeSessionMessageJson(
     const ConversationRecord& record, std::int64_t fallback_ts_ms) {
-  if (!detail::IsMessageBearingRecord(record)) {
+  if (!detail::codec_detail::IsMessageBearingRecord(record)) {
     return std::nullopt;
   }
   pike::json::Writer writer;

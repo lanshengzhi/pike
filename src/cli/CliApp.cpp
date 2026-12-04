@@ -2,6 +2,7 @@
 
 #include "CliUtils.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -10,7 +11,7 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,7 +20,7 @@
 #include <vector>
 
 namespace pike::cli {
-namespace {
+namespace cli_app_detail {
 
 using detail::ArgErrorStyle;
 using detail::ArgKind;
@@ -41,14 +42,14 @@ struct RawCliOptions {
 
 std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
   auto b = [&](std::string_view l, std::string_view s, std::string_view d,
-               bool* target) { return ArgSpec::Flag(l, target, s, d); };
+               bool* t) { return ArgSpec::Flag(l, t, s, d); };
   auto v = [&](std::string_view l, std::string_view s, std::string_view vn,
-               std::string_view d, std::optional<std::string>* target) {
-    return ArgSpec::Opt(l, target, vn, d, s);
+               std::string_view d, std::optional<std::string>* t) {
+    return ArgSpec::Opt(l, t, vn, d, s);
   };
   auto m = [&](std::string_view l, std::string_view s, std::string_view vn,
-               std::string_view d, std::vector<std::string>* target) {
-    return ArgSpec::Multi(l, target, vn, d, s);
+               std::string_view d, std::vector<std::string>* t) {
+    return ArgSpec::Multi(l, t, vn, d, s);
   };
   auto trust = [o](bool ok) {
     return [o, ok](std::string_view) -> Status {
@@ -176,38 +177,6 @@ std::unexpected<Error> BadArg(std::string msg) {
   return Fail(ErrorCode::kInvalidArgument, std::move(msg));
 }
 
-struct LeadingSubcommand {
-  std::size_t index{0};
-  std::optional<std::string> agent_dir{};
-};
-
-Result<std::optional<LeadingSubcommand>> ExtractLeadingSubcommand(
-    std::span<const std::string_view> args) {
-  std::optional<std::string> agent_dir;
-  std::size_t i = 1;
-  while (i < args.size()) {
-    if (args[i] == "--agent-dir") {
-      if (i + 1 >= args.size()) {
-        return BadArg("Error: Option '--agent-dir' requires a value");
-      }
-      agent_dir = std::string{args[++i]};
-    } else if (args[i].starts_with("--agent-dir=")) {
-      agent_dir = std::string{args[i].substr(12)};
-    } else {
-      break;
-    }
-    if (agent_dir->empty()) {
-      return BadArg("Error: Option '--agent-dir' requires a directory");
-    }
-    ++i;
-  }
-  if (i < args.size() &&
-      (args[i] == "mcp" || args[i] == "provider" || args[i] == "session")) {
-    return LeadingSubcommand{.index = i, .agent_dir = std::move(agent_dir)};
-  }
-  return std::nullopt;
-}
-
 std::vector<std::string_view> SessionConflicts(const RawCliOptions& o,
                                                bool include_no_session) {
   std::vector<std::string_view> c;
@@ -290,8 +259,9 @@ Status ValidateOptions(RawCliOptions& o,
   }
   if (o.session_name) {
     std::string trimmed{pike::TrimAscii(*o.session_name)};
-    if (trimmed.empty())
+    if (trimmed.empty()) {
       return BadArg("Error: --name requires a non-empty value");
+    }
     o.session_name = std::move(trimmed);
   }
   return Ok();
@@ -305,9 +275,9 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
                    .output = FormatSessionCliHelp(),
                    .agent_dir = std::move(agent_dir)};
   };
-  if (tail.empty() || tail[0] == "-h" || tail[0] == "--help")
+  if (tail.empty() || tail[0] == "-h" || tail[0] == "--help") {
     return help_plan();
-
+  }
   struct SubSpec {
     std::string_view name;
     SessionSubcommand kind;
@@ -331,7 +301,7 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
        "Error: Usage: pike session delete <id|locator>"},
   }};
   const SubSpec* sub = nullptr;
-  for (const SubSpec& s : kSubs) {
+  for (const auto& s : kSubs) {
     if (s.name == tail[0]) {
       sub = &s;
       break;
@@ -344,20 +314,21 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
   }
 
   SessionCliPlan splan{.subcommand = sub->kind};
-  auto parse_limit = [&splan](std::string_view raw) -> Status {
-    const auto lim = detail::ParseUnsignedInt<std::uint64_t>(raw);
-    if (!lim) {
-      return BadArg(
-          StrCat({"Error: Option '--limit' requires a non-negative integer",
-                  raw.empty() ? "" : StrCat({" (got '", raw, "')"})}));
-    }
-    splan.limit = *lim == 0 ? 1U : static_cast<std::size_t>(*lim);
-    return Ok();
-  };
   const std::array<ArgSpec, 3> specs = {{
       ArgSpec::Flag("--all", &splan.all_workspaces, "-a"),
       ArgSpec::Str("--session-dir", &splan.session_dir),
-      ArgSpec::ValueCb("--limit", parse_limit),
+      ArgSpec::ValueCb(
+          "--limit",
+          [&splan](std::string_view raw) -> Status {
+            const auto lim = detail::ParseUnsignedInt<std::uint64_t>(raw);
+            if (!lim) {
+              return BadArg(StrCat(
+                  {"Error: Option '--limit' requires a non-negative integer",
+                   raw.empty() ? "" : StrCat({" (got '", raw, "')"})}));
+            }
+            splan.limit = *lim == 0 ? 1U : static_cast<std::size_t>(*lim);
+            return Ok();
+          }),
   }};
   PIKE_ASSIGN_OR_RETURN(auto parsed,
                         ParseArgs(tail.subspan(1), specs,
@@ -380,12 +351,35 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
                  .offline = detail::IsTruthyEnvFlag(env.env_offline)};
 }
 
-}  // namespace
+std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
+  std::string out;
+  out.reserve(std::min(text.size(), max_chars));
+  bool prev_space = false;
+  for (const char ch : text) {
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+      if (!prev_space && !out.empty()) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+      continue;
+    }
+    prev_space = false;
+    out.push_back(ch);
+    if (out.size() >= max_chars) {
+      out += "...";
+      break;
+    }
+  }
+  return out;
+}
+
+}  // namespace cli_app_detail
 
 std::string FormatPikeVersion() { return StrCat({"pike ", pike::kVersion}); }
 
 std::string FormatPikeHelp() {
-  const std::vector<ArgSpec> specs = BuildPikeSpecs(nullptr);
+  using detail::ArgKind;
+  const auto specs = cli_app_detail::BuildPikeSpecs(nullptr);
   std::string out =
       "pike — deterministic C++23 coding-agent runtime\n\n"
       "Usage:\n"
@@ -399,15 +393,15 @@ std::string FormatPikeHelp() {
       "Options:\n"
       "  -h, --help                 Show this help message and exit\n"
       "  -v, --version              Print version and exit\n";
-  auto fmt = [](const ArgSpec& s) {
+  auto fmt = [](const detail::ArgSpec& s) {
     return s.short_name.empty() ? StrCat({"    ", s.long_name})
                                 : StrCat({s.short_name, ", ", s.long_name});
   };
-  for (const ArgSpec& s : specs) {
+  for (const auto& s : specs) {
     if (s.kind == ArgKind::kFlag)
       detail::AppendHelpRow(out, fmt(s), s.description);
   }
-  for (const ArgSpec& s : specs) {
+  for (const auto& s : specs) {
     if (s.kind != ArgKind::kFlag) {
       const bool opt = s.kind == ArgKind::kOptionalValue;
       detail::AppendHelpRow(
@@ -441,32 +435,68 @@ Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
   return ParsePikeCli(std::span<const std::string_view>(args), env);
 }
 
+namespace cli_app_detail {
+
+Result<std::optional<CliPlan>> TryParseLeadingSubcommand(
+    std::span<const std::string_view> args, const CliEnvironment& env) {
+  std::optional<std::string> leading_agent_dir;
+  std::size_t i = 1;
+  while (i < args.size()) {
+    if (args[i] == "--agent-dir") {
+      if (i + 1 >= args.size()) {
+        return BadArg("Error: Option '--agent-dir' requires a value");
+      }
+      leading_agent_dir = std::string{args[++i]};
+    } else if (args[i].starts_with("--agent-dir=")) {
+      leading_agent_dir = std::string{args[i].substr(12)};
+    } else {
+      break;
+    }
+    if (leading_agent_dir->empty()) {
+      return BadArg("Error: Option '--agent-dir' requires a directory");
+    }
+    ++i;
+  }
+  if (i >= args.size() ||
+      (args[i] != "mcp" && args[i] != "provider" && args[i] != "session")) {
+    return std::optional<CliPlan>{std::nullopt};
+  }
+  const std::string_view sub = args[i];
+  const auto tail = args.subspan(i + 1);
+  if (sub == "mcp" || sub == "provider") {
+    CliPlan plan{
+        .action = sub == "mcp" ? CliAction::kMcp : CliAction::kProvider,
+        .agent_dir = std::move(leading_agent_dir)};
+    (sub == "mcp" ? plan.mcp_args : plan.provider_args)
+        .assign(tail.begin(), tail.end());
+    return std::optional<CliPlan>{std::move(plan)};
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      CliPlan sp,
+      ParseSessionSubcommand(tail, env, std::move(leading_agent_dir)));
+  return std::optional<CliPlan>{std::move(sp)};
+}
+
+}  // namespace cli_app_detail
+
 Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                              const CliEnvironment& env) {
-  PIKE_ASSIGN_OR_RETURN(auto leading, ExtractLeadingSubcommand(args));
-  if (leading) {
-    const std::string_view sub = args[leading->index];
-    const auto tail = args.subspan(leading->index + 1);
-    if (sub == "mcp" || sub == "provider") {
-      CliPlan plan{
-          .action = sub == "mcp" ? CliAction::kMcp : CliAction::kProvider,
-          .agent_dir = std::move(leading->agent_dir)};
-      (sub == "mcp" ? plan.mcp_args : plan.provider_args)
-          .assign(tail.begin(), tail.end());
-      return plan;
-    }
-    return ParseSessionSubcommand(tail, env, std::move(leading->agent_dir));
+  PIKE_ASSIGN_OR_RETURN(auto subplan,
+                        cli_app_detail::TryParseLeadingSubcommand(args, env));
+  if (subplan) {
+    return std::move(*subplan);
   }
 
-  RawCliOptions o;
-  const std::vector<ArgSpec> specs = BuildPikeSpecs(&o);
+  cli_app_detail::RawCliOptions o;
+  const auto specs = cli_app_detail::BuildPikeSpecs(&o);
   const auto tail =
       args.size() > 1 ? args.subspan(1) : std::span<const std::string_view>{};
-  PIKE_ASSIGN_OR_RETURN(auto parsed,
-                        ParseArgs(tail, specs,
-                                  {.allow_dashdash = true,
-                                   .stop_on_version = true,
-                                   .error_style = ArgErrorStyle::kTopLevel}));
+  PIKE_ASSIGN_OR_RETURN(
+      auto parsed,
+      detail::ParseArgs(tail, specs,
+                        {.allow_dashdash = true,
+                         .stop_on_version = true,
+                         .error_style = detail::ArgErrorStyle::kTopLevel}));
   if (parsed.help_requested || parsed.version_requested) {
     return CliPlan{.action = parsed.help_requested ? CliAction::kHelp
                                                    : CliAction::kVersion,
@@ -475,11 +505,10 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                    .agent_dir = std::move(o.agent_dir)};
   }
   o.prompt_parts = std::move(parsed.positionals);
-
   const bool offline =
       o.offline_flag || detail::IsTruthyEnvFlag(env.env_offline);
   std::optional<pike::ai::ThinkingLevel> thinking;
-  PIKE_TRY(ValidateOptions(o, thinking));
+  PIKE_TRY(cli_app_detail::ValidateOptions(o, thinking));
 
   if (o.list_models_flag) {
     CliPlan plan{.action = CliAction::kModels,
@@ -500,7 +529,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   const bool is_tui =
       !is_rpc && !explicit_non_interactive && env.stdin_tty && env.stdout_tty;
   auto fail_resume = [](std::string_view label) {
-    return BadArg(StrCat(
+    return cli_app_detail::BadArg(StrCat(
         {"Error: --resume requires an interactive terminal; use --session "
          "<path|id> or --continue in ",
          label, " mode"}));
@@ -508,7 +537,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   if (is_rpc) {
     if (o.resume_picker) return fail_resume("rpc");
     if (!o.prompt_parts.empty()) {
-      return BadArg(
+      return cli_app_detail::BadArg(
           "Error: --mode rpc reads commands from stdin and does not accept "
           "positional prompts");
     }
@@ -517,23 +546,21 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   }
 
   using Mode = pike::session::SessionOpenSpec::Mode;
-  pike::session::SessionOpenSpec spec;
-  spec.session_dir = o.session_dir.value_or("");
-  spec.name = o.session_name.value_or("");
-  spec.session_id = o.session_id.value_or("");
-  spec.mode = o.no_session         ? Mode::kInMemory
+  pike::session::SessionOpenSpec spec{
+      .mode = o.no_session         ? Mode::kInMemory
               : o.fork_arg         ? Mode::kFork
               : o.session_arg      ? Mode::kOpen
               : o.continue_session ? Mode::kContinue
               : o.session_id       ? Mode::kSessionId
-                                   : Mode::kNew;
-  if (o.fork_arg)
-    spec.session_arg = *o.fork_arg;
-  else if (o.session_arg)
-    spec.session_arg = *o.session_arg;
-  if (o.system_prompt_arg) {
+                                   : Mode::kNew,
+      .session_arg =
+          o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{}),
+      .session_id = o.session_id.value_or(""),
+      .name = o.session_name.value_or(""),
+      .session_dir = o.session_dir.value_or(""),
+  };
+  if (o.system_prompt_arg)
     o.resources.system_prompt = std::move(*o.system_prompt_arg);
-  }
 
   CliPlan plan;
   plan.action = is_rpc   ? CliAction::kRpc
@@ -568,6 +595,90 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.offline = offline;
   plan.verbose = o.verbose_flag;
   return plan;
+}
+
+// ---- `pike session` subcommand ----
+
+std::string FormatSessionCliHelp() {
+  return "Usage:\n"
+         "  pike session list [--all] [--session-dir <dir>]\n"
+         "  pike session search <query> [--all] [--limit <n>] [--session-dir "
+         "<dir>]\n"
+         "  pike session export <id|path> [out.jsonl] [--session-dir <dir>]\n"
+         "  pike session import <in.jsonl> [--session-dir <dir>]\n"
+         "  pike session delete <id|locator> [--session-dir <dir>]\n";
+}
+
+int RunSessionCliCommand(const SessionCliPlan& plan) {
+  auto fail = [](const Error& err) {
+    detail::EmitErr(pike::FormatError(err));
+    return 1;
+  };
+  switch (plan.subcommand) {
+    case SessionSubcommand::kList: {
+      auto listed =
+          plan.all_workspaces
+              ? pike::session::ListAllPersistedSessions(plan.session_dir)
+              : pike::session::ListPersistedSessions(plan.session_dir,
+                                                     plan.cwd);
+      if (!listed) return fail(listed.error());
+      if (listed->empty()) {
+        detail::EmitOut("No persisted sessions found.");
+        return 0;
+      }
+      std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
+                   "WORKSPACE", "TITLE");
+      for (const auto& s : *listed) {
+        const std::string ws = cli_app_detail::OneLinePreview(s.cwd, 28);
+        const std::string title = cli_app_detail::OneLinePreview(
+            s.title.empty() ? "(untitled)" : s.title, 64);
+        std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
+                     s.message_count, ws.c_str(), title.c_str());
+      }
+      return 0;
+    }
+    case SessionSubcommand::kSearch: {
+      auto hits = pike::session::SearchPersistedSessions(
+          plan.target, plan.all_workspaces, plan.limit, plan.cwd,
+          plan.session_dir);
+      if (!hits) return fail(hits.error());
+      if (hits->empty()) {
+        detail::EmitOut("No matching session records found.");
+        return 0;
+      }
+      for (const auto& hit : *hits) {
+        const std::string snippet =
+            cli_app_detail::OneLinePreview(hit.snippet, 96);
+        const std::string title = cli_app_detail::OneLinePreview(
+            hit.title.empty() ? "(untitled)" : hit.title, 40);
+        std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
+                     hit.kind.c_str(), title.c_str(), snippet.c_str());
+      }
+      return 0;
+    }
+    case SessionSubcommand::kExport: {
+      auto exported = pike::session::ExportSessionToJsonl(
+          plan.target, plan.output_path, plan.cwd, plan.session_dir);
+      if (!exported) return fail(exported.error());
+      detail::EmitOut("Exported to: " + *exported);
+      return 0;
+    }
+    case SessionSubcommand::kImport: {
+      auto imported = pike::session::ImportSessionFromJsonl(
+          plan.target, plan.cwd, plan.session_dir);
+      if (!imported) return fail(imported.error());
+      detail::EmitOut("Imported session: " + *imported);
+      return 0;
+    }
+    case SessionSubcommand::kDelete: {
+      auto deleted =
+          pike::session::DeletePersistedSession(plan.target, plan.session_dir);
+      if (!deleted) return fail(deleted.error());
+      detail::EmitOut("Deleted session: " + plan.target);
+      return 0;
+    }
+  }
+  return 0;
 }
 
 }  // namespace pike::cli
