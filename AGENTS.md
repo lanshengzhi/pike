@@ -22,8 +22,8 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 ## Verification Loop
 
 1. **Inner loop:** Iterate on new/modified tests first with `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]` (targeted build + filtered doctest) or `./build/dev/pike_tests -tc="*Result*"`.
-2. **ASan/UBSan & presets ([CMakePresets.json](./CMakePresets.json)):** When a change touches `LifetimeOwner`/`WeakHandle`, callbacks/observers, or async ownership, run `./scripts/check.sh --sanitize "<test-pattern>"` (or `--sanitize` with no filter for the full suite) before the finish gate. Use `cmake --preset gcc` for GCC verification.
-3. **Finish gate:** For any code, build, or doc change, finish with `./scripts/check.sh` (no args) until it exits 0 with `PASS:` (local runs auto-format changed C++ files and run cached `clang-tidy --changed` on `build/dev`). Report any required check that could not run or any `NOTE:` line printed by `check.sh`.
+2. **ASan/UBSan & presets ([CMakePresets.json](./CMakePresets.json)):** When a change touches `LifetimeOwner`/`WeakHandle`, callbacks/observers, or async ownership, run `./scripts/check.sh --sanitize "<test-pattern>"` (or `--sanitize` with no filter for the full suite) before the finish gate (`PIKE_PROGRESS=1` streams phase progress on cold builds). Use `cmake --preset gcc` for GCC verification.
+3. **Finish gate:** For any code, build, or doc change, finish with `./scripts/check.sh` (no args) until it exits 0 with `PASS:` (local runs auto-format changed C++ files in place—pass `PIKE_SKIP_FORMAT_CHECK=1` during intermediate sweeps or re-read before further edits—and run cached `clang-tidy --changed` on `build/dev`). Report any required check that could not run or any `NOTE:` line printed by `check.sh`.
 
 ## Engineering Rules
 
