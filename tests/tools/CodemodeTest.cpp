@@ -72,10 +72,13 @@ void WaitPidThen(EventLoop& loop, const std::string& pf,
                  std::optional<pid_t>& found, std::function<void()> cb) {
   const auto dl = EventLoop::Now() + 5s;
   auto poll = std::make_shared<std::function<void()>>();
-  *poll = [&, pf, dl, poll, cb = std::move(cb)] {
+  *poll = [&, pf, dl, poll, cb = std::move(cb)]() mutable {
     found = ReadPidFile(pf);
     if (found || EventLoop::Now() >= dl || outs) {
-      cb();
+      auto self = poll;
+      auto fn = std::move(cb);
+      *self = nullptr;
+      fn();
       return;
     }
     (void)loop.ScheduleTimerAfter(10ms, *poll);
