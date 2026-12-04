@@ -1,5 +1,5 @@
 #include "ReadInternal.hpp"
-#include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
 
@@ -9,10 +9,40 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::tools::read_kernel::FileIdentity> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::read_kernel::FileIdentity;
+    return std::tuple{
+        Field("dev", &T::dev),
+        Field("ino", &T::ino),
+        Field("size", &T::size),
+        Field("mtime_ns", &T::mtime_ns),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::read_kernel::BudgetUsage> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::read_kernel::BudgetUsage;
+    return std::tuple{
+        Field("lines", &T::lines),
+        Field("chars", &T::chars),
+        Field("est_tokens", &T::est_tokens),
+    };
+  }
+};
+
+}  // namespace pike::json
 
 namespace pike::tools::read_kernel {
 
@@ -26,6 +56,19 @@ struct RangeReturnedWire {
   std::uint64_t bytes_scanned{0};
   bool line_numbers_omitted{false};
   std::string past_eof{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("start_line", &RangeReturnedWire::start_line),
+        pike::json::Field("end_line", &RangeReturnedWire::end_line),
+        pike::json::Field("line_count", &RangeReturnedWire::line_count),
+        pike::json::Field("total_lines", &RangeReturnedWire::total_lines),
+        pike::json::Field("bytes_scanned", &RangeReturnedWire::bytes_scanned),
+        pike::json::Field("line_numbers_omitted",
+                          &RangeReturnedWire::line_numbers_omitted),
+        pike::json::Field("past_eof", &RangeReturnedWire::past_eof),
+    };
+  }
 };
 
 struct DirectoryRangeWire {
@@ -34,6 +77,16 @@ struct DirectoryRangeWire {
   std::uint64_t entry_count{0};
   std::uint64_t total_entries{0};
   bool past_end{false};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("start_entry", &DirectoryRangeWire::start_entry),
+        pike::json::Field("end_entry", &DirectoryRangeWire::end_entry),
+        pike::json::Field("entry_count", &DirectoryRangeWire::entry_count),
+        pike::json::Field("total_entries", &DirectoryRangeWire::total_entries),
+        pike::json::Field("past_end", &DirectoryRangeWire::past_end),
+    };
+  }
 };
 
 struct TextStructuredWire {
@@ -49,7 +102,28 @@ struct TextStructuredWire {
   RangeReturnedWire range_returned{};
   std::string page_stop{};
   BudgetUsage budget_used{};
-  std::optional<tool_wire::ReadWire> next_read{};
+  std::optional<ReadArgs> next_read{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("canonical_path",
+                          &TextStructuredWire::canonical_path),
+        pike::json::Field("file_kind", &TextStructuredWire::file_kind),
+        pike::json::Field("file_identity", &TextStructuredWire::file_identity),
+        pike::json::Field("page_hash", &TextStructuredWire::page_hash),
+        pike::json::Field("mutated_during_read",
+                          &TextStructuredWire::mutated_during_read),
+        pike::json::Field("encoding", &TextStructuredWire::encoding),
+        pike::json::Field("line_endings", &TextStructuredWire::line_endings),
+        pike::json::Field("bom", &TextStructuredWire::bom),
+        pike::json::Field("lossy", &TextStructuredWire::lossy),
+        pike::json::Field("range_returned",
+                          &TextStructuredWire::range_returned),
+        pike::json::Field("page_stop", &TextStructuredWire::page_stop),
+        pike::json::Field("budget_used", &TextStructuredWire::budget_used),
+        pike::json::Field("next_read", &TextStructuredWire::next_read),
+    };
+  }
 };
 
 struct DirectoryStructuredWire {
@@ -60,7 +134,23 @@ struct DirectoryStructuredWire {
   DirectoryRangeWire range_returned{};
   std::string page_stop{};
   BudgetUsage budget_used{};
-  std::optional<tool_wire::ReadWire> next_read{};
+  std::optional<ReadArgs> next_read{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("canonical_path",
+                          &DirectoryStructuredWire::canonical_path),
+        pike::json::Field("file_kind", &DirectoryStructuredWire::file_kind),
+        pike::json::Field("file_identity",
+                          &DirectoryStructuredWire::file_identity),
+        pike::json::Field("page_hash", &DirectoryStructuredWire::page_hash),
+        pike::json::Field("range_returned",
+                          &DirectoryStructuredWire::range_returned),
+        pike::json::Field("page_stop", &DirectoryStructuredWire::page_stop),
+        pike::json::Field("budget_used", &DirectoryStructuredWire::budget_used),
+        pike::json::Field("next_read", &DirectoryStructuredWire::next_read),
+    };
+  }
 };
 
 struct ImageMetaWire {
@@ -68,6 +158,15 @@ struct ImageMetaWire {
   std::uint32_t width{0};
   std::uint32_t height{0};
   std::uint64_t byte_size{0};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("mime_type", &ImageMetaWire::mime_type),
+        pike::json::Field("width", &ImageMetaWire::width),
+        pike::json::Field("height", &ImageMetaWire::height),
+        pike::json::Field("byte_size", &ImageMetaWire::byte_size),
+    };
+  }
 };
 
 struct ImageStructuredWire {
@@ -77,6 +176,19 @@ struct ImageStructuredWire {
   std::string page_hash{};
   bool mutated_during_read{false};
   ImageMetaWire image_meta{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field("canonical_path",
+                          &ImageStructuredWire::canonical_path),
+        pike::json::Field("file_kind", &ImageStructuredWire::file_kind),
+        pike::json::Field("file_identity", &ImageStructuredWire::file_identity),
+        pike::json::Field("page_hash", &ImageStructuredWire::page_hash),
+        pike::json::Field("mutated_during_read",
+                          &ImageStructuredWire::mutated_during_read),
+        pike::json::Field("image_meta", &ImageStructuredWire::image_meta),
+    };
+  }
 };
 
 }  // namespace render_wire
@@ -142,16 +254,16 @@ std::string_view Plural(std::uint64_t n, std::string_view s,
   return n == 1U ? s : p;
 }
 
-std::optional<tool_wire::ReadWire> BuildNextRead(const PageStop& stop,
-                                                 std::string_view display_path,
-                                                 const ReadRequest& req) {
+std::optional<ReadArgs> BuildNextRead(const PageStop& stop,
+                                      std::string_view display_path,
+                                      const ReadRequest& req) {
   std::optional<ReadCursor> next;
   if (const auto* s = std::get_if<LineLimitReached>(&stop))
     next = s->next;
   else if (const auto* b = std::get_if<BudgetExhausted>(&stop))
     next = b->next;
   if (!next.has_value()) return std::nullopt;
-  return tool_wire::ReadWire{
+  return ReadArgs{
       .path = std::string{display_path},
       .offset = next->offset,
       .limit = req.limit,
@@ -291,104 +403,9 @@ std::string FormatContinuationFooter(
       stop);
 }
 
-void WriteFileIdentity(pike::json::Writer& w, const FileIdentity& id) {
-  w.BeginObject("file_identity");
-  w.Field("dev", id.dev);
-  w.Field("ino", id.ino);
-  w.Field("size", id.size);
-  w.Field("mtime_ns", id.mtime_ns);
-  w.EndObject();
-}
-
-void WriteBudgetUsage(pike::json::Writer& w, const BudgetUsage& b) {
-  w.BeginObject("budget_used");
-  w.Field("lines", b.lines);
-  w.Field("chars", b.chars);
-  w.Field("est_tokens", b.est_tokens);
-  w.EndObject();
-}
-
-void WriteOptNextRead(pike::json::Writer& w,
-                      const std::optional<tool_wire::ReadWire>& next) {
-  if (!next.has_value()) {
-    return;
-  }
-  w.BeginObject("next_read");
-  w.OptField("path", next->path);
-  w.OptField("offset", next->offset);
-  w.OptField("limit", next->limit);
-  w.EndObject();
-}
-
-void WriteStructuredWire(pike::json::Writer& w,
-                         const render_wire::TextStructuredWire& wire) {
-  w.BeginObject();
-  w.Field("canonical_path", wire.canonical_path);
-  w.Field("file_kind", wire.file_kind);
-  WriteFileIdentity(w, wire.file_identity);
-  w.Field("page_hash", wire.page_hash);
-  w.Field("mutated_during_read", wire.mutated_during_read);
-  w.Field("encoding", wire.encoding);
-  w.Field("line_endings", wire.line_endings);
-  w.Field("bom", wire.bom);
-  w.Field("lossy", wire.lossy);
-  w.BeginObject("range_returned");
-  w.Field("start_line", wire.range_returned.start_line);
-  w.Field("end_line", wire.range_returned.end_line);
-  w.Field("line_count", wire.range_returned.line_count);
-  w.OptField("total_lines", wire.range_returned.total_lines);
-  w.Field("bytes_scanned", wire.range_returned.bytes_scanned);
-  w.Field("line_numbers_omitted", wire.range_returned.line_numbers_omitted);
-  w.Field("past_eof", wire.range_returned.past_eof);
-  w.EndObject();
-  w.Field("page_stop", wire.page_stop);
-  WriteBudgetUsage(w, wire.budget_used);
-  WriteOptNextRead(w, wire.next_read);
-  w.EndObject();
-}
-
-void WriteStructuredWire(pike::json::Writer& w,
-                         const render_wire::DirectoryStructuredWire& wire) {
-  w.BeginObject();
-  w.Field("canonical_path", wire.canonical_path);
-  w.Field("file_kind", wire.file_kind);
-  WriteFileIdentity(w, wire.file_identity);
-  w.Field("page_hash", wire.page_hash);
-  w.BeginObject("range_returned");
-  w.Field("start_entry", wire.range_returned.start_entry);
-  w.Field("end_entry", wire.range_returned.end_entry);
-  w.Field("entry_count", wire.range_returned.entry_count);
-  w.Field("total_entries", wire.range_returned.total_entries);
-  w.Field("past_end", wire.range_returned.past_end);
-  w.EndObject();
-  w.Field("page_stop", wire.page_stop);
-  WriteBudgetUsage(w, wire.budget_used);
-  WriteOptNextRead(w, wire.next_read);
-  w.EndObject();
-}
-
-void WriteStructuredWire(pike::json::Writer& w,
-                         const render_wire::ImageStructuredWire& wire) {
-  w.BeginObject();
-  w.Field("canonical_path", wire.canonical_path);
-  w.Field("file_kind", wire.file_kind);
-  WriteFileIdentity(w, wire.file_identity);
-  w.Field("page_hash", wire.page_hash);
-  w.Field("mutated_during_read", wire.mutated_during_read);
-  w.BeginObject("image_meta");
-  w.Field("mime_type", wire.image_meta.mime_type);
-  w.Field("width", wire.image_meta.width);
-  w.Field("height", wire.image_meta.height);
-  w.Field("byte_size", wire.image_meta.byte_size);
-  w.EndObject();
-  w.EndObject();
-}
-
 template <typename Wire>
 pike::Result<std::string> ToJson(const Wire& wire, const char* what) {
-  pike::json::Writer w;
-  WriteStructuredWire(w, wire);
-  std::string json = w.Finish();
+  std::string json = pike::json::ToJsonString(wire);
   if (json.empty()) {
     return pike::Fail(
         pike::ErrorCode::kInternal,

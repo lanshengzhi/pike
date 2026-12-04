@@ -1,17 +1,60 @@
 #include "BashRender.hpp"
 
-#include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/Overloaded.hpp"
+#include "pike/support/StrFormat.hpp"
 
 #include <csignal>
 #include <cstdint>
-#include "pike/support/StrFormat.hpp"
-
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BudgetUsage> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BudgetUsage;
+    return std::tuple{
+        Field("lines", &T::lines),
+        Field("chars", &T::chars),
+        Field("est_tokens", &T::est_tokens),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BashDetailsWire> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BashDetailsWire;
+    return std::tuple{
+        Field("execution_stop", &T::execution_stop),
+        Field("job_id", &T::job_id),
+        Field("exit_code", &T::exit_code),
+        Field("signal", &T::signal),
+        Field("signal_name", &T::signal_name),
+        Field("wall_time_ms", &T::wall_time_ms),
+        Field("foreground_timeout_ms", &T::foreground_timeout_ms),
+        Field("requested_timeout_ms", &T::requested_timeout_ms),
+        Field("orphaned_processes_killed", &T::orphaned_processes_killed),
+        Field("truncated", &T::truncated),
+        Field("binary", &T::binary),
+        Field("lossy", &T::lossy),
+        Field("total_bytes", &T::total_bytes),
+        Field("total_lines", &T::total_lines),
+        Field("spill_elided_bytes", &T::spill_elided_bytes),
+        Field("budget_used", &T::budget_used),
+        Field("spill_path", &T::spill_path),
+        Field("spill_error", &T::spill_error),
+    };
+  }
+};
+
+}  // namespace pike::json
 
 namespace pike::tools::bash_kernel {
 
@@ -125,32 +168,7 @@ BashDetailsWire BuildDetailsWire(const BashOutcome& outcome) {
 
 pike::Result<std::string> SerializeDetailsWireJson(
     const BashDetailsWire& wire) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("execution_stop", wire.execution_stop);
-  w.OptField("job_id", wire.job_id);
-  w.OptField("exit_code", wire.exit_code);
-  w.OptField("signal", wire.signal);
-  w.OptField("signal_name", wire.signal_name);
-  w.Field("wall_time_ms", wire.wall_time_ms);
-  w.OptField("foreground_timeout_ms", wire.foreground_timeout_ms);
-  w.OptField("requested_timeout_ms", wire.requested_timeout_ms);
-  w.Field("orphaned_processes_killed", wire.orphaned_processes_killed);
-  w.Field("truncated", wire.truncated);
-  w.Field("binary", wire.binary);
-  w.Field("lossy", wire.lossy);
-  w.Field("total_bytes", wire.total_bytes);
-  w.Field("total_lines", wire.total_lines);
-  w.Field("spill_elided_bytes", wire.spill_elided_bytes);
-  w.BeginObject("budget_used");
-  w.Field("lines", wire.budget_used.lines);
-  w.Field("chars", wire.budget_used.chars);
-  w.Field("est_tokens", wire.budget_used.est_tokens);
-  w.EndObject();
-  w.OptField("spill_path", wire.spill_path);
-  w.OptField("spill_error", wire.spill_error);
-  w.EndObject();
-  std::string json = w.Finish();
+  std::string json = pike::json::ToJsonString(wire);
   if (json.empty()) {
     return pike::Fail(pike::ErrorCode::kInternal,
                       "bash: failed to serialize details JSON");

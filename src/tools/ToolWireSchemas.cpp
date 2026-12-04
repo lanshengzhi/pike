@@ -1,10 +1,8 @@
 #include "ToolWireSchemas.hpp"
 
-#include "BashKernelTypes.hpp"
 #include "BashPrepare.hpp"
-#include "CodemodeProtocol.hpp"
-#include "ReadKernel.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <array>
@@ -15,470 +13,235 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
-namespace pike::tools {
+namespace pike::json {
 
-namespace tool_wire {
-
-struct WriteWire {
-  std::optional<std::string> path{};
-  std::optional<std::string> content{};
+template <>
+struct JsonStruct<pike::tools::detail::WriteArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::WriteArgs;
+    return std::tuple{
+        Field(
+            "path", &T::path,
+            {.description = "Path to the file to write (relative or absolute)",
+             .required = true}),
+        Field("content", &T::content,
+              {.description =
+                   "Content to write to the file; missing parent directories "
+                   "are created",
+               .required = true}),
+    };
+  }
 };
 
-struct EditPairWire {
-  std::optional<std::string> old_text{};
-  std::optional<std::string> new_text{};
+template <>
+struct JsonStruct<pike::tools::detail::EditPair> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::EditPair;
+    return std::tuple{
+        Field("old_text", &T::old_text,
+              {.description =
+                   "Exact text for one targeted replacement. Must occur "
+                   "exactly once in the original file and must not overlap "
+                   "another edits[].old_text.",
+               .required = true}),
+        Field("new_text", &T::new_text,
+              {.description = "Replacement text for this targeted edit.",
+               .required = true}),
+    };
+  }
 };
 
-struct EditWire {
-  std::optional<std::string> path{};
-  std::optional<std::vector<EditPairWire>> edits{};
+template <>
+struct JsonStruct<pike::tools::detail::EditArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::EditArgs;
+    return std::tuple{
+        Field("path", &T::path,
+              {.description = "Path to the file to edit (relative or absolute)",
+               .required = true}),
+        Field("edits", &T::edits,
+              {.description =
+                   "One or more targeted replacements, each matched against "
+                   "the original file. Every old_text must be unique and must "
+                   "not overlap another edit; merge nearby changes into one "
+                   "edit.",
+               .required = true,
+               .min_items = 1}),
+    };
+  }
 };
 
-// `BashWire` and `BashStopWire` are defined in `BashKernelTypes.hpp`.
-
-struct GrepWire {
-  std::optional<std::string> pattern{};
-  std::optional<std::string> path{};
-  std::optional<std::string> glob{};
-  std::optional<bool> ignore_case{};
-  std::optional<bool> literal{};
-  std::optional<std::uint64_t> context{};
-  std::optional<std::uint64_t> limit{};
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BashArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BashArgs;
+    return std::tuple{
+        Field("command", &T::command,
+              {.description = "Shell command to execute", .required = true}),
+        Field("timeout", &T::timeout,
+              {.description =
+                   "Optional positive timeout in seconds (foreground default: "
+                   "120s, clamped to 1800s)"}),
+        Field("background", &T::background,
+              {.description =
+                   "Optional boolean: run as a session background job after a "
+                   "short launch observation window"}),
+    };
+  }
 };
 
-struct FindWire {
-  std::optional<std::string> pattern{};
-  std::optional<std::string> path{};
-  std::optional<std::uint64_t> limit{};
+template <>
+struct JsonStruct<pike::tools::bash_kernel::BashStopArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::bash_kernel::BashStopArgs;
+    return std::tuple{
+        Field("id", &T::id,
+              {.description = "Identifier of the running background job to "
+                              "stop (e.g. 'bg_1')",
+               .required = true}),
+    };
+  }
 };
 
-struct LsWire {
-  std::optional<std::string> path{};
-  std::optional<std::uint64_t> limit{};
+template <>
+struct JsonStruct<pike::tools::detail::GrepParams> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::GrepParams;
+    return std::tuple{
+        Field("pattern", &T::pattern,
+              {.description = "Search pattern (regex or literal string)",
+               .required = true}),
+        Field("path", &T::path,
+              {.description =
+                   "Directory or file to search (default: current directory)"}),
+        Field("glob", &T::glob,
+              {.description =
+                   "Filter files by glob pattern relative to path, e.g. "
+                   "'src/**/*.cpp'. Without '/', e.g. '*.cpp', it matches file "
+                   "names at any depth"}),
+        Field("ignore_case", &T::ignore_case,
+              {.description = "Case-insensitive search (default: false)"}),
+        Field(
+            "literal", &T::literal,
+            {.description = "Treat pattern as literal string instead of regex "
+                            "(default: false)"}),
+        Field("context", &T::context,
+              {.description =
+                   "Number of lines to show before and after each match "
+                   "(default: 0)",
+               .minimum = 0}),
+        Field("limit", &T::limit,
+              {.description = "Maximum number of matches to return "
+                              "(default: 100)",
+               .minimum = 1}),
+    };
+  }
 };
 
-struct ToolSearchWire {
-  std::optional<std::string> query{};
-  std::optional<std::uint64_t> limit{};
+template <>
+struct JsonStruct<pike::tools::detail::FindParams> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::FindParams;
+    return std::tuple{
+        Field("pattern", &T::pattern,
+              {.description =
+                   "Glob pattern relative to the search directory, e.g. "
+                   "'src/**/*.cpp'. Without '/', e.g. '*.cpp', it matches file "
+                   "names at any depth",
+               .required = true}),
+        Field("path", &T::path,
+              {.description =
+                   "Directory to search in (default: current directory)"}),
+        Field("limit", &T::limit,
+              {.description = "Maximum number of results (default: 1000)",
+               .minimum = 1}),
+    };
+  }
 };
 
-}  // namespace tool_wire
+template <>
+struct JsonStruct<pike::tools::detail::LsParams> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::LsParams;
+    return std::tuple{
+        Field(
+            "path", &T::path,
+            {.description = "Directory to list (default: current directory)"}),
+        Field("limit", &T::limit,
+              {.description = "Maximum number of entries to return "
+                              "(default: 500)",
+               .minimum = 1}),
+    };
+  }
+};
 
-namespace detail {
+template <>
+struct JsonStruct<pike::tools::detail::ToolSearchArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::ToolSearchArgs;
+    return std::tuple{
+        Field("query", &T::query,
+              {.description = "Search query for deferred tools.",
+               .required = true}),
+        Field("limit", &T::limit,
+              {.description = "Maximum number of tools to return. "
+                              "Defaults to 8.",
+               .minimum = 1}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::CodemodeArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::CodemodeArgs;
+    return std::tuple{
+        Field("code", &T::code,
+              {.description =
+                   "JavaScript source code to execute inside an async function "
+                   "body (top-level await and return supported)",
+               .required = true}),
+        Field("timeout_ms", &T::timeout_ms,
+              {.description =
+                   "Optional wall-clock timeout in milliseconds (default: "
+                   "120000, clamped max: 600000)",
+               .minimum = 1}),
+        Field("max_output_tokens", &T::max_output_tokens,
+              {.description = "Optional estimated output token budget override "
+                              "(default: 12500)",
+               .minimum = 1}),
+    };
+  }
+};
+
+}  // namespace pike::json
+
+namespace pike::tools::detail {
 namespace {
 
-using namespace tool_wire;
-
-struct ToolWireFieldOpts {
-  std::string_view description{};
-  bool required{false};
-  std::uint64_t minimum{0};
-  bool has_minimum{false};
-  std::uint64_t maximum{0};
-  bool has_maximum{false};
-  std::uint64_t min_items{0};
-};
-
-template <typename W, typename MemberT>
-struct ToolWireFieldDesc {
-  using MemberType = MemberT;
-  std::string_view key{};
-  MemberT W::* member{};
-  std::string_view description{};
-  bool required{false};
-  std::uint64_t minimum{0};
-  bool has_minimum{false};
-  std::uint64_t maximum{0};
-  bool has_maximum{false};
-  std::uint64_t min_items{0};
-};
-
-template <typename W, typename MemberT>
-constexpr ToolWireFieldDesc<W, MemberT> MakeToolWireField(
-    std::string_view key, MemberT W::* member, ToolWireFieldOpts opts) {
-  return ToolWireFieldDesc<W, MemberT>{
-      .key = key,
-      .member = member,
-      .description = opts.description,
-      .required = opts.required,
-      .minimum = opts.minimum,
-      .has_minimum = opts.has_minimum,
-      .maximum = opts.maximum,
-      .has_maximum = opts.has_maximum,
-      .min_items = opts.min_items,
-  };
-}
-
-constexpr auto kReadFields = std::tuple{
-    MakeToolWireField(
-        "path", &ReadWire::path,
-        {.description =
-             "Path to the file or directory to read (relative or absolute)",
-         .required = true}),
-    MakeToolWireField(
-        "offset", &ReadWire::offset,
-        {.description =
-             "1-based line number or directory entry to start reading from "
-             "(default: 1; negative counts backwards from EOF for files)"}),
-    MakeToolWireField(
-        "limit", &ReadWire::limit,
-        {.description = "Maximum number of lines or directory entries to read "
-                        "(default: 2000)",
-         .minimum = 0,
-         .has_minimum = true}),
-};
-
-constexpr auto kWriteFields = std::tuple{
-    MakeToolWireField(
-        "path", &WriteWire::path,
-        {.description = "Path to the file to write (relative or absolute)",
-         .required = true}),
-    MakeToolWireField(
-        "content", &WriteWire::content,
-        {.description =
-             "Content to write to the file; missing parent directories are "
-             "created",
-         .required = true}),
-};
-
-constexpr auto kEditFields = std::tuple{
-    MakeToolWireField(
-        "path", &EditWire::path,
-        {.description = "Path to the file to edit (relative or absolute)",
-         .required = true}),
-    MakeToolWireField(
-        "edits", &EditWire::edits,
-        {.description =
-             "One or more targeted replacements, each matched against the "
-             "original file. Every old_text must be unique and must not "
-             "overlap another edit; merge nearby changes into one edit.",
-         .required = true,
-         .min_items = 1}),
-};
-
-constexpr auto kEditPairFields = std::tuple{
-    MakeToolWireField(
-        "old_text", &EditPairWire::old_text,
-        {.description =
-             "Exact text for one targeted replacement. Must occur exactly once "
-             "in the original file and must not overlap another "
-             "edits[].old_text.",
-         .required = true}),
-    MakeToolWireField(
-        "new_text", &EditPairWire::new_text,
-        {.description = "Replacement text for this targeted edit.",
-         .required = true}),
-};
-
-constexpr auto kBashFields = std::tuple{
-    MakeToolWireField(
-        "command", &BashWire::command,
-        {.description = "Shell command to execute", .required = true}),
-    MakeToolWireField(
-        "timeout", &BashWire::timeout,
-        {.description =
-             "Optional positive timeout in seconds (foreground default: 120s, "
-             "clamped to 1800s)"}),
-    MakeToolWireField(
-        "background", &BashWire::background,
-        {.description =
-             "Optional boolean: run as a session background job after a short "
-             "launch observation window"}),
-};
-
-constexpr auto kBashStopFields = std::tuple{
-    MakeToolWireField(
-        "id", &BashStopWire::id,
-        {.description = "Identifier of the running background job to stop "
-                        "(e.g. 'bg_1')",
-         .required = true}),
-};
-
-constexpr auto kGrepFields = std::tuple{
-    MakeToolWireField(
-        "pattern", &GrepWire::pattern,
-        {.description = "Search pattern (regex or literal string)",
-         .required = true}),
-    MakeToolWireField(
-        "path", &GrepWire::path,
-        {.description =
-             "Directory or file to search (default: current directory)"}),
-    MakeToolWireField(
-        "glob", &GrepWire::glob,
-        {.description =
-             "Filter files by glob pattern relative to path, e.g. "
-             "'src/**/*.cpp'. Without '/', e.g. '*.cpp', it matches file names "
-             "at any depth"}),
-    MakeToolWireField(
-        "ignore_case", &GrepWire::ignore_case,
-        {.description = "Case-insensitive search (default: false)"}),
-    MakeToolWireField(
-        "literal", &GrepWire::literal,
-        {.description = "Treat pattern as literal string instead of regex "
-                        "(default: false)"}),
-    MakeToolWireField(
-        "context", &GrepWire::context,
-        {.description =
-             "Number of lines to show before and after each match (default: 0)",
-         .minimum = 0,
-         .has_minimum = true}),
-    MakeToolWireField(
-        "limit", &GrepWire::limit,
-        {.description = "Maximum number of matches to return (default: 100)",
-         .minimum = 1,
-         .has_minimum = true}),
-};
-
-constexpr auto kFindFields = std::tuple{
-    MakeToolWireField(
-        "pattern", &FindWire::pattern,
-        {.description =
-             "Glob pattern relative to the search directory, e.g. "
-             "'src/**/*.cpp'. Without '/', e.g. '*.cpp', it matches file names "
-             "at any depth",
-         .required = true}),
-    MakeToolWireField(
-        "path", &FindWire::path,
-        {.description = "Directory to search in (default: current directory)"}),
-    MakeToolWireField(
-        "limit", &FindWire::limit,
-        {.description = "Maximum number of results (default: 1000)",
-         .minimum = 1,
-         .has_minimum = true}),
-};
-
-constexpr auto kLsFields = std::tuple{
-    MakeToolWireField(
-        "path", &LsWire::path,
-        {.description = "Directory to list (default: current directory)"}),
-    MakeToolWireField(
-        "limit", &LsWire::limit,
-        {.description = "Maximum number of entries to return (default: 500)",
-         .minimum = 1,
-         .has_minimum = true}),
-};
-
-constexpr auto kToolSearchFields = std::tuple{
-    MakeToolWireField(
-        "query", &ToolSearchWire::query,
-        {.description = "Search query for deferred tools.", .required = true}),
-    MakeToolWireField(
-        "limit", &ToolSearchWire::limit,
-        {.description = "Maximum number of tools to return. Defaults to 8.",
-         .minimum = 1,
-         .has_minimum = true}),
-};
-
-constexpr auto kCodemodeFields = std::tuple{
-    MakeToolWireField(
-        "code", &CodemodeWire::code,
-        {.description =
-             "JavaScript source code to execute inside an async function body "
-             "(top-level await and return supported)",
-         .required = true}),
-    MakeToolWireField(
-        "timeout_ms", &CodemodeWire::timeout_ms,
-        {.description =
-             "Optional wall-clock timeout in milliseconds (default: 120000, "
-             "clamped max: 600000)",
-         .minimum = 1,
-         .has_minimum = true,
-         .maximum = codemode::kMaxTimeoutMs,
-         .has_maximum = true}),
-    MakeToolWireField(
-        "max_output_tokens", &CodemodeWire::max_output_tokens,
-        {.description =
-             "Optional estimated output token budget override (default: 12500)",
-         .minimum = 1,
-         .has_minimum = true}),
-};
-
-template <typename W>
-constexpr auto FieldTableFor() {
-  if constexpr (std::same_as<W, ReadWire>) {
-    return kReadFields;
-  } else if constexpr (std::same_as<W, WriteWire>) {
-    return kWriteFields;
-  } else if constexpr (std::same_as<W, EditWire>) {
-    return kEditFields;
-  } else if constexpr (std::same_as<W, EditPairWire>) {
-    return kEditPairFields;
-  } else if constexpr (std::same_as<W, BashWire>) {
-    return kBashFields;
-  } else if constexpr (std::same_as<W, BashStopWire>) {
-    return kBashStopFields;
-  } else if constexpr (std::same_as<W, GrepWire>) {
-    return kGrepFields;
-  } else if constexpr (std::same_as<W, FindWire>) {
-    return kFindFields;
-  } else if constexpr (std::same_as<W, LsWire>) {
-    return kLsFields;
-  } else if constexpr (std::same_as<W, ToolSearchWire>) {
-    return kToolSearchFields;
-  } else if constexpr (std::same_as<W, CodemodeWire>) {
-    return kCodemodeFields;
-  } else {
-    static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
-  }
-}
-
-template <typename T>
-struct VectorElem {
-  static constexpr bool kIsVec = false;
-  using Type = void;
-};
-template <typename E>
-struct VectorElem<std::optional<std::vector<E>>> {
-  static constexpr bool kIsVec = true;
-  using Type = E;
-};
-
-template <typename T>
-struct IntOpt {
-  static constexpr bool kIsInt = false;
-};
-template <typename V>
-  requires(std::integral<V> && !std::same_as<V, bool>)
-struct IntOpt<std::optional<V>> {
-  static constexpr bool kIsInt = true;
-};
-
-template <typename W>
-consteval bool FieldTableLockedToStruct() {
-  constexpr auto kTable = FieldTableFor<W>();
-  constexpr std::size_t kN = std::tuple_size_v<decltype(kTable)>;
-  std::array<std::string_view, kN> keys{};
-  std::size_t idx = 0;
-  bool valid = true;
-  std::apply(
-      [&](const auto&... field) {
-        (([&] {
-           if (field.key.empty() || field.description.empty()) {
-             valid = false;
-           }
-           using MemberT = typename std::decay_t<decltype(field)>::MemberType;
-           if constexpr (VectorElem<MemberT>::kIsVec) {
-             if (field.min_items == 0) {
-               valid = false;
-             }
-           }
-           keys[idx++] = field.key;
-         }()),
-         ...);
-      },
-      kTable);
-  if (!valid) {
-    return false;
-  }
-  for (std::size_t i = 0; i < kN; ++i) {
-    for (std::size_t j = i + 1; j < kN; ++j) {
-      if (keys[i] == keys[j]) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-static_assert(FieldTableLockedToStruct<ReadWire>());
-static_assert(FieldTableLockedToStruct<WriteWire>());
-static_assert(FieldTableLockedToStruct<EditWire>());
-static_assert(FieldTableLockedToStruct<EditPairWire>());
-static_assert(FieldTableLockedToStruct<BashWire>());
-static_assert(FieldTableLockedToStruct<BashStopWire>());
-static_assert(FieldTableLockedToStruct<GrepWire>());
-static_assert(FieldTableLockedToStruct<FindWire>());
-static_assert(FieldTableLockedToStruct<LsWire>());
-static_assert(FieldTableLockedToStruct<ToolSearchWire>());
-static_assert(FieldTableLockedToStruct<CodemodeWire>());
-
-template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
-std::string BuildObjectSchema();
-
-template <typename W, typename MemberT>
-void WriteFieldSchema(pike::json::Writer& w,
-                      const ToolWireFieldDesc<W, MemberT>& f) {
-  w.BeginObject(f.key);
-  if constexpr (std::same_as<MemberT, std::optional<std::string>>) {
-    w.Field("type", "string");
-    w.Field("description", f.description);
-  } else if constexpr (std::same_as<MemberT, std::optional<bool>>) {
-    w.Field("type", "boolean");
-    w.Field("description", f.description);
-  } else if constexpr (std::same_as<MemberT, std::optional<double>>) {
-    w.Field("type", "number");
-    w.Field("description", f.description);
-  } else if constexpr (IntOpt<MemberT>::kIsInt) {
-    w.Field("type", "integer");
-    if (f.has_minimum) {
-      w.Field("minimum", f.minimum);
-    }
-    if (f.has_maximum) {
-      w.Field("maximum", f.maximum);
-    }
-    w.Field("description", f.description);
-  } else if constexpr (VectorElem<MemberT>::kIsVec) {
-    using Elem = typename VectorElem<MemberT>::Type;
-    w.Field("type", "array");
-    w.Field("minItems", f.min_items);
-    w.Field("description", f.description);
-    if constexpr (std::same_as<Elem, std::string>) {
-      w.RawField("items", R"({"type":"string"})");
-    } else {
-      w.RawField("items", BuildObjectSchema<Elem>());
-    }
-  } else {
-    static_assert(sizeof(W) == 0, "wire field type has no JSON Schema mapping");
-  }
-  w.EndObject();
-}
+static_assert(pike::json::IsValidWireStruct<ReadArgs>());
+static_assert(pike::json::IsValidWireStruct<WriteArgs>());
+static_assert(pike::json::IsValidWireStruct<EditPair>());
+static_assert(pike::json::IsValidWireStruct<EditArgs>());
+static_assert(pike::json::IsValidWireStruct<BashArgs>());
+static_assert(pike::json::IsValidWireStruct<BashStopArgs>());
+static_assert(pike::json::IsValidWireStruct<GrepParams>());
+static_assert(pike::json::IsValidWireStruct<FindParams>());
+static_assert(pike::json::IsValidWireStruct<LsParams>());
+static_assert(pike::json::IsValidWireStruct<ToolSearchArgs>());
+static_assert(pike::json::IsValidWireStruct<CodemodeArgs>());
 
 constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
   return key != "background";
 }
 
-template <typename W, bool (*IncludeField)(std::string_view)>
-std::string BuildObjectSchema() {
-  constexpr auto kTable = FieldTableFor<W>();
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", "object");
-  w.BeginObject("properties");
-  std::vector<std::string_view> required;
-  std::apply(
-      [&](const auto&... field) {
-        (([&] {
-           if constexpr (IncludeField != nullptr) {
-             if (!IncludeField(field.key)) {
-               return;
-             }
-           }
-           WriteFieldSchema(w, field);
-           if (field.required) {
-             required.push_back(field.key);
-           }
-         }()),
-         ...);
-      },
-      kTable);
-  w.EndObject();
-  w.BeginArray("required");
-  for (const std::string_view req : required) {
-    w.Elem(req);
-  }
-  w.EndArray();
-  w.Field("additionalProperties", false);
-  w.EndObject();
-  return w.Finish();
-}
-
-template <typename W, bool (*IncludeField)(std::string_view) = nullptr>
+template <typename T, bool (*IncludeField)(std::string_view) = nullptr>
 std::string_view CachedSchema() {
-  static const std::string kSchema = BuildObjectSchema<W, IncludeField>();
+  static const std::string kSchema =
+      pike::json::BuildJsonSchema<T>({.include_root_field = IncludeField});
   return kSchema;
 }
 
@@ -487,356 +250,31 @@ constexpr std::array<std::string_view, 5> kDefaultActiveToolsForegroundOnly = {
 constexpr std::array<std::string_view, 6> kDefaultActiveToolsWithBackground = {
     "read", "bash", "bash_stop", "edit", "write", "codemode"};
 
-template <typename W>
-pike::Status ParseToolWireObject(pike::json::View obj, W& out);
-
-template <typename MemberT>
-pike::Status ParseToolWireFieldValue(std::string_view key, pike::json::View val,
-                                     MemberT& dest) {
-  if constexpr (std::same_as<MemberT, std::optional<std::string>>) {
-    const auto s = val.AsString();
-    if (!s.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "field '" + std::string{key} + "' must be a string");
-    }
-    dest = std::string{*s};
-    return pike::Ok();
-  } else if constexpr (std::same_as<MemberT, std::optional<bool>>) {
-    const auto b = val.AsBool();
-    if (!b.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "field '" + std::string{key} + "' must be a boolean");
-    }
-    dest = b;
-    return pike::Ok();
-  } else if constexpr (std::same_as<MemberT, std::optional<double>>) {
-    const auto d = val.AsDouble();
-    if (!d.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "field '" + std::string{key} + "' must be a number");
-    }
-    dest = d;
-    return pike::Ok();
-  } else if constexpr (std::same_as<MemberT, std::optional<std::int64_t>>) {
-    const auto n = val.AsInt64();
-    if (!n.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "field '" + std::string{key} + "' must be an integer");
-    }
-    dest = n;
-    return pike::Ok();
-  } else if constexpr (std::same_as<MemberT, std::optional<std::uint64_t>>) {
-    const auto n = val.AsUint64();
-    if (!n.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "field '" + std::string{key} + "' must be a non-negative integer");
-    }
-    dest = n;
-    return pike::Ok();
-  } else if constexpr (VectorElem<MemberT>::kIsVec) {
-    using Elem = typename VectorElem<MemberT>::Type;
-    if (!val.IsArray()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "field '" + std::string{key} + "' must be an array");
-    }
-    std::vector<Elem> items;
-    items.reserve(val.Size());
-    for (auto it = val.ArrayIter(); it.Next();) {
-      const pike::json::View elem = it.Value();
-      if constexpr (std::same_as<Elem, std::string>) {
-        const auto s = elem.AsString();
-        if (!s.has_value()) {
-          return pike::Fail(
-              pike::ErrorCode::kInvalidArgument,
-              "field '" + std::string{key} + "' items must be strings");
-        }
-        items.emplace_back(*s);
-      } else {
-        Elem item{};
-        PIKE_TRY(ParseToolWireObject(elem, item));
-        items.push_back(std::move(item));
-      }
-    }
-    dest = std::move(items);
-    return pike::Ok();
-  } else {
-    static_assert(sizeof(MemberT) == 0, "wire field type has no JSON parser");
-  }
-}
-
-template <typename W>
-pike::Status ParseToolWireObject(pike::json::View obj, W& out) {
-  constexpr auto kTable = FieldTableFor<W>();
-  constexpr auto kAllowed = [](const auto& table) {
-    std::array<std::string_view,
-               std::tuple_size_v<std::decay_t<decltype(table)>>>
-        keys{};
-    std::size_t idx = 0;
-    std::apply([&](const auto&... field) { ((keys[idx++] = field.key), ...); },
-               table);
-    return keys;
-  }(kTable);
-  PIKE_TRY(obj.RejectUnknownKeys(kAllowed));
-
-  pike::Status status = pike::Ok();
-  std::apply(
-      [&](const auto&... field) {
-        (([&] {
-           if (!status.has_value()) {
-             return;
-           }
-           const pike::json::View val = obj.Find(field.key);
-           if (!val || val.IsNull()) {
-             return;
-           }
-           status =
-               ParseToolWireFieldValue(field.key, val, out.*(field.member));
-         }()),
-         ...);
-      },
-      kTable);
-  return status;
-}
-
 template <typename T>
-pike::Result<T> ParseArguments(std::string_view tool,
-                               std::string_view arguments) {
-  auto doc = pike::json::ParseDoc(arguments);
-  if (!doc.has_value()) {
+pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
+                          const pike::json::DecodePolicy& policy = {}) {
+  auto parsed = pike::json::FromJsonString<T>(arguments, policy);
+  if (!parsed.has_value()) {
     return pike::Fail(
         pike::ErrorCode::kToolValidationFailed,
         std::string{tool} +
             ": arguments are not valid JSON for the tool schema: " +
-            doc.error().message);
+            parsed.error().message);
   }
-  T parsed{};
-  if (const pike::Status st = ParseToolWireObject(doc->Root(), parsed);
-      !st.has_value()) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        std::string{tool} +
-            ": arguments are not valid JSON for the tool schema: " +
-            st.error().message);
-  }
-  return parsed;
+  return std::move(*parsed);
 }
 
-pike::Error MissingRequired(std::string_view tool, std::string_view field) {
-  return pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                         std::string{tool} +
-                             ": missing required string field '" +
-                             std::string{field} + "'");
-}
-
-pike::Result<std::string> RequireNonEmpty(std::string_view tool,
-                                          std::string_view field,
-                                          std::optional<std::string>& opt,
-                                          bool trim = false) {
-  if (!opt.has_value()) {
-    return std::unexpected(MissingRequired(tool, field));
+pike::Status CheckNonEmpty(std::string_view tool, std::string_view field,
+                           std::string& value, bool trim = false) {
+  if (trim) {
+    value = std::string{pike::TrimAscii(value)};
   }
-  std::string val = trim ? std::string{pike::TrimAscii(*opt)} : std::move(*opt);
-  if (val.empty()) {
+  if (value.empty()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       std::string{tool} + ": " + std::string{field} +
                           " must be a non-empty string");
   }
-  return val;
-}
-
-pike::Result<std::uint64_t> CheckPositiveLimit(
-    std::string_view tool, std::optional<std::uint64_t> limit,
-    std::uint64_t fallback, std::string_view zero_msg = "limit must be >= 1") {
-  if (limit.has_value() && *limit == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      std::string{tool} + ": " + std::string{zero_msg});
-  }
-  return limit.value_or(fallback);
-}
-
-pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
-  if (!wire.edits.has_value()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit: missing required array field 'edits'");
-  }
-  if (wire.edits->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit: edits must contain at least one replacement");
-  }
-  std::vector<EditPair> edits;
-  edits.reserve(wire.edits->size());
-  for (std::size_t i = 0; i < wire.edits->size(); ++i) {
-    EditPairWire& e = (*wire.edits)[i];
-    const std::string label = "edits[" + std::to_string(i) + "]";
-    if (!e.old_text.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "edit: " + label + ": missing required string field 'old_text'");
-    }
-    if (!e.new_text.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "edit: " + label + ": missing required string field 'new_text'");
-    }
-    if (e.old_text->empty()) {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "edit: " + label + ".old_text must be a non-empty string");
-    }
-    edits.push_back({.old_text = std::move(*e.old_text),
-                     .new_text = std::move(*e.new_text)});
-  }
-  return edits;
-}
-
-pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<ReadWire>(call.name, call.arguments)));
-  PIKE_ASSIGN_OR_RETURN(
-      std::string path,
-      RequireNonEmpty(call.name, "path", wire.path, /*trim=*/true));
-  return ReadArgs{
-      .path = std::move(path), .offset = wire.offset, .limit = wire.limit};
-}
-
-pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<WriteWire>(call.name, call.arguments)));
-  if (!wire.path.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "path"));
-  }
-  if (!wire.content.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "content"));
-  }
-  if (wire.path->empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "write: path must be a non-empty string");
-  }
-  return WriteArgs{.path = std::move(*wire.path),
-                   .content = std::move(*wire.content)};
-}
-
-pike::Result<EditArgs> ValidateEdit(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<EditWire>(call.name, call.arguments)));
-  PIKE_ASSIGN_OR_RETURN(std::string path,
-                        RequireNonEmpty(call.name, "path", wire.path));
-  PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits, NormalizeEdits(wire));
-  return EditArgs{.path = std::move(path), .edits = std::move(edits)};
-}
-
-pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call,
-                                    const BuiltinValidationOptions& options) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<BashWire>(call.name, call.arguments)));
-  if (!options.background_tasks_enabled && wire.background.has_value()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "bash: 'background' parameter is not enabled in this "
-                      "session mode");
-  }
-  if (!wire.command.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "command"));
-  }
-  PIKE_TRY(bash_kernel::ValidateBashWireSemantics(wire));
-  return BashArgs{.command = std::move(*wire.command),
-                  .timeout_seconds = wire.timeout,
-                  .background = wire.background};
-}
-
-pike::Result<BashStopArgs> ValidateBashStop(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(
-      auto wire, (ParseArguments<BashStopWire>(call.name, call.arguments)));
-  PIKE_ASSIGN_OR_RETURN(
-      std::string id, RequireNonEmpty(call.name, "id", wire.id, /*trim=*/true));
-  return BashStopArgs{.id = std::move(id)};
-}
-
-pike::Result<GrepParams> ValidateGrep(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<GrepWire>(call.name, call.arguments)));
-  PIKE_ASSIGN_OR_RETURN(std::string pattern,
-                        RequireNonEmpty(call.name, "pattern", wire.pattern));
-  PIKE_ASSIGN_OR_RETURN(
-      std::uint64_t limit,
-      CheckPositiveLimit(call.name, wire.limit, kDefaultGrepLimit));
-  return GrepParams{
-      .pattern = std::move(pattern),
-      .path = std::move(wire.path),
-      .glob = std::move(wire.glob),
-      .ignore_case = wire.ignore_case.value_or(false),
-      .literal = wire.literal.value_or(false),
-      .context = wire.context.value_or(0),
-      .limit = limit,
-  };
-}
-
-pike::Result<FindParams> ValidateFind(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(auto wire,
-                        (ParseArguments<FindWire>(call.name, call.arguments)));
-  PIKE_ASSIGN_OR_RETURN(std::string pattern,
-                        RequireNonEmpty(call.name, "pattern", wire.pattern));
-  PIKE_ASSIGN_OR_RETURN(
-      std::uint64_t limit,
-      CheckPositiveLimit(call.name, wire.limit, kDefaultFindLimit));
-  return FindParams{
-      .pattern = std::move(pattern),
-      .path = std::move(wire.path),
-      .limit = limit,
-  };
-}
-
-pike::Result<LsParams> ValidateLs(const ToolCallRequest& call) {
-  const std::string_view raw = call.arguments.empty()
-                                   ? std::string_view{"{}"}
-                                   : std::string_view{call.arguments};
-  PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<LsWire>(call.name, raw)));
-  PIKE_ASSIGN_OR_RETURN(
-      std::uint64_t limit,
-      CheckPositiveLimit(call.name, wire.limit, kDefaultLsLimit));
-  return LsParams{.path = std::move(wire.path), .limit = limit};
-}
-
-pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(
-      auto wire, (ParseArguments<ToolSearchWire>(call.name, call.arguments)));
-  if (!wire.query.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "query"));
-  }
-  if (!pike::HasNonWhitespace(*wire.query)) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "tool_search: query must not be empty");
-  }
-  PIKE_ASSIGN_OR_RETURN(
-      std::uint64_t limit,
-      CheckPositiveLimit(call.name, wire.limit, kDefaultToolSearchLimit,
-                         "limit must be a positive integer"));
-  return ToolSearchArgs{.query = std::move(*wire.query), .limit = limit};
-}
-
-pike::Result<CodemodeArgs> ValidateCodemode(const ToolCallRequest& call) {
-  PIKE_ASSIGN_OR_RETURN(
-      auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
-  if (!wire.code.has_value()) {
-    return std::unexpected(MissingRequired(call.name, "code"));
-  }
-  if (!pike::HasNonWhitespace(*wire.code)) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "codemode: code must not be empty");
-  }
-  if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0U) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "codemode: timeout_ms must be >= 1");
-  }
-  if (wire.max_output_tokens.has_value() && *wire.max_output_tokens == 0U) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "codemode: max_output_tokens must be >= 1");
-  }
-  return CodemodeArgs{
-      .code = std::move(*wire.code),
-      .timeout_ms = wire.timeout_ms,
-      .max_output_tokens = wire.max_output_tokens,
-  };
+  return pike::Ok();
 }
 
 }  // namespace
@@ -862,7 +300,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "estimated-token budgets. Prefer parallel read calls for "
               "multiple files, call read directly for known paths, and do not "
               "re-read solely to verify a successful edit or write.",
-          .parameters_schema = CachedSchema<ReadWire>(),
+          .parameters_schema = CachedSchema<ReadArgs>(),
       },
       {
           .name = "bash",
@@ -876,7 +314,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "Execute a bash command in the current working directory. "
               "Returns stdout and stderr. Optionally provide a timeout in "
               "seconds.",
-          .parameters_schema = CachedSchema<BashWire, ExcludeBackgroundField>(),
+          .parameters_schema = CachedSchema<BashArgs, ExcludeBackgroundField>(),
       },
       {
           .name = "bash_stop",
@@ -890,7 +328,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "Gracefully stop a running background bash job (SIGTERM, then "
               "SIGKILL after grace) and return its final bounded output and "
               "status.",
-          .parameters_schema = CachedSchema<BashStopWire>(),
+          .parameters_schema = CachedSchema<BashStopArgs>(),
       },
       {
           .name = "edit",
@@ -904,7 +342,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .description =
               "Edit a file with one or more unique, non-overlapping exact-text "
               "replacements, all matched against the original content.",
-          .parameters_schema = CachedSchema<EditWire>(),
+          .parameters_schema = CachedSchema<EditArgs>(),
       },
       {
           .name = "write",
@@ -916,7 +354,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .description =
               "Write content to a file, creating missing parent directories "
               "and overwriting an existing file.",
-          .parameters_schema = CachedSchema<WriteWire>(),
+          .parameters_schema = CachedSchema<WriteArgs>(),
       },
       {
           .name = "grep",
@@ -930,7 +368,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "file paths and line numbers. Respects .gitignore. Output is "
               "truncated to 100 matches or 50KB (whichever is hit first). Long "
               "lines are truncated to 500 chars.",
-          .parameters_schema = CachedSchema<GrepWire>(),
+          .parameters_schema = CachedSchema<GrepParams>(),
       },
       {
           .name = "find",
@@ -943,7 +381,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "Search for files by glob pattern. Returns matching file paths "
               "relative to the search directory. Respects .gitignore. Output "
               "is truncated to 1000 results or 50KB (whichever is hit first).",
-          .parameters_schema = CachedSchema<FindWire>(),
+          .parameters_schema = CachedSchema<FindParams>(),
       },
       {
           .name = "ls",
@@ -956,7 +394,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "List directory contents. Returns entries sorted alphabetically, "
               "with '/' suffix for directories. Includes dotfiles. Output is "
               "truncated to 500 entries or 50KB (whichever is hit first).",
-          .parameters_schema = CachedSchema<LsWire>(),
+          .parameters_schema = CachedSchema<LsParams>(),
       },
       {
           .name = "tool_search",
@@ -973,7 +411,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "provided to you upfront, and you should use this tool "
               "(`tool_search`) to search for the required tools. For MCP tool "
               "discovery, always use `tool_search`.",
-          .parameters_schema = CachedSchema<ToolSearchWire>(),
+          .parameters_schema = CachedSchema<ToolSearchArgs>(),
       },
       {
           .name = "codemode",
@@ -993,7 +431,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "available inside the sandbox. Each call runs in a fresh worker "
               "with a frozen globalThis; use local variables (const/let) "
               "rather than assigning properties on globalThis.",
-          .parameters_schema = CachedSchema<CodemodeWire>(),
+          .parameters_schema = CachedSchema<CodemodeArgs>(),
       },
   }};
   return kSpecs;
@@ -1023,8 +461,8 @@ const ToolSpec* FindTool(std::string_view name,
 
 std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
   return background_tasks_enabled
-             ? CachedSchema<BashWire>()
-             : CachedSchema<BashWire, ExcludeBackgroundField>();
+             ? CachedSchema<BashArgs>()
+             : CachedSchema<BashArgs, ExcludeBackgroundField>();
 }
 
 bool IsCoreBuiltinToolName(std::string_view name,
@@ -1036,47 +474,6 @@ bool IsCoreBuiltinToolName(std::string_view name,
 bool IsMcpToolName(std::string_view name) noexcept {
   return name.starts_with("mcp__") || name == "list_mcp_resources" ||
          name == "list_mcp_resource_templates" || name == "read_mcp_resource";
-}
-
-void AppendJsonEscaped(std::string& out, std::string_view text) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  out.push_back('"');
-  for (const char raw : text) {
-    const auto c = static_cast<unsigned char>(raw);
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\b':
-        out += "\\b";
-        break;
-      case '\f':
-        out += "\\f";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20) {
-          out += "\\u00";
-          out.push_back(kHex[c >> 4]);
-          out.push_back(kHex[c & 0x0F]);
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  out.push_back('"');
 }
 
 ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content) {
@@ -1101,43 +498,81 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     const BuiltinValidationOptions& options) {
   switch (kind) {
     case ToolKind::kRead: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateRead(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<ReadArgs>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "path", args.path, /*trim=*/true));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kWrite: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateWrite(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<WriteArgs>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "path", args.path));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kEdit: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateEdit(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<EditArgs>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "path", args.path));
+      for (std::size_t i = 0; i < args.edits.size(); ++i) {
+        if (args.edits[i].old_text.empty()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "edit: edits[" + std::to_string(i) +
+                                "].old_text must be a non-empty string");
+        }
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kBash: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateBash(call, options));
+      pike::json::DecodePolicy policy{};
+      if (!options.background_tasks_enabled) {
+        policy.include_root_field = ExcludeBackgroundField;
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<BashArgs>(call.name, call.arguments, policy));
+      PIKE_TRY(bash_kernel::ValidateBashSemantics(args));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kBashStop: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateBashStop(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<BashStopArgs>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "id", args.id, /*trim=*/true));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateGrep(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<GrepParams>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kFind: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateFind(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<FindParams>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kLs: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateLs(call));
+      const std::string_view raw = call.arguments.empty()
+                                       ? std::string_view{"{}"}
+                                       : std::string_view{call.arguments};
+      PIKE_ASSIGN_OR_RETURN(auto args, ParseArgs<LsParams>(call.name, raw));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kToolSearch: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateToolSearch(call));
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<ToolSearchArgs>(call.name, call.arguments));
+      if (!pike::HasNonWhitespace(args.query)) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "tool_search: query must not be empty");
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kCodemode: {
-      PIKE_ASSIGN_OR_RETURN(auto args, ValidateCodemode(call));
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<CodemodeArgs>(call.name, call.arguments));
+      if (!pike::HasNonWhitespace(args.code)) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "codemode: code must not be empty");
+      }
       return ValidatedArgs{std::move(args)};
     }
   }
@@ -1180,6 +615,4 @@ pike::Status ValidateDynamicParametersSchema(std::string_view tool_name,
   return pike::Ok();
 }
 
-}  // namespace detail
-
-}  // namespace pike::tools
+}  // namespace pike::tools::detail

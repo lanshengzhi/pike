@@ -3,10 +3,11 @@
 #include "BashKernelTypes.hpp"
 #include "BashPrepare.hpp"
 #include "BashRender.hpp"
+#include "pike/support/AsyncOpAwaiter.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 
 #include <algorithm>
 #include <chrono>
-#include <coroutine>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -41,97 +42,6 @@ pike::Error MakeMaxBackgroundJobsError(std::size_t max_jobs) {
           "): stop one with bash_stop or wait for completion");
 }
 
-// Single-shot coroutine awaiter for `BashExecutor::StartStopJob`.
-class StopJobAwaiter {
- public:
-  StopJobAwaiter(pike::WeakHandle<BashExecutor> owner, std::string job_id)
-      : owner_(std::move(owner)), job_id_(std::move(job_id)) {}
-
-  StopJobAwaiter(const StopJobAwaiter&) = delete;
-  StopJobAwaiter& operator=(const StopJobAwaiter&) = delete;
-  StopJobAwaiter(StopJobAwaiter&&) = delete;
-  StopJobAwaiter& operator=(StopJobAwaiter&&) = delete;
-
-  ~StopJobAwaiter() {
-    if (state_ != nullptr) {
-      state_->detached = true;
-      state_->awaiting = {};
-      if (!state_->done) {
-        state_->done = true;
-        pike::AsyncOp inner = std::move(state_->op);
-        state_->op = {};
-        inner.Cancel();
-      }
-    }
-  }
-
-  [[nodiscard]] bool await_ready() noexcept { return false; }
-
-  [[nodiscard]] bool await_suspend(std::coroutine_handle<> awaiting) {
-    BashExecutor* exec = owner_.Get();
-    if (exec == nullptr) {
-      immediate_ =
-          pike::Fail(pike::ErrorCode::kCancelled, "bash executor destroyed");
-      return false;
-    }
-    auto state = std::make_shared<SharedState>();
-    state->awaiting = awaiting;
-    state->suspending = true;
-    state_ = state;
-
-    pike::AsyncOp op = exec->StartStopJob(
-        job_id_, [state](pike::Result<BashExecutor::StopResult> res) {
-          if (state->done) {
-            return;
-          }
-          state->done = true;
-          state->op = {};
-          if (res.has_value()) {
-            state->result.emplace(std::move(res->completed));
-          } else {
-            state->result.emplace(std::unexpected(std::move(res.error())));
-          }
-          if (!state->suspending && !state->detached && state->awaiting) {
-            const auto handle = std::exchange(state->awaiting, {});
-            handle.resume();
-          }
-        });
-
-    if (state->done) {
-      state->suspending = false;
-      return false;
-    }
-    state->op = std::move(op);
-    state->suspending = false;
-    return !state->done;
-  }
-
-  [[nodiscard]] pike::Result<BackgroundJobCompleted> await_resume() {
-    if (state_ != nullptr && state_->result.has_value()) {
-      return std::move(*state_->result);
-    }
-    if (immediate_.has_value()) {
-      return std::move(*immediate_);
-    }
-    return pike::Fail(pike::ErrorCode::kCancelled, "stop cancelled");
-  }
-
- private:
-  struct SharedState {
-    std::coroutine_handle<> awaiting{};
-    pike::AsyncOp op{};
-    std::optional<pike::Result<BackgroundJobCompleted>> result{};
-    bool suspending{false};
-    bool done{false};
-    bool detached{false};
-  };
-
-  pike::WeakHandle<BashExecutor> owner_{};
-  std::string job_id_{};
-  std::shared_ptr<SharedState> state_{};
-  std::optional<pike::Result<BackgroundJobCompleted>> immediate_{};
-};
-
 }  // namespace
 
 struct BashExecutor::Execution {
@@ -145,8 +55,7 @@ struct BashExecutor::Execution {
             bool bg_requested, std::optional<std::uint64_t> fg_timeout_ms,
             std::optional<std::uint64_t> req_timeout_ms,
             std::optional<std::uint64_t> bg_hard_timeout_ms, bool clamped)
-      : loop(loop_ref),
-        started_at(start_time),
+      : started_at(start_time),
         started_ms(start_epoch_ms),
         display_command(std::move(display_cmd)),
         shaper(budget, std::move(spill_cfg)),
@@ -158,36 +67,17 @@ struct BashExecutor::Execution {
         foreground_timeout_ms(fg_timeout_ms),
         requested_timeout_ms(req_timeout_ms),
         background_hard_timeout_ms(bg_hard_timeout_ms),
-        timeout_clamped(clamped) {}
-
-  void CancelDetachTimer() noexcept {
-    if (detach_timer_op != 0) {
-      (void)loop.CancelTimer(detach_timer_op);
-      detach_timer_op = 0;
-    }
-  }
-
-  void CancelSettleTimer() noexcept {
-    if (settle_timer_op != 0) {
-      (void)loop.CancelTimer(settle_timer_op);
-      settle_timer_op = 0;
-    }
-  }
-
-  void CancelHardTimeoutTimer() noexcept {
-    if (hard_timeout_timer_op != 0) {
-      (void)loop.CancelTimer(hard_timeout_timer_op);
-      hard_timeout_timer_op = 0;
-    }
-  }
+        timeout_clamped(clamped),
+        detach_timer(loop_ref),
+        settle_timer(loop_ref),
+        hard_timeout_timer(loop_ref) {}
 
   void CancelAllTimers() noexcept {
-    CancelDetachTimer();
-    CancelSettleTimer();
-    CancelHardTimeoutTimer();
+    (void)detach_timer.Cancel();
+    (void)settle_timer.Cancel();
+    (void)hard_timeout_timer.Cancel();
   }
 
-  pike::EventLoop& loop;
   Phase phase{Phase::kForeground};
   pike::OpId proc_op{0};
   pike::EventLoop::Deadline started_at;
@@ -203,9 +93,9 @@ struct BashExecutor::Execution {
   std::optional<std::uint64_t> requested_timeout_ms{};
   std::optional<std::uint64_t> background_hard_timeout_ms{};
   bool timeout_clamped{false};
-  pike::OpId detach_timer_op{0};
-  pike::OpId settle_timer_op{0};
-  pike::OpId hard_timeout_timer_op{0};
+  pike::ScopedLoopTimer detach_timer;
+  pike::ScopedLoopTimer settle_timer;
+  pike::ScopedLoopTimer hard_timeout_timer;
   bool interrupt_requested{false};
   bool cap_overflow_timeout{false};
   std::size_t cap_overflow_max_jobs{0};
@@ -306,11 +196,10 @@ std::vector<BackgroundJobSnapshot> BashExecutor::ActiveSnapshots() const {
 
 void BashExecutor::ScheduleHardTimeout(const std::shared_ptr<Execution>& exec,
                                        std::uint64_t timeout_ms) {
-  exec->CancelHardTimeoutTimer();
   const auto weak = lifetime_.Weak();
   const pike::EventLoop::Milliseconds delay{
       static_cast<std::int64_t>(timeout_ms)};
-  exec->hard_timeout_timer_op = loop_.ScheduleTimerAfter(
+  exec->hard_timeout_timer.ScheduleAfter(
       delay, [weak, exec]() { HandleHardTimeoutExpired(weak, exec); });
 }
 
@@ -323,12 +212,13 @@ void BashExecutor::HandleOutput(const pike::WeakHandle<BashExecutor>& owner,
     return;
   }
   if (exec->phase == Execution::Phase::kDetached) {
-    (void)exec->shaper.FeedRaw(data);
+    (void)exec->shaper.FeedRaw(data, /*capture_live=*/false);
     return;
   }
-  const std::string sanitized = exec->shaper.FeedRaw(data);
-  if (exec->emit_output_observer && !sanitized.empty() &&
-      !exec->shaper.IsBinary()) {
+  const bool want_live =
+      exec->emit_output_observer && static_cast<bool>(cur->output_observer_);
+  const std::string sanitized = exec->shaper.FeedRaw(data, want_live);
+  if (want_live && !sanitized.empty() && !exec->shaper.IsBinary()) {
     if (auto on_output = cur->output_observer_) {
       on_output(ToolOutputChunk{
           .tool_call_id = exec->request.id,
@@ -394,18 +284,15 @@ void BashExecutor::RequestInterrupt(const pike::WeakHandle<BashExecutor>& owner,
   (void)cur->procs_.Cancel(exec->proc_op);
   const pike::EventLoop::Milliseconds settle_wait = std::max(
       pike::EventLoop::Milliseconds{0}, cur->config_.interrupt_settle_wait);
-  exec->settle_timer_op =
-      cur->loop_.ScheduleTimerAfter(settle_wait, [owner, exec]() {
-        exec->settle_timer_op = 0;
-        CompleteForeground(owner.Get(), exec,
-                           bash_kernel::Aborted{.still_stopping = true});
-      });
+  exec->settle_timer.ScheduleAfter(settle_wait, [owner, exec]() {
+    CompleteForeground(owner.Get(), exec,
+                       bash_kernel::Aborted{.still_stopping = true});
+  });
 }
 
 void BashExecutor::HandleHardTimeoutExpired(
     const pike::WeakHandle<BashExecutor>& owner,
     const std::shared_ptr<Execution>& exec) {
-  exec->hard_timeout_timer_op = 0;
   if (exec->phase == Execution::Phase::kFinished || exec->stop_requested ||
       exec->hard_timed_out || exec->interrupt_requested) {
     return;
@@ -415,14 +302,13 @@ void BashExecutor::HandleHardTimeoutExpired(
     return;
   }
   exec->hard_timed_out = true;
-  exec->CancelDetachTimer();
+  (void)exec->detach_timer.Cancel();
   (void)cur->procs_.Cancel(exec->proc_op);
 }
 
 void BashExecutor::HandleDetachWindowExpired(
     const pike::WeakHandle<BashExecutor>& owner,
     const std::shared_ptr<Execution>& exec) {
-  exec->detach_timer_op = 0;
   if (exec->phase != Execution::Phase::kForeground ||
       exec->interrupt_requested || exec->hard_timed_out) {
     return;
@@ -444,7 +330,7 @@ void BashExecutor::HandleDetachWindowExpired(
       cur->foreground_executions_.erase(exec->proc_op);
       (void)cur->procs_.Cancel(exec->proc_op);
     }
-    (void)exec->shaper.FlushLive();
+    (void)exec->shaper.FlushLive(/*capture_live=*/false);
     (void)exec->shaper.Finish();
     if (auto cb = std::move(exec->on_complete)) {
       cb(FailOutcome(exec->request,
@@ -465,7 +351,7 @@ void BashExecutor::HandleDetachWindowExpired(
   if (exec->proc_op != 0) {
     cur->foreground_executions_.erase(exec->proc_op);
   }
-  exec->CancelSettleTimer();
+  (void)exec->settle_timer.Cancel();
   exec->phase = Execution::Phase::kDetached;
   exec->seq = seq;
   exec->job_id = job_id;
@@ -517,9 +403,10 @@ void BashExecutor::CompleteForeground(BashExecutor* cur,
     cur->foreground_executions_.erase(exec->proc_op);
   }
   const std::uint64_t wall_ms = ElapsedWallMs(exec->started_at);
-  const std::string trailing = exec->shaper.FlushLive();
-  if (cur != nullptr && exec->emit_output_observer && !trailing.empty() &&
-      !exec->shaper.IsBinary()) {
+  const bool want_live = cur != nullptr && exec->emit_output_observer &&
+                         static_cast<bool>(cur->output_observer_);
+  const std::string trailing = exec->shaper.FlushLive(want_live);
+  if (want_live && !trailing.empty() && !exec->shaper.IsBinary()) {
     if (auto on_output = cur->output_observer_) {
       on_output(ToolOutputChunk{
           .tool_call_id = exec->request.id,
@@ -560,7 +447,7 @@ void BashExecutor::CompleteDetached(const std::shared_ptr<Execution>& exec,
   running_jobs_.erase(exec->job_id);
 
   const std::uint64_t wall_ms = ElapsedWallMs(exec->started_at);
-  (void)exec->shaper.FlushLive();
+  (void)exec->shaper.FlushLive(/*capture_live=*/false);
   bash_kernel::BashOutputSummary summary = exec->shaper.Finish();
 
   const bash_kernel::ExecutionStop stop =
@@ -658,11 +545,6 @@ pike::AsyncOp BashExecutor::StartBashInternal(
     const BashSessionEnv& bash_env, bool allow_background,
     bool emit_output_observer, bash_kernel::BashBudget budget,
     ToolCallback on_complete, RawBashCallback on_raw_complete) {
-  const tool_wire::BashWire wire{
-      .command = args.command,
-      .timeout = args.timeout_seconds,
-      .background = args.background,
-  };
   const bash_kernel::BashPrepareConfig prepare_cfg{
       .workspace_root = workspace_root_,
       .background_tasks_enabled = allow_background,
@@ -672,7 +554,7 @@ pike::AsyncOp BashExecutor::StartBashInternal(
               : 0U,
   };
   pike::Result<bash_kernel::BashRequest> prepared =
-      bash_kernel::PrepareBashRequest(wire, prepare_cfg, bash_env);
+      bash_kernel::PrepareBashRequest(args, prepare_cfg, bash_env);
   if (!prepared.has_value()) {
     if (on_raw_complete) {
       on_raw_complete(std::unexpected(std::move(prepared.error())));
@@ -778,9 +660,9 @@ pike::AsyncOp BashExecutor::StartBashInternal(
           static_cast<std::int64_t>(*prepared->foreground_timeout_ms)};
     }
     if (detach_delay.has_value()) {
-      exec->detach_timer_op = loop_.ScheduleTimerAfter(
-          *detach_delay,
-          [owner, exec]() { HandleDetachWindowExpired(owner, exec); });
+      exec->detach_timer.ScheduleAfter(*detach_delay, [owner, exec]() {
+        HandleDetachWindowExpired(owner, exec);
+      });
     }
   }
 
@@ -835,7 +717,7 @@ pike::AsyncOp BashExecutor::StartStopJob(std::string_view job_id,
 
   if (!job.stop_requested && !job.hard_timed_out) {
     job.stop_requested = true;
-    job.CancelHardTimeoutTimer();
+    (void)job.hard_timeout_timer.Cancel();
     (void)procs_.Cancel(job.proc_op);
   }
 
@@ -853,7 +735,27 @@ pike::AsyncOp BashExecutor::StartStopJob(std::string_view job_id,
 
 pike::Task<pike::Result<BackgroundJobCompleted>> BashExecutor::StopJobCoroutine(
     pike::WeakHandle<BashExecutor> owner, std::string job_id) {
-  co_return co_await StopJobAwaiter{std::move(owner), std::move(job_id)};
+  co_return co_await pike::AwaitAsyncOp<pike::Result<BackgroundJobCompleted>>(
+      std::move(owner),
+      [job_id = std::move(job_id)](BashExecutor& exec,
+                                   auto done) mutable -> pike::AsyncOp {
+        return exec.StartStopJob(
+            job_id, [done = std::move(done)](
+                        pike::Result<BashExecutor::StopResult> res) mutable {
+              if (res.has_value()) {
+                done(std::move(res->completed));
+              } else {
+                done(std::unexpected(std::move(res.error())));
+              }
+            });
+      },
+      [](pike::AsyncAbortReason reason)
+          -> pike::Result<BackgroundJobCompleted> {
+        return pike::Fail(pike::ErrorCode::kCancelled,
+                          reason == pike::AsyncAbortReason::kOwnerDestroyed
+                              ? "bash executor destroyed"
+                              : "stop cancelled");
+      });
 }
 
 pike::Task<pike::Result<BackgroundJobCompleted>> BashExecutor::StopJob(
@@ -908,7 +810,7 @@ std::vector<BackgroundJobSnapshot> BashExecutor::TerminateAllForTeardown(
     job->phase = Execution::Phase::kFinished;
     job->CancelAllTimers();
     (void)procs_.Cancel(job->proc_op);
-    (void)job->shaper.FlushLive();
+    (void)job->shaper.FlushLive(/*capture_live=*/false);
     (void)job->shaper.Finish();
     for (StopWaiter& waiter : job->stop_waiters) {
       waiters.push_back(std::move(waiter));

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "BashKernelTypes.hpp"
 #include "BuiltinSearchTools.hpp"
+#include "ReadKernel.hpp"
 #include "ToolSearchRanker.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -41,11 +43,7 @@ struct ToolSpec {
   std::string_view parameters_schema;
 };
 
-struct ReadArgs {
-  std::string path{};
-  std::optional<std::int64_t> offset{};
-  std::optional<std::uint64_t> limit{};
-};
+using read_kernel::ReadArgs;
 
 struct WriteArgs {
   std::string path{};
@@ -62,15 +60,8 @@ struct EditArgs {
   std::vector<EditPair> edits{};
 };
 
-struct BashArgs {
-  std::string command{};
-  std::optional<double> timeout_seconds{};
-  std::optional<bool> background{};
-};
-
-struct BashStopArgs {
-  std::string id{};
-};
+using bash_kernel::BashArgs;
+using bash_kernel::BashStopArgs;
 
 struct ToolSearchArgs {
   std::string query{};
@@ -97,8 +88,6 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 [[nodiscard]] bool IsCoreBuiltinToolName(
     std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;
-
-void AppendJsonEscaped(std::string& out, std::string_view text);
 
 [[nodiscard]] ToolOutcome OkOutcome(const ToolCallRequest& request,
                                     std::string content);

@@ -175,23 +175,24 @@ namespace {
 
 // --- UTF-8 Codepoint / Quarter-Token Measurement ---
 
-constexpr std::uint64_t TokenQuarters(char32_t cp) noexcept {
-  if (cp <= 0x7FU) return 1U;
-  const bool wide =
-      (cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
-      (cp >= 0xA960U && cp <= 0xA97FU) || (cp >= 0xAC00U && cp <= 0xD7FFU) ||
-      (cp >= 0xF900U && cp <= 0xFAFFU) || (cp >= 0xFE10U && cp <= 0xFE1FU) ||
-      (cp >= 0xFE30U && cp <= 0xFE6FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
-      (cp >= 0x1B000U && cp <= 0x1B2FFU) ||
-      (cp >= 0x1F000U && cp <= 0x1FAFFU) || (cp >= 0x20000U && cp <= 0x3FFFFU);
-  return wide ? 4U : 2U;
-}
-
 CodepointSlice SliceUtf8(std::string_view text, std::uint64_t max_cps,
                          std::uint64_t max_q) noexcept {
   std::size_t i = 0U;
   std::uint64_t count = 0U, quarters = 0U;
-  while (i < text.size() && count < max_cps) {
+  while (i < text.size() && count < max_cps && quarters < max_q) {
+    if (static_cast<unsigned char>(text[i]) < 0x80U) {
+      const auto limit = static_cast<std::size_t>(std::min<std::uint64_t>(
+          {text.size() - i, max_cps - count, max_q - quarters}));
+      const std::size_t start = i;
+      const std::size_t end = i + limit;
+      while (i < end && static_cast<unsigned char>(text[i]) < 0x80U) {
+        ++i;
+      }
+      const std::uint64_t run = i - start;
+      count += run;
+      quarters += run;
+      continue;
+    }
     std::size_t next = i;
     char32_t cp = 0xFFFDU;
     if (!pike::utf8::DecodeNext(text, next, cp)) {

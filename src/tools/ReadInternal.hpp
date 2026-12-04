@@ -158,6 +158,18 @@ inline bool StartsWithBytes(std::span<const std::byte> bytes, std::size_t off,
 
 // Stage 2 & 3 (text): UTF-8 sanitization, decoding, measurement, and text
 // projection.
+constexpr std::uint64_t TokenQuarters(char32_t cp) noexcept {
+  if (cp <= 0x7FU) return 1U;
+  const bool wide =
+      (cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+      (cp >= 0xA960U && cp <= 0xA97FU) || (cp >= 0xAC00U && cp <= 0xD7FFU) ||
+      (cp >= 0xF900U && cp <= 0xFAFFU) || (cp >= 0xFE10U && cp <= 0xFE1FU) ||
+      (cp >= 0xFE30U && cp <= 0xFE6FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
+      (cp >= 0x1B000U && cp <= 0x1B2FFU) ||
+      (cp >= 0x1F000U && cp <= 0x1FAFFU) || (cp >= 0x20000U && cp <= 0x3FFFFU);
+  return wide ? 4U : 2U;
+}
+
 void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
                  std::string& out);
 [[nodiscard]] std::string SanitizeUtf8(std::string_view raw);
