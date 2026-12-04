@@ -5,11 +5,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::json {
@@ -75,51 +78,71 @@ Value ConvertVal(yyjson_val* val) {
   }
 }
 
-yyjson_mut_val* BuildMutVal(yyjson_mut_doc* doc, const Value& value) {
-  if (value.IsNull()) {
-    return yyjson_mut_null(doc);
-  }
-  if (const auto b = value.AsBool()) {
-    return yyjson_mut_bool(doc, *b);
-  }
-  if (value.IsInt()) {
-    return yyjson_mut_sint(doc, std::get<std::int64_t>(value.Raw()));
-  }
-  if (value.IsUint()) {
-    return yyjson_mut_uint(doc, std::get<std::uint64_t>(value.Raw()));
-  }
-  if (value.IsNumber()) {
-    const double d = std::get<double>(value.Raw());
-    if (!std::isfinite(d)) {
-      return yyjson_mut_null(doc);
-    }
-    return yyjson_mut_real(doc, d);
-  }
-  if (const auto* s = value.AsString()) {
-    return yyjson_mut_strncpy(doc, s->data(), s->size());
-  }
-  if (const auto* raw = value.AsRaw()) {
-    if (raw->str.empty()) {
-      return yyjson_mut_null(doc);
-    }
-    return yyjson_mut_rawncpy(doc, raw->str.data(), raw->str.size());
-  }
-  if (const auto* arr = value.AsArray()) {
-    yyjson_mut_val* out = yyjson_mut_arr(doc);
-    for (const Value& elem : *arr) {
-      yyjson_mut_arr_append(out, BuildMutVal(doc, elem));
-    }
-    return out;
-  }
-  if (const auto* obj = value.AsObject()) {
-    yyjson_mut_val* out = yyjson_mut_obj(doc);
-    for (const auto& [k, v] : *obj) {
-      yyjson_mut_val* mk = yyjson_mut_strncpy(doc, k.data(), k.size());
-      yyjson_mut_obj_add(out, mk, BuildMutVal(doc, v));
-    }
-    return out;
-  }
+std::string TakeJsonString(char* raw, std::size_t len) {
+  UniqueCharBuf buf(raw, &std::free);
+  return buf ? std::string{buf.get(), len} : std::string{};
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, Null) noexcept {
   return yyjson_mut_null(doc);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, bool v) noexcept {
+  return yyjson_mut_bool(doc, v);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, std::int64_t v) noexcept {
+  return yyjson_mut_sint(doc, v);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, std::uint64_t v) noexcept {
+  return yyjson_mut_uint(doc, v);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, double v) noexcept {
+  return std::isfinite(v) ? yyjson_mut_real(doc, v) : yyjson_mut_null(doc);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, std::string_view s) noexcept {
+  return yyjson_mut_strncpy(doc, s.data(), s.size());
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, const std::string& s) noexcept {
+  return MakeMutVal(doc, std::string_view{s});
+}
+
+yyjson_mut_val* MakeMutRaw(yyjson_mut_doc* doc,
+                           std::string_view raw_json) noexcept {
+  return raw_json.empty()
+             ? yyjson_mut_null(doc)
+             : yyjson_mut_rawncpy(doc, raw_json.data(), raw_json.size());
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, const RawJson& raw) noexcept {
+  return MakeMutRaw(doc, raw.str);
+}
+
+yyjson_mut_val* MakeMutVal(yyjson_mut_doc* doc, const Value& value) noexcept {
+  return std::visit(
+      [doc](const auto& v) -> yyjson_mut_val* {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::same_as<T, Array>) {
+          yyjson_mut_val* out = yyjson_mut_arr(doc);
+          for (const Value& elem : v) {
+            yyjson_mut_arr_append(out, MakeMutVal(doc, elem));
+          }
+          return out;
+        } else if constexpr (std::same_as<T, Object>) {
+          yyjson_mut_val* out = yyjson_mut_obj(doc);
+          for (const auto& [k, val] : v) {
+            yyjson_mut_obj_add(out, MakeMutVal(doc, k), MakeMutVal(doc, val));
+          }
+          return out;
+        } else {
+          return MakeMutVal(doc, v);
+        }
+      },
+      value.Raw());
 }
 
 std::string WriteMutDoc(yyjson_mut_doc* doc, yyjson_write_flag flags) {
@@ -128,12 +151,15 @@ std::string WriteMutDoc(yyjson_mut_doc* doc, yyjson_write_flag flags) {
   }
   std::size_t len = 0;
   yyjson_write_err err{};
-  UniqueCharBuf buf(yyjson_mut_write_opts(doc, flags, nullptr, &len, &err),
-                    &std::free);
-  if (!buf) {
-    return {};
-  }
-  return std::string{buf.get(), len};
+  char* raw = yyjson_mut_write_opts(doc, flags, nullptr, &len, &err);
+  return TakeJsonString(raw, len);
+}
+
+template <typename T>
+std::string WriteSingle(const T& root, yyjson_write_flag flags) {
+  UniqueMutDoc doc(yyjson_mut_doc_new(nullptr));
+  yyjson_mut_doc_set_root(doc.get(), MakeMutVal(doc.get(), root));
+  return WriteMutDoc(doc.get(), flags);
 }
 
 }  // namespace
@@ -414,13 +440,9 @@ std::string View::AsRawJson() const {
   }
   std::size_t len = 0;
   yyjson_write_err err{};
-  UniqueCharBuf buf(yyjson_val_write_opts(AsVal(raw_), YYJSON_WRITE_NOFLAG,
-                                          nullptr, &len, &err),
-                    &std::free);
-  if (!buf) {
-    return {};
-  }
-  return std::string{buf.get(), len};
+  char* raw = yyjson_val_write_opts(AsVal(raw_), YYJSON_WRITE_NOFLAG, nullptr,
+                                    &len, &err);
+  return TakeJsonString(raw, len);
 }
 
 std::size_t View::Size() const noexcept {
@@ -550,7 +572,7 @@ struct Writer::State {
 
   void SetKey(std::string_view key) {
     if (!stack.empty()) {
-      pending_key = yyjson_mut_strncpy(doc.get(), key.data(), key.size());
+      pending_key = MakeMutVal(doc.get(), key);
     }
   }
 
@@ -570,8 +592,34 @@ struct Writer::State {
     if (stack.empty()) {
       return;
     }
-    yyjson_mut_val* k = yyjson_mut_strncpy(doc.get(), key.data(), key.size());
-    yyjson_mut_obj_add(stack.back(), k, val);
+    yyjson_mut_obj_add(stack.back(), MakeMutVal(doc.get(), key), val);
+  }
+
+  void PushContainer(yyjson_mut_val* container) {
+    AttachRootOrElem(container);
+    stack.push_back(container);
+  }
+
+  void PushFieldContainer(std::string_view key, yyjson_mut_val* container) {
+    AttachField(key, container);
+    stack.push_back(container);
+  }
+
+  void PopContainer() noexcept {
+    pending_key = nullptr;
+    if (!stack.empty()) {
+      stack.pop_back();
+    }
+  }
+
+  template <typename T>
+  void WriteElem(const T& v) {
+    AttachRootOrElem(MakeMutVal(doc.get(), v));
+  }
+
+  template <typename T>
+  void WriteField(std::string_view key, const T& v) {
+    AttachField(key, MakeMutVal(doc.get(), v));
   }
 };
 
@@ -581,127 +629,57 @@ Writer::Writer(Writer&& other) noexcept = default;
 Writer& Writer::operator=(Writer&& other) noexcept = default;
 
 void Writer::BeginObject() {
-  yyjson_mut_val* obj = yyjson_mut_obj(state_->doc.get());
-  state_->AttachRootOrElem(obj);
-  state_->stack.push_back(obj);
+  state_->PushContainer(yyjson_mut_obj(state_->doc.get()));
 }
-
-void Writer::EndObject() {
-  state_->pending_key = nullptr;
-  if (!state_->stack.empty()) {
-    state_->stack.pop_back();
-  }
-}
-
+void Writer::EndObject() { state_->PopContainer(); }
 void Writer::BeginArray() {
-  yyjson_mut_val* arr = yyjson_mut_arr(state_->doc.get());
-  state_->AttachRootOrElem(arr);
-  state_->stack.push_back(arr);
+  state_->PushContainer(yyjson_mut_arr(state_->doc.get()));
 }
-
-void Writer::EndArray() {
-  state_->pending_key = nullptr;
-  if (!state_->stack.empty()) {
-    state_->stack.pop_back();
-  }
-}
-
+void Writer::EndArray() { state_->PopContainer(); }
 void Writer::Key(std::string_view key) { state_->SetKey(key); }
 
 void Writer::BeginObject(std::string_view key) {
-  yyjson_mut_val* obj = yyjson_mut_obj(state_->doc.get());
-  state_->AttachField(key, obj);
-  state_->stack.push_back(obj);
+  state_->PushFieldContainer(key, yyjson_mut_obj(state_->doc.get()));
 }
 
 void Writer::BeginArray(std::string_view key) {
-  yyjson_mut_val* arr = yyjson_mut_arr(state_->doc.get());
-  state_->AttachField(key, arr);
-  state_->stack.push_back(arr);
+  state_->PushFieldContainer(key, yyjson_mut_arr(state_->doc.get()));
 }
 
-void Writer::NullElem() {
-  state_->AttachRootOrElem(yyjson_mut_null(state_->doc.get()));
-}
-
-void Writer::Elem(bool v) {
-  state_->AttachRootOrElem(yyjson_mut_bool(state_->doc.get(), v));
-}
-
-void Writer::Elem(std::int64_t v) {
-  state_->AttachRootOrElem(yyjson_mut_sint(state_->doc.get(), v));
-}
-
-void Writer::Elem(std::uint64_t v) {
-  state_->AttachRootOrElem(yyjson_mut_uint(state_->doc.get(), v));
-}
-
-void Writer::Elem(double v) {
-  yyjson_mut_val* node = std::isfinite(v)
-                             ? yyjson_mut_real(state_->doc.get(), v)
-                             : yyjson_mut_null(state_->doc.get());
-  state_->AttachRootOrElem(node);
-}
-
-void Writer::Elem(std::string_view v) {
-  state_->AttachRootOrElem(
-      yyjson_mut_strncpy(state_->doc.get(), v.data(), v.size()));
-}
-
-void Writer::Elem(const RawJson& raw) {
-  yyjson_mut_val* node =
-      raw.str.empty() ? yyjson_mut_null(state_->doc.get())
-                      : yyjson_mut_rawncpy(state_->doc.get(), raw.str.data(),
-                                           raw.str.size());
-  state_->AttachRootOrElem(node);
-}
-
-void Writer::Elem(const Value& v) {
-  state_->AttachRootOrElem(BuildMutVal(state_->doc.get(), v));
-}
+void Writer::NullElem() { state_->WriteElem(Null{}); }
+void Writer::Elem(bool v) { state_->WriteElem(v); }
+void Writer::Elem(std::int64_t v) { state_->WriteElem(v); }
+void Writer::Elem(std::uint64_t v) { state_->WriteElem(v); }
+void Writer::Elem(double v) { state_->WriteElem(v); }
+void Writer::Elem(std::string_view v) { state_->WriteElem(v); }
+void Writer::Elem(const RawJson& raw) { state_->WriteElem(raw); }
+void Writer::Elem(const Value& v) { state_->WriteElem(v); }
 
 void Writer::NullField(std::string_view key) {
-  state_->AttachField(key, yyjson_mut_null(state_->doc.get()));
+  state_->WriteField(key, Null{});
 }
-
-void Writer::Field(std::string_view key, bool v) {
-  state_->AttachField(key, yyjson_mut_bool(state_->doc.get(), v));
-}
-
+void Writer::Field(std::string_view key, bool v) { state_->WriteField(key, v); }
 void Writer::Field(std::string_view key, std::int64_t v) {
-  state_->AttachField(key, yyjson_mut_sint(state_->doc.get(), v));
+  state_->WriteField(key, v);
 }
-
 void Writer::Field(std::string_view key, std::uint64_t v) {
-  state_->AttachField(key, yyjson_mut_uint(state_->doc.get(), v));
+  state_->WriteField(key, v);
 }
-
 void Writer::Field(std::string_view key, double v) {
-  yyjson_mut_val* node = std::isfinite(v)
-                             ? yyjson_mut_real(state_->doc.get(), v)
-                             : yyjson_mut_null(state_->doc.get());
-  state_->AttachField(key, node);
+  state_->WriteField(key, v);
 }
-
 void Writer::Field(std::string_view key, std::string_view v) {
-  state_->AttachField(
-      key, yyjson_mut_strncpy(state_->doc.get(), v.data(), v.size()));
+  state_->WriteField(key, v);
 }
-
 void Writer::Field(std::string_view key, const RawJson& raw) {
   RawField(key, raw.str);
 }
-
 void Writer::Field(std::string_view key, const Value& v) {
-  state_->AttachField(key, BuildMutVal(state_->doc.get(), v));
+  state_->WriteField(key, v);
 }
 
 void Writer::RawField(std::string_view key, std::string_view raw_json) {
-  yyjson_mut_val* node =
-      raw_json.empty() ? yyjson_mut_null(state_->doc.get())
-                       : yyjson_mut_rawncpy(state_->doc.get(), raw_json.data(),
-                                            raw_json.size());
-  state_->AttachField(key, node);
+  state_->AttachField(key, MakeMutRaw(state_->doc.get(), raw_json));
 }
 
 void Writer::StrArrayField(std::string_view key,
@@ -761,22 +739,15 @@ Result<Value> Parse(std::string_view raw) {
 }
 
 std::string Write(const Value& value) {
-  UniqueMutDoc doc(yyjson_mut_doc_new(nullptr));
-  yyjson_mut_doc_set_root(doc.get(), BuildMutVal(doc.get(), value));
-  return WriteMutDoc(doc.get(), YYJSON_WRITE_NOFLAG);
+  return WriteSingle(value, YYJSON_WRITE_NOFLAG);
 }
 
 std::string WritePretty(const Value& value) {
-  UniqueMutDoc doc(yyjson_mut_doc_new(nullptr));
-  yyjson_mut_doc_set_root(doc.get(), BuildMutVal(doc.get(), value));
-  return WriteMutDoc(doc.get(), YYJSON_WRITE_PRETTY_TWO_SPACES);
+  return WriteSingle(value, YYJSON_WRITE_PRETTY_TWO_SPACES);
 }
 
 std::string QuoteString(std::string_view text) {
-  UniqueMutDoc doc(yyjson_mut_doc_new(nullptr));
-  yyjson_mut_doc_set_root(
-      doc.get(), yyjson_mut_strncpy(doc.get(), text.data(), text.size()));
-  return WriteMutDoc(doc.get(), YYJSON_WRITE_NOFLAG);
+  return WriteSingle(text, YYJSON_WRITE_NOFLAG);
 }
 
 namespace detail {
