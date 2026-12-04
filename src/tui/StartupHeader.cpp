@@ -75,8 +75,8 @@ std::string CombineSlashKeys(std::string_view first, std::string_view second) {
   return !first.empty() ? std::string{first} : std::string{second};
 }
 
-std::string JoinStrings(const std::vector<std::string>& items,
-                        std::string_view sep) {
+std::string JoinHeaderStrings(const std::vector<std::string>& items,
+                              std::string_view sep) {
   std::string out;
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (i > 0) {
@@ -118,7 +118,8 @@ void AppendCompactInstructions(std::vector<std::string>& out,
   push_part(ActionKeyHint(keybindings, theme, "app.tools.expand", "more"));
 
   AppendWrappedLine(
-      out, JoinStrings(parts, theme.Fg(ThemeToken::kMuted, " · ")), layout);
+      out, JoinHeaderStrings(parts, theme.Fg(ThemeToken::kMuted, " · ")),
+      layout);
 
   const std::string expand_key =
       KeyText(keybindings, "app.tools.expand", "ctrl+o");
@@ -191,8 +192,8 @@ void AppendModelScopeSection(
     }
     entries.push_back(std::move(label));
   }
-  std::string line =
-      theme.Fg(ThemeToken::kDim, "Model scope: " + JoinStrings(entries, ", "));
+  std::string line = theme.Fg(
+      ThemeToken::kDim, "Model scope: " + JoinHeaderStrings(entries, ", "));
   if (const std::string cycle_key =
           KeyText(keybindings, "app.model.cycle_forward", {});
       !cycle_key.empty()) {
@@ -216,7 +217,7 @@ void AppendCompactSectionList(std::vector<std::string>& out, const Theme& theme,
     std::sort(labels.begin(), labels.end());
   }
   AppendWrappedLine(
-      out, theme.Fg(ThemeToken::kDim, "  " + JoinStrings(labels, ", ")),
+      out, theme.Fg(ThemeToken::kDim, "  " + JoinHeaderStrings(labels, ", ")),
       layout);
 }
 
