@@ -1,24 +1,16 @@
 #include "pike/config/ProjectTrust.hpp"
 
-#include "ConfigUtil.hpp"
+#include "LockedJsonStore.hpp"
 #include "pike/config/AgentPaths.hpp"
-#include "pike/config/Frontmatter.hpp"
-#include "pike/support/FileLock.hpp"
-#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
-#include "pike/support/UniqueFd.hpp"
 
 #include <array>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -51,54 +43,30 @@ std::string ParentDir(const std::string& path) {
   return parent.string();
 }
 
-pike::Result<pike::AdvisoryFileLock> AcquireTrustLock(
-    const std::string& trust_path, bool exclusive) {
-  std::error_code ec;
-  const fs::path dir = fs::path{trust_path}.parent_path();
-  if (!dir.empty()) {
-    fs::create_directories(dir, ec);
-    if (ec) {
-      return pike::Fail(
-          pike::ErrorCode::kIoError,
-          "failed to create trust store directory: " + ec.message());
-    }
-  }
-  auto lock = pike::AdvisoryFileLock::Acquire(
-      trust_path + ".lock", {.exclusive = exclusive, .label = "trust lock"});
-  if (!lock.has_value() && lock.error().code == pike::ErrorCode::kBusy) {
-    return pike::Fail(pike::ErrorCode::kIoError, lock.error().message);
-  }
-  return lock;
+using TrustMap = std::map<std::string, std::optional<bool>>;
+
+constexpr detail::LockedJsonStoreOptions kTrustStoreOptions{
+    .label = "trust store",
+    .lock_label = "trust lock",
+    .dir_label = "trust store directory",
+    .secure_mode_0600 = false,
+    .fsync = false,
+    .allow_empty_file = false,
+    .map_busy_to_io_error = true,
+};
+
+detail::LockedJsonFileStore OpenTrustStore(const std::string& trust_path) {
+  return detail::LockedJsonFileStore{trust_path, kTrustStoreOptions};
 }
 
-pike::Result<std::map<std::string, std::optional<bool>>> ReadTrustMap(
-    const std::string& trust_path) {
-  std::error_code ec;
-  std::map<std::string, std::optional<bool>> data;
-  if (!fs::exists(fs::path{trust_path}, ec)) {
-    return data;
-  }
-  std::string read_err;
-  const auto content =
-      detail::ReadTextFile(trust_path, read_err, /*strip_bom=*/true);
-  if (!content.has_value()) {
-    return pike::Fail(
-        pike::ErrorCode::kIoError,
-        "failed to read trust store " + trust_path + ": " + read_err);
-  }
-
-  const auto parsed = pike::json::ParseDoc(*content);
-  if (!parsed.has_value()) {
-    return pike::Fail(pike::ErrorCode::kParseError,
-                      "failed to parse trust store " + trust_path + ": " +
-                          parsed.error().message);
-  }
-  const pike::json::View root = parsed->Root();
+pike::Result<TrustMap> DecodeTrustMap(const std::string& trust_path,
+                                      pike::json::View root) {
   if (!root.IsObject()) {
     return pike::Fail(
         pike::ErrorCode::kParseError,
         "invalid trust store " + trust_path + ": expected a JSON object");
   }
+  TrustMap data;
   for (auto it = root.ObjectIter(); it.Next();) {
     const std::string key{it.Key()};
     const pike::json::View value = it.Value();
@@ -115,39 +83,14 @@ pike::Result<std::map<std::string, std::optional<bool>>> ReadTrustMap(
   return data;
 }
 
-pike::Status WriteTrustMap(
-    const std::string& trust_path,
-    const std::map<std::string, std::optional<bool>>& data) {
-  std::error_code ec;
-  const fs::path parent = fs::path{trust_path}.parent_path();
-  if (!parent.empty()) {
-    fs::create_directories(parent, ec);
-    if (ec) {
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to create directory for trust store " +
-                            trust_path + ": " + ec.message());
-    }
-  }
-
-  // Deterministic sorted pretty JSON with trailing newline (matches pi).
+std::string EncodeTrustMap(const TrustMap& data) {
   pike::json::Writer writer;
   writer.BeginObject();
   for (const auto& [key, val] : data) {
     writer.NullableField(key, val);
   }
   writer.EndObject();
-  std::string json = writer.FinishPretty();
-  if (json.empty()) {
-    return pike::Fail(pike::ErrorCode::kInternal,
-                      "failed to serialize trust store " + trust_path);
-  }
-  json.push_back('\n');
-
-  return pike::WriteFileAtomically(trust_path, json,
-                                   {.mode = 0644,
-                                    .create_parent_dirs = true,
-                                    .fsync = false,
-                                    .label = "trust store"});
+  return writer.FinishPretty();
 }
 
 std::optional<ProjectTrustEntry> FindNearestEntry(
@@ -269,17 +212,11 @@ ProjectTrustStore::ProjectTrustStore(std::string_view config_dir)
 
 pike::Result<std::optional<ProjectTrustEntry>> ProjectTrustStore::GetEntry(
     std::string_view cwd) const {
-  if (trust_path_.empty()) {
-    return std::optional<ProjectTrustEntry>{std::nullopt};
-  }
-  std::error_code ec;
-  if (!fs::exists(fs::path{trust_path_}, ec)) {
-    return std::optional<ProjectTrustEntry>{std::nullopt};
-  }
-  PIKE_ASSIGN_OR_RETURN(const auto lock,
-                        AcquireTrustLock(trust_path_, /*exclusive=*/false));
-  (void)lock;
-  PIKE_ASSIGN_OR_RETURN(const auto data, ReadTrustMap(trust_path_));
+  PIKE_ASSIGN_OR_RETURN(const auto data,
+                        OpenTrustStore(trust_path_)
+                            .Read(TrustMap{}, [this](pike::json::View root) {
+                              return DecodeTrustMap(trust_path_, root);
+                            }));
   return FindNearestEntry(data, cwd);
 }
 
@@ -307,19 +244,28 @@ pike::Status ProjectTrustStore::SetMany(
         "cannot write trust.json: set PIKE_CONFIG_DIR, XDG_CONFIG_HOME, or "
         "HOME");
   }
-  PIKE_ASSIGN_OR_RETURN(const auto lock,
-                        AcquireTrustLock(trust_path_, /*exclusive=*/true));
-  (void)lock;
-  PIKE_ASSIGN_OR_RETURN(auto data, ReadTrustMap(trust_path_));
-  for (const ProjectTrustUpdate& update : updates) {
-    const std::string key = NormalizeCwd(update.path);
-    if (update.decision == TrustDecision::kUndecided) {
-      data.erase(key);
-    } else {
-      data[key] = (update.decision == TrustDecision::kTrusted);
-    }
-  }
-  return WriteTrustMap(trust_path_, data);
+  PIKE_ASSIGN_OR_RETURN(
+      const bool updated,
+      OpenTrustStore(trust_path_)
+          .Update(
+              TrustMap{}, /*skip_if_missing=*/false,
+              [this](pike::json::View root) {
+                return DecodeTrustMap(trust_path_, root);
+              },
+              EncodeTrustMap,
+              [&](TrustMap& data) -> pike::Result<bool> {
+                for (const ProjectTrustUpdate& update : updates) {
+                  const std::string key = NormalizeCwd(update.path);
+                  if (update.decision == TrustDecision::kUndecided) {
+                    data.erase(key);
+                  } else {
+                    data[key] = (update.decision == TrustDecision::kTrusted);
+                  }
+                }
+                return true;
+              }));
+  (void)updated;
+  return pike::Ok();
 }
 
 ResolvedProjectTrust ResolveProjectTrust(

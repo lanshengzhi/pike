@@ -1,17 +1,16 @@
 #include "pike/config/Skills.hpp"
 
 #include "ConfigUtil.hpp"
+#include "ResourceDiscovery.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,27 +65,22 @@ std::vector<std::string> ValidateSkillDescription(
   return errors;
 }
 
-struct SingleSkillResult {
-  std::optional<Skill> skill{};
-  std::vector<ResourceDiagnostic> diagnostics{};
-};
-
-SingleSkillResult LoadSkillFromFile(const std::string& file_path,
-                                    ResourceScope scope) {
-  SingleSkillResult out;
+void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
+                       std::vector<Skill>& skills_out,
+                       std::vector<ResourceDiagnostic>& diagnostics_out) {
   const fs::path p{file_path};
   const bool is_declared_skill = p.filename() == "SKILL.md";
 
   std::string read_err;
   const auto raw = ReadTextFile(file_path, read_err);
   if (!raw.has_value()) {
-    out.diagnostics.push_back(ResourceDiagnostic{
+    diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kWarning,
         .scope = "skill",
         .path = file_path,
         .message = "failed to read skill file: " + read_err,
     });
-    return out;
+    return;
   }
 
   const ParsedFrontmatter fm = ParseFrontmatter(*raw);
@@ -94,11 +88,11 @@ SingleSkillResult LoadSkillFromFile(const std::string& file_path,
   const bool has_description =
       description.has_value() && !TrimAscii(*description).empty();
   if (!is_declared_skill && !has_description) {
-    return out;
+    return;
   }
 
   for (const std::string& err : ValidateSkillDescription(description)) {
-    out.diagnostics.push_back(ResourceDiagnostic{
+    diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kWarning,
         .scope = "skill",
         .path = file_path,
@@ -113,7 +107,7 @@ SingleSkillResult LoadSkillFromFile(const std::string& file_path,
       (fm_name.has_value() && !fm_name->empty()) ? *fm_name : parent_name;
 
   for (const std::string& err : ValidateSkillName(name)) {
-    out.diagnostics.push_back(ResourceDiagnostic{
+    diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kWarning,
         .scope = "skill",
         .path = file_path,
@@ -122,10 +116,10 @@ SingleSkillResult LoadSkillFromFile(const std::string& file_path,
   }
 
   if (!has_description) {
-    return out;
+    return;
   }
 
-  out.skill = Skill{
+  skills_out.push_back(Skill{
       .name = name,
       .description = *description,
       .file_path = file_path,
@@ -133,8 +127,7 @@ SingleSkillResult LoadSkillFromFile(const std::string& file_path,
       .scope = scope,
       .disable_model_invocation =
           fm.GetBool("disable-model-invocation").value_or(false),
-  };
-  return out;
+  });
 }
 
 void ScanSkillsDir(const std::string& dir, ResourceScope scope,
@@ -167,13 +160,7 @@ void ScanSkillsDir(const std::string& dir, ResourceScope scope,
     if (!fs::is_regular_file(full_path, ec) || ec) {
       continue;
     }
-    SingleSkillResult loaded = LoadSkillFromFile(full_path.string(), scope);
-    if (loaded.skill.has_value()) {
-      skills_out.push_back(std::move(*loaded.skill));
-    }
-    for (auto& d : loaded.diagnostics) {
-      diagnostics_out.push_back(std::move(d));
-    }
+    LoadSkillFromFile(full_path.string(), scope, skills_out, diagnostics_out);
     return;
   }
 
@@ -200,14 +187,15 @@ void ScanSkillsDir(const std::string& dir, ResourceScope scope,
     if (ec || !is_file || !include_root_files || !fname.ends_with(".md")) {
       continue;
     }
-    SingleSkillResult loaded = LoadSkillFromFile(full_path.string(), scope);
-    if (loaded.skill.has_value()) {
-      skills_out.push_back(std::move(*loaded.skill));
-    }
-    for (auto& d : loaded.diagnostics) {
-      diagnostics_out.push_back(std::move(d));
-    }
+    LoadSkillFromFile(full_path.string(), scope, skills_out, diagnostics_out);
   }
+}
+
+void ScanSkillsDirRoot(const std::string& dir, ResourceScope scope,
+                       std::vector<Skill>& skills_out,
+                       std::vector<ResourceDiagnostic>& diagnostics_out) {
+  ScanSkillsDir(dir, scope, /*include_root_files=*/true, 0, skills_out,
+                diagnostics_out);
 }
 
 std::optional<std::string> FindGitRepoRoot(std::string_view start_dir) {
@@ -291,131 +279,47 @@ LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
                                               ? std::string{}
                                               : ResolvePath(options.config_dir);
 
-  LoadSkillsResult out;
-  std::unordered_map<std::string, std::size_t> by_name;
-  std::set<std::string> seen_real_paths;
-  std::vector<ResourceDiagnostic> collision_diagnostics;
-
-  auto add_loaded = [&](std::vector<Skill> loaded,
-                        std::vector<ResourceDiagnostic> diags) {
-    for (auto& d : diags) {
-      out.diagnostics.push_back(std::move(d));
-    }
-    for (Skill& skill : loaded) {
-      const std::string real_path = CanonicalizePath(skill.file_path);
-      if (seen_real_paths.contains(real_path)) {
-        continue;
-      }
-      if (const auto it = by_name.find(skill.name); it != by_name.end()) {
-        collision_diagnostics.push_back(ResourceDiagnostic{
-            .severity = DiagnosticSeverity::kCollision,
-            .scope = "skill",
-            .path = skill.file_path,
-            .message = "name \"" + skill.name + "\" collision",
-            .collision =
-                ResourceCollision{
-                    .resource_type = "skill",
-                    .name = skill.name,
-                    .winner_path = out.skills[it->second].file_path,
-                    .loser_path = skill.file_path,
-                },
-        });
-      } else {
-        seen_real_paths.insert(real_path);
-        by_name[skill.name] = out.skills.size();
-        out.skills.push_back(std::move(skill));
-      }
-    }
-  };
-
-  auto load_path_entry = [&](std::string_view raw_path, ResourceScope scope,
-                             DiagnosticSeverity missing_severity) {
-    const std::string resolved = ResolvePath(TrimAscii(raw_path), resolved_cwd);
-    std::error_code ec;
-    if (!fs::exists(fs::path{resolved}, ec) || ec) {
-      out.diagnostics.push_back(ResourceDiagnostic{
-          .severity = missing_severity,
-          .scope = "skill",
-          .path = resolved,
-          .message = "Skill path does not exist",
-      });
-      return;
-    }
-    if (fs::is_directory(fs::path{resolved}, ec) && !ec) {
-      std::vector<Skill> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      ScanSkillsDir(resolved, scope, /*include_root_files=*/true, 0, loaded,
-                    diags);
-      add_loaded(std::move(loaded), std::move(diags));
-      return;
-    }
-    ec.clear();
-    if (fs::is_regular_file(fs::path{resolved}, ec) && !ec &&
-        resolved.ends_with(".md")) {
-      SingleSkillResult loaded = LoadSkillFromFile(resolved, scope);
-      std::vector<Skill> one;
-      if (loaded.skill.has_value()) {
-        one.push_back(std::move(*loaded.skill));
-      }
-      add_loaded(std::move(one), std::move(loaded.diagnostics));
-      return;
-    }
-    out.diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kWarning,
-        .scope = "skill",
-        .path = resolved,
-        .message = "skill path is not a markdown file",
-    });
-  };
-
+  std::vector<detail::DiscoverySourceDir> default_dirs;
   if (options.include_defaults) {
     if (options.project_trusted) {
-      std::vector<Skill> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      ScanSkillsDir(ProjectSkillsDir(resolved_cwd), ResourceScope::kProject,
-                    /*include_root_files=*/true, 0, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
-
-      for (const std::string& agents_dir :
+      default_dirs.push_back(
+          {ProjectSkillsDir(resolved_cwd), ResourceScope::kProject});
+      for (std::string& agents_dir :
            CollectAncestorAgentsSkillDirs(resolved_cwd)) {
-        std::vector<Skill> a_loaded;
-        std::vector<ResourceDiagnostic> a_diags;
-        ScanSkillsDir(agents_dir, ResourceScope::kProject,
-                      /*include_root_files=*/true, 0, a_loaded, a_diags);
-        add_loaded(std::move(a_loaded), std::move(a_diags));
+        default_dirs.push_back(
+            {std::move(agents_dir), ResourceScope::kProject});
       }
     }
-
     if (!resolved_config_dir.empty()) {
-      std::vector<Skill> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      ScanSkillsDir(UserSkillsDir(resolved_config_dir), ResourceScope::kUser,
-                    /*include_root_files=*/true, 0, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
+      default_dirs.push_back(
+          {UserSkillsDir(resolved_config_dir), ResourceScope::kUser});
     }
-
-    if (const std::string user_agents = UserAgentsSkillsDir();
-        !user_agents.empty()) {
-      std::vector<Skill> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      ScanSkillsDir(user_agents, ResourceScope::kUser,
-                    /*include_root_files=*/true, 0, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
-    }
-
-    for (const std::string& raw : options.settings_skill_paths) {
-      load_path_entry(raw, ResourceScope::kExplicit,
-                      DiagnosticSeverity::kWarning);
+    if (std::string user_agents = UserAgentsSkillsDir(); !user_agents.empty()) {
+      default_dirs.push_back({std::move(user_agents), ResourceScope::kUser});
     }
   }
 
-  for (const std::string& raw : options.explicit_skill_paths) {
-    load_path_entry(raw, ResourceScope::kExplicit, DiagnosticSeverity::kError);
-  }
+  constexpr detail::NamedResourceSpec<Skill> kSkillSpec{
+      .scope = "skill",
+      .file_extension = ".md",
+      .missing_message = "Skill path does not exist",
+      .invalid_file_message = "skill path is not a markdown file",
+      .collision_name_prefix = "",
+      .dedup_real_paths = true,
+      .load_file = &LoadSkillFromFile,
+      .scan_dir = &ScanSkillsDirRoot,
+  };
 
-  for (auto& d : collision_diagnostics) {
-    out.diagnostics.push_back(std::move(d));
-  }
+  LoadSkillsResult out;
+  detail::DiscoverNamedResources(
+      detail::DiscoveryRequest{
+          .cwd = resolved_cwd,
+          .include_defaults = options.include_defaults,
+          .default_dirs = std::move(default_dirs),
+          .settings_paths = options.settings_skill_paths,
+          .explicit_paths = options.explicit_skill_paths,
+      },
+      kSkillSpec, out.skills, out.diagnostics);
   return out;
 }
 

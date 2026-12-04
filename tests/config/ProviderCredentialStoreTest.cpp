@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 
 #include "pike/config/ProviderCredentialStore.hpp"
+#include "pike/support/FileLock.hpp"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -253,6 +254,63 @@ TEST_CASE(
     const auto loaded = store.LoadAll();
     REQUIRE_FALSE(loaded.has_value());
     CHECK(loaded.error().code == pike::ErrorCode::kParseError);
+  }
+
+  SUBCASE(
+      "enforces advisory lock contention and schema validation on 0600 store "
+      "files") {
+    REQUIRE(store.Set("openai", "sk-locked").has_value());
+
+    // Holding an exclusive advisory lock must fail closed with kBusy without
+    // corrupting the 0600 credential file.
+    {
+      auto lock = pike::AdvisoryFileLock::Acquire(store.path() + ".lock",
+                                                  {.exclusive = true,
+                                                   .no_follow = true,
+                                                   .enforce_mode_0600 = true,
+                                                   .label = "test lock"});
+      REQUIRE(lock.has_value());
+
+      const auto contended_load = store.LoadAll();
+      REQUIRE_FALSE(contended_load.has_value());
+      CHECK(contended_load.error().code == pike::ErrorCode::kBusy);
+
+      const auto contended_set = store.Set("openai", "sk-new");
+      REQUIRE_FALSE(contended_set.has_value());
+      CHECK(contended_set.error().code == pike::ErrorCode::kBusy);
+
+      const auto contended_rm = store.Remove("openai");
+      REQUIRE_FALSE(contended_rm.has_value());
+      CHECK(contended_rm.error().code == pike::ErrorCode::kBusy);
+    }
+
+    const auto intact = store.Get("openai");
+    REQUIRE(intact.has_value());
+    REQUIRE(intact->has_value());
+    CHECK((*intact)->api_key == "sk-locked");
+
+    // Invalid schema field types fail with kParseError.
+    auto write_0600 = [&](const std::string& content) {
+      const int fd =
+          ::open(store.path().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      REQUIRE(fd >= 0);
+      REQUIRE(::write(fd, content.data(), content.size()) ==
+              static_cast<ssize_t>(content.size()));
+      REQUIRE(::close(fd) == 0);
+      REQUIRE(::chmod(store.path().c_str(), 0600) == 0);
+    };
+
+    write_0600(R"({"version": "bad", "providers": {}})");
+    CHECK(store.LoadAll().error().code == pike::ErrorCode::kParseError);
+
+    write_0600(R"({"version": 1, "providers": {"openai": {"api_key": 123}}})");
+    CHECK(store.LoadAll().error().code == pike::ErrorCode::kParseError);
+
+    // Whitespace-only 0600 file loads as empty map.
+    write_0600("   \n\t  ");
+    const auto empty_ok = store.LoadAll();
+    REQUIRE(empty_ok.has_value());
+    CHECK(empty_ok->empty());
   }
 }
 

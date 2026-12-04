@@ -1,6 +1,7 @@
 #include "pike/config/PromptTemplates.hpp"
 
 #include "ConfigUtil.hpp"
+#include "ResourceDiscovery.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
 
@@ -11,8 +12,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,24 +61,19 @@ std::string JoinArgs(const std::vector<std::string>& args, std::size_t start,
   return out;
 }
 
-struct SingleTemplateResult {
-  std::optional<PromptTemplate> tmpl{};
-  std::vector<ResourceDiagnostic> diagnostics{};
-};
-
-SingleTemplateResult LoadTemplateFromFile(const std::string& file_path,
-                                          ResourceScope scope) {
-  SingleTemplateResult out;
+void LoadTemplateFromFile(const std::string& file_path, ResourceScope scope,
+                          std::vector<PromptTemplate>& templates_out,
+                          std::vector<ResourceDiagnostic>& diagnostics_out) {
   std::string read_err;
   const auto raw = ReadTextFile(file_path, read_err);
   if (!raw.has_value()) {
-    out.diagnostics.push_back(ResourceDiagnostic{
+    diagnostics_out.push_back(ResourceDiagnostic{
         .severity = DiagnosticSeverity::kWarning,
         .scope = "prompt",
         .path = file_path,
         .message = "failed to read prompt template file: " + read_err,
     });
-    return out;
+    return;
   }
 
   const ParsedFrontmatter fm = ParseFrontmatter(*raw);
@@ -116,49 +110,14 @@ SingleTemplateResult LoadTemplateFromFile(const std::string& file_path,
     argument_hint.reset();
   }
 
-  out.tmpl = PromptTemplate{
+  templates_out.push_back(PromptTemplate{
       .name = std::move(name),
       .description = std::move(description),
       .argument_hint = std::move(argument_hint),
       .content = fm.body,
       .file_path = file_path,
       .scope = scope,
-  };
-  return out;
-}
-
-void LoadTemplatesFromDir(const std::string& dir, ResourceScope scope,
-                          std::vector<PromptTemplate>& templates_out,
-                          std::vector<ResourceDiagnostic>& diagnostics_out) {
-  std::error_code ec;
-  const fs::path root{dir};
-  if (!fs::is_directory(root, ec) || ec) {
-    return;
-  }
-  const std::vector<fs::directory_entry> entries =
-      detail::ReadSortedDirEntries(root);
-  if (entries.empty()) {
-    return;
-  }
-
-  for (const fs::directory_entry& entry : entries) {
-    const std::string fname = entry.path().filename().string();
-    if (fname.empty() || fname.front() == '.' || !fname.ends_with(".md")) {
-      continue;
-    }
-    ec.clear();
-    if (!fs::is_regular_file(entry.path(), ec) || ec) {
-      continue;
-    }
-    SingleTemplateResult loaded =
-        LoadTemplateFromFile(entry.path().string(), scope);
-    if (loaded.tmpl.has_value()) {
-      templates_out.push_back(std::move(*loaded.tmpl));
-    }
-    for (auto& d : loaded.diagnostics) {
-      diagnostics_out.push_back(std::move(d));
-    }
-  }
+  });
 }
 
 }  // namespace
@@ -344,104 +303,38 @@ LoadPromptTemplatesResult LoadPromptTemplates(
                                               ? std::string{}
                                               : ResolvePath(options.config_dir);
 
-  LoadPromptTemplatesResult out;
-  std::unordered_map<std::string, std::size_t> by_name;
-  std::vector<ResourceDiagnostic> collision_diagnostics;
-
-  auto add_loaded = [&](std::vector<PromptTemplate> loaded,
-                        std::vector<ResourceDiagnostic> diags) {
-    for (auto& d : diags) {
-      out.diagnostics.push_back(std::move(d));
-    }
-    for (PromptTemplate& tmpl : loaded) {
-      if (const auto it = by_name.find(tmpl.name); it != by_name.end()) {
-        collision_diagnostics.push_back(ResourceDiagnostic{
-            .severity = DiagnosticSeverity::kCollision,
-            .scope = "prompt",
-            .path = tmpl.file_path,
-            .message = "name \"/" + tmpl.name + "\" collision",
-            .collision =
-                ResourceCollision{
-                    .resource_type = "prompt",
-                    .name = tmpl.name,
-                    .winner_path = out.templates[it->second].file_path,
-                    .loser_path = tmpl.file_path,
-                },
-        });
-      } else {
-        by_name[tmpl.name] = out.templates.size();
-        out.templates.push_back(std::move(tmpl));
-      }
-    }
-  };
-
-  auto load_path_entry = [&](std::string_view raw_path, ResourceScope scope,
-                             DiagnosticSeverity missing_severity) {
-    const std::string resolved = ResolvePath(TrimAscii(raw_path), resolved_cwd);
-    std::error_code ec;
-    if (!fs::exists(fs::path{resolved}, ec) || ec) {
-      out.diagnostics.push_back(ResourceDiagnostic{
-          .severity = missing_severity,
-          .scope = "prompt",
-          .path = resolved,
-          .message = "Prompt template path does not exist",
-      });
-      return;
-    }
-    if (fs::is_directory(fs::path{resolved}, ec) && !ec) {
-      std::vector<PromptTemplate> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      LoadTemplatesFromDir(resolved, scope, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
-      return;
-    }
-    ec.clear();
-    if (fs::is_regular_file(fs::path{resolved}, ec) && !ec &&
-        resolved.ends_with(".md")) {
-      SingleTemplateResult loaded = LoadTemplateFromFile(resolved, scope);
-      std::vector<PromptTemplate> one;
-      if (loaded.tmpl.has_value()) {
-        one.push_back(std::move(*loaded.tmpl));
-      }
-      add_loaded(std::move(one), std::move(loaded.diagnostics));
-      return;
-    }
-    out.diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kWarning,
-        .scope = "prompt",
-        .path = resolved,
-        .message = "prompt template path is not a markdown file",
-    });
-  };
-
+  std::vector<detail::DiscoverySourceDir> default_dirs;
   if (options.include_defaults) {
     if (options.project_trusted) {
-      std::vector<PromptTemplate> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      LoadTemplatesFromDir(ProjectPromptsDir(resolved_cwd),
-                           ResourceScope::kProject, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
+      default_dirs.push_back(
+          {ProjectPromptsDir(resolved_cwd), ResourceScope::kProject});
     }
     if (!resolved_config_dir.empty()) {
-      std::vector<PromptTemplate> loaded;
-      std::vector<ResourceDiagnostic> diags;
-      LoadTemplatesFromDir(UserPromptsDir(resolved_config_dir),
-                           ResourceScope::kUser, loaded, diags);
-      add_loaded(std::move(loaded), std::move(diags));
-    }
-    for (const std::string& raw : options.settings_prompt_paths) {
-      load_path_entry(raw, ResourceScope::kExplicit,
-                      DiagnosticSeverity::kWarning);
+      default_dirs.push_back(
+          {UserPromptsDir(resolved_config_dir), ResourceScope::kUser});
     }
   }
 
-  for (const std::string& raw : options.explicit_prompt_paths) {
-    load_path_entry(raw, ResourceScope::kExplicit, DiagnosticSeverity::kError);
-  }
+  constexpr detail::NamedResourceSpec<PromptTemplate> kPromptSpec{
+      .scope = "prompt",
+      .file_extension = ".md",
+      .missing_message = "Prompt template path does not exist",
+      .invalid_file_message = "prompt template path is not a markdown file",
+      .collision_name_prefix = "/",
+      .dedup_real_paths = false,
+      .load_file = &LoadTemplateFromFile,
+  };
 
-  for (auto& d : collision_diagnostics) {
-    out.diagnostics.push_back(std::move(d));
-  }
+  LoadPromptTemplatesResult out;
+  detail::DiscoverNamedResources(
+      detail::DiscoveryRequest{
+          .cwd = resolved_cwd,
+          .include_defaults = options.include_defaults,
+          .default_dirs = std::move(default_dirs),
+          .settings_paths = options.settings_prompt_paths,
+          .explicit_paths = options.explicit_prompt_paths,
+      },
+      kPromptSpec, out.templates, out.diagnostics);
   return out;
 }
 
