@@ -1,5 +1,6 @@
 #include "pike/cli/SessionCliCommand.hpp"
 
+#include "CliUtils.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Result.hpp"
 
@@ -32,51 +33,9 @@ std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
   return out;
 }
 
-int RunList(const SessionCliPlan& plan) {
-  auto listed =
-      plan.all_workspaces
-          ? pike::session::ListAllPersistedSessions(plan.session_dir)
-          : pike::session::ListPersistedSessions(plan.session_dir, plan.cwd);
-  if (!listed.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(listed.error()).c_str());
-    return 1;
-  }
-  if (listed->empty()) {
-    std::fprintf(stdout, "No persisted sessions found.\n");
-    return 0;
-  }
-
-  std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
-               "WORKSPACE", "TITLE");
-  for (const pike::session::SessionSummary& s : *listed) {
-    const std::string workspace = OneLinePreview(s.cwd, 28);
-    const std::string title =
-        OneLinePreview(s.title.empty() ? "(untitled)" : s.title, 64);
-    std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
-                 s.message_count, workspace.c_str(), title.c_str());
-  }
-  return 0;
-}
-
-int RunSearch(const SessionCliPlan& plan) {
-  auto hits = pike::session::SearchPersistedSessions(
-      plan.target, plan.all_workspaces, plan.limit, plan.cwd, plan.session_dir);
-  if (!hits.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(hits.error()).c_str());
-    return 1;
-  }
-  if (hits->empty()) {
-    std::fprintf(stdout, "No matching session records found.\n");
-    return 0;
-  }
-  for (const pike::session::SessionSearchHit& hit : *hits) {
-    const std::string snippet = OneLinePreview(hit.snippet, 96);
-    const std::string title =
-        OneLinePreview(hit.title.empty() ? "(untitled)" : hit.title, 40);
-    std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
-                 hit.kind.c_str(), title.c_str(), snippet.c_str());
-  }
-  return 0;
+int EmitErrorCode(const pike::Error& err) {
+  detail::EmitErr(pike::FormatError(err));
+  return 1;
 }
 
 }  // namespace
@@ -93,41 +52,75 @@ std::string FormatSessionCliHelp() {
 
 int RunSessionCliCommand(const SessionCliPlan& plan) {
   switch (plan.subcommand) {
-    case SessionSubcommand::kList:
-      return RunList(plan);
-    case SessionSubcommand::kSearch:
-      return RunSearch(plan);
+    case SessionSubcommand::kList: {
+      auto listed =
+          plan.all_workspaces
+              ? pike::session::ListAllPersistedSessions(plan.session_dir)
+              : pike::session::ListPersistedSessions(plan.session_dir,
+                                                     plan.cwd);
+      if (!listed.has_value()) {
+        return EmitErrorCode(listed.error());
+      }
+      if (listed->empty()) {
+        detail::EmitOut("No persisted sessions found.");
+        return 0;
+      }
+      std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
+                   "WORKSPACE", "TITLE");
+      for (const pike::session::SessionSummary& s : *listed) {
+        const std::string workspace = OneLinePreview(s.cwd, 28);
+        const std::string title =
+            OneLinePreview(s.title.empty() ? "(untitled)" : s.title, 64);
+        std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
+                     s.message_count, workspace.c_str(), title.c_str());
+      }
+      return 0;
+    }
+    case SessionSubcommand::kSearch: {
+      auto hits = pike::session::SearchPersistedSessions(
+          plan.target, plan.all_workspaces, plan.limit, plan.cwd,
+          plan.session_dir);
+      if (!hits.has_value()) {
+        return EmitErrorCode(hits.error());
+      }
+      if (hits->empty()) {
+        detail::EmitOut("No matching session records found.");
+        return 0;
+      }
+      for (const pike::session::SessionSearchHit& hit : *hits) {
+        const std::string snippet = OneLinePreview(hit.snippet, 96);
+        const std::string title =
+            OneLinePreview(hit.title.empty() ? "(untitled)" : hit.title, 40);
+        std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
+                     hit.kind.c_str(), title.c_str(), snippet.c_str());
+      }
+      return 0;
+    }
     case SessionSubcommand::kExport: {
       auto exported = pike::session::ExportSessionToJsonl(
           plan.target, plan.output_path, plan.cwd, plan.session_dir);
       if (!exported.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(exported.error()).c_str());
-        return 1;
+        return EmitErrorCode(exported.error());
       }
-      std::fprintf(stdout, "Exported to: %s\n", exported->c_str());
+      detail::EmitOut("Exported to: " + *exported);
       return 0;
     }
     case SessionSubcommand::kImport: {
       auto imported = pike::session::ImportSessionFromJsonl(
           plan.target, plan.cwd, plan.session_dir);
       if (!imported.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(imported.error()).c_str());
-        return 1;
+        return EmitErrorCode(imported.error());
       }
-      std::fprintf(stdout, "Imported session: %s\n", imported->c_str());
+      detail::EmitOut("Imported session: " + *imported);
       return 0;
     }
     case SessionSubcommand::kDelete: {
       auto deleted =
           pike::session::DeletePersistedSession(plan.target, plan.session_dir);
       if (!deleted.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(deleted.error()).c_str());
-        return 1;
+        return EmitErrorCode(deleted.error());
       }
-      std::fprintf(stdout, "Deleted session: %s\n", plan.target.c_str());
+      detail::EmitOut("Deleted session: " + plan.target);
       return 0;
     }
   }

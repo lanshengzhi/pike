@@ -88,6 +88,37 @@ TEST_CASE("ParsePikeCli handles version, help, subcommands, flags, and modes") {
     CHECK(s2->session_cli.subcommand == pike::cli::SessionSubcommand::kSearch);
     CHECK(s2->session_cli.all_workspaces);
     CHECK(s2->session_cli.limit == 5);
+
+    auto s3 = Parse({"pike", "--agent-dir", "/tmp/p", "session", "ls", "-a",
+                     "--session-dir", "/tmp/s", "--limit", "0"});
+    REQUIRE(s3.has_value());
+    CHECK(s3->action == CliAction::kSession);
+    CHECK(s3->agent_dir == std::optional<std::string>{"/tmp/p"});
+    CHECK(s3->session_cli.subcommand == pike::cli::SessionSubcommand::kList);
+    CHECK(s3->session_cli.all_workspaces);
+    CHECK(s3->session_cli.session_dir == "/tmp/s");
+    CHECK(s3->session_cli.limit == 1U);
+
+    auto s4 = Parse({"pike", "session", "rm", "abc", "--session-dir=/tmp/s"});
+    REQUIRE(s4.has_value());
+    CHECK(s4->session_cli.subcommand == pike::cli::SessionSubcommand::kDelete);
+    CHECK(s4->session_cli.target == "abc");
+    CHECK(s4->session_cli.session_dir == "/tmp/s");
+
+    auto s_help = Parse({"pike", "session", "--help"});
+    REQUIRE(s_help.has_value());
+    CHECK(s_help->action == CliAction::kHelp);
+    CHECK(s_help->output.find("pike session list") != std::string::npos);
+
+    auto lm_eq = Parse({"pike", "--list-models=sonnet"});
+    REQUIRE(lm_eq.has_value());
+    CHECK(lm_eq->action == CliAction::kModels);
+    CHECK(lm_eq->list_models_search == std::optional<std::string>{"sonnet"});
+
+    auto lm_empty = Parse({"pike", "--list-models="});
+    REQUIRE(lm_empty.has_value());
+    CHECK(lm_empty->action == CliAction::kModels);
+    CHECK_FALSE(lm_empty->list_models_search.has_value());
   }
 
   SUBCASE("core flags, repeatable options, --, and --agent-dir value safety") {
@@ -257,6 +288,17 @@ TEST_CASE("ParsePikeCli rejects invalid flags, values, and conflicts") {
       {"pike", "-n", "   "},
       {"pike", "-p", "--resume"},
       {"pike", "--mode", "rpc", "--resume"},
+      {"pike", "--agent-dir=", "mcp", "list"},
+      {"pike", "session", "bogus"},
+      {"pike", "session", "list", "extra"},
+      {"pike", "session", "list", "--bogus"},
+      {"pike", "session", "list", "--session-dir"},
+      {"pike", "session", "list", "--limit", "abc"},
+      {"pike", "session", "search"},
+      {"pike", "session", "export"},
+      {"pike", "session", "export", "a", "b", "c"},
+      {"pike", "session", "import"},
+      {"pike", "session", "delete"},
   };
   for (const auto& args : cases) {
     auto res = ParsePikeCli(args);
