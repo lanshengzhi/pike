@@ -1,7 +1,7 @@
-#include "McpProtocol.hpp"
+#include "McpPeer.hpp"
 
 #include "pike/support/Json.hpp"
-#include "pike/support/StrFormat.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
@@ -12,20 +12,171 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+namespace pike::tools::mcp_proto_wire {
+
+struct FrameIdState {
+  bool present{false};
+  bool is_null{false};
+  McpIdKind kind{McpIdKind::kNone};
+  std::string value{};
+};
+
+struct ServerInfoPair {
+  std::string name{};
+  std::string version{};
+};
+
+}  // namespace pike::tools::mcp_proto_wire
+
+namespace pike::json {
+
+using pike::tools::McpResourceDescriptor;
+using pike::tools::McpResourceTemplateDescriptor;
+using pike::tools::McpToolDescriptor;
+using pike::tools::McpToolsPage;
+
+template <>
+struct JsonValueCodec<pike::tools::mcp_proto_wire::FrameIdState> {
+  static Status Decode(View, pike::tools::mcp_proto_wire::FrameIdState&) {
+    return Ok();
+  }
+  static void Encode(Writer& w,
+                     const pike::tools::mcp_proto_wire::FrameIdState&) {
+    w.NullElem();
+  }
+};
+
+template <>
+struct JsonValueCodec<pike::tools::mcp_proto_wire::ServerInfoPair> {
+  static Status Decode(View val,
+                       pike::tools::mcp_proto_wire::ServerInfoPair& out) {
+    if (!val.IsObject()) {
+      return Fail(ErrorCode::kInvalidArgument, "serverInfo must be an object");
+    }
+    const View nv = val.Find("name");
+    const View vv = val.Find("version");
+    if ((!nv || nv.IsNull() || nv.IsString()) &&
+        (!vv || vv.IsNull() || vv.IsString())) {
+      if (const auto s = nv.AsString(); s.has_value()) out.name = *s;
+      if (const auto s = vv.AsString(); s.has_value()) out.version = *s;
+    }
+    return Ok();
+  }
+  static void Encode(Writer& w,
+                     const pike::tools::mcp_proto_wire::ServerInfoPair&) {
+    w.NullElem();
+  }
+};
+
+template <>
+struct JsonStruct<McpToolDescriptor> {
+  static Status DecodeInputSchema(View val, std::string& out) {
+    if (val.IsNull()) return Ok();
+    if (!val.IsObject()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "tools/list inputSchema must be a JSON object");
+    }
+    out = val.AsRawJson();
+    return Ok();
+  }
+  static Status DecodeOutputSchema(View val, std::string& out) {
+    if (val.IsObject()) out = val.AsRawJson();
+    return Ok();
+  }
+  static constexpr auto Fields() noexcept {
+    return std::tuple{
+        Field("name", &McpToolDescriptor::name, {.required = true}),
+        Field("description", &McpToolDescriptor::description,
+              {.nullable = true}),
+        Field("inputSchema", &McpToolDescriptor::input_schema_json,
+              &DecodeInputSchema),
+        Field("outputSchema", &McpToolDescriptor::output_schema_json,
+              &DecodeOutputSchema),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<McpToolsPage> {
+  static constexpr auto Fields() noexcept {
+    return std::tuple{
+        Field("tools", &McpToolsPage::tools, {.required = true}),
+        Field("nextCursor", &McpToolsPage::next_cursor, {.nullable = true}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<McpResourceDescriptor> {
+  static Status DecodeSize(View val, std::optional<std::int64_t>& out) {
+    if (val.IsNull()) return Ok();
+    const auto d = val.AsDouble();
+    if (!d.has_value()) {
+      return Fail(ErrorCode::kInvalidArgument, "size must be a number");
+    }
+    out = static_cast<std::int64_t>(*d);
+    return Ok();
+  }
+  static constexpr auto Fields() noexcept {
+    return std::tuple{
+        Field("uri", &McpResourceDescriptor::uri, {.required = true}),
+        Field("name", &McpResourceDescriptor::name, {.nullable = true}),
+        Field("title", &McpResourceDescriptor::title, {.nullable = true}),
+        Field("description", &McpResourceDescriptor::description,
+              {.nullable = true}),
+        Field("mimeType", &McpResourceDescriptor::mime_type,
+              {.nullable = true}),
+        Field("size", &McpResourceDescriptor::size, &DecodeSize),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<McpResourceTemplateDescriptor> {
+  static constexpr auto Fields() noexcept {
+    return std::tuple{
+        Field("uriTemplate", &McpResourceTemplateDescriptor::uri_template,
+              {.required = true}),
+        Field("name", &McpResourceTemplateDescriptor::name, {.nullable = true}),
+        Field("title", &McpResourceTemplateDescriptor::title,
+              {.nullable = true}),
+        Field("description", &McpResourceTemplateDescriptor::description,
+              {.nullable = true}),
+        Field("mimeType", &McpResourceTemplateDescriptor::mime_type,
+              {.nullable = true}),
+    };
+  }
+};
+
+}  // namespace pike::json
+
 namespace pike::tools {
 namespace {
+
+using mcp_proto_wire::FrameIdState;
+using mcp_proto_wire::ServerInfoPair;
+using pike::json::DecodePolicy;
+using pike::json::Field;
+using pike::json::FromJson;
+using pike::json::RawJson;
+using pike::json::ToJsonString;
+using pike::json::UnknownKeyPolicy;
+using pike::json::View;
+
+constexpr DecodePolicy kIgnoreUnknown{.unknown_keys =
+                                          UnknownKeyPolicy::kIgnore};
 
 McpProtocolError ProtocolError(std::string message) {
   return {.kind = McpErrorKind::kProtocolError, .message = std::move(message)};
 }
 
-McpResult<pike::json::Doc> McpProtoParseObjectDoc(std::string_view json,
-                                                  std::string_view what) {
-  const std::string_view trimmed = pike::TrimAscii(json);
-  auto doc = pike::json::ParseDoc(trimmed);
+McpResult<pike::json::Doc> ParseObjectDoc(std::string_view json,
+                                          std::string_view what) {
+  auto doc = pike::json::ParseDoc(pike::TrimAscii(json));
   if (!doc.has_value()) {
     return std::unexpected(ProtocolError(
         std::string{what} + " is not valid JSON: " + doc.error().message));
@@ -37,214 +188,302 @@ McpResult<pike::json::Doc> McpProtoParseObjectDoc(std::string_view json,
   return std::move(*doc);
 }
 
-McpResult<void> ValidateJsonObject(std::string_view text,
-                                   std::string_view what) {
-  const std::string_view trimmed = pike::TrimAscii(text);
-  auto doc = pike::json::ParseDoc(trimmed);
-  if (!doc.has_value()) {
-    return std::unexpected(ProtocolError(
-        std::string{what} + " is not valid JSON: " + doc.error().message));
-  }
-  if (!doc->Root().IsObject()) {
-    return std::unexpected(ProtocolError(
-        std::string{what} + " must be a JSON object: " + std::string{text}));
-  }
-  return {};
-}
-
-McpResult<std::int64_t> ParseStrictInteger(pike::json::View val,
-                                           std::string_view what,
-                                           std::int64_t min, std::int64_t max) {
+Status DecodeStrictInt64(View val, std::int64_t& out, std::int64_t min,
+                         std::int64_t max) {
   if (!val.IsNumber()) {
-    return std::unexpected(
-        ProtocolError(std::string{what} + " must be a number"));
+    return Fail(ErrorCode::kInvalidArgument, "must be a number");
   }
   if (const auto exact = val.AsInt64(); exact.has_value()) {
     if (*exact < min || *exact > max) {
-      return std::unexpected(
-          ProtocolError(std::string{what} + " must be an integer in range"));
+      return Fail(ErrorCode::kInvalidArgument, "must be an integer in range");
     }
-    return *exact;
+    out = *exact;
+    return Ok();
   }
   if (val.IsUint()) {
-    return std::unexpected(
-        ProtocolError(std::string{what} + " must be an integer in range"));
+    return Fail(ErrorCode::kInvalidArgument, "must be an integer in range");
   }
-  const double value = val.AsDouble().value_or(0.0);
-  if (!std::isfinite(value) || std::trunc(value) != value ||
-      value < static_cast<double>(min) || value > static_cast<double>(max) ||
-      value >= 9223372036854775808.0) {
-    return std::unexpected(
-        ProtocolError(std::string{what} + " must be an integer in range"));
+  const double v = val.AsDouble().value_or(0.0);
+  if (!std::isfinite(v) || std::trunc(v) != v || v < static_cast<double>(min) ||
+      v > static_cast<double>(max) || v >= 9223372036854775808.0) {
+    return Fail(ErrorCode::kInvalidArgument, "must be an integer in range");
   }
-  return static_cast<std::int64_t>(value);
-}
-
-McpResult<std::string> ParseStrictString(pike::json::View val,
-                                         std::string_view what) {
-  const auto s = val.AsString();
-  if (!s.has_value()) {
-    return std::unexpected(
-        ProtocolError(std::string{what} + " must be a string"));
-  }
-  return std::string{*s};
-}
-
-bool McpProtoReadOptStr(pike::json::View obj, std::string_view key,
-                        std::optional<std::string>& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v || v.IsNull()) {
-    return true;
-  }
-  const auto s = v.AsString();
-  if (!s.has_value()) {
-    return false;
-  }
-  out = std::string{*s};
-  return true;
+  out = static_cast<std::int64_t>(v);
+  return Ok();
 }
 
 bool IsPortableToolName(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 128) {
-    return false;
-  }
-  return std::all_of(name.begin(), name.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-  });
+  return !name.empty() && name.size() <= 128 &&
+         std::ranges::all_of(name, [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+         });
 }
 
-McpResult<void> ParseFrameId(pike::json::View id, McpIncoming& frame) {
-  if (!id) {
-    return {};
+// ---- Outbound & Inbound JSON-RPC Wire Structs -------------------------------
+
+struct JsonRpcOutWire {
+  std::string_view jsonrpc{"2.0"};
+  std::optional<std::int64_t> id{};
+  std::string_view method{};
+  RawJson params{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("jsonrpc", &JsonRpcOutWire::jsonrpc),
+        Field("id", &JsonRpcOutWire::id),
+        Field("method", &JsonRpcOutWire::method),
+        Field("params", &JsonRpcOutWire::params, {.omit_empty = true}),
+    };
   }
-  if (id.IsNull()) {
-    frame.id_is_null = true;
-    frame.id_kind = McpIdKind::kNone;
-    return {};
+};
+
+struct CallToolParamsWire {
+  std::string_view name{};
+  RawJson arguments{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{Field("name", &CallToolParamsWire::name),
+                      Field("arguments", &CallToolParamsWire::arguments)};
   }
-  if (const auto s = id.AsString(); s.has_value()) {
-    frame.id_kind = McpIdKind::kString;
-    frame.id = std::string{*s};
-    return {};
+};
+
+Status DecodeFrameIdField(View val, FrameIdState& out) {
+  out.present = true;
+  if (val.IsNull()) {
+    out.is_null = true;
+    out.kind = McpIdKind::kNone;
+    return Ok();
   }
-  if (id.IsNumber()) {
-    if (auto num = ParseStrictInteger(id, "id",
-                                      std::numeric_limits<std::int64_t>::min(),
-                                      std::numeric_limits<std::int64_t>::max());
-        num.has_value()) {
-      frame.id_kind = McpIdKind::kNumber;
-      frame.id = std::to_string(*num);
-      return {};
+  if (const auto s = val.AsString(); s.has_value()) {
+    out.kind = McpIdKind::kString;
+    out.value = std::string{*s};
+    return Ok();
+  }
+  std::int64_t num = 0;
+  if (val.IsNumber() &&
+      DecodeStrictInt64(val, num, std::numeric_limits<std::int64_t>::min(),
+                        std::numeric_limits<std::int64_t>::max())
+          .has_value()) {
+    out.kind = McpIdKind::kNumber;
+    out.value = std::to_string(num);
+    return Ok();
+  }
+  return Fail(ErrorCode::kInvalidArgument,
+              "frame \"id\" must be a string, number, or null");
+}
+
+Status DecodeAnyRaw(View val, std::optional<std::string>& out) {
+  out = val.AsRawJson();
+  return Ok();
+}
+
+Status DecodeNonNullRaw(View val, std::optional<std::string>& out) {
+  if (!val.IsNull()) out = val.AsRawJson();
+  return Ok();
+}
+
+struct IncomingErrorWire {
+  std::int64_t code{0};
+  std::string message{};
+  std::optional<std::string> data{};
+
+  static Status DecodeCode(View val, std::int64_t& out) {
+    return val.IsNull()
+               ? Fail(ErrorCode::kInvalidArgument, "must not be null")
+               : DecodeStrictInt64(val, out, std::numeric_limits<int>::min(),
+                                   std::numeric_limits<int>::max());
+  }
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("code", &IncomingErrorWire::code, {.required = true},
+              &DecodeCode),
+        Field("message", &IncomingErrorWire::message, {.required = true}),
+        Field("data", &IncomingErrorWire::data, &DecodeNonNullRaw),
+    };
+  }
+};
+
+struct IncomingFrameWire {
+  std::optional<std::string> jsonrpc{};
+  FrameIdState id{};
+  std::optional<std::string> method{};
+  std::optional<std::string> params{};
+  std::optional<std::string> result{};
+  std::optional<IncomingErrorWire> error{};
+
+  static Status DecodeStrictStr(View val, std::optional<std::string>& out) {
+    const auto s = val.AsString();
+    if (!s.has_value()) {
+      return Fail(ErrorCode::kInvalidArgument, "must be a string");
+    }
+    out = std::string{*s};
+    return Ok();
+  }
+
+  static Status DecodeError(View val, std::optional<IncomingErrorWire>& out) {
+    IncomingErrorWire err{};
+    PIKE_TRY(FromJson(val, err, kIgnoreUnknown));
+    out = std::move(err);
+    return Ok();
+  }
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("jsonrpc", &IncomingFrameWire::jsonrpc),
+        Field("id", &IncomingFrameWire::id, &DecodeFrameIdField),
+        Field("method", &IncomingFrameWire::method, &DecodeStrictStr),
+        Field("params", &IncomingFrameWire::params, &DecodeAnyRaw),
+        Field("result", &IncomingFrameWire::result, &DecodeAnyRaw),
+        Field("error", &IncomingFrameWire::error, &DecodeError),
+    };
+  }
+};
+
+struct InitializeResultWire {
+  std::optional<std::string> protocol_version{};
+  std::string instructions{};
+  std::optional<ServerInfoPair> server_info{};
+  bool has_resources{false};
+
+  static Status DecodeCaps(View val, bool& out) {
+    if (val.IsObject()) {
+      const View rv = val.Find("resources");
+      out = rv && !rv.IsNull();
+    }
+    return Ok();
+  }
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("protocolVersion", &InitializeResultWire::protocol_version),
+        Field("instructions", &InitializeResultWire::instructions,
+              {.nullable = true}),
+        Field("serverInfo", &InitializeResultWire::server_info),
+        Field("capabilities", &InitializeResultWire::has_resources,
+              &DecodeCaps),
+    };
+  }
+};
+
+struct EmbeddedResourceWire {
+  std::optional<std::string> text{};
+  std::optional<std::string> blob{};
+  std::optional<std::string> mime_type{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{Field("text", &EmbeddedResourceWire::text),
+                      Field("blob", &EmbeddedResourceWire::blob),
+                      Field("mimeType", &EmbeddedResourceWire::mime_type)};
+  }
+};
+
+struct CallContentBlockWire {
+  std::string type{};
+  std::optional<std::string> text{};
+  std::optional<std::string> data{};
+  std::optional<std::string> mime_type{};
+  std::optional<EmbeddedResourceWire> resource{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("type", &CallContentBlockWire::type, {.required = true}),
+        Field("text", &CallContentBlockWire::text),
+        Field("data", &CallContentBlockWire::data),
+        Field("mimeType", &CallContentBlockWire::mime_type),
+        Field("resource", &CallContentBlockWire::resource),
+    };
+  }
+};
+
+struct CallToolResultWire {
+  bool is_error{false};
+  std::vector<CallContentBlockWire> content{};
+  std::optional<std::string> structured_content{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("isError", &CallToolResultWire::is_error, {.nullable = true}),
+        Field("content", &CallToolResultWire::content, {.nullable = true}),
+        Field("structuredContent", &CallToolResultWire::structured_content,
+              &DecodeNonNullRaw),
+    };
+  }
+};
+
+struct ResourceContentWire {
+  std::string uri{};
+  std::string mime_type{};
+  std::optional<std::string> text{};
+  std::optional<std::string> blob{};
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        Field("uri", &ResourceContentWire::uri, {.nullable = true}),
+        Field("mimeType", &ResourceContentWire::mime_type, {.nullable = true}),
+        Field("text", &ResourceContentWire::text),
+        Field("blob", &ResourceContentWire::blob),
+    };
+  }
+};
+
+template <typename ItemT>
+McpResult<std::pair<std::vector<ItemT>, std::string>> ParseResourceArray(
+    std::string_view result_json, std::string_view what,
+    std::string_view array_key, bool allow_cursor) {
+  auto doc = ParseObjectDoc(result_json, what);
+  if (!doc.has_value()) return std::unexpected(doc.error());
+  const View root = doc->Root();
+
+  std::string next_cursor;
+  if (allow_cursor) {
+    if (const View nc = root.Find("nextCursor"); nc && !nc.IsNull()) {
+      const auto s = nc.AsString();
+      if (!s.has_value()) {
+        return std::unexpected(
+            ProtocolError(std::string{what} + ": nextCursor must be a string"));
+      }
+      next_cursor = std::string{*s};
     }
   }
-  return std::unexpected(
-      ProtocolError("frame \"id\" must be a string, number, or null"));
-}
-
-McpResult<void> DecodeErrorObject(pike::json::View err_v, McpIncoming& frame) {
-  if (!err_v.IsObject()) {
-    return std::unexpected(ProtocolError("\"error\" must be a JSON object"));
+  const View arr = root.Find(array_key);
+  if (!arr || arr.IsNull()) {
+    return std::unexpected(ProtocolError(std::string{what} + " is missing \"" +
+                                         std::string{array_key} + "\""));
   }
-  const pike::json::View code_v = err_v.Find("code");
-  if (!code_v || code_v.IsNull()) {
-    return std::unexpected(ProtocolError("\"error\" is missing \"code\""));
+  if (!arr.IsArray()) {
+    return std::unexpected(ProtocolError(std::string{what} + ": " +
+                                         std::string{array_key} +
+                                         " must be an array"));
   }
-  auto parsed_code =
-      ParseStrictInteger(code_v, "error.code", std::numeric_limits<int>::min(),
-                         std::numeric_limits<int>::max());
-  if (!parsed_code.has_value()) {
-    return std::unexpected(parsed_code.error());
+  std::vector<ItemT> items;
+  items.reserve(arr.Size());
+  for (auto it = arr.ArrayIter(); it.Next();) {
+    ItemT item{};
+    if (FromJson(it.Value(), item, kIgnoreUnknown).has_value()) {
+      items.push_back(std::move(item));
+    }
   }
-  const pike::json::View msg_v = err_v.Find("message");
-  if (!msg_v || msg_v.IsNull()) {
-    return std::unexpected(ProtocolError("\"error\" is missing \"message\""));
-  }
-  const auto msg = msg_v.AsString();
-  if (!msg.has_value()) {
-    return std::unexpected(ProtocolError("\"error\" must be a JSON object"));
-  }
-  frame.has_error = true;
-  frame.error_code = *parsed_code;
-  frame.error_message = std::string{*msg};
-  if (const pike::json::View data_v = err_v.Find("data");
-      data_v && !data_v.IsNull()) {
-    frame.error_data_json = data_v.AsRawJson();
-  }
-  return {};
+  return std::pair{std::move(items), std::move(next_cursor)};
 }
 
 void AppendResultText(McpCallResult& result, std::string text, bool& first) {
-  if (!first) {
-    result.content_text.push_back('\n');
-  }
+  if (!first) result.content_text.push_back('\n');
   result.content_text += text;
   result.content_blocks.push_back(pike::ai::TextBlock{.text = std::move(text)});
   first = false;
 }
 
-McpResult<void> ParseCallContentBlock(pike::json::View blk,
-                                      McpCallResult& result, bool& first) {
-  if (!blk.IsObject()) {
+McpResult<std::string> EncodeJsonRpcOutbound(std::optional<std::int64_t> id,
+                                             std::string_view method,
+                                             std::string_view params_json,
+                                             std::string_view label) {
+  if (method.empty()) {
     return std::unexpected(
-        ProtocolError("tools/call content block must be an object"));
+        ProtocolError(std::string{label} + " method must be non-empty"));
   }
-  const auto block_type = blk.GetString("type");
-  if (!block_type.has_value()) {
-    return std::unexpected(
-        ProtocolError("tools/call content block is missing \"type\""));
-  }
-  std::optional<std::string> data;
-  std::optional<std::string> mime_type;
-  if (!McpProtoReadOptStr(blk, "data", data) ||
-      !McpProtoReadOptStr(blk, "mimeType", mime_type)) {
-    return std::unexpected(
-        ProtocolError("tools/call content block is missing \"type\""));
-  }
-  const pike::json::View res_v = blk.Find("resource");
-  std::optional<std::string> res_text;
-  std::optional<std::string> res_blob;
-  std::optional<std::string> res_mime;
-  bool has_resource = false;
-  if (res_v && !res_v.IsNull()) {
-    if (!res_v.IsObject() || !McpProtoReadOptStr(res_v, "text", res_text) ||
-        !McpProtoReadOptStr(res_v, "blob", res_blob) ||
-        !McpProtoReadOptStr(res_v, "mimeType", res_mime)) {
-      return std::unexpected(
-          ProtocolError("tools/call content block is missing \"type\""));
-    }
-    has_resource = true;
-  }
-
-  if (*block_type == "text") {
-    const pike::json::View text_v = blk.Find("text");
-    if (!text_v || text_v.IsNull()) {
-      return std::unexpected(
-          ProtocolError("tools/call text block is missing \"text\""));
-    }
-    auto text = ParseStrictString(text_v, "tools/call text");
-    if (!text.has_value()) {
-      return std::unexpected(text.error());
-    }
-    AppendResultText(result, std::move(*text), first);
-  } else if (*block_type == "image") {
-    if (data.has_value() && mime_type.has_value() && !data->empty() &&
-        !mime_type->empty()) {
-      result.content_blocks.push_back(pike::ai::ImageBlock{
-          .data = std::move(*data),
-          .mime_type = std::move(*mime_type),
-      });
-    }
-  } else if (*block_type == "resource" && has_resource) {
-    if (res_text.has_value()) {
-      AppendResultText(result, std::move(*res_text), first);
-    } else if (res_blob.has_value() && res_mime.has_value() &&
-               res_mime->starts_with("image/")) {
-      result.content_blocks.push_back(pike::ai::ImageBlock{
-          .data = std::move(*res_blob), .mime_type = std::move(*res_mime)});
+  if (!params_json.empty()) {
+    if (auto doc = ParseObjectDoc(params_json, "params"); !doc.has_value()) {
+      return std::unexpected(std::move(doc.error()));
     }
   }
-  return {};
+  return ToJsonString(JsonRpcOutWire{
+      .id = id, .method = method, .params = RawJson{std::string{params_json}}});
 }
 
 }  // namespace
@@ -264,34 +503,20 @@ bool IsMcpUiResource(std::string_view uri,
 }
 
 pike::Error McpProtocolError::ToError() const {
-  pike::ErrorCode code = pike::ErrorCode::kProtocolError;
-  switch (kind) {
-    case McpErrorKind::kProtocolError:
-      code = pike::ErrorCode::kProtocolError;
-      break;
-    case McpErrorKind::kTransportClosed:
-      code = pike::ErrorCode::kSubprocessFailed;
-      break;
-    case McpErrorKind::kTimeout:
-      code = pike::ErrorCode::kTimeout;
-      break;
-    case McpErrorKind::kRemoteError:
-      code = pike::ErrorCode::kToolExecutionFailed;
-      break;
-    case McpErrorKind::kAuthRequired:
-      code = pike::ErrorCode::kAuthError;
-      break;
-    case McpErrorKind::kHttpError:
-      code = pike::ErrorCode::kUpstreamServerError;
-      break;
-    case McpErrorKind::kCancelled:
-      code = pike::ErrorCode::kCancelled;
-      break;
-  }
-  pike::Error error = pike::MakeError(code, message);
-  if (!server.empty()) {
-    error.message = server + ": " + error.message;
-  }
+  static constexpr std::array<pike::ErrorCode, 7> kCodes{
+      pike::ErrorCode::kProtocolError,        // kProtocolError
+      pike::ErrorCode::kSubprocessFailed,     // kTransportClosed
+      pike::ErrorCode::kTimeout,              // kTimeout
+      pike::ErrorCode::kToolExecutionFailed,  // kRemoteError
+      pike::ErrorCode::kAuthError,            // kAuthRequired
+      pike::ErrorCode::kUpstreamServerError,  // kHttpError
+      pike::ErrorCode::kCancelled,            // kCancelled
+  };
+  const auto idx = static_cast<std::size_t>(kind);
+  pike::Error error = pike::MakeError(
+      idx < kCodes.size() ? kCodes[idx] : pike::ErrorCode::kProtocolError,
+      message);
+  if (!server.empty()) error.message = server + ": " + error.message;
   if (kind == McpErrorKind::kRemoteError) {
     error.sys_or_http_code = json_rpc_code;
   } else if (http_status != 0) {
@@ -300,15 +525,15 @@ pike::Error McpProtocolError::ToError() const {
   return error;
 }
 
-bool IsFatalMcpError(McpErrorKind kind) noexcept {
-  return kind == McpErrorKind::kProtocolError ||
-         kind == McpErrorKind::kTransportClosed;
+McpResult<void> ValidateMcpArguments(std::string_view arguments_json) {
+  auto doc = ParseObjectDoc(arguments_json.empty() ? "{}" : arguments_json,
+                            "tools/call arguments");
+  if (!doc.has_value()) return std::unexpected(std::move(doc.error()));
+  return {};
 }
 
 std::string EncodeMcpToolsListParams(std::string_view next_cursor) {
-  if (next_cursor.empty()) {
-    return {};
-  }
+  if (next_cursor.empty()) return {};
   pike::json::Writer w;
   w.BeginObject();
   w.Field("cursor", next_cursor);
@@ -329,60 +554,23 @@ McpResult<std::string> EncodeMcpCallToolParams(
   if (auto valid = ValidateMcpArguments(arguments_json); !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("name", tool_name);
-  w.RawField("arguments",
-             arguments_json.empty() ? std::string_view{"{}"} : arguments_json);
-  w.EndObject();
-  return w.Finish();
+  return ToJsonString(CallToolParamsWire{
+      .name = tool_name,
+      .arguments =
+          RawJson{std::string{arguments_json.empty() ? "{}" : arguments_json}},
+  });
 }
 
 McpResult<std::string> EncodeMcpRequest(std::int64_t id,
                                         std::string_view method,
                                         std::string_view params_json) {
-  if (method.empty()) {
-    return std::unexpected(ProtocolError("request method must be non-empty"));
-  }
-  if (!params_json.empty()) {
-    if (auto valid = ValidateJsonObject(params_json, "params");
-        !valid.has_value()) {
-      return std::unexpected(valid.error());
-    }
-  }
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("jsonrpc", "2.0");
-  w.Field("id", id);
-  w.Field("method", method);
-  if (!params_json.empty()) {
-    w.RawField("params", params_json);
-  }
-  w.EndObject();
-  return w.Finish();
+  return EncodeJsonRpcOutbound(id, method, params_json, "request");
 }
 
 McpResult<std::string> EncodeMcpNotification(std::string_view method,
                                              std::string_view params_json) {
-  if (method.empty()) {
-    return std::unexpected(
-        ProtocolError("notification method must be non-empty"));
-  }
-  if (!params_json.empty()) {
-    if (auto valid = ValidateJsonObject(params_json, "params");
-        !valid.has_value()) {
-      return std::unexpected(valid.error());
-    }
-  }
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("jsonrpc", "2.0");
-  w.Field("method", method);
-  if (!params_json.empty()) {
-    w.RawField("params", params_json);
-  }
-  w.EndObject();
-  return w.Finish();
+  return EncodeJsonRpcOutbound(std::nullopt, method, params_json,
+                               "notification");
 }
 
 McpResult<std::string> EncodeMcpErrorResponse(McpIdKind id_kind,
@@ -407,49 +595,35 @@ McpResult<std::string> EncodeMcpErrorResponse(McpIdKind id_kind,
 }
 
 McpResult<McpIncoming> DecodeMcpFrame(std::string_view line) {
-  const std::string_view trimmed = pike::TrimAscii(line);
-  auto doc = pike::json::ParseDoc(trimmed);
-  if (!doc.has_value()) {
-    return std::unexpected(ProtocolError(
-        std::string{"malformed JSON-RPC frame: "} + doc.error().message));
-  }
-  const pike::json::View root = doc->Root();
-  if (!root.IsObject()) {
-    return std::unexpected(
-        ProtocolError("malformed JSON-RPC frame: top level must be an object"));
-  }
+  auto doc = ParseObjectDoc(line, "malformed JSON-RPC frame");
+  if (!doc.has_value()) return std::unexpected(std::move(doc.error()));
 
-  const auto version = root.GetString("jsonrpc");
-  if (!version.has_value() || *version != "2.0") {
+  IncomingFrameWire wire{};
+  if (const Status st = FromJson(doc->Root(), wire, kIgnoreUnknown);
+      !st.has_value()) {
+    return std::unexpected(ProtocolError(st.error().message));
+  }
+  if (!wire.jsonrpc.has_value() || *wire.jsonrpc != "2.0") {
     return std::unexpected(
         ProtocolError("frame is missing \"jsonrpc\":\"2.0\""));
   }
 
-  McpIncoming frame;
-  const pike::json::View id_v = root.Find("id");
-  if (auto parsed_id = ParseFrameId(id_v, frame); !parsed_id.has_value()) {
-    return std::unexpected(parsed_id.error());
-  }
-
-  const pike::json::View result_v = root.Find("result");
-  const pike::json::View error_v = root.Find("error");
-  if (const pike::json::View method_v = root.Find("method"); method_v) {
-    auto method = ParseStrictString(method_v, "method");
-    if (!method.has_value()) {
-      return std::unexpected(method.error());
-    }
-    if (method->empty()) {
+  McpIncoming frame{
+      .id_kind = wire.id.kind,
+      .id = std::move(wire.id.value),
+      .id_is_null = wire.id.is_null,
+  };
+  if (wire.method.has_value()) {
+    if (wire.method->empty()) {
       return std::unexpected(
           ProtocolError("frame \"method\" must be non-empty"));
     }
-    if (result_v || error_v) {
+    if (wire.result.has_value() || wire.error.has_value()) {
       return std::unexpected(
           ProtocolError("frame mixes \"method\" with a response payload"));
     }
-    frame.method = std::move(*method);
-    if (const pike::json::View params_v = root.Find("params"); params_v) {
-      frame.params_json = params_v.AsRawJson();
-    }
+    frame.method = std::move(*wire.method);
+    if (wire.params.has_value()) frame.params_json = std::move(*wire.params);
     frame.kind = frame.id_kind == McpIdKind::kNone && !frame.id_is_null
                      ? McpIncoming::Kind::kNotification
                      : McpIncoming::Kind::kRequest;
@@ -460,236 +634,128 @@ McpResult<McpIncoming> DecodeMcpFrame(std::string_view line) {
     return frame;
   }
 
-  if (!id_v) {
+  if (!wire.id.present) {
     return std::unexpected(ProtocolError("response frame is missing \"id\""));
   }
-  if (result_v && error_v) {
+  if (wire.result.has_value() && wire.error.has_value()) {
     return std::unexpected(
         ProtocolError("frame carries both \"result\" and \"error\""));
   }
-  if (!result_v && !error_v) {
+  if (!wire.result.has_value() && !wire.error.has_value()) {
     return std::unexpected(
         ProtocolError("frame is neither a request nor a valid response"));
   }
   frame.kind = McpIncoming::Kind::kResponse;
-  if (result_v) {
-    frame.result_json = result_v.AsRawJson();
-  } else if (auto err = DecodeErrorObject(error_v, frame); !err.has_value()) {
-    return std::unexpected(err.error());
+  if (wire.result.has_value()) {
+    frame.result_json = std::move(*wire.result);
+  } else if (wire.error.has_value()) {
+    frame.has_error = true;
+    frame.error_code = wire.error->code;
+    frame.error_message = std::move(wire.error->message);
+    if (wire.error->data.has_value()) {
+      frame.error_data_json = std::move(*wire.error->data);
+    }
   }
   return frame;
 }
 
-McpFrameDecoder::McpFrameDecoder(std::size_t max_frame_bytes)
-    : max_frame_bytes_(max_frame_bytes == 0 ? kDefaultMaxFrameBytes
-                                            : max_frame_bytes) {}
-
-McpResult<void> McpFrameDecoder::Feed(std::string_view bytes,
-                                      const FrameCallback& on_frame) {
-  buffer_.append(bytes);
-  std::size_t start = 0;
-  while (true) {
-    const std::size_t newline = buffer_.find('\n', start);
-    if (newline == std::string::npos) {
-      break;
-    }
-    std::size_t end = newline;
-    if (end > start && buffer_[end - 1] == '\r') {
-      --end;
-    }
-    if (end > start) {
-      auto frame =
-          DecodeMcpFrame(std::string_view{buffer_}.substr(start, end - start));
-      if (!frame.has_value()) {
-        buffer_.erase(0, newline + 1);
-        return std::unexpected(frame.error());
-      }
-      on_frame(std::move(*frame));
-    }
-    start = newline + 1;
-  }
-  if (start > 0) {
-    buffer_.erase(0, start);
-  }
-  if (buffer_.size() > max_frame_bytes_) {
-    buffer_.clear();
-    return std::unexpected(ProtocolError(pike::StrCat(
-        {"JSON-RPC frame exceeded ", std::to_string(max_frame_bytes_),
-         " bytes without a newline terminator"})));
-  }
-  return {};
-}
-
 McpResult<McpServerInfo> ParseInitializeResult(std::string_view result_json) {
-  auto doc = McpProtoParseObjectDoc(result_json, "initialize result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
+  auto doc = ParseObjectDoc(result_json, "initialize result");
+  if (!doc.has_value()) return std::unexpected(std::move(doc.error()));
+
+  InitializeResultWire wire{};
+  if (const Status st = FromJson(doc->Root(), wire, kIgnoreUnknown);
+      !st.has_value()) {
+    return std::unexpected(ProtocolError(st.error().message));
   }
-  const pike::json::View root = doc->Root();
-  std::optional<std::string> protocol_version;
-  if (!McpProtoReadOptStr(root, "protocolVersion", protocol_version)) {
-    return std::unexpected(
-        ProtocolError("initialize result: protocolVersion must be a string"));
-  }
-  std::optional<std::string> instructions;
-  if (!McpProtoReadOptStr(root, "instructions", instructions)) {
-    return std::unexpected(
-        ProtocolError("initialize result: instructions must be a string"));
-  }
-  if (!protocol_version.has_value()) {
+  if (!wire.protocol_version.has_value()) {
     return std::unexpected(
         ProtocolError("initialize result is missing \"protocolVersion\""));
   }
   constexpr std::array<std::string_view, 4> kSupported = {
       "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"};
-  if (std::find(kSupported.begin(), kSupported.end(), *protocol_version) ==
+  if (std::ranges::find(kSupported, *wire.protocol_version) ==
       kSupported.end()) {
     return std::unexpected(
         ProtocolError("server negotiated unsupported protocol version '" +
-                      *protocol_version + "'"));
+                      *wire.protocol_version + "'"));
   }
-  McpServerInfo parsed{.protocol_version = std::move(*protocol_version)};
-  if (const pike::json::View si_v = root.Find("serverInfo");
-      si_v && !si_v.IsNull()) {
-    if (!si_v.IsObject()) {
-      return std::unexpected(ProtocolError("serverInfo must be an object"));
-    }
-    std::optional<std::string> info_name;
-    std::optional<std::string> info_version;
-    if (McpProtoReadOptStr(si_v, "name", info_name) &&
-        McpProtoReadOptStr(si_v, "version", info_version)) {
-      parsed.name = std::move(info_name).value_or("");
-      parsed.version = std::move(info_version).value_or("");
-    }
-  }
-  parsed.instructions = std::move(instructions).value_or("");
-  if (const pike::json::View caps_v = root.Find("capabilities");
-      caps_v.IsObject()) {
-    if (const pike::json::View res_v = caps_v.Find("resources");
-        res_v && !res_v.IsNull()) {
-      parsed.has_resources = true;
-    }
-  }
-  return parsed;
-}
-
-McpResult<void> ValidateMcpArguments(std::string_view arguments_json) {
-  return ValidateJsonObject(arguments_json.empty() ? "{}" : arguments_json,
-                            "tools/call arguments");
+  ServerInfoPair info = std::move(wire.server_info).value_or(ServerInfoPair{});
+  return McpServerInfo{
+      .name = std::move(info.name),
+      .version = std::move(info.version),
+      .protocol_version = std::move(*wire.protocol_version),
+      .instructions = std::move(wire.instructions),
+      .has_resources = wire.has_resources,
+  };
 }
 
 McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
-  auto doc = McpProtoParseObjectDoc(result_json, "tools/list result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
-  }
-  const pike::json::View root = doc->Root();
-  const pike::json::View tools_v = root.Find("tools");
-  if (!tools_v || tools_v.IsNull()) {
-    return std::unexpected(
-        ProtocolError("tools/list result is missing \"tools\""));
-  }
-  if (!tools_v.IsArray()) {
-    return std::unexpected(
-        ProtocolError("tools/list result: tools must be an array"));
-  }
+  auto doc = ParseObjectDoc(result_json, "tools/list result");
+  if (!doc.has_value()) return std::unexpected(std::move(doc.error()));
 
-  McpToolsPage page;
-  page.tools.reserve(tools_v.Size());
-  for (auto it = tools_v.ArrayIter(); it.Next();) {
-    const pike::json::View entry = it.Value();
-    if (!entry.IsObject()) {
+  McpToolsPage page{};
+  if (const Status st = FromJson(doc->Root(), page, kIgnoreUnknown);
+      !st.has_value()) {
+    return std::unexpected(ProtocolError(st.error().message));
+  }
+  for (const McpToolDescriptor& tool : page.tools) {
+    if (!IsPortableToolName(tool.name)) {
       return std::unexpected(
-          ProtocolError("tools/list entry must be a JSON object"));
-    }
-    const pike::json::View name_v = entry.Find("name");
-    if (!name_v || name_v.IsNull()) {
-      return std::unexpected(
-          ProtocolError("tools/list entry is missing \"name\""));
-    }
-    auto name = ParseStrictString(name_v, "tools/list tool name");
-    if (!name.has_value()) {
-      return std::unexpected(name.error());
-    }
-    if (!IsPortableToolName(*name)) {
-      return std::unexpected(
-          ProtocolError("tools/list tool name '" + *name +
+          ProtocolError("tools/list tool name '" + tool.name +
                         "' is not portable ([A-Za-z0-9_-]{1,128})"));
     }
-    McpToolDescriptor desc{.name = std::move(*name)};
-    if (const pike::json::View desc_v = entry.Find("description");
-        desc_v && !desc_v.IsNull()) {
-      auto d = ParseStrictString(desc_v, "tools/list description");
-      if (!d.has_value()) {
-        return std::unexpected(d.error());
-      }
-      desc.description = std::move(*d);
-    }
-    if (const pike::json::View in_v = entry.Find("inputSchema");
-        in_v && !in_v.IsNull()) {
-      if (!in_v.IsObject()) {
-        return std::unexpected(
-            ProtocolError("tools/list inputSchema must be a JSON object"));
-      }
-      desc.input_schema_json = in_v.AsRawJson();
-    }
-    if (const pike::json::View out_v = entry.Find("outputSchema");
-        out_v.IsObject()) {
-      desc.output_schema_json = out_v.AsRawJson();
-    }
-    page.tools.push_back(std::move(desc));
-  }
-
-  if (const pike::json::View nc_v = root.Find("nextCursor");
-      nc_v && !nc_v.IsNull()) {
-    auto cursor = ParseStrictString(nc_v, "tools/list nextCursor");
-    if (!cursor.has_value()) {
-      return std::unexpected(cursor.error());
-    }
-    page.next_cursor = std::move(*cursor);
   }
   return page;
 }
 
 McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
-  auto doc = McpProtoParseObjectDoc(result_json, "tools/call result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
-  }
-  const pike::json::View root = doc->Root();
-  const pike::json::View is_err_v = root.Find("isError");
-  if (is_err_v && !is_err_v.IsNull() && !is_err_v.IsBool()) {
-    return std::unexpected(
-        ProtocolError("tools/call result: isError must be a boolean"));
-  }
-  const pike::json::View content_v = root.Find("content");
-  if (content_v && !content_v.IsNull() && !content_v.IsArray()) {
-    return std::unexpected(
-        ProtocolError("tools/call result: content must be an array"));
-  }
+  auto doc = ParseObjectDoc(result_json, "tools/call result");
+  if (!doc.has_value()) return std::unexpected(std::move(doc.error()));
+  const View root = doc->Root();
 
-  McpCallResult result{.is_error = is_err_v.AsBool().value_or(false),
-                       .raw_result_json = std::string{result_json}};
-  if (content_v.IsArray()) {
-    bool first = true;
-    for (auto it = content_v.ArrayIter(); it.Next();) {
-      if (auto ok = ParseCallContentBlock(it.Value(), result, first);
-          !ok.has_value()) {
-        return std::unexpected(ok.error());
+  CallToolResultWire wire{};
+  if (const Status st = FromJson(root, wire, kIgnoreUnknown); !st.has_value()) {
+    return std::unexpected(ProtocolError(st.error().message));
+  }
+  McpCallResult result{
+      .is_error = wire.is_error,
+      .structured_json = std::move(wire.structured_content).value_or(""),
+      .raw_result_json = std::string{result_json},
+  };
+  bool first = true;
+  for (CallContentBlockWire& blk : wire.content) {
+    if (blk.type == "text") {
+      if (!blk.text.has_value()) {
+        return std::unexpected(
+            ProtocolError("tools/call text block is missing \"text\""));
+      }
+      AppendResultText(result, std::move(*blk.text), first);
+    } else if (blk.type == "image") {
+      if (blk.data.has_value() && blk.mime_type.has_value() &&
+          !blk.data->empty() && !blk.mime_type->empty()) {
+        result.content_blocks.push_back(
+            pike::ai::ImageBlock{.data = std::move(*blk.data),
+                                 .mime_type = std::move(*blk.mime_type)});
+      }
+    } else if (blk.type == "resource" && blk.resource.has_value()) {
+      if (blk.resource->text.has_value()) {
+        AppendResultText(result, std::move(*blk.resource->text), first);
+      } else if (blk.resource->blob.has_value() &&
+                 blk.resource->mime_type.has_value() &&
+                 blk.resource->mime_type->starts_with("image/")) {
+        result.content_blocks.push_back(pike::ai::ImageBlock{
+            .data = std::move(*blk.resource->blob),
+            .mime_type = std::move(*blk.resource->mime_type)});
       }
     }
   }
-  if (const pike::json::View sc_v = root.Find("structuredContent");
-      sc_v && !sc_v.IsNull()) {
-    result.structured_json = sc_v.AsRawJson();
-  }
+
   pike::json::Writer stripped;
   stripped.BeginObject();
   for (auto it = root.ObjectIter(); it.Next();) {
-    if (it.Key() == "_meta") {
-      continue;
-    }
-    stripped.RawField(it.Key(), it.Value().AsRawJson());
+    if (it.Key() != "_meta")
+      stripped.RawField(it.Key(), it.Value().AsRawJson());
   }
   stripped.EndObject();
   result.result_without_meta_json = stripped.Finish();
@@ -698,169 +764,42 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
 
 McpResult<McpResourcesPage> ParseResourcesListResult(
     std::string_view result_json) {
-  auto doc = McpProtoParseObjectDoc(result_json, "resources/list result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
-  }
-  const pike::json::View root = doc->Root();
-  std::optional<std::string> next_cursor;
-  if (!McpProtoReadOptStr(root, "nextCursor", next_cursor)) {
-    return std::unexpected(
-        ProtocolError("resources/list result: nextCursor must be a string"));
-  }
-  const pike::json::View res_v = root.Find("resources");
-  if (!res_v || res_v.IsNull()) {
-    return std::unexpected(
-        ProtocolError("resources/list result is missing \"resources\""));
-  }
-  if (!res_v.IsArray()) {
-    return std::unexpected(
-        ProtocolError("resources/list result: resources must be an array"));
-  }
-  McpResourcesPage page{.next_cursor = std::move(next_cursor).value_or("")};
-  for (auto it = res_v.ArrayIter(); it.Next();) {
-    const pike::json::View entry = it.Value();
-    if (!entry.IsObject()) {
-      continue;
-    }
-    std::optional<std::string> uri;
-    std::optional<std::string> name;
-    std::optional<std::string> title;
-    std::optional<std::string> description;
-    std::optional<std::string> mime_type;
-    if (!McpProtoReadOptStr(entry, "uri", uri) ||
-        !McpProtoReadOptStr(entry, "name", name) ||
-        !McpProtoReadOptStr(entry, "title", title) ||
-        !McpProtoReadOptStr(entry, "description", description) ||
-        !McpProtoReadOptStr(entry, "mimeType", mime_type)) {
-      continue;
-    }
-    std::optional<double> size;
-    if (const pike::json::View size_v = entry.Find("size");
-        size_v && !size_v.IsNull()) {
-      const auto d = size_v.AsDouble();
-      if (!d.has_value()) {
-        continue;
-      }
-      size = d;
-    }
-    if (!uri.has_value()) {
-      continue;
-    }
-    page.resources.push_back({
-        .uri = std::move(*uri),
-        .name = std::move(name).value_or(""),
-        .title = std::move(title).value_or(""),
-        .description = std::move(description).value_or(""),
-        .mime_type = std::move(mime_type).value_or(""),
-        .size =
-            size.has_value()
-                ? std::optional<std::int64_t>{static_cast<std::int64_t>(*size)}
-                : std::nullopt,
-    });
-  }
-  return page;
+  auto parsed = ParseResourceArray<McpResourceDescriptor>(
+      result_json, "resources/list result", "resources", true);
+  if (!parsed.has_value()) return std::unexpected(std::move(parsed.error()));
+  return McpResourcesPage{.resources = std::move(parsed->first),
+                          .next_cursor = std::move(parsed->second)};
 }
 
 McpResult<McpResourceTemplatesPage> ParseResourceTemplatesListResult(
     std::string_view result_json) {
-  auto doc =
-      McpProtoParseObjectDoc(result_json, "resources/templates/list result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
-  }
-  const pike::json::View root = doc->Root();
-  std::optional<std::string> next_cursor;
-  if (!McpProtoReadOptStr(root, "nextCursor", next_cursor)) {
-    return std::unexpected(ProtocolError(
-        "resources/templates/list result: nextCursor must be a string"));
-  }
-  const pike::json::View tmpl_v = root.Find("resourceTemplates");
-  if (!tmpl_v || tmpl_v.IsNull()) {
-    return std::unexpected(ProtocolError(
-        "resources/templates/list result is missing \"resourceTemplates\""));
-  }
-  if (!tmpl_v.IsArray()) {
-    return std::unexpected(ProtocolError(
-        "resources/templates/list result: resourceTemplates must be an array"));
-  }
-  McpResourceTemplatesPage page{.next_cursor =
-                                    std::move(next_cursor).value_or("")};
-  for (auto it = tmpl_v.ArrayIter(); it.Next();) {
-    const pike::json::View entry = it.Value();
-    if (!entry.IsObject()) {
-      continue;
-    }
-    std::optional<std::string> uri_template;
-    std::optional<std::string> name;
-    std::optional<std::string> title;
-    std::optional<std::string> description;
-    std::optional<std::string> mime_type;
-    if (!McpProtoReadOptStr(entry, "uriTemplate", uri_template) ||
-        !McpProtoReadOptStr(entry, "name", name) ||
-        !McpProtoReadOptStr(entry, "title", title) ||
-        !McpProtoReadOptStr(entry, "description", description) ||
-        !McpProtoReadOptStr(entry, "mimeType", mime_type)) {
-      continue;
-    }
-    if (!uri_template.has_value()) {
-      continue;
-    }
-    page.templates.push_back({
-        .uri_template = std::move(*uri_template),
-        .name = std::move(name).value_or(""),
-        .title = std::move(title).value_or(""),
-        .description = std::move(description).value_or(""),
-        .mime_type = std::move(mime_type).value_or(""),
-    });
-  }
-  return page;
+  auto parsed = ParseResourceArray<McpResourceTemplateDescriptor>(
+      result_json, "resources/templates/list result", "resourceTemplates",
+      true);
+  if (!parsed.has_value()) return std::unexpected(std::move(parsed.error()));
+  return McpResourceTemplatesPage{.templates = std::move(parsed->first),
+                                  .next_cursor = std::move(parsed->second)};
 }
 
 McpResult<McpReadResourceResult> ParseReadResourceResult(
     std::string_view result_json) {
-  auto doc = McpProtoParseObjectDoc(result_json, "resources/read result");
-  if (!doc.has_value()) {
-    return std::unexpected(doc.error());
-  }
-  const pike::json::View root = doc->Root();
-  const pike::json::View contents_v = root.Find("contents");
-  if (!contents_v || contents_v.IsNull()) {
-    return std::unexpected(
-        ProtocolError("resources/read result is missing \"contents\""));
-  }
-  if (!contents_v.IsArray()) {
-    return std::unexpected(
-        ProtocolError("resources/read result: contents must be an array"));
-  }
-  McpReadResourceResult result;
-  for (auto it = contents_v.ArrayIter(); it.Next();) {
-    const pike::json::View entry = it.Value();
-    if (!entry.IsObject()) {
-      continue;
-    }
-    std::optional<std::string> uri;
-    std::optional<std::string> mime_type;
-    std::optional<std::string> text;
-    std::optional<std::string> blob;
-    if (!McpProtoReadOptStr(entry, "uri", uri) ||
-        !McpProtoReadOptStr(entry, "mimeType", mime_type) ||
-        !McpProtoReadOptStr(entry, "text", text) ||
-        !McpProtoReadOptStr(entry, "blob", blob)) {
-      continue;
-    }
-    McpResourceContent item{.uri = std::move(uri).value_or(""),
-                            .mime_type = std::move(mime_type).value_or("")};
-    if (text.has_value()) {
-      item.text = std::move(*text);
-      item.is_blob = false;
-    } else if (blob.has_value()) {
-      item.blob = std::move(*blob);
+  auto parsed = ParseResourceArray<ResourceContentWire>(
+      result_json, "resources/read result", "contents", false);
+  if (!parsed.has_value()) return std::unexpected(std::move(parsed.error()));
+  McpReadResourceResult out;
+  out.contents.reserve(parsed->first.size());
+  for (ResourceContentWire& w : parsed->first) {
+    McpResourceContent item{.uri = std::move(w.uri),
+                            .mime_type = std::move(w.mime_type)};
+    if (w.text.has_value()) {
+      item.text = std::move(*w.text);
+    } else if (w.blob.has_value()) {
+      item.blob = std::move(*w.blob);
       item.is_blob = true;
     }
-    result.contents.push_back(std::move(item));
+    out.contents.push_back(std::move(item));
   }
-  return result;
+  return out;
 }
 
 }  // namespace pike::tools

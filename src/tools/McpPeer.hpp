@@ -1,56 +1,283 @@
 #pragma once
 
-#include "McpProtocol.hpp"
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/Task.hpp"
+#include "pike/support/Version.hpp"
+#include "pike/tools/McpConfig.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace pike::tools {
 
-// What an MCP peer does at a message from its server that the JSON-RPC
-// conversation cannot take as an answer, a request, or a notification: a
-// frame that cannot be decoded, or a response that names no pending
-// request. A peer's policy decides how far one broken message reaches:
-// kTolerate fails only the affected exchange while keeping the conversation
-// open, whereas kEnd terminates the conversation immediately.
-enum class McpViolationPolicy : std::uint8_t {
-  // The message concerns one exchange: that exchange fails with the
-  // violation and the conversation continues. The Streamable-HTTP
-  // transport takes this policy -- every exchange is its own POST, so a
-  // broken reply says nothing about the next one.
-  kTolerate = 0,
-  // The message ends the conversation: it is recorded as the terminal
-  // failure, no later call is admitted, and the transport tears the
-  // connection down. The stdio transport takes this policy -- one pipe
-  // carries every frame, so a frame that breaks the protocol leaves no
-  // reason to trust any byte after it, and the server process is torn
-  // down with the conversation.
-  kEnd,
+// ---- Async Bridges ----------------------------------------------------------
+
+namespace detail {
+
+// Completes a synchronous early-return AsyncOp on `loop` after invoking `cb`.
+template <typename T, typename Callback>
+[[nodiscard]] pike::AsyncOp CompleteNow(pike::EventLoop& loop, Callback& cb,
+                                        T value) {
+  const pike::OpId op = loop.CreateOp();
+  if (auto done = std::move(cb)) {
+    done(std::move(value));
+  }
+  loop.Complete(op);
+  return pike::AsyncOp{.op = op};
+}
+
+// Runs `task` via `pike::StartTask` and bridges `.Cancel()` to destroy the
+// coroutine frame (RAII-cancelling its active child op) and deliver `on_cancel`
+// to `on_complete`.
+template <typename T, typename OnCancel>
+[[nodiscard]] pike::AsyncOp LaunchCancelableTask(
+    pike::EventLoop& loop, pike::Task<T> task,
+    std::move_only_function<void(T)> on_complete, OnCancel&& on_cancel) {
+  struct Bridge {
+    std::move_only_function<void(T)> cb{};
+    std::decay_t<OnCancel> cancel_fn;
+    bool done{false};
+    pike::AsyncOp inner{};
+  };
+
+  auto bridge = std::make_shared<Bridge>(Bridge{
+      std::move(on_complete), std::forward<OnCancel>(on_cancel), false, {}});
+  bridge->inner = pike::StartTask<T>(loop, std::move(task), [bridge](T result) {
+    if (bridge->done) {
+      return;
+    }
+    bridge->done = true;
+    bridge->inner = {};
+    if (auto cb = std::move(bridge->cb)) {
+      cb(std::move(result));
+    }
+  });
+  const pike::OpId op = bridge->inner.op;
+  if (bridge->done) {
+    return pike::AsyncOp{.op = op};
+  }
+  return pike::AsyncOp{
+      .op = op,
+      .cancel =
+          [bridge]() {
+            if (bridge->done) {
+              return;
+            }
+            bridge->done = true;
+            auto inner = std::exchange(bridge->inner, {});
+            inner.Cancel();
+            auto cb = std::move(bridge->cb);
+            using CancelRet = std::invoke_result_t<decltype(bridge->cancel_fn)>;
+            if constexpr (std::is_same_v<CancelRet, std::optional<T>>) {
+              if (auto val = bridge->cancel_fn(); cb && val.has_value()) {
+                cb(std::move(*val));
+              }
+            } else {
+              T val = bridge->cancel_fn();
+              if (cb) {
+                cb(std::move(val));
+              }
+            }
+          },
+  };
+}
+
+inline constexpr std::string_view kMcpInitPrefix =
+    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")";
+inline constexpr std::string_view kMcpInitSuffix = R"("}})";
+
+inline constexpr auto kMcpInitParamsBuf = [] {
+  std::array<char, kMcpInitPrefix.size() + pike::kVersion.size() +
+                       kMcpInitSuffix.size()>
+      buf{};
+  std::size_t pos = 0;
+  for (const char c : kMcpInitPrefix) buf[pos++] = c;
+  for (const char c : pike::kVersion) buf[pos++] = c;
+  for (const char c : kMcpInitSuffix) buf[pos++] = c;
+  return buf;
+}();
+
+}  // namespace detail
+
+// ---- MCP JSON-RPC Protocol Contracts ----------------------------------------
+
+enum class McpErrorKind : std::uint8_t {
+  kProtocolError = 0,
+  kTransportClosed,
+  kTimeout,
+  kRemoteError,
+  kAuthRequired,
+  kHttpError,
+  kCancelled,
 };
 
-// Which conversation step one peer-issued request belongs to. The
-// handshake request carries no session binding yet, so the transport
-// decides binding details from it (stdio ignores it; HTTP omits the
-// session header and captures the session the reply establishes).
+struct McpProtocolError {
+  McpErrorKind kind{McpErrorKind::kProtocolError};
+  std::string message{};
+  std::string server{};
+  std::int64_t json_rpc_code{0};
+  std::string json_rpc_data{};
+  long http_status{0};
+  std::string authorization_url{};
+
+  [[nodiscard]] pike::Error ToError() const;
+};
+
+template <typename T>
+using McpResult = std::expected<T, McpProtocolError>;
+
+inline constexpr std::string_view kMcpProtocolVersion = "2025-06-18";
+
+inline constexpr int kMcpMethodNotFound = -32601;
+
+inline constexpr std::string_view kMcpInitializeParams{
+    detail::kMcpInitParamsBuf.data(), detail::kMcpInitParamsBuf.size()};
+
+enum class McpIdKind : std::uint8_t { kNone = 0, kString, kNumber };
+
+struct McpToolDescriptor {
+  std::string name{};
+  std::string description{};
+  std::string input_schema_json{R"({"type":"object"})"};
+  std::string output_schema_json{};
+};
+
+struct McpServerInfo {
+  std::string name{};
+  std::string version{};
+  std::string protocol_version{};
+  std::string instructions{};
+  bool has_resources{false};
+};
+
+struct McpToolsPage {
+  std::vector<McpToolDescriptor> tools{};
+  std::string next_cursor{};
+};
+
+struct McpCallResult {
+  bool is_error{false};
+  std::string content_text{};
+  std::vector<pike::ai::ContentBlock> content_blocks{};
+  std::string structured_json{};
+  std::string result_without_meta_json{};
+  std::string raw_result_json{};
+};
+
+struct McpResourceDescriptor {
+  std::string uri{};
+  std::string name{};
+  std::string title{};
+  std::string description{};
+  std::string mime_type{};
+  std::optional<std::int64_t> size{};
+};
+
+struct McpResourceTemplateDescriptor {
+  std::string uri_template{};
+  std::string name{};
+  std::string title{};
+  std::string description{};
+  std::string mime_type{};
+};
+
+struct McpResourceContent {
+  std::string uri{};
+  std::string mime_type{};
+  std::string text{};
+  std::string blob{};
+  bool is_blob{false};
+};
+
+struct McpResourcesPage {
+  std::vector<McpResourceDescriptor> resources{};
+  std::string next_cursor{};
+};
+
+struct McpResourceTemplatesPage {
+  std::vector<McpResourceTemplateDescriptor> templates{};
+  std::string next_cursor{};
+};
+
+struct McpReadResourceResult {
+  std::vector<McpResourceContent> contents{};
+};
+
+struct McpIncoming {
+  enum class Kind : std::uint8_t { kResponse = 0, kRequest, kNotification };
+
+  Kind kind{Kind::kResponse};
+  McpIdKind id_kind{McpIdKind::kNone};
+  std::string id{};
+  bool id_is_null{false};
+  std::string method{};
+  std::string params_json{};
+  std::string result_json{};
+  bool has_error{false};
+  std::int64_t error_code{0};
+  std::string error_message{};
+  std::string error_data_json{};
+};
+
+[[nodiscard]] bool IsMcpUiResource(std::string_view uri,
+                                   std::string_view mime_type = {}) noexcept;
+
+[[nodiscard]] std::string EncodeMcpToolsListParams(
+    std::string_view next_cursor);
+[[nodiscard]] std::string EncodeMcpReadResourceParams(std::string_view uri);
+[[nodiscard]] McpResult<std::string> EncodeMcpCallToolParams(
+    std::string_view tool_name, std::string_view arguments_json);
+[[nodiscard]] McpResult<std::string> EncodeMcpRequest(
+    std::int64_t id, std::string_view method,
+    std::string_view params_json = {});
+[[nodiscard]] McpResult<std::string> EncodeMcpNotification(
+    std::string_view method, std::string_view params_json = {});
+[[nodiscard]] McpResult<std::string> EncodeMcpErrorResponse(
+    McpIdKind id_kind, std::string_view id, int code, std::string_view message);
+
+[[nodiscard]] McpResult<McpIncoming> DecodeMcpFrame(std::string_view line);
+[[nodiscard]] McpResult<void> ValidateMcpArguments(
+    std::string_view arguments_json);
+[[nodiscard]] McpResult<McpServerInfo> ParseInitializeResult(
+    std::string_view result_json);
+[[nodiscard]] McpResult<McpToolsPage> ParseToolsListResult(
+    std::string_view result_json);
+[[nodiscard]] McpResult<McpCallResult> ParseCallToolResult(
+    std::string_view result_json);
+[[nodiscard]] McpResult<McpResourcesPage> ParseResourcesListResult(
+    std::string_view result_json);
+[[nodiscard]] McpResult<McpResourceTemplatesPage>
+ParseResourceTemplatesListResult(std::string_view result_json);
+[[nodiscard]] McpResult<McpReadResourceResult> ParseReadResourceResult(
+    std::string_view result_json);
+
+// ---- MCP Peer (Transport-Neutral Conversation State Machine) ----------------
+
+enum class McpViolationPolicy : std::uint8_t {
+  kTolerate = 0,  // Per-exchange failure (Streamable HTTP).
+  kEnd,           // Fatal conversation termination (stdio pipe).
+};
+
 enum class McpRequestKind : std::uint8_t {
   kInitialize = 0,
   kNormal,
 };
 
-// The non-blocking transport half of one MCP conversation, everything the peer
-// cannot know. Starts one request/response exchange -- sends `frame`, the
-// peer-encoded JSON-RPC request line carrying `id`, and invokes `on_complete`
-// exactly once with the server's matching response (already validated through
-// McpPeer::MatchResponse) or a structured error. `timeout` bounds the whole
-// wait; `method` is for transport diagnostics.
 using McpExchangeCallback =
     std::move_only_function<void(McpResult<McpIncoming>)>;
 using McpExchange = std::function<pike::AsyncOp(
@@ -58,38 +285,17 @@ using McpExchange = std::function<pike::AsyncOp(
     std::string_view frame, std::chrono::milliseconds timeout,
     McpExchangeCallback on_complete)>;
 
-// One non-blocking notification delivery, as the transport performs it.
 using McpNotifyCallback = std::move_only_function<void(McpResult<void>)>;
 using McpNotify =
     std::function<pike::AsyncOp(std::string_view frame, McpNotifyCallback)>;
 
-// [A-Za-z0-9_-]{1,64}: a server name scopes its discovered tools as
-// mcp__<name>__<tool>, whose alphabet must stay portable.
 [[nodiscard]] bool IsPortableMcpServerName(std::string_view name) noexcept;
-
-// Both transports share the request deadlines; neither admits a
-// non-positive one.
 [[nodiscard]] McpResult<void> ValidateMcpTimeouts(
     std::chrono::milliseconds initialize_timeout,
     std::chrono::milliseconds request_timeout);
 
-// The client half of one MCP server JSON-RPC conversation, written once
-// for every transport. The peer owns the request-id space, matches
-// responses to the request that awaits them, applies the violation policy,
-// and drives the initialize -> notifications/initialized -> tools/list
-// handshake and discovery pagination that every transport performs
-// identically. A transport provides the exchange seam per driver call and
-// keeps only its genuine differences: process spawn/stderr/lifecycle for
-// stdio, HTTP posting and OAuth for Streamable-HTTP.
-//
-// Reactor-native non-blocking design (ADR-0001): every conversation driver
-// returns a pike::AsyncOp handle immediately and delivers its result through
-// a completion callback without pumping RunUntil. The peer knows nothing about
-// processes, sockets, or sessions, and nothing about pike_session or the
-// frontends.
 class McpPeer {
  public:
-  using VoidCallback = std::move_only_function<void(McpResult<void>)>;
   using CallToolCallback =
       std::move_only_function<void(McpResult<McpCallResult>)>;
   using ListResourcesCallback =
@@ -99,65 +305,56 @@ class McpPeer {
   using ReadResourceCallback =
       std::move_only_function<void(McpResult<McpReadResourceResult>)>;
 
-  // `server_name` scopes every error the conversation raises;
-  // `policy` decides how far a protocol violation reaches (see the enum).
   McpPeer(std::string server_name, McpViolationPolicy policy);
-
+  ~McpPeer() = default;
   McpPeer(const McpPeer&) = delete;
   McpPeer& operator=(const McpPeer&) = delete;
-  McpPeer(McpPeer&&) = default;
-  McpPeer& operator=(McpPeer&&) = default;
-  ~McpPeer() = default;
+  McpPeer(McpPeer&&) = delete;
+  McpPeer& operator=(McpPeer&&) = delete;
 
-  // ---- conversation state ----
+  void Reset(std::string server_name, McpViolationPolicy policy);
+  [[nodiscard]] pike::WeakHandle<McpPeer> Weak() const noexcept {
+    return lifetime_.Weak();
+  }
 
-  [[nodiscard]] const std::string& ServerName() const noexcept;
-  [[nodiscard]] bool Running() const noexcept;
-  // True once the conversation has ended, by failure or by choice: no
-  // message from the server is taken anymore.
-  [[nodiscard]] bool Ended() const noexcept;
-  [[nodiscard]] const McpServerInfo& Info() const noexcept;
+  [[nodiscard]] const std::string& ServerName() const noexcept {
+    return server_name_;
+  }
+  [[nodiscard]] bool Running() const noexcept { return running_; }
+  [[nodiscard]] bool Ended() const noexcept { return ended_; }
+  [[nodiscard]] const McpServerInfo& Info() const noexcept { return info_; }
   [[nodiscard]] bool HasResources() const noexcept {
     return info_.has_resources;
   }
   [[nodiscard]] const std::string& Instructions() const noexcept {
     return info_.instructions;
   }
-  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept;
-  // The first terminal failure, once one ended the conversation.
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept {
+    return tools_;
+  }
   [[nodiscard]] const std::optional<McpProtocolError>& TerminalError()
-      const noexcept;
+      const noexcept {
+    return terminal_error_;
+  }
 
-  // ---- lifecycle (transport-driven) ----
-
-  // The conversation may serve requests from here until it ends.
   void MarkRunning();
-  // Ends the conversation by choice: no failure is recorded and no later
-  // call is admitted.
   void MarkEnded();
-  // Ends the conversation with `error` as its first terminal failure; a
-  // later request fails with that same error.
   void Fail(McpProtocolError error);
 
-  // ---- non-blocking conversation drivers (the transport provides the seam) --
+  // Shared transport-neutral handshake and discovery coroutines.
+  [[nodiscard]] static pike::Task<McpResult<void>> InitializeHandshake(
+      pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
+      std::chrono::milliseconds initialize_timeout);
 
-  // initialize -> parse and validate the negotiated version ->
-  // notifications/initialized. Satisfying the initialize admission rule
-  // needs no running conversation yet. Allocates a single outer `OpId` on
-  // `loop` that completes only when the entire handshake finishes.
-  [[nodiscard]] pike::AsyncOp StartInitializeHandshake(
-      pike::EventLoop& loop, McpExchange exchange, McpNotify notify,
-      std::chrono::milliseconds initialize_timeout, VoidCallback on_complete);
+  [[nodiscard]] static pike::Task<McpResult<void>> DiscoverTools(
+      pike::WeakHandle<McpPeer> peer, McpExchange exchange,
+      std::chrono::milliseconds timeout);
 
-  // Every tools/list page: cursor pagination bounded at 64 pages, a
-  // duplicated name keeping its first occurrence. Allocates a single outer
-  // `OpId` on `loop` that completes only when the final page finishes.
-  [[nodiscard]] pike::AsyncOp StartDiscoverTools(
-      pike::EventLoop& loop, McpExchange exchange,
-      std::chrono::milliseconds timeout, VoidCallback on_complete);
+  [[nodiscard]] static pike::Task<McpResult<void>> InitializeAndDiscover(
+      pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
+      std::chrono::milliseconds initialize_timeout,
+      std::chrono::milliseconds request_timeout);
 
-  // One tools/call against a discovered tool. `arguments_json` must be a
-  // JSON object (empty text means "{}").
   [[nodiscard]] pike::AsyncOp StartCallTool(std::string_view tool_name,
                                             std::string_view arguments_json,
                                             std::chrono::milliseconds timeout,
@@ -176,34 +373,13 @@ class McpPeer {
       std::string_view uri, std::chrono::milliseconds timeout,
       McpExchange exchange, ReadResourceCallback on_complete);
 
-  // ---- ingest (the transport feeds the conversation here) ----
-
-  // Matches one decoded response frame against the request id that awaits
-  // it. A null id names no request, a non-null id must equal the awaited one,
-  // and an error object projects onto kRemoteError with its code and data
-  // intact. A violation is answered per the peer's policy: under kEnd the
-  // conversation ends with it, and the caller tears its transport down;
-  // under kTolerate it is only the caller's exchange failure.
   [[nodiscard]] McpResult<McpIncoming> MatchResponse(std::int64_t pending_id,
                                                      McpIncoming frame);
-
-  // Reports one protocol violation observed outside MatchResponse (a
-  // frame that could not be decoded at all): attributed to the peer's
-  // server and returned either way, so the caller fails the exchange the
-  // message belonged to; under kEnd it is additionally recorded as the
-  // conversation's terminal failure, and the caller tears its transport
-  // down with it.
   [[nodiscard]] McpProtocolError RejectIncoming(McpProtocolError error);
-
-  // A server-stamped error of `kind`: every error the conversation raises
-  // names its server.
   [[nodiscard]] McpProtocolError Error(McpErrorKind kind,
                                        std::string message) const;
 
  private:
-  // One non-blocking request on the seam: admission (a failed conversation
-  // replays its terminal error; a non-handshake request needs a running one),
-  // id allocation, encoding, and the exchange call.
   [[nodiscard]] pike::AsyncOp StartRequest(std::string_view method,
                                            std::string_view params,
                                            McpRequestKind kind,
@@ -211,7 +387,30 @@ class McpPeer {
                                            const McpExchange& exchange,
                                            McpExchangeCallback on_complete);
 
-  // Stamps `error` with the peer's server name when it has none.
+  template <typename T, typename ParseFn>
+  [[nodiscard]] pike::AsyncOp StartParsedRequest(
+      std::string_view method, std::string_view params,
+      std::chrono::milliseconds timeout, const McpExchange& exchange,
+      ParseFn&& parse,
+      std::move_only_function<void(McpResult<T>)> on_complete) {
+    return StartRequest(
+        method, params, McpRequestKind::kNormal, timeout, exchange,
+        [this, parse = std::forward<ParseFn>(parse),
+         cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+          if (!cb) return;
+          if (!reply.has_value()) {
+            cb(std::unexpected(std::move(reply.error())));
+            return;
+          }
+          auto parsed = parse(reply->result_json);
+          if (!parsed.has_value()) {
+            cb(std::unexpected(Attribute(std::move(parsed.error()))));
+            return;
+          }
+          cb(std::move(*parsed));
+        });
+  }
+
   [[nodiscard]] McpProtocolError Attribute(McpProtocolError error) const;
 
   std::string server_name_{};
@@ -222,6 +421,117 @@ class McpPeer {
   bool running_{false};
   bool ended_{false};
   std::optional<McpProtocolError> terminal_error_{};
+  pike::LifetimeOwner<McpPeer> lifetime_{this};
 };
+
+// ---- Tool Source & Pipeline Registration ------------------------------------
+
+class McpToolSource {
+ public:
+  using CallToolCallback = McpPeer::CallToolCallback;
+  using ListResourcesCallback = McpPeer::ListResourcesCallback;
+  using ListResourceTemplatesCallback = McpPeer::ListResourceTemplatesCallback;
+  using ReadResourceCallback = McpPeer::ReadResourceCallback;
+
+  virtual ~McpToolSource() = default;
+
+  [[nodiscard]] virtual bool Running() const noexcept = 0;
+  [[nodiscard]] virtual const std::string& ServerName() const noexcept = 0;
+  [[nodiscard]] virtual const std::vector<McpToolDescriptor>& Tools()
+      const noexcept = 0;
+  [[nodiscard]] virtual bool HasResources() const noexcept { return false; }
+  [[nodiscard]] virtual const std::string& Instructions() const noexcept {
+    static const std::string kEmpty;
+    return kEmpty;
+  }
+
+  [[nodiscard]] virtual pike::AsyncOp StartCallTool(
+      std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
+
+  [[nodiscard]] virtual pike::AsyncOp StartListResources(
+      std::string_view cursor, ListResourcesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
+
+  [[nodiscard]] virtual pike::AsyncOp StartListResourceTemplates(
+      std::string_view cursor, ListResourceTemplatesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
+
+  [[nodiscard]] virtual pike::AsyncOp StartReadResource(
+      std::string_view uri, ReadResourceCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
+};
+
+class McpPeerClientBase : public McpToolSource {
+ public:
+  [[nodiscard]] bool Running() const noexcept override {
+    return Peer().Running();
+  }
+  [[nodiscard]] const std::string& ServerName() const noexcept override {
+    return Peer().ServerName();
+  }
+  [[nodiscard]] bool HasResources() const noexcept override {
+    return Peer().HasResources();
+  }
+  [[nodiscard]] const std::string& Instructions() const noexcept override {
+    return Peer().Instructions();
+  }
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools()
+      const noexcept override {
+    return Peer().Tools();
+  }
+
+  [[nodiscard]] pike::AsyncOp StartCallTool(
+      std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartListResources(
+      std::string_view cursor, ListResourcesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartListResourceTemplates(
+      std::string_view cursor, ListResourceTemplatesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartReadResource(
+      std::string_view uri, ReadResourceCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+ protected:
+  [[nodiscard]] virtual pike::EventLoop& PeerLoop() const noexcept = 0;
+  [[nodiscard]] virtual McpPeer& Peer() noexcept = 0;
+  [[nodiscard]] virtual const McpPeer& Peer() const noexcept = 0;
+  [[nodiscard]] virtual std::chrono::milliseconds DefaultRequestTimeout()
+      const noexcept = 0;
+  [[nodiscard]] virtual McpExchange MakePeerExchange() = 0;
+};
+
+[[nodiscard]] std::string McpNamespace(std::string_view server);
+[[nodiscard]] std::string McpServerSummary(std::string_view description,
+                                           std::string_view instructions);
+[[nodiscard]] std::string McpQualifiedToolName(
+    std::string_view server, std::string_view tool,
+    const std::function<bool(std::string_view)>& is_taken = {});
+[[nodiscard]] ToolExposure ResolveMcpToolExposure(
+    ToolExposure server_exposure,
+    const std::vector<std::pair<std::string, ToolExposure>>& tool_exposure,
+    std::string_view raw_tool_name);
+
+struct McpToolRegistrationOptions {
+  ToolExposure default_exposure{ToolExposure::kDirect};
+  std::vector<std::pair<std::string, ToolExposure>> tool_exposure{};
+  std::string server_description{};
+  std::vector<std::string>* registered_names_out{nullptr};
+};
+
+[[nodiscard]] Status RegisterMcpTools(
+    ToolPipeline& pipeline, McpToolSource& source,
+    const McpToolRegistrationOptions& options = {});
+
+[[nodiscard]] Result<std::vector<std::string>> RegisterMcpResourceTools(
+    pike::EventLoop& loop, ToolPipeline& pipeline,
+    std::vector<McpToolSource*> resource_sources, ToolExposure exposure);
 
 }  // namespace pike::tools

@@ -1,10 +1,6 @@
 #include "pike/tools/McpHost.hpp"
 
-#include "McpAsync.hpp"
-#include "McpHttpClient.hpp"
-#include "McpOAuth.hpp"
-#include "McpStdioClient.hpp"
-#include "McpToolSource.hpp"
+#include "McpTransports.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -275,7 +271,7 @@ pike::AsyncOp McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
         }
       }
 
-      auto outcome = co_await detail::AwaitOp<McpResult<void>>(
+      auto outcome = co_await pike::AwaitAsyncOp<McpResult<void>>(
           [&](auto cb) -> pike::AsyncOp {
             auto started =
                 impl->StartServerClient(lp, impl->entries[idx], std::move(cb));
@@ -343,7 +339,7 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
                 std::function<void(std::string_view)> presenter)
       -> pike::Task<Status> {
     auto client = std::make_unique<McpHttpClient>(lp, tr, std::move(presenter));
-    auto res = co_await detail::AwaitOp<McpResult<void>>(
+    auto res = co_await pike::AwaitAsyncOp<McpResult<void>>(
         [raw = client.get(), cfg = std::move(cfg)](auto cb) mutable {
           return raw->Start(std::move(cfg), std::move(cb));
         });
@@ -542,8 +538,8 @@ pike::AsyncOp McpHost::StartReconnect(
           continue;
         }
       }
-      auto started =
-          co_await detail::AwaitOp<McpResult<void>>([impl, &lp, idx](auto cb) {
+      auto started = co_await pike::AwaitAsyncOp<McpResult<void>>(
+          [impl, &lp, idx](auto cb) {
             auto r =
                 impl->StartServerClient(lp, impl->entries[idx], std::move(cb));
             return r.has_value() ? std::move(*r) : pike::AsyncOp{};
