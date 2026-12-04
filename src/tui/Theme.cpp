@@ -1098,7 +1098,7 @@ pike::Result<Theme> Theme::LoadFromFile(
 
 Theme Theme::Resolve(
     std::string_view selector,
-    const std::vector<pike::session::ReadTheme>& available_themes,
+    const std::vector<pike::config::ThemeResource>& available_themes,
     const TerminalColors& terminal_colors, bool true_color,
     std::string* diagnostic_out,
     std::optional<ThemeAppearance> appearance_hint) {
@@ -1129,7 +1129,7 @@ Theme Theme::Resolve(
     return Light(true_color);
   }
 
-  for (const pike::session::ReadTheme& rt : available_themes) {
+  for (const pike::config::ThemeResource& rt : available_themes) {
     if (rt.name == target) {
       std::vector<std::string> warnings;
       auto loaded = LoadFromFile(rt.file_path, true_color, &warnings);

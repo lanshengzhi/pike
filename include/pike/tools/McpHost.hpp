@@ -31,6 +31,21 @@ enum class McpServerState : std::uint8_t {
   kNeedsAuth,
 };
 
+[[nodiscard]] constexpr std::string_view McpServerStateToString(
+    McpServerState state) noexcept {
+  switch (state) {
+    case McpServerState::kConnected:
+      return "connected";
+    case McpServerState::kDisabled:
+      return "disabled";
+    case McpServerState::kFailed:
+      return "failed";
+    case McpServerState::kNeedsAuth:
+      return "needs-auth";
+  }
+  return "failed";
+}
+
 struct McpServerSnapshot {
   std::string name{};
   McpConfigScope scope{McpConfigScope::kUser};
@@ -46,6 +61,7 @@ struct McpServerSnapshot {
   std::string summary{};
   std::string error_message{};
   std::string authorization_url{};
+  bool operator==(const McpServerSnapshot&) const = default;
 };
 
 using McpOAuthPromptCallback =

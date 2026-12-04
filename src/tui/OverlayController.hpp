@@ -298,7 +298,7 @@ struct ThinkingOverlayState {
 };
 
 struct McpOverlayState {
-  std::vector<pike::session::ReadMcpServer> servers{};
+  std::vector<pike::tools::McpServerSnapshot> servers{};
   std::vector<std::size_t> visible_indices{};
   bool search_active{false};
 };
@@ -606,8 +606,8 @@ class OverlayController {
                                   std::string refresh_status,
                                   bool refresh_success, bool refresh_warning);
   void OpenThinkingOverlay(ThinkingOverlayState state);
-  void OpenMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
-  void RefreshMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
+  void OpenMcpOverlay(std::vector<pike::tools::McpServerSnapshot> servers);
+  void RefreshMcpOverlay(std::vector<pike::tools::McpServerSnapshot> servers);
   void OpenProviderOverlay(std::vector<ProviderOverlayEntry> entries,
                            std::string status_banner = {},
                            bool status_is_error = false,

@@ -583,7 +583,8 @@ std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
               (base.resources.enable_skill_commands
                    ? base.resources.skills.size()
                    : std::size_t{0}));
-  for (const ReadPromptTemplate& pt : base.resources.prompt_templates) {
+  for (const pike::config::PromptTemplate& pt :
+       base.resources.prompt_templates) {
     out.push_back(ResourceCommand{
         .name = pt.name,
         .description = pt.description,
@@ -592,7 +593,7 @@ std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
     });
   }
   if (base.resources.enable_skill_commands) {
-    for (const ReadSkill& skill : base.resources.skills) {
+    for (const pike::config::Skill& skill : base.resources.skills) {
       out.push_back(ResourceCommand{
           .name = "skill:" + skill.name,
           .description = skill.description,

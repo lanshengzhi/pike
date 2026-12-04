@@ -24,18 +24,6 @@
 namespace pike::session {
 namespace {
 
-std::string SeverityName(pike::config::DiagnosticSeverity sev) {
-  switch (sev) {
-    case pike::config::DiagnosticSeverity::kWarning:
-      return "warning";
-    case pike::config::DiagnosticSeverity::kError:
-      return "error";
-    case pike::config::DiagnosticSeverity::kCollision:
-      return "collision";
-  }
-  return "warning";
-}
-
 std::string JoinAppendSystemPrompts(const std::vector<std::string>& parts) {
   std::string out;
   for (const std::string& p : parts) {
@@ -129,58 +117,20 @@ namespace detail {
 
 ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
                                std::uint64_t reload_generation) {
-  ReadResources out;
-  out.config_dir = snap.config_dir;
-  out.project_trusted = snap.trust.trusted;
-  out.has_trust_requiring_resources = snap.trust.has_trust_requiring_resources;
-  out.enable_skill_commands = snap.settings.merged.tui.enable_skill_commands;
-  out.reload_generation = reload_generation;
-  out.context_files.reserve(snap.context_files.size());
-  for (const pike::config::ContextFile& cf : snap.context_files) {
-    out.context_files.push_back(ReadContextFile{.path = cf.path});
-  }
-  out.skills.reserve(snap.skills.size());
-  for (const pike::config::Skill& s : snap.skills) {
-    out.skills.push_back(ReadSkill{
-        .name = s.name,
-        .description = s.description,
-        .file_path = s.file_path,
-        .base_dir = s.base_dir,
-        .disable_model_invocation = s.disable_model_invocation,
-    });
-  }
-  out.prompt_templates.reserve(snap.prompt_templates.size());
-  for (const pike::config::PromptTemplate& pt : snap.prompt_templates) {
-    out.prompt_templates.push_back(ReadPromptTemplate{
-        .name = pt.name,
-        .description = pt.description,
-        .argument_hint = pt.argument_hint.value_or(std::string{}),
-        .file_path = pt.file_path,
-    });
-  }
-  out.themes.reserve(snap.themes.size());
-  for (const pike::config::ThemeResource& t : snap.themes) {
-    out.themes.push_back(ReadTheme{
-        .name = t.name,
-        .file_path = t.file_path,
-    });
-  }
-  out.keybindings = ReadKeybindings{
-      .file_path = snap.keybindings.file_path,
-      .exists = snap.keybindings.exists,
-      .raw_json = snap.keybindings.raw_json,
+  return ReadResources{
+      .config_dir = snap.config_dir,
+      .project_trusted = snap.trust.trusted,
+      .has_trust_requiring_resources = snap.trust.has_trust_requiring_resources,
+      .enable_skill_commands = snap.settings.merged.tui.enable_skill_commands,
+      .reload_generation = reload_generation,
+      .context_files = snap.context_files,
+      .skills = snap.skills,
+      .prompt_templates = snap.prompt_templates,
+      .themes = snap.themes,
+      .keybindings = snap.keybindings,
+      .settings = snap.settings.merged,
+      .diagnostics = snap.diagnostics,
   };
-  out.settings = snap.settings.merged;
-  out.diagnostics.reserve(snap.diagnostics.size());
-  for (const pike::config::ResourceDiagnostic& d : snap.diagnostics) {
-    out.diagnostics.push_back(ReadResourceDiagnostic{
-        .severity = SeverityName(d.severity),
-        .scope = d.scope,
-        .path = d.path,
-        .message = d.message,
-    });
-  }
-  return out;
 }
 
 std::optional<std::string> InitializeResourcesForReadModel(
@@ -233,9 +183,10 @@ std::optional<std::string> InitializeResourcesForReadModel(
 
 void SyncUnknownContextWindowDiagnostic(
     ReadResources& resources, const SessionCoordinator::Config& config) {
-  std::erase_if(resources.diagnostics, [](const ReadResourceDiagnostic& d) {
-    return d.scope == "compaction";
-  });
+  std::erase_if(resources.diagnostics,
+                [](const pike::config::ResourceDiagnostic& d) {
+                  return d.scope == "compaction";
+                });
   if (!config.compaction.enabled || config.model.empty() ||
       config.compaction.context_window_tokens > 0) {
     return;
@@ -252,8 +203,8 @@ void SyncUnknownContextWindowDiagnostic(
   const std::string source_path = !resources.config_dir.empty()
                                       ? (resources.config_dir + "/config.json")
                                       : std::string{"config.json"};
-  resources.diagnostics.push_back(ReadResourceDiagnostic{
-      .severity = "warning",
+  resources.diagnostics.push_back(pike::config::ResourceDiagnostic{
+      .severity = pike::config::DiagnosticSeverity::kWarning,
       .scope = "compaction",
       .path = source_path,
       .message =
@@ -339,32 +290,12 @@ std::string SessionCoordinator::Impl::ExpandUserPrompt(std::string_view text) {
 }
 
 void SessionCoordinator::Impl::CancelInFlightMcpWork() {
-  if (active_reload_cancelled != nullptr) {
-    *active_reload_cancelled = true;
-    active_reload_cancelled.reset();
+  const auto weak = lifetime.Weak();
+  active_reload.Cancel();
+  if (!weak.Alive()) {
+    return;
   }
-  active_reload_in_flight = false;
-  active_reload_cancel_src.Cancel();
-  if (active_reload_task_op.op != 0 || active_reload_task_op.cancel) {
-    pike::AsyncOp op = std::move(active_reload_task_op);
-    active_reload_task_op = {};
-    op.Cancel();
-  }
-  if (active_reload_cancel) {
-    auto cancel_fn = std::move(active_reload_cancel);
-    active_reload_cancel = {};
-    cancel_fn();
-  }
-  if (active_mcp_cancelled != nullptr) {
-    *active_mcp_cancelled = true;
-    active_mcp_cancelled.reset();
-  }
-  active_mcp_in_flight = false;
-  if (active_mcp_cancel) {
-    auto cancel_fn = std::move(active_mcp_cancel);
-    active_mcp_cancel = {};
-    cancel_fn();
-  }
+  active_mcp.Cancel();
 }
 
 void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
@@ -380,15 +311,12 @@ void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
 }
 
 void SessionCoordinator::Impl::FinishReloadWithSnapshot(
-    pike::config::ResourceSnapshot next, std::shared_ptr<bool> cancelled) {
-  if (!lifetime.Alive() || (cancelled != nullptr && *cancelled)) {
+    pike::config::ResourceSnapshot next) {
+  if (!lifetime.Alive()) {
     return;
   }
+  const auto weak = lifetime.Weak();
   if (config.mcp_runtime == nullptr) {
-    const auto weak = lifetime.Weak();
-    active_reload_in_flight = false;
-    active_reload_cancel = {};
-    active_reload_cancelled.reset();
     ApplyResourceSnapshot(std::move(next));
     if (Impl* live = weak.Get()) {
       live->MaybeStartNextQueuedPrompt();
@@ -396,24 +324,17 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
     return;
   }
 
-  active_reload_in_flight = true;
-  if (cancelled == nullptr) {
-    cancelled = std::make_shared<bool>(false);
-  }
-  active_reload_cancelled = cancelled;
-  const auto weak = lifetime.Weak();
+  const std::uint64_t gen = active_reload.Begin();
   auto next_ptr =
       std::make_shared<pike::config::ResourceSnapshot>(std::move(next));
   const bool trusted = next_ptr->trust.trusted;
   auto cancel = config.mcp_runtime->StartReload(
-      trusted, [weak, cancelled, next_ptr](pike::Result<std::size_t> mcp_res) {
+      trusted, [weak, gen, next_ptr](pike::Result<std::size_t> mcp_res) {
         Impl* self = weak.Get();
-        if (self == nullptr || *cancelled) {
+        if (self == nullptr || !self->active_reload.IsCurrent(gen)) {
           return;
         }
-        self->active_reload_in_flight = false;
-        self->active_reload_cancel = {};
-        self->active_reload_cancelled.reset();
+        self->active_reload.Clear(gen);
         if (!mcp_res.has_value()) {
           next_ptr->diagnostics.push_back(pike::config::ResourceDiagnostic{
               .severity = pike::config::DiagnosticSeverity::kError,
@@ -437,8 +358,8 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
           live->MaybeStartNextQueuedPrompt();
         }
       });
-  if (active_reload_in_flight && !*cancelled && cancel) {
-    active_reload_cancel = std::move(cancel);
+  if (weak.Alive() && active_reload.IsCurrent(gen) && cancel) {
+    active_reload.AttachCancel(gen, std::move(cancel));
   }
 }
 
@@ -511,44 +432,35 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
   EnsureResourceLoader();
 
   if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
-    active_reload_in_flight = true;
-    auto cancelled = std::make_shared<bool>(false);
-    active_reload_cancelled = cancelled;
-    active_reload_cancel_src = pike::CancelSource{};
     const auto weak = lifetime.Weak();
     pike::config::ResourceLoaderOptions opts = resource_loader->options();
-    pike::AsyncOp op = pike::StartTask(
+    (void)active_reload.Start(
         loop,
-        RunOffloadedResourceReload(*config.offload_pool, std::move(opts),
-                                   session_trust_override,
-                                   active_reload_cancel_src.Token()),
-        [weak, cancelled](pike::Result<pike::config::ResourceSnapshot> loaded) {
+        [this, opts = std::move(opts)](pike::CancelToken token) mutable {
+          return RunOffloadedResourceReload(
+              *config.offload_pool, std::move(opts), session_trust_override,
+              std::move(token));
+        },
+        [weak](pike::Result<pike::config::ResourceSnapshot> loaded) {
           Impl* self = weak.Get();
-          if (self == nullptr || *cancelled) {
+          if (self == nullptr) {
             return;
           }
-          self->active_reload_task_op = {};
           if (!loaded.has_value()) {
-            self->active_reload_in_flight = false;
-            self->active_reload_cancelled.reset();
             if (loaded.error().code != ErrorCode::kCancelled) {
               self->last_run_error = loaded.error();
             }
             self->MaybeStartNextQueuedPrompt();
             return;
           }
-          self->FinishReloadWithSnapshot(std::move(*loaded), cancelled);
+          self->FinishReloadWithSnapshot(std::move(*loaded));
         });
-    if (weak.Alive() && active_reload_in_flight && !*cancelled &&
-        (op.op != 0 || op.cancel)) {
-      active_reload_task_op = std::move(op);
-    }
     return Ok();
   }
 
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot next,
                         resource_loader->Reload());
-  FinishReloadWithSnapshot(std::move(next), std::make_shared<bool>(false));
+  FinishReloadWithSnapshot(std::move(next));
   return Ok();
 }
 
@@ -556,7 +468,7 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
     const ManageMcp& command) {
   if (command.action == McpAction::kSync) {
     RebuildSystemPromptSections();
-    std::vector<ReadMcpServer> servers =
+    std::vector<pike::tools::McpServerSnapshot> servers =
         config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
                                       : broker.State().mcp_servers;
     Publish(McpStateUpdated{
@@ -566,7 +478,7 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
     return Ok();
   }
   if (command.action == McpAction::kStatus) {
-    std::vector<ReadMcpServer> servers =
+    std::vector<pike::tools::McpServerSnapshot> servers =
         config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
                                       : broker.State().mcp_servers;
     std::string msg;
@@ -574,8 +486,8 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
       msg = "no MCP servers configured";
     } else {
       std::size_t connected = 0;
-      for (const ReadMcpServer& s : servers) {
-        if (s.state == "connected") {
+      for (const pike::tools::McpServerSnapshot& s : servers) {
+        if (s.state == pike::tools::McpServerState::kConnected) {
           ++connected;
         }
       }
@@ -592,24 +504,20 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP management is not configured on this runtime");
   }
-  active_mcp_in_flight = true;
-  auto cancelled = std::make_shared<bool>(false);
-  active_mcp_cancelled = cancelled;
+  const std::uint64_t gen = active_mcp.Begin();
   const auto weak = lifetime.Weak();
   auto cancel = config.mcp_runtime->StartManage(
-      command, [weak, cancelled](pike::Result<std::string> res) {
+      command, [weak, gen](pike::Result<std::string> res) {
         Impl* self = weak.Get();
-        if (self == nullptr || *cancelled) {
+        if (self == nullptr || !self->active_mcp.IsCurrent(gen)) {
           return;
         }
-        self->active_mcp_in_flight = false;
-        self->active_mcp_cancel = {};
-        self->active_mcp_cancelled.reset();
+        self->active_mcp.Clear(gen);
         self->RebuildSystemPromptSections();
-        std::vector<ReadMcpServer> servers =
+        std::vector<pike::tools::McpServerSnapshot> servers =
             self->config.mcp_runtime != nullptr
                 ? self->config.mcp_runtime->SnapshotServers()
-                : std::vector<ReadMcpServer>{};
+                : std::vector<pike::tools::McpServerSnapshot>{};
         std::string msg =
             res.has_value() ? *res : pike::FormatError(res.error());
         self->Publish(McpStateUpdated{
@@ -620,8 +528,8 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
           live->MaybeStartNextQueuedPrompt();
         }
       });
-  if (active_mcp_in_flight && !*cancelled && cancel) {
-    active_mcp_cancel = std::move(cancel);
+  if (weak.Alive() && active_mcp.IsCurrent(gen) && cancel) {
+    active_mcp.AttachCancel(gen, std::move(cancel));
   }
   return Ok();
 }

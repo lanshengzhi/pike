@@ -5,7 +5,7 @@
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/support/CancelSlot.hpp"
+#include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -67,7 +67,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
         const SessionOpenSpec& spec);
   };
 
-  using CancellableTask = pike::CancelSlot;
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
@@ -125,8 +124,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   void PublishUnknownContextDiagnosticIfChanged();
-  void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next,
-                                std::shared_ptr<bool> cancelled);
+  void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
 
   // Implemented in src/session/SessionLifecycleOps.cpp.
@@ -209,18 +207,11 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};
-  std::optional<pike::OpId> active_user_bash_op{};
-  std::move_only_function<void()> active_user_bash_cancel{};
-  CancellableTask active_compact{};
-  CancellableTask active_branch_summary{};
-  bool active_reload_in_flight{false};
-  pike::CancelSource active_reload_cancel_src{};
-  pike::AsyncOp active_reload_task_op{};
-  std::move_only_function<void()> active_reload_cancel{};
-  std::shared_ptr<bool> active_reload_cancelled{};
-  bool active_mcp_in_flight{false};
-  std::move_only_function<void()> active_mcp_cancel{};
-  std::shared_ptr<bool> active_mcp_cancelled{};
+  pike::ActiveTaskSlot active_user_bash{};
+  pike::ActiveTaskSlot active_compact{};
+  pike::ActiveTaskSlot active_branch_summary{};
+  pike::ActiveTaskSlot active_reload{};
+  pike::ActiveTaskSlot active_mcp{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>

@@ -220,10 +220,10 @@ void AppendCompactSectionList(std::vector<std::string>& out, const Theme& theme,
       layout);
 }
 
-void AppendContextSection(
-    std::vector<std::string>& out,
-    const std::vector<pike::session::ReadContextFile>& files,
-    const Theme& theme, const OutputLayout& layout, bool expanded) {
+void AppendContextSection(std::vector<std::string>& out,
+                          const std::vector<pike::config::ContextFile>& files,
+                          const Theme& theme, const OutputLayout& layout,
+                          bool expanded) {
   if (files.empty()) {
     return;
   }
@@ -287,7 +287,7 @@ void AppendNamedPathSection(std::vector<std::string>& out, std::vector<T> items,
 }
 
 void AppendMcpSection(std::vector<std::string>& out,
-                      std::vector<pike::session::ReadMcpServer> servers,
+                      std::vector<pike::tools::McpServerSnapshot> servers,
                       const Theme& theme, const OutputLayout& layout,
                       bool expanded) {
   if (servers.empty()) {
@@ -302,21 +302,25 @@ void AppendMcpSection(std::vector<std::string>& out,
     labels.reserve(servers.size());
     for (const auto& srv : servers) {
       labels.push_back(SanitizeUntrustedOneLine(srv.name) + " (" +
-                       SanitizeUntrustedOneLine(srv.state) + ")");
+                       SanitizeUntrustedOneLine(
+                           pike::tools::McpServerStateToString(srv.state)) +
+                       ")");
     }
     AppendCompactSectionList(out, theme, layout, std::move(labels),
                              /*sort=*/false);
   } else {
     for (const auto& srv : servers) {
       const std::string safe_name = SanitizeUntrustedOneLine(srv.name);
-      const std::string safe_state = SanitizeUntrustedOneLine(srv.state);
-      const std::string safe_exposure = SanitizeUntrustedOneLine(srv.exposure);
+      const std::string safe_state = SanitizeUntrustedOneLine(
+          pike::tools::McpServerStateToString(srv.state));
+      const std::string safe_exposure = SanitizeUntrustedOneLine(
+          pike::tools::ToolExposureToString(srv.exposure));
       ThemeToken state_tok = ThemeToken::kDim;
-      if (srv.state == "failed") {
+      if (srv.state == pike::tools::McpServerState::kFailed) {
         state_tok = ThemeToken::kError;
-      } else if (srv.state == "needs-auth") {
+      } else if (srv.state == pike::tools::McpServerState::kNeedsAuth) {
         state_tok = ThemeToken::kWarning;
-      } else if (srv.state == "connected") {
+      } else if (srv.state == pike::tools::McpServerState::kConnected) {
         state_tok = ThemeToken::kSuccess;
       }
       AppendWrappedLine(
@@ -328,9 +332,10 @@ void AppendMcpSection(std::vector<std::string>& out,
                                              " tools"),
           layout);
       if (!srv.error_message.empty()) {
-        const ThemeToken err_tok = srv.state == "needs-auth"
-                                       ? ThemeToken::kWarning
-                                       : ThemeToken::kError;
+        const ThemeToken err_tok =
+            srv.state == pike::tools::McpServerState::kNeedsAuth
+                ? ThemeToken::kWarning
+                : ThemeToken::kError;
         AppendWrappedLine(out,
                           theme.Fg(err_tok, "    " + SanitizeUntrustedOneLine(
                                                          srv.error_message)),
@@ -343,7 +348,7 @@ void AppendMcpSection(std::vector<std::string>& out,
 
 void AppendDiagnosticsSection(
     std::vector<std::string>& out,
-    const std::vector<pike::session::ReadResourceDiagnostic>& resource_diags,
+    const std::vector<pike::config::ResourceDiagnostic>& resource_diags,
     const std::vector<std::string>* startup_diags, const Theme& theme,
     const OutputLayout& layout) {
   const bool has_startup = startup_diags != nullptr && !startup_diags->empty();
@@ -353,7 +358,9 @@ void AppendDiagnosticsSection(
   AppendSectionHeader(out, theme, layout, "Diagnostics", ThemeToken::kWarning);
   for (const auto& diag : resource_diags) {
     const ThemeToken tok =
-        diag.severity == "error" ? ThemeToken::kError : ThemeToken::kWarning;
+        diag.severity == pike::config::DiagnosticSeverity::kError
+            ? ThemeToken::kError
+            : ThemeToken::kWarning;
     std::string line = "  ";
     if (!diag.scope.empty()) {
       line += "[" + SanitizeUntrustedOneLine(diag.scope) + "] ";

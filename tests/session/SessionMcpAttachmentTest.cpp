@@ -124,7 +124,8 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
           tools.end());
     REQUIRE(h.coordinator->Snapshot().mcp_servers.size() == 1);
     CHECK(h.coordinator->Snapshot().mcp_servers[0].name == "demo");
-    CHECK(h.coordinator->Snapshot().mcp_servers[0].state == "connected");
+    CHECK(h.coordinator->Snapshot().mcp_servers[0].state ==
+          pike::tools::McpServerState::kConnected);
     CHECK(h.coordinator->Snapshot().mcp_servers[0].tool_count == 2);
 
     // Direct RAII destruction without any external shutdown choreography.

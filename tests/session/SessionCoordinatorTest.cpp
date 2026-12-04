@@ -669,7 +669,7 @@ TEST_CASE(
     const auto connected = [&] {
       const auto& servers = coord.Snapshot().mcp_servers;
       return servers.size() == 1 && servers.front().name == "demo" &&
-             servers.front().state == "connected" &&
+             servers.front().state == pike::tools::McpServerState::kConnected &&
              servers.front().tool_count == 2;
     };
     REQUIRE(pike::test::PumpUntil(loop, connected));
@@ -1064,11 +1064,10 @@ TEST_CASE(
     "SessionCoordinator: CycleModel, CycleThinkingLevel, and live "
     "CatalogUpdated sync via ModelRuntime") {
   auto has_unknown_ctx_diag = [](const ReadModelBase& snap) {
-    return std::ranges::any_of(
-        snap.resources.diagnostics,
-        [](const pike::session::ReadResourceDiagnostic& d) {
-          return d.scope == "compaction";
-        });
+    return std::ranges::any_of(snap.resources.diagnostics,
+                               [](const pike::config::ResourceDiagnostic& d) {
+                                 return d.scope == "compaction";
+                               });
   };
 
   SUBCASE(

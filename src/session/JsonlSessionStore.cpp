@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -169,6 +168,19 @@ std::string AllocateUniqueEntryId(std::unordered_set<std::string>& used_ids,
   return fallback;
 }
 
+Result<std::string> ResolveNewSessionId(std::string_view explicit_new_id) {
+  if (explicit_new_id.empty()) {
+    return detail::GenerateSessionId();
+  }
+  if (!IsValidSessionId(explicit_new_id)) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "Session id must be non-empty, contain only alphanumeric characters, "
+        "'-', '_', and '.', and start and end with an alphanumeric character");
+  }
+  return std::string{explicit_new_id};
+}
+
 void UpdateSummaryForRecord(SessionSummary& summary,
                             const StoredRecord& stored) {
   summary.record_count += 1;
@@ -186,6 +198,42 @@ void UpdateSummaryForRecord(SessionSummary& summary,
     summary.name = detail::SanitizeSessionName(info->name.value_or(""));
   }
   summary.title = !summary.name.empty() ? summary.name : summary.first_message;
+}
+
+// Single authoritative constructor for both persisted and in-memory session
+// snapshots: populates summary fields and assigns sequential `seq` numbers.
+SessionSnapshot BuildSessionSnapshot(SessionHeader header,
+                                     std::vector<StoredRecord> records,
+                                     std::int64_t created_ms) {
+  SessionSnapshot snap;
+  snap.header = std::move(header);
+  snap.summary.session_id = snap.header.id;
+  snap.summary.cwd = snap.header.cwd;
+  snap.summary.parent_session_path = snap.header.parent_session;
+  snap.summary.created_ms = created_ms;
+  snap.summary.updated_ms = created_ms;
+  std::int64_t seq = 1;
+  for (StoredRecord& rec : records) {
+    rec.seq = seq++;
+    UpdateSummaryForRecord(snap.summary, rec);
+  }
+  snap.records = std::move(records);
+  return snap;
+}
+
+std::string SerializeSnapshotBody(const SessionHeader& hdr,
+                                  std::span<const StoredRecord> records) {
+  std::string body = detail::EncodeSessionHeaderLine(hdr);
+  body.push_back('\n');
+  for (const StoredRecord& rec : records) {
+    const std::string rec_ts =
+        rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
+                              : rec.timestamp;
+    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec_ts,
+                                           rec.record);
+    body.push_back('\n');
+  }
+  return body;
 }
 
 std::vector<StoredRecord> ActiveLineageRecords(const SessionSnapshot& src) {
@@ -230,106 +278,19 @@ std::string FormatFileTimestamp(std::string_view iso_timestamp) {
 
 }  // namespace detail
 
-struct JsonlSessionStore::Impl {
-  bool persisted{false};
-  std::string session_dir{};
-  std::string cwd{};
-
-  // Persisted mode caches: session_id -> canonical `.jsonl` path, and known
-  // entry IDs per session to prevent 8-hex collisions.
-  mutable std::unordered_map<std::string, std::string> file_by_session_id{};
-  mutable std::unordered_map<std::string, std::unordered_set<std::string>>
-      used_ids_by_session{};
-
-  // In-memory mode storage.
-  std::unordered_map<std::string, SessionSnapshot> memory_sessions{};
-
-  std::string MakeNewFilePath(std::string_view session_id,
-                              std::string_view iso_timestamp) const {
-    if (!persisted || session_dir.empty()) {
-      return {};
-    }
-    const std::string ts = iso_timestamp.empty()
-                               ? detail::FormatIsoTimestampMs(detail::NowMs())
-                               : std::string{iso_timestamp};
-    const std::string file_ts = detail::FormatFileTimestamp(ts);
-    return (fs::path{session_dir} /
-            (file_ts + "_" + std::string{session_id} + ".jsonl"))
-        .string();
-  }
-
-  std::optional<std::string> ResolvePersistedFilePath(
-      std::string_view session_id_or_path, bool allow_prefix) const {
-    if (session_id_or_path.empty()) {
-      return std::nullopt;
-    }
-    if (session_id_or_path.ends_with(".jsonl") ||
-        session_id_or_path.find('/') != std::string_view::npos ||
-        session_id_or_path.find('\\') != std::string_view::npos) {
-      const std::string norm = detail::NormalizePath(session_id_or_path, cwd);
-      std::error_code ec;
-      if (fs::is_regular_file(norm, ec) && !ec) {
-        return norm;
-      }
-      return std::nullopt;
-    }
-
-    if (const auto it =
-            file_by_session_id.find(std::string{session_id_or_path});
-        it != file_by_session_id.end()) {
-      std::error_code ec;
-      if (fs::is_regular_file(it->second, ec) && !ec) {
-        return it->second;
-      }
-      file_by_session_id.erase(it);
-    }
-
-    const std::vector<std::string> files = ListJsonlFilesInDir(session_dir);
-    std::optional<std::string> prefix_match;
-    for (const std::string& path : files) {
-      auto hdr = detail::ReadSessionHeaderOnly(path);
-      if (!hdr.has_value()) {
-        continue;
-      }
-      file_by_session_id[hdr->id] = path;
-      if (hdr->id == session_id_or_path) {
-        return path;
-      }
-      if (allow_prefix && !prefix_match.has_value() &&
-          hdr->id.starts_with(session_id_or_path)) {
-        prefix_match = path;
-      }
-    }
-    return prefix_match;
-  }
-
-  std::unordered_set<std::string>& UsedIdsFor(
-      std::string_view session_id) const {
-    return used_ids_by_session[std::string{session_id}];
-  }
-
-  void SeedUsedIds(const SessionSnapshot& snap) const {
-    auto& ids = used_ids_by_session[snap.header.id];
-    for (const StoredRecord& rec : snap.records) {
-      ids.insert(rec.id);
-    }
-  }
-};
-
-JsonlSessionStore::JsonlSessionStore(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
-
-JsonlSessionStore::~JsonlSessionStore() = default;
-JsonlSessionStore::JsonlSessionStore(JsonlSessionStore&&) noexcept = default;
-JsonlSessionStore& JsonlSessionStore::operator=(JsonlSessionStore&&) noexcept =
-    default;
+JsonlSessionStore::JsonlSessionStore(bool persisted, std::string session_dir,
+                                     std::string cwd)
+    : persisted_(persisted),
+      session_dir_(std::move(session_dir)),
+      cwd_(std::move(cwd)) {}
 
 JsonlSessionStore JsonlSessionStore::InMemory(std::string_view cwd) {
-  auto impl = std::make_unique<Impl>();
-  impl->persisted = false;
-  impl->cwd = cwd.empty() ? detail::CurrentWorkingDirectory()
-                          : detail::NormalizePath(cwd);
-  return JsonlSessionStore{std::move(impl)};
+  return JsonlSessionStore{
+      /*persisted=*/false,
+      /*session_dir=*/{},
+      cwd.empty() ? detail::CurrentWorkingDirectory()
+                  : detail::NormalizePath(cwd),
+  };
 }
 
 Result<JsonlSessionStore> JsonlSessionStore::Open(std::string_view session_dir,
@@ -338,41 +299,152 @@ Result<JsonlSessionStore> JsonlSessionStore::Open(std::string_view session_dir,
     return Fail(ErrorCode::kInvalidArgument,
                 "session directory must not be empty");
   }
-  auto impl = std::make_unique<Impl>();
-  impl->persisted = true;
-  impl->session_dir = detail::NormalizePath(session_dir);
-  impl->cwd = cwd.empty() ? detail::CurrentWorkingDirectory()
-                          : detail::NormalizePath(cwd);
-  return JsonlSessionStore{std::move(impl)};
+  return JsonlSessionStore{
+      /*persisted=*/true,
+      detail::NormalizePath(session_dir),
+      cwd.empty() ? detail::CurrentWorkingDirectory()
+                  : detail::NormalizePath(cwd),
+  };
 }
 
-bool JsonlSessionStore::is_persisted() const noexcept {
-  return impl_ != nullptr && impl_->persisted;
+std::string JsonlSessionStore::MakeNewFilePath(
+    std::string_view session_id, std::string_view iso_timestamp) const {
+  if (!persisted_ || session_dir_.empty()) {
+    return {};
+  }
+  const std::string ts = iso_timestamp.empty()
+                             ? detail::FormatIsoTimestampMs(detail::NowMs())
+                             : std::string{iso_timestamp};
+  const std::string file_ts = detail::FormatFileTimestamp(ts);
+  return (fs::path{session_dir_} /
+          (file_ts + "_" + std::string{session_id} + ".jsonl"))
+      .string();
 }
 
-std::string_view JsonlSessionStore::session_dir() const noexcept {
-  return impl_ != nullptr ? std::string_view{impl_->session_dir}
-                          : std::string_view{};
+std::optional<std::string> JsonlSessionStore::ResolvePersistedFilePath(
+    std::string_view session_id_or_path, bool allow_prefix) const {
+  if (session_id_or_path.empty()) {
+    return std::nullopt;
+  }
+  if (session_id_or_path.ends_with(".jsonl") ||
+      session_id_or_path.find('/') != std::string_view::npos ||
+      session_id_or_path.find('\\') != std::string_view::npos) {
+    const std::string norm = detail::NormalizePath(session_id_or_path, cwd_);
+    std::error_code ec;
+    if (fs::is_regular_file(norm, ec) && !ec) {
+      return norm;
+    }
+    return std::nullopt;
+  }
+
+  if (const auto it = file_by_session_id_.find(std::string{session_id_or_path});
+      it != file_by_session_id_.end()) {
+    std::error_code ec;
+    if (fs::is_regular_file(it->second, ec) && !ec) {
+      return it->second;
+    }
+    file_by_session_id_.erase(it);
+  }
+
+  const std::vector<std::string> files = ListJsonlFilesInDir(session_dir_);
+  std::optional<std::string> prefix_match;
+  for (const std::string& path : files) {
+    auto hdr = detail::ReadSessionHeaderOnly(path);
+    if (!hdr.has_value()) {
+      continue;
+    }
+    file_by_session_id_[hdr->id] = path;
+    if (hdr->id == session_id_or_path) {
+      return path;
+    }
+    if (allow_prefix && !prefix_match.has_value() &&
+        hdr->id.starts_with(session_id_or_path)) {
+      prefix_match = path;
+    }
+  }
+  return prefix_match;
 }
 
-std::string_view JsonlSessionStore::cwd() const noexcept {
-  return impl_ != nullptr ? std::string_view{impl_->cwd} : std::string_view{};
+std::unordered_set<std::string>& JsonlSessionStore::UsedIdsFor(
+    std::string_view session_id) const {
+  return used_ids_by_session_[std::string{session_id}];
+}
+
+void JsonlSessionStore::SeedUsedIds(const SessionSnapshot& snap) const {
+  auto& ids = used_ids_by_session_[snap.header.id];
+  for (const StoredRecord& rec : snap.records) {
+    ids.insert(rec.id);
+  }
+}
+
+Result<std::string> JsonlSessionStore::CommitNewSnapshot(
+    SessionSnapshot snap, std::string_view file_path_override) {
+  const std::string sid = snap.header.id;
+  if (!persisted_) {
+    snap.summary.path.clear();
+    SeedUsedIds(snap);
+    memory_sessions_.insert_or_assign(sid, std::move(snap));
+    return sid;
+  }
+
+  const std::string file_path =
+      file_path_override.empty()
+          ? MakeNewFilePath(sid, snap.header.timestamp)
+          : detail::NormalizePath(file_path_override, cwd_);
+  const std::string body = SerializeSnapshotBody(snap.header, snap.records);
+  PIKE_TRY(WriteNewFileExclusive(file_path, body));
+  file_by_session_id_[sid] = file_path;
+  SeedUsedIds(snap);
+  return file_path;
+}
+
+Status JsonlSessionStore::AppendStoredRecords(
+    std::string_view session_id, std::span<const StoredRecord> records) {
+  if (records.empty()) {
+    return Ok();
+  }
+  if (!persisted_) {
+    const auto it = memory_sessions_.find(std::string{session_id});
+    if (it == memory_sessions_.end()) {
+      return Fail(ErrorCode::kNotFound,
+                  "session '" + std::string{session_id} + "' does not exist");
+    }
+    SessionSnapshot& snap = it->second;
+    for (const StoredRecord& rec : records) {
+      StoredRecord stored = rec;
+      stored.seq = static_cast<std::int64_t>(snap.records.size()) + 1;
+      UpdateSummaryForRecord(snap.summary, stored);
+      snap.records.push_back(std::move(stored));
+    }
+    return Ok();
+  }
+
+  const auto file_path =
+      ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
+  if (!file_path.has_value()) {
+    return Fail(ErrorCode::kNotFound,
+                "session '" + std::string{session_id} + "' does not exist");
+  }
+  std::string payload;
+  for (const StoredRecord& rec : records) {
+    payload += detail::EncodeSessionEntryLine(rec.id, rec.parent_id,
+                                              rec.timestamp, rec.record);
+    payload.push_back('\n');
+  }
+  return AppendToExistingFile(*file_path, payload);
 }
 
 std::string JsonlSessionStore::BuildSessionFilePath(
     std::string_view session_id, std::string_view iso_timestamp) const {
-  if (impl_ == nullptr) {
-    return {};
-  }
-  return impl_->MakeNewFilePath(session_id, iso_timestamp);
+  return MakeNewFilePath(session_id, iso_timestamp);
 }
 
 std::optional<std::string> JsonlSessionStore::FindFileForSessionId(
     std::string_view session_id) const {
-  if (impl_ == nullptr || !impl_->persisted) {
+  if (!persisted_) {
     return std::nullopt;
   }
-  return impl_->ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
+  return ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
 }
 
 Result<std::string> JsonlSessionStore::EnsureSessionFile(
@@ -382,61 +454,36 @@ Result<std::string> JsonlSessionStore::EnsureSessionFile(
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
+  if (!persisted_) {
+    if (memory_sessions_.contains(std::string{session_id})) {
+      return std::string{};
+    }
+  } else if (auto existing =
+                 ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
+             existing.has_value()) {
+    return *existing;
+  }
+
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = timestamp_iso.empty()
                              ? detail::FormatIsoTimestampMs(now_ms)
                              : std::string{timestamp_iso};
   const std::int64_t ts_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms);
   const std::string ws = workspace_override.empty()
-                             ? impl_->cwd
+                             ? cwd_
                              : detail::NormalizePath(workspace_override);
   const std::string sanitized_name = detail::SanitizeSessionName(explicit_name);
 
-  if (!impl_->persisted) {
-    auto it = impl_->memory_sessions.find(std::string{session_id});
-    if (it == impl_->memory_sessions.end()) {
-      SessionSnapshot snap;
-      snap.header = SessionHeader{
-          .version = kCurrentSessionVersion,
-          .id = std::string{session_id},
-          .timestamp = ts,
-          .cwd = ws,
-          .parent_session = std::string{parent_session},
-      };
-      snap.summary.session_id = snap.header.id;
-      snap.summary.cwd = ws;
-      snap.summary.parent_session_path = std::string{parent_session};
-      snap.summary.created_ms = ts_ms;
-      snap.summary.updated_ms = ts_ms;
-      if (!sanitized_name.empty()) {
-        const std::string info_id =
-            AllocateUniqueEntryId(impl_->UsedIdsFor(session_id));
-        StoredRecord info_rec{
-            .id = info_id,
-            .parent_id = {},
-            .seq = 1,
-            .timestamp = ts,
-            .created_at_ms = ts_ms,
-            .record = SessionInfoRecord{.name = sanitized_name},
-        };
-        UpdateSummaryForRecord(snap.summary, info_rec);
-        snap.records.push_back(std::move(info_rec));
-      }
-      impl_->memory_sessions.emplace(std::string{session_id}, std::move(snap));
-    }
-    return std::string{};
+  std::vector<StoredRecord> records;
+  if (!sanitized_name.empty()) {
+    records.push_back(StoredRecord{
+        .id = AllocateUniqueEntryId(UsedIdsFor(session_id)),
+        .parent_id = {},
+        .timestamp = ts,
+        .created_at_ms = ts_ms,
+        .record = SessionInfoRecord{.name = sanitized_name},
+    });
   }
-
-  if (auto existing =
-          impl_->ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
-      existing.has_value()) {
-    return *existing;
-  }
-
-  const std::string file_path =
-      file_path_override.empty()
-          ? impl_->MakeNewFilePath(session_id, ts)
-          : detail::NormalizePath(file_path_override, impl_->cwd);
   SessionHeader hdr{
       .version = kCurrentSessionVersion,
       .id = std::string{session_id},
@@ -444,18 +491,12 @@ Result<std::string> JsonlSessionStore::EnsureSessionFile(
       .cwd = ws,
       .parent_session = std::string{parent_session},
   };
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  if (!sanitized_name.empty()) {
-    const std::string info_id =
-        AllocateUniqueEntryId(impl_->UsedIdsFor(session_id));
-    body += detail::EncodeSessionEntryLine(
-        info_id, "", ts, SessionInfoRecord{.name = sanitized_name});
-    body.push_back('\n');
-  }
-  PIKE_TRY(WriteNewFileExclusive(file_path, body));
-  impl_->file_by_session_id[std::string{session_id}] = file_path;
-  return file_path;
+  PIKE_ASSIGN_OR_RETURN(
+      std::string committed,
+      CommitNewSnapshot(
+          BuildSessionSnapshot(std::move(hdr), std::move(records), ts_ms),
+          file_path_override));
+  return persisted_ ? committed : std::string{};
 }
 
 Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
@@ -472,68 +513,36 @@ Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
                              : std::string{timestamp_iso};
   const std::int64_t ts_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms);
   const std::string ws = workspace_override.empty()
-                             ? impl_->cwd
+                             ? cwd_
                              : detail::NormalizePath(workspace_override);
   const std::string sanitized_name =
       std::holds_alternative<SessionInfoRecord>(record)
           ? std::string{}
           : detail::SanitizeSessionName(explicit_name);
 
-  auto& used_ids = impl_->UsedIdsFor(session_id);
+  auto& used_ids = UsedIdsFor(session_id);
+  std::vector<StoredRecord> records;
   std::string info_id;
   if (!sanitized_name.empty()) {
     info_id = AllocateUniqueEntryId(used_ids);
+    records.push_back(StoredRecord{
+        .id = info_id,
+        .parent_id = {},
+        .timestamp = ts,
+        .created_at_ms = ts_ms,
+        .record = SessionInfoRecord{.name = sanitized_name},
+    });
   }
   const std::string rec_id =
       AllocateUniqueEntryId(used_ids, record_id_override);
+  records.push_back(StoredRecord{
+      .id = rec_id,
+      .parent_id = info_id,
+      .timestamp = ts,
+      .created_at_ms = ts_ms,
+      .record = record,
+  });
 
-  if (!impl_->persisted) {
-    SessionSnapshot snap;
-    snap.header = SessionHeader{
-        .version = kCurrentSessionVersion,
-        .id = std::string{session_id},
-        .timestamp = ts,
-        .cwd = ws,
-        .parent_session = std::string{parent_session},
-    };
-    snap.summary.session_id = snap.header.id;
-    snap.summary.cwd = ws;
-    snap.summary.parent_session_path = std::string{parent_session};
-    snap.summary.created_ms = ts_ms;
-    snap.summary.updated_ms = ts_ms;
-
-    std::int64_t seq = 1;
-    if (!info_id.empty()) {
-      StoredRecord info_rec{
-          .id = info_id,
-          .parent_id = {},
-          .seq = seq++,
-          .timestamp = ts,
-          .created_at_ms = ts_ms,
-          .record = SessionInfoRecord{.name = sanitized_name},
-      };
-      UpdateSummaryForRecord(snap.summary, info_rec);
-      snap.records.push_back(std::move(info_rec));
-    }
-    StoredRecord first_rec{
-        .id = rec_id,
-        .parent_id = info_id,
-        .seq = seq,
-        .timestamp = ts,
-        .created_at_ms = ts_ms,
-        .record = record,
-    };
-    UpdateSummaryForRecord(snap.summary, first_rec);
-    snap.records.push_back(std::move(first_rec));
-    impl_->memory_sessions.insert_or_assign(std::string{session_id},
-                                            std::move(snap));
-    return rec_id;
-  }
-
-  const std::string file_path =
-      file_path_override.empty()
-          ? impl_->MakeNewFilePath(session_id, ts)
-          : detail::NormalizePath(file_path_override, impl_->cwd);
   SessionHeader hdr{
       .version = kCurrentSessionVersion,
       .id = std::string{session_id},
@@ -541,18 +550,9 @@ Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
       .cwd = ws,
       .parent_session = std::string{parent_session},
   };
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  if (!info_id.empty()) {
-    body += detail::EncodeSessionEntryLine(
-        info_id, "", ts, SessionInfoRecord{.name = sanitized_name});
-    body.push_back('\n');
-  }
-  body += detail::EncodeSessionEntryLine(rec_id, info_id, ts, record);
-  body.push_back('\n');
-
-  PIKE_TRY(WriteNewFileExclusive(file_path, body));
-  impl_->file_by_session_id[std::string{session_id}] = file_path;
+  PIKE_TRY(CommitNewSnapshot(
+      BuildSessionSnapshot(std::move(hdr), std::move(records), ts_ms),
+      file_path_override));
   return rec_id;
 }
 
@@ -569,38 +569,16 @@ Result<std::string> JsonlSessionStore::Append(
                              : std::string{timestamp_iso};
   const std::int64_t ts_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms);
   const std::string rec_id =
-      AllocateUniqueEntryId(impl_->UsedIdsFor(session_id), record_id_override);
-
-  if (!impl_->persisted) {
-    const auto it = impl_->memory_sessions.find(std::string{session_id});
-    if (it == impl_->memory_sessions.end()) {
-      return Fail(ErrorCode::kNotFound,
-                  "session '" + std::string{session_id} + "' does not exist");
-    }
-    SessionSnapshot& snap = it->second;
-    StoredRecord stored{
-        .id = rec_id,
-        .parent_id = std::string{parent_id},
-        .seq = static_cast<std::int64_t>(snap.records.size()) + 1,
-        .timestamp = ts,
-        .created_at_ms = ts_ms,
-        .record = record,
-    };
-    UpdateSummaryForRecord(snap.summary, stored);
-    snap.records.push_back(std::move(stored));
-    return rec_id;
-  }
-
-  const auto file_path =
-      impl_->ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
-  if (!file_path.has_value()) {
-    return Fail(ErrorCode::kNotFound,
-                "session '" + std::string{session_id} + "' does not exist");
-  }
-  std::string line =
-      detail::EncodeSessionEntryLine(rec_id, parent_id, ts, record);
-  line.push_back('\n');
-  PIKE_TRY(AppendToExistingFile(*file_path, line));
+      AllocateUniqueEntryId(UsedIdsFor(session_id), record_id_override);
+  const StoredRecord stored{
+      .id = rec_id,
+      .parent_id = std::string{parent_id},
+      .timestamp = ts,
+      .created_at_ms = ts_ms,
+      .record = record,
+  };
+  PIKE_TRY(AppendStoredRecords(session_id,
+                               std::span<const StoredRecord>{&stored, 1}));
   return rec_id;
 }
 
@@ -617,54 +595,24 @@ Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
 
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = detail::FormatIsoTimestampMs(now_ms);
-
-  if (!impl_->persisted) {
-    const auto it = impl_->memory_sessions.find(std::string{session_id});
-    if (it == impl_->memory_sessions.end()) {
-      return Fail(ErrorCode::kNotFound,
-                  "session '" + std::string{session_id} + "' does not exist");
-    }
-    SessionSnapshot& snap = it->second;
-    auto& used_ids = impl_->UsedIdsFor(session_id);
-    ids.reserve(records.size());
-    std::string parent{initial_parent_id};
-    for (const ConversationRecord& rec : records) {
-      std::string id = AllocateUniqueEntryId(used_ids);
-      StoredRecord stored{
-          .id = id,
-          .parent_id = parent,
-          .seq = static_cast<std::int64_t>(snap.records.size()) + 1,
-          .timestamp = ts,
-          .created_at_ms = now_ms,
-          .record = rec,
-      };
-      UpdateSummaryForRecord(snap.summary, stored);
-      snap.records.push_back(std::move(stored));
-      parent = id;
-      ids.push_back(std::move(id));
-    }
-    return ids;
-  }
-
-  const auto file_path =
-      impl_->ResolvePersistedFilePath(session_id, /*allow_prefix=*/false);
-  if (!file_path.has_value()) {
-    return Fail(ErrorCode::kNotFound,
-                "session '" + std::string{session_id} + "' does not exist");
-  }
-
-  auto& used_ids = impl_->UsedIdsFor(session_id);
+  auto& used_ids = UsedIdsFor(session_id);
+  std::vector<StoredRecord> batch;
+  batch.reserve(records.size());
   ids.reserve(records.size());
-  std::string batch_payload;
   std::string parent{initial_parent_id};
   for (const ConversationRecord& rec : records) {
     std::string id = AllocateUniqueEntryId(used_ids);
-    batch_payload += detail::EncodeSessionEntryLine(id, parent, ts, rec);
-    batch_payload.push_back('\n');
+    batch.push_back(StoredRecord{
+        .id = id,
+        .parent_id = parent,
+        .timestamp = ts,
+        .created_at_ms = now_ms,
+        .record = rec,
+    });
     parent = id;
     ids.push_back(std::move(id));
   }
-  PIKE_TRY(AppendToExistingFile(*file_path, batch_payload));
+  PIKE_TRY(AppendStoredRecords(session_id, batch));
   return ids;
 }
 
@@ -675,13 +623,12 @@ Result<SessionSnapshot> JsonlSessionStore::LoadSession(
                 "session id or path must not be empty");
   }
 
-  if (!impl_->persisted) {
-    if (const auto it =
-            impl_->memory_sessions.find(std::string{session_id_or_path});
-        it != impl_->memory_sessions.end()) {
+  if (!persisted_) {
+    if (const auto it = memory_sessions_.find(std::string{session_id_or_path});
+        it != memory_sessions_.end()) {
       return it->second;
     }
-    for (const auto& [id, snap] : impl_->memory_sessions) {
+    for (const auto& [id, snap] : memory_sessions_) {
       if (id.starts_with(session_id_or_path)) {
         return snap;
       }
@@ -691,27 +638,26 @@ Result<SessionSnapshot> JsonlSessionStore::LoadSession(
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
 
-  const auto file_path = impl_->ResolvePersistedFilePath(session_id_or_path,
-                                                         /*allow_prefix=*/true);
+  const auto file_path =
+      ResolvePersistedFilePath(session_id_or_path, /*allow_prefix=*/true);
   if (!file_path.has_value()) {
     return Fail(
         ErrorCode::kNotFound,
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
-  PIKE_ASSIGN_OR_RETURN(
-      SessionSnapshot snap,
-      detail::ParseSnapshotFromJsonlFile(*file_path, impl_->cwd));
-  impl_->file_by_session_id[snap.header.id] = *file_path;
-  impl_->SeedUsedIds(snap);
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
+                        detail::ParseSnapshotFromJsonlFile(*file_path, cwd_));
+  file_by_session_id_[snap.header.id] = *file_path;
+  SeedUsedIds(snap);
   return snap;
 }
 
 Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
     std::string_view workspace_filter) const {
   std::vector<SessionSummary> out;
-  if (!impl_->persisted) {
-    out.reserve(impl_->memory_sessions.size());
-    for (const auto& [_, snap] : impl_->memory_sessions) {
+  if (!persisted_) {
+    out.reserve(memory_sessions_.size());
+    for (const auto& [_, snap] : memory_sessions_) {
       if (WorkspaceMatches(snap.header.cwd, workspace_filter)) {
         out.push_back(snap.summary);
       }
@@ -720,15 +666,14 @@ Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
     return out;
   }
 
-  const std::vector<std::string> files =
-      ListJsonlFilesInDir(impl_->session_dir);
+  const std::vector<std::string> files = ListJsonlFilesInDir(session_dir_);
   out.reserve(files.size());
   for (const std::string& path : files) {
-    auto snap = detail::ParseSnapshotFromJsonlFile(path, impl_->cwd);
+    auto snap = detail::ParseSnapshotFromJsonlFile(path, cwd_);
     if (!snap.has_value()) {
       continue;
     }
-    impl_->file_by_session_id[snap->header.id] = path;
+    file_by_session_id_[snap->header.id] = path;
     if (!WorkspaceMatches(snap->header.cwd, workspace_filter)) {
       continue;
     }
@@ -742,73 +687,26 @@ Result<std::string> JsonlSessionStore::ForkSession(
     std::string_view source_id_or_path, std::string_view new_cwd,
     std::string_view explicit_new_id) {
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot src, LoadSession(source_id_or_path));
-  std::string new_id;
-  if (!explicit_new_id.empty()) {
-    if (!IsValidSessionId(explicit_new_id)) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "Session id must be non-empty, contain only alphanumeric characters, "
-          "'-', '_', and '.', and start and end with an alphanumeric "
-          "character");
-    }
-    new_id = std::string{explicit_new_id};
-  } else {
-    new_id = detail::GenerateSessionId();
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string new_id,
+                        ResolveNewSessionId(explicit_new_id));
 
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = detail::FormatIsoTimestampMs(now_ms);
   const std::string target_cwd =
-      new_cwd.empty() ? (src.header.cwd.empty() ? impl_->cwd : src.header.cwd)
+      new_cwd.empty() ? (src.header.cwd.empty() ? cwd_ : src.header.cwd)
                       : detail::NormalizePath(new_cwd);
-  const std::vector<StoredRecord> lineage = ActiveLineageRecords(src);
+  std::vector<StoredRecord> lineage = ActiveLineageRecords(src);
 
   SessionHeader hdr{
       .version = kCurrentSessionVersion,
-      .id = new_id,
+      .id = std::move(new_id),
       .timestamp = ts,
       .cwd = target_cwd,
       .parent_session =
           src.summary.path.empty() ? src.header.id : src.summary.path,
   };
-
-  if (!impl_->persisted) {
-    SessionSnapshot forked;
-    forked.header = hdr;
-    forked.summary.session_id = new_id;
-    forked.summary.cwd = target_cwd;
-    forked.summary.parent_session_path = hdr.parent_session;
-    forked.summary.created_ms = now_ms;
-    forked.summary.updated_ms = now_ms;
-    std::int64_t seq = 1;
-    for (StoredRecord rec : lineage) {
-      rec.seq = seq++;
-      UpdateSummaryForRecord(forked.summary, rec);
-      forked.records.push_back(std::move(rec));
-    }
-    impl_->SeedUsedIds(forked);
-    impl_->memory_sessions.insert_or_assign(new_id, std::move(forked));
-    return new_id;
-  }
-
-  const std::string new_path = impl_->MakeNewFilePath(new_id, ts);
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  for (const StoredRecord& rec : lineage) {
-    const std::string rec_ts =
-        rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
-                              : rec.timestamp;
-    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec_ts,
-                                           rec.record);
-    body.push_back('\n');
-  }
-  PIKE_TRY(WriteNewFileExclusive(new_path, body));
-  impl_->file_by_session_id[new_id] = new_path;
-  auto& used = impl_->UsedIdsFor(new_id);
-  for (const StoredRecord& rec : lineage) {
-    used.insert(rec.id);
-  }
-  return new_path;
+  return CommitNewSnapshot(
+      BuildSessionSnapshot(std::move(hdr), std::move(lineage), now_ms));
 }
 
 Result<std::string> JsonlSessionStore::CreateBranchedSession(
@@ -817,24 +715,13 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
     const std::unordered_map<std::string, std::pair<std::string, std::string>>&
         labels,
     std::string_view explicit_new_id) {
-  std::string new_id;
-  if (!explicit_new_id.empty()) {
-    if (!IsValidSessionId(explicit_new_id)) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "Session id must be non-empty, contain only alphanumeric characters, "
-          "'-', '_', and '.', and start and end with an alphanumeric "
-          "character");
-    }
-    new_id = std::string{explicit_new_id};
-  } else {
-    new_id = detail::GenerateSessionId();
-  }
+  PIKE_ASSIGN_OR_RETURN(std::string new_id,
+                        ResolveNewSessionId(explicit_new_id));
 
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = detail::FormatIsoTimestampMs(now_ms);
   const std::string target_cwd =
-      source_header.cwd.empty() ? impl_->cwd : source_header.cwd;
+      source_header.cwd.empty() ? cwd_ : source_header.cwd;
 
   // Filter out raw LabelRecord entries from the path and re-chain parent IDs
   // cleanly, fixing any CompactionBoundaryRecord::first_kept_record_id that
@@ -844,7 +731,6 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
   std::unordered_map<std::string, std::string> replacement_by_label_id;
   std::vector<std::string> pending_label_ids;
   std::string parent_id;
-  std::int64_t seq = 1;
 
   for (const auto& [entry_id, rec] : entries) {
     if (std::holds_alternative<LabelRecord>(rec)) {
@@ -870,7 +756,6 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
     out_records.push_back(StoredRecord{
         .id = entry_id,
         .parent_id = parent_id,
-        .seq = seq++,
         .timestamp = ts,
         .created_at_ms = now_ms,
         .record = std::move(adjusted),
@@ -894,7 +779,6 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
     out_records.push_back(StoredRecord{
         .id = lbl_entry_id,
         .parent_id = parent_id,
-        .seq = seq++,
         .timestamp = effective_ts,
         .created_at_ms =
             detail::ParseIsoTimestampMs(effective_ts).value_or(now_ms),
@@ -905,41 +789,13 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
 
   SessionHeader hdr{
       .version = kCurrentSessionVersion,
-      .id = new_id,
+      .id = std::move(new_id),
       .timestamp = ts,
       .cwd = target_cwd,
       .parent_session = std::string{parent_session_path},
   };
-
-  if (!impl_->persisted) {
-    SessionSnapshot branched;
-    branched.header = hdr;
-    branched.summary.session_id = new_id;
-    branched.summary.cwd = target_cwd;
-    branched.summary.parent_session_path = hdr.parent_session;
-    branched.summary.created_ms = now_ms;
-    branched.summary.updated_ms = now_ms;
-    for (const StoredRecord& rec : out_records) {
-      UpdateSummaryForRecord(branched.summary, rec);
-    }
-    branched.records = std::move(out_records);
-    impl_->SeedUsedIds(branched);
-    impl_->memory_sessions.insert_or_assign(new_id, std::move(branched));
-    return new_id;
-  }
-
-  const std::string new_path = impl_->MakeNewFilePath(new_id, ts);
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  for (const StoredRecord& rec : out_records) {
-    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec.timestamp,
-                                           rec.record);
-    body.push_back('\n');
-  }
-  PIKE_TRY(WriteNewFileExclusive(new_path, body));
-  impl_->file_by_session_id[new_id] = new_path;
-  impl_->used_ids_by_session[new_id] = std::move(path_ids);
-  return new_path;
+  return CommitNewSnapshot(
+      BuildSessionSnapshot(std::move(hdr), std::move(out_records), now_ms));
 }
 
 Result<std::string> JsonlSessionStore::CloneSession(
@@ -950,7 +806,7 @@ Result<std::string> JsonlSessionStore::CloneSession(
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = detail::FormatIsoTimestampMs(now_ms);
   const std::string target_cwd =
-      source_header.cwd.empty() ? impl_->cwd : source_header.cwd;
+      source_header.cwd.empty() ? cwd_ : source_header.cwd;
 
   // Order records so the active cursor (if present) is last, ensuring reload
   // restores the exact active leaf in the append-only session journal.
@@ -974,42 +830,8 @@ Result<std::string> JsonlSessionStore::CloneSession(
       .cwd = target_cwd,
       .parent_session = std::string{parent_session_path},
   };
-
-  if (!impl_->persisted) {
-    SessionSnapshot cloned;
-    cloned.header = hdr;
-    cloned.summary.session_id = new_id;
-    cloned.summary.cwd = target_cwd;
-    cloned.summary.parent_session_path = hdr.parent_session;
-    cloned.summary.created_ms = now_ms;
-    cloned.summary.updated_ms = now_ms;
-    std::int64_t seq = 1;
-    for (StoredRecord& rec : ordered) {
-      rec.seq = seq++;
-      UpdateSummaryForRecord(cloned.summary, rec);
-    }
-    cloned.records = std::move(ordered);
-    impl_->SeedUsedIds(cloned);
-    impl_->memory_sessions.insert_or_assign(new_id, std::move(cloned));
-    return new_id;
-  }
-
-  const std::string new_path = impl_->MakeNewFilePath(new_id, ts);
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  auto& used = impl_->UsedIdsFor(new_id);
-  for (const StoredRecord& rec : ordered) {
-    used.insert(rec.id);
-    const std::string rec_ts =
-        rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
-                              : rec.timestamp;
-    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec_ts,
-                                           rec.record);
-    body.push_back('\n');
-  }
-  PIKE_TRY(WriteNewFileExclusive(new_path, body));
-  impl_->file_by_session_id[new_id] = new_path;
-  return new_path;
+  return CommitNewSnapshot(
+      BuildSessionSnapshot(std::move(hdr), std::move(ordered), now_ms));
 }
 
 Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
@@ -1018,20 +840,19 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
                 "session id or path must not be empty");
   }
 
-  if (!impl_->persisted) {
-    const auto erased =
-        impl_->memory_sessions.erase(std::string{session_id_or_path});
+  if (!persisted_) {
+    const auto erased = memory_sessions_.erase(std::string{session_id_or_path});
     if (erased == 0) {
       return Fail(
           ErrorCode::kNotFound,
           "session '" + std::string{session_id_or_path} + "' does not exist");
     }
-    impl_->used_ids_by_session.erase(std::string{session_id_or_path});
+    used_ids_by_session_.erase(std::string{session_id_or_path});
     return Ok();
   }
 
-  const auto file_path = impl_->ResolvePersistedFilePath(session_id_or_path,
-                                                         /*allow_prefix=*/true);
+  const auto file_path =
+      ResolvePersistedFilePath(session_id_or_path, /*allow_prefix=*/true);
   if (!file_path.has_value()) {
     return Fail(
         ErrorCode::kNotFound,
@@ -1058,8 +879,8 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
   if (!cached_id.empty()) {
-    impl_->file_by_session_id.erase(cached_id);
-    impl_->used_ids_by_session.erase(cached_id);
+    file_by_session_id_.erase(cached_id);
+    used_ids_by_session_.erase(cached_id);
   }
   return Ok();
 }
@@ -1086,8 +907,8 @@ Result<std::vector<SessionSearchHit>> JsonlSessionStore::SearchSessions(
     return Fail(ErrorCode::kInvalidArgument, "search query must not be empty");
   }
   std::vector<SessionSnapshot> candidates;
-  if (!impl_->persisted) {
-    for (const auto& [_, snap] : impl_->memory_sessions) {
+  if (!persisted_) {
+    for (const auto& [_, snap] : memory_sessions_) {
       if (WorkspaceMatches(snap.header.cwd, workspace_filter)) {
         candidates.push_back(snap);
       }
@@ -1095,14 +916,10 @@ Result<std::vector<SessionSearchHit>> JsonlSessionStore::SearchSessions(
     return detail::SearchSessionSnapshots(candidates, query, limit);
   }
 
-  const std::vector<std::string> files =
-      ListJsonlFilesInDir(impl_->session_dir);
-  for (const std::string& path : files) {
-    auto snap = detail::ParseSnapshotFromJsonlFile(path, impl_->cwd);
-    if (!snap.has_value()) {
-      continue;
-    }
-    if (!WorkspaceMatches(snap->header.cwd, workspace_filter)) {
+  for (const std::string& path : ListJsonlFilesInDir(session_dir_)) {
+    auto snap = detail::ParseSnapshotFromJsonlFile(path, cwd_);
+    if (!snap.has_value() ||
+        !WorkspaceMatches(snap->header.cwd, workspace_filter)) {
       continue;
     }
     candidates.push_back(std::move(*snap));
@@ -1125,9 +942,8 @@ Result<SessionSnapshot> JsonlSessionStore::ParseJsonlFile(
 
 Result<std::string> JsonlSessionStore::ImportJsonlFile(
     std::string_view input_path) {
-  PIKE_ASSIGN_OR_RETURN(
-      SessionSnapshot parsed,
-      detail::ParseSnapshotFromJsonlFile(input_path, impl_->cwd));
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot parsed,
+                        detail::ParseSnapshotFromJsonlFile(input_path, cwd_));
 
   std::string sid =
       parsed.header.id.empty() ? detail::GenerateSessionId() : parsed.header.id;
@@ -1136,10 +952,9 @@ Result<std::string> JsonlSessionStore::ImportJsonlFile(
   }
 
   const bool collision =
-      impl_->persisted
-          ? impl_->ResolvePersistedFilePath(sid, /*allow_prefix=*/false)
-                .has_value()
-          : impl_->memory_sessions.contains(sid);
+      persisted_
+          ? ResolvePersistedFilePath(sid, /*allow_prefix=*/false).has_value()
+          : memory_sessions_.contains(sid);
   if (collision) {
     sid = detail::GenerateSessionId();
   }
@@ -1147,37 +962,13 @@ Result<std::string> JsonlSessionStore::ImportJsonlFile(
   parsed.header.id = sid;
   parsed.header.version = kCurrentSessionVersion;
   if (parsed.header.cwd.empty()) {
-    parsed.header.cwd = impl_->cwd;
+    parsed.header.cwd = cwd_;
   }
   if (parsed.header.timestamp.empty()) {
     parsed.header.timestamp = detail::FormatIsoTimestampMs(detail::NowMs());
   }
   parsed.summary.session_id = sid;
-
-  if (!impl_->persisted) {
-    parsed.summary.path.clear();
-    impl_->SeedUsedIds(parsed);
-    impl_->memory_sessions.insert_or_assign(sid, std::move(parsed));
-    return sid;
-  }
-
-  const std::string new_path =
-      impl_->MakeNewFilePath(sid, parsed.header.timestamp);
-  std::string body = detail::EncodeSessionHeaderLine(parsed.header);
-  body.push_back('\n');
-  auto& used = impl_->UsedIdsFor(sid);
-  for (const StoredRecord& rec : parsed.records) {
-    used.insert(rec.id);
-    const std::string rec_ts =
-        rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
-                              : rec.timestamp;
-    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec_ts,
-                                           rec.record);
-    body.push_back('\n');
-  }
-  PIKE_TRY(WriteNewFileExclusive(new_path, body));
-  impl_->file_by_session_id[sid] = new_path;
-  return new_path;
+  return CommitNewSnapshot(std::move(parsed));
 }
 
 }  // namespace pike::session

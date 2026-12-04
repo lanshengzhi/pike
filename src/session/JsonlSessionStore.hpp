@@ -7,12 +7,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -62,9 +62,9 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
 // export/import, and workspace-scoped search.
 class JsonlSessionStore {
  public:
-  ~JsonlSessionStore();
-  JsonlSessionStore(JsonlSessionStore&&) noexcept;
-  JsonlSessionStore& operator=(JsonlSessionStore&&) noexcept;
+  ~JsonlSessionStore() = default;
+  JsonlSessionStore(JsonlSessionStore&&) noexcept = default;
+  JsonlSessionStore& operator=(JsonlSessionStore&&) noexcept = default;
   JsonlSessionStore(const JsonlSessionStore&) = delete;
   JsonlSessionStore& operator=(const JsonlSessionStore&) = delete;
 
@@ -76,10 +76,14 @@ class JsonlSessionStore {
   [[nodiscard]] static Result<JsonlSessionStore> Open(
       std::string_view session_dir, std::string_view cwd = {});
 
-  [[nodiscard]] bool is_persisted() const noexcept;
+  [[nodiscard]] bool is_persisted() const noexcept { return persisted_; }
   [[nodiscard]] std::string_view session_dir() const noexcept
-      PIKE_LIFETIMEBOUND;
-  [[nodiscard]] std::string_view cwd() const noexcept PIKE_LIFETIMEBOUND;
+      PIKE_LIFETIMEBOUND {
+    return session_dir_;
+  }
+  [[nodiscard]] std::string_view cwd() const noexcept PIKE_LIFETIMEBOUND {
+    return cwd_;
+  }
 
   // Computes the `.jsonl` file path for a newly created session given its ISO
   // timestamp and session ID (`<session_dir>/<file_timestamp>_<id>.jsonl`).
@@ -183,9 +187,27 @@ class JsonlSessionStore {
       std::string_view input_path);
 
  private:
-  struct Impl;
-  explicit JsonlSessionStore(std::unique_ptr<Impl> impl);
-  std::unique_ptr<Impl> impl_;
+  JsonlSessionStore(bool persisted, std::string session_dir, std::string cwd);
+
+  [[nodiscard]] std::string MakeNewFilePath(
+      std::string_view session_id, std::string_view iso_timestamp) const;
+  [[nodiscard]] std::optional<std::string> ResolvePersistedFilePath(
+      std::string_view session_id_or_path, bool allow_prefix) const;
+  [[nodiscard]] std::unordered_set<std::string>& UsedIdsFor(
+      std::string_view session_id) const;
+  void SeedUsedIds(const SessionSnapshot& snap) const;
+  [[nodiscard]] Result<std::string> CommitNewSnapshot(
+      SessionSnapshot snap, std::string_view file_path_override = {});
+  [[nodiscard]] Status AppendStoredRecords(
+      std::string_view session_id, std::span<const StoredRecord> records);
+
+  bool persisted_{false};
+  std::string session_dir_{};
+  std::string cwd_{};
+  mutable std::unordered_map<std::string, std::string> file_by_session_id_{};
+  mutable std::unordered_map<std::string, std::unordered_set<std::string>>
+      used_ids_by_session_{};
+  std::unordered_map<std::string, SessionSnapshot> memory_sessions_{};
 };
 
 }  // namespace pike::session

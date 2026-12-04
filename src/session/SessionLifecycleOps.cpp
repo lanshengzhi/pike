@@ -25,6 +25,25 @@ Result<ConversationHistory> FinishOpenedHistory(ConversationHistory history,
   return history;
 }
 
+std::vector<StoredRecord> HistoryToStoredRecords(
+    const ConversationHistory& history) {
+  std::vector<StoredRecord> records;
+  records.reserve(history.entries().size());
+  std::int64_t seq = 1;
+  for (const HistoryEntry& entry : history.entries()) {
+    records.push_back(StoredRecord{
+        .id = entry.id,
+        .parent_id = entry.parent_id,
+        .seq = seq++,
+        .timestamp = entry.timestamp,
+        .created_at_ms = detail::ParseIsoTimestampMs(entry.timestamp)
+                             .value_or(detail::NowMs()),
+        .record = entry.record,
+    });
+  }
+  return records;
+}
+
 }  // namespace
 
 Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
@@ -226,28 +245,15 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
     const NewSession& command) {
   const auto weak = lifetime.Weak();
-  if (owned != nullptr && owned->store != nullptr) {
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
-                          ConversationHistory::Create(
-                              *owned->store, command.name, command.session_id,
-                              command.parent_session, history.cwd()));
-    TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    owned->history = std::move(next);
-  } else {
-    TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    std::string id = command.session_id.empty() ? detail::GenerateSessionId()
-                                                : command.session_id;
-    history = ConversationHistory{std::move(id)};
-    if (!command.name.empty()) {
-      PIKE_TRY(history.Append(SessionInfoRecord{.name = command.name}));
-    }
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
+                        ConversationHistory::Create(
+                            *owned->store, command.name, command.session_id,
+                            command.parent_session, history.cwd()));
+  TerminateBackgroundJobsForLeave("new_session", /*publish_patches=*/true);
+  if (!weak.Alive()) {
+    return Ok();
   }
+  owned->history = std::move(next);
   PublishSessionReplaced("new");
   return Ok();
 }
@@ -338,33 +344,20 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
     }
   }
 
-  if (owned != nullptr && owned->store != nullptr &&
-      owned->store->is_persisted()) {
-    if (target_leaf_id.empty()) {
-      PIKE_ASSIGN_OR_RETURN(
-          ConversationHistory next,
-          ConversationHistory::Create(*owned->store, {}, {}, previous_locator,
-                                      history.cwd()));
-      owned->history = std::move(next);
-    } else {
-      PIKE_ASSIGN_OR_RETURN(std::string forked_path,
-                            owned->store->CreateBranchedSession(
-                                history.header(), previous_locator,
-                                branch_entries, history.ResolvedLabels()));
-      PIKE_ASSIGN_OR_RETURN(
-          ConversationHistory loaded,
-          ConversationHistory::Load(*owned->store, forked_path));
-      owned->history = std::move(loaded);
-    }
+  if (target_leaf_id.empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory next,
+        ConversationHistory::Create(*owned->store, {}, {}, previous_locator,
+                                    history.cwd()));
+    owned->history = std::move(next);
   } else {
-    ConversationHistory next{detail::GenerateSessionId()};
-    for (const auto& [_, rec] : branch_entries) {
-      if (std::holds_alternative<LabelRecord>(rec)) {
-        continue;
-      }
-      PIKE_TRY(next.Append(rec));
-    }
-    history = std::move(next);
+    PIKE_ASSIGN_OR_RETURN(std::string forked_ref,
+                          owned->store->CreateBranchedSession(
+                              history.header(), previous_locator,
+                              branch_entries, history.ResolvedLabels()));
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                          ConversationHistory::Load(*owned->store, forked_ref));
+    owned->history = std::move(loaded);
   }
 
   PublishSessionReplaced("fork", std::move(forked_editor_text));
@@ -383,44 +376,21 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
                                          : history.session_locator()};
   const std::string previous_cursor{history.active_cursor()};
 
-  if (owned != nullptr && owned->store != nullptr &&
-      owned->store->is_persisted()) {
-    if (history.entries().empty()) {
-      PIKE_ASSIGN_OR_RETURN(
-          ConversationHistory next,
-          ConversationHistory::Create(*owned->store, history.SessionName(), {},
-                                      previous_locator, history.cwd()));
-      owned->history = std::move(next);
-    } else {
-      std::vector<StoredRecord> all;
-      all.reserve(history.entries().size());
-      std::int64_t seq = 1;
-      for (const HistoryEntry& entry : history.entries()) {
-        all.push_back(StoredRecord{
-            .id = entry.id,
-            .parent_id = entry.parent_id,
-            .seq = seq++,
-            .timestamp = entry.timestamp,
-            .created_at_ms = detail::ParseIsoTimestampMs(entry.timestamp)
-                                 .value_or(detail::NowMs()),
-            .record = entry.record,
-        });
-      }
-      PIKE_ASSIGN_OR_RETURN(
-          std::string cloned_path,
-          owned->store->CloneSession(history.header(), previous_locator, all,
-                                     previous_cursor));
-      PIKE_ASSIGN_OR_RETURN(
-          ConversationHistory loaded,
-          ConversationHistory::Load(*owned->store, cloned_path));
-      owned->history = std::move(loaded);
-    }
+  if (history.entries().empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory next,
+        ConversationHistory::Create(*owned->store, history.SessionName(), {},
+                                    previous_locator, history.cwd()));
+    owned->history = std::move(next);
   } else {
-    ConversationHistory next{detail::GenerateSessionId()};
-    for (const HistoryEntry& entry : history.entries()) {
-      PIKE_TRY(next.Append(entry.record));
-    }
-    history = std::move(next);
+    const std::vector<StoredRecord> all = HistoryToStoredRecords(history);
+    PIKE_ASSIGN_OR_RETURN(
+        std::string cloned_ref,
+        owned->store->CloneSession(history.header(), previous_locator, all,
+                                   previous_cursor));
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                          ConversationHistory::Load(*owned->store, cloned_ref));
+    owned->history = std::move(loaded);
   }
 
   PublishSessionReplaced("clone");
@@ -433,31 +403,15 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
   if (command.input_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
   }
-  if (owned != nullptr && owned->store != nullptr) {
-    PIKE_ASSIGN_OR_RETURN(std::string imported_path,
-                          owned->store->ImportJsonlFile(command.input_path));
-    PIKE_ASSIGN_OR_RETURN(
-        ConversationHistory loaded,
-        ConversationHistory::Load(*owned->store, imported_path));
-    TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    owned->history = std::move(loaded);
-  } else {
-    PIKE_ASSIGN_OR_RETURN(
-        SessionSnapshot snap,
-        JsonlSessionStore::ParseJsonlFile(command.input_path, history.cwd()));
-    ConversationHistory next{snap.header.id};
-    for (StoredRecord& rec : snap.records) {
-      PIKE_TRY(next.Append(std::move(rec.record)));
-    }
-    TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    history = std::move(next);
+  PIKE_ASSIGN_OR_RETURN(std::string imported_ref,
+                        owned->store->ImportJsonlFile(command.input_path));
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                        ConversationHistory::Load(*owned->store, imported_ref));
+  TerminateBackgroundJobsForLeave("import_session", /*publish_patches=*/true);
+  if (!weak.Alive()) {
+    return Ok();
   }
+  owned->history = std::move(loaded);
 
   PublishSessionReplaced("import");
   return Ok();
@@ -471,20 +425,7 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
           : (owned != nullptr && owned->store != nullptr ? owned->store->cwd()
                                                          : std::string_view{});
 
-  std::vector<StoredRecord> records;
-  records.reserve(history.entries().size());
-  std::int64_t seq = 1;
-  for (const HistoryEntry& e : history.entries()) {
-    records.push_back(StoredRecord{
-        .id = e.id,
-        .parent_id = e.parent_id,
-        .seq = seq++,
-        .timestamp = e.timestamp,
-        .created_at_ms =
-            detail::ParseIsoTimestampMs(e.timestamp).value_or(detail::NowMs()),
-        .record = e.record,
-    });
-  }
+  const std::vector<StoredRecord> records = HistoryToStoredRecords(history);
   PIKE_ASSIGN_OR_RETURN(std::string written,
                         JsonlSessionStore::ExportToJsonlFile(
                             history.header(), records, export_cwd,
