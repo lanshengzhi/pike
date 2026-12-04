@@ -292,14 +292,14 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
     return true;
   }
   if (keybindings_.Matches(event, "tui.editor.delete_to_line_start") ||
-      event.key == Key::kCtrlU) {
+      event.IsCtrl('u')) {
     prompt_jump_cursor_.reset();
     viewport.SetSearchQuery({});
     Render();
     return true;
   }
   if (keybindings_.Matches(event, "tui.editor.delete_word_backward") ||
-      event.key == Key::kCtrlW) {
+      event.IsCtrl('w')) {
     prompt_jump_cursor_.reset();
     viewport.SetSearchQuery(EraseLastSearchWord(viewport.search_query()));
     Render();

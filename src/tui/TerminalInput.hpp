@@ -42,33 +42,11 @@ enum class Key : std::uint8_t {
   kF10,
   kF11,
   kF12,
-  kCtrlA,
-  kCtrlB,
-  kCtrlC,
-  kCtrlD,
-  kCtrlE,
-  kCtrlF,
-  kCtrlG,
-  kCtrlK,
-  kCtrlL,
-  kCtrlN,
-  kCtrlO,
-  kCtrlP,
-  kCtrlR,
-  kCtrlS,
-  kCtrlT,
-  kCtrlU,
-  kCtrlV,
-  kCtrlW,
-  kCtrlX,
-  kCtrlY,
-  kCtrlZ,
-  kCtrlMinus,
-  kCtrlRightBracket,
   // Alt+Enter (CSI-u / modifyOtherKeys). Reserved for the follow-up queue.
   kAltEnter,
   // Generalized modified ASCII key (letter, digit, space, or symbol in `text`
-  // with one or more modifiers). Never used for plain unmodified text.
+  // with one or more modifiers, including all Ctrl+<key> combinations). Never
+  // used for plain unmodified text.
   kModifiedChar,
   // SGR mouse event (`\x1b[<btn;x;yM` / `m`).
   kMouse,
@@ -115,6 +93,13 @@ struct InputEvent {
   bool super{false};
   bool from_ctrl_j{false};
   MouseEvent mouse{};
+
+  // Returns true for an unmodified `Ctrl+<ch>` keystroke (excluding Shift,
+  // Alt, and Super combinations such as `Ctrl+Shift+C`).
+  [[nodiscard]] bool IsCtrl(char ch) const noexcept {
+    return key == Key::kModifiedChar && ctrl && !shift && !alt && !super &&
+           text.size() == 1 && text[0] == ch;
+  }
 };
 
 // Parses a Kitty keyboard protocol query reply (`\x1b[?<flags>u`) and returns

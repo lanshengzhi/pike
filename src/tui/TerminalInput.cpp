@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,22 +22,38 @@ constexpr int kKittyFunctionalPuaEnd = 63743;
 constexpr std::string_view kBracketedPasteStart = "\x1b[200~";
 constexpr std::string_view kBracketedPasteEnd = "\x1b[201~";
 
-std::vector<std::string_view> SplitByChar(std::string_view text, char sep) {
-  std::vector<std::string_view> parts;
+struct SmallParts {
+  std::array<std::string_view, 4> items{};
+  std::size_t count{0};
+  bool overflow{false};
+
+  [[nodiscard]] std::span<const std::string_view> View() const noexcept {
+    return {items.data(), count};
+  }
+};
+
+SmallParts SplitSmall(std::string_view text, char sep) noexcept {
+  SmallParts out;
   std::size_t start = 0;
   while (start <= text.size()) {
     const std::size_t pos = text.find(sep, start);
+    const std::string_view part = pos == std::string_view::npos
+                                      ? text.substr(start)
+                                      : text.substr(start, pos - start);
+    if (out.count >= out.items.size()) {
+      out.overflow = true;
+      return out;
+    }
+    out.items[out.count++] = part;
     if (pos == std::string_view::npos) {
-      parts.push_back(text.substr(start));
       break;
     }
-    parts.push_back(text.substr(start, pos - start));
     start = pos + 1;
   }
-  return parts;
+  return out;
 }
 
-std::optional<int> ParseUnsignedInt(std::string_view field) {
+std::optional<int> ParseUnsignedInt(std::string_view field) noexcept {
   if (field.empty() || field.size() > 7) {
     return std::nullopt;
   }
@@ -63,23 +80,19 @@ bool AppendUtf8Codepoint(int cp, std::string& out) {
   return true;
 }
 
-bool IsSymbolKey(int cp) {
-  if (cp < 0x21 || cp > 0x7E) {
-    return false;
-  }
+bool IsSymbolKey(int cp) noexcept {
   constexpr std::string_view kSymbols = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?";
-  return kSymbols.find(static_cast<char>(cp)) != std::string_view::npos;
+  return cp >= 0x21 && cp <= 0x7E &&
+         kSymbols.find(static_cast<char>(cp)) != std::string_view::npos;
 }
 
-bool IsShiftedSymbolKey(int cp) {
-  if (cp < 0x21 || cp > 0x7E) {
-    return false;
-  }
+bool IsShiftedSymbolKey(int cp) noexcept {
   constexpr std::string_view kShiftedSymbols = "~!@#$%^&*()_+|{}:<>?";
-  return kShiftedSymbols.find(static_cast<char>(cp)) != std::string_view::npos;
+  return cp >= 0x21 && cp <= 0x7E &&
+         kShiftedSymbols.find(static_cast<char>(cp)) != std::string_view::npos;
 }
 
-bool IsRecognizedAsciiKey(int cp) {
+bool IsRecognizedAsciiKey(int cp) noexcept {
   return (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9') ||
          IsSymbolKey(cp) || cp == ' ';
 }
@@ -96,7 +109,7 @@ struct Modifiers {
   }
 };
 
-Modifiers DecodeXtermModifiers(int mod_param) {
+Modifiers DecodeXtermModifiers(int mod_param) noexcept {
   constexpr int kKittyLockModifierMask = 64 | 128;
   constexpr int kSupportedModifierMask = 1 | 2 | 4 | 8;
   Modifiers mods;
@@ -116,29 +129,27 @@ Modifiers DecodeXtermModifiers(int mod_param) {
 }
 
 bool ParseModifierAndEvent(std::string_view field, Modifiers& mods,
-                           bool& is_release) {
+                           bool& is_release) noexcept {
   is_release = false;
-  const std::vector<std::string_view> parts = SplitByChar(field, ':');
-  if (parts.size() > 2) {
+  const SmallParts parts = SplitSmall(field, ':');
+  if (parts.overflow || parts.count > 2) {
     return false;
   }
   int mod_param = 1;
-  if (!parts[0].empty()) {
-    const auto parsed = ParseUnsignedInt(parts[0]);
+  if (!parts.items[0].empty()) {
+    const auto parsed = ParseUnsignedInt(parts.items[0]);
     if (!parsed.has_value()) {
       mods.unsupported = true;
       return false;
     }
     mod_param = *parsed;
   }
-  if (parts.size() == 2 && !parts[1].empty()) {
-    const auto event_type = ParseUnsignedInt(parts[1]);
+  if (parts.count == 2 && !parts.items[1].empty()) {
+    const auto event_type = ParseUnsignedInt(parts.items[1]);
     if (!event_type.has_value()) {
       return false;
     }
-    if (*event_type == 3) {
-      is_release = true;
-    }
+    is_release = (*event_type == 3);
   }
   mods = DecodeXtermModifiers(mod_param);
   return !mods.unsupported;
@@ -154,145 +165,75 @@ InputEvent MakeEventForMods(Key key, const Modifiers& mods) {
   };
 }
 
-int NormalizeKittyKeypadCodepoint(int cp) {
+template <typename KeyT, std::size_t N>
+constexpr std::optional<Key> LookupTable(
+    const std::array<std::pair<KeyT, Key>, N>& table, KeyT code) noexcept {
+  for (const auto& [entry_code, key] : table) {
+    if (entry_code == code) {
+      return key;
+    }
+  }
+  return std::nullopt;
+}
+
+constexpr std::array<int, 8> kKittyKeypadPunct = {'.', '/', '*', '-',
+                                                  '+', 13,  '=', ','};
+constexpr std::array<Key, 10> kKittyKeypadNav = {
+    Key::kLeft,     Key::kRight, Key::kUp,  Key::kDown,   Key::kPageUp,
+    Key::kPageDown, Key::kHome,  Key::kEnd, Key::kInsert, Key::kDelete,
+};
+
+constexpr std::array<std::pair<int, Key>, 20> kTildeCsiKeys = {{
+    {1, Key::kHome},   {2, Key::kInsert},   {3, Key::kDelete}, {4, Key::kEnd},
+    {5, Key::kPageUp}, {6, Key::kPageDown}, {7, Key::kHome},   {8, Key::kEnd},
+    {11, Key::kF1},    {12, Key::kF2},      {13, Key::kF3},    {14, Key::kF4},
+    {15, Key::kF5},    {17, Key::kF6},      {18, Key::kF7},    {19, Key::kF8},
+    {20, Key::kF9},    {21, Key::kF10},     {23, Key::kF11},   {24, Key::kF12},
+}};
+
+constexpr std::array<std::pair<int, Key>, 6> kRxvtCaretKeys = {{
+    {2, Key::kInsert},
+    {3, Key::kDelete},
+    {5, Key::kPageUp},
+    {6, Key::kPageDown},
+    {7, Key::kHome},
+    {8, Key::kEnd},
+}};
+
+constexpr std::array<std::pair<char, Key>, 10> kCsiLetterKeys = {{
+    {'A', Key::kUp},
+    {'B', Key::kDown},
+    {'C', Key::kRight},
+    {'D', Key::kLeft},
+    {'E', Key::kClear},
+    {'H', Key::kHome},
+    {'F', Key::kEnd},
+    {'P', Key::kF1},
+    {'Q', Key::kF2},
+    {'S', Key::kF4},
+}};
+
+constexpr std::array<std::pair<char, Key>, 5> kDoubleBracketFKeys = {{
+    {'A', Key::kF1},
+    {'B', Key::kF2},
+    {'C', Key::kF3},
+    {'D', Key::kF4},
+    {'E', Key::kF5},
+}};
+
+int NormalizeKittyKeypadCodepoint(int cp) noexcept {
   if (cp >= 57399 && cp <= 57408) {
     return '0' + (cp - 57399);
   }
-  switch (cp) {
-    case 57409:
-      return '.';
-    case 57410:
-      return '/';
-    case 57411:
-      return '*';
-    case 57412:
-      return '-';
-    case 57413:
-      return '+';
-    case 57414:
-      return 13;  // KP_ENTER
-    case 57415:
-      return '=';
-    case 57416:
-      return ',';
-    default:
-      return cp;
+  if (cp >= 57409 && cp <= 57416) {
+    return kKittyKeypadPunct[static_cast<std::size_t>(cp - 57409)];
   }
-}
-
-std::optional<InputEvent> DecodeKittyKeypadNavKey(int cp,
-                                                  const Modifiers& mods) {
-  switch (cp) {
-    case 57417:
-      return MakeEventForMods(Key::kLeft, mods);
-    case 57418:
-      return MakeEventForMods(Key::kRight, mods);
-    case 57419:
-      return MakeEventForMods(Key::kUp, mods);
-    case 57420:
-      return MakeEventForMods(Key::kDown, mods);
-    case 57421:
-      return MakeEventForMods(Key::kPageUp, mods);
-    case 57422:
-      return MakeEventForMods(Key::kPageDown, mods);
-    case 57423:
-      return MakeEventForMods(Key::kHome, mods);
-    case 57424:
-      return MakeEventForMods(Key::kEnd, mods);
-    case 57425:
-      return MakeEventForMods(Key::kInsert, mods);
-    case 57426:
-      return MakeEventForMods(Key::kDelete, mods);
-    default:
-      return std::nullopt;
-  }
-}
-
-std::optional<Key> LookupCtrlCharKey(char ch) {
-  switch (ch) {
-    case 'a':
-      return Key::kCtrlA;
-    case 'b':
-      return Key::kCtrlB;
-    case 'c':
-      return Key::kCtrlC;
-    case 'd':
-      return Key::kCtrlD;
-    case 'e':
-      return Key::kCtrlE;
-    case 'f':
-      return Key::kCtrlF;
-    case 'g':
-      return Key::kCtrlG;
-    case 'k':
-      return Key::kCtrlK;
-    case 'l':
-      return Key::kCtrlL;
-    case 'n':
-      return Key::kCtrlN;
-    case 'o':
-      return Key::kCtrlO;
-    case 'p':
-      return Key::kCtrlP;
-    case 'r':
-      return Key::kCtrlR;
-    case 's':
-      return Key::kCtrlS;
-    case 't':
-      return Key::kCtrlT;
-    case 'u':
-      return Key::kCtrlU;
-    case 'v':
-      return Key::kCtrlV;
-    case 'w':
-      return Key::kCtrlW;
-    case 'x':
-      return Key::kCtrlX;
-    case 'y':
-      return Key::kCtrlY;
-    case 'z':
-      return Key::kCtrlZ;
-    case '-':
-      return Key::kCtrlMinus;
-    case ']':
-      return Key::kCtrlRightBracket;
-    default:
-      return std::nullopt;
-  }
+  return cp;
 }
 
 InputEvent MakeModifiedCharEvent(char ch, const Modifiers& mods) {
-  if (mods.ctrl && !mods.alt && !mods.super) {
-    if (ch == 'j' && !mods.shift) {
-      return InputEvent{
-          .key = Key::kNewline, .ctrl = true, .from_ctrl_j = true};
-    }
-    // Keep Ctrl+Shift+C and Ctrl+Shift+D distinct from raw kCtrlC/kCtrlD so
-    // handlers checking `event.key == Key::kCtrlC` / `kCtrlD` do not misfire.
-    if ((ch == 'c' || ch == 'd') && mods.shift) {
-      return InputEvent{
-          .key = Key::kModifiedChar,
-          .text = std::string(1, ch),
-          .shift = true,
-          .ctrl = true,
-      };
-    }
-    if (const auto ctrl_key = LookupCtrlCharKey(ch); ctrl_key.has_value()) {
-      return InputEvent{
-          .key = *ctrl_key,
-          .shift = mods.shift,
-          .ctrl = true,
-      };
-    }
-  }
-  if (mods.ctrl && mods.alt && !mods.shift && !mods.super) {
-    if (ch == ']') {
-      return InputEvent{
-          .key = Key::kCtrlRightBracket, .ctrl = true, .alt = true};
-    }
-    if (ch == '-') {
-      return InputEvent{.key = Key::kCtrlMinus, .ctrl = true, .alt = true};
-    }
+  if (ch == 'j' && mods.ctrl && !mods.shift && !mods.alt && !mods.super) {
+    return InputEvent{.key = Key::kNewline, .ctrl = true, .from_ctrl_j = true};
   }
   return InputEvent{
       .key = Key::kModifiedChar,
@@ -367,7 +308,7 @@ std::optional<InputEvent> DecodePlainOrShiftText(int cp,
 
 std::optional<int> ResolveModifiedAsciiCodepoint(
     int cp, std::optional<int> shifted_key, std::optional<int> base_layout_key,
-    Modifiers& mods, bool is_modify_other_keys) {
+    Modifiers& mods, bool is_modify_other_keys) noexcept {
   if (!is_modify_other_keys && mods.shift && shifted_key.has_value()) {
     const int sc = NormalizeKittyKeypadCodepoint(*shifted_key);
     if (IsSymbolKey(sc)) {
@@ -378,25 +319,24 @@ std::optional<int> ResolveModifiedAsciiCodepoint(
     mods.shift = false;
   }
 
-  if (cp >= 'A' && cp <= 'Z') {
-    mods.shift = true;
-    cp = cp - 'A' + 'a';
-  }
+  const auto normalize_upper = [&](int c) noexcept {
+    if (c >= 'A' && c <= 'Z') {
+      mods.shift = true;
+      return c - 'A' + 'a';
+    }
+    return c;
+  };
+  cp = normalize_upper(cp);
   if (IsRecognizedAsciiKey(cp)) {
     return cp;
   }
   if (!base_layout_key.has_value()) {
     return std::nullopt;
   }
-  int base_cp = NormalizeKittyKeypadCodepoint(*base_layout_key);
-  if (base_cp >= 'A' && base_cp <= 'Z') {
-    mods.shift = true;
-    base_cp = base_cp - 'A' + 'a';
-  }
-  if (IsRecognizedAsciiKey(base_cp)) {
-    return base_cp;
-  }
-  return std::nullopt;
+  const int base_cp =
+      normalize_upper(NormalizeKittyKeypadCodepoint(*base_layout_key));
+  return IsRecognizedAsciiKey(base_cp) ? std::optional<int>{base_cp}
+                                       : std::nullopt;
 }
 
 std::optional<InputEvent> DecodeCodepointWithModifiers(
@@ -406,8 +346,9 @@ std::optional<InputEvent> DecodeCodepointWithModifiers(
   if (mods.unsupported) {
     return std::nullopt;
   }
-  if (auto nav = DecodeKittyKeypadNavKey(codepoint, mods); nav.has_value()) {
-    return nav;
+  if (codepoint >= 57417 && codepoint <= 57426) {
+    return MakeEventForMods(
+        kKittyKeypadNav[static_cast<std::size_t>(codepoint - 57417)], mods);
   }
   codepoint = NormalizeKittyKeypadCodepoint(codepoint);
   if (codepoint >= kKittyFunctionalPuaStart &&
@@ -431,36 +372,35 @@ std::optional<InputEvent> DecodeCodepointWithModifiers(
 }
 
 std::optional<InputEvent> DecodeCsiU(std::string_view body) {
-  const std::vector<std::string_view> fields = SplitByChar(body, ';');
-  if (fields.empty() || fields.size() > 3) {
+  const SmallParts fields = SplitSmall(body, ';');
+  if (fields.overflow || fields.count == 0 || fields.count > 3) {
     return std::nullopt;
   }
-  const std::vector<std::string_view> cp_parts = SplitByChar(fields[0], ':');
-  if (cp_parts.empty() || cp_parts.size() > 3) {
+  const SmallParts cp_parts = SplitSmall(fields.items[0], ':');
+  if (cp_parts.overflow || cp_parts.count == 0 || cp_parts.count > 3) {
     return std::nullopt;
   }
-  const auto codepoint = ParseUnsignedInt(cp_parts[0]);
+  const auto codepoint = ParseUnsignedInt(cp_parts.items[0]);
   if (!codepoint.has_value()) {
     return std::nullopt;
   }
+  auto parse_opt_part = [&](std::size_t idx, std::optional<int>& dst) -> bool {
+    if (cp_parts.count <= idx || cp_parts.items[idx].empty()) {
+      return true;
+    }
+    dst = ParseUnsignedInt(cp_parts.items[idx]);
+    return dst.has_value();
+  };
   std::optional<int> shifted_key;
-  if (cp_parts.size() >= 2 && !cp_parts[1].empty()) {
-    shifted_key = ParseUnsignedInt(cp_parts[1]);
-    if (!shifted_key.has_value()) {
-      return std::nullopt;
-    }
-  }
   std::optional<int> base_layout_key;
-  if (cp_parts.size() >= 3 && !cp_parts[2].empty()) {
-    base_layout_key = ParseUnsignedInt(cp_parts[2]);
-    if (!base_layout_key.has_value()) {
-      return std::nullopt;
-    }
+  if (!parse_opt_part(1, shifted_key) || !parse_opt_part(2, base_layout_key)) {
+    return std::nullopt;
   }
   Modifiers mods;
-  if (fields.size() >= 2 && !fields[1].empty()) {
+  if (fields.count >= 2 && !fields.items[1].empty()) {
     bool is_release = false;
-    if (!ParseModifierAndEvent(fields[1], mods, is_release) || is_release) {
+    if (!ParseModifierAndEvent(fields.items[1], mods, is_release) ||
+        is_release) {
       return std::nullopt;
     }
   }
@@ -468,21 +408,8 @@ std::optional<InputEvent> DecodeCsiU(std::string_view body) {
                                       mods, /*is_modify_other_keys=*/false);
 }
 
-std::optional<InputEvent> DecodeModifyOtherKeys(
-    const std::vector<std::string_view>& raw_fields, const Modifiers& mods) {
-  if (raw_fields.size() < 3) {
-    return std::nullopt;
-  }
-  const auto cp = ParseUnsignedInt(raw_fields[2]);
-  if (!cp.has_value()) {
-    return std::nullopt;
-  }
-  return DecodeCodepointWithModifiers(*cp, std::nullopt, std::nullopt, mods,
-                                      /*is_modify_other_keys=*/true);
-}
-
 std::optional<InputEvent> DecodeTildeCsi(
-    const std::vector<std::string_view>& raw_fields, const Modifiers& mods) {
+    std::span<const std::string_view> raw_fields, const Modifiers& mods) {
   if (raw_fields.empty()) {
     return std::nullopt;
   }
@@ -490,108 +417,20 @@ std::optional<InputEvent> DecodeTildeCsi(
   if (!code.has_value()) {
     return std::nullopt;
   }
-  switch (*code) {
-    case 200:
-    case 201:
+  if (*code == 27) {
+    if (raw_fields.size() < 3) {
       return std::nullopt;
-    case 27:
-      return DecodeModifyOtherKeys(raw_fields, mods);
-    case 1:
-    case 7:
-      return MakeEventForMods(Key::kHome, mods);
-    case 2:
-      return MakeEventForMods(Key::kInsert, mods);
-    case 3:
-      return MakeEventForMods(Key::kDelete, mods);
-    case 4:
-    case 8:
-      return MakeEventForMods(Key::kEnd, mods);
-    case 5:
-      return MakeEventForMods(Key::kPageUp, mods);
-    case 6:
-      return MakeEventForMods(Key::kPageDown, mods);
-    case 11:
-      return MakeEventForMods(Key::kF1, mods);
-    case 12:
-      return MakeEventForMods(Key::kF2, mods);
-    case 13:
-      return MakeEventForMods(Key::kF3, mods);
-    case 14:
-      return MakeEventForMods(Key::kF4, mods);
-    case 15:
-      return MakeEventForMods(Key::kF5, mods);
-    case 17:
-      return MakeEventForMods(Key::kF6, mods);
-    case 18:
-      return MakeEventForMods(Key::kF7, mods);
-    case 19:
-      return MakeEventForMods(Key::kF8, mods);
-    case 20:
-      return MakeEventForMods(Key::kF9, mods);
-    case 21:
-      return MakeEventForMods(Key::kF10, mods);
-    case 23:
-      return MakeEventForMods(Key::kF11, mods);
-    case 24:
-      return MakeEventForMods(Key::kF12, mods);
-    default:
-      return std::nullopt;
+    }
+    const auto cp = ParseUnsignedInt(raw_fields[2]);
+    return cp.has_value() ? DecodeCodepointWithModifiers(
+                                *cp, std::nullopt, std::nullopt, mods,
+                                /*is_modify_other_keys=*/true)
+                          : std::nullopt;
   }
-}
-
-std::optional<InputEvent> DecodeRxvtCaretKey(
-    const std::vector<std::string_view>& raw_fields) {
-  if (raw_fields.size() != 1) {
-    return std::nullopt;
+  if (const auto key = LookupTable(kTildeCsiKeys, *code); key.has_value()) {
+    return MakeEventForMods(*key, mods);
   }
-  const auto code = ParseUnsignedInt(raw_fields[0]);
-  if (!code.has_value()) {
-    return std::nullopt;
-  }
-  switch (*code) {
-    case 2:
-      return InputEvent{.key = Key::kInsert, .ctrl = true};
-    case 3:
-      return InputEvent{.key = Key::kDelete, .ctrl = true};
-    case 5:
-      return InputEvent{.key = Key::kPageUp, .ctrl = true};
-    case 6:
-      return InputEvent{.key = Key::kPageDown, .ctrl = true};
-    case 7:
-      return InputEvent{.key = Key::kHome, .ctrl = true};
-    case 8:
-      return InputEvent{.key = Key::kEnd, .ctrl = true};
-    default:
-      return std::nullopt;
-  }
-}
-
-std::optional<InputEvent> DecodeCsiLetterKey(char final_byte,
-                                             const Modifiers& mods) {
-  switch (final_byte) {
-    case 'A':
-      return MakeEventForMods(Key::kUp, mods);
-    case 'B':
-      return MakeEventForMods(Key::kDown, mods);
-    case 'C':
-      return MakeEventForMods(Key::kRight, mods);
-    case 'D':
-      return MakeEventForMods(Key::kLeft, mods);
-    case 'E':
-      return MakeEventForMods(Key::kClear, mods);
-    case 'H':
-      return MakeEventForMods(Key::kHome, mods);
-    case 'F':
-      return MakeEventForMods(Key::kEnd, mods);
-    case 'P':
-      return MakeEventForMods(Key::kF1, mods);
-    case 'Q':
-      return MakeEventForMods(Key::kF2, mods);
-    case 'S':
-      return MakeEventForMods(Key::kF4, mods);
-    default:
-      return std::nullopt;
-  }
+  return std::nullopt;
 }
 
 std::optional<InputEvent> DecodeSgrMouse(std::string_view body,
@@ -599,105 +438,64 @@ std::optional<InputEvent> DecodeSgrMouse(std::string_view body,
   if (body.empty() || body.front() != '<') {
     return std::nullopt;
   }
-  const std::vector<std::string_view> fields = SplitByChar(body.substr(1), ';');
-  if (fields.size() != 3) {
+  const SmallParts fields = SplitSmall(body.substr(1), ';');
+  if (fields.overflow || fields.count != 3) {
     return std::nullopt;
   }
-  const auto raw_btn = ParseUnsignedInt(fields[0]);
-  const auto col_1 = ParseUnsignedInt(fields[1]);
-  const auto row_1 = ParseUnsignedInt(fields[2]);
+  const auto raw_btn = ParseUnsignedInt(fields.items[0]);
+  const auto col_1 = ParseUnsignedInt(fields.items[1]);
+  const auto row_1 = ParseUnsignedInt(fields.items[2]);
   if (!raw_btn.has_value() || !col_1.has_value() || !row_1.has_value() ||
       *col_1 <= 0 || *row_1 <= 0) {
     return std::nullopt;
   }
 
-  MouseEvent m;
-  m.x = *col_1 - 1;
-  m.y = *row_1 - 1;
-  m.shift = (*raw_btn & 4) != 0;
-  m.alt = (*raw_btn & 8) != 0;
-  m.ctrl = (*raw_btn & 16) != 0;
-
+  MouseEvent m{
+      .x = *col_1 - 1,
+      .y = *row_1 - 1,
+      .shift = (*raw_btn & 4) != 0,
+      .alt = (*raw_btn & 8) != 0,
+      .ctrl = (*raw_btn & 16) != 0,
+  };
   if ((*raw_btn & 64) != 0) {
     m.kind = MouseEventKind::kWheel;
     m.wheel_delta = (*raw_btn & 1) == 0 ? -1 : 1;
-    m.button = 0;
-  } else if (final_byte == 'm') {
-    m.kind = MouseEventKind::kRelease;
-    m.button = *raw_btn & 3;
-  } else if ((*raw_btn & 32) != 0) {
-    m.kind = MouseEventKind::kDrag;
-    m.button = *raw_btn & 3;
   } else {
-    m.kind = MouseEventKind::kPress;
     m.button = *raw_btn & 3;
+    m.kind = final_byte == 'm'
+                 ? MouseEventKind::kRelease
+                 : (((*raw_btn & 32) != 0) ? MouseEventKind::kDrag
+                                           : MouseEventKind::kPress);
   }
-
   return InputEvent{.key = Key::kMouse, .mouse = m};
 }
 
 std::optional<InputEvent> DecodeControlByte(unsigned char byte) {
-  switch (byte) {
-    case 0x00:
-      return InputEvent{.key = Key::kModifiedChar, .text = " ", .ctrl = true};
-    case 0x01:
-      return InputEvent{.key = Key::kCtrlA, .ctrl = true};
-    case 0x02:
-      return InputEvent{.key = Key::kCtrlB, .ctrl = true};
-    case 0x03:
-      return InputEvent{.key = Key::kCtrlC, .ctrl = true};
-    case 0x04:
-      return InputEvent{.key = Key::kCtrlD, .ctrl = true};
-    case 0x05:
-      return InputEvent{.key = Key::kCtrlE, .ctrl = true};
-    case 0x06:
-      return InputEvent{.key = Key::kCtrlF, .ctrl = true};
-    case 0x07:
-      return InputEvent{.key = Key::kCtrlG, .ctrl = true};
-    case 0x08:
-    case 0x7F:
-      return InputEvent{.key = Key::kBackspace};
-    case 0x09:
-      return InputEvent{.key = Key::kTab};
-    case 0x0B:
-      return InputEvent{.key = Key::kCtrlK, .ctrl = true};
-    case 0x0C:
-      return InputEvent{.key = Key::kCtrlL, .ctrl = true};
-    case 0x0E:
-      return InputEvent{.key = Key::kCtrlN, .ctrl = true};
-    case 0x0F:
-      return InputEvent{.key = Key::kCtrlO, .ctrl = true};
-    case 0x10:
-      return InputEvent{.key = Key::kCtrlP, .ctrl = true};
-    case 0x11:
-      return InputEvent{.key = Key::kModifiedChar, .text = "q", .ctrl = true};
-    case 0x12:
-      return InputEvent{.key = Key::kCtrlR, .ctrl = true};
-    case 0x13:
-      return InputEvent{.key = Key::kCtrlS, .ctrl = true};
-    case 0x14:
-      return InputEvent{.key = Key::kCtrlT, .ctrl = true};
-    case 0x15:
-      return InputEvent{.key = Key::kCtrlU, .ctrl = true};
-    case 0x16:
-      return InputEvent{.key = Key::kCtrlV, .ctrl = true};
-    case 0x17:
-      return InputEvent{.key = Key::kCtrlW, .ctrl = true};
-    case 0x18:
-      return InputEvent{.key = Key::kCtrlX, .ctrl = true};
-    case 0x19:
-      return InputEvent{.key = Key::kCtrlY, .ctrl = true};
-    case 0x1A:
-      return InputEvent{.key = Key::kCtrlZ, .ctrl = true};
-    case 0x1C:
-      return InputEvent{.key = Key::kModifiedChar, .text = "\\", .ctrl = true};
-    case 0x1D:
-      return InputEvent{.key = Key::kCtrlRightBracket, .ctrl = true};
-    case 0x1F:
-      return InputEvent{.key = Key::kCtrlMinus, .ctrl = true};
-    default:
-      return std::nullopt;
+  if (byte == 0x08 || byte == 0x7F) {
+    return InputEvent{.key = Key::kBackspace};
   }
+  if (byte == 0x09) {
+    return InputEvent{.key = Key::kTab};
+  }
+  char ch = '\0';
+  if (byte == 0x00) {
+    ch = ' ';
+  } else if (byte >= 0x01 && byte <= 0x1A) {
+    ch = static_cast<char>('a' + (byte - 1));
+  } else if (byte == 0x1C) {
+    ch = '\\';
+  } else if (byte == 0x1D) {
+    ch = ']';
+  } else if (byte == 0x1F) {
+    ch = '-';
+  } else {
+    return std::nullopt;
+  }
+  return InputEvent{
+      .key = Key::kModifiedChar,
+      .text = std::string(1, ch),
+      .ctrl = true,
+  };
 }
 
 bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
@@ -712,8 +510,7 @@ bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
                                   .text = std::string{seq}});
     }
   };
-  std::size_t pos = index + 2;
-  while (pos < pending.size()) {
+  for (std::size_t pos = index + 2; pos < pending.size(); ++pos) {
     if (pending[pos] == '\x07') {
       record_osc_reply(pending.substr(index, pos - index + 1));
       index = pos + 1;
@@ -729,7 +526,6 @@ bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
         return true;
       }
     }
-    ++pos;
   }
   return false;
 }
@@ -740,7 +536,7 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
   if (final_byte == 'M' || final_byte == 'm') {
     return DecodeSgrMouse(body, final_byte);
   }
-  if (final_byte == 'c' && !body.empty() && body.front() == '?') {
+  if (final_byte == 'c' && body.starts_with('?')) {
     return InputEvent{.key = Key::kTerminalDeviceAttributes,
                       .text = std::string{sequence}};
   }
@@ -748,12 +544,12 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     return InputEvent{.key = Key::kTerminalColorScheme,
                       .text = body == "?997;2" ? "light" : "dark"};
   }
-  if (final_byte == 'u' && !body.empty() && body.front() == '?') {
-    if (ParseKittyKeyboardProtocolReply(sequence).has_value()) {
-      return InputEvent{.key = Key::kTerminalKeyboardProtocol,
-                        .text = std::string{sequence}};
-    }
-    return std::nullopt;
+  if (final_byte == 'u' && body.starts_with('?')) {
+    return ParseKittyKeyboardProtocolReply(sequence).has_value()
+               ? std::optional<InputEvent>{InputEvent{
+                     .key = Key::kTerminalKeyboardProtocol,
+                     .text = std::string{sequence}}}
+               : std::nullopt;
   }
   if (!body.empty() && (body.front() == '?' || body.front() == '<' ||
                         body.front() == '>' || body.front() == '=')) {
@@ -763,7 +559,11 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     return DecodeCsiU(body);
   }
 
-  const std::vector<std::string_view> raw_fields = SplitByChar(body, ';');
+  const SmallParts raw_parts = SplitSmall(body, ';');
+  if (raw_parts.overflow) {
+    return std::nullopt;
+  }
+  const std::span<const std::string_view> raw_fields = raw_parts.View();
   Modifiers mods;
   if (!body.empty() && raw_fields.size() >= 2 && !raw_fields[1].empty()) {
     bool is_release = false;
@@ -776,15 +576,26 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     return DecodeTildeCsi(raw_fields, mods);
   }
   if (final_byte == '^') {
-    return DecodeRxvtCaretKey(raw_fields);
+    if (raw_fields.size() != 1) {
+      return std::nullopt;
+    }
+    const auto code = ParseUnsignedInt(raw_fields[0]);
+    const auto key =
+        code.has_value() ? LookupTable(kRxvtCaretKeys, *code) : std::nullopt;
+    return key.has_value() ? std::optional<InputEvent>{InputEvent{.key = *key,
+                                                                  .ctrl = true}}
+                           : std::nullopt;
   }
   if (final_byte == '$' && raw_fields.size() == 1) {
     mods.shift = true;
     return DecodeTildeCsi(raw_fields, mods);
   }
   if (body.empty() && final_byte >= 'a' && final_byte <= 'e') {
-    const char upper = static_cast<char>(final_byte - 'a' + 'A');
-    return DecodeCsiLetterKey(upper, Modifiers{.shift = true});
+    const auto key =
+        LookupTable(kCsiLetterKeys, static_cast<char>(final_byte - 'a' + 'A'));
+    return key.has_value() ? std::optional<InputEvent>{MakeEventForMods(
+                                 *key, Modifiers{.shift = true})}
+                           : std::nullopt;
   }
   if (!body.empty() && raw_fields[0] != "1") {
     return std::nullopt;
@@ -793,23 +604,30 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     mods.shift = true;
     return MakeEventForMods(Key::kShiftTab, mods);
   }
-  return DecodeCsiLetterKey(final_byte, mods);
+  const auto key = LookupTable(kCsiLetterKeys, final_byte);
+  return key.has_value()
+             ? std::optional<InputEvent>{MakeEventForMods(*key, mods)}
+             : std::nullopt;
 }
 
 std::optional<InputEvent> DecodeSs3Sequence(std::string_view body,
                                             char final_byte) {
   Modifiers mods;
   if (!body.empty()) {
-    const std::vector<std::string_view> fields = SplitByChar(body, ';');
-    if (fields.size() == 1) {
-      const auto mod_param = ParseUnsignedInt(fields[0]);
+    const SmallParts fields = SplitSmall(body, ';');
+    if (fields.overflow) {
+      return std::nullopt;
+    }
+    if (fields.count == 1) {
+      const auto mod_param = ParseUnsignedInt(fields.items[0]);
       if (!mod_param.has_value()) {
         return std::nullopt;
       }
       mods = DecodeXtermModifiers(*mod_param);
-    } else if (fields.size() == 2 && fields[0] == "1") {
+    } else if (fields.count == 2 && fields.items[0] == "1") {
       bool is_release = false;
-      if (!ParseModifierAndEvent(fields[1], mods, is_release) || is_release) {
+      if (!ParseModifierAndEvent(fields.items[1], mods, is_release) ||
+          is_release) {
         return std::nullopt;
       }
     } else {
@@ -821,28 +639,22 @@ std::optional<InputEvent> DecodeSs3Sequence(std::string_view body,
   }
 
   if (body.empty() && final_byte >= 'a' && final_byte <= 'e') {
-    const char upper = static_cast<char>(final_byte - 'a' + 'A');
-    return DecodeCsiLetterKey(upper, Modifiers{.ctrl = true});
+    const auto key =
+        LookupTable(kCsiLetterKeys, static_cast<char>(final_byte - 'a' + 'A'));
+    return key.has_value() ? std::optional<InputEvent>{MakeEventForMods(
+                                 *key, Modifiers{.ctrl = true})}
+                           : std::nullopt;
   }
-  switch (final_byte) {
-    case 'A':
-    case 'B':
-    case 'C':
-    case 'D':
-    case 'E':
-    case 'H':
-    case 'F':
-    case 'P':
-    case 'Q':
-    case 'S':
-      return DecodeCsiLetterKey(final_byte, mods);
-    case 'R':
-      return MakeEventForMods(Key::kF3, mods);
-    case 'M':
-      return MakeEventForMods(Key::kEnter, mods);
-    default:
-      return std::nullopt;
+  if (final_byte == 'R') {
+    return MakeEventForMods(Key::kF3, mods);
   }
+  if (final_byte == 'M') {
+    return MakeEventForMods(Key::kEnter, mods);
+  }
+  const auto key = LookupTable(kCsiLetterKeys, final_byte);
+  return key.has_value()
+             ? std::optional<InputEvent>{MakeEventForMods(*key, mods)}
+             : std::nullopt;
 }
 
 bool ConsumeDoubleBracketCsi(std::string_view pending, std::size_t& index,
@@ -851,44 +663,27 @@ bool ConsumeDoubleBracketCsi(std::string_view pending, std::size_t& index,
     return false;
   }
   const char next = pending[index + 3];
-  switch (next) {
-    case 'A':
-      events.push_back(InputEvent{.key = Key::kF1});
-      index += 4;
-      return true;
-    case 'B':
-      events.push_back(InputEvent{.key = Key::kF2});
-      index += 4;
-      return true;
-    case 'C':
-      events.push_back(InputEvent{.key = Key::kF3});
-      index += 4;
-      return true;
-    case 'D':
-      events.push_back(InputEvent{.key = Key::kF4});
-      index += 4;
-      return true;
-    case 'E':
-      events.push_back(InputEvent{.key = Key::kF5});
-      index += 4;
-      return true;
-    case '5':
-    case '6':
-      if (index + 4 >= pending.size()) {
-        return false;
-      }
-      if (pending[index + 4] == '~') {
-        events.push_back(
-            InputEvent{.key = next == '5' ? Key::kPageUp : Key::kPageDown});
-        index += 5;
-        return true;
-      }
-      index += 4;
-      return true;
-    default:
-      index += 3;
-      return true;
+  if (const auto key = LookupTable(kDoubleBracketFKeys, next);
+      key.has_value()) {
+    events.push_back(InputEvent{.key = *key});
+    index += 4;
+    return true;
   }
+  if (next == '5' || next == '6') {
+    if (index + 4 >= pending.size()) {
+      return false;
+    }
+    if (pending[index + 4] == '~') {
+      events.push_back(
+          InputEvent{.key = next == '5' ? Key::kPageUp : Key::kPageDown});
+      index += 5;
+      return true;
+    }
+    index += 4;
+    return true;
+  }
+  index += 3;
+  return true;
 }
 
 bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
@@ -899,8 +694,7 @@ bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
   // `Alt+<alnum/space>`). Leaving other control bytes (such as Ctrl+C /
   // Ctrl+D) and punctuation (such as `/command`) un-folded prevents rapid
   // `Esc` + command/exit sequences from misfiring during the escape timeout
-  // window; `Alt+<symbol>` and `Ctrl+Alt+<letter>` still decode via Kitty
-  // CSI-u and xterm modifyOtherKeys.
+  // window.
   const unsigned char second = static_cast<unsigned char>(pending[index + 1]);
   if (second == '\r') {
     events.push_back(kitty_protocol_active
@@ -914,15 +708,13 @@ bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
     index += 2;
     return true;
   }
-  if (second == 0x1D) {
-    events.push_back(
-        InputEvent{.key = Key::kCtrlRightBracket, .ctrl = true, .alt = true});
-    index += 2;
-    return true;
-  }
-  if (second == 0x1F) {
-    events.push_back(
-        InputEvent{.key = Key::kCtrlMinus, .ctrl = true, .alt = true});
+  if (second == 0x1D || second == 0x1F) {
+    events.push_back(InputEvent{
+        .key = Key::kModifiedChar,
+        .text = second == 0x1D ? "]" : "-",
+        .ctrl = true,
+        .alt = true,
+    });
     index += 2;
     return true;
   }
@@ -932,21 +724,14 @@ bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
     return true;
   }
   const char ch = static_cast<char>(second);
-  if (ch == ' ' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z')) {
-    events.push_back(InputEvent{
-        .key = Key::kModifiedChar,
-        .text = std::string(1, ch),
-        .alt = true,
-    });
-    index += 2;
-    return true;
-  }
-  if (ch >= 'A' && ch <= 'Z') {
-    const char lower = static_cast<char>(ch - 'A' + 'a');
+  if (ch == ' ' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z')) {
+    const bool is_upper = (ch >= 'A' && ch <= 'Z');
+    const char lower = is_upper ? static_cast<char>(ch - 'A' + 'a') : ch;
     events.push_back(InputEvent{
         .key = Key::kModifiedChar,
         .text = std::string(1, lower),
-        .shift = true,
+        .shift = is_upper,
         .alt = true,
     });
     index += 2;
@@ -962,8 +747,7 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
                            std::vector<InputEvent>& events,
                            bool& entered_paste) {
   entered_paste = false;
-  const std::size_t remaining = pending.size() - index;
-  if (remaining == 1) {
+  if (pending.size() - index == 1) {
     if (hold_trailing_esc) {
       return false;
     }
@@ -992,8 +776,6 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
            code == '7' || code == '8';
   };
 
-  // CSI / SS3 sequence: wait for a final byte in 0x40..0x7E (or rxvt shift
-  // `$` terminator on `\x1b[2$`..`\x1b[8$`).
   std::size_t final_index = index + 2;
   while (final_index < pending.size()) {
     const unsigned char candidate =
@@ -1017,10 +799,9 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
   const std::string_view body =
       pending.substr(index + 2, final_index - index - 2);
   const char final_byte = pending[final_index];
-  std::optional<InputEvent> ev =
-      second == '[' ? DecodeCsiSequence(sequence, body, final_byte)
-                    : DecodeSs3Sequence(body, final_byte);
-  if (ev.has_value()) {
+  if (auto ev = second == '[' ? DecodeCsiSequence(sequence, body, final_byte)
+                              : DecodeSs3Sequence(body, final_byte);
+      ev.has_value()) {
     events.push_back(std::move(*ev));
   }
   index = final_index + 1;
@@ -1098,7 +879,6 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes,
     }
 
     const unsigned char byte = static_cast<unsigned char>(pending_[index]);
-
     if (byte == 0x1B) {
       flush_text();
       bool entered_paste = false;

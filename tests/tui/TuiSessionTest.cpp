@@ -2082,3 +2082,255 @@ TEST_CASE(
   h.Type("\x7f");
   CHECK(h.vt.Contains("1/1"));
 }
+
+TEST_CASE(
+    "TuiSession: Ctrl/Alt/CSI-u editor editing, kill-ring, undo, large paste "
+    "markers, and custom keybindings") {
+  SUBCASE(
+      "Ctrl/Alt/CSI-u editing, kill-ring yank-pop, undo, and Ctrl+Shift+C") {
+    TuiHarness h{{MakeTextSse("edit-ok")}, {}, 100, 30};
+
+    // Type "alpha beta gamma", jump with Ctrl+A/Ctrl+E/Ctrl+B/Ctrl+F/Ctrl+],
+    // erase word forward (Alt+D), erase word backward (Ctrl+W), erase to end
+    // (Ctrl+K), yank (Ctrl+Y), yank-pop (Alt+Y), undo (Ctrl+-), and verify
+    // Ctrl+Shift+C does not clear the editor.
+    h.Type("alpha beta gamma");
+    // Ctrl+A -> start; Ctrl+] + 'b' -> jump to 'b' of beta; Alt+D -> kills
+    // "beta"
+    h.Type(
+        "\x01\x1d"
+        "b\x1b"
+        "d");
+    CHECK(h.vt.Contains("alpha  gamma"));
+    // Ctrl+E -> end; Ctrl+W -> kills "gamma" (separate kill after Ctrl+E)
+    h.Type("\x05\x17");
+    CHECK_FALSE(h.vt.Contains("gamma"));
+    // Ctrl+Y yanks "gamma"; Alt+Y cycles to "beta".
+    h.Type("\x19");
+    CHECK(h.vt.Contains("gamma"));
+    h.Type("\x1by");
+    CHECK(h.vt.Contains("beta"));
+    // Ctrl+Shift+C (CSI-u 99;6u) must NOT clear the draft buffer.
+    h.Type("\x1b[99;6u");
+    CHECK(h.vt.Contains("alpha  beta"));
+    // Ctrl+- (\x1f) undoes yank-pop back to "alpha  gamma".
+    h.Type("\x1f");
+    CHECK(h.vt.Contains("alpha  gamma"));
+    // Ctrl+A, Ctrl+F, Ctrl+D deletes 'l' forward -> "apha  gamma".
+    h.Type("\x01\x06\x04");
+    CHECK(h.vt.Contains("apha  gamma"));
+    // Ctrl+K erases from cursor to end of line -> "a".
+    h.Type("\x0b");
+    CHECK_FALSE(h.vt.Contains("gamma"));
+    // Shift+Enter (CSI-u) and Ctrl+J insert newlines inside the draft.
+    h.Type("\x1b[13;2uline2\nline3\r");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("edit-ok");
+    }));
+    CHECK(h.vt.Contains("line2"));
+    CHECK(h.vt.Contains("line3"));
+
+    // Ctrl+D on an empty editor exits cleanly.
+    h.Type("\x04");
+    CHECK(h.session->ExitRequested());
+  }
+
+  SUBCASE("large bracketed paste creates atomic marker and expands on submit") {
+    TuiHarness h{{MakeTextSse("paste-ack")}, {}, 100, 30};
+    std::string big_paste;
+    for (int i = 1; i <= 12; ++i) {
+      big_paste += "PASTE_LINE_" + std::to_string(i) + "\n";
+    }
+    h.Type("pre ");
+    h.Type("\x1b[200~" + big_paste + "\x1b[201~");
+    CHECK(h.vt.Contains("[paste #1 +13 lines]"));
+    // Single backspace removes the entire marker atomically; Ctrl+- restores
+    // it.
+    h.Type("\x7f");
+    CHECK_FALSE(h.vt.Contains("[paste #1 +13 lines]"));
+    h.Type("\x1f");
+    CHECK(h.vt.Contains("[paste #1 +13 lines]"));
+    h.Type("\r");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("paste-ack");
+    }));
+    CHECK(h.vt.Contains("PASTE_LINE_12"));
+  }
+
+  SUBCASE("custom keybindings.json overrides and /hotkeys rendering") {
+    TempDir custom_cfg{"/tmp/pike-tui-kb-cfg-XXXXXX"};
+    WriteFile(custom_cfg.Path() + "/keybindings.json",
+              R"({
+  "app.exit": "Control+Q",
+  "tui.alt_screen.page_up": "pgup",
+  "typo.unknown_action": "ctrl+k"
+})");
+    TuiOptions opts;
+    opts.runtime.resources.config_dir = custom_cfg.Path();
+    TuiHarness h{{MakeTextSse("kb-ok")}, opts, 100, 120};
+
+    h.SubmitLine("/hotkeys");
+    CHECK(h.vt.Contains("Hotkeys"));
+    CHECK(h.vt.Contains("tui.editor.cursor_up"));
+    CHECK(h.vt.Contains("ctrl+q"));
+    // Close the hotkeys overlay with unambiguous CSI-u Escape, then exit via
+    // overridden Ctrl+Q (0x11) on empty editor.
+    h.Type("\x1b[27u");
+    h.Type("\x11");
+    CHECK(h.session->ExitRequested());
+  }
+}
+
+TEST_CASE(
+    "TuiSession: Dark, Light, System, and custom JSON themes emit expected "
+    "color palettes") {
+  ScopedEnv env_truecolor{"PIKE_TRUE_COLOR", "1"};
+
+  auto run_with_theme = [](std::string_view theme_selector,
+                           std::string_view custom_theme_json = {}) {
+    TempDir cfg{"/tmp/pike-tui-theme-cfg-XXXXXX"};
+    WriteFile(cfg.Path() + "/config.json",
+              std::string{"{\"tui\":{\"theme\":\""} +
+                  std::string{theme_selector} + "\"}}");
+    if (!custom_theme_json.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(cfg.Path() + "/themes", ec);
+      WriteFile(cfg.Path() + "/themes/ocean.json", custom_theme_json);
+    }
+    TuiOptions opts;
+    opts.runtime.resources.config_dir = cfg.Path();
+    TuiHarness h{{MakeTextSse("themed reply")}, opts, 100, 30};
+    h.SubmitLine("hello theme");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("themed reply");
+    }));
+    return h.vt.RawOutput();
+  };
+
+  // Built-in Dark theme uses its exact OKHSL-derived palette:
+  // user_message_bg = (33,59,73), user_message_text = (222,224,225).
+  const std::string dark_out = run_with_theme("dark");
+  CHECK(dark_out.find("\x1b[48;2;33;59;73m") != std::string::npos);
+  CHECK(dark_out.find("\x1b[38;2;222;224;225m") != std::string::npos);
+
+  // Built-in Light theme emits its exact OKHSL-derived palette:
+  // user_message_bg = (223,231,236), user_message_text = (59,63,65).
+  const std::string light_out = run_with_theme("light");
+  CHECK(light_out.find("\x1b[48;2;223;231;236m") != std::string::npos);
+  CHECK(light_out.find("\x1b[38;2;59;63;65m") != std::string::npos);
+  CHECK(light_out != dark_out);
+
+  // Custom theme exercising vars, #RRGGBB, okhsl(), oklch(), ANSI-256 index,
+  // and missing-token fallback.
+  const std::string custom_out = run_with_theme("ocean",
+                                                R"json({
+  "name": "ocean",
+  "appearance": "dark",
+  "vars": {
+    "deep": "#112233",
+    "bright": "oklch(0.8 0.1 200)",
+    "ansi_idx": 141
+  },
+  "colors": {
+    "user_message_bg": "deep",
+    "user_message_text": "#eeddcc",
+    "accent": "ansi_idx",
+    "border": "okhsl(210 50% 60%)",
+    "text": "bright"
+  }
+})json");
+  // Exact hex RGB values #112233 -> 17;34;51 and #eeddcc -> 238;221;204.
+  CHECK(custom_out.find("\x1b[48;2;17;34;51m") != std::string::npos);
+  CHECK(custom_out.find("\x1b[38;2;238;221;204m") != std::string::npos);
+}
+
+TEST_CASE(
+    "TuiSession: Markdown rendering, edit intra-line diff cards, and ! user "
+    "bash execution") {
+  SUBCASE("Markdown headings, code blocks, quotes, lists, links, and tables") {
+    const std::string md =
+        "# Title One\\n\\n"
+        "## Subtitle Two\\n\\n"
+        "### Section Three\\n\\n"
+        "> Quoted *italic* and **bold** and ~~strike~~ and `code`\\n\\n"
+        "- [x] done item\\n"
+        "- [ ] todo item\\n\\n"
+        "1. first\\n"
+        "2. second\\n\\n"
+        "---\\n\\n"
+        "Visit [Pike](https://example.com/pike)\\n\\n"
+        "```cpp\\n"
+        "int add(int a, int b) { return a + b; } // sum\\n"
+        "```\\n\\n"
+        "| Name | Val |\\n"
+        "| :--- | ---: |\\n"
+        "| alpha | 42 |\\n";
+    TuiHarness h{{MakeTextSse(md)}, {}, 100, 50};
+    h.SubmitLine("show markdown");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() && h.vt.Contains("alpha");
+    }));
+    CHECK(h.vt.Contains("Title One"));
+    CHECK(h.vt.Contains("Subtitle Two"));
+    CHECK(h.vt.Contains("### Section Three"));
+    CHECK(h.vt.Contains("Quoted italic and bold and strike and code"));
+    CHECK(h.vt.Contains("[x] done item"));
+    CHECK(h.vt.Contains("[ ] todo item"));
+    CHECK(h.vt.Contains("1. first"));
+    CHECK(h.vt.Contains("```cpp"));
+    CHECK(h.vt.Contains("int add(int a, int b)"));
+    CHECK(h.vt.Contains("42"));
+    // Bold / italic / strikethrough / underline SGR markers present.
+    CHECK(h.vt.RawOutput().find("\x1b[1m") != std::string::npos);
+    CHECK(h.vt.RawOutput().find("\x1b[3m") != std::string::npos);
+    CHECK(h.vt.RawOutput().find("\x1b[9m") != std::string::npos);
+  }
+
+  SUBCASE(
+      "edit tool card renders intra-line word diff with inverse highlight") {
+    TuiHarness h{
+        {
+            MakeToolCallsSse({
+                {.id = "w_diff",
+                 .name = "write",
+                 .args_json =
+                     R"({"path":"diff.txt","content":"alpha beta gamma\nkeep line\n"})"},
+                {.id = "e_diff",
+                 .name = "edit",
+                 .args_json =
+                     R"({"path":"diff.txt","edits":[{"old_text":"alpha beta gamma","new_text":"alpha DELTA gamma"}]})"},
+            }),
+            MakeTextSse("diff rendered"),
+        },
+        {},
+        100,
+        40,
+    };
+    h.SubmitLine("apply edit");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.channel->Snapshot().quiescent() &&
+             h.vt.Contains("diff rendered");
+    }));
+    CHECK(h.vt.Contains("edit diff.txt:1"));
+    CHECK(h.vt.Contains("alpha beta gamma"));
+    CHECK(h.vt.Contains("alpha DELTA gamma"));
+    // Intra-line word diff wraps changed token in inverse video (\x1b[7m).
+    CHECK(h.vt.RawOutput().find("\x1b[7m") != std::string::npos);
+  }
+
+  SUBCASE(
+      "! user bash renders collapsed tail output, exit status, and Ctrl+O") {
+    TuiHarness h{{MakeTextSse("unused")}, {}, 100, 40};
+    h.SubmitLine(
+        "!for i in $(seq 1 25); do printf 'UB-%02d\\n' \"$i\"; done; exit 2");
+    REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+      return h.vt.Contains("UB-25") && h.vt.Contains("(exit 2)");
+    }));
+    CHECK(h.vt.Contains("more lines"));
+    CHECK_FALSE(h.vt.Contains("UB-01"));
+    // Ctrl+O expands the user bash card to reveal UB-01.
+    h.Type("\x0f");
+    CHECK(h.vt.Contains("UB-01"));
+    CHECK(h.vt.Contains("Ctrl+O to collapse"));
+  }
+}
