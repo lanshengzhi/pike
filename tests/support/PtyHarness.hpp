@@ -17,120 +17,90 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <system_error>
+#include <termios.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace pike::test {
 
-// Headless PTY/TUI harness: spawns the real pike binary attached to a pseudo
-// terminal, feeds keystrokes, and captures the raw ANSI byte stream. This is
-// the End-to-End Surface seam for Main-Screen Scrollback Flow.
 class PtyProcess {
  public:
   static std::optional<PtyProcess> Spawn(const std::vector<std::string>& args,
                                          const std::vector<std::string>& env,
                                          const std::string& cwd = {},
-                                         int columns = 100, int rows = 30) {
-    std::vector<std::string> child_env = env;
-    bool has_session_dir = false;
-    for (const std::string& entry : child_env) {
-      if (entry.starts_with("PIKE_SESSION_DIR=") ||
-          entry.starts_with("PIKE_DATA_DIR=")) {
-        has_session_dir = true;
+                                         int cols = 100, int rows = 30) {
+    std::vector<std::string> cenv = env;
+    bool has_dir = false;
+    for (const auto& e : cenv)
+      if (e.starts_with("PIKE_SESSION_DIR=") ||
+          e.starts_with("PIKE_DATA_DIR=")) {
+        has_dir = true;
         break;
       }
-    }
     std::string auto_dir;
-    if (!has_session_dir) {
-      static std::atomic<unsigned> counter{0};
-      auto_dir =
-          "/tmp/pike-pty-sessions-" + std::to_string(::getpid()) + "-" +
-          std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
-      child_env.push_back("PIKE_SESSION_DIR=" + auto_dir);
+    if (!has_dir) {
+      static std::atomic<unsigned> seq{0};
+      auto_dir = "/tmp/pike-pty-sessions-" + std::to_string(::getpid()) + "-" +
+                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+      cenv.push_back("PIKE_SESSION_DIR=" + auto_dir);
     }
-
-    winsize window{};
-    window.ws_col = static_cast<unsigned short>(columns);
-    window.ws_row = static_cast<unsigned short>(rows);
+    winsize ws{};
+    ws.ws_row = static_cast<unsigned short>(rows);
+    ws.ws_col = static_cast<unsigned short>(cols);
     int master = -1;
-    const pid_t pid = ::forkpty(&master, nullptr, nullptr, &window);
-    if (pid < 0) {
-      return std::nullopt;
-    }
-    if (pid == 0) {
-      ExecPike(args, child_env, cwd);
-    }
-
+    const pid_t pid = ::forkpty(&master, nullptr, nullptr, &ws);
+    if (pid < 0) return std::nullopt;
+    if (pid == 0) ExecPike(args, cenv, cwd);
     (void)::fcntl(master, F_SETFL, ::fcntl(master, F_GETFL, 0) | O_NONBLOCK);
-    PtyProcess process;
-    process.pid_ = pid;
-    process.master_ = master;
-    process.session_dir_ = std::move(auto_dir);
-    return process;
+    PtyProcess p;
+    p.pid_ = pid;
+    p.master_ = master;
+    p.session_dir_ = std::move(auto_dir);
+    return p;
   }
 
   PtyProcess() = default;
-  PtyProcess(PtyProcess&& other) noexcept { MoveFrom(std::move(other)); }
-  PtyProcess& operator=(PtyProcess&& other) noexcept {
-    if (this != &other) {
+  PtyProcess(PtyProcess&& o) noexcept { MoveFrom(std::move(o)); }
+  PtyProcess& operator=(PtyProcess&& o) noexcept {
+    if (this != &o) {
       Cleanup();
-      MoveFrom(std::move(other));
+      MoveFrom(std::move(o));
     }
     return *this;
   }
   PtyProcess(const PtyProcess&) = delete;
   PtyProcess& operator=(const PtyProcess&) = delete;
-
   ~PtyProcess() { Cleanup(); }
 
-  [[nodiscard]] bool Write(std::string_view bytes) {
-    std::size_t written = 0;
-    while (written < bytes.size()) {
-      const ssize_t chunk =
-          ::write(master_, bytes.data() + written, bytes.size() - written);
-      if (chunk < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
+  [[nodiscard]] bool Write(std::string_view b) {
+    for (std::size_t off = 0; off < b.size();) {
+      const ssize_t n = ::write(master_, b.data() + off, b.size() - off);
+      if (n < 0) {
+        if (errno == EINTR) continue;
         return false;
       }
-      written += static_cast<std::size_t>(chunk);
+      off += static_cast<std::size_t>(n);
     }
     return true;
   }
-
   [[nodiscard]] bool DisableEcho() {
-    termios settings{};
-    if (::tcgetattr(master_, &settings) != 0) {
-      return false;
-    }
-    settings.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-    return ::tcsetattr(master_, TCSANOW, &settings) == 0;
+    termios s{};
+    if (::tcgetattr(master_, &s) != 0) return false;
+    s.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+    return ::tcsetattr(master_, TCSANOW, &s) == 0;
   }
-
-  // Resizes the pseudo terminal. The child's kernel-side window size changes,
-  // its foreground process group receives SIGWINCH, and TerminalColumns() /
-  // TerminalRows() observe the new size.
-  [[nodiscard]] bool Resize(int columns, int rows) {
-    if (master_ < 0) {
-      return false;
-    }
-    winsize window{};
-    window.ws_col = static_cast<unsigned short>(columns);
-    window.ws_row = static_cast<unsigned short>(rows);
-    return ::ioctl(master_, TIOCSWINSZ, &window) == 0;
+  [[nodiscard]] bool Resize(int cols, int rows) {
+    if (master_ < 0) return false;
+    winsize ws{};
+    ws.ws_row = static_cast<unsigned short>(rows);
+    ws.ws_col = static_cast<unsigned short>(cols);
+    return ::ioctl(master_, TIOCSWINSZ, &ws) == 0;
   }
-
   [[nodiscard]] bool Signal(int sig) const {
     return pid_ > 0 && !reaped_ && ::kill(pid_, sig) == 0;
   }
-
-  // Closes the PTY master end to simulate an abrupt terminal/SSH hangup
-  // (triggers both PTY EOF/EPOLLHUP and SIGHUP to the foreground process
-  // group).
   void CloseMaster() {
     if (master_ >= 0) {
       (void)::close(master_);
@@ -138,84 +108,60 @@ class PtyProcess {
     }
   }
 
-  // Pump a loopback peer while waiting for an interactive prompt.
   [[nodiscard]] bool WaitForOnLoop(EventLoop& loop, std::string_view needle,
                                    EventLoop::Deadline deadline) {
-    if (output_.contains(needle)) {
-      return true;
-    }
+    if (output_.contains(needle)) return true;
     const OpId done = loop.CreateOp();
-    const auto watched = loop.RegisterFd(master_, EPOLLIN, [&](std::uint32_t) {
-      if (!Pump(0) || output_.contains(needle)) {
-        loop.Complete(done);
-      }
-    });
-    if (!watched.has_value()) {
+    if (!loop.RegisterFd(master_, EPOLLIN,
+                         [&](std::uint32_t) {
+                           if (!Pump(0) || output_.contains(needle))
+                             loop.Complete(done);
+                         })
+             .has_value()) {
       loop.Complete(done);
       return false;
     }
-    const auto waited = loop.RunUntil(done, deadline);
+    const auto st = loop.RunUntil(done, deadline);
     (void)loop.RemoveFd(master_);
-    if (!waited.has_value()) {
-      loop.Complete(done);
-    }
-    return waited.has_value() && output_.contains(needle);
+    if (!st.has_value()) loop.Complete(done);
+    return st.has_value() && output_.contains(needle);
   }
 
-  template <typename Predicate>
-  [[nodiscard]] bool WaitUntil(Predicate&& predicate, int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds{timeout_ms};
-    if (predicate(output_)) {
-      return true;
-    }
-    while (std::chrono::steady_clock::now() < deadline) {
+  template <typename Pred>
+  [[nodiscard]] bool WaitUntil(Pred&& pred, int timeout_ms) {
+    const auto dl = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds{timeout_ms};
+    if (pred(output_)) return true;
+    while (std::chrono::steady_clock::now() < dl) {
       (void)Pump(20);
-      if (predicate(output_)) {
-        return true;
-      }
-      (void)ReapIfExited();
-      if (reaped_) {
+      if (pred(output_)) return true;
+      if (ReapIfExited()) {
         (void)Pump(20);
-        return predicate(output_);
+        return pred(output_);
       }
     }
     (void)Pump(20);
-    return predicate(output_);
+    return pred(output_);
   }
 
   [[nodiscard]] bool WaitFor(std::string_view needle, int timeout_ms) {
     return WaitForCount(needle, 1, timeout_ms);
   }
-
   [[nodiscard]] bool WaitForCount(std::string_view needle, std::size_t count,
                                   int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds{timeout_ms};
-    while (std::chrono::steady_clock::now() < deadline) {
-      (void)Pump(20);
-      if (CountOccurrences(output_, needle) >= count) {
-        return true;
-      }
-      (void)ReapIfExited();
-      if (reaped_ && output_.find(needle) == std::string::npos) {
-        // Keep draining briefly so diagnostics are complete.
-        (void)Pump(20);
-        return CountOccurrences(output_, needle) >= count;
-      }
-    }
-    (void)Pump(20);
-    return CountOccurrences(output_, needle) >= count;
+    return WaitUntil(
+        [needle, count](const std::string& out) {
+          return CountOccurrences(out, needle) >= count;
+        },
+        timeout_ms);
   }
-
   [[nodiscard]] bool WaitIdle(int timeout_ms) {
     return WaitForCount("idle", 1, timeout_ms);
   }
-
   [[nodiscard]] bool WaitExit(int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds{timeout_ms};
-    while (std::chrono::steady_clock::now() < deadline) {
+    const auto dl = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds{timeout_ms};
+    while (std::chrono::steady_clock::now() < dl) {
       (void)Pump(20);
       if (ReapIfExited()) {
         (void)Pump(20);
@@ -224,14 +170,10 @@ class PtyProcess {
     }
     return false;
   }
-
   [[nodiscard]] std::string ReadRemaining(int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds{timeout_ms};
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (!Pump(20)) {
-        break;
-      }
+    const auto dl = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds{timeout_ms};
+    while (std::chrono::steady_clock::now() < dl && Pump(20)) {
     }
     return output_;
   }
@@ -241,101 +183,59 @@ class PtyProcess {
   [[nodiscard]] bool exited() const { return reaped_; }
 
  private:
-  static std::size_t CountOccurrences(std::string_view haystack,
+  static std::size_t CountOccurrences(std::string_view hay,
                                       std::string_view needle) {
-    if (needle.empty()) {
-      return 0;
-    }
-    std::size_t count = 0;
-    std::size_t position = 0;
-    while ((position = haystack.find(needle, position)) !=
-           std::string_view::npos) {
-      ++count;
-      position += needle.size();
-    }
-    return count;
+    if (needle.empty()) return 0;
+    std::size_t n = 0;
+    for (std::size_t pos = 0;
+         (pos = hay.find(needle, pos)) != std::string_view::npos;
+         pos += needle.size())
+      ++n;
+    return n;
   }
 
-  // Returns false once the PTY master reports EOF/EIO.
   bool Pump(int timeout_ms) {
-    if (master_ < 0) {
-      return false;
-    }
-    pollfd descriptor{master_, POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, timeout_ms);
-    if (ready < 0) {
-      return errno == EINTR;
-    }
-    if (ready == 0) {
-      return true;
-    }
-    bool open = true;
+    if (master_ < 0) return false;
+    pollfd pfd{master_, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, timeout_ms);
+    if (ready <= 0) return ready == 0 || errno == EINTR;
+    char buf[8192];
     while (true) {
-      char buffer[8192];
-      const ssize_t bytes = ::read(master_, buffer, sizeof(buffer));
-      if (bytes > 0) {
-        output_.append(buffer, static_cast<std::size_t>(bytes));
+      const ssize_t n = ::read(master_, buf, sizeof(buf));
+      if (n > 0) {
+        output_.append(buf, static_cast<std::size_t>(n));
         continue;
       }
-      if (bytes == 0) {
-        open = false;
-        break;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        break;
-      }
-      open = false;
-      break;
+      if (n < 0 && errno == EINTR) continue;
+      return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     }
-    return open;
   }
 
   bool ReapIfExited() {
-    if (reaped_) {
-      return true;
-    }
-    if (pid_ <= 0) {
-      return true;
-    }
+    if (reaped_ || pid_ <= 0) return true;
     int status = 0;
-    const pid_t result = ::waitpid(pid_, &status, WNOHANG);
-    if (result != pid_) {
-      return false;
-    }
+    if (::waitpid(pid_, &status, WNOHANG) != pid_) return false;
     exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     reaped_ = true;
-    if (master_ >= 0) {
-      (void)::close(master_);
-      master_ = -1;
-    }
+    CloseMaster();
     RemoveDatabase();
     return true;
   }
 
-  void MoveFrom(PtyProcess&& other) {
-    pid_ = other.pid_;
-    master_ = other.master_;
-    output_ = std::move(other.output_);
-    session_dir_ = std::move(other.session_dir_);
-    exit_code_ = other.exit_code_;
-    reaped_ = other.reaped_;
-    other.pid_ = -1;
-    other.master_ = -1;
-    other.reaped_ = true;
+  void MoveFrom(PtyProcess&& o) {
+    pid_ = std::exchange(o.pid_, -1);
+    master_ = std::exchange(o.master_, -1);
+    output_ = std::move(o.output_);
+    session_dir_ = std::move(o.session_dir_);
+    exit_code_ = o.exit_code_;
+    reaped_ = std::exchange(o.reaped_, true);
   }
-
   void RemoveDatabase() {
-    if (session_dir_.empty()) {
-      return;
-    }
+    if (session_dir_.empty()) return;
     std::error_code ec;
     std::filesystem::remove_all(session_dir_, ec);
     session_dir_.clear();
   }
-
   void Cleanup() {
     if (pid_ > 0 && !reaped_) {
       (void)::kill(pid_, SIGKILL);
@@ -343,10 +243,7 @@ class PtyProcess {
       (void)::waitpid(pid_, &status, 0);
       reaped_ = true;
     }
-    if (master_ >= 0) {
-      (void)::close(master_);
-      master_ = -1;
-    }
+    CloseMaster();
     RemoveDatabase();
   }
 
@@ -360,11 +257,11 @@ class PtyProcess {
 
 inline PtyProcess OpenPtySession(const std::vector<std::string>& args,
                                  const std::vector<std::string>& env,
-                                 const std::string& cwd = {}, int columns = 100,
+                                 const std::string& cwd = {}, int cols = 100,
                                  int rows = 30) {
-  auto process = PtyProcess::Spawn(args, env, cwd, columns, rows);
-  REQUIRE(process.has_value());
-  return std::move(*process);
+  auto p = PtyProcess::Spawn(args, env, cwd, cols, rows);
+  REQUIRE(p.has_value());
+  return std::move(*p);
 }
 
 }  // namespace pike::test

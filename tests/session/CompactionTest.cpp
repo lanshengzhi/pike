@@ -1,549 +1,336 @@
 #include "TestDsl.hpp"
 
-#include <doctest/doctest.h>
-
-#include <pike/ai/InferenceRequest.hpp>
-#include <pike/ai/ModelRuntime.hpp>
-#include <pike/ai/ModelMessage.hpp>
-#include <pike/ai/StreamEvent.hpp>
-#include <pike/session/CompactionConfig.hpp>
-#include <pike/session/ConversationRecord.hpp>
-#include <pike/session/ReadModel.hpp>
-#include <pike/session/SessionCommand.hpp>
-#include <pike/session/SessionCoordinator.hpp>
-#include <pike/support/EventLoop.hpp>
-#include <pike/tools/ToolPipeline.hpp>
-
-#include <cstddef>
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <variant>
-#include <vector>
-
 namespace {
 
-using pike::ai::MessageRole;
-using pike::ai::MockScript;
-using pike::ai::MockTurn;
-using pike::ai::ModelRuntime;
-using pike::ai::TextDelta;
-using pike::session::CompactionFinished;
-using pike::session::CompactSession;
-using pike::session::InterruptRun;
-using pike::session::PromptDelivery;
-using pike::session::ReadModelEvent;
-using pike::session::ReadModelPatch;
-using pike::session::SessionCommand;
-using pike::session::SessionCoordinator;
-using pike::session::SessionOpenSpec;
-using pike::session::SubmitPrompt;
-using pike::session::SwitchBranch;
-using pike::session::SwitchModel;
-using pike::session::ToolStarted;
-using pike::session::UserPromptRecord;
-using pike::test::BashCall;
-using pike::test::Boundaries;
-using pike::test::ErrorTurn;
-using pike::test::ManualStreamRuntime;
-using pike::test::OpenDurableSession;
-using pike::test::OpenInMemorySession;
-using pike::test::SessionTestFixture;
-using pike::test::SubmitPromptAndWait;
-using pike::test::TextTurn;
-using pike::test::ToolTurn;
-using pike::test::UsageTurn;
+using namespace pike;
+using namespace pike::ai;
+using namespace pike::session;
+using namespace pike::test;
+using namespace pike::tools;
 
-std::string FirstUserRecordId(const pike::session::ReadModelBase& snap) {
-  for (const auto& entry : snap.records) {
-    if (std::holds_alternative<UserPromptRecord>(entry.record)) {
-      return entry.id;
-    }
-  }
-  return {};
-}
-
-// Seeds a two-turn durable session and returns its locator plus root/leaf IDs.
-struct SeededSession {
-  std::string locator;
-  std::string first_user_id;
-  std::string leaf_id;
+struct Seeded {
+  std::string locator, first_user_id, leaf_id;
 };
 
-SeededSession SeedTwoTurnSession(pike::EventLoop& loop,
-                                 pike::tools::ToolPipeline& pipeline,
-                                 const std::string& session_dir) {
-  MockScript script;
-  script.turns = {TextTurn(std::string(400, 'y')), TextTurn("tail reply")};
-  auto adapter = ModelRuntime::CreateMock(std::move(script));
-  auto coord = OpenDurableSession(loop, adapter, pipeline,
-                                  SessionOpenSpec::New("seed", session_dir),
-                                  {.model = "mock-model"});
-  REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{std::string(400, 'x')})
-              .has_value());
-  REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"tail"}).has_value());
-  const auto& snap = coord->Snapshot();
-  return SeededSession{
-      .locator = snap.session_locator,
-      .first_user_id = FirstUserRecordId(snap),
-      .leaf_id = snap.active_cursor,
-  };
+Seeded SeedTwoTurns(EventLoop& loop, ToolPipeline& pipe,
+                    const std::string& sdir) {
+  auto rt = ModelRuntime::CreateMock(
+      {.turns = {TextTurn(std::string(400, 'y')), TextTurn("tail reply")}});
+  auto c =
+      OpenDurableSession(loop, rt, pipe, SessionOpenSpec::New("seed", sdir),
+                         {.model = "mock-model"});
+  REQUIRE(PromptSync(loop, *c, std::string(400, 'x')).has_value());
+  REQUIRE(PromptSync(loop, *c, "tail").has_value());
+  const auto& snap = c->Snapshot();
+  const auto* u =
+      FindRecord<UserPromptRecord>(snap, [](const auto&) { return true; });
+  REQUIRE(u != nullptr);
+  return {snap.session_locator, u->id, snap.active_cursor};
 }
 
 }  // namespace
 
-TEST_CASE(
-    "Compaction can be interrupted, restarted, or closed while observers are "
-    "notified") {
-  pike::EventLoop loop;
-  pike::test::TempDir ws;
-  pike::test::TempSessionDir session_dir;
-  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = ws.Path()}};
-  const SeededSession seeded =
-      SeedTwoTurnSession(loop, pipeline, session_dir.path());
-
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
+TEST_CASE("Compaction: interrupt, restart, or destroy inside observers") {
+  EventLoop loop;
+  TempDir ws;
+  TempSessionDir sdir;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  const Seeded s = SeedTwoTurns(loop, pipe, sdir.path());
+  SessionCoordinator::Config cfg{.model = "mock-model"};
   cfg.compaction.keep_recent_tokens = 10;
+  auto open = [&](ManualStreamRuntime& m) {
+    return OpenDurableSession(loop, m.Runtime(), pipe,
+                              SessionOpenSpec::Open(s.locator, sdir.path()),
+                              cfg);
+  };
 
   SUBCASE("interrupting compaction aborts it and releases the session") {
-    ManualStreamRuntime manual;
-    auto coord = OpenDurableSession(
-        loop, manual.Runtime(), pipeline,
-        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
-    std::vector<CompactionFinished> finishes;
-    auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* f = std::get_if<CompactionFinished>(&p->payload)) {
-          finishes.push_back(*f);
-        }
-      }
-    });
-
-    REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-    CHECK(coord->HasActiveWork());
-    REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK_FALSE(coord->HasActiveWork());
-    REQUIRE(finishes.size() == 1);
-    CHECK(finishes[0].aborted);
+    ManualStreamRuntime m;
+    auto c = open(m);
+    std::vector<CompactionFinished> fin;
+    auto sub = OnPatch<CompactionFinished>(
+        *c, [&](const auto& f) { fin.push_back(f); });
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+    CHECK(c->HasActiveWork());
+    REQUIRE(c->Submit(InterruptRun{}).has_value());
+    CHECK_FALSE(c->HasActiveWork());
+    REQUIRE(fin.size() == 1);
+    CHECK(fin[0].aborted);
   }
 
-  SUBCASE("interrupting branch summarization keeps the current branch active") {
-    ManualStreamRuntime manual;
-    auto coord = OpenDurableSession(
-        loop, manual.Runtime(), pipeline,
-        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
-    REQUIRE(
-        coord
-            ->Submit(SessionCommand{SwitchBranch{
-                .record_id = seeded.first_user_id, .generate_summary = true}})
-            .has_value());
-    REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(coord->Snapshot().active_cursor == seeded.leaf_id);
-    CHECK_FALSE(coord->LastRunError().has_value());
+  SUBCASE("interrupting branch summarization keeps current branch active") {
+    ManualStreamRuntime m;
+    auto c = open(m);
+    REQUIRE(c->Submit(SwitchBranch{.record_id = s.first_user_id,
+                                   .generate_summary = true})
+                .has_value());
+    REQUIRE(c->Submit(InterruptRun{}).has_value());
+    CHECK(c->Snapshot().active_cursor == s.leaf_id);
+    CHECK_FALSE(c->LastRunError().has_value());
   }
 
-  SUBCASE("an observer can start compaction again after it is aborted") {
-    ManualStreamRuntime manual;
-    auto coord = OpenDurableSession(
-        loop, manual.Runtime(), pipeline,
-        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
-    bool relaunched = false;
-    auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
-            f != nullptr && f->aborted && !relaunched) {
-          relaunched = true;
-          CHECK(coord->Submit(SessionCommand{CompactSession{}}).has_value());
+  SUBCASE("observer can restart or destroy session inside CompactionFinished") {
+    {
+      ManualStreamRuntime m;
+      auto c = open(m);
+      bool rel = false;
+      auto sub = OnPatch<CompactionFinished>(*c, [&](const auto& f) {
+        if (f.aborted && !rel) {
+          rel = true;
+          CHECK(c->Submit(CompactSession{}).has_value());
         }
-      }
-    });
-    REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-    REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(relaunched);
-    CHECK(coord->HasActiveWork());
-    sub.Reset();
-  }
-
-  SUBCASE("an observer can close the session after compaction is aborted") {
-    ManualStreamRuntime manual;
-    auto coord = OpenDurableSession(
-        loop, manual.Runtime(), pipeline,
-        SessionOpenSpec::Open(seeded.locator, session_dir.path()), cfg);
-    pike::session::ReadModelSubscription sub;
-    sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* f = std::get_if<CompactionFinished>(&p->payload);
-            f != nullptr && f->aborted) {
-          coord.reset();
-        }
-      }
-    });
-    REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-    REQUIRE(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-    CHECK(coord == nullptr);
-    sub.Reset();
+      });
+      REQUIRE(c->Submit(CompactSession{}).has_value());
+      REQUIRE(c->Submit(InterruptRun{}).has_value());
+      CHECK(rel);
+      CHECK(c->HasActiveWork());
+    }
+    {
+      ManualStreamRuntime m;
+      auto c = open(m);
+      ReadModelSubscription sub;
+      sub = OnPatch<CompactionFinished>(*c, [&](const auto& f) {
+        if (f.aborted) c.reset();
+      });
+      REQUIRE(c->Submit(CompactSession{}).has_value());
+      REQUIRE(c->Submit(InterruptRun{}).has_value());
+      CHECK(c == nullptr);
+      sub.Reset();
+    }
   }
 }
 
-TEST_CASE(
-    "SessionCoordinator compaction: manual, unknown-window diagnostic, "
-    "reactive overflow, and disabled auto-compaction") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
+TEST_CASE("Compaction: manual, unknown-window diag, reactive, disabled") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
 
-  SUBCASE("compacts with an unknown context window") {
-    MockScript script;
-    script.models = {
-        {.id = "opaque", .provider = "gw", .context_window = 0},
-        {.id = "known", .provider = "gw", .context_window = 128000},
-    };
-    script.turns = {
-        TextTurn("ans 1"),
-        TextTurn("ans 2"),
-        TextTurn("SUM-1"),
-        TextTurn("ans 3"),
-        TextTurn("SUM-2"),
-        ErrorTurn(pike::ErrorCode::kContextLengthExceeded, "too long"),
-        TextTurn("REACTIVE-SUM"),
-        TextTurn("recovered"),
-    };
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-
-    SessionCoordinator::Config cfg;
-    cfg.provider = "gw";
-    cfg.model = "opaque";
+  SUBCASE("unknown-window diagnostic, manual updates, and reactive overflow") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns = {TextTurn("ans 1"), TextTurn("ans 2"), TextTurn("SUM-1"),
+                  TextTurn("ans 3"), TextTurn("SUM-2"),
+                  ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
+                  TextTurn("REACTIVE-SUM"), TextTurn("recovered")},
+        .models = {{.id = "opaque", .provider = "gw", .context_window = 0},
+                   {.id = "known", .provider = "gw", .context_window = 128000}},
+    });
+    SessionCoordinator::Config cfg{.model = "opaque", .provider = "gw"};
     cfg.compaction.context_window_tokens = 0;
     cfg.compaction.keep_recent_tokens = 11;
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-manual-diag", cfg);
-
-    auto count_diags = [&]() {
-      std::size_t n = 0;
-      for (const auto& d : coord->Snapshot().resources.diagnostics) {
-        if (d.scope == "compaction") ++n;
-      }
-      return n;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-manual-diag", cfg);
+    auto diags = [&] {
+      return static_cast<std::size_t>(std::ranges::count_if(
+          c->Snapshot().resources.diagnostics,
+          [](const auto& d) { return d.scope == "compaction"; }));
     };
-    CHECK(count_diags() == 1);
-
-    SUBCASE(
-        "selecting a model with a known context window clears the diagnostic") {
-      REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "known"}})
-                  .has_value());
-      CHECK(count_diags() == 0);
+    CHECK(diags() == 1);
+    SUBCASE("switching to known context window clears diagnostic") {
+      REQUIRE(c->Submit(SwitchModel{.model = "known"}).has_value());
+      CHECK(diags() == 0);
     }
-
-    SUBCASE(
-        "manual summaries can be updated and reused during overflow recovery") {
-      REQUIRE(
-          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 1"}).has_value());
-      REQUIRE(
-          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 2"}).has_value());
-
-      // Manual compact #1 & #2 (updates previous summary).
-      REQUIRE(
-          coord->Submit(SessionCommand{CompactSession{.instructions = "focus"}})
-              .has_value());
-      REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
-      CHECK(Boundaries(coord->Snapshot())[0].summary == "SUM-1");
-
-      REQUIRE(
-          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"req 3"}).has_value());
-      REQUIRE(coord->Submit(SessionCommand{CompactSession{}}).has_value());
-      REQUIRE(Boundaries(coord->Snapshot()).size() == 2);
-      CHECK(adapter.Inference().RecordedRequests()[4].messages[0].content.find(
+    SUBCASE("manual summaries chain and reactive overflow recovers") {
+      REQUIRE(PromptSync(loop, *c, "req 1").has_value());
+      REQUIRE(PromptSync(loop, *c, "req 2").has_value());
+      REQUIRE(c->Submit(CompactSession{.instructions = "focus"}).has_value());
+      REQUIRE(Boundaries(c->Snapshot()).size() == 1);
+      CHECK(Boundaries(c->Snapshot())[0].summary == "SUM-1");
+      REQUIRE(PromptSync(loop, *c, "req 3").has_value());
+      REQUIRE(c->Submit(CompactSession{}).has_value());
+      REQUIRE(Boundaries(c->Snapshot()).size() == 2);
+      CHECK(rt.Inference().RecordedRequests()[4].messages[0].content.find(
                 "SUM-1") != std::string::npos);
-
-      // Reactive overflow still runs even with unknown context_window.
-      REQUIRE(
-          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"go"}).has_value());
-      REQUIRE(Boundaries(coord->Snapshot()).size() == 3);
-      CHECK(Boundaries(coord->Snapshot())[2].summary == "REACTIVE-SUM");
-      CHECK(count_diags() == 1);
+      REQUIRE(PromptSync(loop, *c, "go").has_value());
+      REQUIRE(Boundaries(c->Snapshot()).size() == 3);
+      CHECK(Boundaries(c->Snapshot())[2].summary == "REACTIVE-SUM");
+      CHECK(diags() == 1);
     }
   }
 
   SUBCASE("disabled auto-compaction leaves overflow terminal") {
-    MockScript script{
-        .turns = {
-            ErrorTurn(pike::ErrorCode::kContextLengthExceeded, "too long")}};
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-    SessionCoordinator::Config cfg;
-    cfg.model = "mock-model";
+    SessionCoordinator::Config cfg{.model = "mock-model"};
     cfg.compaction.enabled = false;
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-disabled", cfg);
-    (void)SubmitPromptAndWait(loop, *coord, SubmitPrompt{"hi"});
-    CHECK(coord->Snapshot().last_outcome == pike::session::RunOutcome::kError);
-    CHECK(Boundaries(coord->Snapshot()).empty());
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ErrorTurn(ErrorCode::kContextLengthExceeded, "too long")}},
+        "s-disabled",
+        cfg};
+    (void)PromptSync(loop, run.coordinator, "hi");
+    CHECK(run.coordinator.Snapshot().last_outcome == RunOutcome::kError);
+    CHECK(Boundaries(run.coordinator.Snapshot()).empty());
   }
 }
 
-TEST_CASE(
-    "SessionCoordinator: proactive compaction preserves steering across JSONL "
-    "resume and context stays strictly append-only") {
-  pike::test::TempSessionDir session_dir;
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
+TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
+  TempSessionDir sdir;
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
 
   SUBCASE("steering survives proactive compaction and JSONL resume") {
-    std::string session_id;
+    std::string sid;
     {
-      MockScript script;
-      script.models = {
-          {.id = "mock-model", .provider = "mock", .context_window = 100'000},
-      };
-      script.turns = {
-          ToolTurn({TextDelta{.text = "working"},
-                    BashCall("c_big", "printf 'tool output'"),
-                    pike::ai::TokenUsage{
-                        .input = 5'000,
-                        .output = 1'000,
-                        .cache_read = 79'000,
-                        .total_tokens = 85'000,
-                    }}),
-          TextTurn("PROACTIVE SUMMARY"),
-          TextTurn("final answer"),
-      };
-      auto adapter = ModelRuntime::CreateMock(std::move(script));
-
-      SessionCoordinator::Config cfg;
-      cfg.provider = "mock";
-      cfg.model = "mock-model";
-      cfg.system_prompt = "You are pike.";
+      auto rt = ModelRuntime::CreateMock({
+          .turns = {ToolTurn({TextDelta{"working"},
+                              BashCall("c_big", "printf 'tool output'"),
+                              TokenUsage{.input = 5'000,
+                                         .output = 1'000,
+                                         .cache_read = 79'000,
+                                         .total_tokens = 85'000}}),
+                    TextTurn("PROACTIVE SUMMARY"), TextTurn("final answer")},
+          .models = {{.id = "mock-model",
+                      .provider = "mock",
+                      .context_window = 100'000}},
+      });
+      SessionCoordinator::Config cfg{.system_prompt = "You are pike.",
+                                     .model = "mock-model",
+                                     .provider = "mock"};
       cfg.compaction.enabled = true;
       cfg.compaction.reserve_tokens = 16'000;
       cfg.compaction.keep_recent_tokens = 1;
-
-      auto coord =
-          OpenDurableSession(loop, adapter, pipeline,
-                             SessionOpenSpec::New("", session_dir.path()), cfg);
-      session_id = coord->Snapshot().session_id;
-
-      bool steered = false;
-      auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-        if (steered) return;
-        if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-          if (std::holds_alternative<ToolStarted>(p->payload)) {
-            steered = true;
-            CHECK(coord
-                      ->Submit(SessionCommand{
-                          SubmitPrompt{.prompt = "steer me",
-                                       .delivery = PromptDelivery::kSteer}})
-                      .has_value());
-          }
-        }
+      auto c = OpenDurableSession(loop, rt, pipe,
+                                  SessionOpenSpec::New("", sdir.path()), cfg);
+      sid = c->Snapshot().session_id;
+      auto sub = OnFirstPatch<ToolStarted>(*c, [&] {
+        CHECK(c->Submit(SubmitPrompt{.prompt = "steer me",
+                                     .delivery = PromptDelivery::kSteer})
+                  .has_value());
       });
-
-      REQUIRE(
-          SubmitPromptAndWait(loop, *coord, SubmitPrompt{"start"}).has_value());
+      REQUIRE(PromptSync(loop, *c, "start").has_value());
       sub.Reset();
-      REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
-      CHECK(Boundaries(coord->Snapshot())[0].summary == "PROACTIVE SUMMARY");
-      CHECK(Boundaries(coord->Snapshot())[0].tokens_before >= 85'000);
-      REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
-      // Post-compaction requests keep a single trailing CachePlan breakpoint
-      // (`[last_idx]`) rather than pinning at the compaction summary index 0.
-      REQUIRE(adapter.Inference()
-                  .RecordedRequests()[2]
-                  .cache.message_breakpoints.size() == 1);
-      CHECK(adapter.Inference()
-                .RecordedRequests()[2]
-                .cache.message_breakpoints[0] ==
-            adapter.Inference().RecordedRequests()[2].messages.size() - 1);
-      bool saw_steer = false;
-      for (const auto& m : adapter.Inference().RecordedRequests()[2].messages) {
-        if (m.role == MessageRole::kUser && m.content == "steer me") {
-          saw_steer = true;
-        }
-      }
-      CHECK(saw_steer);
+      const auto b = Boundaries(c->Snapshot());
+      REQUIRE(b.size() == 1);
+      CHECK(b[0].summary == "PROACTIVE SUMMARY");
+      CHECK(b[0].tokens_before >= 85'000);
+      const auto reqs = rt.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 3);
+      REQUIRE(reqs[2].cache.message_breakpoints.size() == 1);
+      CHECK(reqs[2].cache.message_breakpoints[0] ==
+            reqs[2].messages.size() - 1);
+      CHECK(std::ranges::any_of(reqs[2].messages, [](const auto& m) {
+        return m.role == MessageRole::kUser && m.content == "steer me";
+      }));
     }
-
-    // Resume from JSONL preserves compaction boundary and steered turn.
-    auto resume_adapter = ModelRuntime::CreateMock(MockScript{});
-    auto reopened = OpenDurableSession(
-        loop, resume_adapter, pipeline,
-        SessionOpenSpec::WithSessionId(session_id, session_dir.path()),
-        {.model = "mock-model"});
-    REQUIRE(Boundaries(reopened->Snapshot()).size() == 1);
-    CHECK(Boundaries(reopened->Snapshot())[0].summary == "PROACTIVE SUMMARY");
+    auto rt2 = ModelRuntime::CreateMock({});
+    const auto b = Boundaries(
+        OpenDurableSession(loop, rt2, pipe,
+                           SessionOpenSpec::WithSessionId(sid, sdir.path()),
+                           {.model = "mock-model"})
+            ->Snapshot());
+    REQUIRE(b.size() == 1);
+    CHECK(b[0].summary == "PROACTIVE SUMMARY");
   }
 
-  SUBCASE(
-      "large historical tool outputs stay verbatim and byte-identical across "
-      "turns without observation masking") {
+  SUBCASE("large tool outputs stay verbatim and byte-identical across turns") {
     const std::string line(60, 'Z');
-    MockScript script;
-    script.turns = {
-        ToolTurn(
-            {BashCall("c_old", "i=0; while [ $i -lt 60 ]; do printf '%s\\n' '" +
-                                   line + "'; i=$((i+1)); done")}),
-        TextTurn("turn 1 done"),
-        TextTurn("turn 2 done"),
-        TextTurn("turn 3 done"),
-    };
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-    SessionCoordinator::Config cfg;
-    cfg.model = "mock-model";
+    SessionCoordinator::Config cfg{.model = "mock-model"};
     cfg.compaction.enabled = false;
     cfg.compaction.keep_recent_tokens = 20;
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-append-only", cfg);
-
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ToolTurn({BashCall(
+                       "c_old",
+                       "i=0; while [ $i -lt 60 ]; do printf '%s\\n' '" + line +
+                           "'; i=$((i+1)); done")}),
+                   TextTurn("t1"), TextTurn("t2"), TextTurn("t3")}},
+        "s-append-only",
+        cfg};
+    REQUIRE(PromptSync(loop, run.coordinator, "run big").has_value());
     REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"run big"}).has_value());
+        PromptSync(loop, run.coordinator, std::string(200, 'a')).has_value());
     REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{std::string(200, 'a')})
-            .has_value());
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{std::string(200, 'b')})
-            .has_value());
-
-    REQUIRE(adapter.Inference().RecordedRequests().size() == 4);
-    const auto& req_after_tool = adapter.Inference().RecordedRequests()[1];
-    const auto& req_final = adapter.Inference().RecordedRequests()[3];
-    REQUIRE(req_final.messages.size() > req_after_tool.messages.size());
-    // Every earlier message stays byte-identical (strict append-only KV
-    // prefix).
-    for (std::size_t i = 0; i < req_after_tool.messages.size(); ++i) {
+        PromptSync(loop, run.coordinator, std::string(200, 'b')).has_value());
+    const auto reqs = run.models.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 4);
+    const auto &r1 = reqs[1], &rf = reqs[3];
+    REQUIRE(rf.messages.size() > r1.messages.size());
+    for (std::size_t i = 0; i < r1.messages.size(); ++i) {
       CAPTURE(i);
-      CHECK(req_final.messages[i] == req_after_tool.messages[i]);
+      CHECK(rf.messages[i] == r1.messages[i]);
     }
-    bool saw_verbatim_tool = false;
-    std::string expected_payload;
-    expected_payload.reserve(60 * (line.size() + 1));
-    for (int i = 0; i < 60; ++i) {
-      expected_payload += line;
-      expected_payload.push_back('\n');
-    }
-    for (const auto& msg : req_final.messages) {
-      if (msg.role == MessageRole::kTool && msg.tool_call_id == "c_old") {
-        CHECK(msg.content.find(expected_payload) != std::string::npos);
-        saw_verbatim_tool = true;
-      }
-    }
-    CHECK(saw_verbatim_tool);
-    // Single trailing message breakpoint on every non-empty request.
-    for (std::size_t idx = 0;
-         idx < adapter.Inference().RecordedRequests().size(); ++idx) {
-      CAPTURE(idx);
-      const auto& req = adapter.Inference().RecordedRequests()[idx];
-      REQUIRE(req.cache.message_breakpoints.size() == 1);
-      CHECK(req.cache.message_breakpoints[0] == req.messages.size() - 1);
+    std::string exp;
+    for (int i = 0; i < 60; ++i) exp += line + "\n";
+    CHECK(std::ranges::any_of(rf.messages, [&](const auto& m) {
+      return m.role == MessageRole::kTool && m.tool_call_id == "c_old" &&
+             m.content.find(exp) != std::string::npos;
+    }));
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+      CAPTURE(i);
+      REQUIRE(reqs[i].cache.message_breakpoints.size() == 1);
+      CHECK(reqs[i].cache.message_breakpoints[0] ==
+            reqs[i].messages.size() - 1);
     }
   }
 
-  SUBCASE(
-      "proactive compaction anchors on provider-measured TokenUsage and resets "
-      "at CompactionBoundary") {
-    MockScript script;
-    script.models = {
-        {.id = "long-model", .provider = "gw", .context_window = 100'000},
-    };
-    script.turns = {
-        // Tiny text, but provider reports 85,000 total tokens (> 100K - 16K).
-        UsageTurn("first reply",
-                  pike::ai::TokenUsage{
-                      .input = 5'000,
-                      .output = 1'000,
-                      .cache_read = 79'000,
-                      .total_tokens = 85'000,
-                  }),
-        TextTurn("MEASURED SUMMARY"),
-        // Post-compaction turn returns small measured usage (no re-compact).
-        UsageTurn("second reply",
-                  pike::ai::TokenUsage{
-                      .input = 500,
-                      .output = 100,
-                      .total_tokens = 600,
-                  }),
-        TextTurn("third reply"),
-    };
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-
-    SessionCoordinator::Config cfg;
-    cfg.provider = "gw";
-    cfg.model = "long-model";
-    cfg.compaction.enabled = true;
-    cfg.compaction.reserve_tokens = 16'000;
-    // Keep only the newest record so the first turn is eligible to compact.
-    cfg.compaction.keep_recent_tokens = 1;
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-usage-anchor", cfg);
-
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 1"}).has_value());
-    CHECK(Boundaries(coord->Snapshot()).empty());
-
-    // Turn 2 must trigger proactive compaction from Turn 1's 85K measured usage
-    // even though raw text is only a few dozen bytes.
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 2"}).has_value());
-    REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
-    CHECK(Boundaries(coord->Snapshot())[0].summary == "MEASURED SUMMARY");
-    CHECK(Boundaries(coord->Snapshot())[0].tokens_before == 85'000);
-
-    // Turn 3 must NOT re-trigger compaction using pre-compaction 85K usage.
-    REQUIRE(
-        SubmitPromptAndWait(loop, *coord, SubmitPrompt{"turn 3"}).has_value());
-    CHECK(Boundaries(coord->Snapshot()).size() == 1);
-  }
-
-  SUBCASE(
-      "compaction.model_overrides apply per exact provider/modelId and "
-      "re-resolve cleanly across model switches") {
-    MockScript script;
-    script.models = {
-        {.id = "anthropic/big-1m",
-         .provider = "openrouter",
-         .context_window = 1'000'000},
-        {.id = "ordinary-1m",
-         .provider = "openrouter",
-         .context_window = 1'000'000},
-    };
-    script.turns = {
-        // 650K tokens on big-1m: exceeds 1M - 400K (600K) override threshold.
-        UsageTurn("big turn 1", pike::ai::TokenUsage{.input = 650'000,
-                                                     .total_tokens = 650'000}),
-        TextTurn("BIG MODEL SUMMARY"),
-        UsageTurn("big turn 2", pike::ai::TokenUsage{.input = 20'000,
-                                                     .total_tokens = 20'000}),
-        // After switching to ordinary-1m, 650K does NOT exceed 1M - 16K.
-        UsageTurn("ord turn 1", pike::ai::TokenUsage{.input = 650'000,
-                                                     .total_tokens = 650'000}),
-        TextTurn("ord turn 2"),
-    };
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-
-    SessionCoordinator::Config cfg;
-    cfg.provider = "openrouter";
-    cfg.model = "anthropic/big-1m";
-    cfg.compaction.enabled = true;
-    cfg.compaction.reserve_tokens = 16'000;
-    cfg.compaction.keep_recent_tokens = 1;
-    cfg.compaction.model_overrides["openrouter/anthropic/big-1m"] = {
-        .reserve_tokens = 400'000,
-    };
-    auto coord =
-        OpenInMemorySession(loop, adapter, pipeline, "s-model-override", cfg);
-
-    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p1"}).has_value());
-    CHECK(Boundaries(coord->Snapshot()).empty());
-
-    // Triggers proactive compaction due to 400K reserve_tokens override.
-    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p2"}).has_value());
-    REQUIRE(Boundaries(coord->Snapshot()).size() == 1);
-    CHECK(Boundaries(coord->Snapshot())[0].summary == "BIG MODEL SUMMARY");
-
-    // Switch to ordinary-1m (no override -> falls back to ordinary 16K).
-    REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "ordinary-1m"}})
-                .has_value());
-    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p3"}).has_value());
-    REQUIRE(SubmitPromptAndWait(loop, *coord, SubmitPrompt{"p4"}).has_value());
-    // Still only 1 compaction boundary; ordinary-1m did not inherit 400K.
-    CHECK(Boundaries(coord->Snapshot()).size() == 1);
+  SUBCASE("usage anchoring and per-model compaction overrides") {
+    {
+      SessionCoordinator::Config cfg{.model = "long-model", .provider = "gw"};
+      cfg.compaction.enabled = true;
+      cfg.compaction.reserve_tokens = 16'000;
+      cfg.compaction.keep_recent_tokens = 1;
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {UsageTurn("r1", {.input = 5'000,
+                                      .output = 1'000,
+                                      .cache_read = 79'000,
+                                      .total_tokens = 85'000}),
+                     TextTurn("MEASURED SUMMARY"),
+                     UsageTurn(
+                         "r2",
+                         {.input = 500, .output = 100, .total_tokens = 600}),
+                     TextTurn("r3")},
+           .models = {{.id = "long-model",
+                       .provider = "gw",
+                       .context_window = 100'000}}},
+          "s-usage-anchor",
+          cfg};
+      REQUIRE(PromptSync(loop, run.coordinator, "t1").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).empty());
+      REQUIRE(PromptSync(loop, run.coordinator, "t2").has_value());
+      const auto b = Boundaries(run.coordinator.Snapshot());
+      REQUIRE(b.size() == 1);
+      CHECK(b[0].summary == "MEASURED SUMMARY");
+      CHECK(b[0].tokens_before == 85'000);
+      REQUIRE(PromptSync(loop, run.coordinator, "t3").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).size() == 1);
+    }
+    {
+      SessionCoordinator::Config cfg{.model = "anthropic/big-1m",
+                                     .provider = "openrouter"};
+      cfg.compaction.enabled = true;
+      cfg.compaction.reserve_tokens = 16'000;
+      cfg.compaction.keep_recent_tokens = 1;
+      cfg.compaction.model_overrides["openrouter/anthropic/big-1m"] = {
+          .reserve_tokens = 400'000};
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {UsageTurn("b1",
+                               {.input = 650'000, .total_tokens = 650'000}),
+                     TextTurn("BIG MODEL SUMMARY"),
+                     UsageTurn("b2", {.input = 20'000, .total_tokens = 20'000}),
+                     UsageTurn("o1",
+                               {.input = 650'000, .total_tokens = 650'000}),
+                     TextTurn("o2")},
+           .models = {{.id = "anthropic/big-1m",
+                       .provider = "openrouter",
+                       .context_window = 1'000'000},
+                      {.id = "ordinary-1m",
+                       .provider = "openrouter",
+                       .context_window = 1'000'000}}},
+          "s-override",
+          cfg};
+      REQUIRE(PromptSync(loop, run.coordinator, "p1").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).empty());
+      REQUIRE(PromptSync(loop, run.coordinator, "p2").has_value());
+      REQUIRE(Boundaries(run.coordinator.Snapshot()).size() == 1);
+      CHECK(Boundaries(run.coordinator.Snapshot())[0].summary ==
+            "BIG MODEL SUMMARY");
+      REQUIRE(run.coordinator.Submit(SwitchModel{.model = "ordinary-1m"})
+                  .has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "p3").has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "p4").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).size() == 1);
+    }
   }
 }

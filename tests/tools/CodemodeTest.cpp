@@ -1,100 +1,64 @@
 #include "TestDsl.hpp"
 
-#include <doctest/doctest.h>
-
 #include <unistd.h>
-
-#include <algorithm>
-#include <charconv>
-#include <chrono>
-#include <csignal>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
 
 namespace {
 
 using namespace std::chrono_literals;
-using pike::ErrorCode;
-using pike::EventLoop;
-using pike::test::CheckAllTrue;
-using pike::test::CheckContainsAll;
-using pike::test::CheckContainsNone;
-using pike::test::FindToolSchema;
-using pike::test::MakeCodeArgs;
-using pike::test::MakeDelayedTool;
-using pike::test::MakeFakeStdioMcpServer;
-using pike::test::MakeStaticDynamicTool;
-using pike::test::ParseCodemodeDetailsJson;
-using pike::test::ParseCodemodeProgressJson;
-using pike::test::ParseJson;
-using pike::test::PumpLoopFor;
-using pike::test::ReadPidFile;
-using pike::test::RequireField;
-using pike::test::StartMcpHostSync;
-using pike::test::StripCodemodeHeader;
-using pike::test::ToolDetails;
-using pike::test::ToolHarness;
-using pike::test::ToolParameters;
-using pike::tools::DynamicTool;
-using pike::tools::DynamicToolResult;
-using pike::tools::McpConfig;
-using pike::tools::ToolCallRequest;
-using pike::tools::ToolErrorPresentation;
-using pike::tools::ToolExposure;
-using pike::tools::ToolOutcome;
-using pike::tools::ToolPipeline;
-using pike::tools::ToolProgressUpdate;
-using pike::tools::ToolSelectionOptions;
+using namespace pike;
+using namespace pike::test;
+using namespace pike::tools;
+using Phase = ToolPipeline::ExecutionPhase;
+using TEP = ToolErrorPresentation;
 
-void CheckCleanScriptStackFrames(std::string_view content,
-                                 std::string_view expected_location) {
-  CHECK(content.find(expected_location) != std::string_view::npos);
+void CheckCleanFrames(std::string_view content, std::string_view loc) {
+  CheckHas(content, loc);
   std::size_t frames = 0U;
-  for (std::size_t pos = 0U; pos < content.size();) {
-    const auto nl = content.find('\n', pos);
-    auto line = nl == std::string_view::npos ? content.substr(pos)
-                                             : content.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? content.size() : nl + 1U;
-    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+  for (std::size_t p = 0U; p < content.size();) {
+    const auto nl = content.find('\n', p);
+    auto line = nl == std::string_view::npos ? content.substr(p)
+                                             : content.substr(p, nl - p);
+    p = nl == std::string_view::npos ? content.size() : nl + 1U;
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
       line.remove_prefix(1U);
-    }
     if (line.starts_with("at ")) {
       ++frames;
       CAPTURE(line);
-      CHECK(line.find("codemode.js:") != std::string_view::npos);
+      CheckHas(line, "codemode.js:");
     }
   }
   CHECK(frames >= 1U);
 }
 
-pid_t FindCodemodeWorkerPid() {
-  const auto children =
-      pike::ReadFileToString("/proc/" + std::to_string(::getpid()) + "/task/" +
-                             std::to_string(::gettid()) + "/children");
-  if (!children.has_value()) return -1;
-  const std::string_view text = *children;
-  for (std::size_t pos = 0U; pos < text.size();) {
-    while (pos < text.size() &&
-           (text[pos] == ' ' || text[pos] == '\n' || text[pos] == '\t')) {
-      ++pos;
-    }
-    const std::size_t start = pos;
-    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
-    if (pos == start) break;
+void CheckStop(const ToolOutcome& r, ErrorCode err, std::string_view stop,
+               std::initializer_list<std::string_view> has = {},
+               std::initializer_list<std::string_view> lacks = {}) {
+  CHECK_FALSE(r.success);
+  CHECK(r.error.code == err);
+  CHECK(r.error_presentation == TEP::kToolRenderedBody);
+  CheckContainsAll(r.content, has);
+  CheckContainsNone(r.content, lacks);
+  CHECK(ToolDetails(r).GetString("script_stop") == stop);
+}
+
+pid_t FindWorkerPid() {
+  const auto ch =
+      ReadFileToString("/proc/" + std::to_string(::getpid()) + "/task/" +
+                       std::to_string(::gettid()) + "/children");
+  if (!ch) return -1;
+  const std::string_view t = *ch;
+  for (std::size_t p = 0U; p < t.size();) {
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\n' || t[p] == '\t')) ++p;
+    const std::size_t s = p;
+    while (p < t.size() && t[p] >= '0' && t[p] <= '9') ++p;
+    if (p == s) break;
     pid_t pid = -1;
-    const auto [ptr, ec] =
-        std::from_chars(text.data() + start, text.data() + pos, pid);
-    if (ec != std::errc{} || ptr != text.data() + pos || pid <= 1) continue;
+    const auto [ptr, ec] = std::from_chars(t.data() + s, t.data() + p, pid);
+    if (ec != std::errc{} || ptr != t.data() + p || pid <= 1) continue;
     const auto cmd =
-        pike::ReadFileToString("/proc/" + std::to_string(pid) + "/cmdline");
-    if (cmd.has_value() &&
-        cmd->find("--internal-codemode-worker") != std::string::npos) {
+        ReadFileToString("/proc/" + std::to_string(pid) + "/cmdline");
+    if (cmd && cmd->find("--internal-codemode-worker") != std::string::npos)
       return pid;
-    }
   }
   return -1;
 }
@@ -103,820 +67,628 @@ bool IsPidGone(pid_t pid) {
   return pid <= 0 || (::kill(pid, 0) == -1 && errno == ESRCH);
 }
 
+void WaitPidThen(EventLoop& loop, const std::string& pf,
+                 std::optional<std::vector<ToolOutcome>>& outs,
+                 std::optional<pid_t>& found, std::function<void()> cb) {
+  const auto dl = EventLoop::Now() + 5s;
+  auto poll = std::make_shared<std::function<void()>>();
+  *poll = [&, pf, dl, poll, cb = std::move(cb)] {
+    found = ReadPidFile(pf);
+    if (found || EventLoop::Now() >= dl || outs) {
+      cb();
+      return;
+    }
+    (void)loop.ScheduleTimerAfter(10ms, *poll);
+  };
+  (void)loop.ScheduleTimerAfter(10ms, *poll);
+}
+
 }  // namespace
 
-TEST_CASE("Codemode: default registration, Wire Struct schema, and selection") {
-  SUBCASE("active by default alongside built-in tools with standard schema") {
+TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
+  SUBCASE("schema, selection filters, and invalid argument rejection") {
     ToolHarness h;
     CHECK(h.pipeline.HasTool("codemode"));
     for (std::string_view t : {"codemode", "read", "bash", "edit", "write"}) {
       CAPTURE(t);
       CHECK(h.HasActive(t));
     }
-    CHECK_FALSE(pike::tools::BuiltinToolPromptSnippet("codemode").empty());
-
-    const auto schema = FindToolSchema(h.pipeline, "codemode");
-    REQUIRE(schema.has_value());
-    CHECK_FALSE(schema->description.empty());
-
-    const auto params = ParseJson(schema->parameters_json);
-    CHECK(params.GetString("type") == "object");
-    CHECK(params.GetBool("additionalProperties") == false);
-    const auto& props = RequireField(params, "properties");
+    CHECK_FALSE(BuiltinToolPromptSnippet("codemode").empty());
+    const auto sc = FindToolSchema(h.pipeline, "codemode");
+    REQUIRE(sc.has_value());
+    CHECK_FALSE(sc->description.empty());
+    const auto p = ParseJson(sc->parameters_json);
+    CHECK(p.GetString("type") == "object");
+    CHECK(p.GetBool("additionalProperties") == false);
+    const auto& props = RequireField(p, "properties");
     REQUIRE(props.AsObject() != nullptr);
+    CHECK(props.AsObject()->size() == 3U);
     CHECK(RequireField(props, "code").GetString("type") == "string");
     CHECK(RequireField(props, "timeout_ms").GetString("type") == "integer");
     CHECK(RequireField(props, "max_output_tokens").GetString("type") ==
           "integer");
-    CHECK(props.AsObject()->size() == 3U);
-    const auto* req = params.GetArray("required");
-    REQUIRE(req != nullptr);
-    REQUIRE(req->size() == 1U);
-    REQUIRE((*req)[0].AsString() != nullptr);
-    CHECK(*(*req)[0].AsString() == "code");
-  }
+    const auto& req = RequireArray(p, "required", 1U);
+    REQUIRE(req[0].AsString() != nullptr);
+    CHECK(*req[0].AsString() == "code");
 
-  SUBCASE("excluded by tool-selection filters") {
-    const std::vector<std::pair<const char*, ToolSelectionOptions>> filters{
-        {"exclude_tools", {.exclude_tools = {"codemode"}}},
-        {"no_builtin_tools", {.no_builtin_tools = true}},
-        {"no_builtin+star",
-         {.no_builtin_tools = true,
-          .cli_tools = std::vector<std::string>{"*"}}},
-        {"no_tools", {.no_tools = true}},
-        {"cli_minus", {.cli_tools = std::vector<std::string>{"-codemode"}}},
-        {"settings_default",
-         {.settings_default_tools = std::vector<std::string>{"read", "bash"}}},
-    };
-    for (const auto& [label, sel] : filters) {
-      CAPTURE(label);
-      ToolHarness h{{.selection = sel}};
-      CHECK_FALSE(h.HasActive("codemode"));
-      CHECK_FALSE(FindToolSchema(h.pipeline, "codemode").has_value());
-      if (std::string_view{label} == "cli_minus") CHECK(h.HasActive("read"));
+    using S = std::vector<std::string>;
+    for (const auto& [lbl, sel] :
+         std::vector<std::pair<const char*, ToolSelectionOptions>>{
+             {"exclude_tools", {.exclude_tools = {"codemode"}}},
+             {"no_builtin_tools", {.no_builtin_tools = true}},
+             {"no_builtin+star",
+              {.no_builtin_tools = true, .cli_tools = S{"*"}}},
+             {"no_tools", {.no_tools = true}},
+             {"cli_minus", {.cli_tools = S{"-codemode"}}},
+             {"settings_default",
+              {.settings_default_tools = S{"read", "bash"}}}}) {
+      CAPTURE(lbl);
+      ToolHarness fh{{.selection = sel}};
+      CHECK_FALSE(fh.HasActive("codemode"));
+      CHECK_FALSE(FindToolSchema(fh.pipeline, "codemode").has_value());
+      if (std::string_view{lbl} == "cli_minus") CHECK(fh.HasActive("read"));
+    }
+    for (std::string_view bad :
+         {R"({})", R"({"code":""})", R"({"code":"   \n\t "})",
+          R"({"code":"return 1","timeout_ms":0})",
+          R"({"code":"return 1","max_output_tokens":0})",
+          R"({"code":"return 1","unknown_flag":true})"}) {
+      CAPTURE(bad);
+      const auto o = h.CodeRaw(std::string{bad});
+      CHECK_FALSE(o.success);
+      CHECK(o.error.code == ErrorCode::kToolValidationFailed);
     }
   }
-}
 
-TEST_CASE("Codemode: rejects invalid wire arguments before execution") {
-  ToolHarness h;
-  for (std::string_view bad : {
-           std::string_view{R"({})"},
-           std::string_view{R"({"code":""})"},
-           std::string_view{R"({"code":"   \n\t "})"},
-           std::string_view{R"({"code":"return 1","timeout_ms":0})"},
-           std::string_view{R"({"code":"return 1","max_output_tokens":0})"},
-           std::string_view{R"({"code":"return 1","unknown_flag":true})"},
-       }) {
-    CAPTURE(bad);
-    const auto out = h.CodeRaw(std::string{bad});
-    CHECK_FALSE(out.success);
-    CHECK(out.error.code == ErrorCode::kToolValidationFailed);
-  }
-}
-
-TEST_CASE(
-    "Codemode: pure JS execution with return, await, text, console, exit") {
-  ToolHarness h;
-
-  SUBCASE("top-level return and top-level await") {
-    const auto r1 = h.Code(R"(
-      const a = await Promise.resolve(20);
-      const [b, c] = await Promise.all([Promise.resolve(12), Promise.resolve(10)]);
-      return { sum: a + b + c, label: "ok" };
-    )");
+  SUBCASE("pure JS return, await, text, console, exit, and scheduling") {
+    ToolHarness h;
+    const auto r1 = h.Code(
+        "const a=await Promise.resolve(20);"
+        "const [b,c]=await "
+        "Promise.all([Promise.resolve(12),Promise.resolve(10)]);"
+        "return {sum:a+b+c,label:'ok'};");
     CHECK(r1.success);
     CHECK(r1.content.starts_with("[codemode completed in "));
     CheckContainsAll(r1.content, {"\"sum\": 42", "\"label\": \"ok\""});
     CHECK(ToolDetails(r1).GetString("script_stop") == "completed");
-
     const auto empty = h.Code("const x = 1 + 1;");
     CHECK(empty.success);
     CHECK(StripCodemodeHeader(empty.content) == "(no output)");
-  }
 
-  SUBCASE("text(value) emits ordered items and preserves return value") {
-    const auto r = h.Code(R"(
-      text("first item");
-      text({ count: 3 });
-      return "final return";
-    )");
-    CHECK(r.success);
-    const auto p1 = r.content.find("first item");
-    const auto p2 = r.content.find("\"count\": 3");
-    const auto p3 = r.content.find("final return");
+    const auto rt = h.Code(
+        R"(text("first item"); text({ count: 3 }); return "final return";)");
+    CHECK(rt.success);
+    const auto p1 = rt.content.find("first item"),
+               p2 = rt.content.find("\"count\": 3"),
+               p3 = rt.content.find("final return");
     REQUIRE(p1 != std::string::npos);
     REQUIRE(p2 != std::string::npos);
     REQUIRE(p3 != std::string::npos);
     CHECK(p1 < p2);
     CHECK(p2 < p3);
-  }
 
-  SUBCASE("console.{log,info,warn,error,debug} renders in trailing block") {
-    const auto r = h.Code(R"(
-      console.log("m-log", 1); console.info("m-info"); console.warn("m-warn");
-      console.error("m-error"); console.debug("m-debug"); text("primary-body");
-    )");
-    CHECK(r.success);
-    const auto body = r.content.find("primary-body");
-    const auto open = r.content.find("<console_output>");
-    const auto close = r.content.find("</console_output>");
+    const auto rc = h.Code(
+        "console.log('m-log',1);console.info('m-info');console.warn('m-warn');"
+        "console.error('m-error');console.debug('m-debug');text('primary-body')"
+        ";");
+    CHECK(rc.success);
+    const auto body = rc.content.find("primary-body"),
+               open = rc.content.find("<console_output>"),
+               close = rc.content.find("</console_output>");
     REQUIRE(body != std::string::npos);
     REQUIRE(open != std::string::npos);
     REQUIRE(close != std::string::npos);
     CHECK(body < open);
     CHECK(open < close);
-    CheckContainsAll(std::string_view{r.content}.substr(open, close - open),
+    CheckContainsAll(std::string_view{rc.content}.substr(open, close - open),
                      {"m-log 1", "m-info", "m-warn", "m-error", "m-debug"});
-  }
 
-  SUBCASE("exit() terminates early uncatchably and keeps prior output") {
-    const auto r = h.Code(R"(
-      text("before-exit"); console.log("log-before-exit");
-      try { exit(); } catch (e) { text("caught-exit-bug"); }
-      text("after-exit-bug"); return "return-after-exit-bug";
-    )");
-    CHECK(r.success);
-    CheckContainsAll(r.content, {"before-exit", "log-before-exit"});
-    CheckContainsNone(r.content, {"caught-exit-bug", "after-exit-bug",
-                                  "return-after-exit-bug"});
-    const auto det = ToolDetails(r);
-    CHECK(det.GetString("script_stop") == "completed");
-    CHECK(det.GetBool("exited_early") == true);
-  }
+    const auto re = h.Code(
+        "text('before-exit');console.log('log-before-exit');"
+        "try{exit();}catch(e){text('caught-exit-bug');}"
+        "text('after-exit-bug');return 'return-after-exit-bug';");
+    CHECK(re.success);
+    CheckContainsAll(re.content, {"before-exit", "log-before-exit"});
+    CheckContainsNone(re.content, {"caught-exit-bug", "after-exit-bug",
+                                   "return-after-exit-bug"});
+    const auto red = ToolDetails(re);
+    CHECK(red.GetString("script_stop") == "completed");
+    CHECK(red.GetBool("exited_early") == true);
 
-  SUBCASE("non-read_only scheduling serializes codemode relative to reads") {
     h.Write("a.txt", "hello\n");
-    std::vector<std::string> events;
-    h.pipeline.SetExecutionObserver(
-        [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase phase) {
-          events.push_back(req.id + ":" +
-                           (phase == ToolPipeline::ExecutionPhase::kStarted
-                                ? "start"
-                                : "finish"));
-        });
-    const std::vector<ToolCallRequest> batch{
-        {.id = "r1", .name = "read", .arguments = R"({"path":"a.txt"})"},
-        {.id = "cm",
-         .name = "codemode",
-         .arguments = MakeCodeArgs("return 'serial';")},
-        {.id = "r2", .name = "read", .arguments = R"({"path":"a.txt"})"},
-    };
-    const auto outs = h.Batch(batch);
+    std::vector<std::string> evs;
+    h.pipeline.SetExecutionObserver([&](const auto& req, Phase ph) {
+      evs.push_back(req.id + (ph == Phase::kStarted ? ":start" : ":finish"));
+    });
+    const auto outs = h.Batch(
+        {{.id = "r1", .name = "read", .arguments = R"({"path":"a.txt"})"},
+         {.id = "cm",
+          .name = "codemode",
+          .arguments = MakeCodeArgs("return 'serial';")},
+         {.id = "r2", .name = "read", .arguments = R"({"path":"a.txt"})"}});
     REQUIRE(outs.size() == 3U);
     for (const auto& o : outs) CHECK(o.success);
-    CHECK(events == std::vector<std::string>{"r1:start", "r1:finish",
-                                             "cm:start", "cm:finish",
-                                             "r2:start", "r2:finish"});
+    CHECK(evs == std::vector<std::string>{"r1:start", "r1:finish", "cm:start",
+                                          "cm:finish", "r2:start",
+                                          "r2:finish"});
   }
-}
 
-TEST_CASE("Codemode: sandbox lockdown blocks host capabilities and mutation") {
-  ToolHarness h;
-
-  SUBCASE(
-      "disables eval, Function, WeakRef, timers, network, fs, and modules") {
-    const auto out = h.CodeJson(R"(
-      const throws = fn => { try { fn(); return false; } catch (_) { return true; } };
-      let dynamicImportRejected = false;
-      try { await import("os"); } catch (_) { dynamicImportRejected = true; }
-      const asyncCtor = (async () => {}).constructor;
-      const genCtor = (function* () {}).constructor;
+  SUBCASE("sandbox lockdown, frozen intrinsics, BigInt, circular, and errors") {
+    ToolHarness h;
+    const auto lock = h.CodeJson(R"JS(
+      const th=f=>{try{f();return false;}catch(_){return true;}};
+      let dynImp=false; try{await import("os");}catch(_){dynImp=true;}
       return {
-        noEval: typeof eval === "undefined",
-        noFunctionCtor: throws(() => new Function("return 1")),
-        noFnProtoCtor: throws(() => (function() {}).constructor("return 1")),
-        noAsyncCtor: throws(() => asyncCtor("return 1")),
-        noGenCtor: throws(() => genCtor("return 1")),
-        noWeakRef: typeof WeakRef === "undefined",
-        noFinalizationRegistry: typeof FinalizationRegistry === "undefined",
-        noSetTimeout: typeof setTimeout === "undefined",
-        noSetInterval: typeof setInterval === "undefined",
-        noFetch: typeof fetch === "undefined",
-        noRequire: typeof require === "undefined",
-        noProcess: typeof process === "undefined",
-        noStd: typeof std === "undefined",
-        noOs: typeof os === "undefined",
-        dynamicImportRejected,
-        pureJsWorks: new Map([["k", 1]]).get("k") === 1 && new Set([1, 2]).size === 2 &&
-          new Uint8Array([7])[0] === 7 && (2n ** 10n) === 1024n && /abc/.test("zabc") &&
-          new Proxy({ x: 9 }, {}).x === 9 && typeof new Date(0).toISOString() === "string",
-      };
-    )");
-    CheckAllTrue(
-        out,
-        {"noEval", "noFunctionCtor", "noFnProtoCtor", "noAsyncCtor",
-         "noGenCtor", "noWeakRef", "noFinalizationRegistry", "noSetTimeout",
-         "noSetInterval", "noFetch", "noRequire", "noProcess", "noStd", "noOs",
-         "dynamicImportRejected", "pureJsWorks"});
-  }
+        noEval:typeof eval==="undefined", noFn:th(()=>new Function("return 1")),
+        noFnP:th(()=>(function(){}).constructor("return 1")),
+        noAFn:th(()=>(async()=>{}).constructor("return 1")),
+        noGFn:th(()=>(function*(){}).constructor("return 1")),
+        noWR:typeof WeakRef==="undefined", noFR:typeof FinalizationRegistry==="undefined",
+        noST:typeof setTimeout==="undefined", noSI:typeof setInterval==="undefined",
+        noFetch:typeof fetch==="undefined", noReq:typeof require==="undefined",
+        noProc:typeof process==="undefined", noStd:typeof std==="undefined",
+        noOs:typeof os==="undefined", dynImp,
+        pureJs:new Map([["k",1]]).get("k")===1 && new Set([1,2]).size===2 &&
+          new Uint8Array([7])[0]===7 && (2n**10n)===1024n && /abc/.test("zabc") &&
+          new Proxy({x:9},{}).x===9 && typeof new Date(0).toISOString()==="string"};
+    )JS");
+    CheckAllBoolFieldsTrue(lock, 16U);
 
-  SUBCASE("freezes prototypes and globalThis while avoiding override mistake") {
-    const auto out = h.CodeJson(R"(
-      const throwsTE = fn => { try { fn(); return false; } catch (e) { return e instanceof TypeError; } };
-      const obj = {}; obj.toString = () => "instance-ok";
-      const err = new Error("boom"); err.name = "CustomErr";
-      class SubErr extends Error { constructor(m) { super(m); this.name = "SubErr"; } }
-      const sub = new SubErr("sub-boom");
-      const unfrozen = Object.getOwnPropertyNames(globalThis).filter(name => {
-        if (name === "globalThis" || name === "tools") return false;
-        const val = globalThis[name];
-        if (!val || (typeof val !== "object" && typeof val !== "function")) return false;
-        const d = Object.getOwnPropertyDescriptor(val, "prototype");
-        const p = d && "value" in d ? d.value : undefined;
-        return p && (typeof p === "object" || typeof p === "function") && !Object.isFrozen(p);
+    const auto frz = h.Code(R"JS(
+      const te=f=>{try{f();return false;}catch(e){return e instanceof TypeError;}};
+      const gp=Object.getPrototypeOf, fr=Object.isFrozen;
+      const obj={}; obj.toString=()=>"ok";
+      const err=new Error("boom"); err.name="CustomErr";
+      class SubErr extends Error{constructor(m){super(m);this.name="SubErr";}}
+      const sub=new SubErr("sub-boom");
+      const unfrozen=Object.getOwnPropertyNames(globalThis).filter(n=>{
+        if(n==="globalThis"||n==="tools") return false;
+        const v=globalThis[n]; if(!v||(typeof v!=="object"&&typeof v!=="function")) return false;
+        const d=Object.getOwnPropertyDescriptor(v,"prototype");
+        const p=d&&"value" in d?d.value:undefined;
+        return p&&(typeof p==="object"||typeof p==="function")&&!fr(p);
       });
+      const cyc={label:"loop",count:42n}; cyc.self=cyc;
+      text(cyc); console.log("bigint:",99n);
+      const ai=gp([][Symbol.iterator]()), gi=gp(gp((function*(){})()));
+      const agi=gp(gp((async function*(){})()));
       return {
-        globalFrozen: Object.isFrozen(globalThis),
-        objectProtoFrozen: Object.isFrozen(Object.prototype),
-        arrayProtoFrozen: Object.isFrozen(Array.prototype),
-        promiseProtoFrozen: Object.isFrozen(Promise.prototype),
-        functionProtoFrozen: Object.isFrozen(Function.prototype),
-        errorProtoFrozen: Object.isFrozen(Error.prototype),
-        weakMapProtoFrozen: Object.isFrozen(WeakMap.prototype),
-        weakSetProtoFrozen: Object.isFrozen(WeakSet.prototype),
-        aggregateErrorProtoFrozen: Object.isFrozen(AggregateError.prototype),
-        internalErrorProtoFrozen: typeof InternalError === "undefined" || Object.isFrozen(InternalError.prototype),
-        arrayIterProtoFrozen: Object.isFrozen(Object.getPrototypeOf([][Symbol.iterator]())),
-        iterProtoFrozen: Object.isFrozen(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))),
-        genProtoFrozen: Object.isFrozen(Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()))),
-        asyncGenProtoFrozen: Object.isFrozen(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))),
-        asyncIterProtoFrozen: Object.isFrozen(Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())))),
-        allGlobalProtosFrozen: unfrozen.length === 0,
-        rejectsObjPollute: throwsTE(() => { Object.prototype.p = 1; }),
-        rejectsArrayMutate: throwsTE(() => { Array.prototype.push = 1; }),
-        rejectsPromiseMutate: throwsTE(() => { Promise.prototype.then = 1; }),
-        rejectsWeakMapMutate: throwsTE(() => { WeakMap.prototype.get = 1; }),
-        rejectsWeakSetMutate: throwsTE(() => { WeakSet.prototype.add = 1; }),
-        rejectsGlobalWrite: throwsTE(() => { globalThis.x = 1; }),
-        rejectsConsoleMutate: throwsTE(() => { console.log = 1; }),
-        instanceToStringWorks: obj.toString() === "instance-ok",
-        instanceErrNameWorks: err.name === "CustomErr",
-        subErrWorks: sub.name === "SubErr" && sub.message === "sub-boom",
-      };
-    )");
-    CheckAllTrue(out, {"globalFrozen",
-                       "objectProtoFrozen",
-                       "arrayProtoFrozen",
-                       "promiseProtoFrozen",
-                       "functionProtoFrozen",
-                       "errorProtoFrozen",
-                       "weakMapProtoFrozen",
-                       "weakSetProtoFrozen",
-                       "aggregateErrorProtoFrozen",
-                       "internalErrorProtoFrozen",
-                       "arrayIterProtoFrozen",
-                       "iterProtoFrozen",
-                       "genProtoFrozen",
-                       "asyncGenProtoFrozen",
-                       "asyncIterProtoFrozen",
-                       "allGlobalProtosFrozen",
-                       "rejectsObjPollute",
-                       "rejectsArrayMutate",
-                       "rejectsPromiseMutate",
-                       "rejectsWeakMapMutate",
-                       "rejectsWeakSetMutate",
-                       "rejectsGlobalWrite",
-                       "rejectsConsoleMutate",
-                       "instanceToStringWorks",
-                       "instanceErrNameWorks",
-                       "subErrWorks"});
-  }
-}
+        g:fr(globalThis), obj:fr(Object.prototype), arr:fr(Array.prototype),
+        prm:fr(Promise.prototype), fn:fr(Function.prototype), err:fr(Error.prototype),
+        wm:fr(WeakMap.prototype), ws:fr(WeakSet.prototype), ae:fr(AggregateError.prototype),
+        ie:typeof InternalError==="undefined"||fr(InternalError.prototype),
+        ai:fr(ai), it:fr(gp(ai)), gi:fr(gi), agi:fr(agi), aii:fr(gp(agi)),
+        allG:unfrozen.length===0,
+        pObj:te(()=>{Object.prototype.p=1;}), pArr:te(()=>{Array.prototype.push=1;}),
+        pPrm:te(()=>{Promise.prototype.then=1;}), pWm:te(()=>{WeakMap.prototype.get=1;}),
+        pWs:te(()=>{WeakSet.prototype.add=1;}), pGl:te(()=>{globalThis.x=1;}),
+        pCon:te(()=>{console.log=1;}),
+        iStr:obj.toString()==="ok", iErr:err.name==="CustomErr",
+        iSub:sub.name==="SubErr"&&sub.message==="sub-boom",
+        ta:fr(gp(Uint8Array.prototype)), afc:fr(gp(async function(){}).constructor),
+        gfc:fr(gp(function*(){}).constructor), agfc:fr(gp(async function*(){}).constructor),
+        si:fr(gp(""[Symbol.iterator]())), mi:fr(gp((new Map())[Symbol.iterator]())),
+        sei:fr(gp((new Set())[Symbol.iterator]())), ri:fr(gp("".matchAll(/a/g))),
+        tThen:tools.then===undefined, tJson:tools.toJSON===undefined,
+        tSet:te(()=>{tools.x=1;}), tDel:te(()=>{delete tools.read;}),
+        tDef:te(()=>{Object.defineProperty(tools,"x",{value:1});}),
+        tPro:te(()=>{Object.setPrototypeOf(tools,{});})};
+    )JS");
+    REQUIRE(frz.success);
+    CheckContainsAll(frz.content,
+                     {"[Circular]", "\"42n\"", "[log] bigint: 99"});
+    constexpr std::string_view kMk = "==> text 2/2 <==\n";
+    const auto m = frz.content.find(kMk);
+    REQUIRE(m != std::string::npos);
+    const auto s = m + kMk.size(),
+               e = frz.content.find("\n\n<console_output>", s);
+    REQUIRE(e != std::string::npos);
+    CheckAllBoolFieldsTrue(
+        ParseJson(std::string_view{frz.content}.substr(s, e - s)), 40U);
 
-TEST_CASE(
-    "Codemode: 1-based line-preserving errors, clean stack traces, and Script "
-    "Stop outcomes") {
-  ToolHarness h;
-
-  SUBCASE("syntax, runtime, async, and prototype errors preserve line frames") {
     struct ErrCase {
-      const char* label;
-      const char* code;
-      const char* loc;
-      std::vector<const char*> needles;
+      const char *lbl, *code, *loc;
+      std::initializer_list<std::string_view> has;
     };
-    const std::vector<ErrCase> cases{
-        {"syntax",
-         "const a = 1;\nconst b = 2;\nconst c = 3;\nconst broken = ;\n",
-         "codemode.js:4",
-         {"SyntaxError"}},
-        {"runtime_l1",
-         "throw new Error('line1-boom');",
-         "codemode.js:1",
-         {"line1-boom", "side effects are not undone"}},
-        {"async",
-         "function helper() {\n  throw new Error('async-boom');\n}\n"
-         "text('partial-before-throw');\nconsole.warn('warn-before-throw');\n"
-         "await Promise.resolve();\nhelper();\n",
-         "codemode.js:2",
-         {"async-boom", "codemode.js:7", "partial-before-throw",
-          "warn-before-throw"}},
-        {"proto_mutate",
-         "const x = 1;\nObject.prototype.toString = () => 'hijack';\n",
-         "codemode.js:2",
-         {"TypeError"}},
-    };
-    for (const auto& tc : cases) {
-      CAPTURE(tc.label);
+    for (const auto& tc : std::vector<ErrCase>{
+             {"syntax",
+              "const a=1;\nconst b=2;\nconst c=3;\nconst broken=;\n",
+              "codemode.js:4",
+              {"SyntaxError"}},
+             {"runtime_l1",
+              "throw new Error('line1-boom');",
+              "codemode.js:1",
+              {"line1-boom", "side effects are not undone"}},
+             {"async",
+              "function helper(){\n  throw new Error('async-boom');\n}\n"
+              "text('partial-before-throw');\nconsole.warn('warn-before-throw')"
+              ";\n"
+              "await Promise.resolve();\nhelper();\n",
+              "codemode.js:2",
+              {"async-boom", "codemode.js:7", "partial-before-throw",
+               "warn-before-throw"}},
+             {"proto_mutate",
+              "const x=1;\nObject.prototype.toString=()=>'hijack';\n",
+              "codemode.js:2",
+              {"TypeError"}}}) {
+      CAPTURE(tc.lbl);
       const auto r = h.Code(tc.code);
       CAPTURE(r.content);
       CHECK_FALSE(r.success);
       CHECK(r.error.code == ErrorCode::kToolExecutionFailed);
-      CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-      CheckCleanScriptStackFrames(r.content, tc.loc);
-      for (const char* n : tc.needles) {
-        CAPTURE(n);
-        CHECK(r.content.find(n) != std::string::npos);
-      }
+      CHECK(r.error_presentation == TEP::kToolRenderedBody);
+      CheckCleanFrames(r.content, tc.loc);
+      CheckContainsAll(r.content, tc.has);
     }
-  }
 
-  SUBCASE("unsettled promise stalls and loops time out cleanly") {
-    const auto stalled = h.Code("await new Promise(() => {});");
-    CHECK_FALSE(stalled.success);
-    CHECK(ToolDetails(stalled).GetString("script_stop") == "stalled");
-
+    CheckStop(h.Code("await new Promise(() => {});"),
+              ErrorCode::kToolExecutionFailed, "stalled");
     for (std::string_view code :
          {"while (true) {}", "while (true) { await null; }"}) {
       CAPTURE(code);
-      const auto r = h.Code(code, "cm_to", std::uint64_t{150});
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == ErrorCode::kTimeout);
-      CHECK(ToolDetails(r).GetString("script_stop") == "timed_out");
+      CheckStop(h.Code(code, "cm_to", std::uint64_t{150}), ErrorCode::kTimeout,
+                "timed_out");
     }
   }
 }
 
-TEST_CASE(
-    "Codemode: nested tool bridge, tools Proxy access, and observer "
-    "isolation") {
-  SUBCASE(
-      "calls active built-in tools read, write, edit, grep, find, ls and "
-      "bypasses top-level observers") {
-    std::vector<std::string> obs_exec, obs_out;
+TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
+  SUBCASE("built-ins, observer isolation, Proxy aliases, and visibility") {
+    std::vector<std::string> oex, oout;
     ToolHarness h{
         {.selection = {.cli_tools =
                            std::vector<std::string>{"+grep", "+find", "+ls"}},
          .observer =
-             [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase p) {
-               obs_exec.push_back(req.name + ":" +
-                                  (p == ToolPipeline::ExecutionPhase::kStarted
-                                       ? "start"
-                                       : "finish"));
+             [&](const auto& r, Phase p) {
+               oex.push_back(r.name +
+                             (p == Phase::kStarted ? ":start" : ":finish"));
              },
          .output_observer =
-             [&](const pike::tools::ToolOutputChunk& c) {
-               obs_out.push_back(c.tool_name + ":" + c.text);
+             [&](const auto& c) {
+               oout.push_back(c.tool_name + ":" + c.text);
              }}};
     h.Write("seed.txt", "alpha line\nbeta target\ngamma line\n");
-
     const auto out = h.CodeJson(R"(
       const initial = await tools.read({ path: "seed.txt" });
       await tools.write({ path: "sub/created.txt", content: "hello world\nsecond line\n" });
       await tools.edit({ path: "sub/created.txt", edits: [{ old_text: "hello world", new_text: "hello codemode" }] });
-      return {
-        initial,
-        edited: await tools.read({ path: "sub/created.txt" }),
+      return { initial, edited: await tools.read({ path: "sub/created.txt" }),
         grepped: await tools.grep({ pattern: "codemode" }),
         found: await tools.find({ pattern: "*.txt" }),
         listed: await tools.ls({ path: "sub" }),
-        sh: await tools.bash({ command: "echo nested-stdout-secret" }),
-      };
+        sh: await tools.bash({ command: "echo nested-stdout-secret" }) };
     )");
-    CHECK(out.GetString("initial").value_or("").find("beta target") !=
-          std::string_view::npos);
-    CHECK(out.GetString("edited").value_or("").find("hello codemode") !=
-          std::string_view::npos);
-    CHECK(out.GetString("grepped").value_or("").find("created.txt") !=
-          std::string_view::npos);
-    CHECK(out.GetString("found").value_or("").find("seed.txt") !=
-          std::string_view::npos);
-    CHECK(out.GetString("listed").value_or("").find("created.txt") !=
-          std::string_view::npos);
+    for (const auto& [k, v] :
+         std::array<std::pair<const char*, const char*>, 5>{
+             {{"initial", "beta target"},
+              {"edited", "hello codemode"},
+              {"grepped", "created.txt"},
+              {"found", "seed.txt"},
+              {"listed", "created.txt"}}}) {
+      CAPTURE(k);
+      CheckHas(out.GetString(k).value_or(""), v);
+    }
     CHECK(h.ReadDisk("sub/created.txt") == "hello codemode\nsecond line\n");
-    CHECK(obs_exec ==
-          std::vector<std::string>{"codemode:start", "codemode:finish"});
-    CHECK(obs_out.empty());
-  }
+    CHECK(oex == std::vector<std::string>{"codemode:start", "codemode:finish"});
+    CHECK(oout.empty());
 
-  SUBCASE(
-      "mounts normalized jsName and raw bracket aliases on frozen Proxy with "
-      "first-come collisions and ranked near-match TypeError") {
-    ToolHarness h;
-    auto reg_echo = [&](std::string name, std::string tag) {
-      h.Register(
+    ToolHarness p;
+    auto reg = [&](std::string name, std::string tag) {
+      p.Register(
           {.schema = {.name = std::move(name),
-                      .description = "echo tool",
+                      .description = "echo",
                       .parameters_json = R"({"type":"object"})"},
            .read_only = true,
-           .start = [tag = std::move(tag)](
-                        const ToolCallRequest& req,
-                        DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-             done(DynamicToolResult{.content = tag + ":" + req.arguments});
+           .start = [t = std::move(tag)](const auto& r, auto d) -> AsyncOp {
+             d(DynamicToolResult{.content = t + ":" + r.arguments});
              return {};
            }});
     };
-    reg_echo("svc-alpha.get", "first");
-    reg_echo("svc_alpha-get", "second");
-    reg_echo("9digits-tool", "num");
-
-    const auto out = h.CodeJson(R"(
-      let mutateThrew = false, typoTypeError = false, typoMessage = "", mcpTypoMessage = "";
-      try { tools.injected = () => {}; } catch (e) { mutateThrew = e instanceof TypeError; }
-      try { void tools.raed; } catch (e) { typoTypeError = e instanceof TypeError; typoMessage = String(e.message || e); }
-      try { void tools.svc_alpha_gte; } catch (e) { mcpTypoMessage = String(e.message || e); }
-      return {
-        viaJs: await tools.svc_alpha_get({ k: 1 }),
-        viaRaw1: await tools["svc-alpha.get"]({ k: 2 }),
-        viaRaw2: await tools["svc_alpha-get"]({ k: 3 }),
-        viaNumJs: await tools._9digits_tool({ k: 4 }),
-        viaNumRaw: await tools["9digits-tool"]({ k: 5 }),
-        mutateThrew, typoTypeError, typoMessage, mcpTypoMessage,
-      };
+    reg("svc-alpha.get", "first");
+    reg("svc_alpha-get", "second");
+    reg("9digits-tool", "num");
+    const auto po = p.CodeJson(R"(
+      let mut=false, tte=false, tmsg="", mmsg="";
+      try{tools.injected=()=>{};}catch(e){mut=e instanceof TypeError;}
+      try{void tools.raed;}catch(e){tte=e instanceof TypeError;tmsg=String(e.message||e);}
+      try{void tools.svc_alpha_gte;}catch(e){mmsg=String(e.message||e);}
+      return {viaJs:await tools.svc_alpha_get({k:1}), viaRaw1:await tools["svc-alpha.get"]({k:2}),
+        viaRaw2:await tools["svc_alpha-get"]({k:3}), viaNumJs:await tools._9digits_tool({k:4}),
+        viaNumRaw:await tools["9digits-tool"]({k:5}), mut, tte, tmsg, mmsg};
     )");
-    CHECK(out.GetString("viaJs").value_or("").starts_with("first:"));
-    CHECK(out.GetString("viaRaw1").value_or("").starts_with("first:"));
-    CHECK(out.GetString("viaRaw2").value_or("").starts_with("second:"));
-    CHECK(out.GetString("viaNumJs").value_or("").starts_with("num:"));
-    CHECK(out.GetString("viaNumRaw").value_or("").starts_with("num:"));
-    CheckAllTrue(out, {"mutateThrew", "typoTypeError"});
-    CHECK(out.GetString("typoMessage").value_or("").find("read") !=
-          std::string_view::npos);
-    CHECK(out.GetString("mcpTypoMessage").value_or("").find("svc_alpha_get") !=
-          std::string_view::npos);
-  }
-}
+    for (const auto& [k, pfx] :
+         std::array<std::pair<const char*, const char*>, 5>{
+             {{"viaJs", "first:"},
+              {"viaRaw1", "first:"},
+              {"viaRaw2", "second:"},
+              {"viaNumJs", "num:"},
+              {"viaNumRaw", "num:"}}}) {
+      CAPTURE(k);
+      CHECK(po.GetString(k).value_or("").starts_with(pfx));
+    }
+    CheckAllTrue(po, {"mut", "tte"});
+    CheckHas(po.GetString("tmsg").value_or(""), "read");
+    CheckHas(po.GetString("mmsg").value_or(""), "svc_alpha_get");
 
-TEST_CASE(
-    "Codemode: visibility checks allow direct/deferred and block "
-    "model-only/hidden/excluded") {
-  SUBCASE(
-      "calls registered deferred MCP tools directly while blocking model-only, "
-      "hidden, inactive, and excluded tools") {
-    ToolHarness h{
+    ToolHarness v{
         {.selection = {.cli_tools = std::vector<std::string>{"-edit"},
                        .exclude_tools = {"write", "mcp__blocked__*"}}}};
-    h.Register(MakeStaticDynamicTool("custom_model_only", "ok",
+    v.Register(MakeStaticDynamicTool("custom_model_only", "ok",
                                      ToolExposure::kModelOnly));
-    h.Register(
+    v.Register(
         MakeStaticDynamicTool("custom_hidden", "ok", ToolExposure::kHidden));
-
     McpConfig cfg;
     auto def = MakeFakeStdioMcpServer("def", "normal", ToolExposure::kDeferred);
     def.tool_exposure.emplace_back("fail_tool", ToolExposure::kHidden);
     cfg.servers = {
         std::move(def),
         MakeFakeStdioMcpServer("blocked", "normal", ToolExposure::kDeferred)};
-    auto host = StartMcpHostSync(h.loop, h.pipeline, cfg);
+    auto host = StartMcpHostSync(v.loop, v.pipeline, cfg);
     REQUIRE(host.has_value());
-    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__def__echo").has_value());
-
-    const auto out = h.CodeJson(R"(
-      const isBlocked = n => { try { void tools[n]; return false; } catch (e) { return e instanceof TypeError; } };
-      return {
-        deferredRes: await tools.mcp__def__echo({ text: "hello-deferred" }),
-        codemodeBlocked: isBlocked("codemode"),
-        toolSearchBlocked: isBlocked("tool_search"),
-        customModelOnlyBlocked: isBlocked("custom_model_only"),
-        customHiddenBlocked: isBlocked("custom_hidden"),
-        mcpHiddenBlocked: isBlocked("mcp__def__fail_tool"),
-        excludedBuiltinBlocked: isBlocked("write"),
-        cliMinusBuiltinBlocked: isBlocked("edit"),
-        excludedDeferredBlocked: isBlocked("mcp__blocked__echo"),
-        inactiveBuiltinBlocked: isBlocked("grep"),
-      };
+    CHECK_FALSE(FindToolSchema(v.pipeline, "mcp__def__echo").has_value());
+    const auto vo = v.CodeJson(R"(
+      const blk=n=>{try{void tools[n];return false;}catch(e){return e instanceof TypeError;}};
+      return {res:await tools.mcp__def__echo({text:"hello-deferred"}),
+        b:{cm:blk("codemode"),ts:blk("tool_search"),mo:blk("custom_model_only"),
+           hd:blk("custom_hidden"),mh:blk("mcp__def__fail_tool"),
+           wr:blk("write"),ed:blk("edit"),bl:blk("mcp__blocked__echo"),gr:blk("grep")}};
     )");
-    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__def__echo").has_value());
-    CHECK(out.GetString("deferredRes").value_or("").find("hello-deferred") !=
-          std::string_view::npos);
-    CheckAllTrue(
-        out, {"codemodeBlocked", "toolSearchBlocked", "customModelOnlyBlocked",
-              "customHiddenBlocked", "mcpHiddenBlocked",
-              "excludedBuiltinBlocked", "cliMinusBuiltinBlocked",
-              "excludedDeferredBlocked", "inactiveBuiltinBlocked"});
+    CHECK_FALSE(FindToolSchema(v.pipeline, "mcp__def__echo").has_value());
+    CheckHas(vo.GetString("res").value_or(""), "hello-deferred");
+    CheckAllBoolFieldsTrue(RequireField(vo, "b"), 9U);
     host->Stop();
-  }
 
-  SUBCASE(
-      "rejects nested call if a tool becomes hidden or model-only mid-script") {
-    ToolHarness h;
-    h.Register(
-        {.schema = {.name = "flip_hide",
-                    .parameters_json = R"({"type":"object"})"},
-         .read_only = false,
-         .start = [&](const ToolCallRequest&,
-                      DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-           (void)h.pipeline.UpdateToolExposure("ephemeral_tool",
-                                               ToolExposure::kHidden);
-           (void)h.pipeline.UpdateToolExposure("promoted_model_only",
-                                               ToolExposure::kModelOnly);
-           done(DynamicToolResult{.content = "flipped"});
-           return {};
-         }});
-    h.Register(MakeStaticDynamicTool("ephemeral_tool", "ran"));
-    h.Register(MakeStaticDynamicTool("promoted_model_only", "ran"));
-
-    const auto out = h.CodeJson(R"(
-      const fnH = tools.ephemeral_tool, fnM = tools.promoted_model_only;
-      const before = await fnH({});
-      await tools.flip_hide({});
-      let hiddenErr = "", modelOnlyErr = "";
-      try { await fnH({}); } catch (e) { hiddenErr = String(e.message || e); }
-      try { await fnM({}); } catch (e) { modelOnlyErr = String(e.message || e); }
-      return { before, hiddenErr, modelOnlyErr };
+    ToolHarness fl;
+    fl.Register({.schema = {.name = "flip_hide",
+                            .parameters_json = R"({"type":"object"})"},
+                 .read_only = false,
+                 .start = [&](const auto&, auto d) -> AsyncOp {
+                   (void)fl.pipeline.UpdateToolExposure("ephemeral_tool",
+                                                        ToolExposure::kHidden);
+                   (void)fl.pipeline.UpdateToolExposure(
+                       "promoted_model_only", ToolExposure::kModelOnly);
+                   d(DynamicToolResult{.content = "flipped"});
+                   return {};
+                 }});
+    fl.Register(MakeStaticDynamicTool("ephemeral_tool", "ran"));
+    fl.Register(MakeStaticDynamicTool("promoted_model_only", "ran"));
+    const auto fo = fl.CodeJson(R"(
+      const fnH=tools.ephemeral_tool, fnM=tools.promoted_model_only;
+      const before=await fnH({}); await tools.flip_hide({});
+      let hErr="", mErr="";
+      try{await fnH({});}catch(e){hErr=String(e.message||e);}
+      try{await fnM({});}catch(e){mErr=String(e.message||e);}
+      return {before, hErr, mErr};
     )");
-    CHECK(out.GetString("before") == "ran");
-    CHECK(out.GetString("hiddenErr").value_or("").find("hidden") !=
-          std::string_view::npos);
-    CHECK(out.GetString("modelOnlyErr").value_or("").find("model-only") !=
-          std::string_view::npos);
+    CHECK(fo.GetString("before") == "ran");
+    CheckHas(fo.GetString("hErr").value_or(""), "hidden");
+    CheckHas(fo.GetString("mErr").value_or(""), "model-only");
   }
-}
 
-TEST_CASE("Codemode: bounded concurrency, write serialization, and call cap") {
-  SUBCASE(
-      "runs read_only nested calls concurrently up to configured cap and "
-      "serializes non-read_only nested calls") {
+  SUBCASE("bounded concurrency, write serialization, call cap, and big IPC") {
     ToolHarness h{{.codemode = {.max_concurrent_nested_calls = 3U}}};
-    std::size_t ro_cur = 0, ro_peak = 0, rw_cur = 0, rw_peak = 0;
-    std::vector<std::string> rw_log;
+    std::size_t rc = 0, rp = 0, wc = 0, wp = 0;
+    std::vector<std::string> wlog;
     h.Register(MakeDelayedTool(
-        h.loop, "slow_ro", 25ms, "ro", /*read_only=*/true, false,
-        [&](const auto&) { ro_peak = std::max(ro_peak, ++ro_cur); },
-        [&](const auto&) { --ro_cur; }, [&] { --ro_cur; }));
+        h.loop, "slow_ro", 25ms, "ro", true, false,
+        [&](const auto&) { rp = std::max(rp, ++rc); },
+        [&](const auto&) { --rc; }, [&] { --rc; }));
     h.Register(MakeDelayedTool(
-        h.loop, "slow_rw", 15ms, "rw", /*read_only=*/false, false,
-        [&](const auto& req) {
-          rw_peak = std::max(rw_peak, ++rw_cur);
-          rw_log.push_back("start:" + req.arguments);
+        h.loop, "slow_rw", 15ms, "rw", false, false,
+        [&](const auto& r) {
+          wp = std::max(wp, ++wc);
+          wlog.push_back("start:" + r.arguments);
         },
-        [&](const auto& req) {
-          rw_log.push_back("end:" + req.arguments);
-          --rw_cur;
+        [&](const auto& r) {
+          wlog.push_back("end:" + r.arguments);
+          --wc;
         },
-        [&] { --rw_cur; }));
-
+        [&] { --wc; }));
     const auto out = h.CodeJson(R"(
-      const roResults = await Promise.all([1,2,3,4,5,6,7].map(i => tools.slow_ro({ i })));
-      const rwResults = await Promise.all([1,2,3].map(i => tools.slow_rw({ i })));
+      const ro=await Promise.all([1,2,3,4,5,6,7].map(i=>tools.slow_ro({i})));
+      const rw=await Promise.all([1,2,3].map(i=>tools.slow_rw({i})));
       await Promise.all([
-        tools.write({ path: "seq.txt", content: "v1\n" }),
-        tools.edit({ path: "seq.txt", edits: [{ old_text: "v1", new_text: "v2" }] }),
-        tools.edit({ path: "seq.txt", edits: [{ old_text: "v2", new_text: "v3" }] }),
-      ]);
-      return { roCount: roResults.length, rwCount: rwResults.length, finalFile: await tools.read({ path: "seq.txt" }) };
+        tools.write({path:"seq.txt",content:"v1\n"}),
+        tools.edit({path:"seq.txt",edits:[{old_text:"v1",new_text:"v2"}]}),
+        tools.edit({path:"seq.txt",edits:[{old_text:"v2",new_text:"v3"}]})]);
+      return {roCount:ro.length, rwCount:rw.length, finalFile:await tools.read({path:"seq.txt"})};
     )");
-    CHECK(ro_peak == 3U);
-    CHECK(rw_peak == 1U);
-    CHECK(rw_log ==
-          std::vector<std::string>{R"(start:{"i":1})", R"(end:{"i":1})",
-                                   R"(start:{"i":2})", R"(end:{"i":2})",
-                                   R"(start:{"i":3})", R"(end:{"i":3})"});
-    CHECK(out.GetInt64("roCount") == 7);
-    CHECK(out.GetInt64("rwCount") == 3);
-    CHECK(out.GetString("finalFile").value_or("").find("v3") !=
-          std::string_view::npos);
+    CHECK(rp == 3U);
+    CHECK(wp == 1U);
+    CHECK(wlog == std::vector<std::string>{
+                      R"(start:{"i":1})", R"(end:{"i":1})", R"(start:{"i":2})",
+                      R"(end:{"i":2})", R"(start:{"i":3})", R"(end:{"i":3})"});
+    CheckIntFields(out, {{"roCount", 7}, {"rwCount", 3}});
+    CheckHas(out.GetString("finalFile").value_or(""), "v3");
+
+    ToolHarness cap{{.codemode = {.max_tool_calls = 4U}}};
+    cap.Write("f.txt", "ok\n");
+    const auto ok = cap.Code(
+        R"(for(let i=0;i<4;++i)await tools.read({path:"f.txt"});return "exactly-4-ok";)");
+    CHECK(ok.success);
+    CheckHas(ok.content, "exactly-4-ok");
+    const auto ov = cap.Code(
+        "text('before-cap');"
+        "for(let i=0;i<6;++i){try{await "
+        "tools.read({path:'f.txt'});}catch(_){text('caught-cap-bug');}}"
+        "return 'sneaked-past-cap';");
+    CheckStop(ov, ErrorCode::kToolExecutionFailed, "call_limit_exceeded",
+              {"before-cap"}, {"caught-cap-bug", "sneaked-past-cap"});
+
+    h.Register(MakeStaticDynamicTool("big_echo", std::string(140'000U, 'Z')));
+    const auto big = h.CodeJson(
+        "const pad=\"" + std::string(135'000U, 'A') +
+        R"(";const got=await tools.big_echo({});return {padLen:pad.length,gotLen:got.length,endsZ:got.endsWith("ZZZ")};)");
+    CheckIntFields(big, {{"padLen", 135'000}, {"gotLen", 140'000}});
+    CHECK(big.GetBool("endsZ") == true);
   }
 
-  SUBCASE(
-      "enforces max_tool_calls cap and terminates uncatchably with "
-      "CallLimitExceeded") {
-    ToolHarness h{{.codemode = {.max_tool_calls = 4U}}};
-    h.Write("f.txt", "ok\n");
-    const auto at_cap = h.Code(R"(
-      for (let i = 0; i < 4; ++i) await tools.read({ path: "f.txt" });
-      return "exactly-4-ok";
-    )");
-    CHECK(at_cap.success);
-    CHECK(at_cap.content.find("exactly-4-ok") != std::string::npos);
-
-    const auto over = h.Code(R"(
-      text("before-cap");
-      for (let i = 0; i < 6; ++i) {
-        try { await tools.read({ path: "f.txt" }); } catch (_) { text("caught-cap-bug"); }
-      }
-      return "sneaked-past-cap";
-    )");
-    CHECK_FALSE(over.success);
-    CHECK(over.content.find("before-cap") != std::string::npos);
-    CheckContainsNone(over.content, {"caught-cap-bug", "sneaked-past-cap"});
-    CHECK(ToolDetails(over).GetString("script_stop") == "call_limit_exceeded");
-  }
-}
-
-TEST_CASE(
-    "Codemode: MCP structured output and nested bash programmatic contracts") {
-  SUBCASE(
-      "MCP tools declaring outputSchema resolve to parsed structuredContent "
-      "even when isError is true; unstructured tools resolve to text or "
-      "reject") {
+  SUBCASE("MCP structured output and nested bash contracts") {
     ToolHarness h;
     McpConfig cfg;
     cfg.servers = {
         MakeFakeStdioMcpServer("st", "structured", ToolExposure::kDeferred)};
     auto host = StartMcpHostSync(h.loop, h.pipeline, cfg);
     REQUIRE(host.has_value());
-
     const auto out = h.CodeJson(R"(
-      const okStruct = await tools.mcp__st__structured_ok({});
-      const errStruct = await tools.mcp__st__structured_err({});
-      const plainText = await tools.mcp__st__plain_echo({ hello: "world" });
-      let plainFailIsError = false, plainFailMsg = "";
-      try { await tools.mcp__st__plain_fail({}); } catch (e) { plainFailIsError = e instanceof Error; plainFailMsg = String(e.message || e); }
-      return {
-        okSum: okStruct.sum, okItemsLen: okStruct.items.length,
-        errOk: errStruct.ok, errCode: errStruct.code,
-        plainIsString: typeof plainText === "string",
-        plainHasWorld: String(plainText).includes("world"),
-        plainFailIsError, plainFailMsg,
-      };
+      const okS=await tools.mcp__st__structured_ok({});
+      const errS=await tools.mcp__st__structured_err({});
+      const pt=await tools.mcp__st__plain_echo({hello:"world"});
+      let pfErr=false, pfMsg="";
+      try{await tools.mcp__st__plain_fail({});}catch(e){pfErr=e instanceof Error;pfMsg=String(e.message||e);}
+      return {okSum:okS.sum, okItemsLen:okS.items.length, errOk:errS.ok, errCode:errS.code,
+        plainIsString:typeof pt==="string", plainHasWorld:String(pt).includes("world"),
+        plainFailIsError:pfErr, plainFailMsg:pfMsg};
     )");
-    CHECK(out.GetInt64("okSum") == 7);
-    CHECK(out.GetInt64("okItemsLen") == 2);
+    CheckIntFields(out, {{"okSum", 7}, {"okItemsLen", 2}, {"errCode", 422}});
     CHECK(out.GetBool("errOk") == false);
-    CHECK(out.GetInt64("errCode") == 422);
     CheckAllTrue(out, {"plainIsString", "plainHasWorld", "plainFailIsError"});
-    CHECK(out.GetString("plainFailMsg").value_or("").find("plain-boom") !=
-          std::string_view::npos);
-
+    CheckHas(out.GetString("plainFailMsg").value_or(""), "plain-boom");
     const auto top =
-        h.Call("mcp__st__plain_echo", R"({"hello":"top"})", "mcp_top_plain");
+        h.Call("mcp__st__plain_echo", R"({"hello":"top"})", "mcp_top");
     CHECK(top.success);
     REQUIRE(top.structured_json.has_value());
-    CHECK(top.structured_json->find("top") != std::string::npos);
+    CheckHas(*top.structured_json, "top");
     host->Stop();
-  }
 
-  SUBCASE(
-      "nested bash resolves on zero/non-zero Exited and OrphanedPipe, rejects "
-      "on TimedOut and disabled backgrounding, and uses 1 MiB output budget") {
-    ToolHarness h{{.bash = {.background_tasks_enabled = true,
-                            .termination_grace = 150ms,
-                            .orphan_pipe_drain = 80ms,
-                            .background_launch_window = 50ms}},
-                  /*with_artifacts=*/true};
-    const auto out = h.CodeJson(R"(
-      const okRes = await tools.bash({ command: "printf 'hello\\n'" });
-      const emptyRes = await tools.bash({ command: "true" });
-      const nonZeroRes = await tools.bash({ command: "printf 'bad\\n'; exit 7" });
-      const orphanRes = await tools.bash({ command: "(sleep 10 &) ; printf 'orphan-ok\\n'; exit 3" });
-      let bgRejected = false, timeoutRejected = false, timeoutMsg = "";
-      try { await tools.bash({ command: "echo hi", background: true }); } catch (e) { bgRejected = e instanceof Error; }
-      try { await tools.bash({ command: "sleep 10", timeout: 0.1 }); } catch (e) { timeoutRejected = e instanceof Error; timeoutMsg = String(e.message || e); }
-      const medRes = await tools.bash({ command: "head -c 120000 /dev/zero | tr '\\0' 'A'" });
-      const bigRes = await tools.bash({ command: "head -c 1250000 /dev/zero | tr '\\0' 'B'" });
-      const spillSnippet = bigRes.spill_path ? await tools.read({ path: bigRes.spill_path, limit: 2 }) : "";
-      return {
-        okOutput: okRes.output, okExit: okRes.exit_code, okStop: okRes.execution_stop,
-        okTrunc: okRes.truncated, okHasSpill: "spill_path" in okRes, okWallType: typeof okRes.wall_time_ms,
-        emptyOutput: emptyRes.output, nonZeroOutput: nonZeroRes.output, nonZeroExit: nonZeroRes.exit_code,
-        nonZeroStop: nonZeroRes.execution_stop, orphanOutput: orphanRes.output, orphanExit: orphanRes.exit_code,
-        orphanStop: orphanRes.execution_stop, bgRejected, timeoutRejected, timeoutMsg,
-        medLen: medRes.output.length, medTrunc: medRes.truncated, bigTrunc: bigRes.truncated,
-        bigHasSpill: typeof bigRes.spill_path === "string" && bigRes.spill_path.length > 0,
-        spillReadable: spillSnippet.includes("BBBB"),
-      };
+    ToolHarness bh{{.bash = {.background_tasks_enabled = true,
+                             .termination_grace = 150ms,
+                             .orphan_pipe_drain = 80ms,
+                             .background_launch_window = 50ms}},
+                   true};
+    const auto bo = bh.CodeJson(R"(
+      const ok=await tools.bash({command:"printf 'hello\\n'"});
+      const em=await tools.bash({command:"true"});
+      const nz=await tools.bash({command:"printf 'bad\\n'; exit 7"});
+      const orp=await tools.bash({command:"(sleep 10 &) ; printf 'orphan-ok\\n'; exit 3"});
+      let bgRej=false, toRej=false, toMsg="";
+      try{await tools.bash({command:"echo hi",background:true});}catch(e){bgRej=e instanceof Error;}
+      try{await tools.bash({command:"sleep 10",timeout:0.1});}catch(e){toRej=e instanceof Error;toMsg=String(e.message||e);}
+      const med=await tools.bash({command:"head -c 120000 /dev/zero | tr '\\0' 'A'"});
+      const big=await tools.bash({command:"head -c 1250000 /dev/zero | tr '\\0' 'B'"});
+      const sp=big.spill_path?await tools.read({path:big.spill_path,limit:2}):"";
+      return {okOutput:ok.output, okExit:ok.exit_code, okStop:ok.execution_stop,
+        okTrunc:ok.truncated, okHasSpill:"spill_path" in ok, okWallType:typeof ok.wall_time_ms,
+        emptyOutput:em.output, nonZeroOutput:nz.output, nonZeroExit:nz.exit_code,
+        nonZeroStop:nz.execution_stop, orphanOutput:orp.output, orphanExit:orp.exit_code,
+        orphanStop:orp.execution_stop, bgRej, toRej, toMsg, medLen:med.output.length,
+        medTrunc:med.truncated, bigTrunc:big.truncated,
+        bigHasSpill:typeof big.spill_path==="string"&&big.spill_path.length>0,
+        spillOk:sp.includes("BBBB")};
     )");
-    CHECK_FALSE(h.pipeline.HasActiveBackgroundJobs());
-    CHECK(out.GetString("okOutput") == "hello\n");
-    CHECK(out.GetInt64("okExit") == 0);
-    CHECK(out.GetString("okStop") == "exited");
-    CHECK(out.GetBool("okTrunc") == false);
-    CHECK(out.GetBool("okHasSpill") == false);
-    CHECK(out.GetString("okWallType") == "number");
-    CHECK(out.GetString("emptyOutput") == "");
-    CHECK(out.GetString("nonZeroOutput") == "bad\n");
-    CHECK(out.GetInt64("nonZeroExit") == 7);
-    CHECK(out.GetString("nonZeroStop") == "exited");
-    CHECK(out.GetString("orphanOutput").value_or("").find("orphan-ok") !=
-          std::string_view::npos);
-    CHECK(out.GetInt64("orphanExit") == 3);
-    CHECK(out.GetString("orphanStop") == "orphaned_pipe");
-    CHECK(out.GetInt64("medLen") == 120000);
-    CHECK(out.GetBool("medTrunc") == false);
-    CHECK(out.GetString("timeoutMsg").value_or("").find("timed out") !=
-          std::string_view::npos);
-    CheckAllTrue(out, {"bgRejected", "timeoutRejected", "bigTrunc",
-                       "bigHasSpill", "spillReadable"});
+    CHECK_FALSE(bh.pipeline.HasActiveBackgroundJobs());
+    CheckStrFields(bo, {{"okOutput", "hello\n"},
+                        {"okStop", "exited"},
+                        {"okWallType", "number"},
+                        {"emptyOutput", ""},
+                        {"nonZeroOutput", "bad\n"},
+                        {"nonZeroStop", "exited"},
+                        {"orphanStop", "orphaned_pipe"}});
+    CheckIntFields(bo, {{"okExit", 0},
+                        {"nonZeroExit", 7},
+                        {"orphanExit", 3},
+                        {"medLen", 120000}});
+    CheckBoolFields(bo, {{"okTrunc", false},
+                         {"okHasSpill", false},
+                         {"medTrunc", false},
+                         {"bgRej", true},
+                         {"toRej", true},
+                         {"bigTrunc", true},
+                         {"bigHasSpill", true},
+                         {"spillOk", true}});
+    CheckHas(bo.GetString("orphanOutput").value_or(""), "orphan-ok");
+    CheckHas(bo.GetString("toMsg").value_or(""), "timed out");
   }
 }
 
-TEST_CASE(
-    "Codemode: cascading cancellation aborts in-flight nested calls and "
-    "reaps child processes") {
-  SUBCASE(
-      "early return, exit(), and uncaught error immediately cancel unawaited "
-      "in-flight nested calls") {
+TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
+  SUBCASE("cascading cancel, timeout/token/early-return bash reaping") {
     for (std::string_view mode : {"return", "exit", "throw"}) {
       CAPTURE(mode);
       ToolHarness h;
-      bool hang_started = false, hang_cancelled = false;
+      bool hs = false, hc = false;
       h.Register(MakeDelayedTool(
           h.loop, "hang_ro", 30s, "late", true, false,
-          [&](const auto&) { hang_started = true; }, {},
-          [&] { hang_cancelled = true; }));
+          [&](const auto&) { hs = true; }, {}, [&] { hc = true; }));
       h.Register(MakeDelayedTool(h.loop, "fast_ro", 20ms, "fast-ok", true));
-
-      std::string script =
-          "void tools.hang_ro({});\nawait tools.fast_ro({});\n";
-      script += (mode == "return") ? "return 'ended-early';\n"
-                : (mode == "exit") ? "text('exited-early');\nexit();\n"
-                                   : "throw new Error('early-throw');\n";
-      const auto r = h.Code(script);
-      CHECK(hang_started);
-      CHECK(hang_cancelled);
+      std::string s = "void tools.hang_ro({});\nawait tools.fast_ro({});\n";
+      s += mode == "return" ? "return 'ended-early';"
+           : mode == "exit" ? "text('exited-early');exit();"
+                            : "throw new Error('early-throw');";
+      const auto r = h.Code(s);
+      CHECK(hs);
+      CHECK(hc);
       if (mode == "throw") {
         CHECK_FALSE(r.success);
-        CHECK(r.content.find("early-throw") != std::string::npos);
+        CheckHas(r.content, "early-throw");
       } else {
         CHECK(r.success);
       }
     }
-  }
 
-  SUBCASE("timeout cancels in-flight nested bash subprocess with no orphan") {
     ToolHarness h{
         {.bash = {.termination_grace = 150ms, .interrupt_settle_wait = 300ms}}};
-    const std::string pid_file = h.Path("timeout_child.pid");
-    const auto r = h.Code("await tools.bash({ command: \"echo $$ > '" +
-                              pid_file + "'; exec sleep 30\" });",
-                          "cm_to", std::uint64_t{250});
-    CHECK_FALSE(r.success);
-    CHECK(r.error.code == ErrorCode::kTimeout);
-    CHECK(ToolDetails(r).GetString("script_stop") == "timed_out");
-    const auto pid = ReadPidFile(pid_file);
-    REQUIRE(pid.has_value());
-    CHECK(IsPidGone(*pid));
-  }
+    const std::string tpf = h.Path("timeout_child.pid");
+    CheckStop(h.Code("await tools.bash({command:\"echo $$ > '" + tpf +
+                         "'; exec sleep 30\"});",
+                     "cm_to", std::uint64_t{250}),
+              ErrorCode::kTimeout, "timed_out");
+    const auto tpid = ReadPidFile(tpf);
+    REQUIRE(tpid.has_value());
+    CHECK(IsPidGone(*tpid));
 
-  SUBCASE("outer CancelToken and early return both reap nested bash children") {
-    ToolHarness h{
-        {.bash = {.termination_grace = 150ms, .interrupt_settle_wait = 300ms}}};
-    auto wait_pid_then = [&](const std::string& pid_file,
-                             std::optional<std::vector<ToolOutcome>>& outs,
-                             std::optional<pid_t>& found_pid,
-                             std::function<void()> on_ready) {
-      const auto dl = EventLoop::Now() + 5s;
-      auto poll = std::make_shared<std::function<void()>>();
-      *poll = [&, pid_file, dl, poll, on_ready = std::move(on_ready)]() {
-        found_pid = ReadPidFile(pid_file);
-        if (found_pid.has_value() || EventLoop::Now() >= dl ||
-            outs.has_value()) {
-          on_ready();
-          return;
-        }
-        (void)h.loop.ScheduleTimerAfter(10ms, *poll);
-      };
-      (void)h.loop.ScheduleTimerAfter(10ms, *poll);
-    };
-
-    // 1. Outer CancelToken
+    // Outer CancelToken + partial output & summary
     {
-      const std::string pid_file = h.Path("cancel_child.pid");
+      const std::string pf = h.Path("cancel_child.pid");
+      CancelSource cs;
+      std::optional<std::vector<ToolOutcome>> outs;
+      std::optional<pid_t> pid;
       const std::vector<ToolCallRequest> calls{
           {.id = "cm_cancel",
            .name = "codemode",
-           .arguments =
-               MakeCodeArgs("await tools.bash({ command: \"echo $$ > '" +
-                            pid_file + "'; exec sleep 30\" });")}};
-      pike::CancelSource cs;
-      std::optional<std::vector<ToolOutcome>> outs;
-      std::optional<pid_t> pid;
-      auto op = pike::StartTask(
-          h.loop, h.pipeline.ExecuteBatch(calls, {}, cs.Token()),
-          [&](auto res) { outs.emplace(std::move(res)); });
-      wait_pid_then(pid_file, outs, pid, [&] { cs.Cancel(); });
+           .arguments = MakeCodeArgs(
+               "await tools.write({path:'aborted_side.txt',content:'kept'});"
+               "text('partial-before-abort');console.log('log-before-abort');"
+               "await tools.bash({command:\"echo $$ > '" +
+               pf + "'; exec sleep 30\"});")}};
+      auto op =
+          StartTask(h.loop, h.pipeline.ExecuteBatch(calls, {}, cs.Token()),
+                    [&](auto r) { outs.emplace(std::move(r)); });
+      WaitPidThen(h.loop, pf, outs, pid, [&] { cs.Cancel(); });
       REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 10s).has_value());
       REQUIRE(outs.has_value());
       REQUIRE(outs->size() == 1U);
-      CHECK_FALSE((*outs)[0].success);
-      CHECK((*outs)[0].error.code == ErrorCode::kCancelled);
-      CHECK(ToolDetails((*outs)[0]).GetString("script_stop") == "aborted");
+      const auto& r = (*outs)[0];
+      CheckStop(r, ErrorCode::kCancelled, "aborted",
+                {"partial-before-abort", "log-before-abort",
+                 "side effects are not undone", "write", "bash"});
+      CHECK(h.ReadDisk("aborted_side.txt") == "kept");
+      CheckUintFields(ToolDetails(r), {{"nested_calls_total", 2U},
+                                       {"nested_calls_ok", 1U},
+                                       {"nested_calls_cancelled", 1U}});
       REQUIRE(pid.has_value());
       CHECK(IsPidGone(*pid));
     }
 
-    // 2. Early return with unawaited bash
+    // Early return with unawaited bash
     {
       h.Register(
           MakeStaticDynamicTool("pid_ready", "ready", ToolExposure::kHidden));
-      const std::string pid_file = h.Path("early_return_child.pid");
-      const std::vector<ToolCallRequest> calls{
-          {.id = "cm_early_return",
-           .name = "codemode",
-           .arguments = MakeCodeArgs(
-               "void tools.bash({ command: \"echo $$ > '" + pid_file +
-               "'; exec sleep 30\" });\n"
-               "while (true) { const hits = await searchTools('pid_ready'); "
-               "if (hits.some(h => h.name === 'pid_ready')) break; }\n"
-               "return 'returned-while-bash-running';\n")}};
+      const std::string pf = h.Path("early_return_child.pid");
       std::optional<std::vector<ToolOutcome>> outs;
       std::optional<pid_t> pid;
-      auto op =
-          pike::StartTask(h.loop, h.pipeline.ExecuteBatch(calls),
-                          [&](auto res) { outs.emplace(std::move(res)); });
-      wait_pid_then(pid_file, outs, pid, [&] {
+      const std::vector<ToolCallRequest> calls{
+          {.id = "cm_er",
+           .name = "codemode",
+           .arguments = MakeCodeArgs(
+               "void tools.bash({command:\"echo $$ > '" + pf +
+               "'; exec sleep 30\"});"
+               "while(true){const hs=await searchTools('pid_ready');"
+               "if(hs.some(h=>h.name==='pid_ready'))break;}"
+               "return 'returned-while-bash-running';")}};
+      auto op = StartTask(h.loop, h.pipeline.ExecuteBatch(calls),
+                          [&](auto r) { outs.emplace(std::move(r)); });
+      WaitPidThen(h.loop, pf, outs, pid, [&] {
         (void)h.pipeline.UpdateToolExposure("pid_ready",
                                             ToolExposure::kDeferred);
       });
@@ -924,300 +696,177 @@ TEST_CASE(
       REQUIRE(outs.has_value());
       REQUIRE(outs->size() == 1U);
       CHECK((*outs)[0].success);
-      CHECK((*outs)[0].content.find("returned-while-bash-running") !=
-            std::string::npos);
+      CheckHas((*outs)[0].content, "returned-while-bash-running");
       REQUIRE(pid.has_value());
       CHECK(IsPidGone(*pid));
     }
   }
-}
 
-TEST_CASE("Codemode: memory limit, stack overflow, and output caps") {
   SUBCASE(
-      "memory limit classifies single and gradual exhaustion as MemoryLimit "
-      "and preserves partial output") {
-    ToolHarness h{
-        {.codemode = {.memory_limit_bytes = std::uint64_t{4} * 1024U * 1024U}}};
-    for (std::string_view code : {
-             std::string_view{"text('before-big-oom'); try { return new "
-                              "Uint8Array(16*1024*1024).length; } catch (e) { "
-                              "text('caught-oom-bug:' + e); }"},
-             std::string_view{"text('before-gradual-oom'); const c=[]; try { "
-                              "while(true) c.push('x'.repeat(4096)); } catch "
-                              "(e) { text('caught-oom-bug:' + e); }"},
-         }) {
+      "memory limit, stack overflow, worker caps, regex, clamping, SIGKILL") {
+    ToolHarness mh{{.codemode = {.memory_limit_bytes = 4ULL << 20}}};
+    for (const char* code : {"text('before-big-oom');try{return new "
+                             "Uint8Array(16*1024*1024).length;}"
+                             "catch(e){text('caught-oom-bug:'+e);}",
+                             "text('before-gradual-oom');const "
+                             "c=[];try{while(true)c.push('x'.repeat(4096));}"
+                             "catch(e){text('caught-oom-bug:'+e);}"}) {
       CAPTURE(code);
-      const auto r = h.Code(code);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == ErrorCode::kToolExecutionFailed);
-      CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-      CHECK(r.content.find("before-") != std::string::npos);
-      CHECK(r.content.find("caught-oom-bug") == std::string::npos);
-      CHECK(ToolDetails(r).GetString("script_stop") == "memory_limit");
+      CheckStop(mh.Code(code), ErrorCode::kToolExecutionFailed, "memory_limit",
+                {"before-"}, {"caught-oom-bug"});
     }
-  }
 
-  SUBCASE(
-      "deep recursion terminates cleanly with a stack overflow RangeError") {
     ToolHarness h;
-    const auto caught = h.Code(R"(
-      function r(n) { return r(n + 1) + 1; }
-      try { r(0); return "unexpected"; }
-      catch (e) { return e.name + ":" + (e.message.toLowerCase().includes("stack") ? "stack" : e.message); }
-    )");
+    const auto caught = h.Code(
+        "function r(n){return r(n+1)+1;}"
+        "try{r(0);return 'x';}catch(e){return "
+        "e.name+':'+(e.message.toLowerCase().includes('stack')?'stack':e."
+        "message);}");
     CHECK(caught.success);
-    CHECK(caught.content.find("RangeError:stack") != std::string::npos);
+    CheckHas(caught.content, "RangeError:stack");
+    CheckStop(h.Code("function b(n){return b(n+1)+1;}return b(0);"),
+              ErrorCode::kToolExecutionFailed, "script_error", {"RangeError"});
 
-    const auto uncaught =
-        h.Code("function b(n) { return b(n + 1) + 1; } return b(0);");
-    CHECK_FALSE(uncaught.success);
-    CHECK(uncaught.content.find("RangeError") != std::string::npos);
-    CHECK(ToolDetails(uncaught).GetString("script_stop") == "script_error");
-  }
-
-  SUBCASE("worker output caps enforce max chars and max items with notice") {
     {
-      ToolHarness h{{.codemode = {.worker_max_output_chars = 256U}}};
-      const auto r = h.Code(
-          R"(text("A".repeat(150)); text("B".repeat(200)); text("C".repeat(50));)");
+      ToolHarness ch{{.codemode = {.worker_max_output_chars = 256U}}};
+      const auto r = ch.Code(
+          "text('A'.repeat(150));text('B'.repeat(200));text('C'.repeat(50));");
       CHECK(r.success);
       CheckContainsAll(r.content, {"AAAA", "worker output cap"});
-      CHECK(r.content.find("CCCC") == std::string::npos);
+      CheckLacks(r.content, "CCCC");
       CHECK(ToolDetails(r).GetBool("worker_output_truncated") == true);
     }
     {
-      ToolHarness h{{.codemode = {.worker_max_output_items = 5U}}};
-      const auto r =
-          h.Code(R"(for (let i = 1; i <= 12; ++i) text("item-" + i);)");
+      ToolHarness ih{{.codemode = {.worker_max_output_items = 5U}}};
+      const auto r = ih.Code("for(let i=1;i<=12;++i)text('item-'+i);");
       CHECK(r.success);
       CheckContainsAll(r.content, {"item-1", "item-5", "worker output cap"});
-      CHECK(r.content.find("item-6") == std::string::npos);
+      CheckLacks(r.content, "item-6");
       CHECK(ToolDetails(r).GetBool("worker_output_truncated") == true);
     }
-  }
-}
 
-TEST_CASE(
-    "Codemode: catastrophic RegExp timeout, partial output streaming, "
-    "WorkerFailed, clamping, and executed-call summaries") {
-  SUBCASE(
-      "catastrophic RegExp backtracking terminates at deadline without "
-      "stalling EventLoop and keeps partial output") {
-    ToolHarness h;
     int ticks = 0;
-    bool done = false;
+    bool rdone = false;
     auto tick = std::make_shared<std::function<void()>>();
     *tick = [&] {
-      if (done) return;
+      if (rdone) return;
       ++ticks;
       (void)h.loop.ScheduleTimerAfter(15ms, *tick);
     };
     (void)h.loop.ScheduleTimerAfter(15ms, *tick);
-
-    const std::vector<ToolCallRequest> calls{
-        {.id = "cm_regex",
+    std::optional<std::vector<ToolOutcome>> ro;
+    const auto t0 = EventLoop::Now();
+    const std::vector<ToolCallRequest> rcalls{
+        {.id = "cm_rx",
          .name = "codemode",
          .arguments = MakeCodeArgs(
-             "text('before-catastrophic-regex'); console.log('regex-started'); "
-             "return /^(a+)+$/.test('a'.repeat(32) + '!');",
+             "text('before-catastrophic-regex');console.log('regex-started');"
+             "return /^(a+)+$/.test('a'.repeat(32)+'!');",
              std::uint64_t{180})}};
-    std::optional<std::vector<ToolOutcome>> outs;
-    const auto t0 = EventLoop::Now();
-    auto op =
-        pike::StartTask(h.loop, h.pipeline.ExecuteBatch(calls), [&](auto res) {
-          done = true;
-          outs.emplace(std::move(res));
-        });
+    auto op = StartTask(h.loop, h.pipeline.ExecuteBatch(rcalls), [&](auto res) {
+      rdone = true;
+      ro.emplace(std::move(res));
+    });
     REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
     CHECK(EventLoop::Now() - t0 < 3s);
     CHECK(ticks >= 3);
-    REQUIRE(outs.has_value());
-    REQUIRE(outs->size() == 1U);
-    const auto& r = outs->front();
-    CHECK_FALSE(r.success);
-    CHECK(r.error.code == ErrorCode::kTimeout);
-    CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CheckContainsAll(r.content, {"before-catastrophic-regex", "regex-started"});
-    CHECK(ToolDetails(r).GetString("script_stop") == "timed_out");
-  }
+    REQUIRE(ro.has_value());
+    REQUIRE(ro->size() == 1U);
+    CheckStop((*ro)[0], ErrorCode::kTimeout, "timed_out",
+              {"before-catastrophic-regex", "regex-started"});
 
-  SUBCASE(
-      "non-success outcomes retain partial output and executed nested-call "
-      "summary stating side effects are not undone") {
-    struct Case {
-      std::string_view label, tail, stop;
+    struct StopCase {
+      std::string_view lbl, tail, stop;
       ErrorCode err;
-      std::optional<std::uint64_t> timeout_ms{};
+      std::optional<std::uint64_t> to{};
     };
-    const std::vector<Case> cases{
-        {"script_error", "throw new Error('boom-after-write');\n",
-         "script_error", ErrorCode::kToolExecutionFailed},
-        {"stalled", "await new Promise(() => {});\n", "stalled",
-         ErrorCode::kToolExecutionFailed},
-        {"memory_limit", "const b = new Uint8Array(16 * 1024 * 1024);\n",
-         "memory_limit", ErrorCode::kToolExecutionFailed},
-        {"call_limit",
-         "await tools.read({ path: 'side.txt' });\nawait tools.read({ path: "
-         "'side.txt' });\n",
-         "call_limit_exceeded", ErrorCode::kToolExecutionFailed},
-        {"timed_out", "await tools.bash({ command: 'sleep 30' });\n",
-         "timed_out", ErrorCode::kTimeout, std::uint64_t{200}},
-    };
-    ToolHarness h{
+    ToolHarness sh{
         {.bash = {.termination_grace = 100ms, .interrupt_settle_wait = 250ms},
-         .codemode = {.max_tool_calls = 2U,
-                      .memory_limit_bytes = std::uint64_t{4} * 1024U * 1024U}}};
-
-    for (const auto& c : cases) {
-      CAPTURE(c.label);
-      const std::string lbl{c.label};
-      const auto r =
-          h.Code("await tools.write({ path: 'side.txt', content: 'persisted-" +
-                     lbl + "' });\ntext('partial-text-" + lbl +
-                     "');\nconsole.warn('partial-warn-" + lbl + "');\n" +
-                     std::string{c.tail},
-                 "cm_1", c.timeout_ms);
-      CHECK_FALSE(r.success);
-      CHECK(r.error.code == c.err);
-      CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-      CheckContainsAll(r.content, {"partial-text-" + lbl, "partial-warn-" + lbl,
-                                   "side effects are not undone", "write"});
-      CHECK(h.ReadDisk("side.txt") == "persisted-" + lbl);
+         .codemode = {.max_tool_calls = 2U, .memory_limit_bytes = 4ULL << 20}}};
+    for (const auto& c : std::vector<StopCase>{
+             {"script_error", "throw new Error('boom-after-write');",
+              "script_error", ErrorCode::kToolExecutionFailed},
+             {"stalled", "await new Promise(()=>{});", "stalled",
+              ErrorCode::kToolExecutionFailed},
+             {"memory_limit", "const b=new Uint8Array(16*1024*1024);",
+              "memory_limit", ErrorCode::kToolExecutionFailed},
+             {"call_limit",
+              "await tools.read({path:'side.txt'});await "
+              "tools.read({path:'side.txt'});",
+              "call_limit_exceeded", ErrorCode::kToolExecutionFailed},
+             {"timed_out", "await tools.bash({command:'sleep 30'});",
+              "timed_out", ErrorCode::kTimeout, std::uint64_t{200}}}) {
+      CAPTURE(c.lbl);
+      const std::string l{c.lbl};
+      const auto r = sh.Code(
+          "await tools.write({path:'side.txt',content:'persisted-" + l +
+              "'});text('partial-text-" + l + "');console.warn('partial-warn-" +
+              l + "');" + std::string{c.tail},
+          "cm_1", c.to);
+      CheckStop(r, c.err, c.stop,
+                {"partial-text-" + l, "partial-warn-" + l,
+                 "side effects are not undone", "write"});
+      CHECK(sh.ReadDisk("side.txt") == "persisted-" + l);
       const auto det = ToolDetails(r);
-      CHECK(det.GetString("script_stop") == c.stop);
       CHECK(det.GetUint64("nested_calls_total").value_or(0U) >= 1U);
       CHECK(det.GetUint64("nested_calls_ok").value_or(0U) >= 1U);
-      if (c.stop == "timed_out") {
+      if (c.stop == "timed_out")
         CHECK(det.GetUint64("nested_calls_cancelled").value_or(0U) >= 1U);
-      }
     }
-  }
 
-  SUBCASE(
-      "Aborted preserves incrementally streamed partial output and executed "
-      "nested-call summary") {
-    ToolHarness h{
-        {.bash = {.termination_grace = 100ms, .interrupt_settle_wait = 250ms}}};
-    const std::string pid_file = h.Path("abort_partial.pid");
-    const std::vector<ToolCallRequest> calls{
-        {.id = "cm_abort_partial",
-         .name = "codemode",
-         .arguments = MakeCodeArgs(
-             "await tools.write({ path: 'aborted_side.txt', content: 'kept' "
-             "});\n"
-             "text('partial-before-abort');\nconsole.log('log-before-abort');\n"
-             "await tools.bash({ command: \"echo $$ > '" +
-             pid_file + "'; exec sleep 30\" });\n")}};
-    pike::CancelSource cs;
-    std::optional<std::vector<ToolOutcome>> outs;
-    auto op =
-        pike::StartTask(h.loop, h.pipeline.ExecuteBatch(calls, {}, cs.Token()),
-                        [&](auto res) { outs.emplace(std::move(res)); });
-    const auto dl = EventLoop::Now() + 5s;
-    auto poll = std::make_shared<std::function<void()>>();
-    *poll = [&] {
-      if (ReadPidFile(pid_file).has_value() || EventLoop::Now() >= dl ||
-          outs.has_value()) {
-        cs.Cancel();
-        return;
-      }
-      (void)h.loop.ScheduleTimerAfter(10ms, *poll);
-    };
-    (void)h.loop.ScheduleTimerAfter(10ms, *poll);
-
-    REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 10s).has_value());
-    REQUIRE(outs.has_value());
-    const auto& r = outs->front();
-    CHECK_FALSE(r.success);
-    CHECK(r.error.code == ErrorCode::kCancelled);
-    CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CheckContainsAll(r.content,
-                     {"partial-before-abort", "log-before-abort",
-                      "side effects are not undone", "write", "bash"});
-    CHECK(h.ReadDisk("aborted_side.txt") == "kept");
-    const auto det = ToolDetails(r);
-    CHECK(det.GetString("script_stop") == "aborted");
-    CHECK(det.GetUint64("nested_calls_total") == 2U);
-    CHECK(det.GetUint64("nested_calls_ok") == 1U);
-    CHECK(det.GetUint64("nested_calls_cancelled") == 1U);
-  }
-
-  SUBCASE("timeout_ms default and clamping are enforced and disclosed") {
-    ToolHarness h{
+    ToolHarness cl{
         {.codemode = {.default_timeout_ms = 140U, .max_timeout_ms = 180U}}};
-    const auto def = h.Code("while (true) {}");
-    CHECK_FALSE(def.success);
-    CHECK(def.error.code == ErrorCode::kTimeout);
-    const auto ddet = ToolDetails(def);
-    CHECK(ddet.GetString("script_stop") == "timed_out");
-    CHECK(ddet.GetUint64("effective_timeout_ms") == 140U);
-    CHECK(ddet.GetBool("timeout_clamped") == false);
+    const auto def = cl.Code("while(true){}");
+    CheckStop(def, ErrorCode::kTimeout, "timed_out");
+    CHECK(ToolDetails(def).GetUint64("effective_timeout_ms") == 140U);
+    CHECK(ToolDetails(def).GetBool("timeout_clamped") == false);
+    const auto cmp =
+        cl.Code("return 'fast-clamped';", "cm_1", std::uint64_t{999'999U});
+    CHECK(cmp.success);
+    CheckContainsAll(cmp.content, {"fast-clamped", "timeout clamped"});
+    const auto cd = ToolDetails(cmp);
+    CHECK(cd.GetBool("timeout_clamped") == true);
+    CheckUintFields(cd, {{"effective_timeout_ms", 180U},
+                         {"requested_timeout_ms", 999'999U}});
 
-    const auto clamp =
-        h.Code("return 'fast-clamped';", "cm_1", std::uint64_t{999'999U});
-    CHECK(clamp.success);
-    CheckContainsAll(clamp.content, {"fast-clamped", "timeout clamped"});
-    const auto cdet = ToolDetails(clamp);
-    CHECK(cdet.GetBool("timeout_clamped") == true);
-    CHECK(cdet.GetUint64("effective_timeout_ms") == 180U);
-    CHECK(cdet.GetUint64("requested_timeout_ms") == 999'999U);
-  }
-
-  SUBCASE(
-      "WorkerFailed classifies SIGKILL of live worker while preserving partial "
-      "output and cancelling in-flight nested calls") {
-    ToolHarness h;
-    bool nested_cancelled = false;
-    pid_t killed_pid = -1;
+    bool nc = false;
+    pid_t kpid = -1;
     h.Register({.schema = {.name = "wait_for_worker_kill",
                            .parameters_json = R"({"type":"object"})"},
                 .read_only = true,
-                .start = [&](const ToolCallRequest&,
-                             DynamicTool::CompletionCallback) -> pike::AsyncOp {
-                  const auto op = h.loop.CreateOp();
+                .start = [&](const auto&, auto) -> AsyncOp {
+                  const auto id = h.loop.CreateOp();
                   (void)h.loop.ScheduleTimer(EventLoop::Now() + 1ms, [&] {
-                    killed_pid = FindCodemodeWorkerPid();
-                    if (killed_pid > 1) (void)::kill(killed_pid, SIGKILL);
+                    kpid = FindWorkerPid();
+                    if (kpid > 1) (void)::kill(kpid, SIGKILL);
                   });
-                  return {.op = op, .cancel = [&, op] {
-                            nested_cancelled = true;
-                            h.loop.Complete(op);
+                  return {.op = id, .cancel = [&, id] {
+                            nc = true;
+                            h.loop.Complete(id);
                           }};
                 }});
-    const auto r = h.Code(R"JS(
-      text("partial-before-sigkill"); console.warn("log-before-sigkill");
-      await tools.wait_for_worker_kill({}); return "unreachable";
-    )JS");
-    CHECK(killed_pid > 1);
-    CHECK_FALSE(r.success);
-    CHECK(r.error.code == ErrorCode::kSubprocessFailed);
-    CHECK(r.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CheckContainsAll(
-        r.content, {"[codemode worker_failed after ", "partial-before-sigkill",
-                    "log-before-sigkill", "side effects are not undone"});
-    CHECK(nested_cancelled);
-    const auto det = ToolDetails(r);
-    CHECK(det.GetString("script_stop") == "worker_failed");
-    CHECK(det.GetUint64("nested_calls_cancelled") == 1U);
+    const auto wf = h.Code(
+        "text('partial-before-sigkill');console.warn('log-before-sigkill');"
+        "await tools.wait_for_worker_kill({});return 'unreachable';");
+    CHECK(kpid > 1);
+    CheckStop(wf, ErrorCode::kSubprocessFailed, "worker_failed",
+              {"[codemode worker_failed after ", "partial-before-sigkill",
+               "log-before-sigkill", "side effects are not undone"});
+    CHECK(nc);
+    CHECK(ToolDetails(wf).GetUint64("nested_calls_cancelled") == 1U);
   }
-}
 
-TEST_CASE(
-    "Codemode: Read Budget output shaping, max_output_tokens override, and "
-    "session-scoped Output Spill with read continuation") {
-  SUBCASE(
-      "exceeding default 2000-line Read Budget keeps head+tail, spills to "
-      "session artifacts dir, and is inspectable via read(path, offset, "
-      "limit)") {
-    ToolHarness h{{.bash_session_env = {.session_id = "sess-spill-42"}},
-                  /*with_artifacts=*/true};
+  SUBCASE("Read Budget shaping, max_output_tokens, and Output Spill") {
+    ToolHarness h{{.bash_session_env = {.session_id = "sess-spill-42"}}, true};
     const auto r = h.Code(
-        R"(const l=[]; for (let i=1; i<=2500; ++i) l.push("LINE-"+String(i).padStart(4,"0")); return l.join("\n");)",
+        "const l=[];for(let "
+        "i=1;i<=2500;++i)l.push('LINE-'+String(i).padStart(4,'0'));return "
+        "l.join('\\n');",
         "cm_spill_lines");
     CHECK(r.success);
     CheckContainsAll(r.content,
                      {"LINE-0001", "LINE-2500", "omitted", "read(path="});
-    CHECK(r.content.find("LINE-0500") == std::string::npos);
+    CheckLacks(r.content, "LINE-0500");
     REQUIRE(r.spilled_output_path.has_value());
     CheckContainsAll(*r.spilled_output_path,
                      {"sess-spill-42", "cm_spill_lines.log"});
@@ -1225,326 +874,214 @@ TEST_CASE(
     REQUIRE(r.structured_json.has_value());
     CheckContainsNone(*r.structured_json, {"LINE-0001", "LINE-2500"});
     const auto det = ParseJson(*r.structured_json);
-    CHECK(det.GetString("script_stop") == "completed");
+    CheckStrFields(det, {{"script_stop", "completed"},
+                         {"spill_path", *r.spilled_output_path}});
     CHECK(det.GetBool("truncated") == true);
-    CHECK(det.GetString("spill_path") == *r.spilled_output_path);
     CHECK(det.GetUint64("total_lines") == 2500U);
-
     const auto rd = h.ReadSpill(*r.spilled_output_path, 500, 5, "rd_spill");
     CHECK(rd.success);
     CheckContainsAll(rd.content, {"LINE-0500", "LINE-0504"});
-  }
 
-  SUBCASE(
-      "default 50000-char Read Budget spills and max_output_tokens overrides "
-      "both downward and upward") {
-    ToolHarness h;
-    const std::string sixty_k =
-        R"(const l=[]; for (let i=1; i<=120; ++i) l.push("ROW-"+String(i).padStart(3,"0")+"-"+"x".repeat(492)); return l.join("\n");)";
+    const std::string sk =
+        "const l=[];for(let "
+        "i=1;i<=120;++i)l.push('ROW-'+String(i).padStart(3,'0')+'-'+'x'.repeat("
+        "492));return l.join('\\n');";
+    const auto dr = h.Code(sk, "cm_60k_default");
+    CHECK(dr.success);
+    CheckContainsAll(dr.content, {"ROW-001-", "ROW-120-"});
+    CheckLacks(dr.content, "ROW-020-");
+    REQUIRE(dr.spilled_output_path.has_value());
 
-    const auto def_r = h.Code(sixty_k, "cm_60k_default");
-    CHECK(def_r.success);
-    CheckContainsAll(def_r.content, {"ROW-001-", "ROW-120-"});
-    CHECK(def_r.content.find("ROW-020-") == std::string::npos);
-    REQUIRE(def_r.spilled_output_path.has_value());
+    const auto up = h.Code(sk, "cm_60k_raised", std::nullopt, 20'000U);
+    CHECK(up.success);
+    CHECK_FALSE(up.spilled_output_path.has_value());
+    CheckContainsAll(up.content, {"ROW-001-", "ROW-060-", "ROW-120-"});
+    CHECK(ToolDetails(up).GetBool("truncated") == false);
 
-    const auto raised =
-        h.Code(sixty_k, "cm_60k_raised", std::nullopt, std::uint64_t{20'000U});
-    CHECK(raised.success);
-    CHECK_FALSE(raised.spilled_output_path.has_value());
-    CheckContainsAll(raised.content, {"ROW-001-", "ROW-060-", "ROW-120-"});
-    CHECK(ToolDetails(raised).GetBool("truncated") == false);
-
-    const auto low = h.Code(
-        R"(const o=[]; for (let i=1; i<=40; ++i) o.push("SMALL-"+String(i).padStart(2,"0")+"-"+"y".repeat(70)); return o.join("\n");)",
-        "cm_low_budget", std::nullopt, std::uint64_t{200U});
-    CHECK(low.success);
-    CheckContainsAll(low.content, {"SMALL-01-", "SMALL-40-"});
-    CHECK(low.content.find("SMALL-20-") == std::string::npos);
-    REQUIRE(low.spilled_output_path.has_value());
-    const auto rd = h.ReadSpill(*low.spilled_output_path, 20, 2, "rd_low");
-    CHECK(rd.success);
-    CHECK(rd.content.find("SMALL-20-") != std::string::npos);
+    const auto lo = h.Code(
+        "const o=[];for(let "
+        "i=1;i<=40;++i)o.push('SMALL-'+String(i).padStart(2,'0')+'-'+'y'."
+        "repeat(70));return o.join('\\n');",
+        "cm_low_budget", std::nullopt, 200U);
+    CHECK(lo.success);
+    CheckContainsAll(lo.content, {"SMALL-01-", "SMALL-40-"});
+    CheckLacks(lo.content, "SMALL-20-");
+    REQUIRE(lo.spilled_output_path.has_value());
+    const auto lrd = h.ReadSpill(*lo.spilled_output_path, 20, 2, "rd_low");
+    CHECK(lrd.success);
+    CheckHas(lrd.content, "SMALL-20-");
 
     const auto cjk = h.Code(
-        "const o=[]; for (let i=1; i<=100; ++i) "
-        "o.push('CJK-'+i+'-'+'\\u4e2d\\u6587'.repeat(100)); return "
-        "o.join('\\n');",
+        "const o=[];for(let "
+        "i=1;i<=100;++i)o.push('CJK-'+i+'-'+'\\u4e2d\\u6587'.repeat(100));"
+        "return o.join('\\n');",
         "cm_cjk_budget");
     CHECK(cjk.success);
     CheckContainsAll(cjk.content, {"CJK-1-", "CJK-100-"});
     REQUIRE(cjk.spilled_output_path.has_value());
+
+    const auto er = h.Code(
+        "await tools.write({path:'kept_before_err.txt',content:'ok'});"
+        "const l=[];for(let "
+        "i=1;i<=2500;++i)l.push('PARTIAL-'+String(i).padStart(4,'0'));"
+        "text(l.join('\\n'));throw new Error('boom-after-big-output');",
+        "cm_err_spill");
+    CheckStop(er, ErrorCode::kToolExecutionFailed, "script_error",
+              {"boom-after-big-output", "PARTIAL-0001", "PARTIAL-2500",
+               "side effects are not undone"},
+              {"PARTIAL-0500"});
+    REQUIRE(er.spilled_output_path.has_value());
+    const auto ed = ToolDetails(er);
+    CHECK(ed.GetString("spill_path") == *er.spilled_output_path);
+    CHECK(ed.GetBool("truncated") == true);
+    CHECK(ed.GetUint64("nested_calls_ok") == 1U);
   }
 
-  SUBCASE(
-      "oversized partial output on failing script spills cleanly while keeping "
-      "diagnostics and executed nested-call summary") {
-    ToolHarness h{{.bash_session_env = {.session_id = "sess-err-spill"}},
-                  /*with_artifacts=*/true};
-    const auto r = h.Code(R"(
-      await tools.write({ path: "kept_before_err.txt", content: "ok" });
-      const l = [];
-      for (let i = 1; i <= 2500; ++i) l.push("PARTIAL-" + String(i).padStart(4, "0"));
-      text(l.join("\n"));
-      throw new Error("boom-after-big-output");
-    )",
-                          "cm_err_spill");
-    CHECK_FALSE(r.success);
-    CHECK(r.error.code == ErrorCode::kToolExecutionFailed);
-    CheckContainsAll(r.content,
-                     {"boom-after-big-output", "PARTIAL-0001", "PARTIAL-2500",
-                      "side effects are not undone"});
-    CHECK(r.content.find("PARTIAL-0500") == std::string::npos);
-    REQUIRE(r.spilled_output_path.has_value());
-    const auto det = ToolDetails(r);
-    CHECK(det.GetString("script_stop") == "script_error");
-    CHECK(det.GetBool("truncated") == true);
-    CHECK(det.GetString("spill_path") == *r.spilled_output_path);
-    CHECK(det.GetUint64("nested_calls_ok") == 1U);
-  }
-}
-
-TEST_CASE(
-    "Codemode: progress updates stream throttled body-free snapshots and "
-    "terminal metadata") {
-  SUBCASE(
-      "coalesces rapid nested-call bursts, flushes on completion, bounds "
-      "previews and call list, and stays strictly body-free") {
-    std::vector<ToolProgressUpdate> updates;
+  SUBCASE("progress streaming, cancel flush, and re-entrant destroy") {
+    std::vector<ToolProgressUpdate> upd;
     std::vector<std::string> starts;
-    std::size_t out_chunks = 0U;
+    std::size_t och = 0U;
     ToolHarness h{
         {.observer =
-             [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase p) {
-               if (p == ToolPipeline::ExecutionPhase::kStarted) {
-                 starts.push_back(req.name);
-               }
+             [&](const auto& r, Phase p) {
+               if (p == Phase::kStarted) starts.push_back(r.name);
              },
-         .output_observer =
-             [&](const pike::tools::ToolOutputChunk&) { ++out_chunks; },
-         .progress_observer =
-             [&](const ToolProgressUpdate& u) { updates.push_back(u); }}};
-    h.Register(MakeStaticDynamicTool(
-        "fast_echo", "SECRET_FAST_BODY_SHOULD_NOT_LEAK_TO_PROGRESS"));
+         .output_observer = [&](const auto&) { ++och; },
+         .progress_observer = [&](const auto& u) { upd.push_back(u); }}};
+    h.Register(MakeStaticDynamicTool("fast_echo", "SECRET_FAST_BODY_NO_LEAK"));
     h.Register(MakeDelayedTool(h.loop, "slow_step", 140ms,
-                               "SECRET_SLOW_BODY_SHOULD_NOT_LEAK", true, true));
-    h.Register(
-        {.schema = {.name = "big_err",
-                    .parameters_json = R"({"type":"object"})"},
-         .read_only = true,
-         .start = [](const ToolCallRequest&,
-                     DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-           done(pike::Fail(ErrorCode::kToolExecutionFailed,
-                           "LONG_ERR_" + std::string(700U, 'E')));
-           return {};
-         }});
-
-    const auto r = h.Code(R"(
-      await tools.slow_step({ payload: "A".repeat(400) });
-      for (let i = 0; i < 22; ++i) await tools.fast_echo({ idx: i });
-      try { await tools.big_err({ reason: "check-err-trunc" }); } catch (_) {}
-      return "SCRIPT_SECRET_RETURN_BODY";
-    )",
-                          "cm_prog_1");
+                               "SECRET_SLOW_BODY_NO_LEAK", true, true));
+    h.Register({.schema = {.name = "big_err",
+                           .parameters_json = R"({"type":"object"})"},
+                .read_only = true,
+                .start = [](const auto&, auto d) -> AsyncOp {
+                  d(Fail(ErrorCode::kToolExecutionFailed,
+                         "LONG_ERR_" + std::string(700U, 'E')));
+                  return {};
+                }});
+    const auto r = h.Code(
+        "await tools.slow_step({payload:'A'.repeat(400)});"
+        "for(let i=0;i<22;++i)await tools.fast_echo({idx:i});"
+        "try{await tools.big_err({reason:'check-err-trunc'});}catch(_){}"
+        "return 'SCRIPT_SECRET_RETURN_BODY';",
+        "cm_prog_1");
     REQUIRE(r.success);
-    const std::size_t at_done = updates.size();
+    const std::size_t at_done = upd.size();
     REQUIRE(PumpLoopFor(h.loop, 130ms, 2s).has_value());
-    CHECK(updates.size() == at_done);
+    CHECK(upd.size() == at_done);
     CHECK(starts == std::vector<std::string>{"codemode"});
-    CHECK(out_chunks == 0U);
-    REQUIRE(updates.size() >= 2U);
-    CHECK(updates.size() < 20U);
+    CHECK(och == 0U);
+    REQUIRE(upd.size() >= 2U);
+    CHECK(upd.size() < 20U);
+    CHECK(upd.front().tool_call_id == "cm_prog_1");
+    CHECK(upd.front().tool_name == "codemode");
 
-    CHECK(updates.front().tool_call_id == "cm_prog_1");
-    CHECK(updates.front().tool_name == "codemode");
-    const auto first = ParseCodemodeProgressJson(updates.front().progress_json);
-    CHECK(first.nested_calls_total == 1U);
-    CHECK(first.nested_calls_running == 1U);
-    REQUIRE(first.calls.size() == 1U);
-    CHECK(first.calls[0].id == 1U);
-    CHECK(first.calls[0].name == "slow_step");
-    CHECK(first.calls[0].status == "running");
-    CHECK_FALSE(first.calls[0].duration_ms.has_value());
-    CHECK_FALSE(first.calls[0].args_preview.empty());
-    CHECK(first.calls[0].args_preview.size() <= 200U);
-    CHECK(first.calls[0].args_preview.ends_with("..."));
-
-    for (const auto& u : updates) {
+    const auto f = ParseCodemodeProgressJson(upd.front().progress_json);
+    CHECK(f.nested_calls_total == 1U);
+    CHECK(f.nested_calls_running == 1U);
+    REQUIRE(f.calls.size() == 1U);
+    CHECK(f.calls[0].id == 1U);
+    CHECK(f.calls[0].name == "slow_step");
+    CHECK(f.calls[0].status == "running");
+    CHECK_FALSE(f.calls[0].duration_ms.has_value());
+    CHECK_FALSE(f.calls[0].args_preview.empty());
+    CHECK(f.calls[0].args_preview.size() <= 200U);
+    CHECK(f.calls[0].args_preview.ends_with("..."));
+    for (const auto& u : upd)
       CheckContainsNone(u.progress_json,
                         {"SECRET_FAST_BODY", "SECRET_SLOW_BODY",
                          "SCRIPT_SECRET_RETURN_BODY"});
-    }
-    const auto last = ParseCodemodeProgressJson(updates.back().progress_json);
-    CHECK(last.nested_calls_total == 24U);
-    CHECK(last.nested_calls_running == 0U);
-    CHECK(last.nested_calls_ok == 23U);
-    CHECK(last.nested_calls_failed == 1U);
-    CHECK(last.nested_calls_cancelled == 0U);
-    CHECK(last.calls_truncated);
-    CHECK(last.calls.size() == 20U);
-    CHECK(last.calls.back().name == "big_err");
-    CHECK(last.calls.back().status == "error");
-    CHECK(last.calls.back().duration_ms.has_value());
-    REQUIRE(last.calls.back().error_preview.has_value());
-    CHECK(last.calls.back().error_preview->size() <= 500U);
-    CHECK(last.calls.back().error_preview->starts_with("LONG_ERR_"));
-    CHECK(last.calls.back().error_preview->ends_with("..."));
+    auto chk_final = [](const auto& x) {
+      CHECK(x.nested_calls_total == 24U);
+      CHECK(x.nested_calls_ok == 23U);
+      CHECK(x.nested_calls_failed == 1U);
+      CHECK(x.nested_calls_cancelled == 0U);
+      CHECK(x.calls_truncated);
+      CHECK(x.calls.size() == 20U);
+      CHECK(x.calls.back().name == "big_err");
+      CHECK(x.calls.back().status == "error");
+      REQUIRE(x.calls.back().error_preview.has_value());
+      CHECK(x.calls.back().error_preview->size() <= 500U);
+    };
+    const auto l = ParseCodemodeProgressJson(upd.back().progress_json);
+    CHECK(l.nested_calls_running == 0U);
+    CHECK(l.calls.back().duration_ms.has_value());
+    chk_final(l);
+    CHECK(l.calls.back().error_preview->starts_with("LONG_ERR_"));
+    CHECK(l.calls.back().error_preview->ends_with("..."));
 
     REQUIRE(r.structured_json.has_value());
     CheckContainsNone(*r.structured_json,
                       {"SECRET_FAST_BODY", "SCRIPT_SECRET_RETURN_BODY"});
-    const auto det = ParseCodemodeDetailsJson(*r.structured_json);
-    CHECK(det.script_stop == "completed");
-    CHECK(det.wall_time_ms >= 100U);
-    CHECK(det.budget_used.lines >= 1U);
-    CHECK(det.budget_used.chars > 0U);
-    CHECK(det.budget_used.est_tokens > 0U);
-    CHECK(det.nested_calls_total == 24U);
-    CHECK(det.nested_calls_ok == 23U);
-    CHECK(det.nested_calls_failed == 1U);
-    CHECK(det.nested_calls_cancelled == 0U);
-    CHECK(det.calls_truncated);
-    CHECK(det.calls.size() == 20U);
-    CHECK(det.calls.back().name == "big_err");
-    CHECK(det.calls.back().status == "error");
-    REQUIRE(det.calls.back().error_preview.has_value());
-    CHECK(det.calls.back().error_preview->size() <= 500U);
-  }
+    const auto d = ParseCodemodeDetailsJson(*r.structured_json);
+    CHECK(d.script_stop == "completed");
+    CHECK(d.wall_time_ms >= 100U);
+    CHECK(d.budget_used.lines >= 1U);
+    CHECK(d.budget_used.chars > 0U);
+    CHECK(d.budget_used.est_tokens > 0U);
+    chk_final(d);
 
-  SUBCASE(
-      "cancellation immediately flushes cancelled call status and emits zero "
-      "late updates") {
-    ToolHarness h;
-    std::vector<ToolProgressUpdate> updates;
-    h.pipeline.SetProgressObserver(
-        [&](const ToolProgressUpdate& u) { updates.push_back(u); });
-    h.Register(
-        MakeDelayedTool(h.loop, "hang_tool", 10s, "too-late", true, true));
-
-    const std::vector<ToolCallRequest> calls{
-        {.id = "cm_prog_cancel",
+    ToolHarness ch;
+    std::vector<ToolProgressUpdate> cupd;
+    ch.pipeline.SetProgressObserver([&](const auto& u) { cupd.push_back(u); });
+    ch.Register(
+        MakeDelayedTool(ch.loop, "hang_tool", 10s, "too-late", true, true));
+    std::vector<ToolOutcome> couts;
+    const auto dop = ch.loop.CreateOp();
+    const std::vector<ToolCallRequest> ccalls{
+        {.id = "cm_pc",
          .name = "codemode",
-         .arguments = MakeCodeArgs("await tools.hang_tool({ k: 'v' });")}};
-    std::vector<ToolOutcome> outs;
-    const auto done_op = h.loop.CreateOp();
-    const auto batch_op = h.pipeline.StartBatch(calls, [&](auto res) {
-      outs = std::move(res);
-      h.loop.Complete(done_op);
+         .arguments = MakeCodeArgs("await tools.hang_tool({k:'v'});")}};
+    const auto bop = ch.pipeline.StartBatch(ccalls, [&](auto res) {
+      couts = std::move(res);
+      ch.loop.Complete(dop);
     });
     const auto dl = EventLoop::Now() + 5s;
-    auto cancel_when = std::make_shared<std::function<void()>>();
-    *cancel_when = [&] {
-      if (!updates.empty() || EventLoop::Now() >= dl) {
-        (void)h.pipeline.Cancel(batch_op);
+    auto cw = std::make_shared<std::function<void()>>();
+    *cw = [&] {
+      if (!cupd.empty() || EventLoop::Now() >= dl) {
+        (void)ch.pipeline.Cancel(bop);
         return;
       }
-      (void)h.loop.ScheduleTimerAfter(5ms, *cancel_when);
+      (void)ch.loop.ScheduleTimerAfter(5ms, *cw);
     };
-    (void)h.loop.ScheduleTimerAfter(5ms, *cancel_when);
+    (void)ch.loop.ScheduleTimerAfter(5ms, *cw);
+    REQUIRE(ch.loop.RunUntil(dop, EventLoop::Now() + 5s).has_value());
+    const std::size_t ac = cupd.size();
+    REQUIRE(PumpLoopFor(ch.loop, 130ms, 2s).has_value());
+    CHECK(cupd.size() == ac);
+    REQUIRE(couts.size() == 1U);
+    CHECK_FALSE(couts[0].success);
+    REQUIRE(cupd.size() >= 2U);
+    const auto clast = ParseCodemodeProgressJson(cupd.back().progress_json);
+    CHECK(clast.nested_calls_total == 1U);
+    CHECK(clast.nested_calls_running == 0U);
+    CHECK(clast.nested_calls_cancelled == 1U);
+    REQUIRE(clast.calls.size() == 1U);
+    CHECK(clast.calls[0].status == "cancelled");
+    REQUIRE(couts[0].structured_json.has_value());
+    const auto cdet = ParseCodemodeDetailsJson(*couts[0].structured_json);
+    CHECK(cdet.script_stop == "aborted");
+    CHECK(cdet.nested_calls_cancelled == 1U);
+    REQUIRE(cdet.calls.size() == 1U);
+    CHECK(cdet.calls[0].status == "cancelled");
 
-    REQUIRE(h.loop.RunUntil(done_op, EventLoop::Now() + 5s).has_value());
-    const std::size_t at_cancel = updates.size();
-    REQUIRE(PumpLoopFor(h.loop, 130ms, 2s).has_value());
-    CHECK(updates.size() == at_cancel);
-    REQUIRE(outs.size() == 1U);
-    CHECK_FALSE(outs[0].success);
-    REQUIRE(updates.size() >= 2U);
-
-    const auto last = ParseCodemodeProgressJson(updates.back().progress_json);
-    CHECK(last.nested_calls_total == 1U);
-    CHECK(last.nested_calls_running == 0U);
-    CHECK(last.nested_calls_cancelled == 1U);
-    REQUIRE(last.calls.size() == 1U);
-    CHECK(last.calls[0].status == "cancelled");
-
-    REQUIRE(outs[0].structured_json.has_value());
-    const auto det = ParseCodemodeDetailsJson(*outs[0].structured_json);
-    CHECK(det.script_stop == "aborted");
-    CHECK(det.nested_calls_cancelled == 1U);
-    REQUIRE(det.calls.size() == 1U);
-    CHECK(det.calls[0].status == "cancelled");
-  }
-
-  SUBCASE(
-      "destroying ToolPipeline synchronously inside ProgressObserver is safe") {
     EventLoop loop;
-    pike::test::TempDir ws;
+    TempDir ws;
     auto p = std::make_unique<ToolPipeline>(
         loop, ToolPipeline::Config{.workspace_root = ws.Path()});
-    const auto destroyed_op = loop.CreateOp();
-    p->SetProgressObserver([&](const ToolProgressUpdate&) {
+    const auto dest = loop.CreateOp();
+    p->SetProgressObserver([&](const auto&) {
       p.reset();
-      loop.Complete(destroyed_op);
+      loop.Complete(dest);
     });
     REQUIRE(p->RegisterTool(MakeStaticDynamicTool("ping", "pong")).has_value());
-    const std::vector<ToolCallRequest> calls{
-        {.id = "cm_prog_reentrant",
+    const std::vector<ToolCallRequest> pcalls{
+        {.id = "cm_pr",
          .name = "codemode",
          .arguments = MakeCodeArgs("return await tools.ping({});")}};
-    (void)p->StartBatch(calls, [](auto) {});
-    REQUIRE(loop.RunUntil(destroyed_op, EventLoop::Now() + 5s).has_value());
+    (void)p->StartBatch(pcalls, [](auto) {});
+    REQUIRE(loop.RunUntil(dest, EventLoop::Now() + 5s).has_value());
     CHECK(p == nullptr);
-  }
-}
-
-TEST_CASE(
-    "Codemode: multi-chunk IPC framing and prelude edge cases "
-    "(BigInt/circular/Proxy/intrinsics)") {
-  ToolHarness h;
-
-  SUBCASE(
-      "large >128KiB script and >128KiB nested tool payload frame cleanly") {
-    h.Register(MakeStaticDynamicTool("big_echo", std::string(140'000U, 'Z')));
-    std::string script = "const pad = \"";
-    script.append(135'000U, 'A');
-    script += R"(";
-      const got = await tools.big_echo({});
-      return { padLen: pad.length, gotLen: got.length, endsZ: got.endsWith("ZZZ") };
-    )";
-    const auto out = h.CodeJson(script);
-    CHECK(out.GetInt64("padLen") == 135'000);
-    CHECK(out.GetInt64("gotLen") == 140'000);
-    CHECK(out.GetBool("endsZ") == true);
-  }
-
-  SUBCASE(
-      "prelude freezes hidden intrinsic prototypes, tools Proxy traps, "
-      "and formats BigInt and circular graphs") {
-    const auto r = h.Code(R"JS(
-      const throwsTE = fn => { try { fn(); return false; } catch (e) { return e instanceof TypeError; } };
-      const cyclic = { label: "loop", count: 42n }; cyclic.self = cyclic;
-      text(cyclic); console.log("bigint:", 99n);
-      return {
-        typedArrayProtoFrozen: Object.isFrozen(Object.getPrototypeOf(Uint8Array.prototype)),
-        asyncFnCtorFrozen: Object.isFrozen(Object.getPrototypeOf(async function() {}).constructor),
-        genFnCtorFrozen: Object.isFrozen(Object.getPrototypeOf(function*() {}).constructor),
-        asyncGenFnCtorFrozen: Object.isFrozen(Object.getPrototypeOf(async function*() {}).constructor),
-        strIterFrozen: Object.isFrozen(Object.getPrototypeOf(""[Symbol.iterator]())),
-        mapIterFrozen: Object.isFrozen(Object.getPrototypeOf((new Map())[Symbol.iterator]())),
-        setIterFrozen: Object.isFrozen(Object.getPrototypeOf((new Set())[Symbol.iterator]())),
-        reIterFrozen: Object.isFrozen(Object.getPrototypeOf("".matchAll(/a/g))),
-        toolsThenUndef: tools.then === undefined,
-        toolsToJsonUndef: tools.toJSON === undefined,
-        toolsSetBlocked: throwsTE(() => { tools.x = 1; }),
-        toolsDeleteBlocked: throwsTE(() => { delete tools.read; }),
-        toolsDefineBlocked: throwsTE(() => { Object.defineProperty(tools, "x", { value: 1 }); }),
-        toolsSetProtoBlocked: throwsTE(() => { Object.setPrototypeOf(tools, {}); }),
-      };
-    )JS");
-    REQUIRE(r.success);
-    CheckContainsAll(r.content, {"[Circular]", "\"42n\"", "[log] bigint: 99"});
-    constexpr std::string_view kMarker = "==> text 2/2 <==\n";
-    const auto m = r.content.find(kMarker);
-    REQUIRE(m != std::string::npos);
-    const auto s = m + kMarker.size();
-    const auto e = r.content.find("\n\n<console_output>", s);
-    REQUIRE(e != std::string::npos);
-    const auto out = ParseJson(std::string_view{r.content}.substr(s, e - s));
-    CheckAllTrue(
-        out, {"typedArrayProtoFrozen", "asyncFnCtorFrozen", "genFnCtorFrozen",
-              "asyncGenFnCtorFrozen", "strIterFrozen", "mapIterFrozen",
-              "setIterFrozen", "reIterFrozen", "toolsThenUndef",
-              "toolsToJsonUndef", "toolsSetBlocked", "toolsDeleteBlocked",
-              "toolsDefineBlocked", "toolsSetProtoBlocked"});
   }
 }

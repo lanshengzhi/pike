@@ -1,19 +1,15 @@
 #pragma once
 
 #include "HttpTestRequest.hpp"
-
 #include "pike/support/EventLoop.hpp"
 
+#include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <netinet/in.h>
-
 #include <cerrno>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -23,31 +19,17 @@
 
 namespace pike::testing {
 
-// Response script served for one fully received HTTP request.
 struct HttpResponseScript {
   int status{200};
   std::string status_text{"OK"};
   std::vector<std::pair<std::string, std::string>> headers{};
-  // Body bytes delivered progressively; chunk_delays_ms[i] is the delay
-  // before chunk i (default 0 when the list is shorter than chunks).
   std::vector<std::string> chunks{};
   std::vector<int> chunk_delays_ms{};
-  // When true, the server deliberately never responds nor closes, so the
-  // peer's timeout and cancellation paths can be exercised.
   bool hang{false};
-  // When true, an "HTTP/1.1 100 Continue" interim block is written before
-  // the final response block, so clients must not mistake the interim
-  // status line and (empty) header set for the final response headers.
   bool send_100_continue_first{false};
 };
 
-// Deterministic single-threaded HTTP/1.1 peer bound to 127.0.0.1:<ephemeral>
-// and driven entirely by the test's EventLoop. Fully received requests are
-// dispatched to `handler`; scripted response chunks are written from reactor
-// timers so concurrent transfers genuinely interleave on one epoll reactor.
-//
-// Responses are close-delimited (no Content-Length); the connection closes
-// after the final chunk so curl completes the body at EOF.
+// Single-threaded HTTP/1.1 loopback peer driven by EventLoop.
 class LoopbackHttpServer {
  public:
   using RequestHandler =
@@ -57,25 +39,17 @@ class LoopbackHttpServer {
       : loop_(loop), handler_(std::move(handler)) {
     listen_fd_ =
         ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listen_fd_ < 0) {
-      return;
-    }
+    if (listen_fd_ < 0) return;
     int one = 1;
     (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-            0 ||
-        ::listen(listen_fd_, 16) != 0) {
-      ::close(listen_fd_);
-      listen_fd_ = -1;
-      return;
-    }
     socklen_t len = sizeof(addr);
-    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) !=
-        0) {
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+        ::listen(listen_fd_, 16) != 0 ||
+        ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) !=
+            0) {
       ::close(listen_fd_);
       listen_fd_ = -1;
       return;
@@ -91,9 +65,7 @@ class LoopbackHttpServer {
       ::close(listen_fd_);
     }
     for (const auto& [fd, conn] : conns_) {
-      if (conn.chunk_timer != 0) {
-        (void)loop_.CancelTimer(conn.chunk_timer);
-      }
+      if (conn.chunk_timer != 0) (void)loop_.CancelTimer(conn.chunk_timer);
       (void)loop_.RemoveFd(fd);
       ::close(fd);
     }
@@ -113,9 +85,7 @@ class LoopbackHttpServer {
   struct Connection {
     int fd{-1};
     std::string received{};
-    bool responded{false};
-    bool closing{false};
-    bool watching_out{false};
+    bool responded{false}, closing{false}, watching_out{false};
     bool chunk_timer_armed{false};
     OpId chunk_timer{0};
     HttpResponseScript script{};
@@ -123,192 +93,145 @@ class LoopbackHttpServer {
     int elapsed_delay_ms{0};
     std::string pending_write{};
   };
-
   using ConnIt = std::map<int, Connection>::iterator;
 
   void AcceptReady() {
     while (true) {
       const int fd =
           ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      if (fd < 0) {
-        break;  // EAGAIN: no more pending connections.
-      }
+      if (fd < 0) break;
       conns_.emplace(fd, Connection{.fd = fd});
-      (void)loop_.RegisterFd(fd, EPOLLIN, [this, fd](std::uint32_t events) {
-        ConnReady(fd, events);
-      });
+      (void)loop_.RegisterFd(
+          fd, EPOLLIN, [this, fd](std::uint32_t ev) { ConnReady(fd, ev); });
     }
   }
 
-  static std::size_t RequestEnd(const std::string& received) {
-    const auto header_end = received.find("\r\n\r\n");
-    if (header_end == std::string::npos) {
-      return std::string::npos;
-    }
-    const auto head = std::string_view{received}.substr(0, header_end);
-    return header_end + 4 + ParseRecordedRequest(head).ContentLength();
+  static std::size_t RequestEnd(const std::string& rec) {
+    const auto hend = rec.find("\r\n\r\n");
+    if (hend == std::string::npos) return std::string::npos;
+    return hend + 4 +
+           ParseRecordedRequest(std::string_view{rec}.substr(0, hend))
+               .ContentLength();
   }
 
   void ConnReady(int fd, std::uint32_t events) {
     const auto it = conns_.find(fd);
-    if (it == conns_.end()) {
-      return;
-    }
-    Connection& conn = it->second;
-
+    if (it == conns_.end()) return;
+    auto& c = it->second;
     if ((events & (EPOLLERR | EPOLLHUP)) != 0 && (events & EPOLLIN) == 0) {
       CloseConn(it);
       return;
     }
-
-    bool peer_eof = false;
-    bool recv_error = false;
+    bool peer_eof = false, recv_err = false;
     if ((events & EPOLLIN) != 0) {
       char buf[4096];
       while (true) {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
-          conn.received.append(buf, static_cast<std::size_t>(n));
+          c.received.append(buf, static_cast<std::size_t>(n));
           continue;
         }
-        if (n < 0 && errno == EINTR) {
-          continue;
-        }
-        if (n == 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0)
           peer_eof = true;
-        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-          recv_error = true;
-        }
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+          recv_err = true;
         break;
       }
     }
-
-    if (!conn.responded) {
-      const std::size_t end = RequestEnd(conn.received);
-      if (end != std::string::npos && conn.received.size() >= end) {
-        conn.responded = true;
-        conn.script = handler_(std::string_view{conn.received}.substr(0, end));
-        conn.received.clear();
-        if (conn.script.hang) {
-          return;  // Deliberately keep the connection open and silent.
-        }
-        BeginResponse(it);
+    if (!c.responded) {
+      const std::size_t end = RequestEnd(c.received);
+      if (end != std::string::npos && c.received.size() >= end) {
+        c.responded = true;
+        c.script = handler_(std::string_view{c.received}.substr(0, end));
+        c.received.clear();
+        if (!c.script.hang) BeginResponse(it);
         return;
       }
     }
-
-    if (peer_eof || recv_error) {
+    if (peer_eof || recv_err) {
       CloseConn(it);
       return;
     }
-    if (!conn.responded || conn.script.hang) {
-      return;
-    }
-    if ((events & EPOLLOUT) != 0) {
+    if (c.responded && !c.script.hang && (events & EPOLLOUT) != 0)
       PumpWrite(it);
-    }
   }
 
   void BeginResponse(ConnIt it) {
-    Connection& conn = it->second;
-    std::string head;
-    if (conn.script.send_100_continue_first) {
-      head += "HTTP/1.1 100 Continue\r\n\r\n";
+    auto& c = it->second;
+    std::string head =
+        c.script.send_100_continue_first ? "HTTP/1.1 100 Continue\r\n\r\n" : "";
+    head += "HTTP/1.1 " + std::to_string(c.script.status) + " " +
+            c.script.status_text + "\r\n";
+    bool has_ct = false;
+    for (const auto& [k, v] : c.script.headers) {
+      if (k == "Content-Type") has_ct = true;
+      head += k + ": " + v + "\r\n";
     }
-    head += "HTTP/1.1 " + std::to_string(conn.script.status) + " " +
-            conn.script.status_text + "\r\n";
-    bool has_content_type = false;
-    for (const auto& [name, value] : conn.script.headers) {
-      if (name == "Content-Type") {
-        has_content_type = true;
-      }
-      head += name + ": " + value + "\r\n";
-    }
-    if (!has_content_type) {
-      head += "Content-Type: application/octet-stream\r\n";
-    }
+    if (!has_ct) head += "Content-Type: application/octet-stream\r\n";
     head += "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    conn.pending_write = std::move(head);
-    PumpWrite(it);  // Response headers leave immediately.
+    c.pending_write = std::move(head);
+    PumpWrite(it);
   }
 
-  // Writes pending bytes; on EAGAIN arms EPOLLOUT and stalls the chunk queue
-  // until the socket drains. When the pending buffer empties, closes the
-  // connection if the script is exhausted, otherwise schedules the next
-  // scripted chunk.
   void PumpWrite(ConnIt it) {
-    Connection& conn = it->second;
-    while (!conn.pending_write.empty()) {
-      const ssize_t n = ::send(conn.fd, conn.pending_write.data(),
-                               conn.pending_write.size(), MSG_NOSIGNAL);
+    auto& c = it->second;
+    while (!c.pending_write.empty()) {
+      const ssize_t n = ::send(c.fd, c.pending_write.data(),
+                               c.pending_write.size(), MSG_NOSIGNAL);
       if (n > 0) {
-        conn.pending_write.erase(0, static_cast<std::size_t>(n));
+        c.pending_write.erase(0, static_cast<std::size_t>(n));
         continue;
       }
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
+      if (n < 0 && errno == EINTR) continue;
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        if (!conn.watching_out) {
-          (void)loop_.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
-          conn.watching_out = true;
+        if (!c.watching_out) {
+          (void)loop_.ModifyFd(c.fd, EPOLLIN | EPOLLOUT);
+          c.watching_out = true;
         }
         return;
       }
       CloseConn(it);
       return;
     }
-    if (conn.watching_out) {
-      (void)loop_.ModifyFd(conn.fd, EPOLLIN);
-      conn.watching_out = false;
+    if (c.watching_out) {
+      (void)loop_.ModifyFd(c.fd, EPOLLIN);
+      c.watching_out = false;
     }
-    if (conn.closing) {
+    if (c.closing) {
       CloseConn(it);
       return;
     }
-    if (!conn.chunk_timer_armed) {
-      ScheduleNextChunk(it);
-    }
+    if (!c.chunk_timer_armed) ScheduleNextChunk(it);
   }
 
   void ScheduleNextChunk(ConnIt it) {
-    Connection& conn = it->second;
-    if (conn.next_chunk >= conn.script.chunks.size()) {
-      conn.closing = true;
+    auto& c = it->second;
+    if (c.next_chunk >= c.script.chunks.size()) {
+      c.closing = true;
       PumpWrite(it);
       return;
     }
-    const std::size_t i = conn.next_chunk;
-    if (i < conn.script.chunk_delays_ms.size()) {
-      conn.elapsed_delay_ms += conn.script.chunk_delays_ms[i];
-    }
-    const int fd = conn.fd;
-    const int delay = conn.elapsed_delay_ms;
-    conn.next_chunk += 1;
-    conn.chunk_timer_armed = true;
-    conn.chunk_timer = loop_.ScheduleTimerAfter(
-        EventLoop::Milliseconds{delay}, [this, fd, i] { SendChunk(fd, i); });
-  }
-
-  void SendChunk(int fd, std::size_t chunk_index) {
-    const auto it = conns_.find(fd);
-    if (it == conns_.end()) {
-      return;
-    }
-    Connection& conn = it->second;
-    conn.chunk_timer_armed = false;
-    conn.chunk_timer = 0;
-    if (chunk_index < conn.script.chunks.size()) {
-      conn.pending_write += conn.script.chunks[chunk_index];
-    }
-    PumpWrite(it);
+    const std::size_t i = c.next_chunk++;
+    if (i < c.script.chunk_delays_ms.size())
+      c.elapsed_delay_ms += c.script.chunk_delays_ms[i];
+    const int fd = c.fd;
+    c.chunk_timer_armed = true;
+    c.chunk_timer = loop_.ScheduleTimerAfter(
+        EventLoop::Milliseconds{c.elapsed_delay_ms}, [this, fd, i] {
+          const auto it2 = conns_.find(fd);
+          if (it2 == conns_.end()) return;
+          it2->second.chunk_timer_armed = false;
+          it2->second.chunk_timer = 0;
+          if (i < it2->second.script.chunks.size())
+            it2->second.pending_write += it2->second.script.chunks[i];
+          PumpWrite(it2);
+        });
   }
 
   void CloseConn(ConnIt it) {
-    if (it->second.chunk_timer != 0) {
+    if (it->second.chunk_timer != 0)
       (void)loop_.CancelTimer(it->second.chunk_timer);
-      it->second.chunk_timer = 0;
-    }
     (void)loop_.RemoveFd(it->first);
     ::close(it->first);
     conns_.erase(it);

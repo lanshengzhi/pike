@@ -1,90 +1,44 @@
 #include "TestDsl.hpp"
 
-#include <doctest/doctest.h>
-
-#include "pike/ai/ModelRuntime.hpp"
-#include "pike/session/SessionCommand.hpp"
-#include "pike/session/SessionCoordinator.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/OffloadPool.hpp"
-#include "pike/tools/McpConfig.hpp"
-#include "pike/tools/ToolPipeline.hpp"
-
-#include <unistd.h>
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <filesystem>
-#include <memory>
-#include <optional>
-#include <string>
-#include <system_error>
-#include <utility>
-#include <vector>
-
 namespace {
 
-using pike::test::MakeFakeStdioMcpServer;
-using pike::test::TempDir;
-using pike::test::WaitForMcpStartup;
+using namespace pike;
+using namespace pike::ai;
+using namespace pike::session;
+using namespace pike::test;
+using namespace pike::tools;
+using namespace std::chrono_literals;
 
-using pike::ai::MockScript;
-using pike::ai::ModelRuntime;
-using pike::session::SessionCoordinator;
-using pike::session::SessionMcpAttachment;
-using pike::session::SessionMcpMode;
-using pike::session::SessionMcpOptions;
-using pike::session::SessionOpenSpec;
-
-// Mirrors SessionChannel's RAII ownership order:
-//   coordinator -> mcp -> pipeline -> pool -> models -> loop.
 struct McpSessionHarness {
-  pike::EventLoop loop{};
-  ModelRuntime models{ModelRuntime::CreateMock(MockScript{})};
-  std::unique_ptr<pike::OffloadPool> pool{};
-  std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
+  EventLoop loop{};
+  ModelRuntime models{ModelRuntime::CreateMock({})};
+  std::unique_ptr<OffloadPool> pool{*OffloadPool::CreateInline(loop)};
+  std::unique_ptr<ToolPipeline> pipeline{};
   std::unique_ptr<SessionMcpAttachment> mcp{};
   std::unique_ptr<SessionCoordinator> coordinator{};
-  std::string workspace_root{};
-
-  explicit McpSessionHarness(std::string ws) : workspace_root(std::move(ws)) {
-    auto created_pool = pike::OffloadPool::CreateInline(loop);
-    REQUIRE(created_pool.has_value());
-    pool = std::move(*created_pool);
+  std::string ws{};
+  explicit McpSessionHarness(std::string r) : ws(std::move(r)) {}
+  Status Open(SessionOpenSpec spec, std::vector<McpServerDefinition> srvs,
+              bool fail_fast) {
+    pipeline = std::make_unique<ToolPipeline>(
+        loop,
+        ToolPipeline::Config{.workspace_root = ws, .offload_pool = pool.get()});
+    mcp = std::make_unique<SessionMcpAttachment>(
+        loop, SessionMcpOptions{.mode = SessionMcpMode::kExplicitOnly},
+        std::move(srvs));
+    spec.cwd = ws;
+    PIKE_ASSIGN_OR_RETURN(coordinator, SessionCoordinator::Open(
+                                           loop, models, *pipeline,
+                                           {.model = "mock-model",
+                                            .provider = "mock",
+                                            .user_bash_working_directory = ws,
+                                            .mcp_runtime = &mcp->Port(),
+                                            .offload_pool = pool.get()},
+                                           spec));
+    mcp->BindSession(*coordinator, *pipeline, ws);
+    return mcp->Start(false, fail_fast);
   }
-
-  pike::Status Open(
-      SessionOpenSpec spec,
-      std::vector<pike::tools::McpServerDefinition> explicit_servers,
-      bool fail_fast) {
-    pike::tools::ToolPipeline::Config pipe_cfg;
-    pipe_cfg.workspace_root = workspace_root;
-    pipe_cfg.offload_pool = pool.get();
-    pipeline = std::make_unique<pike::tools::ToolPipeline>(loop, pipe_cfg);
-
-    SessionCoordinator::Config sess_cfg;
-    sess_cfg.model = "mock-model";
-    sess_cfg.provider = "mock";
-    sess_cfg.user_bash_working_directory = workspace_root;
-    sess_cfg.offload_pool = pool.get();
-
-    SessionMcpOptions mcp_opts;
-    mcp_opts.mode = SessionMcpMode::kExplicitOnly;
-    mcp = std::make_unique<SessionMcpAttachment>(loop, std::move(mcp_opts),
-                                                 std::move(explicit_servers));
-    sess_cfg.mcp_runtime = &mcp->Port();
-
-    spec.cwd = workspace_root;
-    PIKE_ASSIGN_OR_RETURN(coordinator,
-                          SessionCoordinator::Open(loop, models, *pipeline,
-                                                   std::move(sess_cfg), spec));
-    mcp->BindSession(*coordinator, *pipeline, workspace_root);
-    return mcp->Start(/*project_trusted=*/false, fail_fast);
-  }
-
-  void ResetSession() {
+  void Reset() {
     coordinator.reset();
     mcp.reset();
     pipeline.reset();
@@ -95,85 +49,59 @@ struct McpSessionHarness {
 
 TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
   TempDir ws;
-  REQUIRE(!ws.Path().empty());
+  REQUIRE_FALSE(ws.Path().empty());
 
   SUBCASE("hosts explicit MCP servers and tears down cleanly via RAII") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-raii"),
-                   {MakeFakeStdioMcpServer("demo", "normal")},
-                   /*fail_fast=*/true)
+                   {MakeFakeStdioMcpServer("demo", "normal")}, true)
                 .has_value());
-
-    CHECK(
-        WaitForMcpStartup(h.loop, *h.mcp, std::chrono::seconds{5}).has_value());
-
-    std::optional<pike::Status> settled_status;
-    const pike::AsyncOp settled_watch = h.mcp->WatchStartup(
-        [&settled_status](pike::Status st) { settled_status = std::move(st); });
-    CHECK(settled_watch.op == 0);
-    REQUIRE(settled_status.has_value());
-    CHECK(settled_status->has_value());
-
-    const auto tools = h.pipeline->ActiveToolNames();
-    const auto demo_tool_count =
-        std::ranges::count_if(tools, [](const std::string& name) {
-          return name.starts_with("mcp__demo__");
-        });
-    CHECK(demo_tool_count == 2);
-    CHECK(std::find(tools.begin(), tools.end(), "mcp__demo__echo") !=
-          tools.end());
+    CHECK(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    std::optional<Status> settled;
+    CHECK(h.mcp->WatchStartup([&](Status s) { settled = std::move(s); }).op ==
+          0);
+    REQUIRE(settled.has_value());
+    CHECK(settled->has_value());
+    const auto ts = h.pipeline->ActiveToolNames();
+    CHECK(std::ranges::count_if(ts, [](const std::string& n) {
+            return n.starts_with("mcp__demo__");
+          }) == 2);
+    CHECK(ContainsName(ts, "mcp__demo__echo"));
     REQUIRE(h.coordinator->Snapshot().mcp_servers.size() == 1);
-    CHECK(h.coordinator->Snapshot().mcp_servers[0].name == "demo");
-    CHECK(h.coordinator->Snapshot().mcp_servers[0].state ==
-          pike::tools::McpServerState::kConnected);
-    CHECK(h.coordinator->Snapshot().mcp_servers[0].tool_count == 2);
-
-    // Direct RAII destruction without any external shutdown choreography.
-    h.ResetSession();
+    const auto& s = h.coordinator->Snapshot().mcp_servers[0];
+    CHECK(s.name == "demo");
+    CHECK(s.state == McpServerState::kConnected);
+    CHECK(s.tool_count == 2);
+    h.Reset();
   }
 
   SUBCASE("destruction cancels pending async MCP startup cleanly") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-slow"),
-                   {MakeFakeStdioMcpServer("hang", "slow-init")},
-                   /*fail_fast=*/false)
+                   {MakeFakeStdioMcpServer("hang", "slow-init")}, false)
                 .has_value());
-    std::optional<pike::Status> startup_status;
-    pike::AsyncOp pending_watch = h.mcp->WatchStartup(
-        [&startup_status](pike::Status st) { startup_status = std::move(st); });
-    CHECK(pending_watch.op != 0);
-    CHECK_FALSE(startup_status.has_value());
-
-    const auto tools = h.pipeline->ActiveToolNames();
-    CHECK(std::ranges::none_of(tools, [](const std::string& name) {
-      return name.starts_with("mcp__hang__");
-    }));
+    std::optional<Status> st;
+    auto w = h.mcp->WatchStartup([&](Status s) { st = std::move(s); });
+    CHECK(w.op != 0);
+    CHECK_FALSE(st.has_value());
+    CHECK(std::ranges::none_of(
+        h.pipeline->ActiveToolNames(),
+        [](const std::string& n) { return n.starts_with("mcp__hang__"); }));
     CHECK(h.coordinator->Snapshot().mcp_servers.empty());
-
-    // Destroying the session while MCP startup is still in flight must unwind
-    // cleanly without manual shutdown calls.
-    h.ResetSession();
-    pending_watch.Cancel();
+    h.Reset();
+    w.Cancel();
   }
 
-  SUBCASE(
-      "WatchStartup preserves completed fail_fast errors for late watchers") {
+  SUBCASE("WatchStartup preserves completed fail_fast errors") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-fail-late"),
-                   {MakeFakeStdioMcpServer("broken", "malformed-list")},
-                   /*fail_fast=*/true)
+                   {MakeFakeStdioMcpServer("broken", "malformed-list")}, true)
                 .has_value());
-
-    const pike::Status first_status =
-        WaitForMcpStartup(h.loop, *h.mcp, std::chrono::seconds{5});
-    REQUIRE_FALSE(first_status.has_value());
-
-    std::optional<pike::Status> late_status;
-    const pike::AsyncOp late_watch = h.mcp->WatchStartup(
-        [&late_status](pike::Status st) { late_status = std::move(st); });
-    CHECK(late_watch.op == 0);
-    REQUIRE(late_status.has_value());
-    REQUIRE_FALSE(late_status->has_value());
-    CHECK(late_status->error().code == first_status.error().code);
+    const Status first = WaitForMcpStartup(h.loop, *h.mcp, 5s);
+    REQUIRE_FALSE(first.has_value());
+    std::optional<Status> late;
+    CHECK(h.mcp->WatchStartup([&](Status s) { late = std::move(s); }).op == 0);
+    REQUIRE(late.has_value());
+    CheckErr(*late, first.error().code);
   }
 }

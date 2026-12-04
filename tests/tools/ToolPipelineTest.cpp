@@ -1,7 +1,5 @@
 #include "TestDsl.hpp"
 
-#include <doctest/doctest.h>
-
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -12,108 +10,82 @@
 #include <unistd.h>
 
 #include <array>
-#include <cerrno>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <memory>
-#include <optional>
 #include <set>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
 namespace {
 
 using namespace std::chrono_literals;
-using pike::ErrorCode;
-using pike::EventLoop;
-using pike::test::CheckContainsAll;
-using pike::test::CheckContainsNone;
-using pike::test::ExecuteBatchSync;
-using pike::test::FindToolSchema;
-using pike::test::MakeReadArgs;
-using pike::test::MakeStaticDynamicTool;
-using pike::test::ParseBashDetails;
-using pike::test::PumpLoopFor;
-using pike::test::PumpUntil;
-using pike::test::ReadFile;
-using pike::test::RequireField;
-using pike::test::RunTaskSync;
-using pike::test::ScopedEnv;
-using pike::test::TempDir;
-using pike::test::ToolDetails;
-using pike::test::ToolHarness;
-using pike::test::ToolParameters;
-using pike::test::WriteFile;
-using pike::tools::DynamicTool;
-using pike::tools::DynamicToolResult;
-using pike::tools::ToolCallRequest;
-using pike::tools::ToolErrorPresentation;
-using pike::tools::ToolExposure;
-using pike::tools::ToolOutcome;
-using pike::tools::ToolPipeline;
+using namespace pike;
+using namespace pike::test;
+using namespace pike::tools;
+using Phase = ToolPipeline::ExecutionPhase;
+using TEP = ToolErrorPresentation;
+using Reqs = std::vector<ToolCallRequest>;
 
-class ScopedChildSubreaper {
- public:
+struct ScopedChildSubreaper {
+  int prev{0};
   ScopedChildSubreaper() {
-    REQUIRE(::prctl(PR_GET_CHILD_SUBREAPER, &prev_, 0L, 0L, 0L) == 0);
+    REQUIRE(::prctl(PR_GET_CHILD_SUBREAPER, &prev, 0L, 0L, 0L) == 0);
     REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) == 0);
   }
   ~ScopedChildSubreaper() {
-    CHECK(::prctl(PR_SET_CHILD_SUBREAPER, static_cast<long>(prev_), 0L, 0L,
+    CHECK(::prctl(PR_SET_CHILD_SUBREAPER, static_cast<long>(prev), 0L, 0L,
                   0L) == 0);
   }
   ScopedChildSubreaper(const ScopedChildSubreaper&) = delete;
   ScopedChildSubreaper& operator=(const ScopedChildSubreaper&) = delete;
-
- private:
-  int prev_{0};
 };
 
-void CheckSwapToctouRejected(std::string_view tool, std::string_view filename,
-                             std::string_view init_inside,
-                             std::string_view init_outside,
-                             std::string_view args) {
+ToolCallRequest Req(std::string id, std::string name, std::string args = "{}") {
+  return {.id = std::move(id),
+          .name = std::move(name),
+          .arguments = std::move(args)};
+}
+void CheckFail(const ToolOutcome& o, ErrorCode code) {
+  CHECK_FALSE(o.success);
+  CHECK(o.error.code == code);
+}
+void CheckMode(const std::string& p, mode_t mode) {
+  struct stat st{};
+  REQUIRE(::stat(p.c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == mode);
+}
+
+void CheckSwapToctou(std::string_view tool, std::string_view fn,
+                     std::string_view in_s, std::string_view out_s,
+                     std::string_view args) {
   TempDir ws, outside;
   EventLoop loop;
-  const std::string inside_path = ws.Path() + "/" + std::string{filename};
-  const std::string secret_path = outside.Path() + "/secret.txt";
-  WriteFile(inside_path, init_inside);
-  WriteFile(secret_path, init_outside);
+  const std::string inside = ws.Path() + "/" + std::string{fn},
+                    secret = outside.Path() + "/secret.txt";
+  WriteFile(inside, in_s);
+  WriteFile(secret, out_s);
   bool swapped = false;
-  ToolPipeline pipe{
-      loop,
-      {.workspace_root = ws.Path(),
-       .observer = [&](const ToolCallRequest& call,
-                       ToolPipeline::ExecutionPhase phase) {
-         if (call.id == "swap" &&
-             phase == ToolPipeline::ExecutionPhase::kStarted && !swapped) {
-           swapped = ::unlink(inside_path.c_str()) == 0 &&
-                     ::symlink(secret_path.c_str(), inside_path.c_str()) == 0;
-         }
-       }}};
-  const std::vector<ToolCallRequest> calls{{.id = "swap",
-                                            .name = std::string{tool},
-                                            .arguments = std::string{args}}};
-  const auto out = ExecuteBatchSync(loop, pipe, calls);
+  ToolPipeline pipe{loop,
+                    {.workspace_root = ws.Path(),
+                     .observer = [&](const ToolCallRequest& c, Phase p) {
+                       if (c.id == "swap" && p == Phase::kStarted && !swapped) {
+                         swapped =
+                             ::unlink(inside.c_str()) == 0 &&
+                             ::symlink(secret.c_str(), inside.c_str()) == 0;
+                       }
+                     }}};
+  const auto out = ExecuteBatchSync(
+      loop, pipe, Reqs{Req("swap", std::string{tool}, std::string{args})});
   REQUIRE(swapped);
   REQUIRE(out.size() == 1U);
-  CHECK_FALSE(out[0].success);
-  CHECK(out[0].error.code == ErrorCode::kInvalidArgument);
-  CHECK(ReadFile(secret_path) == init_outside);
+  CheckFail(out[0], ErrorCode::kInvalidArgument);
+  CHECK(ReadFile(secret) == out_s);
 }
 
 }  // namespace
 
-TEST_CASE(
-    "ToolPipeline validation: schema, unknown tools, and batch isolation") {
-  ToolHarness h;
-  h.Write("keep.txt", "keep me\n");
-
-  SUBCASE("rejects invalid arguments and unknown tool names") {
+TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
+  SUBCASE("validation errors, empty write, and batch isolation") {
+    ToolHarness h;
+    h.Write("keep.txt", "keep me\n");
     constexpr std::array<std::array<const char*, 3>, 13> cases{{
         {"unknown tool", "delete_everything", "{}"},
         {"legacy tool name", "read_file", R"({"path":"keep.txt"})"},
@@ -135,233 +107,176 @@ TEST_CASE(
     }};
     for (const auto& [name, tool, args] : cases) {
       CAPTURE(name);
-      const auto out = h.Call(tool, args, name);
-      CHECK_FALSE(out.success);
-      CHECK(out.error.code == ErrorCode::kToolValidationFailed);
+      CheckFail(h.Call(tool, args, name), ErrorCode::kToolValidationFailed);
     }
-  }
-
-  SUBCASE("write requires content but accepts an empty string") {
-    const auto missing = h.Call("write", R"({"path":"keep.txt"})", "c_missing");
-    CHECK_FALSE(missing.success);
-    CHECK(missing.error.code == ErrorCode::kToolValidationFailed);
+    CheckFail(h.Call("write", R"({"path":"keep.txt"})", "c_missing"),
+              ErrorCode::kToolValidationFailed);
     CHECK(h.ReadDisk("keep.txt") == "keep me\n");
-
     CHECK(h.Call("write", R"({"path":"empty.txt","content":""})", "c_empty")
               .success);
     CHECK(h.ReadDisk("empty.txt").empty());
+    const auto b = h.Batch(
+        {Req("bad", "nope"), Req("ok", "read", R"({"path":"keep.txt"})")});
+    REQUIRE(b.size() == 2);
+    CHECK_FALSE(b[0].success);
+    CHECK(b[1].success);
   }
 
-  SUBCASE("a validation failure does not stop later calls in the same batch") {
-    const auto batch = h.Batch(
-        {{.id = "bad", .name = "nope", .arguments = "{}"},
-         {.id = "ok", .name = "read", .arguments = R"({"path":"keep.txt"})"}});
-    REQUIRE(batch.size() == 2);
-    CHECK_FALSE(batch[0].success);
-    CHECK(batch[1].success);
+  SUBCASE("selection modifiers and published schemas") {
+    using S = std::vector<std::string>;
+    ToolHarness h;
+    h.Register(MakeStaticDynamicTool("mcp__extra__ping", "pong",
+                                     ToolExposure::kDeferred));
+    h.pipeline.ConfigureToolSelection(
+        {.settings_default_tools = S{"+mcp__extra__ping", "-write"}});
+    for (std::string_view on : {"read", "edit", "bash", "mcp__extra__ping"}) {
+      CAPTURE(on);
+      CHECK(h.HasActive(on));
+    }
+    for (std::string_view off : {"write", "tool_search"}) {
+      CAPTURE(off);
+      CHECK_FALSE(h.HasActive(off));
+    }
+    h.pipeline.ConfigureToolSelection(
+        {.settings_default_tools =
+             S{"read", "bash", "edit", "write", "+grep", "-write"}});
+    CHECK(h.pipeline.ActiveToolNames() == S{"read", "bash", "edit", "grep"});
+    h.pipeline.ConfigureToolSelection({.settings_default_tools = S{}});
+    CHECK(h.pipeline.ActiveToolNames().empty());
+
+    ToolHarness bg{{.bash = {.background_tasks_enabled = true},
+                    .selection = {.settings_default_tools = S{"-write"}}}};
+    CHECK(bg.HasActive("bash_stop"));
+    CHECK(bg.HasActive("read"));
+    CHECK_FALSE(bg.HasActive("write"));
+
+    ToolHarness s;
+    const auto scs = s.pipeline.ToolSchemas();
+    REQUIRE(scs.size() == 5);
+    std::set<std::string> names;
+    for (const auto& x : scs) names.insert(x.name);
+    CHECK(names ==
+          std::set<std::string>{"read", "bash", "edit", "write", "codemode"});
+    CHECK(RequireField(ToolParameters(s.pipeline, "read"), "properties")
+              .Contains("offset"));
+    CHECK_FALSE(RequireField(ToolParameters(s.pipeline, "read"), "properties")
+                    .Contains("line_offset"));
+    CHECK(RequireField(ToolParameters(s.pipeline, "bash"), "properties")
+              .Contains("timeout"));
+    CHECK_FALSE(RequireField(ToolParameters(s.pipeline, "bash"), "properties")
+                    .Contains("timeout_ms"));
+
+    const auto edit = ToolParameters(s.pipeline, "edit");
+    const auto& ep = RequireField(RequireField(edit, "properties"), "edits");
+    const auto* item = &RequireField(ep, "items");
+    if (const auto ref = item->GetString("$ref"))
+      item = &RequireField(RequireField(edit, "$defs"),
+                           ref->substr(std::string_view{"#/$defs/"}.size()));
+    const auto& eip = RequireField(*item, "properties");
+    CHECK(eip.Contains("old_text"));
+    CHECK_FALSE(eip.Contains("oldText"));
+    for (std::string_view t : {"grep", "find", "ls", "tool_search"}) {
+      CAPTURE(t);
+      CHECK(s.pipeline.HasTool(t));
+    }
+    CHECK_FALSE(s.pipeline.HasTool("read_file"));
+
+    s.pipeline.SetActiveTools({"read", "grep", "find", "ls"});
+    const auto grep = ToolParameters(s.pipeline, "grep");
+    const auto& gp = RequireField(grep, "properties");
+    CHECK(gp.Contains("ignore_case"));
+    CHECK(RequireField(gp, "limit").GetInt64("minimum") == 1);
+    CHECK(RequireField(gp, "context").GetInt64("minimum") == 0);
+    CHECK(grep.GetBool("additionalProperties") == false);
+    for (const char* tool : {"find", "ls"}) {
+      CAPTURE(tool);
+      const auto sc = ToolParameters(s.pipeline, tool);
+      CHECK(RequireField(RequireField(sc, "properties"), "limit")
+                .GetInt64("minimum") == 1);
+      CHECK(sc.GetBool("additionalProperties") == false);
+    }
+    CHECK(RequireArray(ToolParameters(s.pipeline, "ls"), "required").empty());
+    CHECK(ep.GetInt64("minItems") == 1);
+    CHECK(edit.GetBool("additionalProperties") == false);
+    CHECK(item->GetBool("additionalProperties") == false);
   }
-}
 
-TEST_CASE("ToolPipeline resolves default tool selection modifiers") {
-  ToolHarness h;
-  h.Register(MakeStaticDynamicTool("mcp__extra__ping", "pong",
-                                   ToolExposure::kDeferred));
+  SUBCASE("workspace updates, unconfined paths, tilde, and symlinks") {
+    ToolHarness h;
+    TempDir second, outside;
+    h.Write("where.txt", "first\n");
+    WriteFile(second.Path() + "/where.txt", "second\n");
+    CheckHas(h.Read(R"({"path":"where.txt"})", "r1").content, "first\n");
+    h.pipeline.UpdateWorkspaceRoot(second.Path());
+    CHECK(h.pipeline.WorkspaceRoot() == second.Path());
+    CheckHas(h.Read(R"({"path":"where.txt"})", "r2").content, "second\n");
+    h.pipeline.UpdateWorkspaceRoot(second.Path() + "/missing");
+    CheckFail(h.Read(R"({"path":"where.txt"})", "r3"),
+              ErrorCode::kInvalidArgument);
 
-  h.pipeline.ConfigureToolSelection(
-      {.settings_default_tools =
-           std::vector<std::string>{"+mcp__extra__ping", "-write"}});
-  for (std::string_view on : {"read", "edit", "bash", "mcp__extra__ping"}) {
-    CAPTURE(on);
-    CHECK(h.HasActive(on));
-  }
-  for (std::string_view off : {"write", "tool_search"}) {
-    CAPTURE(off);
-    CHECK_FALSE(h.HasActive(off));
-  }
-
-  h.pipeline.ConfigureToolSelection(
-      {.settings_default_tools = std::vector<std::string>{
-           "read", "bash", "edit", "write", "+grep", "-write"}});
-  CHECK(h.pipeline.ActiveToolNames() ==
-        std::vector<std::string>{"read", "bash", "edit", "grep"});
-
-  h.pipeline.ConfigureToolSelection(
-      {.settings_default_tools = std::vector<std::string>{}});
-  CHECK(h.pipeline.ActiveToolNames().empty());
-
-  ToolHarness bg{{.bash = {.background_tasks_enabled = true},
-                  .selection = {.settings_default_tools =
-                                    std::vector<std::string>{"-write"}}}};
-  CHECK(bg.HasActive("bash_stop"));
-  CHECK(bg.HasActive("read"));
-  CHECK_FALSE(bg.HasActive("write"));
-}
-
-TEST_CASE("ToolPipeline publishes schemas by tool name") {
-  ToolHarness h;
-  const auto schemas = h.pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 5);
-  std::set<std::string> names;
-  for (const auto& s : schemas) names.insert(s.name);
-  CHECK(names ==
-        std::set<std::string>{"read", "bash", "edit", "write", "codemode"});
-
-  const auto read_sc = ToolParameters(h.pipeline, "read");
-  CHECK(RequireField(read_sc, "properties").Contains("offset"));
-  CHECK_FALSE(RequireField(read_sc, "properties").Contains("line_offset"));
-
-  const auto bash_sc = ToolParameters(h.pipeline, "bash");
-  CHECK(RequireField(bash_sc, "properties").Contains("timeout"));
-  CHECK_FALSE(RequireField(bash_sc, "properties").Contains("timeout_ms"));
-
-  const auto edit = ToolParameters(h.pipeline, "edit");
-  const auto& edits_prop =
-      RequireField(RequireField(edit, "properties"), "edits");
-  const auto& items = RequireField(edits_prop, "items");
-  const auto* item_schema = &items;
-  if (const auto ref = items.GetString("$ref")) {
-    item_schema =
-        &RequireField(RequireField(edit, "$defs"),
-                      ref->substr(std::string_view{"#/$defs/"}.size()));
-  }
-  const auto& edit_item_props = RequireField(*item_schema, "properties");
-  CHECK(edit_item_props.Contains("old_text"));
-  CHECK_FALSE(edit_item_props.Contains("oldText"));
-  for (std::string_view t : {"grep", "find", "ls", "tool_search"}) {
-    CAPTURE(t);
-    CHECK(h.pipeline.HasTool(t));
-  }
-  CHECK_FALSE(h.pipeline.HasTool("read_file"));
-
-  h.pipeline.SetActiveTools({"read", "grep", "find", "ls"});
-  const auto grep = ToolParameters(h.pipeline, "grep");
-  const auto& gprops = RequireField(grep, "properties");
-  CHECK(gprops.Contains("ignore_case"));
-  CHECK(RequireField(gprops, "limit").GetInt64("minimum") == 1);
-  CHECK(RequireField(gprops, "context").GetInt64("minimum") == 0);
-  CHECK(grep.GetBool("additionalProperties") == false);
-
-  for (const char* tool : {"find", "ls"}) {
-    CAPTURE(tool);
-    const auto sc = ToolParameters(h.pipeline, tool);
-    CHECK(RequireField(RequireField(sc, "properties"), "limit")
-              .GetInt64("minimum") == 1);
-    CHECK(sc.GetBool("additionalProperties") == false);
-  }
-  const auto ls_sc = ToolParameters(h.pipeline, "ls");
-  const auto* ls_req = ls_sc.GetArray("required");
-  REQUIRE(ls_req != nullptr);
-  CHECK(ls_req->empty());
-  CHECK(edits_prop.GetInt64("minItems") == 1);
-  CHECK(edit.GetBool("additionalProperties") == false);
-  CHECK(item_schema->GetBool("additionalProperties") == false);
-}
-
-TEST_CASE(
-    "ToolPipeline resolves relative paths against the updated workspace") {
-  ToolHarness h;
-  TempDir second;
-  h.Write("where.txt", "first\n");
-  WriteFile(second.Path() + "/where.txt", "second\n");
-  CHECK(h.Read(R"({"path":"where.txt"})", "r1").content.find("first\n") !=
-        std::string::npos);
-  h.pipeline.UpdateWorkspaceRoot(second.Path());
-  CHECK(h.pipeline.WorkspaceRoot() == second.Path());
-  CHECK(h.Read(R"({"path":"where.txt"})", "r2").content.find("second\n") !=
-        std::string::npos);
-
-  h.pipeline.UpdateWorkspaceRoot(second.Path() + "/missing");
-  const auto invalid = h.Read(R"({"path":"where.txt"})", "r3");
-  CHECK_FALSE(invalid.success);
-  CHECK(invalid.error.code == ErrorCode::kInvalidArgument);
-}
-
-TEST_CASE(
-    "ToolPipeline path resolution: unconfined paths, tilde, and symlinks") {
-  ToolHarness h;
-  TempDir outside;
-  const std::string out_secret = outside.Path() + "/secret.txt";
-  WriteFile(out_secret, "outside text\n");
-  h.Write("ok.txt", "in\n");
-
-  SUBCASE("resolves absolute paths, parent traversal and the @ prefix") {
+    ToolHarness p;
+    const std::string out_secret = outside.Path() + "/secret.txt";
+    WriteFile(out_secret, "outside text\n");
+    p.Write("ok.txt", "in\n");
     const std::string rel =
         "../" + outside.Path().substr(outside.Path().find_last_of('/') + 1) +
         "/secret.txt";
-    CHECK(h.Read(MakeReadArgs(rel), "rel").content.find("outside text\n") !=
-          std::string::npos);
-    CHECK(h.Read(MakeReadArgs(out_secret), "abs")
-              .content.find("outside text\n") != std::string::npos);
-    CHECK(h.Read(R"({"path":"@sub/../ok.txt"})", "at").content.find("in\n") !=
-          std::string::npos);
-  }
-
-  SUBCASE("expands tilde using the current home directory") {
-    const ScopedEnv home("HOME", outside.Path());
-    const auto tilde = h.Read(R"({"path":"~/secret.txt"})", "tilde");
-    CHECK(tilde.success);
-    CHECK(tilde.content.find("outside text\n") != std::string::npos);
-  }
-
-  SUBCASE(
-      "follows file and directory links and preserves dangling links on "
-      "write") {
-    REQUIRE(::symlink(out_secret.c_str(), h.Path("link.txt").c_str()) == 0);
-    REQUIRE(::symlink(outside.Path().c_str(), h.Path("linkdir").c_str()) == 0);
+    CheckHas(p.Read(MakeReadArgs(rel), "rel").content, "outside text\n");
+    CheckHas(p.Read(MakeReadArgs(out_secret), "abs").content, "outside text\n");
+    CheckHas(p.Read(R"({"path":"@sub/../ok.txt"})", "at").content, "in\n");
+    {
+      const ScopedEnv home("HOME", outside.Path());
+      const auto t = p.Read(R"({"path":"~/secret.txt"})", "tilde");
+      CHECK(t.success);
+      CheckHas(t.content, "outside text\n");
+    }
+    REQUIRE(::symlink(out_secret.c_str(), p.Path("link.txt").c_str()) == 0);
+    REQUIRE(::symlink(outside.Path().c_str(), p.Path("linkdir").c_str()) == 0);
     REQUIRE(::symlink((outside.Path() + "/dangling_target.txt").c_str(),
-                      h.Path("dangling.txt").c_str()) == 0);
-
+                      p.Path("dangling.txt").c_str()) == 0);
     CHECK(
-        h.Call(
+        p.Call(
              "edit",
              R"({"path":"link.txt","edits":[{"old_text":"outside","new_text":"sym"}]})",
              "e1")
             .success);
     CHECK(ReadFile(out_secret) == "sym text\n");
     struct stat st{};
-    REQUIRE(::lstat(h.Path("link.txt").c_str(), &st) == 0);
+    REQUIRE(::lstat(p.Path("link.txt").c_str(), &st) == 0);
     CHECK(S_ISLNK(st.st_mode));
-
     CHECK(
-        h.Call(
+        p.Call(
              "edit",
              R"({"path":"linkdir/secret.txt","edits":[{"old_text":"sym","new_text":"dir"}]})",
              "e2")
             .success);
     CHECK(ReadFile(out_secret) == "dir text\n");
-
-    CHECK(h.Call("write", R"({"path":"dangling.txt","content":"via link\n"})",
+    CHECK(p.Call("write", R"({"path":"dangling.txt","content":"via link\n"})",
                  "w1")
               .success);
     CHECK(ReadFile(outside.Path() + "/dangling_target.txt") == "via link\n");
-    REQUIRE(::lstat(h.Path("dangling.txt").c_str(), &st) == 0);
+    REQUIRE(::lstat(p.Path("dangling.txt").c_str(), &st) == 0);
     CHECK(S_ISLNK(st.st_mode));
   }
 }
 
 TEST_CASE(
-    "ToolPipeline write: parents, overwrite, atomic mode, non-regular, and "
-    "TOCTOU") {
-  SUBCASE(
-      "creates missing parents, overwrites, and preserves executable mode") {
+    "ToolPipeline: write & edit atomicity, modes, special files, TOCTOU") {
+  SUBCASE("write parents, mode preservation, non-regular rejection, TOCTOU") {
     ToolHarness h;
     REQUIRE(h.Call("write",
                    R"({"path":"deep/nested/file.txt","content":"created\n"})",
                    "w1")
                 .success);
     CHECK(h.ReadDisk("deep/nested/file.txt") == "created\n");
-
-    const std::string script = h.Path("run.sh");
-    WriteFile(script, "#!/bin/sh\necho old\n");
-    REQUIRE(::chmod(script.c_str(), 0755) == 0);
+    const std::string sc = h.Path("run.sh");
+    WriteFile(sc, "#!/bin/sh\necho old\n");
+    REQUIRE(::chmod(sc.c_str(), 0755) == 0);
     REQUIRE(h.Call("write",
                    R"({"path":"run.sh","content":"#!/bin/sh\necho new\n"})",
                    "w2")
                 .success);
-    struct stat st{};
-    REQUIRE(::stat(script.c_str(), &st) == 0);
-    CHECK((st.st_mode & 0777) == 0755);
-
+    CheckMode(sc, 0755);
     std::error_code ec;
     std::set<std::filesystem::path> names;
     for (std::filesystem::directory_iterator it(h.workspace.Path(), ec), end;
@@ -371,82 +286,60 @@ TEST_CASE(
     }
     REQUIRE_FALSE(ec);
     CHECK(names == std::set<std::filesystem::path>{"deep", "run.sh"});
-  }
 
-  SUBCASE("rejects FIFO, directory, and Unix socket without blocking") {
-    ToolHarness h;
-    const std::string fifo = h.Path("sink.fifo");
+    const std::string fifo = h.Path("sink.fifo"), sock = h.Path("sock");
     REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
-    pike::UniqueFd reader(
-        ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-    REQUIRE(reader.Valid());
+    UniqueFd rd(::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    REQUIRE(rd.Valid());
     REQUIRE(::mkdir(h.Path("dir").c_str(), 0755) == 0);
-
-    const std::string sock = h.Path("sock");
-    pike::UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     REQUIRE(fd.Valid());
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, sock.c_str(), sock.size() + 1);
     REQUIRE(::bind(fd.Get(), reinterpret_cast<const sockaddr*>(&addr),
                    sizeof(addr)) == 0);
-
-    for (const auto& [path, check_code] :
-         std::array<std::pair<const char*, bool>, 3>{
+    for (const auto& [path, chk] : std::array<std::pair<const char*, bool>, 3>{
              {{"sink.fifo", true}, {"dir", false}, {"sock", true}}}) {
       CAPTURE(path);
-      const auto out = h.Call(
+      const auto o = h.Call(
           "write", std::string{R"({"path":")"} + path + R"(","content":"x"})",
           path);
-      CHECK_FALSE(out.success);
-      if (check_code) CHECK(out.error.code == ErrorCode::kInvalidArgument);
+      CHECK_FALSE(o.success);
+      if (chk) CHECK(o.error.code == ErrorCode::kInvalidArgument);
     }
-  }
 
-  SUBCASE("rejects FIFO or symlink swapped after authorization") {
     TempDir ws;
     EventLoop loop;
-    const std::string fifo = ws.Path() + "/late.fifo";
-    pike::UniqueFd reader;
+    const std::string lfifo = ws.Path() + "/late.fifo";
+    UniqueFd lrd;
     bool planted = false;
-    ToolPipeline fifo_pipe{
-        loop,
-        {.workspace_root = ws.Path(),
-         .observer = [&](const ToolCallRequest& call,
-                         ToolPipeline::ExecutionPhase phase) {
-           if (call.id == "plant" &&
-               phase == ToolPipeline::ExecutionPhase::kStarted && !planted &&
-               ::mkfifo(fifo.c_str(), 0644) == 0) {
-             reader.Reset(
-                 ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-             planted = reader.Valid();
-           }
-         }}};
-    const std::vector<ToolCallRequest> plant_c{
-        {.id = "plant",
-         .name = "write",
-         .arguments = R"({"path":"late.fifo","content":"pwned\n"})"}};
-    const auto plant_out = ExecuteBatchSync(loop, fifo_pipe, plant_c);
+    ToolPipeline fp{loop,
+                    {.workspace_root = ws.Path(),
+                     .observer = [&](const ToolCallRequest& c, Phase p) {
+                       if (c.id == "plant" && p == Phase::kStarted &&
+                           !planted && ::mkfifo(lfifo.c_str(), 0644) == 0) {
+                         lrd.Reset(::open(lfifo.c_str(),
+                                          O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+                         planted = lrd.Valid();
+                       }
+                     }}};
+    const auto po = ExecuteBatchSync(
+        loop, fp,
+        Reqs{Req("plant", "write",
+                 R"({"path":"late.fifo","content":"pwned\n"})")});
     REQUIRE(planted);
-    REQUIRE(plant_out.size() == 1);
-    CHECK_FALSE(plant_out[0].success);
-    CHECK(plant_out[0].error.code == ErrorCode::kInvalidArgument);
-
-    CheckSwapToctouRejected("write", "victim.txt", "inside\n", "outside\n",
-                            R"({"path":"victim.txt","content":"pwned\n"})");
+    REQUIRE(po.size() == 1);
+    CheckFail(po[0], ErrorCode::kInvalidArgument);
+    CheckSwapToctou("write", "victim.txt", "inside\n", "outside\n",
+                    R"({"path":"victim.txt","content":"pwned\n"})");
   }
-}
 
-TEST_CASE(
-    "ToolPipeline edit: multi-edit, unified diff, atomic failure, mode, and "
-    "TOCTOU") {
-  SUBCASE(
-      "applies unique & multi-edit against original content with unified "
-      "diff") {
+  SUBCASE("edit multi-edit diff, mode, atomic failure, and TOCTOU") {
     ToolHarness h;
-    std::string initial;
-    for (int i = 1; i <= 20; ++i) initial += "line-" + std::to_string(i) + "\n";
-    h.Write("multi.txt", initial);
+    std::string init;
+    for (int i = 1; i <= 20; ++i) init += "line-" + std::to_string(i) + "\n";
+    h.Write("multi.txt", init);
     const auto diff = h.Call(
         "edit",
         R"({"path":"multi.txt","edits":[{"old_text":"line-2\n","new_text":"LINE-2\n"},{"old_text":"line-18\n","new_text":"LINE-18\n"}]})",
@@ -455,7 +348,6 @@ TEST_CASE(
     CHECK(diff.content.starts_with("edited multi.txt (2 edits)\n"));
     CheckContainsAll(diff.content,
                      {"@@ -1,5 +1,5 @@\n", "@@ -15,6 +15,6 @@\n"});
-
     h.Write("swap.txt", "one two\n");
     REQUIRE(
         h.Call(
@@ -464,235 +356,194 @@ TEST_CASE(
              "swap")
             .success);
     CHECK(h.ReadDisk("swap.txt") == "two three\n");
-
-    const std::string script = h.Path("run.sh");
-    WriteFile(script, "#!/bin/sh\necho old\n");
-    REQUIRE(::chmod(script.c_str(), 0755) == 0);
+    const std::string sc = h.Path("run.sh");
+    WriteFile(sc, "#!/bin/sh\necho old\n");
+    REQUIRE(::chmod(sc.c_str(), 0755) == 0);
     REQUIRE(
         h.Call(
              "edit",
              R"({"path":"run.sh","edits":[{"old_text":"old","new_text":"new"}]})",
              "mode")
             .success);
-    struct stat st{};
-    REQUIRE(::stat(script.c_str(), &st) == 0);
-    CHECK((st.st_mode & 0777) == 0755);
-  }
+    CheckMode(sc, 0755);
 
-  SUBCASE(
-      "missing, ambiguous, overlapping, or partial-fail edits leave file "
-      "untouched") {
-    ToolHarness h;
     h.Write("code.txt", "abcde\ndup\ndup\n");
     for (
-        const auto* args : {
-            R"({"path":"code.txt","edits":[{"old_text":"missing","new_text":"x"}]})",
-            R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})",
-            R"({"path":"code.txt","edits":[{"old_text":"abc","new_text":"x"},{"old_text":"bcd","new_text":"y"}]})",
-            R"({"path":"code.txt","edits":[{"old_text":"abcde","new_text":"X"},{"old_text":"nope","new_text":"Y"}]})",
-        }) {
+        const char* args :
+        {R"({"path":"code.txt","edits":[{"old_text":"missing","new_text":"x"}]})",
+         R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})",
+         R"({"path":"code.txt","edits":[{"old_text":"abc","new_text":"x"},{"old_text":"bcd","new_text":"y"}]})",
+         R"({"path":"code.txt","edits":[{"old_text":"abcde","new_text":"X"},{"old_text":"nope","new_text":"Y"}]})"}) {
       CAPTURE(args);
-      const auto out = h.Call("edit", args, "bad");
-      CHECK_FALSE(out.success);
-      CHECK(out.error.code == ErrorCode::kToolExecutionFailed);
+      CheckFail(h.Call("edit", args, "bad"), ErrorCode::kToolExecutionFailed);
       CHECK(h.ReadDisk("code.txt") == "abcde\ndup\ndup\n");
     }
-    const auto missing = h.Call(
-        "edit",
-        R"({"path":"nope.txt","edits":[{"old_text":"a","new_text":"b"}]})",
-        "nope");
-    CHECK_FALSE(missing.success);
-    CHECK(missing.error.code == ErrorCode::kNotFound);
+    CheckFail(
+        h.Call(
+            "edit",
+            R"({"path":"nope.txt","edits":[{"old_text":"a","new_text":"b"}]})",
+            "nope"),
+        ErrorCode::kNotFound);
     CHECK(::access(h.Path("nope.txt").c_str(), F_OK) != 0);
-  }
-
-  SUBCASE("rejects target swapped after authorization") {
-    CheckSwapToctouRejected(
+    CheckSwapToctou(
         "edit", "code.txt", "inside text\n", "outside text\n",
         R"({"path":"code.txt","edits":[{"old_text":"outside","new_text":"pwned"}]})");
   }
 }
 
-TEST_CASE(
-    "ToolPipeline bash: execution, timeout, CancelActive, env isolation, and "
-    "output governance") {
-  SUBCASE("runs in workspace, merges output, isolates errors, and cancels") {
+TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
+  SUBCASE("cwd, merged streams, batch isolation, CancelActive, PIKE_* env") {
     ToolHarness h;
     h.Write("here.txt", "x");
     const auto cwd = h.Bash(R"({"command":"test -f here.txt && pwd"})", "c2");
     REQUIRE(cwd.success);
-    CHECK(cwd.content.find(h.workspace.Path()) != std::string::npos);
-
-    const auto streams = h.Bash(
+    CheckHas(cwd.content, h.workspace.Path());
+    const auto st = h.Bash(
         R"({"command":"printf '1:out\\n'; printf '2:err\\n' >&2; printf '3:out\\n'; printf '4:err\\n' >&2"})",
         "c3");
-    REQUIRE(streams.success);
-    CHECK(streams.content == "1:out\n2:err\n3:out\n4:err\n");
-    CHECK(streams.content.find("[stderr]") == std::string::npos);
+    REQUIRE(st.success);
+    CHECK(st.content == "1:out\n2:err\n3:out\n4:err\n");
+    CheckLacks(st.content, "[stderr]");
 
-    const auto batch = h.Batch(
-        {{.id = "f", .name = "bash", .arguments = R"({"command":"exit 1"})"},
-         {.id = "ok",
-          .name = "bash",
-          .arguments = R"({"command":"echo survived"})"}});
+    const auto batch =
+        h.Batch({Req("f", "bash", R"({"command":"exit 1"})"),
+                 Req("ok", "bash", R"({"command":"echo survived"})")});
     REQUIRE(batch.size() == 2);
     CHECK_FALSE(batch[0].success);
     CHECK(batch[1].success);
-    CHECK(batch[1].content.find("survived") != std::string::npos);
+    CheckHas(batch[1].content, "survived");
 
-    bool cancel_reported = false;
-    const auto timer = h.loop.ScheduleTimerAfter(
-        50ms, [&] { cancel_reported = h.pipeline.CancelActive() == 1; });
-    const auto cancelled = h.Bash(R"({"command":"sleep 30","timeout":3})", "c");
-    (void)h.loop.CancelTimer(timer);
-    CHECK(cancel_reported);
-    CHECK_FALSE(cancelled.success);
-    CHECK(cancelled.error.code == ErrorCode::kCancelled);
+    bool crep = false;
+    const auto tm = h.loop.ScheduleTimerAfter(
+        50ms, [&] { crep = h.pipeline.CancelActive() == 1; });
+    const auto can = h.Bash(R"({"command":"sleep 30","timeout":3})", "c");
+    (void)h.loop.CancelTimer(tm);
+    CHECK(crep);
+    CheckFail(can, ErrorCode::kCancelled);
     CHECK(h.pipeline.CancelActive() == 0);
-  }
 
-  SUBCASE(
-      "isolates PIKE_* session env vars across sequential and overlapping "
-      "batches") {
-    ToolHarness h{{.bash_session_env = {.session_id = "default-sess",
-                                        .session_locator = "/tmp/default.jsonl",
-                                        .model = "default-model",
-                                        .reasoning_level = "low",
-                                        .provider = "default-provider"}}};
+    ToolHarness eh{
+        {.bash_session_env = {.session_id = "default-sess",
+                              .session_locator = "/tmp/default.jsonl",
+                              .model = "default-model",
+                              .reasoning_level = "low",
+                              .provider = "default-provider"}}};
     const std::string cmd =
         R"({"command":"printf '[%s|%s|%s|%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_LOCATOR\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})";
-    const auto a = h.Bash(cmd, "env",
-                          {.bash_session_env = pike::tools::BashSessionEnv{
-                               .session_id = "s-a",
-                               .session_locator = "/tmp/a.jsonl",
-                               .model = "m-a",
-                               .reasoning_level = "high",
-                               .provider = "p-a"}});
+    const auto a = eh.Bash(
+        cmd, "env",
+        {.bash_session_env = BashSessionEnv{.session_id = "s-a",
+                                            .session_locator = "/tmp/a.jsonl",
+                                            .model = "m-a",
+                                            .reasoning_level = "high",
+                                            .provider = "p-a"}});
     REQUIRE(a.success);
-    CHECK(a.content.find("[s-a|/tmp/a.jsonl|m-a|high|p-a]") !=
-          std::string::npos);
-    CHECK(h.Bash(cmd, "env")
-              .content.find(
-                  "[default-sess|/tmp/"
-                  "default.jsonl|default-model|low|default-provider]") !=
-          std::string::npos);
-    CHECK(
-        h.Bash(cmd, "env", {.bash_session_env = pike::tools::BashSessionEnv{}})
-            .content.find("[||||]") != std::string::npos);
+    CheckHas(a.content, "[s-a|/tmp/a.jsonl|m-a|high|p-a]");
+    CheckHas(
+        eh.Bash(cmd, "env").content,
+        "[default-sess|/tmp/default.jsonl|default-model|low|default-provider]");
+    CheckHas(
+        eh.Bash(cmd, "env", {.bash_session_env = BashSessionEnv{}}).content,
+        "[||||]");
 
-    std::optional<std::vector<ToolOutcome>> out1, out2;
-    const std::vector<ToolCallRequest> slow{
-        {.id = "slow",
-         .name = "bash",
-         .arguments =
-             R"({"command":"sleep 0.03; printf '[%s]' \"$PIKE_SESSION_ID\""})"}};
-    const std::vector<ToolCallRequest> fast{
-        {.id = "fast",
-         .name = "bash",
-         .arguments = R"({"command":"printf '[%s]' \"$PIKE_SESSION_ID\""})"}};
-    const auto op1 = h.pipeline.StartBatch(
-        slow,
-        {.bash_session_env = pike::tools::BashSessionEnv{.session_id = "ov-1"}},
-        [&](auto r) { out1 = std::move(r); });
-    const auto op2 = h.pipeline.StartBatch(
-        fast,
-        {.bash_session_env = pike::tools::BashSessionEnv{.session_id = "ov-2"}},
-        [&](auto r) { out2 = std::move(r); });
+    std::optional<std::vector<ToolOutcome>> o1, o2;
+    const auto op1 = eh.pipeline.StartBatch(
+        Reqs{Req(
+            "slow", "bash",
+            R"({"command":"sleep 0.03; printf '[%s]' \"$PIKE_SESSION_ID\""})")},
+        {.bash_session_env = BashSessionEnv{.session_id = "ov-1"}},
+        [&](auto r) { o1 = std::move(r); });
+    const auto op2 = eh.pipeline.StartBatch(
+        Reqs{Req("fast", "bash",
+                 R"({"command":"printf '[%s]' \"$PIKE_SESSION_ID\""})")},
+        {.bash_session_env = BashSessionEnv{.session_id = "ov-2"}},
+        [&](auto r) { o2 = std::move(r); });
     const auto dl = EventLoop::Now() + 10s;
-    if (!out2) (void)h.loop.RunUntil(op2, dl);
-    if (!out1) (void)h.loop.RunUntil(op1, dl);
-    REQUIRE(out1.has_value());
-    REQUIRE(out2.has_value());
-    CHECK((*out1)[0].content.find("[ov-1]") != std::string::npos);
-    CHECK((*out2)[0].content.find("[ov-2]") != std::string::npos);
+    if (!o2) (void)eh.loop.RunUntil(op2, dl);
+    if (!o1) (void)eh.loop.RunUntil(op1, dl);
+    REQUIRE(o1.has_value());
+    REQUIRE(o2.has_value());
+    CheckHas((*o1)[0].content, "[ov-1]");
+    CheckHas((*o2)[0].content, "[ov-2]");
   }
 
-  SUBCASE("output governance: artifacts, byte/line/mega spills, ANSI, binary") {
-    // 1. Session artifacts spill + size match
+  SUBCASE("output governance: spills, budgets, ANSI, binary, compaction, CJK") {
     ToolHarness art{
         {.bash = {.max_output_lines = 40U, .max_output_chars = 2048U},
          .bash_session_env = {.session_id = "sess-spill"}},
-        /*with_artifacts=*/true};
-    const auto art_out = art.Bash(
+        true};
+    const auto ao = art.Bash(
         R"({"command":"python3 -c 'for i in range(600): print(f\"LINE_{i:04d}_\" + \"x\" * 40)'"})",
         "big");
-    REQUIRE(art_out.success);
-    REQUIRE(art_out.spilled_output_path.has_value());
-    CHECK(art_out.spilled_output_path->starts_with(art.artifacts.Path()));
-    CHECK(art_out.raw_byte_size > 16 * 1024);
-    const auto adet = ParseBashDetails(art_out);
-    CHECK(adet.truncated);
-    CHECK(adet.spill_path == art_out.spilled_output_path);
-    const auto read_art = art.ReadSpill(*art_out.spilled_output_path, 300, 1);
-    REQUIRE(read_art.success);
-    CHECK(read_art.content.find("300\xE2\x86\x92LINE_0299_") !=
-          std::string::npos);
-    CHECK(RequireField(ToolDetails(read_art), "file_identity")
-              .GetUint64("size") ==
-          static_cast<std::uint64_t>(art_out.raw_byte_size));
+    REQUIRE(ao.success);
+    REQUIRE(ao.spilled_output_path.has_value());
+    CHECK(ao.spilled_output_path->starts_with(art.artifacts.Path()));
+    CHECK(ao.raw_byte_size > 16 * 1024);
+    const auto ad = ParseBashDetails(ao);
+    CHECK(ad.truncated);
+    CHECK(ad.spill_path == ao.spilled_output_path);
+    const auto ra = art.ReadSpill(*ao.spilled_output_path, 300, 1);
+    REQUIRE(ra.success);
+    CheckHas(ra.content, "300\xE2\x86\x92LINE_0299_");
+    CHECK(RequireField(ToolDetails(ra), "file_identity").GetUint64("size") ==
+          static_cast<std::uint64_t>(ao.raw_byte_size));
 
-    // 2. Byte budget spill
     ToolHarness cap{
         {.bash = {.max_output_chars = 512U, .max_output_est_tokens = 128U}}};
-    const auto big_b = cap.Bash(
+    const auto bb = cap.Bash(
         R"({"command":"i=1; while [ $i -le 120 ]; do echo \"item-$i-abcdef\"; i=$((i+1)); done"})",
         "bb");
-    REQUIRE(big_b.success);
-    CheckContainsAll(big_b.content, {"item-1-abcdef\n", "item-120-abcdef\n"});
-    REQUIRE(big_b.spilled_output_path.has_value());
-    CHECK(cap.ReadSpill(*big_b.spilled_output_path, 60, 1)
-              .content.find("60\xE2\x86\x92item-60-abcdef\n") !=
-          std::string::npos);
+    REQUIRE(bb.success);
+    CheckContainsAll(bb.content, {"item-1-abcdef\n", "item-120-abcdef\n"});
+    REQUIRE(bb.spilled_output_path.has_value());
+    CheckHas(cap.ReadSpill(*bb.spilled_output_path, 60, 1).content,
+             "60\xE2\x86\x92item-60-abcdef\n");
 
-    // 3. Default line budget head+tail & long UTF-8 lossy
     ToolHarness def;
-    const auto big_l = def.Bash(
+    const auto bl = def.Bash(
         R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})",
         "bl");
-    REQUIRE(big_l.success);
-    CheckContainsAll(big_l.content, {"L250\n", "L451\n", "L2200\n"});
-    CheckContainsNone(big_l.content, {"L251\n", "L450\n"});
-    REQUIRE(big_l.spilled_output_path.has_value());
-    const auto ldet = ParseBashDetails(big_l);
-    CHECK(ldet.truncated);
-    CHECK(ldet.total_lines == 2200U);
-    CHECK(ldet.spill_path == big_l.spilled_output_path);
+    REQUIRE(bl.success);
+    CheckContainsAll(bl.content, {"L250\n", "L451\n", "L2200\n"});
+    CheckContainsNone(bl.content, {"L251\n", "L450\n"});
+    REQUIRE(bl.spilled_output_path.has_value());
+    const auto ld = ParseBashDetails(bl);
+    CHECK(ld.truncated);
+    CHECK(ld.total_lines == 2200U);
+    CHECK(ld.spill_path == bl.spilled_output_path);
 
-    const auto long_u = def.Bash(
+    const auto lu = def.Bash(
         R"({"command":"python3 -c 'import sys; sys.stdout.buffer.write(b\"head\\xff\" + b\"a\" * 2100 + b\"\\nend\\n\")'"})",
         "lu");
-    REQUIRE(long_u.success);
-    CheckContainsAll(long_u.content, {"head\xEF\xBF\xBD", "\nend\n"});
-    CHECK(long_u.content.find(std::string(2050, 'a')) == std::string::npos);
-    CHECK(ParseBashDetails(long_u).lossy);
+    REQUIRE(lu.success);
+    CheckContainsAll(lu.content, {"head\xEF\xBF\xBD", "\nend\n"});
+    CheckLacks(lu.content, std::string(2050, 'a'));
+    CHECK(ParseBashDetails(lu).lossy);
 
-    // 4. ANSI streaming & binary suppression
-    std::string observed;
+    std::string obs;
     def.pipeline.SetOutputObserver(
-        [&](const pike::tools::ToolOutputChunk& c) { observed += c.text; });
+        [&](const ToolOutputChunk& c) { obs += c.text; });
     const auto ansi = def.Bash(
         R"({"command":"printf '\\033[31m10%%\\r\\033[32m100%%\\033[0m\\n'"})",
         "ansi_live");
     REQUIRE(ansi.success);
     CHECK(ansi.content == "100%\n");
-    CHECK(observed == "100%\n");
+    CHECK(obs == "100%\n");
 
-    observed.clear();
+    obs.clear();
     const auto bin = def.Bash(
         R"({"command":"printf 'abc\\000def\\000ghi'; exit 2"})", "bin");
-    CHECK_FALSE(bin.success);
-    CHECK(bin.error.code == ErrorCode::kSubprocessFailed);
-    CHECK(bin.content.find("Command exited with code 2") != std::string::npos);
+    CheckFail(bin, ErrorCode::kSubprocessFailed);
+    CheckHas(bin.content, "Command exited with code 2");
     CHECK_FALSE(bin.spilled_output_path.has_value());
-    CHECK(observed.empty());
-    const auto bdet = ParseBashDetails(bin);
-    CHECK(bdet.binary);
-    CHECK(bdet.total_bytes == 11U);
-    CHECK(bdet.execution_stop == "exited");
-    CHECK(bdet.exit_code == std::optional<int>{2});
-    CHECK_FALSE(bdet.spill_path.has_value());
+    CHECK(obs.empty());
+    const auto bd = ParseBashDetails(bin);
+    CHECK(bd.binary);
+    CHECK(bd.total_bytes == 11U);
+    CHECK(bd.execution_stop == "exited");
+    CHECK(bd.exit_code == std::optional<int>{2});
+    CHECK_FALSE(bd.spill_path.has_value());
 
-    // 5. Bounded spill compaction
     ToolHarness cmp{{.bash = {.max_output_lines = 10U,
                               .max_output_chars = 512U,
                               .max_output_est_tokens = 128U,
@@ -700,383 +551,368 @@ TEST_CASE(
                               .spill_head_bytes = 1024U,
                               .spill_tail_bytes = 2048U},
                      .bash_session_env = {.session_id = "sess-compact"}},
-                    /*with_artifacts=*/true};
-    const auto cmp_out = cmp.Bash(
+                    true};
+    const auto co = cmp.Bash(
         R"({"command":"python3 -c 'for i in range(1, 501): print(f\"BUILD-{i:04d}-\" + \"x\" * 40)'"})",
-        "verbose_build");
-    REQUIRE(cmp_out.success);
-    REQUIRE(cmp_out.spilled_output_path.has_value());
-    CHECK(ParseBashDetails(cmp_out).spill_elided_bytes > 0U);
-    const auto read_cmp = cmp.ReadSpill(*cmp_out.spilled_output_path);
-    REQUIRE(read_cmp.success);
-    const auto cmp_sz =
-        RequireField(ToolDetails(read_cmp), "file_identity").GetUint64("size");
-    REQUIRE(cmp_sz.has_value());
-    CHECK(*cmp_sz < 8192U);
-    CHECK(read_cmp.content.find("[Output file truncated:") !=
-          std::string::npos);
+        "vb");
+    REQUIRE(co.success);
+    REQUIRE(co.spilled_output_path.has_value());
+    CHECK(ParseBashDetails(co).spill_elided_bytes > 0U);
+    const auto rc = cmp.ReadSpill(*co.spilled_output_path);
+    REQUIRE(rc.success);
+    const auto sz =
+        RequireField(ToolDetails(rc), "file_identity").GetUint64("size");
+    REQUIRE(sz.has_value());
+    CHECK(*sz < 8192U);
+    CheckHas(rc.content, "[Output file truncated:");
 
-    // 6. Single mega-line UTF-8/CJK codepoint slicing
     ToolHarness mega{{.bash = {.max_output_lines = 40U,
                                .max_output_chars = 128U,
                                .max_output_est_tokens = 64U}}};
-    const auto mega_out = mega.Bash(
+    const auto mo = mega.Bash(
         R"({"command":"python3 -c 'import sys; sys.stdout.write(\"HEAD-\" + \"漢字\" * 300 + \"-TAIL\\n\")'"})",
         "mega_cjk");
-    REQUIRE(mega_out.success);
-    CheckContainsAll(mega_out.content,
+    REQUIRE(mo.success);
+    CheckContainsAll(mo.content,
                      {"HEAD-", "chars omitted from line 1 ...]", "-TAIL\n"});
-    CHECK(mega_out.content.find("\xEF\xBF\xBD") == std::string::npos);
-    REQUIRE(mega_out.spilled_output_path.has_value());
-    const auto mdet = ParseBashDetails(mega_out);
-    CHECK(mdet.truncated);
-    CHECK_FALSE(mdet.lossy);
-    CHECK(mdet.total_lines == 1U);
-    CHECK(mdet.budget_used.lines == 1U);
-    CHECK(mdet.budget_used.chars <= 128U);
-    CHECK(mdet.budget_used.est_tokens <= 64U);
+    CheckLacks(mo.content, "\xEF\xBF\xBD");
+    REQUIRE(mo.spilled_output_path.has_value());
+    const auto md = ParseBashDetails(mo);
+    CHECK(md.truncated);
+    CHECK_FALSE(md.lossy);
+    CHECK(md.total_lines == 1U);
+    CHECK(md.budget_used.lines == 1U);
+    CHECK(md.budget_used.chars <= 128U);
+    CHECK(md.budget_used.est_tokens <= 64U);
 
-    // 7. Spill failure preserves exit 0 outcome
-    TempDir err_ws;
-    const std::string blocker = err_ws.Path() + "/not_a_dir";
-    WriteFile(blocker, "blocker");
-    ToolHarness err_h{{.workspace_root = err_ws.Path(),
-                       .bash = {.max_output_lines = 8U},
-                       .artifacts_dir = blocker,
-                       .bash_session_env = {.session_id = "sess-err"}}};
-    const auto err_out = err_h.Bash(
+    TempDir ews;
+    const std::string blk = ews.Path() + "/not_a_dir";
+    WriteFile(blk, "blocker");
+    ToolHarness eh{{.workspace_root = ews.Path(),
+                    .bash = {.max_output_lines = 8U},
+                    .artifacts_dir = blk,
+                    .bash_session_env = {.session_id = "sess-err"}}};
+    const auto eo = eh.Bash(
         R"({"command":"i=1; while [ $i -le 30 ]; do echo \"line-$i\"; i=$((i+1)); done"})",
-        "spill_err");
-    REQUIRE(err_out.success);
-    CHECK_FALSE(err_out.spilled_output_path.has_value());
-    CheckContainsAll(err_out.content, {"line-1\n", "line-30\n"});
-    const auto edet = ParseBashDetails(err_out);
-    CHECK(edet.execution_stop == "exited");
-    CHECK(edet.exit_code == std::optional<int>{0});
-    CHECK(edet.truncated);
-    CHECK_FALSE(edet.spill_path.has_value());
-    REQUIRE(edet.spill_error.has_value());
-    CHECK(!edet.spill_error->empty());
+        "se");
+    REQUIRE(eo.success);
+    CHECK_FALSE(eo.spilled_output_path.has_value());
+    CheckContainsAll(eo.content, {"line-1\n", "line-30\n"});
+    const auto ed = ParseBashDetails(eo);
+    CHECK(ed.execution_stop == "exited");
+    CHECK(ed.exit_code == std::optional<int>{0});
+    CHECK(ed.truncated);
+    CHECK_FALSE(ed.spill_path.has_value());
+    REQUIRE(ed.spill_error.has_value());
+    CHECK(!ed.spill_error->empty());
+  }
+
+  SUBCASE(
+      "cooperative timeout, orphan pipe kill, and interrupt partial spill") {
+    ToolHarness h;
+    const auto t0 = EventLoop::Now();
+    const auto to = h.Bash(
+        R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait","timeout":0.15})",
+        "t_coop");
+    CHECK(EventLoop::Now() - t0 < 1500ms);
+    CheckFail(to, ErrorCode::kTimeout);
+    CHECK(to.error_presentation == TEP::kToolRenderedBody);
+    CheckContainsAll(to.content,
+                     {"armed\n", "cleaned\n", "Command timed out after"});
+
+    {
+      const ScopedChildSubreaper sr;
+      const auto s = EventLoop::Now();
+      const auto oo = h.Bash(
+          R"({"command":"sleep 60 & echo $!; echo fail; exit 1"})", "of");
+      const auto el = EventLoop::Now() - s;
+      CHECK(el >= 150ms);
+      CHECK(el < 1500ms);
+      CheckFail(oo, ErrorCode::kSubprocessFailed);
+      CHECK(oo.content.ends_with("Command exited with code 1"));
+      const auto od = ToolDetails(oo);
+      CHECK(od.GetString("execution_stop") == "orphaned_pipe");
+      CHECK(od.GetInt64("exit_code") == 1);
+      const auto pid = static_cast<pid_t>(std::atol(oo.content.c_str()));
+      REQUIRE(pid > 1);
+      CHECK(PumpUntil(
+          h.loop,
+          [pid] {
+            int st = 0;
+            (void)::waitpid(pid, &st, WNOHANG);
+            return ::kill(pid, 0) == -1 && errno == ESRCH;
+          },
+          2s));
+    }
+
+    ToolHarness ih{{.bash = {.termination_grace = 600ms,
+                             .interrupt_settle_wait = 150ms,
+                             .max_output_chars = 256U,
+                             .max_output_est_tokens = 64U}}};
+    std::string obs;
+    bool trig = false;
+    std::optional<EventLoop::Deadline> cat;
+    ih.pipeline.SetOutputObserver([&](const ToolOutputChunk& c) {
+      obs += c.text;
+      if (!trig && obs.find("DONE_EMIT\n") != std::string::npos) {
+        trig = true;
+        cat = EventLoop::Now();
+        CHECK(ih.pipeline.CancelActive() == 1);
+      }
+    });
+    const auto io = ih.Bash(
+        R"({"command":"trap '' TERM; echo $$; i=1; while [ $i -le 40 ]; do echo \"line-$i-partial-data\"; i=$((i+1)); done; echo DONE_EMIT; exec sleep 60"})",
+        "int_trap");
+    REQUIRE(trig);
+    REQUIRE(cat.has_value());
+    CHECK(EventLoop::Now() - *cat < 500ms);
+    CheckFail(io, ErrorCode::kCancelled);
+    CheckHas(io.content, "DONE_EMIT\n");
+    CHECK(io.content.ends_with("Command aborted"));
+    REQUIRE(io.spilled_output_path.has_value());
+    const auto back = ih.ReadSpill(*io.spilled_output_path, 1, 5);
+    REQUIRE(back.success);
+    CheckHas(back.content, "line-1-partial-data");
+    const auto cpid = static_cast<pid_t>(std::atol(obs.c_str()));
+    REQUIRE(cpid > 1);
+    CHECK(WaitForPidDead(ih.loop, cpid, 2s));
   }
 }
 
-TEST_CASE("ToolPipeline lists, finds, and searches workspace files") {
-  EventLoop loop;
-  auto pool = pike::OffloadPool::Create(loop, 2);
-  REQUIRE(pool.has_value());
-  TempDir ws;
-  ToolPipeline pipeline{
-      loop, {.workspace_root = ws.Path(), .offload_pool = pool->get()}};
-  auto call = [&](std::string id, std::string name, std::string args) {
-    const std::vector<ToolCallRequest> c{{.id = std::move(id),
-                                          .name = std::move(name),
-                                          .arguments = std::move(args)}};
-    const auto out = ExecuteBatchSync(loop, pipeline, c);
-    REQUIRE(out.size() == 1U);
-    return out[0];
-  };
-
-  SUBCASE(
-      "search includes hidden files and sees changes made by earlier calls") {
-    const std::vector<ToolCallRequest> mut_calls{
-        {.id = "w1",
-         .name = "write",
-         .arguments =
-             R"json({"path":"src/calc.rs","content":"fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"})json"},
-        {.id = "e1",
-         .name = "edit",
-         .arguments =
-             R"json({"path":"src/calc.rs","edits":[{"old_text":"a + b","new_text":"a.saturating_add(b)"}]})json"},
-        {.id = "w2",
-         .name = "write",
-         .arguments = R"({"path":"src/helper.py","content":"NEEDLE\n"})"},
-        {.id = "w3",
-         .name = "write",
-         .arguments = R"({"path":".hidden","content":"s\n"})"},
+TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
+  SUBCASE("ls, find, grep with/without PATH, cancel, and grep spill") {
+    EventLoop loop;
+    auto pool = OffloadPool::Create(loop, 2);
+    REQUIRE(pool.has_value());
+    TempDir ws, art;
+    ToolPipeline pipe{
+        loop, {.workspace_root = ws.Path(), .offload_pool = pool->get()}};
+    auto call = [&](std::string id, std::string name, std::string args) {
+      const auto o = ExecuteBatchSync(loop, pipe, Reqs{Req(id, name, args)});
+      REQUIRE(o.size() == 1U);
+      return o[0];
     };
-    for (const auto& o : ExecuteBatchSync(loop, pipeline, mut_calls)) {
+    for (
+        const auto& o : ExecuteBatchSync(
+            loop, pipe,
+            Reqs{
+                Req("w1", "write",
+                    R"json({"path":"src/calc.rs","content":"fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"})json"),
+                Req("e1", "edit",
+                    R"json({"path":"src/calc.rs","edits":[{"old_text":"a + b","new_text":"a.saturating_add(b)"}]})json"),
+                Req("w2", "write",
+                    R"({"path":"src/helper.py","content":"NEEDLE\n"})"),
+                Req("w3", "write", R"({"path":".hidden","content":"s\n"})")}))
       REQUIRE(o.success);
+    CheckHas(call("ls", "ls", R"({"path":"."})").content, ".hidden");
+    CheckHas(call("find", "find", R"({"pattern":"*.rs"})").content,
+             "src/calc.rs");
+    CheckHas(call("grep", "grep", R"({"pattern":"needle","ignore_case":true})")
+                 .content,
+             "helper.py:1:");
+
+    const Reqs fbc{Req("fg", "grep", R"({"pattern":"saturating_add"})"),
+                   Req("ff", "find", R"({"pattern":"*.py"})")};
+    {
+      const ScopedEnv path("PATH", "");
+      const auto fb = ExecuteBatchSync(loop, pipe, fbc);
+      REQUIRE(fb.size() == 2);
+      CHECK(fb[0].success);
+      CheckHas(fb[0].content, "calc.rs:2:");
+      CHECK(fb[1].success);
+      CheckHas(fb[1].content, "src/helper.py");
     }
-    CHECK(call("ls", "ls", R"({"path":"."})").content.find(".hidden") !=
-          std::string::npos);
-    CHECK(call("find", "find", R"({"pattern":"*.rs"})")
-              .content.find("src/calc.rs") != std::string::npos);
-    CHECK(call("grep", "grep", R"({"pattern":"needle","ignore_case":true})")
-              .content.find("helper.py:1:") != std::string::npos);
-  }
+    CancelSource cs;
+    cs.Cancel();
+    const auto can =
+        RunTaskSync(loop, pipe.ExecuteBatch(fbc, {}, cs.Token()), 2s);
+    REQUIRE(can.size() == 2);
+    CHECK(can[0].error.code == ErrorCode::kCancelled);
 
-  SUBCASE("search works without external programs and can be cancelled") {
-    pike::test::WriteFileWithParents(ws.Path() + "/src/calc.rs",
-                                     "line one\nsaturating_add\n");
-    WriteFile(ws.Path() + "/src/helper.py", "NEEDLE\n");
-    const ScopedEnv path("PATH", "");
-    const std::vector<ToolCallRequest> fb_calls{
-        {.id = "fg",
-         .name = "grep",
-         .arguments = R"({"pattern":"saturating_add"})"},
-        {.id = "ff", .name = "find", .arguments = R"({"pattern":"*.py"})"},
-    };
-    const auto fb = ExecuteBatchSync(loop, pipeline, fb_calls);
-    REQUIRE(fb.size() == 2);
-    CHECK(fb[0].success);
-    CHECK(fb[0].content.find("calc.rs:2:") != std::string::npos);
-    CHECK(fb[1].success);
-    CHECK(fb[1].content.find("src/helper.py") != std::string::npos);
-
-    pike::CancelSource cancel_src;
-    cancel_src.Cancel();
-    const auto cancelled = RunTaskSync(
-        loop, pipeline.ExecuteBatch(fb_calls, {}, cancel_src.Token()), 2s);
-    REQUIRE(cancelled.size() == 2);
-    CHECK(cancelled[0].error.code == ErrorCode::kCancelled);
-  }
-
-  SUBCASE("spills large grep output to session artifacts when threshold hits") {
-    TempDir artifacts;
-    std::string big_file;
-    big_file.reserve(4000);
-    for (int i = 0; i < 60; ++i) {
-      big_file += "MATCH_TOKEN_line_" + std::to_string(i) + "_" +
-                  std::string(40, 'z') + "\n";
-    }
-    WriteFile(ws.Path() + "/big_grep.txt", big_file);
-    ToolPipeline spill_pipe{
-        loop,
-        {.workspace_root = ws.Path(),
-         .artifacts_dir = artifacts.Path(),
-         .spillover_threshold_bytes = 512U,
-         .bash_session_env = {.session_id = "sess-grep-spill"},
-         .offload_pool = pool->get()}};
-    const std::vector<ToolCallRequest> c{
-        {.id = "grep_spill_1",
-         .name = "grep",
-         .arguments =
-             R"({"pattern":"MATCH_TOKEN_line_","path":"big_grep.txt"})"}};
-    const auto outs = ExecuteBatchSync(loop, spill_pipe, c);
+    std::string big;
+    for (int i = 0; i < 60; ++i)
+      big += "MATCH_TOKEN_line_" + std::to_string(i) + "_" +
+             std::string(40, 'z') + "\n";
+    WriteFile(ws.Path() + "/big_grep.txt", big);
+    ToolPipeline sp{loop,
+                    {.workspace_root = ws.Path(),
+                     .artifacts_dir = art.Path(),
+                     .spillover_threshold_bytes = 512U,
+                     .bash_session_env = {.session_id = "sess-grep-spill"},
+                     .offload_pool = pool->get()}};
+    const auto outs = ExecuteBatchSync(
+        loop, sp,
+        Reqs{Req("gs", "grep",
+                 R"({"pattern":"MATCH_TOKEN_line_","path":"big_grep.txt"})")});
     REQUIRE(outs.size() == 1U);
-    const auto& out = outs[0];
-    REQUIRE(out.success);
-    REQUIRE(out.spilled_output_path.has_value());
-    CHECK(out.spilled_output_path->starts_with(artifacts.Path()));
-    CHECK(out.raw_byte_size > 512U);
-    CheckContainsAll(out.content,
+    REQUIRE(outs[0].success);
+    REQUIRE(outs[0].spilled_output_path.has_value());
+    CHECK(outs[0].spilled_output_path->starts_with(art.Path()));
+    CHECK(outs[0].raw_byte_size > 512U);
+    CheckContainsAll(outs[0].content,
                      {"MATCH_TOKEN_line_0_", "MATCH_TOKEN_line_59_", "bytes / ",
                       "full output saved at "});
-    const std::string spilled = ReadFile(*out.spilled_output_path);
-    CHECK(spilled.size() == out.raw_byte_size);
-    CHECK(spilled.find("MATCH_TOKEN_line_30_") != std::string::npos);
-  }
-}
-
-TEST_CASE(
-    "ToolPipeline discovers deferred tools and applies selection to new "
-    "registrations") {
-  ToolHarness h;
-  h.Register(MakeStaticDynamicTool("mcp__billing__create_invoice", "inv_001",
-                                   ToolExposure::kDeferred, true, std::nullopt,
-                                   "Create a customer invoice for billing"));
-  CHECK_FALSE(
-      FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
-
-  h.pipeline.ConfigureToolSelection({.cli_tools = std::vector<std::string>{
-                                         "+grep", "+tool_search", "-write"}});
-  CHECK(FindToolSchema(h.pipeline, "grep").has_value());
-  CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
-  CHECK_FALSE(FindToolSchema(h.pipeline, "write").has_value());
-
-  std::vector<std::string> promoted;
-  h.pipeline.SetToolsActivatedObserver(
-      [&](std::vector<pike::ai::ToolSchema> a) {
-        for (const auto& s : a) promoted.push_back(s.name);
-      });
-  REQUIRE(
-      h.Call("tool_search", R"({"query":"customer invoice"})", "ts").success);
-  CHECK(FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
-  CHECK(promoted == std::vector<std::string>{"mcp__billing__create_invoice"});
-
-  h.pipeline.ConfigureToolSelection(
-      {.cli_tools = std::vector<std::string>{"-mcp__late__direct",
-                                             "+mcp__late__deferred"}});
-  h.Register(
-      MakeStaticDynamicTool("mcp__late__direct", "ok", ToolExposure::kDirect));
-  h.Register(MakeStaticDynamicTool("mcp__late__deferred", "ok",
-                                   ToolExposure::kDeferred));
-  CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__late__direct").has_value());
-  CHECK(FindToolSchema(h.pipeline, "mcp__late__deferred").has_value());
-
-  h.pipeline.ConfigureToolSelection({.no_tools = true});
-  CHECK(h.pipeline.ToolSchemas().empty());
-}
-
-TEST_CASE(
-    "ToolPipeline dynamic tools: registration, validation, failure isolation, "
-    "and unregister") {
-  ToolHarness h;
-  auto ok_start = MakeStaticDynamicTool("tmp", "ok").start;
-
-  struct BadReg {
-    const char* name;
-    const char* params;
-    bool has_start;
-    ErrorCode code;
-  };
-  for (const auto& tc : std::array<BadReg, 5>{{
-           {"read", "", true, ErrorCode::kAlreadyExists},
-           {"", "", true, ErrorCode::kInvalidArgument},
-           {"mcp__f__x", "", false, ErrorCode::kInvalidArgument},
-           {"mcp__f__x", "{oops", true, ErrorCode::kInvalidArgument},
-           {"mcp__f__x", "[1]", true, ErrorCode::kInvalidArgument},
-       }}) {
-    CAPTURE(tc.name);
-    CAPTURE(tc.params);
-    CHECK(h.pipeline
-              .RegisterTool(
-                  {.schema = {.name = tc.name, .parameters_json = tc.params},
-                   .start = tc.has_start ? ok_start : decltype(ok_start){}})
-              .error()
-              .code == tc.code);
+    const std::string spilled = ReadFile(*outs[0].spilled_output_path);
+    CHECK(spilled.size() == outs[0].raw_byte_size);
+    CheckHas(spilled, "MATCH_TOKEN_line_30_");
   }
 
-  int echo_calls = 0;
-  h.Register(
-      {.schema = {.name = "mcp__f__echo"},
-       .start = [&](const ToolCallRequest& req,
-                    DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-         ++echo_calls;
-         done(DynamicToolResult{.content = "echo:" + req.arguments});
-         return {};
-       }});
-  const auto echo_schema = ToolParameters(h.pipeline, "mcp__f__echo");
-  REQUIRE(echo_schema.AsObject() != nullptr);
-  CHECK(echo_schema.AsObject()->size() == 1U);
-  CHECK(echo_schema.GetString("type") == "object");
-  CHECK(
-      h.pipeline
-          .RegisterTool({.schema = {.name = "mcp__f__echo"}, .start = ok_start})
-          .error()
-          .code == ErrorCode::kAlreadyExists);
+  SUBCASE("deferred discovery, dynamic registration, validation, unregister") {
+    using S = std::vector<std::string>;
+    ToolHarness h;
+    h.Register(MakeStaticDynamicTool(
+        "mcp__billing__create_invoice", "inv_001", ToolExposure::kDeferred,
+        true, std::nullopt, "Create a customer invoice for billing"));
+    CHECK_FALSE(
+        FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
+    h.pipeline.ConfigureToolSelection(
+        {.cli_tools = S{"+grep", "+tool_search", "-write"}});
+    CHECK(FindToolSchema(h.pipeline, "grep").has_value());
+    CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
+    CHECK_FALSE(FindToolSchema(h.pipeline, "write").has_value());
+    S prom;
+    h.pipeline.SetToolsActivatedObserver([&](auto a) {
+      for (const auto& s : a) prom.push_back(s.name);
+    });
+    REQUIRE(
+        h.Call("tool_search", R"({"query":"customer invoice"})", "ts").success);
+    CHECK(
+        FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
+    CHECK(prom == S{"mcp__billing__create_invoice"});
+    h.pipeline.ConfigureToolSelection(
+        {.cli_tools = S{"-mcp__late__direct", "+mcp__late__deferred"}});
+    h.Register(MakeStaticDynamicTool("mcp__late__direct", "ok",
+                                     ToolExposure::kDirect));
+    h.Register(MakeStaticDynamicTool("mcp__late__deferred", "ok",
+                                     ToolExposure::kDeferred));
+    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__late__direct").has_value());
+    CHECK(FindToolSchema(h.pipeline, "mcp__late__deferred").has_value());
+    h.pipeline.ConfigureToolSelection({.no_tools = true});
+    CHECK(h.pipeline.ToolSchemas().empty());
 
-  CHECK(h.Call("mcp__f__echo", "{oops", "bad1").error.code ==
-        ErrorCode::kToolValidationFailed);
-  CHECK(h.Call("mcp__f__echo", "[1]", "bad2").error.code ==
-        ErrorCode::kToolValidationFailed);
-  CHECK(echo_calls == 0);
-  CHECK(h.Call("mcp__f__echo", "", "empty").content == "echo:");
-  CHECK(h.Call("mcp__f__echo", R"({"x":1})", "ok").content ==
-        R"(echo:{"x":1})");
+    ToolHarness d;
+    auto ok_start = MakeStaticDynamicTool("tmp", "ok").start;
+    struct Bad {
+      const char *name, *params;
+      bool start;
+      ErrorCode code;
+    };
+    for (const auto& tc : std::array<Bad, 5>{
+             {{"read", "", true, ErrorCode::kAlreadyExists},
+              {"", "", true, ErrorCode::kInvalidArgument},
+              {"mcp__f__x", "", false, ErrorCode::kInvalidArgument},
+              {"mcp__f__x", "{oops", true, ErrorCode::kInvalidArgument},
+              {"mcp__f__x", "[1]", true, ErrorCode::kInvalidArgument}}}) {
+      CAPTURE(tc.name);
+      CAPTURE(tc.params);
+      CheckErr(d.pipeline.RegisterTool(
+                   {.schema = {.name = tc.name, .parameters_json = tc.params},
+                    .start = tc.start ? ok_start : decltype(ok_start){}}),
+               tc.code);
+    }
+    int calls = 0;
+    d.Register({.schema = {.name = "mcp__f__echo"},
+                .start = [&](const ToolCallRequest& r, auto done) -> AsyncOp {
+                  ++calls;
+                  done(DynamicToolResult{.content = "echo:" + r.arguments});
+                  return {};
+                }});
+    const auto es = ToolParameters(d.pipeline, "mcp__f__echo");
+    REQUIRE(es.AsObject() != nullptr);
+    CHECK(es.AsObject()->size() == 1U);
+    CHECK(es.GetString("type") == "object");
+    CheckErr(d.pipeline.RegisterTool(
+                 {.schema = {.name = "mcp__f__echo"}, .start = ok_start}),
+             ErrorCode::kAlreadyExists);
+    CHECK(d.Call("mcp__f__echo", "{oops", "b1").error.code ==
+          ErrorCode::kToolValidationFailed);
+    CHECK(d.Call("mcp__f__echo", "[1]", "b2").error.code ==
+          ErrorCode::kToolValidationFailed);
+    CHECK(calls == 0);
+    CHECK(d.Call("mcp__f__echo", "", "e").content == "echo:");
+    CHECK(d.Call("mcp__f__echo", R"({"x":1})", "ok").content ==
+          R"(echo:{"x":1})");
+    d.Register({.schema = {.name = "mcp__f__timeout"},
+                .start = [](const auto&, auto done) -> AsyncOp {
+                  done(Fail(ErrorCode::kTimeout, "timed out"));
+                  return {};
+                }});
+    const auto b =
+        d.Batch({Req("1", "mcp__f__timeout"), Req("2", "mcp__f__echo")});
+    REQUIRE(b.size() == 2);
+    CHECK(b[0].error.code == ErrorCode::kTimeout);
+    CHECK(b[1].success);
+    CHECK(d.pipeline.UnregisterTool("mcp__f__echo"));
+    CHECK_FALSE(d.pipeline.UnregisterTool("mcp__f__echo"));
+    CHECK_FALSE(d.pipeline.HasTool("mcp__f__echo"));
+    CHECK(d.Call("mcp__f__echo", "{}", "g").error.code ==
+          ErrorCode::kToolValidationFailed);
+  }
 
-  h.Register(
-      {.schema = {.name = "mcp__f__timeout"},
-       .start = [](const ToolCallRequest&,
-                   DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-         done(pike::Fail(ErrorCode::kTimeout, "timed out"));
-         return {};
-       }});
-  const auto batch =
-      h.Batch({{.id = "1", .name = "mcp__f__timeout", .arguments = "{}"},
-               {.id = "2", .name = "mcp__f__echo", .arguments = "{}"}});
-  REQUIRE(batch.size() == 2);
-  CHECK(batch[0].error.code == ErrorCode::kTimeout);
-  CHECK(batch[1].success);
-
-  CHECK(h.pipeline.UnregisterTool("mcp__f__echo"));
-  CHECK_FALSE(h.pipeline.UnregisterTool("mcp__f__echo"));
-  CHECK_FALSE(h.pipeline.HasTool("mcp__f__echo"));
-  CHECK(h.Call("mcp__f__echo", "{}", "gone").error.code ==
-        ErrorCode::kToolValidationFailed);
-}
-
-TEST_CASE(
-    "ToolPipeline scheduling: read-only waves run concurrently while mutations "
-    "serialize") {
-  SUBCASE(
-      "mutations serialize in request order and reads observe prior "
-      "mutations") {
+  SUBCASE("scheduling waves, offloaded concurrency, cancellation, teardown") {
     ToolHarness h;
     h.Write("doc.txt", "original\n");
     const auto seq = h.Batch(
-        {{.id = "r1", .name = "read", .arguments = R"({"path":"doc.txt"})"},
-         {.id = "w",
-          .name = "write",
-          .arguments = R"({"path":"doc.txt","content":"updated\n"})"},
-         {.id = "s",
-          .name = "bash",
-          .arguments = R"({"command":"echo tail >> doc.txt"})"},
-         {.id = "r2", .name = "read", .arguments = R"({"path":"doc.txt"})"}});
+        {Req("r1", "read", R"({"path":"doc.txt"})"),
+         Req("w", "write", R"({"path":"doc.txt","content":"updated\n"})"),
+         Req("s", "bash", R"({"command":"echo tail >> doc.txt"})"),
+         Req("r2", "read", R"({"path":"doc.txt"})")});
     REQUIRE(seq.size() == 4);
-    CHECK(seq[0].content.find("original\n") != std::string::npos);
+    CheckHas(seq[0].content, "original\n");
     CheckContainsAll(seq[3].content, {"updated\n", "tail\n"});
-  }
 
-  SUBCASE("offloaded read-only calls dispatch concurrently on the reactor") {
     EventLoop loop;
-    auto pool = pike::OffloadPool::Create(loop, 2);
+    auto pool = OffloadPool::Create(loop, 2);
     REQUIRE(pool.has_value());
     TempDir ws;
     WriteFile(ws.Path() + "/a.txt", "a\n");
     WriteFile(ws.Path() + "/b.txt", "b\n");
-    std::vector<std::pair<std::string, ToolPipeline::ExecutionPhase>> events;
-    ToolPipeline pipeline{
+    std::vector<std::pair<std::string, Phase>> evs;
+    ToolPipeline op{
         loop,
         {.workspace_root = ws.Path(),
-         .observer =
-             [&](const ToolCallRequest& c, ToolPipeline::ExecutionPhase p) {
-               events.emplace_back(c.id, p);
-             },
+         .observer = [&](const auto& c, Phase p) { evs.emplace_back(c.id, p); },
          .offload_pool = pool->get()}};
-    const std::vector<ToolCallRequest> calls{
-        {.id = "a", .name = "read", .arguments = R"({"path":"a.txt"})"},
-        {.id = "b", .name = "read", .arguments = R"({"path":"b.txt"})"}};
-    const auto out = ExecuteBatchSync(loop, pipeline, calls);
-    REQUIRE(out.size() == 2);
-    CHECK(out[0].success);
-    CHECK(out[1].success);
-    using Phase = ToolPipeline::ExecutionPhase;
-    REQUIRE(events.size() == 4);
-    CHECK(events[0] == std::pair<std::string, Phase>{"a", Phase::kStarted});
-    CHECK(events[1] == std::pair<std::string, Phase>{"b", Phase::kStarted});
-  }
+    const auto oo =
+        ExecuteBatchSync(loop, op,
+                         Reqs{Req("a", "read", R"({"path":"a.txt"})"),
+                              Req("b", "read", R"({"path":"b.txt"})")});
+    REQUIRE(oo.size() == 2);
+    CHECK(oo[0].success);
+    CHECK(oo[1].success);
+    REQUIRE(evs.size() == 4);
+    CHECK(evs[0] == std::pair<std::string, Phase>{"a", Phase::kStarted});
+    CHECK(evs[1] == std::pair<std::string, Phase>{"b", Phase::kStarted});
 
-  SUBCASE(
-      "read-only dynamic wave runs concurrently; mutating tools serialize") {
-    ToolHarness h;
     h.Write("note.txt", "hi\n");
     std::vector<std::string> starts;
     DynamicTool::CompletionCallback f_a1, f_a2, f_b, f_rw1, f_rw2;
-    int a_n = 0;
-    auto reg = [&](const char* name, bool ro, auto capture) {
-      h.Register({.schema = {.name = name},
+    int an = 0;
+    auto reg = [&](const char* n, bool ro, auto cap) {
+      h.Register({.schema = {.name = n},
                   .read_only = ro,
-                  .start = [&, capture](const ToolCallRequest& req,
-                                        DynamicTool::CompletionCallback done)
-                      -> pike::AsyncOp {
-                    starts.push_back(req.id);
-                    capture(std::move(done));
+                  .start = [&, cap](const auto& r, auto d) -> AsyncOp {
+                    starts.push_back(r.id);
+                    cap(std::move(d));
                     return {};
                   }});
     };
     reg("mcp__w__ro_a", true,
-        [&](auto d) { (++a_n == 1 ? f_a1 : f_a2) = std::move(d); });
+        [&](auto d) { (++an == 1 ? f_a1 : f_a2) = std::move(d); });
     reg("mcp__w__ro_b", true, [&](auto d) { f_b = std::move(d); });
     reg("mcp__w__rw1", false, [&](auto d) { f_rw1 = std::move(d); });
     reg("mcp__w__rw2", false, [&](auto d) { f_rw2 = std::move(d); });
-
-    const std::vector<ToolCallRequest> calls{
-        {.id = "a1", .name = "mcp__w__ro_a", .arguments = "{}"},
-        {.id = "r1", .name = "read", .arguments = R"({"path":"note.txt"})"},
-        {.id = "b1", .name = "mcp__w__ro_b", .arguments = "{}"},
-        {.id = "rw1", .name = "mcp__w__rw1", .arguments = "{}"},
-        {.id = "rw2", .name = "mcp__w__rw2", .arguments = "{}"},
-        {.id = "a2", .name = "mcp__w__ro_a", .arguments = "{}"},
-    };
-    std::vector<ToolOutcome> outcomes;
-    const auto op =
-        h.pipeline.StartBatch(calls, [&](auto r) { outcomes = std::move(r); });
+    std::vector<ToolOutcome> wout;
+    const auto wop = h.pipeline.StartBatch(
+        Reqs{Req("a1", "mcp__w__ro_a"),
+             Req("r1", "read", R"({"path":"note.txt"})"),
+             Req("b1", "mcp__w__ro_b"), Req("rw1", "mcp__w__rw1"),
+             Req("rw2", "mcp__w__rw2"), Req("a2", "mcp__w__ro_a")},
+        [&](auto r) { wout = std::move(r); });
     REQUIRE(f_a1 != nullptr);
     REQUIRE(f_b != nullptr);
     CHECK(f_rw1 == nullptr);
     CHECK(starts == std::vector<std::string>{"a1", "b1"});
-
     f_b(DynamicToolResult{.content = "b1"});
     CHECK(f_rw1 == nullptr);
     f_a1(DynamicToolResult{.content = "a1"});
@@ -1088,326 +924,166 @@ TEST_CASE(
     f_rw2(DynamicToolResult{.content = "rw2"});
     REQUIRE(f_a2 != nullptr);
     f_a2(DynamicToolResult{.content = "a2"});
+    REQUIRE(h.loop.RunUntil(wop, EventLoop::Now() + 2s).has_value());
+    REQUIRE(wout.size() == 6);
+    CHECK(wout[0].content == "a1");
+    CHECK(wout[1].success);
+    CHECK(wout[2].content == "b1");
+    CHECK(wout[3].content == "rw1");
+    CHECK(wout[4].content == "rw2");
+    CHECK(wout[5].content == "a2");
 
-    REQUIRE(h.loop.RunUntil(op, EventLoop::Now() + 2s).has_value());
-    REQUIRE(outcomes.size() == 6);
-    CHECK(outcomes[0].content == "a1");
-    CHECK(outcomes[1].success);
-    CHECK(outcomes[2].content == "b1");
-    CHECK(outcomes[3].content == "rw1");
-    CHECK(outcomes[4].content == "rw2");
-    CHECK(outcomes[5].content == "a2");
-  }
-}
-
-TEST_CASE(
-    "ToolPipeline cancellation and teardown: waves, tokens, and re-entrant "
-    "destruction") {
-  SUBCASE(
-      "cancelling parallel wave via Cancel(op), CancelToken, and "
-      "CancelActive") {
-    ToolHarness h;
-    int cancelled_count = 0, later_starts = 0;
-    std::vector<DynamicTool::CompletionCallback> pending;
-    for (const char* name : {"mcp__c__a", "mcp__c__b"}) {
-      h.Register(
-          {.schema = {.name = name},
-           .read_only = true,
-           .start = [&](const ToolCallRequest&,
-                        DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-             pending.push_back(std::move(done));
-             return {.op = 0, .cancel = [&] { ++cancelled_count; }};
-           }});
-    }
-    h.Register(
-        {.schema = {.name = "mcp__c__after"},
-         .read_only = false,
-         .start = [&](const ToolCallRequest&,
-                      DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-           ++later_starts;
-           done(DynamicToolResult{.content = "bad"});
-           return {};
-         }});
-
-    const std::vector<ToolCallRequest> calls{
-        {.id = "1", .name = "mcp__c__a", .arguments = "{}"},
-        {.id = "2", .name = "mcp__c__b", .arguments = "{}"},
-        {.id = "3", .name = "mcp__c__after", .arguments = "{}"},
-    };
-    auto check_cancelled = [&](const std::vector<ToolOutcome>& outs) {
-      REQUIRE(outs.size() == 3);
-      for (const auto& o : outs) {
-        CHECK_FALSE(o.success);
-        CHECK(o.error.code == ErrorCode::kCancelled);
+    for (int mode = 0; mode < 3; ++mode) {
+      CAPTURE(mode);
+      ToolHarness ch;
+      int cc = 0, ls = 0;
+      std::vector<DynamicTool::CompletionCallback> pend;
+      for (const char* n : {"mcp__c__a", "mcp__c__b"})
+        ch.Register({.schema = {.name = n},
+                     .read_only = true,
+                     .start = [&](const auto&, auto d) -> AsyncOp {
+                       pend.push_back(std::move(d));
+                       return {.op = 0, .cancel = [&] { ++cc; }};
+                     }});
+      ch.Register({.schema = {.name = "mcp__c__after"},
+                   .read_only = false,
+                   .start = [&](const auto&, auto d) -> AsyncOp {
+                     ++ls;
+                     d(DynamicToolResult{.content = "bad"});
+                     return {};
+                   }});
+      const Reqs cs{Req("1", "mcp__c__a"), Req("2", "mcp__c__b"),
+                    Req("3", "mcp__c__after")};
+      std::vector<ToolOutcome> outs;
+      if (mode == 0) {
+        const auto id =
+            ch.pipeline.StartBatch(cs, [&](auto r) { outs = std::move(r); });
+        CHECK(ch.pipeline.Cancel(id));
+        REQUIRE(ch.loop.RunUntil(id, EventLoop::Now() + 2s).has_value());
+      } else if (mode == 1) {
+        CancelSource src;
+        auto t =
+            StartTask(ch.loop, ch.pipeline.ExecuteBatch(cs, {}, src.Token()),
+                      [&](auto r) { outs = std::move(r); });
+        src.Cancel();
+        REQUIRE(ch.loop.RunUntil(t.op, EventLoop::Now() + 2s).has_value());
+      } else {
+        auto t = StartTask(ch.loop, ch.pipeline.ExecuteBatch(cs),
+                           [&](auto r) { outs = std::move(r); });
+        CHECK(ch.pipeline.CancelActive() == 1);
+        REQUIRE(ch.loop.RunUntil(t.op, EventLoop::Now() + 2s).has_value());
       }
-      CHECK(cancelled_count == 2);
-      CHECK(later_starts == 0);
-    };
-
-    SUBCASE("Cancel(op)") {
-      std::vector<ToolOutcome> outs;
-      const auto op =
-          h.pipeline.StartBatch(calls, [&](auto r) { outs = std::move(r); });
-      CHECK(h.pipeline.Cancel(op));
-      REQUIRE(h.loop.RunUntil(op, EventLoop::Now() + 2s).has_value());
-      check_cancelled(outs);
+      REQUIRE(outs.size() == 3);
+      for (const auto& o : outs) CheckFail(o, ErrorCode::kCancelled);
+      CHECK(cc == 2);
+      CHECK(ls == 0);
     }
-    SUBCASE("CancelToken") {
-      pike::CancelSource src;
-      std::vector<ToolOutcome> outs;
-      auto t = pike::StartTask(h.loop,
-                               h.pipeline.ExecuteBatch(calls, {}, src.Token()),
-                               [&](auto r) { outs = std::move(r); });
-      src.Cancel();
-      REQUIRE(h.loop.RunUntil(t.op, EventLoop::Now() + 2s).has_value());
-      check_cancelled(outs);
-    }
-    SUBCASE("CancelActive") {
-      std::vector<ToolOutcome> outs;
-      auto t = pike::StartTask(h.loop, h.pipeline.ExecuteBatch(calls),
-                               [&](auto r) { outs = std::move(r); });
-      CHECK(h.pipeline.CancelActive() == 1);
-      REQUIRE(h.loop.RunUntil(t.op, EventLoop::Now() + 2s).has_value());
-      check_cancelled(outs);
-    }
-  }
 
-  SUBCASE("synchronous cancel in wave sibling skips remaining siblings") {
-    ToolHarness h;
-    std::vector<std::pair<std::string, ToolPipeline::ExecutionPhase>> observed;
-    h.pipeline.SetExecutionObserver(
-        [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase p) {
-          observed.emplace_back(req.id, p);
-        });
-    int second_starts = 0;
-    h.Register({.schema = {.name = "mcp__c__self"},
-                .read_only = true,
-                .start = [&](const ToolCallRequest&,
-                             DynamicTool::CompletionCallback) -> pike::AsyncOp {
-                  (void)h.pipeline.CancelActive();
-                  return {};
-                }});
-    h.Register(
-        {.schema = {.name = "mcp__c__sib"},
-         .read_only = true,
-         .start = [&](const ToolCallRequest&,
-                      DynamicTool::CompletionCallback done) -> pike::AsyncOp {
-           ++second_starts;
-           done(DynamicToolResult{.content = "bad"});
-           return {};
-         }});
-    const auto outs =
-        h.Batch({{.id = "s1", .name = "mcp__c__self", .arguments = "{}"},
-                 {.id = "s2", .name = "mcp__c__sib", .arguments = "{}"}});
-    CHECK(second_starts == 0);
-    CHECK(outs[0].error.code == ErrorCode::kCancelled);
-    CHECK(outs[1].error.code == ErrorCode::kCancelled);
-    using Phase = ToolPipeline::ExecutionPhase;
-    CHECK(observed == std::vector<std::pair<std::string, Phase>>{
-                          {"s1", Phase::kStarted}, {"s1", Phase::kFinished}});
-  }
+    ToolHarness sh;
+    std::vector<std::pair<std::string, Phase>> sobs;
+    sh.pipeline.SetExecutionObserver(
+        [&](const auto& r, Phase p) { sobs.emplace_back(r.id, p); });
+    int s2 = 0;
+    sh.Register({.schema = {.name = "mcp__c__self"},
+                 .read_only = true,
+                 .start = [&](const auto&, auto) -> AsyncOp {
+                   (void)sh.pipeline.CancelActive();
+                   return {};
+                 }});
+    sh.Register({.schema = {.name = "mcp__c__sib"},
+                 .read_only = true,
+                 .start = [&](const auto&, auto d) -> AsyncOp {
+                   ++s2;
+                   d(DynamicToolResult{.content = "bad"});
+                   return {};
+                 }});
+    const auto so =
+        sh.Batch({Req("s1", "mcp__c__self"), Req("s2", "mcp__c__sib")});
+    CHECK(s2 == 0);
+    CHECK(so[0].error.code == ErrorCode::kCancelled);
+    CHECK(so[1].error.code == ErrorCode::kCancelled);
+    CHECK(sobs == std::vector<std::pair<std::string, Phase>>{
+                      {"s1", Phase::kStarted}, {"s1", Phase::kFinished}});
 
-  SUBCASE(
-      "destroying pipeline cancels ops, settles awaited calls, and handles "
-      "re-entrant teardown") {
-    EventLoop loop;
-    TempDir ws;
-    auto make_pipe = [&](pike::OffloadPool* pool = nullptr) {
+    auto mk = [&](OffloadPool* pl = nullptr) {
       return std::make_unique<ToolPipeline>(
           loop, ToolPipeline::Config{.workspace_root = ws.Path(),
-                                     .offload_pool = pool});
+                                     .offload_pool = pl});
     };
-
-    // 1. Destroying pipeline suppresses late StartBatch callback
+    auto add = [](ToolPipeline& p, const char* n, bool ro, auto fn) {
+      REQUIRE(
+          p.RegisterTool(
+               {.schema = {.name = n}, .read_only = ro, .start = std::move(fn)})
+              .has_value());
+    };
     int cancels = 0;
     DynamicTool::CompletionCallback leaked;
-    bool batch_done = false;
+    bool bdone = false;
     {
-      auto p = make_pipe();
-      REQUIRE(p->RegisterTool({.schema = {.name = "mcp__t__slow"},
-                               .read_only = true,
-                               .start = [&](const ToolCallRequest&,
-                                            DynamicTool::CompletionCallback d)
-                                   -> pike::AsyncOp {
-                                 leaked = std::move(d);
-                                 return {.op = 0, .cancel = [&] { ++cancels; }};
-                               }})
-                  .has_value());
-      const std::vector<ToolCallRequest> c{
-          {.id = "t1", .name = "mcp__t__slow", .arguments = "{}"}};
-      (void)p->StartBatch(c, [&](auto) { batch_done = true; });
+      auto p = mk();
+      add(*p, "mcp__t__slow", true, [&](const auto&, auto d) -> AsyncOp {
+        leaked = std::move(d);
+        return {.op = 0, .cancel = [&] { ++cancels; }};
+      });
+      (void)p->StartBatch(Reqs{Req("t1", "mcp__t__slow")},
+                          [&](auto) { bdone = true; });
       p.reset();
     }
     CHECK(cancels == 1);
     REQUIRE(static_cast<bool>(leaked));
     leaked(DynamicToolResult{.content = "late"});
     REQUIRE(PumpLoopFor(loop, 0ms, 2s).has_value());
-    CHECK_FALSE(batch_done);
+    CHECK_FALSE(bdone);
 
-    // 2. Destroying pipeline settles awaited ExecuteBatch calls
     leaked = {};
-    int step2_starts = 0;
-    std::vector<ToolOutcome> outs;
-    auto p2 = make_pipe();
-    REQUIRE(p2->RegisterTool({.schema = {.name = "mcp__t__s1"},
-                              .start = [&](const ToolCallRequest&,
-                                           DynamicTool::CompletionCallback d)
-                                  -> pike::AsyncOp {
-                                leaked = std::move(d);
-                                return {};
-                              }})
-                .has_value());
-    REQUIRE(p2->RegisterTool({.schema = {.name = "mcp__t__s2"},
-                              .start = [&](const ToolCallRequest&,
-                                           DynamicTool::CompletionCallback d)
-                                  -> pike::AsyncOp {
-                                ++step2_starts;
-                                d(DynamicToolResult{.content = "bad"});
-                                return {};
-                              }})
-                .has_value());
-    const std::vector<ToolCallRequest> e_calls{
-        {.id = "e1", .name = "mcp__t__s1", .arguments = "{}"},
-        {.id = "e2", .name = "mcp__t__s2", .arguments = "{}"}};
-    auto task = pike::StartTask(loop, p2->ExecuteBatch(e_calls),
-                                [&](auto r) { outs = std::move(r); });
+    int st2 = 0;
+    std::vector<ToolOutcome> douts;
+    auto p2 = mk();
+    add(*p2, "mcp__t__s1", false, [&](const auto&, auto d) -> AsyncOp {
+      leaked = std::move(d);
+      return {};
+    });
+    add(*p2, "mcp__t__s2", false, [&](const auto&, auto d) -> AsyncOp {
+      ++st2;
+      d(DynamicToolResult{.content = "bad"});
+      return {};
+    });
+    const Reqs ecalls{Req("e1", "mcp__t__s1"), Req("e2", "mcp__t__s2")};
+    auto tk = StartTask(loop, p2->ExecuteBatch(ecalls),
+                        [&](auto r) { douts = std::move(r); });
     p2.reset();
-    REQUIRE(loop.RunUntil(task.op, EventLoop::Now() + 2s).has_value());
+    REQUIRE(loop.RunUntil(tk.op, EventLoop::Now() + 2s).has_value());
     REQUIRE(static_cast<bool>(leaked));
-    CHECK(step2_starts == 0);
-    REQUIRE(outs.size() == 2);
-    CHECK(outs[0].error.code == ErrorCode::kCancelled);
-    CHECK(outs[1].error.code == ErrorCode::kCancelled);
+    CHECK(st2 == 0);
+    REQUIRE(douts.size() == 2);
+    CHECK(douts[0].error.code == ErrorCode::kCancelled);
+    CHECK(douts[1].error.code == ErrorCode::kCancelled);
 
-    // 3. Re-entrant destroy during tool startup suppresses batch callback
-    auto pool = pike::OffloadPool::CreateInline(loop);
-    REQUIRE(pool.has_value());
+    auto inl = OffloadPool::CreateInline(loop);
+    REQUIRE(inl.has_value());
     WriteFile(ws.Path() + "/off.txt", "d\n");
-    bool reentrant_done = false;
-    auto p3 = make_pipe(pool->get());
-    REQUIRE(
-        p3->RegisterTool(
-              {.schema = {.name = "mcp__t__boom"},
-               .read_only = true,
-               .start = [&](const ToolCallRequest&,
-                            DynamicTool::CompletionCallback) -> pike::AsyncOp {
-                 p3.reset();
-                 return {};
-               }})
-            .has_value());
-    const std::vector<ToolCallRequest> boom_c{
-        {.id = "o1", .name = "read", .arguments = R"({"path":"off.txt"})"},
-        {.id = "o2", .name = "mcp__t__boom", .arguments = "{}"}};
-    (void)p3->StartBatch(boom_c, [&](auto) { reentrant_done = true; });
+    bool rdone = false;
+    auto p3 = mk(inl->get());
+    add(*p3, "mcp__t__boom", true, [&](const auto&, auto) -> AsyncOp {
+      p3.reset();
+      return {};
+    });
+    (void)p3->StartBatch(Reqs{Req("o1", "read", R"({"path":"off.txt"})"),
+                              Req("o2", "mcp__t__boom")},
+                         [&](auto) { rdone = true; });
     CHECK(p3 == nullptr);
     REQUIRE(PumpLoopFor(loop, 0ms, 2s).has_value());
-    CHECK_FALSE(reentrant_done);
+    CHECK_FALSE(rdone);
 
-    // 4. Cancel callback destroys pipeline
     leaked = {};
-    auto p4 = make_pipe();
-    REQUIRE(p4->RegisterTool({.schema = {.name = "mcp__t__cd"},
-                              .read_only = true,
-                              .start = [&](const ToolCallRequest&,
-                                           DynamicTool::CompletionCallback d)
-                                  -> pike::AsyncOp {
-                                leaked = std::move(d);
-                                return {.op = 0, .cancel = [&] { p4.reset(); }};
-                              }})
-                .has_value());
-    const std::vector<ToolCallRequest> cd_c{
-        {.id = "cd", .name = "mcp__t__cd", .arguments = "{}"}};
-    (void)p4->StartBatch(cd_c, [](auto) {});
+    auto p4 = mk();
+    add(*p4, "mcp__t__cd", true, [&](const auto&, auto d) -> AsyncOp {
+      leaked = std::move(d);
+      return {.op = 0, .cancel = [&] { p4.reset(); }};
+    });
+    (void)p4->StartBatch(Reqs{Req("cd", "mcp__t__cd")}, [](auto) {});
     CHECK(p4->CancelActive() == 1);
     CHECK(p4 == nullptr);
     REQUIRE(static_cast<bool>(leaked));
   }
-}
-
-TEST_CASE(
-    "ToolPipeline bash retains output from timed-out and orphaned processes") {
-  SUBCASE("timeout sends SIGTERM first and lets cooperative child flush") {
-    ToolHarness h;
-    const auto started = EventLoop::Now();
-    const auto out = h.Bash(
-        R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait","timeout":0.15})",
-        "t_coop");
-    CHECK(EventLoop::Now() - started < 1500ms);
-    CHECK_FALSE(out.success);
-    CHECK(out.error.code == ErrorCode::kTimeout);
-    CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CheckContainsAll(out.content,
-                     {"armed\n", "cleaned\n", "Command timed out after"});
-  }
-
-  SUBCASE(
-      "a failed shell reports its exit status and stops descendants holding "
-      "its output open") {
-    const ScopedChildSubreaper subreaper;
-    ToolHarness h;
-    const auto started = EventLoop::Now();
-    const auto out =
-        h.Bash(R"({"command":"sleep 60 & echo $!; echo fail; exit 1"})",
-               "orphan_fail");
-    const auto elapsed = EventLoop::Now() - started;
-    CHECK(elapsed >= 150ms);
-    CHECK(elapsed < 1500ms);
-    CHECK_FALSE(out.success);
-    CHECK(out.error.code == ErrorCode::kSubprocessFailed);
-    CHECK(out.content.ends_with("Command exited with code 1"));
-    const auto det = ToolDetails(out);
-    CHECK(det.GetString("execution_stop") == "orphaned_pipe");
-    CHECK(det.GetInt64("exit_code") == 1);
-    const auto pid = static_cast<pid_t>(std::atol(out.content.c_str()));
-    REQUIRE(pid > 1);
-    CHECK(PumpUntil(
-        h.loop,
-        [pid] {
-          int st = 0;
-          (void)::waitpid(pid, &st, WNOHANG);
-          return ::kill(pid, 0) == -1 && errno == ESRCH;
-        },
-        2s));
-  }
-}
-
-TEST_CASE(
-    "ToolPipeline bash interruption returns partial output and a readable "
-    "spill") {
-  ToolHarness h{{.bash = {.termination_grace = 600ms,
-                          .interrupt_settle_wait = 150ms,
-                          .max_output_chars = 256U,
-                          .max_output_est_tokens = 64U}}};
-  std::string observed;
-  bool cancel_triggered = false;
-  std::optional<EventLoop::Deadline> cancel_at;
-  h.pipeline.SetOutputObserver([&](const pike::tools::ToolOutputChunk& chunk) {
-    observed += chunk.text;
-    if (!cancel_triggered &&
-        observed.find("DONE_EMIT\n") != std::string::npos) {
-      cancel_triggered = true;
-      cancel_at = EventLoop::Now();
-      CHECK(h.pipeline.CancelActive() == 1);
-    }
-  });
-
-  const auto out = h.Bash(
-      R"({"command":"trap '' TERM; echo $$; i=1; while [ $i -le 40 ]; do echo \"line-$i-partial-data\"; i=$((i+1)); done; echo DONE_EMIT; exec sleep 60"})",
-      "int_trap");
-  REQUIRE(cancel_triggered);
-  REQUIRE(cancel_at.has_value());
-  CHECK(EventLoop::Now() - *cancel_at < 500ms);
-  CHECK_FALSE(out.success);
-  CHECK(out.error.code == ErrorCode::kCancelled);
-  CHECK(out.content.find("DONE_EMIT\n") != std::string::npos);
-  CHECK(out.content.ends_with("Command aborted"));
-  REQUIRE(out.spilled_output_path.has_value());
-
-  const auto back = h.ReadSpill(*out.spilled_output_path, 1, 5);
-  REQUIRE(back.success);
-  CHECK(back.content.find("line-1-partial-data") != std::string::npos);
-
-  const auto child_pid = static_cast<pid_t>(std::atol(observed.c_str()));
-  REQUIRE(child_pid > 1);
-  CHECK(pike::test::WaitForPidDead(h.loop, child_pid, 2s));
 }
