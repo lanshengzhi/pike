@@ -51,6 +51,7 @@ struct DecodeWarning {
 struct DecodePolicy {
   UnknownKeyPolicy unknown_keys{UnknownKeyPolicy::kReject};
   InvalidFieldPolicy invalid_fields{InvalidFieldPolicy::kFail};
+  bool merge_maps{false};
   std::span<const std::string_view> ignored_root_keys{};
   bool (*include_root_field)(std::string_view){nullptr};
   std::vector<DecodeWarning>* warnings{nullptr};
@@ -81,20 +82,35 @@ template <typename StructT, typename MemberT>
 struct FieldDescriptor {
   using StructType = StructT;
   using MemberType = MemberT;
+  using DecodeFn = Status (*)(View, MemberT&);
 
   std::string_view key{};
   MemberT StructT::* member{};
   FieldOptions options{};
+  DecodeFn custom_decode{nullptr};
 };
 
 template <typename StructT, typename MemberT>
 [[nodiscard]] constexpr FieldDescriptor<StructT, MemberT> Field(
-    std::string_view key, MemberT StructT::* member,
-    FieldOptions options = {}) noexcept {
+    std::string_view key, MemberT StructT::* member, FieldOptions options = {},
+    Status (*custom_decode)(View, MemberT&) = nullptr) noexcept {
   return FieldDescriptor<StructT, MemberT>{
       .key = key,
       .member = member,
       .options = options,
+      .custom_decode = custom_decode,
+  };
+}
+
+template <typename StructT, typename MemberT>
+[[nodiscard]] constexpr FieldDescriptor<StructT, MemberT> Field(
+    std::string_view key, MemberT StructT::* member,
+    Status (*custom_decode)(View, MemberT&)) noexcept {
+  return FieldDescriptor<StructT, MemberT>{
+      .key = key,
+      .member = member,
+      .options = {},
+      .custom_decode = custom_decode,
   };
 }
 
@@ -590,11 +606,18 @@ Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
                 FieldErrorPrefix(path) + "must be a JSON object");
   }
   using MappedT = typename IsStringMap<MapT>::MappedType;
-  MapT entries;
+  MapT entries = policy.merge_maps ? out : MapT{};
   for (auto it = view.ObjectIter(); it.Next();) {
     const std::string_view key = it.Key();
     const PathNode entry_path{.parent = path, .key = key};
+    std::string key_str{key};
     MappedT mapped{};
+    if (policy.merge_maps) {
+      if (const auto existing = entries.find(key_str);
+          existing != entries.end()) {
+        mapped = existing->second;
+      }
+    }
     Status st = DecodeValue(it.Value(), mapped, policy, &entry_path, false);
     if (!st.has_value()) {
       if (policy.invalid_fields == InvalidFieldPolicy::kWarnAndKeepDefault) {
@@ -604,7 +627,7 @@ Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
       }
       return st;
     }
-    entries.insert_or_assign(std::string{key}, std::move(mapped));
+    entries.insert_or_assign(std::move(key_str), std::move(mapped));
   }
   out = std::move(entries);
   return Ok();
@@ -625,6 +648,16 @@ Status DecodeStructFieldStrict(View obj, StructT& out,
   }
 
   MemberT& dest = out.*(field.member);
+  if (field.custom_decode != nullptr) {
+    Status st = field.custom_decode(val, dest);
+    if (!st.has_value()) {
+      const std::string prefix = FieldErrorPrefix(field_path);
+      if (!prefix.empty()) {
+        return Fail(st.error().code, prefix + st.error().message);
+      }
+    }
+    return st;
+  }
   if (val.IsNull()) {
     if constexpr (IsOptional<MemberT>::value) {
       if (field.options.required && !field.options.nullable) {
@@ -660,7 +693,7 @@ Status DecodeStructFieldStrict(View obj, StructT& out,
     PIKE_TRY(CheckFieldConstraints(candidate, field.options, field_path));
     dest = std::move(candidate);
     return Ok();
-  } else if constexpr (JsonWireStruct<MemberT>) {
+  } else if constexpr (JsonWireStruct<MemberT> || IsStringMap<MemberT>::value) {
     return DecodeValue(val, dest, policy, field_path, false);
   } else {
     MemberT candidate{};

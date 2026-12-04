@@ -1,17 +1,15 @@
 #include "pike/config/ResourceLoader.hpp"
 
 #include "ConfigUtil.hpp"
+#include "ResourceDiscovery.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Frontmatter.hpp"
 #include "pike/support/Json.hpp"
 
-#include <algorithm>
 #include <filesystem>
-#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -61,23 +59,6 @@ void LoadThemeFile(const std::string& file_path, ResourceScope scope,
   });
 }
 
-void LoadThemesFromDir(const std::string& dir, ResourceScope scope,
-                       std::vector<ThemeResource>& themes_out,
-                       std::vector<ResourceDiagnostic>& diagnostics_out) {
-  std::error_code ec;
-  for (const fs::directory_entry& entry : detail::ReadSortedDirEntries(dir)) {
-    const std::string fname = entry.path().filename().string();
-    if (fname.empty() || fname.front() == '.' || !fname.ends_with(".json")) {
-      continue;
-    }
-    ec.clear();
-    if (!fs::is_regular_file(entry.path(), ec) || ec) {
-      continue;
-    }
-    LoadThemeFile(entry.path().string(), scope, themes_out, diagnostics_out);
-  }
-}
-
 std::vector<std::string> MergeSettingsResourcePaths(
     const std::vector<std::string>& project_paths,
     const std::vector<std::string>& user_paths, const std::string& cwd,
@@ -109,76 +90,35 @@ void DiscoverThemes(const std::string& cwd, const std::string& agent_dir,
                     const std::vector<std::string>& explicit_theme_paths,
                     std::vector<ThemeResource>& themes_out,
                     std::vector<ResourceDiagnostic>& diagnostics_out) {
-  std::vector<ThemeResource> raw;
-  auto load_path = [&](std::string_view path_str, ResourceScope scope,
-                       DiagnosticSeverity missing_sev) {
-    const std::string resolved = ResolvePath(detail::TrimAscii(path_str), cwd);
-    std::error_code ec;
-    if (!fs::exists(fs::path{resolved}, ec) || ec) {
-      diagnostics_out.push_back(ResourceDiagnostic{
-          .severity = missing_sev,
-          .scope = "theme",
-          .path = resolved,
-          .message = "Theme path does not exist",
-      });
-      return;
-    }
-    if (fs::is_directory(fs::path{resolved}, ec) && !ec) {
-      LoadThemesFromDir(resolved, scope, raw, diagnostics_out);
-      return;
-    }
-    ec.clear();
-    if (fs::is_regular_file(fs::path{resolved}, ec) && !ec &&
-        resolved.ends_with(".json")) {
-      LoadThemeFile(resolved, scope, raw, diagnostics_out);
-      return;
-    }
-    diagnostics_out.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kWarning,
-        .scope = "theme",
-        .path = resolved,
-        .message = "theme path is not a json file",
-    });
-  };
-
+  std::vector<detail::DiscoverySourceDir> default_dirs;
   if (!no_themes) {
     if (project_trusted) {
-      LoadThemesFromDir(ProjectThemesDir(cwd), ResourceScope::kProject, raw,
-                        diagnostics_out);
+      default_dirs.push_back({ProjectThemesDir(cwd), ResourceScope::kProject});
     }
     if (!agent_dir.empty()) {
-      LoadThemesFromDir(UserThemesDir(agent_dir), ResourceScope::kUser, raw,
-                        diagnostics_out);
+      default_dirs.push_back({UserThemesDir(agent_dir), ResourceScope::kUser});
     }
-    for (const std::string& p : settings_theme_paths) {
-      load_path(p, ResourceScope::kExplicit, DiagnosticSeverity::kWarning);
-    }
-  }
-  for (const std::string& p : explicit_theme_paths) {
-    load_path(p, ResourceScope::kExplicit, DiagnosticSeverity::kError);
   }
 
-  std::unordered_map<std::string, std::size_t> by_name;
-  for (ThemeResource& t : raw) {
-    if (const auto it = by_name.find(t.name); it != by_name.end()) {
-      diagnostics_out.push_back(ResourceDiagnostic{
-          .severity = DiagnosticSeverity::kCollision,
-          .scope = "theme",
-          .path = t.file_path,
-          .message = "name \"" + t.name + "\" collision",
-          .collision =
-              ResourceCollision{
-                  .resource_type = "theme",
-                  .name = t.name,
-                  .winner_path = themes_out[it->second].file_path,
-                  .loser_path = t.file_path,
-              },
-      });
-    } else {
-      by_name[t.name] = themes_out.size();
-      themes_out.push_back(std::move(t));
-    }
-  }
+  constexpr detail::NamedResourceSpec<ThemeResource> kThemeSpec{
+      .scope = "theme",
+      .file_extension = ".json",
+      .missing_message = "Theme path does not exist",
+      .invalid_file_message = "theme path is not a json file",
+      .collision_name_prefix = "",
+      .dedup_real_paths = false,
+      .load_file = &LoadThemeFile,
+  };
+
+  detail::DiscoverNamedResources(
+      detail::DiscoveryRequest{
+          .cwd = cwd,
+          .include_defaults = !no_themes,
+          .default_dirs = std::move(default_dirs),
+          .settings_paths = settings_theme_paths,
+          .explicit_paths = explicit_theme_paths,
+      },
+      kThemeSpec, themes_out, diagnostics_out);
 }
 
 KeybindingsResource LoadKeybindings(

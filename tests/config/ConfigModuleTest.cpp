@@ -10,6 +10,7 @@
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
+#include "pike/support/FileLock.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -720,4 +721,425 @@ TEST_CASE(
   REQUIRE(loaded.diagnostics.size() == 1);
   CHECK(loaded.diagnostics[0].message.find("tui.editor_padding_x") !=
         std::string::npos);
+}
+
+TEST_CASE(
+    "Settings edge cases: exact warning formats, deep merges, sanitization, "
+    "and user-patch preservation") {
+  TempDir tmp;
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string pdir = tmp.Path() + "/proj";
+  ScopedEnv home_e{"HOME", tmp.Path()};
+
+  SUBCASE(
+      "formats unknown-key warnings, ignores $schema, and rejects non-object "
+      "roots") {
+    WriteFileWithParents(cdir + "/config.json", R"({
+      "$schema": "https://example.invalid/schema.json",
+      "unknown_user_key": 1,
+      "tui": {"unknown_tui_key": true}
+    })");
+    WriteFileWithParents(pdir + "/.pike/config.json", R"({
+      "unknown_proj_key": 2
+    })");
+
+    const auto res = pike::config::LoadSettings(pdir, cdir, true);
+    REQUIRE(res.diagnostics.size() == 3);
+    CHECK(std::ranges::any_of(res.diagnostics, [&](const auto& d) {
+      return d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.scope == "config" && d.path == cdir + "/config.json" &&
+             d.message ==
+                 "unknown user config.json key 'unknown_user_key' (ignored)";
+    }));
+    CHECK(std::ranges::any_of(res.diagnostics, [&](const auto& d) {
+      return d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.scope == "config" && d.path == cdir + "/config.json" &&
+             d.message ==
+                 "unknown user config.json key 'tui.unknown_tui_key' (ignored)";
+    }));
+    CHECK(std::ranges::any_of(res.diagnostics, [&](const auto& d) {
+      return d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.scope == "config" && d.path == pdir + "/.pike/config.json" &&
+             d.message ==
+                 "unknown project config.json key 'unknown_proj_key' (ignored)";
+    }));
+
+    WriteFileWithParents(cdir + "/config.json", "[1, 2, 3]");
+    const auto non_obj = pike::config::LoadSettings(pdir, cdir, false);
+    REQUIRE(non_obj.diagnostics.size() == 1);
+    CHECK(non_obj.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kError);
+    CHECK(non_obj.diagnostics[0].message ==
+          "invalid user config.json: expected a JSON object");
+  }
+
+  SUBCASE(
+      "deep-merges providers, extra_headers, model_thinking_levels, "
+      "default_tools modifiers, and TUI sub-objects") {
+    WriteFileWithParents(cdir + "/config.json", R"({
+      "default_tools": ["read", "edit", "write"],
+      "http_proxy": "",
+      "providers": {
+        "gw": {
+          "protocol": "",
+          "base_url": "http://127.0.0.1:4000/v1",
+          "api_key_env": "GW_KEY",
+          "extra_headers": {"X-User": "1", "X-Shared": "user"},
+          "prompt_cache_scope": "SESSION",
+          "models": [{
+            "id": "m1",
+            "context_window": -100,
+            "max_output_tokens": -5,
+            "pricing": {
+              "input_per_million": -2.0,
+              "output_per_million": 5.0,
+              "cache_write_1h_per_million": -1.0
+            }
+          }]
+        }
+      },
+      "tui": {
+        "model_thinking_levels": {"a/m1": "high", "shared/m": "low"},
+        "quiet_startup": true,
+        "fullscreen_wheel_scroll_lines": "auto",
+        "branch_summary": {"reserve_tokens": 10000, "skip_prompt": true},
+        "terminal": {"show_images": false, "image_width_cells": 80, "images": "kitty"},
+        "images": {"auto_resize": false, "block_images": true},
+        "markdown": {"code_block_indent": "    ", "mermaid": "final"}
+      }
+    })");
+    WriteFileWithParents(pdir + "/.pike/config.json", R"({
+      "default_tools": ["+grep", "-write"],
+      "providers": {
+        "gw": {
+          "extra_headers": {"X-Project": "2", "X-Shared": "proj"}
+        }
+      },
+      "tui": {
+        "model_thinking_levels": {"b/m2": "medium", "shared/m": "xhigh"},
+        "branch_summary": {"reserve_tokens": 20000},
+        "terminal": {"image_width_cells": 50},
+        "markdown": {"mermaid": "off"}
+      }
+    })");
+
+    const auto loaded = pike::config::LoadSettings(pdir, cdir, true);
+    CHECK(loaded.diagnostics.empty());
+    CHECK_FALSE(loaded.merged.http_proxy.has_value());
+    CHECK(loaded.merged.default_tools ==
+          std::optional<std::vector<std::string>>{
+              {"read", "edit", "write", "+grep", "-write"}});
+    REQUIRE(loaded.merged.providers.contains("gw"));
+    const auto& gw = loaded.merged.providers.at("gw");
+    CHECK(gw.protocol == "anthropic_messages");
+    CHECK(gw.base_url == "http://127.0.0.1:4000/v1");
+    CHECK(gw.api_key_env == "GW_KEY");
+    CHECK(gw.prompt_cache_scope == std::optional<std::string>{"session"});
+    CHECK(gw.extra_headers ==
+          std::map<std::string, std::string>{
+              {"X-Project", "2"}, {"X-Shared", "proj"}, {"X-User", "1"}});
+    REQUIRE(gw.models.size() == 1);
+    CHECK(gw.models[0].context_window == 0);
+    CHECK(gw.models[0].max_output_tokens == 0);
+    REQUIRE(gw.models[0].pricing.has_value());
+    CHECK(gw.models[0].pricing->input_per_million == 0.0);
+    CHECK(gw.models[0].pricing->output_per_million == 5.0);
+    CHECK_FALSE(gw.models[0].pricing->cache_write_1h_per_million.has_value());
+
+    CHECK(loaded.merged.tui.model_thinking_levels ==
+          std::map<std::string, std::string>{
+              {"a/m1", "high"}, {"b/m2", "medium"}, {"shared/m", "xhigh"}});
+    CHECK(loaded.merged.tui.quiet_startup == "true");
+    CHECK(loaded.merged.tui.fullscreen_wheel_scroll_lines == "auto");
+    CHECK(loaded.merged.tui.branch_summary.reserve_tokens == 20000);
+    CHECK(loaded.merged.tui.branch_summary.skip_prompt);
+    CHECK_FALSE(loaded.merged.tui.terminal.show_images);
+    CHECK(loaded.merged.tui.terminal.image_width_cells == 50);
+    CHECK(loaded.merged.tui.terminal.images ==
+          std::optional<std::string>{"kitty"});
+    CHECK_FALSE(loaded.merged.tui.images.auto_resize);
+    CHECK(loaded.merged.tui.images.block_images);
+    CHECK(loaded.merged.tui.markdown.code_block_indent == "    ");
+    CHECK(loaded.merged.tui.markdown.mermaid == "off");
+
+    // Non-modifier project default_tools replaces user default_tools.
+    WriteFileWithParents(pdir + "/.pike/config.json",
+                         R"({"default_tools": ["read", "bash"]})");
+    const auto replaced = pike::config::LoadSettings(pdir, cdir, true);
+    CHECK(replaced.merged.default_tools ==
+          std::optional<std::vector<std::string>>{{"read", "bash"}});
+  }
+
+  SUBCASE(
+      "UpdateUserSettings preserves nested unknown keys, encodes special "
+      "values, and fails on malformed JSON") {
+    WriteFileWithParents(cdir + "/config.json", R"({
+      "top_extra": 42,
+      "tui": {"nested_extra": "keep-me", "model_thinking_levels": {"a/1": "low"}}
+    })");
+
+    pike::config::UserSettingsPatch p1;
+    p1.http_idle_timeout_ms = 0;
+    p1.quiet_startup = "true";
+    p1.fullscreen_wheel_scroll_lines = "auto";
+    p1.model_thinking_levels["b/2"] = "high";
+    p1.model_thinking_levels["a/1"] = std::nullopt;
+    p1.enabled_models = std::vector<std::string>{"openai/*"};
+    REQUIRE(pike::config::UpdateUserSettings(cdir, p1).has_value());
+
+    auto doc =
+        pike::test::ParseJson(pike::test::ReadFile(cdir + "/config.json"));
+    CHECK(doc.GetInt64("top_extra") == 42);
+    CHECK(doc.GetString("http_idle_timeout_ms") == "disabled");
+    const auto* tui = doc.Find("tui");
+    REQUIRE(tui != nullptr);
+    CHECK(tui->GetString("nested_extra") == "keep-me");
+    CHECK(tui->GetBool("quiet_startup") == true);
+    CHECK(tui->GetString("fullscreen_wheel_scroll_lines") == "auto");
+    const auto* mtl = tui->Find("model_thinking_levels");
+    REQUIRE(mtl != nullptr);
+    CHECK_FALSE(mtl->Contains("a/1"));
+    CHECK(mtl->GetString("b/2") == "high");
+
+    // Erasing last model_thinking_levels entry removes the sub-object;
+    // clear_enabled_models erases enabled_models; quiet_startup="false" writes
+    // boolean false.
+    pike::config::UserSettingsPatch p2;
+    p2.model_thinking_levels["b/2"] = std::nullopt;
+    p2.clear_enabled_models = true;
+    p2.quiet_startup = "false";
+    REQUIRE(pike::config::UpdateUserSettings(cdir, p2).has_value());
+
+    doc = pike::test::ParseJson(pike::test::ReadFile(cdir + "/config.json"));
+    CHECK_FALSE(doc.Contains("enabled_models"));
+    tui = doc.Find("tui");
+    REQUIRE(tui != nullptr);
+    CHECK_FALSE(tui->Contains("model_thinking_levels"));
+    CHECK(tui->GetBool("quiet_startup") == false);
+
+    // Malformed existing config.json fails with kParseError.
+    WriteFileWithParents(cdir + "/config.json", "{ broken");
+    const auto err = pike::config::UpdateUserSettings(cdir, p2);
+    REQUIRE_FALSE(err.has_value());
+    CHECK(err.error().code == pike::ErrorCode::kParseError);
+  }
+}
+
+TEST_CASE(
+    "Named resource discovery enforces precedence, collision diagnostics, and "
+    "missing/invalid path diagnostics across Skills, Prompts, and Themes") {
+  TempDir tmp;
+  ScopedEnv home_e{"HOME", tmp.Path() + "/home"};
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string proj = tmp.Path() + "/proj";
+  CreateDirectories(proj);
+
+  SUBCASE(
+      "Skills precedence, collision diagnostics, symlink dedup, and missing "
+      "paths") {
+    WriteFileWithParents(proj + "/.pike/skills/shared/SKILL.md",
+                         "---\nname: shared\ndescription: project\n---\nP");
+    WriteFileWithParents(cdir + "/skills/shared/SKILL.md",
+                         "---\nname: shared\ndescription: user\n---\nU");
+    WriteFileWithParents(tmp.Path() + "/extra/explicit-only/SKILL.md",
+                         "---\nname: explicit-only\ndescription: E\n---\nE");
+    WriteFileWithParents(tmp.Path() + "/not-md.txt", "hello");
+    // Symlink to the exact same physical user skill file should dedup silently.
+    CreateDirectories(tmp.Path() + "/sym-skills");
+    REQUIRE(::symlink((proj + "/.pike/skills/shared/SKILL.md").c_str(),
+                      (tmp.Path() + "/sym-skills/dup.md").c_str()) == 0);
+
+    const auto res = pike::config::LoadSkills({
+        .cwd = proj,
+        .config_dir = cdir,
+        .project_trusted = true,
+        .include_defaults = true,
+        .settings_skill_paths = {tmp.Path() + "/missing-settings",
+                                 tmp.Path() + "/not-md.txt",
+                                 tmp.Path() + "/sym-skills"},
+        .explicit_skill_paths = {tmp.Path() + "/missing-explicit",
+                                 tmp.Path() + "/extra"},
+    });
+
+    REQUIRE(res.skills.size() == 2);
+    CHECK(res.skills[0].name == "shared");
+    CHECK(res.skills[0].description == "project");
+    CHECK(res.skills[0].scope == pike::config::ResourceScope::kProject);
+    CHECK(res.skills[1].name == "explicit-only");
+
+    // Expect: missing settings (kWarning), not-md (kWarning), missing explicit
+    // (kError), collision (kCollision, emitted last). No duplicate collision
+    // from symlink!
+    REQUIRE(res.diagnostics.size() == 4);
+    CHECK(res.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(res.diagnostics[0].message == "Skill path does not exist");
+    CHECK(res.diagnostics[1].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(res.diagnostics[1].message == "skill path is not a markdown file");
+    CHECK(res.diagnostics[2].severity ==
+          pike::config::DiagnosticSeverity::kError);
+    CHECK(res.diagnostics[2].message == "Skill path does not exist");
+    CHECK(res.diagnostics[3].severity ==
+          pike::config::DiagnosticSeverity::kCollision);
+    CHECK(res.diagnostics[3].scope == "skill");
+    CHECK(res.diagnostics[3].message == "name \"shared\" collision");
+    REQUIRE(res.diagnostics[3].collision.has_value());
+    CHECK(res.diagnostics[3].collision->resource_type == "skill");
+    CHECK(res.diagnostics[3].collision->winner_path ==
+          proj + "/.pike/skills/shared/SKILL.md");
+    CHECK(res.diagnostics[3].collision->loser_path ==
+          cdir + "/skills/shared/SKILL.md");
+
+    // include_defaults=false skips defaults and settings paths but still loads
+    // explicit paths.
+    const auto exp_only = pike::config::LoadSkills({
+        .cwd = proj,
+        .config_dir = cdir,
+        .project_trusted = true,
+        .include_defaults = false,
+        .settings_skill_paths = {tmp.Path() + "/missing-settings"},
+        .explicit_skill_paths = {tmp.Path() + "/extra"},
+    });
+    REQUIRE(exp_only.skills.size() == 1);
+    CHECK(exp_only.skills[0].name == "explicit-only");
+    CHECK(exp_only.diagnostics.empty());
+  }
+
+  SUBCASE(
+      "Prompt Templates precedence, collision format, and path diagnostics") {
+    WriteFileWithParents(proj + "/.pike/prompts/deploy.md", "Project deploy");
+    WriteFileWithParents(cdir + "/prompts/deploy.md", "User deploy");
+    WriteFileWithParents(tmp.Path() + "/not-md.txt", "hello");
+
+    const auto res = pike::config::LoadPromptTemplates({
+        .cwd = proj,
+        .config_dir = cdir,
+        .project_trusted = true,
+        .include_defaults = true,
+        .settings_prompt_paths = {tmp.Path() + "/missing-settings",
+                                  tmp.Path() + "/not-md.txt"},
+        .explicit_prompt_paths = {tmp.Path() + "/missing-explicit"},
+    });
+
+    REQUIRE(res.templates.size() == 1);
+    CHECK(res.templates[0].name == "deploy");
+    CHECK(res.templates[0].content == "Project deploy");
+    REQUIRE(res.diagnostics.size() == 4);
+    CHECK(res.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(res.diagnostics[0].message == "Prompt template path does not exist");
+    CHECK(res.diagnostics[1].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(res.diagnostics[1].message ==
+          "prompt template path is not a markdown file");
+    CHECK(res.diagnostics[2].severity ==
+          pike::config::DiagnosticSeverity::kError);
+    CHECK(res.diagnostics[2].message == "Prompt template path does not exist");
+    CHECK(res.diagnostics[3].severity ==
+          pike::config::DiagnosticSeverity::kCollision);
+    CHECK(res.diagnostics[3].scope == "prompt");
+    CHECK(res.diagnostics[3].message == "name \"/deploy\" collision");
+    REQUIRE(res.diagnostics[3].collision.has_value());
+    CHECK(res.diagnostics[3].collision->resource_type == "prompt");
+    CHECK(res.diagnostics[3].collision->winner_path ==
+          proj + "/.pike/prompts/deploy.md");
+    CHECK(res.diagnostics[3].collision->loser_path ==
+          cdir + "/prompts/deploy.md");
+  }
+
+  SUBCASE(
+      "Themes precedence, filename stem fallback, malformed JSON, and path "
+      "diagnostics") {
+    WriteFileWithParents(proj + "/.pike/themes/solar.json",
+                         R"({"name": "solar", "colors": {}})");
+    WriteFileWithParents(cdir + "/themes/custom.json",
+                         R"({"name": "solar", "colors": {}})");
+    WriteFileWithParents(cdir + "/themes/stem-only.json", R"({"colors": {}})");
+    WriteFileWithParents(cdir + "/themes/broken.json", "{ bad");
+    WriteFileWithParents(tmp.Path() + "/not-json.txt", "hello");
+
+    pike::config::ResourceLoader loader({
+        .cwd = proj,
+        .config_dir = cdir,
+        .project_trust_override = true,
+        .additional_theme_paths = {tmp.Path() + "/missing-theme",
+                                   tmp.Path() + "/not-json.txt"},
+    });
+    const auto snap = loader.Reload();
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->themes.size() == 2);
+    CHECK(snap->themes[0].name == "solar");
+    CHECK(snap->themes[0].file_path == proj + "/.pike/themes/solar.json");
+    CHECK(snap->themes[1].name == "stem-only");
+
+    CHECK(std::ranges::any_of(snap->diagnostics, [](const auto& d) {
+      return d.scope == "theme" &&
+             d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.message == "invalid theme JSON";
+    }));
+    CHECK(std::ranges::any_of(snap->diagnostics, [](const auto& d) {
+      return d.scope == "theme" &&
+             d.severity == pike::config::DiagnosticSeverity::kError &&
+             d.message == "Theme path does not exist";
+    }));
+    CHECK(std::ranges::any_of(snap->diagnostics, [](const auto& d) {
+      return d.scope == "theme" &&
+             d.severity == pike::config::DiagnosticSeverity::kWarning &&
+             d.message == "theme path is not a json file";
+    }));
+    CHECK(std::ranges::any_of(snap->diagnostics, [&](const auto& d) {
+      return d.scope == "theme" &&
+             d.severity == pike::config::DiagnosticSeverity::kCollision &&
+             d.message == "name \"solar\" collision" &&
+             d.collision.has_value() &&
+             d.collision->winner_path == proj + "/.pike/themes/solar.json" &&
+             d.collision->loser_path == cdir + "/themes/custom.json";
+    }));
+  }
+}
+
+TEST_CASE(
+    "Project Trust store handles advisory lock contention, null entries, and "
+    "malformed JSON") {
+  TempDir tmp;
+  const std::string cdir = tmp.Path() + "/cfg";
+  const std::string proj = tmp.Path() + "/proj";
+  CreateDirectories(proj);
+  const pike::config::ProjectTrustStore store{cdir};
+
+  // Null JSON entry counts as undecided.
+  const std::string canon_proj = CanonicalPath(proj);
+  WriteFileWithParents(store.path(),
+                       std::string{"{\""} + canon_proj + "\": null}\n");
+  const auto undecided = store.Get(proj);
+  REQUIRE(undecided.has_value());
+  CHECK(*undecided == pike::config::TrustDecision::kUndecided);
+
+  // Invalid JSON value type produces kParseError.
+  WriteFileWithParents(store.path(),
+                       std::string{"{\""} + canon_proj + "\": \"yes\"}\n");
+  const auto bad_type = store.Get(proj);
+  REQUIRE_FALSE(bad_type.has_value());
+  CHECK(bad_type.error().code == pike::ErrorCode::kParseError);
+
+  // Restore valid store and verify exclusive advisory lock blocks reads/writes.
+  WriteFileWithParents(store.path(),
+                       std::string{"{\""} + canon_proj + "\": true}\n");
+  {
+    auto lock = pike::AdvisoryFileLock::Acquire(
+        store.path() + ".lock", {.exclusive = true, .label = "test lock"});
+    REQUIRE(lock.has_value());
+    const auto contended_get = store.Get(proj);
+    REQUIRE_FALSE(contended_get.has_value());
+    CHECK(contended_get.error().code == pike::ErrorCode::kIoError);
+
+    const auto contended_set =
+        store.Set(proj, pike::config::TrustDecision::kUntrusted);
+    REQUIRE_FALSE(contended_set.has_value());
+    CHECK(contended_set.error().code == pike::ErrorCode::kIoError);
+  }
+  const auto after_unlock = store.Get(proj);
+  REQUIRE(after_unlock.has_value());
+  CHECK(*after_unlock == pike::config::TrustDecision::kTrusted);
 }
