@@ -22,21 +22,16 @@ namespace pike::test {
 class TempDir {
  public:
   explicit TempDir(std::string pattern = "/tmp/pike-test-XXXXXX") {
-    if (const char* created = ::mkdtemp(pattern.data()); created != nullptr) {
-      path_ = created;
-    }
+    if (const char* p = ::mkdtemp(pattern.data())) path_ = p;
   }
-
   ~TempDir() {
     if (!path_.empty()) {
       std::error_code ec;
       std::filesystem::remove_all(path_, ec);
     }
   }
-
   TempDir(const TempDir&) = delete;
   TempDir& operator=(const TempDir&) = delete;
-
   [[nodiscard]] const std::string& Path() const noexcept { return path_; }
 
  private:
@@ -48,126 +43,100 @@ class ScopedEnv {
   explicit ScopedEnv(std::string name,
                      std::optional<std::string> value = std::nullopt)
       : name_(std::move(name)) {
-    if (const char* old = std::getenv(name_.c_str()); old != nullptr) {
-      previous_ = old;
-    }
+    if (const char* old = std::getenv(name_.c_str())) previous_ = old;
     SetOrUnset(value);
   }
-
   ~ScopedEnv() { SetOrUnset(previous_); }
-
   ScopedEnv(const ScopedEnv&) = delete;
   ScopedEnv& operator=(const ScopedEnv&) = delete;
 
-  void Set(const std::string& value) const {
-    (void)::setenv(name_.c_str(), value.c_str(), 1);
+  void Set(const std::string& v) const {
+    (void)::setenv(name_.c_str(), v.c_str(), 1);
   }
-
   void Unset() const { (void)::unsetenv(name_.c_str()); }
 
  private:
-  void SetOrUnset(const std::optional<std::string>& value) const {
-    if (value.has_value()) {
-      Set(*value);
-    } else {
+  void SetOrUnset(const std::optional<std::string>& v) const {
+    if (v)
+      Set(*v);
+    else
       Unset();
-    }
   }
-
   std::string name_;
   std::optional<std::string> previous_;
 };
 
-inline bool TryWriteFile(const std::filesystem::path& path,
-                         std::string_view content) {
-  auto file = pike::OpenFile(path.c_str(), "wb");
-  if (!file) {
-    return false;
-  }
-  const auto written =
-      std::fwrite(content.data(), 1, content.size(), file.get());
-  return pike::CloseFile(file) == 0 && written == content.size();
+inline bool TryWriteFile(const std::filesystem::path& p,
+                         std::string_view data) {
+  auto f = pike::OpenFile(p.c_str(), "wb");
+  if (!f) return false;
+  const auto n = std::fwrite(data.data(), 1, data.size(), f.get());
+  return pike::CloseFile(f) == 0 && n == data.size();
 }
-
-inline bool TryWriteFileWithParents(const std::filesystem::path& path,
-                                    std::string_view content) {
+inline bool TryWriteFileWithParents(const std::filesystem::path& p,
+                                    std::string_view data) {
   std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-  }
-  return !ec && TryWriteFile(path, content);
+  if (p.has_parent_path())
+    std::filesystem::create_directories(p.parent_path(), ec);
+  return !ec && TryWriteFile(p, data);
 }
-
-inline void WriteFile(const std::filesystem::path& path,
-                      std::string_view content) {
-  INFO(path.string());
-  REQUIRE(TryWriteFile(path, content));
+inline void WriteFile(const std::filesystem::path& p, std::string_view data) {
+  INFO(p.string());
+  REQUIRE(TryWriteFile(p, data));
 }
-
-inline void WriteFileWithParents(const std::filesystem::path& path,
-                                 std::string_view content) {
-  INFO(path.string());
-  REQUIRE(TryWriteFileWithParents(path, content));
+inline void WriteFileWithParents(const std::filesystem::path& p,
+                                 std::string_view data) {
+  INFO(p.string());
+  REQUIRE(TryWriteFileWithParents(p, data));
 }
-
-inline std::string ReadFile(const std::string& path) {
-  auto result = pike::ReadFileToString(path);
-  INFO(path);
-  REQUIRE(result.has_value());
-  return std::move(*result);
+inline std::string ReadFile(const std::string& p) {
+  auto r = pike::ReadFileToString(p);
+  INFO(p);
+  REQUIRE(r.has_value());
+  return std::move(*r);
 }
-
-inline std::string ReadFileOrEmpty(const std::string& path) {
-  return pike::ReadFileToString(path).value_or(std::string{});
+inline std::string ReadFileOrEmpty(const std::string& p) {
+  return pike::ReadFileToString(p).value_or(std::string{});
 }
 
 inline void CheckDirectoryHasPersistedFileWithoutTempArtifacts(
-    const std::filesystem::path& dir,
-    const std::filesystem::path& expected_file) {
+    const std::filesystem::path& dir, const std::filesystem::path& expected) {
   std::error_code ec;
-  bool saw_expected = false;
+  bool saw = false;
   std::filesystem::directory_iterator it(dir, ec);
   REQUIRE_FALSE(ec);
   for (const std::filesystem::directory_iterator end; it != end;
        it.increment(ec)) {
     REQUIRE_FALSE(ec);
-    const std::filesystem::path entry = it->path();
-    if (entry == expected_file) {
-      saw_expected = true;
-    }
+    const auto entry = it->path();
+    if (entry == expected) saw = true;
     const std::string name = entry.filename().string();
     CAPTURE(name);
     CHECK(name.find(".tmp") == std::string::npos);
   }
   REQUIRE_FALSE(ec);
-  CHECK(saw_expected);
+  CHECK(saw);
 }
 
 inline bool IsEventLoopIdle(const EventLoop& loop) {
   const EventLoop idle;
   return loop.DescribePending() == idle.DescribePending();
 }
-
-inline Status PumpTick(EventLoop& loop, EventLoop::Deadline deadline,
-                       std::chrono::milliseconds tick_interval) {
+inline Status PumpTick(EventLoop& loop, EventLoop::Deadline dl,
+                       std::chrono::milliseconds interval) {
   const OpId tick = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(tick_interval,
+  (void)loop.ScheduleTimerAfter(interval,
                                 [&loop, tick] { loop.Complete(tick); });
-  return loop.RunUntil(tick, deadline);
+  return loop.RunUntil(tick, dl);
 }
-
-template <typename Predicate>
-bool PumpUntil(EventLoop& loop, Predicate predicate,
+template <typename Pred>
+bool PumpUntil(EventLoop& loop, Pred pred,
                std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
-  const auto deadline = EventLoop::Now() + timeout;
-  while (!predicate() && EventLoop::Now() < deadline) {
-    if (!PumpTick(loop, deadline, std::chrono::milliseconds{5}).has_value()) {
-      break;
-    }
-  }
-  return predicate();
+  const auto dl = EventLoop::Now() + timeout;
+  while (!pred() && EventLoop::Now() < dl)
+    if (!PumpTick(loop, dl, std::chrono::milliseconds{5}).has_value()) break;
+  return pred();
 }
-
 inline std::string HelloFixturePath() {
   return std::string{TestFixtureDir()} + "/mock_openai_hello.sse";
 }

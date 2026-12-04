@@ -1,3 +1,4 @@
+#include "JsonTestHelpers.hpp"
 #include "TestUtils.hpp"
 
 #include <doctest/doctest.h>
@@ -27,1009 +28,666 @@
 
 namespace {
 
-using pike::ActiveTaskSlot;
-using pike::AsyncAbortReason;
-using pike::AsyncCancelMode;
-using pike::AsyncOp;
-using pike::AwaitAsyncOp;
-using pike::CancelSource;
-using pike::CancelToken;
-using pike::ErrorCode;
-using pike::EventLoop;
-using pike::LifetimeOwner;
-using pike::PipeFramer;
-using pike::PipeFramerLimits;
-using pike::Result;
-using pike::ScopedLoopTimer;
-using pike::Status;
-using pike::Task;
-using pike::WeakHandle;
 using namespace std::chrono_literals;
+using namespace pike;
+using namespace pike::test;
 
 template <typename T>
-T PumpTaskResult(EventLoop& loop, Task<T> task,
-                 EventLoop::Milliseconds timeout = 5s) {
+T Pump(EventLoop& loop, Task<T> task, EventLoop::Milliseconds to = 5s) {
   std::optional<T> out;
-  AsyncOp op = pike::StartTask(loop, std::move(task), [&out](T value) {
-    out.emplace(std::move(value));
-  });
-  if (!out.has_value()) {
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + timeout);
-    REQUIRE(pumped.has_value());
-  }
+  AsyncOp op =
+      StartTask(loop, std::move(task), [&](T v) { out.emplace(std::move(v)); });
+  if (!out) REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + to).has_value());
   REQUIRE(out.has_value());
   return std::move(*out);
 }
 
-Task<int> ImmediateIntTask(int value) { co_return value; }
+Task<int> ImmInt(int v) { co_return v; }
 
-Task<std::string> DelayedStringTask(EventLoop& loop,
-                                    EventLoop::Milliseconds delay,
-                                    CancelToken tok, std::string value,
-                                    bool* on_cancel_flag = nullptr) {
+template <typename T>
+Task<T> DelayVal(EventLoop& loop, EventLoop::Milliseconds d, CancelToken tok,
+                 T val, T cancel_val, bool* flag = nullptr) {
   CancelToken::Registration reg{};
-  if (on_cancel_flag != nullptr) {
-    reg = tok.OnCancel([on_cancel_flag]() { *on_cancel_flag = true; });
-  }
-  const Status st = co_await pike::Sleep(loop, delay, tok);
-  if (!st.has_value()) {
-    co_return std::string{"cancelled"};
-  }
-  co_return value;
+  if (flag) reg = tok.OnCancel([flag] { *flag = true; });
+  const Status st = co_await Sleep(loop, d, tok);
+  co_return st.has_value() ? std::move(val) : std::move(cancel_val);
 }
 
-Task<int> DelayedIntTask(EventLoop& loop, EventLoop::Milliseconds delay,
-                         CancelToken tok, int value,
-                         bool* on_cancel_flag = nullptr) {
-  CancelToken::Registration reg{};
-  if (on_cancel_flag != nullptr) {
-    reg = tok.OnCancel([on_cancel_flag]() { *on_cancel_flag = true; });
-  }
-  (void)co_await pike::Sleep(loop, delay, tok);
-  co_return value;
-}
-
-Task<void> DelayedVoidTask(EventLoop& loop, EventLoop::Milliseconds delay,
-                           CancelToken tok) {
-  (void)co_await pike::Sleep(loop, delay, tok);
+Task<void> DelayVoid(EventLoop& loop, EventLoop::Milliseconds d,
+                     CancelToken tok) {
+  (void)co_await Sleep(loop, d, tok);
   co_return;
 }
 
 }  // namespace
 
-TEST_CASE("ScopedLoopTimer fires scheduled callback and clears active state") {
+TEST_CASE("ScopedLoopTimer: fire, cancel, re-arm, move, and self-destroy") {
   EventLoop loop;
-  ScopedLoopTimer timer{loop};
-  CHECK_FALSE(timer.Active());
-  CHECK_FALSE(static_cast<bool>(timer));
-  CHECK(timer.Id() == 0U);
-  CHECK_FALSE(timer.Cancel());
+  SUBCASE("fires callback and clears active state") {
+    ScopedLoopTimer t{loop};
+    CHECK_FALSE(t.Active());
+    CHECK_FALSE(static_cast<bool>(t));
+    CHECK(t.Id() == 0U);
+    CHECK_FALSE(t.Cancel());
 
-  const pike::OpId done = loop.CreateOp();
-  bool fired = false;
-  bool active_inside_cb = true;
-  timer.ScheduleAfter(5ms, [&]() {
-    fired = true;
-    active_inside_cb = timer.Active();
-    loop.Complete(done);
-  });
-
-  CHECK(timer.Active());
-  CHECK(static_cast<bool>(timer));
-  CHECK(timer.Id() != 0U);
-
-  const Status st = loop.RunUntil(done, EventLoop::Now() + 2s);
-  REQUIRE(st.has_value());
-  CHECK(fired);
-  CHECK_FALSE(active_inside_cb);
-  CHECK_FALSE(timer.Active());
-  CHECK(timer.Id() == 0U);
-  CHECK_FALSE(timer.Cancel());
-}
-
-TEST_CASE(
-    "ScopedLoopTimer cancels pending timer on Reset, re-arm, and destruction") {
-  EventLoop loop;
-  int old_fires = 0;
-  int new_fires = 0;
-  int destroyed_fires = 0;
-
-  const pike::OpId sentinel = loop.CreateOp();
-  ScopedLoopTimer sentinel_timer{loop};
-  sentinel_timer.ScheduleAfter(30ms, [&]() { loop.Complete(sentinel); });
-
-  // Reset cancels pending timer before it can fire.
-  {
-    ScopedLoopTimer timer{loop};
-    timer.ScheduleAfter(5ms, [&]() { ++old_fires; });
-    CHECK(timer.Active());
-    timer.Reset();
-    CHECK_FALSE(timer.Active());
-    CHECK_FALSE(timer.Cancel());
-  }
-
-  // Re-arming cancels the prior callback and fires only the replacement.
-  ScopedLoopTimer rearmed;
-  rearmed.ScheduleAfter(loop, 5ms, [&]() { ++old_fires; });
-  rearmed.Schedule(EventLoop::Now() + 10ms, [&]() { ++new_fires; });
-  CHECK(rearmed.Active());
-
-  // Destruction cancels a pending timer automatically.
-  {
-    ScopedLoopTimer ephemeral{loop};
-    ephemeral.ScheduleAfter(5ms, [&]() { ++destroyed_fires; });
-    CHECK(ephemeral.Active());
-  }
-
-  const Status st = loop.RunUntil(sentinel, EventLoop::Now() + 2s);
-  REQUIRE(st.has_value());
-  CHECK(old_fires == 0);
-  CHECK(new_fires == 1);
-  CHECK(destroyed_fires == 0);
-  CHECK_FALSE(rearmed.Active());
-}
-
-TEST_CASE(
-    "ScopedLoopTimer supports move semantics, re-arm inside callback, and "
-    "owner destruction inside callback") {
-  EventLoop loop;
-  const pike::OpId done = loop.CreateOp();
-
-  // Moving an armed timer preserves firing and cancellation semantics without
-  // dangling pointers.
-  int ticks = 0;
-  std::optional<ScopedLoopTimer> moved_slot;
-  {
-    ScopedLoopTimer original{loop};
-    original.ScheduleAfter(5ms, [&]() {
-      ++ticks;
-      if (ticks == 1) {
-        moved_slot->ScheduleAfter(5ms, [&]() {
-          ++ticks;
-          // Destroy the timer itself from inside its own callback.
-          moved_slot.reset();
-          loop.Complete(done);
-        });
-      }
+    const OpId done = loop.CreateOp();
+    bool fired = false, active_in = true;
+    t.ScheduleAfter(5ms, [&] {
+      fired = true;
+      active_in = t.Active();
+      loop.Complete(done);
     });
-    moved_slot.emplace(std::move(original));
-    CHECK_FALSE(original.Active());
-    CHECK(moved_slot->Active());
+    CHECK(t.Active());
+    CHECK(static_cast<bool>(t));
+    CHECK(t.Id() != 0U);
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 2s).has_value());
+    CHECK(fired);
+    CHECK_FALSE(active_in);
+    CHECK_FALSE(t.Active());
+    CHECK(t.Id() == 0U);
+    CHECK_FALSE(t.Cancel());
   }
 
-  const Status st = loop.RunUntil(done, EventLoop::Now() + 2s);
-  REQUIRE(st.has_value());
-  CHECK(ticks == 2);
-  CHECK_FALSE(moved_slot.has_value());
-}
+  SUBCASE("cancels on Reset, re-arm, dtor; move and self-destroy in callback") {
+    int old_f = 0, new_f = 0, dtor_f = 0;
+    const OpId sent = loop.CreateOp();
+    ScopedLoopTimer st{loop};
+    st.ScheduleAfter(30ms, [&] { loop.Complete(sent); });
+    {
+      ScopedLoopTimer t{loop};
+      t.ScheduleAfter(5ms, [&] { ++old_f; });
+      CHECK(t.Active());
+      t.Reset();
+      CHECK_FALSE(t.Active());
+      CHECK_FALSE(t.Cancel());
+    }
+    ScopedLoopTimer re;
+    re.ScheduleAfter(loop, 5ms, [&] { ++old_f; });
+    re.Schedule(EventLoop::Now() + 10ms, [&] { ++new_f; });
+    CHECK(re.Active());
+    {
+      ScopedLoopTimer eph{loop};
+      eph.ScheduleAfter(5ms, [&] { ++dtor_f; });
+      CHECK(eph.Active());
+    }
+    REQUIRE(loop.RunUntil(sent, EventLoop::Now() + 2s).has_value());
+    CHECK(old_f == 0);
+    CHECK(new_f == 1);
+    CHECK(dtor_f == 0);
+    CHECK_FALSE(re.Active());
 
-TEST_CASE(
-    "AsyncOpAwaiter handles synchronous completion fast path and move-only "
-    "values") {
-  EventLoop loop;
-  int cancel_calls = 0;
-
-  auto task = [](int& cancels) -> Task<std::unique_ptr<int>> {
-    auto ptr = co_await AwaitAsyncOp<std::unique_ptr<int>>(
-        [&cancels](std::move_only_function<void(std::unique_ptr<int>)> done)
-            -> AsyncOp {
-          done(std::make_unique<int>(42));
-          return AsyncOp{.cancel = [&cancels]() { ++cancels; }};
-        });
-    co_return ptr;
-  }(cancel_calls);
-
-  std::unique_ptr<int> out = PumpTaskResult(loop, std::move(task));
-  REQUIRE(out != nullptr);
-  CHECK(*out == 42);
-  CHECK(cancel_calls == 0);
-}
-
-TEST_CASE(
-    "AsyncOpAwaiter resumes asynchronously and ignores duplicate callbacks") {
-  EventLoop loop;
-  std::move_only_function<void(int)> saved_done;
-  int resume_count = 0;
-
-  auto task = [](EventLoop& ev, std::move_only_function<void(int)>& saved,
-                 int& resumes) -> Task<int> {
-    const int value = co_await AwaitAsyncOp<int>(
-        [&ev, &saved](std::move_only_function<void(int)> done) -> AsyncOp {
-          auto shared = std::make_shared<std::move_only_function<void(int)>>(
-              std::move(done));
-          saved = [shared](int v) { (*shared)(v); };
-          const pike::OpId tid = ev.ScheduleTimerAfter(5ms, [shared]() {
-            (*shared)(99);
-            (*shared)(123);  // Duplicate completion must be ignored.
+    const OpId done = loop.CreateOp();
+    int ticks = 0;
+    std::optional<ScopedLoopTimer> moved;
+    {
+      ScopedLoopTimer orig{loop};
+      orig.ScheduleAfter(5ms, [&] {
+        if (++ticks == 1)
+          moved->ScheduleAfter(5ms, [&] {
+            ++ticks;
+            moved.reset();
+            loop.Complete(done);
           });
-          return AsyncOp{.cancel = [&ev, tid]() { (void)ev.CancelTimer(tid); }};
-        });
-    ++resumes;
-    co_return value;
-  }(loop, saved_done, resume_count);
-
-  const int value = PumpTaskResult(loop, std::move(task));
-  CHECK(value == 99);
-  CHECK(resume_count == 1);
-  // Late invocation after coroutine completion must be a safe no-op.
-  REQUIRE(static_cast<bool>(saved_done));
-  saved_done(777);
-  CHECK(resume_count == 1);
+      });
+      moved.emplace(std::move(orig));
+      CHECK_FALSE(orig.Active());
+      CHECK(moved->Active());
+    }
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 2s).has_value());
+    CHECK(ticks == 2);
+    CHECK_FALSE(moved.has_value());
+  }
 }
 
-TEST_CASE(
-    "AsyncOpAwaiter handles pre-cancelled and synchronous CancelToken firing "
-    "without double-resume") {
+TEST_CASE("AsyncOpAwaiter: sync/async, cancel modes, WeakHandle, teardown") {
   EventLoop loop;
 
-  SUBCASE("pre-cancelled token skips start_fn and reports kCancelled") {
-    CancelSource src;
-    src.Cancel();
-    bool started = false;
-    std::optional<AsyncAbortReason> reason;
+  SUBCASE("sync move-only fast path and async resume ignoring duplicates") {
+    int cancels = 0;
+    auto t1 = [](int& c) -> Task<std::unique_ptr<int>> {
+      co_return co_await AwaitAsyncOp<std::unique_ptr<int>>(
+          [&c](auto done) -> AsyncOp {
+            done(std::make_unique<int>(42));
+            return {.cancel = [&c] { ++c; }};
+          });
+    }(cancels);
+    auto out = Pump(loop, std::move(t1));
+    REQUIRE(out != nullptr);
+    CHECK(*out == 42);
+    CHECK(cancels == 0);
 
-    auto task = [](CancelToken tok, bool& was_started,
-                   std::optional<AsyncAbortReason>& why) -> Task<Result<int>> {
+    std::move_only_function<void(int)> saved;
+    int resumes = 0;
+    auto t2 = [](EventLoop& ev, auto& sv, int& rs) -> Task<int> {
+      const int v =
+          co_await AwaitAsyncOp<int>([&ev, &sv](auto done) -> AsyncOp {
+            auto sh = std::make_shared<std::move_only_function<void(int)>>(
+                std::move(done));
+            sv = [sh](int x) { (*sh)(x); };
+            const OpId tid = ev.ScheduleTimerAfter(5ms, [sh] {
+              (*sh)(99);
+              (*sh)(123);
+            });
+            return {.cancel = [&ev, tid] { (void)ev.CancelTimer(tid); }};
+          });
+      ++rs;
+      co_return v;
+    }(loop, saved, resumes);
+    CHECK(Pump(loop, std::move(t2)) == 99);
+    CHECK(resumes == 1);
+    REQUIRE(static_cast<bool>(saved));
+    saved(777);
+    CHECK(resumes == 1);
+  }
+
+  SUBCASE("pre-cancelled, sync cancel, and async kImmediate/kGracefulSettle") {
+    CancelSource pre;
+    pre.Cancel();
+    bool started = false;
+    std::optional<AsyncAbortReason> why;
+    auto tp = [](CancelToken tok, bool& st, auto& w) -> Task<Result<int>> {
       co_return co_await AwaitAsyncOp<Result<int>>(
-          [&was_started](auto) -> AsyncOp {
-            was_started = true;
+          [&st](auto) -> AsyncOp {
+            st = true;
             return {};
           },
-          [&why](AsyncAbortReason r) -> Result<int> {
-            why = r;
-            return pike::Fail(ErrorCode::kCancelled, "pre-cancelled");
+          [&w](AsyncAbortReason r) -> Result<int> {
+            w = r;
+            return Fail(ErrorCode::kCancelled, "pre-cancelled");
           },
           std::move(tok));
-    }(src.Token(), started, reason);
-
-    const Result<int> res = PumpTaskResult(loop, std::move(task));
+    }(pre.Token(), started, why);
+    CheckErr(Pump(loop, std::move(tp)), ErrorCode::kCancelled);
     CHECK_FALSE(started);
-    REQUIRE_FALSE(res.has_value());
-    CHECK(res.error().code == ErrorCode::kCancelled);
-    CHECK(reason == AsyncAbortReason::kCancelled);
-  }
+    CHECK(why == AsyncAbortReason::kCancelled);
 
-  SUBCASE(
-      "synchronous cancellation during start_fn in kImmediate cancels once "
-      "without double-resume") {
-    CancelSource src;
-    int cancel_calls = 0;
-    int resumes = 0;
+    for (const bool graceful : {false, true}) {
+      CAPTURE(graceful);
+      CancelSource src;
+      int cc = 0, rs = 0;
+      auto ts = [](CancelSource& s, int& c, int& r,
+                   bool gr) -> Task<Result<std::string>> {
+        auto res = co_await AwaitAsyncOp<Result<std::string>>(
+            [&s, &c](auto done) -> AsyncOp {
+              s.Cancel();
+              return {.cancel = [&c, d = std::move(done)]() mutable {
+                ++c;
+                d(Result<std::string>{"settled-sync"});
+              }};
+            },
+            []() -> Result<std::string> {
+              return Fail(ErrorCode::kCancelled, "sync-cancel");
+            },
+            s.Token(),
+            gr ? AsyncCancelMode::kGracefulSettle
+               : AsyncCancelMode::kImmediate);
+        ++r;
+        co_return res;
+      }(src, cc, rs, graceful);
+      const auto res = Pump(loop, std::move(ts));
+      CHECK(cc == 1);
+      CHECK(rs == 1);
+      if (graceful) {
+        REQUIRE(res.has_value());
+        CHECK(*res == "settled-sync");
+      } else {
+        CheckErr(res, ErrorCode::kCancelled);
+      }
+    }
 
-    auto task = [](CancelSource& cancel_src, int& cancels,
-                   int& resume_cnt) -> Task<Result<int>> {
-      Result<int> r = co_await AwaitAsyncOp<Result<int>>(
-          [&cancel_src, &cancels](auto done) -> AsyncOp {
-            cancel_src.Cancel();
-            return AsyncOp{
-                .cancel = [&cancels, done = std::move(done)]() mutable {
-                  ++cancels;
-                  // Even if cancel synchronously fires done, no double-resume
-                  // may occur.
-                  done(77);
-                }};
-          },
-          []() -> Result<int> {
-            return pike::Fail(ErrorCode::kCancelled, "sync-cancel");
-          },
-          cancel_src.Token(), AsyncCancelMode::kImmediate);
-      ++resume_cnt;
-      co_return r;
-    }(src, cancel_calls, resumes);
+    // Async kImmediate
+    {
+      CancelSource src;
+      int cc = 0;
+      std::move_only_function<void(Result<int>)> leaked;
+      auto t = [](CancelToken tok, int& c, auto& sv) -> Task<Result<int>> {
+        co_return co_await AwaitAsyncOp<Result<int>>(
+            [&c, &sv](auto done) -> AsyncOp {
+              sv = std::move(done);
+              return {.cancel = [&c] { ++c; }};
+            },
+            []() -> Result<int> { return Fail(ErrorCode::kCancelled, "imm"); },
+            std::move(tok), AsyncCancelMode::kImmediate);
+      }(src.Token(), cc, leaked);
+      std::optional<Result<int>> out;
+      AsyncOp op = StartTask(loop, std::move(t),
+                             [&](auto r) { out.emplace(std::move(r)); });
+      CHECK_FALSE(out.has_value());
+      CHECK(cc == 0);
+      src.Cancel();
+      REQUIRE(out.has_value());
+      CHECK(cc == 1);
+      CheckErr(*out, ErrorCode::kCancelled);
+      CHECK(loop.IsComplete(op.op));
+      if (leaked) leaked(123);
+    }
 
-    const Result<int> res = PumpTaskResult(loop, std::move(task));
-    CHECK(cancel_calls == 1);
-    CHECK(resumes == 1);
-    REQUIRE_FALSE(res.has_value());
-    CHECK(res.error().code == ErrorCode::kCancelled);
-  }
-
-  SUBCASE(
-      "synchronous cancellation during start_fn in kGracefulSettle accepts "
-      "sync settle") {
-    CancelSource src;
-    int cancel_calls = 0;
-    int resumes = 0;
-
-    auto task = [](CancelSource& cancel_src, int& cancels,
-                   int& resume_cnt) -> Task<Result<std::string>> {
-      Result<std::string> r = co_await AwaitAsyncOp<Result<std::string>>(
-          [&cancel_src, &cancels](auto done) -> AsyncOp {
-            cancel_src.Cancel();
-            return AsyncOp{
-                .cancel = [&cancels, done = std::move(done)]() mutable {
-                  ++cancels;
-                  done(Result<std::string>{"settled-sync"});
-                }};
-          },
-          []() -> Result<std::string> {
-            return pike::Fail(ErrorCode::kCancelled, "fallback");
-          },
-          cancel_src.Token(), AsyncCancelMode::kGracefulSettle);
-      ++resume_cnt;
-      co_return r;
-    }(src, cancel_calls, resumes);
-
-    const Result<std::string> res = PumpTaskResult(loop, std::move(task));
-    CHECK(cancel_calls == 1);
-    CHECK(resumes == 1);
-    REQUIRE(res.has_value());
-    CHECK(*res == "settled-sync");
-  }
-}
-
-TEST_CASE(
-    "AsyncOpAwaiter handles async cancellation in kImmediate and "
-    "kGracefulSettle modes") {
-  EventLoop loop;
-
-  SUBCASE("kImmediate cancels underlying op and resumes immediately") {
-    CancelSource src;
-    int cancel_calls = 0;
-    std::move_only_function<void(Result<int>)> leaked_done;
-
-    auto task = [](CancelToken tok, int& cancels,
-                   std::move_only_function<void(Result<int>)>& saved)
-        -> Task<Result<int>> {
-      co_return co_await AwaitAsyncOp<Result<int>>(
-          [&cancels,
-           &saved](std::move_only_function<void(Result<int>)> done) -> AsyncOp {
-            saved = std::move(done);
-            return AsyncOp{.cancel = [&cancels]() { ++cancels; }};
-          },
-          []() -> Result<int> {
-            return pike::Fail(ErrorCode::kCancelled, "aborted-immediately");
-          },
-          std::move(tok), AsyncCancelMode::kImmediate);
-    }(src.Token(), cancel_calls, leaked_done);
-
-    std::optional<Result<int>> outcome;
-    AsyncOp op = pike::StartTask(loop, std::move(task), [&](Result<int> r) {
-      outcome.emplace(std::move(r));
-    });
-    CHECK_FALSE(outcome.has_value());
-    CHECK(cancel_calls == 0);
-
-    src.Cancel();
-    REQUIRE(outcome.has_value());
-    CHECK(cancel_calls == 1);
-    REQUIRE_FALSE(outcome->has_value());
-    CHECK(outcome->error().code == ErrorCode::kCancelled);
-    CHECK(loop.IsComplete(op.op));
-
-    // Late completion after cancellation must be ignored safely.
-    if (leaked_done) {
-      leaked_done(123);
+    // Async kGracefulSettle
+    {
+      CancelSource src;
+      int cc = 0;
+      auto t = [](EventLoop& ev, CancelToken tok,
+                  int& c) -> Task<Result<std::string>> {
+        co_return co_await AwaitAsyncOp<Result<std::string>>(
+            [&ev, &c](auto done) -> AsyncOp {
+              auto sh = std::make_shared<
+                  std::move_only_function<void(Result<std::string>)>>(
+                  std::move(done));
+              return {.cancel = [&ev, &c, sh] {
+                ++c;
+                (void)ev.ScheduleTimerAfter(5ms, [sh] {
+                  (*sh)(Result<std::string>{"partial-aborted-output"});
+                });
+              }};
+            },
+            []() -> Result<std::string> {
+              return Fail(ErrorCode::kCancelled, "unexpected");
+            },
+            std::move(tok), AsyncCancelMode::kGracefulSettle);
+      }(loop, src.Token(), cc);
+      std::optional<Result<std::string>> out;
+      AsyncOp op = StartTask(loop, std::move(t),
+                             [&](auto r) { out.emplace(std::move(r)); });
+      CHECK_FALSE(out.has_value());
+      src.Cancel();
+      CHECK(cc == 1);
+      CHECK_FALSE(out.has_value());
+      REQUIRE(loop.RunUntil(op.op, EventLoop::Now() + 2s).has_value());
+      REQUIRE(out.has_value());
+      REQUIRE(out->has_value());
+      CHECK(**out == "partial-aborted-output");
     }
   }
 
-  SUBCASE(
-      "kGracefulSettle cancels underlying op and awaits its settled result") {
-    CancelSource src;
-    int cancel_calls = 0;
-
-    auto task = [](EventLoop& ev, CancelToken tok,
-                   int& cancels) -> Task<Result<std::string>> {
-      co_return co_await AwaitAsyncOp<Result<std::string>>(
-          [&ev,
-           &cancels](std::move_only_function<void(Result<std::string>)> done)
-              -> AsyncOp {
-            auto shared = std::make_shared<
-                std::move_only_function<void(Result<std::string>)>>(
-                std::move(done));
-            return AsyncOp{.cancel = [&ev, &cancels, shared]() {
-              ++cancels;
-              (void)ev.ScheduleTimerAfter(5ms, [shared]() {
-                (*shared)(Result<std::string>{"partial-aborted-output"});
-              });
-            }};
-          },
-          []() -> Result<std::string> {
-            return pike::Fail(ErrorCode::kCancelled, "unexpected-immediate");
-          },
-          std::move(tok), AsyncCancelMode::kGracefulSettle);
-    }(loop, src.Token(), cancel_calls);
-
-    std::optional<Result<std::string>> outcome;
-    AsyncOp op = pike::StartTask(
-        loop, std::move(task),
-        [&](Result<std::string> r) { outcome.emplace(std::move(r)); });
-    CHECK_FALSE(outcome.has_value());
-
-    src.Cancel();
-    CHECK(cancel_calls == 1);
-    // Must still wait for the async graceful settlement timer.
-    CHECK_FALSE(outcome.has_value());
-
-    const Status pumped = loop.RunUntil(op.op, EventLoop::Now() + 2s);
-    REQUIRE(pumped.has_value());
-    REQUIRE(outcome.has_value());
-    REQUIRE(outcome->has_value());
-    CHECK(**outcome == "partial-aborted-output");
-  }
-}
-
-TEST_CASE(
-    "AsyncOpAwaiter guards WeakHandle owner lifetime and detaches safely on "
-    "coroutine teardown") {
-  EventLoop loop;
-
-  struct Owner {
-    int multiplier{3};
-    LifetimeOwner<Owner> lifetime{this};
-  };
-
-  SUBCASE("destroyed owner skips start_fn and reports kOwnerDestroyed") {
-    WeakHandle<Owner> dead_weak;
+  SUBCASE("WeakHandle dead/live owner and suspended coroutine teardown") {
+    struct Owner {
+      int mul{3};
+      LifetimeOwner<Owner> life{this};
+    };
+    WeakHandle<Owner> dead;
     {
-      Owner owner{};
-      dead_weak = owner.lifetime.Weak();
+      Owner o{};
+      dead = o.life.Weak();
     }
     bool started = false;
-    std::optional<AsyncAbortReason> reason;
-
-    auto task = [](WeakHandle<Owner> weak, bool& was_started,
-                   std::optional<AsyncAbortReason>& why) -> Task<Result<int>> {
+    std::optional<AsyncAbortReason> why;
+    auto td = [](WeakHandle<Owner> wk, bool& st, auto& w) -> Task<Result<int>> {
       co_return co_await AwaitAsyncOp<Result<int>>(
-          std::move(weak),
-          [&was_started](Owner&, auto) -> AsyncOp {
-            was_started = true;
+          std::move(wk),
+          [&st](Owner&, auto) -> AsyncOp {
+            st = true;
             return {};
           },
-          [&why](AsyncAbortReason r) -> Result<int> {
-            why = r;
-            return pike::Fail(ErrorCode::kCancelled, "owner destroyed");
+          [&w](AsyncAbortReason r) -> Result<int> {
+            w = r;
+            return Fail(ErrorCode::kCancelled, "owner destroyed");
           });
-    }(dead_weak, started, reason);
-
-    const Result<int> res = PumpTaskResult(loop, std::move(task));
+    }(dead, started, why);
+    CheckErr(Pump(loop, std::move(td)), ErrorCode::kCancelled);
     CHECK_FALSE(started);
-    REQUIRE_FALSE(res.has_value());
-    CHECK(res.error().code == ErrorCode::kCancelled);
-    CHECK(reason == AsyncAbortReason::kOwnerDestroyed);
-  }
+    CHECK(why == AsyncAbortReason::kOwnerDestroyed);
 
-  SUBCASE("live owner passes Owner reference to start_fn") {
-    Owner owner{.multiplier = 7};
-    auto task = [](EventLoop& ev, WeakHandle<Owner> weak) -> Task<Result<int>> {
+    Owner live{.mul = 7};
+    auto tl = [](EventLoop& ev, WeakHandle<Owner> wk) -> Task<Result<int>> {
       co_return co_await AwaitAsyncOp<Result<int>>(
-          std::move(weak),
-          [&ev](Owner& live,
-                std::move_only_function<void(Result<int>)> done) -> AsyncOp {
-            const int computed = live.multiplier * 6;
-            auto shared =
+          std::move(wk),
+          [&ev](Owner& o, auto done) -> AsyncOp {
+            const int v = o.mul * 6;
+            auto sh =
                 std::make_shared<std::move_only_function<void(Result<int>)>>(
                     std::move(done));
-            const pike::OpId tid = ev.ScheduleTimerAfter(
-                5ms, [shared, computed]() { (*shared)(computed); });
-            return AsyncOp{
-                .cancel = [&ev, tid]() { (void)ev.CancelTimer(tid); }};
+            const OpId tid = ev.ScheduleTimerAfter(5ms, [sh, v] { (*sh)(v); });
+            return {.cancel = [&ev, tid] { (void)ev.CancelTimer(tid); }};
           },
-          []() -> Result<int> {
-            return pike::Fail(ErrorCode::kCancelled, "cancelled");
-          });
-    }(loop, owner.lifetime.Weak());
+          []() -> Result<int> { return Fail(ErrorCode::kCancelled, "c"); });
+    }(loop, live.life.Weak());
+    const auto rlive = Pump(loop, std::move(tl));
+    REQUIRE(rlive.has_value());
+    CHECK(*rlive == 42);
 
-    const Result<int> res = PumpTaskResult(loop, std::move(task));
-    REQUIRE(res.has_value());
-    CHECK(*res == 42);
-  }
-
-  SUBCASE(
-      "destroying suspended coroutine detaches, cancels inner op, and ignores "
-      "late callbacks") {
     CancelSource src;
-    int cancel_calls = 0;
-    bool completed = false;
-    std::move_only_function<void(Result<int>)> late_done;
-
-    auto task = [](CancelToken tok, int& cancels,
-                   std::move_only_function<void(Result<int>)>& saved)
-        -> Task<Result<int>> {
+    int cc = 0;
+    bool comp = false;
+    std::move_only_function<void(Result<int>)> late;
+    auto tt = [](CancelToken tok, int& c, auto& sv) -> Task<Result<int>> {
       co_return co_await AwaitAsyncOp<Result<int>>(
-          [&cancels,
-           &saved](std::move_only_function<void(Result<int>)> done) -> AsyncOp {
-            saved = std::move(done);
-            return AsyncOp{.cancel = [&cancels]() { ++cancels; }};
+          [&c, &sv](auto done) -> AsyncOp {
+            sv = std::move(done);
+            return {.cancel = [&c] { ++c; }};
           },
-          []() -> Result<int> {
-            return pike::Fail(ErrorCode::kCancelled, "cancelled");
-          },
+          []() -> Result<int> { return Fail(ErrorCode::kCancelled, "c"); },
           std::move(tok));
-    }(src.Token(), cancel_calls, late_done);
-
-    AsyncOp op = pike::StartTask(
-        loop, std::move(task), [&completed](Result<int>) { completed = true; });
-    CHECK(cancel_calls == 0);
-    CHECK_FALSE(completed);
-
-    // Tear down the suspended coroutine frame.
+    }(src.Token(), cc, late);
+    AsyncOp op = StartTask(loop, std::move(tt), [&](auto) { comp = true; });
+    CHECK(cc == 0);
+    CHECK_FALSE(comp);
     op.Cancel();
-    CHECK(cancel_calls == 1);
-    CHECK_FALSE(completed);
-
-    // Firing the cancel token AND invoking the late callback after coroutine
-    // destruction must both be safe no-ops with zero dangling handle access.
+    CHECK(cc == 1);
+    CHECK_FALSE(comp);
     src.Cancel();
-    if (late_done) {
-      late_done(555);
-    }
-    CHECK(cancel_calls == 1);
-    CHECK_FALSE(completed);
+    if (late) late(555);
+    CHECK(cc == 1);
+    CHECK_FALSE(comp);
   }
 }
 
 TEST_CASE(
-    "ActiveTaskSlot manages manual generation lifecycle, Clear, Cancel, and "
-    "Replace") {
-  ActiveTaskSlot slot;
-  CHECK_FALSE(slot.Active());
-  CHECK_FALSE(static_cast<bool>(slot));
-  CHECK_FALSE(slot.Token().CanBeCancelled());
-
-  const std::uint64_t g1 = slot.Begin();
-  CHECK(slot.Active());
-  CHECK(slot.IsCurrent(g1));
-  CHECK(slot.Generation() == g1);
-  CancelToken tok1 = slot.Token();
-  CHECK(tok1.CanBeCancelled());
-  CHECK_FALSE(tok1.IsCancelled());
-
-  int op1_cancels = 0;
-  int hook1_cancels = 0;
-  slot.AttachOp(g1, AsyncOp{.cancel = [&op1_cancels]() { ++op1_cancels; }});
-  slot.AttachCancel(g1, [&hook1_cancels]() { ++hook1_cancels; });
-
-  // Beginning a second generation replaces and cancels generation 1.
-  const std::uint64_t g2 = slot.Begin();
-  CHECK(g2 > g1);
-  CHECK_FALSE(slot.IsCurrent(g1));
-  CHECK(slot.IsCurrent(g2));
-  CHECK(tok1.IsCancelled());
-  CHECK(op1_cancels == 1);
-  CHECK(hook1_cancels == 1);
-
-  int op2_cancels = 0;
-  slot.AttachOp(g2, AsyncOp{.cancel = [&op2_cancels]() { ++op2_cancels; }});
-
-  // Stale Clear(g1) must not disturb g2.
-  slot.Clear(g1);
-  CHECK(slot.Active());
-  CHECK(slot.IsCurrent(g2));
-  CHECK(op2_cancels == 0);
-
-  // Clear(g2) disarms the slot without invoking cancel callbacks.
-  slot.Clear(g2);
-  CHECK_FALSE(slot.Active());
-  CHECK(op2_cancels == 0);
-
-  // Replace(AsyncOp) installs a new op and cancels the previous one on replace.
-  int r1_cancels = 0;
-  int r2_cancels = 0;
-  slot.Replace(AsyncOp{.cancel = [&r1_cancels]() { ++r1_cancels; }});
-  CHECK(slot.Active());
-  slot.Replace(AsyncOp{.cancel = [&r2_cancels]() { ++r2_cancels; }});
-  CHECK(r1_cancels == 1);
-  CHECK(r2_cancels == 0);
-  CHECK(slot.Active());
-
-  // Replace with empty AsyncOp cancels and leaves slot inactive.
-  slot.Replace(AsyncOp{});
-  CHECK(r2_cancels == 1);
-  CHECK_FALSE(slot.Active());
-
-  // ReplaceCancel installs a cancel hook and cancels on Clear/Cancel semantics.
-  int rc_cancels = 0;
-  slot.ReplaceCancel([&rc_cancels]() { ++rc_cancels; });
-  CHECK(slot.Active());
-  slot.Cancel();
-  CHECK(rc_cancels == 1);
-  CHECK_FALSE(slot.Active());
-}
-
-TEST_CASE(
-    "ActiveTaskSlot Start handles sync completion, async replace, chaining, "
-    "and void tasks") {
+    "ActiveTaskSlot: generations, Start, replace, chain, and re-entrancy") {
   EventLoop loop;
 
-  SUBCASE("synchronous Task<T> clears slot immediately before returning") {
+  SUBCASE("manual generations, Clear, Replace, and ReplaceCancel") {
     ActiveTaskSlot slot;
-    std::optional<int> result;
-    bool active_in_cb = true;
+    CHECK_FALSE(slot.Active());
+    CHECK_FALSE(static_cast<bool>(slot));
+    CHECK_FALSE(slot.Token().CanBeCancelled());
 
-    (void)slot.Start(
-        loop, [](CancelToken) { return ImmediateIntTask(17); },
-        [&](int v) {
-          active_in_cb = slot.Active();
-          result = v;
-        });
+    const auto g1 = slot.Begin();
+    CHECK(slot.Active());
+    CHECK(slot.IsCurrent(g1));
+    CHECK(slot.Generation() == g1);
+    CancelToken t1 = slot.Token();
+    CHECK(t1.CanBeCancelled());
+    CHECK_FALSE(t1.IsCancelled());
+    int op1c = 0, hk1c = 0, op2c = 0;
+    slot.AttachOp(g1, {.cancel = [&] { ++op1c; }});
+    slot.AttachCancel(g1, [&] { ++hk1c; });
 
-    REQUIRE(result.has_value());
-    CHECK(*result == 17);
-    CHECK_FALSE(active_in_cb);
+    const auto g2 = slot.Begin();
+    CHECK(g2 > g1);
+    CHECK_FALSE(slot.IsCurrent(g1));
+    CHECK(slot.IsCurrent(g2));
+    CHECK(t1.IsCancelled());
+    CHECK(op1c == 1);
+    CHECK(hk1c == 1);
+    slot.AttachOp(g2, {.cancel = [&] { ++op2c; }});
+    slot.Clear(g1);
+    CHECK(slot.Active());
+    CHECK(slot.IsCurrent(g2));
+    CHECK(op2c == 0);
+    slot.Clear(g2);
+    CHECK_FALSE(slot.Active());
+    CHECK(op2c == 0);
+
+    int r1 = 0, r2 = 0, rc = 0;
+    slot.Replace({.cancel = [&] { ++r1; }});
+    CHECK(slot.Active());
+    slot.Replace({.cancel = [&] { ++r2; }});
+    CHECK(r1 == 1);
+    CHECK(r2 == 0);
+    CHECK(slot.Active());
+    slot.Replace({});
+    CHECK(r2 == 1);
+    CHECK_FALSE(slot.Active());
+    slot.ReplaceCancel([&] { ++rc; });
+    CHECK(slot.Active());
+    slot.Cancel();
+    CHECK(rc == 1);
     CHECK_FALSE(slot.Active());
   }
 
   SUBCASE(
-      "replacing an in-flight Task cancels the superseded task and delivers "
-      "only the replacement") {
-    ActiveTaskSlot slot;
-    bool first_token_cancelled = false;
-    bool first_completed = false;
-    std::optional<std::string> second_result;
-    const pike::OpId done = loop.CreateOp();
+      "Start sync/replace/chain, dtor cancel, and re-entrant destroy/replace") {
+    ActiveTaskSlot s;
+    std::optional<int> res;
+    bool act_in = true;
+    (void)s.Start(
+        loop, [](CancelToken) { return ImmInt(17); },
+        [&](int v) {
+          act_in = s.Active();
+          res = v;
+        });
+    REQUIRE(res.has_value());
+    CHECK(*res == 17);
+    CHECK_FALSE(act_in);
+    CHECK_FALSE(s.Active());
 
-    (void)slot.Start(
+    bool fcan = false, fcomp = false;
+    std::optional<std::string> sec;
+    const OpId done = loop.CreateOp();
+    (void)s.Start(
         loop,
-        [&loop, &first_token_cancelled](CancelToken tok) {
-          return DelayedStringTask(loop, 500ms, std::move(tok), "first",
-                                   &first_token_cancelled);
+        [&](CancelToken tok) {
+          return DelayVal<std::string>(loop, 500ms, std::move(tok), "first",
+                                       "cancelled", &fcan);
         },
-        [&](std::string) { first_completed = true; });
-    CHECK(slot.Active());
-
-    (void)slot.Start(
+        [&](std::string) { fcomp = true; });
+    CHECK(s.Active());
+    (void)s.Start(
         loop,
-        [&loop](CancelToken tok) {
-          return DelayedStringTask(loop, 5ms, std::move(tok), "second");
+        [&](CancelToken tok) {
+          return DelayVal<std::string>(loop, 5ms, std::move(tok), "second",
+                                       "cancelled");
         },
-        [&](std::string value) {
-          CHECK_FALSE(slot.Active());
-          second_result = std::move(value);
+        [&](std::string v) {
+          CHECK_FALSE(s.Active());
+          sec = std::move(v);
           loop.Complete(done);
         });
+    CHECK(fcan);
+    CHECK(s.Active());
+    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 2s).has_value());
+    CHECK_FALSE(fcomp);
+    REQUIRE(sec.has_value());
+    CHECK(*sec == "second");
+    CHECK_FALSE(s.Active());
 
-    CHECK(first_token_cancelled);
-    CHECK(slot.Active());
-
-    const Status pumped = loop.RunUntil(done, EventLoop::Now() + 2s);
-    REQUIRE(pumped.has_value());
-    CHECK_FALSE(first_completed);
-    REQUIRE(second_result.has_value());
-    CHECK(*second_result == "second");
-    CHECK_FALSE(slot.Active());
-  }
-
-  SUBCASE("Task<void> supports re-entrant chaining inside on_complete") {
-    ActiveTaskSlot slot;
     std::vector<int> steps;
-    const pike::OpId done = loop.CreateOp();
-
-    (void)slot.Start(
+    const OpId done2 = loop.CreateOp();
+    (void)s.Start(
         loop,
-        [&loop](CancelToken tok) {
-          return DelayedVoidTask(loop, 5ms, std::move(tok));
-        },
-        [&]() {
+        [&](CancelToken tok) { return DelayVoid(loop, 5ms, std::move(tok)); },
+        [&] {
           steps.push_back(1);
-          CHECK_FALSE(slot.Active());
-          (void)slot.Start(
+          CHECK_FALSE(s.Active());
+          (void)s.Start(
               loop,
-              [&loop](CancelToken tok) {
-                return DelayedVoidTask(loop, 5ms, std::move(tok));
+              [&](CancelToken tok) {
+                return DelayVoid(loop, 5ms, std::move(tok));
               },
-              [&]() {
+              [&] {
                 steps.push_back(2);
-                loop.Complete(done);
+                loop.Complete(done2);
               });
-          CHECK(slot.Active());
+          CHECK(s.Active());
         });
-
-    const Status pumped = loop.RunUntil(done, EventLoop::Now() + 2s);
-    REQUIRE(pumped.has_value());
+    REQUIRE(loop.RunUntil(done2, EventLoop::Now() + 2s).has_value());
     CHECK(steps == std::vector<int>{1, 2});
-    CHECK_FALSE(slot.Active());
-  }
-}
+    CHECK_FALSE(s.Active());
 
-TEST_CASE(
-    "ActiveTaskSlot cancels on destruction and tolerates re-entrant "
-    "destruction or replacement") {
-  EventLoop loop;
-
-  SUBCASE("destruction automatically cancels in-flight task") {
-    bool cancelled = false;
-    bool completed = false;
+    bool dc = false, dcomp = false;
     {
-      ActiveTaskSlot slot;
-      (void)slot.Start(
+      ActiveTaskSlot eph;
+      (void)eph.Start(
           loop,
-          [&loop, &cancelled](CancelToken tok) {
-            return DelayedIntTask(loop, 500ms, std::move(tok), 1, &cancelled);
+          [&](CancelToken tok) {
+            return DelayVal<int>(loop, 500ms, std::move(tok), 1, 0, &dc);
           },
-          [&](int) { completed = true; });
-      CHECK(slot.Active());
+          [&](int) { dcomp = true; });
+      CHECK(eph.Active());
     }
-    CHECK(cancelled);
-    CHECK_FALSE(completed);
-  }
+    CHECK(dc);
+    CHECK_FALSE(dcomp);
 
-  SUBCASE(
-      "re-entrant owner destruction inside Cancel hook and on_complete is "
-      "safe") {
-    auto slot = std::make_unique<ActiveTaskSlot>();
-    bool cancel_ran = false;
-    slot->ReplaceCancel([&]() {
-      cancel_ran = true;
-      slot.reset();
+    auto sl = std::make_unique<ActiveTaskSlot>();
+    bool cran = false;
+    sl->ReplaceCancel([&] {
+      cran = true;
+      sl.reset();
     });
-    slot->Cancel();
-    CHECK(cancel_ran);
-    CHECK(slot == nullptr);
+    sl->Cancel();
+    CHECK(cran);
+    CHECK(sl == nullptr);
 
-    auto slot2 = std::make_unique<ActiveTaskSlot>();
-    const pike::OpId done = loop.CreateOp();
-    bool finished = false;
-    (void)slot2->Start(
+    auto sl2 = std::make_unique<ActiveTaskSlot>();
+    const OpId d3 = loop.CreateOp();
+    bool fin = false;
+    (void)sl2->Start(
         loop,
-        [&loop](CancelToken tok) {
-          return DelayedIntTask(loop, 5ms, std::move(tok), 9);
+        [&](CancelToken tok) {
+          return DelayVal<int>(loop, 5ms, std::move(tok), 9, 0);
         },
         [&](int v) {
           CHECK(v == 9);
-          finished = true;
-          slot2.reset();
-          loop.Complete(done);
+          fin = true;
+          sl2.reset();
+          loop.Complete(d3);
         });
-    const Status pumped = loop.RunUntil(done, EventLoop::Now() + 2s);
-    REQUIRE(pumped.has_value());
-    CHECK(finished);
-    CHECK(slot2 == nullptr);
-  }
+    REQUIRE(loop.RunUntil(d3, EventLoop::Now() + 2s).has_value());
+    CHECK(fin);
+    CHECK(sl2 == nullptr);
 
-  SUBCASE(
-      "re-entrant replacement inside Cancel hook preserves the replacement") {
-    ActiveTaskSlot slot;
-    int replacement_cancels = 0;
-    slot.ReplaceCancel(
-        [&]() { slot.ReplaceCancel([&]() { ++replacement_cancels; }); });
-    slot.Cancel();
-    CHECK(slot.Active());
-    CHECK(replacement_cancels == 0);
-    slot.Cancel();
-    CHECK(replacement_cancels == 1);
-    CHECK_FALSE(slot.Active());
+    ActiveTaskSlot rep;
+    int rc = 0;
+    rep.ReplaceCancel([&] { rep.ReplaceCancel([&] { ++rc; }); });
+    rep.Cancel();
+    CHECK(rep.Active());
+    CHECK(rc == 0);
+    rep.Cancel();
+    CHECK(rc == 1);
+    CHECK_FALSE(rep.Active());
   }
 }
 
-TEST_CASE(
-    "PipeFramer frames split chunks, CRLF boundaries, and bounded lines") {
-  SUBCASE(
-      "handles split CRLF, empty line skipping, and multi-line chunks "
-      "exceeding single-line cap") {
-    PipeFramer framer{PipeFramerLimits{
-        .max_inbound_line_bytes = 8U,
-        .max_outbound_bytes = 64U,
-        .skip_empty_lines = true,
-    }};
+TEST_CASE("PipeFramer: inbound framing, outbound caps, and real pipe EAGAIN") {
+  SUBCASE("CRLF split, empty-line toggle, oversize rejection, and error stop") {
+    PipeFramer f{{.max_inbound_line_bytes = 8U,
+                  .max_outbound_bytes = 64U,
+                  .skip_empty_lines = true}};
     std::vector<std::string> lines;
-    auto collect = [&lines](std::string_view line) {
-      lines.emplace_back(line);
-    };
-
-    // Split CRLF across chunk boundaries, with an exact-cap 8-byte line.
-    REQUIRE(framer.Feed("12345678\r", collect).has_value());
+    auto col = [&](std::string_view l) { lines.emplace_back(l); };
+    REQUIRE(f.Feed("12345678\r", col).has_value());
     CHECK(lines.empty());
-    CHECK(framer.PendingInboundBytes() == 9U);
-
-    REQUIRE(framer.Feed("\n\n\r\nhello", collect).has_value());
+    CHECK(f.PendingInboundBytes() == 9U);
+    REQUIRE(f.Feed("\n\n\r\nhello", col).has_value());
     CHECK(lines == std::vector<std::string>{"12345678"});
-    CHECK(framer.PendingInboundView() == "hello");
-
-    // Combined chunk exceeds 8 bytes, but each individual line is <= 8 bytes.
-    REQUIRE(framer.Feed("!\nalpha\r\nbeta\ngamma\n", collect).has_value());
+    CHECK(f.PendingInboundView() == "hello");
+    REQUIRE(f.Feed("!\nalpha\r\nbeta\ngamma\n", col).has_value());
     CHECK(lines == std::vector<std::string>{"12345678", "hello!", "alpha",
                                             "beta", "gamma"});
-    CHECK(framer.PendingInboundBytes() == 0U);
-  }
+    CHECK(f.PendingInboundBytes() == 0U);
 
-  SUBCASE("preserves empty lines when skip_empty_lines is false") {
-    PipeFramer framer{PipeFramerLimits{
-        .max_inbound_line_bytes = 32U,
-        .max_outbound_bytes = 32U,
-        .skip_empty_lines = false,
-    }};
-    std::vector<std::string> lines;
-    REQUIRE(framer
-                .Feed("a\n\r\nb\n",
-                      [&](std::string_view line) { lines.emplace_back(line); })
-                .has_value());
+    PipeFramer keep{{.max_inbound_line_bytes = 32U,
+                     .max_outbound_bytes = 32U,
+                     .skip_empty_lines = false}};
+    lines.clear();
+    REQUIRE(keep.Feed("a\n\r\nb\n", col).has_value());
     CHECK(lines == std::vector<std::string>{"a", "", "b"});
-  }
 
-  SUBCASE(
-      "rejects oversized complete or unterminated lines with kProtocolError") {
-    PipeFramer framer{PipeFramerLimits{
-        .max_inbound_line_bytes = 6U,
-        .max_outbound_bytes = 64U,
-    }};
-    std::vector<std::string> lines;
-
-    // Unterminated prefix > 6 bytes fails and clears pending buffer.
-    Status st = framer.Feed("1234567",
-                            [&](std::string_view l) { lines.emplace_back(l); });
-    REQUIRE_FALSE(st.has_value());
-    CHECK(st.error().code == ErrorCode::kProtocolError);
-    CHECK(framer.PendingInboundBytes() == 0U);
-
-    // Complete line > 6 bytes in a single chunk fails after delivering valid
-    // prior line.
-    st = framer.Feed("ok\n1234567\nafter\n",
-                     [&](std::string_view l) { lines.emplace_back(l); });
-    REQUIRE_FALSE(st.has_value());
-    CHECK(st.error().code == ErrorCode::kProtocolError);
+    PipeFramer cap{{.max_inbound_line_bytes = 6U, .max_outbound_bytes = 64U}};
+    lines.clear();
+    CheckErr(cap.Feed("1234567", col), ErrorCode::kProtocolError);
+    CHECK(cap.PendingInboundBytes() == 0U);
+    CheckErr(cap.Feed("ok\n1234567\nafter\n", col), ErrorCode::kProtocolError);
     CHECK(lines == std::vector<std::string>{"ok"});
-    CHECK(framer.PendingInboundBytes() == 0U);
-  }
+    CHECK(cap.PendingInboundBytes() == 0U);
 
-  SUBCASE(
-      "propagates handler error immediately and tolerates owner destruction") {
-    auto framer = std::make_unique<PipeFramer>();
+    auto own = std::make_unique<PipeFramer>();
     int calls = 0;
-    const Status st = framer->Feed(
-        "first\nsecond\nthird\n", [&](std::string_view line) -> Status {
-          ++calls;
-          if (line == "second") {
-            framer.reset();
-            return pike::Fail(ErrorCode::kParseError, "stop now");
-          }
-          return pike::Ok();
-        });
-    REQUIRE_FALSE(st.has_value());
-    CHECK(st.error().code == ErrorCode::kParseError);
+    CheckErr(own->Feed("first\nsecond\nthird\n",
+                       [&](std::string_view l) -> Status {
+                         ++calls;
+                         if (l == "second") {
+                           own.reset();
+                           return Fail(ErrorCode::kParseError, "stop now");
+                         }
+                         return Ok();
+                       }),
+             ErrorCode::kParseError);
     CHECK(calls == 2);
-    CHECK(framer == nullptr);
+    CHECK(own == nullptr);
   }
-}
 
-TEST_CASE(
-    "PipeFramer buffers outbound lines with capacity limits and non-blocking "
-    "flushing") {
   SUBCASE(
-      "enforces newline-free lines, outbound cap, partial writes, and cursor "
-      "compaction") {
-    PipeFramer framer{PipeFramerLimits{
-        .max_inbound_line_bytes = 64U,
-        .max_outbound_bytes = 12U,
-    }};
+      "outbound capacity, partial Flush, error preservation, and FlushToFd") {
+    PipeFramer f{{.max_inbound_line_bytes = 64U, .max_outbound_bytes = 12U}};
+    CheckErr(f.EnqueueLine("bad\nline"), ErrorCode::kInvalidArgument);
+    CHECK_FALSE(f.HasPendingWrite());
+    REQUIRE(f.EnqueueLine("hello").has_value());
+    REQUIRE(f.EnqueueLine("world").has_value());
+    CHECK(f.PendingWriteBytes() == 12U);
+    CHECK(f.PendingWriteView() == "hello\nworld\n");
+    CheckErr(f.EnqueueLine("!"), ErrorCode::kIoError);
+    CHECK(f.PendingWriteView() == "hello\nworld\n");
 
-    const Status bad_nl = framer.EnqueueLine("bad\nline");
-    REQUIRE_FALSE(bad_nl.has_value());
-    CHECK(bad_nl.error().code == ErrorCode::kInvalidArgument);
-    CHECK_FALSE(framer.HasPendingWrite());
-
-    REQUIRE(framer.EnqueueLine("hello").has_value());  // 6 bytes ("hello\n")
-    REQUIRE(framer.EnqueueLine("world").has_value());  // 6 bytes ("world\n")
-    CHECK(framer.PendingWriteBytes() == 12U);
-    CHECK(framer.PendingWriteView() == "hello\nworld\n");
-
-    // Overflow must fail closed without mutating buffered data.
-    const Status overflow = framer.EnqueueLine("!");
-    REQUIRE_FALSE(overflow.has_value());
-    CHECK(overflow.error().code == ErrorCode::kIoError);
-    CHECK(framer.PendingWriteView() == "hello\nworld\n");
-
-    // Partial write followed by would-block (0 bytes written).
-    std::string written;
+    std::string wr;
     int step = 0;
-    const Result<bool> partial =
-        framer.Flush([&](std::string_view pending) -> Result<std::size_t> {
-          ++step;
-          if (step == 1) {
-            written.append(pending.substr(0, 4));
-            return std::size_t{4};
-          }
-          return std::size_t{0};
-        });
-    REQUIRE(partial.has_value());
-    CHECK_FALSE(*partial);
-    CHECK(written == "hell");
-    CHECK(framer.PendingWriteView() == "o\nworld\n");
-    CHECK(framer.HasPendingWrite());
+    const auto part = f.Flush([&](std::string_view p) -> Result<std::size_t> {
+      if (++step == 1) {
+        wr.append(p.substr(0, 4));
+        return std::size_t{4};
+      }
+      return std::size_t{0};
+    });
+    REQUIRE(part.has_value());
+    CHECK_FALSE(*part);
+    CHECK(wr == "hell");
+    CHECK(f.PendingWriteView() == "o\nworld\n");
+    CHECK(f.HasPendingWrite());
+    REQUIRE(f.EnqueueLine("ok").has_value());
+    CHECK(f.PendingWriteBytes() == 11U);
+    const auto dr = f.Flush([&](std::string_view p) -> Result<std::size_t> {
+      wr.append(p);
+      return p.size();
+    });
+    REQUIRE(dr.has_value());
+    CHECK(*dr);
+    CHECK_FALSE(f.HasPendingWrite());
+    CHECK(wr == "hello\nworld\nok\n");
 
-    // Freed capacity allows queuing another short line before full drain.
-    REQUIRE(framer.EnqueueLine("ok").has_value());  // +3 bytes = 11 <= 12
-    CHECK(framer.PendingWriteBytes() == 11U);
+    REQUIRE(f.EnqueueLine("retry").has_value());
+    CheckErr(f.Flush([](std::string_view) -> Result<std::size_t> {
+      return Fail(ErrorCode::kIoError, "broken pipe");
+    }),
+             ErrorCode::kIoError);
+    CHECK(f.PendingWriteView() == "retry\n");
+    f.Reset();
+    CHECK_FALSE(f.HasPendingWrite());
+    CHECK(f.PendingInboundBytes() == 0U);
 
-    // Drain remaining bytes completely.
-    const Result<bool> drained =
-        framer.Flush([&](std::string_view pending) -> Result<std::size_t> {
-          written.append(pending);
-          return pending.size();
-        });
-    REQUIRE(drained.has_value());
-    CHECK(*drained);
-    CHECK_FALSE(framer.HasPendingWrite());
-    CHECK(written == "hello\nworld\nok\n");
+    std::array<int, 2> raw{-1, -1};
+    REQUIRE(::pipe2(raw.data(), O_NONBLOCK | O_CLOEXEC) == 0);
+    UniqueFd rfd{raw[0]}, wfd{raw[1]};
+    constexpr std::size_t kN = 400U;
+    const std::string pay(512U, 'x');
+    PipeFramer w{
+        {.max_inbound_line_bytes = 4096U, .max_outbound_bytes = 1U << 20}};
+    PipeFramer r{
+        {.max_inbound_line_bytes = 4096U, .max_outbound_bytes = 4096U}};
+    for (std::size_t i = 0; i < kN; ++i)
+      REQUIRE(w.EnqueueLine(std::to_string(i) + ":" + pay).has_value());
+    CheckErr(w.FlushToFd(-1), ErrorCode::kInvalidArgument);
+    const auto fl = w.FlushToFd(wfd.Get());
+    REQUIRE(fl.has_value());
+    CHECK_FALSE(*fl);
+    CHECK(w.HasPendingWrite());
 
-    // Writer error propagates cleanly without losing pending data.
-    REQUIRE(framer.EnqueueLine("retry").has_value());
-    const Result<bool> failed =
-        framer.Flush([](std::string_view) -> Result<std::size_t> {
-          return pike::Fail(ErrorCode::kIoError, "broken pipe");
-        });
-    REQUIRE_FALSE(failed.has_value());
-    CHECK(failed.error().code == ErrorCode::kIoError);
-    CHECK(framer.PendingWriteView() == "retry\n");
-
-    framer.Reset();
-    CHECK_FALSE(framer.HasPendingWrite());
-    CHECK(framer.PendingInboundBytes() == 0U);
-  }
-
-  SUBCASE(
-      "FlushToFd handles real non-blocking pipe EAGAIN backpressure and "
-      "round-trips frames") {
-    std::array<int, 2> raw_fds{-1, -1};
-    REQUIRE(::pipe2(raw_fds.data(), O_NONBLOCK | O_CLOEXEC) == 0);
-    pike::UniqueFd read_fd{raw_fds[0]};
-    pike::UniqueFd write_fd{raw_fds[1]};
-
-    constexpr std::size_t kLineCount = 400U;
-    const std::string payload(
-        512U, 'x');  // ~200 KiB > default 64 KiB Linux pipe buffer
-    PipeFramer writer{PipeFramerLimits{
-        .max_inbound_line_bytes = 4096U,
-        .max_outbound_bytes = std::size_t{1} << 20,
-    }};
-    PipeFramer reader{PipeFramerLimits{
-        .max_inbound_line_bytes = 4096U,
-        .max_outbound_bytes = 4096U,
-    }};
-
-    for (std::size_t i = 0; i < kLineCount; ++i) {
-      REQUIRE(
-          writer.EnqueueLine(std::to_string(i) + ":" + payload).has_value());
-    }
-
-    // Invalid fd fails closed.
-    const Result<bool> bad_fd = writer.FlushToFd(-1);
-    REQUIRE_FALSE(bad_fd.has_value());
-    CHECK(bad_fd.error().code == ErrorCode::kInvalidArgument);
-
-    // Initial flush must hit EAGAIN before draining all ~200 KiB into the pipe.
-    const Result<bool> first_flush = writer.FlushToFd(write_fd.Get());
-    REQUIRE(first_flush.has_value());
-    CHECK_FALSE(*first_flush);
-    CHECK(writer.HasPendingWrite());
-
-    std::vector<std::string> received;
-    std::array<char, 4096> chunk{};
-    bool saw_drained = false;
-    for (int iter = 0;
-         iter < 1000 && (!saw_drained || received.size() < kLineCount);
-         ++iter) {
+    std::vector<std::string> rec;
+    std::array<char, 4096> buf{};
+    bool drained = false;
+    for (int it = 0; it < 1000 && (!drained || rec.size() < kN); ++it) {
       for (;;) {
-        const ssize_t n = ::read(read_fd.Get(), chunk.data(), chunk.size());
+        const ssize_t n = ::read(rfd.Get(), buf.data(), buf.size());
         if (n > 0) {
-          REQUIRE(reader
-                      .Feed(std::string_view{chunk.data(),
-                                             static_cast<std::size_t>(n)},
-                            [&](std::string_view line) {
-                              received.emplace_back(line);
-                            })
-                      .has_value());
+          REQUIRE(
+              r.Feed(std::string_view{buf.data(), static_cast<std::size_t>(n)},
+                     [&](std::string_view l) { rec.emplace_back(l); })
+                  .has_value());
           continue;
         }
-        if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-          break;
-        }
-        if (n == -1 && errno == EINTR) {
-          continue;
-        }
-        FAIL("unexpected read error on test pipe");
+        if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n == -1 && errno == EINTR) continue;
+        FAIL("unexpected read error");
       }
-      if (!saw_drained) {
-        const Result<bool> res = writer.FlushToFd(write_fd.Get());
+      if (!drained) {
+        const auto res = w.FlushToFd(wfd.Get());
         REQUIRE(res.has_value());
-        saw_drained = *res;
+        drained = *res;
       }
     }
-
-    CHECK(saw_drained);
-    CHECK_FALSE(writer.HasPendingWrite());
-    REQUIRE(received.size() == kLineCount);
-    CHECK(received.front() == "0:" + payload);
-    CHECK(received.back() == std::to_string(kLineCount - 1U) + ":" + payload);
+    CHECK(drained);
+    CHECK_FALSE(w.HasPendingWrite());
+    REQUIRE(rec.size() == kN);
+    CHECK(rec.front() == "0:" + pay);
+    CHECK(rec.back() == std::to_string(kN - 1U) + ":" + pay);
   }
 }

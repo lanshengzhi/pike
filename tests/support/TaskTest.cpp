@@ -19,333 +19,210 @@
 
 namespace {
 
-using pike::CancelSource;
-using pike::CancelToken;
-using pike::ErrorCode;
-using pike::EventLoop;
-using pike::Result;
-using pike::Status;
-using pike::Task;
-using pike::test::PumpLoopFor;
-using pike::test::RunTaskSync;
 using namespace std::chrono_literals;
+using namespace pike;
+using namespace pike::test;
 
-Task<int> ImmediateAdd(int a, int b) { co_return a + b; }
-
-Task<std::unique_ptr<int>> MakeOwnedInt(int v) {
+Task<int> ImmAdd(int a, int b) { co_return a + b; }
+Task<std::unique_ptr<int>> OwnedInt(int v) {
   co_return std::make_unique<int>(v);
 }
-
-Task<Result<int>> ComputeChecked(bool ok, int v) {
-  if (!ok) {
-    co_return pike::Fail(ErrorCode::kInvalidArgument, "bad input");
+Task<Result<int>> Checked(bool ok, int v) {
+  if (!ok) co_return Fail(ErrorCode::kInvalidArgument, "bad input");
+  co_return co_await ImmAdd(v, v);
+}
+Task<std::size_t> DeepImm(std::size_t n) {
+  std::size_t t = 0;
+  for (std::size_t i = 0; i < n; ++i)
+    t += static_cast<std::size_t>(co_await ImmAdd(1, 0));
+  co_return t;
+}
+Task<std::size_t> DeepSched(EventLoop& loop, std::size_t n) {
+  std::size_t c = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!(co_await Sleep(loop, 0ms)).has_value()) co_return c;
+    ++c;
   }
-  const int doubled = co_await ImmediateAdd(v, v);
-  co_return doubled;
+  co_return c;
 }
-
-Task<std::size_t> DeepImmediateChain(std::size_t hops) {
-  std::size_t total = 0;
-  for (std::size_t i = 0; i < hops; ++i) {
-    total += static_cast<std::size_t>(co_await ImmediateAdd(1, 0));
-  }
-  co_return total;
+Task<int> DelayI(EventLoop& l, EventLoop::Milliseconds d, int v,
+                 std::vector<int>& ord) {
+  REQUIRE((co_await Sleep(l, d)).has_value());
+  ord.push_back(v);
+  co_return v;
 }
-
-Task<std::size_t> DeepScheduledChain(EventLoop& loop, std::size_t hops) {
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < hops; ++i) {
-    const Status st = co_await pike::Sleep(loop, 0ms);
-    if (!st.has_value()) {
-      co_return count;
-    }
-    ++count;
-  }
-  co_return count;
-}
-
-Task<int> DelayedInt(EventLoop& loop, EventLoop::Milliseconds delay, int value,
-                     std::vector<int>& order) {
-  const Status st = co_await pike::Sleep(loop, delay);
-  REQUIRE(st.has_value());
-  order.push_back(value);
-  co_return value;
-}
-
-Task<void> DelayedVoid(EventLoop& loop, EventLoop::Milliseconds delay,
-                       int marker, std::vector<int>& order) {
-  const Status st = co_await pike::Sleep(loop, delay);
-  REQUIRE(st.has_value());
-  order.push_back(marker);
+Task<void> DelayV(EventLoop& l, EventLoop::Milliseconds d, int m,
+                  std::vector<int>& ord) {
+  REQUIRE((co_await Sleep(l, d)).has_value());
+  ord.push_back(m);
   co_return;
 }
 
 }  // namespace
 
-TEST_CASE("CancelToken defaults to a token that cannot be cancelled") {
+TEST_CASE(
+    "CancelToken: inert default, active callbacks, and post-cancel fire") {
   CancelToken inert;
   CHECK_FALSE(inert.CanBeCancelled());
   CHECK_FALSE(inert.IsCancelled());
-  int inert_calls = 0;
+  int ic = 0;
   {
-    auto reg = inert.OnCancel([&inert_calls]() { ++inert_calls; });
-    CHECK_FALSE(static_cast<bool>(reg));
+    auto r = inert.OnCancel([&] { ++ic; });
+    CHECK_FALSE(static_cast<bool>(r));
   }
-  CHECK(inert_calls == 0);
-}
+  CHECK(ic == 0);
 
-TEST_CASE("CancelToken invokes only active callbacks once") {
-  CancelSource source;
-  CancelToken token = source.Token();
-  CHECK(token.CanBeCancelled());
-  CHECK_FALSE(token.IsCancelled());
-
-  int first_calls = 0;
-  int dropped_calls = 0;
-  int reset_calls = 0;
-
-  auto reg1 = token.OnCancel([&first_calls]() { ++first_calls; });
+  CancelSource src;
+  CancelToken tok = src.Token();
+  CHECK(tok.CanBeCancelled());
+  CHECK_FALSE(tok.IsCancelled());
+  int c1 = 0, c2 = 0, c3 = 0, late = 0;
+  auto r1 = tok.OnCancel([&] { ++c1; });
   {
-    auto scoped_reg = token.OnCancel([&dropped_calls]() { ++dropped_calls; });
-    CHECK(static_cast<bool>(scoped_reg));
+    auto r2 = tok.OnCancel([&] { ++c2; });
+    CHECK(static_cast<bool>(r2));
   }
-  auto reg3 = token.OnCancel([&reset_calls]() { ++reset_calls; });
-  reg3.Reset();
-  CHECK_FALSE(static_cast<bool>(reg3));
-
-  source.Cancel();
-  source.Cancel();  // Idempotent.
-
-  CHECK(source.IsCancelled());
-  CHECK(token.IsCancelled());
-  CHECK(first_calls == 1);
-  CHECK(dropped_calls == 0);
-  CHECK(reset_calls == 0);
+  auto r3 = tok.OnCancel([&] { ++c3; });
+  r3.Reset();
+  CHECK_FALSE(static_cast<bool>(r3));
+  src.Cancel();
+  src.Cancel();
+  CHECK(src.IsCancelled());
+  CHECK(tok.IsCancelled());
+  CHECK(c1 == 1);
+  CHECK(c2 == 0);
+  CHECK(c3 == 0);
+  auto rl = tok.OnCancel([&] { ++late; });
+  CHECK_FALSE(static_cast<bool>(rl));
+  CHECK(late == 1);
 }
 
-TEST_CASE("CancelToken invokes new callbacks immediately after cancellation") {
-  CancelSource source;
-  const auto token = source.Token();
-  source.Cancel();
-  int late_calls = 0;
-  auto late_reg = token.OnCancel([&late_calls]() { ++late_calls; });
-  CHECK_FALSE(static_cast<bool>(late_reg));
-  CHECK(late_calls == 1);
-}
-
-TEST_CASE("Task composes values including move-only results") {
+TEST_CASE("Task: composition, deep chains, Sleep, WhenAll, and self-cancel") {
   EventLoop loop;
 
-  auto composed = []() -> Task<Result<int>> {
-    std::unique_ptr<int> ptr = co_await MakeOwnedInt(21);
-    REQUIRE(ptr != nullptr);
-    PIKE_CO_ASSIGN_OR_RETURN(const int doubled,
-                             co_await ComputeChecked(true, *ptr));
-    co_return doubled + 1;
-  };
-
-  const Result<int> ok_res = RunTaskSync(loop, composed());
-  REQUIRE(ok_res.has_value());
-  CHECK(*ok_res == 43);
-}
-
-TEST_CASE("Task returns a structured error") {
-  EventLoop loop;
-  const Result<int> err_res = RunTaskSync(loop, ComputeChecked(false, 5));
-  REQUIRE_FALSE(err_res.has_value());
-  CHECK(err_res.error().code == ErrorCode::kInvalidArgument);
-}
-
-TEST_CASE("Task completes without a return value") {
-  EventLoop loop;
-  int side_effect = 0;
-  auto assign_coro = [](int& dst) -> Task<void> {
-    dst = co_await ImmediateAdd(10, 32);
-    co_return;
-  };
-  RunTaskSync(loop, assign_coro(side_effect));
-  CHECK(side_effect == 42);
-}
-
-TEST_CASE(
-    "Task completes deep coroutine chains without overflowing the stack") {
-  EventLoop loop;
-  constexpr std::size_t kHops = 5000;
-
-  CHECK(RunTaskSync(loop, DeepImmediateChain(kHops)) == kHops);
-  CHECK(RunTaskSync(loop, DeepScheduledChain(loop, 1000)) == 1000);
-}
-
-TEST_CASE(
-    "Task Sleep completes on schedule and cancels cleanly before or during "
-    "wait") {
-  EventLoop loop;
-
-  SUBCASE("completes after the requested delay") {
-    const Status st = RunTaskSync(loop, pike::Sleep(loop, 5ms));
-    CHECK(st.has_value());
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
-
-  SUBCASE("returns cancelled immediately for a pre-cancelled token") {
-    CancelSource src;
-    src.Cancel();
-    const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
-    REQUIRE_FALSE(st.has_value());
-    CHECK(st.error().code == ErrorCode::kCancelled);
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
-
-  SUBCASE("aborts early when cancelled mid-sleep") {
-    CancelSource src;
-    (void)loop.ScheduleTimerAfter(5ms, [&src]() { src.Cancel(); });
-    const Status st = RunTaskSync(loop, pike::Sleep(loop, 30s, src.Token()));
-    REQUIRE_FALSE(st.has_value());
-    CHECK(st.error().code == ErrorCode::kCancelled);
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
-
-  SUBCASE("cancelling an unfinished sleep leaves the reactor idle") {
-    bool callback_invoked = false;
-    pike::AsyncOp op = pike::StartTask(
-        loop, pike::Sleep(loop, 30s),
-        [&callback_invoked](Status) { callback_invoked = true; });
-    CHECK_FALSE(pike::test::IsEventLoopIdle(loop));
-    op.Cancel();
-    CHECK_FALSE(callback_invoked);
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
-}
-
-TEST_CASE(
-    "Task WhenAll awaits concurrent tasks and cancels pending branches on "
-    "teardown") {
-  EventLoop loop;
-
-  SUBCASE("variadic tuple WhenAll preserves result positions") {
-    std::vector<int> completion_order;
-    auto combined = [](EventLoop& l, std::vector<int>& ord)
-        -> Task<std::tuple<int, int, std::monostate>> {
-      co_return co_await pike::WhenAll(DelayedInt(l, 20ms, 100, ord),
-                                       DelayedInt(l, 5ms, 200, ord),
-                                       DelayedVoid(l, 10ms, 300, ord));
+  SUBCASE("move-only composition, errors, void tasks, and deep chains") {
+    auto comp = []() -> Task<Result<int>> {
+      auto ptr = co_await OwnedInt(21);
+      REQUIRE(ptr != nullptr);
+      PIKE_CO_ASSIGN_OR_RETURN(const int d, co_await Checked(true, *ptr));
+      co_return d + 1;
     };
+    const auto ok = RunTaskSync(loop, comp());
+    REQUIRE(ok.has_value());
+    CHECK(*ok == 43);
+    CheckErr(RunTaskSync(loop, Checked(false, 5)), ErrorCode::kInvalidArgument);
 
-    const auto [a, b, v] = RunTaskSync(loop, combined(loop, completion_order));
+    int dst = 0;
+    auto assign = [](int& d) -> Task<void> {
+      d = co_await ImmAdd(10, 32);
+      co_return;
+    };
+    RunTaskSync(loop, assign(dst));
+    CHECK(dst == 42);
+    CHECK(RunTaskSync(loop, DeepImm(5000)) == 5000);
+    CHECK(RunTaskSync(loop, DeepSched(loop, 1000)) == 1000);
+  }
+
+  SUBCASE("Sleep completion, pre/mid/op cancellation, and WhenAll") {
+    CHECK(RunTaskSync(loop, Sleep(loop, 5ms)).has_value());
+    CHECK(IsEventLoopIdle(loop));
+
+    CancelSource pre;
+    pre.Cancel();
+    CheckErr(RunTaskSync(loop, Sleep(loop, 30s, pre.Token())),
+             ErrorCode::kCancelled);
+    CHECK(IsEventLoopIdle(loop));
+
+    CancelSource mid;
+    (void)loop.ScheduleTimerAfter(5ms, [&] { mid.Cancel(); });
+    CheckErr(RunTaskSync(loop, Sleep(loop, 30s, mid.Token())),
+             ErrorCode::kCancelled);
+    CHECK(IsEventLoopIdle(loop));
+
+    bool cb = false;
+    AsyncOp sop = StartTask(loop, Sleep(loop, 30s), [&](Status) { cb = true; });
+    CHECK_FALSE(IsEventLoopIdle(loop));
+    sop.Cancel();
+    CHECK_FALSE(cb);
+    CHECK(IsEventLoopIdle(loop));
+
+    std::vector<int> ord;
+    auto comb = [](EventLoop& l,
+                   auto& o) -> Task<std::tuple<int, int, std::monostate>> {
+      co_return co_await WhenAll(DelayI(l, 20ms, 100, o),
+                                 DelayI(l, 5ms, 200, o),
+                                 DelayV(l, 10ms, 300, o));
+    };
+    const auto [a, b, v] = RunTaskSync(loop, comb(loop, ord));
     (void)v;
     CHECK(a == 100);
     CHECK(b == 200);
-    CHECK(completion_order == std::vector<int>{200, 300, 100});
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
+    CHECK(ord == std::vector<int>{200, 300, 100});
+    CHECK(IsEventLoopIdle(loop));
 
-  SUBCASE("vector WhenAll handles non-empty, empty, and void task vectors") {
-    std::vector<int> order;
-    std::vector<Task<int>> tasks;
-    tasks.push_back(DelayedInt(loop, 15ms, 1, order));
-    tasks.push_back(DelayedInt(loop, 5ms, 2, order));
-    tasks.push_back(ImmediateAdd(1, 2));
+    ord.clear();
+    std::vector<Task<int>> vt;
+    vt.push_back(DelayI(loop, 15ms, 1, ord));
+    vt.push_back(DelayI(loop, 5ms, 2, ord));
+    vt.push_back(ImmAdd(1, 2));
+    CHECK(RunTaskSync(loop, WhenAll(std::move(vt))) ==
+          std::vector<int>{1, 2, 3});
+    CHECK(ord == std::vector<int>{2, 1});
+    CHECK(RunTaskSync(loop, WhenAll(std::vector<Task<int>>{})).empty());
 
-    const std::vector<int> values =
-        RunTaskSync(loop, pike::WhenAll(std::move(tasks)));
-    CHECK(values == std::vector<int>{1, 2, 3});
-    CHECK(order == std::vector<int>{2, 1});
+    std::vector<int> vord;
+    std::vector<Task<void>> vts;
+    vts.push_back(DelayV(loop, 10ms, 10, vord));
+    vts.push_back(DelayV(loop, 2ms, 20, vord));
+    RunTaskSync(loop, WhenAll(std::move(vts)));
+    CHECK(vord == std::vector<int>{20, 10});
 
-    std::vector<Task<int>> empty_tasks;
-    CHECK(RunTaskSync(loop, pike::WhenAll(std::move(empty_tasks))).empty());
-
-    std::vector<int> void_order;
-    std::vector<Task<void>> void_tasks;
-    void_tasks.push_back(DelayedVoid(loop, 10ms, 10, void_order));
-    void_tasks.push_back(DelayedVoid(loop, 2ms, 20, void_order));
-    RunTaskSync(loop, pike::WhenAll(std::move(void_tasks)));
-    CHECK(void_order == std::vector<int>{20, 10});
-  }
-
-  SUBCASE("cancelling unfinished WhenAll tears down all suspended branches") {
-    std::vector<int> order;
-    auto all = [](EventLoop& l,
-                  std::vector<int>& ord) -> Task<std::tuple<int, int>> {
-      co_return co_await pike::WhenAll(DelayedInt(l, 30s, 1, ord),
-                                       DelayedInt(l, 30s, 2, ord));
+    ord.clear();
+    auto all = [](EventLoop& l, auto& o) -> Task<std::tuple<int, int>> {
+      co_return co_await WhenAll(DelayI(l, 30s, 1, o), DelayI(l, 30s, 2, o));
     };
     bool called = false;
-    pike::AsyncOp op =
-        pike::StartTask(loop, all(loop, order),
-                        [&called](std::tuple<int, int>) { called = true; });
-    CHECK_FALSE(pike::test::IsEventLoopIdle(loop));
-    op.Cancel();
+    AsyncOp wop = StartTask(loop, all(loop, ord), [&](auto) { called = true; });
+    CHECK_FALSE(IsEventLoopIdle(loop));
+    wop.Cancel();
     CHECK_FALSE(called);
-    CHECK(order.empty());
-    CHECK(pike::test::IsEventLoopIdle(loop));
+    CHECK(ord.empty());
+    CHECK(IsEventLoopIdle(loop));
   }
-}
 
-TEST_CASE(
-    "Task handles re-entrant self-cancellation safely without invoking "
-    "completion callbacks") {
-  EventLoop loop;
-
-  SUBCASE("value task can cancel itself after resuming and finish safely") {
-    pike::AsyncOp self_op;
-    bool ran_after_self_cancel = false;
-    bool on_complete_invoked = false;
-
-    auto self_cancelling = [](EventLoop& l, pike::AsyncOp& handle_ref,
-                              bool& post_cancel_flag) -> Task<int> {
-      std::vector<int> frame_local{10, 20, 30, 40};
-      const Status st = co_await pike::Sleep(l, 1ms);
-      REQUIRE(st.has_value());
-      handle_ref.Cancel();
-      // Frame-local storage must remain alive until co_return finishes!
-      post_cancel_flag = (frame_local[0] + frame_local[3] == 50);
+  SUBCASE("re-entrant self-cancellation for value and void tasks") {
+    AsyncOp op1;
+    bool after = false, comp = false;
+    auto c1 = [](EventLoop& l, AsyncOp& h, bool& f) -> Task<int> {
+      std::vector<int> loc{10, 20, 30, 40};
+      REQUIRE((co_await Sleep(l, 1ms)).has_value());
+      h.Cancel();
+      f = (loc[0] + loc[3] == 50);
       co_return 99;
     };
+    op1 = StartTask(loop, c1(loop, op1, after), [&](int) { comp = true; });
+    REQUIRE(op1.op != 0);
+    REQUIRE(loop.RunUntil(op1.op, EventLoop::Now() + 5s).has_value());
+    CHECK(after);
+    CHECK_FALSE(comp);
+    CHECK(IsEventLoopIdle(loop));
 
-    self_op = pike::StartTask(
-        loop, self_cancelling(loop, self_op, ran_after_self_cancel),
-        [&on_complete_invoked](int) { on_complete_invoked = true; });
-    const pike::OpId op_id = self_op.op;
-    REQUIRE(op_id != 0);
-
-    const Status pumped = loop.RunUntil(op_id, EventLoop::Now() + 5s);
-    REQUIRE(pumped.has_value());
-    CHECK(ran_after_self_cancel);
-    CHECK_FALSE(on_complete_invoked);
-    CHECK(pike::test::IsEventLoopIdle(loop));
-  }
-
-  SUBCASE("void task can cancel itself and suspend again without completing") {
-    pike::AsyncOp self_op;
-    bool woke_once = false;
-    bool woke_second_sleep = false;
-    bool on_complete_invoked = false;
-
-    auto self_cancel_then_resuspend = [](EventLoop& l,
-                                         pike::AsyncOp& handle_ref, bool& first,
-                                         bool& second) -> Task<void> {
-      const Status st = co_await pike::Sleep(l, 1ms);
-      REQUIRE(st.has_value());
-      first = true;
-      handle_ref.Cancel();
-      (void)co_await pike::Sleep(l, 30s);
-      second = true;
+    AsyncOp op2;
+    bool w1 = false, w2 = false, comp2 = false;
+    auto c2 = [](EventLoop& l, AsyncOp& h, bool& f1, bool& f2) -> Task<void> {
+      REQUIRE((co_await Sleep(l, 1ms)).has_value());
+      f1 = true;
+      h.Cancel();
+      (void)co_await Sleep(l, 30s);
+      f2 = true;
       co_return;
     };
-
-    self_op = pike::StartTask(
-        loop,
-        self_cancel_then_resuspend(loop, self_op, woke_once, woke_second_sleep),
-        [&on_complete_invoked]() { on_complete_invoked = true; });
-    const pike::OpId op_id = self_op.op;
-    REQUIRE(loop.RunUntil(op_id, EventLoop::Now() + 5s).has_value());
-
-    // Pump one extra tick so deferred post-suspend cleanup runs off-stack.
+    op2 = StartTask(loop, c2(loop, op2, w1, w2), [&] { comp2 = true; });
+    REQUIRE(loop.RunUntil(op2.op, EventLoop::Now() + 5s).has_value());
     REQUIRE(PumpLoopFor(loop, 2ms).has_value());
-
-    CHECK(woke_once);
-    CHECK_FALSE(woke_second_sleep);
-    CHECK_FALSE(on_complete_invoked);
-    CHECK(pike::test::IsEventLoopIdle(loop));
+    CHECK(w1);
+    CHECK_FALSE(w2);
+    CHECK_FALSE(comp2);
+    CHECK(IsEventLoopIdle(loop));
   }
 }

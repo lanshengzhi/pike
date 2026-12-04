@@ -12,110 +12,71 @@
 namespace pike::test {
 
 inline bool IsSnakeCaseKey(std::string_view key) noexcept {
-  if (key.empty()) {
-    return false;
-  }
-  const auto first = static_cast<unsigned char>(key.front());
-  if (first < 'a' || first > 'z') {
-    return false;
-  }
+  if (key.empty() || key.front() < 'a' || key.front() > 'z') return false;
   for (char ch : key) {
     const auto c = static_cast<unsigned char>(ch);
-    const bool ok =
-        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-    if (!ok) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
       return false;
-    }
   }
   return true;
 }
 
-inline bool IsJsonSchemaKeyword(std::string_view key) noexcept {
-  return key == "additionalProperties" || key == "anyOf" || key == "oneOf" ||
-         key == "allOf" || key == "minItems" || key == "maxItems" ||
-         key == "minLength" || key == "maxLength" || key == "uniqueItems" ||
-         key == "$schema";
+inline bool IsJsonSchemaKeyword(std::string_view k) noexcept {
+  return k == "additionalProperties" || k == "anyOf" || k == "oneOf" ||
+         k == "allOf" || k == "minItems" || k == "maxItems" ||
+         k == "minLength" || k == "maxLength" || k == "uniqueItems" ||
+         k == "$schema";
 }
 
-// Walks a parsed JSON value and collects every non-snake_case object key.
-// When `allow_json_schema_keywords` is true, standard JSON Schema vocabulary
-// keys (e.g. `additionalProperties`, `anyOf`) are permitted while all keys
-// inside `"properties"` objects and `"required"` arrays must still be strict
-// `snake_case`.
-inline void CollectNonSnakeCaseKeys(const pike::json::Value& value,
-                                    const std::string& path,
-                                    bool allow_json_schema_keywords,
-                                    bool inside_schema_properties,
-                                    std::vector<std::string>& violations) {
-  if (const auto* obj = value.AsObject()) {
-    for (const auto& [key, child] : *obj) {
-      const std::string child_path = path.empty() ? key : (path + "." + key);
-      const bool key_allowed =
-          IsSnakeCaseKey(key) ||
-          (allow_json_schema_keywords && !inside_schema_properties &&
-           IsJsonSchemaKeyword(key));
-      if (!key_allowed) {
-        violations.push_back(child_path);
-      }
-
-      if (allow_json_schema_keywords && !inside_schema_properties &&
-          key == "required") {
-        if (const auto* arr = child.AsArray()) {
-          for (const auto& req : *arr) {
-            if (const auto* s = req.AsString();
-                s != nullptr && !IsSnakeCaseKey(*s)) {
-              violations.push_back(child_path + "[" + *s + "]");
-            }
-          }
+inline void CollectNonSnakeCaseKeys(const pike::json::Value& v,
+                                    const std::string& path, bool allow_schema,
+                                    bool in_props,
+                                    std::vector<std::string>& bad) {
+  if (const auto* obj = v.AsObject()) {
+    for (const auto& [k, ch] : *obj) {
+      const std::string cp = path.empty() ? k : (path + "." + k);
+      if (!(IsSnakeCaseKey(k) ||
+            (allow_schema && !in_props && IsJsonSchemaKeyword(k))))
+        bad.push_back(cp);
+      if (allow_schema && !in_props && k == "required") {
+        if (const auto* arr = ch.AsArray()) {
+          for (const auto& r : *arr)
+            if (const auto* s = r.AsString(); s && !IsSnakeCaseKey(*s))
+              bad.push_back(cp + "[" + *s + "]");
           continue;
         }
       }
-
-      const bool child_is_props = allow_json_schema_keywords &&
-                                  !inside_schema_properties &&
-                                  key == "properties";
-      CollectNonSnakeCaseKeys(child, child_path, allow_json_schema_keywords,
-                              child_is_props, violations);
+      CollectNonSnakeCaseKeys(ch, cp, allow_schema,
+                              allow_schema && !in_props && k == "properties",
+                              bad);
     }
-    return;
-  }
-
-  if (const auto* arr = value.AsArray()) {
-    for (std::size_t i = 0; i < arr->size(); ++i) {
+  } else if (const auto* arr = v.AsArray()) {
+    for (std::size_t i = 0; i < arr->size(); ++i)
       CollectNonSnakeCaseKeys((*arr)[i], path + "[" + std::to_string(i) + "]",
-                              allow_json_schema_keywords, false, violations);
-    }
+                              allow_schema, false, bad);
   }
 }
 
-// Compare the full JSON documents independently of formatting and key order.
 inline void CheckPersistedJson(std::string_view actual,
                                std::string_view expected) {
-  const auto actual_doc = pike::json::Parse(actual);
-  const auto expected_doc = pike::json::Parse(expected);
-  REQUIRE(actual_doc.has_value());
-  REQUIRE(expected_doc.has_value());
-  CHECK(pike::json::Write(*actual_doc) == pike::json::Write(*expected_doc));
+  const auto a = pike::json::Parse(actual), e = pike::json::Parse(expected);
+  REQUIRE(a.has_value());
+  REQUIRE(e.has_value());
+  CHECK(pike::json::Write(*a) == pike::json::Write(*e));
 }
 
 inline void AssertJsonSnakeCase(std::string_view label, std::string_view json,
-                                bool allow_json_schema_keywords = false) {
+                                bool allow_schema = false) {
   const auto doc = pike::json::Parse(json);
   INFO("label=" << label << " json=" << json);
   REQUIRE(doc.has_value());
-
-  std::vector<std::string> violations;
-  CollectNonSnakeCaseKeys(*doc, "", allow_json_schema_keywords, false,
-                          violations);
+  std::vector<std::string> bad;
+  CollectNonSnakeCaseKeys(*doc, "", allow_schema, false, bad);
   std::string joined;
-  for (std::size_t i = 0; i < violations.size(); ++i) {
-    if (i > 0) {
-      joined += ", ";
-    }
-    joined += violations[i];
-  }
+  for (std::size_t i = 0; i < bad.size(); ++i)
+    joined += (i > 0 ? ", " : "") + bad[i];
   INFO("non-snake_case keys in " << label << ": " << joined);
-  CHECK(violations.empty());
+  CHECK(bad.empty());
 }
 
 }  // namespace pike::test

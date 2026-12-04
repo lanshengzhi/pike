@@ -1,7 +1,9 @@
+#include "JsonTestHelpers.hpp"
 #include "pike/support/JsonCodec.hpp"
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -15,757 +17,542 @@
 
 namespace {
 
-struct InnerRecord {
+using namespace pike;
+using namespace pike::json;
+using namespace pike::test;
+
+struct InnerRec {
   std::string label{};
   std::int32_t count{7};
   bool enabled{true};
-
-  bool operator==(const InnerRecord&) const = default;
-
+  bool operator==(const InnerRec&) const = default;
   static constexpr auto JsonFields() {
-    return std::tuple{
-        pike::json::Field("label", &InnerRecord::label, {.required = true}),
-        pike::json::Field("count", &InnerRecord::count),
-        pike::json::Field("enabled", &InnerRecord::enabled),
-    };
+    return std::tuple{Field("label", &InnerRec::label, {.required = true}),
+                      Field("count", &InnerRec::count),
+                      Field("enabled", &InnerRec::enabled)};
   }
 };
 
-struct OuterRecord {
+struct OuterRec {
   std::string name{};
   std::int64_t signed_val{-10};
   std::uint64_t unsigned_val{42};
   double ratio{0.5};
-  InnerRecord inner{};
-
-  bool operator==(const OuterRecord&) const = default;
+  InnerRec inner{};
+  bool operator==(const OuterRec&) const = default;
 };
 
-}  // namespace
+enum class ModeKind : std::uint8_t { kFast = 0, kSafe };
 
-template <>
-struct pike::json::JsonStruct<OuterRecord> {
-  static constexpr auto Fields() {
-    return std::tuple{
-        Field("name", &OuterRecord::name, {.required = true}),
-        Field("signed_val", &OuterRecord::signed_val),
-        Field("unsigned_val", &OuterRecord::unsigned_val),
-        Field("ratio", &OuterRecord::ratio),
-        Field("inner", &OuterRecord::inner),
-    };
-  }
-};
-
-static_assert(pike::json::JsonWireStruct<InnerRecord>);
-static_assert(pike::json::JsonWireStruct<OuterRecord>);
-static_assert(pike::json::IsValidWireStruct<InnerRecord>());
-static_assert(pike::json::IsValidWireStruct<OuterRecord>());
-
-TEST_CASE(
-    "JsonCodec round-trips scalars, defaults, and nested Wire Structs via "
-    "Writer") {
-  OuterRecord input{
-      .name = "alpha",
-      .signed_val = -9'000'000'000LL,
-      .unsigned_val = std::numeric_limits<std::uint64_t>::max(),
-      .ratio = 2.25,
-      .inner =
-          InnerRecord{
-              .label = "child",
-              .count = -3,
-              .enabled = false,
-          },
-  };
-
-  pike::json::Writer writer;
-  pike::json::ToJson(writer, input);
-  const std::string encoded = writer.Finish();
-  CHECK(encoded == pike::json::ToJsonString(input));
-
-  const auto decoded = pike::json::FromJsonString<OuterRecord>(encoded);
-  REQUIRE(decoded.has_value());
-  CHECK(*decoded == input);
-
-  // Omitted non-required fields preserve C++ default member initializers.
-  const auto defaulted = pike::json::FromJsonString<OuterRecord>(
-      R"({"name":"defaults","inner":{"label":"ok"}})");
-  REQUIRE(defaulted.has_value());
-  CHECK(defaulted->name == "defaults");
-  CHECK(defaulted->signed_val == -10);
-  CHECK(defaulted->unsigned_val == 42U);
-  CHECK(defaulted->ratio == doctest::Approx(0.5));
-  CHECK(defaulted->inner.label == "ok");
-  CHECK(defaulted->inner.count == 7);
-  CHECK(defaulted->inner.enabled == true);
-
-  // Missing required field fails cleanly with ErrorCode::kInvalidArgument.
-  const auto missing =
-      pike::json::FromJsonString<OuterRecord>(R"({"inner":{"label":"ok"}})");
-  CHECK_FALSE(missing.has_value());
-  CHECK(missing.error().code == pike::ErrorCode::kInvalidArgument);
-  CHECK(missing.error().message.find("name") != std::string::npos);
-
-  // Missing nested required field includes dotted path in error diagnostic.
-  const auto missing_nested =
-      pike::json::FromJsonString<OuterRecord>(R"({"name":"x","inner":{}})");
-  CHECK_FALSE(missing_nested.has_value());
-  CHECK(missing_nested.error().code == pike::ErrorCode::kInvalidArgument);
-  CHECK(missing_nested.error().message.find("inner.label") !=
-        std::string::npos);
-}
-
-namespace {
-
-enum class ModeKind : std::uint8_t {
-  kFast = 0,
-  kSafe,
-};
-
-struct ContainerRecord {
-  std::optional<std::string> opt_tag{};
-  std::optional<std::string> nullable_tag{};
-  std::optional<InnerRecord> opt_nested{};
-  std::string omitted_when_empty{};
-  std::string nullable_default{"fallback"};
+struct ContainerRec {
+  std::optional<std::string> opt_tag{}, nullable_tag{};
+  std::optional<InnerRec> opt_nested{};
+  std::string omitted_when_empty{}, nullable_default{"fallback"};
   std::vector<std::string> tags{};
-  std::vector<InnerRecord> children{};
+  std::vector<InnerRec> children{};
   std::map<std::string, std::int64_t> counters{};
-  std::map<std::string, InnerRecord> keyed_children{};
+  std::map<std::string, InnerRec> keyed_children{};
   std::unordered_map<std::string, std::string> labels{};
   ModeKind mode{ModeKind::kFast};
-  pike::json::Value opaque_dom{};
-  pike::json::RawJson raw_payload{};
+  Value opaque_dom{};
+  RawJson raw_payload{};
 
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("opt_tag", &ContainerRecord::opt_tag),
-        pike::json::Field("nullable_tag", &ContainerRecord::nullable_tag,
-                          {.nullable = true, .emit_null = true}),
-        pike::json::Field("opt_nested", &ContainerRecord::opt_nested),
-        pike::json::Field("omitted_when_empty",
-                          &ContainerRecord::omitted_when_empty,
-                          {.omit_empty = true}),
-        pike::json::Field("nullable_default",
-                          &ContainerRecord::nullable_default,
-                          {.nullable = true}),
-        pike::json::Field("tags", &ContainerRecord::tags),
-        pike::json::Field("children", &ContainerRecord::children),
-        pike::json::Field("counters", &ContainerRecord::counters),
-        pike::json::Field("keyed_children", &ContainerRecord::keyed_children),
-        pike::json::Field("labels", &ContainerRecord::labels),
-        pike::json::Field("mode", &ContainerRecord::mode),
-        pike::json::Field("opaque_dom", &ContainerRecord::opaque_dom),
-        pike::json::Field("raw_payload", &ContainerRecord::raw_payload),
-    };
+        Field("opt_tag", &ContainerRec::opt_tag),
+        Field("nullable_tag", &ContainerRec::nullable_tag,
+              {.nullable = true, .emit_null = true}),
+        Field("opt_nested", &ContainerRec::opt_nested),
+        Field("omitted_when_empty", &ContainerRec::omitted_when_empty,
+              {.omit_empty = true}),
+        Field("nullable_default", &ContainerRec::nullable_default,
+              {.nullable = true}),
+        Field("tags", &ContainerRec::tags),
+        Field("children", &ContainerRec::children),
+        Field("counters", &ContainerRec::counters),
+        Field("keyed_children", &ContainerRec::keyed_children),
+        Field("labels", &ContainerRec::labels),
+        Field("mode", &ContainerRec::mode),
+        Field("opaque_dom", &ContainerRec::opaque_dom),
+        Field("raw_payload", &ContainerRec::raw_payload)};
   }
 };
 
-}  // namespace
+constexpr std::array<std::string_view, 3> kColors = {"red", "green", "blue"};
 
-template <>
-struct pike::json::JsonValueCodec<ModeKind> {
-  static pike::Status Decode(pike::json::View val, ModeKind& out) {
-    const auto s = val.AsString();
-    if (!s.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "mode must be a string");
-    }
-    if (*s == "fast") {
-      out = ModeKind::kFast;
-      return pike::Ok();
-    }
-    if (*s == "safe") {
-      out = ModeKind::kSafe;
-      return pike::Ok();
-    }
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "unknown mode '" + std::string{*s} + "'");
-  }
-
-  static void Encode(pike::json::Writer& writer, ModeKind val) {
-    writer.Elem(val == ModeKind::kSafe ? "safe" : "fast");
-  }
-
-  static void WriteSchema(pike::json::Writer& writer,
-                          const pike::json::FieldOptions& opts) {
-    writer.Field("type", "string");
-    writer.BeginArray("enum");
-    writer.Elem("fast");
-    writer.Elem("safe");
-    writer.EndArray();
-    if (!opts.description.empty()) {
-      writer.Field("description", opts.description);
-    }
-  }
-};
-
-TEST_CASE(
-    "JsonCodec supports optionals, nullable, omit_empty, containers, Value, "
-    "RawJson, and custom JsonValueCodec") {
-  ContainerRecord input;
-  input.opt_tag = "v1";
-  input.nullable_tag = std::nullopt;
-  input.opt_nested = InnerRecord{.label = "opt", .count = 2, .enabled = true};
-  input.omitted_when_empty = "";
-  input.nullable_default = "custom";
-  input.tags = {"one", "two"};
-  input.children = {InnerRecord{.label = "c0", .count = 0, .enabled = true},
-                    InnerRecord{.label = "c1", .count = 1, .enabled = false}};
-  input.counters = {{"a", -1}, {"b", 99}};
-  input.keyed_children = {
-      {"first", InnerRecord{.label = "k1", .count = 5, .enabled = true}}};
-  input.labels = {{"env", "prod"}};
-  input.mode = ModeKind::kSafe;
-  input.opaque_dom = pike::json::Value::MakeObject({{"nested", 123}});
-  input.raw_payload = pike::json::RawJson{R"([1,true,"raw"])"};
-
-  const std::string encoded = pike::json::ToJsonString(input);
-  const auto raw_doc = pike::json::ParseDoc(encoded);
-  REQUIRE(raw_doc.has_value());
-  CHECK(raw_doc->Root().Find("nullable_tag").IsNull());
-  CHECK_FALSE(raw_doc->Root().Contains("omitted_when_empty"));
-  CHECK(raw_doc->Root().GetString("mode") == "safe");
-
-  // Absent optional is omitted when emit_null == false.
-  input.opt_tag.reset();
-  const auto encoded_no_opt =
-      pike::json::ParseDoc(pike::json::ToJsonString(input));
-  REQUIRE(encoded_no_opt.has_value());
-  CHECK_FALSE(encoded_no_opt->Root().Contains("opt_tag"));
-  CHECK(encoded_no_opt->Root().Find("nullable_tag").IsNull());
-
-  const auto decoded = pike::json::FromJsonString<ContainerRecord>(encoded);
-  REQUIRE(decoded.has_value());
-  CHECK(decoded->opt_tag == "v1");
-  CHECK_FALSE(decoded->nullable_tag.has_value());
-  REQUIRE(decoded->opt_nested.has_value());
-  CHECK(*decoded->opt_nested == *input.opt_nested);
-  CHECK(decoded->nullable_default == "custom");
-  CHECK(decoded->tags == input.tags);
-  CHECK(decoded->children == input.children);
-  CHECK(decoded->counters == input.counters);
-  CHECK(decoded->keyed_children == input.keyed_children);
-  CHECK(decoded->labels == input.labels);
-  CHECK(decoded->mode == ModeKind::kSafe);
-  CHECK(decoded->opaque_dom.GetInt64("nested") == 123);
-  CHECK(decoded->raw_payload.str == R"([1,true,"raw"])");
-
-  // Explicit null resets optional fields and restores default on nullable
-  // non-optional fields.
-  ContainerRecord prefilled;
-  prefilled.opt_tag = "old";
-  prefilled.nullable_default = "modified";
-  const auto st = pike::json::FromJsonString(
-      R"({"opt_tag":null,"nullable_default":null,"mode":"fast"})", prefilled);
-  REQUIRE(st.has_value());
-  CHECK_FALSE(prefilled.opt_tag.has_value());
-  CHECK(prefilled.nullable_default == "fallback");
-  CHECK(prefilled.mode == ModeKind::kFast);
-
-  // Invalid custom enum reports path + error message.
-  const auto bad_enum =
-      pike::json::FromJsonString<ContainerRecord>(R"({"mode":"turbo"})");
-  CHECK_FALSE(bad_enum.has_value());
-  CHECK(bad_enum.error().code == pike::ErrorCode::kInvalidArgument);
-  CHECK(bad_enum.error().message.find("mode") != std::string::npos);
-
-  // Nested vector element error includes indexed path.
-  const auto bad_vec = pike::json::FromJsonString<ContainerRecord>(
-      R"({"children":[{"label":"ok"},{"count":1}]})");
-  CHECK_FALSE(bad_vec.has_value());
-  CHECK(bad_vec.error().message.find("children[1].label") != std::string::npos);
-
-  // ToJsonFields embeds struct fields into an outer object without extra
-  // allocations.
-  pike::json::Writer embedded;
-  embedded.BeginObject();
-  embedded.Field("type", "event");
-  pike::json::ToJsonFields(embedded, InnerRecord{.label = "emb", .count = 9});
-  embedded.EndObject();
-  const auto emb_doc = pike::json::ParseDoc(embedded.Finish());
-  REQUIRE(emb_doc.has_value());
-  CHECK(emb_doc->Root().GetString("type") == "event");
-  CHECK(emb_doc->Root().GetString("label") == "emb");
-  CHECK(emb_doc->Root().GetInt64("count") == 9);
-}
-
-namespace {
-
-constexpr std::array<std::string_view, 3> kColorValues = {"red", "green",
-                                                          "blue"};
-
-struct ConstrainedRecord {
-  std::string name{};
-  std::string color{"red"};
+struct ConstrainedRec {
+  std::string name{}, color{"red"};
   std::int64_t offset{0};
   std::uint64_t limit{10};
   std::optional<double> timeout{};
   std::vector<std::string> items{};
   std::optional<bool> background{};
-
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("name", &ConstrainedRecord::name,
-                          {.required = true, .non_empty = true}),
-        pike::json::Field("color", &ConstrainedRecord::color,
-                          {.allowed_values = kColorValues}),
-        pike::json::Field("offset", &ConstrainedRecord::offset,
-                          {.minimum = -100, .maximum = 100}),
-        pike::json::Field("limit", &ConstrainedRecord::limit,
-                          {.minimum = 1, .maximum = 500}),
-        pike::json::Field("timeout", &ConstrainedRecord::timeout,
-                          {.min_number = 0.5, .max_number = 60.0}),
-        pike::json::Field("items", &ConstrainedRecord::items,
-                          {.min_items = 1, .max_items = 3}),
-        pike::json::Field("background", &ConstrainedRecord::background),
-    };
+        Field("name", &ConstrainedRec::name,
+              {.required = true, .non_empty = true}),
+        Field("color", &ConstrainedRec::color, {.allowed_values = kColors}),
+        Field("offset", &ConstrainedRec::offset,
+              {.minimum = -100, .maximum = 100}),
+        Field("limit", &ConstrainedRec::limit, {.minimum = 1, .maximum = 500}),
+        Field("timeout", &ConstrainedRec::timeout,
+              {.min_number = 0.5, .max_number = 60.0}),
+        Field("items", &ConstrainedRec::items,
+              {.min_items = 1, .max_items = 3}),
+        Field("background", &ConstrainedRec::background)};
   }
 };
 
-struct SettingsLikeLeaf {
+struct Leaf {
   std::uint32_t retries{3};
   std::string scope{"prefix"};
-
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("retries", &SettingsLikeLeaf::retries,
-                          {.minimum = 0, .maximum = 10}),
-        pike::json::Field("scope", &SettingsLikeLeaf::scope,
-                          {.allowed_values = kColorValues}),
-    };
+        Field("retries", &Leaf::retries, {.minimum = 0, .maximum = 10}),
+        Field("scope", &Leaf::scope, {.allowed_values = kColors})};
   }
 };
 
-struct SettingsLikeRoot {
+struct Root {
   std::string theme{"dark"};
-  SettingsLikeLeaf nested{};
-  std::map<std::string, SettingsLikeLeaf> providers{};
-  std::vector<SettingsLikeLeaf> entries{};
-
+  Leaf nested{};
+  std::map<std::string, Leaf> providers{};
+  std::vector<Leaf> entries{};
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("theme", &SettingsLikeRoot::theme),
-        pike::json::Field("nested", &SettingsLikeRoot::nested),
-        pike::json::Field("providers", &SettingsLikeRoot::providers),
-        pike::json::Field("entries", &SettingsLikeRoot::entries),
-    };
+        Field("theme", &Root::theme), Field("nested", &Root::nested),
+        Field("providers", &Root::providers), Field("entries", &Root::entries)};
   }
 };
 
-constexpr bool ExcludeBackground(std::string_view key) noexcept {
-  return key != "background";
-}
+constexpr bool ExclBg(std::string_view k) noexcept { return k != "background"; }
 
-}  // namespace
-
-TEST_CASE(
-    "JsonCodec enforces strict, warning, and ignore unknown-key policies and "
-    "warn-and-keep-default invalid fields") {
-  // Strict mode rejects unknown keys at root and nested levels with path.
-  const auto strict_root = pike::json::FromJsonString<SettingsLikeRoot>(
-      R"({"theme":"light","bogus":1})");
-  CHECK_FALSE(strict_root.has_value());
-  CHECK(strict_root.error().code == pike::ErrorCode::kInvalidArgument);
-  CHECK(strict_root.error().message.find("bogus") != std::string::npos);
-
-  const auto strict_nested = pike::json::FromJsonString<SettingsLikeRoot>(
-      R"({"nested":{"retries":2,"extra":true}})");
-  CHECK_FALSE(strict_nested.has_value());
-  CHECK(strict_nested.error().message.find("nested.extra") !=
-        std::string::npos);
-
-  // Ignore mode silently drops unknown keys at all depths.
-  const auto ignored = pike::json::FromJsonString<SettingsLikeRoot>(
-      R"({"theme":"light","bogus":1,"nested":{"retries":4,"extra":true}})",
-      pike::json::DecodePolicy{.unknown_keys =
-                                   pike::json::UnknownKeyPolicy::kIgnore});
-  REQUIRE(ignored.has_value());
-  CHECK(ignored->theme == "light");
-  CHECK(ignored->nested.retries == 4U);
-
-  // Warning mode records dotted/indexed paths for unknown keys and invalid
-  // fields while preserving defaults and respecting ignored_root_keys.
-  constexpr std::array<std::string_view, 1> kIgnoredRoot = {"$schema"};
-  std::vector<pike::json::DecodeWarning> warnings;
-  const pike::json::DecodePolicy warn_policy{
-      .unknown_keys = pike::json::UnknownKeyPolicy::kWarn,
-      .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
-      .ignored_root_keys = kIgnoredRoot,
-      .warnings = &warnings,
-  };
-
-  const auto warn_res = pike::json::FromJsonString<SettingsLikeRoot>(
-      R"({
-        "$schema": "https://pike.example/schema.json",
-        "theme": "nord",
-        "unknown_top": 123,
-        "nested": {"retries": 999, "bad_nested": true},
-        "providers": {
-          "openai": {"retries": 5, "unknown_prov": "x"}
-        },
-        "entries": [
-          {"retries": "not_a_number", "extra_elem": 1}
-        ]
-      })",
-      warn_policy);
-  REQUIRE(warn_res.has_value());
-  CHECK(warn_res->theme == "nord");
-  // Out-of-range retries kept its default 3.
-  CHECK(warn_res->nested.retries == 3U);
-  CHECK(warn_res->providers.at("openai").retries == 5U);
-  REQUIRE(warn_res->entries.size() == 1U);
-  CHECK(warn_res->entries[0].retries == 3U);
-
-  auto has_warning = [&](pike::json::DecodeWarningKind kind,
-                         std::string_view path) {
-    return std::ranges::any_of(warnings, [&](const auto& w) {
-      return w.kind == kind && w.path == path;
-    });
-  };
-  CHECK_FALSE(
-      has_warning(pike::json::DecodeWarningKind::kUnknownKey, "$schema"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kUnknownKey, "unknown_top"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kUnknownKey,
-                    "nested.bad_nested"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kInvalidField,
-                    "nested.retries"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kUnknownKey,
-                    "providers.openai.unknown_prov"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kUnknownKey,
-                    "entries[0].extra_elem"));
-  CHECK(has_warning(pike::json::DecodeWarningKind::kInvalidField,
-                    "entries[0].retries"));
-}
-
-TEST_CASE(
-    "JsonCodec enforces numeric, string, array constraints and "
-    "include_root_field gating") {
-  // Valid constrained payload succeeds.
-  const auto ok = pike::json::FromJsonString<ConstrainedRecord>(
-      R"({"name":"job","color":"green","offset":-50,"limit":25,"timeout":12.5,"items":["a","b"]})");
-  REQUIRE(ok.has_value());
-  CHECK(ok->name == "job");
-  CHECK(ok->color == "green");
-  CHECK(ok->offset == -50);
-  CHECK(ok->limit == 25U);
-  CHECK(ok->timeout == doctest::Approx(12.5));
-  CHECK(ok->items.size() == 2U);
-
-  // non_empty string constraint
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(R"({"name":""})")
-                  .has_value());
-  // allowed_values string constraint
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","color":"yellow"})")
-                  .has_value());
-  // signed integer min/max
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","offset":-101})")
-                  .has_value());
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","offset":101})")
-                  .has_value());
-  // unsigned integer min/max
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","limit":0})")
-                  .has_value());
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","limit":501})")
-                  .has_value());
-  // floating-point min_number/max_number (optional engaged)
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","timeout":0.1})")
-                  .has_value());
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","timeout":61.0})")
-                  .has_value());
-  // array min_items/max_items
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","items":[]})")
-                  .has_value());
-  CHECK_FALSE(pike::json::FromJsonString<ConstrainedRecord>(
-                  R"({"name":"ok","items":["1","2","3","4"]})")
-                  .has_value());
-
-  // include_root_field disables gated root field (e.g. bash "background").
-  const pike::json::DecodePolicy gated{
-      .unknown_keys = pike::json::UnknownKeyPolicy::kReject,
-      .include_root_field = ExcludeBackground,
-  };
-  CHECK(pike::json::FromJsonString<ConstrainedRecord>(R"({"name":"ok"})", gated)
-            .has_value());
-  const auto blocked = pike::json::FromJsonString<ConstrainedRecord>(
-      R"({"name":"ok","background":true})", gated);
-  CHECK_FALSE(blocked.has_value());
-  CHECK(blocked.error().message.find("background") != std::string::npos);
-}
-
-namespace {
-
-struct BadDuplicateKeys {
-  std::string a{};
-  std::string b{};
+struct BadDup {
+  std::string a{}, b{};
   static constexpr auto JsonFields() {
-    return std::tuple{
-        pike::json::Field("same", &BadDuplicateKeys::a),
-        pike::json::Field("same", &BadDuplicateKeys::b),
-    };
+    return std::tuple{Field("same", &BadDup::a), Field("same", &BadDup::b)};
   }
 };
-
-struct BadEmptyKey {
+struct BadEmpty {
   std::string a{};
   static constexpr auto JsonFields() {
-    return std::tuple{
-        pike::json::Field("", &BadEmptyKey::a),
-    };
+    return std::tuple{Field("", &BadEmpty::a)};
   }
 };
-
-struct BadInvertedBounds {
+struct BadInv {
   std::int64_t n{0};
   static constexpr auto JsonFields() {
-    return std::tuple{
-        pike::json::Field("n", &BadInvertedBounds::n,
-                          {.minimum = 10, .maximum = 5}),
-    };
+    return std::tuple{Field("n", &BadInv::n, {.minimum = 10, .maximum = 5})};
   }
 };
-
-struct BadConstraintType {
+struct BadType {
   std::string s{};
   static constexpr auto JsonFields() {
-    return std::tuple{
-        pike::json::Field("s", &BadConstraintType::s, {.minimum = 1}),
-    };
+    return std::tuple{Field("s", &BadType::s, {.minimum = 1})};
   }
 };
 
-static_assert(!pike::json::IsValidWireStruct<BadDuplicateKeys>());
-static_assert(!pike::json::IsValidWireStruct<BadEmptyKey>());
-static_assert(!pike::json::IsValidWireStruct<BadInvertedBounds>());
-static_assert(!pike::json::IsValidWireStruct<BadConstraintType>());
-
-struct SchemaEditPair {
-  std::string old_text{};
-  std::string new_text{};
-
+struct EditPair {
+  std::string old_text{}, new_text{};
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field(
-            "old_text", &SchemaEditPair::old_text,
-            {.description = "Exact text to replace", .required = true}),
-        pike::json::Field(
-            "new_text", &SchemaEditPair::new_text,
-            {.description = "Replacement text", .required = true}),
-    };
+        Field("old_text", &EditPair::old_text,
+              {.description = "Exact text to replace", .required = true}),
+        Field("new_text", &EditPair::new_text,
+              {.description = "Replacement text", .required = true})};
   }
 };
 
-struct SchemaToolArgs {
+struct ToolArgs {
   std::string path{};
-  std::vector<SchemaEditPair> edits{};
+  std::vector<EditPair> edits{};
   std::optional<std::uint64_t> limit{};
   std::optional<double> timeout{};
   std::optional<bool> background{};
   std::optional<std::string> nullable_note{};
   std::string color{"red"};
   std::map<std::string, std::string> headers{};
-
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("path", &SchemaToolArgs::path,
-                          {.description = "Target file path",
-                           .required = true,
-                           .non_empty = true}),
-        pike::json::Field("edits", &SchemaToolArgs::edits,
-                          {.description = "Targeted replacements",
-                           .required = true,
-                           .min_items = 1,
-                           .max_items = 50}),
-        pike::json::Field(
-            "limit", &SchemaToolArgs::limit,
-            {.description = "Max entries", .minimum = 1, .maximum = 1000}),
-        pike::json::Field("timeout", &SchemaToolArgs::timeout,
-                          {.description = "Timeout seconds",
-                           .min_number = 0.5,
-                           .max_number = 1800.0}),
-        pike::json::Field("background", &SchemaToolArgs::background,
-                          {.description = "Run in background"}),
-        pike::json::Field("nullable_note", &SchemaToolArgs::nullable_note,
-                          {.description = "Optional note", .nullable = true}),
-        pike::json::Field(
-            "color", &SchemaToolArgs::color,
-            {.description = "Accent color", .allowed_values = kColorValues}),
-        pike::json::Field("headers", &SchemaToolArgs::headers,
-                          {.description = "Extra HTTP headers"}),
-    };
+        Field("path", &ToolArgs::path,
+              {.description = "Target file path",
+               .required = true,
+               .non_empty = true}),
+        Field("edits", &ToolArgs::edits,
+              {.description = "Targeted replacements",
+               .required = true,
+               .min_items = 1,
+               .max_items = 50}),
+        Field("limit", &ToolArgs::limit,
+              {.description = "Max entries", .minimum = 1, .maximum = 1000}),
+        Field("timeout", &ToolArgs::timeout,
+              {.description = "Timeout seconds",
+               .min_number = 0.5,
+               .max_number = 1800.0}),
+        Field("background", &ToolArgs::background,
+              {.description = "Run in background"}),
+        Field("nullable_note", &ToolArgs::nullable_note,
+              {.description = "Optional note", .nullable = true}),
+        Field("color", &ToolArgs::color,
+              {.description = "Accent color", .allowed_values = kColors}),
+        Field("headers", &ToolArgs::headers,
+              {.description = "Extra HTTP headers"})};
   }
 };
 
-}  // namespace
-
-TEST_CASE(
-    "JsonCodec BuildJsonSchema derives complete JSON Schema from Wire Struct "
-    "descriptors") {
-  const std::string full_schema = pike::json::BuildJsonSchema<SchemaToolArgs>();
-  const auto doc = pike::json::ParseDoc(full_schema);
-  REQUIRE(doc.has_value());
-  const pike::json::View root = doc->Root();
-
-  CHECK(root.GetString("type") == "object");
-  CHECK(root.GetBool("additionalProperties") == false);
-
-  // required array contains only required fields in declaration order.
-  const pike::json::View req = root.Find("required");
-  REQUIRE(req.IsArray());
-  REQUIRE(req.Size() == 2U);
-  CHECK(req.At(0).AsString() == "path");
-  CHECK(req.At(1).AsString() == "edits");
-
-  const pike::json::View props = root.Find("properties");
-  REQUIRE(props.IsObject());
-
-  const pike::json::View path_s = props.Find("path");
-  CHECK(path_s.GetString("type") == "string");
-  CHECK(path_s.GetString("description") == "Target file path");
-  CHECK(path_s.GetUint64("minLength") == 1U);
-
-  const pike::json::View edits_s = props.Find("edits");
-  CHECK(edits_s.GetString("type") == "array");
-  CHECK(edits_s.GetUint64("minItems") == 1U);
-  CHECK(edits_s.GetUint64("maxItems") == 50U);
-  const pike::json::View item_s = edits_s.Find("items");
-  CHECK(item_s.GetString("type") == "object");
-  CHECK(item_s.GetBool("additionalProperties") == false);
-  CHECK(item_s.Find("properties").Find("old_text").GetString("type") ==
-        "string");
-  CHECK(item_s.Find("required").Size() == 2U);
-
-  const pike::json::View limit_s = props.Find("limit");
-  CHECK(limit_s.GetString("type") == "integer");
-  CHECK(limit_s.GetInt64("minimum") == 1);
-  CHECK(limit_s.GetInt64("maximum") == 1000);
-
-  const pike::json::View timeout_s = props.Find("timeout");
-  CHECK(timeout_s.GetString("type") == "number");
-  CHECK(timeout_s.GetDouble("minimum") == doctest::Approx(0.5));
-  CHECK(timeout_s.GetDouble("maximum") == doctest::Approx(1800.0));
-
-  CHECK(props.Find("background").GetString("type") == "boolean");
-
-  const pike::json::View note_s = props.Find("nullable_note");
-  REQUIRE(note_s.Find("type").IsArray());
-  CHECK(note_s.Find("type").At(0).AsString() == "string");
-  CHECK(note_s.Find("type").At(1).AsString() == "null");
-
-  const pike::json::View color_s = props.Find("color");
-  CHECK(color_s.GetString("type") == "string");
-  REQUIRE(color_s.Find("enum").IsArray());
-  CHECK(color_s.Find("enum").Size() == 3U);
-  CHECK(color_s.Find("enum").At(0).AsString() == "red");
-
-  const pike::json::View headers_s = props.Find("headers");
-  CHECK(headers_s.GetString("type") == "object");
-  CHECK(headers_s.Find("additionalProperties").GetString("type") == "string");
-
-  // include_root_field excludes gated fields from the derived schema.
-  const std::string gated_schema = pike::json::BuildJsonSchema<SchemaToolArgs>(
-      pike::json::SchemaOptions{.include_root_field = ExcludeBackground});
-  const auto gated_doc = pike::json::ParseDoc(gated_schema);
-  REQUIRE(gated_doc.has_value());
-  CHECK_FALSE(gated_doc->Root().Find("properties").Contains("background"));
-  CHECK(gated_doc->Root().Find("properties").Contains("path"));
-}
-
-namespace {
-
-struct EmptyRecord {
+struct EmptyRec {
   static constexpr auto JsonFields() { return std::tuple{}; }
 };
 
-struct EdgeCaseRecord {
+struct EdgeRec {
   std::int32_t small_signed{0};
   std::uint32_t small_unsigned{0};
-  std::optional<std::string> req_non_null{};
-  std::optional<std::string> req_nullable{};
+  std::optional<std::string> req_non_null{}, req_nullable{};
   ModeKind mode{ModeKind::kFast};
-
   static constexpr auto JsonFields() {
     return std::tuple{
-        pike::json::Field("small_signed", &EdgeCaseRecord::small_signed),
-        pike::json::Field("small_unsigned", &EdgeCaseRecord::small_unsigned),
-        pike::json::Field("req_non_null", &EdgeCaseRecord::req_non_null,
-                          {.required = true}),
-        pike::json::Field("req_nullable", &EdgeCaseRecord::req_nullable,
-                          {.required = true, .nullable = true}),
-        pike::json::Field("mode", &EdgeCaseRecord::mode,
-                          {.description = "Execution mode"}),
-    };
+        Field("small_signed", &EdgeRec::small_signed),
+        Field("small_unsigned", &EdgeRec::small_unsigned),
+        Field("req_non_null", &EdgeRec::req_non_null, {.required = true}),
+        Field("req_nullable", &EdgeRec::req_nullable,
+              {.required = true, .nullable = true}),
+        Field("mode", &EdgeRec::mode, {.description = "Execution mode"})};
   }
 };
 
 }  // namespace
 
-TEST_CASE(
-    "JsonCodec handles empty structs, integer overflow, required-nullable "
-    "semantics, pretty printing, and custom schema hooks") {
-  static_assert(pike::json::IsValidWireStruct<EmptyRecord>());
-  CHECK(pike::json::ToJsonString(EmptyRecord{}) == "{}");
-  CHECK(pike::json::FromJsonString<EmptyRecord>("{}").has_value());
-  CHECK_FALSE(
-      pike::json::FromJsonString<EmptyRecord>(R"({"x":1})").has_value());
-  const auto empty_schema =
-      pike::json::ParseDoc(pike::json::BuildJsonSchema<EmptyRecord>());
-  REQUIRE(empty_schema.has_value());
-  CHECK(empty_schema->Root().GetString("type") == "object");
-  CHECK(empty_schema->Root().Find("properties").Size() == 0U);
-  CHECK(empty_schema->Root().Find("required").Size() == 0U);
+template <>
+struct pike::json::JsonStruct<OuterRec> {
+  static constexpr auto Fields() {
+    return std::tuple{Field("name", &OuterRec::name, {.required = true}),
+                      Field("signed_val", &OuterRec::signed_val),
+                      Field("unsigned_val", &OuterRec::unsigned_val),
+                      Field("ratio", &OuterRec::ratio),
+                      Field("inner", &OuterRec::inner)};
+  }
+};
 
-  // Integer range checks for 32-bit signed/unsigned members.
-  CHECK_FALSE(
-      pike::json::FromJsonString<EdgeCaseRecord>(
-          R"({"req_non_null":"a","req_nullable":null,"small_signed":3000000000})")
-          .has_value());
-  CHECK_FALSE(
-      pike::json::FromJsonString<EdgeCaseRecord>(
-          R"({"req_non_null":"a","req_nullable":null,"small_unsigned":5000000000})")
-          .has_value());
-  CHECK_FALSE(
-      pike::json::FromJsonString<EdgeCaseRecord>(
-          R"({"req_non_null":"a","req_nullable":null,"small_unsigned":-1})")
-          .has_value());
+template <>
+struct pike::json::JsonValueCodec<ModeKind> {
+  static Status Decode(View val, ModeKind& out) {
+    const auto s = val.AsString();
+    if (!s) return Fail(ErrorCode::kInvalidArgument, "mode must be a string");
+    if (*s == "fast") {
+      out = ModeKind::kFast;
+      return Ok();
+    }
+    if (*s == "safe") {
+      out = ModeKind::kSafe;
+      return Ok();
+    }
+    return Fail(ErrorCode::kInvalidArgument,
+                "unknown mode '" + std::string{*s} + "'");
+  }
+  static void Encode(Writer& w, ModeKind v) {
+    w.Elem(v == ModeKind::kSafe ? "safe" : "fast");
+  }
+  static void WriteSchema(Writer& w, const FieldOptions& o) {
+    w.Field("type", "string");
+    w.BeginArray("enum");
+    w.Elem("fast");
+    w.Elem("safe");
+    w.EndArray();
+    if (!o.description.empty()) w.Field("description", o.description);
+  }
+};
 
-  // required + non-nullable rejects null; required + nullable accepts null.
-  CHECK_FALSE(pike::json::FromJsonString<EdgeCaseRecord>(
-                  R"({"req_non_null":null,"req_nullable":null})")
-                  .has_value());
-  const auto ok = pike::json::FromJsonString<EdgeCaseRecord>(
-      R"({"req_non_null":"ok","req_nullable":null})");
-  REQUIRE(ok.has_value());
-  CHECK(ok->req_non_null == "ok");
-  CHECK_FALSE(ok->req_nullable.has_value());
+static_assert(JsonWireStruct<InnerRec> && JsonWireStruct<OuterRec>);
+static_assert(IsValidWireStruct<InnerRec>() && IsValidWireStruct<OuterRec>());
+static_assert(IsValidWireStruct<EmptyRec>());
+static_assert(!IsValidWireStruct<BadDup>() && !IsValidWireStruct<BadEmpty>() &&
+              !IsValidWireStruct<BadInv>() && !IsValidWireStruct<BadType>());
 
-  // Pretty JSON output and ToJsonField helper.
-  const std::string pretty = pike::json::ToPrettyJsonString(*ok);
-  CHECK(pretty.find('\n') != std::string::npos);
+TEST_CASE("JsonCodec: round-trip, containers, policies, constraints, schema") {
+  SUBCASE("scalars, defaults, nested structs, and required-field diagnostics") {
+    OuterRec in{.name = "alpha",
+                .signed_val = -9'000'000'000LL,
+                .unsigned_val = std::numeric_limits<std::uint64_t>::max(),
+                .ratio = 2.25,
+                .inner = {.label = "child", .count = -3, .enabled = false}};
+    Writer w;
+    ToJson(w, in);
+    const std::string enc = w.Finish();
+    CHECK(enc == ToJsonString(in));
+    const auto dec = FromJsonString<OuterRec>(enc);
+    REQUIRE(dec.has_value());
+    CHECK(*dec == in);
 
-  pike::json::Writer w;
-  w.BeginObject();
-  pike::json::ToJsonField(w, "edge", *ok);
-  w.EndObject();
-  const auto wrapped = pike::json::ParseDoc(w.Finish());
-  REQUIRE(wrapped.has_value());
-  CHECK(wrapped->Root().Find("edge").GetString("req_non_null") == "ok");
+    const auto def = FromJsonString<OuterRec>(
+        R"({"name":"defaults","inner":{"label":"ok"}})");
+    REQUIRE(def.has_value());
+    CHECK(def->name == "defaults");
+    CHECK(def->signed_val == -10);
+    CHECK(def->unsigned_val == 42U);
+    CHECK(def->ratio == doctest::Approx(0.5));
+    CHECK(def->inner == InnerRec{.label = "ok", .count = 7, .enabled = true});
 
-  // Custom JsonValueCodec::WriteSchema hook is used by BuildJsonSchema.
-  const auto edge_schema =
-      pike::json::ParseDoc(pike::json::BuildJsonSchema<EdgeCaseRecord>());
-  REQUIRE(edge_schema.has_value());
-  const pike::json::View mode_s =
-      edge_schema->Root().Find("properties").Find("mode");
-  CHECK(mode_s.GetString("type") == "string");
-  CHECK(mode_s.GetString("description") == "Execution mode");
-  REQUIRE(mode_s.Find("enum").IsArray());
-  CHECK(mode_s.Find("enum").Size() == 2U);
+    for (const auto& [raw, needle] :
+         std::array<std::pair<const char*, const char*>, 2>{
+             {{R"({"inner":{"label":"ok"}})", "name"},
+              {R"({"name":"x","inner":{}})", "inner.label"}}}) {
+      CAPTURE(raw);
+      const auto r = FromJsonString<OuterRec>(raw);
+      CheckErr(r, ErrorCode::kInvalidArgument);
+      CheckHas(r.error().message, needle);
+    }
+  }
+
+  SUBCASE(
+      "optionals, nullable, omit_empty, containers, Value, RawJson, custom") {
+    ContainerRec in;
+    in.opt_tag = "v1";
+    in.opt_nested = {.label = "opt", .count = 2, .enabled = true};
+    in.nullable_default = "custom";
+    in.tags = {"one", "two"};
+    in.children = {{.label = "c0", .count = 0, .enabled = true},
+                   {.label = "c1", .count = 1, .enabled = false}};
+    in.counters = {{"a", -1}, {"b", 99}};
+    in.keyed_children = {
+        {"first", {.label = "k1", .count = 5, .enabled = true}}};
+    in.labels = {{"env", "prod"}};
+    in.mode = ModeKind::kSafe;
+    in.opaque_dom = Value::MakeObject({{"nested", 123}});
+    in.raw_payload = RawJson{R"([1,true,"raw"])"};
+
+    const std::string enc = ToJsonString(in);
+    const auto doc = ParseDoc(enc);
+    REQUIRE(doc.has_value());
+    CHECK(doc->Root().Find("nullable_tag").IsNull());
+    CHECK_FALSE(doc->Root().Contains("omitted_when_empty"));
+    CHECK(doc->Root().GetString("mode") == "safe");
+
+    in.opt_tag.reset();
+    const auto no_opt = ParseDoc(ToJsonString(in));
+    REQUIRE(no_opt.has_value());
+    CHECK_FALSE(no_opt->Root().Contains("opt_tag"));
+    CHECK(no_opt->Root().Find("nullable_tag").IsNull());
+
+    const auto dec = FromJsonString<ContainerRec>(enc);
+    REQUIRE(dec.has_value());
+    CHECK(dec->opt_tag == "v1");
+    CHECK_FALSE(dec->nullable_tag.has_value());
+    REQUIRE(dec->opt_nested.has_value());
+    CHECK(*dec->opt_nested == *in.opt_nested);
+    CHECK(dec->nullable_default == "custom");
+    CHECK(dec->tags == in.tags);
+    CHECK(dec->children == in.children);
+    CHECK(dec->counters == in.counters);
+    CHECK(dec->keyed_children == in.keyed_children);
+    CHECK(dec->labels == in.labels);
+    CHECK(dec->mode == ModeKind::kSafe);
+    CHECK(dec->opaque_dom.GetInt64("nested") == 123);
+    CHECK(dec->raw_payload.str == R"([1,true,"raw"])");
+
+    ContainerRec pre;
+    pre.opt_tag = "old";
+    pre.nullable_default = "modified";
+    REQUIRE(
+        FromJsonString(
+            R"({"opt_tag":null,"nullable_default":null,"mode":"fast"})", pre)
+            .has_value());
+    CHECK_FALSE(pre.opt_tag.has_value());
+    CHECK(pre.nullable_default == "fallback");
+    CHECK(pre.mode == ModeKind::kFast);
+
+    const auto be = FromJsonString<ContainerRec>(R"({"mode":"turbo"})");
+    CheckErr(be, ErrorCode::kInvalidArgument);
+    CheckHas(be.error().message, "mode");
+    const auto bv = FromJsonString<ContainerRec>(
+        R"({"children":[{"label":"ok"},{"count":1}]})");
+    CHECK_FALSE(bv.has_value());
+    CheckHas(bv.error().message, "children[1].label");
+
+    Writer emb;
+    emb.BeginObject();
+    emb.Field("type", "event");
+    ToJsonFields(emb, InnerRec{.label = "emb", .count = 9});
+    emb.EndObject();
+    const auto ed = ParseDoc(emb.Finish());
+    REQUIRE(ed.has_value());
+    CHECK(ed->Root().GetString("type") == "event");
+    CHECK(ed->Root().GetString("label") == "emb");
+    CHECK(ed->Root().GetInt64("count") == 9);
+  }
+
+  SUBCASE(
+      "unknown-key policies, warnings, constraints, and include_root_field") {
+    for (const auto& [raw, needle] :
+         std::array<std::pair<const char*, const char*>, 2>{
+             {{R"({"theme":"light","bogus":1})", "bogus"},
+              {R"({"nested":{"retries":2,"extra":true}})", "nested.extra"}}}) {
+      CAPTURE(raw);
+      const auto r = FromJsonString<Root>(raw);
+      CheckErr(r, ErrorCode::kInvalidArgument);
+      CheckHas(r.error().message, needle);
+    }
+
+    const auto ign = FromJsonString<Root>(
+        R"({"theme":"light","bogus":1,"nested":{"retries":4,"extra":true}})",
+        {.unknown_keys = UnknownKeyPolicy::kIgnore});
+    REQUIRE(ign.has_value());
+    CHECK(ign->theme == "light");
+    CHECK(ign->nested.retries == 4U);
+
+    constexpr std::array<std::string_view, 1> kIgn = {"$schema"};
+    std::vector<DecodeWarning> ws;
+    const auto wr = FromJsonString<Root>(
+        R"({"$schema":"https://pike.example/s.json","theme":"nord","unknown_top":123,
+            "nested":{"retries":999,"bad_nested":true},
+            "providers":{"openai":{"retries":5,"unknown_prov":"x"}},
+            "entries":[{"retries":"not_a_number","extra_elem":1}]})",
+        {.unknown_keys = UnknownKeyPolicy::kWarn,
+         .invalid_fields = InvalidFieldPolicy::kWarnAndKeepDefault,
+         .ignored_root_keys = kIgn,
+         .warnings = &ws});
+    REQUIRE(wr.has_value());
+    CHECK(wr->theme == "nord");
+    CHECK(wr->nested.retries == 3U);
+    CHECK(wr->providers.at("openai").retries == 5U);
+    REQUIRE(wr->entries.size() == 1U);
+    CHECK(wr->entries[0].retries == 3U);
+    auto has_w = [&](DecodeWarningKind k, std::string_view p) {
+      return std::ranges::any_of(
+          ws, [&](const auto& w) { return w.kind == k && w.path == p; });
+    };
+    CHECK_FALSE(has_w(DecodeWarningKind::kUnknownKey, "$schema"));
+    for (const auto& [k, p] :
+         std::array<std::pair<DecodeWarningKind, const char*>, 6>{
+             {{DecodeWarningKind::kUnknownKey, "unknown_top"},
+              {DecodeWarningKind::kUnknownKey, "nested.bad_nested"},
+              {DecodeWarningKind::kInvalidField, "nested.retries"},
+              {DecodeWarningKind::kUnknownKey, "providers.openai.unknown_prov"},
+              {DecodeWarningKind::kUnknownKey, "entries[0].extra_elem"},
+              {DecodeWarningKind::kInvalidField, "entries[0].retries"}}}) {
+      CAPTURE(p);
+      CHECK(has_w(k, p));
+    }
+
+    const auto ok = FromJsonString<ConstrainedRec>(
+        R"({"name":"job","color":"green","offset":-50,"limit":25,"timeout":12.5,"items":["a","b"]})");
+    REQUIRE(ok.has_value());
+    CHECK(ok->name == "job");
+    CHECK(ok->color == "green");
+    CHECK(ok->offset == -50);
+    CHECK(ok->limit == 25U);
+    CHECK(ok->timeout == doctest::Approx(12.5));
+    CHECK(ok->items.size() == 2U);
+
+    for (const char* bad :
+         {R"({"name":""})", R"({"name":"ok","color":"yellow"})",
+          R"({"name":"ok","offset":-101})", R"({"name":"ok","offset":101})",
+          R"({"name":"ok","limit":0})", R"({"name":"ok","limit":501})",
+          R"({"name":"ok","timeout":0.1})", R"({"name":"ok","timeout":61.0})",
+          R"({"name":"ok","items":[]})",
+          R"({"name":"ok","items":["1","2","3","4"]})"}) {
+      CAPTURE(bad);
+      CHECK_FALSE(FromJsonString<ConstrainedRec>(bad).has_value());
+    }
+
+    const DecodePolicy gated{.unknown_keys = UnknownKeyPolicy::kReject,
+                             .include_root_field = ExclBg};
+    CHECK(
+        FromJsonString<ConstrainedRec>(R"({"name":"ok"})", gated).has_value());
+    const auto blk = FromJsonString<ConstrainedRec>(
+        R"({"name":"ok","background":true})", gated);
+    CHECK_FALSE(blk.has_value());
+    CheckHas(blk.error().message, "background");
+  }
+
+  SUBCASE("BuildJsonSchema, empty/edge structs, overflow, pretty, and hooks") {
+    const auto doc = ParseDoc(BuildJsonSchema<ToolArgs>());
+    REQUIRE(doc.has_value());
+    const View root = doc->Root();
+    CHECK(root.GetString("type") == "object");
+    CHECK(root.GetBool("additionalProperties") == false);
+    const View req = root.Find("required"), props = root.Find("properties");
+    REQUIRE(req.IsArray());
+    REQUIRE(req.Size() == 2U);
+    CHECK(req.At(0).AsString() == "path");
+    CHECK(req.At(1).AsString() == "edits");
+    REQUIRE(props.IsObject());
+
+    const View ps = props.Find("path"), es = props.Find("edits"),
+               is = es.Find("items"), ls = props.Find("limit"),
+               ts = props.Find("timeout"), ns = props.Find("nullable_note"),
+               cs = props.Find("color"), hs = props.Find("headers");
+    CHECK(ps.GetString("type") == "string");
+    CHECK(ps.GetString("description") == "Target file path");
+    CHECK(ps.GetUint64("minLength") == 1U);
+    CHECK(es.GetString("type") == "array");
+    CHECK(es.GetUint64("minItems") == 1U);
+    CHECK(es.GetUint64("maxItems") == 50U);
+    CHECK(is.GetString("type") == "object");
+    CHECK(is.GetBool("additionalProperties") == false);
+    CHECK(is.Find("properties").Find("old_text").GetString("type") == "string");
+    CHECK(is.Find("required").Size() == 2U);
+    CHECK(ls.GetString("type") == "integer");
+    CHECK(ls.GetInt64("minimum") == 1);
+    CHECK(ls.GetInt64("maximum") == 1000);
+    CHECK(ts.GetString("type") == "number");
+    CHECK(ts.GetDouble("minimum") == doctest::Approx(0.5));
+    CHECK(ts.GetDouble("maximum") == doctest::Approx(1800.0));
+    CHECK(props.Find("background").GetString("type") == "boolean");
+    REQUIRE(ns.Find("type").IsArray());
+    CHECK(ns.Find("type").At(0).AsString() == "string");
+    CHECK(ns.Find("type").At(1).AsString() == "null");
+    CHECK(cs.GetString("type") == "string");
+    REQUIRE(cs.Find("enum").IsArray());
+    CHECK(cs.Find("enum").Size() == 3U);
+    CHECK(cs.Find("enum").At(0).AsString() == "red");
+    CHECK(hs.GetString("type") == "object");
+    CHECK(hs.Find("additionalProperties").GetString("type") == "string");
+
+    const auto gd =
+        ParseDoc(BuildJsonSchema<ToolArgs>({.include_root_field = ExclBg}));
+    REQUIRE(gd.has_value());
+    CHECK_FALSE(gd->Root().Find("properties").Contains("background"));
+    CHECK(gd->Root().Find("properties").Contains("path"));
+
+    CHECK(ToJsonString(EmptyRec{}) == "{}");
+    CHECK(FromJsonString<EmptyRec>("{}").has_value());
+    CHECK_FALSE(FromJsonString<EmptyRec>(R"({"x":1})").has_value());
+    const auto ems = ParseDoc(BuildJsonSchema<EmptyRec>());
+    REQUIRE(ems.has_value());
+    CHECK(ems->Root().GetString("type") == "object");
+    CHECK(ems->Root().Find("properties").Size() == 0U);
+    CHECK(ems->Root().Find("required").Size() == 0U);
+
+    for (
+        const char* bad :
+        {R"({"req_non_null":"a","req_nullable":null,"small_signed":3000000000})",
+         R"({"req_non_null":"a","req_nullable":null,"small_unsigned":5000000000})",
+         R"({"req_non_null":"a","req_nullable":null,"small_unsigned":-1})",
+         R"({"req_non_null":null,"req_nullable":null})"}) {
+      CAPTURE(bad);
+      CHECK_FALSE(FromJsonString<EdgeRec>(bad).has_value());
+    }
+    const auto ok =
+        FromJsonString<EdgeRec>(R"({"req_non_null":"ok","req_nullable":null})");
+    REQUIRE(ok.has_value());
+    CHECK(ok->req_non_null == "ok");
+    CHECK_FALSE(ok->req_nullable.has_value());
+    CheckHas(ToPrettyJsonString(*ok), "\n");
+
+    Writer w;
+    w.BeginObject();
+    ToJsonField(w, "edge", *ok);
+    w.EndObject();
+    const auto wrp = ParseDoc(w.Finish());
+    REQUIRE(wrp.has_value());
+    CHECK(wrp->Root().Find("edge").GetString("req_non_null") == "ok");
+
+    const auto eds = ParseDoc(BuildJsonSchema<EdgeRec>());
+    REQUIRE(eds.has_value());
+    const View ms = eds->Root().Find("properties").Find("mode");
+    CHECK(ms.GetString("type") == "string");
+    CHECK(ms.GetString("description") == "Execution mode");
+    REQUIRE(ms.Find("enum").IsArray());
+    CHECK(ms.Find("enum").Size() == 2U);
+  }
 }

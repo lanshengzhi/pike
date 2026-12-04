@@ -9,10 +9,10 @@
 #include <cerrno>
 #include <chrono>
 #include <memory>
-#include <sys/wait.h>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <utility>
 #include <vector>
 
@@ -20,41 +20,32 @@ namespace pike::test {
 
 inline ProcDriver::Outcome RunCmd(
     EventLoop& loop, ProcDriver& driver, std::vector<std::string> argv,
-    ProcDriver::SpawnConfig config = {}, std::string_view input = {},
+    ProcDriver::SpawnConfig cfg = {}, std::string_view input = {},
     std::chrono::milliseconds timeout = std::chrono::seconds{10}) {
-  auto outcome = std::make_shared<std::optional<ProcDriver::Outcome>>();
-  auto started =
-      driver.Spawn(std::move(argv), std::move(config), {},
-                   [outcome](OpId, const ProcDriver::Outcome& result) {
-                     *outcome = result;
-                   });
-  REQUIRE(started.has_value());
+  auto out = std::make_shared<std::optional<ProcDriver::Outcome>>();
+  auto op =
+      driver.Spawn(std::move(argv), std::move(cfg), {},
+                   [out](OpId, const ProcDriver::Outcome& r) { *out = r; });
+  REQUIRE(op.has_value());
   if (!input.empty()) {
-    REQUIRE(driver.WriteStdin(*started, input).has_value());
-    REQUIRE(driver.CloseStdin(*started).has_value());
+    REQUIRE(driver.WriteStdin(*op, input).has_value());
+    REQUIRE(driver.CloseStdin(*op).has_value());
   }
-  const auto status = loop.RunUntil(*started, EventLoop::Now() + timeout);
-  if (!status.has_value()) {
-    (void)driver.Cancel(*started);
-  }
-  REQUIRE(status.has_value());
-  REQUIRE(outcome->has_value());
-  return std::move(*outcome).value_or(ProcDriver::Outcome{});
+  const auto st = loop.RunUntil(*op, EventLoop::Now() + timeout);
+  if (!st.has_value()) (void)driver.Cancel(*op);
+  REQUIRE(st.has_value());
+  REQUIRE(out->has_value());
+  return std::move(*out).value_or(ProcDriver::Outcome{});
 }
 
-// Give the reactor first refusal on each reap. Drive a final dispatch so its
-// watcher can observe ECHILD if the test's waitpid reaped a ready child.
 inline void PumpUntilChildrenReaped(EventLoop& loop) {
-  const auto beat = [&loop] {
+  auto beat = [&loop] {
     (void)PumpTick(loop, EventLoop::Now() + std::chrono::seconds{1},
                    std::chrono::milliseconds{5});
   };
-  int status = 0;
-  for (int attempt = 0; attempt < 100; ++attempt) {
+  for (int i = 0, st = 0; i < 100; ++i) {
     errno = 0;
-    if (::waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD) {
-      break;
-    }
+    if (::waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD) break;
     beat();
   }
   beat();
