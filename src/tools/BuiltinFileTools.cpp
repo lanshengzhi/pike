@@ -1,11 +1,11 @@
-#include "BuiltinFileTools.hpp"
+#include "ToolWireSchemas.hpp"
 
-#include "EditMatch.hpp"
 #include "ReadKernel.hpp"
-#include "UnifiedDiff.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -18,15 +18,23 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace pike::tools::detail {
 namespace {
+
+using pike::kUtf8Bom;
+using pike::utf8::AppendCodepoint;
+using pike::utf8::DecodeNext;
+
+// ---- File I/O & Identity Guards --------------------------------------------
 
 DeviceInode IdentityOf(const struct stat& st) noexcept {
   return DeviceInode{.device = st.st_dev, .inode = st.st_ino};
@@ -44,63 +52,6 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
           "': target changed after authorization (possible symlink swap)");
 }
 
-struct OpenedRegularFile {
-  pike::UniqueFd fd{};
-  DeviceInode identity{};
-};
-
-pike::Result<OpenedRegularFile> OpenRegularFile(
-    const std::string& path, std::string_view display_path,
-    std::optional<DeviceInode> expected_identity = std::nullopt) {
-  struct stat st{};
-  if (::stat(path.c_str(), &st) != 0) {
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + std::string{display_path} +
-                          "': " + std::strerror(errno));
-  }
-  if (!S_ISREG(st.st_mode)) {
-    if (expected_identity.has_value()) {
-      return std::unexpected(TargetChanged("open", display_path));
-    }
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "cannot open '" + std::string{display_path} + "': not a regular file");
-  }
-  if (expected_identity.has_value() &&
-      !MatchesIdentity(st, *expected_identity)) {
-    return std::unexpected(TargetChanged("open", display_path));
-  }
-  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (raw_fd < 0) {
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + std::string{display_path} +
-                          "': " + std::strerror(errno));
-  }
-  pike::UniqueFd fd{raw_fd};
-  struct stat opened{};
-  if (::fstat(fd.Get(), &opened) != 0) {
-    const int saved = errno;
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + std::string{display_path} +
-                          "': " + std::strerror(saved));
-  }
-  if (!S_ISREG(opened.st_mode)) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "cannot open '" + std::string{display_path} + "': not a regular file");
-  }
-  if (!MatchesIdentity(opened, IdentityOf(st)) ||
-      (expected_identity.has_value() &&
-       !MatchesIdentity(opened, *expected_identity))) {
-    return std::unexpected(TargetChanged("open", display_path));
-  }
-  const int flags = ::fcntl(fd.Get(), F_GETFL);
-  if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
-    (void)::fcntl(fd.Get(), F_SETFL, flags & ~O_NONBLOCK);
-  }
-  return OpenedRegularFile{.fd = std::move(fd), .identity = IdentityOf(opened)};
-}
-
 struct FileSnapshot {
   std::string data{};
   DeviceInode identity{};
@@ -108,23 +59,57 @@ struct FileSnapshot {
 
 pike::Result<FileSnapshot> ReadWholeFile(
     const std::string& path, std::size_t max_bytes,
-    std::optional<DeviceInode> expected_identity = std::nullopt) {
-  PIKE_ASSIGN_OR_RETURN(OpenedRegularFile opened,
-                        OpenRegularFile(path, path, expected_identity));
+    std::optional<DeviceInode> expected_identity) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "cannot open '" + path + "': " + std::strerror(errno));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return expected_identity.has_value()
+               ? std::unexpected(TargetChanged("open", path))
+               : pike::Fail(pike::ErrorCode::kInvalidArgument,
+                            "cannot open '" + path + "': not a regular file");
+  }
+  if (expected_identity.has_value() &&
+      !MatchesIdentity(st, *expected_identity)) {
+    return std::unexpected(TargetChanged("open", path));
+  }
+  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (raw_fd < 0) {
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "cannot open '" + path + "': " + std::strerror(errno));
+  }
+  pike::UniqueFd fd{raw_fd};
+  struct stat opened{};
+  if (::fstat(fd.Get(), &opened) != 0) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot stat '" + path + "': " + std::strerror(errno));
+  }
+  if (!S_ISREG(opened.st_mode)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "cannot open '" + path + "': not a regular file");
+  }
+  if (!MatchesIdentity(opened, IdentityOf(st)) ||
+      (expected_identity.has_value() &&
+       !MatchesIdentity(opened, *expected_identity))) {
+    return std::unexpected(TargetChanged("open", path));
+  }
+  if (const int flags = ::fcntl(fd.Get(), F_GETFL);
+      flags >= 0 && (flags & O_NONBLOCK) != 0) {
+    (void)::fcntl(fd.Get(), F_SETFL, flags & ~O_NONBLOCK);
+  }
+
   std::string data;
   std::array<char, 16384> buffer{};
   for (;;) {
-    const ssize_t n = ::read(opened.fd.Get(), buffer.data(), buffer.size());
+    const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
     if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+      if (errno == EINTR) continue;
       return pike::Fail(pike::ErrorCode::kIoError,
                         "cannot read '" + path + "': " + std::strerror(errno));
     }
-    if (n == 0) {
-      break;
-    }
+    if (n == 0) break;
     const std::size_t room = max_bytes - std::min(max_bytes, data.size());
     const std::size_t take = std::min(room, static_cast<std::size_t>(n));
     data.append(buffer.data(), take);
@@ -133,27 +118,9 @@ pike::Result<FileSnapshot> ReadWholeFile(
                         "file '" + path + "' exceeds the readable size limit");
     }
   }
-  return FileSnapshot{.data = std::move(data), .identity = opened.identity};
+  return FileSnapshot{.data = std::move(data), .identity = IdentityOf(opened)};
 }
 
-struct UnlinkGuard {
-  explicit UnlinkGuard(std::string p) noexcept : path(std::move(p)) {}
-  ~UnlinkGuard() noexcept {
-    if (armed && !path.empty()) {
-      (void)::unlink(path.c_str());
-    }
-  }
-  UnlinkGuard(const UnlinkGuard&) = delete;
-  UnlinkGuard& operator=(const UnlinkGuard&) = delete;
-  UnlinkGuard(UnlinkGuard&&) = delete;
-  UnlinkGuard& operator=(UnlinkGuard&&) = delete;
-  std::string path{};
-  bool armed{true};
-};
-
-// Atomic temp-file write + rename guarded by pre-write and pre-rename
-// `DeviceInode` File Identity verification, reusing `pike::WriteAllFd` and
-// `pike::DirectoryOfPath`.
 pike::Status WriteFileAtomicallyWithIdentity(
     const std::string& path, std::string_view content, mode_t default_mode,
     std::optional<DeviceInode> expected_identity) {
@@ -164,11 +131,11 @@ pike::Status WriteFileAtomicallyWithIdentity(
 
   if (::lstat(path.c_str(), &before) == 0) {
     if (!S_ISREG(before.st_mode)) {
-      if (expected_identity.has_value()) {
-        return std::unexpected(TargetChanged("write", path));
-      }
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "cannot write '" + path + "': not a regular file");
+      return expected_identity.has_value()
+                 ? std::unexpected(TargetChanged("write", path))
+                 : pike::Fail(
+                       pike::ErrorCode::kInvalidArgument,
+                       "cannot write '" + path + "': not a regular file");
     }
     found_regular = true;
     before_identity = IdentityOf(before);
@@ -199,7 +166,19 @@ pike::Status WriteFileAtomicallyWithIdentity(
                       "cannot create temporary file for '" + path +
                           "': " + std::strerror(errno));
   }
-  UnlinkGuard cleanup{tmp_template};
+  struct UnlinkGuard {
+    std::string p;
+    bool armed{true};
+    UnlinkGuard(std::string path_str, bool is_armed)
+        : p(std::move(path_str)), armed(is_armed) {}
+    UnlinkGuard(const UnlinkGuard&) = delete;
+    UnlinkGuard& operator=(const UnlinkGuard&) = delete;
+    UnlinkGuard(UnlinkGuard&&) = delete;
+    UnlinkGuard& operator=(UnlinkGuard&&) = delete;
+    ~UnlinkGuard() noexcept {
+      if (armed && !p.empty()) (void)::unlink(p.c_str());
+    }
+  } cleanup{tmp_template, true};
 
   mode_t target_mode = effective_mode;
   if (!found_regular) {
@@ -214,9 +193,7 @@ pike::Status WriteFileAtomicallyWithIdentity(
                           "': " + std::strerror(saved))
         .WithSysOrHttpCode(saved);
   }
-
   PIKE_TRY(pike::WriteAllFd(tmp_fd.Get(), content, "'" + path + "'"));
-
   if (::fsync(tmp_fd.Get()) != 0 && errno != EINVAL && errno != EROFS) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot fsync '" + path + "': " + std::strerror(errno));
@@ -240,11 +217,10 @@ pike::Status WriteFileAtomicallyWithIdentity(
       return std::unexpected(TargetChanged("write", path));
     }
   } else if (errno != ENOENT || found_regular) {
-    if (found_regular) {
-      return std::unexpected(TargetChanged("write", path));
-    }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + path + "': " + std::strerror(errno));
+    return found_regular ? std::unexpected(TargetChanged("write", path))
+                         : pike::Fail(pike::ErrorCode::kIoError,
+                                      "cannot stat '" + path +
+                                          "': " + std::strerror(errno));
   }
 
   if (::rename(tmp_template.c_str(), path.c_str()) != 0) {
@@ -266,16 +242,12 @@ pike::Result<std::string> ResolveSymlinkChainForWrite(const std::string& path) {
   for (int hop = 0; hop < 40; ++hop) {
     struct stat st{};
     if (::lstat(current.c_str(), &st) != 0) {
-      if (errno == ENOENT) {
-        return current;
-      }
+      if (errno == ENOENT) return current;
       return pike::Fail(
           pike::ErrorCode::kIoError,
           "cannot stat '" + current + "': " + std::strerror(errno));
     }
-    if (!S_ISLNK(st.st_mode)) {
-      return current;
-    }
+    if (!S_ISLNK(st.st_mode)) return current;
     std::error_code ec;
     fs::path target = fs::read_symlink(fs::path{current}, ec);
     if (ec) {
@@ -283,17 +255,806 @@ pike::Result<std::string> ResolveSymlinkChainForWrite(const std::string& path) {
           pike::ErrorCode::kIoError,
           "cannot read symlink '" + current + "': " + ec.message());
     }
-    if (target.is_relative()) {
-      target = fs::path{current}.parent_path() / target;
-    }
+    if (target.is_relative()) target = fs::path{current}.parent_path() / target;
     current = target.lexically_normal().generic_string();
-    while (current.size() > 1 && current.back() == '/') {
-      current.pop_back();
-    }
+    while (current.size() > 1 && current.back() == '/') current.pop_back();
   }
   return pike::Fail(
       pike::ErrorCode::kIoError,
       "cannot resolve '" + path + "': too many levels of symbolic links");
+}
+
+// ---- Multi-Edit Matcher (verbatim + line-widened fuzzy fallback) -----------
+
+struct EditPlan {
+  std::string updated{};
+  std::string old_text{};
+  std::string new_text{};
+  std::size_t edit_count{0};
+};
+
+struct TextReplacement {
+  std::size_t index{0};
+  std::size_t length{0};
+  std::string new_text{};
+  std::size_t edit_index{0};
+};
+
+bool IsTrimmedWhitespace(char32_t cp) noexcept {
+  if (cp <= 0x7FU && pike::IsAsciiSpace(static_cast<char>(cp))) return true;
+  return cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+         cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
+         cp == 0x3000 || cp == 0xFEFF;
+}
+
+char32_t FoldCodePoint(char32_t cp) noexcept {
+  if (cp >= 0xFF01 && cp <= 0xFF5E) return cp - 0xFEE0;
+  if (cp == 0x3000 || cp == 0x00A0 || cp == 0x202F || cp == 0x205F ||
+      (cp >= 0x2002 && cp <= 0x200A)) {
+    return U' ';
+  }
+  if (cp >= 0x2018 && cp <= 0x201B) return U'\'';
+  if (cp >= 0x201C && cp <= 0x201F) return U'"';
+  if ((cp >= 0x2010 && cp <= 0x2015) || cp == 0x2212) return U'-';
+  return cp;
+}
+
+void TrimTrailingWhitespace(std::string& line) {
+  while (!line.empty()) {
+    std::size_t start = line.size() - 1;
+    while (start > 0 && pike::utf8::IsContinuationByte(
+                            static_cast<unsigned char>(line[start]))) {
+      --start;
+    }
+    std::size_t cursor = start;
+    char32_t cp = 0;
+    if (!DecodeNext(line, cursor, cp) || cursor != line.size() ||
+        !IsTrimmedWhitespace(cp)) {
+      return;
+    }
+    line.resize(start);
+  }
+}
+
+std::size_t CountOccurrences(std::string_view haystack,
+                             std::string_view needle) noexcept {
+  if (needle.empty()) return 0;
+  std::size_t count = 0, at = 0;
+  while ((at = haystack.find(needle, at)) != std::string_view::npos) {
+    ++count;
+    at += needle.size();
+  }
+  return count;
+}
+
+struct LineSpan {
+  std::size_t start{0};
+  std::size_t end{0};
+};
+
+std::vector<LineSpan> LineSpans(std::string_view content) {
+  std::vector<LineSpan> spans;
+  for (std::size_t off = 0; off < content.size();) {
+    const std::size_t nl = content.find('\n', off);
+    const std::size_t end =
+        nl == std::string_view::npos ? content.size() : nl + 1;
+    spans.push_back({off, end});
+    off = end;
+  }
+  return spans;
+}
+
+std::string ApplyReplacementsWithOrigin(
+    std::string_view content, std::span<const TextReplacement> replacements,
+    std::size_t origin) {
+  std::string result{content};
+  for (auto it = replacements.rbegin(); it != replacements.rend(); ++it) {
+    if (it->index >= origin &&
+        it->index - origin + it->length <= result.size()) {
+      result.replace(it->index - origin, it->length, it->new_text);
+    }
+  }
+  return result;
+}
+
+std::optional<std::vector<TextReplacement>> WidenReplacementsToLines(
+    std::string_view original_content, std::string_view base_content,
+    std::span<const TextReplacement> replacements) {
+  const auto orig_lines = LineSpans(original_content);
+  const auto base_lines = LineSpans(base_content);
+  if (orig_lines.size() != base_lines.size()) return std::nullopt;
+
+  struct Group {
+    std::size_t start_line{0};
+    std::size_t end_line{0};
+    std::vector<TextReplacement> items;
+  };
+  std::vector<Group> groups;
+  for (const TextReplacement& rep : replacements) {
+    const std::size_t rep_end = rep.index + rep.length;
+    std::size_t s = base_lines.size();
+    for (std::size_t i = 0; i < base_lines.size(); ++i) {
+      if (rep.index >= base_lines[i].start && rep.index < base_lines[i].end) {
+        s = i;
+        break;
+      }
+    }
+    if (s == base_lines.size()) return std::nullopt;
+    std::size_t e = s;
+    while (e < base_lines.size() && base_lines[e].end < rep_end) ++e;
+    if (e >= base_lines.size()) return std::nullopt;
+    ++e;
+    if (!groups.empty() && s < groups.back().end_line) {
+      groups.back().end_line = std::max(groups.back().end_line, e);
+      groups.back().items.push_back(rep);
+    } else {
+      groups.push_back(Group{s, e, {rep}});
+    }
+  }
+
+  std::vector<TextReplacement> widened;
+  widened.reserve(groups.size());
+  for (const Group& g : groups) {
+    const std::size_t bs = base_lines[g.start_line].start;
+    const std::size_t be = base_lines[g.end_line - 1].end;
+    const std::size_t os = orig_lines[g.start_line].start;
+    const std::size_t oe = orig_lines[g.end_line - 1].end;
+    widened.push_back(TextReplacement{
+        .index = os,
+        .length = oe - os,
+        .new_text = ApplyReplacementsWithOrigin(
+            base_content.substr(bs, be - bs), g.items, bs),
+    });
+  }
+  return widened;
+}
+
+std::string_view LineEndingAt(std::string_view content,
+                              std::size_t offset) noexcept {
+  if (content.empty()) return "\n";
+  std::size_t lf = offset < content.size() ? content.find('\n', offset)
+                                           : content.rfind('\n');
+  if (lf == std::string_view::npos && offset < content.size()) {
+    lf = content.rfind('\n', offset);
+  }
+  if (lf == std::string_view::npos) {
+    return content.find('\r') == std::string_view::npos
+               ? std::string_view{"\n"}
+               : std::string_view{"\r"};
+  }
+  return lf > 0 && content[lf - 1] == '\r' ? std::string_view{"\r\n"}
+                                           : std::string_view{"\n"};
+}
+
+std::optional<std::string> ApplyReplacementsToOriginal(
+    std::string_view original_content,
+    std::span<const TextReplacement> replacements) {
+  std::vector<std::size_t> crlf_pos;
+  for (std::size_t i = 0, seen = 0; i + 1 < original_content.size(); ++i) {
+    if (original_content[i] == '\r' && original_content[i + 1] == '\n') {
+      crlf_pos.push_back(i - seen++);
+    }
+  }
+  auto to_orig = [&](std::size_t off) noexcept {
+    const auto it = std::lower_bound(crlf_pos.begin(), crlf_pos.end(), off);
+    return off + static_cast<std::size_t>(it - crlf_pos.begin());
+  };
+
+  std::string result;
+  result.reserve(original_content.size());
+  std::size_t cursor = 0;
+  for (const TextReplacement& rep : replacements) {
+    const std::size_t start = to_orig(rep.index);
+    const std::size_t end = to_orig(rep.index + rep.length);
+    if (start < cursor || end < start || end > original_content.size()) {
+      return std::nullopt;
+    }
+    result.append(original_content.substr(cursor, start - cursor));
+    const std::string_view eol = LineEndingAt(original_content, start);
+    if (eol == "\n") {
+      result.append(rep.new_text);
+    } else {
+      for (const char ch : rep.new_text) {
+        if (ch == '\n' && (result.empty() || result.back() != '\r')) {
+          result.append(eol);
+        } else {
+          result.push_back(ch);
+        }
+      }
+    }
+    cursor = end;
+  }
+  result.append(original_content.substr(cursor));
+  return result;
+}
+
+std::string NormalizeLineEndingsToLf(std::string_view text) {
+  if (text.find('\r') == std::string_view::npos) return std::string{text};
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\r') {
+      out.push_back('\n');
+      if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+    } else {
+      out.push_back(text[i]);
+    }
+  }
+  return out;
+}
+
+std::string NormalizeForFuzzyMatch(std::string_view text) {
+  std::string out, line;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size();) {
+    const std::size_t start = i;
+    char32_t cp = 0;
+    if (!DecodeNext(text, i, cp)) {
+      i = start + 1;
+      line.push_back(text[start]);
+      continue;
+    }
+    if (cp == U'\n') {
+      TrimTrailingWhitespace(line);
+      out.append(line);
+      line.clear();
+      out.push_back('\n');
+    } else {
+      AppendCodepoint(line, FoldCodePoint(cp));
+    }
+  }
+  TrimTrailingWhitespace(line);
+  out.append(line);
+  return out;
+}
+
+pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
+                                     std::span<const EditPair> edits,
+                                     std::string_view display_path) {
+  const bool has_bom = raw_file.starts_with(kUtf8Bom);
+  const std::string_view original = pike::StripUtf8BomView(raw_file);
+  const std::string content = NormalizeLineEndingsToLf(original);
+  const std::size_t total = edits.size();
+  const std::string p{display_path};
+
+  std::vector<std::string> old_texts, new_texts, fuzzy_old_texts;
+  old_texts.reserve(total);
+  new_texts.reserve(total);
+  fuzzy_old_texts.reserve(total);
+  for (std::size_t i = 0; i < total; ++i) {
+    old_texts.push_back(NormalizeLineEndingsToLf(edits[i].old_text));
+    new_texts.push_back(NormalizeLineEndingsToLf(edits[i].new_text));
+    if (old_texts.back().empty()) {
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        total == 1
+                            ? ("oldText must not be empty in " + p + ".")
+                            : ("edits[" + std::to_string(i) +
+                               "].oldText must not be empty in " + p + "."));
+    }
+    fuzzy_old_texts.push_back(NormalizeForFuzzyMatch(old_texts.back()));
+  }
+
+  const std::string fuzzy_content = NormalizeForFuzzyMatch(content);
+  bool used_fuzzy = false;
+  for (std::size_t i = 0; i < total; ++i) {
+    if (content.find(old_texts[i]) == std::string::npos &&
+        !fuzzy_old_texts[i].empty() &&
+        fuzzy_content.find(fuzzy_old_texts[i]) != std::string::npos) {
+      used_fuzzy = true;
+      break;
+    }
+  }
+  const std::string_view base_content =
+      used_fuzzy ? std::string_view{fuzzy_content} : std::string_view{content};
+
+  std::vector<TextReplacement> replacements;
+  replacements.reserve(total);
+  for (std::size_t i = 0; i < total; ++i) {
+    std::optional<std::pair<std::size_t, std::size_t>> match;
+    if (const std::size_t exact = base_content.find(old_texts[i]);
+        exact != std::string_view::npos) {
+      match = {exact, old_texts[i].size()};
+    } else if (const std::size_t hit = fuzzy_content.find(fuzzy_old_texts[i]);
+               !fuzzy_old_texts[i].empty() && hit != std::string_view::npos) {
+      match = {hit, fuzzy_old_texts[i].size()};
+    }
+    if (!match.has_value()) {
+      return pike::Fail(
+          pike::ErrorCode::kToolExecutionFailed,
+          total == 1
+              ? ("Could not find the exact text in " + p +
+                 ". The old text must match exactly including all whitespace "
+                 "and newlines.")
+              : ("Could not find edits[" + std::to_string(i) + "] in " + p +
+                 ". The oldText must match exactly including all whitespace "
+                 "and newlines."));
+    }
+    if (const std::size_t occ =
+            CountOccurrences(fuzzy_content, fuzzy_old_texts[i]);
+        occ > 1) {
+      return pike::Fail(
+          pike::ErrorCode::kToolExecutionFailed,
+          total == 1
+              ? ("Found " + std::to_string(occ) +
+                 " occurrences of the text in " + p +
+                 ". The text must be unique. Please provide more context to "
+                 "make it unique.")
+              : ("Found " + std::to_string(occ) + " occurrences of edits[" +
+                 std::to_string(i) + "] in " + p +
+                 ". Each oldText must be unique. Please provide more context "
+                 "to make it unique."));
+    }
+    replacements.push_back({match->first, match->second, new_texts[i], i});
+  }
+
+  std::sort(replacements.begin(), replacements.end(),
+            [](const TextReplacement& a, const TextReplacement& b) {
+              return a.index < b.index;
+            });
+  for (std::size_t i = 1; i < replacements.size(); ++i) {
+    const auto& prev = replacements[i - 1];
+    if (prev.index + prev.length > replacements[i].index) {
+      return pike::Fail(
+          pike::ErrorCode::kToolExecutionFailed,
+          "edits[" + std::to_string(prev.edit_index) + "] and edits[" +
+              std::to_string(replacements[i].edit_index) + "] overlap in " + p +
+              ". Merge them into one edit or target disjoint "
+              "regions.");
+    }
+  }
+
+  const std::size_t edit_count = replacements.size();
+  if (used_fuzzy) {
+    auto widened =
+        WidenReplacementsToLines(content, fuzzy_content, replacements);
+    if (!widened.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInternal,
+                        "edit: cannot preserve unchanged lines because the "
+                        "fuzzy view has a different line count");
+    }
+    replacements = std::move(*widened);
+  }
+
+  std::string new_text = ApplyReplacementsWithOrigin(content, replacements, 0);
+  if (new_text == content) {
+    return pike::Fail(
+        pike::ErrorCode::kToolExecutionFailed,
+        total == 1
+            ? ("No changes made to " + p +
+               ". The replacement produced identical content. This might "
+               "indicate an issue with special characters or the text not "
+               "existing as expected.")
+            : ("No changes made to " + p +
+               ". The replacements produced identical content."));
+  }
+
+  std::string updated;
+  if (content == original) {
+    updated = new_text;
+  } else {
+    auto spliced = ApplyReplacementsToOriginal(original, replacements);
+    if (!spliced.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInternal,
+                        "edit: replacement range is outside the original "
+                        "content");
+    }
+    updated = std::move(*spliced);
+  }
+  if (has_bom) updated.insert(0, kUtf8Bom);
+  return EditPlan{std::move(updated), content, std::move(new_text), edit_count};
+}
+
+// ---- Unified Diff (Myers divide-and-conquer + run sliding) -----------------
+
+constexpr std::size_t kDiffContextLines = 3;
+constexpr std::size_t kDiffMaxWindowBytes = std::size_t{4} << 20;
+constexpr std::size_t kDiffMaxOutputBytes = std::size_t{256} << 10;
+constexpr std::size_t kDiffWorkLimit = std::size_t{1} << 24;
+constexpr std::size_t kWindowSlackLines = 64;
+constexpr std::ptrdiff_t kRegionStepsMin = 64;
+constexpr std::ptrdiff_t kRegionStepsMax = 1024;
+
+struct DiffSide {
+  std::string_view data{};
+  std::vector<std::uint32_t> offsets{};
+  std::vector<std::uint32_t> hashes{};
+  std::size_t count{0};
+
+  std::string_view Line(std::size_t i) const noexcept {
+    return data.substr(offsets[i], offsets[i + 1] - offsets[i]);
+  }
+};
+
+std::size_t CountRegionLines(std::string_view data) noexcept {
+  std::size_t count =
+      static_cast<std::size_t>(std::count(data.begin(), data.end(), '\n'));
+  if (!data.empty() && data.back() != '\n') ++count;
+  return count;
+}
+
+DiffSide BuildSide(std::string_view data) {
+  DiffSide side{.data = data, .count = CountRegionLines(data)};
+  side.offsets.resize(side.count + 1, 0);
+  side.hashes.resize(side.count + 1, 0);
+  std::size_t at = 1;
+  for (std::size_t i = 0; i + 1 < data.size(); ++i) {
+    if (data[i] == '\n') side.offsets[at++] = static_cast<std::uint32_t>(i + 1);
+  }
+  side.offsets[side.count] = static_cast<std::uint32_t>(data.size());
+  for (std::size_t l = 0; l < side.count; ++l) {
+    std::uint32_t hash = 2166136261u;
+    for (std::uint32_t i = side.offsets[l]; i < side.offsets[l + 1]; ++i) {
+      hash = (hash ^ static_cast<unsigned char>(data[i])) * 16777619u;
+    }
+    side.hashes[l] = hash;
+  }
+  return side;
+}
+
+bool LinesEqual(const DiffSide& x, std::size_t i, const DiffSide& y,
+                std::size_t j) noexcept {
+  return x.hashes[i] == y.hashes[j] && x.Line(i) == y.Line(j);
+}
+
+bool LineIsBlank(const DiffSide& side, std::size_t i) noexcept {
+  return !pike::HasNonWhitespace(side.Line(i));
+}
+
+struct DiffContext {
+  const DiffSide* a{nullptr};
+  const DiffSide* b{nullptr};
+  std::vector<std::uint8_t> a_changed{};
+  std::vector<std::uint8_t> b_changed{};
+  std::vector<std::ptrdiff_t> kvf{};
+  std::vector<std::ptrdiff_t> kvb{};
+  std::ptrdiff_t kv_off{kRegionStepsMax + 1};
+  std::size_t work{kDiffWorkLimit};
+
+  std::ptrdiff_t& Kvf(std::ptrdiff_t k) noexcept {
+    return kvf[static_cast<std::size_t>(kv_off + k)];
+  }
+  std::ptrdiff_t& Kvb(std::ptrdiff_t k) noexcept {
+    return kvb[static_cast<std::size_t>(kv_off + k)];
+  }
+  bool Equal(std::size_t ai, std::size_t bi) noexcept {
+    if (work == 0) return false;
+    --work;
+    return LinesEqual(*a, ai, *b, bi);
+  }
+};
+
+std::pair<std::size_t, std::size_t> MyersSplit(DiffContext& ctx,
+                                               std::size_t a_lo,
+                                               std::size_t a_hi,
+                                               std::size_t b_lo,
+                                               std::size_t b_hi) noexcept {
+  const auto n = static_cast<std::ptrdiff_t>(a_hi - a_lo);
+  const auto m = static_cast<std::ptrdiff_t>(b_hi - b_lo);
+  const std::ptrdiff_t delta = n - m;
+  const bool odd = (delta & 1) != 0;
+  auto clamp = [&](std::ptrdiff_t x, std::ptrdiff_t y) {
+    return std::pair{
+        a_lo + static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(x, 0, n)),
+        b_lo + static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(y, 0, m)),
+    };
+  };
+
+  std::ptrdiff_t budget = kRegionStepsMin;
+  while (budget < kRegionStepsMax && budget * budget < n + m) budget *= 2;
+  budget = std::min<std::ptrdiff_t>(budget, (n + m) / 2 + 1);
+
+  std::ptrdiff_t best_score = -1, best_x = 0, best_y = 0;
+  ctx.Kvf(1) = 0;
+  ctx.Kvb(1) = 0;
+
+  for (std::ptrdiff_t d = 0; d <= budget && ctx.work > 0; ++d) {
+    for (std::ptrdiff_t k = -d; k <= d; k += 2) {
+      std::ptrdiff_t x =
+          (k == -d || (k != d && ctx.Kvf(k - 1) < ctx.Kvf(k + 1)))
+              ? ctx.Kvf(k + 1)
+              : (ctx.Kvf(k - 1) + 1);
+      std::ptrdiff_t y = x - k;
+      while (x < n && y < m &&
+             ctx.Equal(a_lo + static_cast<std::size_t>(x),
+                       b_lo + static_cast<std::size_t>(y))) {
+        ++x;
+        ++y;
+      }
+      ctx.Kvf(k) = x;
+      if (x <= n && y <= m && x + y > best_score) {
+        best_score = x + y;
+        best_x = x;
+        best_y = y;
+      }
+      const std::ptrdiff_t kr = delta - k;
+      if (odd && kr >= -(d - 1) && kr <= d - 1 && x >= n - ctx.Kvb(kr)) {
+        return clamp(x, y);
+      }
+    }
+    for (std::ptrdiff_t k = -d; k <= d; k += 2) {
+      std::ptrdiff_t x =
+          (k == -d || (k != d && ctx.Kvb(k - 1) < ctx.Kvb(k + 1)))
+              ? ctx.Kvb(k + 1)
+              : (ctx.Kvb(k - 1) + 1);
+      std::ptrdiff_t y = x - k;
+      while (x < n && y < m &&
+             ctx.Equal(a_hi - 1 - static_cast<std::size_t>(x),
+                       b_hi - 1 - static_cast<std::size_t>(y))) {
+        ++x;
+        ++y;
+      }
+      ctx.Kvb(k) = x;
+      const std::ptrdiff_t kf = delta - k;
+      if (!odd && kf >= -d && kf <= d && ctx.Kvf(kf) >= n - x) {
+        return clamp(n - x, m - y);
+      }
+    }
+  }
+  return clamp(best_x, best_y);
+}
+
+void DiffRegion(DiffContext& ctx, std::size_t a_lo, std::size_t a_hi,
+                std::size_t b_lo, std::size_t b_hi) noexcept {
+  for (;;) {
+    while (a_lo < a_hi && b_lo < b_hi && ctx.Equal(a_lo, b_lo)) {
+      ++a_lo;
+      ++b_lo;
+    }
+    while (a_hi > a_lo && b_hi > b_lo && ctx.Equal(a_hi - 1, b_hi - 1)) {
+      --a_hi;
+      --b_hi;
+    }
+    if (a_lo == a_hi || b_lo == b_hi) {
+      std::fill(ctx.a_changed.begin() + static_cast<std::ptrdiff_t>(a_lo),
+                ctx.a_changed.begin() + static_cast<std::ptrdiff_t>(a_hi), 1);
+      std::fill(ctx.b_changed.begin() + static_cast<std::ptrdiff_t>(b_lo),
+                ctx.b_changed.begin() + static_cast<std::ptrdiff_t>(b_hi), 1);
+      return;
+    }
+    std::pair<std::size_t, std::size_t> split{a_lo, b_lo};
+    if (ctx.work > 0) split = MyersSplit(ctx, a_lo, a_hi, b_lo, b_hi);
+    if ((split.first == a_lo && split.second == b_lo) ||
+        (split.first == a_hi && split.second == b_hi)) {
+      std::fill(ctx.a_changed.begin() + static_cast<std::ptrdiff_t>(a_lo),
+                ctx.a_changed.begin() + static_cast<std::ptrdiff_t>(a_hi), 1);
+      std::fill(ctx.b_changed.begin() + static_cast<std::ptrdiff_t>(b_lo),
+                ctx.b_changed.begin() + static_cast<std::ptrdiff_t>(b_hi), 1);
+      return;
+    }
+    if ((split.first - a_lo) + (split.second - b_lo) <=
+        (a_hi - split.first) + (b_hi - split.second)) {
+      DiffRegion(ctx, a_lo, split.first, b_lo, split.second);
+      a_lo = split.first;
+      b_lo = split.second;
+    } else {
+      DiffRegion(ctx, split.first, a_hi, split.second, b_hi);
+      a_hi = split.first;
+      b_hi = split.second;
+    }
+  }
+}
+
+void SlideRuns(const DiffSide& side,
+               std::vector<std::uint8_t>& changed) noexcept {
+  for (std::size_t scan = 0; scan < side.count;) {
+    if (changed[scan] == 0) {
+      ++scan;
+      continue;
+    }
+    const std::size_t start = scan;
+    std::size_t end = start;
+    while (end < side.count && changed[end] != 0) ++end;
+    const std::size_t run = end - start;
+    std::size_t lo = start, hi = start;
+    while (lo > 0 && changed[lo - 1] == 0 &&
+           LinesEqual(side, lo - 1, side, lo + run - 1)) {
+      --lo;
+    }
+    while (hi + run < side.count && changed[hi + run] == 0 &&
+           LinesEqual(side, hi, side, hi + run)) {
+      ++hi;
+    }
+    std::size_t best = lo;
+    int best_score = -1;
+    for (std::size_t pos = lo; pos <= hi; ++pos) {
+      const int score =
+          ((pos == 0 || LineIsBlank(side, pos - 1)) ? 2 : 0) +
+          ((pos + run == side.count || LineIsBlank(side, pos + run - 1)) ? 1
+                                                                         : 0);
+      if (score >= best_score) {
+        best_score = score;
+        best = pos;
+      }
+    }
+    if (best != start) {
+      std::fill(changed.begin() + static_cast<std::ptrdiff_t>(start),
+                changed.begin() + static_cast<std::ptrdiff_t>(start + run), 0);
+      std::fill(changed.begin() + static_cast<std::ptrdiff_t>(best),
+                changed.begin() + static_cast<std::ptrdiff_t>(best + run), 1);
+    }
+    scan = std::max(best, start) + run;
+  }
+}
+
+void AppendDiffLine(std::string& out, char marker, std::string_view line) {
+  out.push_back(marker);
+  out.append(line.data(), line.size());
+  if (line.empty() || line.back() != '\n') {
+    out += "\n\\ No newline at end of file\n";
+  }
+}
+
+void AppendRange(std::string& out, std::size_t start, std::size_t count) {
+  if (count == 1) {
+    out += std::to_string(start + 1);
+  } else {
+    out += std::to_string(count > 0 ? start + 1 : start) + "," +
+           std::to_string(count);
+  }
+}
+
+void AppendRegionLinesBounded(std::string& out, char marker,
+                              std::string_view data, std::size_t max_bytes) {
+  const std::size_t before = out.size();
+  std::size_t start = 0, omitted = 0;
+  while (start < data.size()) {
+    const std::size_t nl = data.find('\n', start);
+    const std::size_t end = nl == std::string_view::npos ? data.size() : nl + 1;
+    const std::string_view line = data.substr(start, end - start);
+    if (max_bytes > 0 && out.size() - before > 0 &&
+        (out.size() - before) + line.size() + 2u > max_bytes) {
+      omitted = CountRegionLines(data.substr(start));
+      break;
+    }
+    AppendDiffLine(out, marker, line);
+    start = end;
+  }
+  if (omitted > 0) {
+    out +=
+        "... [diff truncated: omitted " + std::to_string(omitted) + " lines]\n";
+  }
+}
+
+std::string SanitizeDiffUtf8(std::string_view raw) {
+  std::string valid = read_kernel::SanitizeUtf8(raw);
+  if (valid.find('\0') == std::string::npos) return valid;
+  std::string out;
+  out.reserve(valid.size());
+  for (const char ch : valid) {
+    if (ch == '\0')
+      out.append("\xEF\xBF\xBD");
+    else
+      out.push_back(ch);
+  }
+  return out;
+}
+
+std::string MakeUnifiedDiff(std::string_view old_text,
+                            std::string_view new_text,
+                            std::string_view old_label,
+                            std::string_view new_label) {
+  if (old_text == new_text) return {};
+
+  // Narrow to changed line window with slack.
+  const std::size_t common = std::min(old_text.size(), new_text.size());
+  std::size_t prefix = 0;
+  while (prefix < common && old_text[prefix] == new_text[prefix]) ++prefix;
+  std::size_t lo = prefix;
+  while (lo > 0 && old_text[lo - 1] != '\n') --lo;
+  for (std::size_t i = 0; i < kWindowSlackLines && lo > 0; ++i) {
+    --lo;
+    while (lo > 0 && old_text[lo - 1] != '\n') --lo;
+  }
+  const auto base = static_cast<std::size_t>(
+      std::count(old_text.begin(),
+                 old_text.begin() + static_cast<std::ptrdiff_t>(lo), '\n'));
+  std::size_t suffix = 0;
+  while (suffix < common - lo && old_text[old_text.size() - 1 - suffix] ==
+                                     new_text[new_text.size() - 1 - suffix]) {
+    ++suffix;
+  }
+  std::size_t a_hi = old_text.size(), b_hi = new_text.size();
+  if (const std::size_t nl = suffix > 0
+                                 ? old_text.find('\n', old_text.size() - suffix)
+                                 : std::string_view::npos;
+      nl != std::string_view::npos) {
+    std::size_t hi = nl + 1;
+    for (std::size_t i = 0; i < kWindowSlackLines && hi < old_text.size();
+         ++i) {
+      const std::size_t end = old_text.find('\n', hi);
+      hi = end == std::string_view::npos ? old_text.size() : end + 1;
+    }
+    a_hi = hi;
+    b_hi = new_text.size() - (old_text.size() - hi);
+  }
+
+  const std::string_view a_slice = old_text.substr(lo, a_hi - lo);
+  const std::string_view b_slice = new_text.substr(lo, b_hi - lo);
+  std::string out = "--- " + std::string{old_label} + "\n+++ " +
+                    std::string{new_label} + "\n";
+
+  if (a_slice.size() > kDiffMaxWindowBytes ||
+      b_slice.size() > kDiffMaxWindowBytes) {
+    out += "@@ -";
+    AppendRange(out, base, CountRegionLines(a_slice));
+    out += " +";
+    AppendRange(out, base, CountRegionLines(b_slice));
+    out += " @@\n";
+    AppendRegionLinesBounded(out, '-', a_slice, kDiffMaxOutputBytes / 2u);
+    AppendRegionLinesBounded(out, '+', b_slice, kDiffMaxOutputBytes / 2u);
+    return SanitizeDiffUtf8(out);
+  }
+
+  const DiffSide a = BuildSide(a_slice);
+  const DiffSide b = BuildSide(b_slice);
+  DiffContext ctx{
+      .a = &a,
+      .b = &b,
+      .a_changed = std::vector<std::uint8_t>(a.count + 1, 0),
+      .b_changed = std::vector<std::uint8_t>(b.count + 1, 0),
+      .kvf = std::vector<std::ptrdiff_t>(2 * kRegionStepsMax + 3, 0),
+      .kvb = std::vector<std::ptrdiff_t>(2 * kRegionStepsMax + 3, 0),
+  };
+  DiffRegion(ctx, 0, a.count, 0, b.count);
+  SlideRuns(a, ctx.a_changed);
+  SlideRuns(b, ctx.b_changed);
+
+  struct ChangeSpan {
+    std::size_t a_start, a_lines, b_start, b_lines;
+  };
+  std::vector<ChangeSpan> changes;
+  for (std::size_t i = 0, j = 0; i < a.count || j < b.count;) {
+    if ((i < a.count && ctx.a_changed[i] != 0) ||
+        (j < b.count && ctx.b_changed[j] != 0)) {
+      const std::size_t as = i, bs = j;
+      while (i < a.count && ctx.a_changed[i] != 0) ++i;
+      while (j < b.count && ctx.b_changed[j] != 0) ++j;
+      changes.push_back({as, i - as, bs, j - bs});
+    } else {
+      ++i;
+      ++j;
+    }
+  }
+
+  for (std::size_t group = 0; group < changes.size();) {
+    std::size_t last = group;
+    while (last + 1 < changes.size() &&
+           changes[last + 1].a_start -
+                   (changes[last].a_start + changes[last].a_lines) <=
+               2 * kDiffContextLines) {
+      ++last;
+    }
+    const std::size_t a_end = changes[last].a_start + changes[last].a_lines;
+    const std::size_t b_end = changes[last].b_start + changes[last].b_lines;
+    const std::size_t ha_lo = changes[group].a_start > kDiffContextLines
+                                  ? changes[group].a_start - kDiffContextLines
+                                  : 0;
+    const std::size_t ha_hi = std::min(a.count, a_end + kDiffContextLines);
+    const std::size_t hb_lo =
+        changes[group].b_start - (changes[group].a_start - ha_lo);
+    const std::size_t hb_hi = b_end + (ha_hi - a_end);
+
+    out += "@@ -";
+    AppendRange(out, base + ha_lo, ha_hi - ha_lo);
+    out += " +";
+    AppendRange(out, base + hb_lo, hb_hi - hb_lo);
+    out += " @@\n";
+
+    std::size_t i = ha_lo;
+    for (std::size_t c = group; c <= last; ++c) {
+      for (; i < changes[c].a_start; ++i) AppendDiffLine(out, ' ', a.Line(i));
+      for (; i < changes[c].a_start + changes[c].a_lines; ++i) {
+        AppendDiffLine(out, '-', a.Line(i));
+      }
+      for (std::size_t j = changes[c].b_start;
+           j < changes[c].b_start + changes[c].b_lines; ++j) {
+        AppendDiffLine(out, '+', b.Line(j));
+      }
+    }
+    for (; i < ha_hi; ++i) AppendDiffLine(out, ' ', a.Line(i));
+    group = last + 1;
+  }
+  return SanitizeDiffUtf8(out);
 }
 
 }  // namespace
@@ -302,9 +1063,7 @@ pike::Result<std::optional<DeviceInode>> InspectFileTarget(
     const std::string& resolved, std::string_view display_path) {
   struct stat st{};
   if (::stat(resolved.c_str(), &st) != 0) {
-    if (errno == ENOENT) {
-      return std::optional<DeviceInode>{};
-    }
+    if (errno == ENOENT) return std::optional<DeviceInode>{};
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot stat '" + std::string{display_path} +
                           "': " + std::strerror(errno));
@@ -328,22 +1087,20 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
     return FailOutcome(request, read_kernel::RenderReadError(
                                     read_kernel::Cancelled{}, args.path));
   }
-
-  const read_kernel::ReadCapabilities capabilities{
-      .image_input = options.supports_image_input,
-  };
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
       .offset = args.offset.value_or(1),
       .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
   };
-  auto projected =
-      read_kernel::ReadFromPath(resolved, kernel_req, capabilities, stop);
+  auto projected = read_kernel::ReadFromPath(
+      resolved, kernel_req,
+      read_kernel::ReadCapabilities{.image_input =
+                                        options.supports_image_input},
+      stop);
   if (!projected.has_value()) {
     return FailOutcome(
         request, read_kernel::RenderReadError(projected.error(), args.path));
   }
-
   auto model_view = read_kernel::RenderModelView(*projected, kernel_req);
   if (!model_view.has_value()) {
     return FailOutcome(request, std::move(model_view.error()));
@@ -357,13 +1114,12 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   ToolOutcome outcome = OkOutcome(request, *model_view);
   if (const auto* image =
           std::get_if<read_kernel::ImageProjection>(&projected->content)) {
-    const auto raw_bytes = std::span<const std::uint8_t>{
-        reinterpret_cast<const std::uint8_t*>(image->bytes.data()),
-        image->bytes.size()};
     outcome.content_blocks.push_back(
         pike::ai::TextBlock{.text = std::move(*model_view)});
     outcome.content_blocks.push_back(pike::ai::ImageBlock{
-        .data = pike::Base64Encode(raw_bytes),
+        .data = pike::Base64Encode(std::span<const std::uint8_t>{
+            reinterpret_cast<const std::uint8_t*>(image->bytes.data()),
+            image->bytes.size()}),
         .mime_type = std::string{read_kernel::ImageMimeName(image->mime)},
     });
   }
@@ -404,13 +1160,10 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
-
-  pike::Result<EditPlan> planned =
-      BuildEditPlan(snapshot->data, args.edits, args.path);
+  auto planned = BuildEditPlan(snapshot->data, args.edits, args.path);
   if (!planned.has_value()) {
     return FailOutcome(request, std::move(planned.error()));
   }
-
   if (const pike::Status st = WriteFileAtomicallyWithIdentity(
           *write_target, planned->updated, 0644, snapshot->identity);
       !st.has_value()) {
@@ -421,11 +1174,11 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                             ? ("edited " + args.path)
                             : ("edited " + args.path + " (" +
                                std::to_string(planned->edit_count) + " edits)");
-  const std::string diff = MakeUnifiedDiff(planned->old_text, planned->new_text,
-                                           "a/" + args.path, "b/" + args.path);
-  if (!diff.empty()) {
-    summary.push_back('\n');
-    summary += diff;
+  if (const std::string diff =
+          MakeUnifiedDiff(planned->old_text, planned->new_text,
+                          "a/" + args.path, "b/" + args.path);
+      !diff.empty()) {
+    summary += "\n" + diff;
   }
   return OkOutcome(request, std::move(summary));
 }

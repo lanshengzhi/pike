@@ -1,4 +1,4 @@
-#include "BuiltinSearchTools.hpp"
+#include "ToolWireSchemas.hpp"
 
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -38,9 +38,7 @@ constexpr std::size_t kMaxLsScanEntries = 32768U;
 using SearchCallback = std::move_only_function<void(pike::Result<std::string>)>;
 
 std::string FormatSize(std::size_t bytes) {
-  if (bytes < 1024U) {
-    return std::to_string(bytes) + "B";
-  }
+  if (bytes < 1024U) return std::to_string(bytes) + "B";
   if (bytes < std::size_t{1024} * 1024U) {
     return pike::FormatFixed1(static_cast<double>(bytes) / 1024.0) + "KB";
   }
@@ -48,299 +46,33 @@ std::string FormatSize(std::size_t bytes) {
          "MB";
 }
 
-std::string JoinAndTruncateBytes(std::span<const std::string> lines,
-                                 std::size_t max_bytes, bool& truncated) {
-  truncated = false;
-  if (lines.empty()) {
-    return {};
-  }
-  if (lines[0].size() > max_bytes) {
-    truncated = true;
-    return {};
-  }
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    const std::size_t add = lines[i].size() + (i > 0 ? 1U : 0U);
-    if (out.size() + add > max_bytes) {
-      truncated = true;
-      break;
-    }
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    out.append(lines[i]);
-  }
-  return out;
-}
-
-void AppendNotices(std::string& output, std::span<const std::string> notices) {
-  if (notices.empty()) {
-    return;
-  }
-  output += "\n\n[";
-  for (std::size_t i = 0; i < notices.size(); ++i) {
-    if (i > 0) {
-      output += ". ";
-    }
-    output += notices[i];
-  }
-  output += "]";
-}
-
-std::string TruncateGrepLine(std::string_view line, bool& any_truncated) {
-  if (line.size() <= kGrepMaxLineLength) {
-    return std::string{line};
-  }
-  any_truncated = true;
-  std::string out{
-      line.substr(0, pike::utf8::SafeCutHead(line, kGrepMaxLineLength))};
-  out += "... [truncated]";
-  return out;
-}
-
-std::string JoinPath(std::string_view parent, std::string_view child) {
-  return parent == "/" ? ("/" + std::string{child})
-                       : (std::string{parent} + "/" + std::string{child});
-}
-
-std::optional<std::string> FindExecutableInPath(std::string_view name) {
-  const char* path_env = std::getenv("PATH");
-  if (path_env == nullptr) {
-    return std::nullopt;
-  }
-  std::string_view remaining{path_env};
-  while (!remaining.empty()) {
-    const std::size_t colon = remaining.find(':');
-    const std::string_view dir = colon == std::string_view::npos
-                                     ? remaining
-                                     : remaining.substr(0, colon);
-    if (!dir.empty()) {
-      std::string candidate{dir};
-      if (candidate.back() != '/') {
-        candidate.push_back('/');
-      }
-      candidate.append(name);
-      if (::access(candidate.c_str(), X_OK) == 0) {
-        return candidate;
-      }
-    }
-    if (colon == std::string_view::npos) {
-      break;
-    }
-    remaining.remove_prefix(colon + 1);
-  }
-  return std::nullopt;
-}
-
-bool CaseInsensitiveLess(std::string_view a, std::string_view b) noexcept {
-  const std::size_t n = std::min(a.size(), b.size());
-  for (std::size_t i = 0; i < n; ++i) {
-    const char ca = pike::ToLowerAsciiChar(a[i]);
-    const char cb = pike::ToLowerAsciiChar(b[i]);
-    if (ca != cb) {
-      return ca < cb;
-    }
-  }
-  return a.size() != b.size() ? a.size() < b.size() : a < b;
-}
-
-std::string StripLeadingDotSlash(std::string_view glob) {
-  std::string_view out = glob;
-  const bool negated = !out.empty() && out.front() == '!';
-  if (negated) {
-    out.remove_prefix(1);
-  }
-  while (out.starts_with("./")) {
-    out.remove_prefix(2);
-  }
-  return negated ? ("!" + std::string{out}) : std::string{out};
-}
-
-std::string EscapeFdGlob(std::string_view path) {
-  std::string out;
-  out.reserve(path.size() + 8);
-  while (!path.empty() && path.back() == '/') {
-    path.remove_suffix(1);
-  }
-  for (const char c : path) {
-    if (c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' || c == '{' ||
-        c == '}') {
-      out.push_back('\\');
-    }
-    out.push_back(c);
-  }
-  return out;
-}
-
-bool IsAllLowercase(std::string_view s) noexcept {
-  for (const char c : s) {
-    if (c >= 'A' && c <= 'Z') {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::string RelativizePath(const std::string& result_path,
-                           const std::string& search_path) {
-  const bool had_trailing_slash =
-      !result_path.empty() && result_path.back() == '/';
-  std::string rel;
-  if (!result_path.empty() && result_path.front() == '/') {
-    const fs::path r = fs::path{result_path}.lexically_relative(search_path);
-    rel = r.empty() ? result_path : r.generic_string();
-  } else {
-    rel = result_path;
-  }
-  while (rel.starts_with("./")) {
-    rel.erase(0, 2);
-  }
-  if (had_trailing_slash && !rel.empty() && rel.back() != '/') {
-    rel.push_back('/');
-  }
-  return rel;
-}
-
-// Simple glob matching supporting `*`, `**`, `?` for C++ fallback.
-bool MatchGlobSimple(std::string_view pattern, std::string_view text,
-                     bool ignore_case) {
-  auto eq = [ignore_case](char a, char b) noexcept {
-    return ignore_case
-               ? (pike::ToLowerAsciiChar(a) == pike::ToLowerAsciiChar(b))
-               : (a == b);
-  };
-  const std::size_t plen = pattern.size();
-  const std::size_t tlen = text.size();
-  if (tlen == std::numeric_limits<std::size_t>::max()) {
-    return false;
-  }
-  std::vector<std::uint8_t> prev(tlen + 1, 0);
-  std::vector<std::uint8_t> curr(tlen + 1, 0);
-  prev[0] = 1;
-  for (std::size_t i = 0; i < plen; ++i) {
-    std::fill(curr.begin(), curr.end(), std::uint8_t{0});
-    if (pattern[i] == '*') {
-      if (i + 1 < plen && pattern[i + 1] == '*') {
-        ++i;
-        std::uint8_t seen = 0;
-        for (std::size_t j = 0; j <= tlen; ++j) {
-          seen = (seen != 0 || prev[j] != 0) ? 1 : 0;
-          curr[j] = seen;
-        }
-      } else {
-        for (std::size_t j = 0; j <= tlen; ++j) {
-          if (prev[j] == 0) {
-            continue;
-          }
-          curr[j] = 1;
-          for (std::size_t k = j; k < tlen && text[k] != '/'; ++k) {
-            curr[k + 1] = 1;
-          }
-        }
-      }
-    } else if (pattern[i] == '?') {
-      for (std::size_t j = 0; j < tlen; ++j) {
-        if (prev[j] != 0 && text[j] != '/') {
-          curr[j + 1] = 1;
-        }
-      }
-    } else {
-      for (std::size_t j = 0; j < tlen; ++j) {
-        if (prev[j] != 0 && eq(pattern[i], text[j])) {
-          curr[j + 1] = 1;
-        }
-      }
-    }
-    prev.swap(curr);
-  }
-  return prev[tlen] != 0;
-}
-
-std::string DecodeRgTextField(pike::json::View obj) {
-  if (!obj.IsObject()) {
-    return {};
-  }
-  if (const auto text = obj.GetString("text"); text.has_value()) {
-    return std::string{*text};
-  }
-  if (const auto bytes = obj.GetString("bytes"); bytes.has_value()) {
-    if (auto decoded = pike::Base64Decode(*bytes); decoded.has_value()) {
-      return std::move(*decoded);
-    }
-  }
-  return {};
-}
-
-std::string FormatGrepPath(const std::string& file_path,
-                           const std::string& search_path, bool is_directory) {
-  if (is_directory) {
-    std::string rel = RelativizePath(file_path, search_path);
-    if (!rel.empty() && !rel.starts_with("..")) {
-      return rel;
-    }
-  }
-  return fs::path{file_path}.filename().string();
-}
-
-struct RgEventLine {
-  std::string file_path{};
-  std::uint64_t line_number{0};
-  std::string line_text{};
-  bool is_match{false};
-};
-
-std::optional<RgEventLine> ParseRgEventLine(std::string_view line) {
-  auto doc = pike::json::ParseDoc(line);
-  if (!doc.has_value() || !doc->Root().IsObject()) {
-    return std::nullopt;
-  }
-  const pike::json::View root = doc->Root();
-  const auto ev_type = root.GetString("type");
-  if (!ev_type.has_value()) {
-    return std::nullopt;
-  }
-  const bool is_match = (*ev_type == "match");
-  if (!is_match && *ev_type != "context") {
-    return std::nullopt;
-  }
-  const pike::json::View data = root.Find("data");
-  if (!data.IsObject()) {
-    return std::nullopt;
-  }
-  const pike::json::View path = data.Find("path");
-  const pike::json::View ln = data.Find("line_number");
-  const pike::json::View lines = data.Find("lines");
-  if (!path || !ln.IsNumber() || !lines) {
-    return std::nullopt;
-  }
-  const auto line_num = ln.AsUint64();
-  const std::uint64_t line_number =
-      line_num.has_value()
-          ? *line_num
-          : static_cast<std::uint64_t>(ln.AsDouble().value_or(0.0));
-  std::string file_path = DecodeRgTextField(path);
-  if (file_path.empty()) {
-    return std::nullopt;
-  }
-  return RgEventLine{
-      .file_path = std::move(file_path),
-      .line_number = line_number,
-      .line_text = DecodeRgTextField(lines),
-      .is_match = is_match,
-  };
-}
-
-std::string FinalizeGrepOutput(std::span<const std::string> output_lines,
-                               std::uint64_t effective_limit,
-                               bool match_limit_reached, bool lines_truncated) {
+std::string FinalizeBoundedLines(std::span<const std::string> lines,
+                                 std::string_view limit_noun,
+                                 std::uint64_t effective_limit,
+                                 bool limit_reached, bool add_refine_hint,
+                                 bool lines_truncated = false) {
   bool byte_truncated = false;
-  std::string output =
-      JoinAndTruncateBytes(output_lines, kDefaultMaxBytes, byte_truncated);
+  std::string output;
+  if (!lines.empty() && lines[0].size() <= kDefaultMaxBytes) {
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      const std::size_t add = lines[i].size() + (i > 0 ? 1U : 0U);
+      if (output.size() + add > kDefaultMaxBytes) {
+        byte_truncated = true;
+        break;
+      }
+      if (i > 0) output.push_back('\n');
+      output.append(lines[i]);
+    }
+  } else if (!lines.empty()) {
+    byte_truncated = true;
+  }
+
   std::vector<std::string> notices;
-  if (match_limit_reached) {
+  if (limit_reached) {
     notices.push_back(
-        std::to_string(effective_limit) + " matches limit reached. Use limit=" +
-        std::to_string(effective_limit * 2) + " for more, or refine pattern");
+        std::to_string(effective_limit) + " " + std::string{limit_noun} +
+        " limit reached. Use limit=" + std::to_string(effective_limit * 2) +
+        " for more" + (add_refine_hint ? ", or refine pattern" : ""));
   }
   if (byte_truncated) {
     notices.push_back(FormatSize(kDefaultMaxBytes) + " limit reached");
@@ -350,30 +82,133 @@ std::string FinalizeGrepOutput(std::span<const std::string> output_lines,
                       std::to_string(kGrepMaxLineLength) +
                       " chars. Use read tool to see full lines");
   }
-  AppendNotices(output, notices);
+  if (!notices.empty()) {
+    output += "\n\n[";
+    for (std::size_t i = 0; i < notices.size(); ++i) {
+      if (i > 0) output += ". ";
+      output += notices[i];
+    }
+    output += "]";
+  }
   return output;
 }
 
-std::string FinalizeFindOutput(std::span<const std::string> results,
-                               std::uint64_t effective_limit,
-                               bool limit_reached) {
-  if (results.empty()) {
-    return std::string{"No files found matching pattern"};
+std::string TruncateGrepLine(std::string_view line, bool& any_truncated) {
+  if (line.size() <= kGrepMaxLineLength) return std::string{line};
+  any_truncated = true;
+  return std::string{line.substr(
+             0, pike::utf8::SafeCutHead(line, kGrepMaxLineLength))} +
+         "... [truncated]";
+}
+
+std::optional<std::string> FindExecutableInPath(std::string_view name) {
+  const char* path_env = std::getenv("PATH");
+  if (path_env == nullptr) return std::nullopt;
+  std::string_view rem{path_env};
+  while (!rem.empty()) {
+    const std::size_t colon = rem.find(':');
+    const std::string_view dir =
+        colon == std::string_view::npos ? rem : rem.substr(0, colon);
+    if (!dir.empty()) {
+      std::string cand{dir};
+      if (cand.back() != '/') cand.push_back('/');
+      cand.append(name);
+      if (::access(cand.c_str(), X_OK) == 0) return cand;
+    }
+    if (colon == std::string_view::npos) break;
+    rem.remove_prefix(colon + 1);
   }
-  bool byte_truncated = false;
-  std::string output =
-      JoinAndTruncateBytes(results, kDefaultMaxBytes, byte_truncated);
-  std::vector<std::string> notices;
-  if (limit_reached) {
-    notices.push_back(
-        std::to_string(effective_limit) + " results limit reached. Use limit=" +
-        std::to_string(effective_limit * 2) + " for more, or refine pattern");
+  return std::nullopt;
+}
+
+bool CaseInsensitiveLess(std::string_view a, std::string_view b) noexcept {
+  const std::size_t n = std::min(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    const char ca = pike::ToLowerAsciiChar(a[i]);
+    const char cb = pike::ToLowerAsciiChar(b[i]);
+    if (ca != cb) return ca < cb;
   }
-  if (byte_truncated) {
-    notices.push_back(FormatSize(kDefaultMaxBytes) + " limit reached");
+  return a.size() != b.size() ? a.size() < b.size() : a < b;
+}
+
+std::string StripLeadingDotSlash(std::string_view glob) {
+  const bool neg = !glob.empty() && glob.front() == '!';
+  if (neg) glob.remove_prefix(1);
+  while (glob.starts_with("./")) glob.remove_prefix(2);
+  return neg ? ("!" + std::string{glob}) : std::string{glob};
+}
+
+std::string RelativizePath(const std::string& result_path,
+                           const std::string& search_path) {
+  const bool trailing = !result_path.empty() && result_path.back() == '/';
+  std::string rel = result_path;
+  if (!result_path.empty() && result_path.front() == '/') {
+    const fs::path r = fs::path{result_path}.lexically_relative(search_path);
+    if (!r.empty()) rel = r.generic_string();
   }
-  AppendNotices(output, notices);
-  return output;
+  while (rel.starts_with("./")) rel.erase(0, 2);
+  if (trailing && !rel.empty() && rel.back() != '/') rel.push_back('/');
+  return rel;
+}
+
+bool MatchGlobSimple(std::string_view pattern, std::string_view text,
+                     bool ignore_case) {
+  auto eq = [ignore_case](char a, char b) noexcept {
+    return ignore_case
+               ? (pike::ToLowerAsciiChar(a) == pike::ToLowerAsciiChar(b))
+               : (a == b);
+  };
+  const std::size_t plen = pattern.size(), tlen = text.size();
+  std::vector<std::uint8_t> prev(tlen + 1, 0), curr(tlen + 1, 0);
+  prev[0] = 1;
+  for (std::size_t i = 0; i < plen; ++i) {
+    std::fill(curr.begin(), curr.end(), std::uint8_t{0});
+    if (pattern[i] == '*' && i + 1 < plen && pattern[i + 1] == '*') {
+      ++i;
+      std::uint8_t seen = 0;
+      for (std::size_t j = 0; j <= tlen; ++j) {
+        seen = (seen != 0 || prev[j] != 0) ? 1 : 0;
+        curr[j] = seen;
+      }
+    } else if (pattern[i] == '*') {
+      for (std::size_t j = 0; j <= tlen; ++j) {
+        if (prev[j] == 0) continue;
+        curr[j] = 1;
+        for (std::size_t k = j; k < tlen && text[k] != '/'; ++k) {
+          curr[k + 1] = 1;
+        }
+      }
+    } else {
+      const bool q = (pattern[i] == '?');
+      for (std::size_t j = 0; j < tlen; ++j) {
+        if (prev[j] != 0 && (q ? (text[j] != '/') : eq(pattern[i], text[j]))) {
+          curr[j + 1] = 1;
+        }
+      }
+    }
+    prev.swap(curr);
+  }
+  return prev[tlen] != 0;
+}
+
+std::string FormatGrepPath(const std::string& file_path,
+                           const std::string& search_path, bool is_directory) {
+  if (is_directory) {
+    if (std::string rel = RelativizePath(file_path, search_path);
+        !rel.empty() && !rel.starts_with("..")) {
+      return rel;
+    }
+  }
+  return fs::path{file_path}.filename().string();
+}
+
+std::string DecodeRgTextField(pike::json::View obj) {
+  if (!obj.IsObject()) return {};
+  if (const auto t = obj.GetString("text")) return std::string{*t};
+  if (const auto b = obj.GetString("bytes")) {
+    if (auto dec = pike::Base64Decode(*b)) return std::move(*dec);
+  }
+  return {};
 }
 
 pike::Result<std::string> ParseRgJsonOutput(const std::string& stdout_data,
@@ -388,82 +223,76 @@ pike::Result<std::string> ParseRgJsonOutput(const std::string& stdout_data,
   auto push_line = [&](const std::string& file_path, std::uint64_t line_number,
                        std::string line_text, bool is_match) {
     last_file = file_path;
-    const std::string rel =
-        FormatGrepPath(file_path, search_path, is_directory);
-    if (!line_text.empty() && line_text.back() == '\n') {
-      line_text.pop_back();
-    }
-    if (!line_text.empty() && line_text.back() == '\r') {
-      line_text.pop_back();
-    }
-    const std::string text = TruncateGrepLine(line_text, lines_truncated);
+    if (!line_text.empty() && line_text.back() == '\n') line_text.pop_back();
+    if (!line_text.empty() && line_text.back() == '\r') line_text.pop_back();
     const char sep = is_match ? ':' : '-';
     std::string formatted =
-        rel + sep + std::to_string(line_number) + sep + " " + text;
+        FormatGrepPath(file_path, search_path, is_directory) + sep +
+        std::to_string(line_number) + sep + " " +
+        TruncateGrepLine(line_text, lines_truncated);
+    const std::size_t add = formatted.size() + 1;
     if (output_bytes == 0 || output_bytes - 1 <= kDefaultMaxBytes) {
       output_lines.push_back(std::move(formatted));
-      output_bytes += output_lines.back().size() + 1;
-    } else {
-      output_bytes += formatted.size() + 1;
     }
+    output_bytes += add;
   };
 
-  std::uint64_t match_count = 0;
-  bool match_limit_reached = false;
-  bool limit_hit = false;
-  std::uint64_t trailing_context_end = 0;
+  std::uint64_t match_count = 0, trailing_context_end = 0;
+  bool match_limit_reached = false, limit_hit = false;
 
-  std::size_t pos = 0;
-  while (pos < stdout_data.size()) {
+  for (std::size_t pos = 0; pos < stdout_data.size();) {
     const std::size_t nl = stdout_data.find('\n', pos);
     const std::string_view line =
         nl == std::string::npos
             ? std::string_view{stdout_data}.substr(pos)
             : std::string_view{stdout_data}.substr(pos, nl - pos);
     pos = nl == std::string::npos ? stdout_data.size() : nl + 1;
-    if (line.empty()) {
+    if (line.empty()) continue;
+
+    auto doc = pike::json::ParseDoc(line);
+    if (!doc.has_value() || !doc->Root().IsObject()) continue;
+    const pike::json::View root = doc->Root();
+    const auto ev_type = root.GetString("type");
+    if (!ev_type.has_value() ||
+        (*ev_type != "match" && *ev_type != "context")) {
       continue;
     }
-    auto parsed = ParseRgEventLine(line);
-    if (!parsed.has_value()) {
-      continue;
-    }
+    const bool is_match = (*ev_type == "match");
+    const pike::json::View data = root.Find("data");
+    if (!data.IsObject()) continue;
+    const pike::json::View ln = data.Find("line_number");
+    if (!data.Find("path") || !ln.IsNumber() || !data.Find("lines")) continue;
+    std::string file_path = DecodeRgTextField(data.Find("path"));
+    if (file_path.empty()) continue;
+    const std::uint64_t line_number = ln.AsUint64().value_or(
+        static_cast<std::uint64_t>(ln.AsDouble().value_or(0.0)));
+    std::string line_text = DecodeRgTextField(data.Find("lines"));
+
     if (!limit_hit) {
-      push_line(parsed->file_path, parsed->line_number,
-                std::move(parsed->line_text), parsed->is_match);
-      if (!parsed->is_match) {
-        continue;
-      }
-      ++match_count;
-      if (match_count >= effective_limit) {
+      push_line(file_path, line_number, std::move(line_text), is_match);
+      if (is_match && ++match_count >= effective_limit) {
         limit_hit = true;
-        trailing_context_end = parsed->line_number + context_value;
+        trailing_context_end = line_number + context_value;
       }
       continue;
     }
-    const bool in_window = (parsed->file_path == last_file &&
-                            parsed->line_number <= trailing_context_end);
-    if (in_window) {
-      push_line(parsed->file_path, parsed->line_number,
-                std::move(parsed->line_text), false);
-    }
-    if (parsed->is_match) {
-      match_limit_reached = true;
-    }
+    const bool in_window =
+        (file_path == last_file && line_number <= trailing_context_end);
+    if (in_window)
+      push_line(file_path, line_number, std::move(line_text), false);
+    if (is_match) match_limit_reached = true;
     if (match_limit_reached &&
-        !(in_window && parsed->line_number < trailing_context_end)) {
+        !(in_window && line_number < trailing_context_end)) {
       break;
     }
   }
 
-  if (match_count == 0) {
-    return std::string{"No matches found"};
-  }
-  return FinalizeGrepOutput(output_lines, effective_limit, match_limit_reached,
-                            lines_truncated);
+  if (match_count == 0) return std::string{"No matches found"};
+  return FinalizeBoundedLines(output_lines, "matches", effective_limit,
+                              match_limit_reached, true, lines_truncated);
 }
 
-std::vector<std::string> CollectFallbackGrepFiles(
+pike::Result<std::vector<std::string>> CollectGrepCandidateFiles(
     const GrepParams& params, const std::string& search_path, bool is_directory,
     const pike::CancelToken& cancel_token) {
   std::vector<std::string> files;
@@ -472,27 +301,24 @@ std::vector<std::string> CollectFallbackGrepFiles(
     return files;
   }
   std::error_code ec;
+  const std::string glob =
+      params.glob.has_value() ? StripLeadingDotSlash(*params.glob) : "";
   for (fs::recursive_directory_iterator it(search_path, ec), end;
        !ec && it != end; it.increment(ec)) {
     if (cancel_token.IsCancelled()) {
-      break;
+      return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
     if (it->path().filename() == ".git") {
       it.disable_recursion_pending();
       continue;
     }
-    if (!it->is_regular_file(ec)) {
-      continue;
-    }
-    if (params.glob.has_value() && !params.glob->empty()) {
-      const std::string g = StripLeadingDotSlash(*params.glob);
-      const std::string rel = RelativizePath(it->path().string(), search_path);
-      const std::string target = g.find('/') != std::string::npos
-                                     ? rel
-                                     : it->path().filename().string();
-      if (!MatchGlobSimple(g, target, /*ignore_case=*/false)) {
-        continue;
-      }
+    if (!it->is_regular_file(ec)) continue;
+    if (!glob.empty()) {
+      const std::string target =
+          glob.find('/') != std::string::npos
+              ? RelativizePath(it->path().string(), search_path)
+              : it->path().filename().string();
+      if (!MatchGlobSimple(glob, target, /*ignore_case=*/false)) continue;
     }
     files.push_back(it->path().string());
   }
@@ -500,75 +326,58 @@ std::vector<std::string> CollectFallbackGrepFiles(
   return files;
 }
 
-pike::Status ScanFallbackGrepFile(
-    const GrepParams& params, const std::string& file_path,
+pike::Status ScanFileForFallbackGrep(
+    const std::string& file_path, const GrepParams& params,
     const std::string& search_path, bool is_directory,
     const std::string& needle, std::uint64_t effective_limit,
     const pike::CancelToken& cancel_token, std::uint64_t& match_count,
     bool& match_limit_reached, bool& lines_truncated,
     std::vector<std::string>& output_lines) {
   std::ifstream in(file_path, std::ios::binary);
-  if (!in) {
-    return pike::Ok();
-  }
+  if (!in) return pike::Ok();
   std::vector<std::string> file_lines;
   std::string line;
-  std::size_t line_check_counter = 0;
-  while (std::getline(in, line)) {
-    if ((++line_check_counter & 0xFFU) == 0U && cancel_token.IsCancelled()) {
+  for (std::size_t n = 0; std::getline(in, line);) {
+    if ((++n & 0xFFU) == 0U && cancel_token.IsCancelled()) {
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
-    if (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     file_lines.push_back(std::move(line));
     line.clear();
   }
-
-  std::vector<std::size_t> matched_indices;
+  std::vector<std::size_t> matched_idx;
   for (std::size_t idx = 0; idx < file_lines.size(); ++idx) {
     if ((idx & 0xFFU) == 0U && cancel_token.IsCancelled()) {
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
-    const bool matched =
-        params.ignore_case
-            ? (pike::ToLowerAscii(file_lines[idx]).find(needle) !=
-               std::string::npos)
-            : (file_lines[idx].find(needle) != std::string::npos);
-    if (!matched) {
-      continue;
-    }
+    const bool hit = params.ignore_case
+                         ? (pike::ToLowerAscii(file_lines[idx]).find(needle) !=
+                            std::string::npos)
+                         : (file_lines[idx].find(needle) != std::string::npos);
+    if (!hit) continue;
     if (match_count >= effective_limit) {
       match_limit_reached = true;
       break;
     }
     ++match_count;
-    matched_indices.push_back(idx);
+    matched_idx.push_back(idx);
   }
-
-  if (!matched_indices.empty()) {
-    const std::string rel =
-        FormatGrepPath(file_path, search_path, is_directory);
-    const auto ctx = static_cast<std::size_t>(params.context);
-    std::vector<std::uint8_t> is_match_line(file_lines.size(), 0);
-    std::vector<std::uint8_t> emit_line(file_lines.size(), 0);
-    for (const std::size_t idx : matched_indices) {
-      is_match_line[idx] = 1;
-      const std::size_t start = idx > ctx ? idx - ctx : 0;
-      const std::size_t end = std::min(file_lines.size() - 1, idx + ctx);
-      for (std::size_t j = start; j <= end; ++j) {
-        emit_line[j] = 1;
-      }
-    }
-    for (std::size_t idx = 0; idx < file_lines.size(); ++idx) {
-      if (emit_line[idx] == 0) {
-        continue;
-      }
-      const char sep = is_match_line[idx] != 0 ? ':' : '-';
-      output_lines.push_back(
-          rel + sep + std::to_string(idx + 1) + sep + " " +
-          TruncateGrepLine(file_lines[idx], lines_truncated));
-    }
+  if (matched_idx.empty()) return pike::Ok();
+  const std::string rel = FormatGrepPath(file_path, search_path, is_directory);
+  const auto ctx = static_cast<std::size_t>(params.context);
+  std::vector<std::uint8_t> is_m(file_lines.size(), 0),
+      emit(file_lines.size(), 0);
+  for (const std::size_t idx : matched_idx) {
+    is_m[idx] = 1;
+    const std::size_t s = idx > ctx ? idx - ctx : 0;
+    const std::size_t e = std::min(file_lines.size() - 1, idx + ctx);
+    for (std::size_t j = s; j <= e; ++j) emit[j] = 1;
+  }
+  for (std::size_t idx = 0; idx < file_lines.size(); ++idx) {
+    if (emit[idx] == 0) continue;
+    const char sep = is_m[idx] != 0 ? ':' : '-';
+    output_lines.push_back(rel + sep + std::to_string(idx + 1) + sep + " " +
+                           TruncateGrepLine(file_lines[idx], lines_truncated));
   }
   return pike::Ok();
 }
@@ -582,38 +391,27 @@ pike::Result<std::string> FallbackGrep(const GrepParams& params,
   }
   const std::uint64_t effective_limit =
       std::max<std::uint64_t>(1, params.limit);
-  const std::vector<std::string> files =
-      CollectFallbackGrepFiles(params, search_path, is_directory, cancel_token);
-  if (cancel_token.IsCancelled()) {
-    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
-  }
+  PIKE_ASSIGN_OR_RETURN(const auto files,
+                        CollectGrepCandidateFiles(params, search_path,
+                                                  is_directory, cancel_token));
   const std::string needle =
       params.ignore_case ? pike::ToLowerAscii(params.pattern) : params.pattern;
-
   std::vector<std::string> output_lines;
   std::uint64_t match_count = 0;
-  bool match_limit_reached = false;
-  bool lines_truncated = false;
+  bool match_limit_reached = false, lines_truncated = false;
   for (const std::string& file_path : files) {
     if (cancel_token.IsCancelled()) {
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
-    PIKE_TRY(ScanFallbackGrepFile(params, file_path, search_path, is_directory,
-                                  needle, effective_limit, cancel_token,
-                                  match_count, match_limit_reached,
-                                  lines_truncated, output_lines));
-    if (match_limit_reached) {
-      break;
-    }
+    PIKE_TRY(ScanFileForFallbackGrep(
+        file_path, params, search_path, is_directory, needle, effective_limit,
+        cancel_token, match_count, match_limit_reached, lines_truncated,
+        output_lines));
+    if (match_limit_reached) break;
   }
-  if (cancel_token.IsCancelled()) {
-    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
-  }
-  if (match_count == 0) {
-    return std::string{"No matches found"};
-  }
-  return FinalizeGrepOutput(output_lines, effective_limit, match_limit_reached,
-                            lines_truncated);
+  if (match_count == 0) return std::string{"No matches found"};
+  return FinalizeBoundedLines(output_lines, "matches", effective_limit,
+                              match_limit_reached, true, lines_truncated);
 }
 
 pike::Result<std::string> FallbackFind(const FindParams& params,
@@ -624,12 +422,10 @@ pike::Result<std::string> FallbackFind(const FindParams& params,
   }
   const std::uint64_t effective_limit =
       std::max<std::uint64_t>(1, params.limit);
-  std::string pat = params.pattern;
-  while (pat.starts_with("./")) {
-    pat.erase(0, 2);
-  }
+  std::string pat = StripLeadingDotSlash(params.pattern);
   const bool is_path_pattern = pat.find('/') != std::string::npos;
-  const bool ignore_case = IsAllLowercase(pat);
+  const bool ignore_case = std::none_of(
+      pat.begin(), pat.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
 
   std::vector<std::string> results;
   bool limit_reached = false;
@@ -639,15 +435,14 @@ pike::Result<std::string> FallbackFind(const FindParams& params,
     if (cancel_token.IsCancelled()) {
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
-    if (it->path().filename() == ".git" ||
-        it->path().filename() == "node_modules") {
+    const auto fname = it->path().filename();
+    if (fname == ".git" || fname == "node_modules") {
       it.disable_recursion_pending();
       continue;
     }
     const std::string rel = RelativizePath(it->path().string(), search_path);
-    const std::string target =
-        is_path_pattern ? rel : it->path().filename().string();
-    if (!MatchGlobSimple(pat, target, ignore_case)) {
+    if (!MatchGlobSimple(pat, is_path_pattern ? rel : fname.string(),
+                         ignore_case)) {
       continue;
     }
     if (results.size() >= effective_limit) {
@@ -656,10 +451,9 @@ pike::Result<std::string> FallbackFind(const FindParams& params,
     }
     results.push_back(rel);
   }
-  if (cancel_token.IsCancelled()) {
-    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
-  }
-  return FinalizeFindOutput(results, effective_limit, limit_reached);
+  if (results.empty()) return std::string{"No files found matching pattern"};
+  return FinalizeBoundedLines(results, "results", effective_limit,
+                              limit_reached, true);
 }
 
 struct FallbackAsyncState {
@@ -669,17 +463,10 @@ struct FallbackAsyncState {
   bool done{false};
 
   void Complete(pike::Result<std::string> res) {
-    if (done) {
-      return;
-    }
+    if (done) return;
     done = true;
-    auto cb = std::move(on_complete);
-    if (cb) {
-      cb(std::move(res));
-    }
-    if (loop != nullptr && op != 0) {
-      loop->Complete(op);
-    }
+    if (auto cb = std::move(on_complete)) cb(std::move(res));
+    if (loop != nullptr && op != 0) loop->Complete(op);
   }
 };
 
@@ -687,7 +474,7 @@ pike::Task<void> RunOffloadedSearchFallback(
     std::shared_ptr<FallbackAsyncState> state, pike::OffloadPool* pool,
     pike::CancelToken token,
     std::move_only_function<pike::Result<std::string>()> work) {
-  pike::Result<std::string> res = co_await pool->Run(std::move(work), token);
+  auto res = co_await pool->Run(std::move(work), token);
   if (!res.has_value() && res.error().code == pike::ErrorCode::kCancelled) {
     state->Complete(
         pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted"));
@@ -702,16 +489,12 @@ pike::AsyncOp StartOffloadedFallback(pike::EventLoop& loop,
                                      SearchCallback on_complete,
                                      WorkFactory make_work) {
   if (offload_pool == nullptr) {
-    if (on_complete) {
-      on_complete(make_work(pike::CancelToken{}));
-    }
+    if (on_complete) on_complete(make_work(pike::CancelToken{}));
     return {};
   }
   const pike::OpId op = loop.CreateOp();
-  auto state = std::make_shared<FallbackAsyncState>();
-  state->loop = &loop;
-  state->op = op;
-  state->on_complete = std::move(on_complete);
+  auto state = std::make_shared<FallbackAsyncState>(
+      FallbackAsyncState{&loop, op, std::move(on_complete), false});
   auto cancel_src = std::make_shared<pike::CancelSource>();
   const pike::CancelToken tok = cancel_src->Token();
   auto task_op = std::make_shared<pike::AsyncOp>(pike::StartTask(
@@ -770,109 +553,38 @@ pike::AsyncOp SpawnSearchProc(pike::ProcDriver& procs,
       std::move(argv), std::move(spawn_cfg), {},
       [cb_ptr, on_outcome = std::move(on_outcome)](
           pike::OpId, const pike::ProcDriver::Outcome& outcome) mutable {
-        if (!*cb_ptr) {
-          return;
-        }
-        auto cb = std::move(*cb_ptr);
-        cb(on_outcome(outcome));
+        if (auto cb = std::move(*cb_ptr)) cb(on_outcome(outcome));
       });
   if (!spawned.has_value()) {
-    if (*cb_ptr) {
-      (*cb_ptr)(std::unexpected(spawned.error()));
-    }
+    if (*cb_ptr) (*cb_ptr)(std::unexpected(spawned.error()));
     return {};
   }
   const pike::OpId op = *spawned;
-  return pike::AsyncOp{
-      .op = op,
-      .cancel = [&procs, op]() { (void)procs.Cancel(op); },
-  };
+  return pike::AsyncOp{.op = op,
+                       .cancel = [&procs, op]() { (void)procs.Cancel(op); }};
 }
 
 bool IsInsideGitRepo(const std::string& search_path) {
   for (std::string cur = search_path;;) {
     struct stat git_st{};
-    if (::stat((cur + "/.git").c_str(), &git_st) == 0) {
-      return true;
-    }
+    if (::stat((cur + "/.git").c_str(), &git_st) == 0) return true;
     const std::string parent = pike::DirectoryOfPath(cur);
-    if (parent == cur || parent == ".") {
-      return false;
-    }
+    if (parent == cur || parent == ".") return false;
     cur = parent;
   }
 }
 
-std::vector<std::string> BuildFdArgv(const std::string& fd_path,
-                                     const FindParams& params,
-                                     const std::string& search_path,
-                                     std::uint64_t effective_limit) {
-  std::vector<std::string> argv{fd_path, "--color=never", "--hidden"};
-  if (!IsInsideGitRepo(search_path)) {
-    argv.push_back("--no-require-git");
-  }
-  std::string effective_pattern = params.pattern;
-  while (effective_pattern.starts_with("./")) {
-    effective_pattern.erase(0, 2);
-  }
-  const bool is_path_pattern = effective_pattern.find('/') != std::string::npos;
-  const bool ignore_case = IsAllLowercase(effective_pattern);
-  const bool is_relative_path =
-      is_path_pattern && !effective_pattern.starts_with('/');
-
-  argv.push_back("--glob");
-  argv.push_back("--max-results");
-  argv.push_back(std::to_string(effective_limit + 1));
-  if (is_path_pattern) {
-    argv.push_back("--full-path");
-  }
-  if (is_relative_path) {
-    effective_pattern = EscapeFdGlob(search_path) + "/" + effective_pattern;
-    if (ignore_case) {
-      argv.push_back("--ignore-case");
+std::string EscapeFdGlob(std::string_view path) {
+  while (!path.empty() && path.back() == '/') path.remove_suffix(1);
+  std::string out;
+  out.reserve(path.size() + 8);
+  for (const char c : path) {
+    if (std::string_view{"\\*?[]{}"}.find(c) != std::string_view::npos) {
+      out.push_back('\\');
     }
+    out.push_back(c);
   }
-  argv.push_back("--");
-  argv.push_back(effective_pattern);
-  argv.push_back(search_path);
-  return argv;
-}
-
-pike::Result<std::string> FormatFdOutcome(
-    const pike::ProcDriver::Outcome& outcome, const std::string& search_path,
-    std::uint64_t effective_limit) {
-  if (auto err = CheckCommonProcError(outcome, "find", "fd"); err.has_value()) {
-    return std::unexpected(std::move(*err));
-  }
-  std::vector<std::string> results;
-  bool limit_reached = false;
-  std::size_t pos = 0;
-  while (pos < outcome.stdout_data.size()) {
-    const std::size_t nl = outcome.stdout_data.find('\n', pos);
-    std::string line = nl == std::string::npos
-                           ? outcome.stdout_data.substr(pos)
-                           : outcome.stdout_data.substr(pos, nl - pos);
-    pos = nl == std::string::npos ? outcome.stdout_data.size() : nl + 1;
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-      line.pop_back();
-    }
-    if (line.empty()) {
-      continue;
-    }
-    if (results.size() >= effective_limit) {
-      limit_reached = true;
-      break;
-    }
-    results.push_back(RelativizePath(line, search_path));
-  }
-
-  if ((outcome.reason != pike::ProcDriver::ExitReason::kExited ||
-       outcome.exit_code != 0) &&
-      results.empty()) {
-    return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
-                      FormatProcStderrFallback(outcome, "fd"));
-  }
-  return FinalizeFindOutput(results, effective_limit, limit_reached);
+  return out;
 }
 
 }  // namespace
@@ -888,7 +600,6 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "Not a directory: " + resolved_dir);
   }
-
   DIR* dir = ::opendir(resolved_dir.c_str());
   if (dir == nullptr) {
     return pike::Fail(
@@ -898,17 +609,13 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
 
   const std::uint64_t effective_limit = std::max<std::uint64_t>(1, limit);
   const std::size_t scan_cap = std::max<std::size_t>(
-      kMaxLsScanEntries, effective_limit < kMaxLsScanEntries
-                             ? kMaxLsScanEntries
-                             : static_cast<std::size_t>(std::min<std::uint64_t>(
-                                   effective_limit + 1, 131072)));
+      kMaxLsScanEntries, static_cast<std::size_t>(std::min<std::uint64_t>(
+                             effective_limit + 1, 131072)));
   std::vector<std::string> entries;
   bool scan_cap_reached = false;
   while (struct dirent* ent = ::readdir(dir)) {
     const std::string_view name{ent->d_name};
-    if (name == "." || name == "..") {
-      continue;
-    }
+    if (name == "." || name == "..") continue;
     if (entries.size() >= scan_cap) {
       scan_cap_reached = true;
       break;
@@ -918,7 +625,6 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
   ::closedir(dir);
 
   std::sort(entries.begin(), entries.end(), CaseInsensitiveLess);
-
   std::vector<std::string> results;
   bool entry_limit_reached = scan_cap_reached;
   for (const std::string& entry : entries) {
@@ -926,32 +632,15 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
       entry_limit_reached = true;
       break;
     }
-    const std::string full = JoinPath(resolved_dir, entry);
+    const std::string full =
+        resolved_dir == "/" ? ("/" + entry) : (resolved_dir + "/" + entry);
     struct stat est{};
-    if (::stat(full.c_str(), &est) != 0) {
-      continue;
-    }
+    if (::stat(full.c_str(), &est) != 0) continue;
     results.push_back(S_ISDIR(est.st_mode) ? (entry + "/") : entry);
   }
-
-  if (results.empty()) {
-    return std::string{"(empty directory)"};
-  }
-
-  bool byte_truncated = false;
-  std::string output =
-      JoinAndTruncateBytes(results, kDefaultMaxBytes, byte_truncated);
-  std::vector<std::string> notices;
-  if (entry_limit_reached) {
-    notices.push_back(std::to_string(effective_limit) +
-                      " entries limit reached. Use limit=" +
-                      std::to_string(effective_limit * 2) + " for more");
-  }
-  if (byte_truncated) {
-    notices.push_back(FormatSize(kDefaultMaxBytes) + " limit reached");
-  }
-  AppendNotices(output, notices);
-  return output;
+  if (results.empty()) return std::string{"(empty directory)"};
+  return FinalizeBoundedLines(results, "entries", effective_limit,
+                              entry_limit_reached, false);
 }
 
 pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
@@ -971,24 +660,19 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   const std::uint64_t effective_limit =
       std::max<std::uint64_t>(1, params.limit);
 
-  const std::optional<std::string> rg_path = FindExecutableInPath("rg");
+  const auto rg_path = FindExecutableInPath("rg");
   if (!rg_path.has_value()) {
     return StartOffloadedFallback(
         loop, offload_pool, std::move(on_complete),
-        [params_copy = params, path_copy = search_path,
-         is_directory](const pike::CancelToken& tok) {
-          return FallbackGrep(params_copy, path_copy, is_directory, tok);
+        [params, search_path, is_directory](const pike::CancelToken& tok) {
+          return FallbackGrep(params, search_path, is_directory, tok);
         });
   }
 
   std::vector<std::string> argv{*rg_path,        "--no-config",   "--json",
                                 "--line-number", "--color=never", "--hidden"};
-  if (params.ignore_case) {
-    argv.push_back("--ignore-case");
-  }
-  if (params.literal) {
-    argv.push_back("--fixed-strings");
-  }
+  if (params.ignore_case) argv.push_back("--ignore-case");
+  if (params.literal) argv.push_back("--fixed-strings");
   if (params.glob.has_value() && !params.glob->empty()) {
     argv.push_back("--glob");
     argv.push_back(StripLeadingDotSlash(*params.glob));
@@ -1001,19 +685,16 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   argv.push_back(params.pattern);
   argv.push_back(is_directory ? "." : search_path);
 
-  pike::ProcDriver::SpawnConfig spawn_cfg{};
-  spawn_cfg.max_output_bytes = std::size_t{4} << 20;
-  if (is_directory) {
-    spawn_cfg.working_directory = search_path;
-  }
+  pike::ProcDriver::SpawnConfig spawn_cfg{.max_output_bytes = std::size_t{4}
+                                                              << 20};
+  if (is_directory) spawn_cfg.working_directory = search_path;
 
   return SpawnSearchProc(
       procs, std::move(argv), std::move(spawn_cfg), std::move(on_complete),
       [search_path, is_directory, effective_limit,
        context_value = params.context](const pike::ProcDriver::Outcome& outcome)
           -> pike::Result<std::string> {
-        if (auto err = CheckCommonProcError(outcome, "grep", "rg");
-            err.has_value()) {
+        if (auto err = CheckCommonProcError(outcome, "grep", "rg")) {
           return std::unexpected(std::move(*err));
         }
         if (outcome.reason != pike::ProcDriver::ExitReason::kExited ||
@@ -1042,23 +723,71 @@ pike::AsyncOp StartFind(pike::EventLoop& loop, pike::ProcDriver& procs,
   const std::uint64_t effective_limit =
       std::max<std::uint64_t>(1, params.limit);
 
-  const std::optional<std::string> fd_path = FindExecutableInPath("fd");
+  const auto fd_path = FindExecutableInPath("fd");
   if (!fd_path.has_value()) {
     return StartOffloadedFallback(
         loop, offload_pool, std::move(on_complete),
-        [params_copy = params,
-         path_copy = search_path](const pike::CancelToken& tok) {
-          return FallbackFind(params_copy, path_copy, tok);
+        [params, search_path](const pike::CancelToken& tok) {
+          return FallbackFind(params, search_path, tok);
         });
   }
 
-  pike::ProcDriver::SpawnConfig spawn_cfg{};
-  spawn_cfg.max_output_bytes = std::size_t{4} << 20;
+  std::vector<std::string> argv{*fd_path, "--color=never", "--hidden"};
+  if (!IsInsideGitRepo(search_path)) argv.push_back("--no-require-git");
+  std::string pat = StripLeadingDotSlash(params.pattern);
+  const bool is_path_pattern = pat.find('/') != std::string::npos;
+  const bool ignore_case = std::none_of(
+      pat.begin(), pat.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+  argv.push_back("--glob");
+  argv.push_back("--max-results");
+  argv.push_back(std::to_string(effective_limit + 1));
+  if (is_path_pattern) argv.push_back("--full-path");
+  if (is_path_pattern && !pat.starts_with('/')) {
+    pat = EscapeFdGlob(search_path) + "/" + pat;
+    if (ignore_case) argv.push_back("--ignore-case");
+  }
+  argv.push_back("--");
+  argv.push_back(std::move(pat));
+  argv.push_back(search_path);
+
   return SpawnSearchProc(
-      procs, BuildFdArgv(*fd_path, params, search_path, effective_limit),
-      std::move(spawn_cfg), std::move(on_complete),
-      [search_path, effective_limit](const pike::ProcDriver::Outcome& outcome) {
-        return FormatFdOutcome(outcome, search_path, effective_limit);
+      procs, std::move(argv),
+      pike::ProcDriver::SpawnConfig{.max_output_bytes = std::size_t{4} << 20},
+      std::move(on_complete),
+      [search_path, effective_limit](const pike::ProcDriver::Outcome& outcome)
+          -> pike::Result<std::string> {
+        if (auto err = CheckCommonProcError(outcome, "find", "fd")) {
+          return std::unexpected(std::move(*err));
+        }
+        std::vector<std::string> results;
+        bool limit_reached = false;
+        for (std::size_t pos = 0; pos < outcome.stdout_data.size();) {
+          const std::size_t nl = outcome.stdout_data.find('\n', pos);
+          std::string line = nl == std::string::npos
+                                 ? outcome.stdout_data.substr(pos)
+                                 : outcome.stdout_data.substr(pos, nl - pos);
+          pos = nl == std::string::npos ? outcome.stdout_data.size() : nl + 1;
+          while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+          }
+          if (line.empty()) continue;
+          if (results.size() >= effective_limit) {
+            limit_reached = true;
+            break;
+          }
+          results.push_back(RelativizePath(line, search_path));
+        }
+        if ((outcome.reason != pike::ProcDriver::ExitReason::kExited ||
+             outcome.exit_code != 0) &&
+            results.empty()) {
+          return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                            FormatProcStderrFallback(outcome, "fd"));
+        }
+        if (results.empty()) {
+          return std::string{"No files found matching pattern"};
+        }
+        return FinalizeBoundedLines(results, "results", effective_limit,
+                                    limit_reached, true);
       });
 }
 
