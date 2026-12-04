@@ -669,6 +669,144 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "TuiSession: fullscreen mouse selection snaps wide CJK boundaries without "
+    "corrupting or shifting rows") {
+  ScopedEnv env_osc52{"PIKE_CLIPBOARD_OSC52", "1"};
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  TuiHarness h{
+      {MakeTextSse("| 项目 | 说明 |\\n| --- | --- |\\n"
+                   "| ADR-0002 | 三阶段消息模型 + 单一 `ReadModel` |\\n"
+                   "| ADR-0007 | 追加式 JSONL session store |\\n")},
+      opts,
+      90,
+      20};
+
+  h.SubmitLine("show summary");
+  REQUIRE(pike::test::PumpUntil(h.channel->Loop(), [&] {
+    return h.channel->Snapshot().quiescent() &&
+           h.vt.Contains("三阶段消息模型") && h.vt.Contains("追加式 JSONL");
+  }));
+
+  int row_adr2 = -1;
+  int row_adr7 = -1;
+  for (int r = 0; r < h.vt.Rows(); ++r) {
+    const std::string line = h.vt.Row(r);
+    if (line.find("三阶段消息模型") != std::string::npos) {
+      row_adr2 = r;
+    } else if (line.find("追加式 JSONL") != std::string::npos) {
+      row_adr7 = r;
+    }
+  }
+  REQUIRE(row_adr2 >= 0);
+  REQUIRE(row_adr7 > row_adr2);
+  const std::string before_adr2 = h.vt.Row(row_adr2);
+  const std::string before_adr7 = h.vt.Row(row_adr7);
+
+  // Locate display column of '三' in `before_adr2` (ASCII + single-width box
+  // drawing precedes it: " │ ADR-0002 │ ").
+  const std::size_t san_byte = before_adr2.find("三");
+  REQUIRE(san_byte != std::string::npos);
+  int san_col = 0;
+  for (std::size_t i = 0; i < san_byte;) {
+    const unsigned char ch = static_cast<unsigned char>(before_adr2[i]);
+    if (ch < 0x80) {
+      ++i;
+      ++san_col;
+    } else if ((ch & 0xE0) == 0xC0) {
+      i += 2;
+      ++san_col;
+    } else if ((ch & 0xF0) == 0xE0) {
+      i += 3;
+      ++san_col;  // Box-drawing '│' is single-width.
+    } else {
+      i += 4;
+      ++san_col;
+    }
+  }
+  // Display columns starting at san_col:
+  //   '三': [san_col,     san_col + 2)
+  //   '阶': [san_col + 2, san_col + 4)
+  //   '段': [san_col + 4, san_col + 6)
+  //   '消': [san_col + 6, san_col + 8)
+  // On row_adr7, the same table column starts with:
+  //   '追': [san_col,     san_col + 2)
+  //   '加': [san_col + 2, san_col + 4)
+  //   '式': [san_col + 4, san_col + 6)
+
+  auto sgr_mouse = [](int btn, int col_0, int row_0, char final_ch) {
+    return "\x1b[<" + std::to_string(btn) + ";" + std::to_string(col_0 + 1) +
+           ";" + std::to_string(row_0 + 1) + std::string(1, final_ch);
+  };
+  auto last_osc52 = [&]() -> std::string {
+    for (auto it = h.vt.OscPayloads().rbegin(); it != h.vt.OscPayloads().rend();
+         ++it) {
+      if (it->starts_with("52;c;")) {
+        return *it;
+      }
+    }
+    return {};
+  };
+
+  SUBCASE(
+      "mid-glyph start and end expand to whole graphemes without shifting "
+      "table borders") {
+    // Start on right cell of '阶' (san_col + 3) and drag to right cell of '段'
+    // (san_col + 5): previously replaced both wide chars with spaces and
+    // shifted the rest of the table row left by 2 columns.
+    h.vt.ClearRawOutput();
+    h.Type(sgr_mouse(0, san_col + 3, row_adr2, 'M') +
+           sgr_mouse(32, san_col + 5, row_adr2, 'M'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    CHECK(h.vt.RawOutput().find("\x1b[7m阶段\x1b[27m") != std::string::npos);
+    h.Type(sgr_mouse(0, san_col + 5, row_adr2, 'm'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    // base64("阶段") = "6Zi25q61"
+    CHECK(last_osc52() == "52;c;6Zi25q61");
+  }
+
+  SUBCASE("single-cell drag inside either half of a wide glyph selects it") {
+    // Left half of '阶': [san_col + 2, san_col + 3)
+    h.vt.ClearRawOutput();
+    h.Type(sgr_mouse(0, san_col + 2, row_adr2, 'M') +
+           sgr_mouse(32, san_col + 3, row_adr2, 'M'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    CHECK(h.vt.RawOutput().find("\x1b[7m阶\x1b[27m") != std::string::npos);
+    h.Type(sgr_mouse(0, san_col + 3, row_adr2, 'm'));
+    // base64("阶") = "6Zi2"
+    CHECK(last_osc52() == "52;c;6Zi2");
+
+    // Right half of '段' dragged right-to-left to right half of '三':
+    // raw [san_col + 1, san_col + 5) -> snaps to "三阶段".
+    h.vt.ClearRawOutput();
+    h.Type(sgr_mouse(0, san_col + 5, row_adr2, 'M') +
+           sgr_mouse(32, san_col + 1, row_adr2, 'M'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    CHECK(h.vt.RawOutput().find("\x1b[7m三阶段\x1b[27m") != std::string::npos);
+    h.Type(sgr_mouse(0, san_col + 1, row_adr2, 'm'));
+    // base64("三阶段") = "5LiJ6Zi25q61"
+    CHECK(last_osc52() == "52;c;5LiJ6Zi25q61");
+  }
+
+  SUBCASE("multi-line drag across mid-glyph boundaries preserves both rows") {
+    h.vt.ClearRawOutput();
+    h.Type(sgr_mouse(0, san_col + 3, row_adr2, 'M') +
+           sgr_mouse(32, san_col + 3, row_adr7, 'M'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    CHECK(h.vt.Row(row_adr7) == before_adr7);
+    h.Type(sgr_mouse(0, san_col + 3, row_adr7, 'm'));
+    CHECK(h.vt.Row(row_adr2) == before_adr2);
+    CHECK(h.vt.Row(row_adr7) == before_adr7);
+    // Start row must begin at whole '阶' (no leading space) and end row must
+    // include whole '加' (san_col + 3 is right cell of '加').
+    const std::string osc = last_osc52();
+    REQUIRE(osc.starts_with("52;c;"));
+    // Verify the highlight on row_adr7 included whole "追加".
+    CHECK(h.vt.RawOutput().find("追加\x1b[27m") != std::string::npos);
+  }
+}
+
+TEST_CASE(
     "TuiSession: fullscreen transcript search finds UTF-8 matches, navigates "
     "matches, and handles resize and close cleanly") {
   auto make_utf8_body = []() {

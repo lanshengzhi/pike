@@ -507,7 +507,10 @@ std::optional<std::string> FullscreenViewport::SelectedText() const {
     const int start_col = (r == r0) ? std::max(0, c0) : 0;
     const int end_col = (r == r1) ? std::max(start_col, c1)
                                   : std::max(width_, VisibleWidth(raw));
-    std::string piece = StripAnsi(SliceByColumn(raw, start_col, end_col).text);
+    const ColumnRange aligned =
+        ExpandColumnRangeToGraphemes(raw, start_col, end_col);
+    std::string piece =
+        StripAnsi(SliceByColumn(raw, aligned.start_col, aligned.end_col).text);
     while (!piece.empty() && piece.back() == ' ') {
       piece.pop_back();
     }
@@ -539,13 +542,19 @@ std::string FullscreenViewport::ApplySelectionHighlight(
   const int start_col = (doc_row == r0) ? std::max(0, c0) : 0;
   const int end_col =
       (doc_row == r1) ? std::clamp(c1, start_col, max_width) : max_width;
-  if (end_col <= start_col) {
+  const ColumnRange aligned =
+      ExpandColumnRangeToGraphemes(line, start_col, end_col, max_width);
+  if (aligned.end_col <= aligned.start_col) {
     return std::string{line};
   }
-  const SlicedSegment left = SliceByColumn(line, 0, start_col);
-  const SlicedSegment mid = SliceByColumn(line, start_col, end_col);
-  const SlicedSegment right = SliceByColumn(line, end_col, max_width);
+  const SlicedSegment left = SliceByColumn(line, 0, aligned.start_col);
+  const SlicedSegment mid =
+      SliceByColumn(line, aligned.start_col, aligned.end_col);
+  const SlicedSegment right = SliceByColumn(line, aligned.end_col, max_width);
   const std::string plain_mid = StripAnsi(mid.text);
+  if (plain_mid.empty()) {
+    return std::string{line};
+  }
   const std::string highlighted =
       theme != nullptr
           ? theme->Bg(ThemeToken::kSelectedBg, theme->Inverse(plain_mid))
@@ -606,12 +615,15 @@ std::string FullscreenViewport::ApplySearchHighlightsForRow(
     const int capped_w = std::min(max_width, full_w);
     const int s = std::min(r.start_col, capped_w);
     const int e = std::min(r.end_col, capped_w);
-    if (e <= s) {
+    const ColumnRange aligned =
+        ExpandColumnRangeToGraphemes(out, s, e, capped_w);
+    if (aligned.end_col <= aligned.start_col) {
       continue;
     }
-    const SlicedSegment left = SliceByColumn(out, 0, s);
-    const SlicedSegment mid = SliceByColumn(out, s, e);
-    const SlicedSegment right = SliceByColumn(out, e, full_w);
+    const SlicedSegment left = SliceByColumn(out, 0, aligned.start_col);
+    const SlicedSegment mid =
+        SliceByColumn(out, aligned.start_col, aligned.end_col);
+    const SlicedSegment right = SliceByColumn(out, aligned.end_col, full_w);
     out = left.text + StyleSearchMatch(StripAnsi(mid.text), r.current, theme) +
           right.text;
   }

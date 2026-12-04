@@ -350,6 +350,62 @@ std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
   return lines;
 }
 
+ColumnRange ExpandColumnRangeToGraphemes(std::string_view line, int start_col,
+                                         int end_col, int max_width) {
+  if (start_col < 0) {
+    start_col = 0;
+  }
+  if (max_width >= 0) {
+    end_col = std::min(end_col, max_width);
+  }
+  if (end_col <= start_col || end_col <= 0) {
+    return {.start_col = start_col, .end_col = start_col};
+  }
+
+  int aligned_start = start_col;
+  int aligned_end = end_col;
+  int col = 0;
+  std::size_t pos = 0;
+  while (pos < line.size()) {
+    if (line[pos] == '\x1b') {
+      pos += MatchAnsiSequence(line, pos);
+      continue;
+    }
+    if (line[pos] == '\n' || line[pos] == '\r') {
+      ++pos;
+      continue;
+    }
+    const Grapheme g = NextGrapheme(line, pos);
+    const int next_col = col + g.width;
+    if (max_width >= 0 && next_col > max_width) {
+      if (aligned_start > col) {
+        aligned_start = col;
+      }
+      if (aligned_end > col) {
+        aligned_end = col;
+      }
+      break;
+    }
+    if (g.width > 0) {
+      if (col < start_col && next_col > start_col) {
+        aligned_start = col;
+      }
+      if (col < end_col && next_col > end_col) {
+        aligned_end = next_col;
+      }
+    }
+    col = next_col;
+    pos = g.end;
+    if (col >= end_col) {
+      break;
+    }
+  }
+  if (aligned_end <= aligned_start) {
+    return {.start_col = aligned_start, .end_col = aligned_start};
+  }
+  return {.start_col = aligned_start, .end_col = aligned_end};
+}
+
 SlicedSegment SliceByColumn(std::string_view line, int start_col, int end_col) {
   SlicedSegment out;
   if (end_col <= start_col || end_col <= 0) {
@@ -381,7 +437,7 @@ SlicedSegment SliceByColumn(std::string_view line, int start_col, int end_col) {
     }
     const Grapheme g = NextGrapheme(line, pos);
     const int next_col = col + g.width;
-    if (next_col > end_col) {
+    if (next_col > end_col || (g.width == 0 && col >= end_col)) {
       break;
     }
     if (col >= start_col) {

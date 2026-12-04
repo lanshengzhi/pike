@@ -30,6 +30,20 @@ struct SlicedSegment {
   int width{0};
 };
 
+struct ColumnRange {
+  int start_col{0};
+  int end_col{0};
+};
+
+// Expands a half-open display-column range `[start_col, end_col)` to whole
+// grapheme cluster boundaries in `line` so adjacent `SliceByColumn` calls never
+// split a multi-column grapheme. When `max_width >= 0`, graphemes extending
+// past `max_width` are excluded instead of expanding `end_col` past it.
+[[nodiscard]] ColumnRange ExpandColumnRangeToGraphemes(std::string_view line,
+                                                       int start_col,
+                                                       int end_col,
+                                                       int max_width = -1);
+
 // Extracts columns `[start_col, end_col)` from an ANSI-styled line, preserving
 // active SGR and OSC 8 state and closing open styling at the end of the slice.
 [[nodiscard]] SlicedSegment SliceByColumn(std::string_view line, int start_col,
