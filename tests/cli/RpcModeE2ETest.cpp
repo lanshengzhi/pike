@@ -174,12 +174,14 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
          R"({"id":"unknown","type":"unknown_op"})",
          R"({"type":"extension_ui_response","id":"ui-1","confirmed":true})",
          "not valid json secret-token-xyz",
+         R"({"id":"bad_bool","type":"set_auto_compaction","enabled":"yes"})",
+         R"({"id":"no_type","type":""})", R"({"id":null,"type":"get_state"})",
          R"({"id":"unsupported","type":"export_html"})"}) {
       proc.SendLine(request);
     }
     const auto responses = read_through("unsupported");
-    for (const char* id :
-         {"abbreviated", "uppercase", "bad_queue", "unknown", "unsupported"}) {
+    for (const char* id : {"abbreviated", "uppercase", "bad_queue", "unknown",
+                           "no_type", "unsupported"}) {
       const auto* response = FindResp(responses, id);
       REQUIRE(response != nullptr);
       CHECK(response->GetBool("success") == false);
@@ -190,7 +192,11 @@ TEST_CASE("RPC mode E2E: settings, resource commands, and invalid requests") {
     CHECK_FALSE(std::ranges::any_of(responses, [](const auto& event) {
       return event.GetString("id") == "ui-1";
     }));
-    CHECK(responses.size() == 6U);
+    CHECK(std::ranges::any_of(responses, [](const auto& event) {
+      return event.GetString("command") == "get_state" &&
+             event.GetBool("success") == true && !event.Contains("id");
+    }));
+    CHECK(responses.size() == 9U);
     const auto parse = std::ranges::find_if(responses, [](const auto& event) {
       return event.GetString("type") == "response" &&
              event.GetString("command") == "parse";

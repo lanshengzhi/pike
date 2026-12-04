@@ -191,6 +191,11 @@ TEST_CASE(
     const auto* servers = doc.GetArray("servers");
     REQUIRE(servers != nullptr);
     CHECK(servers->size() == 2);
+    CHECK(run({"list"}, &out, &err) == 0);
+    CHECK(out.find("local_http  [project]  http  exposure=deferred") !=
+          std::string::npos);
+    CHECK(out.find("user_stdio  [user]  stdio  exposure=deferred  [disabled]  "
+                   "/bin/echo hi") != std::string::npos);
     CHECK(run({"logout", "local_http", "-l"}, &out, &err) == 0);
     CHECK(run({"logout", "user_stdio", "-l"}, &out, &err) == 1);
     CHECK_FALSE(err.empty());
@@ -200,6 +205,8 @@ TEST_CASE(
     for (const std::vector<std::string_view>& bad :
          std::vector<std::vector<std::string_view>>{
              {"list", "--bogus"},
+             {"add"},
+             {"add", "s", "--url"},
              {"add", "s", "--url", "https://x/m", "--oauth-callback-port", "0"},
              {"add", "s", "--url", "https://x/m", "--oauth-client-registration",
               "bad"},
@@ -208,6 +215,9 @@ TEST_CASE(
              {"add", "s", "--transport", "stdio", "--url", "https://x/m"},
              {"add", "s", "--header", "A=B", "--", "/bin/true"},
              {"add", "s", "--env", "K=V", "--url", "https://x/m"},
+             {"remove"},
+             {"remove", "s", "extra"},
+             {"logout", "s", "--timeout", "1"},
          }) {
       CHECK(run(bad, &out, &err) == 2);
     }

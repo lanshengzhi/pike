@@ -2,60 +2,84 @@
 
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelRuntime.hpp"
-#include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ReadModel.hpp"
+#include "pike/support/Json.hpp"
 
-#include <memory>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pike::cli::detail {
 
 // Translates internal `ReadModelEvent` patches into the JSONL agent event
-// stream shared by `--mode json` and `--mode rpc` (`agent_start`, `turn_start`,
-// `message_start`, `message_update`, `message_end`, `tool_execution_*`,
-// `turn_end`, `agent_end`, `agent_settled`, `entry_appended`, `queue_update`,
-// `compaction_*`, `auto_retry_*`, `bash_execution_update`,
-// `session_info_changed`, `thinking_level_changed`).
+// stream shared by `--mode json` and `--mode rpc`.
 class JsonEventEmitter {
  public:
-  JsonEventEmitter();
-  ~JsonEventEmitter();
-
-  JsonEventEmitter(const JsonEventEmitter&) = delete;
-  JsonEventEmitter& operator=(const JsonEventEmitter&) = delete;
-  JsonEventEmitter(JsonEventEmitter&&) = delete;
-  JsonEventEmitter& operator=(JsonEventEmitter&&) = delete;
-
   void Reset();
-
-  // Appends serialized JSONL event lines (without trailing newlines) into
-  // `out_lines`. Collecting lines instead of invoking callbacks inline lets
-  // callers guard lifetimes cleanly between emitted lines.
   void OnEvent(const pike::session::ReadModelEvent& event,
                const pike::session::ReadModelBase& snap,
                std::vector<std::string>& out_lines,
                pike::ai::ModelRuntime::ConstCatalogView catalog);
 
  private:
-  struct State;
-  std::unique_ptr<State> state_;
+  enum class BlockKind : std::uint8_t { kNone = 0, kThinking, kText };
+  struct ActiveToolInfo {
+    std::string tool_name{};
+    pike::json::RawJson args{"{}"};
+  };
+
+  void EnsureTurnStarted(std::vector<std::string>& out);
+  void EnsureAssistantStarted(const pike::session::ReadModelBase& snap,
+                              pike::ai::ModelRuntime::ConstCatalogView catalog,
+                              std::vector<std::string>& out);
+  void CloseActiveBlock(std::vector<std::string>& out);
+  void EmitTurnEnd(std::vector<std::string>& out);
+  void HandleDelta(BlockKind kind, std::string_view text,
+                   const pike::session::ReadModelBase& snap,
+                   pike::ai::ModelRuntime::ConstCatalogView catalog,
+                   std::vector<std::string>& out);
+  void HandleRecordAppended(const pike::session::RecordAppended& p,
+                            const pike::session::ReadModelBase& snap,
+                            pike::ai::ModelRuntime::ConstCatalogView catalog,
+                            std::vector<std::string>& out);
+  void HandleToolCompleted(const pike::session::ToolCompleted& p,
+                           std::vector<std::string>& out);
+  void HandleRunFinished(const pike::session::RunFinished& p,
+                         const pike::session::ReadModelBase& snap,
+                         std::vector<std::string>& out);
+
+  bool in_run_{false}, in_turn_{false}, in_assistant_msg_{false},
+      in_retry_{false};
+  BlockKind active_block_{BlockKind::kNone};
+  std::size_t content_index_{0}, active_tools_in_flight_{0};
+  std::uint32_t retry_attempt_{0};
+  std::string block_buffer_{};
+  pike::ai::TokenUsage current_usage_{};
+  std::unordered_map<std::string, ActiveToolInfo> active_tools_{};
+  std::optional<pike::json::RawJson> last_turn_assistant_{};
+  std::vector<pike::json::RawJson> turn_tool_results_{}, run_messages_{};
 };
 
-// Wire object encoders returning raw JSON strings for RPC data payloads.
-[[nodiscard]] std::string EncodeWireModelJson(
-    const pike::ai::ModelInfo& model,
-    pike::ai::ModelRuntime::ConstCatalogView catalog);
-[[nodiscard]] std::string EncodeWireUsageJson(
-    const pike::ai::TokenUsage& usage);
-[[nodiscard]] std::string EncodeWireSessionStatsJson(
-    const pike::session::SessionStats& stats,
-    const pike::session::ReadModelBase& snap);
-[[nodiscard]] std::string EncodeWireSessionTreeJson(
-    const pike::session::ReadModelBase& snap);
-[[nodiscard]] std::string EncodeWireCompactionResultJson(
-    const pike::session::CompactionFinished& finished);
-[[nodiscard]] std::string FormatWireQueueMode(std::string_view internal_mode);
+void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
+                      std::string_view s);
+void WriteNullableString(pike::json::Writer& w, std::string_view key,
+                         std::string_view s);
+void WriteActiveBackgroundJobJson(pike::json::Writer& w,
+                                  const pike::session::ActiveBackgroundJob& j);
+void WriteWireModelJson(pike::json::Writer& w, const pike::ai::ModelInfo& m,
+                        pike::ai::ModelRuntime::ConstCatalogView catalog);
+void WriteWireSessionStatsJson(pike::json::Writer& w,
+                               const pike::session::SessionStats& stats,
+                               const pike::session::ReadModelBase& snap);
+void WriteWireSessionTreeJson(pike::json::Writer& w,
+                              const pike::session::ReadModelBase& snap);
+void WriteWireCompactionResultJson(
+    pike::json::Writer& w, const pike::session::CompactionFinished& fin);
+[[nodiscard]] std::string_view FormatWireQueueMode(
+    std::string_view internal_mode) noexcept;
 
 }  // namespace pike::cli::detail

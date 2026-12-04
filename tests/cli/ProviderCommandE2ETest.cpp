@@ -188,6 +188,15 @@ TEST_CASE("ProviderCommand E2E: manages provider routes and credentials") {
       CHECK(offline.stdout_text.find("gw-alpha") != std::string::npos);
       CHECK(offline.stdout_text.find("gw-beta") != std::string::npos);
       CHECK(probe_count == before);
+
+      const auto text_table =
+          RunPikeOnLoop(loop, {"provider", "list"}, env, dir.Path());
+      CHECK(text_table.exit_code == 0);
+      CHECK(text_table.stdout_text.find("provider") != std::string::npos);
+      CHECK(text_table.stdout_text.find("endpoint") != std::string::npos);
+      CHECK(text_table.stdout_text.find("local_gw") != std::string::npos);
+      CHECK(text_table.stdout_text.find("ready") != std::string::npos);
+      CHECK(text_table.stdout_text.find("stored") != std::string::npos);
     }
 
     SUBCASE(

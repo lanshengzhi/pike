@@ -13,10 +13,8 @@
 
 namespace pike::cli::detail {
 
-// Owns a local single-threaded EventLoop, an untraced HttpClient, and a
-// disk-backed ModelRuntime for standalone CLI subcommands (`pike provider`,
-// `pike --list-models`). Member order guarantees safe RAII destruction:
-//   runtime -> http -> loop.
+// Owns EventLoop + untraced HttpClient + disk-backed ModelRuntime for
+// standalone CLI subcommands (`pike provider`, `pike --list-models`).
 struct CliModelRuntime {
   pike::EventLoop loop{};
   pike::HttpClient http{pike::HttpClient::CreateUntraced(loop)};
@@ -24,7 +22,6 @@ struct CliModelRuntime {
 
   CliModelRuntime() = default;
   ~CliModelRuntime() = default;
-
   CliModelRuntime(const CliModelRuntime&) = delete;
   CliModelRuntime& operator=(const CliModelRuntime&) = delete;
   CliModelRuntime(CliModelRuntime&&) = delete;
@@ -46,8 +43,6 @@ struct CliModelRuntime {
   }
 };
 
-// CLI-entry helper that synchronously drives one `pike::Task<pike::Result<T>>`
-// to completion on a standalone CLI `EventLoop` via `RunUntil`.
 template <typename T>
 [[nodiscard]] pike::Result<T> RunTaskSync(pike::EventLoop& loop,
                                           pike::Task<pike::Result<T>> task,
@@ -57,9 +52,9 @@ template <typename T>
       loop, std::move(task),
       [&result](pike::Result<T> res) { result = std::move(res); });
   if (!result.has_value() && op.op != 0) {
-    const pike::Status pumped =
-        loop.RunUntil(op.op, pike::EventLoop::Now() + timeout);
-    if (!pumped.has_value()) {
+    if (const pike::Status pumped =
+            loop.RunUntil(op.op, pike::EventLoop::Now() + timeout);
+        !pumped.has_value()) {
       op.Cancel();
       return std::unexpected(pumped.error());
     }

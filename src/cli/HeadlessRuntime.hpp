@@ -1,19 +1,21 @@
 #pragma once
 
+#include "CliUtils.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/PipeFramer.hpp"
 #include "pike/support/Result.hpp"
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <fcntl.h>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -24,19 +26,45 @@
 
 namespace pike::cli::detail {
 
-inline void WriteStderrLine(std::string_view text) {
-  std::fwrite(text.data(), 1, text.size(), stderr);
-  std::fputc('\n', stderr);
-}
-
-// Ensures closed stdout pipes surface `EPIPE` via write() instead of killing
-// the headless process with SIGPIPE.
+inline void WriteStderrLine(std::string_view text) { EmitErr(text); }
 inline void IgnoreSigpipe() noexcept { (void)::signal(SIGPIPE, SIG_IGN); }
 
-// Non-blocking line writer registered on `EventLoop` for stdout JSON/RPC
-// output. Buffers backpressured writes via `EPOLLOUT` (with direct write
-// fallback for regular files) and fails closed on `fcntl`, `epoll`, or `write`
-// errors.
+[[nodiscard]] inline pike::Status EnableNonBlockingFd(int fd,
+                                                      std::string_view label) {
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      pike::StrCat({"fcntl(", label, ", F_GETFL) failed: ",
+                                    std::strerror(errno)}));
+  }
+  if ((flags & O_NONBLOCK) == 0 &&
+      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      pike::StrCat({"fcntl(", label, ", F_SETFL) failed: ",
+                                    std::strerror(errno)}));
+  }
+  return pike::Ok();
+}
+
+[[nodiscard]] inline pike::Result<std::string> ReadAllFromFd(
+    int fd, std::string_view label = "stdin") {
+  std::string content;
+  std::array<char, 8192> buf{};
+  while (true) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n > 0) {
+      content.append(buf.data(), static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      return content;
+    } else if (errno != EINTR) {
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          pike::StrCat({"failed to read ", label, ": ", std::strerror(errno)}));
+    }
+  }
+}
+
+// Non-blocking EventLoop stdout line writer backed by `pike::PipeFramer`.
 class ReactorLineWriter {
  public:
   ReactorLineWriter(pike::EventLoop& loop, int fd,
@@ -44,38 +72,30 @@ class ReactorLineWriter {
                     std::function<void(std::string_view)> on_error)
       : loop_(loop),
         fd_(fd),
+        framer_(
+            {.max_outbound_bytes = std::numeric_limits<std::size_t>::max()}),
         on_drained_(std::move(on_drained)),
         on_error_(std::move(on_error)) {
     IgnoreSigpipe();
     struct stat st{};
     if (::fstat(fd_, &st) != 0) {
       init_error_ = std::string{"fstat failed: "} + std::strerror(errno);
-      return;
-    }
-    is_regular_file_ = S_ISREG(st.st_mode);
-    if (!is_regular_file_) {
-      const int flags = ::fcntl(fd_, F_GETFL, 0);
-      if (flags < 0) {
-        init_error_ =
-            std::string{"fcntl(F_GETFL) failed: "} + std::strerror(errno);
-        return;
-      }
-      if ((flags & O_NONBLOCK) == 0 &&
-          ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) != 0) {
-        init_error_ =
-            std::string{"fcntl(F_SETFL) failed: "} + std::strerror(errno);
+    } else if (!S_ISREG(st.st_mode)) {
+      if (const pike::Status nb = EnableNonBlockingFd(fd_, "stdout");
+          !nb.has_value()) {
+        init_error_ = nb.error().message;
       }
     }
   }
-
   ~ReactorLineWriter() { UnregisterWriteWatch(); }
-
   ReactorLineWriter(const ReactorLineWriter&) = delete;
   ReactorLineWriter& operator=(const ReactorLineWriter&) = delete;
   ReactorLineWriter(ReactorLineWriter&&) = delete;
   ReactorLineWriter& operator=(ReactorLineWriter&&) = delete;
 
-  [[nodiscard]] bool HasPending() const noexcept { return !queue_.empty(); }
+  [[nodiscard]] bool HasPending() const noexcept {
+    return framer_.HasPendingWrite();
+  }
   [[nodiscard]] bool Failed() const noexcept {
     return failed_ || !init_error_.empty();
   }
@@ -84,45 +104,32 @@ class ReactorLineWriter {
   }
 
   void WriteLine(std::string_view line) {
-    if (failed_) {
-      return;
+    if (failed_) return;
+    if (!init_error_.empty()) return ReportError(init_error_);
+    if (const pike::Status enq = framer_.EnqueueLine(line); !enq.has_value()) {
+      return ReportError(enq.error().message);
     }
-    if (!init_error_.empty()) {
-      ReportError(init_error_);
-      return;
-    }
-    std::string framed;
-    framed.reserve(line.size() + 1);
-    framed.append(line);
-    framed.push_back('\n');
-    queue_.push_back(std::move(framed));
     Flush();
   }
 
  private:
   void Flush() {
-    while (!queue_.empty()) {
-      const std::string& front = queue_.front();
-      const char* ptr = front.data() + front_offset_;
-      const std::size_t rem = front.size() - front_offset_;
-      const ssize_t n = ::write(fd_, ptr, rem);
-      if (n > 0) {
-        front_offset_ += static_cast<std::size_t>(n);
-        if (front_offset_ == front.size()) {
-          queue_.pop_front();
-          front_offset_ = 0;
+    const auto res = framer_.FlushToFd(fd_);
+    if (!res.has_value()) return ReportError(res.error().message);
+    if (!*res) {
+      if (!watch_registered_ && !failed_) {
+        const pike::Status reg = loop_.RegisterFd(
+            fd_, EPOLLOUT | EPOLLERR | EPOLLHUP, [this](std::uint32_t ev) {
+              if ((ev & EPOLLERR) != 0U)
+                return ReportError("stdout stream error");
+              Flush();
+            });
+        if (!reg.has_value()) {
+          return ReportError("failed to register stdout EPOLLOUT watch: " +
+                             reg.error().message);
         }
-        continue;
+        watch_registered_ = true;
       }
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        RegisterWriteWatch();
-        return;
-      }
-      const int err = n < 0 ? errno : EIO;
-      ReportError(std::strerror(err));
       return;
     }
     UnregisterWriteWatch();
@@ -130,26 +137,6 @@ class ReactorLineWriter {
       auto cb = on_drained_;
       cb();
     }
-  }
-
-  void RegisterWriteWatch() {
-    if (watch_registered_ || failed_) {
-      return;
-    }
-    const pike::Status reg = loop_.RegisterFd(
-        fd_, EPOLLOUT | EPOLLERR | EPOLLHUP, [this](std::uint32_t events) {
-          if ((events & EPOLLERR) != 0U) {
-            ReportError("stdout stream error");
-            return;
-          }
-          Flush();
-        });
-    if (!reg.has_value()) {
-      ReportError("failed to register stdout EPOLLOUT watch: " +
-                  reg.error().message);
-      return;
-    }
-    watch_registered_ = true;
   }
 
   void UnregisterWriteWatch() {
@@ -161,8 +148,7 @@ class ReactorLineWriter {
 
   void ReportError(std::string_view msg) {
     failed_ = true;
-    queue_.clear();
-    front_offset_ = 0;
+    framer_.ClearOutbound();
     UnregisterWriteWatch();
     if (on_error_) {
       auto cb = on_error_;
@@ -172,31 +158,25 @@ class ReactorLineWriter {
 
   pike::EventLoop& loop_;
   int fd_{-1};
-  bool is_regular_file_{false};
+  pike::PipeFramer framer_{};
   bool watch_registered_{false};
   bool failed_{false};
   std::string init_error_{};
-  std::deque<std::string> queue_{};
-  std::size_t front_offset_{0};
   std::function<void()> on_drained_{};
   std::function<void(std::string_view)> on_error_{};
 };
 
-// Shared startup helper for headless CLI modes (`-p`, `--mode json`,
-// `--mode rpc`): exports agent environment markers, prepares the model catalog,
-// opens `SessionChannel`, and routes OAuth/startup errors to stderr.
 inline pike::Result<std::unique_ptr<pike::frontend::SessionChannel>>
 OpenHeadlessRuntime(pike::frontend::SessionChannel::Options options) {
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
-
   options.prepare_exec_catalog = true;
   return pike::frontend::SessionChannel::Open(
       std::move(options),
       [](std::string_view server_name, std::string_view url) {
-        WriteStderrLine("MCP server '" + std::string{server_name} +
-                        "' requires OAuth authorization; open:\n" +
-                        std::string{url});
+        WriteStderrLine(
+            pike::StrCat({"MCP server '", server_name,
+                          "' requires OAuth authorization; open:\n", url}));
       });
 }
 
