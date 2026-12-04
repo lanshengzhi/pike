@@ -19,19 +19,15 @@
 namespace pike::ai {
 namespace {
 
-using detail::ActiveHttpStreams;
 using detail::FindInt64;
 using detail::FindObj;
 using detail::FindStr;
-using detail::InternalProviderAdapter;
-using detail::LaunchDecoderStream;
-using detail::MakeSseRequest;
-using detail::ParseObjectOrEmpty;
+using detail::FinishRequestJson;
 using detail::ProtocolAdapterConfig;
-using detail::SerializeRoot;
-using detail::StreamCompletionCallback;
 using detail::StreamDecoderBase;
-using detail::StreamEventCallback;
+using detail::StreamingProtocolAdapter;
+using detail::WriteObjectFieldOrEmpty;
+using detail::WriteToolContentField;
 
 constexpr std::string_view kRedactedThinkingPrefix = "redacted_thinking:";
 
@@ -42,87 +38,147 @@ std::int32_t AnthropicThinkingBudget(ThinkingLevel level) noexcept {
   return i < kBudgets.size() ? kBudgets[i] : 0;
 }
 
-pike::json::Value MakeCacheControl(CacheRetention r) {
-  pike::json::Object cc;
-  cc["type"] = "ephemeral";
-  if (r == CacheRetention::kLong) cc["ttl"] = "1h";
-  return pike::json::Value{std::move(cc)};
-}
-
-void InjectCacheControlOnLastBlock(pike::json::Array& arr, CacheRetention r) {
+void WriteCacheControlField(pike::json::Writer& w, CacheRetention r) {
   if (r == CacheRetention::kNone) return;
-  for (auto it = arr.rbegin(); it != arr.rend(); ++it) {
-    auto* obj = it->AsObject();
-    if (obj == nullptr) continue;
-    const std::string_view t = it->GetString("type").value_or("");
-    if (t == "thinking" || t == "redacted_thinking") continue;
-    (*obj)["cache_control"] = MakeCacheControl(r);
-    return;
-  }
+  w.BeginObject("cache_control");
+  w.Field("type", "ephemeral");
+  if (r == CacheRetention::kLong) w.Field("ttl", "1h");
+  w.EndObject();
 }
 
-pike::json::Value MakeAnthropicTextBlock(std::string_view text) {
-  pike::json::Object obj;
-  obj["type"] = "text";
-  obj["text"] = std::string{text};
-  return pike::json::Value{std::move(obj)};
+void WriteAnthropicTextBlock(pike::json::Writer& w, std::string_view text,
+                             CacheRetention cc = CacheRetention::kNone) {
+  w.BeginObject();
+  w.Field("type", "text");
+  w.Field("text", text);
+  WriteCacheControlField(w, cc);
+  w.EndObject();
 }
 
-pike::json::Value BuildAnthropicContentBlock(const ContentBlock& block) {
-  return std::visit(
+void WriteAnthropicContentBlock(pike::json::Writer& w,
+                                const ContentBlock& block,
+                                CacheRetention cc = CacheRetention::kNone) {
+  std::visit(
       pike::Overloaded{
-          [](const TextBlock& t) { return MakeAnthropicTextBlock(t.text); },
-          [](const ImageBlock& img) -> pike::json::Value {
-            pike::json::Object src;
-            src["type"] = "base64";
-            src["media_type"] =
-                img.mime_type.empty() ? "image/png" : img.mime_type;
-            src["data"] = img.data;
-            pike::json::Object obj;
-            obj["type"] = "image";
-            obj["source"] = std::move(src);
-            return pike::json::Value{std::move(obj)};
+          [&](const TextBlock& t) { WriteAnthropicTextBlock(w, t.text, cc); },
+          [&](const ImageBlock& img) {
+            w.BeginObject();
+            w.Field("type", "image");
+            w.BeginObject("source");
+            w.Field("type", "base64");
+            w.Field("media_type", img.mime_type.empty()
+                                      ? std::string_view{"image/png"}
+                                      : std::string_view{img.mime_type});
+            w.Field("data", img.data);
+            w.EndObject();
+            WriteCacheControlField(w, cc);
+            w.EndObject();
           },
       },
       block);
 }
 
-pike::json::Array BuildAnthropicAssistantBlocks(const ModelMessage& msg) {
-  pike::json::Array arr;
-  for (const AssistantBlock& block : msg.blocks) {
+void WriteAnthropicAssistantBlocks(pike::json::Writer& w,
+                                   const ModelMessage& msg, CacheRetention r,
+                                   bool bp) {
+  bool any_emitted = false;
+  std::optional<std::size_t> last_cacheable;
+  for (std::size_t i = 0; i < msg.blocks.size(); ++i) {
+    std::visit(pike::Overloaded{
+                   [&](const TextBlock& t) {
+                     if (!t.text.empty()) {
+                       any_emitted = true;
+                       last_cacheable = i;
+                     }
+                   },
+                   [&](const ThinkingBlock& th) {
+                     if (th.signature.starts_with(kRedactedThinkingPrefix) ||
+                         !th.signature.empty()) {
+                       any_emitted = true;
+                     }
+                   },
+                   [&](const ToolUseBlock&) {
+                     any_emitted = true;
+                     last_cacheable = i;
+                   },
+               },
+               msg.blocks[i]);
+  }
+  if (!any_emitted) {
+    WriteAnthropicTextBlock(w, msg.content, bp ? r : CacheRetention::kNone);
+    return;
+  }
+  for (std::size_t i = 0; i < msg.blocks.size(); ++i) {
+    const CacheRetention cc =
+        (bp && last_cacheable == i) ? r : CacheRetention::kNone;
     std::visit(pike::Overloaded{
                    [&](const TextBlock& t) {
                      if (!t.text.empty())
-                       arr.push_back(MakeAnthropicTextBlock(t.text));
+                       WriteAnthropicTextBlock(w, t.text, cc);
                    },
                    [&](const ThinkingBlock& th) {
                      if (th.signature.starts_with(kRedactedThinkingPrefix)) {
-                       pike::json::Object obj;
-                       obj["type"] = "redacted_thinking";
-                       obj["data"] =
-                           th.signature.substr(kRedactedThinkingPrefix.size());
-                       arr.push_back(pike::json::Value{std::move(obj)});
+                       w.BeginObject();
+                       w.Field("type", "redacted_thinking");
+                       w.Field("data", std::string_view{th.signature}.substr(
+                                           kRedactedThinkingPrefix.size()));
+                       w.EndObject();
                      } else if (!th.signature.empty()) {
-                       pike::json::Object obj;
-                       obj["type"] = "thinking";
-                       obj["thinking"] = th.thinking;
-                       obj["signature"] = th.signature;
-                       arr.push_back(pike::json::Value{std::move(obj)});
+                       w.BeginObject();
+                       w.Field("type", "thinking");
+                       w.Field("thinking", th.thinking);
+                       w.Field("signature", th.signature);
+                       w.EndObject();
                      }
                    },
                    [&](const ToolUseBlock& tu) {
-                     pike::json::Object obj;
-                     obj["type"] = "tool_use";
-                     obj["id"] = tu.id;
-                     obj["name"] = tu.name;
-                     obj["input"] = ParseObjectOrEmpty(tu.input_json);
-                     arr.push_back(pike::json::Value{std::move(obj)});
+                     w.BeginObject();
+                     w.Field("type", "tool_use");
+                     w.Field("id", tu.id);
+                     w.Field("name", tu.name);
+                     WriteObjectFieldOrEmpty(w, "input", tu.input_json);
+                     WriteCacheControlField(w, cc);
+                     w.EndObject();
                    },
                },
-               block);
+               msg.blocks[i]);
   }
-  if (arr.empty()) arr.push_back(MakeAnthropicTextBlock(msg.content));
-  return arr;
+}
+
+void WriteAnthropicMessageBlocks(pike::json::Writer& w, const ModelMessage& msg,
+                                 CacheRetention r, bool bp) {
+  const CacheRetention cc = bp ? r : CacheRetention::kNone;
+  if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
+    if (!msg.content_blocks.empty()) {
+      for (std::size_t k = 0; k < msg.content_blocks.size(); ++k) {
+        WriteAnthropicContentBlock(
+            w, msg.content_blocks[k],
+            (k + 1 == msg.content_blocks.size()) ? cc : CacheRetention::kNone);
+      }
+    } else {
+      WriteAnthropicTextBlock(w, msg.content, cc);
+    }
+  } else if (msg.role == MessageRole::kTool) {
+    w.BeginObject();
+    w.Field("type", "tool_result");
+    w.Field("tool_use_id", msg.tool_call_id);
+    WriteToolContentField(
+        w, "content", msg,
+        [](pike::json::Writer& wr, const ContentBlock& cb) {
+          WriteAnthropicContentBlock(wr, cb);
+        },
+        [](pike::json::Writer& wr, std::string_view text) {
+          WriteAnthropicTextBlock(wr, text);
+        });
+    WriteCacheControlField(w, cc);
+    w.EndObject();
+  } else if (msg.role == MessageRole::kAssistant) {
+    WriteAnthropicAssistantBlocks(w, msg, r, bp);
+  }
+}
+
+std::string_view AnthropicWireRole(MessageRole role) noexcept {
+  return role == MessageRole::kAssistant ? "assistant" : "user";
 }
 
 class AnthropicStreamDecoder final : public StreamDecoderBase {
@@ -288,161 +344,98 @@ class AnthropicStreamDecoder final : public StreamDecoderBase {
   std::map<std::size_t, BlockState> blocks_{};
 };
 
-pike::Result<std::string> EncodeAnthropicRequestJson(
-    const InferenceRequest& request) {
-  const std::string bare =
-      detail::StripProviderPrefix(request.model, "anthropic");
-  if (bare.empty()) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "Anthropic protocol adapter requires a non-empty model id");
-  }
-  pike::json::Object root;
-  root["model"] = bare;
-  root["stream"] = true;
+struct AnthropicProtocolTraits {
+  static constexpr ProviderProtocol kProtocol =
+      ProviderProtocol::kAnthropicMessages;
+  using Decoder = AnthropicStreamDecoder;
 
-  const std::int32_t budget = AnthropicThinkingBudget(request.thinking);
-  std::int32_t max_tokens = request.sampling.max_tokens.value_or(8192);
-  if (budget > 0) {
-    max_tokens = std::max(max_tokens, budget + 4096);
-    pike::json::Object th;
-    th["type"] = "enabled";
-    th["budget_tokens"] = budget;
-    root["thinking"] = std::move(th);
-  } else if (request.sampling.temperature.has_value()) {
-    root["temperature"] = *request.sampling.temperature;
-  }
-  root["max_tokens"] = max_tokens;
-
-  const CacheRetention retention = request.cache.retention;
-  if (!request.system.empty()) {
-    pike::json::Value sys_block = MakeAnthropicTextBlock(request.system);
-    if (retention != CacheRetention::kNone && request.cache.cache_system) {
-      if (auto* sobj = sys_block.AsObject()) {
-        (*sobj)["cache_control"] = MakeCacheControl(retention);
-      }
-    }
-    pike::json::Array arr;
-    arr.push_back(std::move(sys_block));
-    root["system"] = std::move(arr);
-  }
-  if (!request.tools.empty()) {
-    pike::json::Array arr;
-    arr.reserve(request.tools.size());
-    for (std::size_t i = 0; i < request.tools.size(); ++i) {
-      const ToolSchema& t = request.tools[i];
-      pike::json::Object tobj;
-      tobj["name"] = t.name;
-      if (!t.description.empty()) tobj["description"] = t.description;
-      tobj["input_schema"] = ParseObjectOrEmpty(t.parameters_json, true);
-      if (i + 1 == request.tools.size() && retention != CacheRetention::kNone &&
-          request.cache.cache_tools) {
-        tobj["cache_control"] = MakeCacheControl(retention);
-      }
-      arr.push_back(pike::json::Value{std::move(tobj)});
-    }
-    root["tools"] = std::move(arr);
-  }
-
-  std::set<std::size_t> breakpoints(request.cache.message_breakpoints.begin(),
-                                    request.cache.message_breakpoints.end());
-  struct EncodedMsg {
-    std::string role{};
-    pike::json::Array blocks{};
-  };
-  std::vector<EncodedMsg> encoded;
-  encoded.reserve(request.messages.size());
-  auto push = [&](std::string role, pike::json::Array blocks, bool bp) {
-    if (!encoded.empty() && encoded.back().role == role) {
-      auto& prev = encoded.back().blocks;
-      for (auto& b : blocks) prev.push_back(std::move(b));
-      if (bp && !prev.empty() && retention != CacheRetention::kNone) {
-        if (auto* last_obj = prev.back().AsObject()) {
-          (*last_obj)["cache_control"] = MakeCacheControl(retention);
-        }
-      }
-      return;
-    }
-    if (bp && !blocks.empty()) InjectCacheControlOnLastBlock(blocks, retention);
-    encoded.push_back({std::move(role), std::move(blocks)});
-  };
-
-  for (std::size_t i = 0; i < request.messages.size(); ++i) {
-    const ModelMessage& msg = request.messages[i];
-    const bool bp = breakpoints.contains(i);
-    if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-      pike::json::Array blocks;
-      if (!msg.content_blocks.empty()) {
-        for (const auto& cb : msg.content_blocks) {
-          blocks.push_back(BuildAnthropicContentBlock(cb));
-        }
-      } else {
-        blocks.push_back(MakeAnthropicTextBlock(msg.content));
-      }
-      push("user", std::move(blocks), bp);
-    } else if (msg.role == MessageRole::kTool) {
-      pike::json::Object tr;
-      tr["type"] = "tool_result";
-      tr["tool_use_id"] = msg.tool_call_id;
-      tr["content"] = detail::EncodeToolContent(msg, BuildAnthropicContentBlock,
-                                                MakeAnthropicTextBlock);
-      pike::json::Array blocks;
-      blocks.push_back(pike::json::Value{std::move(tr)});
-      push("user", std::move(blocks), bp);
-    } else if (msg.role == MessageRole::kAssistant) {
-      push("assistant", BuildAnthropicAssistantBlocks(msg), bp);
-    }
-  }
-  pike::json::Array msgs;
-  msgs.reserve(encoded.size());
-  for (auto& m : encoded) {
-    pike::json::Object mobj;
-    mobj["role"] = std::move(m.role);
-    mobj["content"] = std::move(m.blocks);
-    msgs.push_back(pike::json::Value{std::move(mobj)});
-  }
-  root["messages"] = std::move(msgs);
-  return SerializeRoot(std::move(root), "Anthropic");
-}
-
-class AnthropicProtocolAdapter final : public InternalProviderAdapter {
- public:
-  AnthropicProtocolAdapter(pike::HttpClient& http, ProtocolAdapterConfig config)
-      : config_(std::move(config)), streams_(http) {}
-
-  pike::Result<pike::OpId> StartStream(
-      const InferenceRequest& request, StreamEventCallback on_event,
-      StreamCompletionCallback on_complete) override {
-    if (config_.require_api_key && config_.api_key.empty()) {
-      return pike::Fail(
-          pike::ErrorCode::kAuthError,
-          "Missing Anthropic API key: set ANTHROPIC_API_KEY or configure "
-          "providers.anthropic.api_key_env in config.json");
-    }
-    PIKE_ASSIGN_OR_RETURN(std::string body,
-                          EncodeAnthropicRequestJson(request));
+  static std::vector<pike::HttpHeader> ExtraHeaders(
+      const InferenceRequest& request, const ProtocolAdapterConfig& config) {
     std::vector<pike::HttpHeader> extra = {
-        {"anthropic-version", config_.anthropic_version}};
+        {"anthropic-version", config.anthropic_version}};
     if (request.cache.retention == CacheRetention::kLong) {
       extra.push_back({"anthropic-beta", "extended-cache-ttl-2025-04-11"});
     }
-    auto req = MakeSseRequest(
-        config_,
-        detail::BuildEndpointUrl(config_.base_url, "https://api.anthropic.com",
-                                 "/v1", "/messages"),
-        std::move(body), "x-api-key", config_.api_key, std::move(extra));
-    auto dec = std::make_shared<AnthropicStreamDecoder>(
-        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
-    return LaunchDecoderStream(streams_, std::move(req), "Anthropic",
-                               config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_complete));
+    return extra;
   }
 
-  bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }
+  static pike::Result<std::string> EncodeRequest(
+      const InferenceRequest& request, const ProtocolAdapterConfig&) {
+    const std::string bare =
+        detail::StripProviderPrefix(request.model, "anthropic");
+    if (bare.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "Anthropic protocol adapter requires a non-empty model id");
+    }
 
- private:
-  ProtocolAdapterConfig config_;
-  ActiveHttpStreams streams_;
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("model", bare);
+    w.Field("stream", true);
+
+    const std::int32_t budget = AnthropicThinkingBudget(request.thinking);
+    std::int32_t max_tokens = request.sampling.max_tokens.value_or(8192);
+    if (budget > 0) {
+      max_tokens = std::max(max_tokens, budget + 4096);
+      w.BeginObject("thinking");
+      w.Field("type", "enabled");
+      w.Field("budget_tokens", budget);
+      w.EndObject();
+    } else if (request.sampling.temperature.has_value()) {
+      w.Field("temperature", *request.sampling.temperature);
+    }
+    w.Field("max_tokens", max_tokens);
+
+    const CacheRetention retention = request.cache.retention;
+    if (!request.system.empty()) {
+      w.BeginArray("system");
+      WriteAnthropicTextBlock(
+          w, request.system,
+          request.cache.cache_system ? retention : CacheRetention::kNone);
+      w.EndArray();
+    }
+    if (!request.tools.empty()) {
+      w.BeginArray("tools");
+      for (std::size_t i = 0; i < request.tools.size(); ++i) {
+        const ToolSchema& t = request.tools[i];
+        w.BeginObject();
+        w.Field("name", t.name);
+        if (!t.description.empty()) w.Field("description", t.description);
+        WriteObjectFieldOrEmpty(w, "input_schema", t.parameters_json, true);
+        if (i + 1 == request.tools.size() && request.cache.cache_tools) {
+          WriteCacheControlField(w, retention);
+        }
+        w.EndObject();
+      }
+      w.EndArray();
+    }
+
+    std::set<std::size_t> breakpoints(request.cache.message_breakpoints.begin(),
+                                      request.cache.message_breakpoints.end());
+    w.BeginArray("messages");
+    for (std::size_t i = 0; i < request.messages.size();) {
+      const std::string_view role = AnthropicWireRole(request.messages[i].role);
+      std::size_t run_end = i + 1;
+      while (run_end < request.messages.size() &&
+             AnthropicWireRole(request.messages[run_end].role) == role) {
+        ++run_end;
+      }
+      w.BeginObject();
+      w.Field("role", role);
+      w.BeginArray("content");
+      for (std::size_t j = i; j < run_end; ++j) {
+        WriteAnthropicMessageBlocks(w, request.messages[j], retention,
+                                    breakpoints.contains(j));
+      }
+      w.EndArray();
+      w.EndObject();
+      i = run_end;
+    }
+    w.EndArray();
+    w.EndObject();
+    return FinishRequestJson(w, "Anthropic");
+  }
 };
 
 }  // namespace
@@ -451,7 +444,8 @@ namespace detail {
 
 std::unique_ptr<InternalProviderAdapter> CreateAnthropicProtocolAdapter(
     pike::HttpClient& http, ProtocolAdapterConfig config) {
-  return std::make_unique<AnthropicProtocolAdapter>(http, std::move(config));
+  return std::make_unique<StreamingProtocolAdapter<AnthropicProtocolTraits>>(
+      http, std::move(config));
 }
 
 }  // namespace detail

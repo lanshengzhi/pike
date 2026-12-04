@@ -378,57 +378,21 @@ class ModelRuntime {
     [[nodiscard]] std::optional<ThinkingLevel> PlanThinkingCycle(
         std::string_view active_model, ThinkingLevel active_thinking) const;
 
-   private:
+   protected:
     friend class ModelRuntime;
-    friend class CatalogView;
-    explicit ConstCatalogView(const Impl* impl) noexcept : impl_(impl) {}
-    const Impl* impl_{nullptr};
+    explicit ConstCatalogView(Impl* impl) noexcept : impl_(impl) {}
+    [[nodiscard]] const Impl* ConstImpl() const noexcept { return impl_; }
+    [[nodiscard]] Impl* MutableImpl() const noexcept { return impl_; }
+
+   private:
+    Impl* impl_{nullptr};
   };
 
-  class CatalogView {
+  class CatalogView : public ConstCatalogView {
    public:
-    // Implicit const narrowing.
-    // NOLINTNEXTLINE(google-explicit-constructor,cppcoreguidelines-explicit-constructor)
-    operator ConstCatalogView() const noexcept {
-      return ConstCatalogView{impl_};
-    }
-
-    [[nodiscard]] std::vector<ModelInfo> AvailableModels() const;
-    [[nodiscard]] std::vector<ProviderStatus> ProviderStatuses() const;
-    [[nodiscard]] std::optional<ProviderStatus> FindProvider(
-        std::string_view name) const;
-    [[nodiscard]] std::vector<std::string> Diagnostics() const;
-    [[nodiscard]] std::string DefaultModel() const;
-    [[nodiscard]] std::optional<ModelInfo> ResolveModel(
-        std::string_view spec) const;
-    [[nodiscard]] pike::Status ValidateModel(std::string_view spec) const;
-    [[nodiscard]] ProviderWireInfo ResolveWireInfo(
-        std::string_view provider) const;
-    [[nodiscard]] std::string ExtractProviderPrefix(
-        std::string_view spec) const;
-    [[nodiscard]] PromptCacheScope PromptCacheScopeFor(
-        std::string_view spec, std::string_view provider_hint = {}) const;
-    [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
-        std::string_view model) const;
-    [[nodiscard]] std::vector<ModelInfo> FilterModels(
-        std::string_view query) const;
-    [[nodiscard]] bool HasReadyProvider() const noexcept;
-    [[nodiscard]] bool IsOffline() const noexcept;
-    [[nodiscard]] bool HasProviderCache(std::string_view provider) const;
-    [[nodiscard]] bool IsProviderCacheStale(std::string_view provider) const;
-    [[nodiscard]] CacheLoadReport LastCacheLoadReport() const;
-
     [[nodiscard]] pike::Result<std::optional<ModelInfo>> SelectModel(
         std::string_view spec) const;
-    [[nodiscard]] pike::Result<ResolvedSelection> ResolveSelection(
-        const SelectionSpec& spec) const;
-    [[nodiscard]] std::vector<ScopedModel> ScopedModels() const;
     void SetScopedModels(std::vector<ScopedModel> scoped) const;
-    [[nodiscard]] std::optional<ModelCyclePlan> PlanModelCycle(
-        std::string_view active_model, ThinkingLevel active_thinking,
-        bool backward = false) const;
-    [[nodiscard]] std::optional<ThinkingLevel> PlanThinkingCycle(
-        std::string_view active_model, ThinkingLevel active_thinking) const;
 
     // Asynchronously refreshes ready providers (or one provider when
     // `options.provider` is non-empty) with `record_trace = false`, ETag `304`
@@ -449,8 +413,7 @@ class ModelRuntime {
 
    private:
     friend class ModelRuntime;
-    explicit CatalogView(Impl* impl) noexcept : impl_(impl) {}
-    Impl* impl_{nullptr};
+    explicit CatalogView(Impl* impl) noexcept : ConstCatalogView(impl) {}
   };
 
   class ProviderAdminView {

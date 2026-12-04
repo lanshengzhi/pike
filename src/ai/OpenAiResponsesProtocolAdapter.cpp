@@ -16,19 +16,15 @@
 namespace pike::ai {
 namespace {
 
-using detail::ActiveHttpStreams;
 using detail::FindInt64;
 using detail::FindObj;
 using detail::FindStr;
-using detail::InternalProviderAdapter;
-using detail::LaunchDecoderStream;
-using detail::MakeSseRequest;
-using detail::ParseObjectOrEmpty;
+using detail::FinishRequestJson;
 using detail::ProtocolAdapterConfig;
-using detail::SerializeRoot;
-using detail::StreamCompletionCallback;
 using detail::StreamDecoderBase;
-using detail::StreamEventCallback;
+using detail::StreamingProtocolAdapter;
+using detail::WriteObjectFieldOrEmpty;
+using detail::WriteToolContentField;
 
 std::string_view ResponsesReasoningEffort(ThinkingLevel level) noexcept {
   switch (level) {
@@ -47,74 +43,84 @@ std::string_view ResponsesReasoningEffort(ThinkingLevel level) noexcept {
   return {};
 }
 
-pike::json::Value MakeResponsesTextPart(std::string_view type,
-                                        std::string_view text) {
-  pike::json::Object obj;
-  obj["type"] = std::string{type};
-  obj["text"] = std::string{text};
-  return pike::json::Value{std::move(obj)};
+void WriteResponsesTextPart(pike::json::Writer& w, std::string_view type,
+                            std::string_view text) {
+  w.BeginObject();
+  w.Field("type", type);
+  w.Field("text", text);
+  w.EndObject();
 }
 
-pike::json::Value BuildResponsesInputPart(const ContentBlock& block) {
-  return std::visit(
-      pike::Overloaded{
-          [](const TextBlock& t) {
-            return MakeResponsesTextPart("input_text", t.text);
-          },
-          [](const ImageBlock& img) -> pike::json::Value {
-            const std::string mime =
-                img.mime_type.empty() ? "image/png" : img.mime_type;
-            pike::json::Object obj;
-            obj["type"] = "input_image";
-            obj["image_url"] = "data:" + mime + ";base64," + img.data;
-            return pike::json::Value{std::move(obj)};
-          },
-      },
-      block);
+void WriteResponsesInputPart(pike::json::Writer& w, const ContentBlock& block) {
+  std::visit(pike::Overloaded{
+                 [&](const TextBlock& t) {
+                   WriteResponsesTextPart(w, "input_text", t.text);
+                 },
+                 [&](const ImageBlock& img) {
+                   const std::string_view mime =
+                       img.mime_type.empty() ? std::string_view{"image/png"}
+                                             : std::string_view{img.mime_type};
+                   w.BeginObject();
+                   w.Field("type", "input_image");
+                   w.Field("image_url",
+                           "data:" + std::string{mime} + ";base64," + img.data);
+                   w.EndObject();
+                 },
+             },
+             block);
 }
 
-void AppendResponsesMessage(const ModelMessage& msg, pike::json::Array& items) {
+void WriteResponsesMessage(pike::json::Writer& w, const ModelMessage& msg) {
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-    pike::json::Object item;
-    item["type"] = "message";
-    item["role"] = msg.role == MessageRole::kSystem ? "developer" : "user";
-    pike::json::Array content;
+    w.BeginObject();
+    w.Field("type", "message");
+    w.Field("role", msg.role == MessageRole::kSystem ? "developer" : "user");
+    w.BeginArray("content");
     if (!msg.content_blocks.empty()) {
       for (const ContentBlock& cb : msg.content_blocks) {
-        content.push_back(BuildResponsesInputPart(cb));
+        WriteResponsesInputPart(w, cb);
       }
     } else {
-      content.push_back(MakeResponsesTextPart("input_text", msg.content));
+      WriteResponsesTextPart(w, "input_text", msg.content);
     }
-    item["content"] = std::move(content);
-    items.push_back(pike::json::Value{std::move(item)});
+    w.EndArray();
+    w.EndObject();
     return;
   }
   if (msg.role == MessageRole::kTool) {
-    pike::json::Object item;
-    item["type"] = "function_call_output";
-    item["call_id"] = msg.tool_call_id;
-    item["output"] = detail::EncodeToolContent(
-        msg, BuildResponsesInputPart, [](std::string_view t) {
-          return MakeResponsesTextPart("input_text", t);
-        });
-    items.push_back(pike::json::Value{std::move(item)});
+    w.BeginObject();
+    w.Field("type", "function_call_output");
+    w.Field("call_id", msg.tool_call_id);
+    WriteToolContentField(w, "output", msg, WriteResponsesInputPart,
+                          [](pike::json::Writer& wr, std::string_view text) {
+                            WriteResponsesTextPart(wr, "input_text", text);
+                          });
+    w.EndObject();
     return;
   }
   if (msg.role != MessageRole::kAssistant) return;
 
-  pike::json::Array text_parts;
-  auto flush_text = [&]() {
-    if (text_parts.empty()) return;
-    pike::json::Object m;
-    m["type"] = "message";
-    m["role"] = "assistant";
-    m["content"] = std::move(text_parts);
-    text_parts.clear();
-    items.push_back(pike::json::Value{std::move(m)});
+  bool in_text_msg = false;
+  auto open_text = [&]() {
+    if (!in_text_msg) {
+      w.BeginObject();
+      w.Field("type", "message");
+      w.Field("role", "assistant");
+      w.BeginArray("content");
+      in_text_msg = true;
+    }
   };
+  auto flush_text = [&]() {
+    if (in_text_msg) {
+      w.EndArray();
+      w.EndObject();
+      in_text_msg = false;
+    }
+  };
+
   if (msg.blocks.empty()) {
-    text_parts.push_back(MakeResponsesTextPart("output_text", msg.content));
+    open_text();
+    WriteResponsesTextPart(w, "output_text", msg.content);
     flush_text();
     return;
   }
@@ -123,32 +129,33 @@ void AppendResponsesMessage(const ModelMessage& msg, pike::json::Array& items) {
                    [&](const ThinkingBlock& th) {
                      if (th.signature.empty()) return;
                      flush_text();
-                     pike::json::Object r;
-                     r["type"] = "reasoning";
-                     r["encrypted_content"] = th.signature;
-                     pike::json::Array summary;
+                     w.BeginObject();
+                     w.Field("type", "reasoning");
+                     w.Field("encrypted_content", th.signature);
+                     w.BeginArray("summary");
                      if (!th.thinking.empty()) {
-                       summary.push_back(
-                           MakeResponsesTextPart("summary_text", th.thinking));
+                       WriteResponsesTextPart(w, "summary_text", th.thinking);
                      }
-                     r["summary"] = std::move(summary);
-                     items.push_back(pike::json::Value{std::move(r)});
+                     w.EndArray();
+                     w.EndObject();
                    },
                    [&](const TextBlock& t) {
                      if (!t.text.empty()) {
-                       text_parts.push_back(
-                           MakeResponsesTextPart("output_text", t.text));
+                       open_text();
+                       WriteResponsesTextPart(w, "output_text", t.text);
                      }
                    },
                    [&](const ToolUseBlock& tu) {
                      flush_text();
-                     pike::json::Object fc;
-                     fc["type"] = "function_call";
-                     fc["call_id"] = tu.id;
-                     fc["name"] = tu.name;
-                     fc["arguments"] =
-                         tu.input_json.empty() ? "{}" : tu.input_json;
-                     items.push_back(pike::json::Value{std::move(fc)});
+                     w.BeginObject();
+                     w.Field("type", "function_call");
+                     w.Field("call_id", tu.id);
+                     w.Field("name", tu.name);
+                     w.Field("arguments",
+                             tu.input_json.empty()
+                                 ? std::string_view{"{}"}
+                                 : std::string_view{tu.input_json});
+                     w.EndObject();
                    },
                },
                block);
@@ -323,99 +330,70 @@ class OpenAiResponsesStreamDecoder final : public StreamDecoderBase {
   std::map<std::size_t, PendingCall> calls_{};
 };
 
-pike::Result<std::string> EncodeOpenAiResponsesRequestJson(
-    const InferenceRequest& request, bool allow_prompt_cache_key) {
-  const std::string bare = detail::StripProviderPrefix(request.model, "openai");
-  if (bare.empty()) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "OpenAI Responses protocol adapter requires a non-empty model id");
-  }
-  pike::json::Object root;
-  root["model"] = bare;
-  root["store"] = false;
-  root["stream"] = true;
-  pike::json::Array inc;
-  inc.push_back(pike::json::Value{"reasoning.encrypted_content"});
-  root["include"] = std::move(inc);
-  if (!request.system.empty()) root["instructions"] = request.system;
-  if (request.cache.retention != CacheRetention::kNone &&
-      allow_prompt_cache_key && !request.cache.routing_key.empty()) {
-    root["prompt_cache_key"] = request.cache.routing_key.substr(0, 64);
-    if (request.cache.retention == CacheRetention::kLong) {
-      root["prompt_cache_retention"] = "24h";
+struct OpenAiResponsesProtocolTraits {
+  static constexpr ProviderProtocol kProtocol =
+      ProviderProtocol::kOpenAiResponses;
+  using Decoder = OpenAiResponsesStreamDecoder;
+
+  static pike::Result<std::string> EncodeRequest(
+      const InferenceRequest& request, const ProtocolAdapterConfig& config) {
+    const std::string bare =
+        detail::StripProviderPrefix(request.model, "openai");
+    if (bare.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "OpenAI Responses protocol adapter requires a non-empty model id");
     }
-  }
-  if (request.sampling.max_tokens.has_value()) {
-    root["max_output_tokens"] = *request.sampling.max_tokens;
-  }
-  if (const std::string_view eff = ResponsesReasoningEffort(request.thinking);
-      !eff.empty()) {
-    pike::json::Object r;
-    r["effort"] = std::string{eff};
-    r["summary"] = "auto";
-    root["reasoning"] = std::move(r);
-  } else if (request.sampling.temperature.has_value()) {
-    root["temperature"] = *request.sampling.temperature;
-  }
-  if (!request.tools.empty()) {
-    pike::json::Array arr;
-    arr.reserve(request.tools.size());
-    for (const ToolSchema& t : request.tools) {
-      pike::json::Object tobj;
-      tobj["type"] = "function";
-      tobj["name"] = t.name;
-      if (!t.description.empty()) tobj["description"] = t.description;
-      tobj["parameters"] = ParseObjectOrEmpty(t.parameters_json, true);
-      arr.push_back(pike::json::Value{std::move(tobj)});
+
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("model", bare);
+    w.Field("store", false);
+    w.Field("stream", true);
+    w.BeginArray("include");
+    w.Elem("reasoning.encrypted_content");
+    w.EndArray();
+    if (!request.system.empty()) w.Field("instructions", request.system);
+    if (request.cache.retention != CacheRetention::kNone &&
+        config.allow_prompt_cache_key && !request.cache.routing_key.empty()) {
+      w.Field("prompt_cache_key",
+              std::string_view{request.cache.routing_key}.substr(0, 64));
+      if (request.cache.retention == CacheRetention::kLong) {
+        w.Field("prompt_cache_retention", "24h");
+      }
     }
-    root["tools"] = std::move(arr);
-  }
-  pike::json::Array input;
-  for (const ModelMessage& msg : request.messages) {
-    AppendResponsesMessage(msg, input);
-  }
-  root["input"] = std::move(input);
-  return SerializeRoot(std::move(root), "OpenAI Responses");
-}
-
-class OpenAiResponsesProtocolAdapter final : public InternalProviderAdapter {
- public:
-  OpenAiResponsesProtocolAdapter(pike::HttpClient& http,
-                                 ProtocolAdapterConfig config)
-      : config_(std::move(config)), streams_(http) {}
-
-  pike::Result<pike::OpId> StartStream(
-      const InferenceRequest& request, StreamEventCallback on_event,
-      StreamCompletionCallback on_complete) override {
-    if (config_.require_api_key && config_.api_key.empty()) {
-      return pike::Fail(pike::ErrorCode::kAuthError,
-                        "Missing OpenAI API key: set OPENAI_API_KEY or "
-                        "configure providers.openai.api_key_env in "
-                        "config.json");
+    if (request.sampling.max_tokens.has_value()) {
+      w.Field("max_output_tokens", *request.sampling.max_tokens);
     }
-    PIKE_ASSIGN_OR_RETURN(std::string body,
-                          EncodeOpenAiResponsesRequestJson(
-                              request, config_.allow_prompt_cache_key));
-    const std::string auth =
-        config_.api_key.empty() ? "" : ("Bearer " + config_.api_key);
-    auto req = MakeSseRequest(
-        config_,
-        detail::BuildEndpointUrl(config_.base_url, "https://api.openai.com",
-                                 "/v1", "/responses"),
-        std::move(body), "authorization", auth);
-    auto dec = std::make_shared<OpenAiResponsesStreamDecoder>(
-        std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
-    return LaunchDecoderStream(streams_, std::move(req), "OpenAI",
-                               config_.max_sse_buffer_bytes, std::move(dec),
-                               std::move(on_complete));
+    if (const std::string_view eff = ResponsesReasoningEffort(request.thinking);
+        !eff.empty()) {
+      w.BeginObject("reasoning");
+      w.Field("effort", eff);
+      w.Field("summary", "auto");
+      w.EndObject();
+    } else if (request.sampling.temperature.has_value()) {
+      w.Field("temperature", *request.sampling.temperature);
+    }
+    if (!request.tools.empty()) {
+      w.BeginArray("tools");
+      for (const ToolSchema& t : request.tools) {
+        w.BeginObject();
+        w.Field("type", "function");
+        w.Field("name", t.name);
+        if (!t.description.empty()) w.Field("description", t.description);
+        WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
+        w.EndObject();
+      }
+      w.EndArray();
+    }
+    w.BeginArray("input");
+    for (const ModelMessage& msg : request.messages) {
+      WriteResponsesMessage(w, msg);
+    }
+    w.EndArray();
+    w.EndObject();
+    return FinishRequestJson(w, "OpenAI Responses");
   }
-
-  bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }
-
- private:
-  ProtocolAdapterConfig config_;
-  ActiveHttpStreams streams_;
 };
 
 }  // namespace
@@ -424,8 +402,9 @@ namespace detail {
 
 std::unique_ptr<InternalProviderAdapter> CreateOpenAiResponsesProtocolAdapter(
     pike::HttpClient& http, ProtocolAdapterConfig config) {
-  return std::make_unique<OpenAiResponsesProtocolAdapter>(http,
-                                                          std::move(config));
+  return std::make_unique<
+      StreamingProtocolAdapter<OpenAiResponsesProtocolTraits>>(
+      http, std::move(config));
 }
 
 }  // namespace detail
