@@ -1451,7 +1451,8 @@ bool HandleOverlayKey(ScopedModelsOverlay& s, const OverlayKeyCtx& ctx) {
       en || ctx.kb.MatchesKeyId(ctx.key_id, "app.models.clear_all")) {
     if (s.list.filter.Empty()) {
       s.enabled_ids =
-          en ? std::nullopt : std::optional<std::vector<std::string>>{{}};
+          en ? std::nullopt
+             : std::optional<std::vector<std::string>>{std::in_place};
     } else {
       std::vector<std::string> vis_ids;
       for (const auto& r : s.items) vis_ids.push_back(r.full_id);
