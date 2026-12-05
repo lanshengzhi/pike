@@ -237,6 +237,10 @@ constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
   return key != "background";
 }
 
+constexpr bool ExcludeStructuredField(std::string_view key) noexcept {
+  return key != "structured";
+}
+
 template <typename T, bool (*IncludeField)(std::string_view) = nullptr>
 std::string_view CachedSchema() {
   static const std::string kSchema =
@@ -299,7 +303,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "estimated-token budgets. Prefer parallel read calls for "
               "multiple files, call read directly for known paths, and do not "
               "re-read solely to verify a successful edit or write.",
-          .parameters_schema = CachedSchema<ReadArgs>(),
+          .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
           .name = "bash",
@@ -464,6 +468,10 @@ std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
              : CachedSchema<BashArgs, ExcludeBackgroundField>();
 }
 
+std::string_view NestedReadParametersSchema() noexcept {
+  return CachedSchema<ReadArgs>();
+}
+
 bool IsCoreBuiltinToolName(std::string_view name,
                            bool background_tasks_enabled) noexcept {
   const ToolSpec* spec = FindTool(name, background_tasks_enabled);
@@ -497,8 +505,11 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     const BuiltinValidationOptions& options) {
   switch (kind) {
     case ToolKind::kRead: {
-      PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<ReadArgs>(call.name, call.arguments));
+      const pike::json::DecodePolicy policy{
+          .include_root_field =
+              options.allow_structured_read ? nullptr : ExcludeStructuredField};
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<ReadArgs>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path, /*trim=*/true));
       return ValidatedArgs{std::move(args)};
     }

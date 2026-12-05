@@ -39,14 +39,16 @@ constexpr std::string_view kIndent = "  ";
 constexpr std::string_view kNestedBashReturnType =
     "{ output: string; exit_code: number; execution_stop: string; "
     "truncated: boolean; spill_path?: string; wall_time_ms: number; }";
+constexpr std::string_view kNestedReadReturnType =
+    "string | { path: string; kind: \"file\" | \"directory\"; "
+    "total_lines?: number; total_entries?: number; lines?: string[]; "
+    "start_line?: number; start_entry?: number; next_offset?: number; "
+    "truncated: boolean; "
+    "entries?: Array<{ name: string; is_dir: boolean; }>; }";
 constexpr std::string_view kNestedReadDescription =
-    "Read a file or directory. Text files return header "
-    "`File: <path> (lines A-B of N[, truncated])`, a blank line, "
-    "1-based numbered lines `N\xE2\x86\x92<content>` (strip "
-    "/^\\d+\xE2\x86\x92/ "
-    "for raw text), and an optional `[... Continue with offset=K.]` footer. "
-    "Directories return `Directory: <path> (entries A-B of N[, truncated])`, "
-    "a blank line, and one entry per line (`name/` for subdirs).";
+    "Read a file or directory. With `structured: true`, returns raw `lines` "
+    "or `entries` (`{name,is_dir}`), totals, `next_offset`, and `truncated`; "
+    "otherwise returns formatted text with `N\xE2\x86\x92` line prefixes.";
 
 struct ToolMetadataView {
   std::string_view raw_name{};
@@ -855,11 +857,16 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
         .raw_name = spec->name,
         .namespace_name = "builtin",
         .description = is_read ? kNestedReadDescription : spec->description,
-        .input_schema_json = is_bash ? detail::BashParametersSchema(false)
-                                     : impl.ParametersSchemaFor(*spec),
+        .input_schema_json =
+            is_bash ? detail::BashParametersSchema(false)
+                    : (is_read ? detail::NestedReadParametersSchema()
+                               : impl.ParametersSchemaFor(*spec)),
         .return_type_override =
-            is_bash ? std::optional<std::string_view>{kNestedBashReturnType}
-                    : std::optional<std::string_view>{"string"},
+            is_bash
+                ? std::optional<std::string_view>{kNestedBashReturnType}
+                : (is_read
+                       ? std::optional<std::string_view>{kNestedReadReturnType}
+                       : std::optional<std::string_view>{"string"}),
         .exposure = spec->exposure,
         .read_only = spec->read_only,
         .is_builtin = true,
@@ -1201,7 +1208,8 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   bool has_output_schema = false;
   if (const detail::ToolSpec* spec = impl->FindBuiltin(req.name)) {
     auto checked = detail::ValidateBuiltinArguments(
-        spec->kind, req, {.background_tasks_enabled = false});
+        spec->kind, req,
+        {.background_tasks_enabled = false, .allow_structured_read = true});
     if (!checked.has_value()) {
       co_return err_reply(checked.error().message);
     }
@@ -1262,10 +1270,19 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     co_return MapBashOutcomeForScript(std::move(bash_res));
   }
 
+  const bool structured_read =
+      validated.spec != nullptr &&
+      validated.spec->kind == detail::ToolKind::kRead &&
+      std::get<detail::ReadArgs>(validated.args).structured;
   ToolOutcome outcome = co_await ImplT::RunToolBody(
-      owner, validated, bash_env, {.supports_image_input = false},
+      owner, validated, bash_env,
+      {.supports_image_input = false, .structured_content = structured_read},
       std::move(token));
 
+  if (structured_read && outcome.success) {
+    co_return codemode::HostReply{
+        .ok = true, .is_json = true, .value = std::move(outcome.content)};
+  }
   if (validated.spec == nullptr && has_output_schema) {
     if (std::optional<std::string> structured =
             std::move(outcome.structured_json);
@@ -1369,11 +1386,9 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   block += "};\n```";
   if (has_direct_read) {
     block +=
-        "\n\n`tools.read` format: files return `File: <path> (lines A-B of "
-        "N[, truncated])`, blank line, `N\xE2\x86\x92<line>` rows (strip "
-        "`/^\\d+\xE2\x86\x92/` for raw text), and optional `[... Continue with "
-        "offset=K.]` footer; directories return `Directory: <path> (...)`, "
-        "blank line, and one entry per line (`name/` for subdirs).";
+        "\n\n`tools.read`: use `structured: true` for raw `lines` or directory "
+        "`entries`, totals, `next_offset`, and `truncated`; by default it "
+        "returns `File:`/`Directory:` text with `N\xE2\x86\x92` line prefixes.";
   }
   return out + block;
 }

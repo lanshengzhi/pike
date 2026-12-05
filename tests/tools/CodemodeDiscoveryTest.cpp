@@ -192,7 +192,8 @@ TEST_CASE(
     const auto p = h.CodeJson(R"JS(
       const rj=async f=>{try{await f();return false;}catch(_){return true;}};
       const byRaw=await describeTool("acme.query-rows"), byJs=await describeTool("acme_query_rows");
-      const bashD=await describeTool("bash"), treeD=await describeTool("mcp__tree__walk");
+      const bashD=await describeTool("bash"), readD=await describeTool("read");
+      const treeD=await describeTool("mcp__tree__walk");
       const fanD=await describeTool("mcp__refs__fanout"), hugeD=await describeTool("mcp__big__mega_tool");
       const comboD=await describeTool("mcp__combo__inspect");
       const rej={};
@@ -200,7 +201,7 @@ TEST_CASE(
         rej[f]=await rj(()=>describeTool(f));
       const bNs=await describeNamespace("builtin"), aNs=await describeNamespace("acme"), aaNs=await describeNamespace("acme-alias");
       let unk=""; try{await describeNamespace("nonexistent_ns");}catch(e){unk=String(e.message||e);}
-      return {byRaw, byJs, bashD, treeD, fanD, hugeD, comboD, rej,
+      return {byRaw, byJs, bashD, readD, treeD, fanD, hugeD, comboD, rej,
         bLines:bNs.split("\n"), aLines:aNs.split("\n"), aliasEq:aNs===aaNs, unk,
         eQ:(await searchTools("   ")).length, zL:(await searchTools("read",{limit:0})).length,
         bad:{q:await rj(()=>searchTools(42)), l:await rj(()=>searchTools("read",{limit:-1})),
@@ -220,6 +221,13 @@ TEST_CASE(
     CheckContainsAll(*bash_d,
                      {"bash", "command", "exit_code", "execution_stop"});
     CheckLacks(*bash_d, "background");
+    const auto read_d = p.GetString("readD");
+    REQUIRE(read_d.has_value());
+    CheckContainsAll(*read_d,
+                     {"structured?: boolean;", "Promise<string | {",
+                      "kind: \"file\" | \"directory\"", "lines?: string[]",
+                      "entries?: Array<{ name: string; is_dir: boolean; }>",
+                      "next_offset?: number;", "truncated: boolean;"});
     const auto tree_d = p.GetString("treeD");
     REQUIRE(tree_d.has_value());
     CheckContainsAll(*tree_d, {"mcp__tree__walk", "id", "child", "unknown"});

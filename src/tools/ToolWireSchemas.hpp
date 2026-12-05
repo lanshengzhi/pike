@@ -115,6 +115,7 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
     std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] std::string_view BashParametersSchema(
     bool background_tasks_enabled) noexcept;
+[[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(
     std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;
@@ -127,6 +128,7 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 
 struct BuiltinValidationOptions {
   bool background_tasks_enabled{false};
+  bool allow_structured_read{false};
 };
 
 [[nodiscard]] pike::Result<ValidatedArgs> ValidateBuiltinArguments(
@@ -156,6 +158,7 @@ struct ValidatedCall {
 
 struct ReadExecutionOptions {
   bool supports_image_input{false};
+  bool structured_content{false};
 };
 
 [[nodiscard]] pike::Result<std::optional<DeviceInode>> InspectFileTarget(
