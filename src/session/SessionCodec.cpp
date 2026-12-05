@@ -1421,6 +1421,7 @@ Result<SessionSnapshot> ParseJsonlLines(NextLine next_line,
 
     auto decoded = codec_detail::DecodeEntry(e, ms, saw_genesis);
     if (!decoded) {
+      // Undecodable lines and modelled-but-unsupported types both land here.
       ++snap.unsupported_record_count;
       skipped_parent_remap.emplace(id, parent_id);
       continue;
@@ -1483,9 +1484,11 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
   const std::string resolved = NormalizePath(input_path, fallback_cwd);
   pike::UniqueFd fd{::open(resolved.c_str(), O_RDONLY | O_CLOEXEC)};
   if (!fd) {
-    return Fail(errno == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+    const int err = errno;
+    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
                 "Failed to open session file '" + resolved +
-                    "': " + std::strerror(errno));
+                    "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
   }
   std::array<char, codec_detail::kJsonlReadChunkBytes> chunk{};
   std::string line_buf;

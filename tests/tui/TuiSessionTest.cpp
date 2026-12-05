@@ -809,6 +809,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     h.Type("suffix-prefix");
     h.vt.ClearRawOutput();
     h.Type("x");
+    h.WaitQuiescent("suffix-prefixx");
     CHECK(h.vt.RawOutput().size() < 50U);
     CHECK(h.vt.Contains("suffix-prefixx"));
   }

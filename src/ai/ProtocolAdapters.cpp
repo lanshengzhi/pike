@@ -644,6 +644,79 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
   ActiveHttpStreams streams_;
 };
 
+// ---- Shared usage-cost parsing (OpenAI Chat and Anthropic gateways) ----
+
+std::optional<TokenCost> ParseCostObject(pike::json::View cv) {
+  for (std::string_view k : {"input", "output", "cache_read", "cacheRead",
+                             "cache_write", "cacheWrite", "total"}) {
+    if (const auto f = cv.Find(k); f && !f.IsNull() && !f.IsNumber()) {
+      return std::nullopt;
+    }
+  }
+  for (std::string_view k : {"total_from_provider", "totalFromProvider"}) {
+    if (const auto f = cv.Find(k); f && !f.IsNull() && !f.IsBool()) {
+      return std::nullopt;
+    }
+  }
+  TokenCost c{};
+  c.input = FindDouble(cv, "input").value_or(0.0);
+  c.output = FindDouble(cv, "output").value_or(0.0);
+  c.cache_read = FirstDouble(cv, {"cache_read", "cacheRead"}).value_or(0.0);
+  c.cache_write = FirstDouble(cv, {"cache_write", "cacheWrite"}).value_or(0.0);
+  const auto tot = FindDouble(cv, "total");
+  c.total = tot.value_or(c.input + c.output + c.cache_read + c.cache_write);
+  const auto tfp = cv.GetBool("total_from_provider")
+                       ? cv.GetBool("total_from_provider")
+                       : cv.GetBool("totalFromProvider");
+  c.total_from_provider = tfp.value_or(tot.has_value());
+  return c;
+}
+
+std::optional<TokenCost> ParseUsageCost(pike::json::View raw) {
+  std::optional<TokenCost> cost;
+  if (const auto cv = raw.Find("cost"); cv && !cv.IsNull()) {
+    if (const auto d = cv.AsDouble(); d && std::isfinite(*d)) {
+      cost = TokenCost{.total = *d, .total_from_provider = true};
+    } else if (cv.IsObject()) {
+      cost = ParseCostObject(cv);
+    }
+  }
+  if (const auto cd = FindObj(raw, "cost_details")) {
+    const auto d_in =
+        FirstDouble(cd, {"input", "upstream_inference_prompt_cost"});
+    const auto d_out =
+        FirstDouble(cd, {"output", "upstream_inference_completions_cost"});
+    const auto d_cr = FirstDouble(cd, {"cache_read", "cacheRead"});
+    const auto d_cw = FirstDouble(cd, {"cache_write", "cacheWrite"});
+    const auto d_up = FindDouble(cd, "upstream_inference_cost");
+    if (d_in || d_out || d_cr || d_cw || d_up) {
+      if (!cost) cost.emplace();
+      if (d_in) cost->input = *d_in;
+      if (d_out) cost->output = *d_out;
+      if (d_cr) cost->cache_read = *d_cr;
+      if (d_cw) cost->cache_write = *d_cw;
+      if (!cost->total_from_provider && d_up) {
+        cost->total = *d_up;
+        cost->total_from_provider = true;
+      } else if (!cost->total_from_provider && cost->total == 0.0) {
+        cost->total =
+            cost->input + cost->output + cost->cache_read + cost->cache_write;
+      }
+    }
+  }
+  // OpenCode Go/Zen gateways bill against a plan allowance and report
+  // `cost: 0` alongside the list-price equivalent.
+  if (cost && cost->total_from_provider) {
+    if (const auto oc = FindObj(raw, "opencode")) {
+      if (const auto lc = FindDouble(oc, "list_cost");
+          lc && std::isfinite(*lc) && *lc >= 0.0) {
+        cost->list_total = lc;
+      }
+    }
+  }
+  return cost;
+}
+
 // ---- OpenAI Chat Completions SSE Decoder (zero-alloc View decoding) ----
 
 class OpenAiChatDecoder {
@@ -778,78 +851,6 @@ class OpenAiChatDecoder {
   void Emit(const StreamEvent& ev) {
     emitted_any_ = true;
     if (on_event_) on_event_(ev);
-  }
-
-  static std::optional<TokenCost> ParseCostObject(pike::json::View cv) {
-    for (std::string_view k : {"input", "output", "cache_read", "cacheRead",
-                               "cache_write", "cacheWrite", "total"}) {
-      if (const auto f = cv.Find(k); f && !f.IsNull() && !f.IsNumber()) {
-        return std::nullopt;
-      }
-    }
-    for (std::string_view k : {"total_from_provider", "totalFromProvider"}) {
-      if (const auto f = cv.Find(k); f && !f.IsNull() && !f.IsBool()) {
-        return std::nullopt;
-      }
-    }
-    TokenCost c{};
-    c.input = FindDouble(cv, "input").value_or(0.0);
-    c.output = FindDouble(cv, "output").value_or(0.0);
-    c.cache_read = FirstDouble(cv, {"cache_read", "cacheRead"}).value_or(0.0);
-    c.cache_write =
-        FirstDouble(cv, {"cache_write", "cacheWrite"}).value_or(0.0);
-    const auto tot = FindDouble(cv, "total");
-    c.total = tot.value_or(c.input + c.output + c.cache_read + c.cache_write);
-    const auto tfp = cv.GetBool("total_from_provider")
-                         ? cv.GetBool("total_from_provider")
-                         : cv.GetBool("totalFromProvider");
-    c.total_from_provider = tfp.value_or(tot.has_value());
-    return c;
-  }
-
-  static std::optional<TokenCost> ParseUsageCost(pike::json::View raw) {
-    std::optional<TokenCost> cost;
-    if (const auto cv = raw.Find("cost"); cv && !cv.IsNull()) {
-      if (const auto d = cv.AsDouble(); d && std::isfinite(*d)) {
-        cost = TokenCost{.total = *d, .total_from_provider = true};
-      } else if (cv.IsObject()) {
-        cost = ParseCostObject(cv);
-      }
-    }
-    if (const auto cd = FindObj(raw, "cost_details")) {
-      const auto d_in =
-          FirstDouble(cd, {"input", "upstream_inference_prompt_cost"});
-      const auto d_out =
-          FirstDouble(cd, {"output", "upstream_inference_completions_cost"});
-      const auto d_cr = FirstDouble(cd, {"cache_read", "cacheRead"});
-      const auto d_cw = FirstDouble(cd, {"cache_write", "cacheWrite"});
-      const auto d_up = FindDouble(cd, "upstream_inference_cost");
-      if (d_in || d_out || d_cr || d_cw || d_up) {
-        if (!cost) cost.emplace();
-        if (d_in) cost->input = *d_in;
-        if (d_out) cost->output = *d_out;
-        if (d_cr) cost->cache_read = *d_cr;
-        if (d_cw) cost->cache_write = *d_cw;
-        if (!cost->total_from_provider && d_up) {
-          cost->total = *d_up;
-          cost->total_from_provider = true;
-        } else if (!cost->total_from_provider && cost->total == 0.0) {
-          cost->total =
-              cost->input + cost->output + cost->cache_read + cost->cache_write;
-        }
-      }
-    }
-    // OpenCode Go/Zen gateways bill against a plan allowance and report
-    // `cost: 0` alongside the list-price equivalent.
-    if (cost && cost->total_from_provider) {
-      if (const auto oc = FindObj(raw, "opencode")) {
-        if (const auto lc = FindDouble(oc, "list_cost");
-            lc && std::isfinite(*lc) && *lc >= 0.0) {
-          cost->list_total = lc;
-        }
-      }
-    }
-    return cost;
   }
 
   void EmitUsage(pike::json::View raw) {
@@ -1260,6 +1261,7 @@ class AnthropicDecoder final : public StreamDecoderBase {
     if (const auto v = FindInt64(u, "cache_creation_input_tokens")) {
       usage_.cache_write = *v;
     }
+    if (auto cost = ParseUsageCost(u)) usage_.cost = std::move(cost);
   }
   struct BlockState {
     std::string type{}, tool_id{}, tool_name{}, tool_args{};

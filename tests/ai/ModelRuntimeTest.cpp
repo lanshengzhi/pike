@@ -1037,6 +1037,12 @@ TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
                                .cache_read_per_million = 0.5,
                                .cache_write_per_million = 4.0,
                                .cache_write_1h_per_million = 8.0}}};
+  cfg.declared_models["ant"] = {
+      {.id = "priced",
+       .pricing = ModelPricing{.input_per_million = 2.0,
+                               .output_per_million = 10.0,
+                               .cache_read_per_million = 0.5,
+                               .cache_write_per_million = 4.0}}};
   ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
 
   SUBCASE("known prices estimate every token component") {
@@ -1111,6 +1117,26 @@ TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
     CHECK(col.usage->cost->total == doctest::Approx(0.0));
     REQUIRE(col.usage->cost->list_total.has_value());
     CHECK(*col.usage->cost->list_total == doctest::Approx(0.0000156));
+  }
+
+  SUBCASE("anthropic protocol keeps provider cost and gateway list price") {
+    reply =
+        sse::StreamBuilder{}
+            .Event(
+                "message_start",
+                R"({"type":"message_start","message":{"usage":{"input_tokens":10,"cost":0,"opencode":{"billing_source":"go","list_cost":0.000012}}}})")
+            .AnthropicText(0, "ok")
+            .AnthropicMessageDelta("end_turn", 5)
+            .AnthropicMessageStop()
+            .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "ant/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->total == doctest::Approx(0.0));
+    CHECK(col.usage->cost->Source() == CostSource::kProvider);
+    REQUIRE(col.usage->cost->list_total.has_value());
+    CHECK(*col.usage->cost->list_total == doctest::Approx(0.000012));
   }
 
   SUBCASE("unknown prices leave cost unknown") {
