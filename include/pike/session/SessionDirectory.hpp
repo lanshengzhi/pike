@@ -162,9 +162,10 @@ void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
                            std::string_view timestamp,
                            const ConversationRecord& record);
 
-// Writes a message-bearing ConversationRecord (`system`, `user`, `assistant`,
-// `toolResult`, `bashExecution`) JSON object directly into `writer` and
-// returns true; returns false without writing anything for bookkeeping records.
+// Writes a context-bearing ConversationRecord (`system`, `user`, `assistant`,
+// `toolResult`, `bashExecution`, `custom`, `branchSummary`, or
+// `compactionSummary`) JSON object directly into `writer` and returns true;
+// returns false without writing anything for bookkeeping records.
 [[nodiscard]] bool WriteSessionMessageJson(pike::json::Writer& writer,
                                            const ConversationRecord& record,
                                            std::int64_t fallback_ts_ms = 0);
@@ -179,9 +180,8 @@ void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
     std::string_view id, std::string_view parent_id, std::string_view timestamp,
     const ConversationRecord& record);
 
-// Encodes a message-bearing ConversationRecord (`system`, `user`, `assistant`,
-// `toolResult`, `bashExecution`) as its wire message JSON object, or nullopt
-// for non-message bookkeeping records.
+// Encodes a context-bearing ConversationRecord as its RPC wire message JSON
+// object, or nullopt for non-message bookkeeping records.
 [[nodiscard]] std::optional<std::string> EncodeSessionMessageJson(
     const ConversationRecord& record, std::int64_t fallback_ts_ms = 0);
 

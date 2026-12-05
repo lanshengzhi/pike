@@ -339,6 +339,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.active_cursor = v.active_cursor;
             next.lineage = v.lineage;
             next.records = v.records;
+            next.unsupported_record_count = v.unsupported_record_count;
             next.labels = v.labels;
             next.prompt.clear();
             clear_transient();
@@ -418,6 +419,49 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
   return out;
 }
 
+std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {
+  std::vector<const ReadRecord*> lineage;
+  const bool dense_lineage =
+      base.lineage.size() == base.records.size() &&
+      std::equal(base.lineage.begin(), base.lineage.end(), base.records.begin(),
+                 [](const std::string& id, const ReadRecord& rec) {
+                   return id == rec.id;
+                 });
+  if (dense_lineage) {
+    lineage.reserve(base.records.size());
+    for (const ReadRecord& rec : base.records) {
+      lineage.push_back(&rec);
+    }
+  } else {
+    lineage = ActiveLineageRecords(base);
+  }
+  std::vector<detail::LineageEntry> entries;
+  entries.reserve(lineage.size());
+  for (const ReadRecord* rec : lineage) {
+    entries.push_back({.record_id = rec->id, .record = &rec->record});
+  }
+  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
+  if (window.last_boundary == lineage.size()) {
+    return lineage;
+  }
+
+  std::vector<const ReadRecord*> out;
+  out.reserve((lineage.size() - window.span_start) + 1U);
+  out.push_back(lineage[window.last_boundary]);
+  for (std::size_t i = window.span_start; i < lineage.size(); ++i) {
+    const ReadRecord* rec = lineage[i];
+    if (std::holds_alternative<CompactionBoundaryRecord>(rec->record)) {
+      continue;
+    }
+    if (i < window.last_boundary &&
+        std::holds_alternative<SessionGenesisRecord>(rec->record)) {
+      continue;
+    }
+    out.push_back(rec);
+  }
+  return out;
+}
+
 SessionStats ComputeSessionStats(
     const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model) {
@@ -476,6 +520,7 @@ SessionStats ComputeSessionStats(
             },
             [](const SessionGenesisRecord&) {},
             [](const RuntimeContextDeltaRecord&) {},
+            [](const CustomMessageRecord&) {},
             [](const ModelChangeRecord&) {},
             [](const ThinkingLevelChangeRecord&) {},
             [](const LabelRecord&) {},

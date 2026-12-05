@@ -478,6 +478,76 @@ TEST_CASE("RPC mode E2E: prompt history, persisted bash/clone/new, RpcHost") {
   }
 }
 
+TEST_CASE("RPC mode E2E: resumed effective context and unsupported entries") {
+  TempDir tmp;
+  const std::string session_path = tmp.Path() + "/compacted.jsonl";
+  const std::string custom_text(70U * 1024U, 'c');
+  json::Writer custom;
+  custom.BeginObject();
+  custom.Field("type", "custom_message");
+  custom.Field("id", "custom-kept");
+  custom.Field("parentId", "assistant-middle");
+  custom.Field("timestamp", "2026-01-01T00:00:07.000Z");
+  custom.Field("customType", "extension-update");
+  custom.Field("content", custom_text);
+  custom.Field("display", false);
+  custom.EndObject();
+  const std::string jsonl =
+      R"({"type":"session","version":3,"id":"compacted-rpc","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}
+{"type":"message","id":"genesis","parentId":"","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"system","content":"frozen","timestamp":1}}
+{"type":"message","id":"user-old","parentId":"genesis","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"old question","timestamp":2}}
+{"type":"message","id":"assistant-old","parentId":"user-old","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"assistant","content":[],"timestamp":3}}
+{"type":"compaction","id":"compaction-old","parentId":"assistant-old","timestamp":"2026-01-01T00:00:04.000Z","summary":"old summary","firstKeptEntryId":"assistant-old","tokensBefore":100}
+{"type":"message","id":"user-middle","parentId":"compaction-old","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"user","content":"kept question","timestamp":5}}
+{"type":"message","id":"assistant-middle","parentId":"user-middle","timestamp":"2026-01-01T00:00:06.000Z","message":{"role":"assistant","content":[{"type":"text","text":"kept answer"}],"timestamp":6}}
+)" + custom.Finish() +
+      "\n" +
+      R"({"type":"compaction","id":"compaction-latest","parentId":"custom-kept","timestamp":"2026-01-01T00:00:08.000Z","summary":"latest summary","firstKeptEntryId":"user-middle","tokensBefore":200,"systemMessage":{"role":"system","content":"latest frozen","timestamp":8}}
+{"type":"message","id":"user-tail","parentId":"compaction-latest","timestamp":"2026-01-01T00:00:09.000Z","message":{"role":"user","content":"tail question","timestamp":9}}
+{"type":"message","id":"assistant-tail","parentId":"user-tail","timestamp":"2026-01-01T00:00:10.000Z","message":{"role":"assistant","content":[{"type":"text","text":"tail answer"}],"timestamp":10}}
+{"type":"context_edit","id":"unsupported-edit","parentId":"assistant-tail","timestamp":"2026-01-01T00:00:11.000Z","targetId":"assistant-tail","replacement":null}
+)";
+  WriteFile(session_path, jsonl);
+
+  RpcClient proc(
+      {"--mode", "rpc", "--offline", "--no-mcp", "--session", session_path},
+      {"PIKE_PROVIDER=mock", "HOME=" + tmp.Path()}, tmp.Path());
+  proc.SendLines(
+      {R"({"id":"state","type":"get_state"})",
+       R"({"id":"effective","type":"get_messages"})",
+       R"({"id":"all","type":"get_messages","include_compacted":true})"});
+  const auto docs = proc.ReadThroughId("all");
+  CHECK(RpcData(docs, "state").GetUint64("messageCount") == 7U);
+  CHECK(RpcData(docs, "state").GetUint64("unsupported_record_count") == 1U);
+
+  const auto& effective = RequireArray(RpcData(docs, "effective"), "messages");
+  REQUIRE(effective.size() == 7U);
+  const std::array<std::string_view, 7> effective_roles{
+      "system", "compactionSummary", "user", "assistant", "custom",
+      "user",   "assistant"};
+  for (std::size_t i = 0; i < effective.size(); ++i) {
+    CAPTURE(i);
+    CHECK(effective[i].GetString("role") == effective_roles[i]);
+  }
+  CHECK(effective[0].GetString("content") == "latest frozen");
+  CHECK(effective[1].GetString("summary") == "latest summary");
+  CHECK(effective[2].GetString("content") == "kept question");
+  CHECK(effective[4].GetString("customType") == "extension-update");
+  CHECK(effective[4].GetString("content") == custom_text);
+  CHECK(effective[6].Find("content") != nullptr);
+
+  const auto& all = RequireArray(RpcData(docs, "all"), "messages");
+  REQUIRE(all.size() == 11U);
+  CHECK(all[0].GetString("role") == "system");
+  CHECK(all[1].GetString("content") == "old question");
+  CHECK(all[3].GetString("summary") == "old summary");
+  CHECK(all[6].GetString("role") == "custom");
+  CHECK(all[7].GetString("content") == "latest frozen");
+  CHECK(all[8].GetString("summary") == "latest summary");
+  CHECK(all[10].Find("content") != nullptr);
+  proc.CloseCleanly();
+}
+
 TEST_CASE(
     "RPC mode E2E: read details, background jobs, and codemode progress") {
   SUBCASE("read text/image body-free details in events and get_messages") {

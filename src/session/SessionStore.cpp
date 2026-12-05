@@ -375,6 +375,9 @@ std::string ExtractSearchableText(const ConversationRecord& record) {
                  [&](const UserBashRecord& r) {
                    out = r.command + "\n" + r.output.substr(0, 16384);
                  },
+                 [&](const CustomMessageRecord& r) {
+                   out = r.custom_type + "\n" + r.text;
+                 },
                  [&](const BranchSummaryRecord& r) { out = r.summary; },
                  [&](const CompactionBoundaryRecord& r) { out = r.summary; },
                  [&](const SessionInfoRecord& r) { out = r.name.value_or(""); },
@@ -1215,6 +1218,8 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       header_(std::move(other.header_)),
       active_cursor_(std::move(other.active_cursor_)),
       entries_(std::move(other.entries_)),
+      unsupported_record_count_(
+          std::exchange(other.unsupported_record_count_, 0)),
       index_by_id_(std::move(other.index_by_id_)),
       labels_by_id_(std::move(other.labels_by_id_)),
       store_(std::exchange(other.store_, nullptr)),
@@ -1239,6 +1244,7 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(header_, tmp.header_);
     std::swap(active_cursor_, tmp.active_cursor_);
     std::swap(entries_, tmp.entries_);
+    std::swap(unsupported_record_count_, tmp.unsupported_record_count_);
     std::swap(index_by_id_, tmp.index_by_id_);
     std::swap(labels_by_id_, tmp.labels_by_id_);
     std::swap(store_, tmp.store_);
@@ -1294,6 +1300,7 @@ Result<ConversationHistory> ConversationHistory::Load(
   history.header_ = std::move(snapshot.header);
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
+  history.unsupported_record_count_ = snapshot.unsupported_record_count;
   history.entries_.reserve(snapshot.records.size());
   history.index_by_id_.reserve(snapshot.records.size());
   for (StoredRecord& stored : snapshot.records) {

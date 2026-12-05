@@ -277,6 +277,7 @@ ReadModelBase BuildInitialReadModel(
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = ProjectLineage(history.LineageIds());
   base.records = ProjectRecords(history);
+  base.unsupported_record_count = history.unsupported_record_count();
   base.labels = ProjectLabels(history);
   if (current_resources) {
     base.resources = ProjectResources(*current_resources, 0);
@@ -1145,6 +1146,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .active_cursor = std::string{history.active_cursor()},
       .lineage = coord_detail::ProjectLineage(history.LineageIds()),
       .records = coord_detail::ProjectRecords(history),
+      .unsupported_record_count = history.unsupported_record_count(),
       .labels = coord_detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
   });
