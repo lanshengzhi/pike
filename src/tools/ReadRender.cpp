@@ -4,6 +4,7 @@
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -405,6 +406,72 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
       outcome.content);
   w.EndObject();
   return w.Finish();
+}
+
+pike::Result<std::string> RenderScriptReadJson(const ReadOutcome& outcome,
+                                               const ReadRequest& raw_request) {
+  const ReadRequest req = NormalizeReadRequest(raw_request);
+  const std::string path = EffectiveDisplayPath(outcome, req);
+  return std::visit(
+      pike::Overloaded{
+          [&](const TextProjection& text) -> pike::Result<std::string> {
+            pike::json::Writer w;
+            w.BeginObject();
+            w.Field("path", path);
+            w.Field("kind", "file");
+            w.OptField("total_lines", text.total_lines);
+            w.Field("start_line", text.page.lines.empty()
+                                      ? std::int64_t{0}
+                                      : text.page.lines.front().line_number);
+            w.BeginArray("lines");
+            for (const LineSlice& line : text.page.lines) {
+              w.Elem(std::string_view{text.page.arena}.substr(line.byte_offset,
+                                                              line.byte_len));
+            }
+            w.EndArray();
+            if (const auto next = NextCursorOf(text.stop); next.has_value()) {
+              w.Field("next_offset", next->offset);
+            }
+            w.Field("truncated",
+                    text.has_more ||
+                        std::ranges::any_of(
+                            text.page.lines, [](const LineSlice& line) {
+                              return line.soft_truncated_kept_chars > 0U;
+                            }));
+            w.EndObject();
+            return w.Finish();
+          },
+          [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
+            pike::json::Writer w;
+            w.BeginObject();
+            w.Field("path", path);
+            w.Field("kind", "directory");
+            w.Field("total_entries", dir.total_entries);
+            w.Field("start_entry", dir.start_entry);
+            w.BeginArray("entries");
+            for (const std::string& entry : dir.entries) {
+              const bool is_dir = entry.ends_with('/');
+              std::string_view name{entry};
+              if (is_dir) name.remove_suffix(1U);
+              w.BeginObject();
+              w.Field("name", name);
+              w.Field("is_dir", is_dir);
+              w.EndObject();
+            }
+            w.EndArray();
+            if (const auto next = NextCursorOf(dir.stop); next.has_value()) {
+              w.Field("next_offset", next->offset);
+            }
+            w.Field("truncated", dir.has_more);
+            w.EndObject();
+            return w.Finish();
+          },
+          [](const ImageProjection&) -> pike::Result<std::string> {
+            return pike::Fail(pike::ErrorCode::kInternal,
+                              "structured image read is unavailable");
+          },
+      },
+      outcome.content);
 }
 
 pike::Error RenderReadError(const ReadError& error,

@@ -100,8 +100,9 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
-    CheckContainsAll(sc->description, {"File: <path> (lines ",
-                                       "Directory: <path>", "N\xE2\x86\x92"});
+    CheckContainsAll(sc->description,
+                     {"structured: true", "lines", "entries", "next_offset",
+                      "truncated", "N\xE2\x86\x92"});
     const auto p = ParseJson(sc->parameters_json);
     CHECK(p.GetString("type") == "object");
     CHECK(p.GetBool("additionalProperties") == false);
@@ -604,6 +605,105 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
     CheckHas(bo.GetString("orphanOutput").value_or(""), "orphan-ok");
     CheckHas(bo.GetString("toMsg").value_or(""), "timed out");
   }
+}
+
+TEST_CASE("Codemode: structured read returns raw file lines and Read Cursor") {
+  ToolHarness h;
+  h.Write("tree/alpha.ts", "export function alpha() {\n  return 1;\n}\n");
+  const auto out = h.CodeJson(R"JS(
+    const first = await tools.read({
+      path: "tree/alpha.ts", offset: 1, limit: 2, structured: true
+    });
+    const second = await tools.read({
+      path: "tree/alpha.ts", offset: first.next_offset, limit: 2,
+      structured: true
+    });
+    return { first, second };
+  )JS");
+
+  const auto& first = RequireField(out, "first");
+  CheckStrFields(first, {{"path", "tree/alpha.ts"}, {"kind", "file"}});
+  CheckUintFields(
+      first, {{"total_lines", 3U}, {"start_line", 1U}, {"next_offset", 3U}});
+  CHECK(first.GetBool("truncated") == true);
+  const auto& first_lines = RequireArray(first, "lines", 2U);
+  REQUIRE(first_lines[0].AsString() != nullptr);
+  REQUIRE(first_lines[1].AsString() != nullptr);
+  CHECK(*first_lines[0].AsString() == "export function alpha() {");
+  CHECK(*first_lines[1].AsString() == "  return 1;");
+
+  const auto& second = RequireField(out, "second");
+  CheckStrFields(second, {{"path", "tree/alpha.ts"}, {"kind", "file"}});
+  CheckUintFields(second, {{"total_lines", 3U}, {"start_line", 3U}});
+  CHECK(second.GetBool("truncated") == false);
+  CHECK_FALSE(second.Contains("next_offset"));
+  const auto& second_lines = RequireArray(second, "lines", 1U);
+  REQUIRE(second_lines[0].AsString() != nullptr);
+  CHECK(*second_lines[0].AsString() == "}");
+}
+
+TEST_CASE("Codemode: structured read lists directory entries and cursors") {
+  ToolHarness h;
+  h.Write("tree/a.ts", "a\n");
+  h.Write("tree/b.ts", "b\n");
+  CreateDirectories(h.Path("tree/nested"));
+
+  const auto out = h.CodeJson(R"JS(
+    const first = await tools.read({
+      path: "tree", limit: 2, structured: true
+    });
+    const second = await tools.read({
+      path: "tree", offset: first.next_offset, structured: true
+    });
+    return { first, second };
+  )JS");
+
+  const auto& first = RequireField(out, "first");
+  CheckStrFields(first, {{"path", "tree"}, {"kind", "directory"}});
+  CheckUintFields(
+      first, {{"total_entries", 3U}, {"start_entry", 1U}, {"next_offset", 3U}});
+  CHECK(first.GetBool("truncated") == true);
+  const auto& entries = RequireArray(first, "entries", 2U);
+  CheckStrFields(entries[0], {{"name", "nested"}});
+  CheckStrFields(entries[1], {{"name", "a.ts"}});
+  CHECK(entries[0].GetBool("is_dir") == true);
+  CHECK(entries[1].GetBool("is_dir") == false);
+
+  const auto& second = RequireField(out, "second");
+  CheckUintFields(second, {{"total_entries", 3U}, {"start_entry", 3U}});
+  CHECK(second.GetBool("truncated") == false);
+  CHECK_FALSE(second.Contains("next_offset"));
+  const auto& remaining = RequireArray(second, "entries", 1U);
+  CheckStrFields(remaining[0], {{"name", "b.ts"}});
+  CHECK(remaining[0].GetBool("is_dir") == false);
+}
+
+TEST_CASE("Codemode: structured read is opt-in and uses workspace paths") {
+  ToolHarness h;
+  h.Write("nested/value.txt", "alpha\nbeta\n");
+
+  const auto out = h.CodeJson(R"JS(
+    return {
+      implicit: await tools.read({ path: "nested/value.txt" }),
+      explicitFalse: await tools.read({
+        path: "nested/value.txt", structured: false
+      })
+    };
+  )JS");
+  constexpr std::string_view kLegacy =
+      "File: nested/value.txt (lines 1-2 of 2)\n"
+      "1\xE2\x86\x92"
+      "alpha\n"
+      "2\xE2\x86\x92"
+      "beta\n";
+  CHECK(out.GetString("implicit") == kLegacy);
+  CHECK(out.GetString("explicitFalse") == kLegacy);
+
+  const auto top_level =
+      h.Read(R"({"path":"nested/value.txt","structured":true})");
+  CHECK_FALSE(top_level.success);
+  CHECK(top_level.error.code == ErrorCode::kToolValidationFailed);
+  CheckLacks(FindToolSchema(h.pipeline, "read")->parameters_json, "structured");
 }
 
 TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {

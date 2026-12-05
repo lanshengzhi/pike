@@ -23,6 +23,7 @@ struct ReadArgs {
   std::string path{};
   std::optional<std::int64_t> offset{};
   std::optional<std::uint64_t> limit{};
+  bool structured{false};
 
   static constexpr auto JsonFields() noexcept {
     return std::tuple{
@@ -42,6 +43,11 @@ struct ReadArgs {
                  "Maximum number of lines or directory entries to read "
                  "(default: 2000)",
              .minimum = 0}),
+        pike::json::Field(
+            "structured", &ReadArgs::structured,
+            {.description =
+                 "In nested calls, return raw lines or directory entries and "
+                 "pagination metadata instead of formatted text"}),
     };
   }
 };
@@ -285,6 +291,8 @@ void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
 [[nodiscard]] pike::Result<std::string> RenderModelView(
     const ReadOutcome& outcome, const ReadRequest& request);
 [[nodiscard]] pike::Result<std::string> RenderStructuredJson(
+    const ReadOutcome& outcome, const ReadRequest& request);
+[[nodiscard]] pike::Result<std::string> RenderScriptReadJson(
     const ReadOutcome& outcome, const ReadRequest& request);
 [[nodiscard]] pike::Error RenderReadError(const ReadError& error,
                                           std::string_view display_path);
