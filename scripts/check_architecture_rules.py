@@ -629,7 +629,7 @@ def check_public_view_lifetimebound(rel_path, source):
 def collect_accepted_adrs(repo_root=ROOT):
     adr_dir = repo_root / 'docs' / 'adr'
     if not adr_dir.is_dir():
-        return None, []
+        return frozenset(), []
     seen, errors = {}, []
     for path in sorted(adr_dir.iterdir()):
         if not path.is_file() or path.suffix != '.md':
@@ -766,19 +766,24 @@ def main():
         errors.extend(_check_fs_nonthrowing(rel, code))
         errors.extend(check_source_layering(rel, content, includes=includes))
         errors.extend(check_public_view_lifetimebound(rel, content))
-        if valid_adr_ids is not None:
-            errors.extend(check_adr_references(rel, content, valid_adr_ids))
+        errors.extend(check_adr_references(rel, content, valid_adr_ids))
     errors.extend(check_no_orphan_public_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_orphan_private_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_dead_public_config_fields(source_entries, code_by_path=code_by_path))
     errors.extend(check_duplicate_json_codec_specializations(source_entries, code_by_path=code_by_path))
 
-    markdown_paths = [p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md') if p.exists()]
+    markdown_paths = [
+        p for p in (
+            ROOT / 'AGENTS.md',
+            ROOT / 'CODING_STANDARDS.md',
+            ROOT / 'GLOSSARY.md',
+            ROOT / 'README.md',
+        ) if p.exists()
+    ]
     markdown_paths.extend(collect_files(ROOT, ('docs',), suffixes=('.md',)))
     for rel, text in _read_entries(markdown_paths, errors):
         errors.extend(check_markdown_links(rel, text, ROOT))
-        if valid_adr_ids is not None:
-            errors.extend(check_adr_references(rel, text, valid_adr_ids))
+        errors.extend(check_adr_references(rel, text, valid_adr_ids))
         errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
 
     test_paths = collect_files(ROOT, ('tests',))
@@ -788,16 +793,14 @@ def main():
             test_sources.append((rel, text))
         errors.extend(check_rules(rel, text, 'capturing_coroutine_lambdas', 'version_macro_ssot',
                                   'no_private_test_includes', 'retired_symbol_names', 'legacy_debt_tokens'))
-        if valid_adr_ids is not None:
-            errors.extend(check_adr_references(rel, text, valid_adr_ids))
+        errors.extend(check_adr_references(rel, text, valid_adr_ids))
     errors.extend(check_duplicate_test_cases(test_sources))
 
     build_paths = ([ROOT / 'CMakeLists.txt'] if (ROOT / 'CMakeLists.txt').exists() else [])
     build_paths.extend(collect_files(ROOT, ('cmake',), suffixes=('.cmake',)))
     build_paths.extend(collect_files(ROOT, ('.github',), suffixes=('.yml',)))
     for rel, text in _read_entries(build_paths, errors):
-        if valid_adr_ids is not None:
-            errors.extend(check_adr_references(rel, text, valid_adr_ids))
+        errors.extend(check_adr_references(rel, text, valid_adr_ids))
         errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
         if rel == 'CMakeLists.txt':
             errors.extend(check_cmake_no_test_src_includes(rel, text))
@@ -805,9 +808,8 @@ def main():
             errors.extend(check_cmake_layer_dag_sync(rel, text))
 
     self_path = pathlib.Path(__file__).resolve()
-    if valid_adr_ids is not None:
-        errors.extend(check_adr_references(self_path.relative_to(ROOT).as_posix(),
-                                           self_path.read_text(encoding='utf-8'), valid_adr_ids))
+    errors.extend(check_adr_references(self_path.relative_to(ROOT).as_posix(),
+                                       self_path.read_text(encoding='utf-8'), valid_adr_ids))
 
     if errors:
         print('\n'.join(errors), file=sys.stderr)

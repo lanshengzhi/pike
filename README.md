@@ -69,7 +69,9 @@ PIKE_PROVIDER=mock PIKE_MOCK_SSE=/tmp/session.sse ./build/dev/pike -p "replay"
 
 Source code, `CMakeLists.txt`, and `scripts/check_*.py` are the single source of truth for flags, schemas, and module wiring. Narrative docs cover only invariants, vocabulary, and architectural boundaries:
 
-- [AGENTS.md](AGENTS.md) — build and verification commands.
+- [AGENTS.md](AGENTS.md) — build, verification, and agent-skill workflow pointers.
+- [GLOSSARY.md](GLOSSARY.md) — canonical domain vocabulary.
+- [CODING_STANDARDS.md](CODING_STANDARDS.md) — non-mechanical code review judgement calls.
 
 ## Limitations and Non-Goals
 

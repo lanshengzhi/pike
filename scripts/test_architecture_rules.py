@@ -378,7 +378,9 @@ class ArchitectureRulesTest(unittest.TestCase):
     def test_adr_status_and_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            self.assertEqual(rules.collect_accepted_adrs(root), (None, []))
+            self.assertEqual(rules.collect_accepted_adrs(root), (frozenset(), []))
+            self.assertTrue(rules.check_adr_references('AGENTS.md', 'See ADR-0005.', frozenset()))
+            self.assertEqual(rules.check_adr_references('docs/agents/domain.md', 'Contradicts ADR-NNNN.', frozenset()), [])
             adr = root / 'docs' / 'adr'
             adr.mkdir(parents=True)
             (adr / '0001-reactor.md').write_text('# ADR-0001: Reactor\n\n- Status: accepted\n', encoding='utf-8')
