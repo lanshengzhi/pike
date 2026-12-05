@@ -394,6 +394,15 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     const auto provider = ComputeSessionStats(loc, ModelInfo{.id = "local"});
     CHECK(provider.has_known_cost);
     CHECK(provider.cost_source == pike::ai::CostSource::kProvider);
+    CHECK_FALSE(provider.list_cost_usd.has_value());
+    std::get<AssistantTurnRecord>(loc.records[0].record).usage->cost =
+        TokenCost{
+            .total = 0.0, .total_from_provider = true, .list_total = 0.004};
+    const auto plan = ComputeSessionStats(loc, ModelInfo{.id = "local"});
+    CHECK(plan.total_cost_usd == doctest::Approx(0.0));
+    CHECK(plan.cost_source == pike::ai::CostSource::kProvider);
+    REQUIRE(plan.list_cost_usd.has_value());
+    CHECK(*plan.list_cost_usd == doctest::Approx(0.004));
   }
 
   SUBCASE("ExtractLastAssistantText, Forkable, and ListResourceCommands") {

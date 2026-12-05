@@ -528,6 +528,9 @@ struct SessionStats {
   // Unknown until a priced turn is seen; estimated when any contributing turn
   // uses catalog pricing, even if other contributing turns are provider-priced.
   pike::ai::CostSource cost_source{pike::ai::CostSource::kUnknown};
+  // Sum of per-turn list-price equivalents (TokenCost::list_total, else the
+  // turn's total); set once any contributing turn carries a list price.
+  std::optional<double> list_cost_usd{};
   // Active branch's latest post-compaction context tokens (nullopt when no
   // post-compaction assistant turn with valid usage exists).
   std::optional<std::int64_t> context_tokens{};

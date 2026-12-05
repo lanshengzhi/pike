@@ -434,6 +434,12 @@ std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
                   u.total_cost_usd);
     parts.emplace_back(b.data());
   }
+  if (u.list_cost_usd && *u.list_cost_usd > 0.0 &&
+      *u.list_cost_usd > u.total_cost_usd * 1.01) {
+    std::array<char, 32> b{};
+    std::snprintf(b.data(), b.size(), "list $%.3f", *u.list_cost_usd);
+    parts.emplace_back(b.data());
+  }
   const std::string pre = JoinStrings(parts, " ");
 
   std::string ctx;

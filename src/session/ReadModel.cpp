@@ -110,6 +110,15 @@ void AccumulateStatsUsage(
         stats.cost_source == pike::ai::CostSource::kUnknown) {
       stats.cost_source = u.cost->Source();
     }
+    if (u.cost->list_total) {
+      // Earlier turns without a list price count at their total.
+      if (!stats.list_cost_usd) {
+        stats.list_cost_usd = stats.total_cost_usd - u.cost->total;
+      }
+      *stats.list_cost_usd += *u.cost->list_total;
+    } else if (stats.list_cost_usd) {
+      *stats.list_cost_usd += u.cost->total;
+    }
   } else if (active_model && active_model->pricing &&
              (record_model.empty() || active_model->id.empty() ||
               record_model == active_model->id)) {
@@ -120,13 +129,15 @@ void AccumulateStatsUsage(
         std::max<std::int64_t>(0, u.cache_write - write_1h);
     const double rate_1h =
         p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
-    stats.total_cost_usd +=
+    const double est =
         (static_cast<double>(u.input) * p.input_per_million +
          static_cast<double>(u.output) * p.output_per_million +
          static_cast<double>(u.cache_read) * p.cache_read_per_million +
          static_cast<double>(write_5m) * p.cache_write_per_million +
          static_cast<double>(write_1h) * rate_1h) /
         1'000'000.0;
+    stats.total_cost_usd += est;
+    if (stats.list_cost_usd) *stats.list_cost_usd += est;
     stats.has_known_cost = true;
     stats.cost_source = pike::ai::CostSource::kEstimated;
   }

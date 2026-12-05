@@ -1105,6 +1105,11 @@ void TuiController::ShowSessionStats() {
     if (u.cost_source == pike::ai::CostSource::kEstimated) {
       cost += " (estimated)";
     }
+    if (u.list_cost_usd && *u.list_cost_usd > u.total_cost_usd * 1.01) {
+      std::array<char, 48> lb{};
+      std::snprintf(lb.data(), lb.size(), " · list $%.4f", *u.list_cost_usd);
+      cost += lb.data();
+    }
   }
   std::string body =
       "ID: " + base_.session_id +

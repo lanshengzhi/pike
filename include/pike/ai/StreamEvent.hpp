@@ -64,6 +64,12 @@ struct TokenCost {
   // than derived from catalog pricing. Retained as the persisted compatibility
   // bit; Source() is the canonical three-state presentation contract.
   bool total_from_provider{false};
+  // List-price equivalent of this turn when the provider-reported `total`
+  // reflects a different billing basis (e.g. a subscription allowance that
+  // reports `0`): the provider's own list cost when it sends one, otherwise
+  // an estimate from catalog pricing. nullopt when unknown or when `total`
+  // is itself a catalog estimate.
+  std::optional<double> list_total{};
 
   [[nodiscard]] constexpr CostSource Source() const noexcept {
     return total_from_provider ? CostSource::kProvider : CostSource::kEstimated;

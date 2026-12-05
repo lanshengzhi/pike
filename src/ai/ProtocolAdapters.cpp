@@ -336,7 +336,8 @@ void ApplyPricingFallback(TokenUsage& usage,
     usage.total_tokens = nn(usage.input) + nn(usage.output) +
                          nn(usage.cache_read) + nn(usage.cache_write);
   }
-  if (!pricing || usage.cost) return;
+  if (!pricing) return;
+  if (usage.cost && !usage.cost->total_from_provider) return;
   constexpr double kPerM = 1'000'000.0;
   const double in_c =
       (static_cast<double>(nn(usage.input)) * pricing->input_per_million) /
@@ -354,6 +355,12 @@ void ApplyPricingFallback(TokenUsage& usage,
        static_cast<double>(w1h) * pricing->cache_write_1h_per_million.value_or(
                                       pricing->cache_write_per_million)) /
       kPerM;
+  if (usage.cost) {
+    if (!usage.cost->list_total) {
+      usage.cost->list_total = in_c + out_c + cr_c + cw_c;
+    }
+    return;
+  }
   usage.cost = TokenCost{.input = in_c,
                          .output = out_c,
                          .cache_read = cr_c,
@@ -820,6 +827,16 @@ class OpenAiChatDecoder {
         } else if (!cost->total_from_provider && cost->total == 0.0) {
           cost->total =
               cost->input + cost->output + cost->cache_read + cost->cache_write;
+        }
+      }
+    }
+    // OpenCode Go/Zen gateways bill against a plan allowance and report
+    // `cost: 0` alongside the list-price equivalent.
+    if (cost && cost->total_from_provider) {
+      if (const auto oc = FindObj(raw, "opencode")) {
+        if (const auto lc = FindDouble(oc, "list_cost");
+            lc && std::isfinite(*lc) && *lc >= 0.0) {
+          cost->list_total = lc;
         }
       }
     }

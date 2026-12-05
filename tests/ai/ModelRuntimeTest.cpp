@@ -1065,6 +1065,42 @@ TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
     CHECK(col.usage->cost->Source() == CostSource::kProvider);
   }
 
+  SUBCASE("plan-billed zero cost keeps actual cost and adds a list price") {
+    reply = sse::StreamBuilder{}
+                .ChatDelta("ok")
+                .ChatDelta(
+                    {}, {}, "stop",
+                    R"({"prompt_tokens":1300,"completion_tokens":50,"cost":0})")
+                .ChatDone()
+                .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "gw/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->total == doctest::Approx(0.0));
+    CHECK(col.usage->cost->Source() == CostSource::kProvider);
+    REQUIRE(col.usage->cost->list_total.has_value());
+    CHECK(*col.usage->cost->list_total == doctest::Approx(0.0031));
+  }
+
+  SUBCASE("gateway-reported list cost wins over the catalog estimate") {
+    reply =
+        sse::StreamBuilder{}
+            .ChatDelta("ok")
+            .ChatDelta(
+                {}, {}, "stop",
+                R"({"prompt_tokens":32,"completion_tokens":18,"cost":0,"opencode":{"billing_source":"go","list_cost":0.0000156}})")
+            .ChatDone()
+            .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "gw/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->total == doctest::Approx(0.0));
+    REQUIRE(col.usage->cost->list_total.has_value());
+    CHECK(*col.usage->cost->list_total == doctest::Approx(0.0000156));
+  }
+
   SUBCASE("unknown prices leave cost unknown") {
     reply = sse::StreamBuilder{}
                 .ChatDelta("ok")

@@ -181,6 +181,10 @@ struct JsonValueCodec<pike::ai::TokenUsage> {
           .total_from_provider =
               cost.GetBool("totalFromProvider").value_or(false),
       };
+      if (const auto lt = cost.GetDouble("listTotal");
+          lt && std::isfinite(*lt) && *lt >= 0.0) {
+        out.cost->list_total = lt;
+      }
     }
     return Ok();
   }
@@ -1629,6 +1633,7 @@ void WriteTokenUsageJson(pike::json::Writer& writer,
     if (cost.total_from_provider) {
       writer.Field("totalFromProvider", true);
     }
+    writer.OptField("listTotal", cost.list_total);
     writer.EndObject();
   }
   writer.EndObject();
