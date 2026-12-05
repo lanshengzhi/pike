@@ -36,9 +36,10 @@ OFFLOAD_POOL_ALLOWED_THREAD_HEADERS = frozenset({'thread', 'mutex', 'condition_v
 _CORE_CHAIN = ('support', 'config', 'ai', 'tools', 'session', 'frontend')
 LAYER_ALLOWED_PIKE_SUBDIRS = {
     **{layer: frozenset(_CORE_CHAIN[:i + 1]) for i, layer in enumerate(_CORE_CHAIN)},
-    'cli': frozenset((*_CORE_CHAIN, 'cli')),
+    'agents': frozenset((*_CORE_CHAIN, 'agents')),
+    'cli': frozenset((*_CORE_CHAIN, 'agents', 'cli')),
     'tui': frozenset((*_CORE_CHAIN, 'tui')),
-    'app': frozenset((*_CORE_CHAIN, 'cli', 'tui')),
+    'app': frozenset((*_CORE_CHAIN, 'agents', 'cli', 'tui')),
 }
 PUBLIC_HEADER_FORBIDDEN_PIKE_SUBDIRS = {'ai': frozenset({'config'})}
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})

@@ -14,7 +14,8 @@ CMAKE_BASE = '\n'.join((
     'set(_allowed_pike_tools pike_support pike_config pike_ai)',
     'set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)',
     'set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)',
-    'set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)',
+    'set(_allowed_pike_agents pike_support pike_config pike_ai pike_tools pike_session pike_frontend)',
+    'set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend pike_agents)',
     'set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)',
 ))
 

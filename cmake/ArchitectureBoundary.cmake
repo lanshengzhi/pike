@@ -50,7 +50,7 @@ function(pike_verify_architecture_boundaries)
   cmake_parse_arguments(ARG "" "OUTPUT_GRAPH" "" ${ARGN})
 
   set(headless_core_targets pike_support pike_config pike_ai pike_tools pike_session)
-  set(all_layer_targets ${headless_core_targets} pike_frontend pike_cli pike_tui)
+  set(all_layer_targets ${headless_core_targets} pike_frontend pike_agents pike_cli pike_tui)
 
   # Canonical direct layer allowlist (kept mechanically in sync with
   # `LAYER_ALLOWED_PIKE_SUBDIRS` in `scripts/check_architecture_rules.py`).
@@ -60,7 +60,8 @@ function(pike_verify_architecture_boundaries)
   set(_allowed_pike_tools pike_support pike_config pike_ai)
   set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)
   set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)
-  set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
+  set(_allowed_pike_agents pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
+  set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend pike_agents)
   set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
 
   foreach(layer_target IN LISTS all_layer_targets)

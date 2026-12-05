@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,13 +32,15 @@ struct RawCliOptions {
   std::optional<std::string> agent_dir{}, mode_arg{}, provider_arg{},
       model_arg{}, api_key_arg{}, thinking_arg{}, tui_mode_arg{},
       use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
-      session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{};
+      session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{},
+      max_concurrency_arg{};
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
       list_models_all{false}, offline_flag{false}, verbose_flag{false},
       continue_session{false}, resume_picker{false}, no_session{false};
   pike::config::ResourceLoaderOptions resources{};
   pike::frontend::SessionChannel::ToolFlags tool_flags{};
+  std::size_t agent_max_concurrency{4};
 };
 
 std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
@@ -86,8 +89,11 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         "Set thinking level: off, minimal, low, medium, high, xhigh, max",
         o ? &o->thinking_arg : nullptr),
       v("--mode", "", "MODE",
-        "Output/interaction mode: text (default), json, or rpc",
+        "Output/interaction mode: text (default), json, rpc, or agents",
         o ? &o->mode_arg : nullptr),
+      v("--max-concurrency", "", "N",
+        "Maximum simultaneous tasks for --mode agents (default: 4)",
+        o ? &o->max_concurrency_arg : nullptr),
       b("--print", "-p", "Non-interactive mode: process prompt and exit",
         o ? &o->print_flag : nullptr),
       v("--tui-mode", "", "MODE",
@@ -203,12 +209,25 @@ Status ValidateOptions(RawCliOptions& o,
     }
   }
   if (o.mode_arg && *o.mode_arg != "text" && *o.mode_arg != "json" &&
-      *o.mode_arg != "rpc") {
+      *o.mode_arg != "rpc" && *o.mode_arg != "agents") {
     return BadArg(StrCat({"Error: Invalid --mode \"", *o.mode_arg,
-                          "\". Valid values: text, json, rpc"}));
+                          "\". Valid values: text, json, rpc, agents"}));
   }
-  if (o.print_flag && o.mode_arg == "rpc") {
-    return BadArg("Error: --print cannot be combined with --mode rpc");
+  if (o.print_flag && (o.mode_arg == "rpc" || o.mode_arg == "agents")) {
+    return BadArg("Error: --print cannot be combined with --mode " +
+                  *o.mode_arg);
+  }
+  if (o.max_concurrency_arg) {
+    if (o.mode_arg != "agents") {
+      return BadArg("Error: --max-concurrency requires --mode agents");
+    }
+    const auto parsed =
+        detail::ParseUnsignedInt<std::uint64_t>(*o.max_concurrency_arg);
+    if (!parsed || *parsed == 0 ||
+        *parsed > std::numeric_limits<std::size_t>::max()) {
+      return BadArg("Error: --max-concurrency requires a positive integer");
+    }
+    o.agent_max_concurrency = static_cast<std::size_t>(*parsed);
   }
   if (o.provider_arg && !o.model_arg) {
     return BadArg(
@@ -385,7 +404,7 @@ std::string FormatPikeHelp() {
       "Usage:\n"
       "  pike [OPTIONS] [--] [@files...] [prompt...]\n"
       "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
-      "  pike --mode <text|json|rpc> [OPTIONS] [prompt...]\n"
+      "  pike --mode <text|json|rpc|agents> [OPTIONS] [prompt...]\n"
       "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
@@ -525,21 +544,22 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   }
 
   const bool is_rpc = o.mode_arg == "rpc";
+  const bool is_agents = o.mode_arg == "agents";
   const bool explicit_non_interactive = o.print_flag || o.mode_arg.has_value();
-  const bool is_tui =
-      !is_rpc && !explicit_non_interactive && env.stdin_tty && env.stdout_tty;
+  const bool is_tui = !is_rpc && !is_agents && !explicit_non_interactive &&
+                      env.stdin_tty && env.stdout_tty;
   auto fail_resume = [](std::string_view label) {
     return cli_app_detail::BadArg(StrCat(
         {"Error: --resume requires an interactive terminal; use --session "
          "<path|id> or --continue in ",
          label, " mode"}));
   };
-  if (is_rpc) {
-    if (o.resume_picker) return fail_resume("rpc");
+  if (is_rpc || is_agents) {
+    if (o.resume_picker) return fail_resume(is_rpc ? "rpc" : "agents");
     if (!o.prompt_parts.empty()) {
       return cli_app_detail::BadArg(
-          "Error: --mode rpc reads commands from stdin and does not accept "
-          "positional prompts");
+          std::string{"Error: --mode "} + (is_rpc ? "rpc" : "agents") +
+          " reads tasks from stdin and does not accept positional prompts");
     }
   } else if (!is_tui && o.resume_picker) {
     return fail_resume(explicit_non_interactive ? "print" : "non-interactive");
@@ -563,10 +583,12 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     o.resources.system_prompt = std::move(*o.system_prompt_arg);
 
   CliPlan plan;
-  plan.action = is_rpc   ? CliAction::kRpc
-                : is_tui ? CliAction::kTui
-                         : CliAction::kPrint;
+  plan.action = is_rpc      ? CliAction::kRpc
+                : is_agents ? CliAction::kAgents
+                : is_tui    ? CliAction::kTui
+                            : CliAction::kPrint;
   plan.agent_dir = std::move(o.agent_dir);
+  plan.agent_max_concurrency = o.agent_max_concurrency;
   plan.runtime = {
       .session = std::move(spec),
       .resources = std::move(o.resources),
