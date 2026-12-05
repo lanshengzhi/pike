@@ -344,6 +344,7 @@ class ContextCompiler {
   struct Options {
     std::vector<pike::ai::ToolSchema> fallback_tools{};
     std::string session_id{};
+    std::string system_suffix{};
     pike::ai::CacheRetention cache_retention{pike::ai::CacheRetention::kShort};
     pike::ai::PromptCacheScope cache_scope{pike::ai::PromptCacheScope::kPrefix};
   };

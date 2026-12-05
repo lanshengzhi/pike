@@ -773,6 +773,7 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       const auto d = send(
           {.model = "ant/claude-sonnet-4-5",
            .system = "Frozen system prompt.",
+           .system_suffix = "<cwd>\n/tmp/worktree-a\n</cwd>",
            .messages = {User("Inspect",
                              {TextBlock{"Inspect"}, Img("iVBORw0KGgo=")}),
                         Asst({Think("Checking...", "sig_abc"),
@@ -795,6 +796,10 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       CHECK_FALSE(d.Contains("temperature"));
       CHECK(JsonPath(d, "system", 0U, "cache_control").GetString("ttl") ==
             "1h");
+      const auto& system_blocks = RequireArray(d, "system", 2U);
+      CHECK(system_blocks[1].GetString("text") ==
+            "<cwd>\n/tmp/worktree-a\n</cwd>");
+      CHECK_FALSE(system_blocks[1].Contains("cache_control"));
       const auto& tv = RequireField(d, "tools");
       CHECK_FALSE(RequireAt(tv, 0U).Contains("cache_control"));
       CHECK(JsonPath(tv, 1U, "cache_control").GetString("ttl") == "1h");
@@ -829,6 +834,7 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       const auto d = send(
           {.model = "oai/gpt-5.2-codex",
            .system = "System instructions",
+           .system_suffix = "<cwd>\n/tmp/worktree-a\n</cwd>",
            .messages = {User("", {TextBlock{"check img"}, Img("BBBB")}),
                         Asst({Think("summary", "gAAAA_encrypted"),
                               TextBlock{"calling read"},
@@ -838,7 +844,8 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
            .session_id = "sess-openai-42",
            .cache = {.routing_key = "pike-p-openai-42"}});
       CHECK(d.GetBool("store") == false);
-      CHECK(d.GetString("instructions") == "System instructions");
+      CHECK(d.GetString("instructions") ==
+            "System instructions\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
       CHECK(d.GetString("prompt_cache_key") == "pike-p-openai-42");
       const auto* inc0 = JsonPath(d, "include", 0U).AsString();
       REQUIRE(inc0 != nullptr);
@@ -874,6 +881,7 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       const auto d =
           send({.model = "gem/gemini-2.5-pro",
                 .system = "Be concise.",
+                .system_suffix = "<cwd>\n/tmp/worktree-a\n</cwd>",
                 .messages = {User("", {TextBlock{"read file"}, Img("CCCC")}),
                              Asst({Think("reasoning", "thought_sig_1"),
                                    TextBlock{"ok", "text_sig_1"},
@@ -882,7 +890,7 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
                              Tool("g_call_1", "int main() {}")},
                 .thinking = TL::kHigh});
       CHECK(JsonPath(d, "systemInstruction", "parts", 0U).GetString("text") ==
-            "Be concise.");
+            "Be concise.\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
       const auto& c = RequireArray(d, "contents", 3U);
       CHECK(JsonPath(c[0], "parts", 1U, "inlineData").GetString("mimeType") ==
             "image/png");
@@ -929,10 +937,14 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
         InferenceRequest r =
             UReq("openrouter/anthropic/claude-sonnet-4-5", "solve");
         r.thinking = lvl;
+        r.system = "Stable instructions";
+        r.system_suffix = "<cwd>\n/tmp/worktree-a\n</cwd>";
         r.session_id = "compat-sess-1";
         r.cache.routing_key = "pike-p-compat-1";
         const auto d = send(r);
         CHECK(d.GetString("model") == "anthropic/claude-sonnet-4-5");
+        CHECK(JsonPath(d, "messages", 0U).GetString("content") ==
+              "Stable instructions\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
         CHECK(d.GetString("prompt_cache_key") == "pike-p-compat-1");
         if (!exp)
           CHECK_FALSE(d.Contains("reasoning_effort"));

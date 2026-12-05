@@ -183,6 +183,65 @@ TEST_CASE("SessionCoordinator: model switch affinity and prompt_cache_scope") {
   }
 }
 
+TEST_CASE(
+    "SessionCoordinator: cacheable prefix is stable across working "
+    "directories") {
+  EventLoop loop;
+  TempDir root;
+  const std::string repo_a = root.Path() + "/one/repo";
+  const std::string repo_b = root.Path() + "/two/repo";
+  const std::string cwd_a = repo_a + "/packages/app";
+  const std::string cwd_b = repo_b + "/packages/app";
+  const std::string config_dir = root.Path() + "/config";
+  ScopedEnv home{"HOME", root.Path() + "/home"};
+  for (const std::string* repo : {&repo_a, &repo_b}) {
+    CreateDirectories(*repo + "/.git");
+    WriteFileWithParents(*repo + "/AGENTS.md", "SHARED_PROJECT_RULES\n");
+    WriteFileWithParents(
+        *repo + "/.agents/skills/shared/SKILL.md",
+        "---\nname: shared\ndescription: Shared project skill\n---\nBODY\n");
+  }
+  ToolPipeline pipe_a{loop, {.workspace_root = cwd_a}};
+  ToolPipeline pipe_b{loop, {.workspace_root = cwd_b}};
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("first"), TextTurn("second")}});
+
+  auto run = [&](ToolPipeline& pipe, const std::string& cwd,
+                 const char* session_id) {
+    auto session =
+        OpenInMemorySession(loop, models, pipe, session_id,
+                            {.model = "mock-model",
+                             .resources = config::ResourceLoaderOptions{
+                                 .cwd = cwd,
+                                 .config_dir = config_dir,
+                                 .project_trust_override = true,
+                                 .no_prompt_templates = true,
+                                 .no_themes = true}});
+    REQUIRE(PromptSync(loop, *session, "hello").has_value());
+  };
+  run(pipe_a, cwd_a, "cwd-prefix-a");
+  run(pipe_b, cwd_b, "cwd-prefix-b");
+
+  const auto requests = models.Inference().RecordedRequests();
+  REQUIRE(requests.size() == 2);
+  CHECK(requests[0].system == requests[1].system);
+  CHECK(requests[0].tools == requests[1].tools);
+  CHECK_FALSE(requests[0].cache.routing_key.empty());
+  CHECK(requests[0].cache.routing_key == requests[1].cache.routing_key);
+  CheckContainsAll(requests[0].system,
+                   {"SHARED_PROJECT_RULES", "Shared project skill"});
+  CheckContainsNone(requests[0].system,
+                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>"});
+  CheckContainsNone(requests[1].system,
+                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>"});
+  CHECK(requests[0].system_suffix.find(cwd_a) != std::string::npos);
+  CHECK(requests[1].system_suffix.find(cwd_b) != std::string::npos);
+  REQUIRE(requests[0].messages.size() == 1);
+  REQUIRE(requests[1].messages.size() == 1);
+  CHECK(requests[0].messages[0].content == "hello");
+  CHECK(requests[1].messages[0].content == "hello");
+}
+
 TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
   SUBCASE("in-memory, exact session ID, continue, and fork modes") {
     TempSessionDir sdir;

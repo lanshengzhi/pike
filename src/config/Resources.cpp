@@ -78,6 +78,24 @@ std::optional<std::string> ParentPath(const std::string& path) {
   return parent.string();
 }
 
+std::string PromptResourcePath(const std::string& path,
+                               const std::string& cwd) {
+  if (cwd.empty()) return path;
+  bool workspace_resource = IsPathWithin(cwd, path);
+  for (std::string cur = cwd; !workspace_resource;) {
+    if (PathExists(fs::path{cur} / ".git")) {
+      workspace_resource = IsPathWithin(cur, path);
+      break;
+    }
+    auto parent = ParentPath(cur);
+    if (!parent) break;
+    cur = std::move(*parent);
+  }
+  if (!workspace_resource) return path;
+  const fs::path relative = fs::path{path}.lexically_relative(cwd);
+  return relative.empty() ? path : relative.string();
+}
+
 bool IsAsciiSpace(char c) noexcept {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
          c == '\f';
@@ -841,9 +859,12 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     push_tagged("addendum", options.append_system_prompt);
   }
   if (!options.context_files.empty()) {
+    const std::string resolved_cwd = ResolvePath(options.cwd);
     std::string ctx = "Project-specific instructions and guidelines:";
     for (const auto& f : options.context_files) {
-      ctx += "\n\n<project_instructions path=\"" + f.path + "\">\n" +
+      const std::string prompt_path =
+          res_detail::PromptResourcePath(f.path, resolved_cwd);
+      ctx += "\n\n<project_instructions path=\"" + prompt_path + "\">\n" +
              f.content + "\n</project_instructions>";
     }
     push_tagged("project_context", std::move(ctx));
@@ -852,7 +873,15 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     const auto reader = has_tool("read")   ? SkillFileReadTool::kRead
                         : has_tool("bash") ? SkillFileReadTool::kBash
                                            : SkillFileReadTool::kIndirect;
-    if (auto formatted = FormatSkillsForPrompt(options.skills, reader);
+    const std::string resolved_cwd = ResolvePath(options.cwd);
+    std::vector<Skill> prompt_skills = options.skills;
+    for (Skill& skill : prompt_skills) {
+      skill.file_path =
+          res_detail::PromptResourcePath(skill.file_path, resolved_cwd);
+      skill.base_dir =
+          res_detail::PromptResourcePath(skill.base_dir, resolved_cwd);
+    }
+    if (auto formatted = FormatSkillsForPrompt(prompt_skills, reader);
         !formatted.empty()) {
       push_tagged("skills", std::move(formatted));
     }
@@ -860,7 +889,6 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
   if (!options.mcp_servers_section.empty()) {
     push_tagged("mcp_servers", options.mcp_servers_section);
   }
-  if (!options.cwd.empty()) push_tagged("cwd", ResolvePath(options.cwd));
   return sections;
 }
 
@@ -980,7 +1008,9 @@ std::string FormatSkillsForPrompt(const std::vector<Skill>& skills,
              : "Load a skill's file when the task matches its description.\n";
   out +=
       "Resolve relative paths against the skill's directory (parent of "
-      "SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n";
+      "SKILL.md). Resolve relative skill locations against the current working "
+      "directory, and use the resolved paths in tool calls.\n\n"
+      "<available_skills>\n";
   for (const Skill* s : visible) {
     out +=
         "  <skill>\n"

@@ -63,6 +63,15 @@ namespace proto_detail {
 using pike::ToLowerAscii;
 using pike::TrimAscii;
 
+std::string SystemInstructionsWithSuffix(const InferenceRequest& req) {
+  std::string out = req.system;
+  if (!req.system_suffix.empty()) {
+    if (!out.empty()) out += "\n\n";
+    out += req.system_suffix;
+  }
+  return out;
+}
+
 // ---- Shared JSON view & writer helpers ----
 
 std::optional<std::string> FindStr(pike::json::View obj, std::string_view k) {
@@ -1404,10 +1413,16 @@ struct AnthropicTraits {
     w.Field("max_tokens", max_tokens);
 
     const CacheRetention ret = req.cache.retention;
-    if (!req.system.empty()) {
+    if (!req.system.empty() || !req.system_suffix.empty()) {
       w.BeginArray("system");
-      WriteAnthropicText(w, req.system,
-                         req.cache.cache_system ? ret : CacheRetention::kNone);
+      if (!req.system.empty()) {
+        WriteAnthropicText(
+            w, req.system,
+            req.cache.cache_system ? ret : CacheRetention::kNone);
+      }
+      if (!req.system_suffix.empty()) {
+        WriteAnthropicText(w, req.system_suffix);
+      }
       w.EndArray();
     }
     if (!req.tools.empty()) {
@@ -1752,7 +1767,11 @@ struct OpenAiResponsesTraits {
     w.BeginArray("include");
     w.Elem("reasoning.encrypted_content");
     w.EndArray();
-    if (!req.system.empty()) w.Field("instructions", req.system);
+    if (!req.system.empty() || !req.system_suffix.empty()) {
+      w.Field("instructions", req.system_suffix.empty()
+                                  ? req.system
+                                  : SystemInstructionsWithSuffix(req));
+    }
     if (req.cache.retention != CacheRetention::kNone &&
         cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
       w.Field("prompt_cache_key",
@@ -2077,11 +2096,13 @@ struct GeminiTraits {
     }
     pike::json::Writer w;
     w.BeginObject();
-    if (!req.system.empty()) {
+    if (!req.system.empty() || !req.system_suffix.empty()) {
       w.BeginObject("systemInstruction");
       w.BeginArray("parts");
       w.BeginObject();
-      w.Field("text", req.system);
+      w.Field("text", req.system_suffix.empty()
+                          ? req.system
+                          : SystemInstructionsWithSuffix(req));
       w.EndObject();
       w.EndArray();
       w.EndObject();
@@ -2270,10 +2291,12 @@ struct OpenAiChatTraits {
               std::string_view{req.cache.routing_key}.substr(0, 64));
     }
     w.BeginArray("messages");
-    if (!req.system.empty()) {
+    if (!req.system.empty() || !req.system_suffix.empty()) {
       w.BeginObject();
       w.Field("role", "system");
-      w.Field("content", req.system);
+      w.Field("content", req.system_suffix.empty()
+                             ? req.system
+                             : SystemInstructionsWithSuffix(req));
       w.EndObject();
     }
     for (const auto& msg : req.messages) WriteCompatMessage(w, msg);
@@ -2318,6 +2341,7 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   w.BeginObject();
   w.Field("model", req.model);
   w.Field("system", req.system);
+  w.Field("system_suffix", req.system_suffix);
   w.Field("thinking", ThinkingLevelName(req.thinking));
   w.Field("session_id", req.session_id);
   w.Field("cache_retention", ret);

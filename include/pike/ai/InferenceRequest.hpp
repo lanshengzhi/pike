@@ -118,7 +118,12 @@ struct ToolSchema {
 // Session history types never appear here.
 struct InferenceRequest {
   std::string model{};
+  // Directory-independent instructions covered by the system cache breakpoint.
   std::string system{};
+  // Per-run context appended after the cacheable system prefix. Anthropic
+  // projects this as an uncached trailing system block; other adapters append
+  // it to their system instructions without including it in the routing key.
+  std::string system_suffix{};
   std::vector<ModelMessage> messages{};
   SamplingParameters sampling{};
   // Tool descriptors advertised for this request; empty when tool-less.

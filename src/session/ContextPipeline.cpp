@@ -305,6 +305,7 @@ pike::ai::InferenceRequest CompileEntries(
   pike::ai::InferenceRequest req;
   req.model.assign(model.data(), model.size());
   req.session_id = options.session_id;
+  req.system_suffix = options.system_suffix;
 
   const SessionGenesisRecord* genesis = nullptr;
   for (const detail::LineageEntry& entry : entries) {
