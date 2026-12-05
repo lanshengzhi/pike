@@ -1,1463 +1,1141 @@
-#include "CatalogEngine.hpp"
-
-#include "CatalogParser.hpp"
+#include "AiInternal.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
-#include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/JsonCodec.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
-#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-namespace pike::ai {
-
-namespace model_catalog_cache_wire {
+namespace pike::ai::catalog_wire {
 
 constexpr std::uint32_t kCacheSchemaVersion = 1;
 
 struct CachedModelWire {
-  std::string id{};
-  std::string name{};
-  std::string kind{"chat"};
-  std::vector<std::string> input_modalities{};
-  bool has_explicit_modalities{false};
-  std::vector<std::string> reasoning_levels{};
-  bool has_explicit_reasoning{false};
-  std::int64_t context_window{0};
-  std::int64_t max_output_tokens{0};
+  std::string id{}, name{}, kind{"chat"};
+  std::vector<std::string> input_modalities{}, reasoning_levels{};
+  bool has_explicit_modalities{false}, has_explicit_reasoning{false};
+  std::int64_t context_window{0}, max_output_tokens{0};
   std::optional<ModelPricing> pricing{};
   std::optional<PromptCacheMetadata> prompt_cache{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    return std::make_tuple(
+        Field("id", &CachedModelWire::id),
+        Field("name", &CachedModelWire::name),
+        Field("kind", &CachedModelWire::kind),
+        Field("input_modalities", &CachedModelWire::input_modalities),
+        Field("has_explicit_modalities",
+              &CachedModelWire::has_explicit_modalities),
+        Field("reasoning_levels", &CachedModelWire::reasoning_levels),
+        Field("has_explicit_reasoning",
+              &CachedModelWire::has_explicit_reasoning),
+        Field("context_window", &CachedModelWire::context_window),
+        Field("max_output_tokens", &CachedModelWire::max_output_tokens),
+        Field("pricing", &CachedModelWire::pricing),
+        Field("prompt_cache", &CachedModelWire::prompt_cache));
+  }
 };
 
 struct CachedProviderWire {
-  std::string endpoint_url{};
+  std::string endpoint_url{}, etag{};
   std::int64_t fetched_at_unix_sec{0};
-  std::string etag{};
   std::vector<CachedModelWire> models{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    return std::make_tuple(
+        Field("endpoint_url", &CachedProviderWire::endpoint_url),
+        Field("fetched_at_unix_sec", &CachedProviderWire::fetched_at_unix_sec),
+        Field("etag", &CachedProviderWire::etag),
+        Field("models", &CachedProviderWire::models));
+  }
 };
 
 struct CatalogCacheWire {
   std::uint32_t version{kCacheSchemaVersion};
   std::map<std::string, CachedProviderWire> providers{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    return std::make_tuple(Field("version", &CatalogCacheWire::version),
+                           Field("providers", &CatalogCacheWire::providers));
+  }
 };
 
-pike::Status ReadStringField(pike::json::View obj, std::string_view key,
-                             std::string& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) return pike::Ok();
-  const auto s = v.AsString();
-  if (!s.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected string for '" + std::string{key} + "'");
-  }
-  out = std::string{*s};
-  return pike::Ok();
-}
+}  // namespace pike::ai::catalog_wire
 
-pike::Status ReadBoolField(pike::json::View obj, std::string_view key,
-                           bool& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) return pike::Ok();
-  const auto b = v.AsBool();
-  if (!b.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected boolean for '" + std::string{key} + "'");
-  }
-  out = *b;
-  return pike::Ok();
-}
+namespace pike::json {
 
-pike::Status ReadInt64Field(pike::json::View obj, std::string_view key,
-                            std::int64_t& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) return pike::Ok();
-  const auto i = v.AsInt64();
-  if (!i.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected integer for '" + std::string{key} + "'");
+template <>
+struct JsonStruct<pike::ai::ModelPricing> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::ai::ModelPricing;
+    return std::make_tuple(
+        Field("input_per_million", &T::input_per_million),
+        Field("output_per_million", &T::output_per_million),
+        Field("cache_read_per_million", &T::cache_read_per_million),
+        Field("cache_write_per_million", &T::cache_write_per_million),
+        Field("cache_write_1h_per_million", &T::cache_write_1h_per_million));
   }
-  out = *i;
-  return pike::Ok();
-}
+};
 
-pike::Status ReadDoubleField(pike::json::View obj, std::string_view key,
-                             double& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) return pike::Ok();
-  const auto d = v.AsDouble();
-  if (!d.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected number for '" + std::string{key} + "'");
+template <>
+struct JsonStruct<pike::ai::PromptCacheMetadata> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::ai::PromptCacheMetadata;
+    return std::make_tuple(Field("short_ttl_seconds", &T::short_ttl_seconds),
+                           Field("long_ttl_seconds", &T::long_ttl_seconds));
   }
-  out = *d;
-  return pike::Ok();
-}
+};
 
-pike::Status ReadStringArrayField(pike::json::View obj, std::string_view key,
-                                  std::vector<std::string>& out) {
-  const pike::json::View v = obj.Find(key);
-  if (!v) return pike::Ok();
-  if (!v.IsArray()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected array for '" + std::string{key} + "'");
-  }
-  out.clear();
-  out.reserve(v.Size());
-  for (auto it = v.ArrayIter(); it.Next();) {
-    const auto s = it.Value().AsString();
-    if (!s.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "expected string element in '" + std::string{key} + "'");
-    }
-    out.emplace_back(*s);
-  }
-  return pike::Ok();
-}
+}  // namespace pike::json
 
-pike::Status ParsePricing(pike::json::View v,
-                          std::optional<ModelPricing>& out) {
-  if (!v || v.IsNull()) return pike::Ok();
-  if (!v.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected object for 'pricing'");
-  }
-  ModelPricing p{};
-  PIKE_TRY(ReadDoubleField(v, "input_per_million", p.input_per_million));
-  PIKE_TRY(ReadDoubleField(v, "output_per_million", p.output_per_million));
-  PIKE_TRY(
-      ReadDoubleField(v, "cache_read_per_million", p.cache_read_per_million));
-  PIKE_TRY(
-      ReadDoubleField(v, "cache_write_per_million", p.cache_write_per_million));
-  if (const pike::json::View cw1h = v.Find("cache_write_1h_per_million");
-      cw1h && !cw1h.IsNull()) {
-    const auto d = cw1h.AsDouble();
-    if (!d.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "expected number for 'cache_write_1h_per_million'");
-    }
-    p.cache_write_1h_per_million = d;
-  }
-  out = p;
-  return pike::Ok();
-}
-
-pike::Status ParsePromptCache(pike::json::View v,
-                              std::optional<PromptCacheMetadata>& out) {
-  if (!v || v.IsNull()) return pike::Ok();
-  if (!v.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected object for 'prompt_cache'");
-  }
-  PromptCacheMetadata pc{};
-  if (const pike::json::View sv = v.Find("short_ttl_seconds");
-      sv && !sv.IsNull()) {
-    const auto i = sv.AsInt64();
-    if (!i.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "expected integer for 'short_ttl_seconds'");
-    }
-    pc.short_ttl_seconds = i;
-  }
-  if (const pike::json::View lv = v.Find("long_ttl_seconds");
-      lv && !lv.IsNull()) {
-    const auto i = lv.AsInt64();
-    if (!i.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "expected integer for 'long_ttl_seconds'");
-    }
-    pc.long_ttl_seconds = i;
-  }
-  out = pc;
-  return pike::Ok();
-}
-
-pike::Status ParseCachedModel(pike::json::View v, CachedModelWire& out) {
-  if (!v.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected object for cached model entry");
-  }
-  PIKE_TRY(ReadStringField(v, "id", out.id));
-  PIKE_TRY(ReadStringField(v, "name", out.name));
-  PIKE_TRY(ReadStringField(v, "kind", out.kind));
-  PIKE_TRY(ReadStringArrayField(v, "input_modalities", out.input_modalities));
-  PIKE_TRY(
-      ReadBoolField(v, "has_explicit_modalities", out.has_explicit_modalities));
-  PIKE_TRY(ReadStringArrayField(v, "reasoning_levels", out.reasoning_levels));
-  PIKE_TRY(
-      ReadBoolField(v, "has_explicit_reasoning", out.has_explicit_reasoning));
-  PIKE_TRY(ReadInt64Field(v, "context_window", out.context_window));
-  PIKE_TRY(ReadInt64Field(v, "max_output_tokens", out.max_output_tokens));
-  PIKE_TRY(ParsePricing(v.Find("pricing"), out.pricing));
-  PIKE_TRY(ParsePromptCache(v.Find("prompt_cache"), out.prompt_cache));
-  return pike::Ok();
-}
-
-pike::Status ParseCatalogCache(pike::json::View root, CatalogCacheWire& out) {
-  if (!root.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "expected JSON object for model catalog cache");
-  }
-  if (const pike::json::View ver = root.Find("version"); ver) {
-    const auto u = ver.AsUint64();
-    if (!u.has_value() || *u > std::numeric_limits<std::uint32_t>::max()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "expected unsigned integer for 'version'");
-    }
-    out.version = static_cast<std::uint32_t>(*u);
-  }
-  if (const pike::json::View provs = root.Find("providers"); provs) {
-    if (!provs.IsObject()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "expected object for 'providers'");
-    }
-    for (auto pit = provs.ObjectIter(); pit.Next();) {
-      const pike::json::View pv = pit.Value();
-      if (!pv.IsObject()) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "expected object for provider entry");
-      }
-      CachedProviderWire pw{};
-      PIKE_TRY(ReadStringField(pv, "endpoint_url", pw.endpoint_url));
-      PIKE_TRY(
-          ReadInt64Field(pv, "fetched_at_unix_sec", pw.fetched_at_unix_sec));
-      PIKE_TRY(ReadStringField(pv, "etag", pw.etag));
-      if (const pike::json::View mv = pv.Find("models"); mv) {
-        if (!mv.IsArray()) {
-          return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                            "expected array for 'models'");
-        }
-        pw.models.reserve(mv.Size());
-        for (auto mit = mv.ArrayIter(); mit.Next();) {
-          CachedModelWire mw{};
-          PIKE_TRY(ParseCachedModel(mit.Value(), mw));
-          pw.models.push_back(std::move(mw));
-        }
-      }
-      out.providers.emplace(std::string{pit.Key()}, std::move(pw));
-    }
-  }
-  return pike::Ok();
-}
-
-std::string WriteCatalogCachePretty(const CatalogCacheWire& wire) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("version", wire.version);
-  w.BeginObject("providers");
-  for (const auto& [prov_name, pw] : wire.providers) {
-    w.BeginObject(prov_name);
-    w.Field("endpoint_url", pw.endpoint_url);
-    w.Field("fetched_at_unix_sec", pw.fetched_at_unix_sec);
-    w.Field("etag", pw.etag);
-    w.BeginArray("models");
-    for (const CachedModelWire& mw : pw.models) {
-      w.BeginObject();
-      w.Field("id", mw.id);
-      w.Field("name", mw.name);
-      w.Field("kind", mw.kind);
-      w.StrArrayField("input_modalities", mw.input_modalities);
-      w.Field("has_explicit_modalities", mw.has_explicit_modalities);
-      w.StrArrayField("reasoning_levels", mw.reasoning_levels);
-      w.Field("has_explicit_reasoning", mw.has_explicit_reasoning);
-      w.Field("context_window", mw.context_window);
-      w.Field("max_output_tokens", mw.max_output_tokens);
-      if (mw.pricing.has_value()) {
-        w.BeginObject("pricing");
-        w.Field("input_per_million", mw.pricing->input_per_million);
-        w.Field("output_per_million", mw.pricing->output_per_million);
-        w.Field("cache_read_per_million", mw.pricing->cache_read_per_million);
-        w.Field("cache_write_per_million", mw.pricing->cache_write_per_million);
-        w.OptField("cache_write_1h_per_million",
-                   mw.pricing->cache_write_1h_per_million);
-        w.EndObject();
-      }
-      if (mw.prompt_cache.has_value()) {
-        w.BeginObject("prompt_cache");
-        w.OptField("short_ttl_seconds", mw.prompt_cache->short_ttl_seconds);
-        w.OptField("long_ttl_seconds", mw.prompt_cache->long_ttl_seconds);
-        w.EndObject();
-      }
-      w.EndObject();
-    }
-    w.EndArray();
-    w.EndObject();
-  }
-  w.EndObject();
-  w.EndObject();
-  return w.FinishPretty();
-}
-
-}  // namespace model_catalog_cache_wire
-
-namespace {
+namespace pike::ai::detail {
+namespace catalog_detail {
 
 constexpr std::size_t kMaxCacheFileBytes = std::size_t{32} * 1024U * 1024U;
+constexpr std::size_t kMaxCatalogResponseBytes = std::size_t{8} * 1024U * 1024U;
+constexpr std::chrono::milliseconds kDefaultConnectTimeout{1'500};
+constexpr std::chrono::milliseconds kDefaultTotalTimeout{10'000};
 
-pike::Status WriteFileAtomically(const std::string& path,
-                                 std::string_view bytes) {
-  return pike::WriteFileAtomically(path, bytes,
+std::optional<double> ParseJsonDouble(pike::json::View v) noexcept {
+  if (const auto d = v.AsDouble()) return std::isfinite(*d) ? d : std::nullopt;
+  if (const auto s = v.AsString()) {
+    const auto t = pike::TrimAscii(*s);
+    double d = 0.0;
+    const auto [ptr, ec] = std::from_chars(t.data(), t.data() + t.size(), d);
+    if (!t.empty() && ec == std::errc{} && ptr == t.data() + t.size() &&
+        std::isfinite(d)) {
+      return d;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::int64_t> FindPositiveInt(
+    pike::json::View obj, std::span<const std::string_view> keys) noexcept {
+  for (std::string_view k : keys) {
+    const auto v = obj.Find(k);
+    if (!v) continue;
+    if (const auto i = v.AsInt64()) {
+      if (*i > 0) return i;
+      continue;
+    }
+    if (const auto d = ParseJsonDouble(v); d && *d > 0.0) {
+      return static_cast<std::int64_t>(*d);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> FindNonEmptyStr(
+    pike::json::View obj, std::span<const std::string_view> keys) {
+  for (std::string_view k : keys) {
+    if (const auto s = obj.GetString(k); s && !s->empty()) {
+      return std::string{*s};
+    }
+  }
+  return std::nullopt;
+}
+
+std::string ResolveModelsEndpointUrl(const ProviderRouteConfig& route) {
+  if (!route.protocol) return {};
+  const auto& spec = ProtocolSpecFor(*route.protocol);
+  return BuildEndpointUrl(route.base_url, spec.default_base_url,
+                          spec.version_prefix, spec.models_path);
+}
+
+std::optional<std::vector<InputModality>> ParseEntryModalities(
+    pike::json::View obj) {
+  pike::json::View mod_arr{};
+  if (const auto v = obj.Find("input_modalities"); v.IsArray()) {
+    mod_arr = v;
+  } else if (const auto mo = obj.Find("modalities"); mo.IsObject()) {
+    if (const auto iv = mo.Find("input"); iv.IsArray()) mod_arr = iv;
+  } else if (const auto ao = obj.Find("architecture"); ao.IsObject()) {
+    if (const auto im = ao.Find("input_modalities"); im.IsArray()) {
+      mod_arr = im;
+    } else if (const auto amod = ao.GetString("modality")) {
+      const std::string lm = pike::ToLowerAscii(*amod);
+      const auto arrow = lm.find("->");
+      const auto in_part = arrow == std::string::npos
+                               ? std::string_view{lm}
+                               : std::string_view{lm}.substr(0, arrow);
+      std::vector<InputModality> ms{InputModality::kText};
+      if (in_part.find("image") != std::string_view::npos) {
+        ms.push_back(InputModality::kImage);
+      }
+      return ms;
+    }
+  }
+  if (!mod_arr) return std::nullopt;
+  std::vector<InputModality> ms;
+  for (auto mit = mod_arr.ArrayIter(); mit.Next();) {
+    if (const auto s = mit.Value().AsString()) PushUniqueModality(ms, *s);
+  }
+  if (ms.empty()) ms.push_back(InputModality::kText);
+  return ms;
+}
+
+std::optional<std::vector<ThinkingLevel>> ParseEntryReasoning(
+    pike::json::View obj, ProviderProtocol protocol) {
+  auto rl = obj.Find("reasoning_levels");
+  if (!rl.IsArray()) rl = obj.Find("supported_reasoning_levels");
+  if (rl.IsArray()) {
+    std::vector<ThinkingLevel> lvls;
+    for (auto rit = rl.ArrayIter(); rit.Next();) {
+      if (const auto s = rit.Value().AsString()) {
+        PushUniqueReasoning(lvls, pike::TrimAscii(*s));
+      }
+    }
+    SortReasoningLevels(lvls);
+    return lvls;
+  }
+  if (const auto th = obj.GetBool("thinking")) {
+    return *th ? ThinkingLevelsUpTo(ThinkingLevel::kMax)
+               : std::vector<ThinkingLevel>{};
+  }
+  if (const auto rs = obj.GetBool("reasoning")) {
+    const auto cap = (protocol == ProviderProtocol::kAnthropicMessages ||
+                      protocol == ProviderProtocol::kGeminiGenerateContent)
+                         ? ThinkingLevel::kMax
+                         : ThinkingLevel::kHigh;
+    return *rs ? ThinkingLevelsUpTo(cap) : std::vector<ThinkingLevel>{};
+  }
+  if (const auto sp = obj.Find("supported_parameters"); sp.IsArray()) {
+    for (auto sit = sp.ArrayIter(); sit.Next();) {
+      if (const auto s = sit.Value().AsString()) {
+        const std::string l = pike::ToLowerAscii(*s);
+        if (l == "reasoning" || l == "include_reasoning") {
+          return ThinkingLevelsUpTo(ThinkingLevel::kHigh);
+        }
+      }
+    }
+    return std::vector<ThinkingLevel>{};
+  }
+  return std::nullopt;
+}
+
+std::optional<ModelPricing> ParseEntryPricing(pike::json::View obj) {
+  const auto pobj = obj.Find("pricing");
+  if (!pobj.IsObject()) return std::nullopt;
+  struct PricingLayout {
+    std::string_view in_k, out_k, cr_k, cw_k, cw1h_k;
+    double scale;
+  };
+  constexpr std::array<PricingLayout, 2> kLayouts = {{
+      {"input_per_million", "output_per_million", "cache_read_per_million",
+       "cache_write_per_million", "cache_write_1h_per_million", 1.0},
+      {"prompt", "completion", "input_cache_read", "input_cache_write", "",
+       1'000'000.0},
+  }};
+  auto non_neg = [&](std::string_view k) -> std::optional<double> {
+    if (k.empty()) return std::nullopt;
+    const auto v = pobj.Find(k);
+    if (!v) return std::nullopt;
+    const auto d = ParseJsonDouble(v);
+    return (d && *d >= 0.0) ? d : std::nullopt;
+  };
+  for (const auto& ly : kLayouts) {
+    const auto iv = pobj.Find(ly.in_k), ov = pobj.Find(ly.out_k);
+    if (!iv && !ov) continue;
+    const auto in_d = iv ? ParseJsonDouble(iv) : std::nullopt;
+    const auto out_d = ov ? ParseJsonDouble(ov) : std::nullopt;
+    if ((!in_d && !out_d) || in_d.value_or(0.0) < 0.0 ||
+        out_d.value_or(0.0) < 0.0) {
+      return std::nullopt;
+    }
+    ModelPricing p{
+        .input_per_million = in_d.value_or(0.0) * ly.scale,
+        .output_per_million = out_d.value_or(0.0) * ly.scale,
+    };
+    if (const auto cr = non_neg(ly.cr_k))
+      p.cache_read_per_million = *cr * ly.scale;
+    if (const auto cw = non_neg(ly.cw_k))
+      p.cache_write_per_million = *cw * ly.scale;
+    if (const auto cw1h = non_neg(ly.cw1h_k)) {
+      p.cache_write_1h_per_million = *cw1h * ly.scale;
+    }
+    return p;
+  }
+  return std::nullopt;
+}
+
+bool GeminiSupportsGenerateContent(pike::json::View obj) {
+  const auto sm = obj.Find("supportedGenerationMethods");
+  if (!sm.IsArray() || sm.Size() == 0) return true;
+  for (auto mit = sm.ArrayIter(); mit.Next();) {
+    if (mit.Value().AsString() == "generateContent") return true;
+  }
+  return false;
+}
+
+std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
+    std::string_view provider_name, ProviderProtocol protocol,
+    std::string_view body) {
+  const auto parsed = pike::json::ParseDoc(body);
+  if (!parsed) return std::nullopt;
+  const auto root = parsed->Root();
+  pike::json::View arr{};
+  if (root.IsArray()) {
+    arr = root;
+  } else if (root.IsObject()) {
+    if (const auto d = root.Find("data"); d.IsArray())
+      arr = d;
+    else if (const auto m = root.Find("models"); m.IsArray())
+      arr = m;
+  }
+  if (!arr) return std::nullopt;
+
+  constexpr std::array<std::string_view, 5> kCtxKeys = {
+      "context_length", "context_window", "max_model_len", "input_token_limit",
+      "inputTokenLimit"};
+  constexpr std::array<std::string_view, 4> kOutKeys = {
+      "max_output_tokens", "max_completion_tokens", "output_token_limit",
+      "outputTokenLimit"};
+  constexpr std::array<std::string_view, 2> kTpCtx = {"context_length",
+                                                      "context_window"};
+  constexpr std::array<std::string_view, 2> kTpOut = {"max_completion_tokens",
+                                                      "max_output_tokens"};
+  constexpr std::array<std::string_view, 2> kGemId = {"id", "name"};
+  constexpr std::array<std::string_view, 1> kDefId = {"id"};
+  constexpr std::array<std::string_view, 2> kGemNm = {"displayName",
+                                                      "display_name"};
+  constexpr std::array<std::string_view, 3> kDefNm = {"name", "display_name",
+                                                      "displayName"};
+
+  const bool is_gemini = protocol == ProviderProtocol::kGeminiGenerateContent;
+  std::vector<ParsedCatalogEntry> entries;
+  entries.reserve(arr.Size());
+
+  for (auto it = arr.ArrayIter(); it.Next();) {
+    const auto obj = it.Value();
+    if (!obj.IsObject() || (is_gemini && !GeminiSupportsGenerateContent(obj))) {
+      continue;
+    }
+    std::string id =
+        FindNonEmptyStr(obj, is_gemini
+                                 ? std::span<const std::string_view>{kGemId}
+                                 : std::span<const std::string_view>{kDefId})
+            .value_or("");
+    if (is_gemini && id.starts_with("models/")) id.erase(0, 7);
+    if (id.empty()) continue;
+
+    auto exp_name = FindNonEmptyStr(
+        obj, is_gemini ? std::span<const std::string_view>{kGemNm}
+                       : std::span<const std::string_view>{kDefNm});
+    std::int64_t ctx = FindPositiveInt(obj, kCtxKeys).value_or(0);
+    std::int64_t max_out = FindPositiveInt(obj, kOutKeys).value_or(0);
+    if (const auto tp = obj.Find("top_provider"); tp.IsObject()) {
+      if (ctx <= 0) ctx = FindPositiveInt(tp, kTpCtx).value_or(0);
+      if (max_out <= 0) max_out = FindPositiveInt(tp, kTpOut).value_or(0);
+    }
+    auto exp_mods = ParseEntryModalities(obj);
+    auto exp_reason = ParseEntryReasoning(obj, protocol);
+    auto pricing = ParseEntryPricing(obj);
+
+    entries.push_back(
+        {.info =
+             ModelInfo{
+                 .id = id,
+                 .name = exp_name.value_or(id),
+                 .provider = std::string{provider_name},
+                 .kind = ModelKind::kChat,
+                 .input_modalities = exp_mods.value_or(
+                     std::vector<InputModality>{InputModality::kText}),
+                 .reasoning_levels =
+                     exp_reason.value_or(std::vector<ThinkingLevel>{}),
+                 .context_window = ctx,
+                 .max_output_tokens = max_out,
+                 .pricing = pricing,
+             },
+         .has_explicit_name = exp_name.has_value(),
+         .has_explicit_modalities = exp_mods.has_value(),
+         .has_explicit_reasoning = exp_reason.has_value()});
+  }
+  return entries;
+}
+
+std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
+    std::string_view provider_name, const ProviderRouteConfig& route,
+    std::string_view if_none_match, std::chrono::milliseconds connect_timeout,
+    std::chrono::milliseconds total_timeout) {
+  if (!route.protocol) return std::nullopt;
+  const auto auth = ResolveProviderAuth(provider_name, route);
+  if (!auth.IsReady()) return std::nullopt;
+  const auto& spec = ProtocolSpecFor(*route.protocol);
+  const auto eff_total =
+      total_timeout.count() > 0 ? total_timeout : kDefaultTotalTimeout;
+  const auto eff_connect = connect_timeout.count() > 0
+                               ? connect_timeout
+                               : std::min(kDefaultConnectTimeout, eff_total);
+  pike::HttpRequest req;
+  req.method = "GET";
+  req.url = ResolveModelsEndpointUrl(route);
+  req.connect_timeout = eff_connect;
+  req.total_timeout = eff_total;
+  req.record_trace = false;
+  req.headers.push_back({"accept", "application/json"});
+  if (!if_none_match.empty()) {
+    req.headers.push_back({"if-none-match", std::string{if_none_match}});
+  }
+  if (auto av = FormatProtocolAuthValue(spec, auth.api_key); !av.empty()) {
+    req.headers.push_back({std::string{spec.auth_header_name}, std::move(av)});
+  }
+  if (!spec.default_api_version_header.empty()) {
+    req.headers.push_back({std::string{spec.default_api_version_header},
+                           std::string{spec.default_api_version_value}});
+  }
+  for (const auto& [k, v] : route.extra_headers) req.headers.push_back({k, v});
+  return req;
+}
+
+struct FamilyRule {
+  std::string_view prefix;
+  bool short_boundary;
+  std::int64_t context_window, max_output_tokens;
+  ThinkingLevel max_reasoning;
+};
+
+constexpr std::array<FamilyRule, 19> kFamilyHeuristics = {{
+    {"claude-opus-4", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-sonnet-4", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-haiku-4", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-3-7", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-3.7", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-3-5", false, 200'000, 8'192, ThinkingLevel::kOff},
+    {"claude-3.5", false, 200'000, 8'192, ThinkingLevel::kOff},
+    {"claude-3-", false, 200'000, 8'192, ThinkingLevel::kOff},
+    {"gpt-5", false, 400'000, 128'000, ThinkingLevel::kHigh},
+    {"o1", true, 200'000, 100'000, ThinkingLevel::kHigh},
+    {"o3", true, 200'000, 100'000, ThinkingLevel::kHigh},
+    {"o4", true, 200'000, 100'000, ThinkingLevel::kHigh},
+    {"gpt-4.1", false, 1'047'576, 32'768, ThinkingLevel::kOff},
+    {"gpt-4o", false, 128'000, 16'384, ThinkingLevel::kOff},
+    {"gemini-2.5", false, 1'048'576, 65'536, ThinkingLevel::kMax},
+    {"gemini-3", false, 1'048'576, 65'536, ThinkingLevel::kMax},
+    {"gemini-2.0", false, 1'048'576, 8'192, ThinkingLevel::kOff},
+    {"deepseek-r1", false, 128'000, 32'768, ThinkingLevel::kHigh},
+    {"qwq", false, 128'000, 32'768, ThinkingLevel::kHigh},
+}};
+
+const FamilyRule* MatchFamilyHeuristic(std::string_view model_id) {
+  const std::string lower = pike::ToLowerAscii(pike::TrimAscii(model_id));
+  if (lower.empty()) return nullptr;
+  std::string_view tail = lower;
+  if (const auto slash = tail.rfind('/');
+      slash != std::string_view::npos && slash + 1 < tail.size()) {
+    tail = tail.substr(slash + 1);
+  }
+  for (const auto& rule : kFamilyHeuristics) {
+    if (!tail.starts_with(rule.prefix)) continue;
+    if (!rule.short_boundary || tail.size() == rule.prefix.size()) return &rule;
+    const char c = tail[rule.prefix.size()];
+    if (c == '-' || c == '.' || c == '_' || c == ':') return &rule;
+  }
+  return nullptr;
+}
+
+ModelInfo ResolveModelFromTiers(std::string_view provider_name,
+                                std::string_view fallback_id,
+                                const DeclaredModelEntry* decl,
+                                const ParsedCatalogEntry* rem,
+                                MetadataProvenance rem_prov) {
+  const std::string id =
+      decl ? decl->id : (rem ? rem->info.id : std::string{fallback_id});
+  const FamilyRule* rule = MatchFamilyHeuristic(id);
+
+  ModelInfo out{.id = id, .provider = std::string{provider_name}};
+  out.name = (decl && !decl->name.empty())
+                 ? decl->name
+                 : (rem && rem->has_explicit_name && !rem->info.name.empty()
+                        ? rem->info.name
+                        : id);
+  out.kind = decl ? decl->kind : (rem ? rem->info.kind : ModelKind::kChat);
+  out.input_modalities =
+      (decl && !decl->input_modalities.empty())
+          ? decl->input_modalities
+          : (rem && rem->has_explicit_modalities &&
+                     !rem->info.input_modalities.empty()
+                 ? rem->info.input_modalities
+                 : std::vector<InputModality>{InputModality::kText});
+
+  if (decl && decl->context_window > 0) {
+    out.context_window = decl->context_window;
+    out.context_window_provenance = MetadataProvenance::kDeclared;
+  } else if (rem && rem->info.context_window > 0) {
+    out.context_window = rem->info.context_window;
+    out.context_window_provenance = rem_prov;
+  } else if (rule && rule->context_window > 0) {
+    out.context_window = rule->context_window;
+    out.context_window_provenance = MetadataProvenance::kHeuristic;
+  }
+
+  out.max_output_tokens =
+      (decl && decl->max_output_tokens > 0)      ? decl->max_output_tokens
+      : (rem && rem->info.max_output_tokens > 0) ? rem->info.max_output_tokens
+      : (rule && rule->max_output_tokens > 0)    ? rule->max_output_tokens
+                                                 : 0;
+
+  if (decl && decl->reasoning_levels) {
+    out.reasoning_levels = *decl->reasoning_levels;
+    out.reasoning_provenance = MetadataProvenance::kDeclared;
+  } else if (rem && rem->has_explicit_reasoning) {
+    out.reasoning_levels = rem->info.reasoning_levels;
+    out.reasoning_provenance = rem_prov;
+  } else if (rule && rule->max_reasoning != ThinkingLevel::kOff) {
+    out.reasoning_levels = ThinkingLevelsUpTo(rule->max_reasoning);
+    out.reasoning_provenance = MetadataProvenance::kHeuristic;
+  }
+
+  // Pricing: declared > remote > unknown (NEVER heuristic).
+  if (decl && decl->pricing) {
+    out.pricing = decl->pricing;
+    out.pricing_provenance = MetadataProvenance::kDeclared;
+  } else if (rem && rem->info.pricing) {
+    out.pricing = rem->info.pricing;
+    out.pricing_provenance = rem_prov;
+  }
+  out.prompt_cache = (decl && decl->prompt_cache)
+                         ? decl->prompt_cache
+                         : (rem ? rem->info.prompt_cache : std::nullopt);
+  out.provenance =
+      decl  ? MetadataProvenance::kDeclared
+      : rem ? rem_prov
+      : (out.context_window_provenance == MetadataProvenance::kHeuristic ||
+         out.reasoning_provenance == MetadataProvenance::kHeuristic)
+          ? MetadataProvenance::kHeuristic
+          : MetadataProvenance::kUnknown;
+  return out;
+}
+
+}  // namespace catalog_detail
+
+CatalogEngine::CatalogEngine(pike::HttpClient& http, Config config)
+    : http_(http), config_(std::move(config)) {}
+
+CatalogEngine::~CatalogEngine() {
+  lifetime_.Invalidate();
+  auto ops = std::move(active_refresh_ops_);
+  active_refresh_ops_.clear();
+  for (const auto op : ops) (void)http_.Cancel(op);
+}
+
+void CatalogEngine::UpdateConfig(Config config) { config_ = std::move(config); }
+
+std::int64_t CatalogEngine::NowUnixSec() const {
+  if (config_.clock) return config_.clock();
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+CacheLoadReport CatalogEngine::LoadCache() {
+  remote_by_provider_.clear();
+  if (config_.cache_path.empty()) return {.missing = true};
+
+  pike::UniqueFd fd{::open(config_.cache_path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
+    if (errno == ENOENT) return {.missing = true};
+    return {.corrupted = true,
+            .warning = "Cannot read model catalog cache '" +
+                       config_.cache_path + "': " + std::strerror(errno)};
+  }
+  std::string raw;
+  std::array<char, 8192> buf{};
+  while (true) {
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
+    if (n > 0) {
+      if (raw.size() + static_cast<std::size_t>(n) >
+          catalog_detail::kMaxCacheFileBytes) {
+        return {.corrupted = true,
+                .warning = "Model catalog cache '" + config_.cache_path +
+                           "' exceeds maximum allowed size; ignoring"};
+      }
+      raw.append(buf.data(), static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      return {.corrupted = true,
+              .warning = "Cannot read model catalog cache '" +
+                         config_.cache_path + "': " + std::strerror(errno)};
+    }
+  }
+
+  catalog_wire::CatalogCacheWire wire{};
+  if (const auto st = pike::json::FromJsonString(
+          raw, wire, {.unknown_keys = pike::json::UnknownKeyPolicy::kIgnore});
+      !st) {
+    return {.corrupted = true,
+            .warning = "Ignoring corrupted model catalog cache '" +
+                       config_.cache_path + "': " + st.error().message};
+  }
+  if (wire.version != catalog_wire::kCacheSchemaVersion) {
+    return {.corrupted = true,
+            .warning = "Ignoring model catalog cache '" + config_.cache_path +
+                       "' with unsupported version " +
+                       std::to_string(wire.version)};
+  }
+
+  for (const auto& [prov_name, pw] : wire.providers) {
+    if (prov_name.empty() || pw.endpoint_url.empty()) continue;
+    ProviderRemoteState st{.endpoint_url = pw.endpoint_url,
+                           .etag = pw.etag,
+                           .fetched_at_unix_sec = pw.fetched_at_unix_sec,
+                           .provenance = MetadataProvenance::kCached};
+    st.entries.reserve(pw.models.size());
+    for (const auto& mw : pw.models) {
+      if (mw.id.empty()) continue;
+      ParsedCatalogEntry e{
+          .info =
+              ModelInfo{
+                  .id = mw.id,
+                  .name = mw.name.empty() ? mw.id : mw.name,
+                  .provider = prov_name,
+                  .kind = ParseModelKind(mw.kind).value_or(ModelKind::kChat),
+                  .input_modalities = {InputModality::kText},
+                  .context_window =
+                      std::max<std::int64_t>(0, mw.context_window),
+                  .max_output_tokens =
+                      std::max<std::int64_t>(0, mw.max_output_tokens),
+                  .pricing = mw.pricing,
+                  .prompt_cache = mw.prompt_cache,
+              },
+          .has_explicit_name = !mw.name.empty() && mw.name != mw.id,
+          .has_explicit_modalities =
+              mw.has_explicit_modalities || !mw.input_modalities.empty(),
+          .has_explicit_reasoning =
+              mw.has_explicit_reasoning || !mw.reasoning_levels.empty(),
+      };
+      if (e.has_explicit_modalities) {
+        e.info.input_modalities.clear();
+        for (const auto& s : mw.input_modalities) {
+          PushUniqueModality(e.info.input_modalities, s);
+        }
+        if (e.info.input_modalities.empty()) {
+          e.info.input_modalities.push_back(InputModality::kText);
+        }
+      }
+      if (e.has_explicit_reasoning) {
+        for (const auto& s : mw.reasoning_levels) {
+          PushUniqueReasoning(e.info.reasoning_levels, s);
+        }
+        SortReasoningLevels(e.info.reasoning_levels);
+      }
+      st.entries.push_back(std::move(e));
+    }
+    remote_by_provider_.emplace(prov_name, std::move(st));
+  }
+  return {.loaded = true, .provider_count = remote_by_provider_.size()};
+}
+
+pike::Status CatalogEngine::SaveCache() const {
+  if (config_.cache_path.empty()) return pike::Ok();
+  catalog_wire::CatalogCacheWire wire{};
+  for (const auto& [prov_name, st] : remote_by_provider_) {
+    catalog_wire::CachedProviderWire pw{
+        .endpoint_url = st.endpoint_url,
+        .etag = st.etag,
+        .fetched_at_unix_sec = st.fetched_at_unix_sec};
+    pw.models.reserve(st.entries.size());
+    for (const auto& e : st.entries) {
+      catalog_wire::CachedModelWire mw{
+          .id = e.info.id,
+          .name = e.has_explicit_name ? e.info.name : std::string{},
+          .kind = std::string{ModelKindName(e.info.kind)},
+          .has_explicit_modalities = e.has_explicit_modalities,
+          .has_explicit_reasoning = e.has_explicit_reasoning,
+          .context_window = e.info.context_window,
+          .max_output_tokens = e.info.max_output_tokens,
+          .pricing = e.info.pricing,
+          .prompt_cache = e.info.prompt_cache,
+      };
+      if (e.has_explicit_modalities) {
+        for (auto m : e.info.input_modalities) {
+          mw.input_modalities.emplace_back(InputModalityName(m));
+        }
+      }
+      if (e.has_explicit_reasoning) {
+        for (auto l : e.info.reasoning_levels) {
+          mw.reasoning_levels.emplace_back(ThinkingLevelName(l));
+        }
+      }
+      pw.models.push_back(std::move(mw));
+    }
+    wire.providers.emplace(prov_name, std::move(pw));
+  }
+  std::string json = pike::json::ToPrettyJsonString(wire);
+  if (json.empty()) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "cannot serialize model catalog cache");
+  }
+  json.push_back('\n');
+  return pike::WriteFileAtomically(config_.cache_path, json,
                                    {.mode = 0644,
                                     .create_parent_dirs = true,
                                     .fsync = true,
                                     .label = "model catalog cache"});
 }
 
-std::int64_t SystemNowUnixSec() noexcept {
-  return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-bool MatchesShortFamilyPrefix(std::string_view id,
-                              std::string_view prefix) noexcept {
-  if (!id.starts_with(prefix)) {
-    return false;
-  }
-  if (id.size() == prefix.size()) {
-    return true;
-  }
-  const char next = id[prefix.size()];
-  return next == '-' || next == '.' || next == '_' || next == ':';
-}
-
-// Lightweight model-family heuristics for well-known context/output/reasoning
-// ceilings when absent from declaration and discovery. Structurally omits
-// pricing so heuristics can never fabricate spend (ADR-0008).
-struct FamilyHeuristics {
-  std::int64_t context_window{0};
-  std::int64_t max_output_tokens{0};
-  std::optional<std::vector<ThinkingLevel>> reasoning_levels{};
-};
-
-FamilyHeuristics InferFamilyHeuristics(std::string_view model_id) {
-  const std::string lower_full =
-      detail::ToLowerAscii(detail::TrimAscii(model_id));
-  if (lower_full.empty()) {
-    return {};
-  }
-  std::string_view tail = lower_full;
-  if (const std::size_t slash = tail.rfind('/');
-      slash != std::string_view::npos && slash + 1 < tail.size()) {
-    tail = tail.substr(slash + 1);
-  }
-
-  if (tail.starts_with("claude-opus-4") ||
-      tail.starts_with("claude-sonnet-4") ||
-      tail.starts_with("claude-haiku-4") || tail.starts_with("claude-3-7") ||
-      tail.starts_with("claude-3.7")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 64'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
-    };
-  }
-  if (tail.starts_with("claude-3-5") || tail.starts_with("claude-3.5") ||
-      tail.starts_with("claude-3-")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 8'192,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gpt-5")) {
-    return FamilyHeuristics{
-        .context_window = 400'000,
-        .max_output_tokens = 128'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  if (MatchesShortFamilyPrefix(tail, "o1") ||
-      MatchesShortFamilyPrefix(tail, "o3") ||
-      MatchesShortFamilyPrefix(tail, "o4")) {
-    return FamilyHeuristics{
-        .context_window = 200'000,
-        .max_output_tokens = 100'000,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  if (tail.starts_with("gpt-4.1")) {
-    return FamilyHeuristics{
-        .context_window = 1'047'576,
-        .max_output_tokens = 32'768,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gpt-4o")) {
-    return FamilyHeuristics{
-        .context_window = 128'000,
-        .max_output_tokens = 16'384,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("gemini-2.5") || tail.starts_with("gemini-3")) {
-    return FamilyHeuristics{
-        .context_window = 1'048'576,
-        .max_output_tokens = 65'536,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
-    };
-  }
-  if (tail.starts_with("gemini-2.0")) {
-    return FamilyHeuristics{
-        .context_window = 1'048'576,
-        .max_output_tokens = 8'192,
-        .reasoning_levels = std::nullopt,
-    };
-  }
-  if (tail.starts_with("deepseek-r1") || tail.starts_with("qwq")) {
-    return FamilyHeuristics{
-        .context_window = 128'000,
-        .max_output_tokens = 32'768,
-        .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh),
-    };
-  }
-  return {};
-}
-
-model_catalog_cache_wire::CachedModelWire ToCachedModelWire(
-    const detail::ParsedCatalogEntry& entry) {
-  using namespace model_catalog_cache_wire;
-  CachedModelWire w{};
-  w.id = entry.info.id;
-  w.name = entry.has_explicit_name ? entry.info.name : std::string{};
-  w.kind = std::string{ModelKindName(entry.info.kind)};
-  w.has_explicit_modalities = entry.has_explicit_modalities;
-  if (entry.has_explicit_modalities) {
-    w.input_modalities.reserve(entry.info.input_modalities.size());
-    for (const InputModality mod : entry.info.input_modalities) {
-      w.input_modalities.emplace_back(InputModalityName(mod));
-    }
-  }
-  w.has_explicit_reasoning = entry.has_explicit_reasoning;
-  if (entry.has_explicit_reasoning) {
-    w.reasoning_levels.reserve(entry.info.reasoning_levels.size());
-    for (const ThinkingLevel lvl : entry.info.reasoning_levels) {
-      w.reasoning_levels.emplace_back(ThinkingLevelName(lvl));
-    }
-  }
-  w.context_window = entry.info.context_window;
-  w.max_output_tokens = entry.info.max_output_tokens;
-  w.pricing = entry.info.pricing;
-  w.prompt_cache = entry.info.prompt_cache;
-  return w;
-}
-
-std::optional<detail::ParsedCatalogEntry> FromCachedModelWire(
-    std::string_view provider_name,
-    const model_catalog_cache_wire::CachedModelWire& w) {
-  if (w.id.empty()) {
-    return std::nullopt;
-  }
-  detail::ParsedCatalogEntry entry{};
-  entry.info.id = w.id;
-  entry.has_explicit_name = !w.name.empty() && w.name != w.id;
-  entry.info.name = w.name.empty() ? w.id : w.name;
-  entry.info.provider = std::string{provider_name};
-  entry.info.kind = ParseModelKind(w.kind).value_or(ModelKind::kChat);
-
-  entry.has_explicit_modalities =
-      w.has_explicit_modalities || !w.input_modalities.empty();
-  if (entry.has_explicit_modalities) {
-    entry.info.input_modalities.clear();
-    for (const std::string& raw : w.input_modalities) {
-      if (const auto parsed = ParseInputModality(raw);
-          parsed.has_value() &&
-          std::find(entry.info.input_modalities.begin(),
-                    entry.info.input_modalities.end(),
-                    *parsed) == entry.info.input_modalities.end()) {
-        entry.info.input_modalities.push_back(*parsed);
-      }
-    }
-    if (entry.info.input_modalities.empty()) {
-      entry.info.input_modalities.push_back(InputModality::kText);
-    }
-  } else {
-    entry.info.input_modalities = {InputModality::kText};
-  }
-
-  entry.has_explicit_reasoning =
-      w.has_explicit_reasoning || !w.reasoning_levels.empty();
-  if (entry.has_explicit_reasoning) {
-    entry.info.reasoning_levels.clear();
-    for (const std::string& raw : w.reasoning_levels) {
-      if (const auto parsed = ParseThinkingLevel(raw);
-          parsed.has_value() && *parsed != ThinkingLevel::kOff &&
-          std::find(entry.info.reasoning_levels.begin(),
-                    entry.info.reasoning_levels.end(),
-                    *parsed) == entry.info.reasoning_levels.end()) {
-        entry.info.reasoning_levels.push_back(*parsed);
-      }
-    }
-    std::sort(
-        entry.info.reasoning_levels.begin(), entry.info.reasoning_levels.end(),
-        [](ThinkingLevel a, ThinkingLevel b) {
-          return static_cast<std::uint8_t>(a) < static_cast<std::uint8_t>(b);
-        });
-  }
-
-  entry.info.context_window = w.context_window > 0 ? w.context_window : 0;
-  entry.info.max_output_tokens =
-      w.max_output_tokens > 0 ? w.max_output_tokens : 0;
-  entry.info.pricing = w.pricing;
-  entry.info.prompt_cache = w.prompt_cache;
-  return entry;
-}
-
-ModelInfo ResolveModelFromTiers(std::string_view provider_name,
-                                const DeclaredModelEntry* declared,
-                                const detail::ParsedCatalogEntry* remote,
-                                MetadataProvenance remote_provenance) {
-  const std::string id =
-      declared != nullptr
-          ? declared->id
-          : (remote != nullptr ? remote->info.id : std::string{});
-  const FamilyHeuristics heuristics = InferFamilyHeuristics(id);
-
-  ModelInfo out{};
-  out.id = id;
-  out.provider = std::string{provider_name};
-
-  // Name: declared > remote explicit > id.
-  if (declared != nullptr && !declared->name.empty()) {
-    out.name = declared->name;
-  } else if (remote != nullptr && remote->has_explicit_name &&
-             !remote->info.name.empty()) {
-    out.name = remote->info.name;
-  } else {
-    out.name = id;
-  }
-
-  // Kind: declared > remote > chat.
-  if (declared != nullptr) {
-    out.kind = declared->kind;
-  } else if (remote != nullptr) {
-    out.kind = remote->info.kind;
-  } else {
-    out.kind = ModelKind::kChat;
-  }
-
-  // Input modalities: declared > remote explicit > text default.
-  if (declared != nullptr && !declared->input_modalities.empty()) {
-    out.input_modalities = declared->input_modalities;
-  } else if (remote != nullptr && remote->has_explicit_modalities &&
-             !remote->info.input_modalities.empty()) {
-    out.input_modalities = remote->info.input_modalities;
-  } else {
-    out.input_modalities = {InputModality::kText};
-  }
-
-  // Context window: declared > remote > heuristic > unknown (0).
-  if (declared != nullptr && declared->context_window > 0) {
-    out.context_window = declared->context_window;
-    out.context_window_provenance = MetadataProvenance::kDeclared;
-  } else if (remote != nullptr && remote->info.context_window > 0) {
-    out.context_window = remote->info.context_window;
-    out.context_window_provenance = remote_provenance;
-  } else if (heuristics.context_window > 0) {
-    out.context_window = heuristics.context_window;
-    out.context_window_provenance = MetadataProvenance::kHeuristic;
-  } else {
-    out.context_window = 0;
-    out.context_window_provenance = MetadataProvenance::kUnknown;
-  }
-
-  // Max output tokens: declared > remote > heuristic > unknown (0).
-  if (declared != nullptr && declared->max_output_tokens > 0) {
-    out.max_output_tokens = declared->max_output_tokens;
-  } else if (remote != nullptr && remote->info.max_output_tokens > 0) {
-    out.max_output_tokens = remote->info.max_output_tokens;
-  } else if (heuristics.max_output_tokens > 0) {
-    out.max_output_tokens = heuristics.max_output_tokens;
-  } else {
-    out.max_output_tokens = 0;
-  }
-
-  // Reasoning levels: declared (even if empty) > remote explicit (even if
-  // empty) > heuristic > unknown (empty).
-  if (declared != nullptr && declared->reasoning_levels.has_value()) {
-    out.reasoning_levels = *declared->reasoning_levels;
-    out.reasoning_provenance = MetadataProvenance::kDeclared;
-  } else if (remote != nullptr && remote->has_explicit_reasoning) {
-    out.reasoning_levels = remote->info.reasoning_levels;
-    out.reasoning_provenance = remote_provenance;
-  } else if (heuristics.reasoning_levels.has_value()) {
-    out.reasoning_levels = *heuristics.reasoning_levels;
-    out.reasoning_provenance = MetadataProvenance::kHeuristic;
-  } else {
-    out.reasoning_levels.clear();
-    out.reasoning_provenance = MetadataProvenance::kUnknown;
-  }
-
-  // Pricing: declared > remote > unknown (std::nullopt). NEVER heuristic.
-  if (declared != nullptr && declared->pricing.has_value()) {
-    out.pricing = declared->pricing;
-    out.pricing_provenance = MetadataProvenance::kDeclared;
-  } else if (remote != nullptr && remote->info.pricing.has_value()) {
-    out.pricing = remote->info.pricing;
-    out.pricing_provenance = remote_provenance;
-  } else {
-    out.pricing = std::nullopt;
-    out.pricing_provenance = MetadataProvenance::kUnknown;
-  }
-
-  // Prompt cache metadata: declared > remote > unknown.
-  if (declared != nullptr && declared->prompt_cache.has_value()) {
-    out.prompt_cache = declared->prompt_cache;
-  } else if (remote != nullptr && remote->info.prompt_cache.has_value()) {
-    out.prompt_cache = remote->info.prompt_cache;
-  } else {
-    out.prompt_cache = std::nullopt;
-  }
-
-  // Overall entry provenance.
-  if (declared != nullptr) {
-    out.provenance = MetadataProvenance::kDeclared;
-  } else if (remote != nullptr) {
-    out.provenance = remote_provenance;
-  } else if (out.context_window_provenance == MetadataProvenance::kHeuristic ||
-             out.reasoning_provenance == MetadataProvenance::kHeuristic) {
-    out.provenance = MetadataProvenance::kHeuristic;
-  } else {
-    out.provenance = MetadataProvenance::kUnknown;
-  }
-
-  return out;
-}
-
-}  // namespace
-
-namespace detail {
-
-struct CatalogEngine::Impl {
-  struct ProviderRemoteState {
-    std::string endpoint_url{};
-    std::int64_t fetched_at_unix_sec{0};
-    std::string etag{};
-    MetadataProvenance provenance{MetadataProvenance::kCached};
-    std::vector<detail::ParsedCatalogEntry> entries{};
-  };
-
-  explicit Impl(pike::HttpClient& http_ref, Config cfg)
-      : http(http_ref), config(std::move(cfg)) {}
-
-  Impl(const Impl&) = delete;
-  Impl& operator=(const Impl&) = delete;
-  Impl(Impl&&) = delete;
-  Impl& operator=(Impl&&) = delete;
-
-  ~Impl() {
-    lifetime.Invalidate();
-    auto ops = std::move(active_refresh_ops);
-    active_refresh_ops.clear();
-    for (const pike::OpId op : ops) {
-      (void)http.Cancel(op);
-    }
-  }
-
-  [[nodiscard]] std::int64_t NowUnixSec() const {
-    return config.clock ? config.clock() : SystemNowUnixSec();
-  }
-
-  [[nodiscard]] pike::Status SaveCacheToDisk() const {
-    if (config.cache_path.empty()) {
-      return pike::Ok();
-    }
-
-    model_catalog_cache_wire::CatalogCacheWire wire{};
-    wire.version = model_catalog_cache_wire::kCacheSchemaVersion;
-    for (const auto& [prov_name, state] : remote_by_provider) {
-      model_catalog_cache_wire::CachedProviderWire pw{};
-      pw.endpoint_url = state.endpoint_url;
-      pw.fetched_at_unix_sec = state.fetched_at_unix_sec;
-      pw.etag = state.etag;
-      pw.models.reserve(state.entries.size());
-      for (const detail::ParsedCatalogEntry& entry : state.entries) {
-        pw.models.push_back(ToCachedModelWire(entry));
-      }
-      wire.providers.emplace(prov_name, std::move(pw));
-    }
-
-    std::string json = model_catalog_cache_wire::WriteCatalogCachePretty(wire);
-    if (json.empty()) {
-      return pike::Fail(pike::ErrorCode::kInternal,
-                        "cannot serialize model catalog cache");
-    }
-    json.push_back('\n');
-    return WriteFileAtomically(config.cache_path, json);
-  }
-
-  [[nodiscard]] std::vector<ModelInfo> CollectReadyModels() const {
-    std::vector<ModelInfo> out;
-    for (const std::string& name : AllKnownProviderNames()) {
-      const auto route = BuildEffectiveRoute(name);
-      if (!route.has_value()) {
-        continue;
-      }
-      if (!ResolveProviderAuth(name, *route).IsReady()) {
-        continue;
-      }
-      auto models = AssembleProviderModels(name, *route);
-      out.insert(out.end(), std::make_move_iterator(models.begin()),
-                 std::make_move_iterator(models.end()));
-    }
-    return out;
-  }
-
-  std::optional<ProviderRouteConfig> BuildEffectiveRoute(
-      std::string_view provider_name) const {
-    const std::string key{provider_name};
-    const auto cfg_it = config.providers.find(key);
-    const ProviderPreset* preset = FindProviderPreset(provider_name);
-    if (cfg_it == config.providers.end() && preset == nullptr) {
-      return std::nullopt;
-    }
-
-    ProviderRouteConfig route{};
-    if (cfg_it != config.providers.end()) {
-      route = cfg_it->second;
-      if (route.base_url.empty()) {
-        if (preset != nullptr) {
-          route.base_url = std::string{preset->default_base_url};
-        } else if (route.protocol.has_value()) {
-          route.base_url =
-              std::string{DefaultBaseUrlForProtocol(*route.protocol)};
-        }
-      }
-    } else {
-      route.protocol = preset->protocol;
-      route.protocol_name = std::string{ProviderProtocolName(preset->protocol)};
-      route.base_url = std::string{preset->default_base_url};
-    }
-
-    if (route.stored_api_key.empty()) {
-      if (const auto sit = config.stored_api_keys.find(key);
-          sit != config.stored_api_keys.end() && !sit->second.empty()) {
-        route.stored_api_key = sit->second;
-      }
-    }
-    return route;
-  }
-
-  std::vector<std::string> AllKnownProviderNames() const {
-    const auto presets = ProviderPresets();
-    std::vector<std::string> names;
-    names.reserve(presets.size() + config.providers.size());
-    for (const ProviderPreset& preset : presets) {
-      names.emplace_back(preset.name);
-    }
-    for (const auto& [name, _] : config.providers) {
-      if (std::find(names.begin(), names.end(), name) == names.end()) {
-        names.push_back(name);
-      }
-    }
-    std::sort(names.begin(), names.end());
-    return names;
-  }
-
-  std::vector<DeclaredModelEntry> DeclaredEntriesFor(
-      std::string_view provider_name) const {
-    const auto it = config.declared_models.find(std::string{provider_name});
-    if (it == config.declared_models.end()) {
-      return {};
-    }
-    return it->second;
-  }
-
-  const ProviderRemoteState* ActiveRemoteFor(
-      std::string_view provider_name,
-      const std::string& current_endpoint) const {
-    const auto it = remote_by_provider.find(std::string{provider_name});
-    if (it == remote_by_provider.end()) {
-      return nullptr;
-    }
-    if (it->second.endpoint_url != current_endpoint) {
-      return nullptr;
-    }
-    return &it->second;
-  }
-
-  bool IsRemoteStale(const ProviderRemoteState* remote) const {
-    if (remote == nullptr) {
-      return true;
-    }
-    if (config.cache_ttl.count() <= 0 || remote->fetched_at_unix_sec <= 0) {
-      return true;
-    }
-    const std::int64_t now = NowUnixSec();
-    if (now < remote->fetched_at_unix_sec) {
-      return true;
-    }
-    return (now - remote->fetched_at_unix_sec) >= config.cache_ttl.count();
-  }
-
-  std::vector<ModelInfo> AssembleProviderModels(
-      std::string_view provider_name, const ProviderRouteConfig& route) const {
-    const std::string endpoint_url = detail::ResolveModelsEndpointUrl(route);
-    const ProviderRemoteState* remote_state =
-        ActiveRemoteFor(provider_name, endpoint_url);
-    const std::vector<DeclaredModelEntry> declared =
-        DeclaredEntriesFor(provider_name);
-
-    std::vector<bool> declared_used(declared.size(), false);
-    std::vector<ModelInfo> resolved;
-
-    if (remote_state != nullptr) {
-      resolved.reserve(remote_state->entries.size() + declared.size());
-      for (const detail::ParsedCatalogEntry& remote_entry :
-           remote_state->entries) {
-        const std::string lower_remote_id =
-            detail::ToLowerAscii(remote_entry.info.id);
-        const DeclaredModelEntry* matched_decl = nullptr;
-        for (std::size_t i = 0; i < declared.size(); ++i) {
-          if (!declared_used[i] &&
-              detail::ToLowerAscii(declared[i].id) == lower_remote_id) {
-            matched_decl = &declared[i];
-            declared_used[i] = true;
-            break;
-          }
-        }
-        resolved.push_back(ResolveModelFromTiers(provider_name, matched_decl,
-                                                 &remote_entry,
-                                                 remote_state->provenance));
-      }
-    }
-
-    for (std::size_t i = 0; i < declared.size(); ++i) {
-      if (declared_used[i] || declared[i].id.empty()) {
-        continue;
-      }
-      resolved.push_back(ResolveModelFromTiers(
-          provider_name, &declared[i], nullptr, MetadataProvenance::kUnknown));
-    }
-    return resolved;
-  }
-
-  std::optional<ProviderStatus> BuildProviderStatus(
-      std::string_view provider_name) const {
-    const auto route = BuildEffectiveRoute(provider_name);
-    if (!route.has_value()) {
-      return std::nullopt;
-    }
-    const std::string key{provider_name};
-    const ProviderPreset* preset = FindProviderPreset(provider_name);
-    const bool configured = config.providers.contains(key);
-    const ProviderAuthResolution auth =
-        ResolveProviderAuth(provider_name, *route);
-    const bool ready = auth.IsReady();
-    const std::string endpoint_url = detail::ResolveModelsEndpointUrl(*route);
-    const ProviderRemoteState* remote_state =
-        ActiveRemoteFor(provider_name, endpoint_url);
-
-    ProviderStatus st{};
-    st.name = key;
-    st.protocol = route->protocol;
-    st.protocol_name = route->protocol.has_value()
-                           ? std::string{ProviderProtocolName(*route->protocol)}
-                           : route->protocol_name;
-    st.base_url = route->base_url;
-    st.endpoint_url = endpoint_url;
-    const auto stored_it = config.stored_api_keys.find(key);
-    st.is_preset = (preset != nullptr);
-    st.configured = configured;
-    st.ready = ready;
-    st.has_stored_key = !route->stored_api_key.empty() ||
-                        (stored_it != config.stored_api_keys.end() &&
-                         !stored_it->second.empty()) ||
-                        auth.source == ProviderAuthSource::kStored;
-    st.auth_source = auth.source;
-    st.missing_reason = ready ? std::string{} : auth.missing_hint;
-    st.model_count =
-        ready ? AssembleProviderModels(provider_name, *route).size() : 0;
-    st.has_cache = (remote_state != nullptr);
-    st.cache_stale = IsRemoteStale(remote_state);
-    st.cache_fetched_at_unix_sec =
-        remote_state != nullptr ? remote_state->fetched_at_unix_sec : 0;
-    return st;
-  }
-
-  struct FetchSpec {
-    std::size_t result_index{0};
-    std::string provider_name{};
-    ProviderRouteConfig route{};
-    std::string endpoint_url{};
-    pike::HttpRequest request{};
-  };
-
-  void PrepareRefreshFetches(const std::vector<std::string>& targets,
-                             const CatalogRefreshOptions& options,
-                             std::vector<ProviderRefreshResult>& results,
-                             std::vector<FetchSpec>& fetches) const {
-    results.reserve(targets.size());
-    for (const std::string& prov_name : targets) {
-      const auto route = BuildEffectiveRoute(prov_name);
-      if (!route.has_value()) {
-        results.push_back(ProviderRefreshResult{
-            .provider = prov_name,
-            .outcome = ProviderRefreshOutcome::kFailed,
-            .error_message = "Unknown provider '" + prov_name + "'",
-        });
-        continue;
-      }
-      const ProviderAuthResolution auth =
-          ResolveProviderAuth(prov_name, *route);
-      if (!auth.IsReady()) {
-        results.push_back(ProviderRefreshResult{
-            .provider = prov_name,
-            .outcome = ProviderRefreshOutcome::kSkippedNotReady,
-            .error_message = auth.missing_hint,
-        });
-        continue;
-      }
-
-      const std::string endpoint_url = detail::ResolveModelsEndpointUrl(*route);
-      const ProviderRemoteState* remote =
-          ActiveRemoteFor(prov_name, endpoint_url);
-      if (!options.force_refresh && remote != nullptr &&
-          !IsRemoteStale(remote)) {
-        results.push_back(ProviderRefreshResult{
-            .provider = prov_name,
-            .outcome = ProviderRefreshOutcome::kSkippedFresh,
-            .model_count = AssembleProviderModels(prov_name, *route).size(),
-        });
-        continue;
-      }
-
-      const std::string_view if_none_match =
-          (remote != nullptr && !remote->etag.empty())
-              ? std::string_view{remote->etag}
-              : std::string_view{};
-      auto req = detail::BuildCatalogRefreshRequest(
-          prov_name, *route, if_none_match, options.connect_timeout,
-          options.total_timeout);
-      if (!req.has_value()) {
-        results.push_back(ProviderRefreshResult{
-            .provider = prov_name,
-            .outcome = ProviderRefreshOutcome::kSkippedNotReady,
-            .error_message = auth.missing_hint,
-        });
-        continue;
-      }
-
-      const std::size_t idx = results.size();
-      results.push_back(ProviderRefreshResult{
-          .provider = prov_name,
-          .outcome = ProviderRefreshOutcome::kFailed,
-      });
-      fetches.push_back(FetchSpec{
-          .result_index = idx,
-          .provider_name = prov_name,
-          .route = *route,
-          .endpoint_url = endpoint_url,
-          .request = std::move(*req),
-      });
-    }
-  }
-
-  // Applies one HTTP /models response to `remote_by_provider` and `slot`.
-  // Returns true iff cached state changed and should be saved to disk.
-  bool ApplyProviderRefreshResponse(
-      const std::string& prov_name, const ProviderRouteConfig& route,
-      const std::string& endpoint_url,
-      const pike::Result<pike::HttpResponse>& resp,
-      ProviderRefreshResult& slot) {
-    if (!resp.has_value()) {
-      slot.outcome = ProviderRefreshOutcome::kFailed;
-      slot.error_message = resp.error().message;
-      return false;
-    }
-    slot.http_status = resp->http_status;
-    if (resp->http_status == 304) {
-      auto it = remote_by_provider.find(prov_name);
-      if (it == remote_by_provider.end() ||
-          it->second.endpoint_url != endpoint_url) {
-        slot.outcome = ProviderRefreshOutcome::kFailed;
-        slot.error_message =
-            "HTTP 304 Not Modified received without matching cached catalog";
-        return false;
-      }
-      it->second.fetched_at_unix_sec = NowUnixSec();
-      if (const auto etag = pike::FindHttpHeader(resp->headers, "etag");
-          etag.has_value() && !etag->empty()) {
-        it->second.etag = std::string{*etag};
-      }
-      slot.outcome = ProviderRefreshOutcome::kNotModified;
-      slot.model_count = AssembleProviderModels(prov_name, route).size();
-      return true;
-    }
-    if (resp->http_status < 200 || resp->http_status >= 300) {
-      slot.outcome = ProviderRefreshOutcome::kFailed;
-      slot.error_message =
-          "remote /models returned HTTP " + std::to_string(resp->http_status);
-      return false;
-    }
-    if (resp->truncated) {
-      slot.outcome = ProviderRefreshOutcome::kFailed;
-      slot.error_message =
-          "remote /models response exceeded maximum buffer size";
-      return false;
-    }
-    if (!route.protocol.has_value()) {
-      slot.outcome = ProviderRefreshOutcome::kFailed;
-      slot.error_message = "invalid provider protocol '" + route.protocol_name +
-                           "' for provider '" + prov_name + "'";
-      return false;
-    }
-    auto parsed = detail::ParseRemoteCatalogPayload(prov_name, *route.protocol,
-                                                    resp->body);
-    if (!parsed.has_value()) {
-      slot.outcome = ProviderRefreshOutcome::kFailed;
-      slot.error_message =
-          "remote /models response is not a valid model list JSON";
-      return false;
-    }
-    ProviderRemoteState next{};
-    next.endpoint_url = endpoint_url;
-    next.fetched_at_unix_sec = NowUnixSec();
-    if (const auto etag = pike::FindHttpHeader(resp->headers, "etag");
-        etag.has_value()) {
-      next.etag = std::string{*etag};
-    }
-    next.provenance = MetadataProvenance::kDiscovered;
-    next.entries = std::move(*parsed);
-    remote_by_provider[prov_name] = std::move(next);
-    slot.outcome = ProviderRefreshOutcome::kUpdated;
-    slot.model_count = AssembleProviderModels(prov_name, route).size();
-    return true;
-  }
-
-  pike::AsyncOp StartRefreshTargets(const std::vector<std::string>& targets,
-                                    RefreshCallback on_complete,
-                                    CatalogRefreshOptions options) {
-    std::vector<ProviderRefreshResult> results;
-    std::vector<FetchSpec> fetches;
-    PrepareRefreshFetches(targets, options, results, fetches);
-
-    if (fetches.empty()) {
-      if (on_complete) {
-        on_complete(CatalogRefreshReport{
-            .models = CollectReadyModels(),
-            .providers = std::move(results),
-        });
-      }
-      return {};
-    }
-
-    struct RefreshState {
-      RefreshCallback on_complete{};
-      std::vector<ProviderRefreshResult> results{};
-      std::unordered_set<pike::OpId> in_flight_ops{};
-      std::size_t remaining{0};
-      bool save_cache{true};
-      bool any_cache_changed{false};
-      bool starting{true};
-      bool completed{false};
-      bool cancelled{false};
-    };
-
-    auto state = std::make_shared<RefreshState>();
-    state->on_complete = std::move(on_complete);
-    state->results = std::move(results);
-    state->remaining = fetches.size();
-    state->save_cache = options.save_cache;
-
-    const auto self = lifetime.Weak();
-    pike::EventLoop* loop = &http.Loop();
-    const pike::OpId outer_op = loop->CreateOp();
-
-    auto maybe_finish = [self, state, loop, outer_op]() {
-      if (state->starting || state->completed || state->cancelled ||
-          state->remaining != 0) {
-        return;
-      }
-      state->completed = true;
-      CatalogRefreshReport report{};
-      if (auto* owner = self.Get(); owner != nullptr) {
-        if (state->any_cache_changed && state->save_cache) {
-          if (auto save_st = owner->SaveCacheToDisk(); !save_st.has_value()) {
-            report.cache_save_error = save_st.error().message;
-          }
-        }
-        report.models = owner->CollectReadyModels();
-      }
-      report.providers = std::move(state->results);
-      if (state->on_complete) {
-        auto cb = std::move(state->on_complete);
-        cb(std::move(report));
-      }
-      loop->Complete(outer_op);
-    };
-
-    for (FetchSpec& spec : fetches) {
-      const std::size_t res_idx = spec.result_index;
-      const std::string prov_name = spec.provider_name;
-      const ProviderRouteConfig route = spec.route;
-      const std::string endpoint_url = spec.endpoint_url;
-      auto op_holder = std::make_shared<pike::OpId>(0);
-      auto started = http.StartBuffered(
-          std::move(spec.request), detail::kMaxCatalogResponseBytes,
-          [self, state, res_idx, prov_name, route, endpoint_url, op_holder,
-           maybe_finish](pike::Result<pike::HttpResponse> resp) {
-            auto* owner = self.Get();
-            if (*op_holder != 0) {
-              state->in_flight_ops.erase(*op_holder);
-              if (owner != nullptr) {
-                owner->active_refresh_ops.erase(*op_holder);
-              }
-            }
-            if (owner == nullptr || state->completed || state->cancelled) {
-              return;
-            }
-            if (owner->ApplyProviderRefreshResponse(prov_name, route,
-                                                    endpoint_url, resp,
-                                                    state->results[res_idx])) {
-              state->any_cache_changed = true;
-            }
-            if (state->remaining > 0) {
-              --state->remaining;
-            }
-            maybe_finish();
-          });
-      if (!started.has_value()) {
-        state->results[res_idx].outcome = ProviderRefreshOutcome::kFailed;
-        state->results[res_idx].error_message = started.error().message;
-        if (state->remaining > 0) {
-          --state->remaining;
-        }
-        continue;
-      }
-      *op_holder = *started;
-      if (!state->completed) {
-        state->in_flight_ops.insert(*started);
-        active_refresh_ops.insert(*started);
-      }
-    }
-
-    state->starting = false;
-    if (state->remaining == 0) {
-      maybe_finish();
-      return pike::AsyncOp{.op = outer_op};
-    }
-
-    return pike::AsyncOp{
-        .op = outer_op,
-        .cancel =
-            [self, state, loop, outer_op]() {
-              if (state->completed || state->cancelled) {
-                return;
-              }
-              state->cancelled = true;
-              const auto ops = std::move(state->in_flight_ops);
-              state->in_flight_ops.clear();
-              if (auto* owner = self.Get(); owner != nullptr) {
-                for (const pike::OpId sub_op : ops) {
-                  owner->active_refresh_ops.erase(sub_op);
-                  (void)owner->http.Cancel(sub_op);
-                }
-              }
-              state->completed = true;
-              if (state->on_complete) {
-                auto cb = std::move(state->on_complete);
-                cb(pike::Fail(pike::ErrorCode::kCancelled,
-                              "model catalog refresh cancelled"));
-              }
-              if (self.Alive()) {
-                loop->Complete(outer_op);
-              }
-            },
-    };
-  }
-
-  pike::HttpClient& http;
-  Config config;
-  std::map<std::string, ProviderRemoteState> remote_by_provider{};
-  pike::LifetimeOwner<Impl> lifetime{this};
-  std::unordered_set<pike::OpId> active_refresh_ops{};
-};
-
-CatalogEngine::CatalogEngine(pike::HttpClient& http, Config config)
-    : impl_(std::make_unique<Impl>(http, std::move(config))) {}
-
-CatalogEngine::CatalogEngine(pike::HttpClient& http)
-    : CatalogEngine(http, Config{}) {}
-
-CatalogEngine::~CatalogEngine() = default;
-CatalogEngine::CatalogEngine(CatalogEngine&&) noexcept = default;
-CatalogEngine& CatalogEngine::operator=(CatalogEngine&&) noexcept = default;
-
-void CatalogEngine::UpdateConfig(Config config) {
-  impl_->config = std::move(config);
-}
-
-CacheLoadReport CatalogEngine::LoadCache() {
-  impl_->remote_by_provider.clear();
-  if (impl_->config.cache_path.empty()) {
-    return CacheLoadReport{.missing = true};
-  }
-
-  pike::UniqueFd fd{
-      ::open(impl_->config.cache_path.c_str(), O_RDONLY | O_CLOEXEC)};
-  if (!fd) {
-    if (errno == ENOENT) {
-      return CacheLoadReport{.missing = true};
-    }
-    return CacheLoadReport{
-        .corrupted = true,
-        .warning = "Cannot read model catalog cache '" +
-                   impl_->config.cache_path + "': " + std::strerror(errno),
-    };
-  }
-
-  std::string raw;
-  std::array<char, 8192> buf{};
-  while (true) {
-    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
-    if (n > 0) {
-      if (raw.size() + static_cast<std::size_t>(n) > kMaxCacheFileBytes) {
-        return CacheLoadReport{
-            .corrupted = true,
-            .warning = "Model catalog cache '" + impl_->config.cache_path +
-                       "' exceeds maximum allowed size; ignoring",
-        };
-      }
-      raw.append(buf.data(), static_cast<std::size_t>(n));
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    if (n < 0) {
-      return CacheLoadReport{
-          .corrupted = true,
-          .warning = "Cannot read model catalog cache '" +
-                     impl_->config.cache_path + "': " + std::strerror(errno),
-      };
-    }
-    break;
-  }
-
-  const auto doc = pike::json::ParseDoc(raw);
-  if (!doc.has_value()) {
-    return CacheLoadReport{
-        .corrupted = true,
-        .warning = "Ignoring corrupted model catalog cache '" +
-                   impl_->config.cache_path + "': " + doc.error().message,
-    };
-  }
-  model_catalog_cache_wire::CatalogCacheWire wire{};
-  if (const pike::Status st =
-          model_catalog_cache_wire::ParseCatalogCache(doc->Root(), wire);
-      !st.has_value()) {
-    return CacheLoadReport{
-        .corrupted = true,
-        .warning = "Ignoring corrupted model catalog cache '" +
-                   impl_->config.cache_path + "': " + st.error().message,
-    };
-  }
-  if (wire.version != model_catalog_cache_wire::kCacheSchemaVersion) {
-    return CacheLoadReport{
-        .corrupted = true,
-        .warning = "Ignoring model catalog cache '" + impl_->config.cache_path +
-                   "' with unsupported version " + std::to_string(wire.version),
-    };
-  }
-
-  for (const auto& [prov_name, prov_wire] : wire.providers) {
-    if (prov_name.empty() || prov_wire.endpoint_url.empty()) {
-      continue;
-    }
-    Impl::ProviderRemoteState state{};
-    state.endpoint_url = prov_wire.endpoint_url;
-    state.fetched_at_unix_sec = prov_wire.fetched_at_unix_sec;
-    state.etag = prov_wire.etag;
-    state.provenance = MetadataProvenance::kCached;
-    state.entries.reserve(prov_wire.models.size());
-    for (const auto& m_wire : prov_wire.models) {
-      if (auto parsed = FromCachedModelWire(prov_name, m_wire);
-          parsed.has_value()) {
-        state.entries.push_back(std::move(*parsed));
-      }
-    }
-    impl_->remote_by_provider.emplace(prov_name, std::move(state));
-  }
-
-  return CacheLoadReport{
-      .loaded = true,
-      .provider_count = impl_->remote_by_provider.size(),
-  };
-}
-
-pike::Status CatalogEngine::SaveCache() const {
-  return impl_->SaveCacheToDisk();
-}
-
 bool CatalogEngine::ImportProviderRemote(std::string_view provider_name,
                                          const CatalogEngine& source) {
-  if (impl_ == nullptr || source.impl_ == nullptr || provider_name.empty()) {
-    return false;
-  }
+  if (provider_name.empty()) return false;
   const std::string key{provider_name};
-  const auto it = source.impl_->remote_by_provider.find(key);
-  if (it == source.impl_->remote_by_provider.end()) {
-    return false;
-  }
-  impl_->remote_by_provider[key] = it->second;
+  const auto it = source.remote_by_provider_.find(key);
+  if (it == source.remote_by_provider_.end()) return false;
+  remote_by_provider_[key] = it->second;
   return true;
 }
 
-bool CatalogEngine::HasProviderCache(std::string_view provider_name) const {
-  const auto route = impl_->BuildEffectiveRoute(provider_name);
-  if (!route.has_value()) {
-    return false;
+std::vector<std::string> CatalogEngine::AllKnownProviderNames() const {
+  std::vector<std::string> names;
+  for (const auto& p : ProviderPresets()) names.emplace_back(p.name);
+  for (const auto& [name, _] : config_.providers) {
+    if (!std::ranges::contains(names, name)) names.push_back(name);
   }
-  const std::string endpoint_url = detail::ResolveModelsEndpointUrl(*route);
-  return impl_->ActiveRemoteFor(provider_name, endpoint_url) != nullptr;
-}
-
-bool CatalogEngine::IsProviderCacheStale(std::string_view provider_name) const {
-  const auto route = impl_->BuildEffectiveRoute(provider_name);
-  if (!route.has_value()) {
-    return true;
-  }
-  const std::string endpoint_url = detail::ResolveModelsEndpointUrl(*route);
-  const auto* remote = impl_->ActiveRemoteFor(provider_name, endpoint_url);
-  return impl_->IsRemoteStale(remote);
-}
-
-std::string CatalogEngine::EndpointUrlForProvider(
-    std::string_view provider_name) const {
-  const auto route = impl_->BuildEffectiveRoute(provider_name);
-  if (!route.has_value()) {
-    return {};
-  }
-  return detail::ResolveModelsEndpointUrl(*route);
+  std::ranges::sort(names);
+  return names;
 }
 
 std::optional<ProviderRouteConfig> CatalogEngine::EffectiveRoute(
     std::string_view provider_name) const {
-  return impl_->BuildEffectiveRoute(provider_name);
+  const std::string key{provider_name};
+  const auto cfg_it = config_.providers.find(key);
+  const ProviderPreset* preset = FindProviderPreset(provider_name);
+  if (cfg_it == config_.providers.end() && !preset) return std::nullopt;
+  ProviderRouteConfig route{};
+  if (cfg_it != config_.providers.end()) {
+    route = cfg_it->second;
+    if (route.base_url.empty()) {
+      route.base_url =
+          preset ? std::string{preset->default_base_url}
+          : route.protocol
+              ? std::string{DefaultBaseUrlForProtocol(*route.protocol)}
+              : std::string{};
+    }
+  } else {
+    route.protocol = preset->protocol;
+    route.protocol_name = std::string{ProviderProtocolName(preset->protocol)};
+    route.base_url = std::string{preset->default_base_url};
+  }
+  if (route.stored_api_key.empty()) {
+    if (const auto sit = config_.stored_api_keys.find(key);
+        sit != config_.stored_api_keys.end() && !sit->second.empty()) {
+      route.stored_api_key = sit->second;
+    }
+  }
+  return route;
+}
+
+const CatalogEngine::ProviderRemoteState* CatalogEngine::ActiveRemoteFor(
+    std::string_view provider_name, const std::string& endpoint) const {
+  const auto it = remote_by_provider_.find(std::string{provider_name});
+  return (it != remote_by_provider_.end() &&
+          it->second.endpoint_url == endpoint)
+             ? &it->second
+             : nullptr;
+}
+
+bool CatalogEngine::IsRemoteStale(const ProviderRemoteState* remote) const {
+  if (!remote || config_.cache_ttl.count() <= 0 ||
+      remote->fetched_at_unix_sec <= 0) {
+    return true;
+  }
+  const std::int64_t now = NowUnixSec();
+  return now < remote->fetched_at_unix_sec ||
+         (now - remote->fetched_at_unix_sec) >= config_.cache_ttl.count();
+}
+
+bool CatalogEngine::HasProviderCache(std::string_view name) const {
+  const auto route = EffectiveRoute(name);
+  return route &&
+         ActiveRemoteFor(
+             name, catalog_detail::ResolveModelsEndpointUrl(*route)) != nullptr;
+}
+
+bool CatalogEngine::IsProviderCacheStale(std::string_view name) const {
+  const auto route = EffectiveRoute(name);
+  return !route || IsRemoteStale(ActiveRemoteFor(
+                       name, catalog_detail::ResolveModelsEndpointUrl(*route)));
+}
+
+std::string CatalogEngine::EndpointUrlForProvider(std::string_view name) const {
+  const auto route = EffectiveRoute(name);
+  return route ? catalog_detail::ResolveModelsEndpointUrl(*route)
+               : std::string{};
+}
+
+std::vector<ModelInfo> CatalogEngine::AssembleProviderModels(
+    std::string_view provider_name, const ProviderRouteConfig& route) const {
+  const auto* remote = ActiveRemoteFor(
+      provider_name, catalog_detail::ResolveModelsEndpointUrl(route));
+  static const std::vector<DeclaredModelEntry> kEmpty{};
+  const auto dit = config_.declared_models.find(std::string{provider_name});
+  const auto& decls =
+      dit != config_.declared_models.end() ? dit->second : kEmpty;
+
+  std::vector<bool> used(decls.size(), false);
+  std::vector<ModelInfo> out;
+  if (remote) {
+    out.reserve(remote->entries.size() + decls.size());
+    for (const auto& re : remote->entries) {
+      const std::string lrid = pike::ToLowerAscii(re.info.id);
+      const DeclaredModelEntry* matched = nullptr;
+      for (std::size_t i = 0; i < decls.size(); ++i) {
+        if (!used[i] && pike::ToLowerAscii(decls[i].id) == lrid) {
+          matched = &decls[i];
+          used[i] = true;
+          break;
+        }
+      }
+      out.push_back(catalog_detail::ResolveModelFromTiers(
+          provider_name, {}, matched, &re, remote->provenance));
+    }
+  }
+  for (std::size_t i = 0; i < decls.size(); ++i) {
+    if (!used[i] && !decls[i].id.empty()) {
+      out.push_back(catalog_detail::ResolveModelFromTiers(
+          provider_name, {}, &decls[i], nullptr, MetadataProvenance::kUnknown));
+    }
+  }
+  return out;
 }
 
 std::vector<ModelInfo> CatalogEngine::ReadyModels() const {
-  return impl_->CollectReadyModels();
+  std::vector<ModelInfo> out;
+  for (const auto& name : AllKnownProviderNames()) {
+    const auto route = EffectiveRoute(name);
+    if (!route || !ResolveProviderAuth(name, *route).IsReady()) continue;
+    auto ms = AssembleProviderModels(name, *route);
+    out.insert(out.end(), std::make_move_iterator(ms.begin()),
+               std::make_move_iterator(ms.end()));
+  }
+  return out;
 }
 
 std::vector<ModelInfo> CatalogEngine::ModelsForProvider(
-    std::string_view provider_name, bool include_unready) const {
-  const auto route = impl_->BuildEffectiveRoute(provider_name);
-  if (!route.has_value()) {
+    std::string_view name, bool include_unready) const {
+  const auto route = EffectiveRoute(name);
+  if (!route ||
+      (!include_unready && !ResolveProviderAuth(name, *route).IsReady())) {
     return {};
   }
-  if (!include_unready &&
-      !ResolveProviderAuth(provider_name, *route).IsReady()) {
-    return {};
-  }
-  return impl_->AssembleProviderModels(provider_name, *route);
+  return AssembleProviderModels(name, *route);
 }
 
 std::optional<ModelInfo> CatalogEngine::ResolveModel(
     std::string_view provider_name, std::string_view model_id) const {
-  const auto route = impl_->BuildEffectiveRoute(provider_name);
-  if (!route.has_value() || model_id.empty()) {
-    return std::nullopt;
-  }
-  const std::string lower_target = detail::ToLowerAscii(model_id);
-  const auto models = impl_->AssembleProviderModels(provider_name, *route);
-  for (const ModelInfo& m : models) {
-    if (detail::ToLowerAscii(m.id) == lower_target) {
-      return m;
-    }
+  const auto route = EffectiveRoute(provider_name);
+  if (!route || model_id.empty()) return std::nullopt;
+  const std::string target = pike::ToLowerAscii(model_id);
+  for (const auto& m : AssembleProviderModels(provider_name, *route)) {
+    if (pike::ToLowerAscii(m.id) == target) return m;
   }
   return std::nullopt;
 }
 
 ModelInfo CatalogEngine::ResolveModelWithHeuristics(
     std::string_view provider_name, std::string_view model_id) const {
-  if (auto found = ResolveModel(provider_name, model_id); found.has_value()) {
-    return *found;
-  }
-  const FamilyHeuristics heuristics = InferFamilyHeuristics(model_id);
-  ModelInfo out{};
-  out.id = std::string{model_id};
-  out.name = std::string{model_id};
-  out.provider = std::string{provider_name};
-  out.kind = ModelKind::kChat;
-  out.input_modalities = {InputModality::kText};
-  if (heuristics.context_window > 0) {
-    out.context_window = heuristics.context_window;
-    out.context_window_provenance = MetadataProvenance::kHeuristic;
-  }
-  if (heuristics.max_output_tokens > 0) {
-    out.max_output_tokens = heuristics.max_output_tokens;
-  }
-  if (heuristics.reasoning_levels.has_value()) {
-    out.reasoning_levels = *heuristics.reasoning_levels;
-    out.reasoning_provenance = MetadataProvenance::kHeuristic;
-  }
-  out.pricing = std::nullopt;
-  out.pricing_provenance = MetadataProvenance::kUnknown;
-  out.provenance =
-      (out.context_window_provenance == MetadataProvenance::kHeuristic ||
-       out.reasoning_provenance == MetadataProvenance::kHeuristic)
-          ? MetadataProvenance::kHeuristic
-          : MetadataProvenance::kUnknown;
-  return out;
-}
-
-std::vector<ProviderStatus> CatalogEngine::ProviderStatuses() const {
-  std::vector<ProviderStatus> out;
-  const auto names = impl_->AllKnownProviderNames();
-  out.reserve(names.size());
-  for (const std::string& name : names) {
-    if (auto st = impl_->BuildProviderStatus(name); st.has_value()) {
-      out.push_back(std::move(*st));
-    }
-  }
-  return out;
+  if (auto found = ResolveModel(provider_name, model_id)) return *found;
+  return catalog_detail::ResolveModelFromTiers(
+      provider_name, model_id, nullptr, nullptr, MetadataProvenance::kUnknown);
 }
 
 std::optional<ProviderStatus> CatalogEngine::FindProviderStatus(
     std::string_view provider_name) const {
-  return impl_->BuildProviderStatus(provider_name);
+  const auto route = EffectiveRoute(provider_name);
+  if (!route) return std::nullopt;
+  const std::string key{provider_name};
+  const auto auth = ResolveProviderAuth(provider_name, *route);
+  const bool ready = auth.IsReady();
+  const std::string ep = catalog_detail::ResolveModelsEndpointUrl(*route);
+  const auto* rem = ActiveRemoteFor(provider_name, ep);
+  const auto sit = config_.stored_api_keys.find(key);
+  return ProviderStatus{
+      .name = key,
+      .protocol = route->protocol,
+      .protocol_name = route->protocol
+                           ? std::string{ProviderProtocolName(*route->protocol)}
+                           : route->protocol_name,
+      .base_url = route->base_url,
+      .endpoint_url = ep,
+      .is_preset = FindProviderPreset(provider_name) != nullptr,
+      .configured = config_.providers.contains(key),
+      .ready = ready,
+      .has_stored_key =
+          !route->stored_api_key.empty() ||
+          (sit != config_.stored_api_keys.end() && !sit->second.empty()) ||
+          auth.source == ProviderAuthSource::kStored,
+      .auth_source = auth.source,
+      .missing_reason = ready ? std::string{} : auth.missing_hint,
+      .model_count =
+          ready ? AssembleProviderModels(provider_name, *route).size() : 0,
+      .has_cache = rem != nullptr,
+      .cache_stale = IsRemoteStale(rem),
+      .cache_fetched_at_unix_sec = rem ? rem->fetched_at_unix_sec : 0,
+  };
+}
+
+std::vector<ProviderStatus> CatalogEngine::ProviderStatuses() const {
+  std::vector<ProviderStatus> out;
+  for (const auto& name : AllKnownProviderNames()) {
+    if (auto st = FindProviderStatus(name)) out.push_back(std::move(*st));
+  }
+  return out;
+}
+
+bool CatalogEngine::ApplyRefreshResponse(
+    const std::string& prov_name, const ProviderRouteConfig& route,
+    const std::string& endpoint_url,
+    const pike::Result<pike::HttpResponse>& resp, ProviderRefreshResult& slot) {
+  auto fail = [&](std::string msg) {
+    slot.outcome = ProviderRefreshOutcome::kFailed;
+    slot.error_message = std::move(msg);
+    return false;
+  };
+  if (!resp) return fail(resp.error().message);
+  slot.http_status = resp->http_status;
+  if (resp->http_status == 304) {
+    auto it = remote_by_provider_.find(prov_name);
+    if (it == remote_by_provider_.end() ||
+        it->second.endpoint_url != endpoint_url) {
+      return fail(
+          "HTTP 304 Not Modified received without matching cached catalog");
+    }
+    it->second.fetched_at_unix_sec = NowUnixSec();
+    if (const auto etag = pike::FindHttpHeader(resp->headers, "etag");
+        etag && !etag->empty()) {
+      it->second.etag = std::string{*etag};
+    }
+    slot.outcome = ProviderRefreshOutcome::kNotModified;
+    slot.model_count = AssembleProviderModels(prov_name, route).size();
+    return true;
+  }
+  if (resp->http_status < 200 || resp->http_status >= 300) {
+    return fail("remote /models returned HTTP " +
+                std::to_string(resp->http_status));
+  }
+  if (resp->truncated) {
+    return fail("remote /models response exceeded maximum buffer size");
+  }
+  if (!route.protocol) {
+    return fail("invalid provider protocol '" + route.protocol_name +
+                "' for provider '" + prov_name + "'");
+  }
+  auto parsed = catalog_detail::ParseRemoteCatalogPayload(
+      prov_name, *route.protocol, resp->body);
+  if (!parsed) {
+    return fail("remote /models response is not a valid model list JSON");
+  }
+  ProviderRemoteState next{
+      .endpoint_url = endpoint_url,
+      .etag =
+          std::string{pike::FindHttpHeader(resp->headers, "etag").value_or("")},
+      .fetched_at_unix_sec = NowUnixSec(),
+      .provenance = MetadataProvenance::kDiscovered,
+      .entries = std::move(*parsed),
+  };
+  remote_by_provider_[prov_name] = std::move(next);
+  slot.outcome = ProviderRefreshOutcome::kUpdated;
+  slot.model_count = AssembleProviderModels(prov_name, route).size();
+  return true;
+}
+
+void CatalogEngine::PlanRefreshTarget(
+    const std::string& name, const CatalogRefreshOptions& options,
+    std::vector<ProviderRefreshResult>& results,
+    std::vector<FetchSpec>& fetches) {
+  const auto route = EffectiveRoute(name);
+  if (!route) {
+    results.push_back({.provider = name,
+                       .outcome = ProviderRefreshOutcome::kFailed,
+                       .error_message = "Unknown provider '" + name + "'"});
+    return;
+  }
+  const auto auth = ResolveProviderAuth(name, *route);
+  if (!auth.IsReady()) {
+    results.push_back({.provider = name,
+                       .outcome = ProviderRefreshOutcome::kSkippedNotReady,
+                       .error_message = auth.missing_hint});
+    return;
+  }
+  const std::string ep = catalog_detail::ResolveModelsEndpointUrl(*route);
+  const auto* rem = ActiveRemoteFor(name, ep);
+  if (!options.force_refresh && rem && !IsRemoteStale(rem)) {
+    results.push_back(
+        {.provider = name,
+         .outcome = ProviderRefreshOutcome::kSkippedFresh,
+         .model_count = AssembleProviderModels(name, *route).size()});
+    return;
+  }
+  auto req = catalog_detail::BuildCatalogRefreshRequest(
+      name, *route, rem ? std::string_view{rem->etag} : std::string_view{},
+      options.connect_timeout, options.total_timeout);
+  if (!req) {
+    results.push_back({.provider = name,
+                       .outcome = ProviderRefreshOutcome::kSkippedNotReady,
+                       .error_message = auth.missing_hint});
+    return;
+  }
+  fetches.push_back({results.size(), name, ep, *route, std::move(*req)});
+  results.push_back(
+      {.provider = name, .outcome = ProviderRefreshOutcome::kFailed});
+}
+
+pike::AsyncOp CatalogEngine::StartRefreshTargets(
+    const std::vector<std::string>& targets, RefreshCallback on_complete,
+    CatalogRefreshOptions options) {
+  std::vector<ProviderRefreshResult> results;
+  std::vector<FetchSpec> fetches;
+  results.reserve(targets.size());
+  for (const auto& name : targets) {
+    PlanRefreshTarget(name, options, results, fetches);
+  }
+
+  if (fetches.empty()) {
+    if (on_complete) {
+      on_complete(CatalogRefreshReport{.models = ReadyModels(),
+                                       .providers = std::move(results)});
+    }
+    return {};
+  }
+
+  struct State {
+    RefreshCallback on_complete{};
+    std::vector<ProviderRefreshResult> results{};
+    std::unordered_set<pike::OpId> in_flight{};
+    std::size_t remaining{0};
+    bool save_cache{true}, changed{false}, starting{true}, done{false},
+        cancelled{false};
+  };
+  auto st = std::make_shared<State>(State{.on_complete = std::move(on_complete),
+                                          .results = std::move(results),
+                                          .remaining = fetches.size(),
+                                          .save_cache = options.save_cache});
+  const auto self = lifetime_.Weak();
+  pike::EventLoop* loop = &http_.Loop();
+  const pike::OpId outer_op = loop->CreateOp();
+
+  auto maybe_finish = [self, st, loop, outer_op]() {
+    if (st->starting || st->done || st->cancelled || st->remaining != 0) return;
+    st->done = true;
+    CatalogRefreshReport report{.providers = std::move(st->results)};
+    if (auto* owner = self.Get()) {
+      if (st->changed && st->save_cache) {
+        if (auto s = owner->SaveCache(); !s) {
+          report.cache_save_error = s.error().message;
+        }
+      }
+      report.models = owner->ReadyModels();
+    }
+    if (auto cb = std::move(st->on_complete)) cb(std::move(report));
+    loop->Complete(outer_op);
+  };
+
+  for (auto& spec : fetches) {
+    auto op_holder = std::make_shared<pike::OpId>(0);
+    auto started = http_.StartBuffered(
+        std::move(spec.request), catalog_detail::kMaxCatalogResponseBytes,
+        [self, st, idx = spec.result_index, name = spec.provider_name,
+         route = spec.route, ep = spec.endpoint_url, op_holder,
+         maybe_finish](pike::Result<pike::HttpResponse> resp) {
+          auto* owner = self.Get();
+          if (*op_holder != 0) {
+            st->in_flight.erase(*op_holder);
+            if (owner) owner->active_refresh_ops_.erase(*op_holder);
+          }
+          if (!owner || st->done || st->cancelled) return;
+          if (owner->ApplyRefreshResponse(name, route, ep, resp,
+                                          st->results[idx])) {
+            st->changed = true;
+          }
+          if (st->remaining > 0) --st->remaining;
+          maybe_finish();
+        });
+    if (!started) {
+      st->results[spec.result_index].outcome = ProviderRefreshOutcome::kFailed;
+      st->results[spec.result_index].error_message = started.error().message;
+      if (st->remaining > 0) --st->remaining;
+      continue;
+    }
+    *op_holder = *started;
+    if (!st->done) {
+      st->in_flight.insert(*started);
+      active_refresh_ops_.insert(*started);
+    }
+  }
+
+  st->starting = false;
+  if (st->remaining == 0) {
+    maybe_finish();
+    return {.op = outer_op};
+  }
+  return {
+      .op = outer_op,
+      .cancel =
+          [self, st, loop, outer_op]() {
+            if (st->done || st->cancelled) return;
+            st->cancelled = true;
+            const auto ops = std::move(st->in_flight);
+            st->in_flight.clear();
+            if (auto* owner = self.Get()) {
+              for (const auto op : ops) {
+                owner->active_refresh_ops_.erase(op);
+                (void)owner->http_.Cancel(op);
+              }
+            }
+            st->done = true;
+            if (auto cb = std::move(st->on_complete)) {
+              cb(pike::Fail(pike::ErrorCode::kCancelled,
+                            "model catalog refresh cancelled"));
+            }
+            if (self.Alive()) loop->Complete(outer_op);
+          },
+  };
 }
 
 pike::AsyncOp CatalogEngine::StartRefreshAll(RefreshCallback on_complete,
                                              CatalogRefreshOptions options) {
-  std::vector<std::string> ready_targets;
-  for (const std::string& name : impl_->AllKnownProviderNames()) {
-    const auto route = impl_->BuildEffectiveRoute(name);
-    if (route.has_value() && ResolveProviderAuth(name, *route).IsReady()) {
-      ready_targets.push_back(name);
+  std::vector<std::string> targets;
+  for (const auto& name : AllKnownProviderNames()) {
+    const auto route = EffectiveRoute(name);
+    if (route && ResolveProviderAuth(name, *route).IsReady()) {
+      targets.push_back(name);
     }
   }
-  return impl_->StartRefreshTargets(ready_targets, std::move(on_complete),
-                                    options);
+  return StartRefreshTargets(targets, std::move(on_complete), options);
 }
 
 pike::AsyncOp CatalogEngine::StartRefreshProvider(
     std::string_view provider_name, RefreshCallback on_complete,
     CatalogRefreshOptions options) {
-  std::vector<std::string> target{std::string{provider_name}};
-  return impl_->StartRefreshTargets(target, std::move(on_complete), options);
+  return StartRefreshTargets({std::string{provider_name}},
+                             std::move(on_complete), options);
 }
 
-}  // namespace detail
-
-}  // namespace pike::ai
+}  // namespace pike::ai::detail

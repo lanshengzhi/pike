@@ -1,4 +1,5 @@
 #include "ProcTestHelpers.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -25,25 +26,26 @@
 namespace {
 
 using namespace std::chrono_literals;
-using pike::EventLoop;
-using pike::ProcDriver;
-using pike::test::PumpUntilChildrenReaped;
+using namespace pike;
+using namespace pike::test;
+using ER = ProcDriver::ExitReason;
+using St = ProcDriver::Stream;
 
-struct Captured {
-  ProcDriver::Outcome outcome{};
-  bool finished{false};
-  int exit_calls{0};
+struct Cap {
+  ProcDriver::Outcome out{};
+  bool done{false};
+  int calls{0};
 };
 
-ProcDriver::ExitCallback CaptureExit(Captured& c) {
-  return [&c](pike::OpId, const ProcDriver::Outcome& o) {
-    c.outcome = o;
-    c.finished = true;
-    ++c.exit_calls;
+ProcDriver::ExitCallback OnExit(Cap& c) {
+  return [&c](OpId, const ProcDriver::Outcome& o) {
+    c.out = o;
+    c.done = true;
+    ++c.calls;
   };
 }
 
-bool ProcessIsNotAlive(long pid) {
+bool NotAlive(long pid) {
   std::FILE* f =
       std::fopen(("/proc/" + std::to_string(pid) + "/stat").c_str(), "re");
   if (!f) return true;
@@ -55,96 +57,89 @@ bool ProcessIsNotAlive(long pid) {
   return !rp || !rp[1] || !rp[2] || rp[2] == 'Z' || rp[2] == 'X';
 }
 
-bool WaitProcessNotAlive(long pid, std::chrono::milliseconds grace = 2s) {
+bool WaitDead(long pid, std::chrono::milliseconds grace = 2s) {
   const auto dl = std::chrono::steady_clock::now() + grace;
-  while (std::chrono::steady_clock::now() < dl && !ProcessIsNotAlive(pid)) {
+  while (std::chrono::steady_clock::now() < dl && !NotAlive(pid))
     std::this_thread::sleep_for(5ms);
-  }
-  return ProcessIsNotAlive(pid);
+  return NotAlive(pid);
 }
 
-long CountOpenFds() {
+long OpenFds() {
   DIR* d = ::opendir("/proc/self/fd");
   if (!d) return -1;
   long n = 0;
-  while (dirent* e = ::readdir(d)) {
+  while (dirent* e = ::readdir(d))
     if (e->d_name[0] != '.') ++n;
-  }
   ::closedir(d);
   return n;
 }
 
-void CheckAllReapedClean(long fds_before) {
+void CheckReapedClean(EventLoop& loop, long fds0) {
+  PumpUntilChildrenReaped(loop);
   int st = 0;
   errno = 0;
   CHECK(::waitpid(-1, &st, WNOHANG) == -1);
   CHECK(errno == ECHILD);
-  CHECK(CountOpenFds() == fds_before);
+  CHECK(OpenFds() == fds0);
 }
 
-volatile sig_atomic_t g_usr1_hits = 0;
-void Usr1Handler(int) { g_usr1_hits = g_usr1_hits + 1; }
+volatile sig_atomic_t g_usr1 = 0;
+void Usr1Handler(int) { g_usr1 = g_usr1 + 1; }
 
 struct SignalGuard {
-  struct sigaction old_u1{}, old_u2{};
-  sigset_t old_mask{};
+  struct sigaction u1{}, u2{};
+  sigset_t mask{};
   SignalGuard() {
-    ::sigaction(SIGUSR1, nullptr, &old_u1);
-    ::sigaction(SIGUSR2, nullptr, &old_u2);
-    ::pthread_sigmask(SIG_SETMASK, nullptr, &old_mask);
+    ::sigaction(SIGUSR1, nullptr, &u1);
+    ::sigaction(SIGUSR2, nullptr, &u2);
+    ::pthread_sigmask(SIG_SETMASK, nullptr, &mask);
   }
   ~SignalGuard() {
-    ::sigaction(SIGUSR1, &old_u1, nullptr);
-    ::sigaction(SIGUSR2, &old_u2, nullptr);
-    ::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    ::sigaction(SIGUSR1, &u1, nullptr);
+    ::sigaction(SIGUSR2, &u2, nullptr);
+    ::pthread_sigmask(SIG_SETMASK, &mask, nullptr);
   }
 };
 
 }  // namespace
 
-TEST_CASE(
-    "ProcDriver captures child exit status, streams output concurrently, and "
-    "enforces output limits") {
+TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
   EventLoop loop;
   ProcDriver procs(loop);
+  const long fds0 = OpenFds();
+  REQUIRE(fds0 >= 0);
 
-  SUBCASE("captures split output and the exit code") {
-    const auto r1 = pike::test::RunCmd(
-        loop, procs,
-        {"/bin/sh", "-c", "printf 'out'; printf 'err' >&2; exit 7"}, {}, {},
-        5s);
-    CHECK(r1.reason == ProcDriver::ExitReason::kExited);
+  SUBCASE("exit code, signal, concurrency with timers, limits, and retention") {
+    const auto r1 =
+        RunCmd(loop, procs,
+               {"/bin/sh", "-c", "printf 'out'; printf 'err' >&2; exit 7"}, {},
+               {}, 5s);
+    CHECK(r1.reason == ER::kExited);
     CHECK(r1.exit_code == 7);
     CHECK(r1.stdout_data == "out");
     CHECK(r1.stderr_data == "err");
-  }
 
-  SUBCASE("reports termination by signal") {
-    const auto sig = pike::test::RunCmd(
-        loop, procs, {"/bin/sh", "-c", "kill -9 $$"}, {}, {}, 5s);
-    CHECK(sig.reason == ProcDriver::ExitReason::kSignaled);
+    const auto sig =
+        RunCmd(loop, procs, {"/bin/sh", "-c", "kill -9 $$"}, {}, {}, 5s);
+    CHECK(sig.reason == ER::kSignaled);
     CHECK(sig.term_signal == SIGKILL);
-  }
 
-  SUBCASE("streams concurrent children while timers run") {
     std::vector<std::string> evs;
     const auto base = EventLoop::Now();
     (void)loop.ScheduleTimer(base + 60ms, [&] { evs.push_back("timer"); });
-    Captured ca, cb;
+    Cap ca, cb;
     auto sa = procs.Spawn(
         {"/bin/sh", "-c", "printf 'a1'; sleep 0.15; printf 'a2'"}, {},
-        [&](ProcDriver::Stream, std::string_view d) {
-          evs.push_back("A:" + std::string(d));
-        },
-        CaptureExit(ca));
+        [&](St, std::string_view d) { evs.push_back("A:" + std::string(d)); },
+        OnExit(ca));
     auto sb = procs.Spawn({"/bin/sh", "-c", "printf 'b1' >&2; exit 5"}, {}, {},
-                          CaptureExit(cb));
+                          OnExit(cb));
     REQUIRE(sa.has_value());
     REQUIRE(sb.has_value());
     REQUIRE(loop.RunUntil(*sa, base + 5s).has_value());
     REQUIRE(loop.RunUntil(*sb, base + 5s).has_value());
-    CHECK(cb.outcome.exit_code == 5);
-    CHECK(cb.outcome.stderr_data == "b1");
+    CHECK(cb.out.exit_code == 5);
+    CHECK(cb.out.stderr_data == "b1");
     CHECK_FALSE(procs.Cancel(*sa));
     auto idx = [&](std::string_view k) -> long {
       for (std::size_t i = 0; i < evs.size(); ++i)
@@ -153,175 +148,284 @@ TEST_CASE(
     };
     CHECK(idx("timer") > idx("A:a1"));
     CHECK(idx("timer") < idx("A:a2"));
-  }
 
-  SUBCASE("limits retained and streamed output without blocking the child") {
     constexpr std::size_t kCap = 4096;
-    std::size_t cb_out = 0, cb_err = 0;
-    Captured ccap;
-    auto scap = procs.Spawn(
+    std::size_t cbo = 0, cbe = 0;
+    Cap cc;
+    auto sc = procs.Spawn(
         {"/bin/sh", "-c",
          "awk 'BEGIN{for(i=0;i<100000;i++)printf \"O\"}'; awk "
          "'BEGIN{for(i=0;i<100000;i++)printf \"E\"}' >&2"},
         {.max_output_bytes = kCap},
-        [&](ProcDriver::Stream s, std::string_view d) {
-          (s == ProcDriver::Stream::kStdout ? cb_out : cb_err) += d.size();
+        [&](St s, std::string_view d) {
+          (s == St::kStdout ? cbo : cbe) += d.size();
         },
-        CaptureExit(ccap));
-    REQUIRE(loop.RunUntil(*scap, EventLoop::Now() + 5s).has_value());
-    CHECK(ccap.outcome.stdout_data == std::string(kCap, 'O'));
-    CHECK(ccap.outcome.stderr_data == std::string(kCap, 'E'));
-    CHECK(ccap.outcome.stdout_truncated);
-    CHECK(cb_out == kCap);
-    CHECK(cb_err == kCap);
-  }
+        OnExit(cc));
+    REQUIRE(loop.RunUntil(*sc, EventLoop::Now() + 5s).has_value());
+    CHECK(cc.out.stdout_data == std::string(kCap, 'O'));
+    CHECK(cc.out.stderr_data == std::string(kCap, 'E'));
+    CHECK(cc.out.stdout_truncated);
+    CHECK(cbo == kCap);
+    CHECK(cbe == kCap);
 
-  SUBCASE("fires timers while a child continuously writes output") {
-    constexpr std::size_t kCap = 4096;
-    Captured cflood;
-    auto sflood = procs.Spawn({"/usr/bin/yes"}, {.max_output_bytes = kCap}, {},
-                              CaptureExit(cflood));
-    bool timer_fired = false;
+    Cap cf;
+    auto sf = procs.Spawn({"/usr/bin/yes"}, {.max_output_bytes = kCap}, {},
+                          OnExit(cf));
+    bool tf = false;
     (void)loop.ScheduleTimer(EventLoop::Now() + 80ms, [&] {
-      timer_fired = true;
-      CHECK(procs.Cancel(*sflood));
+      tf = true;
+      CHECK(procs.Cancel(*sf));
     });
-    REQUIRE(loop.RunUntil(*sflood, EventLoop::Now() + 5s).has_value());
-    CHECK(timer_fired);
-    CHECK(cflood.outcome.reason == ProcDriver::ExitReason::kCancelled);
-  }
+    REQUIRE(loop.RunUntil(*sf, EventLoop::Now() + 5s).has_value());
+    CHECK(tf);
+    CHECK(cf.out.reason == ER::kCancelled);
 
-  SUBCASE("streams all output when retention is disabled") {
-    std::string delivered;
-    Captured cret;
-    auto sret = procs.Spawn(
+    std::string deliv;
+    Cap cr;
+    auto sr = procs.Spawn(
         {"/bin/sh", "-c",
          "i=0; while [ $i -lt 200 ]; do printf '0123456789'; i=$((i+1)); done"},
         {.max_output_bytes = 32, .retain_output = false},
-        [&](ProcDriver::Stream s, std::string_view d) {
-          if (s == ProcDriver::Stream::kStdout) delivered.append(d);
+        [&](St s, std::string_view d) {
+          if (s == St::kStdout) deliv.append(d);
         },
-        CaptureExit(cret));
-    REQUIRE(loop.RunUntil(*sret, EventLoop::Now() + 5s).has_value());
-    CHECK(delivered.size() == 2000);
-    CHECK(cret.outcome.stdout_data.empty());
-    CHECK_FALSE(cret.outcome.stdout_truncated);
+        OnExit(cr));
+    REQUIRE(loop.RunUntil(*sr, EventLoop::Now() + 5s).has_value());
+    CHECK(deliv.size() == 2000);
+    CHECK(cr.out.stdout_data.empty());
+    CHECK_FALSE(cr.out.stdout_truncated);
+
+    std::string merged;
+    bool saw_err = false;
+    Cap cm;
+    auto sm = procs.Spawn(
+        {"/bin/sh", "-c",
+         "printf '1:out\\n'; printf '2:err\\n' >&2; printf '3:out\\n'; "
+         "printf '4:err\\n' >&2; printf '5:out\\n'; printf '6:err\\n' >&2"},
+        {.merge_stderr = true},
+        [&](St s, std::string_view d) {
+          if (s == St::kStderr) saw_err = true;
+          merged.append(d);
+        },
+        OnExit(cm));
+    REQUIRE(sm.has_value());
+    REQUIRE(loop.RunUntil(*sm, EventLoop::Now() + 5s).has_value());
+    REQUIRE(cm.done);
+    CHECK(cm.out.reason == ER::kExited);
+    CHECK(cm.out.exit_code == 0);
+    CHECK_FALSE(saw_err);
+    CHECK(cm.out.stderr_data.empty());
+    CHECK_FALSE(cm.out.stderr_truncated);
+    const std::string exp = "1:out\n2:err\n3:out\n4:err\n5:out\n6:err\n";
+    CHECK(cm.out.stdout_data == exp);
+    CHECK(merged == exp);
+    CHECK(OpenFds() == fds0);
+  }
+
+  SUBCASE(
+      "spawn errors, pump re-entry, stdin streaming, EPIPE, and unknown op") {
+    CheckErr(procs.Spawn({}, {}, {}, {}), ErrorCode::kInvalidArgument);
+
+    bool tf = false;
+    (void)loop.ScheduleTimer(EventLoop::Now(), [&] { tf = true; });
+    Cap miss;
+    auto sm = procs.Spawn({"/nonexistent/pike-no-bin"}, {}, {}, OnExit(miss));
+    REQUIRE(sm.has_value());
+    CHECK_FALSE(tf);
+    REQUIRE(loop.RunUntil(*sm, EventLoop::Now() + 5s).has_value());
+    CHECK(tf);
+    CHECK(miss.out.reason == ER::kSpawnFailed);
+    CHECK(miss.out.exec_errno == ENOENT);
+
+    Cap bcwd;
+    auto sc = procs.Spawn({"/bin/sh", "-c", "exit 0"},
+                          {.working_directory = "/nonexistent/pike-no-dir"}, {},
+                          OnExit(bcwd));
+    REQUIRE(loop.RunUntil(*sc, EventLoop::Now() + 5s).has_value());
+    CHECK(bcwd.out.reason == ER::kSpawnFailed);
+    CheckReapedClean(loop, fds0);
+
+    std::optional<ErrorCode> re_err;
+    Cap ac;
+    const OpId outer = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now(), [&] {
+      auto sp = procs.Spawn({"/bin/sh", "-c", "printf ok; exit 4"}, {}, {},
+                            [&](OpId, const ProcDriver::Outcome& o) {
+                              ac.out = o;
+                              ac.done = true;
+                              loop.Complete(outer);
+                            });
+      re_err = loop.RunUntil(*sp, EventLoop::Now() + 5s).error().code;
+    });
+    REQUIRE(loop.RunUntil(outer, EventLoop::Now() + 5s).has_value());
+    CHECK(re_err == ErrorCode::kRecursionLimitExceeded);
+    CHECK(ac.out.exit_code == 4);
+    CHECK(ac.out.stdout_data == "ok");
+
+    std::string pay(256 * 1024, 'a');
+    Cap cat;
+    auto scat =
+        procs.Spawn({"/bin/cat"}, {.stdin_pipe = true}, {}, OnExit(cat));
+    std::size_t off = 0;
+    const OpId cop = *scat;
+    auto flush = [&](OpId) {
+      while (off < pay.size()) {
+        auto w = procs.WriteStdin(cop, std::string_view{pay}.substr(off));
+        if (!w || *w == 0) return;
+        off += *w;
+      }
+      (void)procs.CloseStdin(cop);
+    };
+    REQUIRE(procs.SetStdinWritableCallback(cop, flush).has_value());
+    flush(cop);
+    REQUIRE(loop.RunUntil(cop, EventLoop::Now() + 10s).has_value());
+    CHECK(cat.out.stdout_data == pay);
+
+    auto sep = procs.Spawn({"/bin/sh", "-c", "exec 0<&-; sleep 0.5"},
+                           {.stdin_pipe = true}, {}, {});
+    std::optional<ErrorCode> epipe;
+    for (int i = 0; i < 200; ++i) {
+      auto w = procs.WriteStdin(*sep, "x");
+      if (!w) {
+        epipe = w.error().code;
+        break;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    CHECK(epipe == ErrorCode::kCancelled);
+    CHECK(procs.Cancel(*sep));
+    (void)loop.RunUntil(*sep, EventLoop::Now() + 5s);
+
+    const auto unk = loop.CreateOp();
+    loop.Complete(unk);
+    CheckErr(procs.WriteStdin(unk, "x"), ErrorCode::kNotFound);
+    CHECK_FALSE(procs.CloseStdin(unk).has_value());
+    CheckReapedClean(loop, fds0);
   }
 }
 
 TEST_CASE(
-    "ProcDriver terminates child process trees on timeout, cancellation, and "
-    "driver destruction") {
+    "ProcDriver: process trees, escalation, orphan pipe, and re-entrancy") {
   EventLoop loop;
   ProcDriver procs(loop);
-  const long fds0 = CountOpenFds();
+  const long fds0 = OpenFds();
+  REQUIRE(fds0 >= 0);
 
-  SUBCASE("timeout stops the shell and its descendants") {
-    Captured c;
+  SUBCASE("timeout, cancel, grace escalation, and driver destruction") {
+    Cap c;
     auto op =
         procs.Spawn({"/bin/sh", "-c", "echo $$; sleep 60 & echo $!; wait"},
-                    {.deadline = EventLoop::Now() + 150ms}, {}, CaptureExit(c));
+                    {.deadline = EventLoop::Now() + 150ms}, {}, OnExit(c));
     REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
-    CHECK(c.outcome.reason == ProcDriver::ExitReason::kTimeout);
-    const auto nl1 = c.outcome.stdout_data.find('\n');
-    const auto nl2 = c.outcome.stdout_data.find('\n', nl1 + 1);
+    CHECK(c.out.reason == ER::kTimeout);
+    const auto nl1 = c.out.stdout_data.find('\n'),
+               nl2 = c.out.stdout_data.find('\n', nl1 + 1);
     REQUIRE(nl2 != std::string::npos);
-    const long sh_pid = std::atol(c.outcome.stdout_data.substr(0, nl1).c_str());
-    const long gc_pid =
-        std::atol(c.outcome.stdout_data.substr(nl1 + 1, nl2 - nl1 - 1).c_str());
-    CHECK(::kill(static_cast<pid_t>(sh_pid), 0) == -1);
-    CHECK(WaitProcessNotAlive(gc_pid));
-  }
+    CHECK(::kill(static_cast<pid_t>(
+                     std::atol(c.out.stdout_data.substr(0, nl1).c_str())),
+                 0) == -1);
+    CHECK(WaitDead(
+        std::atol(c.out.stdout_data.substr(nl1 + 1, nl2 - nl1 - 1).c_str())));
 
-  SUBCASE("cancellation or timeout stops descendants after the shell exits") {
-    for (bool use_deadline : {false, true}) {
-      Captured c;
+    for (bool dl : {false, true}) {
+      CAPTURE(dl);
+      Cap x;
       ProcDriver::SpawnConfig cfg{};
-      if (use_deadline) cfg.deadline = EventLoop::Now() + 150ms;
-      auto op = procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"},
-                            cfg, {}, CaptureExit(c));
-      if (!use_deadline) {
+      if (dl) cfg.deadline = EventLoop::Now() + 150ms;
+      auto sop = procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"},
+                             cfg, {}, OnExit(x));
+      if (!dl)
         (void)loop.ScheduleTimer(EventLoop::Now() + 80ms,
-                                 [&] { CHECK(procs.Cancel(*op)); });
-      }
-      REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
-      CHECK(c.outcome.reason == (use_deadline
-                                     ? ProcDriver::ExitReason::kTimeout
-                                     : ProcDriver::ExitReason::kCancelled));
-      CHECK(WaitProcessNotAlive(std::atol(c.outcome.stdout_data.c_str())));
+                                 [&] { CHECK(procs.Cancel(*sop)); });
+      REQUIRE(loop.RunUntil(*sop, EventLoop::Now() + 5s).has_value());
+      CHECK(x.out.reason == (dl ? ER::kTimeout : ER::kCancelled));
+      CHECK(WaitDead(std::atol(x.out.stdout_data.c_str())));
     }
-  }
 
-  SUBCASE("cancellation inside an output callback completes once") {
-    pike::OpId op = 0;
-    bool cancelled = false;
-    Captured c;
+    OpId cop = 0;
+    bool can = false;
+    Cap cc;
     auto sp = procs.Spawn(
         {"/bin/sh", "-c", "printf onetwo; sleep 60"}, {},
-        [&](ProcDriver::Stream, std::string_view) {
-          if (!cancelled) cancelled = procs.Cancel(op);
+        [&](St, std::string_view) {
+          if (!can) can = procs.Cancel(cop);
         },
-        CaptureExit(c));
-    op = *sp;
-    REQUIRE(loop.RunUntil(op, EventLoop::Now() + 5s).has_value());
-    CHECK(cancelled);
-    CHECK(c.exit_calls == 1);
-    CHECK(c.outcome.reason == ProcDriver::ExitReason::kCancelled);
-    CHECK(c.outcome.stdout_data == "onetwo");
-  }
+        OnExit(cc));
+    cop = *sp;
+    REQUIRE(loop.RunUntil(cop, EventLoop::Now() + 5s).has_value());
+    CHECK(can);
+    CHECK(cc.calls == 1);
+    CHECK(cc.out.reason == ER::kCancelled);
+    CHECK(cc.out.stdout_data == "onetwo");
 
-  SUBCASE("a cooperative child can exit before the grace period ends") {
-    pike::OpId op = 0;
-    bool cancelled = false;
+    OpId gop = 0;
+    bool gcan = false;
     std::string seen;
-    EventLoop::Deadline cancel_at{};
-    Captured c;
-    auto sp = procs.Spawn(
+    EventLoop::Deadline cat{};
+    Cap gc;
+    auto gsp = procs.Spawn(
         {"/bin/sh", "-c",
          "trap 'printf cleaned; exit 0' TERM; printf armed; sleep 60 "
          ">/dev/null 2>&1 & wait"},
         {.termination_grace = 3000ms},
-        [&](ProcDriver::Stream s, std::string_view d) {
-          if (s == ProcDriver::Stream::kStdout && !cancelled) {
+        [&](St s, std::string_view d) {
+          if (s == St::kStdout && !gcan) {
             seen.append(d);
             if (seen.find("armed") != std::string::npos) {
-              cancel_at = EventLoop::Now();
-              cancelled = procs.Cancel(op);
+              cat = EventLoop::Now();
+              gcan = procs.Cancel(gop);
             }
           }
         },
-        CaptureExit(c));
-    op = *sp;
-    REQUIRE(loop.RunUntil(op, EventLoop::Now() + 5s).has_value());
-    CHECK(EventLoop::Now() - cancel_at < 1500ms);
-    CHECK(c.outcome.reason == ProcDriver::ExitReason::kCancelled);
-    CHECK(c.outcome.stdout_data.find("cleaned") != std::string::npos);
-  }
-  SUBCASE("timeout escalates when the child ignores termination") {
-    const auto t0 = EventLoop::Now();
-    Captured c;
-    auto sp = procs.Spawn(
-        {"/bin/sh", "-c", "trap '' TERM; printf '%s\n' $$; exec sleep 60"},
-        {.deadline = t0 + 80ms, .termination_grace = 60ms}, {}, CaptureExit(c));
-    REQUIRE(loop.RunUntil(*sp, t0 + 5s).has_value());
-    CHECK(EventLoop::Now() - t0 >= 100ms);
-    CHECK(c.outcome.reason == ProcDriver::ExitReason::kTimeout);
-    CHECK(::kill(static_cast<pid_t>(std::atol(c.outcome.stdout_data.c_str())),
-                 0) == -1);
-  }
+        OnExit(gc));
+    gop = *gsp;
+    REQUIRE(loop.RunUntil(gop, EventLoop::Now() + 5s).has_value());
+    CHECK(EventLoop::Now() - cat < 1500ms);
+    CHECK(gc.out.reason == ER::kCancelled);
+    CheckHas(gc.out.stdout_data, "cleaned");
 
-  SUBCASE("immediate cancellation stops a starting child promptly") {
     const auto t0 = EventLoop::Now();
-    Captured c;
-    auto sp = procs.Spawn({"/bin/sh", "-c", "sleep 60"},
-                          {.termination_grace = 5000ms}, {}, CaptureExit(c));
-    CHECK(procs.Cancel(*sp));
-    CHECK_FALSE(procs.Cancel(*sp));
-    REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
-    CHECK(EventLoop::Now() - t0 < 2s);
-    CHECK(c.outcome.reason == ProcDriver::ExitReason::kCancelled);
-  }
-  SUBCASE("driver destruction reaps a starting child") {
+    Cap tc;
+    auto tsp =
+        procs.Spawn({"/bin/sh", "-c",
+                     "trap '' TERM; /bin/sh -c \"trap '' TERM; sleep 60\" & "
+                     "printf '%s\\n%s\\n' $$ $!; wait"},
+                    {.merge_stderr = true,
+                     .deadline = t0 + 120ms,
+                     .termination_grace = 100ms},
+                    {}, OnExit(tc));
+    REQUIRE(tsp.has_value());
+    REQUIRE(loop.RunUntil(*tsp, t0 + 5s).has_value());
+    const auto el = EventLoop::Now() - t0;
+    CHECK(el >= 180ms);
+    CHECK(el < 2s);
+    REQUIRE(tc.done);
+    CHECK(tc.out.reason == ER::kTimeout);
+    CHECK_FALSE(tc.out.orphaned_pipe);
+    const auto n1 = tc.out.stdout_data.find('\n');
+    REQUIRE(n1 != std::string::npos);
+    const auto n2 = tc.out.stdout_data.find('\n', n1 + 1);
+    REQUIRE(n2 != std::string::npos);
+    const long lp = std::atol(tc.out.stdout_data.substr(0, n1).c_str()),
+               cp = std::atol(
+                   tc.out.stdout_data.substr(n1 + 1, n2 - n1 - 1).c_str());
+    REQUIRE(lp > 1);
+    REQUIRE(cp > 1);
+    errno = 0;
+    CHECK(::kill(static_cast<pid_t>(lp), 0) == -1);
+    CHECK(errno == ESRCH);
+    CHECK(WaitDead(cp));
+
+    const auto i0 = EventLoop::Now();
+    Cap ic;
+    auto isp = procs.Spawn({"/bin/sh", "-c", "sleep 60"},
+                           {.termination_grace = 5000ms}, {}, OnExit(ic));
+    CHECK(procs.Cancel(*isp));
+    CHECK_FALSE(procs.Cancel(*isp));
+    REQUIRE(loop.RunUntil(*isp, EventLoop::Now() + 5s).has_value());
+    CHECK(EventLoop::Now() - i0 < 2s);
+    CHECK(ic.out.reason == ER::kCancelled);
+
     {
       ProcDriver doomed(loop);
       REQUIRE(doomed
@@ -330,267 +434,185 @@ TEST_CASE(
                   .has_value());
     }
     PumpUntilChildrenReaped(loop);
-    CheckAllReapedClean(fds0);
-  }
-}
-
-TEST_CASE(
-    "ProcDriver reports spawn failures asynchronously and handles child stdin "
-    "streaming") {
-  EventLoop loop;
-  ProcDriver procs(loop);
-  const long fds0 = CountOpenFds();
-
-  SUBCASE("rejects an empty command before starting") {
-    CHECK(procs.Spawn({}, {}, {}, {}).error().code ==
-          pike::ErrorCode::kInvalidArgument);
+    CheckReapedClean(loop, fds0);
   }
 
-  SUBCASE("reports a missing executable asynchronously") {
-    bool timer_fired = false;
-    (void)loop.ScheduleTimer(EventLoop::Now(), [&] { timer_fired = true; });
-    Captured miss;
-    auto smiss =
-        procs.Spawn({"/nonexistent/pike-no-bin"}, {}, {}, CaptureExit(miss));
-    REQUIRE(smiss.has_value());
-    CHECK_FALSE(timer_fired);
-    REQUIRE(loop.RunUntil(*smiss, EventLoop::Now() + 5s).has_value());
-    CHECK(timer_fired);
-    CHECK(miss.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
-    CHECK(miss.outcome.exec_errno == ENOENT);
-  }
-
-  SUBCASE("reports an invalid working directory and reaps the child") {
-    Captured bad_cwd;
-    auto scwd = procs.Spawn({"/bin/sh", "-c", "exit 0"},
-                            {.working_directory = "/nonexistent/pike-no-dir"},
-                            {}, CaptureExit(bad_cwd));
-    REQUIRE(loop.RunUntil(*scwd, EventLoop::Now() + 5s).has_value());
-    CHECK(bad_cwd.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
-    CheckAllReapedClean(fds0);
-  }
-
-  SUBCASE("can start a child from inside the event pump") {
-    std::optional<pike::ErrorCode> re_err;
-    Captured async_c;
-    const pike::OpId outer = loop.CreateOp();
-    (void)loop.ScheduleTimer(EventLoop::Now(), [&] {
-      auto sp = procs.Spawn({"/bin/sh", "-c", "printf ok; exit 4"}, {}, {},
-                            [&](pike::OpId, const ProcDriver::Outcome& o) {
-                              async_c.outcome = o;
-                              async_c.finished = true;
-                              loop.Complete(outer);
-                            });
-      re_err = loop.RunUntil(*sp, EventLoop::Now() + 5s).error().code;
-    });
-    REQUIRE(loop.RunUntil(outer, EventLoop::Now() + 5s).has_value());
-    CHECK(re_err == pike::ErrorCode::kRecursionLimitExceeded);
-    CHECK(async_c.outcome.exit_code == 4);
-    CHECK(async_c.outcome.stdout_data == "ok");
-  }
-
-  SUBCASE("delivers large stdin input and signals end of input") {
-    std::string payload(256 * 1024, 'a');
-    Captured cat_c;
-    auto scat =
-        procs.Spawn({"/bin/cat"}, {.stdin_pipe = true}, {}, CaptureExit(cat_c));
-    std::size_t off = 0;
-    const pike::OpId cat_op = *scat;
-    auto flush = [&](pike::OpId) {
-      while (off < payload.size()) {
-        auto w =
-            procs.WriteStdin(cat_op, std::string_view{payload}.substr(off));
-        if (!w.has_value() || *w == 0) return;
-        off += *w;
-      }
-      (void)procs.CloseStdin(cat_op);
+  SUBCASE("orphan pipe drain window: exit 0, exit 1, clean exit, and cancel") {
+    struct OCase {
+      const char *name, *cmd, *needle;
+      int code;
+      bool orphan;
     };
-    REQUIRE(procs.SetStdinWritableCallback(cat_op, flush).has_value());
-    flush(cat_op);
-    REQUIRE(loop.RunUntil(cat_op, EventLoop::Now() + 10s).has_value());
-    CHECK(cat_c.outcome.stdout_data == payload);
-  }
-
-  SUBCASE("reports a closed child stdin without raising SIGPIPE") {
-    auto sepipe = procs.Spawn({"/bin/sh", "-c", "exec 0<&-; sleep 0.5"},
-                              {.stdin_pipe = true}, {}, {});
-    std::optional<pike::ErrorCode> epipe_code;
-    for (int i = 0; i < 200; ++i) {
-      auto w = procs.WriteStdin(*sepipe, "x");
-      if (!w.has_value()) {
-        epipe_code = w.error().code;
-        break;
+    for (const auto& tc : std::array<OCase, 3>{
+             {{"exit0", "sleep 60 & echo $!; echo ok; exit 0", "ok\n", 0, true},
+              {"exit1", "sleep 60 & echo $!; echo fail; exit 1", "fail\n", 1,
+               true},
+              {"clean", "printf clean; exit 0", "clean", 0, false}}}) {
+      CAPTURE(tc.name);
+      const auto s = EventLoop::Now();
+      Cap c;
+      auto sp =
+          procs.Spawn({"/bin/sh", "-c", tc.cmd},
+                      {.merge_stderr = true, .orphan_pipe_drain_window = 200ms},
+                      {}, OnExit(c));
+      REQUIRE(sp.has_value());
+      REQUIRE(loop.RunUntil(*sp, s + 5s).has_value());
+      REQUIRE(c.done);
+      CHECK(c.calls == 1);
+      CHECK(c.out.reason == ER::kExited);
+      CHECK(c.out.exit_code == tc.code);
+      CHECK(c.out.orphaned_pipe == tc.orphan);
+      CheckHas(c.out.stdout_data, tc.needle);
+      if (tc.orphan) {
+        const auto el = EventLoop::Now() - s;
+        CHECK(el >= 150ms);
+        CHECK(el < 1500ms);
+        const long dp = std::atol(c.out.stdout_data.c_str());
+        REQUIRE(dp > 1);
+        CHECK(WaitDead(dp));
       }
-      std::this_thread::sleep_for(5ms);
+      CheckReapedClean(loop, fds0);
     }
-    CHECK(epipe_code == pike::ErrorCode::kCancelled);
-    CHECK(procs.Cancel(*sepipe));
-    (void)loop.RunUntil(*sepipe, EventLoop::Now() + 5s);
-  }
 
-  SUBCASE("rejects writes and closes for unknown child operations") {
-    const auto unknown = loop.CreateOp();
-    loop.Complete(unknown);
-    CHECK(procs.WriteStdin(unknown, "x").error().code ==
-          pike::ErrorCode::kNotFound);
-    CHECK_FALSE(procs.CloseStdin(unknown).has_value());
-    CheckAllReapedClean(fds0);
-  }
-}
-
-TEST_CASE(
-    "ProcDriver preserves process isolation and cleans up after failed "
-    "starts") {
-  SUBCASE(
-      "isolates child signal handlers while preserving ignored signals and "
-      "parent mask") {
-    EventLoop loop;
-    ProcDriver procs(loop);
-    SignalGuard sg;
-    g_usr1_hits = 0;
-    sigset_t unb{};
-    sigemptyset(&unb);
-    sigaddset(&unb, SIGUSR1);
-    REQUIRE(::pthread_sigmask(SIG_UNBLOCK, &unb, nullptr) == 0);
-    struct sigaction c{}, ig{};
-    c.sa_handler = Usr1Handler;
-    ig.sa_handler = SIG_IGN;
-    REQUIRE(::sigaction(SIGUSR1, &c, nullptr) == 0);
-    REQUIRE(::sigaction(SIGUSR2, &ig, nullptr) == 0);
-
-    Captured cap;
-    auto sp = procs.Spawn(
-        {"/bin/sh", "-c", "kill -USR2 $$; printf ok; kill -USR1 $$"}, {}, {},
-        CaptureExit(cap));
-    REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
-    CHECK(cap.outcome.reason == ProcDriver::ExitReason::kSignaled);
-    CHECK(cap.outcome.term_signal == SIGUSR1);
-    CHECK(cap.outcome.stdout_data == "ok");
-    REQUIRE(::raise(SIGUSR1) == 0);
-    CHECK(g_usr1_hits == 1);
-  }
-
-  SUBCASE("unblocks parent-blocked signals in spawned children") {
-    EventLoop loop;
-    ProcDriver procs(loop);
-    SignalGuard sg;
-    sigset_t term_mask{};
-    sigemptyset(&term_mask);
-    sigaddset(&term_mask, SIGTERM);
-    REQUIRE(::pthread_sigmask(SIG_BLOCK, &term_mask, nullptr) == 0);
-
-    Captured cap;
-    auto sp = procs.Spawn({"/bin/sh", "-c", "kill -TERM $$; printf leaked"}, {},
-                          {}, CaptureExit(cap));
+    Cap cc;
+    auto sp =
+        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; exit 0"},
+                    {.merge_stderr = true, .orphan_pipe_drain_window = 2000ms},
+                    {}, OnExit(cc));
     REQUIRE(sp.has_value());
+    (void)loop.ScheduleTimerAfter(60ms, [&] { CHECK(procs.Cancel(*sp)); });
     REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
-    CHECK(cap.outcome.reason == ProcDriver::ExitReason::kSignaled);
-    CHECK(cap.outcome.term_signal == SIGTERM);
-    CHECK(cap.outcome.stdout_data.empty());
+    REQUIRE(cc.done);
+    CHECK(cc.out.reason == ER::kCancelled);
+    CHECK_FALSE(cc.out.orphaned_pipe);
+    const long dp = std::atol(cc.out.stdout_data.c_str());
+    REQUIRE(dp > 1);
+    CHECK(WaitDead(dp));
+    CHECK(OpenFds() == fds0);
   }
 
   SUBCASE(
-      "file descriptor exhaustion fails cleanly without leaking descriptors or "
-      "children") {
-    EventLoop loop;
-    ProcDriver procs(loop);
-    const long before = CountOpenFds();
-    REQUIRE(before >= 0);
+      "signals, FD exhaustion, PR_SET_PDEATHSIG, and callback self-destroy") {
+    {
+      SignalGuard sg;
+      g_usr1 = 0;
+      sigset_t unb{};
+      sigemptyset(&unb);
+      sigaddset(&unb, SIGUSR1);
+      REQUIRE(::pthread_sigmask(SIG_UNBLOCK, &unb, nullptr) == 0);
+      struct sigaction c{}, ig{};
+      c.sa_handler = Usr1Handler;
+      ig.sa_handler = SIG_IGN;
+      REQUIRE(::sigaction(SIGUSR1, &c, nullptr) == 0);
+      REQUIRE(::sigaction(SIGUSR2, &ig, nullptr) == 0);
+      Cap cap;
+      auto sp = procs.Spawn(
+          {"/bin/sh", "-c", "kill -USR2 $$; printf ok; kill -USR1 $$"}, {}, {},
+          OnExit(cap));
+      REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
+      CHECK(cap.out.reason == ER::kSignaled);
+      CHECK(cap.out.term_signal == SIGUSR1);
+      CHECK(cap.out.stdout_data == "ok");
+      REQUIRE(::raise(SIGUSR1) == 0);
+      CHECK(g_usr1 == 1);
+    }
+    {
+      SignalGuard sg;
+      sigset_t tm{};
+      sigemptyset(&tm);
+      sigaddset(&tm, SIGTERM);
+      REQUIRE(::pthread_sigmask(SIG_BLOCK, &tm, nullptr) == 0);
+      Cap cap;
+      auto sp = procs.Spawn({"/bin/sh", "-c", "kill -TERM $$; printf leaked"},
+                            {}, {}, OnExit(cap));
+      REQUIRE(sp.has_value());
+      REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
+      CHECK(cap.out.reason == ER::kSignaled);
+      CHECK(cap.out.term_signal == SIGTERM);
+      CHECK(cap.out.stdout_data.empty());
+    }
 
     struct rlimit orig{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &orig) == 0);
-    const rlim_t tight_limit = static_cast<rlim_t>(before + 16);
-    REQUIRE(orig.rlim_cur >= tight_limit);
-
-    struct FdBudgetGuard {
+    const rlim_t tight = static_cast<rlim_t>(fds0 + 16);
+    REQUIRE(orig.rlim_cur >= tight);
+    struct FdGuard {
       struct rlimit saved{};
-      bool limit_changed{false};
+      bool chg{false};
       std::vector<int> held{};
-
       void Restore() noexcept {
-        for (const int fd : held) {
-          ::close(fd);
-        }
+        for (int fd : held) ::close(fd);
         held.clear();
-        if (limit_changed) {
+        if (chg) {
           (void)::setrlimit(RLIMIT_NOFILE, &saved);
-          limit_changed = false;
+          chg = false;
         }
       }
-      ~FdBudgetGuard() { Restore(); }
+      ~FdGuard() { Restore(); }
     };
-
-    int exhaustion_failures = 0;
-    bool spawn_succeeded = false;
-    for (int free_slots = 0; free_slots <= 12; ++free_slots) {
-      CAPTURE(free_slots);
-      FdBudgetGuard guard{.saved = orig};
+    int fails = 0;
+    bool ok = false;
+    for (int free_s = 0; free_s <= 12; ++free_s) {
+      CAPTURE(free_s);
+      FdGuard g{.saved = orig};
       struct rlimit lim = orig;
-      lim.rlim_cur = tight_limit;
+      lim.rlim_cur = tight;
       REQUIRE(::setrlimit(RLIMIT_NOFILE, &lim) == 0);
-      guard.limit_changed = true;
-
-      while (true) {
+      g.chg = true;
+      for (;;) {
         const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
           REQUIRE(errno == EMFILE);
           break;
         }
-        guard.held.push_back(fd);
+        g.held.push_back(fd);
       }
-      REQUIRE(guard.held.size() >= static_cast<std::size_t>(free_slots));
-      for (int i = 0; i < free_slots; ++i) {
-        ::close(guard.held.back());
-        guard.held.pop_back();
+      REQUIRE(g.held.size() >= static_cast<std::size_t>(free_s));
+      for (int i = 0; i < free_s; ++i) {
+        ::close(g.held.back());
+        g.held.pop_back();
       }
-
-      auto spawn = procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, {});
-      guard.Restore();
-
-      if (!spawn.has_value()) {
-        CHECK(spawn.error().code == pike::ErrorCode::kIoError);
-        ++exhaustion_failures;
+      auto sp = procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, {});
+      g.Restore();
+      if (!sp) {
+        CHECK(sp.error().code == ErrorCode::kIoError);
+        ++fails;
         PumpUntilChildrenReaped(loop);
-        CheckAllReapedClean(before);
+        CheckReapedClean(loop, fds0);
         continue;
       }
-
-      REQUIRE(loop.RunUntil(*spawn, EventLoop::Now() + 5s).has_value());
-      CheckAllReapedClean(before);
-      spawn_succeeded = true;
+      REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
+      CheckReapedClean(loop, fds0);
+      ok = true;
       break;
     }
-
-    CHECK(exhaustion_failures > 0);
-    CHECK(spawn_succeeded);
-  }
+    CHECK(fails > 0);
+    CHECK(ok);
 
 #ifdef __linux__
-  SUBCASE("child stops when its parent exits abruptly") {
     int pp[2] = {-1, -1};
     REQUIRE(::pipe2(pp, O_CLOEXEC) == 0);
     const pid_t mid = ::fork();
     REQUIRE(mid >= 0);
     if (mid == 0) {
       ::close(pp[0]);
-      EventLoop loop;
-      ProcDriver procs(loop);
+      EventLoop cl;
+      ProcDriver cp(cl);
       std::string seen;
-      auto sp = procs.Spawn({"/bin/sh", "-c", "echo $$; exec sleep 60"}, {},
-                            [&](ProcDriver::Stream s, std::string_view d) {
-                              if (s != ProcDriver::Stream::kStdout) return;
-                              seen.append(d);
-                              if (seen.find('\n') != std::string::npos) {
-                                pid_t cpid =
-                                    static_cast<pid_t>(std::atol(seen.c_str()));
-                                [[maybe_unused]] const ssize_t sent =
-                                    ::write(pp[1], &cpid, sizeof(cpid));
-                                ::close(pp[1]);
-                                _exit(0);
-                              }
-                            },
-                            {});
-      if (sp.has_value()) (void)loop.RunUntil(*sp, EventLoop::Now() + 5s);
+      auto sp = cp.Spawn(
+          {"/bin/sh", "-c", "echo $$; exec sleep 60"}, {},
+          [&](St s, std::string_view d) {
+            if (s != St::kStdout) return;
+            seen.append(d);
+            if (seen.find('\n') != std::string::npos) {
+              pid_t cpid = static_cast<pid_t>(std::atol(seen.c_str()));
+              [[maybe_unused]] ssize_t w = ::write(pp[1], &cpid, sizeof(cpid));
+              ::close(pp[1]);
+              _exit(0);
+            }
+          },
+          {});
+      if (sp) (void)cl.RunUntil(*sp, EventLoop::Now() + 5s);
       _exit(2);
     }
     ::close(pp[1]);
@@ -600,270 +622,35 @@ TEST_CASE(
     ::close(pp[0]);
     int st = 0;
     REQUIRE(::waitpid(mid, &st, 0) == mid);
-    const bool dead = WaitProcessNotAlive(cpid);
+    const bool dead = WaitDead(cpid);
     if (!dead) (void)::kill(-cpid, SIGKILL);
     CHECK(dead);
-  }
 #endif
-}
 
-TEST_CASE(
-    "ProcDriver merges stderr into stdout in chronological order when "
-    "requested") {
-  EventLoop loop;
-  ProcDriver procs(loop);
-  const long fds_before = CountOpenFds();
-  REQUIRE(fds_before >= 0);
-
-  ProcDriver::SpawnConfig config;
-  config.merge_stderr = true;
-
-  std::string streamed;
-  bool saw_stderr_chunk = false;
-  Captured captured;
-  const auto spawn = procs.Spawn(
-      {"/bin/sh", "-c",
-       "printf '1:out\\n'; printf '2:err\\n' >&2; "
-       "printf '3:out\\n'; printf '4:err\\n' >&2; "
-       "printf '5:out\\n'; printf '6:err\\n' >&2"},
-      config,
-      [&](ProcDriver::Stream stream, std::string_view data) {
-        if (stream == ProcDriver::Stream::kStderr) {
-          saw_stderr_chunk = true;
-        }
-        streamed.append(data);
-      },
-      CaptureExit(captured));
-  REQUIRE(spawn.has_value());
-
-  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
-  REQUIRE(st.has_value());
-  REQUIRE(captured.finished);
-  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
-  CHECK(captured.outcome.exit_code == 0);
-  CHECK_FALSE(saw_stderr_chunk);
-  CHECK(captured.outcome.stderr_data.empty());
-  CHECK_FALSE(captured.outcome.stderr_truncated);
-  const std::string expected = "1:out\n2:err\n3:out\n4:err\n5:out\n6:err\n";
-  CHECK(captured.outcome.stdout_data == expected);
-  CHECK(streamed == expected);
-  CHECK(CountOpenFds() == fds_before);
-}
-
-TEST_CASE(
-    "ProcDriver resolves Orphaned Pipe descendants after the drain window "
-    "while preserving exit status") {
-  EventLoop loop;
-  ProcDriver procs(loop);
-  const long fds_before = CountOpenFds();
-  REQUIRE(fds_before >= 0);
-
-  SUBCASE(
-      "normal exit with lingering output-holding descendant reports Orphaned "
-      "Pipe") {
-    const auto start = EventLoop::Now();
-    ProcDriver::SpawnConfig config;
-    config.merge_stderr = true;
-    config.orphan_pipe_drain_window = 200ms;
-
-    Captured captured;
-    const auto spawn =
-        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; echo ok; exit 0"},
-                    config, {}, CaptureExit(captured));
-    REQUIRE(spawn.has_value());
-
-    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
-    REQUIRE(st.has_value());
-    const auto elapsed = EventLoop::Now() - start;
-    CHECK(elapsed >= 150ms);
-    CHECK(elapsed < 1500ms);
-    REQUIRE(captured.finished);
-    CHECK(captured.exit_calls == 1);
-    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
-    CHECK(captured.outcome.exit_code == 0);
-    CHECK(captured.outcome.orphaned_pipe);
-    CHECK(captured.outcome.stdout_data.find("ok\n") != std::string::npos);
-
-    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
-    REQUIRE(descendant_pid > 1);
-    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
-
-    int status = 0;
-    errno = 0;
-    CHECK(waitpid(-1, &status, WNOHANG) == -1);
-    CHECK(errno == ECHILD);
-    CHECK(CountOpenFds() == fds_before);
-  }
-
-  SUBCASE(
-      "non-zero exit with lingering output-holding descendant preserves exit "
-      "code") {
-    const auto start = EventLoop::Now();
-    ProcDriver::SpawnConfig config;
-    config.merge_stderr = true;
-    config.orphan_pipe_drain_window = 200ms;
-
-    Captured captured;
-    const auto spawn =
-        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; echo fail; exit 1"},
-                    config, {}, CaptureExit(captured));
-    REQUIRE(spawn.has_value());
-
-    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
-    REQUIRE(st.has_value());
-    const auto elapsed = EventLoop::Now() - start;
-    CHECK(elapsed >= 150ms);
-    CHECK(elapsed < 1500ms);
-    REQUIRE(captured.finished);
-    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
-    CHECK(captured.outcome.exit_code == 1);
-    CHECK(captured.outcome.orphaned_pipe);
-    CHECK(captured.outcome.stdout_data.find("fail\n") != std::string::npos);
-
-    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
-    REQUIRE(descendant_pid > 1);
-    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
-    CHECK(CountOpenFds() == fds_before);
-  }
-
-  SUBCASE(
-      "clean exit without lingering descendants does not report Orphaned "
-      "Pipe") {
-    ProcDriver::SpawnConfig config;
-    config.merge_stderr = true;
-    config.orphan_pipe_drain_window = 200ms;
-
-    Captured captured;
-    const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf clean; exit 0"},
-                                   config, {}, CaptureExit(captured));
-    REQUIRE(spawn.has_value());
-
-    const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
-    REQUIRE(st.has_value());
-    REQUIRE(captured.finished);
-    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
-    CHECK(captured.outcome.exit_code == 0);
-    CHECK_FALSE(captured.outcome.orphaned_pipe);
-    CHECK(captured.outcome.stdout_data == "clean");
-    CHECK(CountOpenFds() == fds_before);
-  }
-
-  SUBCASE(
-      "cancellation during the drain window stops descendants and reports "
-      "cancellation") {
-    ProcDriver::SpawnConfig config;
-    config.merge_stderr = true;
-    config.orphan_pipe_drain_window = 2000ms;
-
-    Captured captured;
-    const auto spawn =
-        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; exit 0"}, config, {},
-                    CaptureExit(captured));
-    REQUIRE(spawn.has_value());
-
-    (void)loop.ScheduleTimerAfter(60ms, [&] { CHECK(procs.Cancel(*spawn)); });
-
-    const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
-    REQUIRE(st.has_value());
-    REQUIRE(captured.finished);
-    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
-    CHECK_FALSE(captured.outcome.orphaned_pipe);
-
-    const long descendant_pid = std::atol(captured.outcome.stdout_data.c_str());
-    REQUIRE(descendant_pid > 1);
-    CHECK(WaitProcessNotAlive(descendant_pid, 2s));
-    CHECK(CountOpenFds() == fds_before);
-  }
-}
-
-TEST_CASE(
-    "ProcDriver forcibly terminates an unresponsive process tree after the "
-    "grace period expires") {
-  EventLoop loop;
-  ProcDriver procs(loop);
-  const long fds_before = CountOpenFds();
-  REQUIRE(fds_before >= 0);
-
-  const auto start = EventLoop::Now();
-  ProcDriver::SpawnConfig config;
-  config.merge_stderr = true;
-  config.deadline = start + 120ms;
-  config.termination_grace = 100ms;
-
-  Captured captured;
-  const auto spawn = procs.Spawn({"/bin/sh", "-c",
-                                  "trap '' TERM; "
-                                  "/bin/sh -c \"trap '' TERM; sleep 60\" & "
-                                  "printf '%s\\n%s\\n' $$ $!; wait"},
-                                 config, {}, CaptureExit(captured));
-  REQUIRE(spawn.has_value());
-
-  const pike::Status st = loop.RunUntil(*spawn, start + 5s);
-  REQUIRE(st.has_value());
-  const auto elapsed = EventLoop::Now() - start;
-  CHECK(elapsed >= 180ms);
-  CHECK(elapsed < 2s);
-  REQUIRE(captured.finished);
-  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kTimeout);
-  CHECK_FALSE(captured.outcome.orphaned_pipe);
-
-  const std::string& out = captured.outcome.stdout_data;
-  const std::size_t nl1 = out.find('\n');
-  REQUIRE(nl1 != std::string::npos);
-  const std::size_t nl2 = out.find('\n', nl1 + 1);
-  REQUIRE(nl2 != std::string::npos);
-  const long leader_pid = std::atol(out.substr(0, nl1).c_str());
-  const long child_pid = std::atol(out.substr(nl1 + 1, nl2 - nl1 - 1).c_str());
-  REQUIRE(leader_pid > 1);
-  REQUIRE(child_pid > 1);
-
-  errno = 0;
-  CHECK(kill(static_cast<pid_t>(leader_pid), 0) == -1);
-  CHECK(errno == ESRCH);
-  CHECK(WaitProcessNotAlive(child_pid, 2s));
-
-  int status = 0;
-  errno = 0;
-  CHECK(waitpid(-1, &status, WNOHANG) == -1);
-  CHECK(errno == ECHILD);
-  CHECK(CountOpenFds() == fds_before);
-}
-
-TEST_CASE(
-    "ProcDriver safely handles destruction from within an output callback") {
-  for (const bool retain : {false, true}) {
-    CAPTURE(retain);
-    EventLoop loop;
-    auto driver = std::make_unique<ProcDriver>(loop);
-    const pike::OpId done = loop.CreateOp();
-    bool saw_output = false;
-
-    ProcDriver::SpawnConfig cfg{};
-    cfg.retain_output = retain;
-    const auto spawned = driver->Spawn(
-        {"/bin/sh", "-c", "printf 'first\\n'; printf 'second\\n'"}, cfg,
-        [&driver, &loop, done, &saw_output,
-         sentinel = std::string{"live-capture"}](ProcDriver::Stream,
-                                                 std::string_view chunk) {
-          if (!chunk.empty()) {
-            saw_output = true;
-            // Destroying ProcDriver mid-callback must leave captured callback
-            // state valid until the callback returns.
-            driver.reset();
-            CHECK(sentinel == "live-capture");
-            loop.Complete(done);
-          }
-        },
-        [](pike::OpId, const ProcDriver::Outcome&) {});
-    REQUIRE(spawned.has_value());
-    REQUIRE(loop.RunUntil(done, EventLoop::Now() + 5s).has_value());
-    CHECK(saw_output);
-    CHECK(driver == nullptr);
-
-    // Drain any background teardown timers/reaping cleanly.
-    const pike::OpId settle = loop.CreateOp();
-    (void)loop.ScheduleTimer(EventLoop::Now() + 50ms,
-                             [&] { loop.Complete(settle); });
-    REQUIRE(loop.RunUntil(settle, EventLoop::Now() + 2s).has_value());
+    for (const bool retain : {false, true}) {
+      CAPTURE(retain);
+      EventLoop l2;
+      auto drv = std::make_unique<ProcDriver>(l2);
+      const OpId done = l2.CreateOp();
+      bool saw = false;
+      const auto sp = drv->Spawn(
+          {"/bin/sh", "-c", "printf 'first\\n'; printf 'second\\n'"},
+          {.retain_output = retain},
+          [&drv, &l2, done, &saw, sent = std::string{"live-capture"}](
+              St, std::string_view ch) {
+            if (!ch.empty()) {
+              saw = true;
+              drv.reset();
+              CHECK(sent == "live-capture");
+              l2.Complete(done);
+            }
+          },
+          [](OpId, const ProcDriver::Outcome&) {});
+      REQUIRE(sp.has_value());
+      REQUIRE(l2.RunUntil(done, EventLoop::Now() + 5s).has_value());
+      CHECK(saw);
+      CHECK(drv == nullptr);
+      REQUIRE(PumpLoopFor(l2, 50ms, 2s).has_value());
+    }
   }
 }

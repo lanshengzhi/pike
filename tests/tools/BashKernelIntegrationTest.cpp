@@ -1,300 +1,146 @@
-#include "JsonTestHelpers.hpp"
-#include "TestUtils.hpp"
-#include "ToolsTestHelpers.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/Json.hpp"
-#include "pike/tools/BashDetailsWire.hpp"
-#include "pike/tools/ToolPipeline.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
 #include <csignal>
-#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace {
 
-using pike::test::ExecuteBatchSync;
-using pike::test::ParseBashDetails;
-using pike::test::TempDir;
-using pike::tools::ToolCallRequest;
-using pike::tools::ToolErrorPresentation;
-using pike::tools::ToolOutcome;
-using pike::tools::ToolPipeline;
+using namespace pike;
+using namespace pike::test;
+using namespace pike::tools;
+using TEP = ToolErrorPresentation;
 
-using pike::tools::bash_kernel::BashDetailsWire;
-
-ToolOutcome RunBash(pike::EventLoop& loop, ToolPipeline& pipeline,
-                    std::string id, std::string args_json) {
-  const std::vector<ToolCallRequest> calls{ToolCallRequest{
-      .id = std::move(id), .name = "bash", .arguments = std::move(args_json)}};
-  const std::vector<ToolOutcome> outcomes =
-      ExecuteBatchSync(loop, pipeline, calls);
-  REQUIRE(outcomes.size() == 1U);
-  return outcomes[0];
-}
-
-pike::json::Value ParseBashKernelObject(std::string_view text) {
-  auto doc = pike::test::ParseJson(text);
-  REQUIRE(doc.IsObject());
-  return doc;
+void CheckBashFail(const ToolOutcome& out, ErrorCode code, TEP pres) {
+  CHECK_FALSE(out.success);
+  CHECK(out.error.code == code);
+  CHECK(out.error_presentation == pres);
 }
 
 }  // namespace
 
-TEST_CASE(
-    "BashIntegration advertises supported arguments and validates requests") {
-  pike::EventLoop loop;
-  TempDir workspace;
-
-  SUBCASE("background_tasks_enabled=false omits background and rejects it") {
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-    std::string bash_schema;
-    for (const auto& s : pipeline.ToolSchemas()) {
-      if (s.name == "bash") {
-        bash_schema = s.parameters_json;
+TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
+  SUBCASE("background schema gating and pre-spawn validation") {
+    for (const bool bg : {false, true}) {
+      CAPTURE(bg);
+      ToolHarness h{{.bash = {.background_tasks_enabled = bg}}};
+      const auto sc = ToolParameters(h.pipeline, "bash");
+      REQUIRE(sc.IsObject());
+      const auto& p = RequireField(sc, "properties");
+      CHECK(p.Contains("command"));
+      CHECK(p.Contains("timeout"));
+      CHECK(p.Contains("background") == bg);
+      for (std::string_view k : {"cwd", "description", "name"}) {
+        CAPTURE(k);
+        CHECK_FALSE(p.Contains(k));
+      }
+      if (!bg) {
+        CheckBashFail(h.Bash(R"({"command":"echo hi","background":true})"),
+                      ErrorCode::kToolValidationFailed, TEP::kFrameworkPrefix);
       }
     }
-    REQUIRE(!bash_schema.empty());
-    const auto schema = ParseBashKernelObject(bash_schema);
-    const auto& props = pike::test::RequireField(schema, "properties");
-    CHECK(props.Contains("command"));
-    CHECK(props.Contains("timeout"));
-    CHECK_FALSE(props.Contains("background"));
-    CHECK_FALSE(props.Contains("cwd"));
-    CHECK_FALSE(props.Contains("description"));
-    CHECK_FALSE(props.Contains("name"));
 
-    const ToolOutcome rejected = RunBash(
-        loop, pipeline, "bg_off", R"({"command":"echo hi","background":true})");
-    CHECK(rejected.success == false);
-    CHECK(rejected.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(rejected.error_presentation ==
-          ToolErrorPresentation::kFrameworkPrefix);
-  }
-
-  SUBCASE("background_tasks_enabled=true advertises background field") {
-    ToolPipeline pipeline{loop,
-                          {.workspace_root = workspace.Path(),
-                           .bash = {.background_tasks_enabled = true}}};
-    std::string bash_schema;
-    for (const auto& s : pipeline.ToolSchemas()) {
-      if (s.name == "bash") {
-        bash_schema = s.parameters_json;
-      }
+    ToolHarness h;
+    for (const char* bad :
+         {R"({"command":"   \t\n "})", R"({"command":"true","timeout":-5})",
+          R"({"command":"true","timeout":0})"}) {
+      CAPTURE(bad);
+      CheckBashFail(h.Bash(bad), ErrorCode::kInvalidArgument,
+                    TEP::kFrameworkPrefix);
     }
-    REQUIRE(!bash_schema.empty());
-    const auto schema = ParseBashKernelObject(bash_schema);
-    const auto& props = pike::test::RequireField(schema, "properties");
-    CHECK(props.Contains("command"));
-    CHECK(props.Contains("timeout"));
-    CHECK(props.Contains("background"));
-    CHECK_FALSE(props.Contains("cwd"));
-    CHECK_FALSE(props.Contains("description"));
-    CHECK_FALSE(props.Contains("name"));
+
+    const auto cl = h.Bash(R"({"command":"echo ok","timeout":3600})");
+    REQUIRE(cl.success);
+    CHECK(cl.content == "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
+    const auto cd = ParseBashDetails(cl);
+    CHECK(cd.foreground_timeout_ms == std::optional<std::uint64_t>{1'800'000U});
+    CHECK(cd.requested_timeout_ms == std::optional<std::uint64_t>{3'600'000U});
   }
 
-  SUBCASE("empty/whitespace command and non-positive timeout fail pre-spawn") {
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+  SUBCASE("verbatim cd, real bash syntax, hardened env, and stop modes") {
+    ToolHarness h;
+    const std::string sub = h.Path("sub");
+    CreateDirectories(sub);
+    const auto ws_cd = h.Bash("{\"command\":\"cd '" + h.workspace.Path() +
+                              "' && printf 'OLDPWD=%s' \\\"$OLDPWD\\\"\"}");
+    REQUIRE(ws_cd.success);
+    CHECK(ws_cd.content == "OLDPWD=" + h.workspace.Path());
 
-    const ToolOutcome ws_cmd =
-        RunBash(loop, pipeline, "ws", R"({"command":"   \t\n "})");
-    CHECK(ws_cmd.success == false);
-    CHECK(ws_cmd.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(ws_cmd.error_presentation == ToolErrorPresentation::kFrameworkPrefix);
+    const auto dyn = h.Bash(R"({"command":"DIR=sub; cd \"$DIR\" && pwd"})");
+    REQUIRE(dyn.success);
+    CHECK(dyn.content == sub + "\n");
 
-    for (const auto* args : {R"({"command":"true","timeout":-5})",
-                             R"({"command":"true","timeout":0})"}) {
-      CAPTURE(args);
-      const auto bad_timeout = RunBash(loop, pipeline, "invalid_timeout", args);
-      CHECK_FALSE(bad_timeout.success);
-      CHECK(bad_timeout.error.code == pike::ErrorCode::kInvalidArgument);
-      CHECK(bad_timeout.error_presentation ==
-            ToolErrorPresentation::kFrameworkPrefix);
-    }
-  }
-
-  SUBCASE(
-      "foreground timeout above 1800s ceiling clamps silently with notice") {
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-    const ToolOutcome clamped =
-        RunBash(loop, pipeline, "clamp_1800",
-                R"({"command":"echo ok","timeout":3600})");
-    REQUIRE(clamped.success == true);
-    CHECK(clamped.content == "ok\n[timeout clamped: 3600s \xE2\x86\x92 1800s]");
-    const BashDetailsWire det = ParseBashDetails(clamped);
-    CHECK(det.foreground_timeout_ms ==
-          std::optional<std::uint64_t>{1'800'000U});
-    CHECK(det.requested_timeout_ms == std::optional<std::uint64_t>{3'600'000U});
-  }
-
-  SUBCASE(
-      "leading workspace cd and dynamic cd $DIR both execute verbatim in "
-      "bash -c") {
-    std::error_code ec;
-    const std::string sub = workspace.Path() + "/sub";
-    REQUIRE(std::filesystem::create_directories(sub, ec));
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-
-    // If `cd <workspace_root>` were stripped before exec, OLDPWD would be
-    // empty; seeing non-empty OLDPWD proves raw_command ran verbatim.
-    const ToolOutcome ws_cd =
-        RunBash(loop, pipeline, "verbatim_ws_cd",
-                "{\"command\":\"cd '" + workspace.Path() +
-                    "' && printf 'OLDPWD=%s' \\\"$OLDPWD\\\"\"}");
-    REQUIRE(ws_cd.success == true);
-    CHECK(ws_cd.content == "OLDPWD=" + workspace.Path());
-
-    const ToolOutcome dyn_cd =
-        RunBash(loop, pipeline, "verbatim_dyn_cd",
-                R"({"command":"DIR=sub; cd \"$DIR\" && pwd"})");
-    REQUIRE(dyn_cd.success == true);
-    CHECK(dyn_cd.content == sub + "\n");
-  }
-}
-
-TEST_CASE("BashIntegration: real bash execution and hardened env") {
-  pike::EventLoop loop;
-  TempDir workspace;
-
-  SUBCASE("executes real bash syntax ([[ ]] and set -o pipefail)") {
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-    const ToolOutcome ok =
-        RunBash(loop, pipeline, "b1",
-                R"({"command":"[[ \"pike\" == p* ]] && echo bash-works"})");
-    REQUIRE(ok.success == true);
+    const auto ok =
+        h.Bash(R"({"command":"[[ \"pike\" == p* ]] && echo bash-works"})");
+    REQUIRE(ok.success);
     CHECK(ok.content == "bash-works\n");
 
-    const ToolOutcome pipefail = RunBash(
-        loop, pipeline, "b2", R"({"command":"set -o pipefail; false | true"})");
-    CHECK(pipefail.success == false);
-    CHECK(pipefail.error_presentation ==
-          ToolErrorPresentation::kToolRenderedBody);
-    CHECK(pipefail.content == "Command exited with code 1");
-  }
+    const auto pf = h.Bash(R"({"command":"set -o pipefail; false | true"})");
+    CHECK_FALSE(pf.success);
+    CHECK(pf.error_presentation == TEP::kToolRenderedBody);
+    CHECK(pf.content == "Command exited with code 1");
 
-  SUBCASE("child observes hardened non-interactive environment variables") {
-    ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-    const ToolOutcome out = RunBash(
-        loop, pipeline, "env_check",
+    const auto env = h.Bash(
         R"({"command":"printf 'PAGER=%s\nGIT_PAGER=%s\nEDITOR=%s\nGIT_TERMINAL_PROMPT=%s\nTERM=%s\nCOLORTERM=%s\nCOLORTERM_SET=%s\nPYTHONUNBUFFERED=%s\nTQDM_DISABLE=%s\nAI_AGENT=%s\n' \"$PAGER\" \"$GIT_PAGER\" \"$EDITOR\" \"$GIT_TERMINAL_PROMPT\" \"$TERM\" \"$COLORTERM\" \"${COLORTERM+yes}\" \"$PYTHONUNBUFFERED\" \"$TQDM_DISABLE\" \"$AI_AGENT\""})");
-    REQUIRE(out.success == true);
-    CHECK(out.content.find("PAGER=cat\n") != std::string::npos);
-    CHECK(out.content.find("GIT_PAGER=cat\n") != std::string::npos);
-    CHECK(out.content.find("EDITOR=false\n") != std::string::npos);
-    CHECK(out.content.find("GIT_TERMINAL_PROMPT=0\n") != std::string::npos);
-    CHECK(out.content.find("TERM=dumb\n") != std::string::npos);
-    CHECK(out.content.find("COLORTERM=\n") != std::string::npos);
-    CHECK(out.content.find("COLORTERM_SET=yes\n") != std::string::npos);
-    CHECK(out.content.find("PYTHONUNBUFFERED=1\n") != std::string::npos);
-    CHECK(out.content.find("TQDM_DISABLE=1\n") != std::string::npos);
-    CHECK(out.content.find("AI_AGENT=pike\n") != std::string::npos);
-  }
-}
+    REQUIRE(env.success);
+    CheckContainsAll(env.content,
+                     {"PAGER=cat\n", "GIT_PAGER=cat\n", "EDITOR=false\n",
+                      "GIT_TERMINAL_PROMPT=0\n", "TERM=dumb\n", "COLORTERM=\n",
+                      "COLORTERM_SET=yes\n", "PYTHONUNBUFFERED=1\n",
+                      "TQDM_DISABLE=1\n", "AI_AGENT=pike\n"});
 
-TEST_CASE(
-    "BashIntegration: bottom-anchored failures and body-free details_json") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+    const auto empty = h.Bash(R"({"command":"true"})");
+    REQUIRE(empty.success);
+    CHECK(empty.content == "(no output)");
+    const auto ed = ParseBashDetails(empty);
+    CHECK(ed.execution_stop == "exited");
+    CHECK(ed.exit_code == std::optional<int>{0});
 
-  SUBCASE("empty exit 0 returns (no output) and body-free details") {
-    const ToolOutcome out =
-        RunBash(loop, pipeline, "empty", R"({"command":"true"})");
-    REQUIRE(out.success == true);
-    CHECK(out.content == "(no output)");
-    const BashDetailsWire det = ParseBashDetails(out);
-    CHECK(det.execution_stop == "exited");
-    CHECK(det.exit_code == std::optional<int>{0});
-  }
+    const auto nz = h.Bash(R"({"command":"echo fail-body; exit 7"})");
+    CheckBashFail(nz, ErrorCode::kSubprocessFailed, TEP::kToolRenderedBody);
+    CHECK(nz.content == "fail-body\nCommand exited with code 7");
+    const auto nzd = ParseBashDetails(nz);
+    CHECK(nzd.execution_stop == "exited");
+    CHECK(nzd.exit_code == std::optional<int>{7});
 
-  SUBCASE(
-      "non-zero exit renders bottom-anchored status and body-free details") {
-    const ToolOutcome out = RunBash(loop, pipeline, "nz",
-                                    R"({"command":"echo fail-body; exit 7"})");
-    CHECK(out.success == false);
-    CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CHECK(out.error.code == pike::ErrorCode::kSubprocessFailed);
-    CHECK(out.content == "fail-body\nCommand exited with code 7");
-    const BashDetailsWire det = ParseBashDetails(out);
-    CHECK(det.execution_stop == "exited");
-    CHECK(det.exit_code == std::optional<int>{7});
+    const auto sig = h.Bash(R"({"command":"echo before-kill; kill -9 $$"})");
+    CheckBashFail(sig, ErrorCode::kSubprocessFailed, TEP::kToolRenderedBody);
+    CheckContainsAll(
+        sig.content,
+        {"before-kill\n", "Command terminated by signal SIGKILL (137)"});
+    const auto sd = ParseBashDetails(sig);
+    CHECK(sd.execution_stop == "signaled");
+    CHECK(sd.signal == std::optional<int>{SIGKILL});
+    CHECK(sd.signal_name == std::optional<std::string>{"SIGKILL"});
+
+    const auto to = h.Bash(R"({"command":"sleep 5","timeout":0.1})");
+    CheckBashFail(to, ErrorCode::kTimeout, TEP::kToolRenderedBody);
+    CHECK(to.content == "Command timed out after 0.1s");
+    CHECK(ParseBashDetails(to).execution_stop == "timed_out");
   }
 
-  SUBCASE("signal termination emits signal name, 128+sig, and details") {
-    const ToolOutcome out = RunBash(
-        loop, pipeline, "sig", R"({"command":"echo before-kill; kill -9 $$"})");
-    CHECK(out.success == false);
-    CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CHECK(out.error.code == pike::ErrorCode::kSubprocessFailed);
-    CHECK(out.content.find("before-kill\n") != std::string::npos);
-    CHECK(out.content.find("Command terminated by signal SIGKILL (137)") !=
-          std::string::npos);
-    const BashDetailsWire det = ParseBashDetails(out);
-    CHECK(det.execution_stop == "signaled");
-    CHECK(det.signal == std::optional<int>{SIGKILL});
-    CHECK(det.signal_name == std::optional<std::string>{"SIGKILL"});
+  SUBCASE("read reopens output spills by absolute path") {
+    TempDir parent;
+    const std::string ws = parent.Path() + "/ws";
+    CreateDirectories(ws);
+    ToolHarness h{{.workspace_root = ws,
+                   .bash = {.max_output_lines = 4U},
+                   .artifacts_dir = "../rel-artifacts",
+                   .bash_session_env = {.session_id = "sess-rel-art"}}};
+    const ToolBatchContext ctx{
+        .bash_session_env = BashSessionEnv{.session_id = "sess-rel-art"}};
+    const auto bo = h.Bash(
+        R"({"command":"i=1; while [ $i -le 20 ]; do echo \"rel-line-$i\"; i=$((i+1)); done"})",
+        "spill_rel", ctx);
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+    CHECK(bo.spilled_output_path->starts_with('/'));
+    const auto ro = h.Read(MakeReadArgs(*bo.spilled_output_path, 1, 20),
+                           "read_rel_spill", ctx);
+    CHECK(ro.success);
+    CheckHas(ro.content, "rel-line-10");
   }
-
-  SUBCASE("timeout emits bottom-anchored timeout status and details") {
-    const ToolOutcome out =
-        RunBash(loop, pipeline, "to", R"({"command":"sleep 5","timeout":0.1})");
-    CHECK(out.success == false);
-    CHECK(out.error_presentation == ToolErrorPresentation::kToolRenderedBody);
-    CHECK(out.error.code == pike::ErrorCode::kTimeout);
-    CHECK(out.content == "Command timed out after 0.1s");
-    const BashDetailsWire det = ParseBashDetails(out);
-    CHECK(det.execution_stop == "timed_out");
-  }
-}
-
-TEST_CASE("BashIntegration lets read reopen output spills by absolute path") {
-  pike::EventLoop loop;
-  TempDir parent;
-  const std::string workspace = parent.Path() + "/ws";
-  std::error_code ec;
-  REQUIRE(std::filesystem::create_directories(workspace, ec));
-
-  ToolPipeline pipeline{loop,
-                        {
-                            .workspace_root = workspace,
-                            .bash = {.max_output_lines = 4U},
-                            .artifacts_dir = "../rel-artifacts",
-                            .bash_session_env = {.session_id = "sess-rel-art"},
-                        }};
-
-  const pike::tools::ToolBatchContext ctx{
-      .bash_session_env =
-          pike::tools::BashSessionEnv{.session_id = "sess-rel-art"},
-  };
-
-  const std::vector<ToolCallRequest> bash_calls{ToolCallRequest{
-      .id = "spill_rel",
-      .name = "bash",
-      .arguments =
-          R"({"command":"i=1; while [ $i -le 20 ]; do echo \"rel-line-$i\"; i=$((i+1)); done"})",
-  }};
-  const std::vector<ToolOutcome> bash_out =
-      ExecuteBatchSync(loop, pipeline, bash_calls, ctx);
-  REQUIRE(bash_out.size() == 1U);
-  REQUIRE(bash_out[0].success);
-  REQUIRE(bash_out[0].spilled_output_path.has_value());
-  const std::string spill_path = *bash_out[0].spilled_output_path;
-  CHECK(spill_path.starts_with('/'));
-
-  // The artifacts directory was configured relative to and outside the
-  // workspace.
-  const std::vector<ToolCallRequest> read_calls{ToolCallRequest{
-      .id = "read_rel_spill",
-      .name = "read",
-      .arguments =
-          "{\"path\":\"" + spill_path + "\",\"offset\":1,\"limit\":20}",
-  }};
-  const std::vector<ToolOutcome> read_out =
-      ExecuteBatchSync(loop, pipeline, read_calls, ctx);
-  REQUIRE(read_out.size() == 1U);
-  CHECK(read_out[0].success);
-  CHECK(read_out[0].content.find("rel-line-10") != std::string::npos);
 }

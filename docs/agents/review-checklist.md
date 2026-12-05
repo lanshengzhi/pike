@@ -1,6 +1,6 @@
 # Code Review Checklist (Judgement Calls)
 
-Consult this checklist during PR or diff review. Mechanical checks (formatting, headers, raw heap/FD calls, ignored `chmod`/`fchmod`/`RegisterFd`/`fcntl(F_SETFL)`, direct `<yyjson.h>` outside `src/support/Json.cpp`, orphan public/private headers, unreferenced public `*Config` fields, `shared_ptr<bool>` alive tokens) are already enforced by `scripts/check_architecture_rules.py` and `scripts/check_tidy.py`; focus review attention on these non-mechanical hazards:
+Consult this checklist during PR or diff review. Mechanical checks (formatting, headers, raw heap/FD calls, ignored `chmod`/`fchmod`/`RegisterFd`/`fcntl(F_SETFL)`, direct `<yyjson.h>` outside `src/support/Json.cpp`, orphan public/private headers, unreferenced public `*Config` fields, `shared_ptr<bool>` alive tokens, private `struct Impl;` under `src/`, duplicate `JsonStruct`/`JsonValueCodec` specializations) are already enforced by `scripts/check_architecture_rules.py` and `scripts/check_tidy.py`; focus review attention on these non-mechanical hazards:
 
 ## 1. RAII Member Destruction Order
 - When a struct/class owns a C handle or callback registration (`UniqueCurlEasy`, `UniqueCurlMulti`, subscriptions, timers) alongside state referenced by its cleanup callbacks (`handlers`, `request_headers`, `request_body`, maps), verify the handle is declared **last** so C++ reverse member destruction tears down the handle before any referenced state.
@@ -11,6 +11,7 @@ Consult this checklist during PR or diff review. Mechanical checks (formatting, 
 - Treat every synchronous external callback, subscriber broadcast, or helper wrapping one (e.g., `CurrentTime()`, `CancelPendingTimer()`) as potentially destroying `*this`: read needed member fields beforehand, store any return value in a local, and re-check `weak.Alive()` / `weak.Get()` before touching `this`/`self` or passing that local to another member call.
 - For subscriber broadcast loops and multi-line event emitters (`JsonEventEmitter`, `BroadcastCatalogUpdated`), snapshot the subscriber list or output lines into a local vector first and check `weak.Alive()` before each dispatch.
 - On lifecycle `Stop()` / `Start()` transitions that call `LifetimeOwner::Invalidate()` or `Reset()`, verify pending timer flags (e.g. `*_pending_`) are also cancelled or reset so invalidated timer callbacks cannot leave state wedged.
+- In completion callbacks that own a cancellation handle (`state->op`), store the completion result before dropping `state->op` (moving it to a local first) so releasing `op.cancel` cannot destroy the active completion lambda mid-call; when launching a coroutine into a slot (`ActiveTaskSlot::Start`), explicitly `op.Cancel()` the returned `AsyncOp` if synchronous execution already cancelled, replaced, or destroyed the slot.
 
 ## 3. Explicit Failure & Completion on Owner Destruction (ADR-0005)
 - In async completion callbacks where `weak.Get()` is `nullptr`, report an explicit cancellation error (`ErrorCode::kCancelled` / `McpErrorKind::kCancelled`) or follow an explicit no-callback contract — always surface failure rather than a silent empty success.

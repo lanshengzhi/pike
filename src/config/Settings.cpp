@@ -1,10 +1,11 @@
 #include "pike/config/Settings.hpp"
 
-#include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <initializer_list>
 #include <limits>
 #include <map>
 #include <optional>
@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -30,1196 +31,442 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr auto kGlobalOnlyKeys = std::to_array<std::string_view>({
-    "default_project_trust",
-});
+constexpr std::array<std::string_view, 1> kIgnoredRootKeys = {"$schema"};
+constexpr std::array<std::string_view, 3> kAutoBool = {"auto", "true", "false"};
+constexpr std::array<std::string_view, 4> kTermImages = {"kitty", "iterm2",
+                                                         "auto", "false"};
+constexpr std::array<std::string_view, 3> kMermaid = {"off", "final",
+                                                      "streaming"};
+constexpr std::array<std::string_view, 2> kTuiMode = {"fullscreen", "regular"};
+constexpr std::array<std::string_view, 3> kQuietStartup = {"false", "true",
+                                                           "header"};
+constexpr std::array<std::string_view, 3> kDoubleEsc = {"tree", "fork", "none"};
+constexpr std::array<std::string_view, 5> kTreeFilter = {
+    "default", "no_tools", "user_only", "labeled_only", "all"};
+constexpr std::array<std::string_view, 2> kExitOutput = {"transcript",
+                                                         "resume_hint"};
+constexpr std::array<std::string_view, 3> kScrollbar = {"auto", "always",
+                                                        "hidden"};
+constexpr std::array<std::string_view, 3> kCacheScope = {"prefix", "session",
+                                                         "off"};
 
-constexpr auto kSettingsKeys = std::to_array<std::string_view>({
-    "default_model",
-    "default_thinking",
-    "default_tools",
-    "enabled_models",
-    "providers",
-    "compaction",
-    "retry",
-    "tui",
-    "skill_dirs",
-    "prompt_dirs",
-    "theme_dirs",
-    "default_project_trust",
-    "steering_mode",
-    "follow_up_mode",
-    "http_proxy",
-    "http_idle_timeout_ms",
-});
-
-constexpr auto kProviderEndpointKeys = std::to_array<std::string_view>({
-    "protocol",
-    "base_url",
-    "api_key_env",
-    "extra_headers",
-    "prompt_cache_scope",
-    "models",
-});
-
-constexpr auto kDeclaredModelKeys = std::to_array<std::string_view>({
-    "id",
-    "name",
-    "context_window",
-    "max_output_tokens",
-    "input_modalities",
-    "reasoning_levels",
-    "pricing",
-});
-
-constexpr auto kDeclaredModelPricingKeys = std::to_array<std::string_view>({
-    "input_per_million",
-    "output_per_million",
-    "cache_read_per_million",
-    "cache_write_per_million",
-    "cache_write_1h_per_million",
-});
-
-constexpr auto kCompactionSettingsKeys = std::to_array<std::string_view>({
-    "enabled",
-    "reserve_tokens",
-    "keep_recent_tokens",
-    "model_overrides",
-});
-
-constexpr auto kCompactionModelOverrideKeys = std::to_array<std::string_view>({
-    "reserve_tokens",
-    "keep_recent_tokens",
-});
-
-constexpr auto kRetrySettingsKeys = std::to_array<std::string_view>({
-    "enabled",
-    "max_retries",
-    "base_delay_ms",
-    "max_agent_delay_ms",
-});
-
-constexpr auto kTuiSettingsKeys = std::to_array<std::string_view>({
-    "default_provider",
-    "model_thinking_levels",
-    "theme",
-    "mode",
-    "quiet_startup",
-    "hide_thinking_block",
-    "show_cache_miss_notices",
-    "enable_skill_commands",
-    "external_editor",
-    "double_escape_action",
-    "tree_filter_mode",
-    "editor_padding_x",
-    "output_pad",
-    "autocomplete_max_visible",
-    "show_hardware_cursor",
-    "fullscreen_exit_output",
-    "fullscreen_scrollbar",
-    "fullscreen_copy_on_select",
-    "fullscreen_wheel_scroll_lines",
-    "branch_summary",
-    "terminal",
-    "images",
-    "markdown",
-});
-
-constexpr auto kBranchSummarySettingsKeys = std::to_array<std::string_view>({
-    "reserve_tokens",
-    "skip_prompt",
-});
-
-constexpr auto kTerminalSettingsKeys = std::to_array<std::string_view>({
-    "show_images",
-    "image_width_cells",
-    "clear_on_shrink",
-    "show_terminal_progress",
-    "hyperlinks",
-    "images",
-    "true_color",
-});
-
-constexpr auto kImageSettingsKeys = std::to_array<std::string_view>({
-    "auto_resize",
-    "block_images",
-});
-
-constexpr auto kMarkdownSettingsKeys = std::to_array<std::string_view>({
-    "code_block_indent",
-    "mermaid",
-});
-
-bool SettingsOneOf(std::string_view v,
-                   std::initializer_list<std::string_view> allowed) noexcept {
-  return std::find(allowed.begin(), allowed.end(), v) != allowed.end();
-}
-
-void EmitDiag(std::vector<ResourceDiagnostic>& diagnostics,
-              DiagnosticSeverity severity, const std::string& path,
-              std::string message) {
-  diagnostics.push_back(ResourceDiagnostic{
-      .severity = severity,
-      .scope = "config",
-      .path = path,
-      .message = std::move(message),
-  });
-}
-
-struct SettingsDecodeContext {
-  const std::string& path;
-  std::string_view scope_label;
-  std::vector<ResourceDiagnostic>& diagnostics;
-
-  void WarnInvalid(std::string_view full_key, std::string_view reason) const {
-    EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
-             "invalid " + std::string{scope_label} + " config.json key '" +
-                 std::string{full_key} + "': " + std::string{reason});
-  }
-};
-
-void CheckUnknownKeys(const pike::json::Object& obj,
-                      std::span<const std::string_view> known_keys,
-                      const std::string& path, std::string_view scope_label,
-                      std::vector<ResourceDiagnostic>& diagnostics,
-                      std::string_view prefix = {}) {
-  for (const auto& [key, val] : obj) {
-    (void)val;
-    if (prefix.empty() && key == "$schema") {
-      continue;
-    }
-    if (std::ranges::find(known_keys, key) == known_keys.end()) {
-      const std::string full_key =
-          prefix.empty() ? key : (std::string{prefix} + "." + key);
-      EmitDiag(diagnostics, DiagnosticSeverity::kWarning, path,
-               "unknown " + std::string{scope_label} + " config.json key '" +
-                   full_key + "' (ignored)");
-    }
-  }
-}
-
-void CheckSubObjectKeys(const pike::json::Object& parent,
-                        std::string_view field,
-                        std::span<const std::string_view> known_keys,
-                        const std::string& path, std::string_view scope_label,
-                        std::vector<ResourceDiagnostic>& diagnostics,
-                        std::string_view prefix = {}) {
-  const auto it = parent.find(field);
-  if (it == parent.end()) {
-    return;
-  }
-  const auto* sub = it->second.AsObject();
-  if (sub == nullptr) {
-    return;
-  }
-  const std::string full_key =
-      prefix.empty() ? std::string{field}
-                     : (std::string{prefix} + "." + std::string{field});
-  CheckUnknownKeys(*sub, known_keys, path, scope_label, diagnostics, full_key);
-}
-
-void ValidateConfigTreeKeys(const pike::json::Object& obj,
-                            const std::string& path,
-                            std::string_view scope_label,
-                            std::vector<ResourceDiagnostic>& diagnostics) {
-  CheckUnknownKeys(obj, kSettingsKeys, path, scope_label, diagnostics);
-
-  if (const auto it = obj.find("providers"); it != obj.end()) {
-    if (const auto* providers_obj = it->second.AsObject()) {
-      for (const auto& [pname, pval] : *providers_obj) {
-        const auto* pobj = pval.AsObject();
-        if (pobj == nullptr) {
-          continue;
-        }
-        const std::string p_prefix = "providers." + pname;
-        CheckUnknownKeys(*pobj, kProviderEndpointKeys, path, scope_label,
-                         diagnostics, p_prefix);
-        if (const auto mit = pobj->find("models"); mit != pobj->end()) {
-          if (const auto* arr = mit->second.AsArray()) {
-            for (std::size_t i = 0; i < arr->size(); ++i) {
-              const auto* mobj = (*arr)[i].AsObject();
-              if (mobj == nullptr) {
-                continue;
-              }
-              const std::string m_prefix =
-                  p_prefix + ".models[" + std::to_string(i) + "]";
-              CheckUnknownKeys(*mobj, kDeclaredModelKeys, path, scope_label,
-                               diagnostics, m_prefix);
-              CheckSubObjectKeys(*mobj, "pricing", kDeclaredModelPricingKeys,
-                                 path, scope_label, diagnostics, m_prefix);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  CheckSubObjectKeys(obj, "compaction", kCompactionSettingsKeys, path,
-                     scope_label, diagnostics);
-  if (const auto cit = obj.find("compaction"); cit != obj.end()) {
-    if (const auto* cobj = cit->second.AsObject()) {
-      if (const auto oit = cobj->find("model_overrides"); oit != cobj->end()) {
-        if (const auto* oobj = oit->second.AsObject()) {
-          for (const auto& [model_key, mval] : *oobj) {
-            const auto* mobj = mval.AsObject();
-            if (mobj == nullptr) {
-              continue;
-            }
-            CheckUnknownKeys(*mobj, kCompactionModelOverrideKeys, path,
-                             scope_label, diagnostics,
-                             "compaction.model_overrides." + model_key);
-          }
-        }
-      }
-    }
-  }
-  CheckSubObjectKeys(obj, "retry", kRetrySettingsKeys, path, scope_label,
-                     diagnostics);
-
-  if (const auto it = obj.find("tui"); it != obj.end()) {
-    if (const auto* tobj = it->second.AsObject()) {
-      CheckUnknownKeys(*tobj, kTuiSettingsKeys, path, scope_label, diagnostics,
-                       "tui");
-      CheckSubObjectKeys(*tobj, "branch_summary", kBranchSummarySettingsKeys,
-                         path, scope_label, diagnostics, "tui");
-      CheckSubObjectKeys(*tobj, "terminal", kTerminalSettingsKeys, path,
-                         scope_label, diagnostics, "tui");
-      CheckSubObjectKeys(*tobj, "images", kImageSettingsKeys, path, scope_label,
-                         diagnostics, "tui");
-      CheckSubObjectKeys(*tobj, "markdown", kMarkdownSettingsKeys, path,
-                         scope_label, diagnostics, "tui");
-    }
-  }
-}
-
-void SanitizeSettings(Settings& s) {
-  if (s.http_proxy.has_value() && s.http_proxy->empty()) {
-    s.http_proxy.reset();
-  }
-  auto clamp_rate = [](double& rate) {
-    if (!std::isfinite(rate) || rate < 0.0) {
-      rate = 0.0;
-    }
-  };
-  for (auto& [_, cfg] : s.providers) {
-    if (cfg.protocol.empty()) {
-      cfg.protocol = "anthropic_messages";
-    }
-    for (DeclaredModelConfig& model : cfg.models) {
-      model.context_window = std::max<std::int64_t>(0, model.context_window);
-      model.max_output_tokens =
-          std::max<std::int64_t>(0, model.max_output_tokens);
-      if (model.pricing.has_value()) {
-        auto& p = *model.pricing;
-        clamp_rate(p.input_per_million);
-        clamp_rate(p.output_per_million);
-        clamp_rate(p.cache_read_per_million);
-        clamp_rate(p.cache_write_per_million);
-        if (p.cache_write_1h_per_million.has_value() &&
-            (!std::isfinite(*p.cache_write_1h_per_million) ||
-             *p.cache_write_1h_per_million < 0.0)) {
-          p.cache_write_1h_per_million = std::nullopt;
-        }
-      }
-    }
-  }
+bool OneOf(std::string_view v, std::span<const std::string_view> set) noexcept {
+  return std::ranges::find(set, v) != set.end();
 }
 
 template <typename IntT>
-bool DecodeNonNegField(const pike::json::Value& val, IntT& dst) noexcept {
+pike::Status NonNeg(pike::json::View val, IntT& dst) {
   if (!val.IsNumber()) {
-    return false;
+    return pike::Fail(pike::ErrorCode::kInvalidArgument, "expected number");
   }
+  constexpr auto kMaxU =
+      static_cast<std::uint64_t>(std::numeric_limits<IntT>::max());
   if (const auto u = val.AsUint64()) {
-    if constexpr (sizeof(IntT) < sizeof(std::uint64_t)) {
-      constexpr std::uint64_t kMax =
-          static_cast<std::uint64_t>(std::numeric_limits<IntT>::max());
-      dst =
-          *u >= kMax ? std::numeric_limits<IntT>::max() : static_cast<IntT>(*u);
-    } else {
-      dst = static_cast<IntT>(*u);
-    }
-    return true;
+    dst =
+        *u >= kMaxU ? std::numeric_limits<IntT>::max() : static_cast<IntT>(*u);
+  } else if (const auto d = val.AsDouble();
+             d && std::isfinite(*d) && *d >= 0.0) {
+    constexpr double kMaxD =
+        static_cast<double>(std::numeric_limits<IntT>::max());
+    dst =
+        *d >= kMaxD ? std::numeric_limits<IntT>::max() : static_cast<IntT>(*d);
   }
-  if (const auto d = val.AsDouble()) {
-    if (std::isfinite(*d) && *d >= 0.0) {
-      constexpr double kMax =
-          static_cast<double>(std::numeric_limits<IntT>::max());
-      dst =
-          *d >= kMax ? std::numeric_limits<IntT>::max() : static_cast<IntT>(*d);
-    }
-    return true;
-  }
-  return false;
+  return pike::Ok();
 }
 
-std::optional<std::string> DecodeBoolOrString(const pike::json::Value& val) {
-  if (const auto b = val.AsBool()) {
-    return *b ? std::string{"true"} : std::string{"false"};
-  }
-  if (const auto* s = val.AsString()) {
-    return *s;
-  }
-  return std::nullopt;
-}
-
-bool DecodeOptString(const pike::json::Value& val,
-                     std::optional<std::string>& dst) {
-  if (val.IsNull()) {
-    dst.reset();
-    return true;
-  }
-  if (const auto* s = val.AsString()) {
-    dst = *s;
-    return true;
-  }
-  return false;
-}
-
-bool DecodeOptBool(const pike::json::Value& val, std::optional<bool>& dst) {
-  if (val.IsNull()) {
-    dst.reset();
-    return true;
-  }
-  if (const auto b = val.AsBool()) {
-    dst = b;
-    return true;
-  }
-  return false;
-}
-
-bool DecodeOptDouble(const pike::json::Value& val, std::optional<double>& dst) {
-  if (val.IsNull()) {
-    dst.reset();
-    return true;
-  }
-  if (const auto d = val.AsDouble()) {
-    dst = d;
-    return true;
-  }
-  return false;
-}
-
-bool DecodeOptSizeT(const pike::json::Value& val,
-                    std::optional<std::size_t>& dst) {
-  if (val.IsNull()) {
-    dst.reset();
-    return true;
-  }
-  if (const auto u = val.AsUint64()) {
-    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t)) {
-      if (*u >
-          static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-        return false;
-      }
-    }
-    dst = static_cast<std::size_t>(*u);
-    return true;
-  }
-  return false;
-}
-
-bool DecodeStringArray(const pike::json::Value& val,
-                       std::vector<std::string>& dst) {
-  const auto* arr = val.AsArray();
-  if (arr == nullptr) {
-    return false;
-  }
-  std::vector<std::string> parsed;
-  parsed.reserve(arr->size());
-  for (const pike::json::Value& elem : *arr) {
-    const auto* s = elem.AsString();
-    if (s == nullptr) {
-      return false;
-    }
-    parsed.push_back(*s);
-  }
-  dst = std::move(parsed);
-  return true;
-}
-
-bool DecodeOptStringArray(const pike::json::Value& val,
-                          std::optional<std::vector<std::string>>& dst) {
-  if (val.IsNull()) {
-    dst.reset();
-    return true;
-  }
-  std::vector<std::string> parsed;
-  if (!DecodeStringArray(val, parsed)) {
-    return false;
-  }
-  dst = std::move(parsed);
-  return true;
-}
-
-bool DecodeStringMap(const pike::json::Value& val,
-                     std::map<std::string, std::string>& dst) {
-  const auto* obj = val.AsObject();
-  if (obj == nullptr) {
-    return false;
-  }
-  std::map<std::string, std::string> parsed;
-  for (const auto& [k, v] : *obj) {
-    const auto* s = v.AsString();
-    if (s == nullptr) {
-      return false;
-    }
-    parsed.insert_or_assign(k, *s);
-  }
-  dst = std::move(parsed);
-  return true;
-}
-
-CompactionModelOverride DecodeCompactionModelOverride(
-    const pike::json::Object& obj, std::string_view prefix,
-    const SettingsDecodeContext& ctx) {
-  CompactionModelOverride out{};
-  for (const auto& [key, val] : obj) {
-    const std::string full_key = std::string{prefix} + "." + key;
-    if (key == "reserve_tokens") {
-      if (!DecodeOptSizeT(val, out.reserve_tokens)) {
-        ctx.WarnInvalid(full_key, "expected non-negative integer or null");
-      }
-    } else if (key == "keep_recent_tokens") {
-      if (!DecodeOptSizeT(val, out.keep_recent_tokens)) {
-        ctx.WarnInvalid(full_key, "expected non-negative integer or null");
-      }
+template <const auto& kSet, bool kBool = false, typename DstT = std::string>
+pike::Status Enum(pike::json::View val, DstT& dst) {
+  std::optional<std::string_view> sv;
+  if constexpr (kBool) {
+    if (const auto b = val.AsBool()) {
+      sv = *b ? std::string_view{"true"} : std::string_view{"false"};
     }
   }
-  return out;
-}
-
-CompactionSettings DecodeCompactionSettings(const pike::json::Object& obj,
-                                            const SettingsDecodeContext& ctx) {
-  CompactionSettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "enabled") {
-      if (const auto b = val.AsBool()) {
-        out.enabled = *b;
-      } else {
-        ctx.WarnInvalid("compaction.enabled", "expected boolean");
-      }
-    } else if (key == "reserve_tokens") {
-      if (!DecodeNonNegField(val, out.reserve_tokens)) {
-        ctx.WarnInvalid("compaction.reserve_tokens", "expected number");
-      }
-    } else if (key == "keep_recent_tokens") {
-      if (!DecodeNonNegField(val, out.keep_recent_tokens)) {
-        ctx.WarnInvalid("compaction.keep_recent_tokens", "expected number");
-      }
-    } else if (key == "model_overrides") {
-      const auto* overrides_obj = val.AsObject();
-      if (overrides_obj == nullptr) {
-        ctx.WarnInvalid("compaction.model_overrides", "expected a JSON object");
-        continue;
-      }
-      for (const auto& [model_key, entry_val] : *overrides_obj) {
-        const std::string entry_prefix =
-            "compaction.model_overrides." + model_key;
-        const auto* entry_obj = entry_val.AsObject();
-        if (entry_obj == nullptr) {
-          ctx.WarnInvalid(entry_prefix, "expected a JSON object");
-          continue;
-        }
-        CompactionModelOverride parsed =
-            DecodeCompactionModelOverride(*entry_obj, entry_prefix, ctx);
-        if (parsed.reserve_tokens.has_value() ||
-            parsed.keep_recent_tokens.has_value()) {
-          out.model_overrides.insert_or_assign(model_key, parsed);
-        }
-      }
-    }
+  if (!sv) {
+    sv = val.AsString();
   }
-  return out;
-}
-
-RetrySettings DecodeRetrySettings(const pike::json::Object& obj,
-                                  const SettingsDecodeContext& ctx) {
-  RetrySettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "enabled") {
-      if (const auto b = val.AsBool()) {
-        out.enabled = *b;
-      } else {
-        ctx.WarnInvalid("retry.enabled", "expected boolean");
-      }
-    } else if (key == "max_retries") {
-      if (!DecodeNonNegField(val, out.max_retries)) {
-        ctx.WarnInvalid("retry.max_retries", "expected number");
-      }
-    } else if (key == "base_delay_ms") {
-      if (!DecodeNonNegField(val, out.base_delay_ms)) {
-        ctx.WarnInvalid("retry.base_delay_ms", "expected number");
-      }
-    } else if (key == "max_agent_delay_ms") {
-      if (!DecodeNonNegField(val, out.max_agent_delay_ms)) {
-        ctx.WarnInvalid("retry.max_agent_delay_ms", "expected number");
-      }
-    }
+  if (!sv) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      kBool ? "expected boolean or string" : "expected string");
   }
-  return out;
-}
-
-BranchSummarySettings DecodeBranchSummarySettings(
-    const pike::json::Object& obj, const SettingsDecodeContext& ctx) {
-  BranchSummarySettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "reserve_tokens") {
-      if (!DecodeNonNegField(val, out.reserve_tokens)) {
-        ctx.WarnInvalid("tui.branch_summary.reserve_tokens", "expected number");
-      }
-    } else if (key == "skip_prompt") {
-      if (const auto b = val.AsBool()) {
-        out.skip_prompt = *b;
-      } else {
-        ctx.WarnInvalid("tui.branch_summary.skip_prompt", "expected boolean");
-      }
-    }
+  if (OneOf(*sv, kSet)) {
+    dst = std::string{*sv};
   }
-  return out;
+  return pike::Ok();
 }
 
-TerminalSettings DecodeTerminalSettings(const pike::json::Object& obj,
-                                        const SettingsDecodeContext& ctx) {
-  TerminalSettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "show_images") {
-      if (const auto b = val.AsBool()) {
-        out.show_images = *b;
-      } else {
-        ctx.WarnInvalid("tui.terminal.show_images", "expected boolean");
-      }
-    } else if (key == "image_width_cells") {
-      if (!DecodeNonNegField(val, out.image_width_cells)) {
-        ctx.WarnInvalid("tui.terminal.image_width_cells", "expected number");
-      }
-    } else if (key == "clear_on_shrink") {
-      if (const auto b = val.AsBool()) {
-        out.clear_on_shrink = *b;
-      } else {
-        ctx.WarnInvalid("tui.terminal.clear_on_shrink", "expected boolean");
-      }
-    } else if (key == "show_terminal_progress") {
-      if (const auto b = val.AsBool()) {
-        out.show_terminal_progress = *b;
-      } else {
-        ctx.WarnInvalid("tui.terminal.show_terminal_progress",
-                        "expected boolean");
-      }
-    } else if (key == "hyperlinks") {
-      if (auto norm = DecodeBoolOrString(val)) {
-        if (SettingsOneOf(*norm, {"auto", "true", "false"})) {
-          out.hyperlinks = std::move(*norm);
-        }
-      } else {
-        ctx.WarnInvalid("tui.terminal.hyperlinks",
-                        "expected boolean or string");
-      }
-    } else if (key == "images") {
-      if (auto norm = DecodeBoolOrString(val)) {
-        if (SettingsOneOf(*norm, {"kitty", "iterm2", "auto", "false"})) {
-          out.images = std::move(*norm);
-        }
-      } else {
-        ctx.WarnInvalid("tui.terminal.images", "expected boolean or string");
-      }
-    } else if (key == "true_color") {
-      if (auto norm = DecodeBoolOrString(val)) {
-        if (SettingsOneOf(*norm, {"auto", "true", "false"})) {
-          out.true_color = std::move(*norm);
-        }
-      } else {
-        ctx.WarnInvalid("tui.terminal.true_color",
-                        "expected boolean or string");
-      }
-    }
+template <typename E, std::optional<E> (*ParseFn)(std::string_view)>
+pike::Status TypedEnum(pike::json::View val, E& dst) {
+  const auto s = val.AsString();
+  if (!s) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument, "expected string");
   }
-  return out;
-}
-
-ImageSettings DecodeImageSettings(const pike::json::Object& obj,
-                                  const SettingsDecodeContext& ctx) {
-  ImageSettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "auto_resize") {
-      if (const auto b = val.AsBool()) {
-        out.auto_resize = *b;
-      } else {
-        ctx.WarnInvalid("tui.images.auto_resize", "expected boolean");
-      }
-    } else if (key == "block_images") {
-      if (const auto b = val.AsBool()) {
-        out.block_images = *b;
-      } else {
-        ctx.WarnInvalid("tui.images.block_images", "expected boolean");
-      }
-    }
+  if (const auto parsed = ParseFn(*s)) {
+    dst = *parsed;
   }
-  return out;
+  return pike::Ok();
 }
 
-MarkdownSettings DecodeMarkdownSettings(const pike::json::Object& obj,
-                                        const SettingsDecodeContext& ctx) {
-  MarkdownSettings out{};
-  for (const auto& [key, val] : obj) {
-    if (key == "code_block_indent") {
-      if (const auto* s = val.AsString()) {
-        out.code_block_indent = *s;
-      } else {
-        ctx.WarnInvalid("tui.markdown.code_block_indent", "expected string");
-      }
-    } else if (key == "mermaid") {
-      if (const auto* s = val.AsString()) {
-        if (SettingsOneOf(*s, {"off", "final", "streaming"})) {
-          out.mermaid = *s;
-        }
-      } else {
-        ctx.WarnInvalid("tui.markdown.mermaid", "expected string");
-      }
-    }
+pike::Status WheelLines(pike::json::View val, std::string& dst) {
+  if (const auto s = val.AsString()) {
+    if (*s == "auto") dst = "auto";
+    return pike::Ok();
   }
-  return out;
-}
-
-void DecodeTuiBoolField(const pike::json::Value& val, std::string_view full_key,
-                        bool& dst, const SettingsDecodeContext& ctx) {
-  if (const auto b = val.AsBool()) {
-    dst = *b;
-  } else {
-    ctx.WarnInvalid(full_key, "expected boolean");
-  }
-}
-
-void DecodeTuiEnumField(const pike::json::Value& val, std::string_view full_key,
-                        std::initializer_list<std::string_view> allowed,
-                        std::string& dst, const SettingsDecodeContext& ctx) {
-  if (const auto* s = val.AsString()) {
-    if (SettingsOneOf(*s, allowed)) {
-      dst = *s;
-    }
-  } else {
-    ctx.WarnInvalid(full_key, "expected string");
-  }
-}
-
-void DecodeTuiWheelScrollLines(const pike::json::Value& val, TuiSettings& out,
-                               const SettingsDecodeContext& ctx) {
-  if (const auto* s = val.AsString()) {
-    if (*s == "auto") {
-      out.fullscreen_wheel_scroll_lines = "auto";
-    }
-  } else if (const auto num = val.AsDouble()) {
+  if (const auto num = val.AsDouble()) {
     if (std::isfinite(*num)) {
-      const double clamped = std::clamp(*num, 1.0, 100.0);
-      out.fullscreen_wheel_scroll_lines =
-          std::to_string(static_cast<int>(clamped));
+      dst = std::to_string(static_cast<int>(std::clamp(*num, 1.0, 100.0)));
     }
-  } else {
-    ctx.WarnInvalid("tui.fullscreen_wheel_scroll_lines",
+    return pike::Ok();
+  }
+  return pike::Fail(pike::ErrorCode::kInvalidArgument,
                     "expected number or string");
-  }
 }
 
-bool DecodeTuiSubObjectField(std::string_view key, const pike::json::Value& val,
-                             TuiSettings& out,
-                             const SettingsDecodeContext& ctx) {
-  if (key == "branch_summary") {
-    if (const auto* sub = val.AsObject()) {
-      out.branch_summary = DecodeBranchSummarySettings(*sub, ctx);
-    } else {
-      ctx.WarnInvalid("tui.branch_summary", "expected a JSON object");
-    }
-    return true;
+pike::Status IdleTimeout(pike::json::View val,
+                         std::optional<std::uint64_t>& dst) {
+  if (const auto s = val.AsString()) {
+    if (*s == "disabled") dst = 0;
+    return pike::Ok();
   }
-  if (key == "terminal") {
-    if (const auto* sub = val.AsObject()) {
-      out.terminal = DecodeTerminalSettings(*sub, ctx);
-    } else {
-      ctx.WarnInvalid("tui.terminal", "expected a JSON object");
-    }
-    return true;
-  }
-  if (key == "images") {
-    if (const auto* sub = val.AsObject()) {
-      out.images = DecodeImageSettings(*sub, ctx);
-    } else {
-      ctx.WarnInvalid("tui.images", "expected a JSON object");
-    }
-    return true;
-  }
-  if (key == "markdown") {
-    if (const auto* sub = val.AsObject()) {
-      out.markdown = DecodeMarkdownSettings(*sub, ctx);
-    } else {
-      ctx.WarnInvalid("tui.markdown", "expected a JSON object");
-    }
-    return true;
-  }
-  return false;
-}
-
-bool DecodeTuiDisplayField(std::string_view key, const pike::json::Value& val,
-                           TuiSettings& out, const SettingsDecodeContext& ctx) {
-  if (key == "mode") {
-    DecodeTuiEnumField(val, "tui.mode", {"fullscreen", "regular"}, out.mode,
-                       ctx);
-    return true;
-  }
-  if (key == "quiet_startup") {
-    if (auto norm = DecodeBoolOrString(val)) {
-      if (SettingsOneOf(*norm, {"false", "true", "header"})) {
-        out.quiet_startup = std::move(*norm);
-      }
-    } else {
-      ctx.WarnInvalid("tui.quiet_startup", "expected boolean or string");
-    }
-    return true;
-  }
-  if (key == "double_escape_action") {
-    DecodeTuiEnumField(val, "tui.double_escape_action",
-                       {"tree", "fork", "none"}, out.double_escape_action, ctx);
-    return true;
-  }
-  if (key == "tree_filter_mode") {
-    DecodeTuiEnumField(
-        val, "tui.tree_filter_mode",
-        {"default", "no_tools", "user_only", "labeled_only", "all"},
-        out.tree_filter_mode, ctx);
-    return true;
-  }
-  if (key == "fullscreen_exit_output") {
-    DecodeTuiEnumField(val, "tui.fullscreen_exit_output",
-                       {"transcript", "resume_hint"},
-                       out.fullscreen_exit_output, ctx);
-    return true;
-  }
-  if (key == "fullscreen_scrollbar") {
-    DecodeTuiEnumField(val, "tui.fullscreen_scrollbar",
-                       {"auto", "always", "hidden"}, out.fullscreen_scrollbar,
-                       ctx);
-    return true;
-  }
-  if (key == "fullscreen_copy_on_select") {
-    DecodeTuiBoolField(val, "tui.fullscreen_copy_on_select",
-                       out.fullscreen_copy_on_select, ctx);
-    return true;
-  }
-  if (key == "fullscreen_wheel_scroll_lines") {
-    DecodeTuiWheelScrollLines(val, out, ctx);
-    return true;
-  }
-  return false;
-}
-
-TuiSettings DecodeTuiSettings(const pike::json::Object& obj,
-                              const SettingsDecodeContext& ctx) {
-  TuiSettings out{};
-  for (const auto& [key, val] : obj) {
-    if (DecodeTuiSubObjectField(key, val, out, ctx) ||
-        DecodeTuiDisplayField(key, val, out, ctx)) {
-      continue;
-    }
-    if (key == "default_provider") {
-      if (!DecodeOptString(val, out.default_provider)) {
-        ctx.WarnInvalid("tui.default_provider", "expected string or null");
-      }
-    } else if (key == "model_thinking_levels") {
-      if (!DecodeStringMap(val, out.model_thinking_levels)) {
-        ctx.WarnInvalid("tui.model_thinking_levels",
-                        "expected object of strings");
-      }
-    } else if (key == "theme") {
-      if (!DecodeOptString(val, out.theme)) {
-        ctx.WarnInvalid("tui.theme", "expected string or null");
-      }
-    } else if (key == "hide_thinking_block") {
-      DecodeTuiBoolField(val, "tui.hide_thinking_block",
-                         out.hide_thinking_block, ctx);
-    } else if (key == "show_cache_miss_notices") {
-      DecodeTuiBoolField(val, "tui.show_cache_miss_notices",
-                         out.show_cache_miss_notices, ctx);
-    } else if (key == "enable_skill_commands") {
-      DecodeTuiBoolField(val, "tui.enable_skill_commands",
-                         out.enable_skill_commands, ctx);
-    } else if (key == "external_editor") {
-      if (!DecodeOptString(val, out.external_editor)) {
-        ctx.WarnInvalid("tui.external_editor", "expected string or null");
-      }
-    } else if (key == "editor_padding_x") {
-      if (!DecodeNonNegField(val, out.editor_padding_x)) {
-        ctx.WarnInvalid("tui.editor_padding_x", "expected number");
-      }
-    } else if (key == "output_pad") {
-      if (!DecodeNonNegField(val, out.output_pad)) {
-        ctx.WarnInvalid("tui.output_pad", "expected number");
-      }
-    } else if (key == "autocomplete_max_visible") {
-      if (!DecodeNonNegField(val, out.autocomplete_max_visible)) {
-        ctx.WarnInvalid("tui.autocomplete_max_visible", "expected number");
-      }
-    } else if (key == "show_hardware_cursor") {
-      if (!DecodeOptBool(val, out.show_hardware_cursor)) {
-        ctx.WarnInvalid("tui.show_hardware_cursor", "expected boolean or null");
-      }
-    }
-  }
-  return out;
-}
-
-DeclaredModelPricingConfig DecodeDeclaredModelPricing(
-    const pike::json::Object& obj, std::string_view prefix,
-    const SettingsDecodeContext& ctx) {
-  DeclaredModelPricingConfig out{};
-  for (const auto& [key, val] : obj) {
-    const std::string full_key = std::string{prefix} + "." + key;
-    if (key == "input_per_million") {
-      if (const auto d = val.AsDouble()) {
-        out.input_per_million = *d;
-      } else {
-        ctx.WarnInvalid(full_key, "expected number");
-      }
-    } else if (key == "output_per_million") {
-      if (const auto d = val.AsDouble()) {
-        out.output_per_million = *d;
-      } else {
-        ctx.WarnInvalid(full_key, "expected number");
-      }
-    } else if (key == "cache_read_per_million") {
-      if (const auto d = val.AsDouble()) {
-        out.cache_read_per_million = *d;
-      } else {
-        ctx.WarnInvalid(full_key, "expected number");
-      }
-    } else if (key == "cache_write_per_million") {
-      if (const auto d = val.AsDouble()) {
-        out.cache_write_per_million = *d;
-      } else {
-        ctx.WarnInvalid(full_key, "expected number");
-      }
-    } else if (key == "cache_write_1h_per_million") {
-      if (!DecodeOptDouble(val, out.cache_write_1h_per_million)) {
-        ctx.WarnInvalid(full_key, "expected number or null");
-      }
-    }
-  }
-  return out;
-}
-
-DeclaredModelConfig DecodeDeclaredModel(const pike::json::Object& obj,
-                                        std::string_view prefix,
-                                        const SettingsDecodeContext& ctx) {
-  DeclaredModelConfig out{};
-  for (const auto& [key, val] : obj) {
-    const std::string full_key = std::string{prefix} + "." + key;
-    if (key == "id") {
-      if (const auto* s = val.AsString()) {
-        out.id = *s;
-      } else {
-        ctx.WarnInvalid(full_key, "expected string");
-      }
-    } else if (key == "name") {
-      if (const auto* s = val.AsString()) {
-        out.name = *s;
-      } else {
-        ctx.WarnInvalid(full_key, "expected string");
-      }
-    } else if (key == "context_window") {
-      if (const auto n = val.AsInt64()) {
-        out.context_window = *n;
-      } else {
-        ctx.WarnInvalid(full_key, "expected integer");
-      }
-    } else if (key == "max_output_tokens") {
-      if (const auto n = val.AsInt64()) {
-        out.max_output_tokens = *n;
-      } else {
-        ctx.WarnInvalid(full_key, "expected integer");
-      }
-    } else if (key == "input_modalities") {
-      if (!DecodeStringArray(val, out.input_modalities)) {
-        ctx.WarnInvalid(full_key, "expected array of strings");
-      }
-    } else if (key == "reasoning_levels") {
-      if (!DecodeOptStringArray(val, out.reasoning_levels)) {
-        ctx.WarnInvalid(full_key, "expected array of strings or null");
-      }
-    } else if (key == "pricing") {
-      if (val.IsNull()) {
-        out.pricing.reset();
-      } else if (const auto* pobj = val.AsObject()) {
-        out.pricing = DecodeDeclaredModelPricing(*pobj, full_key, ctx);
-      } else {
-        ctx.WarnInvalid(full_key, "expected a JSON object or null");
-      }
-    }
-  }
-  return out;
-}
-
-ProviderEndpointConfig DecodeProviderEndpoint(
-    const pike::json::Object& obj, std::string_view prefix,
-    const SettingsDecodeContext& ctx) {
-  ProviderEndpointConfig out{};
-  for (const auto& [key, val] : obj) {
-    const std::string full_key = std::string{prefix} + "." + key;
-    if (key == "protocol") {
-      if (const auto* s = val.AsString()) {
-        out.protocol = *s;
-      } else {
-        ctx.WarnInvalid(full_key, "expected string");
-      }
-    } else if (key == "base_url") {
-      if (const auto* s = val.AsString()) {
-        out.base_url = *s;
-      } else {
-        ctx.WarnInvalid(full_key, "expected string");
-      }
-    } else if (key == "api_key_env") {
-      if (const auto* s = val.AsString()) {
-        out.api_key_env = *s;
-      } else {
-        ctx.WarnInvalid(full_key, "expected string");
-      }
-    } else if (key == "extra_headers") {
-      if (!DecodeStringMap(val, out.extra_headers)) {
-        ctx.WarnInvalid(full_key, "expected object of strings");
-      }
-    } else if (key == "prompt_cache_scope") {
-      if (!DecodeOptString(val, out.prompt_cache_scope)) {
-        ctx.WarnInvalid(full_key, "expected string or null");
-      }
-    } else if (key == "models") {
-      const auto* arr = val.AsArray();
-      if (arr == nullptr) {
-        ctx.WarnInvalid(full_key, "expected a JSON array");
-        continue;
-      }
-      out.models.reserve(arr->size());
-      for (std::size_t i = 0; i < arr->size(); ++i) {
-        const std::string model_prefix =
-            full_key + "[" + std::to_string(i) + "]";
-        const auto* mobj = (*arr)[i].AsObject();
-        if (mobj == nullptr) {
-          ctx.WarnInvalid(model_prefix, "expected a JSON object");
-          continue;
-        }
-        out.models.push_back(DecodeDeclaredModel(*mobj, model_prefix, ctx));
-      }
-    }
-  }
-  return out;
-}
-
-void DecodeProvidersField(const pike::json::Value& val, Settings& out,
-                          const SettingsDecodeContext& ctx) {
-  const auto* providers_obj = val.AsObject();
-  if (providers_obj == nullptr) {
-    ctx.WarnInvalid("providers", "expected a JSON object");
-    return;
-  }
-  for (const auto& [pname, pval] : *providers_obj) {
-    const std::string p_prefix = "providers." + pname;
-    const auto* pobj = pval.AsObject();
-    if (pobj == nullptr) {
-      ctx.WarnInvalid(p_prefix, "expected a JSON object");
-      continue;
-    }
-    out.providers.insert_or_assign(
-        pname, DecodeProviderEndpoint(*pobj, p_prefix, ctx));
-  }
-}
-
-void DecodeHttpIdleTimeoutMs(const pike::json::Value& val, Settings& out,
-                             const SettingsDecodeContext& ctx) {
-  if (const auto* s = val.AsString()) {
-    if (*s == "disabled") {
-      out.http_idle_timeout_ms = 0;
-    }
-  } else if (val.IsNumber()) {
+  if (val.IsNumber()) {
+    std::uint64_t n = 0;
     if (const auto u = val.AsUint64()) {
-      out.http_idle_timeout_ms = u;
+      dst = u;
     } else if (const auto d = val.AsDouble();
-               d.has_value() && std::isfinite(*d) && *d >= 0.0) {
-      constexpr double kMax =
-          static_cast<double>(std::numeric_limits<std::uint64_t>::max());
-      out.http_idle_timeout_ms = *d >= kMax
-                                     ? std::numeric_limits<std::uint64_t>::max()
-                                     : static_cast<std::uint64_t>(*d);
+               d && std::isfinite(*d) && *d >= 0.0) {
+      (void)NonNeg(val, n);
+      dst = n;
     }
-  } else {
-    ctx.WarnInvalid("http_idle_timeout_ms", "expected number or string");
+    return pike::Ok();
   }
+  return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                    "expected number or string");
 }
 
-bool DecodeTopLevelSubObject(std::string_view key, const pike::json::Value& val,
-                             Settings& out, const SettingsDecodeContext& ctx) {
-  if (key == "providers") {
-    DecodeProvidersField(val, out, ctx);
-    return true;
+}  // namespace
+}  // namespace pike::config
+
+namespace pike::json {
+namespace c = pike::config;
+using OptStr = std::optional<std::string>;
+
+template <>
+struct JsonValueCodec<c::DefaultProjectTrust> {
+  static Status Decode(View v, c::DefaultProjectTrust& out) {
+    return c::TypedEnum<c::DefaultProjectTrust, c::ParseDefaultProjectTrust>(
+        v, out);
   }
-  if (key == "compaction") {
-    if (const auto* cobj = val.AsObject()) {
-      out.compaction = DecodeCompactionSettings(*cobj, ctx);
-    } else {
-      ctx.WarnInvalid("compaction", "expected a JSON object");
-    }
-    return true;
+  static void Encode(Writer& w, c::DefaultProjectTrust v) {
+    w.Elem(c::DefaultProjectTrustName(v));
   }
-  if (key == "retry") {
-    if (const auto* robj = val.AsObject()) {
-      out.retry = DecodeRetrySettings(*robj, ctx);
-    } else {
-      ctx.WarnInvalid("retry", "expected a JSON object");
-    }
-    return true;
+};
+
+template <>
+struct JsonValueCodec<c::QueueDeliveryMode> {
+  static Status Decode(View v, c::QueueDeliveryMode& out) {
+    return c::TypedEnum<c::QueueDeliveryMode, c::ParseQueueDeliveryMode>(v,
+                                                                         out);
   }
-  if (key == "tui") {
-    if (const auto* tobj = val.AsObject()) {
-      out.tui = DecodeTuiSettings(*tobj, ctx);
-    } else {
-      ctx.WarnInvalid("tui", "expected a JSON object");
-    }
-    return true;
+  static void Encode(Writer& w, c::QueueDeliveryMode v) {
+    w.Elem(c::QueueDeliveryModeName(v));
   }
-  return false;
+};
+
+template <>
+struct JsonStruct<c::DeclaredModelPricingConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::DeclaredModelPricingConfig;
+    return std::tuple{
+        Field("input_per_million", &T::input_per_million),
+        Field("output_per_million", &T::output_per_million),
+        Field("cache_read_per_million", &T::cache_read_per_million),
+        Field("cache_write_per_million", &T::cache_write_per_million),
+        Field("cache_write_1h_per_million", &T::cache_write_1h_per_million),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::DeclaredModelConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::DeclaredModelConfig;
+    return std::tuple{
+        Field("id", &T::id),
+        Field("name", &T::name),
+        Field("context_window", &T::context_window),
+        Field("max_output_tokens", &T::max_output_tokens),
+        Field("input_modalities", &T::input_modalities),
+        Field("reasoning_levels", &T::reasoning_levels),
+        Field("pricing", &T::pricing),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::ProviderEndpointConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::ProviderEndpointConfig;
+    constexpr FieldOptions kOmit{.omit_empty = true};
+    return std::tuple{
+        Field("protocol", &T::protocol, kOmit),
+        Field("base_url", &T::base_url, kOmit),
+        Field("api_key_env", &T::api_key_env, kOmit),
+        Field("extra_headers", &T::extra_headers, kOmit),
+        Field("prompt_cache_scope", &T::prompt_cache_scope, kOmit),
+        Field("models", &T::models, kOmit),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::CompactionModelOverride> {
+  static constexpr auto Fields() noexcept {
+    using T = c::CompactionModelOverride;
+    return std::tuple{Field("reserve_tokens", &T::reserve_tokens),
+                      Field("keep_recent_tokens", &T::keep_recent_tokens)};
+  }
+};
+
+template <>
+struct JsonStruct<c::CompactionSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::CompactionSettings;
+    return std::tuple{
+        Field("enabled", &T::enabled),
+        Field("reserve_tokens", &T::reserve_tokens, &c::NonNeg<std::size_t>),
+        Field("keep_recent_tokens", &T::keep_recent_tokens,
+              &c::NonNeg<std::size_t>),
+        Field("model_overrides", &T::model_overrides),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::BranchSummarySettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::BranchSummarySettings;
+    return std::tuple{
+        Field("reserve_tokens", &T::reserve_tokens, &c::NonNeg<std::size_t>),
+        Field("skip_prompt", &T::skip_prompt),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::RetrySettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::RetrySettings;
+    return std::tuple{
+        Field("enabled", &T::enabled),
+        Field("max_retries", &T::max_retries, &c::NonNeg<std::uint32_t>),
+        Field("base_delay_ms", &T::base_delay_ms, &c::NonNeg<std::uint64_t>),
+        Field("max_agent_delay_ms", &T::max_agent_delay_ms,
+              &c::NonNeg<std::uint64_t>),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::TerminalSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::TerminalSettings;
+    return std::tuple{
+        Field("show_images", &T::show_images),
+        Field("image_width_cells", &T::image_width_cells,
+              &c::NonNeg<std::uint32_t>),
+        Field("clear_on_shrink", &T::clear_on_shrink),
+        Field("show_terminal_progress", &T::show_terminal_progress),
+        Field("hyperlinks", &T::hyperlinks, &c::Enum<c::kAutoBool, 1, OptStr>),
+        Field("images", &T::images, &c::Enum<c::kTermImages, 1, OptStr>),
+        Field("true_color", &T::true_color, &c::Enum<c::kAutoBool, 1, OptStr>),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::ImageSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::ImageSettings;
+    return std::tuple{Field("auto_resize", &T::auto_resize),
+                      Field("block_images", &T::block_images)};
+  }
+};
+
+template <>
+struct JsonStruct<c::MarkdownSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::MarkdownSettings;
+    return std::tuple{
+        Field("code_block_indent", &T::code_block_indent),
+        Field("mermaid", &T::mermaid, &c::Enum<c::kMermaid>),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::TuiSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::TuiSettings;
+    return std::tuple{
+        Field("default_provider", &T::default_provider),
+        Field("model_thinking_levels", &T::model_thinking_levels),
+        Field("theme", &T::theme),
+        Field("mode", &T::mode, &c::Enum<c::kTuiMode>),
+        Field("quiet_startup", &T::quiet_startup,
+              &c::Enum<c::kQuietStartup, true>),
+        Field("hide_thinking_block", &T::hide_thinking_block),
+        Field("show_cache_miss_notices", &T::show_cache_miss_notices),
+        Field("enable_skill_commands", &T::enable_skill_commands),
+        Field("external_editor", &T::external_editor),
+        Field("double_escape_action", &T::double_escape_action,
+              &c::Enum<c::kDoubleEsc>),
+        Field("tree_filter_mode", &T::tree_filter_mode,
+              &c::Enum<c::kTreeFilter>),
+        Field("editor_padding_x", &T::editor_padding_x,
+              &c::NonNeg<std::uint32_t>),
+        Field("output_pad", &T::output_pad, &c::NonNeg<std::uint32_t>),
+        Field("autocomplete_max_visible", &T::autocomplete_max_visible,
+              &c::NonNeg<std::uint32_t>),
+        Field("show_hardware_cursor", &T::show_hardware_cursor),
+        Field("fullscreen_exit_output", &T::fullscreen_exit_output,
+              &c::Enum<c::kExitOutput>),
+        Field("fullscreen_scrollbar", &T::fullscreen_scrollbar,
+              &c::Enum<c::kScrollbar>),
+        Field("fullscreen_copy_on_select", &T::fullscreen_copy_on_select),
+        Field("fullscreen_wheel_scroll_lines",
+              &T::fullscreen_wheel_scroll_lines, &c::WheelLines),
+        Field("branch_summary", &T::branch_summary),
+        Field("terminal", &T::terminal),
+        Field("images", &T::images),
+        Field("markdown", &T::markdown),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::Settings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::Settings;
+    constexpr auto kTrust =
+        &c::TypedEnum<c::DefaultProjectTrust, c::ParseDefaultProjectTrust>;
+    constexpr auto kQueue =
+        &c::TypedEnum<c::QueueDeliveryMode, c::ParseQueueDeliveryMode>;
+    return std::tuple{
+        Field("default_model", &T::default_model),
+        Field("default_thinking", &T::default_thinking),
+        Field("default_tools", &T::default_tools),
+        Field("enabled_models", &T::enabled_models),
+        Field("providers", &T::providers),
+        Field("compaction", &T::compaction),
+        Field("retry", &T::retry),
+        Field("tui", &T::tui),
+        Field("skill_dirs", &T::skill_dirs),
+        Field("prompt_dirs", &T::prompt_dirs),
+        Field("theme_dirs", &T::theme_dirs),
+        Field("default_project_trust", &T::default_project_trust, kTrust),
+        Field("steering_mode", &T::steering_mode, kQueue),
+        Field("follow_up_mode", &T::follow_up_mode, kQueue),
+        Field("http_proxy", &T::http_proxy),
+        Field("http_idle_timeout_ms", &T::http_idle_timeout_ms,
+              &c::IdleTimeout),
+    };
+  }
+};
+
+}  // namespace pike::json
+
+namespace pike::config {
+namespace {
+
+void EmitDiag(std::vector<ResourceDiagnostic>& diags, DiagnosticSeverity sev,
+              const std::string& path, std::string message) {
+  diags.push_back({.severity = sev,
+                   .scope = "config",
+                   .path = path,
+                   .message = std::move(message)});
 }
 
-bool DecodeTopLevelPolicyField(std::string_view key,
-                               const pike::json::Value& val, Settings& out,
-                               const SettingsDecodeContext& ctx) {
-  if (key == "default_project_trust") {
-    if (const auto* s = val.AsString()) {
-      if (const auto p = ParseDefaultProjectTrust(*s)) {
-        out.default_project_trust = *p;
-      }
-    } else {
-      ctx.WarnInvalid("default_project_trust", "expected string");
+std::string_view StripFieldPrefix(std::string_view msg,
+                                  std::string_view path) noexcept {
+  if (!path.empty() && msg.starts_with("field '")) {
+    const std::string_view rest = msg.substr(7);
+    if (rest.starts_with(path) && rest.substr(path.size()).starts_with("': ")) {
+      return rest.substr(path.size() + 3);
     }
-    return true;
   }
-  if (key == "steering_mode") {
-    if (const auto* s = val.AsString()) {
-      if (const auto m = ParseQueueDeliveryMode(*s)) {
-        out.steering_mode = *m;
-      }
-    } else {
-      ctx.WarnInvalid("steering_mode", "expected string");
-    }
-    return true;
-  }
-  if (key == "follow_up_mode") {
-    if (const auto* s = val.AsString()) {
-      if (const auto m = ParseQueueDeliveryMode(*s)) {
-        out.follow_up_mode = *m;
-      }
-    } else {
-      ctx.WarnInvalid("follow_up_mode", "expected string");
-    }
-    return true;
-  }
-  if (key == "http_proxy") {
-    if (!DecodeOptString(val, out.http_proxy)) {
-      ctx.WarnInvalid("http_proxy", "expected string or null");
-    }
-    return true;
-  }
-  if (key == "http_idle_timeout_ms") {
-    DecodeHttpIdleTimeoutMs(val, out, ctx);
-    return true;
-  }
-  return false;
+  return msg;
 }
 
-void NormalizeProviderCacheScopes(Settings& out,
-                                  const SettingsDecodeContext& ctx) {
-  for (auto& [pname, cfg] : out.providers) {
-    if (!cfg.prompt_cache_scope.has_value()) {
-      continue;
-    }
-    std::string norm = pike::ToLowerAscii(*cfg.prompt_cache_scope);
-    if (SettingsOneOf(norm, {"prefix", "session", "off"})) {
-      cfg.prompt_cache_scope = std::move(norm);
-    } else {
-      ctx.WarnInvalid("providers." + pname + ".prompt_cache_scope",
-                      "expected 'prefix', 'session', or 'off'");
-      cfg.prompt_cache_scope.reset();
-    }
-  }
-}
-
-Settings DecodeSettings(const pike::json::Object& obj, const std::string& path,
-                        std::string_view scope_label,
-                        std::vector<ResourceDiagnostic>& diagnostics) {
-  const SettingsDecodeContext ctx{
-      .path = path,
-      .scope_label = scope_label,
-      .diagnostics = diagnostics,
+void SanitizeSettings(Settings& s, const std::string* path,
+                      std::string_view scope_label,
+                      std::vector<ResourceDiagnostic>* diags) {
+  if (s.http_proxy && s.http_proxy->empty()) s.http_proxy.reset();
+  std::erase_if(s.compaction.model_overrides, [](const auto& kv) {
+    return !kv.second.reserve_tokens && !kv.second.keep_recent_tokens;
+  });
+  auto clamp_rate = [](double& r) {
+    if (!std::isfinite(r) || r < 0.0) r = 0.0;
   };
-  Settings out{};
-  for (const auto& [key, val] : obj) {
-    if (DecodeTopLevelSubObject(key, val, out, ctx) ||
-        DecodeTopLevelPolicyField(key, val, out, ctx)) {
-      continue;
+  for (auto& [pname, cfg] : s.providers) {
+    if (cfg.protocol.empty()) cfg.protocol = "anthropic_messages";
+    if (cfg.prompt_cache_scope) {
+      std::string norm = pike::ToLowerAscii(*cfg.prompt_cache_scope);
+      if (OneOf(norm, kCacheScope)) {
+        cfg.prompt_cache_scope = std::move(norm);
+      } else {
+        if (diags != nullptr && path != nullptr) {
+          EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+                   "invalid " + std::string{scope_label} +
+                       " config.json key 'providers." + pname +
+                       ".prompt_cache_scope': expected 'prefix', 'session', or "
+                       "'off'");
+        }
+        cfg.prompt_cache_scope.reset();
+      }
     }
-    if (key == "default_model") {
-      if (!DecodeOptString(val, out.default_model)) {
-        ctx.WarnInvalid("default_model", "expected string or null");
-      }
-    } else if (key == "default_thinking") {
-      if (!DecodeOptString(val, out.default_thinking)) {
-        ctx.WarnInvalid("default_thinking", "expected string or null");
-      }
-    } else if (key == "default_tools") {
-      if (!DecodeOptStringArray(val, out.default_tools)) {
-        ctx.WarnInvalid("default_tools", "expected array of strings or null");
-      }
-    } else if (key == "enabled_models") {
-      if (!DecodeStringArray(val, out.enabled_models)) {
-        ctx.WarnInvalid("enabled_models", "expected array of strings");
-      }
-    } else if (key == "skill_dirs") {
-      if (!DecodeStringArray(val, out.skill_dirs)) {
-        ctx.WarnInvalid("skill_dirs", "expected array of strings");
-      }
-    } else if (key == "prompt_dirs") {
-      if (!DecodeStringArray(val, out.prompt_dirs)) {
-        ctx.WarnInvalid("prompt_dirs", "expected array of strings");
-      }
-    } else if (key == "theme_dirs") {
-      if (!DecodeStringArray(val, out.theme_dirs)) {
-        ctx.WarnInvalid("theme_dirs", "expected array of strings");
+    for (DeclaredModelConfig& m : cfg.models) {
+      m.context_window = std::max<std::int64_t>(0, m.context_window);
+      m.max_output_tokens = std::max<std::int64_t>(0, m.max_output_tokens);
+      if (m.pricing) {
+        clamp_rate(m.pricing->input_per_million);
+        clamp_rate(m.pricing->output_per_million);
+        clamp_rate(m.pricing->cache_read_per_million);
+        clamp_rate(m.pricing->cache_write_per_million);
+        if (m.pricing->cache_write_1h_per_million &&
+            (!std::isfinite(*m.pricing->cache_write_1h_per_million) ||
+             *m.pricing->cache_write_1h_per_million < 0.0)) {
+          m.pricing->cache_write_1h_per_million.reset();
+        }
       }
     }
   }
-  NormalizeProviderCacheScopes(out, ctx);
-  SanitizeSettings(out);
-  return out;
 }
 
-std::optional<pike::json::Value> ReadConfigJsonObject(
+std::optional<pike::json::Doc> ReadConfigDoc(
     const std::string& path, std::string_view scope_label,
-    std::vector<ResourceDiagnostic>& diagnostics) {
-  std::error_code ec_fs;
-  if (path.empty() || !fs::exists(fs::path{path}, ec_fs) || ec_fs) {
+    std::vector<ResourceDiagnostic>& diags) {
+  std::error_code ec;
+  if (path.empty() || !fs::exists(fs::path{path}, ec) || ec) {
     return std::nullopt;
   }
-  std::string read_err;
-  const auto content = detail::ReadTextFile(path, read_err, /*strip_bom=*/true);
-  if (!content.has_value()) {
-    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+  auto raw = pike::ReadFileToString(path);
+  if (!raw) {
+    EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to read " + std::string{scope_label} +
-                 " config.json: " + read_err);
+                 " config.json: " + raw.error().message);
     return std::nullopt;
   }
-  auto parsed = pike::json::Parse(*content);
-  if (!parsed.has_value()) {
-    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+  std::string_view content = *raw;
+  if (content.starts_with("\xEF\xBB\xBF")) content.remove_prefix(3);
+  auto parsed = pike::json::ParseDoc(content);
+  if (!parsed) {
+    EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to parse " + std::string{scope_label} +
                  " config.json: " + parsed.error().message);
     return std::nullopt;
   }
-  if (!parsed->IsObject()) {
-    EmitDiag(diagnostics, DiagnosticSeverity::kError, path,
+  if (!parsed->Root().IsObject()) {
+    EmitDiag(diags, DiagnosticSeverity::kError, path,
              "invalid " + std::string{scope_label} +
                  " config.json: expected a JSON object");
     return std::nullopt;
@@ -1227,45 +474,31 @@ std::optional<pike::json::Value> ReadConfigJsonObject(
   return std::move(*parsed);
 }
 
-void DeepMergeJsonObject(pike::json::Object& base,
-                         const pike::json::Object& overrides) {
-  for (const auto& [key, val] : overrides) {
-    if (key == "default_tools") {
-      if (const auto* arr = val.AsArray()) {
-        const bool all_modifiers =
-            !arr->empty() && std::all_of(arr->begin(), arr->end(),
-                                         [](const pike::json::Value& item) {
-                                           const auto* s = item.AsString();
-                                           return s != nullptr &&
-                                                  IsToolModifier(*s);
-                                         });
-        if (all_modifiers) {
-          if (const auto it = base.find(key); it != base.end()) {
-            if (auto* base_arr = it->second.AsArray()) {
-              base_arr->insert(base_arr->end(), arr->begin(), arr->end());
-              continue;
-            }
-          }
-        }
-        base[key] = val;
-        continue;
-      }
-    }
-
-    if (const auto it = base.find(key); it != base.end()) {
-      auto* base_obj = it->second.AsObject();
-      const auto* over_obj = val.AsObject();
-      if (base_obj != nullptr && over_obj != nullptr) {
-        DeepMergeJsonObject(*base_obj, *over_obj);
-        continue;
-      }
-    }
-    base[key] = val;
+Settings DecodeSettingsDoc(pike::json::View root, const std::string& path,
+                           std::string_view scope_label,
+                           std::vector<ResourceDiagnostic>& diags) {
+  std::vector<pike::json::DecodeWarning> warnings;
+  Settings out{};
+  (void)pike::json::FromJson(
+      root, out,
+      {.unknown_keys = pike::json::UnknownKeyPolicy::kWarn,
+       .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
+       .ignored_root_keys = kIgnoredRootKeys,
+       .warnings = &warnings});
+  for (const auto& w : warnings) {
+    const bool unk = w.kind == pike::json::DecodeWarningKind::kUnknownKey;
+    EmitDiag(
+        diags, DiagnosticSeverity::kWarning, path,
+        (unk ? "unknown " : "invalid ") + std::string{scope_label} +
+            " config.json key '" + w.path + "'" +
+            (unk ? " (ignored)"
+                 : (": " + std::string{StripFieldPrefix(w.message, w.path)})));
   }
+  SanitizeSettings(out, &path, scope_label, &diags);
+  return out;
 }
 
-pike::json::Object& EnsureSubObject(pike::json::Object& root,
-                                    std::string_view key) {
+pike::json::Object& SubObj(pike::json::Object& root, std::string_view key) {
   auto it = root.find(key);
   if (it == root.end() || !it->second.IsObject()) {
     it = root.insert_or_assign(std::string{key},
@@ -1275,279 +508,192 @@ pike::json::Object& EnsureSubObject(pike::json::Object& root,
   return *it->second.AsObject();
 }
 
-pike::json::Value SerializeProviderEndpointToJson(
-    const ProviderEndpointConfig& cfg) {
-  pike::json::Object obj;
-  if (!cfg.protocol.empty()) {
-    obj["protocol"] = cfg.protocol;
-  }
-  if (!cfg.base_url.empty()) {
-    obj["base_url"] = cfg.base_url;
-  }
-  if (!cfg.api_key_env.empty()) {
-    obj["api_key_env"] = cfg.api_key_env;
-  }
-  if (!cfg.extra_headers.empty()) {
-    pike::json::Object headers;
-    for (const auto& [k, v] : cfg.extra_headers) {
-      headers[k] = v;
-    }
-    obj["extra_headers"] = pike::json::Value{std::move(headers)};
-  }
-  if (cfg.prompt_cache_scope.has_value() && !cfg.prompt_cache_scope->empty()) {
-    obj["prompt_cache_scope"] = *cfg.prompt_cache_scope;
-  }
-  if (!cfg.models.empty()) {
-    pike::json::Array models_arr;
-    models_arr.reserve(cfg.models.size());
-    for (const DeclaredModelConfig& m : cfg.models) {
-      pike::json::Object mobj;
-      mobj["id"] = m.id;
-      mobj["name"] = m.name;
-      mobj["context_window"] = m.context_window;
-      mobj["max_output_tokens"] = m.max_output_tokens;
-      pike::json::Array modalities;
-      modalities.reserve(m.input_modalities.size());
-      for (const std::string& mod : m.input_modalities) {
-        modalities.emplace_back(mod);
-      }
-      mobj["input_modalities"] = pike::json::Value{std::move(modalities)};
-      if (const auto& reasoning_opt = m.reasoning_levels;
-          reasoning_opt.has_value()) {
-        pike::json::Array levels;
-        levels.reserve(reasoning_opt->size());
-        for (const std::string& lvl : *reasoning_opt) {
-          levels.emplace_back(lvl);
-        }
-        mobj["reasoning_levels"] = pike::json::Value{std::move(levels)};
-      }
-      if (const auto& pricing_opt = m.pricing; pricing_opt.has_value()) {
-        const DeclaredModelPricingConfig& pricing = *pricing_opt;
-        pike::json::Object pobj;
-        pobj["input_per_million"] = pricing.input_per_million;
-        pobj["output_per_million"] = pricing.output_per_million;
-        pobj["cache_read_per_million"] = pricing.cache_read_per_million;
-        pobj["cache_write_per_million"] = pricing.cache_write_per_million;
-        if (const auto& cw1h = pricing.cache_write_1h_per_million;
-            cw1h.has_value()) {
-          pobj["cache_write_1h_per_million"] = *cw1h;
-        }
-        mobj["pricing"] = pike::json::Value{std::move(pobj)};
-      }
-      models_arr.emplace_back(std::move(mobj));
-    }
-    obj["models"] = pike::json::Value{std::move(models_arr)};
-  }
-  return pike::json::Value{std::move(obj)};
+template <typename M>
+struct PatchField {
+  std::string_view s1{}, s2{}, key{};
+  M UserSettingsPatch::* member{};
+};
+
+template <typename M>
+constexpr PatchField<M> P(std::string_view s1, std::string_view s2,
+                          std::string_view key,
+                          M UserSettingsPatch::* m) noexcept {
+  return {s1, s2, key, m};
 }
 
-void ApplyTuiPatchToJsonObject(pike::json::Object& root,
-                               const UserSettingsPatch& patch) {
-  auto tui = [&]() -> pike::json::Object& {
-    return EnsureSubObject(root, "tui");
-  };
-  auto set_tui = [&](std::string_view key, const auto& opt) {
-    if (opt.has_value()) {
-      tui()[std::string{key}] = pike::json::Value{*opt};
-    }
-  };
-  auto set_tui_sub = [&](std::string_view sub, std::string_view key,
-                         const auto& opt) {
-    if (opt.has_value()) {
-      EnsureSubObject(tui(), sub)[std::string{key}] = pike::json::Value{*opt};
-    }
-  };
+constexpr auto kPatchFields = std::tuple{
+    P("", "", "default_thinking", &UserSettingsPatch::default_thinking),
+    P("compaction", "", "enabled", &UserSettingsPatch::auto_compaction_enabled),
+    P("retry", "", "enabled", &UserSettingsPatch::auto_retry_enabled),
+    P("tui", "", "default_provider", &UserSettingsPatch::default_provider),
+    P("tui", "", "theme", &UserSettingsPatch::theme),
+    P("tui", "", "show_cache_miss_notices",
+      &UserSettingsPatch::show_cache_miss_notices),
+    P("tui", "", "double_escape_action",
+      &UserSettingsPatch::double_escape_action),
+    P("tui", "", "tree_filter_mode", &UserSettingsPatch::tree_filter_mode),
+    P("tui", "", "enable_skill_commands",
+      &UserSettingsPatch::enable_skill_commands),
+    P("tui", "", "mode", &UserSettingsPatch::tui_mode),
+    P("tui", "", "fullscreen_exit_output",
+      &UserSettingsPatch::fullscreen_exit_output),
+    P("tui", "", "fullscreen_scrollbar",
+      &UserSettingsPatch::fullscreen_scrollbar),
+    P("tui", "", "fullscreen_copy_on_select",
+      &UserSettingsPatch::fullscreen_copy_on_select),
+    P("tui", "", "hide_thinking_block",
+      &UserSettingsPatch::hide_thinking_block),
+    P("tui", "", "editor_padding_x", &UserSettingsPatch::editor_padding_x),
+    P("tui", "", "output_pad", &UserSettingsPatch::output_pad),
+    P("tui", "", "autocomplete_max_visible",
+      &UserSettingsPatch::autocomplete_max_visible),
+    P("tui", "", "show_hardware_cursor",
+      &UserSettingsPatch::show_hardware_cursor),
+    P("tui", "terminal", "show_images", &UserSettingsPatch::show_images),
+    P("tui", "terminal", "image_width_cells",
+      &UserSettingsPatch::image_width_cells),
+    P("tui", "terminal", "clear_on_shrink",
+      &UserSettingsPatch::clear_on_shrink),
+    P("tui", "terminal", "show_terminal_progress",
+      &UserSettingsPatch::show_terminal_progress),
+    P("tui", "images", "auto_resize", &UserSettingsPatch::auto_resize_images),
+    P("tui", "images", "block_images", &UserSettingsPatch::block_images),
+    P("tui", "markdown", "mermaid", &UserSettingsPatch::markdown_mermaid),
+};
 
-  set_tui("default_provider", patch.default_provider);
-  set_tui("theme", patch.theme);
-  if (!patch.model_thinking_levels.empty()) {
-    auto& mtl = EnsureSubObject(tui(), "model_thinking_levels");
-    for (const auto& [k, maybe_level] : patch.model_thinking_levels) {
-      if (maybe_level.has_value()) {
-        mtl[k] = *maybe_level;
-      } else {
-        mtl.erase(k);
-      }
-    }
-    if (mtl.empty()) {
-      tui().erase("model_thinking_levels");
-    }
-  }
-  set_tui("show_cache_miss_notices", patch.show_cache_miss_notices);
-  if (patch.quiet_startup.has_value()) {
-    if (*patch.quiet_startup == "true") {
-      tui()["quiet_startup"] = true;
-    } else if (*patch.quiet_startup == "false") {
-      tui()["quiet_startup"] = false;
+template <typename MapT, typename ConvertFn>
+void ApplyMapPatch(pike::json::Object& parent, std::string_view key,
+                   const MapT& patch_map, const ConvertFn& to_value) {
+  if (patch_map.empty()) return;
+  const auto it = parent.find(key);
+  const bool had = (it != parent.end() && it->second.IsObject());
+  const bool has_upsert = std::ranges::any_of(patch_map, [](const auto& kv) {
+    return !kv.first.empty() && kv.second.has_value();
+  });
+  if (!had && !has_upsert) return;
+  auto& obj = SubObj(parent, key);
+  for (const auto& [k, opt] : patch_map) {
+    if (k.empty()) continue;
+    if (opt) {
+      if (auto v = to_value(*opt)) obj[k] = std::move(*v);
     } else {
-      tui()["quiet_startup"] = *patch.quiet_startup;
+      obj.erase(k);
     }
   }
-  set_tui("double_escape_action", patch.double_escape_action);
-  set_tui("tree_filter_mode", patch.tree_filter_mode);
-  set_tui("enable_skill_commands", patch.enable_skill_commands);
-  set_tui("mode", patch.tui_mode);
-  set_tui("fullscreen_exit_output", patch.fullscreen_exit_output);
-  set_tui("fullscreen_scrollbar", patch.fullscreen_scrollbar);
-  set_tui("fullscreen_copy_on_select", patch.fullscreen_copy_on_select);
-  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
-    const std::string_view raw = *patch.fullscreen_wheel_scroll_lines;
-    int v = 0;
-    const auto [ptr, ec] =
-        std::from_chars(raw.data(), raw.data() + raw.size(), v);
-    if (raw != "auto" && ec == std::errc{} && ptr == raw.data() + raw.size() &&
-        v >= 1 && v <= 100) {
-      tui()["fullscreen_wheel_scroll_lines"] = v;
-    } else {
-      tui()["fullscreen_wheel_scroll_lines"] = std::string{raw};
-    }
-  }
-  set_tui("hide_thinking_block", patch.hide_thinking_block);
-  set_tui("editor_padding_x", patch.editor_padding_x);
-  set_tui("output_pad", patch.output_pad);
-  set_tui("autocomplete_max_visible", patch.autocomplete_max_visible);
-  set_tui("show_hardware_cursor", patch.show_hardware_cursor);
-  set_tui_sub("terminal", "show_images", patch.show_images);
-  set_tui_sub("terminal", "image_width_cells", patch.image_width_cells);
-  set_tui_sub("terminal", "clear_on_shrink", patch.clear_on_shrink);
-  set_tui_sub("terminal", "show_terminal_progress",
-              patch.show_terminal_progress);
-  set_tui_sub("images", "auto_resize", patch.auto_resize_images);
-  set_tui_sub("images", "block_images", patch.block_images);
-  set_tui_sub("markdown", "mermaid", patch.markdown_mermaid);
+  if (obj.empty()) parent.erase(std::string{key});
 }
 
 void ApplyPatchToJsonObject(pike::json::Object& root,
                             const UserSettingsPatch& patch) {
-  auto set_opt = [](pike::json::Object& obj, std::string_view key,
-                    const auto& opt) {
-    if (opt.has_value()) {
-      obj[std::string{key}] = pike::json::Value{*opt};
-    }
-  };
-  auto set_sub_opt = [](pike::json::Object& obj, std::string_view sub,
-                        std::string_view key, const auto& opt) {
-    if (opt.has_value()) {
-      EnsureSubObject(obj, sub)[std::string{key}] = pike::json::Value{*opt};
-    }
-  };
+  std::apply(
+      [&](const auto&... f) {
+        (([&] {
+           if (const auto& opt = patch.*(f.member); opt.has_value()) {
+             pike::json::Object* dst = &root;
+             if (!f.s1.empty()) dst = &SubObj(*dst, f.s1);
+             if (!f.s2.empty()) dst = &SubObj(*dst, f.s2);
+             (*dst)[std::string{f.key}] = pike::json::Value{*opt};
+           }
+         }()),
+         ...);
+      },
+      kPatchFields);
 
   if (patch.clear_default_model) {
     root.erase("default_model");
-  } else {
-    set_opt(root, "default_model", patch.default_model);
+  } else if (patch.default_model) {
+    root["default_model"] = *patch.default_model;
   }
-  set_opt(root, "default_thinking", patch.default_thinking);
-  if (patch.http_idle_timeout_ms.has_value()) {
-    if (*patch.http_idle_timeout_ms == 0) {
-      root["http_idle_timeout_ms"] = std::string{"disabled"};
-    } else {
-      root["http_idle_timeout_ms"] = *patch.http_idle_timeout_ms;
-    }
+  if (patch.http_idle_timeout_ms) {
+    root["http_idle_timeout_ms"] =
+        *patch.http_idle_timeout_ms == 0
+            ? pike::json::Value{std::string{"disabled"}}
+            : pike::json::Value{*patch.http_idle_timeout_ms};
   }
-  if (patch.default_project_trust.has_value()) {
+  if (patch.default_project_trust) {
     root["default_project_trust"] =
         std::string{DefaultProjectTrustName(*patch.default_project_trust)};
   }
-  if (patch.steering_mode.has_value()) {
+  if (patch.steering_mode) {
     root["steering_mode"] =
         std::string{QueueDeliveryModeName(*patch.steering_mode)};
   }
-  if (patch.follow_up_mode.has_value()) {
+  if (patch.follow_up_mode) {
     root["follow_up_mode"] =
         std::string{QueueDeliveryModeName(*patch.follow_up_mode)};
   }
-  set_sub_opt(root, "compaction", "enabled", patch.auto_compaction_enabled);
-  set_sub_opt(root, "retry", "enabled", patch.auto_retry_enabled);
   if (patch.clear_enabled_models) {
     root.erase("enabled_models");
-  } else if (patch.enabled_models.has_value()) {
-    pike::json::Array arr;
-    arr.reserve(patch.enabled_models->size());
-    for (const std::string& m : *patch.enabled_models) {
-      arr.emplace_back(m);
-    }
-    root["enabled_models"] = pike::json::Value{std::move(arr)};
+  } else if (patch.enabled_models) {
+    root["enabled_models"] = pike::json::Value{pike::json::Array(
+        patch.enabled_models->begin(), patch.enabled_models->end())};
   }
-  if (!patch.providers.empty()) {
-    const auto it = root.find("providers");
-    const bool had = (it != root.end() && it->second.IsObject());
-    const bool has_upsert = std::any_of(
-        patch.providers.begin(), patch.providers.end(), [](const auto& kv) {
-          return !kv.first.empty() && kv.second.has_value();
+  ApplyMapPatch(root, "providers", patch.providers,
+                [](const ProviderEndpointConfig& cfg) {
+                  return pike::json::Parse(pike::json::ToJsonString(cfg));
+                });
+  if (!patch.model_thinking_levels.empty()) {
+    ApplyMapPatch(
+        SubObj(root, "tui"), "model_thinking_levels",
+        patch.model_thinking_levels, [](const std::string& s) {
+          return std::optional<pike::json::Value>{pike::json::Value{s}};
         });
-    if (had || has_upsert) {
-      auto& providers = EnsureSubObject(root, "providers");
-      for (const auto& [name, maybe_cfg] : patch.providers) {
-        if (name.empty()) {
-          continue;
-        }
-        if (maybe_cfg.has_value()) {
-          providers[name] = SerializeProviderEndpointToJson(*maybe_cfg);
-        } else {
-          providers.erase(name);
-        }
-      }
-      if (providers.empty()) {
-        root.erase("providers");
-      }
-    }
   }
-
-  ApplyTuiPatchToJsonObject(root, patch);
+  if (patch.quiet_startup) {
+    auto& tui = SubObj(root, "tui");
+    tui["quiet_startup"] =
+        (*patch.quiet_startup == "true" || *patch.quiet_startup == "false")
+            ? pike::json::Value{*patch.quiet_startup == "true"}
+            : pike::json::Value{*patch.quiet_startup};
+  }
+  if (patch.fullscreen_wheel_scroll_lines) {
+    const std::string_view raw = *patch.fullscreen_wheel_scroll_lines;
+    int v = 0;
+    const auto [ptr, ec] =
+        std::from_chars(raw.data(), raw.data() + raw.size(), v);
+    SubObj(root, "tui")["fullscreen_wheel_scroll_lines"] =
+        (raw != "auto" && ec == std::errc{} && ptr == raw.data() + raw.size() &&
+         v >= 1 && v <= 100)
+            ? pike::json::Value{v}
+            : pike::json::Value{std::string{raw}};
+  }
 }
 
 }  // namespace
 
 std::string_view DefaultProjectTrustName(DefaultProjectTrust trust) noexcept {
   switch (trust) {
-    case DefaultProjectTrust::kAsk:
-      return "ask";
     case DefaultProjectTrust::kAlways:
       return "always";
     case DefaultProjectTrust::kNever:
       return "never";
+    case DefaultProjectTrust::kAsk:
+      return "ask";
   }
   return "ask";
 }
 
 std::optional<DefaultProjectTrust> ParseDefaultProjectTrust(
     std::string_view value) noexcept {
-  if (value == "ask") {
-    return DefaultProjectTrust::kAsk;
-  }
-  if (value == "always") {
-    return DefaultProjectTrust::kAlways;
-  }
-  if (value == "never") {
-    return DefaultProjectTrust::kNever;
-  }
+  if (value == "ask") return DefaultProjectTrust::kAsk;
+  if (value == "always") return DefaultProjectTrust::kAlways;
+  if (value == "never") return DefaultProjectTrust::kNever;
   return std::nullopt;
 }
 
 std::string_view QueueDeliveryModeName(QueueDeliveryMode mode) noexcept {
-  switch (mode) {
-    case QueueDeliveryMode::kOneAtATime:
-      return "one_at_a_time";
-    case QueueDeliveryMode::kAll:
-      return "all";
-  }
-  return "one_at_a_time";
+  return mode == QueueDeliveryMode::kAll ? "all" : "one_at_a_time";
 }
 
 std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
     std::string_view value) noexcept {
-  if (value == "all") {
-    return QueueDeliveryMode::kAll;
-  }
-  if (value == "one_at_a_time") {
-    return QueueDeliveryMode::kOneAtATime;
-  }
+  if (value == "all") return QueueDeliveryMode::kAll;
+  if (value == "one_at_a_time") return QueueDeliveryMode::kOneAtATime;
   return std::nullopt;
 }
 
 bool IsToolModifier(std::string_view entry) noexcept {
-  const std::string_view trimmed = detail::TrimAscii(entry);
+  const std::string_view trimmed = pike::TrimAscii(entry);
   return trimmed.size() > 1 &&
          (trimmed.front() == '+' || trimmed.front() == '-');
 }
@@ -1558,30 +704,20 @@ std::vector<std::string> ApplyToolModifiers(
   std::vector<std::string> result;
   std::set<std::string> seen;
   for (const std::string& b : base) {
-    const std::string_view t = detail::TrimAscii(b);
-    if (!t.empty() && seen.insert(std::string{t}).second) {
+    if (const std::string_view t = pike::TrimAscii(b);
+        !t.empty() && seen.insert(std::string{t}).second) {
       result.emplace_back(t);
     }
   }
   for (const std::string& raw : entries) {
-    const std::string_view trimmed = detail::TrimAscii(raw);
-    if (!IsToolModifier(trimmed)) {
-      continue;
-    }
-    const char op = trimmed.front();
-    const std::string name{detail::TrimAscii(trimmed.substr(1))};
-    if (name.empty()) {
-      continue;
-    }
-    if (op == '+') {
-      if (seen.insert(name).second) {
-        result.push_back(name);
-      }
-    } else if (op == '-') {
-      if (seen.erase(name) > 0) {
-        result.erase(std::remove(result.begin(), result.end(), name),
-                     result.end());
-      }
+    const std::string_view trimmed = pike::TrimAscii(raw);
+    if (!IsToolModifier(trimmed)) continue;
+    const std::string name{pike::TrimAscii(trimmed.substr(1))};
+    if (name.empty()) continue;
+    if (trimmed.front() == '+') {
+      if (seen.insert(name).second) result.push_back(name);
+    } else if (seen.erase(name) > 0) {
+      std::erase(result, name);
     }
   }
   return result;
@@ -1590,46 +726,44 @@ std::vector<std::string> ApplyToolModifiers(
 LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
                             bool project_trusted) {
   LoadedSettings out;
-  const std::string resolved_cwd = ResolvePath(cwd);
   out.user_path =
       config_dir.empty() ? std::string{} : UserConfigPath(config_dir);
-  out.project_path = ProjectConfigPath(resolved_cwd);
+  out.project_path = ProjectConfigPath(ResolvePath(cwd));
 
-  pike::json::Value merged_obj{pike::json::Object{}};
-
-  if (auto user_json =
-          ReadConfigJsonObject(out.user_path, "user", out.diagnostics)) {
-    const auto& user_map = *user_json->AsObject();
-    ValidateConfigTreeKeys(user_map, out.user_path, "user", out.diagnostics);
-    out.user = DecodeSettings(user_map, out.user_path, "user", out.diagnostics);
-    merged_obj = std::move(*user_json);
+  if (auto user_doc = ReadConfigDoc(out.user_path, "user", out.diagnostics)) {
+    out.user = DecodeSettingsDoc(user_doc->Root(), out.user_path, "user",
+                                 out.diagnostics);
   }
+  out.merged = out.user;
+  if (!project_trusted) return out;
 
-  if (project_trusted) {
-    if (auto proj_json = ReadConfigJsonObject(out.project_path, "project",
-                                              out.diagnostics)) {
-      out.project_loaded = true;
-      auto& proj_map = *proj_json->AsObject();
-      ValidateConfigTreeKeys(proj_map, out.project_path, "project",
-                             out.diagnostics);
-      out.project = DecodeSettings(proj_map, out.project_path, "project",
-                                   out.diagnostics);
+  const auto proj_doc =
+      ReadConfigDoc(out.project_path, "project", out.diagnostics);
+  if (!proj_doc) return out;
 
-      for (std::string_view global_key : kGlobalOnlyKeys) {
-        proj_map.erase(std::string{global_key});
-      }
-      DeepMergeJsonObject(*merged_obj.AsObject(), proj_map);
-    }
+  out.project_loaded = true;
+  out.project = DecodeSettingsDoc(proj_doc->Root(), out.project_path, "project",
+                                  out.diagnostics);
+
+  const auto base_tools = out.merged.default_tools;
+  (void)pike::json::FromJson(
+      proj_doc->Root(), out.merged,
+      {.unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
+       .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
+       .merge_maps = true,
+       .include_root_field = [](std::string_view key) {
+         return key != "default_project_trust";
+       }});
+
+  if (base_tools && out.project.default_tools &&
+      !out.project.default_tools->empty() &&
+      std::ranges::all_of(*out.project.default_tools, IsToolModifier)) {
+    std::vector<std::string> combined = *base_tools;
+    combined.insert(combined.end(), out.project.default_tools->begin(),
+                    out.project.default_tools->end());
+    out.merged.default_tools = std::move(combined);
   }
-
-  if (!out.project_loaded) {
-    out.merged = out.user;
-    return out;
-  }
-
-  std::vector<ResourceDiagnostic> merged_ignored_diags;
-  out.merged = DecodeSettings(*merged_obj.AsObject(), "", "merged",
-                              merged_ignored_diags);
+  SanitizeSettings(out.merged, nullptr, "merged", nullptr);
   return out;
 }
 
@@ -1641,20 +775,18 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
   const std::string config_path = UserConfigPath(config_dir);
   std::error_code ec;
-  const fs::path target{config_path};
-
   pike::json::Value root{pike::json::Object{}};
-  if (fs::exists(target, ec) && !ec) {
-    std::string read_err;
-    const auto content =
-        detail::ReadTextFile(config_path, read_err, /*strip_bom=*/true);
-    if (!content.has_value()) {
+  if (fs::exists(fs::path{config_path}, ec) && !ec) {
+    auto raw = pike::ReadFileToString(config_path);
+    if (!raw) {
       return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to read config.json: " + read_err);
+                        "failed to read config.json: " + raw.error().message);
     }
-    if (!detail::TrimAscii(*content).empty()) {
-      auto parsed = pike::json::Parse(*content);
-      if (!parsed.has_value()) {
+    std::string_view content = *raw;
+    if (content.starts_with("\xEF\xBB\xBF")) content.remove_prefix(3);
+    if (!pike::TrimAscii(content).empty()) {
+      auto parsed = pike::json::Parse(content);
+      if (!parsed) {
         return pike::Fail(
             pike::ErrorCode::kParseError,
             "failed to parse existing config.json: " + parsed.error().message);
@@ -1669,15 +801,6 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
 
   ApplyPatchToJsonObject(*root.AsObject(), patch);
 
-  const fs::path parent = target.parent_path();
-  if (!parent.empty()) {
-    fs::create_directories(parent, ec);
-    if (ec) {
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "failed to create config directory: " + ec.message());
-    }
-  }
-
   std::string serialized = pike::json::WritePretty(root);
   if (serialized.empty()) {
     return pike::Fail(pike::ErrorCode::kInternal,
@@ -1685,9 +808,11 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
   }
   serialized.push_back('\n');
 
-  return pike::WriteFileAtomically(
-      config_path, serialized,
-      {.mode = 0644, .fsync = false, .label = "config.json"});
+  return pike::WriteFileAtomically(config_path, serialized,
+                                   {.mode = 0644,
+                                    .create_parent_dirs = true,
+                                    .fsync = false,
+                                    .label = "config.json"});
 }
 
 }  // namespace pike::config

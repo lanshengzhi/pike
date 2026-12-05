@@ -1,708 +1,419 @@
 #include "ImageTestData.hpp"
-#include "JsonTestHelpers.hpp"
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include "TestUtils.hpp"
+#include "TestDsl.hpp"
 
-#include <doctest/doctest.h>
-
-#include <pike/ai/ModelRuntime.hpp>
-#include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ConversationRecord.hpp>
-#include <pike/session/ReadModel.hpp>
-#include <pike/session/SessionCommand.hpp>
-#include <pike/session/SessionCoordinator.hpp>
-#include <pike/support/EventLoop.hpp>
-#include <pike/tools/ToolPipeline.hpp>
-
-#include <sys/stat.h>
 #include <unistd.h>
-
-#include <algorithm>
-#include <chrono>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <variant>
-#include <vector>
 
 namespace {
 
-using pike::ai::FinishReason;
-using pike::ai::MessageRole;
-using pike::ai::MockScript;
-using pike::ai::MockTurn;
-using pike::ai::ModelRuntime;
-using pike::ai::ReasoningDelta;
-using pike::ai::StreamFinished;
-using pike::ai::TextDelta;
-using pike::ai::ThinkingSignature;
-using pike::ai::ToolCall;
-using pike::session::AssistantTurnRecord;
-using pike::session::ConversationRecord;
-using pike::session::InterruptRun;
-using pike::session::ReadModelEvent;
-using pike::session::ReadModelPatch;
-using pike::session::RecoveryConfig;
-using pike::session::RecoveryRetryCountdown;
-using pike::session::RecoveryRetryScheduled;
-using pike::session::RecoveryRetryStarted;
-using pike::session::RunUserBash;
-using pike::session::SessionCommand;
-using pike::session::SessionCoordinator;
-using pike::session::SessionStatus;
-using pike::session::SubmitPrompt;
-using pike::session::SwitchBranch;
-using pike::session::ToolExecutionRecord;
-using pike::session::UserPromptRecord;
-using pike::test::BashCall;
-using pike::test::CountPatches;
-using pike::test::FindRecord;
-using pike::test::LastAssistantText;
-using pike::test::MakeMinimalPng;
-using pike::test::ReadFile;
-using pike::test::SessionTestFixture;
-using pike::test::TempDir;
-using pike::test::TextTurn;
-using pike::test::ToolTurn;
-using pike::test::WriteFile;
+using namespace pike;
+using namespace pike::ai;
+using namespace pike::session;
+using namespace pike::test;
+using namespace pike::tools;
+using namespace std::chrono_literals;
 
-ToolCall Call(std::string id, std::string name, std::string args) {
-  return {.index = 0,
-          .id = std::move(id),
-          .name = std::move(name),
-          .arguments = std::move(args)};
-}
-
-RecoveryConfig FastRecovery(std::chrono::milliseconds base,
-                            std::chrono::milliseconds tick,
-                            std::uint32_t max_retries = 2,
-                            std::uint32_t max_compactions = 2) {
-  RecoveryConfig cfg;
-  cfg.max_retries = max_retries;
-  cfg.max_compactions = max_compactions;
-  cfg.base_retry_delay = base;
-  cfg.max_retry_delay = base * 4;
-  cfg.countdown_tick = tick;
-  return cfg;
+RecoveryConfig FastRec(std::chrono::milliseconds base,
+                       std::chrono::milliseconds tick,
+                       std::uint32_t retries = 2,
+                       std::uint32_t compactions = 2) {
+  return {.max_retries = retries,
+          .max_compactions = compactions,
+          .base_retry_delay = base,
+          .max_retry_delay = base * 4,
+          .countdown_tick = tick};
 }
 
 }  // namespace
 
-TEST_CASE(
-    "Prompt Run: multi-turn tool loop, error survival, and live streaming") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  WriteFile(workspace.Path() + "/target.txt", "before\n");
-
-  SUBCASE(
-      "reads, edits, persists details_json, and completes multi-turn loop") {
-    MockScript script;
-    script.turns = {
-        ToolTurn({TextDelta{.text = "Checking."},
-                  Call("c1", "read", R"({"path":"target.txt"})")}),
-        ToolTurn({Call(
-            "c2", "edit",
-            R"({"path":"target.txt","edits":[{"old_text":"before","new_text":"after"}]})")}),
-        TextTurn("Updated target."),
-    };
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-loop", {}};
+TEST_CASE("PromptRun: multi-turn loop, error survival, and bash framing") {
+  SUBCASE("reads, edits, persists details_json, and streams deltas") {
+    SessionHarness h{
+        {.turns =
+             {ToolTurn(
+                  {TextDelta{"Checking."},
+                   MakeToolCall("c1", "read", R"({"path":"target.txt"})")}),
+              ToolTurn({MakeToolCall(
+                  "c2", "edit",
+                  R"({"path":"target.txt","edits":[{"old_text":"before","new_text":"after"}]})")}),
+              TextTurn("Updated target.")}},
+        "s-loop",
+        {}};
+    WriteFile(h.workspace.Path() + "/target.txt", "before\n");
     std::string streamed;
-    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* d =
-                std::get_if<pike::session::AssistantTextDelta>(&p->payload)) {
-          streamed += d->text;
-        }
-      }
-    });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                            SubmitPrompt{"update"})
-                .has_value());
+    auto sub = OnPatch<AssistantTextDelta>(
+        h.coordinator, [&](const auto& d) { streamed += d.text; });
+    REQUIRE(h.Prompt("update").has_value());
     sub.Reset();
-    CHECK(ReadFile(workspace.Path() + "/target.txt") == "after\n");
-    CHECK(LastAssistantText(run.coordinator.Snapshot()) == "Updated target.");
+    CHECK(ReadFile(h.workspace.Path() + "/target.txt") == "after\n");
+    CHECK(LastAssistantText(h.Snapshot()) == "Updated target.");
     CHECK(streamed.find("Updated target.") != std::string::npos);
-
-    // Body-free read details_json persists in ConversationRecord.
-    bool saw_read_details = false;
-    for (const auto& entry : run.coordinator.Snapshot().records) {
-      if (const auto* tr = std::get_if<ToolExecutionRecord>(&entry.record);
-          tr != nullptr && tr->tool_name == "read") {
-        saw_read_details =
-            !tr->details_json.empty() &&
-            tr->details_json.find("\"file_identity\"") != std::string::npos &&
-            tr->details_json.find("before") == std::string::npos;
-      }
-    }
-    CHECK(saw_read_details);
+    const auto* tr = h.FindTool("c1");
+    REQUIRE(tr != nullptr);
+    CHECK_FALSE(tr->details_json.empty());
+    CHECK(tr->details_json.find("\"file_identity\"") != std::string::npos);
+    CHECK(tr->details_json.find("before") == std::string::npos);
   }
 
-  SUBCASE(
-      "tool failures feed back without aborting and provider errors fail "
-      "cleanly") {
-    MockScript script;
-    script.turns = {
-        ToolTurn({Call("bad", "read", R"({"path":"missing.txt"})")}),
-        TextTurn("handled error"),
-    };
-    SessionTestFixture::Run ok_run{
-        loop, pipeline, std::move(script), "s-tfail", {}};
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, ok_run.coordinator,
-                                            SubmitPrompt{"read missing"})
-                .has_value());
-    CHECK(LastAssistantText(ok_run.coordinator.Snapshot()) == "handled error");
+  SUBCASE("tool failures feed back, provider errors fail, and bash framing") {
+    SessionHarness ok{
+        {.turns = {ToolTurn({MakeToolCall("bad", "read",
+                                          R"({"path":"missing.txt"})"),
+                             MakeToolCall("sh_fail", "bash",
+                                          R"({"command":"echo oops; exit 3"})"),
+                             MakeToolCall("sh_bad", "bash",
+                                          R"({"command":"   "})")}),
+                   TextTurn("handled error")}},
+        "s-tfail"};
+    REQUIRE(ok.Prompt("read missing").has_value());
+    CHECK(LastAssistantText(ok.Snapshot()) == "handled error");
+    const auto* fail = ok.FindTool("sh_fail");
+    const auto* bad = ok.FindTool("sh_bad");
+    REQUIRE(fail != nullptr);
+    REQUIRE(bad != nullptr);
+    CHECK_FALSE(fail->success);
+    CHECK(fail->content == "oops\nCommand exited with code 3");
+    CHECK(fail->content.find("Error[") == std::string::npos);
+    CHECK(fail->error_code == "SubprocessFailed");
+    CHECK(fail->details_json.find("oops") == std::string::npos);
+    const auto fdet = ParseJson(fail->details_json);
+    CHECK_FALSE(fdet.Contains("output"));
+    CHECK(fdet.GetString("execution_stop") == "exited");
+    CHECK(fdet.GetInt64("exit_code") == 3);
+    CHECK_FALSE(bad->success);
+    CHECK(bad->content.starts_with("Error[InvalidArgument]: "));
+    CHECK(bad->error_code == "InvalidArgument");
 
-    MockScript err_script;
-    err_script.turns = {MockTurn{.terminal_error = pike::MakeError(
-                                     pike::ErrorCode::kAuthError, "bad key")}};
-    SessionTestFixture::Run err_run{
-        loop, pipeline, std::move(err_script), "s-aerr", {}};
-    const auto err_res = pike::test::SubmitPromptAndWait(
-        loop, err_run.coordinator, SubmitPrompt{"hi"});
-    REQUIRE_FALSE(err_res.has_value());
-    CHECK(err_res.error().code == pike::ErrorCode::kAuthError);
+    SessionHarness err{
+        {.turns = {ErrorTurn(ErrorCode::kAuthError, "bad key")}}, "s-aerr", {}};
+    CheckErr(err.Prompt("hi"), ErrorCode::kAuthError);
   }
 }
 
-TEST_CASE(
-    "PromptRun: interleaved thinking/text/tool_use blocks, vision gate, and "
-    "shell environment") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  WriteFile(workspace.Path() + "/pic.png", MakeMinimalPng(2, 2));
+TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+  WriteFile(ws.Path() + "/pic.png", MakeMinimalPng(2, 2));
 
   SUBCASE("preserves interleaved blocks and thought signatures") {
-    MockScript script;
-    script.turns = {
-        ToolTurn(
-            {ReasoningDelta{.text = "T1"},
-             ThinkingSignature{.signature = "sig1"}, TextDelta{.text = "P1"},
-             pike::ai::ToolCallDelta{
-                 .index = 0,
-                 .id = "c1",
-                 .name = "bash",
-                 .arguments_fragment = R"({"command":"true"})"},
-             ReasoningDelta{.text = "T2"},
-             ThinkingSignature{.signature = "sig2"}, TextDelta{.text = "P2"},
-             pike::ai::ToolCallDelta{
-                 .index = 1,
-                 .id = "c2",
-                 .name = "bash",
-                 .arguments_fragment = R"({"command":"true"})"},
-             Call("c1", "bash", R"({"command":"true"})"),
-             Call("c2", "bash", R"({"command":"true"})")}),
-        TextTurn("done"),
-    };
-    SessionTestFixture::Run run{loop,
-                                pipeline,
-                                std::move(script),
-                                "s-interleaved",
-                                {.model = "gemini"}};
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                            SubmitPrompt{"go"})
-                .has_value());
-    const AssistantTurnRecord* first = nullptr;
-    for (const auto& entry : run.coordinator.Snapshot().records) {
-      if (const auto* a = std::get_if<AssistantTurnRecord>(&entry.record)) {
-        first = a;
-        break;
-      }
-    }
-    REQUIRE(first != nullptr);
-    REQUIRE(first->blocks.size() == 6);
-    REQUIRE(first->tool_calls.size() == 2);
-    CHECK(first->tool_calls[0].thought_signature == "sig1");
-    CHECK(first->tool_calls[1].thought_signature == "sig2");
-    CHECK(run.models.Inference().RecordedRequests()[1].messages[1].blocks ==
-          first->blocks);
-  }
-
-  const auto has_image = [](const pike::ai::InferenceRequest& request) {
-    return std::ranges::any_of(request.messages, [](const auto& message) {
-      return std::ranges::any_of(message.content_blocks, [](const auto& block) {
-        return std::holds_alternative<pike::ai::ImageBlock>(block);
-      });
-    });
-  };
-
-  SUBCASE(
-      "text-only models and models with unknown capabilities receive no "
-      "images") {
-    for (const bool known_text_only : {true, false}) {
-      MockScript script;
-      if (known_text_only) {
-        script.models = {
-            {.id = "text-only",
-             .provider = "mock",
-             .input_modalities = {pike::ai::InputModality::kText}}};
-      }
-      script.turns = {ToolTurn({Call("img", "read", R"({"path":"pic.png"})")}),
-                      TextTurn("ok")};
-      SessionTestFixture::Run run{
-          loop,
-          pipeline,
-          std::move(script),
-          "s-gated",
-          {.model = known_text_only ? "text-only" : "unknown"}};
-      REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                              SubmitPrompt{"see"})
-                  .has_value());
-      const auto* entry = FindRecord<ToolExecutionRecord>(
-          run.coordinator.Snapshot(),
-          [](const auto& tool) { return tool.tool_call_id == "img"; });
-      REQUIRE(entry != nullptr);
-      CHECK_FALSE(std::get<ToolExecutionRecord>(entry->record).success);
-      REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
-      CHECK_FALSE(has_image(run.models.Inference().RecordedRequests().back()));
-    }
-  }
-
-  SUBCASE("models with vision receive images from read") {
-    MockScript vision;
-    vision.models = {{.id = "vis",
-                      .provider = "mock",
-                      .input_modalities = {pike::ai::InputModality::kText,
-                                           pike::ai::InputModality::kImage}}};
-    vision.turns = {ToolTurn({Call("img", "read", R"({"path":"pic.png"})")}),
-                    TextTurn("ok")};
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(vision), "s-vis", {.model = "vis"}};
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                            SubmitPrompt{"see"})
-                .has_value());
-    REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
-    CHECK(has_image(run.models.Inference().RecordedRequests().back()));
-  }
-
-  SUBCASE("model-invoked bash receives the session ID and model") {
-    MockScript script{
-        .turns = {
-            ToolTurn({Call(
-                "env", "bash",
-                R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
-            TextTurn("ok")}};
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-env", {.model = "mock-model"}};
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                            SubmitPrompt{"check env"})
-                .has_value());
-    const auto* entry = FindRecord<ToolExecutionRecord>(
-        run.coordinator.Snapshot(),
-        [](const auto& tool) { return tool.tool_call_id == "env"; });
-    REQUIRE(entry != nullptr);
-    CHECK(std::get<ToolExecutionRecord>(entry->record).content ==
-          "s-env|mock-model");
-  }
-
-  SUBCASE("operator shell commands do not inherit the session ID or model") {
-    const pike::test::ScopedEnv session_id_env{"PIKE_SESSION_ID", "leaked"};
-    const pike::test::ScopedEnv model_env{"PIKE_MODEL", "leaked"};
     SessionTestFixture::Run run{
         loop,
-        pipeline,
-        MockScript{},
+        pipe,
+        {.turns = {ToolTurn(
+                       {ReasoningDelta{"T1"}, ThinkingSignature{"sig1"},
+                        TextDelta{"P1"},
+                        ToolCallDelta{0, "c1", "bash", R"({"command":"true"})"},
+                        ReasoningDelta{"T2"}, ThinkingSignature{"sig2"},
+                        TextDelta{"P2"},
+                        ToolCallDelta{1, "c2", "bash", R"({"command":"true"})"},
+                        MakeToolCall("c1", "bash", R"({"command":"true"})"),
+                        MakeToolCall("c2", "bash", R"({"command":"true"})")}),
+                   TextTurn("done")}},
+        "s-interleaved",
+        {.model = "gemini"}};
+    REQUIRE(PromptSync(loop, run.coordinator, "go").has_value());
+    const auto* e = FindRecord<AssistantTurnRecord>(
+        run.coordinator.Snapshot(), [](const auto&) { return true; });
+    REQUIRE(e != nullptr);
+    const auto& first = std::get<AssistantTurnRecord>(e->record);
+    REQUIRE(first.blocks.size() == 6);
+    REQUIRE(first.tool_calls.size() == 2);
+    CHECK(first.tool_calls[0].thought_signature == "sig1");
+    CHECK(first.tool_calls[1].thought_signature == "sig2");
+    CHECK(run.models.Inference().RecordedRequests()[1].messages[1].blocks ==
+          first.blocks);
+  }
+
+  SUBCASE("vision gate allows images only for vision-capable models") {
+    auto has_img = [](const InferenceRequest& r) {
+      return std::ranges::any_of(r.messages, [](const auto& m) {
+        return std::ranges::any_of(m.content_blocks, [](const auto& b) {
+          return std::holds_alternative<ImageBlock>(b);
+        });
+      });
+    };
+    struct Case {
+      const char* name;
+      std::string model;
+      std::vector<ModelInfo> models;
+      bool ok;
+    };
+    const Case kCases[] = {
+        {"text_only",
+         "text-only",
+         {{.id = "text-only",
+           .provider = "mock",
+           .input_modalities = {InputModality::kText}}},
+         false},
+        {"unknown", "unknown", {}, false},
+        {"vision",
+         "vis",
+         {{.id = "vis",
+           .provider = "mock",
+           .input_modalities = {InputModality::kText, InputModality::kImage}}},
+         true},
+    };
+    for (const auto& tc : kCases) {
+      CAPTURE(tc.name);
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {ToolTurn({MakeToolCall("img", "read",
+                                            R"({"path":"pic.png"})")}),
+                     TextTurn("ok")},
+           .models = tc.models},
+          "s-vis",
+          {.model = tc.model}};
+      REQUIRE(PromptSync(loop, run.coordinator, "see").has_value());
+      const auto* rec = FindToolRecord(run.coordinator.Snapshot(), "img");
+      REQUIRE(rec != nullptr);
+      CHECK(rec->success == tc.ok);
+      REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
+      CHECK(has_img(run.models.Inference().RecordedRequests().back()) == tc.ok);
+    }
+  }
+
+  SUBCASE("model bash gets session env while operator bash strips it") {
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns =
+             {ToolTurn({MakeToolCall(
+                  "env", "bash",
+                  R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})")}),
+              TextTurn("ok")}},
+        "s-env",
+        {.model = "mock-model"}};
+    REQUIRE(PromptSync(loop, run.coordinator, "check").has_value());
+    const auto* rec = FindToolRecord(run.coordinator.Snapshot(), "env");
+    REQUIRE(rec != nullptr);
+    CHECK(rec->content == "s-env|mock-model");
+
+    const ScopedEnv sid{"PIKE_SESSION_ID", "leaked"},
+        mod{"PIKE_MODEL", "leaked"};
+    SessionTestFixture::Run ub{
+        loop,
+        pipe,
+        {},
         "s-user-bash",
-        {.model = "mock-model",
-         .user_bash_working_directory = workspace.Path()}};
-    REQUIRE(pike::test::SubmitUserBashAndWait(
-                loop, run.coordinator,
+        {.model = "mock-model", .user_bash_working_directory = ws.Path()}};
+    REQUIRE(SubmitUserBashAndWait(
+                loop, ub.coordinator,
                 RunUserBash{
                     .command =
                         R"(printf '[%s|%s]' "$PIKE_SESSION_ID" "$PIKE_MODEL")",
                     .exclude_from_context = true})
                 .has_value());
-    CHECK(FindRecord<pike::session::UserBashRecord>(
-              run.coordinator.Snapshot(), [](const auto& command) {
-                return command.output == "[|]";
-              }) != nullptr);
+    CHECK(FindRecord<UserBashRecord>(
+              ub.coordinator.Snapshot(),
+              [](const auto& c) { return c.output == "[|]"; }) != nullptr);
   }
 }
 
-TEST_CASE(
-    "PromptRun: tools promoted by search are visible on their branch and after "
-    "resume") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  auto make_order_tool = []() {
-    return pike::tools::DynamicTool{
-        .schema = {.name = "mcp__crm__lookup_order",
-                   .description = "Look up a customer order by ID",
-                   .parameters_json = R"({"type":"object"})"},
-        .exposure = pike::tools::ToolExposure::kDeferred,
-        .start = [](const pike::tools::ToolCallRequest&,
-                    pike::tools::DynamicTool::CompletionCallback done)
-            -> pike::AsyncOp {
-          done(pike::tools::DynamicToolResult{.content = "order #42"});
-          return {};
-        },
+TEST_CASE("PromptRun: tool_search promotion and resource reload deltas") {
+  SUBCASE("promoted tools survive resume and branch switches") {
+    EventLoop loop;
+    TempDir ws;
+    TempSessionDir sdir;
+    auto mk_ord = [] {
+      return MakeStaticDynamicTool("mcp__crm__lookup_order", "order #42",
+                                   ToolExposure::kDeferred, true, {},
+                                   "Look up a customer order by ID");
     };
-  };
-  auto has_tool = [](const std::vector<pike::ai::ToolSchema>& tools,
-                     std::string_view name) {
-    for (const auto& t : tools) {
-      if (t.name == name) return true;
+    auto has_t = [](const std::vector<ToolSchema>& ts, std::string_view n) {
+      return std::ranges::any_of(ts,
+                                 [&](const auto& t) { return t.name == n; });
+    };
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    REQUIRE(pipe.RegisterTool(mk_ord()).has_value());
+    pipe.SetActiveTools({"read", "bash", "tool_search"});
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {
+             ToolTurn({MakeToolCall("ts", "tool_search",
+                                    R"({"query":"customer order"})")}),
+             ToolTurn({MakeToolCall("ord", "mcp__crm__lookup_order", "{}")}),
+             TextTurn("done 1")}});
+    auto c = OpenDurableSession(loop, rt, pipe,
+                                SessionOpenSpec::New("ctx-delta", sdir.path()),
+                                {.model = "mock-model"});
+    REQUIRE(PromptSync(loop, *c, "find").has_value());
+    CHECK_FALSE(has_t(rt.Inference().RecordedRequests()[0].tools,
+                      "mcp__crm__lookup_order"));
+    CHECK(has_t(rt.Inference().RecordedRequests()[1].tools,
+                "mcp__crm__lookup_order"));
+    const std::string tip = c->Snapshot().active_cursor,
+                      loc = c->Snapshot().session_locator;
+    c.reset();
+
+    ToolPipeline rp{loop, {.workspace_root = ws.Path()}};
+    REQUIRE(rp.RegisterTool(mk_ord()).has_value());
+    auto rrt = ModelRuntime::CreateMock(
+        {.turns = {TextTurn("resumed"), TextTurn("root"),
+                   TextTurn("restored")}});
+    auto rc = OpenDurableSession(loop, rrt, rp,
+                                 SessionOpenSpec::Open(loc, sdir.path()));
+    for (const auto& [br, pr, exp] : std::initializer_list<
+             std::tuple<std::optional<std::string>, const char*, bool>>{
+             {std::nullopt, "on resumed", true},
+             {std::string{""}, "on new branch", false},
+             {tip, "back on original", true}}) {
+      CAPTURE(pr);
+      if (br) REQUIRE(rc->Submit(SwitchBranch{.record_id = *br}).has_value());
+      REQUIRE(PromptSync(loop, *rc, pr).has_value());
+      CHECK(has_t(rrt.Inference().RecordedRequests().back().tools,
+                  "mcp__crm__lookup_order") == exp);
     }
-    return false;
-  };
-
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  REQUIRE(pipeline.RegisterTool(make_order_tool()).has_value());
-  pipeline.SetActiveTools({"read", "bash", "tool_search"});
-
-  MockScript script;
-  script.turns = {
-      ToolTurn({Call("ts", "tool_search", R"({"query":"customer order"})")}),
-      ToolTurn({Call("ord", "mcp__crm__lookup_order", "{}")}),
-      TextTurn("done 1"),
-  };
-  pike::test::TempSessionDir session_dir;
-  auto adapter = ModelRuntime::CreateMock(std::move(script));
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  auto owned_coord = pike::test::OpenDurableSession(
-      loop, adapter, pipeline,
-      pike::session::SessionOpenSpec::New("ctx-delta", session_dir.path()),
-      cfg);
-  auto& coord = *owned_coord;
-
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"find"})
-              .has_value());
-  CHECK_FALSE(has_tool(adapter.Inference().RecordedRequests()[0].tools,
-                       "mcp__crm__lookup_order"));
-  CHECK(has_tool(adapter.Inference().RecordedRequests()[1].tools,
-                 "mcp__crm__lookup_order"));
-  const std::string promoted_tip = coord.Snapshot().active_cursor;
-
-  // A fresh pipeline restores promoted tools on resume and branch switches.
-  const std::string locator = coord.Snapshot().session_locator;
-  owned_coord.reset();
-  pike::tools::ToolPipeline resumed_pipe{loop,
-                                         {.workspace_root = workspace.Path()}};
-  REQUIRE(resumed_pipe.RegisterTool(make_order_tool()).has_value());
-  auto resumed_adapter = ModelRuntime::CreateMock(MockScript{
-      .turns = {TextTurn("resumed"), TextTurn("root"), TextTurn("restored")}});
-  auto resumed_coord = pike::test::OpenDurableSession(
-      loop, resumed_adapter, resumed_pipe,
-      pike::session::SessionOpenSpec::Open(locator, session_dir.path()));
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
-                                          SubmitPrompt{"on the resumed branch"})
-              .has_value());
-  CHECK(has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
-                 "mcp__crm__lookup_order"));
-  REQUIRE(resumed_coord->Submit(SessionCommand{SwitchBranch{.record_id = ""}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, *resumed_coord,
-                                          SubmitPrompt{"on a new branch"})
-              .has_value());
-  CHECK_FALSE(
-      has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
-               "mcp__crm__lookup_order"));
-  REQUIRE(resumed_coord
-              ->Submit(SessionCommand{SwitchBranch{.record_id = promoted_tip}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(
-              loop, *resumed_coord, SubmitPrompt{"back on the original branch"})
-              .has_value());
-  CHECK(has_tool(resumed_adapter.Inference().RecordedRequests().back().tools,
-                 "mcp__crm__lookup_order"));
-}
-
-TEST_CASE(
-    "Prompt Run: resource reload delivers changed and removed system prompt "
-    "sections via append-only Runtime Context Delta") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  TempDir config_dir;
-  REQUIRE(::mkdir((workspace.Path() + "/.pike").c_str(), 0755) == 0);
-  WriteFile(workspace.Path() + "/AGENTS.md", "STABLE_RULES_DO_NOT_REDUMP\n");
-  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V1\n");
-
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  cfg.resources = {.cwd = workspace.Path(),
-                   .config_dir = config_dir.Path(),
-                   .project_trust_override = true};
-  SessionTestFixture::Run run{
-      loop, pipeline,
-      MockScript{.turns = {TextTurn("initial"), TextTurn("updated"),
-                           TextTurn("removed"), TextTurn("steady")}},
-      "s-resource-reload", cfg};
-  auto& coord = run.coordinator;
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"initial"})
-              .has_value());
-  WriteFile(workspace.Path() + "/.pike/APPEND_SYSTEM.md", "APPEND_V2\n");
-  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t2"})
-              .has_value());
-
-  REQUIRE(::unlink((workspace.Path() + "/.pike/APPEND_SYSTEM.md").c_str()) ==
-          0);
-  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t3"})
-              .has_value());
-
-  REQUIRE(coord.Submit(SessionCommand{pike::session::ReloadResources{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"t4"})
-              .has_value());
-
-  REQUIRE(run.models.Inference().RecordedRequests().size() == 4);
-  const auto& req0 = run.models.Inference().RecordedRequests()[0];
-  const auto& req1 = run.models.Inference().RecordedRequests()[1];
-  const auto& req2 = run.models.Inference().RecordedRequests()[2];
-  const auto& req3 = run.models.Inference().RecordedRequests()[3];
-
-  // Session Genesis freezes the initial system prompt verbatim across reloads.
-  CHECK(req0.system.find("STABLE_RULES_DO_NOT_REDUMP") != std::string::npos);
-  CHECK(req0.system.find("APPEND_V1") != std::string::npos);
-  CHECK(req1.system == req0.system);
-  CHECK(req2.system == req0.system);
-  CHECK(req3.system == req0.system);
-
-  // Turn 2 appends an update delta containing APPEND_V2 without re-dumping
-  // unchanged sections.
-  REQUIRE(req1.messages.size() == req0.messages.size() + 3);
-  CHECK(req1.messages[0] == req0.messages[0]);
-  const std::string& update_delta = req1.messages[2].content;
-  CHECK(update_delta.find("APPEND_V2") != std::string::npos);
-  CHECK(update_delta.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
-
-  // Turn 3 keeps the prior prefix byte-identical and appends a removal delta
-  // without re-dumping unchanged sections or stale APPEND_V2 content.
-  REQUIRE(req2.messages.size() == req1.messages.size() + 3);
-  for (std::size_t i = 0; i < req1.messages.size(); ++i) {
-    CHECK(req2.messages[i] == req1.messages[i]);
-  }
-  const std::string& removal_delta = req2.messages[5].content;
-  CHECK_FALSE(removal_delta.empty());
-  CHECK(removal_delta.find("STABLE_RULES_DO_NOT_REDUMP") == std::string::npos);
-  CHECK(removal_delta.find("APPEND_V2") == std::string::npos);
-
-  // Turn 4 after an unchanged reload appends no extra delta message.
-  REQUIRE(req3.messages.size() == req2.messages.size() + 2);
-  for (std::size_t i = 0; i < req2.messages.size(); ++i) {
-    CHECK(req3.messages[i] == req2.messages[i]);
-  }
-}
-
-TEST_CASE(
-    "PromptRun recovery: retry backoff, transient codes and backoff "
-    "interrupt") {
-  SUBCASE(
-      "rate-limit retry does not rerun tools and projects countdown; partial "
-      "output does not retry") {
-    SessionTestFixture fixture;
-    auto& [loop, workspace, pipeline] = fixture;
-
-    pike::Error rl =
-        pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
-    rl.retry_after_ms = 25;
-    MockScript script;
-    script.turns = {
-        ToolTurn({BashCall("c1", "printf x >> side.txt")}),
-        MockTurn{.terminal_error = rl},
-        TextTurn("recovered"),
-    };
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-    SessionCoordinator::Config cfg;
-    cfg.model = "mock-model";
-    cfg.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                std::chrono::milliseconds{5});
-    auto owned_coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
-                                                       "s-retry", cfg);
-    auto& coord = *owned_coord;
-
-    std::vector<ReadModelPatch> patches;
-    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev))
-        patches.push_back(*p);
-    });
-    const auto t0 = pike::EventLoop::Now();
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    sub.Reset();
-    CHECK(pike::EventLoop::Now() - t0 >= std::chrono::milliseconds{25});
-    CHECK(ReadFile(workspace.Path() + "/side.txt") == "x");
-    CHECK(LastAssistantText(coord.Snapshot()) == "recovered");
-    CHECK(CountPatches<RecoveryRetryScheduled>(patches) == 1);
-    CHECK(CountPatches<RecoveryRetryCountdown>(patches) >= 1);
-    CHECK(CountPatches<RecoveryRetryStarted>(patches) == 1);
-
-    // Partial output emitted before a transient error is never
-    // replayed/retried.
-    MockScript partial_script;
-    partial_script.turns = {
-        MockTurn{.events = {TextDelta{.text = "partial"}},
-                 .terminal_error = rl},
-        TextTurn("must not run"),
-    };
-    SessionTestFixture::Run partial_run{
-        loop, pipeline, std::move(partial_script), "s-partial", cfg};
-    CHECK_FALSE(pike::test::SubmitPromptAndWait(loop, partial_run.coordinator,
-                                                SubmitPrompt{"go"})
-                    .has_value());
-    CHECK(partial_run.models.Inference().RecordedRequests().size() == 1);
   }
 
-  SUBCASE(
-      "exponential backoff clamps to max_retry_delay; transient vs "
-      "non-transient codes") {
-    SessionTestFixture fixture;
-    auto& [loop, workspace, pipeline] = fixture;
-    MockScript script;
-    for (int i = 0; i < 4; ++i) {
-      script.turns.push_back(
-          MockTurn{.terminal_error = pike::MakeError(
-                       pike::ErrorCode::kUpstreamServerError, "503")});
+  SUBCASE("resource reload delivers changed/removed sections via deltas") {
+    TempDir cd;
+    SessionTestFixture f;
+    WriteFileWithParents(f.workspace.Path() + "/AGENTS.md",
+                         "STABLE_RULES_DO_NOT_REDUMP\n");
+    const std::string ap = f.workspace.Path() + "/.pike/APPEND_SYSTEM.md";
+    WriteFileWithParents(ap, "APPEND_V1\n");
+    SessionTestFixture::Run run{
+        f.loop,
+        f.pipeline,
+        {.turns = {TextTurn("initial"), TextTurn("updated"),
+                   TextTurn("removed"), TextTurn("steady")}},
+        "s-reload",
+        {.model = "mock-model",
+         .resources =
+             config::ResourceLoaderOptions{.cwd = f.workspace.Path(),
+                                           .config_dir = cd.Path(),
+                                           .project_trust_override = true}}};
+    auto& c = run.coordinator;
+    REQUIRE(PromptSync(f.loop, c, "initial").has_value());
+    WriteFile(ap, "APPEND_V2\n");
+    REQUIRE(c.Submit(ReloadResources{}).has_value());
+    REQUIRE(PromptSync(f.loop, c, "t2").has_value());
+    REQUIRE(::unlink(ap.c_str()) == 0);
+    REQUIRE(c.Submit(ReloadResources{}).has_value());
+    REQUIRE(PromptSync(f.loop, c, "t3").has_value());
+    REQUIRE(c.Submit(ReloadResources{}).has_value());
+    REQUIRE(PromptSync(f.loop, c, "t4").has_value());
+
+    const auto reqs = run.models.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 4);
+    CheckContainsAll(reqs[0].system,
+                     {"STABLE_RULES_DO_NOT_REDUMP", "APPEND_V1"});
+    for (std::size_t i = 1; i < 4; ++i) {
+      CAPTURE(i);
+      CHECK(reqs[i].system == reqs[0].system);
     }
-    auto adapter = ModelRuntime::CreateMock(std::move(script));
-    SessionCoordinator::Config cfg;
-    cfg.recovery.max_retries = 3;
-    cfg.recovery.base_retry_delay = std::chrono::milliseconds{4};
-    cfg.recovery.max_retry_delay = std::chrono::milliseconds{12};
-    cfg.recovery.countdown_tick = std::chrono::milliseconds{2};
-    auto owned_coord =
-        pike::test::OpenInMemorySession(loop, adapter, pipeline, "s-exp", cfg);
-    auto& coord = *owned_coord;
+    REQUIRE(reqs[1].messages.size() == reqs[0].messages.size() + 3);
+    CHECK(reqs[1].messages[0] == reqs[0].messages[0]);
+    CHECK(reqs[1].messages[2].content.find("APPEND_V2") != std::string::npos);
+    CHECK(reqs[1].messages[2].content.find("STABLE_RULES_DO_NOT_REDUMP") ==
+          std::string::npos);
 
-    std::vector<std::uint64_t> delays;
-    auto sub = coord.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (const auto* s = std::get_if<RecoveryRetryScheduled>(&p->payload)) {
-          delays.push_back(s->delay_ms);
-        }
+    auto chk_pref = [&](std::size_t a, std::size_t b, std::size_t delta) {
+      REQUIRE(reqs[b].messages.size() == reqs[a].messages.size() + delta);
+      for (std::size_t i = 0; i < reqs[a].messages.size(); ++i) {
+        CAPTURE(b);
+        CAPTURE(i);
+        CHECK(reqs[b].messages[i] == reqs[a].messages[i]);
       }
-    });
-    const auto res =
-        pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"});
+    };
+    chk_pref(1, 2, 3);
+    CHECK_FALSE(reqs[2].messages[5].content.empty());
+    CheckContainsNone(reqs[2].messages[5].content,
+                      {"STABLE_RULES_DO_NOT_REDUMP", "APPEND_V2"});
+    chk_pref(2, 3, 2);
+  }
+}
+
+TEST_CASE("PromptRun recovery: retry backoff, transient codes, interrupt") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE("rate-limit retry skips tools; partial output never retries") {
+    Error rl = MakeError(ErrorCode::kRateLimited, "slow down");
+    rl.retry_after_ms = 25;
+    SessionCoordinator::Config cfg{.model = "mock-model",
+                                   .recovery = FastRec(1ms, 5ms)};
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ToolTurn({BashCall("c1", "printf x >> side.txt")}),
+                   {.terminal_error = rl},
+                   TextTurn("recovered")}},
+        "s-retry",
+        cfg};
+    StreamRecorder rec{run.coordinator};
+    const auto t0 = EventLoop::Now();
+    REQUIRE(PromptSync(loop, run.coordinator, "go").has_value());
+    rec.Reset();
+    CHECK(EventLoop::Now() - t0 >= 25ms);
+    CHECK(ReadFile(ws.Path() + "/side.txt") == "x");
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) == "recovered");
+    CHECK(CountPatches<RecoveryRetryScheduled>(rec.Captured().patches) == 1);
+    CHECK(CountPatches<RecoveryRetryCountdown>(rec.Captured().patches) >= 1);
+    CHECK(CountPatches<RecoveryRetryStarted>(rec.Captured().patches) == 1);
+
+    SessionTestFixture::Run part{
+        loop,
+        pipe,
+        {.turns = {{.events = {TextDelta{"partial"}}, .terminal_error = rl},
+                   TextTurn("must not run")}},
+        "s-partial",
+        cfg};
+    CHECK_FALSE(PromptSync(loop, part.coordinator, "go").has_value());
+    CHECK(part.models.Inference().RecordedRequests().size() == 1);
+  }
+
+  SUBCASE("backoff clamping, transient vs non-transient, backoff interrupt") {
+    MockScript exp;
+    for (int i = 0; i < 4; ++i)
+      exp.turns.push_back(ErrorTurn(ErrorCode::kUpstreamServerError, "503"));
+    SessionTestFixture::Run run{loop,
+                                pipe,
+                                std::move(exp),
+                                "s-exp",
+                                {.recovery = {.max_retries = 3,
+                                              .base_retry_delay = 4ms,
+                                              .max_retry_delay = 12ms,
+                                              .countdown_tick = 2ms}}};
+    std::vector<std::uint64_t> delays;
+    auto sub = OnPatch<RecoveryRetryScheduled>(
+        run.coordinator, [&](const auto& s) { delays.push_back(s.delay_ms); });
+    REQUIRE_FALSE(PromptSync(loop, run.coordinator, "go").has_value());
     sub.Reset();
-    REQUIRE_FALSE(res.has_value());
     CHECK(delays == std::vector<std::uint64_t>{4, 8, 12});
 
-    // Transient codes retry; non-transient fail immediately.
-    for (const auto code :
-         {pike::ErrorCode::kNetworkError, pike::ErrorCode::kTimeout,
-          pike::ErrorCode::kRateLimited}) {
-      MockScript s;
-      s.turns = {MockTurn{.terminal_error = pike::MakeError(code, "t")},
-                 TextTurn("ok")};
+    for (const auto& [code, ret] :
+         std::initializer_list<std::pair<ErrorCode, bool>>{
+             {ErrorCode::kNetworkError, true},
+             {ErrorCode::kTimeout, true},
+             {ErrorCode::kRateLimited, true},
+             {ErrorCode::kAuthError, false},
+             {ErrorCode::kUpstreamBadRequest, false},
+             {ErrorCode::kCancelled, false}}) {
+      CAPTURE(code);
       SessionTestFixture::Run r{
           loop,
-          pipeline,
-          std::move(s),
-          "s-tr",
-          {.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                    std::chrono::milliseconds{1}, 1)}};
-      CHECK(pike::test::SubmitPromptAndWait(loop, r.coordinator,
-                                            SubmitPrompt{"g"})
-                .has_value());
+          pipe,
+          {.turns = {ErrorTurn(code, "err"), TextTurn("ok")}},
+          "s-code",
+          {.recovery = FastRec(1ms, 1ms, ret ? 1 : 2)}};
+      CHECK(PromptSync(loop, r.coordinator, "g").has_value() == ret);
+      if (!ret) CHECK(r.models.Inference().RecordedRequests().size() == 1);
     }
-    for (const auto code :
-         {pike::ErrorCode::kAuthError, pike::ErrorCode::kUpstreamBadRequest,
-          pike::ErrorCode::kCancelled}) {
-      MockScript s;
-      s.turns = {MockTurn{.terminal_error = pike::MakeError(code, "nt")},
-                 TextTurn("nope")};
-      SessionTestFixture::Run r{
-          loop,
-          pipeline,
-          std::move(s),
-          "s-nt",
-          {.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                    std::chrono::milliseconds{1}, 2)}};
-      CHECK_FALSE(pike::test::SubmitPromptAndWait(loop, r.coordinator,
-                                                  SubmitPrompt{"g"})
-                      .has_value());
-      CHECK(r.models.Inference().RecordedRequests().size() == 1);
-    }
-  }
 
-  SUBCASE("interrupt during retry backoff ends immediately without waiting") {
-    SessionTestFixture fixture;
-    auto& [loop, workspace, pipeline] = fixture;
-    MockScript script;
-    script.turns = {
-        MockTurn{.terminal_error =
-                     pike::MakeError(pike::ErrorCode::kRateLimited, "429")},
-        TextTurn("should not run"),
-    };
-    SessionCoordinator::Config cfg;
-    cfg.recovery = FastRecovery(std::chrono::milliseconds{5000},
-                                std::chrono::milliseconds{500}, 2);
-    SessionTestFixture::Run run{loop, pipeline, std::move(script), "s-int",
-                                cfg};
-    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
-      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-        if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
-          CHECK(run.coordinator.Submit(SessionCommand{InterruptRun{}})
-                    .has_value());
-        }
-      }
+    SessionTestFixture::Run irun{
+        loop,
+        pipe,
+        {.turns = {ErrorTurn(ErrorCode::kRateLimited, "429"),
+                   TextTurn("should not run")}},
+        "s-int",
+        {.recovery = FastRec(5000ms, 500ms, 2)}};
+    auto isub = OnFirstPatch<RecoveryRetryScheduled>(irun.coordinator, [&] {
+      CHECK(irun.coordinator.Submit(InterruptRun{}).has_value());
     });
-    const auto t0 = pike::EventLoop::Now();
-    const auto res = pike::test::SubmitPromptAndWait(loop, run.coordinator,
-                                                     SubmitPrompt{"go"});
-    sub.Reset();
-    CHECK(pike::EventLoop::Now() - t0 < std::chrono::seconds{2});
-    REQUIRE_FALSE(res.has_value());
-    CHECK(run.coordinator.Snapshot().last_outcome ==
-          pike::session::RunOutcome::kAborted);
+    const auto t0 = EventLoop::Now();
+    REQUIRE_FALSE(PromptSync(loop, irun.coordinator, "go").has_value());
+    isub.Reset();
+    CHECK(EventLoop::Now() - t0 < 2s);
+    CHECK(irun.coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
   }
-}
-
-TEST_CASE(
-    "Prompt Run: tool-rendered Command Execution failures omit framework error "
-    "prefix while validation errors keep it") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-
-  MockScript script;
-  script.turns = {
-      MockTurn{.events = {Call("sh_fail", "bash",
-                               R"({"command":"echo oops; exit 3"})"),
-                          Call("sh_bad", "bash", R"({"command":"   "})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "handled"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-  };
-  auto adapter = ModelRuntime::CreateMock(std::move(script));
-  auto owned_coord = pike::test::OpenInMemorySession(
-      loop, adapter, pipeline, "s-bash-err-pres", {.model = "mock-model"});
-  auto& coordinator = *owned_coord;
-
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
-                                          SubmitPrompt{"run bash"})
-              .has_value());
-
-  std::unordered_map<std::string, ToolExecutionRecord> tools;
-  for (const auto& entry : coordinator.Snapshot().records) {
-    if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
-      tools[tool->tool_call_id] = *tool;
-    }
-  }
-  REQUIRE(tools.contains("sh_fail"));
-  REQUIRE(tools.contains("sh_bad"));
-
-  const ToolExecutionRecord& fail = tools.at("sh_fail");
-  CHECK(fail.success == false);
-  CHECK(fail.content == "oops\nCommand exited with code 3");
-  CHECK(fail.content.find("Error[") == std::string::npos);
-  CHECK(fail.error_code == "SubprocessFailed");
-  CHECK(fail.details_json.find("oops") == std::string::npos);
-  const auto fail_det = pike::test::ParseJson(fail.details_json);
-  CHECK_FALSE(fail_det.Contains("output"));
-  CHECK(fail_det.GetString("execution_stop") == "exited");
-  CHECK(fail_det.GetInt64("exit_code") == 3);
-
-  const ToolExecutionRecord& bad = tools.at("sh_bad");
-  CHECK(bad.success == false);
-  CHECK(bad.content.starts_with("Error[InvalidArgument]: "));
-  CHECK(bad.error_code == "InvalidArgument");
 }

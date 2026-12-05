@@ -1,8 +1,10 @@
 #pragma once
 
+#include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 
 #include <coroutine>
 #include <cstddef>
@@ -389,14 +391,11 @@ class SleepAwaiter {
  public:
   SleepAwaiter(EventLoop& loop, EventLoop::Milliseconds delay,
                CancelToken token) noexcept
-      : loop_(loop), delay_(delay), token_(std::move(token)) {}
+      : delay_(delay), token_(std::move(token)), timer_(loop) {}
 
   ~SleepAwaiter() {
     cancel_reg_.Reset();
-    if (timer_id_ != 0) {
-      (void)loop_.CancelTimer(timer_id_);
-      timer_id_ = 0;
-    }
+    timer_.Reset();
   }
 
   SleepAwaiter(const SleepAwaiter&) = delete;
@@ -414,23 +413,15 @@ class SleepAwaiter {
 
   void await_suspend(std::coroutine_handle<> awaiting) {
     continuation_ = awaiting;
-    timer_id_ = loop_.ScheduleTimerAfter(delay_, [this]() {
-      timer_id_ = 0;
+    timer_.ScheduleAfter(delay_, [this]() {
       cancel_reg_.Reset();
       continuation_.resume();
     });
     if (token_.CanBeCancelled()) {
       cancel_reg_ = token_.OnCancel([this]() {
         cancelled_ = true;
-        if (timer_id_ != 0) {
-          (void)loop_.CancelTimer(timer_id_);
-          timer_id_ = 0;
-        }
-        timer_id_ =
-            loop_.ScheduleTimerAfter(EventLoop::Milliseconds{0}, [this]() {
-              timer_id_ = 0;
-              continuation_.resume();
-            });
+        timer_.ScheduleAfter(EventLoop::Milliseconds{0},
+                             [this]() { continuation_.resume(); });
       });
     }
   }
@@ -444,13 +435,12 @@ class SleepAwaiter {
   }
 
  private:
-  EventLoop& loop_;
   EventLoop::Milliseconds delay_;
   CancelToken token_;
-  OpId timer_id_{0};
-  CancelToken::Registration cancel_reg_{};
   std::coroutine_handle<> continuation_{};
   bool cancelled_{false};
+  ScopedLoopTimer timer_;
+  CancelToken::Registration cancel_reg_{};
 };
 
 template <typename T>

@@ -4,11 +4,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -16,8 +14,6 @@
 namespace pike::tui {
 namespace {
 
-// Single source of truth for built-in slash commands: drives completion,
-// `/help`, and running-vs-idle command admission.
 constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/clone", "clone the current session into a new session", false},
     {"/compact", "record a compaction boundary", false},
@@ -47,216 +43,218 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/trust", "manage project trust for this workspace", false},
 });
 
-bool IsSkippedDirectory(std::string_view name) {
-  return name == ".git" || name == "node_modules" || name == "build" ||
-         name == "out" || name == ".cache" || name == ".venv" ||
-         name == "venv" || name == "target" || name == "dist" ||
-         name == "__pycache__" || name == "vendor";
-}
+constexpr std::array<std::string_view, 11> kSkippedDirs = {
+    ".git", "node_modules", "build", "out",         ".cache", ".venv",
+    "venv", "target",       "dist",  "__pycache__", "vendor",
+};
 
+bool IsSkippedDir(std::string_view name) {
+  return std::find(kSkippedDirs.begin(), kSkippedDirs.end(), name) !=
+         kSkippedDirs.end();
+}
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
-
-bool IsQuerySeparator(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
-         c == '\v' || c == '/';
-}
-
-bool IsOpeningWrapper(char c) {
+bool IsQuerySep(char c) { return pike::IsAsciiSpace(c) || c == '/'; }
+bool IsOpenWrap(char c) {
   return c == '(' || c == '[' || c == '{' || c == '<' || c == '`';
 }
-
-bool IsFuzzyBoundaryPrev(char c) {
-  return IsQuerySeparator(c) || c == '-' || c == '_' || c == '.' || c == ':';
+bool IsBoundaryPrev(char c) {
+  return IsQuerySep(c) || c == '-' || c == '_' || c == '.' || c == ':';
 }
 
-using pike::ToLowerAscii;
-
-std::int64_t ScorePositionsTenths(std::string_view text_lower,
-                                  const std::vector<std::size_t>& positions) {
-  std::int64_t score = 0;
-  std::size_t last_match = 0;
+std::int64_t ScorePositionsTenths(std::string_view text,
+                                  const std::vector<std::size_t>& pos) {
+  std::int64_t score = 0, consecutive = 0;
+  std::size_t last = 0;
   bool has_last = false;
-  std::int64_t consecutive = 0;
-
-  for (const std::size_t idx : positions) {
-    if (has_last && last_match + 1 == idx) {
-      ++consecutive;
-      score -= consecutive * 50;
+  for (const std::size_t idx : pos) {
+    if (has_last && last + 1 == idx) {
+      score -= (++consecutive) * 50;
     } else {
       consecutive = 0;
-      if (has_last) {
-        score += static_cast<std::int64_t>(idx - last_match - 1) * 20;
-      }
+      if (has_last) score += static_cast<std::int64_t>(idx - last - 1) * 20;
     }
-    if (idx == 0 || IsFuzzyBoundaryPrev(text_lower[idx - 1])) {
-      score -= 100;
-    }
+    if (idx == 0 || IsBoundaryPrev(text[idx - 1])) score -= 100;
     score += static_cast<std::int64_t>(idx);
-    last_match = idx;
+    last = idx;
     has_last = true;
   }
   return score;
 }
 
-std::optional<std::int64_t> MatchTokenTenths(std::string_view query_lower,
-                                             std::string_view text_lower) {
-  if (query_lower.empty()) {
-    return 0;
+std::optional<std::int64_t> MatchTokenTenths(std::string_view q,
+                                             std::string_view t) {
+  if (q.empty()) return 0;
+  if (q.size() > t.size()) return std::nullopt;
+  std::vector<std::size_t> pos;
+  pos.reserve(q.size());
+  std::size_t from = 0;
+  for (const char ch : q) {
+    const std::size_t f = t.find(ch, from);
+    if (f == std::string_view::npos) return std::nullopt;
+    pos.push_back(f);
+    from = f + 1;
   }
-  if (query_lower.size() > text_lower.size()) {
-    return std::nullopt;
+  std::int64_t best = ScorePositionsTenths(t, pos);
+  for (std::size_t s = t.find(q); s != std::string_view::npos;
+       s = t.find(q, s + 1)) {
+    for (std::size_t k = 0; k < pos.size(); ++k) pos[k] = s + k;
+    best = std::min(best, ScorePositionsTenths(t, pos));
   }
-
-  std::vector<std::size_t> positions;
-  positions.reserve(query_lower.size());
-  std::size_t search_from = 0;
-  for (const char qch : query_lower) {
-    const std::size_t found = text_lower.find(qch, search_from);
-    if (found == std::string_view::npos) {
-      return std::nullopt;
-    }
-    positions.push_back(found);
-    search_from = found + 1;
-  }
-
-  std::int64_t best = ScorePositionsTenths(text_lower, positions);
-
-  // Also test every contiguous substring occurrence and keep the lowest score.
-  std::size_t start = text_lower.find(query_lower);
-  while (start != std::string_view::npos) {
-    for (std::size_t k = 0; k < positions.size(); ++k) {
-      positions[k] = start + k;
-    }
-    best = std::min(best, ScorePositionsTenths(text_lower, positions));
-    start = text_lower.find(query_lower, start + 1);
-  }
-
-  if (query_lower == text_lower) {
-    best -= 1000;
-  }
+  if (q == t) best -= 1000;
   return best;
 }
 
-std::string SwapAlphaNumeric(std::string_view token_lower) {
-  if (token_lower.size() < 2) {
-    return {};
-  }
-  const auto is_letter = [](char c) { return c >= 'a' && c <= 'z'; };
-  const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-
+std::string SwapAlphaNumeric(std::string_view tok) {
+  if (tok.size() < 2) return {};
+  auto is_a = [](char c) { return c >= 'a' && c <= 'z'; };
+  auto is_d = [](char c) { return c >= '0' && c <= '9'; };
+  const bool starts_alpha = is_a(tok.front());
+  if (!starts_alpha && !is_d(tok.front())) return {};
+  auto first_fn = [&](char c) { return starts_alpha ? is_a(c) : is_d(c); };
+  auto second_fn = [&](char c) { return starts_alpha ? is_d(c) : is_a(c); };
   std::size_t split = 0;
-  if (is_letter(token_lower.front())) {
-    while (split < token_lower.size() && is_letter(token_lower[split])) {
-      ++split;
-    }
-    if (split == 0 || split == token_lower.size()) {
-      return {};
-    }
-    for (std::size_t i = split; i < token_lower.size(); ++i) {
-      if (!is_digit(token_lower[i])) {
-        return {};
-      }
-    }
-    return std::string{token_lower.substr(split)} +
-           std::string{token_lower.substr(0, split)};
+  while (split < tok.size() && first_fn(tok[split])) ++split;
+  if (split == 0 || split == tok.size()) return {};
+  for (std::size_t i = split; i < tok.size(); ++i) {
+    if (!second_fn(tok[i])) return {};
   }
-  if (is_digit(token_lower.front())) {
-    while (split < token_lower.size() && is_digit(token_lower[split])) {
-      ++split;
-    }
-    if (split == 0 || split == token_lower.size()) {
-      return {};
-    }
-    for (std::size_t i = split; i < token_lower.size(); ++i) {
-      if (!is_letter(token_lower[i])) {
-        return {};
-      }
-    }
-    return std::string{token_lower.substr(split)} +
-           std::string{token_lower.substr(0, split)};
-  }
-  return {};
+  return std::string{tok.substr(split)} + std::string{tok.substr(0, split)};
 }
 
-std::optional<std::int64_t> MatchSingleTokenWithSwap(
-    std::string_view token_lower, std::string_view text_lower) {
-  if (const auto primary = MatchTokenTenths(token_lower, text_lower);
-      primary.has_value()) {
-    return primary;
-  }
-  const std::string swapped = SwapAlphaNumeric(token_lower);
-  if (swapped.empty()) {
-    return std::nullopt;
-  }
-  if (const auto swapped_match = MatchTokenTenths(swapped, text_lower);
-      swapped_match.has_value()) {
-    return *swapped_match + 50;
+std::optional<std::int64_t> MatchTokenWithSwap(std::string_view tok,
+                                               std::string_view text) {
+  if (const auto m = MatchTokenTenths(tok, text)) return m;
+  if (const std::string sw = SwapAlphaNumeric(tok); !sw.empty()) {
+    if (const auto m = MatchTokenTenths(sw, text)) return *m + 50;
   }
   return std::nullopt;
 }
 
-struct ScoredItem {
+struct ScoredCompletion {
   CompletionItem item{};
   double score{0.0};
+  bool deprioritized{false};
 };
+
+std::vector<CompletionItem> FinalizeScored(std::vector<ScoredCompletion>& s,
+                                           std::size_t max_results = 0) {
+  std::sort(s.begin(), s.end(), [](const auto& a, const auto& b) {
+    if (a.deprioritized != b.deprioritized) return !a.deprioritized;
+    return a.score != b.score ? a.score < b.score
+                              : a.item.insert < b.item.insert;
+  });
+  if (max_results > 0 && s.size() > max_results) s.resize(max_results);
+  std::vector<CompletionItem> out;
+  out.reserve(s.size());
+  for (auto& e : s) out.push_back(std::move(e.item));
+  return out;
+}
+
+struct CachedWorkspaceEntry {
+  std::string relative{}, insert{};
+  bool directory{false};
+};
+struct WorkspaceScanCacheEntry {
+  std::string root{};
+  int max_entries{0}, max_depth{0};
+  std::chrono::steady_clock::time_point expires_at{};
+  std::vector<CachedWorkspaceEntry> entries{};
+};
+
+const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
+    const std::string& root_str, int max_entries, int max_depth) {
+  static std::vector<WorkspaceScanCacheEntry> cache;
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& e : cache) {
+    if (e.root == root_str && e.max_entries == max_entries &&
+        e.max_depth == max_depth && now < e.expires_at) {
+      return &e.entries;
+    }
+  }
+  std::error_code ec;
+  const std::filesystem::path root{root_str};
+  if (!std::filesystem::is_directory(root, ec) || ec) return nullptr;
+  struct PendingDir {
+    std::filesystem::path path;
+    std::string rel;
+    int depth;
+  };
+  std::vector<CachedWorkspaceEntry> scanned;
+  std::vector<PendingDir> stack{{root, "", 0}};
+  int visited = 0;
+  while (!stack.empty() && visited < max_entries) {
+    auto cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur.depth >= max_depth) continue;
+    std::filesystem::directory_iterator it{
+        cur.path, std::filesystem::directory_options::skip_permission_denied,
+        ec};
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+    for (; it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+      if (ec) {
+        ec.clear();
+        break;
+      }
+      if (++visited > max_entries) break;
+      const auto& ent = *it;
+      const std::string name = ent.path().filename().string();
+      const bool is_dir = ent.is_directory(ec);
+      if (ec || (is_dir && IsSkippedDir(name))) continue;
+      if (!is_dir && (!ent.is_regular_file(ec) || ec)) continue;
+      std::string rel = cur.rel.empty() ? name : (cur.rel + "/" + name);
+      std::string ins = is_dir ? (rel + "/") : rel;
+      if (is_dir && !ent.is_symlink(ec) && !ec) {
+        stack.push_back({ent.path(), rel, cur.depth + 1});
+      }
+      scanned.push_back({std::move(rel), std::move(ins), is_dir});
+    }
+  }
+  std::erase_if(cache, [&](const auto& e) {
+    return now >= e.expires_at ||
+           (e.root == root_str && e.max_entries == max_entries &&
+            e.max_depth == max_depth);
+  });
+  if (cache.size() >= 4) cache.erase(cache.begin());
+  cache.push_back({root_str, max_entries, max_depth,
+                   now + std::chrono::seconds{2}, std::move(scanned)});
+  return &cache.back().entries;
+}
 
 }  // namespace
 
 FuzzyMatchResult FuzzyMatch(std::string_view query, std::string_view text) {
-  const std::string query_lower = ToLowerAscii(query);
-  const std::string text_lower = ToLowerAscii(text);
-
-  std::vector<std::string_view> tokens;
-  std::size_t i = 0;
-  while (i < query_lower.size()) {
-    while (i < query_lower.size() && IsQuerySeparator(query_lower[i])) {
-      ++i;
-    }
-    const std::size_t start = i;
-    while (i < query_lower.size() && !IsQuerySeparator(query_lower[i])) {
-      ++i;
-    }
-    if (i > start) {
-      tokens.push_back(std::string_view{query_lower}.substr(start, i - start));
-    }
+  const std::string ql = pike::ToLowerAscii(query);
+  const std::string tl = pike::ToLowerAscii(text);
+  std::int64_t total = 0;
+  for (std::size_t i = 0; i < ql.size();) {
+    while (i < ql.size() && IsQuerySep(ql[i])) ++i;
+    const std::size_t s = i;
+    while (i < ql.size() && !IsQuerySep(ql[i])) ++i;
+    if (i == s) break;
+    const auto m =
+        MatchTokenWithSwap(std::string_view{ql}.substr(s, i - s), tl);
+    if (!m) return {false, 0.0};
+    total += *m;
   }
-
-  if (tokens.empty()) {
-    return FuzzyMatchResult{.matches = true, .score = 0.0};
-  }
-
-  std::int64_t total_tenths = 0;
-  for (const std::string_view token : tokens) {
-    const auto matched = MatchSingleTokenWithSwap(token, text_lower);
-    if (!matched.has_value()) {
-      return FuzzyMatchResult{.matches = false, .score = 0.0};
-    }
-    total_tenths += *matched;
-  }
-  return FuzzyMatchResult{.matches = true,
-                          .score = static_cast<double>(total_tenths) / 10.0};
+  return {true, static_cast<double>(total) / 10.0};
 }
 
-CompletionInsertion FormatCompletionInsertion(const CompletionRequest& request,
+CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
                                               const CompletionItem& item) {
-  if (request.kind == CompletionRequest::Kind::kSlashCommand) {
-    // Accepting a command name inserts a trailing space so the caret is ready
-    // for arguments.
-    std::string text = item.insert + " ";
-    const std::size_t cursor_offset = text.size();
-    return CompletionInsertion{.text = std::move(text),
-                               .cursor_offset = cursor_offset};
+  if (req.kind == CompletionRequest::Kind::kSlashCommand) {
+    std::string out = item.insert + " ";
+    return {out, out.size()};
   }
-  const bool needs_quotes =
-      request.quoted || item.insert.find_first_of(" \t") != std::string::npos;
-  if (!needs_quotes) {
+  if (!req.quoted && item.insert.find_first_of(" \t") == std::string::npos) {
     std::string out = "@" + item.insert;
-    const std::size_t offset = out.size();
-    return CompletionInsertion{.text = std::move(out), .cursor_offset = offset};
+    return {out, out.size()};
   }
   std::string out = "@\"" + item.insert + "\"";
-  const std::size_t offset = item.directory ? out.size() - 1 : out.size();
-  return CompletionInsertion{.text = std::move(out), .cursor_offset = offset};
+  const std::size_t off = item.directory ? out.size() - 1 : out.size();
+  return {std::move(out), off};
 }
 
 std::span<const SlashCommandSpec> BuiltinSlashCommands() noexcept {
@@ -265,21 +263,17 @@ std::span<const SlashCommandSpec> BuiltinSlashCommands() noexcept {
 
 const SlashCommandSpec* FindBuiltinSlashCommand(
     std::string_view name) noexcept {
-  for (const SlashCommandSpec& spec : kSlashCommands) {
-    if (spec.name == name) {
-      return &spec;
-    }
+  for (const auto& s : kSlashCommands) {
+    if (s.name == name) return &s;
   }
   return nullptr;
 }
 
 std::string FormatSlashHelpLine() {
   std::string out;
-  for (const SlashCommandSpec& spec : kSlashCommands) {
-    if (!out.empty()) {
-      out += ' ';
-    }
-    out += spec.name;
+  for (const auto& s : kSlashCommands) {
+    if (!out.empty()) out += ' ';
+    out += s.name;
   }
   return out;
 }
@@ -287,10 +281,8 @@ std::string FormatSlashHelpLine() {
 std::optional<CompletionRequest> DetectCompletion(std::string_view text,
                                                   std::size_t cursor) {
   cursor = std::min(cursor, text.size());
-
-  const std::size_t line_start = [&]() -> std::size_t {
-    if (cursor == 0) return 0;
-    const std::size_t nl = text.rfind('\n', cursor - 1);
+  const std::size_t line_start = cursor == 0 ? 0 : [&] {
+    const auto nl = text.rfind('\n', cursor - 1);
     return nl == std::string_view::npos ? 0 : nl + 1;
   }();
   const std::size_t nl_after = text.find('\n', cursor);
@@ -298,72 +290,43 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
       nl_after == std::string_view::npos ? text.size() : nl_after;
 
   bool in_quotes = false;
-  std::size_t quote_start = 0;
+  std::size_t qstart = 0;
   for (std::size_t i = line_start; i < cursor; ++i) {
     if (text[i] == '"') {
       in_quotes = !in_quotes;
-      if (in_quotes) {
-        quote_start = i;
-      }
+      if (in_quotes) qstart = i;
     }
   }
-  if (in_quotes && quote_start > line_start && text[quote_start - 1] == '@') {
-    const std::size_t at_pos = quote_start - 1;
-    const bool valid_start = at_pos == line_start ||
-                             IsTokenBreak(text[at_pos - 1]) ||
-                             IsOpeningWrapper(text[at_pos - 1]);
-    if (valid_start) {
-      std::size_t replace_end = cursor;
-      const std::size_t close_quote = text.find('"', cursor);
-      if (close_quote != std::string_view::npos && close_quote < line_end) {
-        replace_end = close_quote + 1;
+  if (in_quotes && qstart > line_start && text[qstart - 1] == '@') {
+    const std::size_t at = qstart - 1;
+    if (at == line_start || IsTokenBreak(text[at - 1]) ||
+        IsOpenWrap(text[at - 1])) {
+      std::size_t rep_end = cursor;
+      if (const auto cq = text.find('"', cursor);
+          cq != std::string_view::npos && cq < line_end) {
+        rep_end = cq + 1;
       } else {
-        while (replace_end < line_end && !IsTokenBreak(text[replace_end])) {
-          ++replace_end;
-        }
+        while (rep_end < line_end && !IsTokenBreak(text[rep_end])) ++rep_end;
       }
       return CompletionRequest{
-          .kind = CompletionRequest::Kind::kFilePath,
-          .token = std::string{text.substr(quote_start + 1,
-                                           cursor - (quote_start + 1))},
-          .replace_begin = at_pos,
-          .replace_end = replace_end,
-          .quoted = true,
-      };
+          CompletionRequest::Kind::kFilePath,
+          std::string{text.substr(qstart + 1, cursor - qstart - 1)}, at,
+          rep_end, true};
     }
   }
-
-  std::size_t begin = cursor;
-  while (begin > 0 && !IsTokenBreak(text[begin - 1])) {
-    --begin;
+  std::size_t begin = cursor, end = cursor;
+  while (begin > 0 && !IsTokenBreak(text[begin - 1])) --begin;
+  while (end < text.size() && !IsTokenBreak(text[end])) ++end;
+  const std::string_view tok = text.substr(begin, cursor - begin);
+  if (const auto at = tok.rfind('@'); at != std::string_view::npos) {
+    if (at + 1 < tok.size() && tok[at + 1] == '"') return std::nullopt;
+    return CompletionRequest{CompletionRequest::Kind::kFilePath,
+                             std::string{tok.substr(at + 1)}, begin + at, end,
+                             false};
   }
-  std::size_t end = cursor;
-  while (end < text.size() && !IsTokenBreak(text[end])) {
-    ++end;
-  }
-  const std::string_view token = text.substr(begin, cursor - begin);
-
-  const std::size_t at = token.rfind('@');
-  if (at != std::string_view::npos) {
-    if (at + 1 < token.size() && token[at + 1] == '"') {
-      return std::nullopt;
-    }
-    return CompletionRequest{
-        .kind = CompletionRequest::Kind::kFilePath,
-        .token = std::string{token.substr(at + 1)},
-        .replace_begin = begin + at,
-        .replace_end = end,
-        .quoted = false,
-    };
-  }
-  if (begin == 0 && !token.empty() && token.front() == '/') {
-    return CompletionRequest{
-        .kind = CompletionRequest::Kind::kSlashCommand,
-        .token = std::string{token},
-        .replace_begin = 0,
-        .replace_end = end,
-        .quoted = false,
-    };
+  if (begin == 0 && !tok.empty() && tok.front() == '/') {
+    return CompletionRequest{CompletionRequest::Kind::kSlashCommand,
+                             std::string{tok}, 0, end, false};
   }
   return std::nullopt;
 }
@@ -371,292 +334,60 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
 std::vector<CompletionItem> CompleteSlashCommands(
     std::string_view prefix,
     std::span<const ExtraSlashCommand> extra_commands) {
-  const std::string_view query =
+  const std::string_view q =
       prefix.starts_with('/') ? prefix.substr(1) : prefix;
-  struct ScoredSlashItem {
-    CompletionItem item{};
-    double score{0.0};
-    bool matched_only_with_skill_prefix{false};
-  };
-  std::vector<ScoredSlashItem> scored;
-  std::set<std::string> seen_inserts;
-  for (const SlashCommandSpec& command : kSlashCommands) {
-    const std::string_view name =
-        command.name.starts_with('/') ? command.name.substr(1) : command.name;
-    const FuzzyMatchResult match = FuzzyMatch(query, name);
-    if (!match.matches) {
-      continue;
+  std::vector<ScoredCompletion> scored;
+  std::set<std::string> seen;
+  for (const auto& c : kSlashCommands) {
+    const auto name = c.name.starts_with('/') ? c.name.substr(1) : c.name;
+    if (const auto m = FuzzyMatch(q, name); m.matches) {
+      std::string ins{c.name};
+      seen.insert(ins);
+      scored.push_back(
+          {{ins + "  " + std::string{c.description}, std::move(ins), false},
+           m.score,
+           false});
     }
-    std::string insert{command.name};
-    seen_inserts.insert(insert);
-    scored.push_back(ScoredSlashItem{
-        .item =
-            CompletionItem{
-                .label = insert + "  " + std::string{command.description},
-                .insert = std::move(insert),
-                .directory = false,
-            },
-        .score = match.score,
-        .matched_only_with_skill_prefix = false,
-    });
   }
-  for (const ExtraSlashCommand& extra : extra_commands) {
-    const std::string_view extra_name{extra.name};
-    const std::string_view raw =
-        extra_name.starts_with('/') ? extra_name.substr(1) : extra_name;
-    if (raw.empty()) {
-      continue;
-    }
+  for (const auto& e : extra_commands) {
+    const auto raw = e.name.starts_with('/') ? e.name.substr(1) : e.name;
+    if (raw.empty()) continue;
     std::string cmd = "/" + std::string{raw};
-    if (seen_inserts.contains(cmd)) {
-      continue;
-    }
+    if (seen.contains(cmd)) continue;
     const bool is_skill = raw.starts_with("skill:");
-    const std::string_view bare = is_skill ? raw.substr(6) : raw;
-    const FuzzyMatchResult bare_match = FuzzyMatch(query, bare);
-    const FuzzyMatchResult full_match =
-        is_skill ? FuzzyMatch(query, raw) : FuzzyMatchResult{};
-    if (!bare_match.matches && !full_match.matches) {
-      continue;
-    }
-    const bool matched_bare_skill = bare_match.matches;
-    const double score =
-        matched_bare_skill ? bare_match.score : full_match.score;
-    seen_inserts.insert(cmd);
-    scored.push_back(ScoredSlashItem{
-        .item =
-            CompletionItem{
-                .label = cmd + "  " + std::string{extra.description},
-                .insert = std::move(cmd),
-                .directory = false,
-            },
-        .score = score,
-        .matched_only_with_skill_prefix = is_skill && !matched_bare_skill,
-    });
+    const auto bm = FuzzyMatch(q, is_skill ? raw.substr(6) : raw);
+    const auto fm = is_skill ? FuzzyMatch(q, raw) : FuzzyMatchResult{};
+    if (!bm.matches && !fm.matches) continue;
+    seen.insert(cmd);
+    scored.push_back(
+        {{cmd + "  " + std::string{e.description}, std::move(cmd), false},
+         bm.matches ? bm.score : fm.score,
+         is_skill && !bm.matches});
   }
-  std::sort(scored.begin(), scored.end(),
-            [](const ScoredSlashItem& a, const ScoredSlashItem& b) {
-              if (a.matched_only_with_skill_prefix !=
-                  b.matched_only_with_skill_prefix) {
-                return !a.matched_only_with_skill_prefix;
-              }
-              if (a.score != b.score) {
-                return a.score < b.score;
-              }
-              return a.item.insert < b.item.insert;
-            });
-  std::vector<CompletionItem> items;
-  items.reserve(scored.size());
-  for (ScoredSlashItem& entry : scored) {
-    items.push_back(std::move(entry.item));
-  }
-  return items;
-}
-
-struct PendingDirectory {
-  std::filesystem::path path{};
-  std::string relative{};
-  int depth{0};
-};
-
-struct CachedWorkspaceEntry {
-  std::string relative{};
-  std::string insert{};
-  bool directory{false};
-};
-
-struct WorkspaceScanCacheEntry {
-  std::string workspace_root{};
-  int max_entries{0};
-  int max_depth{0};
-  std::chrono::steady_clock::time_point expires_at{};
-  std::vector<CachedWorkspaceEntry> entries{};
-};
-
-constexpr int kMaxAllowedVisitedEntries = 10000;
-constexpr auto kWorkspaceScanCacheTtl = std::chrono::seconds{2};
-constexpr std::size_t kMaxWorkspaceCacheEntries = 4;
-
-std::vector<WorkspaceScanCacheEntry>& WorkspaceScanCache() {
-  static std::vector<WorkspaceScanCacheEntry> cache{};
-  return cache;
-}
-
-std::uint64_t& WorkspaceWalkCounter() noexcept {
-  static std::uint64_t count = 0;
-  return count;
-}
-
-void CollectDirectoryEntry(const std::filesystem::directory_entry& entry,
-                           const PendingDirectory& current,
-                           std::vector<CachedWorkspaceEntry>& out,
-                           std::vector<PendingDirectory>& stack) {
-  std::error_code ec;
-  const std::string name = entry.path().filename().string();
-  const bool is_directory = entry.is_directory(ec);
-  if (ec || (is_directory && IsSkippedDirectory(name))) {
-    return;
-  }
-  if (!is_directory) {
-    const bool is_regular = entry.is_regular_file(ec);
-    if (ec || !is_regular) {
-      return;
-    }
-  }
-  std::string relative =
-      current.relative.empty() ? name : current.relative + "/" + name;
-  std::string insert = is_directory ? relative + "/" : relative;
-  if (is_directory) {
-    const bool symlink = entry.is_symlink(ec);
-    if (!ec && !symlink) {
-      stack.push_back(PendingDirectory{
-          .path = entry.path(),
-          .relative = relative,
-          .depth = current.depth + 1,
-      });
-    }
-  }
-  out.push_back(CachedWorkspaceEntry{
-      .relative = std::move(relative),
-      .insert = std::move(insert),
-      .directory = is_directory,
-  });
-}
-
-const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
-    const std::string& workspace_root, int max_entries, int max_depth) {
-  const auto now = std::chrono::steady_clock::now();
-  auto& cache = WorkspaceScanCache();
-  for (WorkspaceScanCacheEntry& entry : cache) {
-    if (entry.workspace_root == workspace_root &&
-        entry.max_entries == max_entries && entry.max_depth == max_depth &&
-        now < entry.expires_at) {
-      return &entry.entries;
-    }
-  }
-
-  std::error_code ec;
-  const std::filesystem::path root{workspace_root};
-  if (!std::filesystem::is_directory(root, ec) || ec) {
-    return nullptr;
-  }
-
-  ++WorkspaceWalkCounter();
-  std::vector<CachedWorkspaceEntry> scanned;
-  std::vector<PendingDirectory> stack;
-  stack.push_back(
-      PendingDirectory{.path = root, .relative = std::string{}, .depth = 0});
-
-  int visited = 0;
-  while (!stack.empty() && visited < max_entries) {
-    PendingDirectory current = std::move(stack.back());
-    stack.pop_back();
-    if (current.depth >= max_depth) {
-      continue;
-    }
-    std::filesystem::directory_iterator iterator{
-        current.path,
-        std::filesystem::directory_options::skip_permission_denied, ec};
-    if (ec) {
-      ec.clear();
-      continue;
-    }
-    const std::filesystem::directory_iterator end{};
-    for (; iterator != end; iterator.increment(ec)) {
-      if (ec) {
-        ec.clear();
-        break;
-      }
-      if (++visited > max_entries) {
-        break;
-      }
-      CollectDirectoryEntry(*iterator, current, scanned, stack);
-    }
-  }
-
-  cache.erase(std::remove_if(cache.begin(), cache.end(),
-                             [&](const WorkspaceScanCacheEntry& e) {
-                               return now >= e.expires_at ||
-                                      (e.workspace_root == workspace_root &&
-                                       e.max_entries == max_entries &&
-                                       e.max_depth == max_depth);
-                             }),
-              cache.end());
-  if (cache.size() >= kMaxWorkspaceCacheEntries) {
-    cache.erase(cache.begin());
-  }
-  cache.push_back(WorkspaceScanCacheEntry{
-      .workspace_root = workspace_root,
-      .max_entries = max_entries,
-      .max_depth = max_depth,
-      .expires_at = now + kWorkspaceScanCacheTtl,
-      .entries = std::move(scanned),
-  });
-  return &cache.back().entries;
-}
-
-void ClearFileCompletionCacheForTest() noexcept {
-  WorkspaceScanCache().clear();
-  WorkspaceWalkCounter() = 0;
-}
-
-std::uint64_t FileCompletionWalkCountForTest() noexcept {
-  return WorkspaceWalkCounter();
+  return FinalizeScored(scored);
 }
 
 std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
                                               const std::string& workspace_root,
                                               const FileSearchLimits& limits) {
-  std::vector<CompletionItem> items;
   if (workspace_root.empty() || limits.max_entries <= 0 ||
       limits.max_depth <= 0 || limits.max_results == 0) {
-    return items;
+    return {};
   }
-
-  const int capped_entries =
-      std::min(limits.max_entries, kMaxAllowedVisitedEntries);
-  const std::vector<CachedWorkspaceEntry>* entries =
-      LookupOrScanWorkspace(workspace_root, capped_entries, limits.max_depth);
-  if (entries == nullptr) {
-    return items;
-  }
-
-  std::vector<ScoredItem> scored;
-  for (const CachedWorkspaceEntry& entry : *entries) {
-    const bool skip_self_dir = entry.directory && !prefix.empty() &&
-                               prefix.back() == '/' && entry.insert == prefix;
-    if (skip_self_dir) {
+  const auto* entries = LookupOrScanWorkspace(
+      workspace_root, std::min(limits.max_entries, 10000), limits.max_depth);
+  if (!entries) return {};
+  std::vector<ScoredCompletion> scored;
+  for (const auto& e : *entries) {
+    if (e.directory && !prefix.empty() && prefix.back() == '/' &&
+        e.insert == prefix) {
       continue;
     }
-    const FuzzyMatchResult match = FuzzyMatch(prefix, entry.relative);
-    if (match.matches) {
-      scored.push_back(ScoredItem{
-          .item =
-              CompletionItem{
-                  .label = entry.insert,
-                  .insert = entry.insert,
-                  .directory = entry.directory,
-              },
-          .score = match.score,
-      });
+    if (const auto m = FuzzyMatch(prefix, e.relative); m.matches) {
+      scored.push_back({{e.insert, e.insert, e.directory}, m.score, false});
     }
   }
-
-  std::sort(scored.begin(), scored.end(),
-            [](const ScoredItem& a, const ScoredItem& b) {
-              if (a.score != b.score) {
-                return a.score < b.score;
-              }
-              return a.item.insert < b.item.insert;
-            });
-  if (scored.size() > limits.max_results) {
-    scored.resize(limits.max_results);
-  }
-  items.reserve(scored.size());
-  for (ScoredItem& entry : scored) {
-    items.push_back(std::move(entry.item));
-  }
-  return items;
+  return FinalizeScored(scored, limits.max_results);
 }
 
 }  // namespace pike::tui

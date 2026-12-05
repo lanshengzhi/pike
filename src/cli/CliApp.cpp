@@ -1,17 +1,17 @@
 #include "pike/cli/CliApp.hpp"
 
+#include "CliUtils.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/StrFormat.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/Version.hpp"
 
-#include <charconv>
-#include <cctype>
+#include <array>
 #include <cstddef>
-#include <cstdint>
-#include "pike/support/StrFormat.hpp"
-
-#include <functional>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,807 +20,368 @@
 #include <vector>
 
 namespace pike::cli {
-namespace {
+namespace cli_app_detail {
 
-constexpr std::string_view kAppName = "pike";
-constexpr std::string_view kAppDescription =
-    "pike — deterministic C++23 coding-agent runtime";
-
-struct FlagDef {
-  std::string_view long_name{};
-  std::string_view short_name{};
-  std::string_view description{};
-  bool* target{nullptr};
-  std::function<void()> callback{};
-};
-
-struct OptionDef {
-  std::string_view long_name{};
-  std::string_view short_name{};
-  std::string_view value_name{};
-  std::string_view description{};
-  std::optional<std::string>* target{nullptr};
-  std::vector<std::string>* multi_target{nullptr};
-  bool optional_value{false};
-  bool* seen_flag{nullptr};
-};
+using detail::ArgErrorStyle;
+using detail::ArgKind;
+using detail::ArgSpec;
+using detail::ParseArgs;
 
 struct RawCliOptions {
-  std::optional<std::string> agent_dir{};
-  bool print_flag{false};
-  std::optional<std::string> mode_arg{};
-  std::optional<std::string> provider_arg{};
-  std::optional<std::string> model_arg{};
-  std::optional<std::string> api_key_arg{};
-  std::vector<std::string> models_args{};
-  std::optional<std::string> thinking_arg{};
-  std::optional<std::string> tui_mode_arg{};
-  std::optional<std::string> use_theme_arg{};
-  bool list_models_flag{false};
-  std::optional<std::string> list_models_search{};
-  bool list_models_refresh{false};
-  bool list_models_all{false};
-  bool offline_flag{false};
-  bool verbose_flag{false};
-  bool continue_session{false};
-  bool resume_picker{false};
-  bool no_session{false};
-  std::optional<std::string> session_arg{};
-  std::optional<std::string> session_id{};
-  std::optional<std::string> session_dir{};
-  std::optional<std::string> fork_arg{};
-  std::optional<std::string> session_name{};
-  std::optional<std::string> system_prompt_arg{};
+  std::optional<std::string> agent_dir{}, mode_arg{}, provider_arg{},
+      model_arg{}, api_key_arg{}, thinking_arg{}, tui_mode_arg{},
+      use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
+      session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{};
+  std::vector<std::string> models_args{}, prompt_parts{};
+  bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
+      list_models_all{false}, offline_flag{false}, verbose_flag{false},
+      continue_session{false}, resume_picker{false}, no_session{false};
   pike::config::ResourceLoaderOptions resources{};
   pike::frontend::SessionChannel::ToolFlags tool_flags{};
-  std::vector<std::string> prompt_parts{};
 };
 
-struct CliGrammar {
-  std::vector<FlagDef> flags{};
-  std::vector<OptionDef> options{};
-  std::string_view positional_name{"prompt"};
-
-  CliGrammar& AddFlag(std::string_view long_name, std::string_view short_name,
-                      std::string_view description, bool* target) {
-    flags.push_back(FlagDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .description = description,
-        .target = target,
-    });
-    return *this;
-  }
-
-  CliGrammar& AddFlagCallback(std::string_view long_name,
-                              std::string_view short_name,
-                              std::string_view description,
-                              std::function<void()> callback) {
-    flags.push_back(FlagDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .description = description,
-        .target = nullptr,
-        .callback = std::move(callback),
-    });
-    return *this;
-  }
-
-  CliGrammar& AddOption(std::string_view long_name, std::string_view short_name,
-                        std::string_view value_name,
-                        std::string_view description,
-                        std::optional<std::string>* target) {
-    options.push_back(OptionDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .value_name = value_name,
-        .description = description,
-        .target = target,
-    });
-    return *this;
-  }
-
-  CliGrammar& AddOptionalOption(std::string_view long_name,
-                                std::string_view short_name,
-                                std::string_view value_name,
-                                std::string_view description, bool* seen_flag,
-                                std::optional<std::string>* target) {
-    options.push_back(OptionDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .value_name = value_name,
-        .description = description,
-        .target = target,
-        .optional_value = true,
-        .seen_flag = seen_flag,
-    });
-    return *this;
-  }
-
-  CliGrammar& AddMultiOption(std::string_view long_name,
-                             std::string_view short_name,
-                             std::string_view value_name,
-                             std::string_view description,
-                             std::vector<std::string>* target) {
-    options.push_back(OptionDef{
-        .long_name = long_name,
-        .short_name = short_name,
-        .value_name = value_name,
-        .description = description,
-        .target = nullptr,
-        .multi_target = target,
-    });
-    return *this;
-  }
-};
-
-OptionDef MakeAgentDirOptionDef(std::optional<std::string>* target) {
-  return OptionDef{
-      .long_name = "--agent-dir",
-      .short_name = "",
-      .value_name = "DIR",
-      .description =
-          "Unified profile directory for config, credentials, sessions, and "
-          "cache",
-      .target = target,
+std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
+  auto b = [&](std::string_view l, std::string_view s, std::string_view d,
+               bool* t) { return ArgSpec::Flag(l, t, s, d); };
+  auto v = [&](std::string_view l, std::string_view s, std::string_view vn,
+               std::string_view d, std::optional<std::string>* t) {
+    return ArgSpec::Opt(l, t, vn, d, s);
+  };
+  auto m = [&](std::string_view l, std::string_view s, std::string_view vn,
+               std::string_view d, std::vector<std::string>* t) {
+    return ArgSpec::Multi(l, t, vn, d, s);
+  };
+  auto trust = [o](bool ok) {
+    return [o, ok](std::string_view) -> Status {
+      if (o) o->resources.project_trust_override = ok;
+      return Ok();
+    };
+  };
+  auto* r = o ? &o->resources : nullptr;
+  auto* t = o ? &o->tool_flags : nullptr;
+  return {
+      v("--agent-dir", "", "DIR",
+        "Unified profile directory for config, credentials, sessions, and "
+        "cache",
+        o ? &o->agent_dir : nullptr),
+      ArgSpec{.long_name = "--list-models",
+              .value_name = "SEARCH",
+              .description = "List available models with optional fuzzy search",
+              .kind = ArgKind::kOptionalValue,
+              .flag_target = o ? &o->list_models_flag : nullptr,
+              .opt_target = o ? &o->list_models_search : nullptr},
+      v("--provider", "", "NAME", "Provider to use or search for --model",
+        o ? &o->provider_arg : nullptr),
+      v("--model", "", "PATTERN",
+        "Model pattern or ID (supports provider/id and :thinking)",
+        o ? &o->model_arg : nullptr),
+      v("--api-key", "", "KEY",
+        "API key override for this run (defaults to env/store)",
+        o ? &o->api_key_arg : nullptr),
+      m("--models", "", "PATTERNS",
+        "Comma-separated model patterns for cycling (supports globs and "
+        ":thinking)",
+        o ? &o->models_args : nullptr),
+      v("--thinking", "", "LEVEL",
+        "Set thinking level: off, minimal, low, medium, high, xhigh, max",
+        o ? &o->thinking_arg : nullptr),
+      v("--mode", "", "MODE",
+        "Output/interaction mode: text (default), json, or rpc",
+        o ? &o->mode_arg : nullptr),
+      b("--print", "-p", "Non-interactive mode: process prompt and exit",
+        o ? &o->print_flag : nullptr),
+      v("--tui-mode", "", "MODE",
+        "Interactive TUI mode: fullscreen (default) or regular",
+        o ? &o->tui_mode_arg : nullptr),
+      b("--offline", "",
+        "Disable startup network operations (same as PIKE_OFFLINE=1)",
+        o ? &o->offline_flag : nullptr),
+      b("--verbose", "",
+        "Force verbose startup (overrides quiet_startup setting)",
+        o ? &o->verbose_flag : nullptr),
+      b("--continue", "-c",
+        "Continue the most recent session for the current directory",
+        o ? &o->continue_session : nullptr),
+      b("--resume", "-r", "Pick a session to resume",
+        o ? &o->resume_picker : nullptr),
+      b("--no-session", "", "Don't save session (ephemeral)",
+        o ? &o->no_session : nullptr),
+      v("--session", "", "PATH|ID",
+        "Open a session by file path or full/partial ID",
+        o ? &o->session_arg : nullptr),
+      v("--session-id", "", "ID",
+        "Use current directory's existing session with ID, creating it "
+        "otherwise",
+        o ? &o->session_id : nullptr),
+      v("--session-dir", "", "DIR", "Directory for session storage and lookup",
+        o ? &o->session_dir : nullptr),
+      v("--fork", "", "PATH|ID",
+        "Fork a session by file path or full/partial ID into the current "
+        "directory",
+        o ? &o->fork_arg : nullptr),
+      v("--name", "-n", "NAME", "Set session display name",
+        o ? &o->session_name : nullptr),
+      b("--refresh", "",
+        "Force remote model catalog refresh (with --list-models)",
+        o ? &o->list_models_refresh : nullptr),
+      b("--all", "", "Include inactive provider presets (with --list-models)",
+        o ? &o->list_models_all : nullptr),
+      m("--tools", "-t", "LIST",
+        "Select active tools (comma-separated allowlist or +name/-name "
+        "modifiers)",
+        t ? &t->tools : nullptr),
+      m("--exclude-tools", "-xt", "LIST",
+        "Exclude tools from the active set (comma-separated)",
+        t ? &t->exclude_tools : nullptr),
+      b("--no-builtin-tools", "-nbt",
+        "Disable built-in tools while keeping MCP/dynamic tools",
+        t ? &t->no_builtin_tools : nullptr),
+      b("--no-tools", "-nt", "Disable all tools", t ? &t->no_tools : nullptr),
+      b("--no-mcp", "", "Disable MCP server loading and tools",
+        t ? &t->no_mcp : nullptr),
+      v("--system-prompt", "", "TEXT|FILE",
+        "Override default system prompt with text or file contents",
+        o ? &o->system_prompt_arg : nullptr),
+      m("--append-system-prompt", "", "TEXT|FILE",
+        "Append text or file contents to the system prompt (repeatable)",
+        r ? &r->append_system_prompt : nullptr),
+      b("--no-context-files", "-nc",
+        "Disable AGENTS.md and CLAUDE.md discovery and loading",
+        r ? &r->no_context_files : nullptr),
+      m("--skill", "", "PATH", "Load a skill file or directory (repeatable)",
+        r ? &r->additional_skill_paths : nullptr),
+      b("--no-skills", "-ns", "Disable skills discovery and loading",
+        r ? &r->no_skills : nullptr),
+      m("--prompt-template", "", "PATH",
+        "Load a prompt template file or directory (repeatable)",
+        r ? &r->additional_prompt_template_paths : nullptr),
+      b("--no-prompt-templates", "-np",
+        "Disable prompt template discovery and loading",
+        r ? &r->no_prompt_templates : nullptr),
+      m("--theme", "", "PATH", "Load a theme file or directory (repeatable)",
+        r ? &r->additional_theme_paths : nullptr),
+      v("--use-theme", "", "NAME",
+        "Set the initial interactive theme for this run",
+        o ? &o->use_theme_arg : nullptr),
+      b("--no-themes", "", "Disable theme discovery and loading",
+        r ? &r->no_themes : nullptr),
+      ArgSpec::FlagCb(
+          "--approve", trust(true), "-a",
+          "Trust project-local configuration and resources for this run"),
+      ArgSpec::FlagCb("--no-approve", trust(false), "-na",
+                      "Ignore project-local files for this run"),
   };
 }
 
-CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
-  CliGrammar g;
-  g.positional_name = "prompt";
-
-  g.options.push_back(
-      MakeAgentDirOptionDef(opts != nullptr ? &opts->agent_dir : nullptr));
-  g.AddOptionalOption("--list-models", "", "SEARCH",
-                      "List available models with optional fuzzy search",
-                      opts != nullptr ? &opts->list_models_flag : nullptr,
-                      opts != nullptr ? &opts->list_models_search : nullptr)
-      .AddOption("--provider", "", "NAME",
-                 "Provider to use or search for --model",
-                 opts != nullptr ? &opts->provider_arg : nullptr)
-      .AddOption("--model", "", "PATTERN",
-                 "Model pattern or ID (supports provider/id and :thinking)",
-                 opts != nullptr ? &opts->model_arg : nullptr)
-      .AddOption("--api-key", "", "KEY",
-                 "API key override for this run (defaults to env/store)",
-                 opts != nullptr ? &opts->api_key_arg : nullptr)
-      .AddMultiOption("--models", "", "PATTERNS",
-                      "Comma-separated model patterns for cycling (supports "
-                      "globs and :thinking)",
-                      opts != nullptr ? &opts->models_args : nullptr)
-      .AddOption("--thinking", "", "LEVEL",
-                 "Set thinking level: off, minimal, low, medium, high, xhigh, "
-                 "max",
-                 opts != nullptr ? &opts->thinking_arg : nullptr)
-      .AddOption("--mode", "", "MODE",
-                 "Output/interaction mode: text (default), json, or rpc",
-                 opts != nullptr ? &opts->mode_arg : nullptr)
-      .AddFlag("--print", "-p", "Non-interactive mode: process prompt and exit",
-               opts != nullptr ? &opts->print_flag : nullptr)
-      .AddOption("--tui-mode", "", "MODE",
-                 "Interactive TUI mode: fullscreen (default) or regular",
-                 opts != nullptr ? &opts->tui_mode_arg : nullptr)
-      .AddFlag("--offline", "",
-               "Disable startup network operations (same as PIKE_OFFLINE=1)",
-               opts != nullptr ? &opts->offline_flag : nullptr)
-      .AddFlag("--verbose", "",
-               "Force verbose startup (overrides quiet_startup setting)",
-               opts != nullptr ? &opts->verbose_flag : nullptr)
-      .AddFlag("--continue", "-c",
-               "Continue the most recent session for the current directory",
-               opts != nullptr ? &opts->continue_session : nullptr)
-      .AddFlag("--resume", "-r", "Pick a session to resume",
-               opts != nullptr ? &opts->resume_picker : nullptr)
-      .AddFlag("--no-session", "", "Don't save session (ephemeral)",
-               opts != nullptr ? &opts->no_session : nullptr)
-      .AddOption("--session", "", "PATH|ID",
-                 "Open a session by file path or full/partial ID",
-                 opts != nullptr ? &opts->session_arg : nullptr)
-      .AddOption("--session-id", "", "ID",
-                 "Use current directory's existing session with ID, creating "
-                 "it otherwise",
-                 opts != nullptr ? &opts->session_id : nullptr)
-      .AddOption("--session-dir", "", "DIR",
-                 "Directory for session storage and lookup",
-                 opts != nullptr ? &opts->session_dir : nullptr)
-      .AddOption("--fork", "", "PATH|ID",
-                 "Fork a session by file path or full/partial ID into the "
-                 "current directory",
-                 opts != nullptr ? &opts->fork_arg : nullptr)
-      .AddOption("--name", "-n", "NAME", "Set session display name",
-                 opts != nullptr ? &opts->session_name : nullptr)
-      .AddFlag("--refresh", "",
-               "Force remote model catalog refresh (with --list-models)",
-               opts != nullptr ? &opts->list_models_refresh : nullptr)
-      .AddFlag("--all", "",
-               "Include inactive provider presets (with --list-models)",
-               opts != nullptr ? &opts->list_models_all : nullptr)
-      .AddMultiOption("--tools", "-t", "LIST",
-                      "Select active tools (comma-separated allowlist or "
-                      "+name/-name modifiers)",
-                      opts != nullptr ? &opts->tool_flags.tools : nullptr)
-      .AddMultiOption(
-          "--exclude-tools", "-xt", "LIST",
-          "Exclude tools from the active set (comma-separated)",
-          opts != nullptr ? &opts->tool_flags.exclude_tools : nullptr)
-      .AddFlag("--no-builtin-tools", "-nbt",
-               "Disable built-in tools while keeping MCP/dynamic tools",
-               opts != nullptr ? &opts->tool_flags.no_builtin_tools : nullptr)
-      .AddFlag("--no-tools", "-nt", "Disable all tools",
-               opts != nullptr ? &opts->tool_flags.no_tools : nullptr)
-      .AddFlag("--no-mcp", "", "Disable MCP server loading and tools",
-               opts != nullptr ? &opts->tool_flags.no_mcp : nullptr)
-      .AddOption("--system-prompt", "", "TEXT|FILE",
-                 "Override default system prompt with text or file contents",
-                 opts != nullptr ? &opts->system_prompt_arg : nullptr)
-      .AddMultiOption(
-          "--append-system-prompt", "", "TEXT|FILE",
-          "Append text or file contents to the system prompt "
-          "(repeatable)",
-          opts != nullptr ? &opts->resources.append_system_prompt : nullptr)
-      .AddFlag("--no-context-files", "-nc",
-               "Disable AGENTS.md and CLAUDE.md discovery and loading",
-               opts != nullptr ? &opts->resources.no_context_files : nullptr)
-      .AddMultiOption(
-          "--skill", "", "PATH", "Load a skill file or directory (repeatable)",
-          opts != nullptr ? &opts->resources.additional_skill_paths : nullptr)
-      .AddFlag("--no-skills", "-ns", "Disable skills discovery and loading",
-               opts != nullptr ? &opts->resources.no_skills : nullptr)
-      .AddMultiOption("--prompt-template", "", "PATH",
-                      "Load a prompt template file or directory (repeatable)",
-                      opts != nullptr
-                          ? &opts->resources.additional_prompt_template_paths
-                          : nullptr)
-      .AddFlag("--no-prompt-templates", "-np",
-               "Disable prompt template discovery and loading",
-               opts != nullptr ? &opts->resources.no_prompt_templates : nullptr)
-      .AddMultiOption(
-          "--theme", "", "PATH", "Load a theme file or directory (repeatable)",
-          opts != nullptr ? &opts->resources.additional_theme_paths : nullptr)
-      .AddOption("--use-theme", "", "NAME",
-                 "Set the initial interactive theme for this run",
-                 opts != nullptr ? &opts->use_theme_arg : nullptr)
-      .AddFlag("--no-themes", "", "Disable theme discovery and loading",
-               opts != nullptr ? &opts->resources.no_themes : nullptr)
-      .AddFlagCallback("--approve", "-a",
-                       "Trust project-local configuration and resources for "
-                       "this run",
-                       [opts]() {
-                         if (opts != nullptr) {
-                           opts->resources.project_trust_override = true;
-                         }
-                       })
-      .AddFlagCallback("--no-approve", "-na",
-                       "Ignore project-local files for this run", [opts]() {
-                         if (opts != nullptr) {
-                           opts->resources.project_trust_override = false;
-                         }
-                       });
-
-  return g;
+std::unexpected<Error> BadArg(std::string msg) {
+  return Fail(ErrorCode::kInvalidArgument, std::move(msg));
 }
 
-std::string FormatOptionNames(std::string_view short_name,
-                              std::string_view long_name) {
-  std::string names;
-  if (!short_name.empty()) {
-    names += short_name;
-    names += ", ";
-  } else {
-    names += "    ";
+std::vector<std::string_view> SessionConflicts(const RawCliOptions& o,
+                                               bool include_no_session) {
+  std::vector<std::string_view> c;
+  if (o.session_arg) c.push_back("--session");
+  if (o.continue_session) c.push_back("--continue");
+  if (o.resume_picker) c.push_back("--resume");
+  if (include_no_session && o.no_session) c.push_back("--no-session");
+  return c;
+}
+
+Status ValidateOptions(RawCliOptions& o,
+                       std::optional<pike::ai::ThinkingLevel>& thinking) {
+  if (o.agent_dir && o.agent_dir->empty()) {
+    return BadArg("Error: Option '--agent-dir' requires a directory");
   }
-  names += long_name;
-  return names;
-}
-
-bool TryApplyFlag(const std::vector<FlagDef>& flags, std::string_view arg) {
-  for (const FlagDef& flag : flags) {
-    if ((!flag.long_name.empty() && arg == flag.long_name) ||
-        (!flag.short_name.empty() && arg == flag.short_name)) {
-      if (flag.target != nullptr) {
-        *flag.target = true;
-      }
-      if (flag.callback) {
-        flag.callback();
-      }
-      return true;
+  for (const auto& [name, val] : std::array<
+           std::pair<std::string_view, const std::optional<std::string>*>, 4>{
+           {{"--provider", &o.provider_arg},
+            {"--api-key", &o.api_key_arg},
+            {"--fork", &o.fork_arg},
+            {"--session", &o.session_arg}}}) {
+    if (*val && (*val)->empty()) {
+      return BadArg(StrCat({"Error: Option '", name, "' requires a value"}));
     }
   }
-  return false;
-}
-
-Result<bool> TryApplyOption(const std::vector<OptionDef>& options,
-                            std::span<const std::string_view> args,
-                            std::size_t& index) {
-  const std::string_view arg = args[index];
-  for (const OptionDef& opt : options) {
-    if ((!opt.long_name.empty() && arg == opt.long_name) ||
-        (!opt.short_name.empty() && arg == opt.short_name)) {
-      if (opt.seen_flag != nullptr) {
-        *opt.seen_flag = true;
-      }
-      if (opt.optional_value) {
-        if (index + 1 < args.size() && !args[index + 1].starts_with('-') &&
-            !args[index + 1].starts_with('@')) {
-          if (opt.target != nullptr) {
-            *opt.target = std::string(args[index + 1]);
-          }
-          ++index;
-        }
-        return true;
-      }
-      if (index + 1 >= args.size()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    StrCat({"Error: Option '", arg, "' requires a value"}));
-      }
-      if (opt.target != nullptr) {
-        *opt.target = std::string(args[index + 1]);
-      }
-      if (opt.multi_target != nullptr) {
-        opt.multi_target->emplace_back(args[index + 1]);
-      }
-      ++index;
-      return true;
-    }
-    if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
-        arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
-      const std::string_view val = arg.substr(opt.long_name.size() + 1);
-      if (opt.seen_flag != nullptr) {
-        *opt.seen_flag = true;
-      }
-      if (opt.optional_value) {
-        if (!val.empty() && opt.target != nullptr) {
-          *opt.target = std::string(val);
-        }
-        return true;
-      }
-      if (opt.target != nullptr) {
-        *opt.target = std::string(val);
-      }
-      if (opt.multi_target != nullptr) {
-        opt.multi_target->emplace_back(val);
-      }
-      return true;
+  if (o.mode_arg && *o.mode_arg != "text" && *o.mode_arg != "json" &&
+      *o.mode_arg != "rpc") {
+    return BadArg(StrCat({"Error: Invalid --mode \"", *o.mode_arg,
+                          "\". Valid values: text, json, rpc"}));
+  }
+  if (o.print_flag && o.mode_arg == "rpc") {
+    return BadArg("Error: --print cannot be combined with --mode rpc");
+  }
+  if (o.provider_arg && !o.model_arg) {
+    return BadArg(
+        "Error: --provider requires --model (for example: --provider <name> "
+        "--model <pattern>)");
+  }
+  if (o.api_key_arg && !o.model_arg && o.models_args.empty()) {
+    return BadArg(
+        "Error: --api-key requires a model to be specified via --model, "
+        "--provider/--model, or --models");
+  }
+  if (o.tui_mode_arg && *o.tui_mode_arg != "fullscreen" &&
+      *o.tui_mode_arg != "regular") {
+    return BadArg(StrCat({"Error: Invalid --tui-mode \"", *o.tui_mode_arg,
+                          "\". Valid values: fullscreen, regular"}));
+  }
+  if (o.thinking_arg) {
+    thinking = pike::ai::ParseThinkingLevel(*o.thinking_arg);
+    if (!thinking) {
+      return BadArg(StrCat({"Error: Invalid thinking level \"", *o.thinking_arg,
+                            "\". Valid values: off, minimal, low, medium, "
+                            "high, xhigh, max"}));
     }
   }
-  return false;
-}
-
-bool IsTruthyEnvFlag(std::string_view value) {
-  if (value.empty()) {
-    return false;
+  if ((o.list_models_refresh || o.list_models_all) && !o.list_models_flag) {
+    return BadArg("Error: --refresh and --all require --list-models");
   }
-  std::string lower;
-  lower.reserve(value.size());
-  for (const char ch : value) {
-    lower.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  if (o.list_models_flag && o.api_key_arg) {
+    return BadArg("Error: --api-key cannot be combined with --list-models");
   }
-  return lower == "1" || lower == "true" || lower == "yes";
-}
-
-std::string TrimWhitespace(std::string_view text) {
-  std::size_t start = 0;
-  while (start < text.size() &&
-         std::isspace(static_cast<unsigned char>(text[start])) != 0) {
-    ++start;
-  }
-  std::size_t end = text.size();
-  while (end > start &&
-         std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
-    --end;
-  }
-  return std::string{text.substr(start, end - start)};
-}
-
-Result<std::uint64_t> ParseNonNegativeUint64(std::string_view raw,
-                                             std::string_view option_name) {
-  if (raw.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                StrCat({"Error: Option '", option_name,
-                        "' requires a non-negative integer"}));
-  }
-  std::uint64_t val = 0;
-  const char* begin = raw.data();
-  const char* end = raw.data() + raw.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, val);
-  if (ec != std::errc{} || ptr != end) {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        StrCat({"Error: Option '", option_name,
-                "' requires a non-negative integer (got '", raw, "')"}));
-  }
-  return val;
-}
-
-struct LeadingSubcommand {
-  std::size_t subcommand_index{0};
-  std::optional<std::string> agent_dir{};
-};
-
-Result<std::optional<LeadingSubcommand>> ExtractLeadingSubcommand(
-    std::span<const std::string_view> args) {
-  std::optional<std::string> agent_dir;
-  const std::vector<OptionDef> agent_dir_only{
-      MakeAgentDirOptionDef(&agent_dir)};
-  std::size_t i = 1;
-  while (i < args.size()) {
-    PIKE_ASSIGN_OR_RETURN(const bool matched,
-                          TryApplyOption(agent_dir_only, args, i));
-    if (!matched) {
-      break;
-    }
-    if (!agent_dir.has_value() || agent_dir->empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "Error: Option '--agent-dir' requires a directory");
-    }
-    ++i;
-  }
-  if (i < args.size() &&
-      (args[i] == "mcp" || args[i] == "provider" || args[i] == "session")) {
-    return std::optional<LeadingSubcommand>{LeadingSubcommand{
-        .subcommand_index = i,
-        .agent_dir = std::move(agent_dir),
-    }};
-  }
-  return std::optional<LeadingSubcommand>{};
-}
-
-std::string FormatFlagConflicts(
-    std::string_view flag, const std::vector<std::string_view>& conflicts) {
-  std::string out = "Error: " + std::string{flag} + " cannot be combined with ";
-  for (std::size_t i = 0; i < conflicts.size(); ++i) {
-    if (i > 0) {
-      out += ", ";
-    }
-    out += conflicts[i];
-  }
-  return out;
-}
-
-std::vector<std::string_view> CollectSessionConflicts(const RawCliOptions& opts,
-                                                      bool include_no_session) {
-  std::vector<std::string_view> conflicts;
-  if (opts.session_arg.has_value()) {
-    conflicts.push_back("--session");
-  }
-  if (opts.continue_session) {
-    conflicts.push_back("--continue");
-  }
-  if (opts.resume_picker) {
-    conflicts.push_back("--resume");
-  }
-  if (include_no_session && opts.no_session) {
-    conflicts.push_back("--no-session");
-  }
-  return conflicts;
-}
-
-std::unexpected<Error> FailResumeNonInteractive(std::string_view mode_label) {
-  return Fail(
-      ErrorCode::kInvalidArgument,
-      StrCat({"Error: --resume requires an interactive terminal; use --session "
-              "<path|id> or --continue in ",
-              mode_label, " mode"}));
-}
-
-Status ValidateModeAndOptions(
-    const RawCliOptions& opts,
-    std::optional<pike::ai::ThinkingLevel>& thinking_level) {
-  if (opts.agent_dir.has_value() && opts.agent_dir->empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--agent-dir' requires a directory");
-  }
-  if (opts.mode_arg.has_value() && *opts.mode_arg != "text" &&
-      *opts.mode_arg != "json" && *opts.mode_arg != "rpc") {
-    return Fail(ErrorCode::kInvalidArgument,
-                StrCat({"Error: Invalid --mode \"", *opts.mode_arg,
-                        "\". Valid values: text, json, rpc"}));
-  }
-  if (opts.print_flag && opts.mode_arg.has_value() && *opts.mode_arg == "rpc") {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: --print cannot be combined with --mode rpc");
-  }
-  if (opts.provider_arg.has_value() && opts.provider_arg->empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--provider' requires a value");
-  }
-  if (opts.provider_arg.has_value() && !opts.model_arg.has_value()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: --provider requires --model (for example: --provider "
-                "<name> --model <pattern>)");
-  }
-  if (opts.api_key_arg.has_value() && opts.api_key_arg->empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--api-key' requires a value");
-  }
-  if (opts.api_key_arg.has_value() && !opts.model_arg.has_value() &&
-      opts.models_args.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: --api-key requires a model to be specified via "
-                "--model, --provider/--model, or --models");
-  }
-  if (opts.tui_mode_arg.has_value() && *opts.tui_mode_arg != "fullscreen" &&
-      *opts.tui_mode_arg != "regular") {
-    return Fail(ErrorCode::kInvalidArgument,
-                StrCat({"Error: Invalid --tui-mode \"", *opts.tui_mode_arg,
-                        "\". Valid values: fullscreen, regular"}));
-  }
-  if (opts.thinking_arg.has_value()) {
-    thinking_level = pike::ai::ParseThinkingLevel(*opts.thinking_arg);
-    if (!thinking_level.has_value()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          StrCat({"Error: Invalid thinking level \"", *opts.thinking_arg,
-                  "\". Valid values: off, minimal, low, medium, high, xhigh, "
-                  "max"}));
+  if (o.fork_arg) {
+    if (const auto c = SessionConflicts(o, true); !c.empty()) {
+      return BadArg(StrCat({"Error: --fork cannot be combined with ",
+                            detail::JoinStrings(c, ", ")}));
     }
   }
-  if ((opts.list_models_refresh || opts.list_models_all) &&
-      !opts.list_models_flag) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: --refresh and --all require --list-models");
-  }
-  if (opts.list_models_flag && opts.api_key_arg.has_value()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: --api-key cannot be combined with --list-models");
-  }
-  return Ok();
-}
-
-Status ValidateSessionFlags(RawCliOptions& opts) {
-  if (opts.fork_arg.has_value()) {
-    const auto conflicts = CollectSessionConflicts(opts, true);
-    if (!conflicts.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FormatFlagConflicts("--fork", conflicts));
+  if (o.session_id) {
+    if (const auto c = SessionConflicts(o, false); !c.empty()) {
+      return BadArg(StrCat({"Error: --session-id cannot be combined with ",
+                            detail::JoinStrings(c, ", ")}));
     }
-    if (opts.fork_arg->empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "Error: Option '--fork' requires a value");
+    if (!pike::session::IsValidSessionId(*o.session_id)) {
+      return BadArg(
+          "Error: Session id must be non-empty, contain only alphanumeric "
+          "characters, '-', '_', and '.', and start and end with an "
+          "alphanumeric character");
     }
   }
-  if (opts.session_id.has_value()) {
-    const auto conflicts = CollectSessionConflicts(opts, false);
-    if (!conflicts.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  FormatFlagConflicts("--session-id", conflicts));
-    }
-    if (!pike::session::IsValidSessionId(*opts.session_id)) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "Error: Session id must be non-empty, contain only "
-                  "alphanumeric characters, '-', '_', and '.', and start and "
-                  "end with an alphanumeric character");
-    }
-  }
-  if (opts.session_arg.has_value() && opts.session_arg->empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--session' requires a value");
-  }
-  if (opts.session_name.has_value()) {
-    std::string trimmed = TrimWhitespace(*opts.session_name);
+  if (o.session_name) {
+    std::string trimmed{pike::TrimAscii(*o.session_name)};
     if (trimmed.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "Error: --name requires a non-empty value");
+      return BadArg("Error: --name requires a non-empty value");
     }
-    opts.session_name = std::move(trimmed);
+    o.session_name = std::move(trimmed);
   }
   return Ok();
-}
-
-pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& opts) {
-  pike::session::SessionOpenSpec spec;
-  spec.session_dir = opts.session_dir.value_or("");
-  spec.name = opts.session_name.value_or("");
-  spec.session_id = opts.session_id.value_or("");
-
-  if (opts.no_session) {
-    spec.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
-    return spec;
-  }
-  if (opts.fork_arg.has_value()) {
-    spec.mode = pike::session::SessionOpenSpec::Mode::kFork;
-    spec.session_arg = *opts.fork_arg;
-    return spec;
-  }
-  if (opts.session_arg.has_value()) {
-    spec.mode = pike::session::SessionOpenSpec::Mode::kOpen;
-    spec.session_arg = *opts.session_arg;
-    return spec;
-  }
-  if (opts.continue_session) {
-    spec.mode = pike::session::SessionOpenSpec::Mode::kContinue;
-    return spec;
-  }
-  if (opts.session_id.has_value()) {
-    spec.mode = pike::session::SessionOpenSpec::Mode::kSessionId;
-    return spec;
-  }
-  spec.mode = pike::session::SessionOpenSpec::Mode::kNew;
-  return spec;
-}
-
-pike::frontend::SessionChannel::Options MakeRuntimeOptions(
-    RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
-    std::optional<pike::ai::ThinkingLevel> thinking_level, bool offline,
-    bool async_mcp_startup) {
-  if (opts.system_prompt_arg.has_value()) {
-    opts.resources.system_prompt = std::move(*opts.system_prompt_arg);
-  }
-  return pike::frontend::SessionChannel::Options{
-      .session = std::move(session_spec),
-      .resources = std::move(opts.resources),
-      .tools = std::move(opts.tool_flags),
-      .provider_override = opts.provider_arg.value_or(""),
-      .api_key_override = opts.api_key_arg.value_or(""),
-      .model_pattern = opts.model_arg.value_or(""),
-      .model_scope_patterns = std::move(opts.models_args),
-      .thinking_level = thinking_level,
-      .async_mcp_startup = async_mcp_startup,
-      .offline = offline,
-  };
 }
 
 Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
                                        const CliEnvironment& env,
                                        std::optional<std::string> agent_dir) {
+  auto help_plan = [&]() {
+    return CliPlan{.action = CliAction::kHelp,
+                   .output = FormatSessionCliHelp(),
+                   .agent_dir = std::move(agent_dir)};
+  };
   if (tail.empty() || tail[0] == "-h" || tail[0] == "--help") {
-    return CliPlan{
-        .action = CliAction::kHelp,
-        .output = FormatSessionCliHelp(),
-        .agent_dir = std::move(agent_dir),
-    };
+    return help_plan();
   }
-
-  const std::string_view sub = tail[0];
-  SessionCliPlan splan;
-  if (sub == "list" || sub == "ls") {
-    splan.subcommand = SessionSubcommand::kList;
-  } else if (sub == "search") {
-    splan.subcommand = SessionSubcommand::kSearch;
-  } else if (sub == "export") {
-    splan.subcommand = SessionSubcommand::kExport;
-  } else if (sub == "import") {
-    splan.subcommand = SessionSubcommand::kImport;
-  } else if (sub == "delete" || sub == "rm") {
-    splan.subcommand = SessionSubcommand::kDelete;
-  } else {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        StrCat({"Error: Unknown 'pike session' subcommand '", sub,
+  struct SubSpec {
+    std::string_view name;
+    SessionSubcommand kind;
+    std::size_t min_pos, max_pos;
+    std::string_view err;
+  };
+  constexpr std::array<SubSpec, 7> kSubs = {{
+      {"list", SessionSubcommand::kList, 0, 0,
+       "Error: 'pike session list' takes no positional arguments"},
+      {"ls", SessionSubcommand::kList, 0, 0,
+       "Error: 'pike session list' takes no positional arguments"},
+      {"search", SessionSubcommand::kSearch, 1, 9999,
+       "Error: 'pike session search' requires a <query>"},
+      {"export", SessionSubcommand::kExport, 1, 2,
+       "Error: Usage: pike session export <id|path> [output.jsonl]"},
+      {"import", SessionSubcommand::kImport, 1, 1,
+       "Error: Usage: pike session import <input.jsonl>"},
+      {"delete", SessionSubcommand::kDelete, 1, 1,
+       "Error: Usage: pike session delete <id|locator>"},
+      {"rm", SessionSubcommand::kDelete, 1, 1,
+       "Error: Usage: pike session delete <id|locator>"},
+  }};
+  const SubSpec* sub = nullptr;
+  for (const auto& s : kSubs) {
+    if (s.name == tail[0]) {
+      sub = &s;
+      break;
+    }
+  }
+  if (!sub) {
+    return BadArg(
+        StrCat({"Error: Unknown 'pike session' subcommand '", tail[0],
                 "' (expected list, search, export, import, or delete)"}));
   }
 
-  std::vector<std::string> positionals;
-  for (std::size_t i = 1; i < tail.size(); ++i) {
-    const std::string_view arg = tail[i];
-    if (arg == "-h" || arg == "--help") {
-      return CliPlan{
-          .action = CliAction::kHelp,
-          .output = FormatSessionCliHelp(),
-          .agent_dir = std::move(agent_dir),
-      };
-    }
-    if (arg == "--all" || arg == "-a") {
-      splan.all_workspaces = true;
-      continue;
-    }
-    if (arg == "--session-dir") {
-      if (i + 1 >= tail.size()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: Option '--session-dir' requires a value");
-      }
-      splan.session_dir = std::string(tail[++i]);
-      continue;
-    }
-    if (arg.starts_with("--session-dir=")) {
-      splan.session_dir = std::string(arg.substr(14));
-      continue;
-    }
-    if (arg == "--limit") {
-      if (i + 1 >= tail.size()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: Option '--limit' requires a value");
-      }
-      PIKE_ASSIGN_OR_RETURN(const std::uint64_t lim,
-                            ParseNonNegativeUint64(tail[++i], "--limit"));
-      splan.limit = lim == 0 ? 1 : static_cast<std::size_t>(lim);
-      continue;
-    }
-    if (arg.starts_with("--limit=")) {
-      PIKE_ASSIGN_OR_RETURN(const std::uint64_t lim,
-                            ParseNonNegativeUint64(arg.substr(8), "--limit"));
-      splan.limit = lim == 0 ? 1 : static_cast<std::size_t>(lim);
-      continue;
-    }
-    if (arg.starts_with('-')) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  StrCat({"Error: Unknown option: '", arg, "'"}));
-    }
-    positionals.emplace_back(arg);
-  }
+  SessionCliPlan splan{.subcommand = sub->kind};
+  const std::array<ArgSpec, 3> specs = {{
+      ArgSpec::Flag("--all", &splan.all_workspaces, "-a"),
+      ArgSpec::Str("--session-dir", &splan.session_dir),
+      ArgSpec::ValueCb(
+          "--limit",
+          [&splan](std::string_view raw) -> Status {
+            const auto lim = detail::ParseUnsignedInt<std::uint64_t>(raw);
+            if (!lim) {
+              return BadArg(StrCat(
+                  {"Error: Option '--limit' requires a non-negative integer",
+                   raw.empty() ? "" : StrCat({" (got '", raw, "')"})}));
+            }
+            splan.limit = *lim == 0 ? 1U : static_cast<std::size_t>(*lim);
+            return Ok();
+          }),
+  }};
+  PIKE_ASSIGN_OR_RETURN(auto parsed,
+                        ParseArgs(tail.subspan(1), specs,
+                                  {.error_style = ArgErrorStyle::kTopLevel}));
+  if (parsed.help_requested) return help_plan();
 
-  switch (splan.subcommand) {
-    case SessionSubcommand::kList:
-      if (!positionals.empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: 'pike session list' takes no positional arguments");
-      }
-      break;
-    case SessionSubcommand::kSearch: {
-      if (positionals.empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: 'pike session search' requires a <query>");
-      }
-      std::string joined;
-      for (std::size_t i = 0; i < positionals.size(); ++i) {
-        if (i > 0) joined += ' ';
-        joined += positionals[i];
-      }
-      splan.target = std::move(joined);
-      break;
-    }
-    case SessionSubcommand::kExport:
-      if (positionals.empty() || positionals.size() > 2) {
-        return Fail(
-            ErrorCode::kInvalidArgument,
-            "Error: Usage: pike session export <id|path> [output.jsonl]");
-      }
-      splan.target = std::move(positionals[0]);
-      if (positionals.size() == 2) {
-        splan.output_path = std::move(positionals[1]);
-      }
-      break;
-    case SessionSubcommand::kImport:
-      if (positionals.size() != 1) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: Usage: pike session import <input.jsonl>");
-      }
-      splan.target = std::move(positionals[0]);
-      break;
-    case SessionSubcommand::kDelete:
-      if (positionals.size() != 1) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "Error: Usage: pike session delete <id|locator>");
-      }
-      splan.target = std::move(positionals[0]);
-      break;
+  auto& pos = parsed.positionals;
+  if (pos.size() < sub->min_pos || pos.size() > sub->max_pos) {
+    return BadArg(std::string{sub->err});
   }
-
-  CliPlan plan;
-  plan.action = CliAction::kSession;
-  plan.agent_dir = std::move(agent_dir);
-  plan.session_cli = std::move(splan);
-  plan.offline = IsTruthyEnvFlag(env.env_offline);
-  return plan;
+  if (sub->kind == SessionSubcommand::kSearch) {
+    splan.target = detail::JoinStrings(pos, " ");
+  } else if (!pos.empty()) {
+    splan.target = std::move(pos[0]);
+    if (pos.size() == 2) splan.output_path = std::move(pos[1]);
+  }
+  return CliPlan{.action = CliAction::kSession,
+                 .agent_dir = std::move(agent_dir),
+                 .session_cli = std::move(splan),
+                 .offline = detail::IsTruthyEnvFlag(env.env_offline)};
 }
 
-void AppendHelpRow(std::string& out, std::string_view left,
-                   std::string_view desc) {
-  out += "  ";
-  out += left;
-  if (left.size() < 26) {
-    out.append(26 - left.size(), ' ');
+std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
+  std::string out;
+  out.reserve(std::min(text.size(), max_chars));
+  bool prev_space = false;
+  for (const char ch : text) {
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+      if (!prev_space && !out.empty()) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+      continue;
+    }
+    prev_space = false;
+    out.push_back(ch);
+    if (out.size() >= max_chars) {
+      out += "...";
+      break;
+    }
   }
-  out += ' ';
-  out += desc;
-  out += '\n';
+  return out;
 }
 
-}  // namespace
+}  // namespace cli_app_detail
 
-std::string FormatPikeVersion() {
-  return StrCat({kAppName, " ", pike::kVersion});
-}
+std::string FormatPikeVersion() { return StrCat({"pike ", pike::kVersion}); }
 
 std::string FormatPikeHelp() {
-  const CliGrammar grammar = BuildPikeGrammar(nullptr);
-  std::string out;
-  out += kAppDescription;
-  out += "\n\n";
-
-  out +=
+  using detail::ArgKind;
+  const auto specs = cli_app_detail::BuildPikeSpecs(nullptr);
+  std::string out =
+      "pike — deterministic C++23 coding-agent runtime\n\n"
       "Usage:\n"
       "  pike [OPTIONS] [--] [@files...] [prompt...]\n"
       "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
@@ -829,32 +390,36 @@ std::string FormatPikeHelp() {
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
-      "Options:\n";
-  out += "  -h, --help                 Show this help message and exit\n";
-  out += "  -v, --version              Print version and exit\n";
-
-  for (const FlagDef& flag : grammar.flags) {
-    AppendHelpRow(out, FormatOptionNames(flag.short_name, flag.long_name),
-                  flag.description);
+      "Options:\n"
+      "  -h, --help                 Show this help message and exit\n"
+      "  -v, --version              Print version and exit\n";
+  auto fmt = [](const detail::ArgSpec& s) {
+    return s.short_name.empty() ? StrCat({"    ", s.long_name})
+                                : StrCat({s.short_name, ", ", s.long_name});
+  };
+  for (const auto& s : specs) {
+    if (s.kind == ArgKind::kFlag)
+      detail::AppendHelpRow(out, fmt(s), s.description);
   }
-
-  for (const OptionDef& opt : grammar.options) {
-    std::string names = FormatOptionNames(opt.short_name, opt.long_name);
-    names += opt.optional_value ? " [" : " <";
-    names += opt.value_name;
-    names += opt.optional_value ? "]" : ">";
-    AppendHelpRow(out, names, opt.description);
+  for (const auto& s : specs) {
+    if (s.kind != ArgKind::kFlag) {
+      const bool opt = s.kind == ArgKind::kOptionalValue;
+      detail::AppendHelpRow(
+          out,
+          StrCat({fmt(s), opt ? " [" : " <", s.value_name, opt ? "]" : ">"}),
+          s.description);
+    }
   }
-
   out += "\nSubcommands:\n";
-  AppendHelpRow(out, "session",
-                "Manage persisted sessions (list|search|export|import|delete)");
-  AppendHelpRow(
+  detail::AppendHelpRow(
+      out, "session",
+      "Manage persisted sessions (list|search|export|import|delete)");
+  detail::AppendHelpRow(
       out, "provider",
       "Manage LLM providers and credentials (list|add|remove|login|logout|"
       "test)");
-  AppendHelpRow(out, "mcp",
-                "Manage MCP servers (add|remove|list|login|logout)");
+  detail::AppendHelpRow(out, "mcp",
+                        "Manage MCP servers (add|remove|list|login|logout)");
   return out;
 }
 
@@ -870,187 +435,250 @@ Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
   return ParsePikeCli(std::span<const std::string_view>(args), env);
 }
 
-namespace {
+namespace cli_app_detail {
 
-Result<std::optional<CliPlan>> ParseTopLevelOptions(
-    std::span<const std::string_view> args, RawCliOptions& opts) {
-  const CliGrammar grammar = BuildPikeGrammar(&opts);
-  bool end_of_flags = false;
-  for (std::size_t i = 1; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
-    if (end_of_flags) {
-      opts.prompt_parts.emplace_back(arg);
-      continue;
-    }
-    if (arg == "--") {
-      end_of_flags = true;
-      continue;
-    }
-    if (arg == "-h" || arg == "--help") {
-      return std::optional<CliPlan>{CliPlan{
-          .action = CliAction::kHelp,
-          .output = FormatPikeHelp(),
-          .agent_dir = std::move(opts.agent_dir),
-      }};
-    }
-    if (arg == "-v" || arg == "--version") {
-      return std::optional<CliPlan>{CliPlan{
-          .action = CliAction::kVersion,
-          .output = FormatPikeVersion(),
-          .agent_dir = std::move(opts.agent_dir),
-      }};
-    }
-    if (arg.starts_with('-')) {
-      if (TryApplyFlag(grammar.flags, arg)) {
-        continue;
+Result<std::optional<CliPlan>> TryParseLeadingSubcommand(
+    std::span<const std::string_view> args, const CliEnvironment& env) {
+  std::optional<std::string> leading_agent_dir;
+  std::size_t i = 1;
+  while (i < args.size()) {
+    if (args[i] == "--agent-dir") {
+      if (i + 1 >= args.size()) {
+        return BadArg("Error: Option '--agent-dir' requires a value");
       }
-      PIKE_ASSIGN_OR_RETURN(const bool matched_option,
-                            TryApplyOption(grammar.options, args, i));
-      if (matched_option) {
-        continue;
-      }
-      return Fail(ErrorCode::kInvalidArgument,
-                  StrCat({"Error: Unknown option: '", arg, "'"}));
+      leading_agent_dir = std::string{args[++i]};
+    } else if (args[i].starts_with("--agent-dir=")) {
+      leading_agent_dir = std::string{args[i].substr(12)};
+    } else {
+      break;
     }
-    opts.prompt_parts.emplace_back(arg);
+    if (leading_agent_dir->empty()) {
+      return BadArg("Error: Option '--agent-dir' requires a directory");
+    }
+    ++i;
   }
-  return std::optional<CliPlan>{};
+  if (i >= args.size() ||
+      (args[i] != "mcp" && args[i] != "provider" && args[i] != "session")) {
+    return std::optional<CliPlan>{std::nullopt};
+  }
+  const std::string_view sub = args[i];
+  const auto tail = args.subspan(i + 1);
+  if (sub == "mcp" || sub == "provider") {
+    CliPlan plan{
+        .action = sub == "mcp" ? CliAction::kMcp : CliAction::kProvider,
+        .agent_dir = std::move(leading_agent_dir)};
+    (sub == "mcp" ? plan.mcp_args : plan.provider_args)
+        .assign(tail.begin(), tail.end());
+    return std::optional<CliPlan>{std::move(plan)};
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      CliPlan sp,
+      ParseSessionSubcommand(tail, env, std::move(leading_agent_dir)));
+  return std::optional<CliPlan>{std::move(sp)};
 }
 
-CliPlan BuildListModelsPlan(RawCliOptions& opts, bool offline) {
-  CliPlan plan;
-  plan.action = CliAction::kModels;
-  plan.agent_dir = std::move(opts.agent_dir);
-  plan.offline = offline;
-  plan.list_models_refresh = opts.list_models_refresh;
-  plan.list_models_all = opts.list_models_all;
-  if (opts.list_models_search.has_value()) {
-    plan.list_models_search = std::move(opts.list_models_search);
-  } else if (!opts.prompt_parts.empty()) {
-    std::string joined;
-    for (std::size_t i = 0; i < opts.prompt_parts.size(); ++i) {
-      if (i > 0) {
-        joined += ' ';
-      }
-      joined += opts.prompt_parts[i];
-    }
-    plan.list_models_search = std::move(joined);
-  }
-  return plan;
-}
-
-}  // namespace
+}  // namespace cli_app_detail
 
 Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                              const CliEnvironment& env) {
-  PIKE_ASSIGN_OR_RETURN(std::optional<LeadingSubcommand> leading,
-                        ExtractLeadingSubcommand(args));
-  if (leading.has_value()) {
-    const std::string_view sub = args[leading->subcommand_index];
-    const auto tail = args.subspan(leading->subcommand_index + 1);
-    if (sub == "mcp") {
-      CliPlan plan;
-      plan.action = CliAction::kMcp;
-      plan.agent_dir = std::move(leading->agent_dir);
-      plan.mcp_args.assign(tail.begin(), tail.end());
-      return plan;
-    }
-    if (sub == "provider") {
-      CliPlan plan;
-      plan.action = CliAction::kProvider;
-      plan.agent_dir = std::move(leading->agent_dir);
-      plan.provider_args.assign(tail.begin(), tail.end());
-      return plan;
-    }
-    return ParseSessionSubcommand(tail, env, std::move(leading->agent_dir));
+  PIKE_ASSIGN_OR_RETURN(auto subplan,
+                        cli_app_detail::TryParseLeadingSubcommand(args, env));
+  if (subplan) {
+    return std::move(*subplan);
   }
 
-  RawCliOptions opts;
-  PIKE_ASSIGN_OR_RETURN(std::optional<CliPlan> immediate,
-                        ParseTopLevelOptions(args, opts));
-  if (immediate.has_value()) {
-    return std::move(*immediate);
+  cli_app_detail::RawCliOptions o;
+  const auto specs = cli_app_detail::BuildPikeSpecs(&o);
+  const auto tail =
+      args.size() > 1 ? args.subspan(1) : std::span<const std::string_view>{};
+  PIKE_ASSIGN_OR_RETURN(
+      auto parsed,
+      detail::ParseArgs(tail, specs,
+                        {.allow_dashdash = true,
+                         .stop_on_version = true,
+                         .error_style = detail::ArgErrorStyle::kTopLevel}));
+  if (parsed.help_requested || parsed.version_requested) {
+    return CliPlan{.action = parsed.help_requested ? CliAction::kHelp
+                                                   : CliAction::kVersion,
+                   .output = parsed.help_requested ? FormatPikeHelp()
+                                                   : FormatPikeVersion(),
+                   .agent_dir = std::move(o.agent_dir)};
   }
+  o.prompt_parts = std::move(parsed.positionals);
+  const bool offline =
+      o.offline_flag || detail::IsTruthyEnvFlag(env.env_offline);
+  std::optional<pike::ai::ThinkingLevel> thinking;
+  PIKE_TRY(cli_app_detail::ValidateOptions(o, thinking));
 
-  const bool offline = opts.offline_flag || IsTruthyEnvFlag(env.env_offline);
-  std::optional<pike::ai::ThinkingLevel> thinking_level;
-  PIKE_TRY(ValidateModeAndOptions(opts, thinking_level));
-  PIKE_TRY(ValidateSessionFlags(opts));
-
-  if (opts.list_models_flag) {
-    return BuildListModelsPlan(opts, offline);
-  }
-
-  const bool has_session_selection_flag =
-      opts.session_arg.has_value() || opts.fork_arg.has_value() ||
-      opts.continue_session || opts.session_id.has_value();
-  pike::session::SessionOpenSpec session_spec = BuildSessionOpenSpec(opts);
-
-  if (opts.mode_arg.has_value() && *opts.mode_arg == "rpc") {
-    if (opts.resume_picker) {
-      return FailResumeNonInteractive("rpc");
+  if (o.list_models_flag) {
+    CliPlan plan{.action = CliAction::kModels,
+                 .agent_dir = std::move(o.agent_dir),
+                 .list_models_refresh = o.list_models_refresh,
+                 .list_models_all = o.list_models_all,
+                 .offline = offline};
+    if (o.list_models_search) {
+      plan.list_models_search = std::move(o.list_models_search);
+    } else if (!o.prompt_parts.empty()) {
+      plan.list_models_search = detail::JoinStrings(o.prompt_parts, " ");
     }
-    if (!opts.prompt_parts.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "Error: --mode rpc reads commands from stdin and does not "
-                  "accept positional prompts");
-    }
-    CliPlan plan;
-    plan.action = CliAction::kRpc;
-    plan.agent_dir = std::move(opts.agent_dir);
-    plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
-                                      thinking_level, offline,
-                                      /*async_mcp_startup=*/false);
-    plan.runtime.background_tasks_enabled = true;
-    plan.runtime.prepare_exec_catalog = true;
-    plan.explicit_non_interactive = true;
-    plan.has_session_selection_flag = has_session_selection_flag;
-    plan.offline = offline;
-    plan.verbose = opts.verbose_flag;
     return plan;
   }
 
-  const bool json_mode = opts.mode_arg.has_value() && *opts.mode_arg == "json";
-  const bool explicit_non_interactive =
-      opts.print_flag || opts.mode_arg.has_value();
-
-  if (!explicit_non_interactive && env.stdin_tty && env.stdout_tty) {
-    CliPlan plan;
-    plan.action = CliAction::kTui;
-    plan.agent_dir = std::move(opts.agent_dir);
-    plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
-                                      thinking_level, offline,
-                                      /*async_mcp_startup=*/true);
-    plan.runtime.background_tasks_enabled = true;
-    plan.prompt_parts = std::move(opts.prompt_parts);
-    plan.tui_mode = opts.tui_mode_arg.value_or("");
-    plan.use_theme = opts.use_theme_arg.value_or("");
-    plan.open_resume_picker = opts.resume_picker;
-    plan.offline = offline;
-    plan.verbose = opts.verbose_flag;
-    return plan;
+  const bool is_rpc = o.mode_arg == "rpc";
+  const bool explicit_non_interactive = o.print_flag || o.mode_arg.has_value();
+  const bool is_tui =
+      !is_rpc && !explicit_non_interactive && env.stdin_tty && env.stdout_tty;
+  auto fail_resume = [](std::string_view label) {
+    return cli_app_detail::BadArg(StrCat(
+        {"Error: --resume requires an interactive terminal; use --session "
+         "<path|id> or --continue in ",
+         label, " mode"}));
+  };
+  if (is_rpc) {
+    if (o.resume_picker) return fail_resume("rpc");
+    if (!o.prompt_parts.empty()) {
+      return cli_app_detail::BadArg(
+          "Error: --mode rpc reads commands from stdin and does not accept "
+          "positional prompts");
+    }
+  } else if (!is_tui && o.resume_picker) {
+    return fail_resume(explicit_non_interactive ? "print" : "non-interactive");
   }
 
-  if (opts.resume_picker) {
-    return FailResumeNonInteractive(
-        explicit_non_interactive ? "print" : "non-interactive");
-  }
+  using Mode = pike::session::SessionOpenSpec::Mode;
+  pike::session::SessionOpenSpec spec{
+      .mode = o.no_session         ? Mode::kInMemory
+              : o.fork_arg         ? Mode::kFork
+              : o.session_arg      ? Mode::kOpen
+              : o.continue_session ? Mode::kContinue
+              : o.session_id       ? Mode::kSessionId
+                                   : Mode::kNew,
+      .session_arg =
+          o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{}),
+      .session_id = o.session_id.value_or(""),
+      .name = o.session_name.value_or(""),
+      .session_dir = o.session_dir.value_or(""),
+  };
+  if (o.system_prompt_arg)
+    o.resources.system_prompt = std::move(*o.system_prompt_arg);
 
   CliPlan plan;
-  plan.action = CliAction::kPrint;
-  plan.agent_dir = std::move(opts.agent_dir);
-  plan.runtime =
-      MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
-                         /*async_mcp_startup=*/false);
-  plan.runtime.background_tasks_enabled = false;
-  plan.runtime.prepare_exec_catalog = true;
-  plan.prompt_parts = std::move(opts.prompt_parts);
-  plan.json_mode = json_mode;
-  plan.explicit_non_interactive = explicit_non_interactive;
-  plan.has_session_selection_flag = has_session_selection_flag;
+  plan.action = is_rpc   ? CliAction::kRpc
+                : is_tui ? CliAction::kTui
+                         : CliAction::kPrint;
+  plan.agent_dir = std::move(o.agent_dir);
+  plan.runtime = {
+      .session = std::move(spec),
+      .resources = std::move(o.resources),
+      .tools = std::move(o.tool_flags),
+      .provider_override = o.provider_arg.value_or(""),
+      .api_key_override = o.api_key_arg.value_or(""),
+      .model_pattern = o.model_arg.value_or(""),
+      .model_scope_patterns = std::move(o.models_args),
+      .thinking_level = thinking,
+      .async_mcp_startup = is_tui,
+      .background_tasks_enabled = is_tui || is_rpc,
+      .offline = offline,
+      .prepare_exec_catalog = !is_tui,
+  };
+  plan.prompt_parts = std::move(o.prompt_parts);
+  if (is_tui) {
+    plan.tui_mode = o.tui_mode_arg.value_or("");
+    plan.use_theme = o.use_theme_arg.value_or("");
+    plan.open_resume_picker = o.resume_picker;
+  } else {
+    plan.json_mode = o.mode_arg == "json";
+    plan.explicit_non_interactive = is_rpc || explicit_non_interactive;
+    plan.has_session_selection_flag =
+        o.session_arg || o.fork_arg || o.continue_session || o.session_id;
+  }
   plan.offline = offline;
-  plan.verbose = opts.verbose_flag;
+  plan.verbose = o.verbose_flag;
   return plan;
+}
+
+// ---- `pike session` subcommand ----
+
+std::string FormatSessionCliHelp() {
+  return "Usage:\n"
+         "  pike session list [--all] [--session-dir <dir>]\n"
+         "  pike session search <query> [--all] [--limit <n>] [--session-dir "
+         "<dir>]\n"
+         "  pike session export <id|path> [out.jsonl] [--session-dir <dir>]\n"
+         "  pike session import <in.jsonl> [--session-dir <dir>]\n"
+         "  pike session delete <id|locator> [--session-dir <dir>]\n";
+}
+
+int RunSessionCliCommand(const SessionCliPlan& plan) {
+  auto fail = [](const Error& err) {
+    detail::EmitErr(pike::FormatError(err));
+    return 1;
+  };
+  switch (plan.subcommand) {
+    case SessionSubcommand::kList: {
+      auto listed =
+          plan.all_workspaces
+              ? pike::session::ListAllPersistedSessions(plan.session_dir)
+              : pike::session::ListPersistedSessions(plan.session_dir,
+                                                     plan.cwd);
+      if (!listed) return fail(listed.error());
+      if (listed->empty()) {
+        detail::EmitOut("No persisted sessions found.");
+        return 0;
+      }
+      std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
+                   "WORKSPACE", "TITLE");
+      for (const auto& s : *listed) {
+        const std::string ws = cli_app_detail::OneLinePreview(s.cwd, 28);
+        const std::string title = cli_app_detail::OneLinePreview(
+            s.title.empty() ? "(untitled)" : s.title, 64);
+        std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
+                     s.message_count, ws.c_str(), title.c_str());
+      }
+      return 0;
+    }
+    case SessionSubcommand::kSearch: {
+      auto hits = pike::session::SearchPersistedSessions(
+          plan.target, plan.all_workspaces, plan.limit, plan.cwd,
+          plan.session_dir);
+      if (!hits) return fail(hits.error());
+      if (hits->empty()) {
+        detail::EmitOut("No matching session records found.");
+        return 0;
+      }
+      for (const auto& hit : *hits) {
+        const std::string snippet =
+            cli_app_detail::OneLinePreview(hit.snippet, 96);
+        const std::string title = cli_app_detail::OneLinePreview(
+            hit.title.empty() ? "(untitled)" : hit.title, 40);
+        std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
+                     hit.kind.c_str(), title.c_str(), snippet.c_str());
+      }
+      return 0;
+    }
+    case SessionSubcommand::kExport: {
+      auto exported = pike::session::ExportSessionToJsonl(
+          plan.target, plan.output_path, plan.cwd, plan.session_dir);
+      if (!exported) return fail(exported.error());
+      detail::EmitOut("Exported to: " + *exported);
+      return 0;
+    }
+    case SessionSubcommand::kImport: {
+      auto imported = pike::session::ImportSessionFromJsonl(
+          plan.target, plan.cwd, plan.session_dir);
+      if (!imported) return fail(imported.error());
+      detail::EmitOut("Imported session: " + *imported);
+      return 0;
+    }
+    case SessionSubcommand::kDelete: {
+      auto deleted =
+          pike::session::DeletePersistedSession(plan.target, plan.session_dir);
+      if (!deleted) return fail(deleted.error());
+      detail::EmitOut("Deleted session: " + plan.target);
+      return 0;
+    }
+  }
+  return 0;
 }
 
 }  // namespace pike::cli

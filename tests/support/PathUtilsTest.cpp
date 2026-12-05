@@ -1,103 +1,72 @@
-#include "TestUtils.hpp"
-
+#include "TestDsl.hpp"
 #include "pike/support/PathUtils.hpp"
 
 #include <doctest/doctest.h>
 #include <unistd.h>
 
-#include <cstdlib>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace {
 
-using pike::test::ScopedEnv;
-
+using namespace pike;
+using namespace pike::test;
 namespace fs = std::filesystem;
 
 }  // namespace
 
-TEST_SUITE("PathUtils") {
-  TEST_CASE(
-      "NormalizePathInput trims, normalizes unicode spaces, and strips @") {
-    CHECK(pike::NormalizePathInput("  foo.txt  ") == "foo.txt");
-    CHECK(pike::NormalizePathInput("@src/main.cpp") == "src/main.cpp");
-    CHECK(pike::NormalizePathInput("  @  src/main.cpp ") == "src/main.cpp");
-    // U+00A0 (NBSP), U+202F (NNBSP), U+3000 (ideographic space)
-    CHECK(pike::NormalizePathInput("my\xC2\xA0"
-                                   "file\xE2\x80\xAF"
-                                   "name\xE3\x80\x80.txt") ==
-          "my file name .txt");
+TEST_CASE(
+    "PathUtils: normalization, lexical resolution, symlinks, validation") {
+  for (const auto& [in, exp] :
+       std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"  foo.txt  ", "foo.txt"},
+           {"@src/main.cpp", "src/main.cpp"},
+           {"  @  src/main.cpp ", "src/main.cpp"},
+           {"my\xC2\xA0"
+            "file\xE2\x80\xAF"
+            "name\xE3\x80\x80.txt",
+            "my file name .txt"}}) {
+    CAPTURE(in);
+    CHECK(NormalizePathInput(in) == exp);
   }
 
-  TEST_CASE("ResolvePathToCwd resolves relative, absolute, and tilde paths") {
-    constexpr std::string_view kBase = "/tmp/pike_path_utils_test";
-
-    auto rel = pike::ResolvePathToCwd("sub/../file.txt", kBase);
-    REQUIRE(rel.has_value());
-    CHECK(*rel == "/tmp/pike_path_utils_test/file.txt");
-
-    auto at_prefixed = pike::ResolvePathToCwd("@dir/item.cpp", kBase);
-    REQUIRE(at_prefixed.has_value());
-    CHECK(*at_prefixed == "/tmp/pike_path_utils_test/dir/item.cpp");
-
-    auto abs = pike::ResolvePathToCwd("/tmp/example/../out.txt", kBase);
-    REQUIRE(abs.has_value());
-    CHECK(*abs == "/tmp/out.txt");
-
-    ScopedEnv home_env{"HOME", "/tmp/pike_fake_home"};
-
-    auto home_only = pike::ResolvePathToCwd("~", kBase);
-    REQUIRE(home_only.has_value());
-    CHECK(*home_only == "/tmp/pike_fake_home");
-
-    auto home_child = pike::ResolvePathToCwd("~/notes.md", kBase);
-    REQUIRE(home_child.has_value());
-    CHECK(*home_child == "/tmp/pike_fake_home/notes.md");
+  ScopedEnv home{"HOME", "/tmp/pike_fake_home"};
+  for (const auto& [in, exp] :
+       std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"sub/../file.txt", "/tmp/pike_path_utils_test/file.txt"},
+           {"@dir/item.cpp", "/tmp/pike_path_utils_test/dir/item.cpp"},
+           {"/tmp/example/../out.txt", "/tmp/out.txt"},
+           {"~", "/tmp/pike_fake_home"},
+           {"~/notes.md", "/tmp/pike_fake_home/notes.md"}}) {
+    CAPTURE(in);
+    auto r = ResolvePathToCwd(in, "/tmp/pike_path_utils_test");
+    REQUIRE(r.has_value());
+    CHECK(*r == exp);
   }
 
-  TEST_CASE("ResolvePathToCwd stays purely lexical across symlinks") {
-    std::error_code ec;
-    const fs::path tmp_root = fs::temp_directory_path(ec);
-    REQUIRE(!ec);
-    const fs::path root =
-        tmp_root / ("pike_path_utils_lex_" + std::to_string(::getpid()));
-    const fs::path real_dir = root / "real" / "nested";
-    fs::remove_all(root, ec);
-    REQUIRE(fs::create_directories(real_dir, ec));
-    REQUIRE(!ec);
-    const fs::path link_path = root / "link";
-    REQUIRE(::symlink(real_dir.c_str(), link_path.c_str()) == 0);
-
-    const std::string root_str = root.lexically_normal().generic_string();
-    auto through_link = pike::ResolvePathToCwd("link/file.txt", root_str);
-    REQUIRE(through_link.has_value());
-    CHECK(*through_link == root_str + "/link/file.txt");
-
-    auto dotdot = pike::ResolvePathToCwd("link/../sibling.txt", root_str);
-    REQUIRE(dotdot.has_value());
-    CHECK(*dotdot == root_str + "/sibling.txt");
-
-    fs::remove_all(root, ec);
+  TempDir tmp;
+  const fs::path root{tmp.Path()}, real = root / "real" / "nested";
+  CreateDirectories(real);
+  REQUIRE(::symlink(real.c_str(), (root / "link").c_str()) == 0);
+  const std::string rs = root.lexically_normal().generic_string();
+  for (const auto& [in, exp] :
+       std::initializer_list<std::pair<std::string_view, std::string>>{
+           {"link/file.txt", rs + "/link/file.txt"},
+           {"link/../sibling.txt", rs + "/sibling.txt"}}) {
+    CAPTURE(in);
+    auto r = ResolvePathToCwd(in, rs);
+    REQUIRE(r.has_value());
+    CHECK(*r == exp);
   }
 
-  TEST_CASE("ResolvePathToCwd rejects empty and NUL-containing paths") {
-    auto empty = pike::ResolvePathToCwd("   @   ", "/tmp");
-    CHECK_FALSE(empty.has_value());
-    CHECK(empty.error().code == pike::ErrorCode::kInvalidArgument);
-
-    std::string nul_path = "abc";
-    nul_path.push_back('\0');
-    nul_path += "def";
-    auto nul_res = pike::ResolvePathToCwd(nul_path, "/tmp");
-    CHECK_FALSE(nul_res.has_value());
-    CHECK(nul_res.error().code == pike::ErrorCode::kInvalidArgument);
-
-    auto nul_cwd = pike::ResolvePathToCwd("file.txt", nul_path);
-    CHECK_FALSE(nul_cwd.has_value());
-    CHECK(nul_cwd.error().code == pike::ErrorCode::kInvalidArgument);
+  std::string nul = "abc";
+  nul.push_back('\0');
+  nul += "def";
+  for (const auto& [p, cwd] :
+       std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"   @   ", "/tmp"}, {nul, "/tmp"}, {"file.txt", nul}}) {
+    INFO("p=" << p.size() << " cwd=" << cwd.size());
+    CheckErr(ResolvePathToCwd(p, cwd), ErrorCode::kInvalidArgument);
   }
 }

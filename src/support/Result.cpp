@@ -1,8 +1,55 @@
 #include "pike/support/Result.hpp"
 
+#include <array>
+#include <cstddef>
 #include <utility>
 
 namespace pike {
+namespace {
+
+struct ErrorCodeEntry {
+  ErrorCode code;
+  std::string_view name;
+};
+
+constexpr std::array<ErrorCodeEntry, 23> kErrorCodeTable{{
+    {ErrorCode::kUnknown, "Unknown"},
+    {ErrorCode::kInvalidArgument, "InvalidArgument"},
+    {ErrorCode::kNotFound, "NotFound"},
+    {ErrorCode::kAlreadyExists, "AlreadyExists"},
+    {ErrorCode::kPermissionDenied, "PermissionDenied"},
+    {ErrorCode::kIoError, "IoError"},
+    {ErrorCode::kTimeout, "Timeout"},
+    {ErrorCode::kCancelled, "Cancelled"},
+    {ErrorCode::kParseError, "ParseError"},
+    {ErrorCode::kInternal, "Internal"},
+    {ErrorCode::kNetworkError, "NetworkError"},
+    {ErrorCode::kRateLimited, "RateLimited"},
+    {ErrorCode::kContextLengthExceeded, "ContextLengthExceeded"},
+    {ErrorCode::kAuthError, "AuthError"},
+    {ErrorCode::kUpstreamServerError, "UpstreamServerError"},
+    {ErrorCode::kUpstreamBadRequest, "UpstreamBadRequest"},
+    {ErrorCode::kProtocolError, "ProtocolError"},
+    {ErrorCode::kSubprocessFailed, "SubprocessFailed"},
+    {ErrorCode::kToolExecutionFailed, "ToolExecutionFailed"},
+    {ErrorCode::kToolValidationFailed, "ToolValidationFailed"},
+    {ErrorCode::kDatabaseError, "DatabaseError"},
+    {ErrorCode::kRecursionLimitExceeded, "RecursionLimitExceeded"},
+    {ErrorCode::kBusy, "Busy"},
+}};
+
+static_assert(
+    [] {
+      for (std::size_t i = 0; i < kErrorCodeTable.size(); ++i) {
+        if (static_cast<std::size_t>(kErrorCodeTable[i].code) != i) {
+          return false;
+        }
+      }
+      return kErrorCodeTable.back().code == ErrorCode::kBusy;
+    }(),
+    "kErrorCodeTable must stay aligned with ErrorCode enum values");
+
+}  // namespace
 
 Error::Error() noexcept = default;
 Error::~Error() = default;
@@ -38,18 +85,10 @@ Error&& Error::WithPartialOutputEmitted(bool emitted) && noexcept {
   return std::move(*this);
 }
 
-Error& Error::PushFrame(SourceLoc loc) & {
-  frames.push_back(ErrorFrame{
-      .file = loc.file != nullptr ? loc.file : "",
-      .line = loc.line,
-      .function = loc.FunctionName(),
-      .context = {},
-  });
-  return *this;
-}
+Error& Error::PushFrame(SourceLoc loc) & { return PushFrame(loc, {}); }
 
 Error&& Error::PushFrame(SourceLoc loc) && {
-  PushFrame(loc);
+  PushFrame(loc, {});
   return std::move(*this);
 }
 
@@ -166,126 +205,16 @@ ErrorBuilder Fail(ErrorCode code, const char* message, SourceLoc loc) {
 }
 
 std::string_view ErrorCodeName(ErrorCode code) noexcept {
-  switch (code) {
-    case ErrorCode::kUnknown:
-      return "Unknown";
-    case ErrorCode::kInvalidArgument:
-      return "InvalidArgument";
-    case ErrorCode::kNotFound:
-      return "NotFound";
-    case ErrorCode::kAlreadyExists:
-      return "AlreadyExists";
-    case ErrorCode::kPermissionDenied:
-      return "PermissionDenied";
-    case ErrorCode::kIoError:
-      return "IoError";
-    case ErrorCode::kTimeout:
-      return "Timeout";
-    case ErrorCode::kCancelled:
-      return "Cancelled";
-    case ErrorCode::kParseError:
-      return "ParseError";
-    case ErrorCode::kInternal:
-      return "Internal";
-    case ErrorCode::kNetworkError:
-      return "NetworkError";
-    case ErrorCode::kRateLimited:
-      return "RateLimited";
-    case ErrorCode::kContextLengthExceeded:
-      return "ContextLengthExceeded";
-    case ErrorCode::kAuthError:
-      return "AuthError";
-    case ErrorCode::kUpstreamServerError:
-      return "UpstreamServerError";
-    case ErrorCode::kUpstreamBadRequest:
-      return "UpstreamBadRequest";
-    case ErrorCode::kProtocolError:
-      return "ProtocolError";
-    case ErrorCode::kSubprocessFailed:
-      return "SubprocessFailed";
-    case ErrorCode::kToolExecutionFailed:
-      return "ToolExecutionFailed";
-    case ErrorCode::kToolValidationFailed:
-      return "ToolValidationFailed";
-    case ErrorCode::kDatabaseError:
-      return "DatabaseError";
-    case ErrorCode::kRecursionLimitExceeded:
-      return "RecursionLimitExceeded";
-    case ErrorCode::kBusy:
-      return "Busy";
-  }
-  return "Unknown";
+  const auto index = static_cast<std::size_t>(code);
+  return index < kErrorCodeTable.size() ? kErrorCodeTable[index].name
+                                        : "Unknown";
 }
 
 ErrorCode ErrorCodeFromName(std::string_view name) noexcept {
-  if (name == "Unknown") {
-    return ErrorCode::kUnknown;
-  }
-  if (name == "InvalidArgument") {
-    return ErrorCode::kInvalidArgument;
-  }
-  if (name == "NotFound") {
-    return ErrorCode::kNotFound;
-  }
-  if (name == "AlreadyExists") {
-    return ErrorCode::kAlreadyExists;
-  }
-  if (name == "PermissionDenied") {
-    return ErrorCode::kPermissionDenied;
-  }
-  if (name == "IoError") {
-    return ErrorCode::kIoError;
-  }
-  if (name == "Timeout") {
-    return ErrorCode::kTimeout;
-  }
-  if (name == "Cancelled") {
-    return ErrorCode::kCancelled;
-  }
-  if (name == "ParseError") {
-    return ErrorCode::kParseError;
-  }
-  if (name == "Internal") {
-    return ErrorCode::kInternal;
-  }
-  if (name == "NetworkError") {
-    return ErrorCode::kNetworkError;
-  }
-  if (name == "RateLimited") {
-    return ErrorCode::kRateLimited;
-  }
-  if (name == "ContextLengthExceeded") {
-    return ErrorCode::kContextLengthExceeded;
-  }
-  if (name == "AuthError") {
-    return ErrorCode::kAuthError;
-  }
-  if (name == "UpstreamServerError") {
-    return ErrorCode::kUpstreamServerError;
-  }
-  if (name == "UpstreamBadRequest") {
-    return ErrorCode::kUpstreamBadRequest;
-  }
-  if (name == "ProtocolError") {
-    return ErrorCode::kProtocolError;
-  }
-  if (name == "SubprocessFailed") {
-    return ErrorCode::kSubprocessFailed;
-  }
-  if (name == "ToolExecutionFailed") {
-    return ErrorCode::kToolExecutionFailed;
-  }
-  if (name == "ToolValidationFailed") {
-    return ErrorCode::kToolValidationFailed;
-  }
-  if (name == "DatabaseError") {
-    return ErrorCode::kDatabaseError;
-  }
-  if (name == "RecursionLimitExceeded") {
-    return ErrorCode::kRecursionLimitExceeded;
-  }
-  if (name == "Busy") {
-    return ErrorCode::kBusy;
+  for (const ErrorCodeEntry& entry : kErrorCodeTable) {
+    if (entry.name == name) {
+      return entry.code;
+    }
   }
   return ErrorCode::kUnknown;
 }

@@ -1,9 +1,6 @@
 #include "pike/tools/ToolPipeline.hpp"
 
-#include "BashRender.hpp"
-#include "BuiltinFileTools.hpp"
-#include "BuiltinSearchTools.hpp"
-#include "OutputSpillover.hpp"
+#include "BashSpill.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
@@ -36,28 +33,39 @@
 namespace pike::tools {
 namespace {
 
+using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
+
+bool CliAllModifiers(const std::vector<std::string>& cli) noexcept {
+  return std::all_of(cli.begin(), cli.end(), [](const std::string& e) {
+    return pike::config::IsToolModifier(e);
+  });
+}
+
+bool CliMatchesPositive(const std::vector<std::string>& cli,
+                        std::string_view name) noexcept {
+  return std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
+    return !pike::config::IsToolModifier(pat) &&
+           detail::MatchesToolPattern(pat, name);
+  });
+}
+
+void ApplyCliModifierOverrides(const std::vector<std::string>& cli,
+                               std::string_view name, bool& active) noexcept {
+  for (const std::string& entry : cli) {
+    if (pike::config::IsToolModifier(entry) && entry.size() > 1U &&
+        detail::MatchesToolPattern(std::string_view{entry}.substr(1U), name)) {
+      active = (entry[0] == '+');
+    }
+  }
+}
+
 std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries, bool background_tasks_enabled) {
-  auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                           sv.front() == '\r' || sv.front() == '\n')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                           sv.back() == '\r' || sv.back() == '\n')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
   std::vector<std::string> explicit_base;
-  bool has_explicit = false;
-  bool has_modifier = false;
+  bool has_explicit = false, has_modifier = false;
   for (const std::string& raw : entries) {
-    const std::string_view trimmed = trim_ascii(raw);
-    if (trimmed.empty()) {
-      continue;
-    }
+    const std::string_view trimmed = pike::TrimAscii(raw);
+    if (trimmed.empty()) continue;
     if (pike::config::IsToolModifier(trimmed)) {
       has_modifier = true;
     } else {
@@ -68,26 +76,204 @@ std::vector<std::string> ResolveDefaultTools(
       }
     }
   }
-
   if (!has_explicit) {
-    if (!has_modifier) {
-      return {};
-    }
-    std::vector<std::string> base;
+    if (!has_modifier) return {};
     const auto defaults =
         detail::DefaultActiveToolNames(background_tasks_enabled);
-    base.reserve(defaults.size());
-    for (const std::string_view name : defaults) {
-      base.emplace_back(name);
-    }
+    std::vector<std::string> base(defaults.begin(), defaults.end());
     return pike::config::ApplyToolModifiers(base, entries);
   }
   return pike::config::ApplyToolModifiers(explicit_base, entries);
 }
 
+ToolOutcome CancelledOutcome(const ToolCallRequest& req) {
+  return detail::FailOutcome(
+      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+}
+
+std::vector<ToolOutcome> CancelledOutcomes(
+    std::span<const ToolCallRequest> calls) {
+  std::vector<ToolOutcome> out;
+  out.reserve(calls.size());
+  for (const ToolCallRequest& req : calls) out.push_back(CancelledOutcome(req));
+  return out;
+}
+
+ToolOutcome UnwrapOffloadedOutcome(const ToolCallRequest& req,
+                                   pike::Result<ToolOutcome> res) {
+  if (res.has_value()) return std::move(*res);
+  return res.error().code == pike::ErrorCode::kCancelled
+             ? CancelledOutcome(req)
+             : detail::FailOutcome(req, std::move(res.error()));
+}
+
+ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
+                                   pike::Result<DynamicToolResult> res) {
+  if (!res.has_value()) {
+    return res.error().code == pike::ErrorCode::kCancelled
+               ? CancelledOutcome(req)
+               : detail::FailOutcome(req, std::move(res.error()));
+  }
+  ToolOutcome out =
+      res->is_error ? detail::FailOutcome(
+                          req,
+                          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                          res->content),
+                          res->content)
+                    : detail::OkOutcome(req, std::move(res->content));
+  out.content_blocks = std::move(res->content_blocks);
+  out.structured_json = std::move(res->structured_json);
+  return out;
+}
+
+bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
+  return call.spec != nullptr
+             ? call.spec->read_only
+             : (call.dynamic != nullptr && call.dynamic->read_only);
+}
+
+template <typename StartFn>
+auto AwaitAsyncTool(
+    ToolCallRequest request, StartFn&& start_fn, pike::CancelToken token,
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+  return pike::AwaitAsyncOp<ToolOutcome>(
+      std::forward<StartFn>(start_fn),
+      [request = std::move(request)]() { return CancelledOutcome(request); },
+      std::move(token), cancel_mode);
+}
+
+template <typename OwnerT, typename StartFn>
+auto AwaitOwnedAsyncTool(
+    pike::WeakHandle<OwnerT> owner, ToolCallRequest request, StartFn&& start_fn,
+    pike::CancelToken token,
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+  return pike::AwaitAsyncOp<ToolOutcome>(
+      std::move(owner), std::forward<StartFn>(start_fn),
+      [request = std::move(request)]() { return CancelledOutcome(request); },
+      std::move(token), cancel_mode);
+}
+
+template <typename WorkFn>
+pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
+                                          ToolCallRequest req,
+                                          pike::CancelToken token,
+                                          WorkFn work) {
+  if (pool == nullptr) co_return UnwrapOffloadedOutcome(req, work());
+  co_return UnwrapOffloadedOutcome(
+      req, co_await pool->Run(std::move(work), std::move(token)));
+}
+
+template <typename ImplT>
+pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
+                                        const detail::ToolSpec& spec) {
+  return pike::ai::ToolSchema{
+      .name = std::string{spec.name},
+      .description = spec.kind == detail::ToolKind::kCodemode
+                         ? impl.BuildCodemodeToolDescription()
+                         : std::string{spec.description},
+      .parameters_json = std::string{impl.ParametersSchemaFor(spec)},
+  };
+}
+
+template <typename ImplT>
+pike::Result<detail::ValidatedCall> ValidateCall(const ImplT& impl,
+                                                 const ToolCallRequest& call) {
+  const detail::ToolSpec* spec = impl.FindBuiltin(call.name);
+  if (spec == nullptr) {
+    const DynamicTool* dynamic = impl.FindDynamic(call.name);
+    if (dynamic == nullptr) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "unknown tool '" + call.name + "'");
+    }
+    if (dynamic->exposure == ToolExposure::kHidden) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + call.name + "' is hidden");
+    }
+    PIKE_TRY(detail::ValidateDynamicArgumentsJson(call.name, call.arguments));
+    return detail::ValidatedCall{
+        .request = call, .dynamic = dynamic, .args = detail::ReadArgs{}};
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      auto args, detail::ValidateBuiltinArguments(
+                     spec->kind, call,
+                     detail::BuiltinValidationOptions{
+                         .background_tasks_enabled =
+                             impl.config.bash.background_tasks_enabled}));
+  return detail::ValidatedCall{
+      .request = call, .spec = spec, .args = std::move(args)};
+}
+
+template <typename ImplT>
+ToolOutcome ExecuteToolSearch(ImplT& impl, const ToolCallRequest& request,
+                              const detail::ToolSearchArgs& args) {
+  std::unordered_set<std::string> active_set(impl.active_tools.begin(),
+                                             impl.active_tools.end());
+  std::vector<detail::ToolSearchDocument> docs;
+  std::unordered_map<std::string, std::string> descriptions;
+  for (const auto& entry : impl.dynamic_tools) {
+    if (entry->exposure != ToolExposure::kDeferred ||
+        active_set.contains(entry->schema.name) ||
+        impl.IsExcludedBySelection(entry->schema.name) ||
+        impl.IsExcludedByCliTools(entry->schema.name, true)) {
+      continue;
+    }
+    const auto& ns = entry->tool_namespace;
+    docs.push_back(detail::CreateToolSearchDocument(
+        entry->schema.name, entry->schema.description,
+        entry->schema.parameters_json, ns ? ns->name : std::string_view{},
+        ns ? ns->description : std::string_view{},
+        ns ? ns->instructions : std::string_view{}));
+    descriptions.emplace(entry->schema.name, entry->schema.description);
+  }
+
+  const auto matches = detail::RankToolSearch(
+      args.query, docs, static_cast<std::size_t>(args.limit));
+  if (matches.empty()) {
+    return detail::OkOutcome(request, "No matching tools found.");
+  }
+
+  std::vector<std::string> matched_names;
+  matched_names.reserve(matches.size());
+  for (const auto& m : matches) matched_names.push_back(m.name);
+  for (const auto& schema : impl.ActivateTools(matched_names)) {
+    impl.promoted_tools.insert(schema.name);
+  }
+
+  std::string out = "Loaded " + std::to_string(matches.size()) + " tool" +
+                    (matches.size() == 1 ? "" : "s") +
+                    ". They are available from your next call:";
+  for (const auto& m : matches) {
+    out += "\n- " + m.name + ": " + detail::FirstLine(descriptions[m.name]);
+  }
+  return detail::OkOutcome(request, std::move(out));
+}
+
+template <typename ImplT>
+pike::Task<ToolOutcome> ExecuteSingleCall(
+    pike::WeakHandle<ImplT> owner, const detail::ValidatedCall& call,
+    const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
+    pike::CancelToken token) {
+  const ToolCallRequest req = call.request;
+  auto* impl = owner.Get();
+  if (impl == nullptr || token.IsCancelled()) co_return CancelledOutcome(req);
+  if (impl->config.observer) {
+    impl->config.observer(req, ToolPipeline::ExecutionPhase::kStarted);
+  }
+  if (!owner.Alive()) co_return CancelledOutcome(req);
+  ToolOutcome outcome =
+      token.IsCancelled()
+          ? CancelledOutcome(req)
+          : co_await ImplT::RunToolBody(owner, call, bash_env,
+                                        std::move(read_options), token);
+  if (auto* cur = owner.Get(); cur != nullptr && cur->config.observer) {
+    cur->config.observer(req, ToolPipeline::ExecutionPhase::kFinished);
+  }
+  co_return outcome;
+}
+
 }  // namespace
 
-// ---- ToolPipeline::Impl core ------------------------------------------------
+// ---- ToolPipeline::Impl -----------------------------------------------------
 
 ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
     : loop(loop_ref),
@@ -102,7 +288,6 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                         std::move(config.progress_observer)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
-
   if (!config.initial_active_tools.empty()) {
     SetActiveTools(config.initial_active_tools);
   } else {
@@ -114,12 +299,8 @@ ToolPipeline::Impl::~Impl() {
   lifetime.Invalidate();
   auto batches = std::move(active_batches);
   active_batches.clear();
-  for (const std::shared_ptr<ActiveBatch>& batch : batches) {
+  for (const auto& batch : batches) {
     batch->cancelled = true;
-    // Cancel the detached task first so StartBatch callbacks are suppressed
-    // during pipeline teardown and active awaiters unwind via RAII; then
-    // trigger the CancelSource for any ExecuteBatch callers whose task_op is
-    // owned externally.
     batch->task_op.Cancel();
     batch->cancel.Cancel();
   }
@@ -131,21 +312,17 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
   if (config.workspace_root.empty()) {
     config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                    "tool pipeline requires a workspace_root");
-    bash_executor.UpdateWorkspaceRoot(config.workspace_root);
-    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
-    return;
+  } else {
+    std::array<char, PATH_MAX> resolved{};
+    if (::realpath(config.workspace_root.c_str(), resolved.data()) == nullptr) {
+      config_error = pike::MakeError(
+          pike::ErrorCode::kInvalidArgument,
+          "workspace_root '" + config.workspace_root +
+              "' is not an existing directory: " + std::strerror(errno));
+    } else {
+      config.workspace_root = resolved.data();
+    }
   }
-  std::array<char, PATH_MAX> resolved{};
-  if (::realpath(config.workspace_root.c_str(), resolved.data()) == nullptr) {
-    config_error = pike::MakeError(
-        pike::ErrorCode::kInvalidArgument,
-        "workspace_root '" + config.workspace_root +
-            "' is not an existing directory: " + std::strerror(errno));
-    bash_executor.UpdateWorkspaceRoot(config.workspace_root);
-    codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
-    return;
-  }
-  config.workspace_root = resolved.data();
   bash_executor.UpdateWorkspaceRoot(config.workspace_root);
   codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
 }
@@ -165,30 +342,24 @@ std::string_view ToolPipeline::Impl::ParametersSchemaFor(
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
     std::string_view name) const {
-  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
-    if (entry->schema.name == name) {
-      return entry.get();
-    }
+  for (const auto& entry : dynamic_tools) {
+    if (entry->schema.name == name) return entry.get();
   }
   return nullptr;
 }
 
 DynamicTool* ToolPipeline::Impl::FindDynamicMutable(std::string_view name) {
-  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
-    if (entry->schema.name == name) {
-      return entry.get();
-    }
+  for (const auto& tool : dynamic_tools) {
+    if (tool->schema.name == name) return tool.get();
   }
   return nullptr;
 }
 
 bool ToolPipeline::Impl::IsExcludedBySelection(std::string_view name) const {
-  for (const std::string& pattern : selection.exclude_tools) {
-    if (detail::MatchesToolPattern(pattern, name)) {
-      return true;
-    }
-  }
-  return false;
+  return std::any_of(selection.exclude_tools.begin(),
+                     selection.exclude_tools.end(), [&](const std::string& p) {
+                       return detail::MatchesToolPattern(p, name);
+                     });
 }
 
 bool ToolPipeline::Impl::IsExcludedByCliTools(
@@ -197,39 +368,16 @@ bool ToolPipeline::Impl::IsExcludedByCliTools(
     return false;
   }
   const auto& cli = *selection.cli_tools;
-  const bool all_modifiers = std::all_of(
-      cli.begin(), cli.end(),
-      [](const std::string& e) { return pike::config::IsToolModifier(e); });
-
-  bool allowed = true;
-  if (!all_modifiers && enforce_positive_allowlist) {
-    allowed = std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
-      return !pike::config::IsToolModifier(pat) &&
-             detail::MatchesToolPattern(pat, name);
-    });
-  }
-  for (const std::string& entry : cli) {
-    if (pike::config::IsToolModifier(entry) && entry.size() > 1U &&
-        detail::MatchesToolPattern(std::string_view{entry}.substr(1U), name)) {
-      allowed = (entry[0] == '+');
-    }
-  }
+  bool allowed = (!enforce_positive_allowlist || CliAllModifiers(cli))
+                     ? true
+                     : CliMatchesPositive(cli, name);
+  ApplyCliModifierOverrides(cli, name, allowed);
   return !allowed;
 }
 
-bool ToolPipeline::Impl::HasRegisteredTool(std::string_view name) const {
-  return FindBuiltin(name) != nullptr || FindDynamic(name) != nullptr;
-}
-
-pike::ai::ToolSchema ToolPipeline::Impl::BuildBuiltinToolSchema(
-    const detail::ToolSpec& spec) const {
-  return pike::ai::ToolSchema{
-      .name = std::string{spec.name},
-      .description = spec.kind == detail::ToolKind::kCodemode
-                         ? BuildCodemodeToolDescription()
-                         : std::string{spec.description},
-      .parameters_json = std::string{ParametersSchemaFor(spec)},
-  };
+bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
+  return std::find(active_tools.begin(), active_tools.end(), name) !=
+         active_tools.end();
 }
 
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
@@ -237,39 +385,28 @@ void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
   promoted_tools.clear();
   std::unordered_set<std::string> seen;
   for (std::string& name : names) {
-    if (!HasRegisteredTool(name)) {
+    const DynamicTool* dyn = FindDynamic(name);
+    if (FindBuiltin(name) == nullptr &&
+        (dyn == nullptr || dyn->exposure == ToolExposure::kHidden)) {
       continue;
     }
-    if (const DynamicTool* dyn = FindDynamic(name);
-        dyn != nullptr && dyn->exposure == ToolExposure::kHidden) {
-      continue;
-    }
-    if (seen.insert(name).second) {
-      active_tools.push_back(std::move(name));
-    }
+    if (seen.insert(name).second) active_tools.push_back(std::move(name));
   }
 }
 
 void ToolPipeline::Impl::SyncPromotedTools(std::span<const std::string> names) {
   std::unordered_set<std::string> desired(names.begin(), names.end());
-  active_tools.erase(std::remove_if(active_tools.begin(), active_tools.end(),
-                                    [&](const std::string& name) {
-                                      return promoted_tools.contains(name) &&
-                                             !desired.contains(name);
-                                    }),
-                     active_tools.end());
+  std::erase_if(active_tools, [&](const std::string& name) {
+    return promoted_tools.contains(name) && !desired.contains(name);
+  });
   std::unordered_set<std::string> next_promoted;
   for (const std::string& name : promoted_tools) {
-    if (desired.contains(name)) {
-      next_promoted.insert(name);
-    }
+    if (desired.contains(name)) next_promoted.insert(name);
   }
   std::unordered_set<std::string> existing(active_tools.begin(),
                                            active_tools.end());
   for (const std::string& name : names) {
-    if (existing.contains(name)) {
-      continue;
-    }
+    if (existing.contains(name)) continue;
     const DynamicTool* dyn = FindDynamic(name);
     if (FindBuiltin(name) != nullptr ||
         (dyn != nullptr && dyn->exposure != ToolExposure::kHidden)) {
@@ -287,17 +424,13 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
   std::unordered_set<std::string> existing(active_tools.begin(),
                                            active_tools.end());
   for (const std::string& name : names) {
-    if (existing.contains(name)) {
-      continue;
-    }
+    if (existing.contains(name)) continue;
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       active_tools.push_back(name);
       existing.insert(name);
-      added.push_back(BuildBuiltinToolSchema(*spec));
-    } else if (const DynamicTool* dyn = FindDynamic(name)) {
-      if (dyn->exposure == ToolExposure::kHidden) {
-        continue;
-      }
+      added.push_back(BuildBuiltinSchema(*this, *spec));
+    } else if (const DynamicTool* dyn = FindDynamic(name);
+               dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
       active_tools.push_back(name);
       existing.insert(name);
       added.push_back(dyn->schema);
@@ -309,124 +442,67 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
   return added;
 }
 
-std::vector<std::string> ToolPipeline::Impl::ResolveCliToolsAllowlist(
-    const std::vector<std::string>& cli) const {
-  // Allowlist with `*` glob support. Keeps direct MCP tools unless an
-  // entry starts with `mcp__`.
-  const bool mentions_mcp =
-      std::any_of(cli.begin(), cli.end(),
-                  [](const std::string& e) { return e.starts_with("mcp__"); });
-  auto matches_any = [&](std::string_view candidate) {
-    for (const std::string& entry : cli) {
-      if (!pike::config::IsToolModifier(entry) &&
-          detail::MatchesToolPattern(entry, candidate)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  std::vector<std::string> result;
-  for (const detail::ToolSpec& spec : detail::BuiltinToolSpecs()) {
-    if (spec.requires_background_tasks &&
-        !config.bash.background_tasks_enabled) {
-      continue;
-    }
-    if (selection.no_builtin_tools &&
-        detail::IsCoreBuiltinToolName(spec.name,
-                                      config.bash.background_tasks_enabled)) {
-      continue;
-    }
-    if (matches_any(spec.name)) {
-      result.emplace_back(spec.name);
-    }
-  }
-  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
-    if (entry->exposure == ToolExposure::kHidden) {
-      continue;
-    }
-    const bool keep_direct_mcp = !mentions_mcp &&
-                                 entry->exposure == ToolExposure::kDirect &&
-                                 detail::IsMcpToolName(entry->schema.name);
-    if (matches_any(entry->schema.name) || keep_direct_mcp) {
-      result.push_back(entry->schema.name);
-    }
-  }
-  return pike::config::ApplyToolModifiers(result, cli);
-}
-
 void ToolPipeline::Impl::RecomputeActiveTools() {
   if (selection.no_tools) {
     active_tools.clear();
     return;
   }
-
-  // 1. Base built-in defaults or `config.json` `default_tools`.
   std::vector<std::string> base;
   if (!selection.no_builtin_tools) {
     if (selection.settings_default_tools.has_value()) {
       base = ResolveDefaultTools(*selection.settings_default_tools,
                                  config.bash.background_tasks_enabled);
     } else {
-      for (const std::string_view name : detail::DefaultActiveToolNames(
-               config.bash.background_tasks_enabled)) {
-        base.emplace_back(name);
-      }
+      const auto defs =
+          detail::DefaultActiveToolNames(config.bash.background_tasks_enabled);
+      base.assign(defs.begin(), defs.end());
     }
   }
-
-  // 2. Include direct dynamic (MCP) tools by default.
-  std::vector<std::string> direct_dynamic;
-  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
+  for (const auto& entry : dynamic_tools) {
     if (entry->exposure == ToolExposure::kDirect) {
-      direct_dynamic.push_back(entry->schema.name);
+      base.push_back(entry->schema.name);
     }
   }
 
   std::vector<std::string> result;
   if (selection.cli_tools.has_value() && !selection.cli_tools->empty()) {
     const auto& cli = *selection.cli_tools;
-    const bool all_modifiers = std::all_of(
-        cli.begin(), cli.end(),
-        [](const std::string& e) { return pike::config::IsToolModifier(e); });
-    if (all_modifiers) {
-      result = std::move(base);
-      for (const std::string& d : direct_dynamic) {
-        result.push_back(d);
+    if (CliAllModifiers(cli)) {
+      result = pike::config::ApplyToolModifiers(base, cli);
+    } else {
+      const bool mentions_mcp = std::any_of(
+          cli.begin(), cli.end(),
+          [](const std::string& e) { return e.starts_with("mcp__"); });
+      for (const detail::ToolSpec& spec : detail::BuiltinToolSpecs()) {
+        if (spec.requires_background_tasks &&
+            !config.bash.background_tasks_enabled) {
+          continue;
+        }
+        if (selection.no_builtin_tools &&
+            detail::IsCoreBuiltinToolName(
+                spec.name, config.bash.background_tasks_enabled)) {
+          continue;
+        }
+        if (CliMatchesPositive(cli, spec.name)) result.emplace_back(spec.name);
+      }
+      for (const auto& entry : dynamic_tools) {
+        if (entry->exposure == ToolExposure::kHidden) continue;
+        const bool keep_mcp = !mentions_mcp &&
+                              entry->exposure == ToolExposure::kDirect &&
+                              detail::IsMcpToolName(entry->schema.name);
+        if (CliMatchesPositive(cli, entry->schema.name) || keep_mcp) {
+          result.push_back(entry->schema.name);
+        }
       }
       result = pike::config::ApplyToolModifiers(result, cli);
-    } else {
-      result = ResolveCliToolsAllowlist(cli);
     }
   } else {
     result = std::move(base);
-    for (const std::string& d : direct_dynamic) {
-      result.push_back(d);
-    }
   }
-
-  // 3. Apply `--exclude-tools` denylist across all tools.
-  result.erase(std::remove_if(result.begin(), result.end(),
-                              [this](const std::string& name) {
-                                return IsExcludedBySelection(name);
-                              }),
-               result.end());
-
+  std::erase_if(result, [this](const std::string& name) {
+    return IsExcludedBySelection(name);
+  });
   SetActiveTools(std::move(result));
-}
-
-void ToolPipeline::Impl::ApplyMcpAutoActivation(bool has_deferred_mcp) {
-  if (selection.no_tools) {
-    return;
-  }
-  if (has_deferred_mcp && !IsExcludedBySelection("tool_search")) {
-    const std::string tool_search = "tool_search";
-    (void)ActivateTools(std::span<const std::string>{&tool_search, 1});
-  }
-}
-
-bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
-  return std::any_of(active_tools.begin(), active_tools.end(),
-                     [name](const std::string& n) { return n == name; });
 }
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
@@ -434,336 +510,50 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      schemas.push_back(BuildBuiltinToolSchema(*spec));
-    } else if (const DynamicTool* dyn = FindDynamic(name)) {
-      if (dyn->exposure == ToolExposure::kHidden) {
-        continue;
-      }
+      schemas.push_back(BuildBuiltinSchema(*this, *spec));
+    } else if (const DynamicTool* dyn = FindDynamic(name);
+               dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
       schemas.push_back(dyn->schema);
     }
   }
   return schemas;
 }
 
-// ---- Stage 1: Validate ----
-
-pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
-    const ToolCallRequest& call) const {
-  const detail::ToolSpec* spec = FindBuiltin(call.name);
-  if (spec == nullptr) {
-    const DynamicTool* dynamic = FindDynamic(call.name);
-    if (dynamic == nullptr) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "unknown tool '" + call.name + "'");
-    }
-    if (dynamic->exposure == ToolExposure::kHidden) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "tool '" + call.name + "' is hidden");
-    }
-    PIKE_TRY(detail::ValidateDynamicArgumentsJson(call.name, call.arguments));
-    return detail::ValidatedCall{.request = call,
-                                 .spec = nullptr,
-                                 .dynamic = dynamic,
-                                 .args = detail::ReadArgs{}};
-  }
-  PIKE_ASSIGN_OR_RETURN(
-      detail::ValidatedArgs args,
-      detail::ValidateBuiltinArguments(
-          spec->kind, call,
-          detail::BuiltinValidationOptions{
-              .background_tasks_enabled = config.bash.background_tasks_enabled,
-          }));
-  return detail::ValidatedCall{
-      .request = call, .spec = spec, .args = std::move(args)};
-}
-
-// ---- Stage 2: Resolve ----
-// Path normalization, tilde expansion, relative-to-cwd resolution, and
-// regular-file checks.
-
 pike::Status ToolPipeline::Impl::ResolveCallTargets(
     detail::ValidatedCall& call) const {
-  if (call.spec == nullptr) {
-    return pike::Ok();
-  }
-  auto resolve_target = [&](std::string_view raw_path) -> pike::Status {
+  if (call.spec == nullptr) return pike::Ok();
+  auto resolve = [&](std::string_view raw_path) -> pike::Status {
     PIKE_ASSIGN_OR_RETURN(
         call.resolved_path,
         pike::ResolvePathToCwd(raw_path, config.workspace_root));
     return pike::Ok();
   };
-
+  auto opt_or_dot = [](const std::optional<std::string>& p) {
+    return (p.has_value() && !p->empty()) ? std::string_view{*p}
+                                          : std::string_view{"."};
+  };
   switch (call.spec->kind) {
-    case detail::ToolKind::kRead: {
-      const std::string& raw_path = std::get<detail::ReadArgs>(call.args).path;
-      return resolve_target(raw_path);
-    }
+    case detail::ToolKind::kRead:
+      return resolve(std::get<detail::ReadArgs>(call.args).path);
     case detail::ToolKind::kWrite:
     case detail::ToolKind::kEdit: {
-      const std::string& raw_path =
-          call.spec->kind == detail::ToolKind::kWrite
-              ? std::get<detail::WriteArgs>(call.args).path
-              : std::get<detail::EditArgs>(call.args).path;
-      PIKE_TRY(resolve_target(raw_path));
-      PIKE_ASSIGN_OR_RETURN(
-          call.authorized_identity,
-          detail::InspectFileTarget(call.resolved_path, raw_path));
+      const std::string& raw = call.spec->kind == detail::ToolKind::kWrite
+                                   ? std::get<detail::WriteArgs>(call.args).path
+                                   : std::get<detail::EditArgs>(call.args).path;
+      PIKE_TRY(resolve(raw));
+      PIKE_ASSIGN_OR_RETURN(call.authorized_identity,
+                            detail::InspectFileTarget(call.resolved_path, raw));
       return pike::Ok();
     }
-    case detail::ToolKind::kGrep: {
-      const auto& g = std::get<detail::GrepParams>(call.args);
-      const std::string_view p = (g.path.has_value() && !g.path->empty())
-                                     ? std::string_view{*g.path}
-                                     : std::string_view{"."};
-      return resolve_target(p);
-    }
-    case detail::ToolKind::kFind: {
-      const auto& f = std::get<detail::FindParams>(call.args);
-      const std::string_view p = (f.path.has_value() && !f.path->empty())
-                                     ? std::string_view{*f.path}
-                                     : std::string_view{"."};
-      return resolve_target(p);
-    }
-    case detail::ToolKind::kLs: {
-      const auto& l = std::get<detail::LsParams>(call.args);
-      const std::string_view p = (l.path.has_value() && !l.path->empty())
-                                     ? std::string_view{*l.path}
-                                     : std::string_view{"."};
-      return resolve_target(p);
-    }
-    case detail::ToolKind::kBash:
-    case detail::ToolKind::kBashStop:
-    case detail::ToolKind::kToolSearch:
-    case detail::ToolKind::kCodemode:
+    case detail::ToolKind::kGrep:
+      return resolve(opt_or_dot(std::get<detail::GrepParams>(call.args).path));
+    case detail::ToolKind::kFind:
+      return resolve(opt_or_dot(std::get<detail::FindParams>(call.args).path));
+    case detail::ToolKind::kLs:
+      return resolve(opt_or_dot(std::get<detail::LsParams>(call.args).path));
+    default:
       return pike::Ok();
   }
-  return pike::Ok();
-}
-
-ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
-    const ToolCallRequest& request, const detail::ToolSearchArgs& args) {
-  std::unordered_set<std::string> active_set(active_tools.begin(),
-                                             active_tools.end());
-  std::vector<detail::ToolSearchDocument> docs;
-  std::unordered_map<std::string, std::string> descriptions;
-
-  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
-    if (entry->exposure != ToolExposure::kDeferred ||
-        active_set.contains(entry->schema.name)) {
-      continue;
-    }
-    if (IsExcludedBySelection(entry->schema.name) ||
-        IsExcludedByCliTools(entry->schema.name,
-                             /*enforce_positive_allowlist=*/true)) {
-      continue;
-    }
-    std::string_view ns_name;
-    std::string_view ns_desc;
-    std::string_view ns_instr;
-    if (const auto& ns = entry->tool_namespace; ns.has_value()) {
-      ns_name = ns->name;
-      ns_desc = ns->description;
-      ns_instr = ns->instructions;
-    }
-    docs.push_back(detail::CreateToolSearchDocument(
-        entry->schema.name, entry->schema.description,
-        entry->schema.parameters_json, ns_name, ns_desc, ns_instr));
-    descriptions.emplace(entry->schema.name, entry->schema.description);
-  }
-
-  const std::vector<detail::ToolSearchMatch> matches = detail::RankToolSearch(
-      args.query, docs, static_cast<std::size_t>(args.limit));
-  if (matches.empty()) {
-    return detail::OkOutcome(request, "No matching tools found.");
-  }
-
-  std::vector<std::string> matched_names;
-  matched_names.reserve(matches.size());
-  for (const auto& m : matches) {
-    matched_names.push_back(m.name);
-  }
-  const std::vector<pike::ai::ToolSchema> activated =
-      ActivateTools(matched_names);
-  for (const pike::ai::ToolSchema& schema : activated) {
-    promoted_tools.insert(schema.name);
-  }
-
-  std::string out = "Loaded " + std::to_string(matches.size()) + " tool" +
-                    (matches.size() == 1 ? "" : "s") +
-                    ". They are available from your next call:";
-  for (const auto& m : matches) {
-    out += "\n- " + m.name + ": " + detail::FirstLine(descriptions[m.name]);
-  }
-  return detail::OkOutcome(request, std::move(out));
-}
-
-void ToolPipeline::Impl::Notify(const ToolCallRequest& request,
-                                ToolPipeline::ExecutionPhase phase) {
-  if (config.observer) {
-    config.observer(request, phase);
-  }
-}
-
-const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
-    const ToolBatchContext& context) const noexcept {
-  return context.bash_session_env.has_value() ? *context.bash_session_env
-                                              : config.bash_session_env;
-}
-
-namespace {
-
-using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
-
-ToolOutcome CancelledOutcome(const ToolCallRequest& req) {
-  return detail::FailOutcome(
-      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-}
-
-std::vector<ToolOutcome> CancelledOutcomes(
-    std::span<const ToolCallRequest> calls) {
-  std::vector<ToolOutcome> out;
-  out.reserve(calls.size());
-  for (const ToolCallRequest& req : calls) {
-    out.push_back(CancelledOutcome(req));
-  }
-  return out;
-}
-
-ToolOutcome UnwrapOffloadedOutcome(const ToolCallRequest& req,
-                                   pike::Result<ToolOutcome> res) {
-  if (res.has_value()) {
-    return std::move(*res);
-  }
-  if (res.error().code == pike::ErrorCode::kCancelled) {
-    return CancelledOutcome(req);
-  }
-  return detail::FailOutcome(req, std::move(res.error()));
-}
-
-ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
-                                   pike::Result<DynamicToolResult> res) {
-  if (!res.has_value()) {
-    if (res.error().code == pike::ErrorCode::kCancelled) {
-      return CancelledOutcome(req);
-    }
-    return detail::FailOutcome(req, std::move(res.error()));
-  }
-  if (res->is_error) {
-    ToolOutcome fail = detail::FailOutcome(
-        req,
-        pike::MakeError(pike::ErrorCode::kToolExecutionFailed, res->content),
-        res->content);
-    fail.content_blocks = std::move(res->content_blocks);
-    fail.structured_json = std::move(res->structured_json);
-    return fail;
-  }
-  ToolOutcome ok = detail::OkOutcome(req, std::move(res->content));
-  ok.content_blocks = std::move(res->content_blocks);
-  ok.structured_json = std::move(res->structured_json);
-  return ok;
-}
-
-bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
-  if (call.spec != nullptr) {
-    return call.spec->read_only;
-  }
-  return call.dynamic != nullptr && call.dynamic->read_only;
-}
-
-using detail::AsyncCancelMode;
-
-template <typename StartFn>
-auto AwaitAsyncTool(ToolCallRequest request, StartFn&& start_fn,
-                    pike::CancelToken token,
-                    AsyncCancelMode cancel_mode = AsyncCancelMode::kImmediate) {
-  return detail::AwaitAsyncOp<ToolOutcome>(
-      std::forward<StartFn>(start_fn),
-      [request = std::move(request)]() { return CancelledOutcome(request); },
-      std::move(token), cancel_mode);
-}
-
-template <typename WorkFn>
-pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
-                                          ToolCallRequest req,
-                                          pike::CancelToken token,
-                                          WorkFn work) {
-  if (pool == nullptr) {
-    co_return UnwrapOffloadedOutcome(req, work());
-  }
-  pike::Result<ToolOutcome> res =
-      co_await pool->Run(std::move(work), std::move(token));
-  co_return UnwrapOffloadedOutcome(req, std::move(res));
-}
-
-}  // namespace
-
-pike::Task<ToolOutcome> ToolPipeline::Impl::RunDynamicTool(
-    Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token) {
-  const DynamicTool* dynamic = impl->FindDynamic(call.request.name);
-  if (dynamic == nullptr || !dynamic->start) {
-    co_return detail::FailOutcome(
-        call.request, pike::MakeError(pike::ErrorCode::kInternal,
-                                      "dynamic tool '" + call.request.name +
-                                          "' has no registry entry"));
-  }
-  auto start_fn = dynamic->start;
-  const ToolCallRequest req = call.request;
-  co_return co_await AwaitAsyncTool(
-      req,
-      [start_fn = std::move(start_fn),
-       req](SingleToolCallback done) mutable -> pike::AsyncOp {
-        return start_fn(req, [req, done = std::move(done)](
-                                 pike::Result<DynamicToolResult> res) mutable {
-          if (done) {
-            done(DynamicResultToOutcome(req, std::move(res)));
-          }
-        });
-      },
-      std::move(token));
-}
-
-pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
-    pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    const BashSessionEnv& bash_env, pike::CancelToken token) {
-  Impl* impl = owner.Get();
-  if (impl == nullptr) {
-    co_return CancelledOutcome(call.request);
-  }
-  const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
-  const ToolCallRequest req = call.request;
-  const std::string session_id_copy = bash_env.session_id;
-  ToolOutcome outcome = co_await AwaitAsyncTool(
-      req,
-      [impl, &call, is_grep, req](SingleToolCallback done) -> pike::AsyncOp {
-        auto finish = [req, done = std::move(done)](
-                          pike::Result<std::string> res) mutable {
-          if (!done) {
-            return;
-          }
-          if (res.has_value()) {
-            done(detail::OkOutcome(req, std::move(*res)));
-          } else if (res.error().code == pike::ErrorCode::kCancelled) {
-            done(CancelledOutcome(req));
-          } else {
-            done(detail::FailOutcome(req, std::move(res.error())));
-          }
-        };
-        return is_grep
-                   ? detail::StartGrep(impl->loop, impl->procs,
-                                       std::get<detail::GrepParams>(call.args),
-                                       call.resolved_path, std::move(finish),
-                                       impl->config.offload_pool)
-                   : detail::StartFind(impl->loop, impl->procs,
-                                       std::get<detail::FindParams>(call.args),
-                                       call.resolved_path, std::move(finish),
-                                       impl->config.offload_pool);
-      },
-      std::move(token));
-  if (Impl* cur = owner.Get(); cur != nullptr && outcome.success && is_grep) {
-    detail::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
-                                 session_id_copy);
-  }
-  co_return outcome;
 }
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
@@ -775,24 +565,39 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     co_return CancelledOutcome(call.request);
   }
   if (call.spec == nullptr) {
-    co_return co_await RunDynamicTool(impl, call, std::move(token));
+    const DynamicTool* dyn = impl->FindDynamic(call.request.name);
+    if (dyn == nullptr || !dyn->start) {
+      co_return detail::FailOutcome(
+          call.request, pike::MakeError(pike::ErrorCode::kInternal,
+                                        "dynamic tool '" + call.request.name +
+                                            "' has no registry entry"));
+    }
+    auto start_fn = dyn->start;
+    const ToolCallRequest req = call.request;
+    co_return co_await AwaitAsyncTool(
+        req,
+        [start_fn = std::move(start_fn),
+         req](SingleToolCallback done) mutable -> pike::AsyncOp {
+          return start_fn(req,
+                          [req, done = std::move(done)](
+                              pike::Result<DynamicToolResult> res) mutable {
+                            if (done)
+                              done(DynamicResultToOutcome(req, std::move(res)));
+                          });
+        },
+        std::move(token));
   }
 
   pike::OffloadPool* pool = impl->config.offload_pool;
   switch (call.spec->kind) {
-    case detail::ToolKind::kRead: {
-      pike::CancelToken stop_token = token;
+    case detail::ToolKind::kRead:
       co_return co_await RunMaybeOffloaded(
-          pool, call.request, std::move(token),
+          pool, call.request, token,
           [req = call.request, args = std::get<detail::ReadArgs>(call.args),
-           resolved = call.resolved_path,
-           read_options = std::move(read_options),
-           stop_token = std::move(stop_token)]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteRead(req, args, resolved, read_options,
-                                       stop_token);
+           resolved = call.resolved_path, read_options,
+           stop = token]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteRead(req, args, resolved, read_options, stop);
           });
-    }
-
     case detail::ToolKind::kLs:
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
@@ -804,7 +609,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                        ? detail::OkOutcome(req, std::move(*ls_res))
                        : detail::FailOutcome(req, std::move(ls_res.error()));
           });
-
     case detail::ToolKind::kWrite:
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
@@ -813,7 +617,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteWrite(req, args, resolved, auth_id);
           });
-
     case detail::ToolKind::kEdit:
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
@@ -823,289 +626,240 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEdit(req, args, resolved, max_read, auth_id);
           });
-
     case detail::ToolKind::kToolSearch:
-      co_return impl->ExecuteToolSearch(
-          call.request, std::get<detail::ToolSearchArgs>(call.args));
-
-    case detail::ToolKind::kCodemode: {
-      const std::string parent_id = call.request.id;
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [owner = std::move(owner), &call, parent_id,
-           bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(call.request));
-              }
-              return {};
-            }
-            codemode::NestedCallHost host =
-                cur->BuildCodemodeHost(parent_id, bash_env);
-            return cur->codemode_executor.StartScript(
+      co_return ExecuteToolSearch(*impl, call.request,
+                                  std::get<detail::ToolSearchArgs>(call.args));
+    case detail::ToolKind::kCodemode:
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), call.request,
+          [&call, parent_id = call.request.id, bash_env](
+              Impl& cur, SingleToolCallback done) -> pike::AsyncOp {
+            return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
-                bash_env.session_id, std::move(host), std::move(done));
+                bash_env.session_id, cur.BuildCodemodeHost(parent_id, bash_env),
+                std::move(done));
           },
-          std::move(token), AsyncCancelMode::kGracefulSettle);
-    }
-
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
     case detail::ToolKind::kGrep:
-    case detail::ToolKind::kFind:
-      co_return co_await RunSearchTool(std::move(owner), call, bash_env,
-                                       std::move(token));
-
-    case detail::ToolKind::kBash:
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [owner = std::move(owner), &call,
-           &bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(call.request));
+    case detail::ToolKind::kFind: {
+      const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
+      const ToolCallRequest req = call.request;
+      const std::string session_id_copy = bash_env.session_id;
+      ToolOutcome outcome = co_await AwaitAsyncTool(
+          req,
+          [impl, &call, is_grep,
+           req](SingleToolCallback done) -> pike::AsyncOp {
+            auto finish = [req, done = std::move(done)](
+                              pike::Result<std::string> res) mutable {
+              if (!done) return;
+              if (res.has_value()) {
+                done(detail::OkOutcome(req, std::move(*res)));
+              } else if (res.error().code == pike::ErrorCode::kCancelled) {
+                done(CancelledOutcome(req));
+              } else {
+                done(detail::FailOutcome(req, std::move(res.error())));
               }
-              return {};
-            }
-            return cur->bash_executor.StartBash(
+            };
+            return is_grep ? detail::StartGrep(
+                                 impl->loop, impl->procs,
+                                 std::get<detail::GrepParams>(call.args),
+                                 call.resolved_path, std::move(finish),
+                                 impl->config.offload_pool)
+                           : detail::StartFind(
+                                 impl->loop, impl->procs,
+                                 std::get<detail::FindParams>(call.args),
+                                 call.resolved_path, std::move(finish),
+                                 impl->config.offload_pool);
+          },
+          std::move(token));
+      if (Impl* cur = owner.Get();
+          cur != nullptr && outcome.success && is_grep) {
+        bash_kernel::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
+                                          session_id_copy);
+      }
+      co_return outcome;
+    }
+    case detail::ToolKind::kBash:
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), call.request,
+          [&call, &bash_env](Impl& cur,
+                             SingleToolCallback done) -> pike::AsyncOp {
+            return cur.bash_executor.StartBash(
                 call.request, std::get<detail::BashArgs>(call.args), bash_env,
                 std::move(done));
           },
-          std::move(token), AsyncCancelMode::kGracefulSettle);
-
-    case detail::ToolKind::kBashStop: {
-      const auto& stop_args = std::get<detail::BashStopArgs>(call.args);
-      const ToolCallRequest req = call.request;
-      const std::string target_id = stop_args.id;
-      co_return co_await AwaitAsyncTool(
-          req,
-          [owner = std::move(owner), req,
-           target_id](SingleToolCallback done) -> pike::AsyncOp {
-            Impl* cur = owner.Get();
-            if (cur == nullptr) {
-              if (done) {
-                done(CancelledOutcome(req));
-              }
-              return {};
-            }
-            return cur->bash_executor.StartStopJob(
-                target_id, [req, done = std::move(done)](
-                               pike::Result<detail::BashExecutor::StopResult>
-                                   res) mutable {
-                  if (!done) {
-                    return;
-                  }
-                  if (!res.has_value()) {
-                    done(detail::FailOutcome(req, std::move(res.error())));
-                    return;
-                  }
-                  done(bash_kernel::RenderBashStopToolOutcome(
-                      req, res->completed, res->already_finished));
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
+    case detail::ToolKind::kBashStop:
+      co_return co_await AwaitOwnedAsyncTool(
+          std::move(owner), call.request,
+          [req = call.request,
+           id = std::get<detail::BashStopArgs>(call.args).id](
+              Impl& cur, SingleToolCallback done) -> pike::AsyncOp {
+            return cur.bash_executor.StartStopJob(
+                id, [req, done = std::move(done)](
+                        pike::Result<detail::BashExecutor::StopResult>
+                            res) mutable {
+                  if (!done) return;
+                  done(res.has_value()
+                           ? bash_kernel::RenderBashStopToolOutcome(
+                                 req, res->completed, res->already_finished)
+                           : detail::FailOutcome(req, std::move(res.error())));
                 });
           },
           std::move(token));
-    }
   }
   co_return detail::FailOutcome(
       call.request,
       pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
 }
 
-pike::Task<ToolOutcome> ToolPipeline::Impl::ExecuteSingleCall(
-    pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
-    pike::CancelToken token) {
-  const ToolCallRequest req = call.request;
-  Impl* impl = owner.Get();
-  if (impl == nullptr || token.IsCancelled()) {
-    co_return CancelledOutcome(req);
-  }
-  impl->Notify(req, ToolPipeline::ExecutionPhase::kStarted);
-  if (!owner.Alive()) {
-    co_return CancelledOutcome(req);
-  }
-  ToolOutcome outcome =
-      token.IsCancelled()
-          ? CancelledOutcome(req)
-          : co_await RunToolBody(owner, call, bash_env, std::move(read_options),
-                                 token);
-  if (Impl* cur = owner.Get()) {
-    cur->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-  }
-  co_return outcome;
-}
+namespace {
 
-std::vector<ToolPipeline::Impl::ScheduleStep>
-ToolPipeline::Impl::BuildBatchSchedule(
-    std::span<const std::optional<detail::ValidatedCall>> validated) {
-  std::vector<ScheduleStep> schedule;
+struct BatchStep {
+  bool read_group;
+  std::size_t begin;
+  std::size_t end;
+};
+
+std::vector<BatchStep> BuildBatchSchedule(
+    const std::vector<std::optional<detail::ValidatedCall>>& validated) {
+  std::vector<BatchStep> schedule;
   for (std::size_t i = 0; i < validated.size();) {
-    const std::optional<detail::ValidatedCall>& current = validated[i];
-    if (!current.has_value()) {
+    const auto& cur_opt = validated[i];
+    if (!cur_opt.has_value()) {
       ++i;
       continue;
     }
-    if (IsReadOnlyCall(*current)) {
+    if (IsReadOnlyCall(*cur_opt)) {
       const std::size_t begin = i;
       while (i < validated.size()) {
-        const std::optional<detail::ValidatedCall>& next = validated[i];
-        if (!next.has_value() || !IsReadOnlyCall(*next)) {
-          break;
-        }
+        const auto& next_opt = validated[i];
+        if (!next_opt.has_value() || !IsReadOnlyCall(*next_opt)) break;
         ++i;
       }
-      schedule.push_back(ScheduleStep{
-          .kind = ScheduleStepKind::kReadGroup, .begin = begin, .end = i});
+      schedule.push_back({true, begin, i});
     } else {
-      schedule.push_back(ScheduleStep{
-          .kind = ScheduleStepKind::kSerial, .begin = i, .end = i + 1});
+      schedule.push_back({false, i, i + 1});
       ++i;
     }
   }
   return schedule;
 }
 
-void ToolPipeline::Impl::ResolveWaveTargets(
-    Impl* impl, const ScheduleStep& step,
-    std::vector<std::optional<detail::ValidatedCall>>& validated,
-    std::vector<ToolOutcome>& outcomes) {
-  for (std::size_t i = step.begin; i < step.end; ++i) {
-    std::optional<detail::ValidatedCall>& slot = validated[i];
-    if (!slot.has_value()) {
-      continue;
-    }
-    if (const pike::Status res = impl->ResolveCallTargets(*slot);
-        !res.has_value()) {
-      outcomes[i] = detail::FailOutcome(slot->request, res.error());
-      slot.reset();
-    }
-  }
-}
+}  // namespace
 
 pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     pike::WeakHandle<Impl> owner, std::vector<ToolCallRequest> calls,
     ToolBatchContext context, pike::CancelToken token) {
   std::vector<ToolOutcome> outcomes(calls.size());
-  if (calls.empty()) {
-    co_return outcomes;
-  }
+  if (calls.empty()) co_return outcomes;
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return CancelledOutcomes(calls);
   }
-  if (const std::optional<pike::Error>& config_error = impl->config_error;
-      config_error.has_value()) {
+  if (impl->config_error.has_value()) {
     for (std::size_t i = 0; i < calls.size(); ++i) {
-      outcomes[i] = detail::FailOutcome(calls[i], *config_error);
+      outcomes[i] = detail::FailOutcome(calls[i], *impl->config_error);
     }
     co_return outcomes;
   }
 
-  // Stage 1 (Validate). Stage 2 (Authorize) runs per scheduled wave below so
-  // post-write/edit/patch atomic renames and shell mutations in earlier waves
-  // are observed accurately.
   std::vector<std::optional<detail::ValidatedCall>> validated(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
-    auto checked = impl->Validate(calls[i]);
+    auto checked = ValidateCall(*impl, calls[i]);
     if (!checked.has_value()) {
       outcomes[i] = detail::FailOutcome(calls[i], std::move(checked.error()));
-      continue;
+    } else {
+      validated[i] = std::move(*checked);
     }
-    validated[i] = std::move(*checked);
   }
 
-  // Stage 3 (Schedule): maximal contiguous read-only waves (built-in or
-  // `read_only` dynamic tools) run concurrently via `WhenAll`; mutating,
-  // shell, and non-read-only dynamic tools keep strict serial order.
-  const std::vector<ScheduleStep> schedule = BuildBatchSchedule(validated);
+  const std::vector<BatchStep> schedule = BuildBatchSchedule(validated);
 
-  // Copy session env and read options into the coroutine frame so they
-  // stay valid across awaits.
-  const BashSessionEnv bash_env = impl->ResolveBashSessionEnv(context);
+  const BashSessionEnv bash_env = context.bash_session_env.has_value()
+                                      ? *context.bash_session_env
+                                      : impl->config.bash_session_env;
   const detail::ReadExecutionOptions read_options{
-      .supports_image_input = context.supports_image_input,
-  };
+      .supports_image_input = context.supports_image_input};
 
-  // Stage 4 (Execute) wave-by-wave on the single-threaded reactor.
-  for (const ScheduleStep& step : schedule) {
+  for (const BatchStep& step : schedule) {
     Impl* cur = owner.Get();
     if (cur == nullptr || token.IsCancelled()) {
       for (std::size_t i = step.begin; i < step.end; ++i) {
-        if (const std::optional<detail::ValidatedCall>& slot = validated[i];
-            slot.has_value()) {
-          outcomes[i] = CancelledOutcome(slot->request);
+        if (const auto& opt = validated[i]; opt.has_value()) {
+          outcomes[i] = CancelledOutcome(opt->request);
         }
       }
       continue;
     }
-
-    ResolveWaveTargets(cur, step, validated, outcomes);
-
-    if (step.kind == ScheduleStepKind::kReadGroup) {
-      std::vector<std::pair<std::size_t, const detail::ValidatedCall*>> wave;
-      wave.reserve(step.end - step.begin);
-      for (std::size_t i = step.begin; i < step.end; ++i) {
-        if (const std::optional<detail::ValidatedCall>& slot = validated[i];
-            slot.has_value()) {
-          wave.emplace_back(i, &(*slot));
-        }
+    for (std::size_t i = step.begin; i < step.end; ++i) {
+      auto& opt = validated[i];
+      if (!opt.has_value()) continue;
+      if (const pike::Status res = cur->ResolveCallTargets(*opt);
+          !res.has_value()) {
+        outcomes[i] = detail::FailOutcome(opt->request, res.error());
+        opt.reset();
       }
-      if (wave.empty()) {
-        continue;
-      }
-      if (wave.size() == 1) {
-        outcomes[wave[0].first] = co_await ExecuteSingleCall(
-            owner, *wave[0].second, bash_env, read_options, token);
-        continue;
-      }
-      std::vector<pike::Task<ToolOutcome>> wave_tasks;
-      wave_tasks.reserve(wave.size());
-      for (const auto& [idx, call_ptr] : wave) {
-        (void)idx;
-        wave_tasks.push_back(
-            ExecuteSingleCall(owner, *call_ptr, bash_env, read_options, token));
-      }
-      std::vector<ToolOutcome> wave_outcomes =
-          co_await pike::WhenAll(std::move(wave_tasks));
-      for (std::size_t k = 0; k < wave.size(); ++k) {
-        outcomes[wave[k].first] = std::move(wave_outcomes[k]);
+    }
+    if (!step.read_group) {
+      if (const auto& opt = validated[step.begin]; opt.has_value()) {
+        outcomes[step.begin] = co_await ExecuteSingleCall(owner, *opt, bash_env,
+                                                          read_options, token);
       }
       continue;
     }
-
-    if (const std::optional<detail::ValidatedCall>& slot =
-            validated[step.begin];
-        slot.has_value()) {
-      outcomes[step.begin] = co_await ExecuteSingleCall(owner, *slot, bash_env,
-                                                        read_options, token);
+    std::vector<std::size_t> indices;
+    for (std::size_t i = step.begin; i < step.end; ++i) {
+      if (validated[i].has_value()) indices.push_back(i);
+    }
+    if (indices.size() == 1) {
+      if (const auto& opt = validated[indices[0]]; opt.has_value()) {
+        outcomes[indices[0]] = co_await ExecuteSingleCall(owner, *opt, bash_env,
+                                                          read_options, token);
+      }
+    } else if (indices.size() > 1) {
+      std::vector<pike::Task<ToolOutcome>> tasks;
+      tasks.reserve(indices.size());
+      std::vector<std::size_t> launched;
+      launched.reserve(indices.size());
+      for (const std::size_t idx : indices) {
+        if (const auto& opt = validated[idx]; opt.has_value()) {
+          launched.push_back(idx);
+          tasks.push_back(
+              ExecuteSingleCall(owner, *opt, bash_env, read_options, token));
+        }
+      }
+      auto wave_out = co_await pike::WhenAll(std::move(tasks));
+      for (std::size_t k = 0; k < launched.size(); ++k) {
+        outcomes[launched[k]] = std::move(wave_out[k]);
+      }
     }
   }
-
   co_return outcomes;
 }
 
 pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::ExecuteBatchCoroutine(
     pike::WeakHandle<Impl> owner, std::vector<ToolCallRequest> calls,
     ToolBatchContext context, pike::CancelToken external_token) {
-  if (calls.empty()) {
-    co_return std::vector<ToolOutcome>{};
-  }
+  if (calls.empty()) co_return std::vector<ToolOutcome>{};
   Impl* impl = owner.Get();
   if (impl == nullptr || external_token.IsCancelled()) {
     co_return CancelledOutcomes(calls);
   }
-
   auto active = std::make_shared<ActiveBatch>();
   impl->active_batches.push_back(active);
 
   struct ActiveBatchGuard {
+    pike::WeakHandle<Impl> owner;
+    std::shared_ptr<ActiveBatch> batch;
+    pike::CancelToken::Registration ext_reg{};
+    bool completed{false};
     ActiveBatchGuard(pike::WeakHandle<Impl> o, std::shared_ptr<ActiveBatch> b)
         : owner(std::move(o)), batch(std::move(b)) {}
     ActiveBatchGuard(const ActiveBatchGuard&) = delete;
     ActiveBatchGuard& operator=(const ActiveBatchGuard&) = delete;
     ActiveBatchGuard(ActiveBatchGuard&&) = delete;
     ActiveBatchGuard& operator=(ActiveBatchGuard&&) = delete;
-
     ~ActiveBatchGuard() {
       ext_reg.Reset();
       if (!completed && batch != nullptr && !batch->cancelled) {
@@ -1116,14 +870,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::ExecuteBatchCoroutine(
         std::erase(cur->active_batches, batch);
       }
     }
+  } guard{owner, active};
 
-    pike::WeakHandle<Impl> owner{};
-    std::shared_ptr<ActiveBatch> batch{};
-    pike::CancelToken::Registration ext_reg{};
-    bool completed{false};
-  };
-
-  ActiveBatchGuard guard{owner, active};
   if (external_token.CanBeCancelled()) {
     guard.ext_reg = external_token.OnCancel([active]() {
       if (!active->cancelled) {
@@ -1132,8 +880,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::ExecuteBatchCoroutine(
       }
     });
   }
-
-  std::vector<ToolOutcome> outcomes = co_await RunBatchCore(
+  auto outcomes = co_await RunBatchCore(
       owner, std::move(calls), std::move(context), active->cancel.Token());
   guard.completed = true;
   co_return outcomes;
@@ -1143,95 +890,73 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::ExecuteBatchCoroutine(
 
 ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)
     : impl_(std::make_unique<Impl>(loop, std::move(config))) {}
-
 ToolPipeline::~ToolPipeline() = default;
 
 void ToolPipeline::SetExecutionObserver(ExecutionObserver observer) {
   impl_->config.observer = std::move(observer);
 }
-
 void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->bash_executor.SetOutputObserver(std::move(observer));
 }
-
 void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
   impl_->codemode_executor.SetProgressObserver(std::move(observer));
 }
-
 void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
 }
-
 void ToolPipeline::SetBackgroundJobStartedObserver(
     BackgroundJobStartedObserver observer) {
   impl_->bash_executor.SetStartedObserver(std::move(observer));
 }
-
 void ToolPipeline::SetBackgroundJobCompletedObserver(
     BackgroundJobCompletedObserver observer) {
   impl_->bash_executor.SetCompletedObserver(std::move(observer));
 }
-
 bool ToolPipeline::HasActiveBackgroundJobs() const {
   return impl_->bash_executor.HasActiveJobs();
 }
-
 std::vector<BackgroundJobSnapshot> ToolPipeline::ActiveBackgroundJobs() const {
   return impl_->bash_executor.ActiveSnapshots();
 }
-
 pike::Task<pike::Result<BackgroundJobCompleted>>
 ToolPipeline::StopBackgroundJob(std::string job_id) {
   return impl_->bash_executor.StopJob(std::move(job_id));
 }
-
 pike::Task<std::vector<BackgroundJobCompleted>>
 ToolPipeline::StopAllBackgroundJobs() {
   return impl_->bash_executor.StopAllJobs();
 }
-
 std::vector<BackgroundJobSnapshot>
 ToolPipeline::TerminateAllBackgroundJobsForTeardown(bool reset_ids) {
   return impl_->bash_executor.TerminateAllForTeardown(reset_ids);
 }
-
 void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {
   impl_->ApplyWorkspaceRoot(std::move(workspace_root));
 }
-
 const std::string& ToolPipeline::WorkspaceRoot() const noexcept {
   return impl_->config.workspace_root;
 }
 
 bool ToolPipeline::Cancel(pike::OpId batch_op) {
-  if (batch_op == 0) {
-    return false;
-  }
-  std::shared_ptr<Impl::ActiveBatch> target;
-  for (const std::shared_ptr<Impl::ActiveBatch>& batch :
-       impl_->active_batches) {
+  if (batch_op == 0) return false;
+  for (const auto& batch : impl_->active_batches) {
     if (batch->op == batch_op) {
-      target = batch;
-      break;
+      if (!batch->cancelled) {
+        batch->cancelled = true;
+        batch->cancel.Cancel();
+      }
+      return true;
     }
   }
-  if (target == nullptr) {
-    return false;
-  }
-  if (!target->cancelled) {
-    target->cancelled = true;
-    target->cancel.Cancel();
-  }
-  return true;
+  return false;
 }
 
 std::size_t ToolPipeline::CancelActive() {
   std::size_t cancelled = 0;
   const auto weak = impl_->lifetime.Weak();
   if (!impl_->active_batches.empty()) {
-    const std::vector<std::shared_ptr<Impl::ActiveBatch>> batches =
-        impl_->active_batches;
-    for (const std::shared_ptr<Impl::ActiveBatch>& batch : batches) {
+    const auto batches = impl_->active_batches;
+    for (const auto& batch : batches) {
       if (!batch->cancelled) {
         batch->cancelled = true;
         ++cancelled;
@@ -1239,16 +964,13 @@ std::size_t ToolPipeline::CancelActive() {
       }
     }
   }
-  if (Impl* cur = weak.Get()) {
-    cancelled += cur->procs.CancelAll();
-  }
+  if (Impl* cur = weak.Get()) cancelled += cur->procs.CancelAll();
   return cancelled;
 }
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   return impl_->ToolSchemas();
 }
-
 std::vector<std::string> ToolPipeline::ActiveToolNames() const {
   return impl_->active_tools;
 }
@@ -1258,13 +980,12 @@ std::vector<std::string> ToolPipeline::AllToolNames() const {
   std::vector<std::string> names;
   names.reserve(builtins.size() + impl_->dynamic_tools.size());
   for (const detail::ToolSpec& spec : builtins) {
-    if (spec.requires_background_tasks &&
-        !impl_->config.bash.background_tasks_enabled) {
-      continue;
+    if (!spec.requires_background_tasks ||
+        impl_->config.bash.background_tasks_enabled) {
+      names.emplace_back(spec.name);
     }
-    names.emplace_back(spec.name);
   }
-  for (const std::unique_ptr<DynamicTool>& entry : impl_->dynamic_tools) {
+  for (const auto& entry : impl_->dynamic_tools) {
     names.push_back(entry->schema.name);
   }
   return names;
@@ -1273,23 +994,23 @@ std::vector<std::string> ToolPipeline::AllToolNames() const {
 void ToolPipeline::SetActiveTools(std::vector<std::string> names) {
   impl_->SetActiveTools(std::move(names));
 }
-
 std::vector<pike::ai::ToolSchema> ToolPipeline::ActivateTools(
     std::span<const std::string> names) {
   return impl_->ActivateTools(names);
 }
-
 void ToolPipeline::SyncPromotedTools(std::span<const std::string> names) {
   impl_->SyncPromotedTools(names);
 }
-
 void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
   impl_->selection = options;
   impl_->RecomputeActiveTools();
 }
-
 void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp) {
-  impl_->ApplyMcpAutoActivation(has_deferred_mcp);
+  if (!impl_->selection.no_tools && has_deferred_mcp &&
+      !impl_->IsExcludedBySelection("tool_search")) {
+    const std::string ts = "tool_search";
+    (void)impl_->ActivateTools(std::span<const std::string>{&ts, 1});
+  }
 }
 
 Status ToolPipeline::RegisterTool(DynamicTool tool) {
@@ -1302,8 +1023,7 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
                 "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
   }
-  if (detail::FindTool(tool.schema.name, /*background_tasks_enabled=*/true) !=
-      nullptr) {
+  if (detail::FindTool(tool.schema.name, true) != nullptr) {
     return Fail(ErrorCode::kAlreadyExists,
                 "dynamic tool '" + tool.schema.name +
                     "' conflicts with a built-in tool");
@@ -1318,50 +1038,31 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
   PIKE_TRY(detail::ValidateDynamicParametersSchema(
       tool.schema.name, tool.schema.parameters_json));
 
-  const std::string registered_name = tool.schema.name;
+  const std::string name = tool.schema.name;
   const ToolExposure exposure = tool.exposure;
   impl_->dynamic_tools.push_back(
       std::make_unique<DynamicTool>(std::move(tool)));
 
-  // Apply active-tool selection rules (direct default, `--tools` allowlist and
-  // `+`/`-` deltas, `--exclude-tools`, `--no-tools`) for tools registered
-  // after ConfigureToolSelection().
   if (exposure != ToolExposure::kHidden && !impl_->selection.no_tools &&
-      !impl_->IsExcludedBySelection(registered_name)) {
+      !impl_->IsExcludedBySelection(name)) {
     bool should_activate = (exposure == ToolExposure::kDirect);
-    if (const auto& cli_tools = impl_->selection.cli_tools;
-        cli_tools.has_value() && !cli_tools->empty()) {
-      const auto& cli = *cli_tools;
-      const bool all_modifiers = std::all_of(
-          cli.begin(), cli.end(),
-          [](const std::string& e) { return pike::config::IsToolModifier(e); });
-      if (!all_modifiers) {
+    if (const auto& cli_opt = impl_->selection.cli_tools;
+        cli_opt.has_value() && !cli_opt->empty()) {
+      const auto& cli = *cli_opt;
+      if (!CliAllModifiers(cli)) {
         const bool mentions_mcp = std::any_of(
             cli.begin(), cli.end(),
             [](const std::string& e) { return e.starts_with("mcp__"); });
-        const bool matches_allowlist =
-            std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
-              return !pike::config::IsToolModifier(pat) &&
-                     detail::MatchesToolPattern(pat, registered_name);
-            });
-        if (matches_allowlist) {
+        if (CliMatchesPositive(cli, name)) {
           should_activate = true;
-        } else if (mentions_mcp || !detail::IsMcpToolName(registered_name)) {
+        } else if (mentions_mcp || !detail::IsMcpToolName(name)) {
           should_activate = false;
         }
       }
-      for (const std::string& entry_mod : cli) {
-        if (!pike::config::IsToolModifier(entry_mod) || entry_mod.size() <= 1) {
-          continue;
-        }
-        const std::string_view pat = std::string_view{entry_mod}.substr(1);
-        if (detail::MatchesToolPattern(pat, registered_name)) {
-          should_activate = (entry_mod[0] == '+');
-        }
-      }
+      ApplyCliModifierOverrides(cli, name, should_activate);
     }
-    if (should_activate && !impl_->IsActiveTool(registered_name)) {
-      impl_->active_tools.push_back(registered_name);
+    if (should_activate && !impl_->IsActiveTool(name)) {
+      impl_->active_tools.push_back(name);
     }
   }
   return Ok();
@@ -1372,9 +1073,7 @@ bool ToolPipeline::UnregisterTool(std::string_view name) {
        ++it) {
     if ((*it)->schema.name == name) {
       impl_->dynamic_tools.erase(it);
-      impl_->active_tools.erase(std::remove(impl_->active_tools.begin(),
-                                            impl_->active_tools.end(), name),
-                                impl_->active_tools.end());
+      std::erase(impl_->active_tools, name);
       impl_->promoted_tools.erase(std::string{name});
       return true;
     }
@@ -1385,19 +1084,13 @@ bool ToolPipeline::UnregisterTool(std::string_view name) {
 bool ToolPipeline::UpdateToolExposure(std::string_view name,
                                       ToolExposure exposure) {
   DynamicTool* entry = impl_->FindDynamicMutable(name);
-  if (entry == nullptr) {
-    return false;
-  }
+  if (entry == nullptr) return false;
   entry->exposure = exposure;
   if (exposure == ToolExposure::kDirect && !impl_->selection.no_tools &&
       !impl_->IsExcludedBySelection(name)) {
-    if (!impl_->IsActiveTool(name)) {
-      impl_->active_tools.emplace_back(name);
-    }
+    if (!impl_->IsActiveTool(name)) impl_->active_tools.emplace_back(name);
   } else {
-    impl_->active_tools.erase(std::remove(impl_->active_tools.begin(),
-                                          impl_->active_tools.end(), name),
-                              impl_->active_tools.end());
+    std::erase(impl_->active_tools, name);
   }
   return true;
 }
@@ -1425,26 +1118,20 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
                                     ToolBatchContext context,
                                     BatchCallback on_complete) {
   auto active = std::make_shared<Impl::ActiveBatch>();
-  std::vector<ToolCallRequest> owned_calls(calls.begin(), calls.end());
   const auto weak = impl_->lifetime.Weak();
   impl_->active_batches.push_back(active);
-
   pike::AsyncOp started = pike::StartTask(
       impl_->loop,
-      Impl::RunBatchCore(weak, std::move(owned_calls), std::move(context),
-                         active->cancel.Token()),
+      Impl::RunBatchCore(
+          weak, std::vector<ToolCallRequest>(calls.begin(), calls.end()),
+          std::move(context), active->cancel.Token()),
       [weak, active,
        cb = std::move(on_complete)](std::vector<ToolOutcome> outcomes) mutable {
         Impl* cur = weak.Get();
-        if (cur == nullptr) {
-          return;
-        }
+        if (cur == nullptr) return;
         std::erase(cur->active_batches, active);
-        if (cb) {
-          cb(std::move(outcomes));
-        }
+        if (cb) cb(std::move(outcomes));
       });
-
   const pike::OpId op = started.op;
   Impl* cur = weak.Get();
   if (cur == nullptr) {
@@ -1461,8 +1148,7 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
 }
 
 std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {
-  const detail::ToolSpec* spec =
-      detail::FindTool(name, /*background_tasks_enabled=*/true);
+  const detail::ToolSpec* spec = detail::FindTool(name, true);
   return spec != nullptr ? spec->prompt_snippet : std::string_view{};
 }
 

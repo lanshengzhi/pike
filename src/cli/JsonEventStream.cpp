@@ -3,557 +3,388 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/ProviderTypes.hpp"
-#include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
+namespace pike::json {
+
+template <>
+struct JsonStruct<pike::session::ActiveBackgroundJob> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::session::ActiveBackgroundJob;
+    return std::make_tuple(
+        Field("job_id", &T::job_id), Field("tool_call_id", &T::tool_call_id),
+        Field("display_command", &T::display_command),
+        Field("started_ms", &T::started_ms),
+        Field("spill_path", &T::spill_path, {.omit_empty = true}),
+        Field("running", &T::running),
+        Field("auto_backgrounded", &T::auto_backgrounded));
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::BackgroundJobSummary> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::BackgroundJobSummary;
+    return std::make_tuple(
+        Field("job_id", &T::job_id), Field("tool_call_id", &T::tool_call_id),
+        Field("display_command", &T::display_command),
+        Field("execution_stop", &T::execution_stop),
+        Field("exit_code", &T::exit_code), Field("signal", &T::signal),
+        Field("signal_name", &T::signal_name, {.omit_empty = true}),
+        Field("wall_time_ms", &T::wall_time_ms), Field("success", &T::success),
+        Field("truncated", &T::truncated), Field("binary", &T::binary),
+        Field("orphaned_processes_killed", &T::orphaned_processes_killed),
+        Field("stopped_by_request", &T::stopped_by_request),
+        Field("spill_path", &T::spill_path, {.omit_empty = true}));
+  }
+};
+
+}  // namespace pike::json
+
 namespace pike::cli::detail {
 namespace {
-namespace ev_json {
 
 template <typename Fn>
-void EmitObj(std::vector<std::string>& out, Fn&& write_fields) {
+void EmitEvent(std::vector<std::string>& out, std::string_view type,
+               const Fn& fn) {
   pike::json::Writer w;
   w.BeginObject();
-  std::forward<Fn>(write_fields)(w);
+  w.Field("type", type);
+  fn(w);
   w.EndObject();
   out.push_back(w.Finish());
 }
 
-void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
-                      const std::string& s) {
-  if (!s.empty()) {
-    w.Field(key, std::string_view{s});
-  }
+void EmitSimpleEvent(std::vector<std::string>& out, std::string_view type) {
+  EmitEvent(out, type, [](pike::json::Writer&) {});
 }
 
-void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
-                      const std::optional<std::string>& opt) {
-  if (opt.has_value() && !opt->empty()) {
-    w.Field(key, *opt);
-  }
-}
-
-void WriteRawArrayField(pike::json::Writer& w, std::string_view key,
-                        const std::vector<pike::json::RawJson>& items) {
-  w.BeginArray(key);
-  for (const pike::json::RawJson& item : items) {
-    w.Elem(item);
-  }
-  w.EndArray();
-}
-
-pike::json::RawJson RawJsonOrEmptyObject(std::string_view raw) {
-  if (!raw.empty() && pike::json::ParseDoc(raw).has_value()) {
-    return pike::json::RawJson{std::string{raw}};
-  }
-  return pike::json::RawJson{"{}"};
-}
-
-std::int64_t NowMs() noexcept {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-void WriteUsageBody(pike::json::Writer& w, const pike::ai::TokenUsage& u) {
-  w.Field("input", u.input);
-  w.Field("output", u.output);
-  w.Field("cacheRead", u.cache_read);
-  w.Field("cacheWrite", u.cache_write);
-  w.OptField("cacheWrite1h", u.cache_write_1h);
-  w.OptField("reasoning", u.reasoning);
-  w.Field("totalTokens", u.total_tokens);
-  w.BeginObject("cost");
-  if (u.cost.has_value()) {
-    w.Field("input", u.cost->input);
-    w.Field("output", u.cost->output);
-    w.Field("cacheRead", u.cost->cache_read);
-    w.Field("cacheWrite", u.cost->cache_write);
-    w.Field("total", u.cost->total);
-    if (u.cost->total_from_provider) {
-      w.Field("totalFromProvider", true);
-    }
-  } else {
-    w.Field("input", 0.0);
-    w.Field("output", 0.0);
-    w.Field("cacheRead", 0.0);
-    w.Field("cacheWrite", 0.0);
-    w.Field("total", 0.0);
-  }
-  w.EndObject();
-}
-
-void WriteUsageField(pike::json::Writer& w, std::string_view key,
-                     const pike::ai::TokenUsage& u) {
-  w.BeginObject(key);
-  WriteUsageBody(w, u);
-  w.EndObject();
-}
-
-std::string BuildToolResultJson(const pike::session::ToolExecutionRecord& rec) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.BeginArray("content");
-  if (!rec.content_blocks.empty()) {
-    for (const pike::ai::ContentBlock& blk : rec.content_blocks) {
-      std::visit(
-          [&w](const auto& item) {
-            using T = std::decay_t<decltype(item)>;
-            w.BeginObject();
-            if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-              w.Field("type", "text");
-              w.Field("text", item.text);
-            } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-              w.Field("type", "image");
-              w.Field("data", item.data);
-              w.Field("mimeType", item.mime_type);
-            } else {
-              static_assert(false, "unhandled content block");
-            }
-            w.EndObject();
-          },
-          blk);
-    }
-  } else {
-    w.BeginObject();
-    w.Field("type", "text");
-    w.Field("text", rec.content);
+template <typename Fn>
+void EmitMsgUpdate(std::vector<std::string>& out,
+                   const pike::ai::TokenUsage& usage, std::string_view kind,
+                   std::size_t idx, const Fn& fn) {
+  EmitEvent(out, "message_update", [&](pike::json::Writer& w) {
+    w.Key("usage");
+    pike::session::WriteTokenUsageJson(w, usage, true);
+    w.BeginObject("assistantMessageEvent");
+    w.Field("type", kind);
+    w.Field("contentIndex", idx);
+    fn(w);
     w.EndObject();
+  });
+}
+
+pike::json::RawJson RawJsonOrEmpty(std::string_view raw) {
+  return (!raw.empty() && pike::json::ParseDoc(raw).has_value())
+             ? pike::json::RawJson{std::string{raw}}
+             : pike::json::RawJson{"{}"};
+}
+
+void EmitEntryAppended(std::string_view id, std::string_view parent_id,
+                       std::string_view ts,
+                       const pike::session::ConversationRecord& rec,
+                       std::vector<std::string>& out) {
+  if (id.empty()) return;
+  EmitEvent(out, "entry_appended", [&](pike::json::Writer& w) {
+    w.Key("entry");
+    pike::session::WriteSessionEntryJson(w, id, parent_id, ts, rec);
+  });
+}
+
+void EmitMessageStartEnd(const pike::json::RawJson& msg,
+                         std::vector<std::string>& out) {
+  for (std::string_view t : {"message_start", "message_end"}) {
+    EmitEvent(out, t, [&](pike::json::Writer& w) { w.Field("message", msg); });
   }
-  w.EndArray();
-  w.Field("details", RawJsonOrEmptyObject(rec.details_json));
-  w.EndObject();
-  return w.Finish();
 }
 
 void WriteTreeNode(
     pike::json::Writer& w, std::size_t idx,
     const std::vector<pike::session::ReadRecord>& records,
-    const std::vector<std::vector<std::size_t>>& children_by_idx,
+    const std::vector<std::vector<std::size_t>>& children,
     const std::unordered_map<std::string_view, const pike::session::ReadLabel*>&
-        labels_by_target) {
-  const pike::session::ReadRecord& rec = records[idx];
+        labels) {
+  const auto& rec = records[idx];
   w.BeginObject();
-  w.RawField("entry", pike::session::EncodeSessionEntryJson(
-                          rec.id, rec.parent_id, rec.timestamp, rec.record));
+  w.Key("entry");
+  pike::session::WriteSessionEntryJson(w, rec.id, rec.parent_id, rec.timestamp,
+                                       rec.record);
   w.BeginArray("children");
-  for (const std::size_t child_idx : children_by_idx[idx]) {
-    WriteTreeNode(w, child_idx, records, children_by_idx, labels_by_target);
+  for (const std::size_t c : children[idx]) {
+    WriteTreeNode(w, c, records, children, labels);
   }
   w.EndArray();
-  if (const auto it = labels_by_target.find(rec.id);
-      it != labels_by_target.end() && it->second != nullptr) {
+  if (const auto it = labels.find(rec.id);
+      it != labels.end() && it->second != nullptr) {
     w.Field("label", it->second->label);
     WriteOptNonEmpty(w, "labelTimestamp", it->second->timestamp);
   }
   w.EndObject();
 }
 
-}  // namespace ev_json
 }  // namespace
 
-struct JsonEventEmitter::State {
-  enum class BlockKind : std::uint8_t { kNone = 0, kThinking, kText };
+void WriteOptNonEmpty(pike::json::Writer& w, std::string_view key,
+                      std::string_view s) {
+  if (!s.empty()) w.Field(key, s);
+}
 
-  struct ActiveToolInfo {
-    std::string tool_name{};
-    pike::json::RawJson args{"{}"};
-  };
+void WriteNullableString(pike::json::Writer& w, std::string_view key,
+                         std::string_view s) {
+  if (s.empty())
+    w.NullField(key);
+  else
+    w.Field(key, s);
+}
 
-  bool in_run{false};
-  bool in_turn{false};
-  bool in_assistant_msg{false};
-  BlockKind active_block{BlockKind::kNone};
-  std::size_t content_index{0};
-  std::string block_buffer{};
-  pike::ai::TokenUsage current_usage{};
-  std::size_t active_tools_in_flight{0};
-  std::unordered_map<std::string, ActiveToolInfo> active_tools{};
-  std::optional<pike::json::RawJson> last_turn_assistant{};
-  std::vector<pike::json::RawJson> turn_tool_results{};
-  std::vector<pike::json::RawJson> run_messages{};
-  bool in_retry{false};
-  std::uint32_t retry_attempt{0};
+void WriteActiveBackgroundJobJson(pike::json::Writer& w,
+                                  const pike::session::ActiveBackgroundJob& j) {
+  pike::json::ToJson(w, j);
+}
 
-  void Reset() { *this = State{}; }
+void JsonEventEmitter::Reset() { *this = JsonEventEmitter{}; }
 
-  void EmitEntryAppended(std::string_view record_id, std::string_view parent_id,
-                         std::string_view timestamp,
-                         const pike::session::ConversationRecord& record,
-                         std::vector<std::string>& out) const {
-    if (!record_id.empty()) {
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "entry_appended");
-        w.RawField("entry", pike::session::EncodeSessionEntryJson(
-                                record_id, parent_id, timestamp, record));
-      });
-    }
+void JsonEventEmitter::EnsureTurnStarted(std::vector<std::string>& out) {
+  if (in_turn_) return;
+  in_turn_ = true;
+  EmitSimpleEvent(out, "turn_start");
+}
+
+void JsonEventEmitter::EnsureAssistantStarted(
+    const pike::session::ReadModelBase& snap,
+    pike::ai::ModelRuntime::ConstCatalogView catalog,
+    std::vector<std::string>& out) {
+  EnsureTurnStarted(out);
+  if (in_assistant_msg_) return;
+  in_assistant_msg_ = true;
+  active_block_ = BlockKind::kNone;
+  content_index_ = 0;
+  block_buffer_.clear();
+  current_usage_ = {};
+  const auto wire = catalog.ResolveWireInfo(snap.provider);
+  const std::int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  EmitEvent(out, "message_start", [&](pike::json::Writer& w) {
+    w.BeginObject("message");
+    w.Field("role", "assistant");
+    w.BeginArray("content");
+    w.EndArray();
+    w.Field("api", wire.api);
+    w.Field("provider", snap.provider);
+    w.Field("model", snap.model);
+    w.Key("usage");
+    pike::session::WriteTokenUsageJson(w, current_usage_, true);
+    w.Field("stopReason", "pending");
+    w.Field("timestamp", now_ms);
+    w.EndObject();
+  });
+}
+
+void JsonEventEmitter::CloseActiveBlock(std::vector<std::string>& out) {
+  if (active_block_ == BlockKind::kNone) return;
+  EmitMsgUpdate(
+      out, current_usage_,
+      active_block_ == BlockKind::kThinking ? "thinking_end" : "text_end",
+      content_index_,
+      [&](pike::json::Writer& w) { w.Field("content", block_buffer_); });
+  active_block_ = BlockKind::kNone;
+  block_buffer_.clear();
+  ++content_index_;
+}
+
+void JsonEventEmitter::EmitTurnEnd(std::vector<std::string>& out) {
+  if (!in_turn_ || !last_turn_assistant_) return;
+  EmitEvent(out, "turn_end", [&](pike::json::Writer& w) {
+    w.Field("message", *last_turn_assistant_);
+    w.BeginArray("toolResults");
+    for (const auto& item : turn_tool_results_) w.Elem(item);
+    w.EndArray();
+  });
+  turn_tool_results_.clear();
+  last_turn_assistant_.reset();
+  in_turn_ = false;
+}
+
+void JsonEventEmitter::HandleDelta(
+    BlockKind kind, std::string_view text,
+    const pike::session::ReadModelBase& snap,
+    pike::ai::ModelRuntime::ConstCatalogView catalog,
+    std::vector<std::string>& out) {
+  EnsureAssistantStarted(snap, catalog, out);
+  const bool thinking = kind == BlockKind::kThinking;
+  if (active_block_ != kind) {
+    CloseActiveBlock(out);
+    active_block_ = kind;
+    block_buffer_.clear();
+    EmitMsgUpdate(out, current_usage_,
+                  thinking ? "thinking_start" : "text_start", content_index_,
+                  [](pike::json::Writer&) {});
   }
+  block_buffer_.append(text);
+  EmitMsgUpdate(out, current_usage_, thinking ? "thinking_delta" : "text_delta",
+                content_index_,
+                [&](pike::json::Writer& w) { w.Field("delta", text); });
+}
 
-  template <typename Fn>
-  void EmitMessageUpdate(std::vector<std::string>& out,
-                         Fn&& write_event_fields) const {
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "message_update");
-      ev_json::WriteUsageField(w, "usage", current_usage);
-      w.BeginObject("assistantMessageEvent");
-      std::forward<Fn>(write_event_fields)(w);
-      w.EndObject();
-    });
-  }
-
-  void EnsureTurnStarted(std::vector<std::string>& out) {
-    if (!in_turn) {
-      in_turn = true;
-      ev_json::EmitObj(
-          out, [](pike::json::Writer& w) { w.Field("type", "turn_start"); });
-    }
-  }
-
-  void EnsureAssistantStarted(const pike::session::ReadModelBase& snap,
-                              pike::ai::ModelRuntime::ConstCatalogView catalog,
-                              std::vector<std::string>& out) {
-    EnsureTurnStarted(out);
-    if (!in_assistant_msg) {
-      in_assistant_msg = true;
-      active_block = BlockKind::kNone;
-      content_index = 0;
-      block_buffer.clear();
-      current_usage = {};
-      const pike::ai::ProviderWireInfo wire =
-          catalog.ResolveWireInfo(snap.provider);
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "message_start");
-        w.BeginObject("message");
-        w.Field("role", "assistant");
-        w.BeginArray("content");
-        w.EndArray();
-        w.Field("api", wire.api);
-        w.Field("provider", snap.provider);
-        w.Field("model", snap.model);
-        ev_json::WriteUsageField(w, "usage", current_usage);
-        w.Field("stopReason", "pending");
-        w.Field("timestamp", ev_json::NowMs());
-        w.EndObject();
-      });
-    }
-  }
-
-  void CloseActiveBlock(std::vector<std::string>& out) {
-    if (active_block == BlockKind::kNone) {
-      return;
-    }
-    EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-      w.Field("type", active_block == BlockKind::kThinking ? "thinking_end"
-                                                           : "text_end");
-      w.Field("contentIndex", content_index);
-      w.Field("content", block_buffer);
-    });
-    active_block = BlockKind::kNone;
-    block_buffer.clear();
-    ++content_index;
-  }
-
-  void EmitToolCallUpdates(
-      const std::vector<pike::session::ToolCallRecord>& tcs,
-      std::vector<std::string>& out) {
-    for (const pike::session::ToolCallRecord& tc : tcs) {
-      EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-        w.Field("type", "toolcall_start");
-        w.Field("contentIndex", content_index);
-        w.Field("id", tc.id);
-        w.Field("toolName", tc.name);
-      });
-      if (!tc.arguments.empty()) {
-        EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-          w.Field("type", "toolcall_delta");
-          w.Field("contentIndex", content_index);
-          w.Field("delta", tc.arguments);
-        });
-      }
-      EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-        w.Field("type", "toolcall_end");
-        w.Field("contentIndex", content_index);
-        w.BeginObject("toolCall");
-        w.Field("type", "toolCall");
-        w.Field("id", tc.id);
-        w.Field("name", tc.name);
-        w.Field("arguments", ev_json::RawJsonOrEmptyObject(tc.arguments));
-        ev_json::WriteOptNonEmpty(w, "thoughtSignature", tc.thought_signature);
-        ev_json::WriteOptNonEmpty(w, "namespace", tc.tool_namespace);
-        w.EndObject();
-      });
-      ++content_index;
-    }
-  }
-
-  void EmitTurnEnd(std::vector<std::string>& out) {
-    if (!in_turn || !last_turn_assistant.has_value()) {
-      return;
-    }
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "turn_end");
-      w.Field("message", *last_turn_assistant);
-      ev_json::WriteRawArrayField(w, "toolResults", turn_tool_results);
-    });
-    turn_tool_results.clear();
-    last_turn_assistant.reset();
-    in_turn = false;
-  }
-
-  void HandleDelta(BlockKind kind, std::string_view text,
-                   const pike::session::ReadModelBase& snap,
-                   pike::ai::ModelRuntime::ConstCatalogView catalog,
-                   std::vector<std::string>& out) {
-    EnsureAssistantStarted(snap, catalog, out);
-    if (active_block != kind) {
-      CloseActiveBlock(out);
-      active_block = kind;
-      block_buffer.clear();
-      EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-        w.Field("type",
-                kind == BlockKind::kThinking ? "thinking_start" : "text_start");
-        w.Field("contentIndex", content_index);
-      });
-    }
-    block_buffer.append(text);
-    EmitMessageUpdate(out, [&](pike::json::Writer& w) {
-      w.Field("type",
-              kind == BlockKind::kThinking ? "thinking_delta" : "text_delta");
-      w.Field("contentIndex", content_index);
-      w.Field("delta", text);
-    });
-  }
-
-  void EmitMessageStartEnd(const pike::json::RawJson& msg,
-                           std::vector<std::string>& out) const {
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "message_start");
-      w.Field("message", msg);
-    });
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "message_end");
-      w.Field("message", msg);
-    });
-  }
-
-  void HandleRecordAppended(const pike::session::RecordAppended& p,
-                            const pike::session::ReadModelBase& snap,
-                            pike::ai::ModelRuntime::ConstCatalogView catalog,
-                            std::vector<std::string>& out) {
-    EmitEntryAppended(p.record_id, p.parent_id, p.timestamp, p.record, out);
-
-    if (const auto* user =
-            std::get_if<pike::session::UserPromptRecord>(&p.record)) {
-      if (auto enc = pike::session::EncodeSessionMessageJson(
-              p.record, user->timestamp_ms);
-          enc.has_value()) {
-        pike::json::RawJson msg{std::move(*enc)};
-        EmitMessageStartEnd(msg, out);
-        if (in_run) {
-          run_messages.push_back(std::move(msg));
-        }
-      }
-      return;
-    }
-
-    if (const auto* asst =
-            std::get_if<pike::session::AssistantTurnRecord>(&p.record)) {
-      if (in_retry) {
-        in_retry = false;
-        ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-          w.Field("type", "auto_retry_end");
-          w.Field("success", true);
-          w.Field("attempt", retry_attempt);
-        });
-      }
-      EnsureAssistantStarted(snap, catalog, out);
-      if (asst->usage.has_value()) {
-        current_usage = *asst->usage;
-      }
-      CloseActiveBlock(out);
-      if (!asst->tool_calls.empty()) {
-        EmitToolCallUpdates(asst->tool_calls, out);
-      }
-      in_assistant_msg = false;
-
-      if (auto enc = pike::session::EncodeSessionMessageJson(
-              p.record, asst->timestamp_ms);
-          enc.has_value()) {
-        pike::json::RawJson msg{std::move(*enc)};
-        ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-          w.Field("type", "message_end");
-          w.Field("message", msg);
-        });
-        last_turn_assistant = msg;
-        if (in_run) {
-          run_messages.push_back(std::move(msg));
-        }
-        if (asst->tool_calls.empty()) {
-          EmitTurnEnd(out);
-        }
-      }
-      return;
-    }
-
-    if (const auto* bash =
-            std::get_if<pike::session::UserBashRecord>(&p.record)) {
-      if (auto enc = pike::session::EncodeSessionMessageJson(
-              p.record, bash->timestamp_ms);
-          enc.has_value()) {
-        EmitMessageStartEnd(pike::json::RawJson{std::move(*enc)}, out);
-      }
-      return;
-    }
-
-    if (const auto* info =
-            std::get_if<pike::session::SessionInfoRecord>(&p.record)) {
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "session_info_changed");
-        ev_json::WriteOptNonEmpty(w, "name", info->name);
-      });
-      return;
-    }
-
-    if (const auto* th =
-            std::get_if<pike::session::ThinkingLevelChangeRecord>(&p.record)) {
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "thinking_level_changed");
-        w.Field("level", th->thinking_level);
-      });
-    }
-  }
-
-  void HandleToolCompleted(const pike::session::ToolCompleted& p,
-                           std::vector<std::string>& out) {
-    EmitEntryAppended(p.record_id, p.parent_id, p.timestamp, p.record, out);
-    if (active_tools_in_flight > 0) {
-      --active_tools_in_flight;
-    }
-    active_tools.erase(p.tool_call_id);
-
-    const auto* tool =
-        std::get_if<pike::session::ToolExecutionRecord>(&p.record);
-    if (tool == nullptr) {
-      return;
-    }
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "tool_execution_end");
-      w.Field("toolCallId", tool->tool_call_id);
-      w.Field("toolName", tool->tool_name);
-      w.RawField("result", ev_json::BuildToolResultJson(*tool));
-      w.Field("isError", !tool->success);
-    });
-
-    if (auto enc = pike::session::EncodeSessionMessageJson(p.record,
-                                                           tool->timestamp_ms);
-        enc.has_value()) {
+void JsonEventEmitter::HandleRecordAppended(
+    const pike::session::RecordAppended& p,
+    const pike::session::ReadModelBase& snap,
+    pike::ai::ModelRuntime::ConstCatalogView catalog,
+    std::vector<std::string>& out) {
+  EmitEntryAppended(p.record_id, p.parent_id, p.timestamp, p.record, out);
+  if (const auto* user =
+          std::get_if<pike::session::UserPromptRecord>(&p.record)) {
+    if (auto enc = pike::session::EncodeSessionMessageJson(
+            p.record, user->timestamp_ms)) {
       pike::json::RawJson msg{std::move(*enc)};
       EmitMessageStartEnd(msg, out);
-      turn_tool_results.push_back(msg);
-      if (in_run) {
-        run_messages.push_back(std::move(msg));
-      }
+      if (in_run_) run_messages_.push_back(std::move(msg));
     }
-    if (active_tools_in_flight == 0) {
-      EmitTurnEnd(out);
-    }
-  }
-
-  void HandleRunFinished(const pike::session::RunFinished& p,
-                         const pike::session::ReadModelBase& snap,
-                         std::vector<std::string>& out) {
-    if (in_retry) {
-      in_retry = false;
-      const bool ok = p.outcome == pike::session::RunOutcome::kCompleted;
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "auto_retry_end");
-        w.Field("success", ok);
-        w.Field("attempt", retry_attempt);
-        if (!ok) {
-          ev_json::WriteOptNonEmpty(w, "finalError", p.error_message);
-        }
+  } else if (const auto* asst =
+                 std::get_if<pike::session::AssistantTurnRecord>(&p.record)) {
+    if (in_retry_) {
+      in_retry_ = false;
+      EmitEvent(out, "auto_retry_end", [&](pike::json::Writer& w) {
+        w.Field("success", true);
+        w.Field("attempt", retry_attempt_);
       });
     }
+    EnsureAssistantStarted(snap, catalog, out);
+    if (asst->usage) current_usage_ = *asst->usage;
     CloseActiveBlock(out);
-    in_assistant_msg = false;
-    EmitTurnEnd(out);
-
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "agent_end");
-      ev_json::WriteRawArrayField(w, "messages", run_messages);
-      w.Field("willRetry", false);
-    });
-    run_messages.clear();
-    in_run = false;
-
-    if (snap.settled()) {
-      ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-        w.Field("type", "agent_settled");
-        w.Field("aborted", p.outcome == pike::session::RunOutcome::kAborted);
-      });
+    for (const auto& tc : asst->tool_calls) {
+      EmitMsgUpdate(out, current_usage_, "toolcall_start", content_index_,
+                    [&](pike::json::Writer& w) {
+                      w.Field("id", tc.id);
+                      w.Field("toolName", tc.name);
+                    });
+      if (!tc.arguments.empty()) {
+        EmitMsgUpdate(
+            out, current_usage_, "toolcall_delta", content_index_,
+            [&](pike::json::Writer& w) { w.Field("delta", tc.arguments); });
+      }
+      EmitMsgUpdate(out, current_usage_, "toolcall_end", content_index_,
+                    [&](pike::json::Writer& w) {
+                      w.Key("toolCall");
+                      pike::session::WriteToolCallBlockJson(
+                          w, tc.id, tc.name, tc.arguments, tc.thought_signature,
+                          tc.tool_namespace);
+                    });
+      ++content_index_;
     }
-  }
-
-  static void EmitBackgroundJobStarted(
-      const pike::session::BackgroundJobStarted& payload,
-      std::vector<std::string>& out) {
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "background_job_started");
-      w.Field("job_id", payload.job.job_id);
-      w.Field("tool_call_id", payload.job.tool_call_id);
-      w.Field("display_command", payload.job.display_command);
-      w.Field("started_ms", payload.job.started_ms);
-      ev_json::WriteOptNonEmpty(w, "spill_path", payload.job.spill_path);
-      w.Field("running", payload.job.running);
-      w.Field("auto_backgrounded", payload.job.auto_backgrounded);
+    in_assistant_msg_ = false;
+    if (auto enc = pike::session::EncodeSessionMessageJson(
+            p.record, asst->timestamp_ms)) {
+      pike::json::RawJson msg{std::move(*enc)};
+      EmitEvent(out, "message_end",
+                [&](pike::json::Writer& w) { w.Field("message", msg); });
+      last_turn_assistant_ = msg;
+      if (in_run_) run_messages_.push_back(std::move(msg));
+      if (asst->tool_calls.empty()) EmitTurnEnd(out);
+    }
+  } else if (const auto* bash =
+                 std::get_if<pike::session::UserBashRecord>(&p.record)) {
+    if (auto enc = pike::session::EncodeSessionMessageJson(
+            p.record, bash->timestamp_ms)) {
+      EmitMessageStartEnd(pike::json::RawJson{std::move(*enc)}, out);
+    }
+  } else if (const auto* info =
+                 std::get_if<pike::session::SessionInfoRecord>(&p.record)) {
+    EmitEvent(out, "session_info_changed", [&](pike::json::Writer& w) {
+      if (info->name) WriteOptNonEmpty(w, "name", *info->name);
+    });
+  } else if (const auto* th =
+                 std::get_if<pike::session::ThinkingLevelChangeRecord>(
+                     &p.record)) {
+    EmitEvent(out, "thinking_level_changed", [&](pike::json::Writer& w) {
+      w.Field("level", th->thinking_level);
     });
   }
+}
 
-  static void EmitBackgroundJobFinished(
-      const pike::session::BackgroundJobFinished& payload,
-      std::vector<std::string>& out) {
-    const pike::tools::BackgroundJobSummary& job = payload.job;
-    ev_json::EmitObj(out, [&](pike::json::Writer& w) {
-      w.Field("type", "background_job_finished");
-      w.Field("job_id", job.job_id);
-      w.Field("tool_call_id", job.tool_call_id);
-      w.Field("display_command", job.display_command);
-      w.Field("execution_stop", job.execution_stop);
-      w.OptField("exit_code", job.exit_code);
-      w.OptField("signal", job.signal);
-      ev_json::WriteOptNonEmpty(w, "signal_name", job.signal_name);
-      w.Field("wall_time_ms", job.wall_time_ms);
-      w.Field("success", job.success);
-      w.Field("truncated", job.truncated);
-      w.Field("binary", job.binary);
-      w.Field("orphaned_processes_killed", job.orphaned_processes_killed);
-      w.Field("stopped_by_request", job.stopped_by_request);
-      ev_json::WriteOptNonEmpty(w, "spill_path", job.spill_path);
-      w.Field("details", ev_json::RawJsonOrEmptyObject(job.details_json));
+void JsonEventEmitter::HandleToolCompleted(
+    const pike::session::ToolCompleted& p, std::vector<std::string>& out) {
+  EmitEntryAppended(p.record_id, p.parent_id, p.timestamp, p.record, out);
+  if (active_tools_in_flight_ > 0) --active_tools_in_flight_;
+  active_tools_.erase(p.tool_call_id);
+
+  const auto* tool = std::get_if<pike::session::ToolExecutionRecord>(&p.record);
+  if (!tool) return;
+  EmitEvent(out, "tool_execution_end", [&](pike::json::Writer& w) {
+    w.Field("toolCallId", tool->tool_call_id);
+    w.Field("toolName", tool->tool_name);
+    w.BeginObject("result");
+    w.Key("content");
+    const pike::ai::ContentBlock fb{pike::ai::TextBlock{.text = tool->content}};
+    pike::session::WriteContentBlocksJson(
+        w,
+        !tool->content_blocks.empty()
+            ? std::span<const pike::ai::ContentBlock>{tool->content_blocks}
+            : std::span<const pike::ai::ContentBlock>{&fb, 1},
+        false);
+    w.Field("details", RawJsonOrEmpty(tool->details_json));
+    w.EndObject();
+    w.Field("isError", !tool->success);
+  });
+  if (auto enc = pike::session::EncodeSessionMessageJson(p.record,
+                                                         tool->timestamp_ms)) {
+    pike::json::RawJson msg{std::move(*enc)};
+    EmitMessageStartEnd(msg, out);
+    turn_tool_results_.push_back(msg);
+    if (in_run_) run_messages_.push_back(std::move(msg));
+  }
+  if (active_tools_in_flight_ == 0) EmitTurnEnd(out);
+}
+
+void JsonEventEmitter::HandleRunFinished(
+    const pike::session::RunFinished& p,
+    const pike::session::ReadModelBase& snap, std::vector<std::string>& out) {
+  if (in_retry_) {
+    in_retry_ = false;
+    const bool ok = p.outcome == pike::session::RunOutcome::kCompleted;
+    EmitEvent(out, "auto_retry_end", [&](pike::json::Writer& w) {
+      w.Field("success", ok);
+      w.Field("attempt", retry_attempt_);
+      if (!ok) WriteOptNonEmpty(w, "finalError", p.error_message);
     });
   }
-};
-
-JsonEventEmitter::JsonEventEmitter() : state_(std::make_unique<State>()) {}
-JsonEventEmitter::~JsonEventEmitter() = default;
-
-void JsonEventEmitter::Reset() { state_->Reset(); }
+  CloseActiveBlock(out);
+  in_assistant_msg_ = false;
+  EmitTurnEnd(out);
+  EmitEvent(out, "agent_end", [&](pike::json::Writer& w) {
+    w.BeginArray("messages");
+    for (const auto& item : run_messages_) w.Elem(item);
+    w.EndArray();
+    w.Field("willRetry", false);
+  });
+  run_messages_.clear();
+  in_run_ = false;
+  if (snap.settled()) {
+    EmitEvent(out, "agent_settled", [&](pike::json::Writer& w) {
+      w.Field("aborted", p.outcome == pike::session::RunOutcome::kAborted);
+    });
+  }
+}
 
 void JsonEventEmitter::OnEvent(
     const pike::session::ReadModelEvent& event,
@@ -561,158 +392,151 @@ void JsonEventEmitter::OnEvent(
     std::vector<std::string>& out_lines,
     pike::ai::ModelRuntime::ConstCatalogView catalog) {
   const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-  if (patch == nullptr) {
-    return;
-  }
+  if (!patch) return;
+
+  auto emit_tool_update = [&](std::string_view cid, std::string_view name,
+                              const pike::json::RawJson& args,
+                              std::optional<std::string_view> text,
+                              std::string_view details) {
+    EmitEvent(out_lines, "tool_execution_update", [&](pike::json::Writer& w) {
+      w.Field("toolCallId", cid);
+      w.Field("toolName", name);
+      w.Field("args", args);
+      w.BeginObject("partialResult");
+      w.Key("content");
+      if (text) {
+        const pike::ai::ContentBlock blk{
+            pike::ai::TextBlock{.text = std::string{*text}}};
+        pike::session::WriteContentBlocksJson(
+            w, std::span<const pike::ai::ContentBlock>{&blk, 1}, false);
+      } else {
+        w.BeginArray();
+        w.EndArray();
+      }
+      w.Field("details", RawJsonOrEmpty(details));
+      w.EndObject();
+    });
+  };
 
   std::visit(
-      [this, &snap, &out_lines, catalog](const auto& payload) {
-        using T = std::decay_t<decltype(payload)>;
+      [&](const auto& p) {
+        using T = std::decay_t<decltype(p)>;
         if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
-          state_->Reset();
-          state_->in_run = true;
-          ev_json::EmitObj(out_lines, [](pike::json::Writer& w) {
-            w.Field("type", "agent_start");
-          });
-          state_->EnsureTurnStarted(out_lines);
+          Reset();
+          in_run_ = true;
+          EmitSimpleEvent(out_lines, "agent_start");
+          EnsureTurnStarted(out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantReasoningDelta>) {
-          state_->HandleDelta(State::BlockKind::kThinking, payload.text, snap,
-                              catalog, out_lines);
+          HandleDelta(BlockKind::kThinking, p.text, snap, catalog, out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantTextDelta>) {
-          state_->HandleDelta(State::BlockKind::kText, payload.text, snap,
-                              catalog, out_lines);
+          HandleDelta(BlockKind::kText, p.text, snap, catalog, out_lines);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
-          ++state_->active_tools_in_flight;
-          pike::json::RawJson args =
-              ev_json::RawJsonOrEmptyObject(payload.tool.arguments_json);
-          state_->active_tools[payload.tool.tool_call_id] = {
-              .tool_name = payload.tool.tool_name, .args = args};
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "tool_execution_start");
-            w.Field("toolCallId", payload.tool.tool_call_id);
-            w.Field("toolName", payload.tool.tool_name);
-            w.Field("args", args);
-          });
+          ++active_tools_in_flight_;
+          auto args = RawJsonOrEmpty(p.tool.arguments_json);
+          active_tools_[p.tool.tool_call_id] = {p.tool.tool_name, args};
+          EmitEvent(out_lines, "tool_execution_start",
+                    [&](pike::json::Writer& w) {
+                      w.Field("toolCallId", p.tool.tool_call_id);
+                      w.Field("toolName", p.tool.tool_name);
+                      w.Field("args", args);
+                    });
         } else if constexpr (std::is_same_v<T,
                                             pike::session::ToolOutputDelta>) {
-          std::string_view tool_name{};
-          pike::json::RawJson args{"{}"};
-          if (const auto it = state_->active_tools.find(payload.tool_call_id);
-              it != state_->active_tools.end()) {
-            tool_name = it->second.tool_name;
-            args = it->second.args;
-          }
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "tool_execution_update");
-            w.Field("toolCallId", payload.tool_call_id);
-            w.Field("toolName", tool_name);
-            w.Field("args", args);
-            w.BeginObject("partialResult");
-            w.BeginArray("content");
-            w.BeginObject();
-            w.Field("type", "text");
-            w.Field("text", payload.text);
-            w.EndObject();
-            w.EndArray();
-            w.RawField("details", "{}");
-            w.EndObject();
-          });
+          const auto it = active_tools_.find(p.tool_call_id);
+          emit_tool_update(
+              p.tool_call_id,
+              it != active_tools_.end() ? std::string_view{it->second.tool_name}
+                                        : std::string_view{},
+              it != active_tools_.end() ? it->second.args
+                                        : pike::json::RawJson{"{}"},
+              p.text, "{}");
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolProgressUpdated>) {
-          const auto it = state_->active_tools.find(payload.tool_call_id);
-          if (it == state_->active_tools.end()) {
-            return;
+          if (const auto it = active_tools_.find(p.tool_call_id);
+              it != active_tools_.end()) {
+            emit_tool_update(p.tool_call_id, it->second.tool_name,
+                             it->second.args, std::nullopt, p.progress_json);
           }
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "tool_execution_update");
-            w.Field("toolCallId", payload.tool_call_id);
-            w.Field("toolName", it->second.tool_name);
-            w.Field("args", it->second.args);
-            w.BeginObject("partialResult");
-            w.BeginArray("content");
-            w.EndArray();
-            w.Field("details",
-                    ev_json::RawJsonOrEmptyObject(payload.progress_json));
-            w.EndObject();
-          });
         } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
-          state_->HandleToolCompleted(payload, out_lines);
+          HandleToolCompleted(p, out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::BackgroundJobStarted>) {
-          State::EmitBackgroundJobStarted(payload, out_lines);
+          EmitEvent(out_lines, "background_job_started",
+                    [&](pike::json::Writer& w) {
+                      pike::json::ToJsonFields(w, p.job);
+                    });
         } else if constexpr (std::is_same_v<
                                  T, pike::session::BackgroundJobFinished>) {
-          State::EmitBackgroundJobFinished(payload, out_lines);
+          EmitEvent(out_lines, "background_job_finished",
+                    [&](pike::json::Writer& w) {
+                      pike::json::ToJsonFields(w, p.job);
+                      w.Field("details", RawJsonOrEmpty(p.job.details_json));
+                    });
         } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
-          state_->HandleRecordAppended(payload, snap, catalog, out_lines);
+          HandleRecordAppended(p, snap, catalog, out_lines);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::QueuedPromptsChanged>) {
-          std::vector<std::string> steering;
-          std::vector<std::string> follow_up;
-          for (const pike::session::QueuedPrompt& qp : payload.prompts) {
+          std::vector<std::string> steering, follow_up;
+          for (const auto& qp : p.prompts) {
             (qp.delivery == pike::session::PromptDelivery::kFollowUp ? follow_up
                                                                      : steering)
                 .push_back(qp.text);
           }
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "queue_update");
+          EmitEvent(out_lines, "queue_update", [&](pike::json::Writer& w) {
             w.StrArrayField("steering", steering);
             w.StrArrayField("followUp", follow_up);
           });
         } else if constexpr (std::is_same_v<T,
                                             pike::session::CompactionStarted>) {
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "compaction_start");
-            w.Field("reason", payload.reason);
+          EmitEvent(out_lines, "compaction_start", [&](pike::json::Writer& w) {
+            w.Field("reason", p.reason);
           });
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionFinished>) {
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "compaction_end");
-            w.Field("reason", payload.reason);
-            if (payload.success) {
-              w.RawField("result", EncodeWireCompactionResultJson(payload));
+          EmitEvent(out_lines, "compaction_end", [&](pike::json::Writer& w) {
+            w.Field("reason", p.reason);
+            if (p.success) {
+              w.Key("result");
+              WriteWireCompactionResultJson(w, p);
             }
-            w.Field("aborted", payload.aborted);
-            w.Field("willRetry", payload.will_retry);
-            if (!payload.success) {
-              ev_json::WriteOptNonEmpty(w, "errorMessage",
-                                        payload.error_message);
-            }
+            w.Field("aborted", p.aborted);
+            w.Field("willRetry", p.will_retry);
+            if (!p.success)
+              WriteOptNonEmpty(w, "errorMessage", p.error_message);
           });
         } else if constexpr (std::is_same_v<
                                  T, pike::session::RecoveryRetryScheduled>) {
-          state_->in_retry = true;
-          state_->retry_attempt = payload.attempt;
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "auto_retry_start");
-            w.Field("attempt", payload.attempt);
-            w.Field("maxAttempts", payload.budget);
-            w.Field("delayMs", payload.delay_ms);
-            w.Field("errorMessage", payload.error_code);
+          in_retry_ = true;
+          retry_attempt_ = p.attempt;
+          EmitEvent(out_lines, "auto_retry_start", [&](pike::json::Writer& w) {
+            w.Field("attempt", p.attempt);
+            w.Field("maxAttempts", p.budget);
+            w.Field("delayMs", p.delay_ms);
+            w.Field("errorMessage", p.error_code);
           });
         } else if constexpr (std::is_same_v<
                                  T, pike::session::UserBashOutputDelta>) {
-          ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-            w.Field("type", "bash_execution_update");
-            ev_json::WriteOptNonEmpty(w, "id", payload.request_id);
-            w.Field("delta", payload.text);
-          });
+          EmitEvent(out_lines, "bash_execution_update",
+                    [&](pike::json::Writer& w) {
+                      if (p.request_id)
+                        WriteOptNonEmpty(w, "id", *p.request_id);
+                      w.Field("delta", p.text);
+                    });
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SessionSettingsChanged>) {
-          if (payload.thinking_level.has_value()) {
-            ev_json::EmitObj(out_lines, [&](pike::json::Writer& w) {
-              w.Field("type", "thinking_level_changed");
-              w.Field("level", *payload.thinking_level);
-            });
+          if (p.thinking_level) {
+            EmitEvent(out_lines, "thinking_level_changed",
+                      [&](pike::json::Writer& w) {
+                        w.Field("level", *p.thinking_level);
+                      });
           }
         } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
-          state_->HandleRunFinished(payload, snap, out_lines);
+          HandleRunFinished(p, snap, out_lines);
         } else if constexpr (std::is_same_v<T,
                                             pike::session::SessionReplaced>) {
-          state_->Reset();
+          Reset();
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::UserBashFinished> ||
@@ -724,7 +548,6 @@ void JsonEventEmitter::OnEvent(
             std::is_same_v<T, pike::session::ResourcesReloaded> ||
             std::is_same_v<T, pike::session::McpStateUpdated> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
-          // No direct wire event counterpart.
         } else {
           static_assert(false, "unhandled read model patch");
         }
@@ -732,11 +555,9 @@ void JsonEventEmitter::OnEvent(
       patch->payload);
 }
 
-std::string EncodeWireModelJson(
-    const pike::ai::ModelInfo& m,
-    pike::ai::ModelRuntime::ConstCatalogView catalog) {
-  const pike::ai::ProviderWireInfo wire = catalog.ResolveWireInfo(m.provider);
-  pike::json::Writer w;
+void WriteWireModelJson(pike::json::Writer& w, const pike::ai::ModelInfo& m,
+                        pike::ai::ModelRuntime::ConstCatalogView catalog) {
+  const auto wire = catalog.ResolveWireInfo(m.provider);
   w.BeginObject();
   w.Field("id", m.id);
   w.Field("name", m.name.empty() ? m.id : m.name);
@@ -748,15 +569,16 @@ std::string EncodeWireModelJson(
   if (m.input_modalities.empty()) {
     w.Elem("text");
   } else {
-    for (const pike::ai::InputModality mod : m.input_modalities) {
+    for (const auto mod : m.input_modalities) {
       w.Elem(mod == pike::ai::InputModality::kImage ? "image" : "text");
     }
   }
   w.EndArray();
   w.Field("contextWindow", m.context_window);
   w.Field("maxTokens", m.max_output_tokens);
-  if (m.pricing.has_value()) {
-    w.BeginObject("cost");
+  if (m.pricing) {
+    w.Key("cost");
+    w.BeginObject();
     w.Field("input", m.pricing->input_per_million);
     w.Field("output", m.pricing->output_per_million);
     w.Field("cacheRead", m.pricing->cache_read_per_million);
@@ -764,25 +586,13 @@ std::string EncodeWireModelJson(
     w.EndObject();
   }
   w.EndObject();
-  return w.Finish();
 }
 
-std::string EncodeWireUsageJson(const pike::ai::TokenUsage& u) {
-  pike::json::Writer w;
+void WriteWireSessionStatsJson(pike::json::Writer& w,
+                               const pike::session::SessionStats& stats,
+                               const pike::session::ReadModelBase& snap) {
   w.BeginObject();
-  ev_json::WriteUsageBody(w, u);
-  w.EndObject();
-  return w.Finish();
-}
-
-std::string EncodeWireSessionStatsJson(
-    const pike::session::SessionStats& stats,
-    const pike::session::ReadModelBase& snap) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (snap.persisted) {
-    ev_json::WriteOptNonEmpty(w, "sessionFile", snap.session_locator);
-  }
+  if (snap.persisted) WriteOptNonEmpty(w, "sessionFile", snap.session_locator);
   w.Field("sessionId", snap.session_id);
   w.Field("userMessages", stats.user_messages);
   w.Field("assistantMessages", stats.assistant_messages);
@@ -799,7 +609,7 @@ std::string EncodeWireSessionStatsJson(
   w.Field("cost", stats.total_cost_usd);
   if (stats.context_window > 0) {
     w.BeginObject("contextUsage");
-    if (stats.context_tokens.has_value()) {
+    if (stats.context_tokens) {
       w.Field("tokens", *stats.context_tokens);
       w.Field("percent", (static_cast<double>(*stats.context_tokens) * 100.0) /
                              static_cast<double>(stats.context_window));
@@ -811,63 +621,54 @@ std::string EncodeWireSessionStatsJson(
     w.EndObject();
   }
   w.EndObject();
-  return w.Finish();
 }
 
-std::string EncodeWireSessionTreeJson(
-    const pike::session::ReadModelBase& snap) {
+void WriteWireSessionTreeJson(pike::json::Writer& w,
+                              const pike::session::ReadModelBase& snap) {
   const auto& records = snap.records;
   std::unordered_map<std::string_view, std::size_t> idx_by_id;
   idx_by_id.reserve(records.size());
-  for (std::size_t i = 0; i < records.size(); ++i) {
-    idx_by_id.emplace(records[i].id, i);
-  }
+  for (std::size_t i = 0; i < records.size(); ++i) idx_by_id[records[i].id] = i;
   std::vector<std::vector<std::size_t>> children(records.size());
   std::vector<std::size_t> roots;
   for (std::size_t i = 0; i < records.size(); ++i) {
-    if (!records[i].parent_id.empty()) {
-      if (const auto pit = idx_by_id.find(records[i].parent_id);
-          pit != idx_by_id.end() && pit->second != i) {
-        children[pit->second].push_back(i);
-        continue;
-      }
+    const auto pit = records[i].parent_id.empty()
+                         ? idx_by_id.end()
+                         : idx_by_id.find(records[i].parent_id);
+    if (pit != idx_by_id.end() && pit->second != i) {
+      children[pit->second].push_back(i);
+    } else {
+      roots.push_back(i);
     }
-    roots.push_back(i);
   }
   std::unordered_map<std::string_view, const pike::session::ReadLabel*> labels;
   labels.reserve(snap.labels.size());
-  for (const pike::session::ReadLabel& lbl : snap.labels) {
-    labels[lbl.target_id] = &lbl;
-  }
-
-  pike::json::Writer w;
+  for (const auto& lbl : snap.labels) labels[lbl.target_id] = &lbl;
   w.BeginArray();
-  for (const std::size_t root_idx : roots) {
-    ev_json::WriteTreeNode(w, root_idx, records, children, labels);
+  for (const std::size_t r : roots) {
+    WriteTreeNode(w, r, records, children, labels);
   }
   w.EndArray();
-  return w.Finish();
 }
 
-std::string EncodeWireCompactionResultJson(
-    const pike::session::CompactionFinished& fin) {
-  pike::json::Writer w;
+void WriteWireCompactionResultJson(
+    pike::json::Writer& w, const pike::session::CompactionFinished& fin) {
   w.BeginObject();
   w.Field("summary", fin.summary);
   w.Field("firstKeptEntryId", fin.first_kept_record_id);
   w.Field("tokensBefore", fin.tokens_before);
   w.OptField("estimatedTokensAfter", fin.estimated_tokens_after);
-  if (fin.usage.has_value()) {
-    ev_json::WriteUsageField(w, "usage", *fin.usage);
+  if (fin.usage) {
+    w.Key("usage");
+    pike::session::WriteTokenUsageJson(w, *fin.usage, true);
   }
   if (!fin.details_json.empty()) {
-    w.Field("details", ev_json::RawJsonOrEmptyObject(fin.details_json));
+    w.Field("details", RawJsonOrEmpty(fin.details_json));
   }
   w.EndObject();
-  return w.Finish();
 }
 
-std::string FormatWireQueueMode(std::string_view internal_mode) {
+std::string_view FormatWireQueueMode(std::string_view internal_mode) noexcept {
   return internal_mode == "all" ? "all" : "one-at-a-time";
 }
 

@@ -1,527 +1,330 @@
-#include "TestUtils.hpp"
-
-#include <doctest/doctest.h>
-
-#include "LoopbackHttpServer.hpp"
-#include "SessionTestFixture.hpp"
-#include "TempSessionDir.hpp"
-#include <pike/ai/ModelRuntime.hpp>
-#include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ReadModel.hpp>
-#include <pike/session/SessionCommand.hpp>
-#include <pike/session/SessionCoordinator.hpp>
-#include <pike/support/EventLoop.hpp>
-#include <pike/tools/ToolPipeline.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <memory>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <variant>
-#include <vector>
+#include "TestDsl.hpp"
 
 namespace {
 
-using pike::ai::MockScript;
-using pike::ai::MockTurn;
-using pike::ai::ModelRuntime;
-using pike::ai::TextDelta;
-using pike::session::ApplyReadModelPatches;
-using pike::session::AssistantTextDelta;
-using pike::session::AssistantTurnRecord;
-using pike::session::ClearQueuedPrompts;
-using pike::session::InterruptRun;
-using pike::session::PromptAdmitted;
-using pike::session::PromptDelivery;
-using pike::session::QueuedPromptsChanged;
-using pike::session::ReadModelBase;
-using pike::session::ReadModelEvent;
-using pike::session::ReadModelPatch;
-using pike::session::RecoveryRetryScheduled;
-using pike::session::SessionCommand;
-using pike::session::SessionCoordinator;
-using pike::session::SessionStatus;
-using pike::session::SubmitPrompt;
-using pike::session::ToolStarted;
-using pike::session::UserPromptRecord;
-using pike::test::BashCall;
-using pike::test::FindRecord;
-using pike::test::SessionTestFixture;
-using pike::test::StreamRecorder;
-using pike::test::TempDir;
-using pike::test::TextTurn;
-using pike::test::ToolTurn;
+using namespace pike;
+using namespace pike::ai;
+using namespace pike::session;
+using namespace pike::test;
+using namespace pike::testing;
+using namespace std::chrono_literals;
 
-std::vector<std::string> UserMessages(const ModelRuntime& models) {
-  std::vector<std::string> texts;
-  for (const auto& req : models.Inference().RecordedRequests()) {
-    for (const auto& msg : req.messages) {
-      if (msg.role == pike::ai::MessageRole::kUser) {
-        texts.push_back(msg.content);
-      }
-    }
-  }
-  return texts;
+std::vector<std::string> UserMsgs(const ModelRuntime& m) {
+  std::vector<std::string> out;
+  for (const auto& r : m.Inference().RecordedRequests())
+    for (const auto& msg : r.messages)
+      if (msg.role == MessageRole::kUser) out.push_back(msg.content);
+  return out;
 }
 
-std::vector<std::vector<pike::session::QueuedPrompt>> QueueStates(
-    const std::vector<ReadModelPatch>& patches) {
-  std::vector<std::vector<pike::session::QueuedPrompt>> states;
-  for (const auto& p : patches) {
-    if (const auto* ch = std::get_if<QueuedPromptsChanged>(&p.payload)) {
-      states.push_back(ch->prompts);
-    }
-  }
-  return states;
-}
-
-template <typename PayloadT, typename Fn>
-StreamRecorder OnFirst(SessionCoordinator& coord, Fn&& fn) {
-  auto fired = std::make_shared<bool>(false);
-  return StreamRecorder{
-      coord,
-      [fired, fn = std::forward<Fn>(fn)](const ReadModelEvent& ev) mutable {
-        const auto* patch = std::get_if<ReadModelPatch>(&ev);
-        if (patch != nullptr && !*fired &&
-            std::holds_alternative<PayloadT>(patch->payload)) {
-          *fired = true;
-          fn();
-        }
-      }};
-}
-
-std::vector<ReadModelPatch> VerifyPatches(const StreamRecorder& sub,
-                                          const ReadModelBase& snap) {
-  const auto& cap = sub.Captured();
-  const auto applied = ApplyReadModelPatches(cap.initial, cap.patches);
-  REQUIRE(applied.has_value());
-  CHECK(*applied == snap);
-  return cap.patches;
+bool HasUser(const InferenceRequest& r, std::string_view t) {
+  return std::ranges::any_of(r.messages, [&](const auto& m) {
+    return m.role == MessageRole::kUser && m.content == t;
+  });
 }
 
 }  // namespace
 
 TEST_CASE("PromptQueue: steer, follow-up, mixed drain, clear, and overflow") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
 
   SUBCASE("steer mid-run injects before next model request") {
-    MockScript script;
-    script.turns = {ToolTurn({TextDelta{.text = "Checking. "},
-                              BashCall("c1", "true"), BashCall("c2", "true")}),
-                    TextTurn("Steered answer.")};
     SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-steer", {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    bool queued = false;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      queued =
-          coord.Submit(SessionCommand{SubmitPrompt{.prompt = "check logs"}})
-              .has_value();
+        loop,
+        pipe,
+        {.turns = {ToolTurn({TextDelta{"Checking. "}, BashCall("c1", "true"),
+                             BashCall("c2", "true")}),
+                   TextTurn("Steered answer.")}},
+        "s-steer",
+        {.model = "mock-model"}};
+    bool q = false;
+    auto live = OnFirstPatch<ToolStarted>(run.coordinator, [&] {
+      q = run.coordinator.Submit(SubmitPrompt{"check logs"}).has_value();
     });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    CHECK(queued);
-    REQUIRE(adapter.Inference().RecordedRequests().size() == 2);
-    CHECK(adapter.Inference().RecordedRequests()[1].messages.back().content ==
-          "check logs");
-    const auto snap = coord.Snapshot();
+    REQUIRE(PromptSync(loop, run.coordinator, "go").has_value());
+    CHECK(q);
+    REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
+    CHECK(
+        run.models.Inference().RecordedRequests()[1].messages.back().content ==
+        "check logs");
+    const auto& snap = run.coordinator.Snapshot();
     CHECK(snap.settled());
     CHECK(snap.prompt_runs == 1);
-    CHECK(FindRecord<UserPromptRecord>(snap, [](const auto& prompt) {
-            return prompt.text == "check logs";
+    CHECK(FindRecord<UserPromptRecord>(snap, [](const auto& p) {
+            return p.text == "check logs";
           }) != nullptr);
-    CHECK(pike::test::LastAssistantText(snap) == "Steered answer.");
-    const auto qs = QueueStates(VerifyPatches(live, snap));
-    CHECK(std::ranges::any_of(qs, [](const auto& queue) {
-      return std::ranges::any_of(queue, [](const auto& prompt) {
-        return prompt.text == "check logs" &&
-               prompt.delivery == PromptDelivery::kSteer;
-      });
+    CHECK(LastAssistantText(snap) == "Steered answer.");
+    const auto ps = VerifyPatchesMatchSnapshot(live, snap);
+    CHECK(std::ranges::any_of(ps, [](const auto& p) {
+      const auto* qc = std::get_if<QueuedPromptsChanged>(&p.payload);
+      return qc && std::ranges::any_of(qc->prompts, [](const auto& it) {
+               return it.text == "check logs" &&
+                      it.delivery == PromptDelivery::kSteer;
+             });
     }));
     CHECK(snap.queued_prompts.empty());
   }
 
-  SUBCASE("follow-up waits until run would settle") {
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("First."),
-                    TextTurn("Follow-up.")};
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-fu", {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      REQUIRE(coord
-                  .Submit(SessionCommand{
-                      SubmitPrompt{.prompt = "then summarize",
-                                   .delivery = PromptDelivery::kFollowUp}})
-                  .has_value());
-    });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
-    CHECK(adapter.Inference().RecordedRequests()[1].messages.size() == 3);
-    CHECK(adapter.Inference().RecordedRequests()[2].messages.back().content ==
-          "then summarize");
-    const auto snap = coord.Snapshot();
-    CHECK(pike::test::LastAssistantText(snap) == "Follow-up.");
-    VerifyPatches(live, snap);
-  }
-
-  SUBCASE("mixed steer and follow-up drain one at a time") {
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("a1"),
-                    TextTurn("a2"), TextTurn("a3")};
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-mixed", {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      REQUIRE(
-          coord.Submit(SessionCommand{SubmitPrompt{"steer-1"}}).has_value());
-      REQUIRE(
-          coord.Submit(SessionCommand{SubmitPrompt{"steer-2"}}).has_value());
-      REQUIRE(
-          coord
-              .Submit(SessionCommand{SubmitPrompt{
-                  .prompt = "follow-1", .delivery = PromptDelivery::kFollowUp}})
-              .has_value());
-    });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    REQUIRE(adapter.Inference().RecordedRequests().size() == 4);
-    CHECK(adapter.Inference().RecordedRequests()[1].messages.back().content ==
-          "steer-1");
-    CHECK(adapter.Inference().RecordedRequests()[2].messages.back().content ==
-          "steer-2");
-    CHECK(adapter.Inference().RecordedRequests()[3].messages.back().content ==
-          "follow-1");
-    CHECK(coord.Snapshot().queued_prompts.empty());
-    VerifyPatches(live, coord.Snapshot());
-  }
-
-  SUBCASE("steering outranks a follow-up submitted earlier") {
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("after steer"),
-                    TextTurn("after followup")};
-    SessionTestFixture::Run run{loop,
-                                pipeline,
-                                std::move(script),
-                                "s-steer-priority",
-                                {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      // Queue follow-up first, then steering: steering must still inject first.
-      REQUIRE(coord
-                  .Submit(SessionCommand{
-                      SubmitPrompt{.prompt = "follow-up msg",
-                                   .delivery = PromptDelivery::kFollowUp}})
-                  .has_value());
-      REQUIRE(
-          coord
-              .Submit(SessionCommand{SubmitPrompt{
-                  .prompt = "steer msg", .delivery = PromptDelivery::kSteer}})
-              .has_value());
-    });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
-    auto has_user = [](const pike::ai::InferenceRequest& req,
-                       std::string_view text) {
-      for (const auto& m : req.messages) {
-        if (m.role == pike::ai::MessageRole::kUser && m.content == text) {
-          return true;
-        }
-      }
-      return false;
+  SUBCASE("follow-up, mixed drain, steer priority, clear, bounded overflow") {
+    auto run_tool = [&](const char* id, std::vector<MockTurn> turns,
+                        SessionCoordinator::Config cfg, auto on_tool) {
+      SessionTestFixture::Run run{
+          loop, pipe, {.turns = std::move(turns)}, id, std::move(cfg)};
+      auto live = OnFirstPatch<ToolStarted>(run.coordinator,
+                                            [&] { on_tool(run.coordinator); });
+      REQUIRE(PromptSync(loop, run.coordinator, "go").has_value());
+      VerifyPatchesMatchSnapshot(live, run.coordinator.Snapshot());
+      return run;
     };
-    CHECK(has_user(adapter.Inference().RecordedRequests()[1], "steer msg"));
-    CHECK_FALSE(
-        has_user(adapter.Inference().RecordedRequests()[1], "follow-up msg"));
-    CHECK(has_user(adapter.Inference().RecordedRequests()[2], "follow-up msg"));
-    CHECK(coord.Snapshot().queued_prompts.empty());
-    VerifyPatches(live, coord.Snapshot());
+    {
+      auto r = run_tool(
+          "s-fu",
+          {ToolTurn({BashCall("c1", "true")}), TextTurn("First."),
+           TextTurn("Follow-up.")},
+          {.model = "mock-model"}, [](auto& c) {
+            REQUIRE(
+                c.Submit(SubmitPrompt{.prompt = "then summarize",
+                                      .delivery = PromptDelivery::kFollowUp})
+                    .has_value());
+          });
+      const auto reqs = r.models.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 3);
+      CHECK(reqs[1].messages.size() == 3);
+      CHECK(reqs[2].messages.back().content == "then summarize");
+      CHECK(LastAssistantText(r.coordinator.Snapshot()) == "Follow-up.");
+    }
+    {
+      auto r = run_tool(
+          "s-mixed",
+          {ToolTurn({BashCall("c1", "true")}), TextTurn("a1"), TextTurn("a2"),
+           TextTurn("a3")},
+          {.model = "mock-model"}, [](auto& c) {
+            REQUIRE(c.Submit(SubmitPrompt{"steer-1"}).has_value());
+            REQUIRE(c.Submit(SubmitPrompt{"steer-2"}).has_value());
+            REQUIRE(
+                c.Submit(SubmitPrompt{.prompt = "follow-1",
+                                      .delivery = PromptDelivery::kFollowUp})
+                    .has_value());
+          });
+      const auto reqs = r.models.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 4);
+      CHECK(reqs[1].messages.back().content == "steer-1");
+      CHECK(reqs[2].messages.back().content == "steer-2");
+      CHECK(reqs[3].messages.back().content == "follow-1");
+      CHECK(r.coordinator.Snapshot().queued_prompts.empty());
+    }
+    {
+      auto r = run_tool(
+          "s-prio",
+          {ToolTurn({BashCall("c1", "true")}), TextTurn("after steer"),
+           TextTurn("after followup")},
+          {.model = "mock-model"}, [](auto& c) {
+            REQUIRE(
+                c.Submit(SubmitPrompt{.prompt = "follow-up msg",
+                                      .delivery = PromptDelivery::kFollowUp})
+                    .has_value());
+            REQUIRE(c.Submit(SubmitPrompt{.prompt = "steer msg",
+                                          .delivery = PromptDelivery::kSteer})
+                        .has_value());
+          });
+      const auto reqs = r.models.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 3);
+      CHECK(HasUser(reqs[1], "steer msg"));
+      CHECK_FALSE(HasUser(reqs[1], "follow-up msg"));
+      CHECK(HasUser(reqs[2], "follow-up msg"));
+      CHECK(r.coordinator.Snapshot().queued_prompts.empty());
+    }
+    {
+      auto r =
+          run_tool("s-clear",
+                   {ToolTurn({BashCall("c1", "true")}), TextTurn("unsteered")},
+                   {.model = "mock-model"}, [](auto& c) {
+                     REQUIRE(c.Submit(SubmitPrompt{"drop me"}).has_value());
+                     REQUIRE(c.Submit(ClearQueuedPrompts{}).has_value());
+                   });
+      CHECK_FALSE(ContainsName(UserMsgs(r.models), "drop me"));
+      CHECK(r.coordinator.Snapshot().queued_prompts.empty());
+    }
+    {
+      std::optional<Error> ov;
+      auto r = run_tool(
+          "s-bound", {ToolTurn({BashCall("c1", "true")}), TextTurn("done")},
+          {.model = "mock-model", .max_queued_prompts = 1}, [&](auto& c) {
+            REQUIRE(c.Submit(SubmitPrompt{"kept"}).has_value());
+            if (auto rej = c.Submit(
+                    SubmitPrompt{.prompt = "rejected",
+                                 .delivery = PromptDelivery::kFollowUp});
+                !rej)
+              ov = rej.error();
+          });
+      REQUIRE(ov.has_value());
+      CHECK(ov->code == ErrorCode::kInvalidArgument);
+      const auto us = UserMsgs(r.models);
+      CHECK(ContainsName(us, "kept"));
+      CHECK_FALSE(ContainsName(us, "rejected"));
+    }
   }
+}
 
-  SUBCASE("clearing drops pending messages without disturbing run") {
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("unsteered")};
-    SessionTestFixture::Run run{
-        loop, pipeline, std::move(script), "s-clear", {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      REQUIRE(
-          coord.Submit(SessionCommand{SubmitPrompt{"drop me"}}).has_value());
-      REQUIRE(coord.Submit(SessionCommand{ClearQueuedPrompts{}}).has_value());
+TEST_CASE("PromptQueue: abort, error carry-over, backoff, resume, reentrant") {
+  SUBCASE("interrupted run keeps queued prompts for late joiners") {
+    EventLoop loop;
+    TempDir ws;
+    LoopbackHttpServer srv{loop, [](std::string_view) {
+                             return HttpResponseScript{.hang = true};
+                           }};
+    REQUIRE(srv.ok());
+    auto http = HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    RuntimeConfig rc;
+    rc.providers["local"] = {
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = srv.BaseUrl() + "/v1"};
+    rc.default_provider = "local";
+    auto models = ModelRuntime::FromConfig(*http, std::move(rc));
+    tools::ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    auto c = OpenInMemorySession(loop, models, pipe, "s-abort-queue",
+                                 {.model = "local/mock-model"});
+    const auto t1 = loop.ScheduleTimerAfter(20ms, [&] {
+      REQUIRE(c->Submit(SubmitPrompt{"check other branch"}).has_value());
     });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
-    const auto users = UserMessages(adapter);
-    CHECK(std::find(users.begin(), users.end(), "drop me") == users.end());
-    CHECK(coord.Snapshot().queued_prompts.empty());
-    VerifyPatches(live, coord.Snapshot());
+    const auto t2 = loop.ScheduleTimerAfter(
+        60ms, [&] { REQUIRE(c->Submit(InterruptRun{}).has_value()); });
+    const auto res = PromptSync(loop, *c, "go");
+    CHECK_FALSE(loop.CancelTimer(t1));
+    CHECK_FALSE(loop.CancelTimer(t2));
+    CheckErr(res, ErrorCode::kCancelled);
+    const auto& snap = c->Snapshot();
+    CHECK(snap.status == SessionStatus::kIdle);
+    CHECK(snap.last_outcome == RunOutcome::kAborted);
+    CHECK(snap.last_error_code.empty());
+    CHECK(snap.last_error_message.empty());
+    REQUIRE(snap.queued_prompts.size() == 1);
+    CHECK(snap.queued_prompts[0].text == "check other branch");
+    CHECK_FALSE(snap.settled());
+    StreamRecorder late{*c};
+    CHECK(late.Captured().patches.empty());
+    REQUIRE(late.Captured().initial.queued_prompts.size() == 1);
+    CHECK(late.Captured().initial.queued_prompts[0].text ==
+          "check other branch");
+    REQUIRE(c->Submit(ClearQueuedPrompts{}).has_value());
+    CHECK(c->Snapshot().settled());
   }
 
-  SUBCASE("bounded queue rejects overflow") {
-    MockScript script;
-    script.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn("done")};
+  SUBCASE("failed run carries over, reject_if_busy, backoff-interrupt") {
+    SessionTestFixture f;
+    auto& [loop, ws, pipe] = f;
     SessionTestFixture::Run run{
         loop,
-        pipeline,
-        std::move(script),
-        "s-bound",
-        {.model = "mock-model", .max_queued_prompts = 1}};
-    auto& [adapter, owned_coordinator, coord] = run;
-    std::optional<pike::Error> overflow;
-    auto live = OnFirst<ToolStarted>(coord, [&] {
-      REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"kept"}}).has_value());
-      const auto rej = coord.Submit(SessionCommand{SubmitPrompt{
-          .prompt = "rejected", .delivery = PromptDelivery::kFollowUp}});
-      if (!rej.has_value()) {
-        overflow = rej.error();
-      }
+        pipe,
+        {.turns = {ErrorTurn(ErrorCode::kUpstreamServerError, "mock 500",
+                             {TextDelta{"partial "}}),
+                   ToolTurn({BashCall("c1", "true")}), TextTurn("delivered")}},
+        "s-carry",
+        {.model = "mock-model"}};
+    std::optional<ErrorCode> busy_code;
+    auto live = OnFirstPatch<AssistantTextDelta>(run.coordinator, [&] {
+      const auto b = run.coordinator.Submit(
+          SubmitPrompt{.prompt = "blocked", .reject_if_busy = true});
+      REQUIRE_FALSE(b.has_value());
+      busy_code = b.error().code;
+      REQUIRE(
+          run.coordinator.Submit(SubmitPrompt{"carry this over"}).has_value());
     });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
+    REQUIRE_FALSE(PromptSync(loop, run.coordinator, "first").has_value());
+    CHECK(busy_code == ErrorCode::kBusy);
+    REQUIRE(run.coordinator.Snapshot().queued_prompts.size() == 1);
+    CHECK_FALSE(run.coordinator.Snapshot().settled());
+    CheckErr(run.coordinator.Submit(SubmitPrompt{.prompt = "still blocked",
+                                                 .reject_if_busy = true}),
+             ErrorCode::kBusy);
+    REQUIRE(PromptSync(loop, run.coordinator, "second").has_value());
+    REQUIRE(run.models.Inference().RecordedRequests().size() == 3);
+    const auto& msgs = run.models.Inference().RecordedRequests()[2].messages;
+    REQUIRE(msgs.size() == 4);
+    CHECK(msgs[0].content == "first\n\nsecond");
+    CHECK(msgs[3].content == "carry this over");
+    const auto& snap = run.coordinator.Snapshot();
+    CHECK(snap.settled());
+    CHECK(FindRecord<AssistantTurnRecord>(snap, [](const auto& t) {
+            return t.stop_reason == "error";
+          }) != nullptr);
+    CHECK(LastAssistantText(snap) == "delivered");
+    VerifyPatchesMatchSnapshot(live, snap);
+
+    SessionCoordinator::Config rcfg{.model = "mock-model"};
+    rcfg.recovery.max_retries = 2;
+    rcfg.recovery.base_retry_delay = 500ms;
+    SessionTestFixture::Run rrun{
+        loop,
+        pipe,
+        {.turns = {ErrorTurn(ErrorCode::kRateLimited, "429"),
+                   TextTurn("later ok")}},
+        "s-retry-q",
+        rcfg};
+    bool intr = false;
+    auto rsub = OnFirstPatch<RecoveryRetryScheduled>(rrun.coordinator, [&] {
+      intr = true;
+      CHECK(rrun.coordinator
+                .Submit(SubmitPrompt{.prompt = "queued steer",
+                                     .delivery = PromptDelivery::kSteer})
                 .has_value());
-    REQUIRE(overflow.has_value());
-    CHECK(overflow->code == pike::ErrorCode::kInvalidArgument);
-    const auto users = UserMessages(adapter);
-    CHECK(std::find(users.begin(), users.end(), "kept") != users.end());
-    CHECK(std::find(users.begin(), users.end(), "rejected") == users.end());
-    VerifyPatches(live, coord.Snapshot());
+      CHECK(rrun.coordinator.Submit(InterruptRun{}).has_value());
+    });
+    (void)PromptSync(loop, rrun.coordinator, "first");
+    rsub.Reset();
+    REQUIRE(intr);
+    CHECK(rrun.coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
+    REQUIRE(rrun.coordinator.Snapshot().queued_prompts.size() == 1);
+    CHECK(rrun.coordinator.Snapshot().queued_prompts[0].text == "queued steer");
   }
-}
 
-TEST_CASE(
-    "PromptQueue: interrupted run keeps queued prompts for late joiners") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::testing::LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        return pike::testing::HttpResponseScript{.status = 200, .hang = true};
-      }};
-  REQUIRE(server.ok());
-  auto transport = pike::HttpClient::Create(loop);
-  REQUIRE(transport.has_value());
-  pike::ai::RuntimeConfig rcfg;
-  rcfg.providers["local"] = {
-      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
-      .base_url = server.BaseUrl() + "/v1",
-  };
-  rcfg.default_provider = "local";
-  auto compat_models = ModelRuntime::FromConfig(*transport, std::move(rcfg));
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  auto owned = pike::test::OpenInMemorySession(loop, compat_models, pipeline,
-                                               "s-abort-queue",
-                                               {.model = "local/mock-model"});
-  auto& coord = *owned;
-
-  const auto t1 =
-      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{20}, [&] {
-        REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"check other branch"}})
-                    .has_value());
-      });
-  const auto t2 =
-      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{60}, [&] {
-        REQUIRE(coord.Submit(SessionCommand{InterruptRun{}}).has_value());
-      });
-  const auto run =
-      pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"});
-  CHECK(!loop.CancelTimer(t1));
-  CHECK(!loop.CancelTimer(t2));
-  REQUIRE(!run.has_value());
-  CHECK(run.error().code == pike::ErrorCode::kCancelled);
-
-  const auto snap = coord.Snapshot();
-  CHECK(snap.status == SessionStatus::kIdle);
-  CHECK(snap.last_outcome == pike::session::RunOutcome::kAborted);
-  CHECK(snap.last_error_code.empty());
-  CHECK(snap.last_error_message.empty());
-  REQUIRE(snap.queued_prompts.size() == 1);
-  CHECK(snap.queued_prompts[0].text == "check other branch");
-  CHECK(!snap.settled());
-
-  StreamRecorder late{coord};
-  CHECK(late.Captured().patches.empty());
-  REQUIRE(late.Captured().initial.queued_prompts.size() == 1);
-  CHECK(late.Captured().initial.queued_prompts[0].text == "check other branch");
-
-  REQUIRE(coord.Submit(SessionCommand{ClearQueuedPrompts{}}).has_value());
-  CHECK(coord.Snapshot().settled());
-}
-
-TEST_CASE(
-    "PromptQueue: failed run carries over queued work and reject_if_busy "
-    "guards active or leftover prompts") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-
-  MockTurn failing;
-  failing.events = {TextDelta{.text = "partial "}};
-  failing.terminal_error =
-      pike::MakeError(pike::ErrorCode::kUpstreamServerError, "mock 500");
-  MockScript script;
-  script.turns = {std::move(failing), ToolTurn({BashCall("c1", "true")}),
-                  TextTurn("delivered")};
-  SessionTestFixture::Run run{
-      loop, pipeline, std::move(script), "s-carry", {.model = "mock-model"}};
-  auto& [adapter, owned_coordinator, coord] = run;
-
-  std::optional<pike::ErrorCode> mid_run_busy;
-  auto live = OnFirst<AssistantTextDelta>(coord, [&] {
-    const auto busy = coord.Submit(SessionCommand{
-        SubmitPrompt{.prompt = "blocked", .reject_if_busy = true}});
-    REQUIRE(!busy.has_value());
-    mid_run_busy = busy.error().code;
-    REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"carry this over"}})
-                .has_value());
-  });
-
-  REQUIRE(!pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"first"})
-               .has_value());
-  CHECK(mid_run_busy == pike::ErrorCode::kBusy);
-  REQUIRE(coord.Snapshot().queued_prompts.size() == 1);
-  CHECK(!coord.Snapshot().settled());
-
-  // Leftover queued prompt still rejects reject_if_busy callers.
-  const auto leftover_busy = coord.Submit(SessionCommand{
-      SubmitPrompt{.prompt = "still blocked", .reject_if_busy = true}});
-  REQUIRE(!leftover_busy.has_value());
-  CHECK(leftover_busy.error().code == pike::ErrorCode::kBusy);
-
-  // Normal next prompt delivers leftover at first injection boundary and
-  // coalesces adjacent user prompts after omitting the errored assistant turn.
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"second"})
-              .has_value());
-  REQUIRE(adapter.Inference().RecordedRequests().size() == 3);
-  const auto& msgs = adapter.Inference().RecordedRequests()[2].messages;
-  REQUIRE(msgs.size() == 4);
-  CHECK(msgs[0].content == "first\n\nsecond");
-  CHECK(msgs[3].content == "carry this over");
-  const auto snap = coord.Snapshot();
-  CHECK(snap.settled());
-  CHECK(FindRecord<AssistantTurnRecord>(snap, [](const auto& turn) {
-          return turn.stop_reason == "error";
-        }) != nullptr);
-  CHECK(pike::test::LastAssistantText(snap) == "delivered");
-  VerifyPatches(live, snap);
-}
-
-TEST_CASE(
-    "PromptQueue: journaled steer replays on resume and reentrant subscribe "
-    "never duplicates a revision") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-
-  SUBCASE("journaled steer persists in commit order and replays on resume") {
-    pike::test::TempSessionDir session_dir;
-    std::string locator;
+  SUBCASE("journaled steer replays on resume and reentrant subscribe") {
+    SessionTestFixture f;
+    auto& [loop, ws, pipe] = f;
+    TempSessionDir sdir;
+    std::string loc;
     {
-      MockScript script;
-      script.turns = {ToolTurn({BashCall("c1", "true")}),
-                      TextTurn("steered answer")};
-      auto adapter = ModelRuntime::CreateMock(std::move(script));
-      auto coord = pike::test::OpenDurableSession(
-          loop, adapter, pipeline,
-          pike::session::SessionOpenSpec::New("queued", session_dir.path()),
-          {.model = "mock-model"});
-      auto live = OnFirst<ToolStarted>(*coord, [&] {
-        REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{"journaled steer"}})
-                    .has_value());
+      auto rt = ModelRuntime::CreateMock(
+          {.turns = {ToolTurn({BashCall("c1", "true")}),
+                     TextTurn("steered answer")}});
+      auto c = OpenDurableSession(loop, rt, pipe,
+                                  SessionOpenSpec::New("queued", sdir.path()),
+                                  {.model = "mock-model"});
+      auto live = OnFirstPatch<ToolStarted>(*c, [&] {
+        REQUIRE(c->Submit(SubmitPrompt{"journaled steer"}).has_value());
       });
-      REQUIRE(pike::test::SubmitPromptAndWait(loop, *coord, SubmitPrompt{"go"})
-                  .has_value());
-      locator = coord->Snapshot().session_locator;
-      REQUIRE(!locator.empty());
+      REQUIRE(PromptSync(loop, *c, "go").has_value());
+      loc = c->Snapshot().session_locator;
+      REQUIRE_FALSE(loc.empty());
     }
+    auto rt2 = ModelRuntime::CreateMock({.turns = {TextTurn("resumed ok")}});
+    auto re = OpenDurableSession(loop, rt2, pipe,
+                                 SessionOpenSpec::Open(loc, sdir.path()),
+                                 {.model = "mock-model"});
+    REQUIRE(PromptSync(loop, *re, "after resume").has_value());
+    REQUIRE(rt2.Inference().RecordedRequests().size() == 1);
+    CHECK(std::ranges::any_of(
+        rt2.Inference().RecordedRequests()[0].messages,
+        [](const auto& m) { return m.content == "journaled steer"; }));
 
-    auto resume_adapter =
-        ModelRuntime::CreateMock(MockScript{.turns = {TextTurn("resumed ok")}});
-    auto reopened = pike::test::OpenDurableSession(
-        loop, resume_adapter, pipeline,
-        pike::session::SessionOpenSpec::Open(locator, session_dir.path()),
-        {.model = "mock-model"});
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, *reopened,
-                                            SubmitPrompt{"after resume"})
-                .has_value());
-    REQUIRE(resume_adapter.Inference().RecordedRequests().size() == 1);
-    bool saw_steered = false;
-    for (const auto& msg :
-         resume_adapter.Inference().RecordedRequests()[0].messages) {
-      if (msg.content == "journaled steer") {
-        saw_steered = true;
-      }
-    }
-    CHECK(saw_steered);
-  }
-
-  SUBCASE("a new subscriber sees no duplicate or missing revisions") {
-    MockScript script;
-    script.turns = {TextTurn("first"), TextTurn("second")};
-    SessionTestFixture::Run run{loop,
-                                pipeline,
-                                std::move(script),
-                                "s-reentrant",
-                                {.model = "mock-model"}};
-    auto& [adapter, owned_coordinator, coord] = run;
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {TextTurn("first"), TextTurn("second")}},
+        "s-reentrant",
+        {.model = "mock-model"}};
     std::optional<StreamRecorder> late;
-    auto existing = OnFirst<PromptAdmitted>(coord, [&] {
-      REQUIRE(coord.Submit(SessionCommand{SubmitPrompt{"queued"}}).has_value());
-      late.emplace(coord);
+    auto ex = OnFirstPatch<PromptAdmitted>(run.coordinator, [&] {
+      REQUIRE(run.coordinator.Submit(SubmitPrompt{"queued"}).has_value());
+      late.emplace(run.coordinator);
     });
-    REQUIRE(pike::test::SubmitPromptAndWait(loop, coord, SubmitPrompt{"go"})
-                .has_value());
+    REQUIRE(PromptSync(loop, run.coordinator, "go").has_value());
     REQUIRE(late.has_value());
     const auto& cap = late->Captured();
-    REQUIRE(!cap.patches.empty());
-    CHECK(cap.patches.front().revision == cap.initial.revision + 1);
-    const auto applied = ApplyReadModelPatches(cap.initial, cap.patches);
-    REQUIRE(applied.has_value());
-    CHECK(*applied == coord.Snapshot());
+    REQUIRE_FALSE(cap.patches.empty());
+    CHECK(cap.patches[0].revision == cap.initial.revision + 1);
+    VerifyPatchesMatchSnapshot(*late, run.coordinator.Snapshot());
   }
-}
-
-TEST_CASE(
-    "Prompt Queue retains pending prompts when an Interrupt aborts retry "
-    "backoff") {
-  SessionTestFixture fixture;
-  auto& [loop, workspace, pipeline] = fixture;
-  MockScript script;
-  MockTurn rate_limit;
-  rate_limit.terminal_error =
-      pike::MakeError(pike::ErrorCode::kRateLimited, "429");
-  script.turns = {std::move(rate_limit), TextTurn("later ok")};
-  auto adapter = ModelRuntime::CreateMock(std::move(script));
-
-  SessionCoordinator::Config cfg;
-  cfg.model = "mock-model";
-  cfg.recovery.max_retries = 2;
-  cfg.recovery.base_retry_delay = std::chrono::milliseconds{500};
-  auto coord = pike::test::OpenInMemorySession(loop, adapter, pipeline,
-                                               "s-retry-queue", cfg);
-
-  bool interrupted = false;
-  auto sub = coord->Subscribe([&](const ReadModelEvent& ev) {
-    if (interrupted) return;
-    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
-      if (std::holds_alternative<RecoveryRetryScheduled>(p->payload)) {
-        interrupted = true;
-        CHECK(coord
-                  ->Submit(SessionCommand{
-                      SubmitPrompt{.prompt = "queued steer",
-                                   .delivery = PromptDelivery::kSteer}})
-                  .has_value());
-        CHECK(coord->Submit(SessionCommand{InterruptRun{}}).has_value());
-      }
-    }
-  });
-
-  (void)pike::test::SubmitPromptAndWait(loop, *coord, SubmitPrompt{"first"});
-  sub.Reset();
-  REQUIRE(interrupted);
-  CHECK(coord->Snapshot().last_outcome == pike::session::RunOutcome::kAborted);
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-  CHECK(coord->Snapshot().queued_prompts.front().text == "queued steer");
 }

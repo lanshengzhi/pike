@@ -1,35 +1,26 @@
 #pragma once
 
+#include "pike/support/Result.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <utility>
 #include <variant>
-#include <vector>
 
-namespace pike::tools::tool_wire {
+namespace pike::tools::bash_kernel {
 
-// Single authoritative wire struct for the `bash` tool contract: drives JSON
-// Schema derivation and argument parsing (`ToolWireSchemas.cpp`), and request
-// preparation (`BashPrepare.cpp`).
-struct BashWire {
-  std::optional<std::string> command{};
+// Single authoritative Wire Structs for `bash` and `bash_stop`.
+struct BashArgs {
+  std::string command{};
   std::optional<double> timeout{};
   std::optional<bool> background{};
 };
 
-// Single authoritative wire struct for the `bash_stop` companion tool.
-struct BashStopWire {
-  std::optional<std::string> id{};
+struct BashStopArgs {
+  std::string id{};
 };
-
-}  // namespace pike::tools::tool_wire
-
-namespace pike::tools::bash_kernel {
 
 constexpr std::uint64_t kDefaultForegroundYieldMs = 120'000U;
 constexpr std::uint64_t kMaxForegroundYieldMs = 1'800'000U;
@@ -38,86 +29,53 @@ constexpr std::size_t kDefaultMaxBackgroundJobs = 32U;
 constexpr std::uint64_t kDefaultMaxLines = 2'000U;
 constexpr std::uint64_t kDefaultMaxChars = 50'000U;
 constexpr std::uint64_t kDefaultPerLineCap = 2'000U;
+constexpr std::uint64_t kDefaultMaxEstTokens = 16'000U;
 constexpr std::size_t kHeadBudgetDivisor = 8U;
 constexpr std::uint64_t kSpillCompactWatermarkBytes = 32ULL * 1024U * 1024U;
 constexpr std::uint64_t kSpillHeadBytes = 3ULL * 1024U * 1024U;
 constexpr std::uint64_t kSpillTailBytes = 13ULL * 1024U * 1024U;
 
+struct BashBudget {
+  std::uint64_t max_lines{kDefaultMaxLines};
+  std::uint64_t max_chars{kDefaultMaxChars};
+  std::uint64_t max_est_tokens{kDefaultMaxEstTokens};
+  std::uint64_t per_line_cap{kDefaultPerLineCap};
+};
+
 struct Exited {
   int exit_code{0};
-  bool operator==(const Exited&) const = default;
 };
 
 struct Signaled {
   int signal{0};
   std::string signal_name{};
-  bool operator==(const Signaled&) const = default;
 };
 
 struct TimedOut {
   std::uint64_t timeout_ms{0};
-  bool operator==(const TimedOut&) const = default;
 };
 
 struct OrphanedPipe {
   int shell_exit_code{0};
-  bool operator==(const OrphanedPipe&) const = default;
 };
 
 struct Detached {
   std::string job_id{};
   bool auto_backgrounded{false};
-  bool operator==(const Detached&) const = default;
 };
 
 struct Aborted {
   bool still_stopping{false};
-  bool operator==(const Aborted&) const = default;
 };
 
 struct SpawnFailed {
   int err_no{0};
   std::string detail{};
-  bool operator==(const SpawnFailed&) const = default;
 };
 
 using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
                                    Detached, Aborted, SpawnFailed>;
 
-enum class ShellKind : std::uint8_t {
-  kBash = 0,
-  kPosixSh,
-};
-
-struct ShellSpec {
-  std::string executable{};
-  ShellKind kind{ShellKind::kBash};
-  bool operator==(const ShellSpec&) const = default;
-};
-
-struct ChildEnv {
-  std::vector<std::pair<std::string, std::string>> env_set{};
-  std::vector<std::string> env_unset{};
-  bool operator==(const ChildEnv&) const = default;
-};
-
-struct BashRequest {
-  // Exact verbatim command passed to `<shell> -c`; never mutated.
-  std::string raw_command{};
-  // Display-only command with provably-no-op leading workspace `cd` stripped.
-  std::string display_command{};
-  std::string workspace_root{};
-  ShellSpec shell{};
-  ChildEnv child_env{};
-  bool background_requested{false};
-  std::optional<std::uint64_t> foreground_timeout_ms{};
-  std::optional<std::uint64_t> requested_timeout_ms{};
-  bool timeout_clamped{false};
-  std::optional<std::uint64_t> background_hard_timeout_ms{};
-};
-
-// Seam separating stream capture / sanitization / shaping / spill from final
-// projection (`BashRender`).
 struct BashOutputSummary {
   std::string body{};
   bool truncated{false};
@@ -142,5 +100,7 @@ struct BashOutcome {
   std::string extra_note{};
   BashOutputSummary output{};
 };
+
+[[nodiscard]] pike::Status ValidateBashSemantics(const BashArgs& args);
 
 }  // namespace pike::tools::bash_kernel

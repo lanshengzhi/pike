@@ -160,6 +160,28 @@ fi
         self.assertEqual(calls[2], 'pike_tests:-tc=*Bash*')
         self.assertEqual((self.repo / 'compile_commands.json').read_text(encoding='utf-8'), 'dev-db')
 
+    def test_parallel_level_defaults_from_memory_and_respects_override(self):
+        write_executable(self.bin / 'cmake', '''#!/usr/bin/env bash
+printf 'cmake:jobs=%s:%s\n' "${CMAKE_BUILD_PARALLEL_LEVEL:-}" "$*" >>"$TEST_CHECK_LOG"
+install "$TEST_CHECK_SUITE" "$2/pike_tests"
+''')
+        env_unset = {k: v for k, v in os.environ.items() if k != 'CMAKE_BUILD_PARALLEL_LEVEL'}
+        env_unset |= {
+            'PATH': f"{self.bin}:{os.environ['PATH']}", 'PIKE_BUILD_DIR': str(self.build),
+            'TEST_CHECK_LOG': str(self.log), 'TEST_CHECK_SUITE': str(self.suite),
+            'PIKE_SKIP_LINT': '1',
+        }
+        self.log.unlink(missing_ok=True)
+        res = subprocess.run([self.scripts / 'check.sh', 'Unit*'], cwd=self.repo,
+                             env=env_unset, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self.log.read_text(encoding='utf-8').splitlines()
+        self.assertRegex(calls[0], r'^cmake:jobs=[1-9][0-9]*:')
+
+        res2, calls2 = self.run_check('Unit*', CMAKE_BUILD_PARALLEL_LEVEL='3')
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertTrue(calls2[0].startswith('cmake:jobs=3:'), calls2[0])
+
 
 if __name__ == '__main__':
     unittest.main()

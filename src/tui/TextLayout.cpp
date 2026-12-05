@@ -1,249 +1,99 @@
 #include "TextLayout.hpp"
 
 #include "Unicode.hpp"
+#include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace pike::tui {
 
-// Returns the byte length of an ANSI escape sequence starting at `text[pos]`,
-// or 0 if `text[pos]` does not begin a recognized escape sequence.
 std::size_t MatchAnsiSequence(std::string_view text, std::size_t pos) {
-  if (pos >= text.size() || text[pos] != '\x1b') {
-    return 0;
-  }
-  if (pos + 1 >= text.size()) {
-    return 1;
-  }
+  if (pos >= text.size() || text[pos] != '\x1b') return 0;
+  if (pos + 1 >= text.size()) return 1;
   const char next = text[pos + 1];
-  // CSI: ESC [ ... final byte 0x40..0x7E
   if (next == '[') {
-    std::size_t i = pos + 2;
-    while (i < text.size()) {
-      const unsigned char c = static_cast<unsigned char>(text[i]);
-      if (c >= 0x40 && c <= 0x7E) {
-        return (i + 1) - pos;
-      }
-      ++i;
+    for (std::size_t i = pos + 2; i < text.size(); ++i) {
+      const auto c = static_cast<unsigned char>(text[i]);
+      if (c >= 0x40 && c <= 0x7E) return (i + 1) - pos;
     }
     return text.size() - pos;
   }
-  // OSC: ESC ] ... (BEL or ST)
-  // APC: ESC _ ... (BEL or ST)
-  // DCS: ESC P ... (BEL or ST)
   if (next == ']' || next == '_' || next == 'P') {
-    std::size_t i = pos + 2;
-    while (i < text.size()) {
-      if (text[i] == '\x07') {
-        return (i + 1) - pos;
-      }
+    for (std::size_t i = pos + 2; i < text.size(); ++i) {
+      if (text[i] == '\x07') return (i + 1) - pos;
       if (text[i] == '\x1b' && i + 1 < text.size() && text[i + 1] == '\\') {
         return (i + 2) - pos;
       }
-      ++i;
     }
     return text.size() - pos;
   }
-  // SS3 / 2-byte ESC sequences
-  if (next == 'O' && pos + 2 < text.size()) {
-    return 3;
-  }
-  return 2;
+  return (next == 'O' && pos + 2 < text.size()) ? 3 : 2;
 }
 
 namespace {
 
-bool IsEmojiModifierOrPresentation(std::int32_t cp) {
-  return cp == 0xFE0F || (cp >= 0x1F3FB && cp <= 0x1F3FF);
-}
-
-bool IsRegionalIndicator(std::int32_t cp) {
-  return cp >= 0x1F1E6 && cp <= 0x1F1FF;
-}
-
-bool IsLikelyEmojiBase(std::int32_t cp) {
-  return (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF);
-}
-
-struct Grapheme {
-  std::size_t begin{0};
-  std::size_t end{0};
-  int width{0};
-};
-
-// Reads the next grapheme cluster starting at `pos` (assuming `text[pos]` is
-// not an ESC byte). Uses UAX #29 grapheme boundary rules and computes terminal
-// display width.
-Grapheme NextGrapheme(std::string_view text, std::size_t pos) {
-  Grapheme g{.begin = pos, .end = pos, .width = 0};
-  if (pos >= text.size()) {
-    return g;
-  }
-  const Utf8Decoded first = DecodeUtf8(text.substr(pos));
-  if (first.bytes == 0 || first.codepoint < 0) {
-    g.end = pos + 1;
-    g.width = 1;
-    return g;
-  }
-  const std::int32_t first_cp = first.codepoint;
-
-  std::size_t cur = pos + first.bytes;
-  std::int32_t prev_cp = first_cp;
-  std::int32_t state = 0;
-
-  int width = 0;
-  if (first_cp == '\t') {
-    width = 1;
-  } else if (first_cp < 0x20 || first_cp == 0x7F) {
-    width = 0;
-  } else {
-    width = CharWidth(first_cp);
-    if (width < 0) {
-      width = 0;
-    }
-  }
-
-  bool has_vs16 = false;
-  bool has_zwj = false;
-  bool is_ri = IsRegionalIndicator(first_cp);
-
-  while (cur < text.size() && text[cur] != '\x1b' && text[cur] != '\n' &&
-         text[cur] != '\r') {
-    const Utf8Decoded next = DecodeUtf8(text.substr(cur));
-    if (next.bytes == 0 || next.codepoint < 0) {
-      break;
-    }
-    const std::int32_t next_cp = next.codepoint;
-    if (GraphemeBreakStateful(prev_cp, next_cp, state)) {
-      break;
-    }
-    if (next_cp == 0xFE0F) {
-      has_vs16 = true;
-    } else if (next_cp == 0x200D) {
-      has_zwj = true;
-    } else if (IsEmojiModifierOrPresentation(next_cp)) {
-      width = std::max(width, 2);
-    }
-    cur += next.bytes;
-    prev_cp = next_cp;
-  }
-
-  if ((has_vs16 &&
-       (IsLikelyEmojiBase(first_cp) || first_cp == 0x203C ||
-        first_cp == 0x2049 || first_cp == 0x2122 || first_cp == 0x2139 ||
-        (first_cp >= 0x2194 && first_cp <= 0x21AA))) ||
-      has_zwj || (is_ri && cur > pos + first.bytes)) {
-    width = std::max(width, 2);
-  }
-
-  g.end = cur;
-  g.width = width;
-  return g;
-}
-
 struct AnsiStyleTracker {
-  std::vector<std::string> sgr_codes{};
-  std::string active_osc8{};  // Empty when no OSC 8 hyperlink is open.
+  std::string sgr_active{};
+  std::string active_osc8{};
 
   void Observe(std::string_view seq) {
     if (seq.size() >= 3 && seq[0] == '\x1b' && seq[1] == '[' &&
         seq.back() == 'm') {
       const std::string_view params = seq.substr(2, seq.size() - 3);
-      if (params.empty() || params == "0") {
-        sgr_codes.clear();
-      } else {
-        sgr_codes.emplace_back(seq);
-      }
+      if (params.empty() || params == "0")
+        sgr_active.clear();
+      else
+        sgr_active.append(seq);
       return;
     }
-    // OSC 8 hyperlink terminated by BEL or ST.
     if (seq.starts_with("\x1b]8;")) {
-      const std::size_t second_semi = seq.find(';', 4);
-      if (second_semi != std::string_view::npos) {
+      if (const std::size_t semi = seq.find(';', 4);
+          semi != std::string_view::npos) {
         std::size_t uri_end = seq.size();
-        if (seq.ends_with("\x07")) {
+        if (seq.ends_with("\x07"))
           uri_end -= 1;
-        } else if (seq.ends_with("\x1b\\")) {
+        else if (seq.ends_with("\x1b\\"))
           uri_end -= 2;
-        }
-        if (second_semi + 1 >= uri_end) {
+        if (semi + 1 >= uri_end)
           active_osc8.clear();
-        } else {
-          active_osc8 = std::string{seq};
-        }
+        else
+          active_osc8.assign(seq);
       }
     }
   }
 
-  [[nodiscard]] bool Active() const noexcept {
-    return !sgr_codes.empty() || !active_osc8.empty();
+  void AppendRestorePrefix(std::string& out) const {
+    out.append(sgr_active);
+    out.append(active_osc8);
   }
 
-  [[nodiscard]] std::string RestorePrefix() const {
-    std::string out;
-    for (const std::string& code : sgr_codes) {
-      out += code;
-    }
-    if (!active_osc8.empty()) {
-      out += active_osc8;
-    }
-    return out;
-  }
-
-  [[nodiscard]] std::string CloseSuffix() const {
-    std::string out;
-    if (!active_osc8.empty()) {
-      out += "\x1b]8;;\x07";
-    }
-    if (!sgr_codes.empty()) {
-      out += "\x1b[0m";
-    }
-    return out;
+  void AppendCloseSuffix(std::string& out) const {
+    if (!active_osc8.empty()) out.append("\x1b]8;;\x07");
+    if (!sgr_active.empty()) out.append("\x1b[0m");
   }
 };
 
-}  // namespace
-
-int VisibleWidth(std::string_view text) {
-  int total = 0;
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    if (text[pos] == '\x1b') {
-      pos += MatchAnsiSequence(text, pos);
-      continue;
-    }
-    if (text[pos] == '\n' || text[pos] == '\r') {
-      ++pos;
-      continue;
-    }
-    const Grapheme g = NextGrapheme(text, pos);
-    total += g.width;
-    pos = g.end;
-  }
-  return total;
+inline bool IsStandalonePrintableAscii(std::string_view text,
+                                       std::size_t pos) noexcept {
+  const auto c = static_cast<unsigned char>(text[pos]);
+  if (c < 0x20 || c >= 0x7F) return false;
+  return pos + 1 >= text.size() ||
+         static_cast<unsigned char>(text[pos + 1]) < 0x80;
 }
 
-std::string StripAnsi(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    if (text[pos] == '\x1b') {
-      pos += MatchAnsiSequence(text, pos);
-      continue;
-    }
-    out.push_back(text[pos]);
-    ++pos;
-  }
-  return out;
+inline Grapheme FastNextGrapheme(std::string_view text,
+                                 std::size_t pos) noexcept {
+  return IsStandalonePrintableAscii(text, pos)
+             ? Grapheme{.begin = pos, .end = pos + 1, .width = 1}
+             : NextGrapheme(text, pos);
 }
-
-namespace {
 
 void SplitLineAtLastSpace(std::vector<std::string>& lines, std::string& current,
                           int& current_width, std::size_t& last_space_pos,
@@ -251,17 +101,14 @@ void SplitLineAtLastSpace(std::vector<std::string>& lines, std::string& current,
                           const AnsiStyleTracker& style_at_last_space) {
   std::string tail = current.substr(last_space_pos);
   current.resize(last_space_pos);
-  while (!current.empty() && current.back() == ' ') {
-    current.pop_back();
-  }
-  current += style_at_last_space.CloseSuffix();
+  while (!current.empty() && current.back() == ' ') current.pop_back();
+  style_at_last_space.AppendCloseSuffix(current);
   lines.push_back(std::move(current));
 
-  current = style_at_last_space.RestorePrefix();
+  current.clear();
+  style_at_last_space.AppendRestorePrefix(current);
   std::size_t tail_start = 0;
-  while (tail_start < tail.size() && tail[tail_start] == ' ') {
-    ++tail_start;
-  }
+  while (tail_start < tail.size() && tail[tail_start] == ' ') ++tail_start;
   current.append(tail.substr(tail_start));
   current_width = VisibleWidth(current);
   last_space_pos = std::string::npos;
@@ -270,29 +117,57 @@ void SplitLineAtLastSpace(std::vector<std::string>& lines, std::string& current,
 
 }  // namespace
 
-std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
-  if (width < 1) {
-    width = 1;
+int VisibleWidth(std::string_view text) {
+  int total = 0;
+  for (std::size_t pos = 0; pos < text.size();) {
+    const auto c = static_cast<unsigned char>(text[pos]);
+    if (c == 0x1B) {
+      pos += MatchAnsiSequence(text, pos);
+    } else if (c == '\n' || c == '\r') {
+      ++pos;
+    } else if (IsStandalonePrintableAscii(text, pos)) {
+      ++total;
+      ++pos;
+    } else {
+      const Grapheme g = NextGrapheme(text, pos);
+      total += g.width;
+      pos = g.end;
+    }
   }
-  std::vector<std::string> lines;
-  AnsiStyleTracker style;
-  std::string current;
-  int current_width = 0;
-  std::size_t last_space_pos = std::string::npos;
-  int width_at_last_space = 0;
-  AnsiStyleTracker style_at_last_space;
+  return total;
+}
 
-  const auto push_line = [&]() {
-    current += style.CloseSuffix();
+std::string StripAnsi(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t pos = 0; pos < text.size();) {
+    if (text[pos] == '\x1b') {
+      pos += MatchAnsiSequence(text, pos);
+    } else {
+      out.push_back(text[pos++]);
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
+  width = std::max(1, width);
+  std::vector<std::string> lines;
+  AnsiStyleTracker style, style_at_space;
+  std::string current;
+  int current_width = 0, width_at_space = 0;
+  std::size_t last_space_pos = std::string::npos;
+
+  auto push_line = [&]() {
+    style.AppendCloseSuffix(current);
     lines.push_back(std::move(current));
-    current = style.RestorePrefix();
-    current_width = 0;
+    current.clear();
+    style.AppendRestorePrefix(current);
+    current_width = width_at_space = 0;
     last_space_pos = std::string::npos;
-    width_at_last_space = 0;
   };
 
-  std::size_t pos = 0;
-  while (pos < text.size()) {
+  for (std::size_t pos = 0; pos < text.size();) {
     if (text[pos] == '\r') {
       ++pos;
       if (pos < text.size() && text[pos] == '\n') {
@@ -307,66 +182,51 @@ std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
       continue;
     }
     if (text[pos] == '\x1b') {
-      const std::size_t seq_len = MatchAnsiSequence(text, pos);
-      const std::string_view seq = text.substr(pos, seq_len);
+      const std::size_t len = MatchAnsiSequence(text, pos);
+      const std::string_view seq = text.substr(pos, len);
       style.Observe(seq);
       current.append(seq);
-      pos += seq_len;
+      pos += len;
       continue;
     }
-
-    const Grapheme g = NextGrapheme(text, pos);
+    const Grapheme g = FastNextGrapheme(text, pos);
     const std::string_view cluster = text.substr(g.begin, g.end - g.begin);
-
     if (current_width > 0 && current_width + g.width > width) {
       if (cluster == " ") {
         push_line();
         pos = g.end;
         continue;
       }
-      if (last_space_pos != std::string::npos && width_at_last_space > 0) {
+      if (last_space_pos != std::string::npos && width_at_space > 0) {
         SplitLineAtLastSpace(lines, current, current_width, last_space_pos,
-                             width_at_last_space, style_at_last_space);
-        if (current_width > 0 && current_width + g.width > width) {
-          push_line();
-        }
+                             width_at_space, style_at_space);
+        if (current_width > 0 && current_width + g.width > width) push_line();
       } else {
         push_line();
       }
     }
-
     current.append(cluster);
     current_width += g.width;
     if (cluster == " ") {
       last_space_pos = current.size();
-      width_at_last_space = current_width;
-      style_at_last_space = style;
+      width_at_space = current_width;
+      style_at_space = style;
     }
     pos = g.end;
   }
-
-  current += style.CloseSuffix();
+  style.AppendCloseSuffix(current);
   lines.push_back(std::move(current));
   return lines;
 }
 
 ColumnRange ExpandColumnRangeToGraphemes(std::string_view line, int start_col,
                                          int end_col, int max_width) {
-  if (start_col < 0) {
-    start_col = 0;
-  }
-  if (max_width >= 0) {
-    end_col = std::min(end_col, max_width);
-  }
-  if (end_col <= start_col || end_col <= 0) {
-    return {.start_col = start_col, .end_col = start_col};
-  }
+  start_col = std::max(0, start_col);
+  if (max_width >= 0) end_col = std::min(end_col, max_width);
+  if (end_col <= start_col || end_col <= 0) return {start_col, start_col};
 
-  int aligned_start = start_col;
-  int aligned_end = end_col;
-  int col = 0;
-  std::size_t pos = 0;
-  while (pos < line.size()) {
+  int aligned_start = start_col, aligned_end = end_col, col = 0;
+  for (std::size_t pos = 0; pos < line.size() && col < end_col;) {
     if (line[pos] == '\x1b') {
       pos += MatchAnsiSequence(line, pos);
       continue;
@@ -375,121 +235,125 @@ ColumnRange ExpandColumnRangeToGraphemes(std::string_view line, int start_col,
       ++pos;
       continue;
     }
-    const Grapheme g = NextGrapheme(line, pos);
+    const Grapheme g = FastNextGrapheme(line, pos);
     const int next_col = col + g.width;
     if (max_width >= 0 && next_col > max_width) {
-      if (aligned_start > col) {
-        aligned_start = col;
-      }
-      if (aligned_end > col) {
-        aligned_end = col;
-      }
+      aligned_start = std::min(aligned_start, col);
+      aligned_end = std::min(aligned_end, col);
       break;
     }
     if (g.width > 0) {
-      if (col < start_col && next_col > start_col) {
-        aligned_start = col;
-      }
-      if (col < end_col && next_col > end_col) {
-        aligned_end = next_col;
-      }
+      if (col < start_col && next_col > start_col) aligned_start = col;
+      if (col < end_col && next_col > end_col) aligned_end = next_col;
     }
     col = next_col;
     pos = g.end;
-    if (col >= end_col) {
-      break;
-    }
   }
-  if (aligned_end <= aligned_start) {
-    return {.start_col = aligned_start, .end_col = aligned_start};
-  }
-  return {.start_col = aligned_start, .end_col = aligned_end};
+  return aligned_end <= aligned_start
+             ? ColumnRange{aligned_start, aligned_start}
+             : ColumnRange{aligned_start, aligned_end};
 }
 
 SlicedSegment SliceByColumn(std::string_view line, int start_col, int end_col) {
   SlicedSegment out;
-  if (end_col <= start_col || end_col <= 0) {
-    return out;
-  }
-  if (start_col < 0) {
-    start_col = 0;
-  }
+  start_col = std::max(0, start_col);
+  if (end_col <= start_col || end_col <= 0) return out;
 
   AnsiStyleTracker style;
   bool started = false;
   int col = 0;
-  std::size_t pos = 0;
-
-  while (pos < line.size()) {
+  for (std::size_t pos = 0; pos < line.size();) {
     if (line[pos] == '\x1b') {
-      const std::size_t seq_len = MatchAnsiSequence(line, pos);
-      const std::string_view seq = line.substr(pos, seq_len);
+      const std::size_t len = MatchAnsiSequence(line, pos);
+      const std::string_view seq = line.substr(pos, len);
       style.Observe(seq);
-      if (started) {
-        out.text.append(seq);
-      }
-      pos += seq_len;
+      if (started) out.text.append(seq);
+      pos += len;
       continue;
     }
     if (line[pos] == '\n' || line[pos] == '\r') {
       ++pos;
       continue;
     }
-    const Grapheme g = NextGrapheme(line, pos);
+    const Grapheme g = FastNextGrapheme(line, pos);
     const int next_col = col + g.width;
-    if (next_col > end_col || (g.width == 0 && col >= end_col)) {
-      break;
-    }
-    if (col >= start_col) {
+    if (next_col > end_col || (g.width == 0 && col >= end_col)) break;
+    if (col >= start_col || next_col > start_col) {
       if (!started) {
-        out.text += style.RestorePrefix();
+        style.AppendRestorePrefix(out.text);
         started = true;
       }
-      out.text.append(line.substr(g.begin, g.end - g.begin));
-      out.width += g.width;
-    } else if (next_col > start_col) {
-      // A wide glyph straddles `start_col`: replace the right half with a space
-      // so columns stay aligned.
-      if (!started) {
-        out.text += style.RestorePrefix();
-        started = true;
+      if (col >= start_col) {
+        out.text.append(line.substr(g.begin, g.end - g.begin));
+        out.width += g.width;
+      } else {
+        const int overlap = std::min(next_col, end_col) - start_col;
+        out.text.append(static_cast<std::size_t>(overlap), ' ');
+        out.width += overlap;
       }
-      const int overlap = std::min(next_col, end_col) - start_col;
-      out.text.append(static_cast<std::size_t>(overlap), ' ');
-      out.width += overlap;
     }
     col = next_col;
     pos = g.end;
   }
-
-  if (started) {
-    out.text += style.CloseSuffix();
-  }
+  if (started) style.AppendCloseSuffix(out.text);
   return out;
 }
 
 std::string TruncateToWidth(std::string_view line, int max_width,
                             std::string_view ellipsis) {
-  if (max_width <= 0) {
-    return {};
-  }
-  if (VisibleWidth(line) <= max_width) {
-    return std::string{line};
-  }
+  if (max_width <= 0) return {};
   const int ellipsis_w = VisibleWidth(ellipsis);
-  if (ellipsis_w >= max_width) {
-    return SliceByColumn(ellipsis, 0, max_width).text;
+  const int body_limit = std::max(0, max_width - ellipsis_w);
+
+  AnsiStyleTracker style, prefix_style;
+  std::string prefix;
+  bool prefix_open = true, prefix_started = false;
+  int col = 0;
+  for (std::size_t pos = 0; pos < line.size();) {
+    if (line[pos] == '\x1b') {
+      const std::size_t len = MatchAnsiSequence(line, pos);
+      const std::string_view seq = line.substr(pos, len);
+      style.Observe(seq);
+      if (prefix_open && prefix_started) prefix.append(seq);
+      pos += len;
+      continue;
+    }
+    if (line[pos] == '\n' || line[pos] == '\r') {
+      ++pos;
+      continue;
+    }
+    const Grapheme g = FastNextGrapheme(line, pos);
+    const int next_col = col + g.width;
+    if (next_col > max_width) {
+      if (ellipsis_w >= max_width) {
+        return SliceByColumn(ellipsis, 0, max_width).text;
+      }
+      if (prefix_open) prefix_style = style;
+      if (prefix_started) prefix_style.AppendCloseSuffix(prefix);
+      prefix.append(ellipsis);
+      return prefix;
+    }
+    if (prefix_open) {
+      if (next_col > body_limit || (g.width == 0 && col >= body_limit)) {
+        prefix_style = style;
+        prefix_open = false;
+      } else if (body_limit > 0) {
+        if (!prefix_started) {
+          style.AppendRestorePrefix(prefix);
+          prefix_started = true;
+        }
+        prefix.append(line.substr(g.begin, g.end - g.begin));
+      }
+    }
+    col = next_col;
+    pos = g.end;
   }
-  SlicedSegment sliced = SliceByColumn(line, 0, max_width - ellipsis_w);
-  sliced.text.append(ellipsis);
-  return sliced.text;
+  return std::string{line};
 }
 
 std::string PadToWidth(std::string_view line, int target_width) {
   const int w = VisibleWidth(line);
-  if (w >= target_width) {
-    return std::string{line};
-  }
+  if (w >= target_width) return std::string{line};
   std::string out{line};
   out.append(static_cast<std::size_t>(target_width - w), ' ');
   return out;
@@ -498,44 +362,27 @@ std::string PadToWidth(std::string_view line, int target_width) {
 std::string FormatHyperlink(std::string_view text, std::string_view url,
                             bool hyperlinks_enabled, std::string_view link_sgr,
                             std::string_view url_sgr) {
-  if (url.empty()) {
-    return std::string{text};
-  }
+  if (url.empty()) return std::string{text};
   const std::string_view label = text.empty() ? url : text;
+  auto append_styled = [](std::string& out, std::string_view sgr,
+                          std::string_view body) {
+    if (!sgr.empty()) out.append(sgr);
+    out.append(body);
+    if (!sgr.empty()) out.append("\x1b[0m");
+  };
+  std::string out;
   if (hyperlinks_enabled) {
-    std::string out;
     out += "\x1b]8;;";
     out.append(url);
-    out += "\x07";
-    if (!link_sgr.empty()) {
-      out.append(link_sgr);
-    }
-    out.append(label);
-    if (!link_sgr.empty()) {
-      out += "\x1b[0m";
-    }
+    out.push_back('\x07');
+    append_styled(out, link_sgr, label);
     out += "\x1b]8;;\x07";
     return out;
   }
-  std::string out;
-  if (!link_sgr.empty()) {
-    out.append(link_sgr);
-  }
-  out.append(label);
-  if (!link_sgr.empty()) {
-    out += "\x1b[0m";
-  }
+  append_styled(out, link_sgr, label);
   if (label != url) {
-    out += " ";
-    if (!url_sgr.empty()) {
-      out.append(url_sgr);
-    }
-    out += "(";
-    out.append(url);
-    out += ")";
-    if (!url_sgr.empty()) {
-      out += "\x1b[0m";
-    }
+    out.push_back(' ');
+    append_styled(out, url_sgr, "(" + std::string{url} + ")");
   }
   return out;
 }
@@ -544,8 +391,55 @@ std::string OneLine(std::string_view text) {
   std::string out;
   out.reserve(text.size());
   for (const char c : text) {
-    out += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+    out.push_back((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
   }
+  return out;
+}
+
+std::string RepeatRule(int count) {
+  if (count <= 0) return {};
+  std::string out;
+  out.reserve(static_cast<std::size_t>(count) * 3);
+  for (int i = 0; i < count; ++i) out += "─";
+  return out;
+}
+
+std::string JoinStrings(std::span<const std::string> items,
+                        std::string_view sep) {
+  std::string out;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) out.append(sep);
+    out += items[i];
+  }
+  return out;
+}
+
+std::string ExpandTabs(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    if (c == '\t')
+      out += "   ";
+    else
+      out.push_back(c);
+  }
+  return out;
+}
+
+std::string FirstLineTrimmed(std::string_view text) {
+  const auto eol = text.find_first_of("\r\n");
+  return std::string{pike::TrimAscii(
+      eol == std::string_view::npos ? text : text.substr(0, eol))};
+}
+
+std::string CanonicalPathKey(std::string_view path) {
+  if (path.empty()) return {};
+  std::error_code ec;
+  std::filesystem::path p{path};
+  auto canon = std::filesystem::weakly_canonical(p, ec);
+  if (ec) canon = p.lexically_normal();
+  std::string out = canon.string();
+  while (out.size() > 1 && out.back() == '/') out.pop_back();
   return out;
 }
 

@@ -1,4 +1,5 @@
-#include "TestUtils.hpp"
+#include "LoopbackHttpServer.hpp"
+#include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
 
@@ -12,464 +13,313 @@
 #include <utility>
 #include <vector>
 
-#include "LoopbackHttpServer.hpp"
-
 namespace {
 
 using namespace std::chrono_literals;
-using pike::EventLoop;
-using pike::HttpClient;
-using pike::HttpHeader;
-using pike::HttpRequest;
-using pike::HttpTransferResult;
-using pike::OpId;
+using namespace pike;
+using namespace pike::test;
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
 
-struct TransferLog {
+struct Log {
   long status{0};
   std::vector<HttpHeader> headers{};
   std::vector<std::string> chunks{};
-  bool completed{false};
-  OpId completed_op{0};
-  HttpTransferResult outcome{};
+  bool done{false};
+  OpId op{0};
+  HttpTransferResult res{};
+  std::string Joined() const {
+    std::string out;
+    for (const auto& c : chunks) out += c;
+    return out;
+  }
 };
 
-HttpClient::Handlers LoggingHandlers(TransferLog& log) {
-  return HttpClient::Handlers{
-      .on_headers =
-          [&log](long status, std::span<const HttpHeader> headers) {
-            log.status = status;
-            log.headers.assign(headers.begin(), headers.end());
-          },
-      .on_body =
-          [&log](std::string_view chunk) { log.chunks.emplace_back(chunk); },
-      .on_complete =
-          [&log](OpId op, const HttpTransferResult& result) {
-            log.completed = true;
-            log.completed_op = op;
-            log.outcome = result;
-          },
-  };
+HttpClient::Handlers HandlersFor(Log& log) {
+  return {.on_headers =
+              [&log](long st, std::span<const HttpHeader> hs) {
+                log.status = st;
+                log.headers.assign(hs.begin(), hs.end());
+              },
+          .on_body = [&](std::string_view c) { log.chunks.emplace_back(c); },
+          .on_complete =
+              [&log](OpId op, const HttpTransferResult& r) {
+                log.done = true;
+                log.op = op;
+                log.res = r;
+              }};
 }
-
-std::string JoinChunks(const std::vector<std::string>& chunks) {
-  std::string out;
-  for (const std::string& chunk : chunks) {
-    out += chunk;
-  }
-  return out;
-}
-
-// Pumps the reactor until `predicate` holds or `budget` elapses. The peer's
-// observation of a locally-closed socket is kernel-scheduled: loopback FIN
-// delivery can lag a fixed sleep when the host is loaded, so teardown
-// assertions must wait for the observable state (still bounded) instead of
-// assuming one fixed-duration pump is enough. That scheduling race, not the
-// driver, is what intermittently left ConnectionCount at 1.
-using pike::test::PumpUntil;
 
 }  // namespace
 
-TEST_CASE(
-    "HttpClient streams response headers and body incrementally over the "
-    "reactor") {
+TEST_CASE("HttpClient: streaming, POST body, multiplexing, and 100-Continue") {
   EventLoop loop;
-  const auto main_thread = std::this_thread::get_id();
-  std::thread::id callback_thread{};
-  std::string seen_request;
-  LoopbackHttpServer server{
-      loop, [&](std::string_view request) {
-        seen_request.assign(request.data(), request.size());
-        HttpResponseScript script;
-        script.headers = {{"Content-Type", "text/event-stream"}};
-        script.chunks = {"data: one\r\n\r\n", "data: two\r\n\r\n",
-                         "data: three\r\n\r\n"};
-        script.chunk_delays_ms = {0, 20, 20};
-        return script;
-      }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
 
-  TransferLog log;
-  HttpClient::Handlers handlers = LoggingHandlers(log);
-  handlers.on_body = [&log, &callback_thread](std::string_view chunk) {
-    callback_thread = std::this_thread::get_id();
-    log.chunks.emplace_back(chunk);
-  };
+  SUBCASE("streams incremental headers/body on reactor and retains POST body") {
+    const auto main_tid = std::this_thread::get_id();
+    std::thread::id cb_tid{};
+    std::string seen;
+    LoopbackHttpServer srv{
+        loop, [&](std::string_view req) {
+          seen.assign(req);
+          if (req.starts_with("POST ")) return HttpResponseScript{};
+          return HttpResponseScript{
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks = {"data: one\r\n\r\n", "data: two\r\n\r\n",
+                         "data: three\r\n\r\n"},
+              .chunk_delays_ms = {0, 20, 20}};
+        }};
+    REQUIRE(srv.ok());
+    HttpClient drv = HttpClient::CreateUntraced(loop);
 
-  const auto op = driver.Start(
-      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/stream"},
-      std::move(handlers));
-  REQUIRE(op.has_value());
-  REQUIRE(driver.InFlightCount() == 1);
+    Log log;
+    auto h = HandlersFor(log);
+    h.on_body = [&](std::string_view c) {
+      cb_tid = std::this_thread::get_id();
+      log.chunks.emplace_back(c);
+    };
+    const auto op = drv.Start(
+        {.method = "GET", .url = srv.BaseUrl() + "/stream"}, std::move(h));
+    REQUIRE(op.has_value());
+    REQUIRE(drv.InFlightCount() == 1);
+    REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+    CHECK(seen.starts_with("GET /stream HTTP/1.1\r\n"));
+    CHECK(log.done);
+    CHECK(log.op == *op);
+    CHECK(log.res.ok());
+    CHECK(log.res.http_status == 200);
+    CHECK(log.status == 200);
+    CHECK(drv.InFlightCount() == 0);
+    CHECK(FindHttpHeader(log.headers, "Content-Type") == "text/event-stream");
+    REQUIRE(log.chunks.size() >= 2);
+    CHECK(log.Joined() ==
+          "data: one\r\n\r\ndata: two\r\n\r\ndata: three\r\n\r\n");
+    CHECK(cb_tid == main_tid);
 
-  const pike::Status pump = loop.RunUntil(*op, EventLoop::Now() + 5s);
-  REQUIRE(pump.has_value());
-
-  CHECK(seen_request.starts_with("GET /stream HTTP/1.1\r\n"));
-  CHECK(log.completed);
-  CHECK(log.completed_op == *op);
-  CHECK(log.outcome.ok());
-  CHECK(log.outcome.http_status == 200);
-  CHECK(log.status == 200);
-  CHECK(driver.InFlightCount() == 0);
-
-  const auto content_type = std::find_if(
-      log.headers.begin(), log.headers.end(),
-      [](const HttpHeader& h) { return h.name == "Content-Type"; });
-  REQUIRE(content_type != log.headers.end());
-  CHECK(content_type->value == "text/event-stream");
-
-  // The scripted 20 ms gaps guarantee the body arrives in >1 chunk.
-  REQUIRE(log.chunks.size() >= 2);
-  CHECK(JoinChunks(log.chunks) ==
-        "data: one\r\n\r\ndata: two\r\n\r\ndata: three\r\n\r\n");
-  CHECK(callback_thread == main_thread);
-}
-
-TEST_CASE("HttpClient retains POST body until the transfer completes") {
-  EventLoop loop;
-  std::string received;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              received.assign(request);
-                              return HttpResponseScript{};
-                            }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
-  TransferLog log;
-  const std::string body(8192, 'x');
-  const auto op = driver.Start(
-      HttpRequest{.method = "POST", .url = server.BaseUrl(), .body = body},
-      LoggingHandlers(log));
-  REQUIRE(op.has_value());
-  // Reuse freed heap storage before libcurl sends the request.
-  std::vector<std::string> churn(16, std::string(body.size(), 'z'));
-  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
-  CHECK(log.completed);
-  CHECK(log.outcome.ok());
-  CHECK(received.ends_with(body));
-}
-
-TEST_CASE("HttpClient multiplexes concurrent transfers on one reactor") {
-  EventLoop loop;
-  std::vector<std::string> arrival;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              const bool is_a = request.starts_with("GET /a ");
-                              HttpResponseScript script;
-                              script.headers = {{"Content-Type", "text/plain"}};
-                              const std::string tag = is_a ? "a" : "b";
-                              script.chunks = {tag + "-0", tag + "-1",
-                                               tag + "-2"};
-                              // a: 0,15,30 ms; b: 5,20,35 ms -> interleaved
-                              // arrival order.
-                              script.chunk_delays_ms = {is_a ? 0 : 5, 15, 15};
-                              return script;
-                            }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
-
-  TransferLog log_a;
-  TransferLog log_b;
-  HttpClient::Handlers handlers_a = LoggingHandlers(log_a);
-  HttpClient::Handlers handlers_b = LoggingHandlers(log_b);
-  handlers_a.on_body = [&arrival, &log_a](std::string_view chunk) {
-    arrival.emplace_back(chunk);
-    log_a.chunks.emplace_back(chunk);
-  };
-  handlers_b.on_body = [&arrival, &log_b](std::string_view chunk) {
-    arrival.emplace_back(chunk);
-    log_b.chunks.emplace_back(chunk);
-  };
-
-  const auto op_a =
-      driver.Start(HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
-                   std::move(handlers_a));
-  const auto op_b =
-      driver.Start(HttpRequest{.method = "GET", .url = server.BaseUrl() + "/b"},
-                   std::move(handlers_b));
-  REQUIRE(op_a.has_value());
-  REQUIRE(op_b.has_value());
-  CHECK(driver.InFlightCount() == 2);
-
-  const pike::Status pump_a = loop.RunUntil(*op_a, EventLoop::Now() + 5s);
-  REQUIRE(pump_a.has_value());
-  const pike::Status pump_b = loop.RunUntil(*op_b, EventLoop::Now() + 5s);
-  REQUIRE(pump_b.has_value());
-
-  CHECK(log_a.outcome.ok());
-  CHECK(log_b.outcome.ok());
-  CHECK(JoinChunks(log_a.chunks) == "a-0a-1a-2");
-  CHECK(JoinChunks(log_b.chunks) == "b-0b-1b-2");
-  // One reactor interleaved the two chunked transfers. Assert the property,
-  // not a global order: each transfer kept its own chunk order, and the two
-  // streams interleaved rather than one draining to completion before the
-  // other made progress. The exact global interleaving depends on loopback
-  // timing (a-0 at 0 ms vs b-0 at 5 ms) that libcurl's poll cadence cannot
-  // guarantee under load (issue #19).
-  std::vector<std::string> a_arrival;
-  std::vector<std::string> b_arrival;
-  for (const std::string& chunk : arrival) {
-    (chunk.starts_with("a-") ? a_arrival : b_arrival).push_back(chunk);
+    Log plog;
+    const std::string body(8192, 'x');
+    const auto pop =
+        drv.Start({.method = "POST", .url = srv.BaseUrl(), .body = body},
+                  HandlersFor(plog));
+    REQUIRE(pop.has_value());
+    std::vector<std::string> churn(16, std::string(body.size(), 'z'));
+    REQUIRE(loop.RunUntil(*pop, EventLoop::Now() + 5s).has_value());
+    CHECK(plog.done);
+    CHECK(plog.res.ok());
+    CHECK(seen.ends_with(body));
   }
-  CHECK(a_arrival == std::vector<std::string>{"a-0", "a-1", "a-2"});
-  CHECK(b_arrival == std::vector<std::string>{"b-0", "b-1", "b-2"});
-  CHECK(arrival !=
-        std::vector<std::string>{"a-0", "a-1", "a-2", "b-0", "b-1", "b-2"});
-  CHECK(arrival !=
-        std::vector<std::string>{"b-0", "b-1", "b-2", "a-0", "a-1", "a-2"});
-  CHECK(driver.InFlightCount() == 0);
-}
 
-TEST_CASE(
-    "HttpClient reports final headers when the server sends an interim 100 "
-    "Continue") {
-  EventLoop loop;
-  LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        HttpResponseScript script;
-        script.send_100_continue_first = true;
-        script.headers = {{"Content-Type", "text/event-stream"}};
-        script.chunks = {"data: after-continue\r\n\r\n"};
-        return script;
-      }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
-
-  TransferLog log;
-  int header_callbacks = 0;
-  HttpClient::Handlers handlers = LoggingHandlers(log);
-  handlers.on_headers = [&log, &header_callbacks](
-                            long status, std::span<const HttpHeader> headers) {
-    ++header_callbacks;
-    log.status = status;
-    log.headers.assign(headers.begin(), headers.end());
-  };
-
-  // A POST body over libcurl's 1 KiB threshold also makes the real client
-  // advertise Expect: 100-continue; the scripted interim block exercises the
-  // header-callback path either way.
-  const auto op = driver.Start(HttpRequest{.method = "POST",
-                                           .url = server.BaseUrl(),
-                                           .body = std::string(2048, 'q')},
-                               std::move(handlers));
-  REQUIRE(op.has_value());
-  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
-
-  REQUIRE(log.completed);
-  CHECK(log.outcome.ok());
-  CHECK(log.outcome.http_status == 200);
-  // The interim 1xx block must not mask the final response: on_headers fires
-  // exactly once, with the 200 status and the final header set.
-  CHECK(header_callbacks == 1);
-  CHECK(log.status == 200);
-  const auto content_type = std::find_if(
-      log.headers.begin(), log.headers.end(),
-      [](const HttpHeader& h) { return h.name == "Content-Type"; });
-  REQUIRE(content_type != log.headers.end());
-  CHECK(content_type->value == "text/event-stream");
-  CHECK(JoinChunks(log.chunks) == "data: after-continue\r\n\r\n");
-}
-
-TEST_CASE("HttpClient per-request timeout aborts promptly and cleans up") {
-  EventLoop loop;
-  bool handler_called = false;
-  LoopbackHttpServer server{
-      loop, [&](std::string_view) {
-        handler_called = true;
-        HttpResponseScript script;
-        script.hang = true;  // Accept the request, then stay silent.
-        return script;
-      }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
-
-  TransferLog log;
-  const auto start = EventLoop::Now();
-  const auto op = driver.Start(HttpRequest{.method = "GET",
-                                           .url = server.BaseUrl() + "/hang",
-                                           .total_timeout = 80ms},
-                               LoggingHandlers(log));
-  REQUIRE(op.has_value());
-
-  const pike::Status pump = loop.RunUntil(*op, EventLoop::Now() + 5s);
-  const auto elapsed = EventLoop::Now() - start;
-  REQUIRE(pump.has_value());
-  REQUIRE(log.completed);
-  CHECK(log.outcome.error.code == pike::ErrorCode::kTimeout);
-  CHECK(elapsed >= 80ms);
-  CHECK(elapsed < 2s);  // Prompt abort, well inside the pump deadline.
-  CHECK(driver.InFlightCount() == 0);
-  CHECK(handler_called);
-
-  // The peer observes the aborted connection close once we pump again, and
-  // the driver keeps working afterwards.
-  CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
-
-  LoopbackHttpServer server2{loop, [](std::string_view) {
-                               HttpResponseScript script;
-                               script.chunks = {"after-timeout"};
-                               return script;
-                             }};
-  REQUIRE(server2.ok());
-  TransferLog second;
-  const auto op2 = driver.Start(
-      HttpRequest{.method = "GET", .url = server2.BaseUrl() + "/again"},
-      LoggingHandlers(second));
-  REQUIRE(op2.has_value());
-  REQUIRE(loop.RunUntil(*op2, EventLoop::Now() + 5s).has_value());
-  CHECK(second.outcome.ok());
-  CHECK(JoinChunks(second.chunks) == "after-timeout");
-}
-
-TEST_CASE(
-    "HttpClient completes every in-flight transfer as cancelled on "
-    "destruction") {
-  EventLoop loop;
-  LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        HttpResponseScript script;
-        script.hang =
-            true;  // Accept, then stay silent: transfers never finish.
-        return script;
-      }};
-  REQUIRE(server.ok());
-
-  TransferLog log_a;
-  TransferLog log_b;
-  int completions = 0;
-  OpId op_a = 0;
-  OpId op_b = 0;
-  {
-    HttpClient driver = HttpClient::CreateUntraced(loop);
-    HttpClient::Handlers handlers_a = LoggingHandlers(log_a);
-    HttpClient::Handlers handlers_b = LoggingHandlers(log_b);
-    handlers_a.on_complete = [&log_a, &completions](
-                                 OpId op, const HttpTransferResult& result) {
-      ++completions;
-      log_a.completed = true;
-      log_a.completed_op = op;
-      log_a.outcome = result;
+  SUBCASE("multiplexes concurrent transfers and skips interim 100-Continue") {
+    std::vector<std::string> arrival;
+    LoopbackHttpServer srv{loop, [&](std::string_view req) {
+                             const bool a = req.starts_with("GET /a ");
+                             const std::string t = a ? "a" : "b";
+                             return HttpResponseScript{
+                                 .headers = {{"Content-Type", "text/plain"}},
+                                 .chunks = {t + "-0", t + "-1", t + "-2"},
+                                 .chunk_delays_ms = {a ? 0 : 5, 15, 15}};
+                           }};
+    REQUIRE(srv.ok());
+    HttpClient drv = HttpClient::CreateUntraced(loop);
+    Log la, lb;
+    auto ha = HandlersFor(la), hb = HandlersFor(lb);
+    ha.on_body = [&](std::string_view c) {
+      arrival.emplace_back(c);
+      la.chunks.emplace_back(c);
     };
-    handlers_b.on_complete = [&log_b, &completions](
-                                 OpId op, const HttpTransferResult& result) {
-      ++completions;
-      log_b.completed = true;
-      log_b.completed_op = op;
-      log_b.outcome = result;
+    hb.on_body = [&](std::string_view c) {
+      arrival.emplace_back(c);
+      lb.chunks.emplace_back(c);
     };
-    const auto started_a = driver.Start(
-        HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
-        std::move(handlers_a));
-    const auto started_b = driver.Start(
-        HttpRequest{.method = "GET", .url = server.BaseUrl() + "/b"},
-        std::move(handlers_b));
-    REQUIRE(started_a.has_value());
-    REQUIRE(started_b.has_value());
-    op_a = *started_a;
-    op_b = *started_b;
+    const auto oa = drv.Start({.method = "GET", .url = srv.BaseUrl() + "/a"},
+                              std::move(ha));
+    const auto ob = drv.Start({.method = "GET", .url = srv.BaseUrl() + "/b"},
+                              std::move(hb));
+    REQUIRE(oa.has_value());
+    REQUIRE(ob.has_value());
+    CHECK(drv.InFlightCount() == 2);
+    REQUIRE(loop.RunUntil(*oa, EventLoop::Now() + 5s).has_value());
+    REQUIRE(loop.RunUntil(*ob, EventLoop::Now() + 5s).has_value());
+    CHECK(la.res.ok());
+    CHECK(lb.res.ok());
+    CHECK(la.Joined() == "a-0a-1a-2");
+    CHECK(lb.Joined() == "b-0b-1b-2");
+    std::vector<std::string> aa, ba;
+    for (const auto& c : arrival) (c.starts_with("a-") ? aa : ba).push_back(c);
+    CHECK(aa == std::vector<std::string>{"a-0", "a-1", "a-2"});
+    CHECK(ba == std::vector<std::string>{"b-0", "b-1", "b-2"});
+    CHECK(arrival !=
+          std::vector<std::string>{"a-0", "a-1", "a-2", "b-0", "b-1", "b-2"});
+    CHECK(arrival !=
+          std::vector<std::string>{"b-0", "b-1", "b-2", "a-0", "a-1", "a-2"});
+    CHECK(drv.InFlightCount() == 0);
 
-    // Let both connections establish so the transfers are genuinely in
-    // flight, then destroy the driver before any terminal outcome.
-    const pike::OpId warmup = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(50ms, [&] { loop.Complete(warmup); });
-    REQUIRE(loop.RunUntil(warmup, EventLoop::Now() + 5s).has_value());
-    CHECK(!log_a.completed);
-    CHECK(!log_b.completed);
-    CHECK(driver.InFlightCount() == 2);
-  }  // <- destruction must resolve both transfers
-
-  // The documented contract holds: on_complete fired exactly once per
-  // started transfer, with kCancelled as the terminal outcome.
-  CHECK(completions == 2);
-  CHECK(log_a.completed);
-  CHECK(log_a.completed_op == op_a);
-  CHECK(log_a.outcome.error.code == pike::ErrorCode::kCancelled);
-  CHECK(log_b.completed);
-  CHECK(log_b.completed_op == op_b);
-  CHECK(log_b.outcome.error.code == pike::ErrorCode::kCancelled);
-
-  // The RunUntil pumps were released: both ops already complete.
-  REQUIRE(loop.RunUntil(op_a, EventLoop::Now() + 1s).has_value());
-  REQUIRE(loop.RunUntil(op_b, EventLoop::Now() + 1s).has_value());
+    LoopbackHttpServer c100{
+        loop, [](std::string_view) {
+          return HttpResponseScript{
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks = {"data: after-continue\r\n\r\n"},
+              .send_100_continue_first = true};
+        }};
+    REQUIRE(c100.ok());
+    Log l100;
+    int hcb = 0;
+    auto h100 = HandlersFor(l100);
+    h100.on_headers = [&](long st, std::span<const HttpHeader> hs) {
+      ++hcb;
+      l100.status = st;
+      l100.headers.assign(hs.begin(), hs.end());
+    };
+    const auto o100 = drv.Start({.method = "POST",
+                                 .url = c100.BaseUrl(),
+                                 .body = std::string(2048, 'q')},
+                                std::move(h100));
+    REQUIRE(o100.has_value());
+    REQUIRE(loop.RunUntil(*o100, EventLoop::Now() + 5s).has_value());
+    REQUIRE(l100.done);
+    CHECK(l100.res.ok());
+    CHECK(l100.res.http_status == 200);
+    CHECK(hcb == 1);
+    CHECK(l100.status == 200);
+    CHECK(FindHttpHeader(l100.headers, "Content-Type") == "text/event-stream");
+    CHECK(l100.Joined() == "data: after-continue\r\n\r\n");
+  }
 }
 
-TEST_CASE("HttpClient explicit cancellation aborts an in-flight transfer") {
+TEST_CASE("HttpClient: timeout, cancel, destruction, and 64 KiB header cap") {
   EventLoop loop;
-  LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        HttpResponseScript script;
-        script.headers = {{"Content-Type", "text/event-stream"}};
-        for (int i = 0; i < 100; ++i) {
-          script.chunks.push_back("data: drip\r\n\r\n");
-          script.chunk_delays_ms.push_back(25);
-        }
-        return script;
-      }};
-  REQUIRE(server.ok());
-  HttpClient driver = HttpClient::CreateUntraced(loop);
 
-  TransferLog log;
-  const auto op = driver.Start(
-      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/drip"},
-      LoggingHandlers(log));
-  REQUIRE(op.has_value());
-
-  // Cancel from a reactor timer (outside the transfer's own callbacks).
-  const OpId cancel_op = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(60ms, [&] {
-    CHECK(driver.Cancel(*op));
-    loop.Complete(cancel_op);
-  });
-  REQUIRE(loop.RunUntil(cancel_op, EventLoop::Now() + 5s).has_value());
-  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
-
-  REQUIRE(log.completed);
-  CHECK(log.outcome.error.code == pike::ErrorCode::kCancelled);
-  CHECK(log.outcome.bytes_received > 0);  // Some drips arrived first.
-  CHECK(log.chunks.size() < 100);         // The stream did not complete.
-  CHECK(driver.InFlightCount() == 0);
-
-  // A duplicate cancel reports false: the transfer is already gone.
-  CHECK(!driver.Cancel(*op));
-
-  CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
-}
-
-TEST_CASE("HttpClient aborts cleanly when response headers exceed 64 KiB") {
-  EventLoop loop;
-  LoopbackHttpServer server{loop, [](std::string_view) {
-                              HttpResponseScript script;
-                              // 80 headers x 1024 bytes > 64 KiB before the
-                              // terminating CRLFCRLF.
-                              const std::string val(1024, 'h');
-                              for (int i = 0; i < 80; ++i) {
-                                script.headers.emplace_back(
-                                    "X-Endless-" + std::to_string(i), val);
-                              }
-                              script.chunks = {"never-delivered"};
-                              return script;
+  SUBCASE("timeout aborts cleanly and driver keeps working; dtor cancels all") {
+    bool called = false;
+    LoopbackHttpServer hang{loop, [&](std::string_view) {
+                              called = true;
+                              return HttpResponseScript{.hang = true};
                             }};
-  REQUIRE(server.ok());
+    REQUIRE(hang.ok());
+    HttpClient drv = HttpClient::CreateUntraced(loop);
+    Log log;
+    const auto t0 = EventLoop::Now();
+    const auto op = drv.Start({.method = "GET",
+                               .url = hang.BaseUrl() + "/hang",
+                               .total_timeout = 80ms},
+                              HandlersFor(log));
+    REQUIRE(op.has_value());
+    REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+    const auto el = EventLoop::Now() - t0;
+    REQUIRE(log.done);
+    CHECK(log.res.error.code == ErrorCode::kTimeout);
+    CHECK(el >= 80ms);
+    CHECK(el < 2s);
+    CHECK(drv.InFlightCount() == 0);
+    CHECK(called);
+    CHECK(PumpUntil(loop, [&] { return hang.ConnectionCount() == 0; }, 5s));
 
-  HttpClient driver = HttpClient::CreateUntraced(loop);
-  TransferLog log;
-  bool saw_headers = false;
-  HttpClient::Handlers handlers = LoggingHandlers(log);
-  handlers.on_headers = [&saw_headers](long, std::span<const HttpHeader>) {
-    saw_headers = true;
-  };
+    LoopbackHttpServer ok_srv{
+        loop, [](std::string_view) {
+          return HttpResponseScript{.chunks = {"after-timeout"}};
+        }};
+    REQUIRE(ok_srv.ok());
+    Log l2;
+    const auto op2 = drv.Start(
+        {.method = "GET", .url = ok_srv.BaseUrl() + "/again"}, HandlersFor(l2));
+    REQUIRE(op2.has_value());
+    REQUIRE(loop.RunUntil(*op2, EventLoop::Now() + 5s).has_value());
+    CHECK(l2.res.ok());
+    CHECK(l2.Joined() == "after-timeout");
 
-  const auto op = driver.Start(
-      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/giant-headers"},
-      std::move(handlers));
-  REQUIRE(op.has_value());
-  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+    Log da, db;
+    int comps = 0;
+    OpId oa = 0, ob = 0;
+    {
+      HttpClient d2 = HttpClient::CreateUntraced(loop);
+      auto mk = [&](Log& l) {
+        auto h = HandlersFor(l);
+        h.on_complete = [&](OpId o, const HttpTransferResult& r) {
+          ++comps;
+          l.done = true;
+          l.op = o;
+          l.res = r;
+        };
+        return h;
+      };
+      const auto sa =
+          d2.Start({.method = "GET", .url = hang.BaseUrl() + "/a"}, mk(da));
+      const auto sb =
+          d2.Start({.method = "GET", .url = hang.BaseUrl() + "/b"}, mk(db));
+      REQUIRE(sa.has_value());
+      REQUIRE(sb.has_value());
+      oa = *sa;
+      ob = *sb;
+      REQUIRE(PumpLoopFor(loop, 50ms).has_value());
+      CHECK(!da.done);
+      CHECK(!db.done);
+      CHECK(d2.InFlightCount() == 2);
+    }
+    CHECK(comps == 2);
+    CHECK(da.done);
+    CHECK(da.op == oa);
+    CHECK(da.res.error.code == ErrorCode::kCancelled);
+    CHECK(db.done);
+    CHECK(db.op == ob);
+    CHECK(db.res.error.code == ErrorCode::kCancelled);
+    REQUIRE(loop.RunUntil(oa, EventLoop::Now() + 1s).has_value());
+    REQUIRE(loop.RunUntil(ob, EventLoop::Now() + 1s).has_value());
+  }
 
-  CHECK(log.completed);
-  CHECK_FALSE(saw_headers);
-  CHECK(log.chunks.empty());
-  REQUIRE_FALSE(log.outcome.ok());
-  CHECK(log.outcome.error.code == pike::ErrorCode::kProtocolError);
-  CHECK(driver.InFlightCount() == 0);
+  SUBCASE("explicit cancel aborts drip stream; >64 KiB headers fail protocol") {
+    LoopbackHttpServer drip{
+        loop, [](std::string_view) {
+          HttpResponseScript s{
+              .headers = {{"Content-Type", "text/event-stream"}}};
+          for (int i = 0; i < 100; ++i) {
+            s.chunks.push_back("data: drip\r\n\r\n");
+            s.chunk_delays_ms.push_back(25);
+          }
+          return s;
+        }};
+    REQUIRE(drip.ok());
+    HttpClient drv = HttpClient::CreateUntraced(loop);
+    Log log;
+    const auto op = drv.Start(
+        {.method = "GET", .url = drip.BaseUrl() + "/drip"}, HandlersFor(log));
+    REQUIRE(op.has_value());
+    const OpId cop = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(60ms, [&] {
+      CHECK(drv.Cancel(*op));
+      loop.Complete(cop);
+    });
+    REQUIRE(loop.RunUntil(cop, EventLoop::Now() + 5s).has_value());
+    REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+    REQUIRE(log.done);
+    CHECK(log.res.error.code == ErrorCode::kCancelled);
+    CHECK(log.res.bytes_received > 0);
+    CHECK(log.chunks.size() < 100);
+    CHECK(drv.InFlightCount() == 0);
+    CHECK(!drv.Cancel(*op));
+    CHECK(PumpUntil(loop, [&] { return drip.ConnectionCount() == 0; }, 5s));
+
+    LoopbackHttpServer giant{
+        loop, [](std::string_view) {
+          HttpResponseScript s{.chunks = {"never-delivered"}};
+          const std::string val(1024, 'h');
+          for (int i = 0; i < 80; ++i)
+            s.headers.emplace_back("X-Endless-" + std::to_string(i), val);
+          return s;
+        }};
+    REQUIRE(giant.ok());
+    Log gl;
+    bool saw_h = false;
+    auto gh = HandlersFor(gl);
+    gh.on_headers = [&](long, std::span<const HttpHeader>) { saw_h = true; };
+    const auto gop = drv.Start(
+        {.method = "GET", .url = giant.BaseUrl() + "/giant"}, std::move(gh));
+    REQUIRE(gop.has_value());
+    REQUIRE(loop.RunUntil(*gop, EventLoop::Now() + 5s).has_value());
+    CHECK(gl.done);
+    CHECK_FALSE(saw_h);
+    CHECK(gl.chunks.empty());
+    REQUIRE_FALSE(gl.res.ok());
+    CHECK(gl.res.error.code == ErrorCode::kProtocolError);
+    CHECK(drv.InFlightCount() == 0);
+  }
 }

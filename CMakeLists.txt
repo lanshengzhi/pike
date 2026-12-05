@@ -298,3 +298,20 @@ set_source_files_properties(tests/test_main.cpp PROPERTIES
 # Keep pike_tests decoupled from pike and the fake MCP fixture servers so
 # `--target pike_tests` skips relinking `pike` during unit-only L1 runs
 # (scripts/check.sh builds needed runtime binaries on demand).
+
+# ---- On-Demand Offline Microbenchmark Binary (Excluded from Default Builds) ----
+# Links and includes strictly public module interfaces (ADR-0011). Build with:
+#   cmake --build build/release --target pike_bench
+add_executable(pike_bench EXCLUDE_FROM_ALL tests/bench/PikeBench.cpp)
+target_link_libraries(pike_bench
+  PRIVATE
+    pike_support
+    pike_config
+    pike_ai
+    pike_tools
+    pike_session
+    pike_frontend
+    pike_tui
+    pike_compile_options
+)
+pike_enable_fast_build(pike_bench STD)

@@ -1,17 +1,15 @@
-#include "SessionCoordinatorImpl.hpp"
+#include "SessionInternal.hpp"
 
-#include "CompactionRunner.hpp"
-#include "ContextCompaction.hpp"
-#include "ConversationHistory.hpp"
-#include "GeneratedId.hpp"
-#include "JsonlSessionStore.hpp"
-#include "pike/ai/InferenceRequest.hpp"
-#include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/ModelRuntime.hpp"
-#include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
-#include "pike/support/EventLoop.hpp"
-#include "pike/support/ProcDriver.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/ProjectTrust.hpp"
+#include "pike/config/PromptTemplates.hpp"
+#include "pike/config/Settings.hpp"
+#include "pike/config/Skills.hpp"
+#include "pike/session/SessionMcpAttachment.hpp"
+#include "pike/support/OffloadPool.hpp"
+#include "pike/support/Overloaded.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -21,31 +19,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::session {
-
-namespace detail {
+namespace coord_detail {
 
 std::vector<std::string> ProjectLineage(const Lineage& lineage) {
-  return std::vector<std::string>(lineage.begin(), lineage.end());
+  return {lineage.begin(), lineage.end()};
 }
 
 std::vector<ReadLabel> ProjectLabels(const ConversationHistory& history) {
   std::vector<ReadLabel> labels;
   labels.reserve(history.ResolvedLabels().size());
   for (const auto& [target_id, pair] : history.ResolvedLabels()) {
-    labels.push_back(ReadLabel{
-        .target_id = target_id, .label = pair.first, .timestamp = pair.second});
+    labels.push_back({.target_id = target_id,
+                      .label = pair.first,
+                      .timestamp = pair.second});
   }
   std::sort(labels.begin(), labels.end(),
             [](const ReadLabel& a, const ReadLabel& b) {
@@ -57,88 +54,151 @@ std::vector<ReadLabel> ProjectLabels(const ConversationHistory& history) {
 std::vector<ReadRecord> ProjectRecords(const ConversationHistory& history) {
   std::vector<ReadRecord> records;
   records.reserve(history.entries().size());
-  for (const HistoryEntry& entry : history.entries()) {
-    records.push_back(ReadRecord{
-        .id = entry.id,
-        .parent_id = entry.parent_id,
-        .record = entry.record,
-        .timestamp = entry.timestamp,
-    });
+  for (const HistoryEntry& e : history.entries()) {
+    records.push_back({.id = e.id,
+                       .parent_id = e.parent_id,
+                       .record = e.record,
+                       .timestamp = e.timestamp});
   }
   return records;
 }
 
-std::string QueueDeliveryModeName(pike::config::QueueDeliveryMode mode) {
+std::string QueueModeName(pike::config::QueueDeliveryMode mode) {
   return std::string{pike::config::QueueDeliveryModeName(mode)};
 }
 
-}  // namespace detail
-
-namespace {
-
-std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
-  if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-    return outcome.SpawnError("failed to exec subprocess").message;
-  }
-  std::string output = outcome.stdout_data;
-  if (!outcome.stderr_data.empty()) {
-    if (!output.empty() && output.back() != '\n') {
-      output += '\n';
+std::string JoinNonEmpty(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const std::string& p : parts) {
+    if (p.empty()) {
+      continue;
     }
-    output += "[stderr]\n";
-    output += outcome.stderr_data;
-  }
-  if (outcome.stdout_truncated || outcome.stderr_truncated) {
-    output += "\n[output truncated]\n";
-  }
-  return output;
-}
-
-std::string FormatBackgroundJobCompletedMessage(
-    const pike::tools::BackgroundJobCompleted& completed) {
-  const pike::tools::BackgroundJobSummary& summary = completed.summary;
-  const std::optional<std::string_view> sig_name =
-      summary.signal_name.has_value()
-          ? std::optional<std::string_view>{*summary.signal_name}
-          : std::nullopt;
-  std::string out =
-      "Background job " + summary.job_id + " finished (" +
-      pike::tools::bash_kernel::DescribeBashStopStatus(
-          summary.execution_stop, summary.exit_code, summary.signal, sig_name) +
-      "; wall_time_ms=" + std::to_string(summary.wall_time_ms) + ").\n";
-  if (!summary.display_command.empty()) {
-    out += "Command: " + summary.display_command + "\n";
-  }
-  if (summary.spill_path.has_value() && !summary.spill_path->empty()) {
-    out += "Output log: " + *summary.spill_path + "\n";
-  }
-  if (!completed.rendered_output.empty()) {
-    out += "\n";
-    out += completed.rendered_output;
+    if (!out.empty()) {
+      out += "\n\n";
+    }
+    out += p;
   }
   return out;
 }
 
-std::string FormatBackgroundJobCleanupNote(
-    std::span<const pike::tools::BackgroundJobSnapshot> terminated,
-    std::string_view reason) {
-  std::string out = "Terminated ";
-  out += std::to_string(terminated.size());
-  out += terminated.size() == 1U ? " running background job ("
-                                 : " running background jobs (";
-  out += reason;
-  out += "); these jobs are no longer running:\n";
-  for (const pike::tools::BackgroundJobSnapshot& job : terminated) {
-    out += "- " + job.job_id;
-    if (!job.display_command.empty()) {
-      out += ": " + job.display_command;
-    }
-    if (job.spill_path.has_value() && !job.spill_path->empty()) {
-      out += " (log: " + *job.spill_path + ")";
-    }
-    out += "\n";
+void ApplySettingsToConfig(SessionCoordinator::Config& config,
+                           const pike::config::Settings& merged) {
+  config.compaction.enabled = merged.compaction.enabled;
+  config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
+  config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
+  config.compaction.model_overrides = merged.compaction.model_overrides;
+  config.steering_mode = merged.steering_mode;
+  config.follow_up_mode = merged.follow_up_mode;
+  config.auto_retry_enabled = merged.retry.enabled;
+  config.recovery.max_retries =
+      config.env_recovery_max_retries
+          ? *config.env_recovery_max_retries
+          : (merged.retry.enabled ? merged.retry.max_retries : 0);
+  config.recovery.base_retry_delay =
+      std::chrono::milliseconds{merged.retry.base_delay_ms};
+  config.recovery.max_retry_delay =
+      std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
+}
+
+std::optional<std::string> ApplyDefaultThinkingFromSettings(
+    SessionCoordinator::Config& config, const pike::config::Settings& merged,
+    bool history_empty) {
+  if (config.thinking != pike::ai::ThinkingLevel::kOff ||
+      !merged.default_thinking) {
+    return std::nullopt;
   }
-  return out;
+  const auto parsed = pike::ai::ParseThinkingLevel(*merged.default_thinking);
+  if (!parsed) {
+    return std::nullopt;
+  }
+  config.thinking = *parsed;
+  if (history_empty) {
+    return std::string{pike::ai::ThinkingLevelName(*parsed)};
+  }
+  return std::nullopt;
+}
+
+void RebuildSystemPromptForSnapshot(
+    SessionCoordinator::Config& config,
+    const pike::tools::ToolPipeline& pipeline,
+    const pike::config::ResourceSnapshot& snapshot) {
+  std::vector<std::string> selected_tools;
+  std::map<std::string, std::string> tool_snippets;
+  for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
+    selected_tools.push_back(schema.name);
+    if (const std::string_view snippet =
+            pike::tools::BuiltinToolPromptSnippet(schema.name);
+        !snippet.empty()) {
+      tool_snippets.emplace(schema.name, std::string{snippet});
+    }
+  }
+  config.system_prompt_sections = pike::config::BuildSystemPromptSections({
+      .custom_prompt = snapshot.system_prompt,
+      .append_system_prompt = JoinNonEmpty(snapshot.append_system_prompt),
+      .selected_tools = std::move(selected_tools),
+      .tool_snippets = std::move(tool_snippets),
+      .has_mcp_tools =
+          config.mcp_runtime != nullptr && config.mcp_runtime->HasTools(),
+      .mcp_servers_section = config.mcp_runtime != nullptr
+                                 ? config.mcp_runtime->RenderServersSection()
+                                 : std::string{},
+      .cwd = snapshot.cwd,
+      .context_files = snapshot.context_files,
+      .skills = snapshot.skills,
+  });
+  config.system_prompt =
+      pike::config::RenderSystemPromptSections(config.system_prompt_sections);
+}
+
+ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
+                               std::uint64_t reload_generation) {
+  return {
+      .config_dir = snap.config_dir,
+      .project_trusted = snap.trust.trusted,
+      .has_trust_requiring_resources = snap.trust.has_trust_requiring_resources,
+      .enable_skill_commands = snap.settings.merged.tui.enable_skill_commands,
+      .reload_generation = reload_generation,
+      .context_files = snap.context_files,
+      .skills = snap.skills,
+      .prompt_templates = snap.prompt_templates,
+      .themes = snap.themes,
+      .keybindings = snap.keybindings,
+      .settings = snap.settings.merged,
+      .diagnostics = snap.diagnostics,
+  };
+}
+
+void SyncUnknownContextWindowDiagnostic(
+    ReadResources& resources, const SessionCoordinator::Config& config) {
+  std::erase_if(resources.diagnostics,
+                [](const pike::config::ResourceDiagnostic& d) {
+                  return d.scope == "compaction";
+                });
+  if (!config.compaction.enabled || config.model.empty() ||
+      config.compaction.context_window_tokens > 0) {
+    return;
+  }
+  std::string provider_label = config.provider;
+  if (provider_label.empty()) {
+    const std::size_t slash = config.model.find('/');
+    provider_label = (slash != std::string::npos && slash > 0)
+                         ? config.model.substr(0, slash)
+                         : "<name>";
+  }
+  resources.diagnostics.push_back({
+      .severity = pike::config::DiagnosticSeverity::kWarning,
+      .scope = "compaction",
+      .path = !resources.config_dir.empty()
+                  ? (resources.config_dir + "/config.json")
+                  : "config.json",
+      .message =
+          "Proactive compaction disabled for model '" + config.model +
+          "': context_window is unknown (reactive overflow compaction remains "
+          "active). Declare providers." +
+          provider_label +
+          ".models[].context_window in config.json to enable proactive "
+          "compaction.",
+  });
 }
 
 void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
@@ -154,20 +214,46 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
                               : 0;
 }
 
+std::string EffectiveThinkingLevel(const SessionContextSettings& ctx,
+                                   pike::ai::ThinkingLevel fallback) {
+  return (!ctx.thinking_level.empty() && ctx.thinking_level != "off")
+             ? ctx.thinking_level
+             : std::string{pike::ai::ThinkingLevelName(fallback)};
+}
+
 ReadModelBase BuildInitialReadModel(
     const ConversationHistory& history, pike::ai::ModelRuntime& models,
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources) {
-  if (const auto info = models.Catalog().ResolveModel(config.model);
-      info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model)) {
     ApplyModelMetadataToConfig(config, *info);
   }
 
-  const std::optional<std::string> initial_thinking_override =
-      detail::InitializeResourcesForReadModel(
-          history, pipeline, config, resource_loader, current_resources);
+  std::optional<std::string> initial_thinking;
+  if (config.resources) {
+    pike::config::ResourceLoaderOptions opts = *config.resources;
+    if (!history.cwd().empty() && opts.cwd != history.cwd()) {
+      opts.cwd = std::string{history.cwd()};
+      config.resources->cwd = opts.cwd;
+    }
+    resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
+    std::optional<pike::config::ResourceSnapshot> snapshot;
+    if (config.initial_resources && config.initial_resources->cwd == opts.cwd) {
+      snapshot = std::move(*config.initial_resources);
+    } else if (auto loaded = resource_loader->Reload()) {
+      snapshot = std::move(*loaded);
+    }
+    config.initial_resources.reset();
+    if (snapshot) {
+      ApplySettingsToConfig(config, snapshot->settings.merged);
+      initial_thinking = ApplyDefaultThinkingFromSettings(
+          config, snapshot->settings.merged, history.entries().empty());
+      RebuildSystemPromptForSnapshot(config, pipeline, *snapshot);
+      current_resources = std::move(*snapshot);
+    }
+  }
 
   const SessionContextSettings ctx = history.ContextSettings();
   ReadModelBase base;
@@ -181,27 +267,21 @@ ReadModelBase BuildInitialReadModel(
   base.session_name = history.SessionName();
   base.provider = !ctx.provider.empty() ? ctx.provider : config.provider;
   base.model = !ctx.model_id.empty() ? ctx.model_id : config.model;
-  if (initial_thinking_override.has_value()) {
-    base.thinking_level = *initial_thinking_override;
-  } else {
-    base.thinking_level =
-        !ctx.thinking_level.empty() && ctx.thinking_level != "off"
-            ? ctx.thinking_level
-            : std::string{pike::ai::ThinkingLevelName(config.thinking)};
-  }
-  base.steering_mode = detail::QueueDeliveryModeName(config.steering_mode);
-  base.follow_up_mode = detail::QueueDeliveryModeName(config.follow_up_mode);
+  base.thinking_level =
+      initial_thinking.value_or(EffectiveThinkingLevel(ctx, config.thinking));
+  base.steering_mode = QueueModeName(config.steering_mode);
+  base.follow_up_mode = QueueModeName(config.follow_up_mode);
   base.auto_compaction_enabled = config.compaction.enabled;
   base.auto_retry_enabled = config.auto_retry_enabled;
-  base.persisted = store != nullptr ? store->is_persisted() : false;
+  base.persisted = store != nullptr && store->is_persisted();
   base.active_cursor = std::string{history.active_cursor()};
-  base.lineage = detail::ProjectLineage(history.LineageIds());
-  base.records = detail::ProjectRecords(history);
-  base.labels = detail::ProjectLabels(history);
-  if (current_resources.has_value()) {
-    base.resources = detail::ProjectResources(*current_resources, 0);
+  base.lineage = ProjectLineage(history.LineageIds());
+  base.records = ProjectRecords(history);
+  base.labels = ProjectLabels(history);
+  if (current_resources) {
+    base.resources = ProjectResources(*current_resources, 0);
   }
-  detail::SyncUnknownContextWindowDiagnostic(base.resources, config);
+  SyncUnknownContextWindowDiagnostic(base.resources, config);
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
@@ -209,16 +289,160 @@ ReadModelBase BuildInitialReadModel(
   return base;
 }
 
+pike::Task<pike::Result<pike::config::ResourceSnapshot>>
+RunOffloadedResourceReload(pike::OffloadPool& pool,
+                           pike::config::ResourceLoaderOptions opts,
+                           std::optional<bool> session_trust_override,
+                           pike::CancelToken token) {
+  opts.has_ui = false;
+  opts.trust_prompt = {};
+  co_return co_await pool.Run(
+      [opts = std::move(opts), session_trust_override]() mutable {
+        pike::config::ResourceLoader loader{std::move(opts)};
+        loader.SetSessionTrustOverride(session_trust_override);
+        return loader.Reload();
+      },
+      std::move(token));
+}
+
+Result<ConversationHistory> FinishOpenedHistory(ConversationHistory history,
+                                                const SessionOpenSpec& spec) {
+  if (!spec.name.empty()) {
+    PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+  }
+  return history;
+}
+
+std::vector<StoredRecord> HistoryToStoredRecords(
+    const ConversationHistory& history) {
+  std::vector<StoredRecord> records;
+  records.reserve(history.entries().size());
+  std::int64_t seq = 1;
+  for (const HistoryEntry& e : history.entries()) {
+    records.push_back({
+        .id = e.id,
+        .parent_id = e.parent_id,
+        .seq = seq++,
+        .timestamp = e.timestamp,
+        .created_at_ms =
+            detail::ParseIsoTimestampMs(e.timestamp).value_or(detail::NowMs()),
+        .record = e.record,
+    });
+  }
+  return records;
+}
+
+std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
+  if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+    return outcome.SpawnError("failed to exec subprocess").message;
+  }
+  std::string output = outcome.stdout_data;
+  if (!outcome.stderr_data.empty()) {
+    if (!output.empty() && output.back() != '\n') {
+      output += '\n';
+    }
+    output += "[stderr]\n" + outcome.stderr_data;
+  }
+  if (outcome.stdout_truncated || outcome.stderr_truncated) {
+    output += "\n[output truncated]\n";
+  }
+  return output;
+}
+
+std::string FormatBackgroundJobCompletedMessage(
+    const pike::tools::BackgroundJobCompleted& completed) {
+  const auto& s = completed.summary;
+  const auto sig_name = s.signal_name
+                            ? std::optional<std::string_view>{*s.signal_name}
+                            : std::nullopt;
+  std::string out = "Background job " + s.job_id + " finished (" +
+                    pike::tools::bash_kernel::DescribeBashStopStatus(
+                        s.execution_stop, s.exit_code, s.signal, sig_name) +
+                    "; wall_time_ms=" + std::to_string(s.wall_time_ms) + ").\n";
+  if (!s.display_command.empty()) {
+    out += "Command: " + s.display_command + "\n";
+  }
+  if (s.spill_path && !s.spill_path->empty()) {
+    out += "Output log: " + *s.spill_path + "\n";
+  }
+  if (!completed.rendered_output.empty()) {
+    out += "\n" + completed.rendered_output;
+  }
+  return out;
+}
+
+std::string FormatBackgroundJobCleanupNote(
+    std::span<const pike::tools::BackgroundJobSnapshot> terminated,
+    std::string_view reason) {
+  std::string out = "Terminated " + std::to_string(terminated.size()) +
+                    (terminated.size() == 1U ? " running background job ("
+                                             : " running background jobs (") +
+                    std::string{reason} +
+                    "); these jobs are no longer running:\n";
+  for (const auto& job : terminated) {
+    out += "- " + job.job_id;
+    if (!job.display_command.empty()) {
+      out += ": " + job.display_command;
+    }
+    if (job.spill_path && !job.spill_path->empty()) {
+      out += " (log: " + *job.spill_path + ")";
+    }
+    out += "\n";
+  }
+  return out;
+}
+
+bool IsProviderReadyForModel(
+    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
+    std::string_view provider, bool is_mock) {
+  if (is_mock || provider.empty()) {
+    return true;
+  }
+  const auto st = catalog.FindProvider(provider);
+  return !st || st->ready;
+}
+
+std::string SelectFallbackModelKey(
+    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
+    std::span<const pike::ai::ModelInfo> available, bool is_mock) {
+  if (!available.empty()) {
+    if (const auto sel = catalog.ResolveSelection(pike::ai::SelectionSpec{});
+        sel && !sel->model_key.empty() &&
+        IsProviderReadyForModel(catalog, sel->provider, is_mock)) {
+      return sel->model_key;
+    }
+    for (const pike::ai::ModelInfo& m : available) {
+      if (m.kind == pike::ai::ModelKind::kChat) {
+        return (!is_mock && !m.provider.empty()) ? (m.provider + "/" + m.id)
+                                                 : m.id;
+      }
+    }
+    return {};
+  }
+  if (is_mock) {
+    return {};
+  }
+  const std::string def = catalog.DefaultModel();
+  if (def.empty()) {
+    return {};
+  }
+  const auto info = catalog.ResolveModel(def);
+  if (!info || info->provider.empty()) {
+    return {};
+  }
+  const auto st = catalog.FindProvider(info->provider);
+  return (st && st->ready) ? def : std::string{};
+}
+
 enum class CommandAdmission : std::uint8_t {
   kAlways = 0,
   kOpenSession,
-  kIdleOnly,
+  kIdleOnly
 };
 
 CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
   return std::visit(
-      [](const auto& value) -> CommandAdmission {
-        using T = std::decay_t<decltype(value)>;
+      []<typename T>(const T& value) -> CommandAdmission {
         if constexpr (std::is_same_v<T, InterruptRun> ||
                       std::is_same_v<T, AbortRetry> ||
                       std::is_same_v<T, AbortUserBash> ||
@@ -233,34 +457,208 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, UpdateUserSettings> ||
                              std::is_same_v<T, SetSessionName>) {
           return CommandAdmission::kOpenSession;
-        } else if constexpr (std::is_same_v<T, SwitchBranch> ||
-                             std::is_same_v<T, RunUserBash> ||
-                             std::is_same_v<T, SwitchModel> ||
-                             std::is_same_v<T, CompactSession> ||
-                             std::is_same_v<T, AppendBranchSummary> ||
-                             std::is_same_v<T, NewSession> ||
-                             std::is_same_v<T, ResumeSession> ||
-                             std::is_same_v<T, SetEntryLabel> ||
-                             std::is_same_v<T, ForkSession> ||
-                             std::is_same_v<T, CloneSession> ||
-                             std::is_same_v<T, ImportSession> ||
-                             std::is_same_v<T, ExportSession> ||
-                             std::is_same_v<T, SetProjectTrust> ||
-                             std::is_same_v<T, ReloadResources> ||
-                             std::is_same_v<T, CloseSession>) {
-          return CommandAdmission::kIdleOnly;
         } else if constexpr (std::is_same_v<T, ManageMcp>) {
           return value.action == McpAction::kSync
                      ? CommandAdmission::kOpenSession
                      : CommandAdmission::kIdleOnly;
         } else {
-          static_assert(false, "unhandled session command admission");
+          return CommandAdmission::kIdleOnly;
         }
       },
       command);
 }
 
-}  // namespace
+std::string FormatMcpStartupStatus(
+    const std::vector<pike::tools::McpServerSnapshot>& snapshots) {
+  if (snapshots.empty()) {
+    return {};
+  }
+  std::size_t connected = 0, failed = 0, needs_auth = 0;
+  for (const auto& s : snapshots) {
+    switch (s.state) {
+      case pike::tools::McpServerState::kConnected:
+        ++connected;
+        break;
+      case pike::tools::McpServerState::kFailed:
+        ++failed;
+        break;
+      case pike::tools::McpServerState::kNeedsAuth:
+        ++needs_auth;
+        break;
+      case pike::tools::McpServerState::kDisabled:
+        break;
+    }
+  }
+  if (connected == 0 && failed == 0 && needs_auth == 0) {
+    return {};
+  }
+  std::string msg = "MCP: " + std::to_string(connected) + "/" +
+                    std::to_string(snapshots.size()) + " connected";
+  if (needs_auth > 0) {
+    msg += ", " + std::to_string(needs_auth) + " needs auth";
+  }
+  if (failed > 0) {
+    msg += ", " + std::to_string(failed) + " failed";
+  }
+  return msg;
+}
+
+}  // namespace coord_detail
+
+void SessionCoordinator::Impl::FinalizeUserBash(
+    pike::WeakHandle<Impl> weak, UserBashRecord record,
+    const std::optional<std::string>& request_id) {
+  Impl* self = weak.Get();
+  if (self == nullptr) {
+    return;
+  }
+  const auto committed = self->CommitRecord(ConversationRecord{record});
+  self = weak.Get();
+  if (self == nullptr) {
+    return;
+  }
+  self->Publish(UserBashFinished{
+      .request_id = request_id,
+      .record = std::move(record),
+      .persist_error = committed ? std::string{} : committed.error().message,
+  });
+  if (auto* live = weak.Get()) {
+    live->MaybeStartNextQueuedPrompt();
+  }
+}
+
+// ---- SessionCoordinator::Impl::Owned ----------------------------------------
+
+Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
+    std::string_view session_id_or_path,
+    std::unique_ptr<JsonlSessionStore>* previous_external_out) {
+  if (session_id_or_path.ends_with(".jsonl") ||
+      session_id_or_path.find('/') != std::string_view::npos ||
+      session_id_or_path.find('\\') != std::string_view::npos) {
+    const std::string norm =
+        detail::NormalizePath(session_id_or_path, store->cwd());
+    const std::string parent_dir =
+        std::filesystem::path{norm}.parent_path().string();
+    if (!parent_dir.empty() && store->is_persisted() &&
+        !detail::PathsEqual(parent_dir, store->session_dir())) {
+      PIKE_ASSIGN_OR_RETURN(JsonlSessionStore opened,
+                            JsonlSessionStore::Open(parent_dir, store->cwd()));
+      auto staged = std::make_unique<JsonlSessionStore>(std::move(opened));
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                            ConversationHistory::Load(*staged, norm));
+      if (previous_external_out != nullptr) {
+        *previous_external_out = std::move(external_store);
+      }
+      external_store = std::move(staged);
+      store = external_store.get();
+      return loaded;
+    }
+    return ConversationHistory::Load(*store, norm);
+  }
+  return ConversationHistory::Load(*store, session_id_or_path);
+}
+
+Result<ConversationHistory>
+SessionCoordinator::Impl::Owned::OpenExistingHistory(
+    const SessionOpenSpec& spec) {
+  if (spec.session_arg.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path or id must not be empty");
+  }
+  if (spec.session_arg.ends_with(".jsonl")) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory h, LoadHistory(spec.session_arg));
+    return coord_detail::FinishOpenedHistory(std::move(h), spec);
+  }
+  if (!store->is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory h,
+                          ConversationHistory::Load(*store, spec.session_arg));
+    return coord_detail::FinishOpenedHistory(std::move(h), spec);
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      ResolvedSessionPath resolved,
+      ResolveSessionPath(spec.session_arg, spec.cwd, spec.session_dir));
+  if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+    return Fail(ErrorCode::kNotFound,
+                "session '" + spec.session_arg + "' does not exist");
+  }
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory h, LoadHistory(resolved.path));
+  return coord_detail::FinishOpenedHistory(std::move(h), spec);
+}
+
+Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
+    const SessionOpenSpec& spec, std::string_view session_dir_arg) {
+  switch (spec.mode) {
+    case SessionOpenSpec::Mode::kNew:
+    case SessionOpenSpec::Mode::kInMemory:
+      return ConversationHistory::Create(*store, spec.name, spec.session_id,
+                                         spec.parent_session_id, spec.cwd);
+    case SessionOpenSpec::Mode::kContinue: {
+      PIKE_ASSIGN_OR_RETURN(auto most_recent,
+                            FindMostRecentSession(spec.cwd, session_dir_arg));
+      if (!most_recent) {
+        return ConversationHistory::Create(*store, spec.name, spec.session_id,
+                                           spec.parent_session_id, spec.cwd);
+      }
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory h, LoadHistory(*most_recent));
+      return coord_detail::FinishOpenedHistory(std::move(h), spec);
+    }
+    case SessionOpenSpec::Mode::kOpen:
+      return OpenExistingHistory(spec);
+    case SessionOpenSpec::Mode::kFork: {
+      if (spec.session_arg.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "--fork requires a session path or id");
+      }
+      if (!spec.session_id.empty()) {
+        PIKE_ASSIGN_OR_RETURN(
+            auto existing,
+            FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
+        if (existing) {
+          return Fail(
+              ErrorCode::kAlreadyExists,
+              "session already exists with id '" + spec.session_id + "'");
+        }
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          ResolvedSessionPath resolved,
+          ResolveSessionPath(spec.session_arg, spec.cwd, session_dir_arg));
+      if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+        return Fail(ErrorCode::kNotFound,
+                    "no session found matching '" + spec.session_arg + "'");
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          std::string forked_path,
+          store->ForkSession(resolved.path, spec.cwd, spec.session_id));
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory h,
+                            ConversationHistory::Load(*store, forked_path));
+      return coord_detail::FinishOpenedHistory(std::move(h), spec);
+    }
+    case SessionOpenSpec::Mode::kSessionId: {
+      if (spec.session_id.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "--session-id requires a valid session id");
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          auto existing,
+          FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
+      if (existing) {
+        PIKE_ASSIGN_OR_RETURN(ConversationHistory h, LoadHistory(*existing));
+        return coord_detail::FinishOpenedHistory(std::move(h), spec);
+      }
+      if (auto exact = store->FindFileForSessionId(spec.session_id)) {
+        PIKE_ASSIGN_OR_RETURN(ConversationHistory h,
+                              ConversationHistory::Load(*store, *exact));
+        return coord_detail::FinishOpenedHistory(std::move(h), spec);
+      }
+      return ConversationHistory::Create(*store, spec.name, spec.session_id,
+                                         spec.parent_session_id, spec.cwd);
+    }
+  }
+  return ConversationHistory::Create(*store, spec.name, spec.session_id,
+                                     spec.parent_session_id, spec.cwd);
+}
+
+// ---- SessionCoordinator::Impl core ------------------------------------------
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
                                pike::ai::ModelRuntime& models_ref,
@@ -274,9 +672,9 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
-      broker(BuildInitialReadModel(history, models, pipeline, config,
-                                   owned->store, resource_loader,
-                                   current_resources)) {
+      broker(coord_detail::BuildInitialReadModel(
+          history, models, pipeline, config, owned->store, resource_loader,
+          current_resources)) {
   FinishConstruction();
 }
 
@@ -285,8 +683,6 @@ void SessionCoordinator::Impl::FinishConstruction() {
     config.system_prompt =
         pike::config::RenderSystemPromptSections(config.system_prompt_sections);
   }
-  // A host that pins a working directory but loads a session recorded in
-  // another directory follows the session's cwd.
   if (const std::string& cwd = broker.State().cwd;
       !config.user_bash_working_directory.empty() && !cwd.empty() &&
       cwd != config.user_bash_working_directory) {
@@ -313,19 +709,16 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   pending_tools_added.clear();
-  const std::optional<pike::ai::ModelInfo> info =
-      models.Catalog().ResolveModel(config.model);
-  return pike::tools::ToolBatchContext{
+  const auto info = models.Catalog().ResolveModel(config.model);
+  return {
       .bash_session_env = BuildBashSessionEnv(),
-      .supports_image_input = info.has_value() && info->SupportsImageInput(),
+      .supports_image_input = info && info->SupportsImageInput(),
   };
 }
 
 std::vector<pike::ai::ToolSchema>
 SessionCoordinator::Impl::TakePendingToolsAdded() {
-  std::vector<pike::ai::ToolSchema> added = std::move(pending_tools_added);
-  pending_tools_added.clear();
-  return added;
+  return std::exchange(pending_tools_added, {});
 }
 
 void SessionCoordinator::Impl::OnPromptRunFinished(
@@ -333,11 +726,7 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
   if (active_run.get() == run_ptr) {
     active_run.reset();
   }
-  if (error.has_value()) {
-    last_run_error = std::move(*error);
-  } else {
-    last_run_error.reset();
-  }
+  last_run_error = std::move(error);
 }
 
 void SessionCoordinator::Impl::AttachPipelineObservers() {
@@ -346,124 +735,98 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
       [weak](const pike::tools::ToolCallRequest& call,
              pike::tools::ToolPipeline::ExecutionPhase phase) {
         Impl* self = weak.Get();
-        if (self == nullptr) {
+        if (!self) {
           return;
         }
         if (phase == pike::tools::ToolPipeline::ExecutionPhase::kStarted) {
-          self->Publish(ToolStarted{.tool = ActiveToolExecution{
-                                        .tool_call_id = call.id,
-                                        .tool_name = call.name,
-                                        .arguments_json = call.arguments,
-                                    }});
+          self->Publish(
+              ToolStarted{.tool = {.tool_call_id = call.id,
+                                   .tool_name = call.name,
+                                   .arguments_json = call.arguments}});
         } else {
           self->Publish(
               ToolPhaseChanged{.tool_call_id = call.id, .running = false});
         }
       });
   pipeline.SetOutputObserver([weak](const pike::tools::ToolOutputChunk& chunk) {
-    Impl* self = weak.Get();
-    if (self == nullptr) {
-      return;
+    if (Impl* self = weak.Get()) {
+      self->Publish(ToolOutputDelta{
+          .tool_call_id = chunk.tool_call_id,
+          .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
+                        ? ReadToolStream::kStdout
+                        : ReadToolStream::kStderr,
+          .text = chunk.text,
+      });
     }
-    self->Publish(ToolOutputDelta{
-        .tool_call_id = chunk.tool_call_id,
-        .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
-                      ? ReadToolStream::kStdout
-                      : ReadToolStream::kStderr,
-        .text = chunk.text,
-    });
   });
   pipeline.SetProgressObserver(
-      [weak](const pike::tools::ToolProgressUpdate& update) {
-        Impl* self = weak.Get();
-        if (self == nullptr ||
-            self->broker.State().status == SessionStatus::kClosed) {
-          return;
+      [weak](const pike::tools::ToolProgressUpdate& u) {
+        if (Impl* self = weak.Get();
+            self && self->broker.State().status != SessionStatus::kClosed) {
+          self->Publish(ToolProgressUpdated{.tool_call_id = u.tool_call_id,
+                                            .progress_json = u.progress_json});
         }
-        self->Publish(ToolProgressUpdated{
-            .tool_call_id = update.tool_call_id,
-            .progress_json = update.progress_json,
-        });
       });
   pipeline.SetToolsActivatedObserver(
       [weak](const std::vector<pike::ai::ToolSchema>& added) {
-        Impl* self = weak.Get();
-        if (self == nullptr || added.empty()) {
-          return;
-        }
-        for (const pike::ai::ToolSchema& schema : added) {
-          self->pending_tools_added.push_back(schema);
+        if (Impl* self = weak.Get(); self && !added.empty()) {
+          self->pending_tools_added.insert(self->pending_tools_added.end(),
+                                           added.begin(), added.end());
         }
       });
   pipeline.SetBackgroundJobStartedObserver(
       [weak](const pike::tools::BackgroundJobSnapshot& snap) {
-        Impl* self = weak.Get();
-        if (self == nullptr ||
-            self->broker.State().status == SessionStatus::kClosed) {
-          return;
+        if (Impl* self = weak.Get();
+            self && self->broker.State().status != SessionStatus::kClosed) {
+          self->Publish(BackgroundJobStarted{.job = snap});
         }
-        self->Publish(BackgroundJobStarted{.job = snap});
       });
   pipeline.SetBackgroundJobCompletedObserver(
       [weak](const pike::tools::BackgroundJobCompleted& completed) {
-        Impl* self = weak.Get();
-        if (self == nullptr) {
-          return;
+        if (Impl* self = weak.Get()) {
+          self->HandleBackgroundJobCompleted(completed);
         }
-        self->HandleBackgroundJobCompleted(completed);
       });
 }
 
 void SessionCoordinator::Impl::EnqueueSyntheticFollowUp(
     std::string kind, std::string text, std::string details_json) {
-  std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
-  queued.push_back(QueuedPrompt{
-      .id = next_queued_prompt_id++,
-      .delivery = PromptDelivery::kFollowUp,
-      .text = text,
-      .raw_text = std::move(text),
-      .synthetic = true,
-      .synthetic_kind = std::move(kind),
-      .details_json = std::move(details_json),
-  });
+  auto queued = broker.State().queued_prompts;
+  queued.push_back({.id = next_queued_prompt_id++,
+                    .delivery = PromptDelivery::kFollowUp,
+                    .text = text,
+                    .raw_text = std::move(text),
+                    .synthetic = true,
+                    .synthetic_kind = std::move(kind),
+                    .details_json = std::move(details_json)});
   PublishQueue(std::move(queued));
 }
 
 void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
     const pike::tools::BackgroundJobCompleted& completed) {
   const auto weak = lifetime.Weak();
-  const pike::tools::BackgroundJobSummary& summary = completed.summary;
+  const auto& summary = completed.summary;
   Publish(BackgroundJobFinished{.job = summary});
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
+      summary.stopped_by_request) {
     return;
   }
-  // Explicit stop requests (via `bash_stop` tool or operator
-  // `StopBackgroundJob`) already report their terminal status directly and do
-  // not trigger an automatic synthetic wakeup turn.
-  if (summary.stopped_by_request) {
-    return;
-  }
-
-  // Strictly bypass ExpandUserPrompt so command text or output containing
-  // `/slash` or template syntax is never expanded.
-  std::string body = FormatBackgroundJobCompletedMessage(completed);
+  std::string body =
+      coord_detail::FormatBackgroundJobCompletedMessage(completed);
   if (broker.State().turn_settled() && !HasActiveWork()) {
     last_run_error.reset();
-    const std::string label =
-        "[background job " + summary.job_id + " completed]";
-    Publish(PromptAdmitted{.prompt = label, .synthetic = true});
+    Publish(PromptAdmitted{
+        .prompt = "[background job " + summary.job_id + " completed]",
+        .synthetic = true});
     if (!weak.Alive()) {
       return;
     }
-    StartSyntheticPromptRun(RuntimeContextDeltaRecord{
-        .kind = "background_job_completed",
-        .content = std::move(body),
-        .timestamp_ms = detail::NowMs(),
-        .details_json = summary.details_json,
-    });
+    StartSyntheticPromptRun({.kind = "background_job_completed",
+                             .content = std::move(body),
+                             .timestamp_ms = detail::NowMs(),
+                             .details_json = summary.details_json});
     return;
   }
-
   EnqueueSyntheticFollowUp("background_job_completed", std::move(body),
                            summary.details_json);
 }
@@ -475,7 +838,7 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
       broker.State().queued_prompts.empty()) {
     return;
   }
-  std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
+  auto queued = broker.State().queued_prompts;
   QueuedPrompt next = std::move(queued.front());
   queued.erase(queued.begin());
   PublishQueue(std::move(queued));
@@ -486,50 +849,43 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   last_run_error.reset();
   if (next.synthetic) {
     const std::string kind = next.synthetic_kind.empty()
-                                 ? std::string{"background_job_completed"}
+                                 ? "background_job_completed"
                                  : std::move(next.synthetic_kind);
-    const std::string label = kind == "background_job_completed"
-                                  ? std::string{"[background job completed]"}
-                                  : ("[" + kind + "]");
-    Publish(PromptAdmitted{.prompt = label, .synthetic = true});
-    if (!weak.Alive()) {
-      return;
+    Publish(PromptAdmitted{.prompt = kind == "background_job_completed"
+                                         ? "[background job completed]"
+                                         : ("[" + kind + "]"),
+                           .synthetic = true});
+    if (weak.Alive()) {
+      StartSyntheticPromptRun({.kind = kind,
+                               .content = std::move(next.text),
+                               .timestamp_ms = detail::NowMs(),
+                               .details_json = std::move(next.details_json)});
     }
-    StartSyntheticPromptRun(RuntimeContextDeltaRecord{
-        .kind = kind,
-        .content = std::move(next.text),
-        .timestamp_ms = detail::NowMs(),
-        .details_json = std::move(next.details_json),
-    });
     return;
   }
   Publish(PromptAdmitted{.prompt = next.text});
-  if (!weak.Alive()) {
-    return;
+  if (weak.Alive()) {
+    StartPromptRun(next.text, std::move(next.images));
   }
-  StartPromptRun(next.text, std::move(next.images));
 }
 
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
     const {
-  const std::optional<pike::ai::ModelInfo> info =
-      models.Catalog().ResolveModel(config.model);
-  pike::tools::BashSessionEnv env;
-  env.session_id = std::string{history.session_id()};
-  env.session_locator = std::string{history.session_locator()};
-  env.model = config.model;
-  env.reasoning_level =
-      std::string{pike::ai::ThinkingLevelName(config.thinking)};
-  if (info.has_value() && !info->provider.empty()) {
-    env.provider = info->provider;
-  }
-  return env;
+  const auto info = models.Catalog().ResolveModel(config.model);
+  return {
+      .session_id = std::string{history.session_id()},
+      .session_locator = std::string{history.session_locator()},
+      .model = config.model,
+      .reasoning_level =
+          std::string{pike::ai::ThinkingLevelName(config.thinking)},
+      .provider = (info && !info->provider.empty()) ? info->provider : "",
+  };
 }
 
 void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
   std::vector<std::string> to_activate;
   for (const HistoryEntry* entry : history.ActiveLineage()) {
-    if (entry == nullptr) {
+    if (!entry) {
       continue;
     }
     if (const auto* delta =
@@ -537,7 +893,7 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
       for (const std::string& removed : delta->removed_tools) {
         std::erase(to_activate, removed);
       }
-      for (const pike::ai::ToolSchema& schema : delta->added_tools) {
+      for (const auto& schema : delta->added_tools) {
         if (!schema.name.empty() &&
             std::find(to_activate.begin(), to_activate.end(), schema.name) ==
                 to_activate.end()) {
@@ -556,20 +912,16 @@ SessionCoordinator::Impl::FindPromptSections(
     return nullptr;
   }
   const auto it = prompt_sections_by_record_id.find(std::string{record_id});
-  if (it == prompt_sections_by_record_id.end()) {
-    return nullptr;
-  }
-  return &it->second;
+  return it != prompt_sections_by_record_id.end() ? &it->second : nullptr;
 }
 
 void SessionCoordinator::Impl::RecordPromptSections(
     std::string record_id,
     std::vector<pike::config::SystemPromptSection> sections) {
-  if (record_id.empty() || sections.empty()) {
-    return;
+  if (!record_id.empty() && !sections.empty()) {
+    prompt_sections_by_record_id.insert_or_assign(std::move(record_id),
+                                                  std::move(sections));
   }
-  prompt_sections_by_record_id.insert_or_assign(std::move(record_id),
-                                                std::move(sections));
 }
 
 Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
@@ -577,32 +929,27 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
   if (records.empty()) {
     return std::vector<std::string>{};
   }
-  const std::size_t before_count = history.entries().size();
+  const std::size_t before = history.entries().size();
   const std::string before_file = broker.State().session_locator;
   PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
                         history.AppendBatch(records));
-  const std::string after_file{history.session_locator()};
-  if (after_file != before_file) {
+  if (const std::string after_file{history.session_locator()};
+      after_file != before_file) {
     Publish(SessionSettingsChanged{.session_locator = after_file});
   }
-  // Publish every newly appended entry in exact revision order.
-  for (std::size_t idx = before_count; idx < history.entries().size(); ++idx) {
-    const HistoryEntry& entry = history.entries()[idx];
-    if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
-      Publish(ToolCompleted{
-          .tool_call_id = tool->tool_call_id,
-          .record_id = entry.id,
-          .parent_id = entry.parent_id,
-          .record = entry.record,
-          .timestamp = entry.timestamp,
-      });
+  for (std::size_t idx = before; idx < history.entries().size(); ++idx) {
+    const HistoryEntry& e = history.entries()[idx];
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&e.record)) {
+      Publish(ToolCompleted{.tool_call_id = tool->tool_call_id,
+                            .record_id = e.id,
+                            .parent_id = e.parent_id,
+                            .record = e.record,
+                            .timestamp = e.timestamp});
     } else {
-      Publish(RecordAppended{
-          .record_id = entry.id,
-          .parent_id = entry.parent_id,
-          .record = entry.record,
-          .timestamp = entry.timestamp,
-      });
+      Publish(RecordAppended{.record_id = e.id,
+                             .parent_id = e.parent_id,
+                             .record = e.record,
+                             .timestamp = e.timestamp});
     }
   }
   return ids;
@@ -611,8 +958,7 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
     const ConversationRecord& record) {
   PIKE_ASSIGN_OR_RETURN(
-      std::vector<std::string> ids,
-      CommitRecords(std::span<const ConversationRecord>{&record, 1}));
+      auto ids, CommitRecords(std::span<const ConversationRecord>{&record, 1}));
   return ids.empty() ? std::string{} : std::move(ids.back());
 }
 
@@ -625,25 +971,21 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(
   if (broker.State().queued_prompts.size() >= config.max_queued_prompts) {
     return Fail(ErrorCode::kInvalidArgument, "prompt queue is full");
   }
-  std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
-  queued.push_back(QueuedPrompt{
-      .id = next_queued_prompt_id++,
-      .delivery = command.delivery,
-      .text = ExpandUserPrompt(command.prompt),
-      .raw_text = command.prompt,
-      .images = command.images,
-  });
+  auto queued = broker.State().queued_prompts;
+  queued.push_back({.id = next_queued_prompt_id++,
+                    .delivery = command.delivery,
+                    .text = ExpandUserPrompt(command.prompt),
+                    .raw_text = command.prompt,
+                    .images = command.images});
   PublishQueue(std::move(queued));
   return Ok();
 }
 
 std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
     PromptDelivery delivery) {
-  const pike::config::QueueDeliveryMode mode =
-      delivery == PromptDelivery::kSteer ? config.steering_mode
-                                         : config.follow_up_mode;
-  std::vector<QueuedPrompt> taken;
-  std::vector<QueuedPrompt> remaining;
+  const auto mode = delivery == PromptDelivery::kSteer ? config.steering_mode
+                                                       : config.follow_up_mode;
+  std::vector<QueuedPrompt> taken, remaining;
   remaining.reserve(broker.State().queued_prompts.size());
   for (const QueuedPrompt& item : broker.State().queued_prompts) {
     if (item.delivery == delivery &&
@@ -658,6 +1000,337 @@ std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
   }
   return taken;
 }
+
+// ---- Resource & MCP sync ----------------------------------------------------
+
+void SessionCoordinator::Impl::EnsureResourceLoader() {
+  if (resource_loader) {
+    return;
+  }
+  auto opts = config.resources.value_or(pike::config::ResourceLoaderOptions{});
+  if (opts.cwd.empty() && !broker.State().cwd.empty()) {
+    opts.cwd = broker.State().cwd;
+  }
+  resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
+}
+
+void SessionCoordinator::Impl::ApplySettingsToRuntime(
+    const pike::config::Settings& merged) {
+  coord_detail::ApplySettingsToConfig(config, merged);
+}
+
+void SessionCoordinator::Impl::RebuildSystemPromptSections() {
+  if (current_resources) {
+    coord_detail::RebuildSystemPromptForSnapshot(config, pipeline,
+                                                 *current_resources);
+  }
+}
+
+void SessionCoordinator::Impl::ApplyResourceSnapshot(
+    pike::config::ResourceSnapshot snapshot) {
+  const auto& merged = snapshot.settings.merged;
+  ApplySettingsToRuntime(merged);
+  auto updated_thinking = coord_detail::ApplyDefaultThinkingFromSettings(
+      config, merged, history.entries().empty());
+  coord_detail::RebuildSystemPromptForSnapshot(config, pipeline, snapshot);
+  ++reload_generation;
+  ReadResources projected =
+      coord_detail::ProjectResources(snapshot, reload_generation);
+  coord_detail::SyncUnknownContextWindowDiagnostic(projected, config);
+  current_resources = std::move(snapshot);
+  Publish(ResourcesReloaded{.resources = std::move(projected),
+                            .thinking_level = std::move(updated_thinking)});
+}
+
+std::string SessionCoordinator::Impl::ExpandUserPrompt(std::string_view text) {
+  if (!current_resources) {
+    return std::string{text};
+  }
+  std::string expanded{text};
+  if (current_resources->settings.merged.tui.enable_skill_commands) {
+    expanded =
+        pike::config::ExpandSkillCommand(expanded, current_resources->skills);
+  }
+  return pike::config::ExpandPromptTemplate(
+      expanded, current_resources->prompt_templates);
+}
+
+void SessionCoordinator::Impl::CancelInFlightMcpWork() {
+  const auto weak = lifetime.Weak();
+  active_reload.Cancel();
+  if (weak.Alive()) {
+    active_mcp.Cancel();
+  }
+}
+
+void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
+  ReadResources updated = broker.State().resources;
+  coord_detail::SyncUnknownContextWindowDiagnostic(updated, config);
+  if (updated.diagnostics != broker.State().resources.diagnostics) {
+    Publish(ResourcesReloaded{.resources = std::move(updated)});
+  }
+}
+
+void SessionCoordinator::Impl::FinishReloadWithSnapshot(
+    pike::config::ResourceSnapshot next) {
+  if (!lifetime.Alive()) {
+    return;
+  }
+  const auto weak = lifetime.Weak();
+  if (config.mcp_runtime == nullptr) {
+    ApplyResourceSnapshot(std::move(next));
+    if (Impl* live = weak.Get()) {
+      live->MaybeStartNextQueuedPrompt();
+    }
+    return;
+  }
+  const std::uint64_t gen = active_reload.Begin();
+  auto next_ptr =
+      std::make_shared<pike::config::ResourceSnapshot>(std::move(next));
+  auto cancel = config.mcp_runtime->StartReload(
+      next_ptr->trust.trusted,
+      [weak, gen, next_ptr](pike::Result<std::size_t> mcp_res) {
+        Impl* self = weak.Get();
+        if (!self || !self->active_reload.IsCurrent(gen)) {
+          return;
+        }
+        self->active_reload.Clear(gen);
+        if (!mcp_res) {
+          next_ptr->diagnostics.push_back(
+              {.severity = pike::config::DiagnosticSeverity::kError,
+               .scope = "mcp",
+               .message = mcp_res.error().message});
+        }
+        self->ApplyResourceSnapshot(std::move(*next_ptr));
+        self = weak.Get();
+        if (self == nullptr) {
+          return;
+        }
+        if (self->config.mcp_runtime != nullptr) {
+          self->Publish(McpStateUpdated{
+              .servers = self->config.mcp_runtime->SnapshotServers()});
+        }
+        if (Impl* live = weak.Get()) {
+          live->MaybeStartNextQueuedPrompt();
+        }
+      });
+  if (weak.Alive() && active_reload.IsCurrent(gen) && cancel) {
+    active_reload.AttachCancel(gen, std::move(cancel));
+  }
+}
+
+// ---- Lifecycle ops ----------------------------------------------------------
+
+void SessionCoordinator::Impl::PublishSessionReplaced(
+    std::string reason, std::string forked_editor_text) {
+  const std::string previous_cwd = broker.State().cwd;
+  prompt_sections_by_record_id.clear();
+  const SessionContextSettings ctx = history.ContextSettings();
+  Publish(SessionReplaced{
+      .reason = std::move(reason),
+      .session_id = std::string{history.session_id()},
+      .session_timestamp = history.header().timestamp,
+      .session_locator = std::string{history.session_locator()},
+      .session_dir = (owned && owned->store)
+                         ? std::string{owned->store->session_dir()}
+                         : std::string{},
+      .cwd = std::string{history.cwd()},
+      .parent_session = std::string{history.parent_session()},
+      .session_name = history.SessionName(),
+      .provider = !ctx.provider.empty() ? ctx.provider : config.provider,
+      .model = !ctx.model_id.empty() ? ctx.model_id : config.model,
+      .thinking_level =
+          coord_detail::EffectiveThinkingLevel(ctx, config.thinking),
+      .persisted = owned && owned->store && owned->store->is_persisted(),
+      .active_cursor = std::string{history.active_cursor()},
+      .lineage = coord_detail::ProjectLineage(history.LineageIds()),
+      .records = coord_detail::ProjectRecords(history),
+      .labels = coord_detail::ProjectLabels(history),
+      .forked_editor_text = std::move(forked_editor_text),
+  });
+  if (const std::string_view next_cwd = history.cwd();
+      next_cwd != previous_cwd) {
+    SyncRuntimeWorkspace(next_cwd);
+  }
+  SyncActiveToolsFromHistory();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitNewSession(
+    const NewSession& command) {
+  const auto weak = lifetime.Weak();
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
+                        ConversationHistory::Create(
+                            *owned->store, command.name, command.session_id,
+                            command.parent_session, history.cwd()));
+  TerminateBackgroundJobsForLeave("new_session", true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  owned->history = std::move(next);
+  PublishSessionReplaced("new");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitResumeSession(
+    const ResumeSession& command) {
+  const auto weak = lifetime.Weak();
+  if (command.session_path_or_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path or id must not be empty");
+  }
+  if (!owned || !owned->store) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot resume persisted sessions on a detached history");
+  }
+  std::unique_ptr<JsonlSessionStore> previous_external;
+  std::optional<ConversationHistory> loaded;
+  if (!owned->store->is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(
+        loaded,
+        ConversationHistory::Load(*owned->store, command.session_path_or_id));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(
+        ResolvedSessionPath resolved,
+        ResolveSessionPath(command.session_path_or_id, history.cwd(),
+                           owned->store->session_dir()));
+    if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+      return Fail(
+          ErrorCode::kNotFound,
+          "session '" + command.session_path_or_id + "' does not exist");
+    }
+    PIKE_ASSIGN_OR_RETURN(
+        loaded, owned->LoadHistory(resolved.path, &previous_external));
+  }
+  TerminateBackgroundJobsForLeave("resume_session", true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  owned->history = std::move(*loaded);
+  PublishSessionReplaced("resume");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitForkSession(
+    const ForkSession& command) {
+  const auto weak = lifetime.Weak();
+  std::string target_leaf_id;
+  std::string forked_editor_text;
+  if (!command.entry_id.empty()) {
+    const HistoryEntry* selected = history.Find(command.entry_id);
+    if (!selected) {
+      return Fail(ErrorCode::kNotFound,
+                  "entry '" + command.entry_id + "' not found for forking");
+    }
+    if (command.at_entry) {
+      target_leaf_id = selected->id;
+    } else {
+      const auto* user = std::get_if<UserPromptRecord>(&selected->record);
+      if (!user) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "entry '" + command.entry_id +
+                        "' is not a user message for before-entry forking");
+      }
+      target_leaf_id = selected->parent_id;
+      forked_editor_text = user->text;
+    }
+  }
+  TerminateBackgroundJobsForLeave("fork_session", true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  if (command.entry_id.empty()) {
+    target_leaf_id = std::string{history.active_cursor()};
+  }
+  const std::string prev_loc{history.session_locator().empty()
+                                 ? history.session_id()
+                                 : history.session_locator()};
+  if (target_leaf_id.empty()) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
+                          ConversationHistory::Create(*owned->store, {}, {},
+                                                      prev_loc, history.cwd()));
+    owned->history = std::move(next);
+  } else {
+    std::vector<std::pair<std::string, ConversationRecord>> branch_entries;
+    for (const HistoryEntry* e : history.BranchLineage(target_leaf_id)) {
+      branch_entries.emplace_back(e->id, e->record);
+    }
+    PIKE_ASSIGN_OR_RETURN(std::string forked_ref,
+                          owned->store->CreateBranchedSession(
+                              history.header(), prev_loc, branch_entries,
+                              history.ResolvedLabels()));
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                          ConversationHistory::Load(*owned->store, forked_ref));
+    owned->history = std::move(loaded);
+  }
+  PublishSessionReplaced("fork", std::move(forked_editor_text));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitCloneSession(
+    const CloneSession& /*command*/) {
+  const auto weak = lifetime.Weak();
+  TerminateBackgroundJobsForLeave("clone_session", true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  const std::string prev_loc{history.session_locator().empty()
+                                 ? history.session_id()
+                                 : history.session_locator()};
+  if (history.entries().empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory next,
+        ConversationHistory::Create(*owned->store, history.SessionName(), {},
+                                    prev_loc, history.cwd()));
+    owned->history = std::move(next);
+  } else {
+    const auto all = coord_detail::HistoryToStoredRecords(history);
+    PIKE_ASSIGN_OR_RETURN(
+        std::string cloned_ref,
+        owned->store->CloneSession(history.header(), prev_loc, all,
+                                   history.active_cursor()));
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                          ConversationHistory::Load(*owned->store, cloned_ref));
+    owned->history = std::move(loaded);
+  }
+  PublishSessionReplaced("clone");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitImportSession(
+    const ImportSession& command) {
+  const auto weak = lifetime.Weak();
+  if (command.input_path.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string imported_ref,
+                        owned->store->ImportJsonlFile(command.input_path));
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                        ConversationHistory::Load(*owned->store, imported_ref));
+  TerminateBackgroundJobsForLeave("import_session", true);
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  owned->history = std::move(loaded);
+  PublishSessionReplaced("import");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitExportSession(
+    const ExportSession& command) {
+  const std::string_view export_cwd =
+      !history.cwd().empty() ? history.cwd()
+                             : ((owned && owned->store) ? owned->store->cwd()
+                                                        : std::string_view{});
+  const auto records = coord_detail::HistoryToStoredRecords(history);
+  PIKE_ASSIGN_OR_RETURN(std::string written,
+                        JsonlSessionStore::ExportToJsonlFile(
+                            history.header(), records, export_cwd,
+                            command.output_path, history.session_locator()));
+  Publish(SessionExported{.format = "jsonl", .output_path = written});
+  return Ok();
+}
+
+// ---- Command handlers -------------------------------------------------------
 
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
@@ -678,11 +1351,9 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command) {
   const auto catalog = models.Catalog();
-  const std::optional<pike::ai::ModelInfo> previous_info =
-      catalog.ResolveModel(config.model);
-  const std::optional<pike::ai::ModelInfo> selected_info =
-      catalog.ResolveModel(command.model);
-  if (previous_info.has_value() && !selected_info.has_value()) {
+  const auto previous_info = catalog.ResolveModel(config.model);
+  const auto selected_info = catalog.ResolveModel(command.model);
+  if (previous_info && !selected_info) {
     return Fail(ErrorCode::kNotFound,
                 "model '" + command.model +
                     "' has no resolvable metadata in the active model catalog");
@@ -690,71 +1361,19 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   PIKE_ASSIGN_OR_RETURN(const auto selected,
                         catalog.SelectModel(command.model));
   config.model = command.model;
-  const std::optional<pike::ai::ModelInfo>& effective_info =
-      selected.has_value() ? selected : selected_info;
-  if (effective_info.has_value()) {
-    ApplyModelMetadataToConfig(config, *effective_info);
+  if (const auto& eff = selected ? selected : selected_info) {
+    coord_detail::ApplyModelMetadataToConfig(config, *eff);
   }
   if (!history.entries().empty()) {
-    PIKE_TRY(CommitRecord(ConversationRecord{ModelChangeRecord{
-        .provider = config.provider,
-        .model_id = config.model,
-    }}));
+    PIKE_TRY(CommitRecord(ModelChangeRecord{.provider = config.provider,
+                                            .model_id = config.model}));
   } else {
-    Publish(SessionSettingsChanged{
-        .provider = config.provider,
-        .model = config.model,
-    });
+    Publish(SessionSettingsChanged{.provider = config.provider,
+                                   .model = config.model});
   }
   PublishUnknownContextDiagnosticIfChanged();
   return Ok();
 }
-
-namespace {
-
-bool IsProviderReadyForModel(
-    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
-    std::string_view provider, bool is_mock) {
-  if (is_mock || provider.empty()) {
-    return true;
-  }
-  const auto st = catalog.FindProvider(provider);
-  return !st.has_value() || st->ready;
-}
-
-std::string SelectFallbackModelKey(
-    const pike::ai::ModelRuntime::ConstCatalogView& catalog,
-    std::span<const pike::ai::ModelInfo> available, bool is_mock) {
-  if (!available.empty()) {
-    if (const auto sel = catalog.ResolveSelection(pike::ai::SelectionSpec{});
-        sel.has_value() && !sel->model_key.empty() &&
-        IsProviderReadyForModel(catalog, sel->provider, is_mock)) {
-      return sel->model_key;
-    }
-    for (const pike::ai::ModelInfo& m : available) {
-      if (m.kind == pike::ai::ModelKind::kChat) {
-        return (!is_mock && !m.provider.empty()) ? (m.provider + "/" + m.id)
-                                                 : m.id;
-      }
-    }
-    return {};
-  }
-  if (is_mock) {
-    return {};
-  }
-  const std::string def_model = catalog.DefaultModel();
-  if (def_model.empty()) {
-    return {};
-  }
-  const auto info = catalog.ResolveModel(def_model);
-  if (!info.has_value() || info->provider.empty()) {
-    return {};
-  }
-  const auto st = catalog.FindProvider(info->provider);
-  return (st.has_value() && st->ready) ? def_model : std::string{};
-}
-
-}  // namespace
 
 void SessionCoordinator::Impl::OnCatalogUpdated() {
   if (broker.State().status == SessionStatus::kClosed) {
@@ -762,28 +1381,23 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
   }
   const auto catalog = models.Catalog();
   const bool is_mock = models.Inference().IsMock();
-  const std::vector<pike::ai::ModelInfo> available = catalog.AvailableModels();
-
+  const auto available = catalog.AvailableModels();
   if (is_mock && available.empty()) {
     RefreshModelMetadata();
     return;
   }
-
-  const std::optional<pike::ai::ModelInfo> resolved =
+  const auto resolved =
       !config.model.empty() ? catalog.ResolveModel(config.model) : std::nullopt;
-  const bool active_still_valid =
-      resolved.has_value() &&
-      IsProviderReadyForModel(catalog, resolved->provider, is_mock);
-
-  if (active_still_valid || HasActiveWork()) {
+  if ((resolved && coord_detail::IsProviderReadyForModel(
+                       catalog, resolved->provider, is_mock)) ||
+      HasActiveWork()) {
     RefreshModelMetadata();
     return;
   }
-
-  if (std::string fallback_key =
-          SelectFallbackModelKey(catalog, available, is_mock);
-      !fallback_key.empty()) {
-    (void)SubmitSwitchModel(SwitchModel{.model = std::move(fallback_key)});
+  if (std::string fb =
+          coord_detail::SelectFallbackModelKey(catalog, available, is_mock);
+      !fb.empty()) {
+    (void)SubmitSwitchModel({.model = std::move(fb)});
     return;
   }
   ClearActiveModel();
@@ -793,12 +1407,10 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
   if (broker.State().status == SessionStatus::kClosed || config.model.empty()) {
     return;
   }
-  const std::optional<pike::ai::ModelInfo> info =
-      models.Catalog().ResolveModel(config.model);
-  if (info.has_value()) {
-    const std::string prev_provider = config.provider;
-    ApplyModelMetadataToConfig(config, *info);
-    if (config.provider != prev_provider) {
+  if (const auto info = models.Catalog().ResolveModel(config.model)) {
+    const std::string prev = config.provider;
+    coord_detail::ApplyModelMetadataToConfig(config, *info);
+    if (config.provider != prev) {
       Publish(SessionSettingsChanged{.provider = config.provider});
     }
   } else {
@@ -818,10 +1430,8 @@ void SessionCoordinator::Impl::ClearActiveModel() {
   config.provider.clear();
   config.compaction.context_window_tokens = 0;
   if (changed) {
-    Publish(SessionSettingsChanged{
-        .provider = std::string{},
-        .model = std::string{},
-    });
+    Publish(SessionSettingsChanged{.provider = std::string{},
+                                   .model = std::string{}});
   }
   PublishUnknownContextDiagnosticIfChanged();
 }
@@ -836,28 +1446,23 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
                 "cannot execute command while work is active");
   }
   const auto& snap = broker.State();
-  const std::string_view active_id = !snap.model.empty()
-                                         ? std::string_view{snap.model}
-                                         : std::string_view{config.model};
-  const pike::ai::ThinkingLevel active_thinking =
-      pike::ai::ParseThinkingLevel(snap.thinking_level)
-          .value_or(config.thinking);
-  const std::optional<pike::ai::ModelCyclePlan> plan =
+  const std::string_view active_id =
+      !snap.model.empty() ? snap.model : config.model;
+  const auto active_thinking = pike::ai::ParseThinkingLevel(snap.thinking_level)
+                                   .value_or(config.thinking);
+  const auto plan =
       models.Catalog().PlanModelCycle(active_id, active_thinking, backward);
-  if (!plan.has_value()) {
+  if (!plan) {
     return std::optional<SessionCoordinator::ModelCycleResult>{std::nullopt};
   }
-  PIKE_TRY(SubmitSwitchModel(SwitchModel{.model = plan->model_key}));
-  if (plan->set_thinking.has_value()) {
-    PIKE_TRY(
-        SubmitSetThinkingLevel(SetThinkingLevel{.level = *plan->set_thinking}));
+  PIKE_TRY(SubmitSwitchModel({.model = plan->model_key}));
+  if (plan->set_thinking) {
+    PIKE_TRY(SubmitSetThinkingLevel({.level = *plan->set_thinking}));
   }
   return std::optional<SessionCoordinator::ModelCycleResult>{
-      SessionCoordinator::ModelCycleResult{
-          .model = plan->model,
-          .thinking_level = plan->effective_thinking,
-          .is_scoped = plan->is_scoped,
-      }};
+      {.model = plan->model,
+       .thinking_level = plan->effective_thinking,
+       .is_scoped = plan->is_scoped}};
 }
 
 Result<std::optional<pike::ai::ThinkingLevel>>
@@ -866,33 +1471,30 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
   const auto& snap = broker.State();
-  const std::string_view active_id = !snap.model.empty()
-                                         ? std::string_view{snap.model}
-                                         : std::string_view{config.model};
-  const pike::ai::ThinkingLevel active_thinking =
-      pike::ai::ParseThinkingLevel(snap.thinking_level)
-          .value_or(config.thinking);
-  const std::optional<pike::ai::ThinkingLevel> next =
+  const std::string_view active_id =
+      !snap.model.empty() ? snap.model : config.model;
+  const auto active_thinking = pike::ai::ParseThinkingLevel(snap.thinking_level)
+                                   .value_or(config.thinking);
+  const auto next =
       models.Catalog().PlanThinkingCycle(active_id, active_thinking);
-  if (!next.has_value()) {
+  if (!next) {
     return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
   }
-  PIKE_TRY(SubmitSetThinkingLevel(SetThinkingLevel{.level = *next}));
+  PIKE_TRY(SubmitSetThinkingLevel({.level = *next}));
   return next;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
   pike::ai::ThinkingLevel effective = command.level;
-  if (const auto info = models.Catalog().ResolveModel(config.model);
-      info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model)) {
     effective = info->ClampThinking(command.level);
   }
   config.thinking = effective;
   const std::string level_name{pike::ai::ThinkingLevelName(effective)};
   if (!history.entries().empty()) {
-    PIKE_TRY(CommitRecord(ConversationRecord{
-        ThinkingLevelChangeRecord{.thinking_level = level_name}}));
+    PIKE_TRY(
+        CommitRecord(ThinkingLevelChangeRecord{.thinking_level = level_name}));
   } else {
     Publish(SessionSettingsChanged{.thinking_level = level_name});
   }
@@ -902,8 +1504,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
 CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   std::string provider = config.provider;
   std::string model_id = config.model;
-  if (const auto info = models.Catalog().ResolveModel(config.model);
-      info.has_value()) {
+  if (const auto info = models.Catalog().ResolveModel(config.model)) {
     if (!info->provider.empty()) {
       provider = info->provider;
     }
@@ -922,100 +1523,58 @@ pike::ai::PromptCacheScope SessionCoordinator::Impl::EffectivePromptCacheScope()
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
   const auto weak = lifetime.Weak();
-  Publish(CompactionStarted{
-      .reason = "manual",
-      .error_code = {},
-      .compaction_attempt = 1,
-  });
+  Publish(CompactionStarted{.reason = "manual", .compaction_attempt = 1});
   if (!weak.Alive()) {
     return Ok();
   }
-
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
-  const std::uint64_t gen = active_compact.Begin();
-
-  auto task = RunCompactionCommit(
-      EffectiveCompactionConfig(), history, models.Inference(),
-      CompactionRunSpec{
-          .reason = "manual",
-          .model = config.model,
-          .system_prompt = config.system_prompt,
-          .fallback_tools = pipeline.ToolSchemas(),
-          .custom_instructions = command.instructions,
-          .force = false,
-          .will_retry_on_success = false,
-          .nothing_to_compact_error =
-              "nothing to compact: the active context already fits the "
-              "keep-recent budget",
+  (void)active_compact.Start(
+      loop,
+      [this, weak,
+       instructions = command.instructions](pike::CancelToken token) mutable {
+        return RunCompactionCommit(
+            EffectiveCompactionConfig(), history, models.Inference(),
+            {.reason = "manual",
+             .model = config.model,
+             .system_prompt = config.system_prompt,
+             .fallback_tools = pipeline.ToolSchemas(),
+             .custom_instructions = std::move(instructions),
+             .nothing_to_compact_error =
+                 "nothing to compact: the active context already fits the "
+                 "keep-recent budget"},
+            [weak]() { return weak.Alive(); },
+            [this](const ConversationRecord& rec) -> pike::Status {
+              PIKE_TRY(CommitRecord(rec));
+              return pike::Ok();
+            },
+            [this](ReadModelPatchPayload payload) {
+              Publish(std::move(payload));
+            },
+            std::move(token));
       },
-      [weak]() { return weak.Alive(); },
-      [this](const ConversationRecord& rec) -> pike::Status {
-        PIKE_TRY(CommitRecord(rec));
-        return pike::Ok();
-      },
-      [this](ReadModelPatchPayload payload) { Publish(std::move(payload)); },
-      active_compact.cancel.Token());
-
-  pike::AsyncOp op = pike::StartTask(
-      loop, std::move(task), [weak, sync_result, gen](Result<bool> outcome) {
+      [weak, sync_result](Result<bool> outcome) {
         Impl* self = weak.Get();
-        if (self == nullptr) {
+        if (!self) {
           return;
         }
-        self->active_compact.Clear(gen);
-        if (!outcome.has_value()) {
-          *sync_result = std::unexpected(std::move(outcome.error()));
-        } else {
-          *sync_result = Ok();
-        }
+        *sync_result = outcome ? Result<void>{Ok()}
+                               : Result<void>{std::unexpected(outcome.error())};
         self->MaybeStartNextQueuedPrompt();
       });
   if (!weak.Alive()) {
     return Ok();
   }
-  if (auto& res = *sync_result; res.has_value()) {
-    active_compact.Clear(gen);
-    return std::move(*res);
-  }
-  active_compact.AttachOp(gen, std::move(op));
-  return Ok();
-}
-
-Result<void> SessionCoordinator::Impl::SubmitAbortUserBash() {
-  if (active_user_bash_cancel) {
-    auto cancel_fn = std::move(active_user_bash_cancel);
-    active_user_bash_cancel = {};
-    cancel_fn();
-  } else if (active_user_bash_op.has_value()) {
-    const pike::OpId op = *active_user_bash_op;
-    active_user_bash_op.reset();
-    (void)user_bash_procs.Cancel(op);
-  }
-  return Ok();
+  return *sync_result ? std::move(**sync_result) : Ok();
 }
 
 Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
     const StopBackgroundJob& command) {
   const auto weak = lifetime.Weak();
-  if (!command.job_id.empty()) {
-    bool found = false;
-    for (const pike::tools::BackgroundJobSnapshot& snap :
-         pipeline.ActiveBackgroundJobs()) {
-      if (snap.job_id == command.job_id) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      return Fail(ErrorCode::kNotFound,
-                  "unknown background job '" + command.job_id + "'");
-    }
+  auto track_stop = [&](auto task) {
     const std::uint64_t stop_id = next_bg_stop_id++;
     auto done = std::make_shared<bool>(false);
     pike::AsyncOp op = pike::StartTask(
-        loop, pipeline.StopBackgroundJob(command.job_id),
-        [weak, stop_id,
-         done](pike::Result<pike::tools::BackgroundJobCompleted> /*res*/) {
+        loop, std::move(task), [weak, stop_id, done](const auto&) {
           *done = true;
           if (Impl* self = weak.Get()) {
             self->active_bg_stop_ops.erase(stop_id);
@@ -1024,25 +1583,20 @@ Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
     if (!*done && weak.Alive()) {
       active_bg_stop_ops.emplace(stop_id, std::move(op));
     }
+  };
+  if (!command.job_id.empty()) {
+    const auto active = pipeline.ActiveBackgroundJobs();
+    if (std::none_of(active.begin(), active.end(), [&](const auto& s) {
+          return s.job_id == command.job_id;
+        })) {
+      return Fail(ErrorCode::kNotFound,
+                  "unknown background job '" + command.job_id + "'");
+    }
+    track_stop(pipeline.StopBackgroundJob(command.job_id));
     return Ok();
   }
-
-  if (!pipeline.HasActiveBackgroundJobs()) {
-    return Ok();
-  }
-  const std::uint64_t stop_id = next_bg_stop_id++;
-  auto done = std::make_shared<bool>(false);
-  pike::AsyncOp op = pike::StartTask(
-      loop, pipeline.StopAllBackgroundJobs(),
-      [weak, stop_id,
-       done](std::vector<pike::tools::BackgroundJobCompleted> /*res*/) {
-        *done = true;
-        if (Impl* self = weak.Get()) {
-          self->active_bg_stop_ops.erase(stop_id);
-        }
-      });
-  if (!*done && weak.Alive()) {
-    active_bg_stop_ops.emplace(stop_id, std::move(op));
+  if (pipeline.HasActiveBackgroundJobs()) {
+    track_stop(pipeline.StopAllBackgroundJobs());
   }
   return Ok();
 }
@@ -1050,48 +1604,40 @@ Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
 void SessionCoordinator::Impl::TerminateBackgroundJobsForLeave(
     std::string_view reason, bool publish_patches) {
   const auto weak = lifetime.Weak();
-  auto pending_stops = std::move(active_bg_stop_ops);
-  active_bg_stop_ops.clear();
+  auto pending_stops = std::exchange(active_bg_stop_ops, {});
   for (auto& [_, op] : pending_stops) {
     op.Cancel();
   }
   if (publish_patches && !weak.Alive()) {
     return;
   }
-
-  const std::vector<pike::tools::BackgroundJobSnapshot> terminated =
-      pipeline.TerminateAllBackgroundJobsForTeardown(/*reset_ids=*/true);
+  const auto terminated = pipeline.TerminateAllBackgroundJobsForTeardown(true);
   if (terminated.empty() || (publish_patches && !weak.Alive())) {
     return;
   }
-
   RuntimeContextDeltaRecord note{
       .kind = "background_job_cleanup",
-      .content = FormatBackgroundJobCleanupNote(terminated, reason),
+      .content =
+          coord_detail::FormatBackgroundJobCleanupNote(terminated, reason),
       .timestamp_ms = detail::NowMs(),
   };
-
   if (publish_patches) {
-    for (const pike::tools::BackgroundJobSnapshot& job : terminated) {
-      Publish(BackgroundJobFinished{
-          .job =
-              pike::tools::BackgroundJobSummary{
-                  .job_id = job.job_id,
-                  .tool_call_id = job.tool_call_id,
-                  .display_command = job.display_command,
-                  .execution_stop = "aborted",
-                  .success = false,
-                  .stopped_by_request = true,
-                  .spill_path = job.spill_path,
-              },
-      });
+    for (const auto& job : terminated) {
+      Publish(
+          BackgroundJobFinished{.job = {.job_id = job.job_id,
+                                        .tool_call_id = job.tool_call_id,
+                                        .display_command = job.display_command,
+                                        .execution_stop = "aborted",
+                                        .success = false,
+                                        .stopped_by_request = true,
+                                        .spill_path = job.spill_path}});
       if (!weak.Alive()) {
         return;
       }
     }
-    (void)CommitRecord(ConversationRecord{std::move(note)});
+    (void)CommitRecord(std::move(note));
   } else {
-    (void)history.Append(ConversationRecord{std::move(note)});
+    (void)history.Append(std::move(note));
   }
 }
 
@@ -1101,18 +1647,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
     return Fail(ErrorCode::kInvalidArgument,
                 "user bash command must not be empty");
   }
-  const auto timeout = command.timeout_ms.has_value()
+  const auto timeout = command.timeout_ms
                            ? std::chrono::milliseconds{*command.timeout_ms}
                            : config.user_bash_timeout;
   pike::ProcDriver::SpawnConfig spawn{
       .deadline = pike::EventLoop::Now() + timeout,
+      .env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
+                    "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"},
   };
-  // Operator `!` / `!!` shell commands never receive LLM bash session env vars.
-  spawn.env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
-                     "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"};
   if (!config.user_bash_working_directory.empty()) {
     std::error_code ec;
-    const std::filesystem::file_status st =
+    const auto st =
         std::filesystem::status(config.user_bash_working_directory, ec);
     if (ec || st.type() != std::filesystem::file_type::directory) {
       return Fail(ErrorCode::kSubprocessFailed,
@@ -1124,40 +1669,30 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
     spawn.working_directory = config.user_bash_working_directory;
   }
   const auto weak = lifetime.Weak();
-  auto done = std::make_shared<bool>(false);
-  std::string cmd_copy = command.command;
-  const bool exclude_from_context = command.exclude_from_context;
-  std::optional<std::string> req_id = command.request_id;
+  const std::uint64_t gen = active_user_bash.Begin();
+  const bool exclude = command.exclude_from_context;
   auto spawned = user_bash_procs.Spawn(
       {"/bin/sh", "-c", command.command}, std::move(spawn),
-      [weak, done, req_id = std::move(req_id)](pike::ProcDriver::Stream stream,
+      [weak, gen, req_id = command.request_id](pike::ProcDriver::Stream stream,
                                                std::string_view data) {
-        Impl* self = weak.Get();
-        if (self == nullptr || *done || data.empty()) {
-          return;
+        if (Impl* self = weak.Get();
+            self && self->active_user_bash.IsCurrent(gen) && !data.empty()) {
+          self->Publish(UserBashOutputDelta{
+              .request_id = req_id,
+              .stream = stream == pike::ProcDriver::Stream::kStderr
+                            ? ReadToolStream::kStderr
+                            : ReadToolStream::kStdout,
+              .text = std::string{data}});
         }
-        self->Publish(UserBashOutputDelta{
-            .request_id = req_id,
-            .stream = stream == pike::ProcDriver::Stream::kStderr
-                          ? ReadToolStream::kStderr
-                          : ReadToolStream::kStdout,
-            .text = std::string{data},
-        });
       },
-      [weak, done, cmd = cmd_copy, exclude_from_context,
-       request_id = command.request_id](
-          pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
+      [weak, gen, cmd = command.command, exclude, req_id = command.request_id](
+          pike::OpId, const pike::ProcDriver::Outcome& outcome) {
         Impl* self = weak.Get();
-        if (self == nullptr || *done) {
+        if (!self || !self->active_user_bash.IsCurrent(gen)) {
           return;
         }
-        *done = true;
-        if (self->active_user_bash_op.has_value() &&
-            *self->active_user_bash_op == op) {
-          self->active_user_bash_op.reset();
-          self->active_user_bash_cancel = {};
-        }
-        std::string output = UserBashOutput(outcome);
+        self->active_user_bash.Clear(gen);
+        std::string output = coord_detail::UserBashOutput(outcome);
         const bool cancelled =
             outcome.reason == pike::ProcDriver::ExitReason::kCancelled;
         if (cancelled) {
@@ -1166,100 +1701,59 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
           }
           output += "Operation aborted";
         }
-        UserBashRecord record{
-            .command = cmd,
-            .output = std::move(output),
-            .exit_code = outcome.reason == pike::ProcDriver::ExitReason::kExited
-                             ? outcome.exit_code
-                             : -1,
-            .success =
-                outcome.reason == pike::ProcDriver::ExitReason::kExited &&
-                outcome.exit_code == 0,
-            .cancelled = cancelled,
-            .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
-            .exclude_from_context = exclude_from_context,
-            .timestamp_ms = detail::NowMs(),
-        };
-        const auto committed = self->CommitRecord(ConversationRecord{record});
-        self = weak.Get();
-        if (self == nullptr) {
-          return;
-        }
-        self->Publish(UserBashFinished{
-            .request_id = request_id,
-            .record = std::move(record),
-            .persist_error = committed.has_value() ? std::string{}
-                                                   : committed.error().message,
-        });
-        if (Impl* live = weak.Get()) {
-          live->MaybeStartNextQueuedPrompt();
-        }
+        const bool exited =
+            outcome.reason == pike::ProcDriver::ExitReason::kExited;
+        Impl::FinalizeUserBash(
+            weak,
+            {.command = cmd,
+             .output = std::move(output),
+             .exit_code = exited ? outcome.exit_code : -1,
+             .success = exited && outcome.exit_code == 0,
+             .cancelled = cancelled,
+             .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
+             .exclude_from_context = exclude,
+             .timestamp_ms = detail::NowMs()},
+            req_id);
       });
-  if (!spawned.has_value()) {
+  if (!spawned) {
+    active_user_bash.Clear(gen);
     return std::unexpected(spawned.error());
   }
-  const pike::OpId op = *spawned;
-  active_user_bash_op = op;
-  active_user_bash_cancel = [weak, done, op, cmd = std::move(cmd_copy),
-                             exclude_from_context,
-                             request_id = command.request_id]() {
-    Impl* self = weak.Get();
-    if (self == nullptr || *done) {
-      return;
-    }
-    *done = true;
-    if (self->active_user_bash_op.has_value() &&
-        *self->active_user_bash_op == op) {
-      self->active_user_bash_op.reset();
-    }
-    (void)self->user_bash_procs.Cancel(op);
-    UserBashRecord record{
-        .command = cmd,
-        .output = "Operation aborted",
-        .exit_code = -1,
-        .success = false,
-        .cancelled = true,
-        .exclude_from_context = exclude_from_context,
-        .timestamp_ms = detail::NowMs(),
-    };
-    const auto committed = self->CommitRecord(ConversationRecord{record});
-    self = weak.Get();
-    if (self == nullptr) {
-      return;
-    }
-    self->Publish(UserBashFinished{
-        .request_id = request_id,
-        .record = std::move(record),
-        .persist_error =
-            committed.has_value() ? std::string{} : committed.error().message,
-    });
-    if (Impl* live = weak.Get()) {
-      live->MaybeStartNextQueuedPrompt();
-    }
-  };
+  if (weak.Alive() && active_user_bash.IsCurrent(gen)) {
+    active_user_bash.AttachCancel(
+        gen, [weak, op = *spawned, cmd = command.command, exclude,
+              req_id = command.request_id]() {
+          Impl* self = weak.Get();
+          if (!self) {
+            return;
+          }
+          (void)self->user_bash_procs.Cancel(op);
+          Impl::FinalizeUserBash(weak,
+                                 {.command = cmd,
+                                  .output = "Operation aborted",
+                                  .exit_code = -1,
+                                  .success = false,
+                                  .cancelled = true,
+                                  .exclude_from_context = exclude,
+                                  .timestamp_ms = detail::NowMs()},
+                                 req_id);
+        });
+  }
   return Ok();
 }
 
 bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
   return broker.State().status == SessionStatus::kRunning ||
-         active_user_bash_op.has_value() || active_compact.active ||
-         active_branch_summary.active || active_reload_in_flight ||
-         active_mcp_in_flight;
+         active_user_bash.Active() || active_compact.Active() ||
+         active_branch_summary.Active() || active_reload.Active() ||
+         active_mcp.Active();
 }
 
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
   const auto weak = lifetime.Weak();
-  if (active_user_bash_cancel) {
-    auto cancel_fn = std::move(active_user_bash_cancel);
-    active_user_bash_cancel = {};
-    cancel_fn();
-    if (!weak.Alive()) {
-      return Ok();
-    }
-  } else if (active_user_bash_op.has_value()) {
-    const pike::OpId op = *active_user_bash_op;
-    active_user_bash_op.reset();
-    (void)user_bash_procs.Cancel(op);
+  active_user_bash.Cancel();
+  if (!weak.Alive()) {
+    return Ok();
   }
   active_compact.Cancel();
   if (!weak.Alive()) {
@@ -1278,10 +1772,9 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
     return Ok();
   }
   CancelActiveRun();
-  if (!weak.Alive()) {
-    return Ok();
+  if (weak.Alive()) {
+    (void)pipeline.CancelActive();
   }
-  (void)pipeline.CancelActive();
   return Ok();
 }
 
@@ -1306,18 +1799,16 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     }
     Publish(BranchSwitched{
         .active_cursor = std::string{history.active_cursor()},
-        .lineage = detail::ProjectLineage(history.LineageIds()),
+        .lineage = coord_detail::ProjectLineage(history.LineageIds()),
     });
     SyncActiveToolsFromHistory();
     if (!summary.empty()) {
-      BranchSummaryRecord rec{
+      PIKE_TRY(CommitRecord(BranchSummaryRecord{
           .summary = std::move(summary),
           .source_branch_id = std::string{history.session_id()},
-          .source_record_id =
-              previous_leaf.empty() ? std::string{"root"} : previous_leaf,
+          .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
           .usage = std::move(usage),
-      };
-      PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
+      }));
     }
     return Ok();
   };
@@ -1325,34 +1816,29 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   if (!value.generate_summary || !value.summary.empty()) {
     return complete_switch(value.summary, std::nullopt);
   }
-
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   const auto weak = lifetime.Weak();
-  const std::uint64_t gen = active_branch_summary.Begin();
-
-  auto task = ContextCompaction{config.compaction}.SummarizeBranch(
-      history, models.Inference(),
-      BranchSummaryRequest{
-          .model = config.model,
-          .old_leaf_id = previous_leaf,
-          .target_id = value.record_id,
-          .custom_instructions = value.summary_instructions,
-          .reserve_tokens =
-              broker.State()
-                  .resources.settings.tui.branch_summary.reserve_tokens,
+  BranchSummaryRequest req{
+      .model = config.model,
+      .old_leaf_id = previous_leaf,
+      .target_id = value.record_id,
+      .custom_instructions = value.summary_instructions,
+      .reserve_tokens =
+          broker.State().resources.settings.tui.branch_summary.reserve_tokens,
+  };
+  (void)active_branch_summary.Start(
+      loop,
+      [this, req = std::move(req)](pike::CancelToken token) mutable {
+        return ContextCompaction{config.compaction}.SummarizeBranch(
+            history, models.Inference(), std::move(req), std::move(token));
       },
-      active_branch_summary.cancel.Token());
-
-  pike::AsyncOp op = pike::StartTask(
-      loop, std::move(task),
-      [weak, sync_result, gen, complete_switch = std::move(complete_switch)](
+      [weak, sync_result, complete_switch = std::move(complete_switch)](
           Result<std::optional<BranchSummaryResult>> outcome) mutable {
         Impl* self = weak.Get();
-        if (self == nullptr) {
+        if (!self) {
           return;
         }
-        self->active_branch_summary.Clear(gen);
-        if (!outcome.has_value()) {
+        if (!outcome) {
           if (outcome.error().code != ErrorCode::kCancelled) {
             self->last_run_error = outcome.error();
           }
@@ -1360,7 +1846,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
           self->MaybeStartNextQueuedPrompt();
           return;
         }
-        auto done_res = outcome->has_value()
+        auto done_res = *outcome
                             ? complete_switch(std::move((*outcome)->summary),
                                               std::move((*outcome)->usage))
                             : complete_switch({}, std::nullopt);
@@ -1368,7 +1854,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (self == nullptr) {
           return;
         }
-        if (!done_res.has_value()) {
+        if (!done_res) {
           self->last_run_error = done_res.error();
         }
         *sync_result = std::move(done_res);
@@ -1377,149 +1863,362 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   if (!weak.Alive()) {
     return Ok();
   }
-  if (auto& res = *sync_result; res.has_value()) {
-    active_branch_summary.Clear(gen);
-    return std::move(*res);
-  }
-  active_branch_summary.AttachOp(gen, std::move(op));
-  return Ok();
+  return *sync_result ? std::move(**sync_result) : Ok();
 }
 
-Result<void> SessionCoordinator::Impl::SubmitAppendBranchSummary(
-    const AppendBranchSummary& value) {
-  BranchSummaryRecord record{
-      .summary = value.summary,
-      .source_branch_id = value.source_branch_id.empty()
-                              ? std::string{history.session_id()}
-                              : value.source_branch_id,
-      .source_record_id = value.source_record_id.empty()
-                              ? std::string{history.active_cursor()}
-                              : value.source_record_id,
+Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
+    const SetProjectTrust& command) {
+  EnsureResourceLoader();
+  const std::string cwd = pike::config::ResolvePath(
+      !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
+                                              : broker.State().cwd);
+  PIKE_ASSIGN_OR_RETURN(
+      std::string config_dir,
+      pike::config::ResolveConfigDir(resource_loader->options().config_dir));
+  const pike::config::ProjectTrustStore store{config_dir};
+  auto clear_overrides = [&]() {
+    resource_loader->ClearCliTrustOverride();
+    resource_loader->SetSessionTrustOverride(std::nullopt);
+    session_trust_override.reset();
   };
-  PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
-  return Ok();
-}
-
-Result<void> SessionCoordinator::Impl::SubmitSetSessionName(
-    const SetSessionName& value) {
-  PIKE_TRY(
-      CommitRecord(ConversationRecord{SessionInfoRecord{.name = value.name}}));
-  return Ok();
-}
-
-Result<void> SessionCoordinator::Impl::SubmitSetEntryLabel(
-    const SetEntryLabel& value) {
-  if (history.Find(value.target_id) == nullptr) {
-    return Fail(ErrorCode::kNotFound,
-                "entry '" + value.target_id + "' not found");
+  switch (command.action) {
+    case ProjectTrustAction::kTrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      clear_overrides();
+      break;
+    case ProjectTrustAction::kTrustParent:
+      if (const auto parent = pike::config::GetProjectTrustParentPath(cwd)) {
+        PIKE_TRY(store.SetMany({
+            {.path = *parent,
+             .decision = pike::config::TrustDecision::kTrusted},
+            {.path = cwd, .decision = pike::config::TrustDecision::kUndecided},
+        }));
+      } else {
+        PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      }
+      clear_overrides();
+      break;
+    case ProjectTrustAction::kTrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(true);
+      session_trust_override = true;
+      break;
+    case ProjectTrustAction::kUntrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUntrusted));
+      clear_overrides();
+      break;
+    case ProjectTrustAction::kUntrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(false);
+      session_trust_override = false;
+      break;
+    case ProjectTrustAction::kClear:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUndecided));
+      clear_overrides();
+      break;
   }
-  PIKE_TRY(CommitRecord(ConversationRecord{
-      LabelRecord{.target_id = value.target_id, .label = value.label}}));
-  return Ok();
+  return SubmitReloadResources({});
 }
 
-Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
-  const auto weak = lifetime.Weak();
-  TerminateBackgroundJobsForLeave("session_closed", /*publish_patches=*/true);
-  if (!weak.Alive()) {
+Result<void> SessionCoordinator::Impl::SubmitReloadResources(
+    const ReloadResources& /*command*/) {
+  CancelInFlightMcpWork();
+  EnsureResourceLoader();
+  if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
+    const auto weak = lifetime.Weak();
+    auto opts = resource_loader->options();
+    (void)active_reload.Start(
+        loop,
+        [this, opts = std::move(opts)](pike::CancelToken token) mutable {
+          return coord_detail::RunOffloadedResourceReload(
+              *config.offload_pool, std::move(opts), session_trust_override,
+              std::move(token));
+        },
+        [weak](pike::Result<pike::config::ResourceSnapshot> loaded) {
+          Impl* self = weak.Get();
+          if (!self) {
+            return;
+          }
+          if (!loaded) {
+            if (loaded.error().code != ErrorCode::kCancelled) {
+              self->last_run_error = loaded.error();
+            }
+            self->MaybeStartNextQueuedPrompt();
+            return;
+          }
+          self->FinishReloadWithSnapshot(std::move(*loaded));
+        });
     return Ok();
   }
-  Publish(SessionClosed{});
+  PIKE_ASSIGN_OR_RETURN(auto next, resource_loader->Reload());
+  FinishReloadWithSnapshot(std::move(next));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitManageMcp(
+    const ManageMcp& command) {
+  auto snap_servers = [&]() {
+    return config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
+                                         : broker.State().mcp_servers;
+  };
+  if (command.action == McpAction::kSync) {
+    RebuildSystemPromptSections();
+    Publish(McpStateUpdated{.servers = snap_servers(),
+                            .status_message = command.status_message});
+    return Ok();
+  }
+  if (command.action == McpAction::kStatus) {
+    auto servers = snap_servers();
+    std::string msg = "no MCP servers configured";
+    if (!servers.empty()) {
+      const std::size_t connected = static_cast<std::size_t>(
+          std::count_if(servers.begin(), servers.end(), [](const auto& s) {
+            return s.state == pike::tools::McpServerState::kConnected;
+          }));
+      msg = "MCP: " + std::to_string(connected) + "/" +
+            std::to_string(servers.size()) + " connected";
+    }
+    Publish(McpStateUpdated{.servers = std::move(servers),
+                            .status_message = std::move(msg)});
+    return Ok();
+  }
+  if (config.mcp_runtime == nullptr) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP management is not configured on this runtime");
+  }
+  const std::uint64_t gen = active_mcp.Begin();
+  const auto weak = lifetime.Weak();
+  auto cancel = config.mcp_runtime->StartManage(
+      command, [weak, gen](pike::Result<std::string> res) {
+        Impl* self = weak.Get();
+        if (!self || !self->active_mcp.IsCurrent(gen)) {
+          return;
+        }
+        self->active_mcp.Clear(gen);
+        self->RebuildSystemPromptSections();
+        self->Publish(McpStateUpdated{
+            .servers = self->config.mcp_runtime
+                           ? self->config.mcp_runtime->SnapshotServers()
+                           : std::vector<pike::tools::McpServerSnapshot>{},
+            .status_message = res ? *res : pike::FormatError(res.error()),
+        });
+        if (Impl* live = weak.Get()) {
+          live->MaybeStartNextQueuedPrompt();
+        }
+      });
+  if (weak.Alive() && active_mcp.IsCurrent(gen) && cancel) {
+    active_mcp.AttachCancel(gen, std::move(cancel));
+  }
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
+    const UpdateUserSettings& command) {
+  std::string config_dir;
+  if (current_resources && !current_resources->config_dir.empty()) {
+    config_dir = current_resources->config_dir;
+  } else {
+    EnsureResourceLoader();
+    PIKE_ASSIGN_OR_RETURN(
+        config_dir,
+        pike::config::ResolveConfigDir(resource_loader->options().config_dir));
+  }
+  if (config_dir.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "config directory is not configured");
+  }
+  PIKE_TRY(pike::config::UpdateUserSettings(config_dir, command.patch));
+  const std::string cwd = (current_resources && !current_resources->cwd.empty())
+                              ? current_resources->cwd
+                              : std::string{history.cwd()};
+  auto reloaded = pike::config::LoadSettings(
+      cwd, config_dir, current_resources && current_resources->trust.trusted);
+  const auto merged = reloaded.merged;
+  if (current_resources) {
+    current_resources->settings = std::move(reloaded);
+  }
+  SessionSettingsChanged ev{.user_settings = merged};
+  if (command.patch.steering_mode) {
+    config.steering_mode = merged.steering_mode;
+    ev.steering_mode = coord_detail::QueueModeName(config.steering_mode);
+  }
+  if (command.patch.follow_up_mode) {
+    config.follow_up_mode = merged.follow_up_mode;
+    ev.follow_up_mode = coord_detail::QueueModeName(config.follow_up_mode);
+  }
+  if (command.patch.auto_compaction_enabled) {
+    config.compaction.enabled = merged.compaction.enabled;
+    ev.auto_compaction_enabled = config.compaction.enabled;
+  }
+  if (command.patch.auto_retry_enabled) {
+    config.auto_retry_enabled = merged.retry.enabled;
+    if (!config.env_recovery_max_retries) {
+      config.recovery.max_retries =
+          merged.retry.enabled ? merged.retry.max_retries : 0;
+    }
+    ev.auto_retry_enabled = config.auto_retry_enabled;
+  }
+  Publish(std::move(ev));
   return Ok();
 }
 
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
-  const CommandAdmission admission = AdmissionFor(command);
-  if (admission != CommandAdmission::kAlways &&
+  const auto admission = coord_detail::AdmissionFor(command);
+  if (admission != coord_detail::CommandAdmission::kAlways &&
       broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
-  if (admission == CommandAdmission::kIdleOnly && HasActiveWork()) {
+  if (admission == coord_detail::CommandAdmission::kIdleOnly &&
+      HasActiveWork()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
   }
   return std::visit(
-      [this](const auto& value) -> Result<void> {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, SubmitPrompt>) {
-          return SubmitPromptRun(value);
-        } else if constexpr (std::is_same_v<T, InterruptRun>) {
-          return SubmitInterruptRun();
-        } else if constexpr (std::is_same_v<T, SwitchBranch>) {
-          return SubmitSwitchBranch(value);
-        } else if constexpr (std::is_same_v<T, RunUserBash>) {
-          return SubmitUserBash(value);
-        } else if constexpr (std::is_same_v<T, AbortUserBash>) {
-          return SubmitAbortUserBash();
-        } else if constexpr (std::is_same_v<T, StopBackgroundJob>) {
-          return SubmitStopBackgroundJob(value);
-        } else if constexpr (std::is_same_v<T, SwitchModel>) {
-          return SubmitSwitchModel(value);
-        } else if constexpr (std::is_same_v<T, SetThinkingLevel>) {
-          return SubmitSetThinkingLevel(value);
-        } else if constexpr (std::is_same_v<T, CompactSession>) {
-          return SubmitCompact(value);
-        } else if constexpr (std::is_same_v<T, SetAutoCompaction>) {
-          return SubmitSetAutoCompaction(value);
-        } else if constexpr (std::is_same_v<T, SetQueueMode>) {
-          return SubmitSetQueueMode(value);
-        } else if constexpr (std::is_same_v<T, SetAutoRetry>) {
-          return SubmitSetAutoRetry(value);
-        } else if constexpr (std::is_same_v<T, AbortRetry>) {
-          AbortActiveRetry();
-          return Ok();
-        } else if constexpr (std::is_same_v<T, ClearQueuedPrompts>) {
-          if (!broker.State().queued_prompts.empty()) {
-            std::vector<QueuedPrompt> remaining;
-            for (const QueuedPrompt& qp : broker.State().queued_prompts) {
-              if (qp.synthetic) {
-                remaining.push_back(qp);
+      pike::Overloaded{
+          [&](const SubmitPrompt& c) { return SubmitPromptRun(c); },
+          [&](const InterruptRun&) { return SubmitInterruptRun(); },
+          [&](const SwitchBranch& c) { return SubmitSwitchBranch(c); },
+          [&](const RunUserBash& c) { return SubmitUserBash(c); },
+          [&](const AbortUserBash&) -> Result<void> {
+            active_user_bash.Cancel();
+            return Ok();
+          },
+          [&](const StopBackgroundJob& c) {
+            return SubmitStopBackgroundJob(c);
+          },
+          [&](const SwitchModel& c) { return SubmitSwitchModel(c); },
+          [&](const SetThinkingLevel& c) { return SubmitSetThinkingLevel(c); },
+          [&](const CompactSession& c) { return SubmitCompact(c); },
+          [&](const SetAutoCompaction& c) -> Result<void> {
+            config.compaction.enabled = c.enabled;
+            Publish(
+                SessionSettingsChanged{.auto_compaction_enabled = c.enabled});
+            PublishUnknownContextDiagnosticIfChanged();
+            return Ok();
+          },
+          [&](const SetQueueMode& c) -> Result<void> {
+            SessionSettingsChanged patch;
+            if (c.steering_mode) {
+              config.steering_mode = *c.steering_mode;
+              patch.steering_mode =
+                  coord_detail::QueueModeName(config.steering_mode);
+            }
+            if (c.follow_up_mode) {
+              config.follow_up_mode = *c.follow_up_mode;
+              patch.follow_up_mode =
+                  coord_detail::QueueModeName(config.follow_up_mode);
+            }
+            Publish(std::move(patch));
+            return Ok();
+          },
+          [&](const SetAutoRetry& c) -> Result<void> {
+            config.auto_retry_enabled = c.enabled;
+            Publish(SessionSettingsChanged{.auto_retry_enabled = c.enabled});
+            return Ok();
+          },
+          [&](const AbortRetry&) -> Result<void> {
+            AbortActiveRetry();
+            return Ok();
+          },
+          [&](const ClearQueuedPrompts&) -> Result<void> {
+            if (!broker.State().queued_prompts.empty()) {
+              std::vector<QueuedPrompt> remaining;
+              for (const auto& qp : broker.State().queued_prompts) {
+                if (qp.synthetic) {
+                  remaining.push_back(qp);
+                }
+              }
+              if (remaining.size() != broker.State().queued_prompts.size()) {
+                PublishQueue(std::move(remaining));
               }
             }
-            if (remaining.size() != broker.State().queued_prompts.size()) {
-              PublishQueue(std::move(remaining));
+            return Ok();
+          },
+          [&](const AppendBranchSummary& c) -> Result<void> {
+            PIKE_TRY(CommitRecord(BranchSummaryRecord{
+                .summary = c.summary,
+                .source_branch_id = c.source_branch_id.empty()
+                                        ? std::string{history.session_id()}
+                                        : c.source_branch_id,
+                .source_record_id = c.source_record_id.empty()
+                                        ? std::string{history.active_cursor()}
+                                        : c.source_record_id,
+            }));
+            return Ok();
+          },
+          [&](const NewSession& c) { return SubmitNewSession(c); },
+          [&](const ResumeSession& c) { return SubmitResumeSession(c); },
+          [&](const SetSessionName& c) -> Result<void> {
+            PIKE_TRY(CommitRecord(SessionInfoRecord{.name = c.name}));
+            return Ok();
+          },
+          [&](const SetEntryLabel& c) -> Result<void> {
+            if (history.Find(c.target_id) == nullptr) {
+              return Fail(ErrorCode::kNotFound,
+                          "entry '" + c.target_id + "' not found");
             }
-          }
-          return Ok();
-        } else if constexpr (std::is_same_v<T, AppendBranchSummary>) {
-          return SubmitAppendBranchSummary(value);
-        } else if constexpr (std::is_same_v<T, NewSession>) {
-          return SubmitNewSession(value);
-        } else if constexpr (std::is_same_v<T, ResumeSession>) {
-          return SubmitResumeSession(value);
-        } else if constexpr (std::is_same_v<T, SetSessionName>) {
-          return SubmitSetSessionName(value);
-        } else if constexpr (std::is_same_v<T, SetEntryLabel>) {
-          return SubmitSetEntryLabel(value);
-        } else if constexpr (std::is_same_v<T, ForkSession>) {
-          return SubmitForkSession(value);
-        } else if constexpr (std::is_same_v<T, CloneSession>) {
-          return SubmitCloneSession(value);
-        } else if constexpr (std::is_same_v<T, ImportSession>) {
-          return SubmitImportSession(value);
-        } else if constexpr (std::is_same_v<T, ExportSession>) {
-          return SubmitExportSession(value);
-        } else if constexpr (std::is_same_v<T, SetProjectTrust>) {
-          return SubmitSetProjectTrust(value);
-        } else if constexpr (std::is_same_v<T, ReloadResources>) {
-          return SubmitReloadResources(value);
-        } else if constexpr (std::is_same_v<T, ManageMcp>) {
-          return SubmitManageMcp(value);
-        } else if constexpr (std::is_same_v<T, UpdateUserSettings>) {
-          return SubmitUpdateUserSettings(value);
-        } else if constexpr (std::is_same_v<T, CloseSession>) {
-          return SubmitCloseSession();
-        } else {
-          static_assert(false, "unhandled session command variant");
-        }
+            PIKE_TRY(CommitRecord(
+                LabelRecord{.target_id = c.target_id, .label = c.label}));
+            return Ok();
+          },
+          [&](const ForkSession& c) { return SubmitForkSession(c); },
+          [&](const CloneSession& c) { return SubmitCloneSession(c); },
+          [&](const ImportSession& c) { return SubmitImportSession(c); },
+          [&](const ExportSession& c) { return SubmitExportSession(c); },
+          [&](const SetProjectTrust& c) { return SubmitSetProjectTrust(c); },
+          [&](const ReloadResources& c) { return SubmitReloadResources(c); },
+          [&](const ManageMcp& c) { return SubmitManageMcp(c); },
+          [&](const UpdateUserSettings& c) {
+            return SubmitUpdateUserSettings(c);
+          },
+          [&](const CloseSession&) -> Result<void> {
+            const auto weak = lifetime.Weak();
+            TerminateBackgroundJobsForLeave("session_closed", true);
+            if (weak.Alive()) {
+              Publish(SessionClosed{});
+            }
+            return Ok();
+          },
       },
       command);
 }
 
 ReadModelSubscription SessionCoordinator::Impl::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
-  const std::uint64_t id = broker.Subscribe(std::move(live));
-  return ReadModelSubscription{coordinator_lifetime.Weak(), id};
+  return ReadModelSubscription{coordinator_lifetime.Weak(),
+                               broker.Subscribe(std::move(live))};
+}
+
+// ---- SessionCoordinator public facade ---------------------------------------
+
+Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
+    pike::EventLoop& loop, pike::ai::ModelRuntime& models,
+    pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec) {
+  if (!spec.session_id.empty() && !IsValidSessionId(spec.session_id)) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "Session id must be non-empty, contain only alphanumeric characters, "
+        "'-', '_', and '.', and start and end with an alphanumeric character");
+  }
+  auto owned = std::make_unique<Impl::Owned>();
+  if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
+    owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));
+    owned->store = &*owned->owned_store;
+    PIKE_ASSIGN_OR_RETURN(
+        owned->history,
+        ConversationHistory::Create(*owned->store, spec.name, spec.session_id,
+                                    spec.parent_session_id, spec.cwd));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(std::string session_dir,
+                          ResolveSessionDir(spec.session_dir, spec.cwd));
+    PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
+                          JsonlSessionStore::Open(session_dir, spec.cwd));
+    owned->owned_store.emplace(std::move(store));
+    owned->store = &*owned->owned_store;
+    PIKE_ASSIGN_OR_RETURN(owned->history,
+                          owned->OpenHistory(spec, spec.session_dir));
+  }
+  return std::make_unique<SessionCoordinator>(
+      PassKey{}, std::make_unique<Impl>(loop, models, pipeline,
+                                        std::move(owned), std::move(config)));
 }
 
 SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
@@ -1529,14 +2228,13 @@ SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
 
 SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
-  impl_->host_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
   impl_->catalog_subscription.Reset();
   impl_->pipeline.SetBackgroundJobStartedObserver({});
   impl_->pipeline.SetBackgroundJobCompletedObserver({});
-  impl_->TerminateBackgroundJobsForLeave("session_teardown",
-                                         /*publish_patches=*/false);
+  impl_->TerminateBackgroundJobsForLeave("session_teardown", false);
   impl_->ShutdownActiveRun();
+  impl_->active_user_bash.Cancel();
   impl_->active_compact.Cancel();
   impl_->active_branch_summary.Cancel();
   impl_->CancelInFlightMcpWork();
@@ -1546,47 +2244,37 @@ SessionCoordinator::~SessionCoordinator() {
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
   return impl_->Submit(command);
 }
-
 bool SessionCoordinator::HasActiveWork() const noexcept {
   return impl_->HasActiveWork();
 }
-
 bool SessionCoordinator::turn_settled() const noexcept {
   return impl_->broker.State().turn_settled();
 }
-
 bool SessionCoordinator::has_active_background_jobs() const noexcept {
   return impl_->broker.State().has_active_background_jobs() ||
          impl_->pipeline.HasActiveBackgroundJobs();
 }
-
 bool SessionCoordinator::quiescent() const noexcept {
   return turn_settled() && !has_active_background_jobs();
 }
-
 std::optional<pike::Error> SessionCoordinator::LastRunError() const {
   return impl_->last_run_error;
 }
-
 const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
   return impl_->broker.State();
 }
-
 std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
     const {
   return impl_->models.Catalog().ResolveModel(impl_->config.model);
 }
-
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
 SessionCoordinator::CycleModel(bool backward) {
   return impl_->CycleModel(backward);
 }
-
 Result<std::optional<pike::ai::ThinkingLevel>>
 SessionCoordinator::CycleThinkingLevel() {
   return impl_->CycleThinkingLevel();
 }
-
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
   return impl_->Subscribe(std::move(live));
@@ -1617,6 +2305,500 @@ void ReadModelSubscription::Reset() noexcept {
   }
   owner_ = {};
   id_ = 0;
+}
+
+// ---- SessionMcpAttachment ---------------------------------------------------
+
+struct SessionMcpAttachment::Impl {
+  struct StartupWaiter {
+    pike::OpId op{0};
+    bool cancelled{false};
+    std::move_only_function<void(Status)> callback{};
+  };
+
+  class PortImpl final : public McpRuntimePort {
+   public:
+    explicit PortImpl(Impl& owner) noexcept : owner_(owner) {}
+    std::vector<pike::tools::McpServerSnapshot> SnapshotServers()
+        const override {
+      return owner_.mcp_host.ServerSnapshots();
+    }
+    std::string RenderServersSection() const override {
+      return owner_.mcp_host.RenderMcpServersSection();
+    }
+    bool HasTools() const noexcept override {
+      return owner_.mcp_host.HasTools();
+    }
+    std::move_only_function<void()> StartReload(bool project_trusted,
+                                                ReloadCallback done) override {
+      return owner_.HandleReload(project_trusted, std::move(done));
+    }
+    std::move_only_function<void()> StartManage(const ManageMcp& command,
+                                                ManageCallback done) override {
+      return owner_.HandleManage(command, std::move(done));
+    }
+
+   private:
+    Impl& owner_;
+  };
+
+  pike::EventLoop& loop;
+  SessionMcpOptions options;
+  SessionCoordinator* coordinator{nullptr};
+  pike::tools::ToolPipeline* pipeline{nullptr};
+  std::string workspace_root{};
+  std::string config_dir{};
+  std::vector<pike::tools::McpServerDefinition> explicit_servers{};
+  pike::tools::McpHost mcp_host{};
+  pike::ActiveTaskSlot startup_slot{};
+  std::optional<Status> last_startup_status{};
+  std::vector<std::shared_ptr<StartupWaiter>> startup_waiters{};
+  pike::ActiveTaskSlot reload_slot{};
+  pike::ActiveTaskSlot reconnect_slot{};
+  std::optional<pike::Error>* sync_start_error{nullptr};
+  ReadModelSubscription lifecycle_sub{};
+  pike::LifetimeOwner<Impl> lifetime{this};
+  bool stopped{false};
+  PortImpl port{*this};
+
+  Impl(pike::EventLoop& loop_ref, SessionMcpOptions opts,
+       std::vector<pike::tools::McpServerDefinition> explicit_srvs)
+      : loop(loop_ref),
+        options(std::move(opts)),
+        explicit_servers(std::move(explicit_srvs)) {}
+
+  ~Impl() { ShutdownHost(); }
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
+  [[nodiscard]] bool IsMcpDisabled() const noexcept {
+    return options.mode != SessionMcpMode::kDiscoverConfig &&
+           explicit_servers.empty();
+  }
+
+  void FinishStartup(Status status) {
+    last_startup_status = status;
+    auto waiters = std::exchange(startup_waiters, {});
+    pike::EventLoop& loop_ref = loop;
+    for (const auto& w : waiters) {
+      if (w->cancelled) {
+        continue;
+      }
+      w->cancelled = true;
+      if (auto cb = std::move(w->callback)) {
+        cb(status);
+      }
+      if (w->op != 0) {
+        loop_ref.Complete(w->op);
+      }
+    }
+  }
+
+  void ShutdownHost() noexcept {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    lifetime.Invalidate();
+    lifecycle_sub.Reset();
+    startup_slot.Cancel();
+    reload_slot.Cancel();
+    reconnect_slot.Cancel();
+    FinishStartup(Fail(ErrorCode::kCancelled,
+                       "MCP host stopped before startup finished"));
+    mcp_host.Stop();
+    pipeline = nullptr;
+    coordinator = nullptr;
+  }
+
+  Result<pike::tools::McpConfig> BuildMcpConfig(bool project_trusted) const {
+    pike::tools::McpConfig cfg;
+    if (options.mode == SessionMcpMode::kDiscoverConfig) {
+      PIKE_ASSIGN_OR_RETURN(cfg, pike::tools::LoadMcpConfig(
+                                     {.cwd = workspace_root,
+                                      .config_dir = config_dir,
+                                      .project_trusted = project_trusted}));
+    }
+    for (const auto& srv : explicit_servers) {
+      auto it =
+          std::find_if(cfg.servers.begin(), cfg.servers.end(),
+                       [&](const auto& d) { return d.Name() == srv.Name(); });
+      if (it != cfg.servers.end()) {
+        *it = srv;
+      } else {
+        cfg.servers.push_back(srv);
+      }
+    }
+    return cfg;
+  }
+
+  void ReportNonFatalStartupFailure(const std::string& msg) {
+    const auto weak = lifetime.Weak();
+    if (auto on_diag = options.on_diagnostic) {
+      on_diag(msg);
+    }
+    if (!weak.Alive()) {
+      return;
+    }
+    if (coordinator != nullptr) {
+      (void)coordinator->Submit(SessionCommand{ManageMcp{
+          .action = McpAction::kSync,
+          .status_message = "MCP startup failed: " + msg,
+      }});
+    }
+  }
+
+  Status Start(bool project_trusted, bool fail_fast) {
+    if (IsMcpDisabled() || pipeline == nullptr) {
+      last_startup_status = Ok();
+      return Ok();
+    }
+    const auto weak = lifetime.Weak();
+    if (startup_slot.Active()) {
+      startup_slot.Cancel();
+      if (!weak.Alive()) {
+        return Ok();
+      }
+      FinishStartup(
+          Fail(ErrorCode::kCancelled, "MCP startup superseded by restart"));
+      if (!weak.Alive()) {
+        return Ok();
+      }
+    }
+    last_startup_status.reset();
+    auto cfg = BuildMcpConfig(project_trusted);
+    if (!cfg) {
+      if (fail_fast) {
+        last_startup_status = std::unexpected(cfg.error());
+        return std::unexpected(std::move(cfg.error()));
+      }
+      ReportNonFatalStartupFailure(cfg.error().message);
+      if (weak.Alive()) {
+        last_startup_status = Ok();
+      }
+      return Ok();
+    }
+    if (cfg->servers.empty()) {
+      last_startup_status = Ok();
+      return Ok();
+    }
+    const std::uint64_t gen = startup_slot.Begin();
+    std::optional<pike::Error> sync_error;
+    sync_start_error = &sync_error;
+    pike::AsyncOp op = pike::tools::McpHost::Start(
+        loop, *pipeline, *cfg,
+        [weak, gen, fail_fast](Result<pike::tools::McpHost> res) mutable {
+          Impl* self = weak.Get();
+          if (!self || !self->startup_slot.IsCurrent(gen) || self->stopped) {
+            if (res) {
+              res->Stop();
+            }
+            return;
+          }
+          self->startup_slot.Clear(gen);
+          if (!self->coordinator ||
+              self->coordinator->Snapshot().status == SessionStatus::kClosed) {
+            if (res) {
+              res->Stop();
+            }
+            self->FinishStartup(Fail(
+                ErrorCode::kCancelled,
+                self->coordinator ? "session closed" : "session detached"));
+            return;
+          }
+          if (!res) {
+            if (fail_fast) {
+              if (self->sync_start_error) {
+                *self->sync_start_error = res.error();
+              }
+              self->FinishStartup(std::unexpected(std::move(res.error())));
+              return;
+            }
+            self->ReportNonFatalStartupFailure(res.error().message);
+            if (!weak.Alive()) {
+              return;
+            }
+            self->FinishStartup(Ok());
+            return;
+          }
+          self->mcp_host = std::move(*res);
+          const auto snapshots = self->mcp_host.ServerSnapshots();
+          if (fail_fast) {
+            if (self->mcp_host.ToolCount() > 0 || !snapshots.empty()) {
+              (void)self->coordinator->Submit(
+                  SessionCommand{ManageMcp{.action = McpAction::kSync}});
+            }
+          } else if (!snapshots.empty() || !self->sync_start_error) {
+            (void)self->coordinator->Submit(SessionCommand{ManageMcp{
+                .action = McpAction::kSync,
+                .status_message =
+                    coord_detail::FormatMcpStartupStatus(snapshots)}});
+          }
+          if (!weak.Alive()) {
+            return;
+          }
+          self->FinishStartup(Ok());
+        },
+        {.shared_http = options.shared_http,
+         .on_oauth = options.on_oauth,
+         .fail_fast = fail_fast});
+    if (weak.Alive()) {
+      sync_start_error = nullptr;
+      if (startup_slot.IsCurrent(gen)) {
+        startup_slot.AttachOp(gen, std::move(op));
+      }
+    }
+    return sync_error ? Status{std::unexpected(std::move(*sync_error))} : Ok();
+  }
+
+  pike::AsyncOp WatchStartup(
+      std::move_only_function<void(Status)> on_complete) {
+    if (stopped || !startup_slot.Active()) {
+      if (on_complete) {
+        on_complete(stopped ? Fail(ErrorCode::kCancelled, "MCP host stopped")
+                            : last_startup_status.value_or(Ok()));
+      }
+      return {};
+    }
+    const pike::OpId op = loop.CreateOp();
+    auto waiter = std::make_shared<StartupWaiter>();
+    waiter->op = op;
+    waiter->callback = std::move(on_complete);
+    startup_waiters.push_back(waiter);
+    const auto weak = lifetime.Weak();
+    return {.op = op, .cancel = [weak, waiter]() {
+              if (waiter->cancelled) {
+                return;
+              }
+              waiter->cancelled = true;
+              waiter->callback = {};
+              if (Impl* self = weak.Get()) {
+                std::erase(self->startup_waiters, waiter);
+                if (waiter->op != 0) {
+                  self->loop.Complete(waiter->op);
+                }
+              }
+            }};
+  }
+
+  std::move_only_function<void()> HandleReload(
+      bool project_trusted,
+      std::move_only_function<void(Result<std::size_t>)> done) {
+    if (startup_slot.Active()) {
+      startup_slot.Cancel();
+      FinishStartup(
+          Fail(ErrorCode::kCancelled, "MCP startup superseded by reload"));
+    }
+    mcp_host.Stop();
+    if (IsMcpDisabled() || !pipeline || stopped) {
+      done(std::size_t{0});
+      return {};
+    }
+    auto cfg = BuildMcpConfig(project_trusted);
+    if (!cfg) {
+      done(std::unexpected(std::move(cfg.error())));
+      return {};
+    }
+    if (cfg->servers.empty()) {
+      done(std::size_t{0});
+      return {};
+    }
+    const std::uint64_t gen = reload_slot.Begin();
+    const auto weak = lifetime.Weak();
+    pike::AsyncOp op = pike::tools::McpHost::Start(
+        loop, *pipeline, *cfg,
+        [weak, gen,
+         done = std::move(done)](Result<pike::tools::McpHost> res) mutable {
+          Impl* self = weak.Get();
+          if (!self || !self->reload_slot.IsCurrent(gen) || self->stopped) {
+            if (res) {
+              res->Stop();
+            }
+            return;
+          }
+          self->reload_slot.Clear(gen);
+          if (!res) {
+            done(std::unexpected(std::move(res.error())));
+            return;
+          }
+          self->mcp_host = std::move(*res);
+          done(self->mcp_host.ToolCount());
+        },
+        {.shared_http = options.shared_http, .on_oauth = options.on_oauth});
+    if (!weak.Alive() || !reload_slot.IsCurrent(gen) || !op.cancel) {
+      return {};
+    }
+    reload_slot.AttachOp(gen, std::move(op));
+    return [weak, gen]() {
+      if (Impl* self = weak.Get(); self && self->reload_slot.IsCurrent(gen)) {
+        self->reload_slot.Cancel();
+      }
+    };
+  }
+
+  std::move_only_function<void()> HandleManage(
+      const ManageMcp& cmd,
+      std::move_only_function<void(Result<std::string>)> done) {
+    if (IsMcpDisabled()) {
+      done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
+      return {};
+    }
+    if (startup_slot.Active() && cmd.action != McpAction::kSync &&
+        cmd.action != McpAction::kStatus) {
+      if (cmd.action == McpAction::kReconnect && cmd.server.empty()) {
+        const bool trusted = coordinator != nullptr &&
+                             coordinator->Snapshot().resources.project_trusted;
+        return HandleReload(trusted, [done = std::move(done)](
+                                         Result<std::size_t> reloaded) mutable {
+          done(reloaded ? Result<std::string>{std::string{
+                              "reconnected all enabled MCP servers"}}
+                        : std::unexpected(std::move(reloaded.error())));
+        });
+      }
+      done(Fail(ErrorCode::kInvalidArgument,
+                "MCP servers are still starting up; retry once startup "
+                "finishes or reload resources"));
+      return {};
+    }
+    switch (cmd.action) {
+      case McpAction::kSync:
+        done(std::string{});
+        return {};
+      case McpAction::kStatus:
+        done(std::string{"MCP status refreshed"});
+        return {};
+      case McpAction::kDisable: {
+        const Status st = mcp_host.DisableServer(cmd.server);
+        done(
+            st ? Result<std::string>{"MCP server '" + cmd.server + "' disabled"}
+               : std::unexpected(st.error()));
+        return {};
+      }
+      case McpAction::kSetExposure: {
+        auto parsed = pike::tools::ParseToolExposure(cmd.exposure);
+        if (!parsed) {
+          done(std::unexpected(parsed.error()));
+          return {};
+        }
+        const Status st = mcp_host.SetServerExposure(cmd.server, *parsed);
+        done(st ? Result<std::string>{"MCP server '" + cmd.server +
+                                      "' exposure set to " +
+                                      std::string{
+                                          pike::tools::ToolExposureToString(
+                                              *parsed)}}
+                : std::unexpected(st.error()));
+        return {};
+      }
+      case McpAction::kLogout: {
+        const auto url = mcp_host.ServerHttpUrl(cmd.server);
+        if (!url) {
+          done(Fail(ErrorCode::kNotFound,
+                    "MCP HTTP server '" + cmd.server + "' not found"));
+          return {};
+        }
+        auto removed = pike::tools::McpHost::RemoveOAuthCredential(*url);
+        if (!removed) {
+          done(std::unexpected(removed.error()));
+          return {};
+        }
+        done(*removed
+                 ? ("logged out of MCP server '" + cmd.server + "'")
+                 : ("no stored OAuth credentials for '" + cmd.server + "'"));
+        return {};
+      }
+      case McpAction::kEnable:
+      case McpAction::kReconnect: {
+        const bool enable = cmd.action == McpAction::kEnable;
+        const std::uint64_t gen = reconnect_slot.Begin();
+        const auto weak = lifetime.Weak();
+        pike::AsyncOp op = mcp_host.StartReconnect(
+            loop, cmd.server,
+            [weak, gen, server = cmd.server, enable,
+             done = std::move(done)](Status st) mutable {
+              Impl* self = weak.Get();
+              if (!self || !self->reconnect_slot.IsCurrent(gen) ||
+                  self->stopped) {
+                return;
+              }
+              self->reconnect_slot.Clear(gen);
+              if (!st) {
+                done(std::unexpected(st.error()));
+                return;
+              }
+              done(server.empty()
+                       ? std::string{"reconnected all enabled MCP servers"}
+                       : ((enable ? "enabled MCP server '"
+                                  : "reconnected MCP server '") +
+                          server + "'"));
+            },
+            enable);
+        if (!weak.Alive() || !reconnect_slot.IsCurrent(gen) || !op.cancel) {
+          return {};
+        }
+        reconnect_slot.AttachOp(gen, std::move(op));
+        return [weak, gen]() {
+          if (Impl* self = weak.Get();
+              self && self->reconnect_slot.IsCurrent(gen)) {
+            self->reconnect_slot.Cancel();
+          }
+        };
+      }
+    }
+    return {};
+  }
+};
+
+SessionMcpAttachment::SessionMcpAttachment(
+    pike::EventLoop& loop, SessionMcpOptions options,
+    std::vector<pike::tools::McpServerDefinition> explicit_servers)
+    : impl_(std::make_unique<Impl>(loop, std::move(options),
+                                   std::move(explicit_servers))) {}
+
+SessionMcpAttachment::~SessionMcpAttachment() = default;
+
+McpRuntimePort& SessionMcpAttachment::Port() noexcept { return impl_->port; }
+
+void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
+                                       pike::tools::ToolPipeline& pipeline,
+                                       std::string default_workspace_root) {
+  const auto& snap = coordinator.Snapshot();
+  impl_->coordinator = &coordinator;
+  impl_->pipeline = &pipeline;
+  if (!snap.cwd.empty()) {
+    impl_->workspace_root = snap.cwd;
+  } else {
+    impl_->workspace_root = std::move(default_workspace_root);
+  }
+  impl_->config_dir = !snap.resources.config_dir.empty()
+                          ? snap.resources.config_dir
+                          : impl_->options.default_config_dir;
+  const auto weak = impl_->lifetime.Weak();
+  impl_->lifecycle_sub = coordinator.Subscribe([weak](
+                                                   const ReadModelEvent& ev) {
+    Impl* self = weak.Get();
+    const auto* patch =
+        (self && !self->stopped) ? std::get_if<ReadModelPatch>(&ev) : nullptr;
+    if (!patch) {
+      return;
+    }
+    if (std::holds_alternative<SessionClosed>(patch->payload)) {
+      self->ShutdownHost();
+    } else if (const auto* rep = std::get_if<SessionReplaced>(&patch->payload);
+               rep && !rep->cwd.empty()) {
+      self->workspace_root = rep->cwd;
+    }
+  });
+}
+
+Status SessionMcpAttachment::Start(bool project_trusted, bool fail_fast) {
+  return impl_->Start(project_trusted, fail_fast);
+}
+
+pike::AsyncOp SessionMcpAttachment::WatchStartup(
+    std::move_only_function<void(Status)> on_complete) {
+  return impl_->WatchStartup(std::move(on_complete));
 }
 
 }  // namespace pike::session

@@ -1,8 +1,9 @@
 #pragma once
 
 #include "BashKernelTypes.hpp"
-#include "BashSanitizer.hpp"
+#include "ReadKernel.hpp"
 #include "pike/support/UniqueFd.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,219 +11,172 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace pike::tools::bash_kernel {
 
-struct BashBudget {
-  std::uint64_t max_lines{kDefaultMaxLines};
-  std::uint64_t max_chars{kDefaultMaxChars};
-  std::uint64_t max_est_tokens{(kDefaultMaxChars + 3U) / 4U};
-  std::uint64_t per_line_cap{kDefaultPerLineCap};
-};
-
 struct RollingSpillConfig {
   std::string spill_dir{};
-  std::string file_stem{"call"};
+  std::string file_stem{};
   std::uint64_t compact_watermark_bytes{kSpillCompactWatermarkBytes};
   std::uint64_t head_bytes{kSpillHeadBytes};
   std::uint64_t tail_bytes{kSpillTailBytes};
-  // Test seam: bypass copy_file_range to exercise portable pread/write
-  // compaction fallback.
   bool force_copy_fallback{false};
 };
 
-// Sanitizes a session ID or tool call ID into a safe single path segment.
 [[nodiscard]] std::string SanitizeSpillSegment(std::string_view raw,
                                                std::string_view fallback);
 
-// Normalizes `artifacts_dir` relative to `workspace_root` (or CWD when
-// `workspace_root` is empty). Returns empty string if `artifacts_dir` is empty.
-[[nodiscard]] std::string ResolveNormalizedArtifactsDir(
-    std::string_view artifacts_dir, std::string_view workspace_root);
-
-// Resolves a session-scoped spill directory under `artifacts_dir`, or lazily
-// creates a fallback temp directory `<tmp>/<fallback_prefix>-XXXXXX` cached in
-// `fallback_spill_dir`.
 [[nodiscard]] std::string ResolveSessionSpillDir(
     std::string_view artifacts_dir, std::string_view workspace_root,
     std::string_view session_id, std::string_view fallback_prefix,
     std::string& fallback_spill_dir);
 
-// Formats a byte count into a compact human-readable size (e.g. 512B, 1.5K,
-// 12K, 32M).
-[[nodiscard]] std::string FormatByteSize(std::uint64_t bytes);
+void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
+                          const ToolPipeline::Config& config,
+                          std::string_view session_id);
 
-// Single-owner, disk-driven rolling spill sink:
-// - Writes sanitized UTF-8 incrementally to `<spill_dir>/<file_stem>.log`
-//   (mode 0600, O_CLOEXEC) so `read(path, offset=-100)` observes live tail
-//   progress mid-execution.
-// - Lazily materialized on inline overflow or eagerly via `Materialize()`.
-// - Never kills producers: at `compact_watermark_bytes`, compacts into a
-//   sibling temp file (`head_bytes` + `[Output file truncated: <N> bytes elided
-//   from middle]\n` + `tail_bytes`) via non-overlapping `copy_file_range` with
-//   portable `pread`/`write` fallback, then atomically swaps via `rename()`.
-// - Degrades gracefully to `spill_error` on disk failure.
-class RollingSpillSink {
- public:
-  explicit RollingSpillSink(RollingSpillConfig config);
-  ~RollingSpillSink() noexcept;
-
-  RollingSpillSink(const RollingSpillSink&) = delete;
-  RollingSpillSink& operator=(const RollingSpillSink&) = delete;
-  RollingSpillSink(RollingSpillSink&&) = delete;
-  RollingSpillSink& operator=(RollingSpillSink&&) = delete;
-
-  // Materializes the spill file on disk and writes `initial_content`.
-  // Idempotent when already materialized; returns true when open and writable.
-  bool Materialize(std::string_view initial_content = {});
-
-  // Appends sanitized UTF-8 directly to disk when materialized, compacting
-  // atomically whenever `file_size >= compact_watermark_bytes`.
-  void Append(std::string_view data);
-
-  // Immediately closes and unlinks any partial spill file on binary detection.
-  void MarkBinary() noexcept;
-
-  // Closes the writer fd while preserving the finalized spill file on disk.
-  void Finish() noexcept;
-
-  [[nodiscard]] bool IsMaterialized() const noexcept { return materialized_; }
-  [[nodiscard]] std::uint64_t CurrentFileSize() const noexcept {
-    return file_size_;
-  }
-  [[nodiscard]] std::uint64_t SpillElidedBytes() const noexcept {
-    return spill_elided_bytes_;
-  }
-  [[nodiscard]] std::optional<std::string> SpillPath() const {
-    return spill_path_;
-  }
-  [[nodiscard]] std::optional<std::string> SpillError() const {
-    return spill_error_;
-  }
-
- private:
-  bool WriteAllToFd(int fd, std::string_view data);
-  bool Compact();
-
-  RollingSpillConfig config_{};
-  pike::UniqueFd fd_{};
-  std::optional<std::string> spill_path_{};
-  std::optional<std::string> spill_error_{};
-  bool materialized_{false};
-  bool binary_{false};
-  std::uint64_t file_size_{0};
-  std::uint64_t spill_elided_bytes_{0};
-  std::uint64_t preserved_head_end_{0};
-  std::uint64_t prev_marker_bytes_{0};
-};
-
-// Streaming budget-bounded output shaper composing `BashSanitizer`,
-// `BashBudget` (1/8 Head + 7/8 Tail line-aligned middle elision + codepoint-
-// safe mega-line fallback), and `RollingSpillSink` in O(inline_budget) RAM.
+// Streaming budget-bounded output shaper composing sanitization, 1/8 Head +
+// 7/8 Tail line shaping (plus mega-line fallback), and rolling spill in
+// O(inline_budget) RAM.
 class OutputShaper {
  public:
   explicit OutputShaper(BashBudget budget = {},
                         RollingSpillConfig spill_config = {});
+  ~OutputShaper() noexcept;
 
-  // Feeds raw process bytes through `BashSanitizer`, updates bounded inline
-  // buffers and disk spill, and returns newly sanitized UTF-8 text suitable for
-  // live `OutputObserver` forwarding (empty once binary mode triggers).
-  [[nodiscard]] std::string FeedRaw(std::string_view raw_chunk);
+  OutputShaper(const OutputShaper&) = delete;
+  OutputShaper& operator=(const OutputShaper&) = delete;
+  OutputShaper(OutputShaper&&) = delete;
+  OutputShaper& operator=(OutputShaper&&) = delete;
 
-  // Flushes trailing partial bytes from `BashSanitizer` at EOF and returns any
-  // final sanitized text for live `OutputObserver` forwarding. Idempotent.
-  [[nodiscard]] std::string FlushLive();
-
-  // Eagerly materializes the spill file with all sanitized output buffered so
-  // far (hook for background detach). No-op when binary.
+  [[nodiscard]] std::string FeedRaw(std::string_view raw_chunk,
+                                    bool capture_live = false);
+  [[nodiscard]] std::string FlushLive(bool capture_live = false);
   void MaterializeSpill();
-
-  [[nodiscard]] std::optional<std::string> CurrentSpillPath() const {
-    return spill_.SpillPath();
-  }
-  [[nodiscard]] bool IsBinary() const noexcept { return sanitizer_.IsBinary(); }
-  [[nodiscard]] bool IsLossy() const noexcept { return sanitizer_.IsLossy(); }
-  [[nodiscard]] std::uint64_t TotalBytes() const noexcept {
-    return sanitizer_.TotalBytes();
-  }
-
-  // Non-destructive snapshot of bounded output captured so far (for background
-  // detach previews without closing the live spill file).
   [[nodiscard]] BashOutputSummary Snapshot() const;
-
-  // Finalizes shaping and closes the spill fd, returning `BashOutputSummary`.
   [[nodiscard]] BashOutputSummary Finish();
 
+  [[nodiscard]] bool IsBinary() const noexcept;
+  [[nodiscard]] const std::optional<std::string>& CurrentSpillPath()
+      const noexcept;
+
  private:
-  [[nodiscard]] BashOutputSummary BuildSummary(bool include_live_pending) const;
+  struct Sanitizer {
+    enum class EscapeState : std::uint8_t {
+      kGround = 0,
+      kEsc,
+      kEscIntermediate,
+      kCsi,
+      kOsc,
+      kOscEsc,
+    };
+
+    std::string Feed(std::string_view raw_chunk,
+                     std::string* live_delta = nullptr);
+    std::string Flush(std::string* live_delta = nullptr);
+    void FlushPendingLine(std::string& emitted, std::string* live_delta);
+    void ProcessDecodedUtf8(std::string_view utf8, std::string& emitted,
+                            std::string* live_delta);
+    void ProcessGroundByte(unsigned char byte, std::string& emitted,
+                           std::string* live_delta);
+    void ProcessEscByte(unsigned char byte, std::string& emitted,
+                        std::string* live_delta);
+
+    read_kernel::DecodeState decode_state{
+        .encoding = read_kernel::TextEncoding::kUtf8,
+        .strip_leading_bom = false,
+    };
+    EscapeState esc_state{EscapeState::kGround};
+    std::size_t esc_len{0};
+    std::string current_line{};
+    std::size_t live_emitted_len{0};
+    bool pending_cr{false};
+    bool binary{false};
+    std::uint64_t total_bytes{0};
+  };
+
+  struct RollingSpillSink {
+    explicit RollingSpillSink(RollingSpillConfig cfg);
+
+    bool FailErrno(std::string_view prefix, int err_no);
+    bool WriteAllToFd(int raw_fd, std::string_view data);
+    bool Materialize(std::string_view initial_content);
+    void Append(std::string_view data);
+    void MarkBinary() noexcept;
+    void Finish() noexcept;
+    bool Compact();
+
+    RollingSpillConfig config{};
+    pike::UniqueFd fd{};
+    std::optional<std::string> spill_path{};
+    std::optional<std::string> spill_error{};
+    bool materialized{false};
+    bool binary{false};
+    std::uint64_t file_size{0};
+    std::uint64_t spill_elided_bytes{0};
+    std::uint64_t preserved_head_end{0};
+    std::uint64_t prev_marker_bytes{0};
+  };
+
   struct ShapedLine {
     std::uint64_t line_number{0};
     std::string text{};
     std::uint64_t chars{0};
     std::uint64_t token_quarters{0};
     bool had_newline{false};
-    bool line_capped{false};
   };
 
+  struct LineWindow {
+    std::deque<ShapedLine> lines{};
+    std::uint64_t chars{0};
+    std::uint64_t quarters{0};
+
+    void Push(ShapedLine line);
+    ShapedLine PopFront();
+    void Clear() noexcept;
+  };
+
+  void ResetMegaLine() noexcept;
+  [[nodiscard]] BashOutputSummary MakeBinarySummary() const;
   void ConsumeSanitized(std::string_view sanitized);
   void AppendToCurrentLine(std::string_view seg);
   void CommitCurrentLine(bool had_newline);
   void TriggerOverflow();
   void PushOverflowLine(ShapedLine line);
-  void TrimTailBudget();
+  [[nodiscard]] BashOutputSummary BuildSummary(bool include_live_pending) const;
 
   BashBudget budget_{};
   std::uint64_t max_token_quarters_{0};
   std::uint64_t head_max_lines_{0};
-  std::uint64_t head_max_chars_{0};
-  std::uint64_t head_max_quarters_{0};
   std::uint64_t tail_max_lines_{0};
+  std::uint64_t head_max_chars_{0};
   std::uint64_t tail_max_chars_{0};
+  std::uint64_t head_max_quarters_{0};
   std::uint64_t tail_max_quarters_{0};
-
-  BashSanitizer sanitizer_{};
+  Sanitizer sanitizer_{};
   RollingSpillSink spill_;
+  std::string in_memory_raw_{};
+  LineWindow head_{};
+  LineWindow tail_{};
+  bool overflowed_{false};
+  bool head_full_{false};
   bool flushed_{false};
   bool finished_{false};
-
-  std::string in_memory_raw_{};
-  bool overflowed_{false};
-  bool any_line_capped_{false};
   std::uint64_t total_lines_{0};
-
-  // Pre-overflow line list (transferred to head_/tail_ on overflow).
-  std::vector<ShapedLine> pre_overflow_lines_{};
-  std::uint64_t pre_overflow_chars_{0};
-  std::uint64_t pre_overflow_quarters_{0};
-
-  // Post-overflow bounded 1/8 head + 7/8 tail windows.
-  std::vector<ShapedLine> head_lines_{};
-  std::uint64_t head_chars_{0};
-  std::uint64_t head_quarters_{0};
-  bool head_full_{false};
-
-  std::deque<ShapedLine> tail_lines_{};
-  std::uint64_t tail_chars_{0};
-  std::uint64_t tail_quarters_{0};
-
-  // In-progress current line state (bounded to O(inline_budget) RAM).
+  bool cur_line_active_{false};
   std::string cur_line_head_{};
+  std::string recycled_line_buf_{};
   std::uint64_t cur_line_head_chars_{0};
   std::uint64_t cur_line_head_quarters_{0};
   std::uint64_t cur_line_total_chars_{0};
   std::uint64_t cur_line_total_quarters_{0};
-  bool cur_line_active_{false};
-
-  // Rolling head/tail buffers kept ONLY while total_lines_ == 0 (single
-  // mega-line fallback). Cleared immediately once a second line begins.
+  bool first_line_was_mega_{false};
+  bool first_line_had_newline_{false};
   std::string first_line_mega_head_{};
+  std::uint64_t first_line_total_chars_{0};
   std::string mega_line_tail_{};
   std::uint64_t mega_line_tail_chars_{0};
   std::uint64_t mega_line_tail_quarters_{0};
-  bool first_line_was_mega_{false};
-  std::uint64_t first_line_total_chars_{0};
-  bool first_line_had_newline_{false};
 };
 
 }  // namespace pike::tools::bash_kernel

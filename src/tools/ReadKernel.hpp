@@ -1,8 +1,9 @@
 #pragma once
 
+#include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 
-#include <concepts>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -11,24 +12,39 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
+#include <tuple>
 #include <variant>
 #include <vector>
 
-namespace pike::tools::tool_wire {
+namespace pike::tools::read_kernel {
 
-// Single authoritative wire struct for the `read` tool contract: drives JSON
-// Schema derivation, argument parsing (`ToolWireSchemas.cpp`), and replayable
-// `next_read` serialization (`ReadRender.cpp`).
-struct ReadWire {
-  std::optional<std::string> path{};
+// Single authoritative Wire Struct for the `read` tool contract.
+struct ReadArgs {
+  std::string path{};
   std::optional<std::int64_t> offset{};
   std::optional<std::uint64_t> limit{};
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{
+        pike::json::Field(
+            "path", &ReadArgs::path,
+            {.description =
+                 "Path to the file or directory to read (relative or absolute)",
+             .required = true}),
+        pike::json::Field(
+            "offset", &ReadArgs::offset,
+            {.description =
+                 "1-based line number or directory entry to start reading from "
+                 "(default: 1; negative counts backwards from EOF for files)"}),
+        pike::json::Field(
+            "limit", &ReadArgs::limit,
+            {.description =
+                 "Maximum number of lines or directory entries to read "
+                 "(default: 2000)",
+             .minimum = 0}),
+    };
+  }
 };
-
-}  // namespace pike::tools::tool_wire
-
-namespace pike::tools::read_kernel {
 
 constexpr std::size_t kPeekChunkBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kDefaultLineLimit = 2000U;
@@ -53,7 +69,6 @@ struct FileIdentity {
 
 struct ReadCursor {
   std::int64_t offset{1};
-  bool operator==(const ReadCursor&) const = default;
 };
 
 enum class FileKind : std::uint8_t {
@@ -201,12 +216,8 @@ struct ReadRequest {
 [[nodiscard]] inline ReadRequest NormalizeReadRequest(
     const ReadRequest& request) {
   ReadRequest n = request;
-  if (n.offset == 0) {
-    n.offset = 1;
-  }
-  if (n.limit == 0U) {
-    n.limit = kDefaultLineLimit;
-  }
+  if (n.offset == 0) n.offset = 1;
+  if (n.limit == 0U) n.limit = kDefaultLineLimit;
   return n;
 }
 
@@ -220,54 +231,50 @@ using StopCheck = std::function<bool()>;
   return static_cast<bool>(stop) && stop();
 }
 
-template <typename S>
-concept ByteSource =
-    requires(S& src, std::uint64_t offset, std::span<std::byte> buf) {
-      { src.Stat() } -> std::same_as<std::expected<FileIdentity, ReadError>>;
-      {
-        src.ReadAt(offset, buf)
-      } -> std::same_as<std::expected<std::size_t, ReadError>>;
-    };
-
-class ByteSourceView {
- public:
-  template <ByteSource S>
-  explicit ByteSourceView(S& src) noexcept
-      : ctx_(&src),
-        stat_fn_([](void* p) { return static_cast<S*>(p)->Stat(); }),
-        read_at_fn_([](void* p, std::uint64_t off, std::span<std::byte> b) {
-          return static_cast<S*>(p)->ReadAt(off, b);
-        }) {}
-
-  [[nodiscard]] std::expected<FileIdentity, ReadError> Stat() const {
-    return stat_fn_(ctx_);
-  }
-  [[nodiscard]] std::expected<std::size_t, ReadError> ReadAt(
-      std::uint64_t offset, std::span<std::byte> buf) const {
-    return read_at_fn_(ctx_, offset, buf);
-  }
-
- private:
-  void* ctx_{nullptr};
-  std::expected<FileIdentity, ReadError> (*stat_fn_)(void*){nullptr};
-  std::expected<std::size_t, ReadError> (*read_at_fn_)(void*, std::uint64_t,
-                                                       std::span<std::byte>){
-      nullptr};
+// Shared streaming UTF-8/UTF-16 decoding and budget-slicing helpers (also used
+// by `BashSpill` and `UnifiedDiff`).
+struct CodepointSlice {
+  std::size_t byte_len{0};
+  std::uint64_t codepoints{0};
+  std::uint64_t token_quarters{0};
 };
 
-[[nodiscard]] std::expected<ReadOutcome, ReadError> ReadFromByteSourceView(
-    ByteSourceView source, std::string canonical_path,
-    const ReadRequest& request, const ReadCapabilities& capabilities,
-    const StopCheck& stop);
+struct DecodeState {
+  TextEncoding encoding{TextEncoding::kUtf8};
+  bool strip_leading_bom{false};
+  bool started{false};
+  bool lossy{false};
+  std::array<std::uint8_t, 4> utf8_buf{};
+  std::uint8_t utf8_len{0};
+  std::uint8_t utf8_expected{0};
+  std::uint8_t utf8_lower{0x80U};
+  std::uint8_t utf8_upper{0xBFU};
+  bool utf16_has_pending_byte{false};
+  std::uint8_t utf16_pending_byte{0};
+  std::uint16_t utf16_pending_high{0};
+};
 
-template <ByteSource S>
-[[nodiscard]] std::expected<ReadOutcome, ReadError> ReadFromByteSource(
-    S& source, std::string canonical_path, const ReadRequest& request,
-    const ReadCapabilities& capabilities = {}, const StopCheck& stop = {}) {
-  return ReadFromByteSourceView(ByteSourceView{source},
-                                std::move(canonical_path), request,
-                                capabilities, stop);
+constexpr std::uint64_t TokenQuarters(char32_t cp) noexcept {
+  if (cp <= 0x7FU) return 1U;
+  const bool wide =
+      (cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+      (cp >= 0xA960U && cp <= 0xA97FU) || (cp >= 0xAC00U && cp <= 0xD7FFU) ||
+      (cp >= 0xF900U && cp <= 0xFAFFU) || (cp >= 0xFE10U && cp <= 0xFE1FU) ||
+      (cp >= 0xFE30U && cp <= 0xFE6FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
+      (cp >= 0x1B000U && cp <= 0x1B2FFU) ||
+      (cp >= 0x1F000U && cp <= 0x1FAFFU) || (cp >= 0x20000U && cp <= 0x3FFFFU);
+  return wide ? 4U : 2U;
 }
+
+void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
+                 std::string& out);
+[[nodiscard]] std::string SanitizeUtf8(std::string_view raw);
+[[nodiscard]] CodepointSlice MeasureUtf8Segment(std::string_view text) noexcept;
+[[nodiscard]] CodepointSlice SkipUtf8Codepoints(
+    std::string_view text, std::uint64_t max_codepoints) noexcept;
+[[nodiscard]] CodepointSlice SliceUtf8ToBudget(
+    std::string_view text, std::uint64_t max_chars,
+    std::uint64_t max_token_quarters) noexcept;
 
 [[nodiscard]] std::expected<ReadOutcome, ReadError> ReadFromPath(
     std::string_view resolved_path, const ReadRequest& request,
