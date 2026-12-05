@@ -123,6 +123,37 @@ class BenchOfflineTest(unittest.TestCase):
         self.assertIn('2.28 us', row)
         self.assertIn('21.23 ms', row)
 
+    def test_format_baseline_diff_flags_regressions_and_improvements(self):
+        base = {
+            'git_sha': 'e809f99',
+            'loc': {'production_loc': 100000, 'total_loc': 150000},
+            'binary': {'size_bytes': 2940000},
+            'startup': {'median_ms': 4.00, 'peak_rss_mib': 8.80},
+            'tests': {'test_cases_total': 300, 'assertions_total': 50000},
+            'benchmarks': {
+                name: {'median_value': 10.0, 'unit': 'ms/op'}
+                for name in bench.REQUIRED_BENCHMARKS
+            },
+        }
+        cur = {
+            'git_sha': '9405cf5',
+            'loc': {'production_loc': 80000, 'total_loc': 110000},
+            'binary': {'size_bytes': 3080000},
+            'startup': {'median_ms': 3.80, 'peak_rss_mib': 8.50},
+            'tests': {'test_cases_total': 114, 'assertions_total': 49000},
+            'benchmarks': {
+                name: {'median_value': 8.0 if name != 'sse_parse_8k' else 11.5, 'unit': 'ms/op'}
+                for name in bench.REQUIRED_BENCHMARKS
+            },
+        }
+        diff = bench.format_baseline_diff(cur, base)
+        self.assertIn('Baseline Comparison (e809f99 -> 9405cf5):', diff)
+        self.assertIn('prod_loc:        100,000 -> 80,000 (-20,000, -20.0%) [OK]', diff)
+        self.assertIn('release_bytes:   2,940,000 B -> 3,080,000 B (+140,000, +4.8%) [REGR]', diff)
+        self.assertIn('assertions:      50,000 -> 49,000 (-1,000, -2.0%) [REGR]', diff)
+        self.assertIn('sse_parse_8k                       10.00 ms -> 11.50 ms (+1.50, +15.0%) [REGR]', diff)
+        self.assertIn('bash_output_spill_1_5m             10.00 ms -> 8.00 ms (-2.00, -20.0%) [OK]', diff)
+
 
 if __name__ == '__main__':
     unittest.main()

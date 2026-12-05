@@ -459,6 +459,38 @@ def format_markdown_row(report: dict, label: str) -> str:
     return '| ' + ' | '.join(cells) + ' |'
 
 
+def _fmt_delta(cur: float, base: float, unit: str = '', lower_is_better: bool = True,
+               decimals: int = 2) -> str:
+    diff = cur - base
+    pct = (diff / base * 100.0) if base else 0.0
+    regressed = (diff > 0.0) if lower_is_better else (diff < 0.0)
+    tag = 'REGR' if regressed and abs(pct) >= 1.0 else 'OK'
+    suffix = f' {unit}' if unit else ''
+    if decimals == 0:
+        return f'{int(round(base)):,}{suffix} -> {int(round(cur)):,}{suffix} ({int(round(diff)):+,}, {pct:+.1f}%) [{tag}]'
+    return f'{base:.{decimals}f}{suffix} -> {cur:.{decimals}f}{suffix} ({diff:+.{decimals}f}, {pct:+.1f}%) [{tag}]'
+
+
+def format_baseline_diff(report: dict, baseline: dict) -> str:
+    lines = [f"Baseline Comparison ({baseline.get('git_sha', '?')} -> {report.get('git_sha', '?')}):"]
+    loc, b_loc = report['loc'], baseline['loc']
+    lines.append(f"  prod_loc:        {_fmt_delta(loc['production_loc'], b_loc['production_loc'], decimals=0)}")
+    lines.append(f"  total_loc:       {_fmt_delta(loc['total_loc'], b_loc['total_loc'], decimals=0)}")
+    lines.append(f"  release_bytes:   {_fmt_delta(report['binary']['size_bytes'], baseline['binary']['size_bytes'], 'B', decimals=0)}")
+    lines.append(f"  startup_ms:      {_fmt_delta(report['startup']['median_ms'], baseline['startup']['median_ms'], 'ms')}")
+    lines.append(f"  peak_rss_mib:    {_fmt_delta(report['startup']['peak_rss_mib'], baseline['startup']['peak_rss_mib'], 'MiB')}")
+    if report.get('tests') and baseline.get('tests'):
+        lines.append(
+            f"  assertions:      {_fmt_delta(report['tests']['assertions_total'], baseline['tests']['assertions_total'], lower_is_better=False, decimals=0)}"
+        )
+    for name in REQUIRED_BENCHMARKS:
+        cur = report['benchmarks'][name]
+        base = baseline['benchmarks'][name]
+        unit = cur['unit'].removesuffix('/op')
+        lines.append(f"  {name:34s} {_fmt_delta(float(cur['median_value']), float(base['median_value']), unit)}")
+    return '\n'.join(lines)
+
+
 def print_human_summary(report: dict) -> None:
     loc = report['loc']
     binary = report['binary']
@@ -562,6 +594,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar='LABEL',
         help='Print a Markdown progress-table row with the given milestone label',
     )
+    parser.add_argument(
+        '--baseline',
+        metavar='PATH',
+        help='Compare against a previously saved --json-out baseline report',
+    )
     return parser.parse_args(argv)
 
 
@@ -660,6 +697,10 @@ def main(argv: list[str] | None = None) -> int:
         print(format_markdown_row(report, args.markdown_row))
     else:
         print_human_summary(report)
+        if args.baseline:
+            baseline = json.loads(pathlib.Path(args.baseline).read_text(encoding='utf-8'))
+            print()
+            print(format_baseline_diff(report, baseline))
     return 0
 
 

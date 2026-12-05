@@ -259,6 +259,35 @@ RULE_CASES = (
             ('src/tools/CodemodeExecutor.cpp', 'void Run() {}\n'),
         ], 'public config field "CodemodeConfig::dead_hook"'),
     )),
+    ('private_pimpl', (
+        ('public facade Pimpl under include/pike/ passes',
+         'include/pike/tools/McpHost.hpp', 'class McpHost { struct Impl; std::unique_ptr<Impl> impl_; };\n', None),
+        ('concrete private struct in src/ header passes',
+         'src/tools/BashExecutor.hpp', 'class BashExecutor { struct State { int fd{-1}; }; };\n', None),
+        ('rejects private-only Pimpl forward declaration under src/**/*.hpp',
+         'src/tools/BashExecutor.hpp', 'class BashExecutor {\n  struct Impl;\n  std::unique_ptr<Impl> impl_;\n};\n',
+         'private-only Pimpl'),
+    )),
+    ('duplicate_json_codec_specializations', (
+        ('distinct JsonStruct and JsonValueCodec specializations pass', [
+            ('include/pike/tools/BashDetailsWire.hpp',
+             'namespace pike::json {\ntemplate <> struct JsonStruct<pike::tools::BashDetailsWire> {};\n}\n'),
+            ('src/ai/CatalogEngine.cpp',
+             'namespace pike::json {\ntemplate <> struct JsonStruct<pike::ai::ModelPricing> {};\n'
+             'template <> struct JsonValueCodec<pike::ai::ModelKind> {};\n}\n'),
+        ], None),
+        ('rejects duplicate JsonStruct specialization across files (including namespace alias)', [
+            ('src/ai/CatalogEngine.cpp',
+             'namespace pike::json {\ntemplate <> struct JsonStruct<pike::ai::ModelPricing> {};\n}\n'),
+            ('src/cli/JsonEventStream.cpp',
+             'namespace a = pike::ai;\nnamespace pike::json {\n'
+             'template <> struct JsonStruct<a::ModelPricing> {};\n}\n'),
+        ], 'duplicate JsonStruct<pike::ai::ModelPricing>'),
+        ('rejects duplicate JsonValueCodec specialization across files', [
+            ('src/ai/A.cpp', 'template <> struct JsonValueCodec<pike::ai::TokenUsage> {};\n'),
+            ('src/session/B.cpp', 'template <> struct JsonValueCodec<pike::ai::TokenUsage> {};\n'),
+        ], 'duplicate JsonValueCodec<pike::ai::TokenUsage>'),
+    )),
     ('combined', (
         ('frontend and EventLoop may call RunUntil', (
             ('run_until', 'src/cli/PrintMode.cpp', 'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n'),

@@ -86,6 +86,8 @@ _CONFIG_NON_FIELD_PREFIXES = (
 _CMAKE_COMMENT_RE = re.compile(r'#[^\n]*')
 _CMAKE_ALLOWED_LAYER_RE = re.compile(r'^\s*set\(\s*_allowed_pike_([a-z_]+)\s+([^)]*)\)', re.MULTILINE)
 _CMAKE_TEST_INC_RE = re.compile(r'target_include_directories\s*\(\s*pike_tests\b([^)]*)\)', re.DOTALL)
+_NS_ALIAS_RE = re.compile(r'\bnamespace\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*;')
+_JSON_CODEC_SPEC_RE = re.compile(r'\btemplate\s*<\s*>\s*struct\s+(JsonStruct|JsonValueCodec)\s*<')
 
 
 def _is_disallowed_public_include(inc):
@@ -121,6 +123,7 @@ class RegexRule:
     pattern: re.Pattern
     diagnostic: str
     prefixes: tuple = ('',)
+    suffixes: tuple = ('',)
     exempt: tuple = ()
     only: tuple = ()
     view: str = 'code'
@@ -263,6 +266,12 @@ RULES = {
         '(AGENTS.md: Strict Layering / ADR-0002: pike_session knows nothing about terminal escape codes)',
         prefixes=('src/session/', 'include/pike/session/'), view='comments_removed',
     ),
+    'private_pimpl': RegexRule(
+        re.compile(r'\b(?:struct|class)\s+Impl\s*;'),
+        'forbidden private-only Pimpl forward declaration "{match}" under src/ '
+        '(keep Pimpl firewalls confined to public include/pike/ facades)',
+        prefixes=('src/',), suffixes=('.hpp',),
+    ),
     'legacy_debt_tokens': RegexRule(
         re.compile(
             r'\b(?:ftxui|magpie\w*|PiStopReason|pi-tui|pi\s+v\d+\.\d+|pi\s+parity|'
@@ -281,7 +290,7 @@ SOURCE_RULE_GROUPS = (
     'raw_heap_management', 'raw_fd_or_file_handles', 'ignored_permission_syscalls',
     'ignored_io_setup', 'shared_bool_liveness_guard', 'json_backend_isolation',
     'no_bare_nolint', 'version_macro_ssot', 'run_until', 'terminal_escapes',
-    'legacy_debt_tokens',
+    'private_pimpl', 'legacy_debt_tokens',
 )
 
 _VIEW_BUILDERS = {
@@ -313,6 +322,8 @@ def check_rules(rel_path, source, *groups, includes=None, views=None):
                     if matched:
                         errors.append(f'{rel_path}:{line_no}: {rule.diagnostic.format(inc=inc)}')
             else:
+                if not rel_path.endswith(rule.suffixes):
+                    continue
                 text = scans.get(rule.view)
                 if text is None:
                     text = scans[rule.view] = _VIEW_BUILDERS[rule.view](source)
@@ -609,6 +620,42 @@ def check_cmake_no_test_src_includes(rel_path, content):
     return errors
 
 
+def _extract_template_arg(text, lt_pos):
+    depth, idx = 1, lt_pos + 1
+    while idx < len(text) and depth > 0:
+        if text[idx] == '<':
+            depth += 1
+        elif text[idx] == '>':
+            depth -= 1
+        idx += 1
+    return text[lt_pos + 1:idx - 1] if depth == 0 else None
+
+
+def check_duplicate_json_codec_specializations(entries, code_by_path=None):
+    seen, errors = {}, []
+    for rel, content in entries:
+        code = code_by_path[rel] if code_by_path and rel in code_by_path else strip_comments_and_literals(content)
+        aliases = {m.group(1): re.sub(r'\s+', '', m.group(2)) for m in _NS_ALIAS_RE.finditer(code)}
+        for m in _JSON_CODEC_SPEC_RE.finditer(code):
+            raw_arg = _extract_template_arg(code, m.end() - 1)
+            if raw_arg is None:
+                continue
+            canon = re.sub(r'\s*::\s*', '::', re.sub(r'\s+', ' ', raw_arg).strip()).removeprefix('::')
+            for alias, target in aliases.items():
+                canon = re.sub(rf'\b{re.escape(alias)}::', f'{target}::', canon)
+            key = (m.group(1), canon)
+            line_no = code.count('\n', 0, m.start()) + 1
+            if key in seen:
+                prev_rel, prev_line = seen[key]
+                errors.append(
+                    f'{rel}:{line_no}: duplicate {key[0]}<{canon}> specialization '
+                    f'(ODR hazard, ADR-0013; already specialized at {prev_rel}:{prev_line})'
+                )
+            else:
+                seen[key] = (rel, line_no)
+    return errors
+
+
 def _read_entries(paths, errors):
     out = []
     for path in paths:
@@ -638,6 +685,7 @@ def main():
     errors.extend(check_no_orphan_public_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_orphan_private_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_dead_public_config_fields(source_entries, code_by_path=code_by_path))
+    errors.extend(check_duplicate_json_codec_specializations(source_entries, code_by_path=code_by_path))
 
     markdown_paths = [p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md') if p.exists()]
     markdown_paths.extend(collect_files(ROOT, ('docs',), suffixes=('.md',)))

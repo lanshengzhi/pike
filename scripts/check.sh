@@ -12,6 +12,16 @@ fi
 BUILD_DIR="${PIKE_BUILD_DIR:-${REPO_ROOT}/build/$([[ "${use_sanitize}" == "1" ]] && echo sanitize || echo dev)}"
 BUILD_TYPE="${PIKE_BUILD_TYPE:-Debug}"
 TEST_REPEAT="${PIKE_TEST_REPEAT:-1}"
+if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" && -r /proc/meminfo ]]; then
+  mem_avail_kb="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
+  if [[ "${mem_avail_kb:-0}" =~ ^[0-9]+$ && "${mem_avail_kb}" -gt 0 ]]; then
+    cpu_count="$(nproc 2>/dev/null || echo 4)"
+    mem_jobs="$((mem_avail_kb / 1572864))"
+    (( mem_jobs < 1 )) && mem_jobs=1
+    (( mem_jobs > cpu_count )) && mem_jobs="${cpu_count}"
+    export CMAKE_BUILD_PARALLEL_LEVEL="${mem_jobs}"
+  fi
+fi
 tmp_log="$(mktemp)"
 trap 'rm -f "${tmp_log}"' EXIT
 
@@ -88,9 +98,7 @@ run_lint=0
 if [[ "${run_lint}" == "1" ]]; then
   if has_changed_paths "scripts"; then
     progress_log "script self-tests"
-    for test_script in test_architecture_rules.py test_bench_live.py test_bench_offline.py test_check_sh.py test_check_tidy.py; do
-      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/${test_script}"
-    done
+    run_quiet_on_pass python3 -m unittest discover -s "${REPO_ROOT}/scripts" -p 'test_*.py'
   fi
   progress_log "architecture rules"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"

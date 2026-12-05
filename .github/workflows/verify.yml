@@ -20,7 +20,7 @@ jobs:
       - name: Architecture rules
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: Script self-tests
-        run: python3 scripts/test_check_sh.py && python3 scripts/test_check_tidy.py && python3 scripts/test_bench_live.py
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Install clang-format-19
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
