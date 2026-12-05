@@ -607,6 +607,7 @@ void WriteWireSessionStatsJson(pike::json::Writer& w,
   w.Field("total", stats.total_tokens);
   w.EndObject();
   w.Field("cost", stats.total_cost_usd);
+  w.Field("cost_source", pike::ai::CostSourceName(stats.cost_source));
   if (stats.context_window > 0) {
     w.BeginObject("contextUsage");
     if (stats.context_tokens) {

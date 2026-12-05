@@ -261,7 +261,12 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     wp(R"({"default_tools":["+grep","-write"],"providers":{"gw":{"extra_headers":{"X-Project":"2","X-Shared":"proj"}}},"tui":{"model_thinking_levels":{"b/m2":"medium","shared/m":"xhigh"},"branch_summary":{"reserve_tokens":20000},"terminal":{"image_width_cells":50},"markdown":{"mermaid":"off"}}})");
 
     const auto r = ld(true);
-    CHECK(r.diagnostics.empty());
+    for (std::string_view key :
+         {"providers.gw.models[0].pricing.input_per_million",
+          "providers.gw.models[0].pricing.cache_write_1h_per_million"}) {
+      CAPTURE(key);
+      CHECK(HasDiag(r.diagnostics, Sev::kWarning, key));
+    }
     CHECK_FALSE(r.merged.http_proxy.has_value());
     CHECK(r.merged.default_tools ==
           std::optional<std::vector<std::string>>{

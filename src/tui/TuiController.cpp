@@ -429,7 +429,9 @@ std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
   }
   if (u.has_known_cost && u.total_cost_usd > 0.0) {
     std::array<char, 32> b{};
-    std::snprintf(b.data(), b.size(), "$%.3f", u.total_cost_usd);
+    std::snprintf(b.data(), b.size(), "%s$%.3f",
+                  u.cost_source == pike::ai::CostSource::kEstimated ? "~" : "",
+                  u.total_cost_usd);
     parts.emplace_back(b.data());
   }
   const std::string pre = JoinStrings(parts, " ");

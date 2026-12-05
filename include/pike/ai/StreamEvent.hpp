@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace pike::ai {
@@ -32,6 +33,26 @@ struct ThinkingSignature {
   bool operator==(const ThinkingSignature&) const = default;
 };
 
+// Origin of a model turn or aggregate session cost.
+enum class CostSource : std::uint8_t {
+  kUnknown = 0,
+  kProvider,
+  kEstimated,
+};
+
+[[nodiscard]] constexpr std::string_view CostSourceName(
+    CostSource source) noexcept {
+  switch (source) {
+    case CostSource::kUnknown:
+      return "unknown";
+    case CostSource::kProvider:
+      return "provider";
+    case CostSource::kEstimated:
+      return "estimated";
+  }
+  return "unknown";
+}
+
 // Per-component USD cost breakdown for one model turn.
 struct TokenCost {
   double input{0.0};
@@ -40,8 +61,14 @@ struct TokenCost {
   double cache_write{0.0};
   double total{0.0};
   // True when `total` was reported directly by the provider rather
-  // than derived from catalog pricing.
+  // than derived from catalog pricing. Retained as the persisted compatibility
+  // bit; Source() is the canonical three-state presentation contract.
   bool total_from_provider{false};
+
+  [[nodiscard]] constexpr CostSource Source() const noexcept {
+    return total_from_provider ? CostSource::kProvider : CostSource::kEstimated;
+  }
+
   bool operator==(const TokenCost&) const = default;
 };
 

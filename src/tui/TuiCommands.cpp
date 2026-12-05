@@ -1102,6 +1102,9 @@ void TuiController::ShowSessionStats() {
     std::array<char, 32> b{};
     std::snprintf(b.data(), b.size(), "$%.4f", u.total_cost_usd);
     cost = b.data();
+    if (u.cost_source == pike::ai::CostSource::kEstimated) {
+      cost += " (estimated)";
+    }
   }
   std::string body =
       "ID: " + base_.session_id +

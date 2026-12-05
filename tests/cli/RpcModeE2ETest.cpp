@@ -299,6 +299,40 @@ TEST_CASE("RPC mode E2E: prompt history, persisted bash/clone/new, RpcHost") {
     proc.CloseCleanly();
   }
 
+  SUBCASE("usage and session stats expose estimated cost source") {
+    TempDir tmp;
+    const std::string sse_path = tmp.Path() + "/estimated.sse";
+    WriteFile(
+        sse_path,
+        StreamBuilder{}
+            .ChatDelta("priced reply")
+            .ChatDelta(
+                {}, {}, "stop",
+                R"({"prompt_tokens":100,"completion_tokens":20,"cost":{"input":0.001,"output":0.002,"total":0.003,"totalFromProvider":false}})")
+            .ChatDone()
+            .Build());
+    RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
+                   {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + sse_path,
+                    "HOME=" + tmp.Path()},
+                   tmp.Path());
+    proc.SendLine(R"({"id":"p1","type":"prompt","message":"price this"})");
+    const auto events = proc.ReadUntilType("agent_settled");
+    const auto end = std::ranges::find_if(events, [](const auto& event) {
+      return event.GetString("type") == "message_end" &&
+             event.Find("message") &&
+             event.Find("message")->GetString("role") == "assistant";
+    });
+    REQUIRE(end != events.end());
+    CHECK(JsonPath(*end, "message", "usage", "cost").GetString("source") ==
+          "estimated");
+    const auto stats_response =
+        proc.Request(R"({"id":"stats","type":"get_session_stats"})", "stats");
+    const auto& stats = RequireField(stats_response, "data");
+    CHECK(stats.GetDouble("cost") == doctest::Approx(0.003));
+    CHECK(stats.GetString("cost_source") == "estimated");
+    proc.CloseCleanly();
+  }
+
   SUBCASE("persisted bash, get_entries/tree/stats, clone, and new_session") {
     TempDir tmp;
     const std::string adir = tmp.Path() + "/agent";
@@ -340,6 +374,7 @@ TEST_CASE("RPC mode E2E: prompt history, persisted bash/clone/new, RpcHost") {
       CHECK(RpcData(docs, "i2").GetString("leafId") == last_id);
       CHECK_FALSE(RequireArray(RpcData(docs, "i3"), "messages").empty());
       CHECK(RpcData(docs, "i4").GetUint64("totalMessages").value_or(0U) >= 1U);
+      CHECK(RpcData(docs, "i4").GetString("cost_source") == "unknown");
 
       p.SendLine(R"({"id":"i1b","type":"get_entries","since":")" + last_id +
                  R"("})");

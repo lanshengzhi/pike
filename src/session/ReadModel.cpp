@@ -106,6 +106,10 @@ void AccumulateStatsUsage(
   if (u.cost) {
     stats.total_cost_usd += u.cost->total;
     stats.has_known_cost = true;
+    if (u.cost->Source() == pike::ai::CostSource::kEstimated ||
+        stats.cost_source == pike::ai::CostSource::kUnknown) {
+      stats.cost_source = u.cost->Source();
+    }
   } else if (active_model && active_model->pricing &&
              (record_model.empty() || active_model->id.empty() ||
               record_model == active_model->id)) {
@@ -124,6 +128,7 @@ void AccumulateStatsUsage(
          static_cast<double>(write_1h) * rate_1h) /
         1'000'000.0;
     stats.has_known_cost = true;
+    stats.cost_source = pike::ai::CostSource::kEstimated;
   }
 }
 

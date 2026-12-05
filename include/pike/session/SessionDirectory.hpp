@@ -137,9 +137,11 @@ struct ResolvedSessionPath {
 
 // Writes a TokenUsage JSON object (`input`, `output`, `cacheRead`,
 // `cacheWrite`, optional `cacheWrite1h`/`reasoning`, `totalTokens`, and
-// `cost`) into `writer`. When `always_include_cost` is true, emits a zeroed
-// `cost` object even when `usage.cost` is nullopt (matching `--mode json` /
-// RPC wire events).
+// `cost`) into `writer`. `cost.source` is `provider`, `estimated`, or
+// `unknown`; the legacy `totalFromProvider` bit remains for compatibility.
+// When `always_include_cost` is true, emits a zeroed `cost` object with
+// `source: unknown` even when `usage.cost` is nullopt (matching `--mode json`
+// / RPC wire events).
 void WriteTokenUsageJson(pike::json::Writer& writer,
                          const pike::ai::TokenUsage& usage,
                          bool always_include_cost = false);
