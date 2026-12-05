@@ -22,7 +22,7 @@ namespace pike::frontend {
 
 // Single in-process frontend seam and RAII composition root shared by all
 // interactive and headless frontends (`pike_tui`, `-p`, `--mode json`,
-// `--mode rpc`) (GLOSSARY.md "Session Channel", ADR-0002, ADR-0007).
+// `--mode rpc`).
 //
 // Owns the single-threaded EventLoop, shared HttpClient, ModelRuntime,
 // OffloadPool, ToolPipeline, SessionMcpAttachment, and SessionCoordinator in

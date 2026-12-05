@@ -37,8 +37,7 @@ struct ClipboardPaste {
   std::string error_message{};
 };
 
-// Narrow terminal and OS host boundary beneath an interactive TuiSession
-// (GLOSSARY.md "Terminal Port", ADR-0011).
+// Narrow terminal and OS host boundary beneath an interactive TuiSession.
 class TerminalPort {
  public:
   virtual ~TerminalPort() = default;
@@ -72,7 +71,7 @@ class TerminalPort {
   virtual void RequestExit(int code) = 0;
 };
 
-// Public headless interactive TUI session seam (ADR-0011). Drives the TUI
+// Public headless interactive TUI session seam. Drives the TUI
 // state machine, overlays, editor, and differential renderer over an injected
 // TerminalPort and SessionChannel without exposing POSIX TTY mechanics or
 // internal TUI headers.

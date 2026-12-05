@@ -117,7 +117,7 @@ inline constexpr std::size_t kToolTailBytes = 4096;
 
 // Complete, self-sufficient projection of session state. A Base snapshot is
 // always enough for a newly attached observer; Patches then transform it into
-// every later Base (ADR-0002).
+// every later Base.
 struct ReadModelBase {
   std::uint64_t revision{0};
   std::string session_id{};
@@ -158,7 +158,7 @@ struct ReadModelBase {
   // Terminal outcome of the most recently finished Prompt Run (completed for
   // a session with no finished runs). An aborted run is not a failure, so
   // it never projects into last_error_code/last_error_message; frontends
-  // read this field to render the aborted ending distinctly (ADR-0003).
+  // read this field to render the aborted ending distinctly.
   RunOutcome last_outcome{RunOutcome::kCompleted};
   std::string last_error_code{};
   std::string last_error_message{};
@@ -176,7 +176,7 @@ struct ReadModelBase {
   // that merely stopped (interrupt, provider failure) can leave queued work
   // behind; that state is idle but NOT turn-settled, and the next run delivers
   // it. Interactive input stays unlocked whenever turn_settled() is true, even
-  // while detached Background Jobs are running (ADR-0002).
+  // while detached Background Jobs are running.
   [[nodiscard]] bool turn_settled() const noexcept {
     return status != SessionStatus::kRunning && queued_prompts.empty();
   }
@@ -513,7 +513,7 @@ struct SessionStats {
   double total_cost_usd{0.0};
   // True iff at least one usage record carried provider-reported cost or
   // matched known model pricing (distinguishing unknown pricing from $0.00
-  // free pricing; ADR-0008).
+  // free pricing).
   bool has_known_cost{false};
   // Active branch's latest post-compaction context tokens (nullopt when no
   // post-compaction assistant turn with valid usage exists).

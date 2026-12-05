@@ -31,8 +31,8 @@ struct IsPikeExpected<std::expected<V, Error>> : std::true_type {};
 
 }  // namespace detail
 
-// Controlled background worker pool attached to `EventLoop` via Linux `eventfd`
-// (ADR-0001).
+// Controlled background worker pool attached to `EventLoop` via Linux
+// `eventfd`.
 //
 // Executes pure value computations off-thread (or deterministically with zero
 // threads in `CreateInline` mode) and resumes awaiting coroutines on the

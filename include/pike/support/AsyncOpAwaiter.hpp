@@ -54,7 +54,7 @@ template <typename ResultT, typename CancelledFn>
 }  // namespace detail
 
 // Lifetime-guarded, cancellation-aware coroutine awaiter bridging any
-// callback-based `AsyncOp` producer into `co_await pike::Task<T>` (ADR-0001).
+// callback-based `AsyncOp` producer into `co_await pike::Task<T>`.
 //
 // Invariants:
 // - Synchronous completion fast path: if `start_fn` resolves synchronously

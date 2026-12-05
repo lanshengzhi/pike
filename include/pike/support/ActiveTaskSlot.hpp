@@ -27,7 +27,7 @@ struct TaskValueType<Task<T>> {
 
 // Re-entrancy-safe, RAII single-slot lifecycle guard for an in-flight async
 // task, `AsyncOp`, `CancelSource`, and/or custom cancel hook on the
-// single-threaded `EventLoop` (ADR-0001).
+// single-threaded `EventLoop`.
 //
 // Invariants:
 // - Replacing the slot (`Begin()`, `Start()`, `Replace()`, `ReplaceCancel()`)

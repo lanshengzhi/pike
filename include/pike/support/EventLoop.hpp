@@ -20,8 +20,8 @@ namespace pike {
 // registry. Also used as a timer handle for ScheduleTimer()/CancelTimer().
 using OpId = std::uint64_t;
 
-// Cancellable handle for one non-blocking reactor operation across all layers
-// (ADR-0001). Calling `Cancel()` moves out and invokes `cancel` (when set),
+// Cancellable handle for one non-blocking reactor operation across all layers.
+// Calling `Cancel()` moves out and invokes `cancel` (when set),
 // aborting the in-flight operation on the current reactor tick.
 struct AsyncOp {
   OpId op{0};
@@ -39,8 +39,7 @@ struct AsyncOp {
 // Single-threaded Linux epoll reactor with monotonic timer deadlines
 // (timerfd) and a non-reentrant event pump (RunUntil) used by outer CLI/test
 // boundaries to drive asynchronous operations to completion on the same
-// thread. See
-// docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md.
+// thread.
 //
 // All methods must be called from the reactor's single thread. Timers are
 // ordered by deadline; simultaneous deadlines fire in schedule order.

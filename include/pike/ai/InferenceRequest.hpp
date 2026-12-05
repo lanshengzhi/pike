@@ -12,7 +12,7 @@
 
 namespace pike::ai {
 
-// Prompt-cache retention policy requested on an Inference Request (ADR-0001).
+// Prompt-cache retention policy requested on an Inference Request.
 enum class CacheRetention : std::uint8_t {
   kNone = 0,
   kShort,
@@ -47,8 +47,7 @@ enum class CacheRetention : std::uint8_t {
   return std::nullopt;
 }
 
-// Routing-key scope for OpenAI `prompt_cache_key` projection (GLOSSARY:
-// Cache Routing Key; ADR-0002).
+// Routing-key scope for OpenAI `prompt_cache_key` projection.
 enum class PromptCacheScope : std::uint8_t {
   kPrefix = 0,
   kSession,
@@ -116,7 +115,7 @@ struct ToolSchema {
 };
 
 // Standardized, product-neutral model input sent to a Provider Adapter.
-// Session history types never appear here (see ADR-0002).
+// Session history types never appear here.
 struct InferenceRequest {
   std::string model{};
   std::string system{};

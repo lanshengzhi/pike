@@ -35,7 +35,7 @@ enum class QueueDeliveryMode : std::uint8_t {
     std::string_view value) noexcept;
 
 // Declarative per-million-token USD pricing for an operator-declared model
-// entry in `config.json` (ADR-0008). Distinct from omitted pricing
+// entry in `config.json`. Distinct from omitted pricing
 // (`std::nullopt` = unknown); explicit zero rates denote a free model.
 struct DeclaredModelPricingConfig {
   double input_per_million{0.0};
@@ -48,7 +48,7 @@ struct DeclaredModelPricingConfig {
 };
 
 // Single snake_case Wire Struct for `providers.<name>.models[]` entries in
-// `config.json` (ADR-0008).
+// `config.json`.
 struct DeclaredModelConfig {
   std::string id{};
   std::string name{};
@@ -138,7 +138,7 @@ struct MarkdownSettings {
 };
 
 // Client TUI preferences grouped under `"tui"` in `config.json` so engine
-// configuration stays decoupled from terminal rendering details (ADR-0001).
+// configuration stays decoupled from terminal rendering details.
 struct TuiSettings {
   std::optional<std::string> default_provider{};
   std::map<std::string, std::string> model_thinking_levels{};
@@ -167,7 +167,7 @@ struct TuiSettings {
   bool operator==(const TuiSettings&) const = default;
 };
 
-// Declarative snake_case `config.json` model (ADR-0001). Unknown keys emit a
+// Declarative snake_case `config.json` model. Unknown keys emit a
 // `ResourceDiagnostic` warning without aborting load.
 struct Settings {
   std::optional<std::string> default_model{};

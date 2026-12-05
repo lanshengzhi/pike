@@ -39,8 +39,8 @@ namespace pike::session {
 
 class SessionCoordinator;
 
-// Frontend-described intent for which session a coordinator should open
-// (GLOSSARY.md "Session Command" boundary, ADR-0002). Frontends pass this
+// Frontend-described intent for which session a coordinator should open.
+// Frontends pass this
 // instead of naming JsonlSessionStore or ConversationHistory: directory
 // resolution, session opening, forking, and `--no-session` handling all live
 // inside pike_session.
@@ -149,8 +149,8 @@ class ReadModelSubscription {
   std::uint64_t id_{0};
 };
 
-// Structured recovery budgets and reactor backoff policy for one Prompt Run
-// (see GLOSSARY.md "Recovery Policy"). Decisions inspect only ErrorCode and
+// Structured recovery budgets and reactor backoff policy for one Prompt Run.
+// Decisions inspect only ErrorCode and
 // structured Error fields, never human-readable message text.
 struct RecoveryConfig {
   std::uint32_t max_retries{4};
@@ -165,8 +165,7 @@ struct RecoveryConfig {
 // Optional runtime port wired by SessionChannel (or a lightweight fake in
 // unit tests) so SessionCoordinator can project `/mcp` state, render the
 // `<mcp_servers>` system-prompt section, and execute cancellable MCP reloads
-// and management commands without owning McpHost or HttpClient directly
-// (ADR-0001, ADR-0002).
+// and management commands without owning McpHost or HttpClient directly.
 class McpRuntimePort {
  public:
   using ReloadCallback =
@@ -195,8 +194,8 @@ class McpRuntimePort {
 };
 
 // Session-lifetime owner of command admission, active branch selection,
-// activity serialization, and coordinated history commits (GLOSSARY.md
-// "Session Coordinator"). All frontend interaction goes through Submit()
+// activity serialization, and coordinated history commits. All frontend
+// interaction goes through Submit()
 // and the single versioned Read Model stream.
 class SessionCoordinator {
  public:
@@ -210,7 +209,7 @@ class SessionCoordinator {
     std::string system_prompt{};
     // Optional structured system prompt sections built from pike_config.
     // PromptRun freezes them in SessionGenesisRecord and appends mid-session
-    // changes as RuntimeContextDeltaRecord entries (ADR-0002).
+    // changes as RuntimeContextDeltaRecord entries.
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
     std::string model{};
     std::string provider{};
@@ -256,16 +255,16 @@ class SessionCoordinator {
 
   // Opens the durable or in-memory session described by `spec` and returns a
   // coordinator that owns the session store handle and conversation history.
-  // Session lifecycle entrypoint used by SessionChannel and tests (ADR-0002).
+  // Session lifecycle entrypoint used by SessionChannel and tests.
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
       pike::EventLoop& loop, pike::ai::ModelRuntime& models,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
 
-  // Admits one explicit intent without blocking inside EventLoop::RunUntil
-  // (ADR-0001). SubmitPrompt, RunUserBash, and CompactSession admit work and
+  // Admits one explicit intent without blocking inside EventLoop::RunUntil.
+  // SubmitPrompt, RunUserBash, and CompactSession admit work and
   // return immediately while publishing ReadModel patches asynchronously as
   // the reactor advances; terminal Prompt Run outcomes (completed/aborted/
-  // error, ADR-0003) are published via RunFinished on the Read Model stream.
+  // error) are published via RunFinished on the Read Model stream.
   // SubmitPrompt while a run is active queues the message unless
   // `reject_if_busy` is set, in which case active work or pending queued
   // prompts fail with ErrorCode::kBusy.
@@ -276,7 +275,7 @@ class SessionCoordinator {
   // true so interactive TUI input and session commands stay unlocked.
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
-  // Split session quiescence predicates (ADR-0002):
+  // Split session quiescence predicates:
   //  - turn_settled(): no active Prompt Run and no queued prompts.
   //  - has_active_background_jobs(): at least one detached Background Job runs.
   //  - quiescent(): turn_settled() && !has_active_background_jobs().

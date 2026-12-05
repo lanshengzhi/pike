@@ -292,7 +292,7 @@ struct ReloadReport {
 // Single concrete deep runtime module in `pike_ai` owning wire-protocol
 // inference dispatch, stream idle-timeout enforcement, four-tier Model Catalog
 // assembly, ETag/TTL disk caching, model/thinking selection, and deterministic
-// offline mock execution (GLOSSARY: Model Runtime; ADR-0007, ADR-0008).
+// offline mock execution.
 class ModelRuntime {
  public:
   static constexpr std::chrono::seconds kDefaultCacheTtl =

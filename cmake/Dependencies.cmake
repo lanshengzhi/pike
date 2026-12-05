@@ -196,8 +196,8 @@ endmacro()
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 # Test runner (doctest), RFC-8259 JSON (yyjson, PRIVATE to pike_support),
-# system libcurl, CommonMark/GFM (md4c, PRIVATE to pike_tui, ADR-0004),
-# and QuickJS-ng C11 sandbox (PRIVATE to pike_tools, ADR-0012).
+# system libcurl, CommonMark/GFM (md4c, PRIVATE to pike_tui),
+# and QuickJS-ng C11 sandbox (PRIVATE to pike_tools).
 _pike_fetch_git_dep(doctest https://github.com/doctest/doctest.git v2.5.3
   DOCTEST_WITH_TESTS DOCTEST_WITH_MAIN_IN_STATIC_LIB)
 _pike_fetch_git_dep(yyjson https://github.com/ibireme/yyjson.git 0.13.0

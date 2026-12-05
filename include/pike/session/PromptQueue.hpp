@@ -8,8 +8,9 @@
 
 namespace pike::session {
 
-// Delivery class of a user message that arrives while a Prompt Run is active
-// (see GLOSSARY.md "Steering Message" / "Follow-Up Message").
+// Delivery class of a user message that arrives while a Prompt Run is active:
+// Steering interrupts at the next turn boundary; Follow-Up waits until the
+// current run finishes.
 //
 //  - kSteer is injected as soon as the current assistant response and all of
 //    its tool calls have completed, before the next model request.

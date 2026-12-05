@@ -908,7 +908,7 @@ std::optional<std::vector<std::uint8_t>> CompileToBytecode(
 
 UniqueJsContext CreateLockedExecutionContext(JSRuntime* rt) {
   UniqueJsContext ctx{JS_NewContextRaw(rt)};
-  // Explicitly allowlist pure-JS intrinsics only (ADR-0012):
+  // Explicitly allowlist pure-JS intrinsics only:
   // omit Eval, WeakRef, quickjs-libc, and module loaders.
   if (!ctx || JS_AddIntrinsicBaseObjects(ctx.get()) < 0 ||
       JS_AddIntrinsicDate(ctx.get()) < 0 ||

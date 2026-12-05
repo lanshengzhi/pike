@@ -10,8 +10,7 @@
 
 namespace pike::config {
 
-// Single snake_case Wire Struct for one entry in `provider-credentials.json`
-// (ADR-0008).
+// Single snake_case Wire Struct for one entry in `provider-credentials.json`.
 struct ProviderCredential {
   std::string api_key{};
   std::int64_t updated_at_unix_sec{0};
@@ -20,7 +19,7 @@ struct ProviderCredential {
 };
 
 // Private mode-0600 Provider Credential Store persisted at
-// `<data_dir>/provider-credentials.json` (ADR-0008).
+// `<data_dir>/provider-credentials.json`.
 //
 // - Creates missing parent directories with mode 0700 and writes the store via
 //   `flock` + atomic `0600` temp-file rename (`O_EXCL | O_NOFOLLOW`).

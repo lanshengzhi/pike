@@ -15,7 +15,7 @@
 namespace pike::session {
 
 // Listing projection for session selectors, `pike session`, and `--session`
-// resolution backed by append-only session JSONL files (ADR-0002, ADR-0007).
+// resolution backed by append-only session JSONL files.
 struct SessionSummary {
   std::string session_id{};
   // Canonical `.jsonl` file path for persisted sessions.

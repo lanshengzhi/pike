@@ -101,7 +101,7 @@ struct PromptCacheMetadata {
   bool operator==(const PromptCacheMetadata&) const = default;
 };
 
-// Recorded origin of a Model Catalog entry or metadata field (ADR-0008).
+// Recorded origin of a Model Catalog entry or metadata field.
 enum class MetadataProvenance : std::uint8_t {
   kUnknown = 0,
   kDeclared,

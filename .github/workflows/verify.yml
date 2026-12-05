@@ -152,7 +152,7 @@ jobs:
   sanitize:
     # ASan + UBSan leg of the verification loop: the same full suite, with every
     # memory error and undefined behavior aborting the run. pike is
-    # single-threaded by design (ADR-0001), so TSan adds nothing. Flags are
+    # single-threaded by design, so TSan adds nothing. Flags are
     # wired in CMakeLists.txt (PIKE_SANITIZE_ADDRESS / PIKE_SANITIZE_UNDEFINED).
     name: gcc · ASan + UBSan
     runs-on: ubuntu-24.04

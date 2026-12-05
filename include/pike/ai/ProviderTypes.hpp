@@ -37,7 +37,7 @@ enum class ProviderProtocol : std::uint8_t {
     ProviderProtocol protocol) noexcept;
 
 // Built-in protocol and default-endpoint template for a well-known model
-// vendor (ADR-0008). Carries zero compiled-in model IDs or pricing and remains
+// vendor. Carries zero compiled-in model IDs or pricing and remains
 // inactive until credentialed or explicitly configured.
 struct ProviderPreset {
   std::string_view name{};

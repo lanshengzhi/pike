@@ -44,7 +44,7 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
                       int screen_height, int viewport_start = 0);
 
 // Line-buffered differential terminal renderer supporting Fullscreen and
-// Regular modes per ADR-0004.
+// Regular modes.
 class DifferentialRenderer {
  public:
   using OutputSink = std::function<void(std::string_view)>;

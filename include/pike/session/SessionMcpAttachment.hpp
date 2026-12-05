@@ -70,7 +70,7 @@ class SessionMcpAttachment {
                    std::string default_workspace_root);
 
   // Starts MCP server discovery/connection asynchronously on `EventLoop` (never
-  // calls `EventLoop::RunUntil`, ADR-0001). When `fail_fast` is true and
+  // calls `EventLoop::RunUntil`). When `fail_fast` is true and
   // startup fails synchronously (e.g. invalid `mcp.json` or immediate spawn
   // error), returns the error immediately.
   [[nodiscard]] Status Start(bool project_trusted, bool fail_fast);

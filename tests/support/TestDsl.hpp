@@ -1471,7 +1471,7 @@ inline void VerifyCodemodeEventStream(
   CHECK(term->calls[1].name == "bash");
 }
 
-// ---- 8. VirtualTerminal & TuiHarness (ADR-0011 Public Seam) ----
+// ---- 8. VirtualTerminal & TuiHarness (Public Seam) ----
 
 class VirtualTerminal final : public tui::TerminalPort {
  public:

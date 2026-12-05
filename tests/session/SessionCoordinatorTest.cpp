@@ -486,7 +486,8 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
   }
 }
 
-TEST_CASE("SessionCoordinator: InterruptRun settles foreground bash ADR-0003") {
+TEST_CASE(
+    "SessionCoordinator: InterruptRun settles foreground bash as Aborted") {
   SessionHarness h{
       {.turns = {ToolTurn({MakeToolCall(
            "c_trap_bash", "bash",

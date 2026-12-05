@@ -299,7 +299,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
     return Fail(
         ErrorCode::kRecursionLimitExceeded,
         "EventLoop::RunUntil is non-reentrant: cannot call RunUntil while "
-        "another RunUntil pump is active (ADR-0001; compose async work with "
+        "another RunUntil pump is active (compose async work with "
         "co_await or callbacks instead)");
   }
   if (ConsumeCompletedFromRing(target)) {

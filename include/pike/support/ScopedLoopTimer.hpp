@@ -7,7 +7,7 @@
 
 namespace pike {
 
-// Move-only RAII guard for a single pending `EventLoop` timer (ADR-0001).
+// Move-only RAII guard for a single pending `EventLoop` timer.
 //
 // Automatically cancels any armed timer on `Cancel()`, `Reset()`, re-arming via
 // `Schedule()` / `ScheduleAfter()`, move-assignment, or destruction. When the

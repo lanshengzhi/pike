@@ -30,7 +30,6 @@ namespace pike {
 // At reactor teardown only a non-blocking final reap is possible. A child
 // still exiting can remain a zombie until another owner reaps it or the
 // parent exits; SIGKILL does not guarantee prompt exit.
-// See docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
 // operations resolve like any reactor operation: the returned OpId is passed
@@ -161,7 +160,7 @@ class ProcDriver {
   // stdin is connected to /dev/null unless SpawnConfig::stdin_pipe is set;
   // stdout/stderr are always streamed back.
   // Returns the reactor operation id immediately without pumping the
-  // EventLoop (ADR-0001). Synchronous errors cover argument validation,
+  // EventLoop. Synchronous errors cover argument validation,
   // pipe/fork/pidfd setup, and initial fd registration. Child chdir/exec
   // failures and exec-confirmation timeouts are reported asynchronously
   // through ExitCallback with ExitReason::kSpawnFailed (`exec_errno` and

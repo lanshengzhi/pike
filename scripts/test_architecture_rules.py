@@ -258,12 +258,12 @@ RULE_CASES = (
     )),
     ('no_private_test_includes', (
         ('tests may include public pike/ headers', 'tests/tools/ToolTest.cpp', '#include "pike/tools/ToolPipeline.hpp"\n', None),
-        ('tests must not include private src/ headers', 'tests/tools/ToolTest.cpp', '#include "../src/tools/ToolPipelineImpl.hpp"\n', 'ADR-0011'),
+        ('tests must not include private src/ headers', 'tests/tools/ToolTest.cpp', '#include "../src/tools/ToolPipelineImpl.hpp"\n', 'public include/pike/ seams'),
     )),
     ('cmake_no_test_src_includes', (
         ('pike_tests may include tests/support', 'CMakeLists.txt', 'target_include_directories(pike_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)\n', None),
-        ('pike_tests must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'ADR-0011'),
-        ('pike_bench must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'ADR-0011'),
+        ('pike_tests must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'zero private test includes'),
+        ('pike_bench must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'zero private test includes'),
     )),
     ('no_orphan_public_headers', (
         ('public header included by src/ and allowlisted Overloaded.hpp pass', [

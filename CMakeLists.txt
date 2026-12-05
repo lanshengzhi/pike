@@ -327,7 +327,7 @@ set_source_files_properties(tests/test_main.cpp PROPERTIES
 # (scripts/check.sh builds needed runtime binaries on demand).
 
 # ---- On-Demand Offline Microbenchmark Binary (Excluded from Default Builds) ----
-# Links and includes strictly public module interfaces (ADR-0011). Build with:
+# Links and includes strictly public module interfaces. Build with:
 #   cmake --build build/release --target pike_bench
 add_executable(pike_bench EXCLUDE_FROM_ALL tests/bench/PikeBench.cpp)
 target_link_libraries(pike_bench

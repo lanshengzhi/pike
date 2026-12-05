@@ -272,8 +272,8 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     {
       TuiHarness hc{
           {ChatTurn("| 项目 | 说明 |\n| --- | --- |\n"
-                    "| ADR-0002 | 三阶段消息模型 + 单一 `ReadModel` |\n"
-                    "| ADR-0007 | 追加式 JSONL session store |\n")},
+                    "| Model    | 三阶段消息模型 + 单一 `ReadModel` |\n"
+                    "| Store    | 追加式 JSONL session store |\n")},
           ModeOpts("fullscreen"),
           90,
           20};

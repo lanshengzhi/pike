@@ -9,8 +9,8 @@
 
 namespace pike::tui {
 
-// Leading + trailing frame-coalescing scheduler for interactive TUI rendering
-// (ADR-0004). Coalesces high-frequency passive updates to `min_interval`
+// Leading + trailing frame-coalescing scheduler for interactive TUI rendering.
+// Coalesces high-frequency passive updates to `min_interval`
 // (~16 ms / 60 Hz) while allowing immediate interactive/terminal bypasses via
 // `FlushNow()`, independent resize-burst coalescing via `ScheduleResize()`,
 // and teardown flushing via `FlushIfDirty()`.

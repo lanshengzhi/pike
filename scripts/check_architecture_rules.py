@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Pike's mechanical architecture rules from AGENTS.md."""
+"""Enforce Pike's mechanical architecture rules."""
 from dataclasses import dataclass
 import pathlib
 import re
@@ -142,19 +142,19 @@ class RegexRule:
 
 
 _THREAD_HDR_DIAG = (
-    'forbidden threading header <{inc}> (AGENTS.md: Single-Threaded Determinism / ADR-0001: '
-    'all I/O runs on the single-threaded EventLoop; worker threads are confined to OffloadPool.cpp)'
+    'forbidden threading header <{inc}> '
+    '(all I/O runs on the single-threaded EventLoop; worker threads are confined to OffloadPool.cpp)'
 )
 _THREAD_SYM_DIAG = (
-    'forbidden threading primitive "{match}" (AGENTS.md: Single-Threaded Determinism / ADR-0001: '
-    'single-threaded runtime; worker threads are confined to OffloadPool.cpp)'
+    'forbidden threading primitive "{match}" '
+    '(single-threaded runtime; worker threads are confined to OffloadPool.cpp)'
 )
 
 RULES = {
     'header_hygiene': IncludeRule(
         _is_disallowed_public_include,
         'third-party header <{inc}> is not allowed in public header '
-        '(AGENTS.md: Header Hygiene; keep third-party headers in .cpp files or allowlist explicitly)',
+        '(keep third-party headers in .cpp files or allowlist explicitly)',
         prefixes=('include/',), suffixes=('.hpp',),
     ),
     'single_threaded': (
@@ -175,10 +175,10 @@ RULES = {
     'no_throwing_stdlib': (
         IncludeRule(frozenset({'regex'}),
                     'forbidden throwing header <{inc}> under -fno-exceptions '
-                    '(AGENTS.md: No Exceptions / No RTTI: throwing stdlib APIs abort under -fno-exceptions)'),
+                    '(throwing stdlib APIs abort under -fno-exceptions)'),
         RegexRule(re.compile(r'\bstd\s*::\s*(?:stoi|stol|stoll|stoul|stoull|stof|stod|stold|regex|wregex|smatch|cmatch)\b'),
                   'forbidden throwing stdlib symbol "{match}" under -fno-exceptions '
-                  '(AGENTS.md: No Exceptions / No RTTI: use std::from_chars or explicit parsing instead)'),
+                  '(use std::from_chars or explicit parsing instead)'),
     ),
     'no_c_assert': (
         IncludeRule(frozenset({'cassert', 'assert.h'}),
@@ -202,18 +202,18 @@ RULES = {
     'no_private_test_includes': IncludeRule(
         lambda inc: 'src' in pathlib.PurePosixPath(inc).parts,
         'tests/ must not include private src/ header "{inc}" '
-        '(ADR-0011: test through public include/pike/ seams only)',
+        '(test through public include/pike/ seams only)',
     ),
     'blocking_process': RegexRule(
         re.compile(r'\b(?:fork|vfork|waitpid|waitid|popen|system)\s*\('),
         'forbidden blocking process call "{match}()" outside ProcDriver '
-        '(ADR-0001: spawn subprocesses via ProcDriver on EventLoop)',
+        '(spawn subprocesses via ProcDriver on EventLoop)',
         exempt=('src/support/ProcDriver.cpp', 'src/tui/TuiApp.cpp'), call=True,
     ),
     'blocking_wait': RegexRule(
         re.compile(r'(?<![.\w>])(?:sleep|usleep|nanosleep|select|pselect|poll|ppoll|epoll_wait|epoll_pwait)\s*\('),
         'forbidden blocking wait call "{match}()" outside EventLoop '
-        '(ADR-0001: suspend via EventLoop timers/fd watches and co_await)',
+        '(suspend via EventLoop timers/fd watches and co_await)',
         exempt=('src/support/EventLoop.cpp',), call=True,
     ),
     'capturing_coroutine_lambdas': RegexRule(
@@ -242,15 +242,15 @@ RULES = {
     ),
     'ignored_permission_syscalls': RegexRule(
         re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('),
-        'ignored chmod()/fchmod() return value (ADR-0005: check the return code and fail closed with errno)',
+        'ignored chmod()/fchmod() return value (check the return code and fail closed with errno)',
     ),
     'ignored_io_setup': (
         RegexRule(re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:[A-Za-z_]\w*(?:\.|->))?RegisterFd\s*\('),
                   'ignored RegisterFd() return value '
-                  '(ADR-0001 / ADR-0005: check the Status and fail closed so queued I/O is never stranded)'),
+                  '(check the Status and fail closed so queued I/O is never stranded)'),
         RegexRule(re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?fcntl\s*\([^;\n]*\bF_SETFL\b'),
                   'ignored fcntl(..., F_SETFL, ...) return value '
-                  '(ADR-0001 / ADR-0005: verify O_NONBLOCK setup or fail closed with errno)',
+                  '(verify O_NONBLOCK setup or fail closed with errno)',
                   prefixes=('src/cli/', 'src/frontend/', 'src/support/', 'src/tui/')),
     ),
     'shared_bool_liveness_guard': RegexRule(
@@ -267,7 +267,7 @@ RULES = {
     'run_until': RegexRule(
         re.compile(r'\bRunUntil\b'),
         'forbidden EventLoop::RunUntil call in core layer '
-        '(ADR-0001: co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)',
+        '(co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)',
         prefixes=_CORE_PREFIXES, exempt=('src/support/EventLoop.cpp', 'include/pike/support/EventLoop.hpp'),
     ),
     'terminal_escapes': RegexRule(
@@ -337,7 +337,7 @@ RULES = {
             re.IGNORECASE,
         ),
         'forbidden historical debt token "{match}" '
-        '(AGENTS.md: SSOT & snake_case Contracts / ADR-0005: keep codebase free of legacy compatibility traces)',
+        '(keep codebase free of legacy compatibility traces)',
         view='raw',
     ),
 }
@@ -421,7 +421,7 @@ def check_source_layering(rel_path, source, *, includes=None, repo_root=ROOT):
                           '(include a public header under include/pike/<layer>/ instead)')
         elif inc in TUI_ONLY_THIRD_PARTY_HEADERS and layer != 'tui':
             errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
-                          '(confined to pike_tui; see ADR-0004)')
+                          '(confined strictly to pike_tui)')
         elif inc in TOOLS_ONLY_THIRD_PARTY_HEADERS and layer != 'tools':
             errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
                           '(confined strictly to pike_tools; no scripting VM outside pike_tools)')
@@ -470,7 +470,7 @@ def _count_call_args(source, open_idx):
 
 def _check_fs_nonthrowing(rel_path, code_only):
     errors = []
-    suffix = '(AGENTS.md: No Exceptions / No RTTI: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
+    suffix = '(pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
     for m in _FS_CALL_RE.finditer(code_only):
         min_args = FS_MIN_NONTHROWING_ARGS.get(m.group(1))
         if min_args is not None:
@@ -700,7 +700,7 @@ def check_cmake_no_test_src_includes(rel_path, content):
         for offset, raw_line in enumerate(m.group(1).splitlines()):
             if re.search(r'(?:^|[/\s])src(?:/|\s|$)', raw_line.split('#', 1)[0]):
                 errors.append(f'{rel_path}:{base_line + offset}: pike_tests must not add src/ include '
-                              'directories (ADR-0011: zero private test includes)')
+                              'directories (zero private test includes)')
     return errors
 
 
@@ -733,7 +733,7 @@ def check_duplicate_json_codec_specializations(entries, code_by_path=None):
                 prev_rel, prev_line = seen[key]
                 errors.append(
                     f'{rel}:{line_no}: duplicate {key[0]}<{canon}> specialization '
-                    f'(ODR hazard, ADR-0013; already specialized at {prev_rel}:{prev_line})'
+                    f'(ODR hazard; already specialized at {prev_rel}:{prev_line})'
                 )
             else:
                 seen[key] = (rel, line_no)
@@ -773,7 +773,7 @@ def main():
     errors.extend(check_no_dead_public_config_fields(source_entries, code_by_path=code_by_path))
     errors.extend(check_duplicate_json_codec_specializations(source_entries, code_by_path=code_by_path))
 
-    markdown_paths = [p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md') if p.exists()]
+    markdown_paths = [p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md') if p.exists()]
     markdown_paths.extend(collect_files(ROOT, ('docs',), suffixes=('.md',)))
     for rel, text in _read_entries(markdown_paths, errors):
         errors.extend(check_markdown_links(rel, text, ROOT))

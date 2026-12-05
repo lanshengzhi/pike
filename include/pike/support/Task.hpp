@@ -181,8 +181,7 @@ struct TaskFinalAwaiter {
 
 }  // namespace detail
 
-// Single-threaded, lazy C++23 coroutine compiled with `-fno-exceptions`
-// (ADR-0001).
+// Single-threaded, lazy C++23 coroutine compiled with `-fno-exceptions`.
 //
 // Uses symmetric transfer at both suspension and `final_suspend` so arbitrarily
 // deep `co_await` chains run in O(1) C++ stack space. Destroying an unfinished
