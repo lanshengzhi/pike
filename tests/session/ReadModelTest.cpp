@@ -349,10 +349,13 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
              .record =
                  CompactionBoundaryRecord{
                      .summary = "sum",
-                     .usage = TokenUsage{.input = 300,
-                                         .output = 50,
-                                         .total_tokens = 350,
-                                         .cost = TokenCost{.total = 0.02}}}},
+                     .usage =
+                         TokenUsage{
+                             .input = 300,
+                             .output = 50,
+                             .total_tokens = 350,
+                             .cost = TokenCost{.total = 0.02,
+                                               .total_from_provider = true}}}},
             {.id = "a_ab",
              .parent_id = "c1",
              .record = AssistantTurnRecord{
@@ -368,6 +371,7 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(st.total_tokens == 2'110'350);
     CHECK_FALSE(st.context_tokens.has_value());
     CHECK(st.has_known_cost);
+    CHECK(st.cost_source == pike::ai::CostSource::kEstimated);
     CHECK(st.total_cost_usd == doctest::Approx(2.27));
 
     ReadModelBase loc{
@@ -378,15 +382,18 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
                          .model = "local",
                          .usage = TokenUsage{.input = 100, .total_tokens = 100},
                          .stop_reason = "stop"}}}};
-    CHECK_FALSE(
-        ComputeSessionStats(loc, ModelInfo{.id = "local"}).has_known_cost);
-    CHECK(
-        ComputeSessionStats(
-            loc, ModelInfo{.id = "local", .pricing = ModelPricing{0, 0, 0, 0}})
-            .has_known_cost);
+    const auto unknown = ComputeSessionStats(loc, ModelInfo{.id = "local"});
+    CHECK_FALSE(unknown.has_known_cost);
+    CHECK(unknown.cost_source == pike::ai::CostSource::kUnknown);
+    const auto free = ComputeSessionStats(
+        loc, ModelInfo{.id = "local", .pricing = ModelPricing{0, 0, 0, 0}});
+    CHECK(free.has_known_cost);
+    CHECK(free.cost_source == pike::ai::CostSource::kEstimated);
     std::get<AssistantTurnRecord>(loc.records[0].record).usage->cost =
         TokenCost{.total = 0.0, .total_from_provider = true};
-    CHECK(ComputeSessionStats(loc, ModelInfo{.id = "local"}).has_known_cost);
+    const auto provider = ComputeSessionStats(loc, ModelInfo{.id = "local"});
+    CHECK(provider.has_known_cost);
+    CHECK(provider.cost_source == pike::ai::CostSource::kProvider);
   }
 
   SUBCASE("ExtractLastAssistantText, Forkable, and ListResourceCommands") {

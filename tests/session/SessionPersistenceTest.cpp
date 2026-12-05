@@ -348,6 +348,19 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
     CHECK(w1.Finish().find("\"cost\"") == std::string::npos);
     WriteTokenUsageJson(w2, TokenUsage{.input = 7}, true);
     CHECK(w2.Finish().find("\"cost\":{") != std::string::npos);
+    CHECK(w2.Finish().find("\"source\":\"unknown\"") != std::string::npos);
+    json::Writer estimated_writer;
+    WriteTokenUsageJson(
+        estimated_writer,
+        TokenUsage{.cost =
+                       TokenCost{.total = 0.25, .total_from_provider = false}},
+        true);
+    CHECK(estimated_writer.Finish().find("\"source\":\"estimated\"") !=
+          std::string::npos);
+    json::Writer provider_writer;
+    WriteTokenUsageJson(provider_writer, TokenUsage{.cost = u.cost}, true);
+    CheckContainsAll(provider_writer.Finish(),
+                     {R"("source":"provider")", R"("totalFromProvider":true)"});
     WriteContentBlocksJson(w3, up.content_blocks, false);
     CHECK(w3.Finish().find("textSignature") == std::string::npos);
     WriteToolCallBlockJson(w4, "tc1", "read", R"({"path":"a.txt"})", "thsig",

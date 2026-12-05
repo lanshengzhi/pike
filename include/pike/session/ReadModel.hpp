@@ -515,6 +515,9 @@ struct SessionStats {
   // matched known model pricing (distinguishing unknown pricing from $0.00
   // free pricing).
   bool has_known_cost{false};
+  // Unknown until a priced turn is seen; estimated when any contributing turn
+  // uses catalog pricing, even if other contributing turns are provider-priced.
+  pike::ai::CostSource cost_source{pike::ai::CostSource::kUnknown};
   // Active branch's latest post-compaction context tokens (nullopt when no
   // post-compaction assistant turn with valid usage exists).
   std::optional<std::int64_t> context_tokens{};

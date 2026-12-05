@@ -404,9 +404,6 @@ void SanitizeSettings(Settings& s, const std::string* path,
   std::erase_if(s.compaction.model_overrides, [](const auto& kv) {
     return !kv.second.reserve_tokens && !kv.second.keep_recent_tokens;
   });
-  auto clamp_rate = [](double& r) {
-    if (!std::isfinite(r) || r < 0.0) r = 0.0;
-  };
   for (auto& [pname, cfg] : s.providers) {
     if (cfg.protocol.empty()) cfg.protocol = "anthropic_messages";
     if (cfg.prompt_cache_scope) {
@@ -424,17 +421,39 @@ void SanitizeSettings(Settings& s, const std::string* path,
         cfg.prompt_cache_scope.reset();
       }
     }
-    for (DeclaredModelConfig& m : cfg.models) {
+    for (std::size_t model_index = 0; model_index < cfg.models.size();
+         ++model_index) {
+      DeclaredModelConfig& m = cfg.models[model_index];
       m.context_window = std::max<std::int64_t>(0, m.context_window);
       m.max_output_tokens = std::max<std::int64_t>(0, m.max_output_tokens);
       if (m.pricing) {
-        clamp_rate(m.pricing->input_per_million);
-        clamp_rate(m.pricing->output_per_million);
-        clamp_rate(m.pricing->cache_read_per_million);
-        clamp_rate(m.pricing->cache_write_per_million);
+        const std::string prefix = "providers." + pname + ".models[" +
+                                   std::to_string(model_index) + "].pricing.";
+        auto clamp_rate = [&](std::string_view key, double& rate) {
+          if (std::isfinite(rate) && rate >= 0.0) return;
+          if (diags != nullptr && path != nullptr) {
+            EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+                     "invalid " + std::string{scope_label} +
+                         " config.json key '" + prefix + std::string{key} +
+                         "': expected a finite non-negative number; using 0");
+          }
+          rate = 0.0;
+        };
+        clamp_rate("input_per_million", m.pricing->input_per_million);
+        clamp_rate("output_per_million", m.pricing->output_per_million);
+        clamp_rate("cache_read_per_million", m.pricing->cache_read_per_million);
+        clamp_rate("cache_write_per_million",
+                   m.pricing->cache_write_per_million);
         if (m.pricing->cache_write_1h_per_million &&
             (!std::isfinite(*m.pricing->cache_write_1h_per_million) ||
              *m.pricing->cache_write_1h_per_million < 0.0)) {
+          if (diags != nullptr && path != nullptr) {
+            EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+                     "invalid " + std::string{scope_label} +
+                         " config.json key '" + prefix +
+                         "cache_write_1h_per_million': expected a finite "
+                         "non-negative number; using cache_write_per_million");
+          }
           m.pricing->cache_write_1h_per_million.reset();
         }
       }

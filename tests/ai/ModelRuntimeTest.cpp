@@ -1010,6 +1010,75 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
   }
 }
 
+TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  HttpResponseScript reply;
+  LoopbackHttpServer srv(loop, [&](std::string_view) { return reply; });
+  REQUIRE(srv.ok());
+
+  RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl());
+  cfg.declared_models["gw"] = {
+      {.id = "priced",
+       .pricing = ModelPricing{.input_per_million = 2.0,
+                               .output_per_million = 10.0,
+                               .cache_read_per_million = 0.5,
+                               .cache_write_per_million = 4.0,
+                               .cache_write_1h_per_million = 8.0}}};
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  SUBCASE("known prices estimate every token component") {
+    reply =
+        sse::StreamBuilder{}
+            .ChatDelta("ok")
+            .ChatDelta(
+                {}, {}, "stop",
+                R"({"prompt_tokens":1300,"completion_tokens":50,"total_tokens":1350,"prompt_tokens_details":{"cached_tokens":200,"cache_write_tokens":100,"cache_write_1h_tokens":25}})")
+            .ChatDone()
+            .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "gw/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->input == doctest::Approx(0.002));
+    CHECK(col.usage->cost->output == doctest::Approx(0.0005));
+    CHECK(col.usage->cost->cache_read == doctest::Approx(0.0001));
+    CHECK(col.usage->cost->cache_write == doctest::Approx(0.0005));
+    CHECK(col.usage->cost->total == doctest::Approx(0.0031));
+    CHECK(col.usage->cost->Source() == CostSource::kEstimated);
+  }
+
+  SUBCASE("provider-reported cost wins over known prices") {
+    reply =
+        sse::StreamBuilder{}
+            .ChatDelta("ok")
+            .ChatDelta(
+                {}, {}, "stop",
+                R"({"prompt_tokens":1300,"completion_tokens":50,"cost":0.125})")
+            .ChatDone()
+            .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "gw/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    REQUIRE(col.usage->cost.has_value());
+    CHECK(col.usage->cost->total == doctest::Approx(0.125));
+    CHECK(col.usage->cost->Source() == CostSource::kProvider);
+  }
+
+  SUBCASE("unknown prices leave cost unknown") {
+    reply = sse::StreamBuilder{}
+                .ChatDelta("ok")
+                .ChatDelta({}, {}, "stop",
+                           R"({"prompt_tokens":10,"completion_tokens":5})")
+                .ChatDone()
+                .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "gw/unpriced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    CHECK_FALSE(col.usage->cost.has_value());
+  }
+}
+
 TEST_CASE("ModelRuntime::FromConfig: errors, overflow caps, timeouts, cancel") {
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);

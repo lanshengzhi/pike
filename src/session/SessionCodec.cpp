@@ -1486,6 +1486,9 @@ void WriteTokenUsageJson(pike::json::Writer& writer,
     writer.Field("cacheRead", cost.cache_read);
     writer.Field("cacheWrite", cost.cache_write);
     writer.Field("total", cost.total);
+    writer.Field("source", pike::ai::CostSourceName(
+                               usage.cost ? cost.Source()
+                                          : pike::ai::CostSource::kUnknown));
     if (cost.total_from_provider) {
       writer.Field("totalFromProvider", true);
     }

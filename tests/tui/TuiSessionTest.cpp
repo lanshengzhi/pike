@@ -1228,4 +1228,19 @@ TEST_CASE(
     h.SubmitLine("/does-not-exist");
     CHECK(h.vt.Contains("unknown command /does-not-exist"));
   }
+
+  SUBCASE("estimated cost is marked in the footer and session stats") {
+    TuiHarness h{
+        {StreamBuilder{}
+             .ChatDelta("estimated reply")
+             .ChatDelta(
+                 {}, {}, "stop",
+                 R"({"prompt_tokens":100,"completion_tokens":20,"cost":{"input":0.001,"output":0.002345,"total":0.003345,"totalFromProvider":false}})")
+             .ChatDone()
+             .Build()}};
+    h.SubmitAndWait("show cost", "estimated reply");
+    CHECK(h.vt.Contains("~$0.003"));
+    h.SubmitLine("/session");
+    Has(h.vt, {"Session statistics", "$0.0033 (estimated)"});
+  }
 }
