@@ -309,6 +309,21 @@ RULES = {
         '(use canonical names: ModelRuntime, PromptRun, SessionChannel, TerminalPort)',
         view='code',
     ),
+    'raw_timer_cancel': RegexRule(
+        re.compile(r'\bCancelTimer\s*\('),
+        'forbidden raw "{match}()" outside support/RenderScheduler '
+        '(use RAII pike::ScopedLoopTimer from pike/support/ScopedLoopTimer.hpp instead of manual OpId timer cancellation)',
+        exempt=(
+            'include/pike/support/EventLoop.hpp',
+            'include/pike/support/OffloadPool.hpp',
+            'include/pike/support/ScopedLoopTimer.hpp',
+            'include/pike/support/Task.hpp',
+            'src/support/EventLoop.cpp',
+            'src/tui/RenderScheduler.cpp',
+            'src/tui/TuiController.cpp',
+        ),
+        call=True,
+    ),
     'private_pimpl': RegexRule(
         re.compile(r'\b(?:struct|class)\s+Impl\s*;'),
         'forbidden private-only Pimpl forward declaration "{match}" under src/ '
@@ -335,7 +350,7 @@ SOURCE_RULE_GROUPS = (
     'no_bare_nolint', 'version_macro_ssot', 'run_until', 'terminal_escapes',
     'frontend_session_encapsulation', 'read_kernel_decoupling',
     'render_scheduler_minimal_includes', 'retired_symbol_names',
-    'private_pimpl', 'legacy_debt_tokens',
+    'raw_timer_cancel', 'private_pimpl', 'legacy_debt_tokens',
 )
 
 _VIEW_BUILDERS = {

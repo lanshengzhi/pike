@@ -593,6 +593,7 @@ struct RpcSessionHost::Impl {
   std::optional<PendingRequest> pending_compaction{}, pending_bash{};
   std::vector<PendingRequest> pending_aborts{};
   std::function<void()> on_idle{};
+  std::size_t flushing_responses{0};
   bool started{false};
 
   Impl(pike::frontend::SessionChannel& ch, OutputLineFn out)
@@ -689,7 +690,8 @@ struct RpcSessionHost::Impl {
   [[nodiscard]] bool IsIdle() const noexcept {
     return channel.Snapshot().status !=
                pike::session::SessionStatus::kRunning &&
-           !pending_compaction && !pending_bash && pending_aborts.empty();
+           !pending_compaction && !pending_bash && pending_aborts.empty() &&
+           flushing_responses == 0;
   }
 
   void NotifyIfIdle() {
@@ -705,7 +707,10 @@ struct RpcSessionHost::Impl {
     const auto weak = lifetime.Weak();
     auto aborts = std::move(pending_aborts);
     pending_aborts.clear();
+    if (aborts.empty()) return;
+    flushing_responses += aborts.size();
     for (const auto& req : aborts) {
+      --flushing_responses;
       EmitOk(req.id, req.command);
       if (!weak.Alive()) return;
     }

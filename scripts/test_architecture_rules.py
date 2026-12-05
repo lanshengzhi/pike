@@ -129,6 +129,12 @@ RULE_CASES = (
         ('rejects retired glossary symbol names in code', 'src/ai/ModelRuntime.cpp', 'struct ModelRouter {};\n', 'ModelRouter'),
         ('allows canonical names', 'src/ai/ModelRuntime.cpp', 'struct ModelRuntime {};\n', None),
     )),
+    ('raw_timer_cancel', (
+        ('rejects manual CancelTimer outside support/RenderScheduler', 'src/cli/RpcMode.cpp',
+         'void f(EventLoop& loop, OpId id) { (void)loop.CancelTimer(id); }\n', 'ScopedLoopTimer'),
+        ('allows CancelTimer inside ScopedLoopTimer.hpp', 'include/pike/support/ScopedLoopTimer.hpp',
+         'bool f() { return loop_->CancelTimer(id); }\n', None),
+    )),
     ('public_view_lifetimebound', (
         ('public view accessor with PIKE_LIFETIMEBOUND passes', 'include/pike/frontend/SessionChannel.hpp',
          'class SessionChannel {\n public:\n  [[nodiscard]] std::string_view SessionDir() const noexcept PIKE_LIFETIMEBOUND;\n};\n', None),
@@ -139,7 +145,7 @@ RULE_CASES = (
     )),
     ('markdown_links', (
         ('valid relative links, external urls, anchors, and code blocks pass', 'AGENTS.md',
-         '[glossary](./GLOSSARY.md#language)\n[ext](https://example.com/does-not-exist)\n[anchor](#verification)\n'
+         '[readme](./README.md#verification)\n[ext](https://example.com/does-not-exist)\n[anchor](#verification)\n'
          '`[inline](./nope.md)`\n```md\n[fenced](./also-nope.md)\n```\n', None),
         ('broken relative markdown link fails', 'AGENTS.md', 'See [missing](./docs/does-not-exist.md).\n', 'broken relative link'),
     )),

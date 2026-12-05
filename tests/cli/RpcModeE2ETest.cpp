@@ -598,4 +598,33 @@ TEST_CASE(
                               {"SECRET_RPC_DISK_BODY", "RPC_FINAL_BODY"});
     proc.CloseCleanly(false);
   }
+
+  SUBCASE("overlapping aborts keep IsIdle false until entire batch flushes") {
+    TempDir sdir;
+    WriteTurns(sdir.Path(),
+               std::array{BashTurn("tc_flush", R"({"command":"sleep 5"})")});
+    ScopedEnv prov("PIKE_PROVIDER", "mock"),
+        sse_dir("PIKE_MOCK_SSE_DIR", sdir.Path());
+    auto ch = OpenInMemoryMockChannel();
+    std::vector<bool> idle_on_abort_emit;
+    std::unique_ptr<cli::RpcSessionHost> host;
+    host = std::make_unique<cli::RpcSessionHost>(*ch, [&](std::string_view ln) {
+      auto d = json::Parse(ln);
+      if (d && d->GetString("type") == "response" &&
+          d->GetString("command") == "abort") {
+        idle_on_abort_emit.push_back(host->IsIdle());
+      }
+    });
+    host->Start();
+    host->HandleLine(R"({"id":"p1","type":"prompt","message":"go"})");
+    REQUIRE(PumpUntil(ch->Loop(), [&] {
+      return ch->Snapshot().status == session::SessionStatus::kRunning;
+    }));
+    host->HandleLine(R"({"id":"ab1","type":"abort"})");
+    host->HandleLine(R"({"id":"ab2","type":"abort"})");
+    REQUIRE(PumpUntil(ch->Loop(), [&] { return host->IsIdle(); }, 5000ms));
+    REQUIRE(idle_on_abort_emit.size() == 2U);
+    CHECK(idle_on_abort_emit[0] == false);
+    CHECK(idle_on_abort_emit[1] == true);
+  }
 }

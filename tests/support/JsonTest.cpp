@@ -41,6 +41,14 @@ TEST_CASE(
 
     const Value own = r.ToValue();
     CHECK(own.GetUint64("big") == std::numeric_limits<std::uint64_t>::max());
+    CHECK_FALSE(own.Find("big")->AsInt64().has_value());
+    CHECK_FALSE(own.Find("pi")->AsInt64().has_value());
+    CHECK_FALSE(own.Find("ok")->AsInt64().has_value());
+    CHECK_FALSE(own.Find("s")->AsInt64().has_value());
+    CHECK_FALSE(own.Find("nil")->AsInt64().has_value());
+    CHECK_FALSE(r.Find("pi").AsInt64().has_value());
+    CHECK_FALSE(r.Find("ok").AsInt64().has_value());
+    CHECK_FALSE(r.Find("s").AsInt64().has_value());
     const auto rep = Parse(Write(own));
     REQUIRE(rep.has_value());
     CHECK(*rep == own);
