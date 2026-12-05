@@ -2,6 +2,7 @@
 
 #include "InlineImage.hpp"
 #include "TextLayout.hpp"
+#include "Unicode.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -37,6 +38,187 @@ std::string MoveCursorVertical(int delta) {
   if (delta < 0) return "\x1b[" + std::to_string(-delta) + "A";
   if (delta > 0) return "\x1b[" + std::to_string(delta) + "B";
   return {};
+}
+
+std::string MoveCursor(int row, int col) {
+  return "\x1b[" + std::to_string(row + 1) + ";" + std::to_string(col + 1) +
+         "H";
+}
+
+struct DiffToken {
+  std::size_t size{0};
+  int width{0};
+};
+
+DiffToken DiffTokenAt(std::string_view line, std::size_t pos) {
+  if (line[pos] == '\x1b') return {MatchAnsiSequence(line, pos), 0};
+  const auto ch = static_cast<unsigned char>(line[pos]);
+  if (ch >= 0x20 && ch < 0x7F &&
+      (pos + 1 == line.size() ||
+       static_cast<unsigned char>(line[pos + 1]) < 0x80)) {
+    return {1, 1};
+  }
+  const Grapheme g = NextGrapheme(line, pos);
+  return {g.end - pos, g.width};
+}
+
+int CommonLinePrefixWidth(std::string_view prev, std::string_view next) {
+  std::size_t pp = 0, np = 0;
+  int width = 0;
+  while (pp < prev.size() && np < next.size()) {
+    const DiffToken pt = DiffTokenAt(prev, pp);
+    const DiffToken nt = DiffTokenAt(next, np);
+    if (pt.size != nt.size ||
+        prev.substr(pp, pt.size) != next.substr(np, nt.size)) {
+      break;
+    }
+    pp += pt.size;
+    np += nt.size;
+    width += pt.width;
+  }
+  return width;
+}
+
+void ObserveSpaceStyle(std::string_view seq, bool& styled, bool& hyperlinked) {
+  if (seq.size() >= 3 && seq[0] == '\x1b' && seq[1] == '[' &&
+      seq.back() == 'm') {
+    const std::string_view params = seq.substr(2, seq.size() - 3);
+    styled = !(params.empty() || params == "0");
+    return;
+  }
+  if (seq.starts_with("\x1b]8;")) {
+    if (const std::size_t semi = seq.find(';', 4);
+        semi != std::string_view::npos) {
+      std::size_t uri_end = seq.size();
+      if (seq.ends_with("\x07"))
+        uri_end -= 1;
+      else if (seq.ends_with("\x1b\\"))
+        uri_end -= 2;
+      hyperlinked = semi + 1 < uri_end;
+    }
+  }
+}
+
+void EmitLineText(int row, int start_col, std::string_view text,
+                  std::string& out) {
+  bool styled = false, hyperlinked = false;
+  int col = start_col, blank_start = -1;
+  auto flush_blanks = [&](int end_col, bool line_end) {
+    if (blank_start < 0) return;
+    const int count = end_col - blank_start;
+    if (count >= 12) {
+      if (!line_end) out += MoveCursor(row, end_col);
+    } else {
+      out.append(static_cast<std::size_t>(count), ' ');
+    }
+    blank_start = -1;
+  };
+
+  for (std::size_t pos = 0; pos < text.size();) {
+    if (text[pos] == '\x1b') {
+      const std::size_t len = MatchAnsiSequence(text, pos);
+      const std::string_view seq = text.substr(pos, len);
+      ObserveSpaceStyle(seq, styled, hyperlinked);
+      out += seq;
+      pos += len;
+      continue;
+    }
+    const DiffToken token = DiffTokenAt(text, pos);
+    const std::string_view cluster = text.substr(pos, token.size);
+    if (cluster == " " && !styled && !hyperlinked) {
+      if (blank_start < 0) blank_start = col;
+    } else {
+      flush_blanks(col, false);
+      out += cluster;
+    }
+    col += token.width;
+    pos += token.size;
+  }
+  flush_blanks(col, true);
+}
+
+void EmitFullscreenLine(const std::string* prev, std::string_view next, int row,
+                        std::string& out) {
+  if ((prev != nullptr && IsImageLine(*prev)) || IsImageLine(next)) {
+    out += MoveCursor(row, 0);
+    out += "\x1b[2K";
+    out += next;
+    return;
+  }
+  if (prev == nullptr) {
+    out += MoveCursor(row, 0);
+    out += "\x1b[2K";
+    EmitLineText(row, 0, next, out);
+    return;
+  }
+
+  const int prefix_w = CommonLinePrefixWidth(*prev, next);
+  const int next_w = VisibleWidth(next);
+  const std::string tail = next_w > prefix_w
+                               ? SliceByColumn(next, prefix_w, next_w).text
+                               : std::string{};
+  const bool erase_tail = VisibleWidth(*prev) > prefix_w;
+  const std::string partial_cursor = MoveCursor(row, prefix_w);
+  const std::size_t partial_cost =
+      partial_cursor.size() + tail.size() + (erase_tail ? 3U : 0U);
+  const std::size_t full_cost = MoveCursor(row, 0).size() + 4U + next.size();
+  const bool has_shell_marker =
+      prev->find("\x1b]133;") != std::string::npos ||
+      next.find("\x1b]133;") != std::string_view::npos;
+  if (!has_shell_marker && partial_cost < full_cost) {
+    out += partial_cursor;
+    if (erase_tail) out += "\x1b[K";
+    EmitLineText(row, prefix_w, tail, out);
+    return;
+  }
+  out += MoveCursor(row, 0);
+  out += "\x1b[2K";
+  EmitLineText(row, 0, next, out);
+}
+
+std::size_t EstimateFullscreenCost(const std::vector<std::string>& prev,
+                                   const std::vector<std::string>& next,
+                                   int transcript_h, int scroll) {
+  std::size_t cost = scroll > 0 ? 32U : 0U;
+  for (int y = 0; y < static_cast<int>(next.size()); ++y) {
+    const auto idx = static_cast<std::size_t>(y);
+    const int prev_y = y < transcript_h ? y + scroll : y;
+    if (prev_y >= 0 && prev_y < static_cast<int>(prev.size()) &&
+        (y >= transcript_h || prev_y < transcript_h)) {
+      if (prev[static_cast<std::size_t>(prev_y)] == next[idx]) continue;
+    } else if (next[idx].empty()) {
+      continue;
+    }
+    cost += next[idx].size() + 16U;
+  }
+  return cost;
+}
+
+int ChooseFullscreenScroll(const std::vector<std::string>& prev,
+                           const std::vector<std::string>& next,
+                           int transcript_h) {
+  if (transcript_h < 2 || prev.size() != next.size()) return 0;
+  for (std::size_t y = 0; y < next.size(); ++y) {
+    if (IsImageLine(prev[y]) || IsImageLine(next[y])) return 0;
+  }
+  std::size_t best_cost = EstimateFullscreenCost(prev, next, transcript_h, 0);
+  int best_scroll = 0;
+  for (int scroll = 1; scroll < transcript_h; ++scroll) {
+    const std::size_t cost =
+        EstimateFullscreenCost(prev, next, transcript_h, scroll);
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_scroll = scroll;
+    }
+  }
+  return best_scroll;
+}
+
+void EmitFullscreenScroll(int transcript_h, int scroll, std::string& out) {
+  out += kSegmentReset;
+  out += "\x1b[1;" + std::to_string(transcript_h) + "r";
+  out += "\x1b[" + std::to_string(scroll) + "S";
+  out += "\x1b[r";
 }
 
 std::string CompositeLine(std::string_view base, std::string_view overlay_line,
@@ -412,19 +594,34 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
   }
 
   auto next_kitty = CollectKittyIds(screen);
+  const int scroll =
+      full ? 0 : ChooseFullscreenScroll(previous_lines_, screen, transcript_h);
   std::string out;
   out.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 2 +
               256);
   out += kBeginSync;
   out += DeleteKittyImages(previous_kitty_ids_, &next_kitty);
   if (full) out += "\x1b[2J\x1b[H";
+  if (scroll > 0) EmitFullscreenScroll(transcript_h, scroll, out);
+  const std::string blank_line(static_cast<std::size_t>(w), ' ');
   for (int y = 0; y < h; ++y) {
     const auto idx = static_cast<std::size_t>(y);
-    if (!full && idx < previous_lines_.size() &&
-        screen[idx] == previous_lines_[idx]) {
+    const int prev_y = y < transcript_h ? y + scroll : y;
+    const std::string* prev =
+        !full && prev_y >= 0 &&
+                prev_y < static_cast<int>(previous_lines_.size()) &&
+                (y >= transcript_h || prev_y < transcript_h)
+            ? &previous_lines_[static_cast<std::size_t>(prev_y)]
+            : nullptr;
+    if (prev != nullptr && screen[idx] == *prev) continue;
+    if (prev == nullptr && scroll > 0 && y < transcript_h &&
+        screen[idx].empty()) {
       continue;
     }
-    out += "\x1b[" + std::to_string(y + 1) + ";1H\x1b[2K" + screen[idx];
+    const bool scrolled_blank =
+        prev == nullptr && scroll > 0 && y < transcript_h;
+    EmitFullscreenLine(scrolled_blank ? &blank_line : prev, screen[idx], y,
+                       out);
   }
   if (caps_.hardware_cursor && frame.dock_cursor.visible && !frame.overlay &&
       !viewport_.search_active()) {

@@ -1489,6 +1489,8 @@ class VirtualTerminal final : public tui::TerminalPort {
     }
     row_ = std::clamp(row_, 0, rows_ - 1);
     col_ = std::clamp(col_, 0, cols_ - 1);
+    scroll_top_ = 0;
+    scroll_bottom_ = rows_ - 1;
   }
   void WriteOutput(std::string_view b) override {
     raw_output_.append(b);
@@ -1587,12 +1589,14 @@ class VirtualTerminal final : public tui::TerminalPort {
       const std::size_t pos = line.find(needle);
       if (pos == std::string::npos) continue;
       int cell = 0;
-      for (std::size_t i = 0; i < pos; ++cell) {
+      for (std::size_t i = 0; i < pos;) {
         const auto ch = static_cast<unsigned char>(line[i]);
-        i += ch < 0x80U              ? 1U
-             : (ch & 0xE0U) == 0xC0U ? 2U
-             : (ch & 0xF0U) == 0xE0U ? 3U
-                                     : 4U;
+        const std::size_t len = ch < 0x80U              ? 1U
+                                : (ch & 0xE0U) == 0xC0U ? 2U
+                                : (ch & 0xF0U) == 0xE0U ? 3U
+                                                        : 4U;
+        cell += CellWidth(std::string_view{line}.substr(i, len));
+        i += len;
       }
       return std::pair{r, cell};
     }
@@ -1614,6 +1618,46 @@ class VirtualTerminal final : public tui::TerminalPort {
   }
 
  private:
+  static int CellWidth(std::string_view utf8) {
+    if (utf8.empty()) return 0;
+    const auto c0 = static_cast<unsigned char>(utf8[0]);
+    if (c0 < 0x80U) return 1;
+    std::uint32_t cp = 0;
+    if ((c0 & 0xE0U) == 0xC0U && utf8.size() >= 2U) {
+      cp = ((c0 & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[1]) & 0x3FU);
+    } else if ((c0 & 0xF0U) == 0xE0U && utf8.size() >= 3U) {
+      cp = ((c0 & 0x0FU) << 12U) |
+           ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 6U) |
+           (static_cast<unsigned char>(utf8[2]) & 0x3FU);
+    } else if ((c0 & 0xF8U) == 0xF0U && utf8.size() >= 4U) {
+      cp = ((c0 & 0x07U) << 18U) |
+           ((static_cast<unsigned char>(utf8[1]) & 0x3FU) << 12U) |
+           ((static_cast<unsigned char>(utf8[2]) & 0x3FU) << 6U) |
+           (static_cast<unsigned char>(utf8[3]) & 0x3FU);
+    } else {
+      return 1;
+    }
+    if ((cp >= 0x0300U && cp <= 0x036FU) || (cp >= 0x1AB0U && cp <= 0x1AFFU) ||
+        (cp >= 0x1DC0U && cp <= 0x1DFFU) || (cp >= 0x20D0U && cp <= 0x20FFU) ||
+        (cp >= 0xFE00U && cp <= 0xFE0FU) ||
+        (cp >= 0x1F3FBU && cp <= 0x1F3FFU) || cp == 0x200DU) {
+      return 0;
+    }
+    return (cp >= 0x1100U &&
+            (cp <= 0x115FU || cp == 0x2329U || cp == 0x232AU ||
+             (cp >= 0x2E80U && cp <= 0xA4CFU && cp != 0x303FU) ||
+             (cp >= 0xAC00U && cp <= 0xD7A3U) ||
+             (cp >= 0xF900U && cp <= 0xFAFFU) ||
+             (cp >= 0xFE10U && cp <= 0xFE19U) ||
+             (cp >= 0xFE30U && cp <= 0xFE6FU) ||
+             (cp >= 0xFF00U && cp <= 0xFF60U) ||
+             (cp >= 0xFFE0U && cp <= 0xFFE6U) ||
+             (cp >= 0x1F300U && cp <= 0x1FAFFU) ||
+             (cp >= 0x20000U && cp <= 0x3FFFDU)))
+               ? 2
+               : 1;
+  }
+
   using Grid = std::vector<std::vector<std::string>>;
   Grid& GridRef() noexcept { return alt_screen_ ? alt_grid_ : main_grid_; }
   const Grid& GridRef() const noexcept {
@@ -1666,7 +1710,23 @@ class VirtualTerminal final : public tui::TerminalPort {
       return;
     }
     const int m = ps.empty() ? 0 : ps[0];
-    if (f == 'H' || f == 'f') {
+    if (f == 'r') {
+      const int top = pm(0, 1) - 1;
+      const int bottom = pm(1, rows_) - 1;
+      if (top >= 0 && bottom < rows_ && top < bottom) {
+        scroll_top_ = top;
+        scroll_bottom_ = bottom;
+      }
+      row_ = col_ = 0;
+    } else if (f == 'S') {
+      auto& g = GridRef();
+      const int count = std::min(pm(0, 1), scroll_bottom_ - scroll_top_ + 1);
+      const auto first = g.begin() + scroll_top_;
+      g.erase(first, first + count);
+      g.insert(g.begin() + scroll_bottom_ - count + 1,
+               static_cast<std::size_t>(count),
+               std::vector<std::string>(static_cast<std::size_t>(cols_), " "));
+    } else if (f == 'H' || f == 'f') {
       row_ = std::clamp(pm(0, 1) - 1, 0, rows_ - 1);
       col_ = std::clamp(pm(1, 1) - 1, 0, cols_ - 1);
     } else if (f == 'A' || f == 'B') {
@@ -1762,17 +1822,34 @@ class VirtualTerminal final : public tui::TerminalPort {
           pending_.assign(in.substr(i));
           break;
         }
-        if (col_ >= cols_) NewLine();
         const auto s = in.substr(i, len);
-        GridRef()[static_cast<std::size_t>(row_)]
-                 [static_cast<std::size_t>(col_++)] = std::string{s};
+        const int width = join_next_ ? 0 : CellWidth(s);
+        join_next_ = s == "\xE2\x80\x8D";
+        if (width == 0) {
+          auto& line = GridRef()[static_cast<std::size_t>(row_)];
+          for (int c = std::min(col_, cols_) - 1; c >= 0; --c) {
+            if (!line[static_cast<std::size_t>(c)].empty()) {
+              line[static_cast<std::size_t>(c)] += s;
+              break;
+            }
+          }
+        } else {
+          if (col_ + width > cols_) NewLine();
+          auto& line = GridRef()[static_cast<std::size_t>(row_)];
+          line[static_cast<std::size_t>(col_)] = std::string{s};
+          if (width == 2 && col_ + 1 < cols_) {
+            line[static_cast<std::size_t>(col_ + 1)].clear();
+          }
+          col_ += width;
+        }
         plain_stream_.append(s);
         i += len;
       }
     }
   }
   int cols_, rows_, row_{0}, col_{0};
-  bool alt_screen_{false}, cursor_visible_{true};
+  int scroll_top_{0}, scroll_bottom_{rows_ - 1};
+  bool alt_screen_{false}, cursor_visible_{true}, join_next_{false};
   Grid main_grid_{}, alt_grid_{};
   std::string raw_output_{}, pending_{}, plain_stream_{},
       last_editor_initial_{};
