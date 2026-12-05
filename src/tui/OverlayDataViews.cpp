@@ -1,9 +1,8 @@
-#include "OverlayEngine.hpp"
+#include "OverlayInternal.hpp"
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
-#include "TuiController.hpp"
 #include "Unicode.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -203,7 +202,7 @@ struct ParsedSessionQuery {
 };
 
 ParsedSessionQuery ParseSessionQuery(std::string_view raw) {
-  const std::string trimmed = TrimAscii(raw);
+  const std::string trimmed{pike::TrimAscii(raw)};
   if (trimmed.empty()) return {};
   if (trimmed.starts_with("re:")) {
     ParsedSessionQuery q{.mode = ParsedSessionQuery::Mode::kRegex};
@@ -215,7 +214,7 @@ ParsedSessionQuery ParseSessionQuery(std::string_view raw) {
   std::string buf;
   bool in_quote = false;
   auto flush = [&](bool phrase) {
-    const std::string val = TrimAscii(buf);
+    const std::string val{pike::TrimAscii(buf)};
     buf.clear();
     if (!val.empty()) q.tokens.push_back({phrase, val});
   };
@@ -410,7 +409,7 @@ void ResetSessionRename(SessionOverlay& s) noexcept {
 
 void RebuildSessionRows(SessionOverlay& s, const SessionTarget& target = {}) {
   s.rows.clear();
-  const std::string trimmed = TrimAscii(s.list.filter.value);
+  const std::string trimmed{pike::TrimAscii(s.list.filter.value)};
   const auto parsed = ParseSessionQuery(trimmed);
   s.search_error = parsed.error;
 
@@ -1218,21 +1217,21 @@ void RenderTreeBrowseBody(TreeOverlay& t, const OverlayRenderCtx& ctx,
               std::string{badge});
 }
 
-void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
   const auto& kb = ctx.kb;
   constexpr TextInputOptions kTreeInputOpts{.ignore_newlines = false,
                                             .match_backspace_action = true};
-  auto select_idx = [&](std::size_t idx) {
-    if (t.visible_rows.empty()) return;
+  auto select_idx = [&](std::size_t idx) -> OverlayKeyStep {
+    if (t.visible_rows.empty()) return HandledStep();
     t.selected_index = std::min(idx, t.visible_rows.size() - 1);
     t.last_selected_id = SelectedTreeNode(t).id;
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   };
-  auto apply_filter = [&](TreeFilterMode mode) {
+  auto apply_filter = [&](TreeFilterMode mode) -> OverlayKeyStep {
     t.filter_mode = mode;
     t.folded_ids.clear();
     RebuildTreeView(t);
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   };
 
   if (const bool up = kb.MatchesKeyId(ctx.key_id, "tui.select.up");
@@ -1249,7 +1248,7 @@ void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
   }
   if (const bool fold = kb.MatchesKeyId(ctx.key_id, "app.tree.fold_or_up");
       fold || kb.MatchesKeyId(ctx.key_id, "app.tree.unfold_or_down")) {
-    if (t.visible_rows.empty()) return;
+    if (t.visible_rows.empty()) return HandledStep();
     const std::string id = SelectedTreeNode(t).id;
     const auto cit = t.visible_children.find(id);
     const bool has_kids =
@@ -1259,19 +1258,20 @@ void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
         t.folded_ids.insert(id);
         t.last_selected_id = id;
         RebuildTreeView(t);
-        ctx.controller.Render();
-      } else if (const auto pit = t.visible_parent.find(id);
-                 pit != t.visible_parent.end() && !pit->second.empty()) {
-        select_idx(FindNearestVisibleTree(t, pit->second));
+        return HandledStep(/*needs_render=*/true);
+      }
+      if (const auto pit = t.visible_parent.find(id);
+          pit != t.visible_parent.end() && !pit->second.empty()) {
+        return select_idx(FindNearestVisibleTree(t, pit->second));
       }
     } else if (t.folded_ids.erase(id) > 0) {
       t.last_selected_id = id;
       RebuildTreeView(t);
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     } else if (has_kids) {
-      select_idx(FindNearestVisibleTree(t, cit->second.front()));
+      return select_idx(FindNearestVisibleTree(t, cit->second.front()));
     }
-    return;
+    return HandledStep();
   }
   for (const auto& f : kTreeFilters) {
     if (kb.MatchesKeyId(ctx.key_id, f.action_id)) {
@@ -1293,12 +1293,14 @@ void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.tree.toggle_label_timestamp")) {
     t.show_timestamps = !t.show_timestamps;
-    return ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.message.copy")) {
-    if (!t.visible_rows.empty())
-      ctx.controller.CopyTreeNode(SelectedTreeNode(t).raw_copy_text);
-    return;
+    if (!t.visible_rows.empty()) {
+      return IntentStep(
+          CopyTreeNodeIntent{.text = SelectedTreeNode(t).raw_copy_text});
+    }
+    return HandledStep();
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.tree.edit_label")) {
     if (!t.visible_rows.empty() && !SelectedTreeNode(t).id.empty()) {
@@ -1306,30 +1308,26 @@ void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
       t.pending_target_id = node.id;
       t.label_input.value = node.label.value_or(std::string{});
       t.sub_mode = TreeOverlay::SubMode::kLabelInput;
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
-    return;
+    return HandledStep();
   }
   if (kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
     if (!t.search.Empty()) {
       t.search.Clear();
       t.folded_ids.clear();
       RebuildTreeView(t);
-    } else {
-      ctx.engine.Close();
+      return HandledStep(/*needs_render=*/true);
     }
-    return ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
   if (kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
     if (t.visible_rows.empty()) {
-      ctx.engine.Close();
-      return ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true, /*close=*/true);
     }
     const std::string target = SelectedTreeNode(t).id;
     if (!t.active_leaf_id.empty() && target == t.active_leaf_id) {
-      ctx.engine.Close();
-      ctx.controller.SetTransientStatus("already at selected point");
-      return ctx.controller.Render();
+      return StatusStep("already at selected point", /*close=*/true);
     }
     if (!ctx.base.resources.settings.tui.branch_summary.skip_prompt &&
         HasAbandonedRecords(t, target)) {
@@ -1337,16 +1335,17 @@ void HandleTreeBrowseKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
       t.pending_target_id = target;
       t.summary_choice_index = 0;
       t.summary_input.Clear();
-      return ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
-    ctx.engine.Close();
-    return ctx.controller.SwitchBranch({target, false, {}});
+    return IntentStep(SwitchBranchIntent{.request = {target, false, {}}},
+                      /*close=*/true);
   }
-  if (t.search.HandleKey(ctx.event, ctx.key_id, kb, kTreeInputOpts)) {
+  if (HandleTextInputKey(t.search, ctx.event, ctx.key_id, kb, kTreeInputOpts)) {
     t.folded_ids.clear();
     RebuildTreeView(t);
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   }
+  return HandledStep();
 }
 
 }  // namespace
@@ -1408,7 +1407,7 @@ void OverlayEngine::OpenSession(
 
 void OverlayEngine::RefreshSession(
     std::vector<pike::session::SessionSummary> sessions, bool all_dirs) {
-  auto* s = ActiveAs<SessionOverlay>();
+  auto* s = std::get_if<SessionOverlay>(&active_);
   if (s == nullptr) return OpenSession(std::move(sessions), all_dirs);
   const auto target = CaptureSessionTarget(*s);
   s->pending_delete_path.clear();
@@ -1418,13 +1417,12 @@ void OverlayEngine::RefreshSession(
   RebuildSessionRows(*s, target);
 }
 
-void OverlayEngine::OpenTree(std::vector<TreeNode> nodes,
-                             std::string active_leaf_id,
+void OverlayEngine::OpenTree(const pike::session::ReadModelBase& base,
                              TreeFilterMode initial_filter_mode,
                              std::string_view initial_selected_id) {
   auto& t = active_.emplace<TreeOverlay>();
   t.filter_mode = initial_filter_mode;
-  PopulateTreeGraph(t, std::move(nodes), std::move(active_leaf_id));
+  PopulateTreeGraph(t, BuildTreeNodes(base), base.active_cursor);
   RebuildTreeView(t);
   t.selected_index = FindNearestVisibleTree(
       t, initial_selected_id.empty() ? std::string_view{t.active_leaf_id}
@@ -1432,19 +1430,17 @@ void OverlayEngine::OpenTree(std::vector<TreeNode> nodes,
   if (!t.visible_rows.empty()) t.last_selected_id = SelectedTreeNode(t).id;
 }
 
-void OverlayEngine::RefreshTree(std::vector<TreeNode> nodes,
-                                std::string active_leaf_id,
+void OverlayEngine::RefreshTree(const pike::session::ReadModelBase& base,
                                 std::string_view focus_id) {
-  auto* t = ActiveAs<TreeOverlay>();
+  auto* t = std::get_if<TreeOverlay>(&active_);
   if (t == nullptr) {
-    return OpenTree(std::move(nodes), std::move(active_leaf_id),
-                    TreeFilterMode::kDefault, focus_id);
+    return OpenTree(base, TreeFilterMode::kDefault, focus_id);
   }
   t->sub_mode = TreeOverlay::SubMode::kBrowse;
   t->pending_target_id.clear();
   t->summary_input.Clear();
   t->label_input.Clear();
-  PopulateTreeGraph(*t, std::move(nodes), std::move(active_leaf_id));
+  PopulateTreeGraph(*t, BuildTreeNodes(base), base.active_cursor);
   if (!focus_id.empty()) t->last_selected_id = std::string{focus_id};
   RebuildTreeView(*t);
 }
@@ -1476,13 +1472,13 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
     }
     frame.Dim("Target: " + SanitizeUntrustedOneLine(target_lbl));
     frame.Blank();
-    frame.InputRow("name: ", s.rename_input.DisplayValue(),
+    frame.InputRow("name: ", DisplayTextInput(s.rename_input),
                    ThemeToken::kWarning);
     frame.Footer("Enter save · Esc cancel");
     return frame.Finish();
   }
 
-  const std::string safe_q = s.list.filter.DisplayValue();
+  const std::string safe_q = DisplayTextInput(s.list.filter);
   if (!s.search_error.empty()) {
     frame.Row(t.Fg(ThemeToken::kWarning, "search: " + safe_q + "_") + "  " +
               t.Fg(ThemeToken::kError, s.search_error));
@@ -1514,12 +1510,13 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
     const std::string del_key = CanonicalPathKey(s.pending_delete_path);
-    s.list.RenderWindowed(
-        frame, s.rows.size(), std::max(1, frame.avail_body() - reserved),
-        [&](std::size_t i, bool sel) {
-          return FormatSessionListRow(s, i, sel, ctx.base, t, frame.inner_w(),
-                                      now_ms, del_key);
-        });
+    RenderListWindowed(s.list, frame, s.rows.size(),
+                       std::max(1, frame.avail_body() - reserved),
+                       [&](std::size_t i, bool sel) {
+                         return FormatSessionListRow(s, i, sel, ctx.base, t,
+                                                     frame.inner_w(), now_ms,
+                                                     del_key);
+                       });
   }
   frame.Footer(
       !s.pending_delete_path.empty()
@@ -1530,73 +1527,73 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleSessionSubModeKey(SessionOverlay& s, const OverlayKeyCtx& ctx,
-                             bool cancel, bool confirm) {
+std::optional<OverlayKeyStep> HandleSessionSubModeKey(SessionOverlay& s,
+                                                      const OverlayKeyCtx& ctx,
+                                                      bool cancel,
+                                                      bool confirm) {
   if (s.renaming) {
     if (cancel) {
       ResetSessionRename(s);
-      ctx.controller.Render();
-    } else if (confirm) {
-      const std::string trimmed = TrimAscii(s.rename_input.value);
+      return HandledStep(/*needs_render=*/true);
+    }
+    if (confirm) {
+      const std::string trimmed{pike::TrimAscii(s.rename_input.value)};
       if (trimmed.empty()) {
-        ctx.controller.SetTransientStatus("session name cannot be empty");
-        ctx.controller.Render();
-        return true;
+        return StatusStep("session name cannot be empty");
       }
       const std::string target = s.rename_target_path;
       const bool all_dirs = s.all_dirs;
       ResetSessionRename(s);
-      ctx.controller.RenameSession(target, trimmed, all_dirs);
-    } else if (s.rename_input.HandleKey(ctx.event, ctx.key_id, ctx.kb,
-                                        kLineEditOpts)) {
-      ctx.controller.Render();
+      return IntentStep(RenameSessionIntent{
+          .path = target, .new_name = trimmed, .all_dirs = all_dirs});
     }
-    return true;
+    if (HandleTextInputKey(s.rename_input, ctx.event, ctx.key_id, ctx.kb,
+                           kLineEditOpts)) {
+      return HandledStep(/*needs_render=*/true);
+    }
+    return HandledStep();
   }
   if (!s.pending_delete_path.empty()) {
     if (ctx.kb.MatchesKeyId(ctx.key_id, "app.session.delete") ||
         ctx.event.IsCtrl('d') || confirm) {
-      const std::string path = std::exchange(s.pending_delete_path, {});
-      ctx.controller.DeleteSession(path, s.all_dirs);
-      return true;
+      std::string path = std::exchange(s.pending_delete_path, {});
+      return IntentStep(
+          DeleteSessionIntent{.path = std::move(path), .all_dirs = s.all_dirs});
     }
     s.pending_delete_path.clear();
-    if (cancel) ctx.controller.SetTransientStatus("delete cancelled");
-    ctx.controller.Render();
-    return true;
+    return cancel ? StatusStep("delete cancelled")
+                  : HandledStep(/*needs_render=*/true);
   }
-  return false;
+  return std::nullopt;
 }
 
-bool HandleOverlayKey(SessionOverlay& s, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(SessionOverlay& s, const OverlayKeyCtx& ctx) {
   const auto& kb = ctx.kb;
   const bool cancel = kb.MatchesKeyId(ctx.key_id, "tui.select.cancel");
   const bool confirm = kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
-  if (HandleSessionSubModeKey(s, ctx, cancel, confirm)) return true;
+  if (auto step = HandleSessionSubModeKey(s, ctx, cancel, confirm)) {
+    return std::move(*step);
+  }
 
   if (kb.MatchesKeyId(ctx.key_id, "tui.input.tab")) {
-    ctx.controller.ToggleSessionScope(!s.all_dirs);
-    return true;
+    return IntentStep(ToggleSessionScopeIntent{.all_dirs = !s.all_dirs});
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.session.toggle_sort")) {
     s.sort_mode =
         static_cast<SessionSortMode>((static_cast<int>(s.sort_mode) + 1) % 3);
     RebuildSessionRows(s, CaptureSessionTarget(s));
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true);
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.session.toggle_named_filter")) {
     s.named_only = !s.named_only;
     auto target = CaptureSessionTarget(s);
     target.new_session = false;
     RebuildSessionRows(s, target);
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true);
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.session.toggle_path")) {
     s.show_path = !s.show_path;
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true);
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.session.rename")) {
     if (s.list.index < s.rows.size()) {
@@ -1606,10 +1603,10 @@ bool HandleOverlayKey(SessionOverlay& s, const OverlayKeyCtx& ctx) {
         s.renaming = true;
         s.rename_target_path = s.summaries[row.summary_index].path;
         s.rename_input.value = s.summaries[row.summary_index].name;
-        ctx.controller.Render();
+        return HandledStep(/*needs_render=*/true);
       }
     }
-    return true;
+    return HandledStep();
   }
   if (kb.MatchesKeyId(ctx.key_id, "app.session.delete") ||
       (kb.MatchesKeyId(ctx.key_id, "app.session.delete_noninvasive") &&
@@ -1621,24 +1618,18 @@ bool HandleOverlayKey(SessionOverlay& s, const OverlayKeyCtx& ctx) {
         if (!sum.path.empty() || !sum.session_id.empty()) {
           if (IsActiveSession(sum, ctx.base.session_locator,
                               ctx.base.session_id)) {
-            ctx.controller.SetTransientStatus("cannot delete active session");
-          } else {
-            s.pending_delete_path =
-                !sum.path.empty() ? sum.path : sum.session_id;
-            ctx.controller.SetTransientStatus(
-                "press Ctrl+D again to delete session");
+            return StatusStep("cannot delete active session");
           }
-          ctx.controller.Render();
+          s.pending_delete_path = !sum.path.empty() ? sum.path : sum.session_id;
+          return StatusStep("press Ctrl+D again to delete session");
         }
       }
     }
-    return true;
+    return HandledStep();
   }
   if (confirm) {
     if (s.rows.empty()) {
-      ctx.engine.Close();
-      ctx.controller.Render();
-      return true;
+      return HandledStep(/*needs_render=*/true, /*close=*/true);
     }
     const auto& row = s.rows[std::min(s.list.index, s.rows.size() - 1)];
     std::string target;
@@ -1648,21 +1639,19 @@ bool HandleOverlayKey(SessionOverlay& s, const OverlayKeyCtx& ctx) {
       const auto& sum = s.summaries[row.summary_index];
       target = sum.path.empty() ? sum.session_id : sum.path;
     }
-    ctx.engine.Close();
-    if (!target.empty())
-      ctx.controller.SelectSession(target);
-    else
-      ctx.controller.Render();
-    return true;
+    if (!target.empty()) {
+      return IntentStep(SelectSessionIntent{.value = std::move(target)},
+                        /*close=*/true);
+    }
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
-  DispatchStandardListKeys(
+  return DispatchStandardListKeys(
       s.list, ctx, s.rows.size(),
       [&]() {
         RebuildSessionRows(s);
         s.list.index = 0;
       },
       /*esc_clears_filter=*/false, /*handle_ctrl_c=*/false, kLineEditOpts);
-  return true;
 }
 
 // ---- Tree Overlay Render & Key Handling -----------------------------------
@@ -1730,71 +1719,71 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(TreeOverlay& t, const OverlayKeyCtx& ctx) {
   const auto& kb = ctx.kb;
   const bool cancel = kb.MatchesKeyId(ctx.key_id, "tui.select.cancel");
   const bool confirm = kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
   constexpr TextInputOptions kTreeInputOpts{.ignore_newlines = false,
                                             .match_backspace_action = true};
   auto handle_sub_input = [&](TextInputState& field, TreeOverlay::SubMode back,
-                              auto on_confirm) {
+                              auto on_confirm) -> OverlayKeyStep {
     if (cancel) {
       t.sub_mode = back;
       field.Clear();
-      ctx.controller.Render();
-    } else if (confirm) {
-      on_confirm();
-    } else if (field.HandleKey(ctx.event, ctx.key_id, kb, kTreeInputOpts)) {
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
+    if (confirm) return on_confirm();
+    if (HandleTextInputKey(field, ctx.event, ctx.key_id, kb, kTreeInputOpts)) {
+      return HandledStep(/*needs_render=*/true);
+    }
+    return HandledStep();
   };
 
   if (t.sub_mode == TreeOverlay::SubMode::kLabelInput) {
-    handle_sub_input(t.label_input, TreeOverlay::SubMode::kBrowse, [&]() {
-      const auto lbl = t.label_input.Empty()
-                           ? std::nullopt
-                           : std::optional<std::string>{t.label_input.value};
-      const std::string target = t.pending_target_id;
-      ctx.controller.SetEntryLabel(target, lbl);
-    });
-    return true;
+    return handle_sub_input(
+        t.label_input, TreeOverlay::SubMode::kBrowse, [&]() {
+          auto lbl = t.label_input.Empty()
+                         ? std::nullopt
+                         : std::optional<std::string>{t.label_input.value};
+          return IntentStep(SetEntryLabelIntent{
+              .target_id = t.pending_target_id, .label = std::move(lbl)});
+        });
   }
   if (t.sub_mode == TreeOverlay::SubMode::kSummaryChoice) {
     if (cancel) {
       t.sub_mode = TreeOverlay::SubMode::kBrowse;
       t.pending_target_id.clear();
-      ctx.controller.Render();
-    } else if (const bool up = kb.MatchesKeyId(ctx.key_id, "tui.select.up");
-               up || kb.MatchesKeyId(ctx.key_id, "tui.select.down")) {
+      return HandledStep(/*needs_render=*/true);
+    }
+    if (const bool up = kb.MatchesKeyId(ctx.key_id, "tui.select.up");
+        up || kb.MatchesKeyId(ctx.key_id, "tui.select.down")) {
       t.summary_choice_index = StepIndex(t.summary_choice_index,
                                          kSummaryChoices.size(), up ? -1 : 1);
-      ctx.controller.Render();
-    } else if (confirm) {
-      if (t.summary_choice_index <= 1) {
-        const std::string target = t.pending_target_id;
-        const bool sum = t.summary_choice_index == 1;
-        ctx.engine.Close();
-        ctx.controller.SwitchBranch({target, sum, {}});
-      } else {
-        t.sub_mode = TreeOverlay::SubMode::kSummaryCustomInput;
-        t.summary_input.Clear();
-        ctx.controller.Render();
-      }
+      return HandledStep(/*needs_render=*/true);
     }
-    return true;
+    if (confirm) {
+      if (t.summary_choice_index <= 1) {
+        const bool sum = t.summary_choice_index == 1;
+        return IntentStep(
+            SwitchBranchIntent{.request = {t.pending_target_id, sum, {}}},
+            /*close=*/true);
+      }
+      t.sub_mode = TreeOverlay::SubMode::kSummaryCustomInput;
+      t.summary_input.Clear();
+      return HandledStep(/*needs_render=*/true);
+    }
+    return HandledStep();
   }
   if (t.sub_mode == TreeOverlay::SubMode::kSummaryCustomInput) {
-    handle_sub_input(t.summary_input, TreeOverlay::SubMode::kSummaryChoice,
-                     [&]() {
-                       const std::string target = t.pending_target_id;
-                       const std::string instr = t.summary_input.value;
-                       ctx.engine.Close();
-                       ctx.controller.SwitchBranch({target, true, instr});
-                     });
-    return true;
+    return handle_sub_input(
+        t.summary_input, TreeOverlay::SubMode::kSummaryChoice, [&]() {
+          return IntentStep(
+              SwitchBranchIntent{.request = {t.pending_target_id, true,
+                                             t.summary_input.value}},
+              /*close=*/true);
+        });
   }
-  HandleTreeBrowseKey(t, ctx);
-  return true;
+  return HandleTreeBrowseKey(t, ctx);
 }
 
 }  // namespace pike::tui::detail

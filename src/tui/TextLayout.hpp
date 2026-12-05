@@ -49,6 +49,8 @@ struct ColumnRange {
 [[nodiscard]] std::string ExpandTabs(std::string_view text);
 [[nodiscard]] std::string FirstLineTrimmed(std::string_view text);
 [[nodiscard]] std::string CanonicalPathKey(std::string_view path);
+[[nodiscard]] std::string ShortenHomePath(std::string_view path);
+[[nodiscard]] std::string_view PathBasename(std::string_view path) noexcept;
 
 template <typename Int>
 [[nodiscard]] std::optional<Int> ParseIntExact(std::string_view text) noexcept {

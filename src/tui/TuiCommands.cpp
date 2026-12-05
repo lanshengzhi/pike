@@ -1294,14 +1294,14 @@ void TuiController::RefreshModelsAsync() {
         }
         if (*in_sync) return;
         auto avail = self.BuildAvailableModelsList();
-        if (self.overlays_.IsActive<ModelOverlay>()) {
+        if (self.overlays_.ActiveKind() == OverlayKind::kModel) {
           self.overlays_.RefreshModel(
               std::move(avail), self.ScopedModelInfos(), "", res.has_value(),
               res ? ""
                   : ("Could not refresh model catalogs: " +
                      res.error().message));
           self.Render();
-        } else if (self.overlays_.IsActive<ScopedModelsOverlay>()) {
+        } else if (self.overlays_.ActiveKind() == OverlayKind::kScopedModels) {
           self.overlays_.RefreshScopedModels(
               std::move(avail),
               res ? "" : "Model refresh failed; showing cached models.",
@@ -1341,9 +1341,9 @@ void TuiController::OpenThinkingSelector() {
 }
 
 void TuiController::OpenScopedModelsOverlay() {
-  ScopedModelsOverlay st{.all_models = BuildAvailableModelsList()};
+  ScopedModelsOverlayInit init{.all_models = BuildAvailableModelsList()};
   std::unordered_map<std::string, std::string> by_short;
-  for (const auto& m : st.all_models) {
+  for (const auto& m : init.all_models) {
     by_short.try_emplace(m.id, MakeFullModelId(m.provider, m.id));
   }
   const auto& cfg_en = EffectiveSettings().enabled_models;
@@ -1353,7 +1353,7 @@ void TuiController::OpenScopedModelsOverlay() {
     for (const auto& sm : rt_scoped) {
       ids.push_back(MakeFullModelId(sm.model.provider, sm.model.id));
     }
-    st.enabled_ids = std::move(ids);
+    init.enabled_ids = std::move(ids);
   } else if (!cfg_en.empty()) {
     std::vector<std::string> ids;
     for (const auto& pat : cfg_en) {
@@ -1361,11 +1361,11 @@ void TuiController::OpenScopedModelsOverlay() {
                                                          : by_short.end();
       ids.push_back(it != by_short.end() ? it->second : pat);
     }
-    st.enabled_ids = std::move(ids);
+    init.enabled_ids = std::move(ids);
   } else if (user_cleared_scoped_models_) {
-    st.enabled_ids = std::vector<std::string>{};
+    init.enabled_ids = std::vector<std::string>{};
   }
-  overlays_.OpenScopedModels(std::move(st));
+  overlays_.OpenScopedModels(std::move(init));
   Render();
   RefreshModelsAsync();
 }
@@ -1381,7 +1381,7 @@ std::vector<SettingsItemSpec> TuiController::BuildSettingsItems() const {
 }
 
 void TuiController::RefreshSettingsOverlayIfOpen() {
-  if (!overlays_.IsActive<SettingsOverlay>()) return;
+  if (overlays_.ActiveKind() != OverlayKind::kSettings) return;
   const auto& eff = EffectiveSettings();
   overlays_.RefreshSettings(BuildSettingsItems(), eff.tui.model_thinking_levels,
                             eff.default_thinking.value_or("off"));
@@ -1455,7 +1455,7 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
     SetPersistentStatus(ResultMessage(res.error()));
   else
     list = std::move(*res);
-  if (preserve_view && overlays_.IsActive<SessionOverlay>()) {
+  if (preserve_view && overlays_.ActiveKind() == OverlayKind::kSession) {
     overlays_.RefreshSession(std::move(list), all_dirs);
   } else {
     overlays_.OpenSession(std::move(list), all_dirs, base_.session_locator,
@@ -1466,8 +1466,7 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
 
 void TuiController::OpenTreeSelector(std::string_view initial_selected_id) {
   overlays_.OpenTree(
-      BuildTreeNodes(base_), base_.active_cursor,
-      ParseTreeFilterMode(EffectiveSettings().tui.tree_filter_mode),
+      base_, ParseTreeFilterMode(EffectiveSettings().tui.tree_filter_mode),
       initial_selected_id);
   Render();
 }
@@ -1483,15 +1482,14 @@ void TuiController::OpenForkSelector() {
     overlays_.Close();
     SetTransientStatus("no user messages to fork");
   } else {
-    overlays_.OpenSimpleSelector(SimpleSelectorOverlay::Kind::kFork,
-                                 std::move(items));
+    overlays_.OpenSimpleSelector(SimpleSelectorKind::kFork, std::move(items));
   }
   Render();
 }
 
 void TuiController::OpenTrustSelector() {
   overlays_.OpenSimpleSelector(
-      SimpleSelectorOverlay::Kind::kTrust,
+      SimpleSelectorKind::kTrust,
       {{"Trust (save to trust.json)", "trust", ""},
        {"Trust parent folder (save to trust.json)", "parent", ""},
        {"Trust (this session only)", "session", ""},
@@ -1559,7 +1557,7 @@ void TuiController::FinishProviderOverlayUpdate(std::string banner,
   status_color == ThemeToken::kError ? SetPersistentStatus(banner)
                                      : SetTransientStatus(banner);
   RefreshStartupHeader();
-  if (overlays_.IsActive<ProviderOverlay>()) {
+  if (overlays_.ActiveKind() == OverlayKind::kProvider) {
     overlays_.RefreshProvider(BuildProviderOverlayEntries(), std::move(banner),
                               status_color, return_to_list);
   }
@@ -1610,14 +1608,13 @@ void TuiController::OnCatalogUpdated() {
   if (!lifetime_.Alive() || exit_requested_) return;
   RefreshStartupHeader();
   if (!HasZeroReadyProviders()) ClearStatusIf(StatusKind::kNoReadyProviders);
-  if (overlays_.IsActive<ModelOverlay>()) {
+  if (overlays_.ActiveKind() == OverlayKind::kModel) {
     overlays_.RefreshModel(BuildAvailableModelsList(), ScopedModelInfos(), "",
                            true, "");
-  } else if (overlays_.IsActive<ScopedModelsOverlay>()) {
+  } else if (overlays_.ActiveKind() == OverlayKind::kScopedModels) {
     overlays_.RefreshScopedModels(BuildAvailableModelsList(), "",
                                   ThemeToken::kSuccess);
-  } else if (const auto* p = overlays_.ActiveAs<ProviderOverlay>();
-             p != nullptr && p->mode == ProviderOverlayMode::kList) {
+  } else if (overlays_.IsProviderListActive()) {
     overlays_.RefreshProvider(BuildProviderOverlayEntries(), {},
                               ThemeToken::kMuted, /*return_to_list=*/false);
   }

@@ -40,24 +40,6 @@ std::string ShortSessionId(std::string_view id) {
   return std::string{id.size() <= 8 ? id : id.substr(0, 8)};
 }
 
-std::string ShortenHomePath(std::string_view path) {
-  if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-    const std::string_view h{home};
-    if (path == h) return "~";
-    if (path.size() > h.size() && path.starts_with(h) &&
-        path[h.size()] == '/') {
-      return "~" + std::string{path.substr(h.size())};
-    }
-  }
-  return std::string{path};
-}
-
-std::string_view PathBasename(std::string_view path) noexcept {
-  while (!path.empty() && path.back() == '/') path.remove_suffix(1);
-  const auto slash = path.rfind('/');
-  return slash == std::string_view::npos ? path : path.substr(slash + 1);
-}
-
 std::string ResultMessage(const pike::Error& error) {
   return std::string{pike::ErrorCodeName(error.code)} + ": " + error.message;
 }
@@ -979,7 +961,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
               ClearOAuthBlocked();
               UpdateProgramStatus();
             }
-            if (overlays_.IsActive<McpOverlay>())
+            if (overlays_.ActiveKind() == OverlayKind::kMcp)
               overlays_.RefreshMcp(base_.mcp_servers);
             RefreshStartupHeader();
             return false;
@@ -1381,8 +1363,7 @@ void TuiController::DispatchKey(const InputEvent& event,
       keybindings_.MatchesKeyId(key_id, "app.clear") || event.IsCtrl('c');
   if (is_clear && overlays_.IsModalOpen() &&
       base_.status != pike::session::SessionStatus::kRunning &&
-      !HasActiveSpinnerWork() &&
-      overlays_.HandleKey(event, key_id, keybindings_, base_, *this)) {
+      !HasActiveSpinnerWork() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     last_ctrl_c_at_.reset();
     return;
@@ -1391,8 +1372,7 @@ void TuiController::DispatchKey(const InputEvent& event,
     last_escape_at_.reset();
     return HandleCtrlC();
   }
-  if (overlays_.IsOpen() &&
-      overlays_.HandleKey(event, key_id, keybindings_, base_, *this)) {
+  if (overlays_.IsOpen() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     return;
   }
@@ -2310,7 +2290,84 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   return {line1, std::move(line2)};
 }
 
-// ---- Direct Overlay Callbacks (Tree / Fork / Trust / Session / Completion)
+// ---- Overlay Intent Dispatch & Action Handlers ----------------------------
+
+bool TuiController::HandleOverlayKeyEvent(const InputEvent& event,
+                                          std::string_view key_id) {
+  auto res = overlays_.HandleKey(event, key_id, keybindings_, base_);
+  if (!res.handled) return false;
+  if (res.transient_status) {
+    SetTransientStatus(std::move(*res.transient_status));
+  }
+  if (res.intent) {
+    ApplyOverlayIntent(std::move(*res.intent));
+  } else if (res.needs_render) {
+    Render();
+  }
+  return true;
+}
+
+void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
+  std::visit(
+      pike::Overloaded{
+          [&](AcceptCompletionIntent& i) {
+            AcceptCompletion(i.request, i.item, i.submit);
+          },
+          [&](RefreshCompletionIntent& i) {
+            RefreshCompletion(i.allow_exact);
+            Render();
+          },
+          [&](ForkSessionIntent& i) { ForkSession(i.entry_id); },
+          [&](SetProjectTrustIntent& i) { SetProjectTrust(i.action); },
+          [&](ThemeIntent& i) {
+            i.commit ? ApplyTheme(i.selector) : PreviewTheme(i.selector);
+          },
+          [&](SetModelThinkingLevelIntent& i) {
+            SetModelThinkingLevel(i.provider, i.model_id, i.level);
+          },
+          [&](CycleSettingItemIntent& i) { CycleSettingItem(i.key); },
+          [&](SelectModelIntent& i) { SelectModel(i.model); },
+          [&](SelectDefaultModelIntent& i) {
+            SelectDefaultModel(i.provider, i.model_id);
+          },
+          [&](ApplyScopedModelsIntent& i) {
+            ApplyScopedModels(i.enabled_model_ids, i.persist);
+          },
+          [&](ThinkingLevelIntent& i) {
+            i.save_default ? SaveDefaultThinking(i.level)
+                           : SetThinkingLevel(i.level);
+          },
+          [&](McpSubcommandIntent& i) { HandleMcpSubcommand(i.argument); },
+          [&](ProviderLoginIntent& i) { ProviderLogin(i.name, i.api_key); },
+          [&](ProviderCommandIntent& i) {
+            switch (i.op) {
+              case ProviderCommandIntent::Op::kTest:
+                ProviderTest(i.name);
+                break;
+              case ProviderCommandIntent::Op::kLogout:
+                ProviderLogout(i.name);
+                break;
+              case ProviderCommandIntent::Op::kRemove:
+                ProviderRemove(i.name);
+                break;
+              case ProviderCommandIntent::Op::kReload:
+                ProviderReload();
+                break;
+            }
+          },
+          [&](ProviderAddIntent& i) { ProviderAdd(i.draft); },
+          [&](CopyTreeNodeIntent& i) { CopyTreeNode(i.text); },
+          [&](SwitchBranchIntent& i) { SwitchBranch(i.request); },
+          [&](SetEntryLabelIntent& i) { SetEntryLabel(i.target_id, i.label); },
+          [&](SelectSessionIntent& i) { SelectSession(i.value); },
+          [&](ToggleSessionScopeIntent& i) { ToggleSessionScope(i.all_dirs); },
+          [&](RenameSessionIntent& i) {
+            RenameSession(i.path, i.new_name, i.all_dirs);
+          },
+          [&](DeleteSessionIntent& i) { DeleteSession(i.path, i.all_dirs); },
+      },
+      intent);
+}
 
 void TuiController::SwitchBranch(const BranchSwitchRequest& req) {
   SubmitCmdAndRender(pike::session::SwitchBranch{
@@ -2325,7 +2382,7 @@ void TuiController::SetEntryLabel(const std::string& target_id,
                          pike::session::SetEntryLabel{.target_id = target_id,
                                                       .label = label}}),
                      label ? ("label set: " + *label) : "label cleared");
-  overlays_.RefreshTree(BuildTreeNodes(base_), base_.active_cursor, target_id);
+  overlays_.RefreshTree(base_, target_id);
   Render();
 }
 
@@ -2371,8 +2428,8 @@ void TuiController::ToggleSessionScope(bool all_dirs) {
 }
 
 void TuiController::RefreshSessionOverlayOrRender() {
-  if (const auto* s = overlays_.ActiveAs<SessionOverlay>()) {
-    OpenSessionSelector(s->all_dirs, /*preserve_view=*/true);
+  if (const auto all_dirs = overlays_.SessionOverlayAllDirs()) {
+    OpenSessionSelector(*all_dirs, /*preserve_view=*/true);
   } else {
     Render();
   }
@@ -2412,7 +2469,7 @@ void TuiController::RenameSession(const std::string& path,
     res = pike::session::RenamePersistedSession(path, trimmed);
   }
   ReportActionStatus(res, "session named: " + trimmed);
-  if (overlays_.IsActive<SessionOverlay>())
+  if (overlays_.ActiveKind() == OverlayKind::kSession)
     OpenSessionSelector(all_dirs, /*preserve_view=*/true);
   else
     Render();

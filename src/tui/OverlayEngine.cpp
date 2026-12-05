@@ -1,9 +1,8 @@
-#include "OverlayEngine.hpp"
+#include "OverlayInternal.hpp"
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "TranscriptView.hpp"
-#include "TuiController.hpp"
 #include "Unicode.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/ProjectTrust.hpp"
@@ -177,27 +176,24 @@ std::string CheckMark(bool on, const Theme& t) {
   return on ? t.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
 }
 
-void DispatchStandardListKeys(FilteredListState& list, const OverlayKeyCtx& ctx,
-                              std::size_t count,
-                              const std::function<void()>& on_filter,
-                              bool esc_clears_filter, bool handle_ctrl_c,
-                              TextInputOptions input_opts) {
-  switch (list.HandleStandardKeys(ctx.event, ctx.key_id, ctx.kb, count,
-                                  esc_clears_filter, handle_ctrl_c,
-                                  input_opts)) {
+OverlayKeyStep DispatchStandardListKeys(
+    FilteredListState& list, const OverlayKeyCtx& ctx, std::size_t count,
+    const std::function<void()>& on_filter, bool esc_clears_filter,
+    bool handle_ctrl_c, TextInputOptions input_opts) {
+  switch (HandleStandardListKeys(list, ctx.event, ctx.key_id, ctx.kb, count,
+                                 esc_clears_filter, handle_ctrl_c,
+                                 input_opts)) {
     case ListKeyAction::kClose:
-      ctx.engine.Close();
-      ctx.controller.Render();
-      break;
+      return HandledStep(/*needs_render=*/true, /*close=*/true);
     case ListKeyAction::kFilterChanged:
       if (on_filter) on_filter();
       [[fallthrough]];
     case ListKeyAction::kRedraw:
-      ctx.controller.Render();
-      break;
+      return HandledStep(/*needs_render=*/true);
     case ListKeyAction::kUnhandled:
-      break;
+      return HandledStep(/*needs_render=*/false);
   }
+  return HandledStep(/*needs_render=*/false);
 }
 
 ModalFrame::ModalFrame(const Theme& theme, int screen_w, int screen_h,
@@ -263,18 +259,19 @@ OverlaySpec ModalFrame::Finish() {
   return {.lines = std::move(lines_), .width = box_w_, .max_height = max_h_};
 }
 
-std::string TextInputState::DisplayValue() const {
-  if (!masked) return SanitizeUntrustedOneLine(value);
-  const std::size_t n = CountCodepoints(value);
+std::string DisplayTextInput(const TextInputState& input) {
+  if (!input.masked) return SanitizeUntrustedOneLine(input.value);
+  const std::size_t n = CountCodepoints(input.value);
   std::string out;
   out.reserve(n * 3);
   for (std::size_t i = 0; i < n; ++i) out += "•";
   return out;
 }
 
-bool TextInputState::HandleKey(const InputEvent& event, std::string_view key_id,
-                               const KeybindingsManager& kb,
-                               TextInputOptions opts) {
+bool HandleTextInputKey(TextInputState& input, const InputEvent& event,
+                        std::string_view key_id, const KeybindingsManager& kb,
+                        TextInputOptions opts) {
+  auto& value = input.value;
   if (opts.allow_ctrl_u && event.IsCtrl('u')) {
     if (value.empty()) return false;
     value.clear();
@@ -319,51 +316,50 @@ bool TextInputState::HandleKey(const InputEvent& event, std::string_view key_id,
   return false;
 }
 
-bool FilteredListState::HandleNavKey(std::string_view key_id,
-                                     const KeybindingsManager& kb,
-                                     std::size_t count,
-                                     int page_step) noexcept {
+bool HandleListNavKey(FilteredListState& list, std::string_view key_id,
+                      const KeybindingsManager& kb, std::size_t count,
+                      int page_step) noexcept {
   if (kb.MatchesKeyId(key_id, "tui.select.up"))
-    index = StepIndex(index, count, -1);
+    list.index = StepIndex(list.index, count, -1);
   else if (kb.MatchesKeyId(key_id, "tui.select.down"))
-    index = StepIndex(index, count, 1);
+    list.index = StepIndex(list.index, count, 1);
   else if (kb.MatchesKeyId(key_id, "tui.select.page_up"))
-    index = PageIndex(index, count, -1, page_step);
+    list.index = PageIndex(list.index, count, -1, page_step);
   else if (kb.MatchesKeyId(key_id, "tui.select.page_down"))
-    index = PageIndex(index, count, 1, page_step);
+    list.index = PageIndex(list.index, count, 1, page_step);
   else
     return false;
   return true;
 }
 
-ListKeyAction FilteredListState::HandleStandardKeys(
-    const InputEvent& event, std::string_view key_id,
+ListKeyAction HandleStandardListKeys(
+    FilteredListState& list, const InputEvent& event, std::string_view key_id,
     const KeybindingsManager& kb, std::size_t count, bool esc_clears_filter,
     bool handle_ctrl_c, TextInputOptions input_opts) {
   const bool cancel = kb.MatchesKeyId(key_id, "tui.select.cancel");
   if ((handle_ctrl_c && event.IsCtrl('c')) || (cancel && esc_clears_filter)) {
-    if (!filter.Empty()) {
-      filter.Clear();
-      index = 0;
+    if (!list.filter.Empty()) {
+      list.filter.Clear();
+      list.index = 0;
       return ListKeyAction::kFilterChanged;
     }
     return ListKeyAction::kClose;
   }
   if (cancel) return ListKeyAction::kClose;
-  if (HandleNavKey(key_id, kb, count)) return ListKeyAction::kRedraw;
-  return filter.HandleKey(event, key_id, kb, input_opts)
+  if (HandleListNavKey(list, key_id, kb, count)) return ListKeyAction::kRedraw;
+  return HandleTextInputKey(list.filter, event, key_id, kb, input_opts)
              ? ListKeyAction::kFilterChanged
              : ListKeyAction::kUnhandled;
 }
 
-void FilteredListState::RenderFilterRow(ModalFrame& frame,
-                                        std::string_view placeholder,
-                                        std::string_view prefix) const {
-  if (filter.Empty()) {
+void RenderListFilterRow(const FilteredListState& list, ModalFrame& frame,
+                         std::string_view placeholder,
+                         std::string_view prefix) {
+  if (list.filter.Empty()) {
     frame.Row(frame.theme().Fg(ThemeToken::kAccent, prefix) +
               frame.theme().Fg(ThemeToken::kMuted, placeholder));
   } else {
-    frame.InputRow(prefix, filter.value);
+    frame.InputRow(prefix, list.filter.value);
   }
 }
 
@@ -371,49 +367,49 @@ namespace {
 
 // ---- Completion, Hotkeys & Simple Selector Overlays -----------------------
 
-bool HandleOverlayKey(CompletionOverlay& c, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(CompletionOverlay& c,
+                                const OverlayKeyCtx& ctx) {
   const auto& kb = ctx.kb;
   if (const bool up = kb.MatchesKeyId(ctx.key_id, "tui.select.up");
       up || kb.MatchesKeyId(ctx.key_id, "tui.select.down")) {
     if (!c.items.empty()) {
       c.index = StepIndex(c.index, c.items.size(), up ? -1 : 1);
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
-    return true;
+    return HandledStep();
   }
   if (const bool pu = kb.MatchesKeyId(ctx.key_id, "tui.select.page_up");
       pu || kb.MatchesKeyId(ctx.key_id, "tui.select.page_down")) {
     if (!c.items.empty()) {
       const std::size_t next = PageIndex(c.index, c.items.size(), pu ? -1 : 1,
-                                         ctx.engine.AutocompleteMaxVisible());
+                                         ctx.autocomplete_max_visible);
       if (next != c.index) {
         c.index = next;
-        ctx.controller.Render();
+        return HandledStep(/*needs_render=*/true);
       }
     }
-    return true;
+    return HandledStep();
   }
   if (const bool confirm = kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
       confirm || kb.MatchesKeyId(ctx.key_id, "tui.input.tab")) {
     if (!c.items.empty()) {
-      const auto req = c.request;
-      const auto item = c.items[c.index];
-      ctx.engine.Close();
-      ctx.controller.AcceptCompletion(
-          req, item,
-          confirm && req.kind == CompletionRequest::Kind::kSlashCommand);
-    } else if (!confirm) {
-      ctx.controller.RefreshCompletion(/*allow_exact=*/true);
-      ctx.controller.Render();
+      const bool submit =
+          confirm && c.request.kind == CompletionRequest::Kind::kSlashCommand;
+      return IntentStep(
+          AcceptCompletionIntent{
+              .request = c.request, .item = c.items[c.index], .submit = submit},
+          /*close=*/true);
     }
-    return true;
+    if (!confirm) {
+      return IntentStep(RefreshCompletionIntent{.allow_exact = true},
+                        /*close=*/false, /*needs_render=*/true);
+    }
+    return HandledStep();
   }
   if (kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
-    ctx.engine.CloseCompletion();
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
-  return false;
+  return {};
 }
 
 OverlaySpec RenderOverlay(HotkeysOverlay& h, const OverlayRenderCtx& ctx) {
@@ -427,10 +423,10 @@ OverlaySpec RenderOverlay(HotkeysOverlay& h, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(HotkeysOverlay& h, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(HotkeysOverlay& h, const OverlayKeyCtx& ctx) {
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel"))
-    ctx.engine.Close();
-  else if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.up"))
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
+  if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.up"))
     h.scroll = std::max(0, h.scroll - 1);
   else if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.down"))
     ++h.scroll;
@@ -439,9 +435,8 @@ bool HandleOverlayKey(HotkeysOverlay& h, const OverlayKeyCtx& ctx) {
   else if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.page_down"))
     h.scroll += 10;
   else
-    return true;
-  ctx.controller.Render();
-  return true;
+    return HandledStep();
+  return HandledStep(/*needs_render=*/true);
 }
 
 struct TrustMeta {
@@ -491,7 +486,7 @@ bool IsSavedTrustOption(const SelectorItem& item, const TrustMeta& m) {
 OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
                           const OverlayRenderCtx& ctx) {
   const auto& t = ctx.theme;
-  const bool is_trust = s.kind == SimpleSelectorOverlay::Kind::kTrust;
+  const bool is_trust = s.kind == SimpleSelectorKind::kTrust;
   ModalFrame frame(t, ctx.screen_w, ctx.screen_h,
                    is_trust ? "Project trust" : "Fork from message");
   if (is_trust) {
@@ -507,13 +502,14 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
     if (s.items.empty()) {
       frame.Dim("(none)");
     } else {
-      s.list.RenderWindowed(
-          frame, s.items.size(), std::max(1, frame.avail_body() - (sp ? 7 : 4)),
-          [&](std::size_t i, bool sel) {
-            return Cursor(sel, t) +
-                   CheckMark(IsSavedTrustOption(s.items[i], meta), t) +
-                   Label(sel, s.items[i].label, t);
-          });
+      RenderListWindowed(s.list, frame, s.items.size(),
+                         std::max(1, frame.avail_body() - (sp ? 7 : 4)),
+                         [&](std::size_t i, bool sel) {
+                           return Cursor(sel, t) +
+                                  CheckMark(
+                                      IsSavedTrustOption(s.items[i], meta), t) +
+                                  Label(sel, s.items[i].label, t);
+                         });
     }
     if (sp) frame.Blank();
     frame.Footer(
@@ -526,8 +522,8 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
     if (s.items.empty()) {
       frame.Dim("(none)");
     } else {
-      s.list.RenderWindowed(
-          frame, s.items.size(), frame.avail_body(),
+      RenderListWindowed(
+          s.list, frame, s.items.size(), frame.avail_body(),
           [&](std::size_t i, bool sel) {
             return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
                    (s.items[i].detail.empty()
@@ -540,33 +536,33 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   return frame.Finish();
 }
 
-bool HandleOverlayKey(SimpleSelectorOverlay& s, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(SimpleSelectorOverlay& s,
+                                const OverlayKeyCtx& ctx) {
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
-    ctx.engine.Close();
-    ctx.controller.Render();
-  } else if (s.list.HandleNavKey(ctx.key_id, ctx.kb, s.items.size())) {
-    ctx.controller.Render();
-  } else if (s.kind == SimpleSelectorOverlay::Kind::kTrust &&
-             !s.items.empty() &&
-             (IsPlainText(ctx.event, "k") || IsPlainText(ctx.event, "j"))) {
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
+  }
+  if (HandleListNavKey(s.list, ctx.key_id, ctx.kb, s.items.size())) {
+    return HandledStep(/*needs_render=*/true);
+  }
+  if (s.kind == SimpleSelectorKind::kTrust && !s.items.empty() &&
+      (IsPlainText(ctx.event, "k") || IsPlainText(ctx.event, "j"))) {
     s.list.index =
         StepIndex(s.list.index, s.items.size(), ctx.event.text == "k" ? -1 : 1);
-    ctx.controller.Render();
-  } else if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
-    if (s.items.empty()) {
-      ctx.engine.Close();
-      ctx.controller.Render();
-      return true;
-    }
-    const auto kind = s.kind;
-    const std::string val =
-        s.items[std::min(s.list.index, s.items.size() - 1)].value;
-    ctx.engine.Close();
-    kind == SimpleSelectorOverlay::Kind::kFork
-        ? ctx.controller.ForkSession(val)
-        : ctx.controller.SetProjectTrust(val);
+    return HandledStep(/*needs_render=*/true);
   }
-  return true;
+  if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
+    if (s.items.empty()) {
+      return HandledStep(/*needs_render=*/true, /*close=*/true);
+    }
+    std::string val = s.items[std::min(s.list.index, s.items.size() - 1)].value;
+    if (s.kind == SimpleSelectorKind::kFork) {
+      return IntentStep(ForkSessionIntent{.entry_id = std::move(val)},
+                        /*close=*/true);
+    }
+    return IntentStep(SetProjectTrustIntent{.action = std::move(val)},
+                      /*close=*/true);
+  }
+  return HandledStep();
 }
 
 // ---- Settings Overlay -----------------------------------------------------
@@ -742,29 +738,32 @@ std::vector<std::size_t> FilterSettingsItems(
   return out;
 }
 
-void PreviewSettingsTheme(const SettingsOverlay& s,
-                          const std::vector<SubmenuOption>& opts,
-                          TuiController& controller) {
+OverlayKeyStep PreviewSettingsTheme(const SettingsOverlay& s,
+                                    const std::vector<SubmenuOption>& opts) {
   if (!SubMeta(s.submenu).preview_theme || opts.empty() ||
       s.sub.index >= opts.size()) {
-    return;
+    return HandledStep(/*needs_render=*/true);
   }
   const std::string& val = opts[s.sub.index].value;
-  controller.PreviewTheme(val == "/" ? (s.light_theme + "/" + s.dark_theme)
-                                     : val);
+  return IntentStep(
+      ThemeIntent{
+          .selector = val == "/" ? (s.light_theme + "/" + s.dark_theme) : val,
+          .commit = false},
+      /*close=*/false, /*needs_render=*/true);
 }
 
-void EnterAutoThemeMenu(SettingsOverlay& s, std::size_t index,
-                        TuiController& controller) {
+OverlayKeyStep EnterAutoThemeMenu(SettingsOverlay& s, std::size_t index) {
   s.sub.filter.Clear();
   s.submenu = SettingsSubmenuKind::kThemeAutomatic;
   s.sub.index = index;
-  controller.PreviewTheme(s.light_theme + "/" + s.dark_theme);
+  return IntentStep(ThemeIntent{.selector = s.light_theme + "/" + s.dark_theme,
+                                .commit = false},
+                    /*close=*/false, /*needs_render=*/true);
 }
 
-void EnterSettingsSubmenu(SettingsOverlay& s, SettingsSubmenuKind kind,
-                          std::string_view focus_val,
-                          TuiController& controller) {
+OverlayKeyStep EnterSettingsSubmenu(SettingsOverlay& s,
+                                    SettingsSubmenuKind kind,
+                                    std::string_view focus_val) {
   s.sub.filter.Clear();
   s.submenu = kind;
   const auto opts = ActiveSubmenuOptions(s);
@@ -772,8 +771,8 @@ void EnterSettingsSubmenu(SettingsOverlay& s, SettingsSubmenuKind kind,
       focus_val.empty() ? 0 : FindIndexIf(opts.size(), [&](std::size_t i) {
                                 return opts[i].value == focus_val;
                               }).value_or(0);
-  SubMeta(kind).preview_theme ? PreviewSettingsTheme(s, opts, controller)
-                              : controller.Render();
+  return SubMeta(kind).preview_theme ? PreviewSettingsTheme(s, opts)
+                                     : HandledStep(/*needs_render=*/true);
 }
 
 void ExitSettingsSubmenu(SettingsOverlay& s) {
@@ -784,7 +783,7 @@ void ExitSettingsSubmenu(SettingsOverlay& s) {
 
 void RenderSettingsMain(SettingsOverlay& s, ModalFrame& frame, const Theme& t,
                         const std::string& confirm, const std::string& cancel) {
-  s.main.RenderFilterRow(frame, "type to filter settings...");
+  RenderListFilterRow(s.main, frame, "type to filter settings...");
   const auto vis = FilterSettingsItems(s.items, s.main.filter.value);
   if (vis.empty()) {
     frame.Muted("  No matching settings");
@@ -807,8 +806,9 @@ void RenderSettingsMain(SettingsOverlay& s, ModalFrame& frame, const Theme& t,
     }
     const int col =
         std::clamp(max_w + 2, 16, std::max(16, frame.inner_w() - 18));
-    s.main.RenderWindowed(
-        frame, vis.size(), std::max(1, frame.avail_body() - 1 - sp - desc_rows),
+    RenderListWindowed(
+        s.main, frame, vis.size(),
+        std::max(1, frame.avail_body() - 1 - sp - desc_rows),
         [&](std::size_t i, bool sel) {
           const auto& item = s.items[vis[i]];
           return Cursor(sel, t) +
@@ -846,7 +846,7 @@ OverlaySpec RenderOverlay(SettingsOverlay& s, const OverlayRenderCtx& ctx) {
     ++used;
   }
   if (m.searchable) {
-    s.sub.RenderFilterRow(frame, "type to filter...");
+    RenderListFilterRow(s.sub, frame, "type to filter...");
     ++used;
   }
   const auto opts = ActiveSubmenuOptions(s);
@@ -857,8 +857,9 @@ OverlaySpec RenderOverlay(SettingsOverlay& s, const OverlayRenderCtx& ctx) {
     const auto& active = opts[s.sub.index];
     const int desc_rows =
         (!active.description.empty() && frame.avail_body() - used >= 4) ? 1 : 0;
-    s.sub.RenderWindowed(
-        frame, opts.size(), std::max(1, frame.avail_body() - used - desc_rows),
+    RenderListWindowed(
+        s.sub, frame, opts.size(),
+        std::max(1, frame.avail_body() - used - desc_rows),
         [&](std::size_t i, bool sel) {
           const auto& opt = opts[i];
           std::string row = Cursor(sel, t) +
@@ -883,40 +884,44 @@ OverlaySpec RenderOverlay(SettingsOverlay& s, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-void ConfirmSettingsSubmenu(SettingsOverlay& s, const SubmenuOption& chosen,
-                            TuiController& controller) {
+OverlayKeyStep ConfirmSettingsSubmenu(SettingsOverlay& s,
+                                      const SubmenuOption& chosen) {
   switch (s.submenu) {
     case SettingsSubmenuKind::kThemeSingle:
-      if (chosen.value == "/") return EnterAutoThemeMenu(s, 0, controller);
+      if (chosen.value == "/") return EnterAutoThemeMenu(s, 0);
       s.single_theme = chosen.value;
       ExitSettingsSubmenu(s);
-      return controller.ApplyTheme(chosen.value);
+      return IntentStep(ThemeIntent{.selector = chosen.value, .commit = true});
     case SettingsSubmenuKind::kThemeAutomatic:
       if (chosen.value == "light" || chosen.value == "dark") {
         const bool dark = chosen.value == "dark";
-        EnterSettingsSubmenu(s,
-                             dark ? SettingsSubmenuKind::kThemeAutoDarkPick
-                                  : SettingsSubmenuKind::kThemeAutoLightPick,
-                             dark ? s.dark_theme : s.light_theme, controller);
-      } else if (chosen.value == "apply") {
+        return EnterSettingsSubmenu(
+            s,
+            dark ? SettingsSubmenuKind::kThemeAutoDarkPick
+                 : SettingsSubmenuKind::kThemeAutoLightPick,
+            dark ? s.dark_theme : s.light_theme);
+      }
+      if (chosen.value == "apply") {
         ExitSettingsSubmenu(s);
-        controller.ApplyTheme(s.light_theme + "/" + s.dark_theme);
-      } else if (chosen.value == "single") {
+        return IntentStep(ThemeIntent{
+            .selector = s.light_theme + "/" + s.dark_theme, .commit = true});
+      }
+      if (chosen.value == "single") {
         s.single_theme = s.terminal_appearance == ThemeAppearance::kLight
                              ? s.light_theme
                              : s.dark_theme;
-        EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeSingle,
-                             s.single_theme, controller);
+        return EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeSingle,
+                                    s.single_theme);
       }
-      return;
+      return HandledStep();
     case SettingsSubmenuKind::kThemeAutoLightPick:
     case SettingsSubmenuKind::kThemeAutoDarkPick: {
       const bool dark = s.submenu == SettingsSubmenuKind::kThemeAutoDarkPick;
       (dark ? s.dark_theme : s.light_theme) = chosen.value;
-      return EnterAutoThemeMenu(s, dark ? 1 : 0, controller);
+      return EnterAutoThemeMenu(s, dark ? 1 : 0);
     }
     case SettingsSubmenuKind::kModelThinkingModel: {
-      if (chosen.value == "__none__") return;
+      if (chosen.value == "__none__") return HandledStep();
       const std::size_t slash = chosen.value.find('/');
       s.selected_model_provider =
           slash == std::string::npos ? "" : chosen.value.substr(0, slash);
@@ -937,7 +942,7 @@ void ConfirmSettingsSubmenu(SettingsOverlay& s, const SubmenuOption& chosen,
       const auto ov = s.model_thinking_levels.find(chosen.value);
       return EnterSettingsSubmenu(
           s, SettingsSubmenuKind::kModelThinkingLevel,
-          ov != s.model_thinking_levels.end() ? ov->second : "", controller);
+          ov != s.model_thinking_levels.end() ? ov->second : "");
     }
     case SettingsSubmenuKind::kModelThinkingLevel: {
       const std::string prov = s.selected_model_provider,
@@ -951,68 +956,71 @@ void ConfirmSettingsSubmenu(SettingsOverlay& s, const SubmenuOption& chosen,
         if (parsed) s.model_thinking_levels[key] = chosen.value;
       }
       ExitSettingsSubmenu(s);
-      return controller.SetModelThinkingLevel(prov, mid, parsed);
+      return IntentStep(SetModelThinkingLevelIntent{
+          .provider = prov, .model_id = mid, .level = parsed});
     }
     case SettingsSubmenuKind::kNone:
-      return;
+      return HandledStep();
   }
+  return HandledStep();
 }
 
-void HandleSettingsSubmenuKey(SettingsOverlay& s, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleSettingsSubmenuKey(SettingsOverlay& s,
+                                        const OverlayKeyCtx& ctx) {
   const auto opts = ActiveSubmenuOptions(s);
   const bool searchable = SubMeta(s.submenu).searchable;
   if (ctx.event.IsCtrl('c') && !s.sub.filter.Empty() && searchable) {
     s.sub.filter.Clear();
     s.sub.index = 0;
-    PreviewSettingsTheme(s, ActiveSubmenuOptions(s), ctx.controller);
-    return ctx.controller.Render();
+    return PreviewSettingsTheme(s, ActiveSubmenuOptions(s));
   }
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
     if (s.submenu == SettingsSubmenuKind::kThemeAutoLightPick ||
         s.submenu == SettingsSubmenuKind::kThemeAutoDarkPick) {
       return EnterAutoThemeMenu(
-          s, s.submenu == SettingsSubmenuKind::kThemeAutoDarkPick ? 1 : 0,
-          ctx.controller);
+          s, s.submenu == SettingsSubmenuKind::kThemeAutoDarkPick ? 1 : 0);
     }
     if (s.submenu == SettingsSubmenuKind::kThemeSingle ||
         s.submenu == SettingsSubmenuKind::kThemeAutomatic) {
       ExitSettingsSubmenu(s);
-      return ctx.controller.PreviewTheme(s.original_theme);
+      return IntentStep(
+          ThemeIntent{.selector = s.original_theme, .commit = false},
+          /*close=*/false, /*needs_render=*/true);
     }
     if (s.submenu == SettingsSubmenuKind::kModelThinkingLevel) {
       return EnterSettingsSubmenu(
           s, SettingsSubmenuKind::kModelThinkingModel,
-          MakeFullModelId(s.selected_model_provider, s.selected_model_id),
-          ctx.controller);
+          MakeFullModelId(s.selected_model_provider, s.selected_model_id));
     }
     ExitSettingsSubmenu(s);
-    return ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   }
-  if (s.sub.HandleNavKey(ctx.key_id, ctx.kb, opts.size())) {
-    PreviewSettingsTheme(s, opts, ctx.controller);
-    ctx.controller.Render();
-  } else if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
+  if (HandleListNavKey(s.sub, ctx.key_id, ctx.kb, opts.size())) {
+    return PreviewSettingsTheme(s, opts);
+  }
+  if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
     if (!opts.empty()) {
-      ConfirmSettingsSubmenu(s, opts[std::min(s.sub.index, opts.size() - 1)],
-                             ctx.controller);
+      return ConfirmSettingsSubmenu(
+          s, opts[std::min(s.sub.index, opts.size() - 1)]);
     }
-  } else if (searchable &&
-             s.sub.filter.HandleKey(ctx.event, ctx.key_id, ctx.kb)) {
-    s.sub.index = 0;
-    PreviewSettingsTheme(s, ActiveSubmenuOptions(s), ctx.controller);
-    ctx.controller.Render();
+    return HandledStep();
   }
+  if (searchable &&
+      HandleTextInputKey(s.sub.filter, ctx.event, ctx.key_id, ctx.kb)) {
+    s.sub.index = 0;
+    return PreviewSettingsTheme(s, ActiveSubmenuOptions(s));
+  }
+  return HandledStep();
 }
 
-bool HandleOverlayKey(SettingsOverlay& s, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(SettingsOverlay& s, const OverlayKeyCtx& ctx) {
   if (s.submenu != SettingsSubmenuKind::kNone) {
-    HandleSettingsSubmenuKey(s, ctx);
-    return true;
+    return HandleSettingsSubmenuKey(s, ctx);
   }
   const auto vis = FilterSettingsItems(s.items, s.main.filter.value);
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm") ||
       (IsPlainText(ctx.event, " ") && s.main.filter.Empty())) {
-    if (vis.empty()) return true;
+    if (vis.empty()) return HandledStep();
     const auto& item = s.items[vis[std::min(s.main.index, vis.size() - 1)]];
     if (item.key == "theme") {
       s.saved_main_index = s.main.index;
@@ -1033,30 +1041,25 @@ bool HandleOverlayKey(SettingsOverlay& s, const OverlayKeyCtx& ctx) {
       s.single_theme = PreferredTheme(s.available_themes,
                                       fixed.empty() ? active : fixed, "system");
       if (pair) {
-        EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeAutomatic, "",
-                             ctx.controller);
-      } else {
-        EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeSingle,
-                             s.single_theme, ctx.controller);
-        ctx.controller.Render();
+        return EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeAutomatic,
+                                    "");
       }
-    } else if (item.key == "model_thinking_levels") {
+      return EnterSettingsSubmenu(s, SettingsSubmenuKind::kThemeSingle,
+                                  s.single_theme);
+    }
+    if (item.key == "model_thinking_levels") {
       s.saved_main_index = s.main.index;
-      EnterSettingsSubmenu(
+      return EnterSettingsSubmenu(
           s, SettingsSubmenuKind::kModelThinkingModel,
           s.current_model_id.empty()
               ? MakeFullModelId(s.default_provider, s.default_model_id)
-              : MakeFullModelId(s.current_provider, s.current_model_id),
-          ctx.controller);
-    } else {
-      ctx.controller.CycleSettingItem(item.key);
+              : MakeFullModelId(s.current_provider, s.current_model_id));
     }
-    return true;
+    return IntentStep(CycleSettingItemIntent{.key = item.key});
   }
-  DispatchStandardListKeys(
+  return DispatchStandardListKeys(
       s.main, ctx, vis.size(), [&]() { s.main.index = 0; },
       /*esc_clears_filter=*/true);
-  return true;
 }
 
 // ---- Model, Scoped Models, Thinking & MCP Overlays ------------------------
@@ -1194,7 +1197,7 @@ OverlaySpec RenderOverlay(ModelOverlay& m, const OverlayRenderCtx& ctx) {
   } else {
     frame.Muted("Only showing configured models");
   }
-  m.list.RenderFilterRow(frame, "type to filter models...");
+  RenderListFilterRow(m.list, frame, "type to filter models...");
   const auto& active = ActiveModelList(m);
   const int st_rows =
       ((!m.error_message.empty() || !m.refresh_status.empty()) &&
@@ -1206,8 +1209,8 @@ OverlaySpec RenderOverlay(ModelOverlay& m, const OverlayRenderCtx& ctx) {
   } else {
     m.list.Clamp(m.visible_indices.size());
     const int det_rows = (frame.avail_body() - 2 - st_rows >= 4) ? 1 : 0;
-    m.list.RenderWindowed(
-        frame, m.visible_indices.size(),
+    RenderListWindowed(
+        m.list, frame, m.visible_indices.size(),
         std::max(1, frame.avail_body() - 2 - det_rows - st_rows),
         [&](std::size_t i, bool sel) {
           const auto& item = active[m.visible_indices[i]];
@@ -1247,7 +1250,7 @@ OverlaySpec RenderOverlay(ModelOverlay& m, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(ModelOverlay& m, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(ModelOverlay& m, const OverlayKeyCtx& ctx) {
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.input.tab")) {
     if (!m.scoped_models.empty()) {
       m.scope_scoped = !m.scope_scoped;
@@ -1258,24 +1261,25 @@ bool HandleOverlayKey(ModelOverlay& m, const OverlayKeyCtx& ctx) {
             return ModelsMatch(active[m.visible_indices[i]], m.current_provider,
                                m.current_model_id);
           }).value_or(0);
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
-    return true;
+    return HandledStep();
   }
   const bool confirm = ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
   if ((confirm || ctx.kb.MatchesKeyId(ctx.key_id, "app.models.save")) &&
       m.list.index < m.visible_indices.size()) {
     const auto chosen = ActiveModelList(m)[m.visible_indices[m.list.index]];
-    ctx.engine.Close();
-    confirm ? ctx.controller.SelectModel(chosen.id)
-            : ctx.controller.SelectDefaultModel(chosen.provider, chosen.id);
-    return true;
+    if (confirm) {
+      return IntentStep(SelectModelIntent{.model = chosen.id}, /*close=*/true);
+    }
+    return IntentStep(SelectDefaultModelIntent{.provider = chosen.provider,
+                                               .model_id = chosen.id},
+                      /*close=*/true);
   }
-  DispatchStandardListKeys(m.list, ctx, m.visible_indices.size(), [&]() {
+  return DispatchStandardListKeys(m.list, ctx, m.visible_indices.size(), [&]() {
     RebuildModelVisible(m);
     m.list.index = 0;
   });
-  return true;
 }
 
 std::optional<std::vector<std::string>> NormalizeScopedEnabled(
@@ -1379,7 +1383,7 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
       frame.avail_body() -
           (static_cast<int>(WrapAnsiText(footer, frame.inner_w()).size()) - 1));
   frame.Muted("Enable/disable models for Ctrl+P cycling");
-  s.list.RenderFilterRow(frame, "type to filter models...");
+  RenderListFilterRow(s.list, frame, "type to filter models...");
   const int st_rows = (!s.refresh_status.empty() && avail - 2 >= 5) ? 1 : 0;
 
   if (s.items.empty()) {
@@ -1388,8 +1392,9 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
   } else {
     s.list.Clamp(s.items.size());
     const int det_rows = (avail - 2 - st_rows >= 4) ? 1 : 0;
-    s.list.RenderWindowed(
-        frame, s.items.size(), std::max(1, avail - 2 - det_rows - st_rows),
+    RenderListWindowed(
+        s.list, frame, s.items.size(),
+        std::max(1, avail - 2 - det_rows - st_rows),
         [&](std::size_t i, bool sel) {
           const auto& item = s.items[i];
           const auto& base_id = item.available ? item.model.id : item.full_id;
@@ -1416,21 +1421,24 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(ScopedModelsOverlay& s, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(ScopedModelsOverlay& s,
+                                const OverlayKeyCtx& ctx) {
   auto apply = [&]() {
     s.is_dirty = true;
     RebuildScopedItems(s);
-    ctx.controller.ApplyScopedModels(s.enabled_ids, /*persist=*/false);
+    return IntentStep(ApplyScopedModelsIntent{
+        .enabled_model_ids = s.enabled_ids, .persist = false});
   };
   if (const bool up = ctx.kb.MatchesKeyId(ctx.key_id, "app.models.reorder_up");
       up || ctx.kb.MatchesKeyId(ctx.key_id, "app.models.reorder_down")) {
-    if (!s.enabled_ids || s.list.index >= s.items.size()) return true;
+    if (!s.enabled_ids || s.list.index >= s.items.size()) return HandledStep();
     const std::string target = s.items[s.list.index].full_id;
     auto& list = *s.enabled_ids;
     const auto it = std::find(list.begin(), list.end(), target);
-    if (it == list.end()) return true;
+    if (it == list.end()) return HandledStep();
     const auto idx = static_cast<std::size_t>(it - list.begin());
-    if ((up && idx == 0) || (!up && idx + 1 >= list.size())) return true;
+    if ((up && idx == 0) || (!up && idx + 1 >= list.size()))
+      return HandledStep();
     std::swap(list[idx], list[up ? idx - 1 : idx + 1]);
     s.is_dirty = true;
     RebuildScopedItems(s);
@@ -1439,17 +1447,17 @@ bool HandleOverlayKey(ScopedModelsOverlay& s, const OverlayKeyCtx& ctx) {
         })) {
       s.list.index = *pos;
     }
-    ctx.controller.ApplyScopedModels(s.enabled_ids, /*persist=*/false);
-    return true;
+    return IntentStep(ApplyScopedModelsIntent{
+        .enabled_model_ids = s.enabled_ids, .persist = false});
   }
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm") ||
       (IsPlainText(ctx.event, " ") && s.list.filter.Empty())) {
     if (s.list.index < s.items.size()) {
       const auto& row = s.items[s.list.index];
       MutateScopedIds(s, {row.full_id}, !row.enabled);
-      apply();
+      return apply();
     }
-    return true;
+    return HandledStep();
   }
   if (const bool en = ctx.kb.MatchesKeyId(ctx.key_id, "app.models.enable_all");
       en || ctx.kb.MatchesKeyId(ctx.key_id, "app.models.clear_all")) {
@@ -1462,12 +1470,11 @@ bool HandleOverlayKey(ScopedModelsOverlay& s, const OverlayKeyCtx& ctx) {
       for (const auto& r : s.items) vis_ids.push_back(r.full_id);
       MutateScopedIds(s, vis_ids, en);
     }
-    apply();
-    return true;
+    return apply();
   }
   if (ctx.kb.MatchesKeyId(ctx.key_id, "app.models.toggle_provider")) {
     if (s.list.index >= s.items.size() || !s.items[s.list.index].available)
-      return true;
+      return HandledStep();
     const std::string prov = s.items[s.list.index].model.provider;
     std::vector<std::string> pids;
     for (const auto& m : s.all_models) {
@@ -1479,19 +1486,17 @@ bool HandleOverlayKey(ScopedModelsOverlay& s, const OverlayKeyCtx& ctx) {
         std::all_of(pids.begin(), pids.end(),
                     [&](const auto& id) { return set.contains(id); });
     MutateScopedIds(s, pids, !all_on);
-    apply();
-    return true;
+    return apply();
   }
   if (ctx.kb.MatchesKeyId(ctx.key_id, "app.models.save")) {
     s.is_dirty = false;
-    ctx.controller.ApplyScopedModels(s.enabled_ids, /*persist=*/true);
-    return true;
+    return IntentStep(ApplyScopedModelsIntent{
+        .enabled_model_ids = s.enabled_ids, .persist = true});
   }
-  DispatchStandardListKeys(s.list, ctx, s.items.size(), [&]() {
+  return DispatchStandardListKeys(s.list, ctx, s.items.size(), [&]() {
     if (!s.list.filter.Empty()) s.list.index = 0;
     RebuildScopedItems(s);
   });
-  return true;
 }
 
 OverlaySpec RenderOverlay(ThinkingOverlay& th, const OverlayRenderCtx& ctx) {
@@ -1500,13 +1505,13 @@ OverlaySpec RenderOverlay(ThinkingOverlay& th, const OverlayRenderCtx& ctx) {
                    "Thinking Level (current: " + ctx.base.thinking_level + ")");
   frame.Muted(KeyLabel(ctx.kb, "app.thinking.cycle", "shift+tab") +
               " cycles thinking levels in-session");
-  th.list.RenderFilterRow(frame, "type to filter thinking levels...");
+  RenderListFilterRow(th.list, frame, "type to filter thinking levels...");
   if (th.visible_indices.empty()) {
     frame.Muted("  No matching thinking levels");
   } else {
-    th.list.RenderWindowed(
-        frame, th.visible_indices.size(), std::max(1, frame.avail_body() - 2),
-        [&](std::size_t i, bool sel) {
+    RenderListWindowed(
+        th.list, frame, th.visible_indices.size(),
+        std::max(1, frame.avail_body() - 2), [&](std::size_t i, bool sel) {
           const auto lvl = th.levels[th.visible_indices[i]];
           const std::string name{pike::ai::ThinkingLevelName(lvl)};
           std::string desc{ThinkingDesc(lvl)};
@@ -1525,36 +1530,36 @@ OverlaySpec RenderOverlay(ThinkingOverlay& th, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(ThinkingOverlay& th, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(ThinkingOverlay& th, const OverlayKeyCtx& ctx) {
   const bool confirm = ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
   if ((confirm || ctx.kb.MatchesKeyId(ctx.key_id, "app.thinking.save")) &&
       th.list.index < th.visible_indices.size()) {
     const auto chosen = th.levels[th.visible_indices[th.list.index]];
-    ctx.engine.Close();
-    confirm ? ctx.controller.SetThinkingLevel(chosen)
-            : ctx.controller.SaveDefaultThinking(chosen);
-    return true;
+    return IntentStep(
+        ThinkingLevelIntent{.level = chosen, .save_default = !confirm},
+        /*close=*/true);
   }
   const auto prev =
       th.list.index < th.visible_indices.size()
           ? std::optional{th.levels[th.visible_indices[th.list.index]]}
           : std::nullopt;
-  DispatchStandardListKeys(th.list, ctx, th.visible_indices.size(), [&]() {
-    th.visible_indices = FilterPreserveOrder(
-        th.levels.size(), th.list.filter.value, [&](std::size_t i) {
-          return std::string{pike::ai::ThinkingLevelName(th.levels[i])} + " " +
-                 std::string{ThinkingDesc(th.levels[i])};
-        });
-    th.list.index =
-        (!th.list.filter.Empty() && prev)
-            ? FindIndexIf(th.visible_indices.size(),
-                          [&](std::size_t i) {
-                            return th.levels[th.visible_indices[i]] == *prev;
-                          })
-                  .value_or(0)
-            : 0;
-  });
-  return true;
+  return DispatchStandardListKeys(
+      th.list, ctx, th.visible_indices.size(), [&]() {
+        th.visible_indices = FilterPreserveOrder(
+            th.levels.size(), th.list.filter.value, [&](std::size_t i) {
+              return std::string{pike::ai::ThinkingLevelName(th.levels[i])} +
+                     " " + std::string{ThinkingDesc(th.levels[i])};
+            });
+        th.list.index =
+            (!th.list.filter.Empty() && prev)
+                ? FindIndexIf(th.visible_indices.size(),
+                              [&](std::size_t i) {
+                                return th.levels[th.visible_indices[i]] ==
+                                       *prev;
+                              })
+                      .value_or(0)
+                : 0;
+      });
 }
 
 void RebuildMcpVisible(McpOverlay& mcp) {
@@ -1587,14 +1592,14 @@ OverlaySpec RenderOverlay(McpOverlay& mcp, const OverlayRenderCtx& ctx) {
   ModalFrame frame(t, ctx.screen_w, ctx.screen_h, "MCP servers");
   int used = 0;
   if (mcp.search_active || !mcp.list.filter.Empty()) {
-    mcp.list.RenderFilterRow(frame, "type to filter MCP servers...");
+    RenderListFilterRow(mcp.list, frame, "type to filter MCP servers...");
     ++used;
   }
   if (mcp.visible_indices.empty()) {
     frame.Muted("  (no matching MCP servers)");
   } else {
-    mcp.list.RenderWindowed(
-        frame, mcp.visible_indices.size(),
+    RenderListWindowed(
+        mcp.list, frame, mcp.visible_indices.size(),
         std::max(1, frame.avail_body() - used), [&](std::size_t i, bool sel) {
           const auto& srv = mcp.servers[mcp.visible_indices[i]];
           const ThemeToken tok =
@@ -1626,52 +1631,52 @@ OverlaySpec RenderOverlay(McpOverlay& mcp, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-bool HandleOverlayKey(McpOverlay& mcp, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(McpOverlay& mcp, const OverlayKeyCtx& ctx) {
   if (ctx.event.IsCtrl('c') ||
       ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
     if (!mcp.list.filter.Empty()) {
       mcp.list.filter.Clear();
       RebuildMcpVisible(mcp);
-    } else if (mcp.search_active) {
-      mcp.search_active = false;
-    } else {
-      ctx.engine.Close();
+      return HandledStep(/*needs_render=*/true);
     }
-    ctx.controller.Render();
-    return true;
+    if (mcp.search_active) {
+      mcp.search_active = false;
+      return HandledStep(/*needs_render=*/true);
+    }
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
   if (mcp.search_active &&
-      mcp.list.filter.HandleKey(ctx.event, ctx.key_id, ctx.kb)) {
+      HandleTextInputKey(mcp.list.filter, ctx.event, ctx.key_id, ctx.kb)) {
     RebuildMcpVisible(mcp);
     mcp.list.index = 0;
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true);
   }
-  if (mcp.list.HandleNavKey(ctx.key_id, ctx.kb, mcp.visible_indices.size())) {
-    ctx.controller.Render();
-    return true;
+  if (HandleListNavKey(mcp.list, ctx.key_id, ctx.kb,
+                       mcp.visible_indices.size())) {
+    return HandledStep(/*needs_render=*/true);
   }
   if (!mcp.search_active && IsPlainText(ctx.event, "/")) {
     mcp.search_active = true;
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true);
   }
-  if (mcp.list.index >= mcp.visible_indices.size()) return true;
+  if (mcp.list.index >= mcp.visible_indices.size()) return HandledStep();
   const auto& sel = mcp.servers[mcp.visible_indices[mcp.list.index]];
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
-    ctx.controller.HandleMcpSubcommand((sel.enabled ? "disable " : "enable ") +
-                                       sel.name);
-  } else if (!mcp.search_active && IsPlainText(ctx.event, "r")) {
-    ctx.controller.HandleMcpSubcommand("reconnect " + sel.name);
-  } else if (!mcp.search_active && IsPlainText(ctx.event, "e")) {
+    return IntentStep(McpSubcommandIntent{
+        .argument = (sel.enabled ? "disable " : "enable ") + sel.name});
+  }
+  if (!mcp.search_active && IsPlainText(ctx.event, "r")) {
+    return IntentStep(McpSubcommandIntent{.argument = "reconnect " + sel.name});
+  }
+  if (!mcp.search_active && IsPlainText(ctx.event, "e")) {
     const std::string_view next =
         sel.exposure == pike::tools::ToolExposure::kDeferred ? "direct"
         : sel.exposure == pike::tools::ToolExposure::kDirect ? "hidden"
                                                              : "deferred";
-    ctx.controller.HandleMcpSubcommand("exposure " + sel.name + " " +
-                                       std::string{next});
+    return IntentStep(McpSubcommandIntent{.argument = "exposure " + sel.name +
+                                                      " " + std::string{next}});
   }
-  return true;
+  return HandledStep();
 }
 
 // ---- Provider Overlay -----------------------------------------------------
@@ -1829,7 +1834,7 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
   auto text_step = [&](std::string_view prompt, std::string_view field,
                        const TextInputState& in) {
     frame.Muted(prompt);
-    frame.InputRow(field, in.DisplayValue());
+    frame.InputRow(field, DisplayTextInput(in));
   };
 
   switch (p.mode) {
@@ -1841,10 +1846,10 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
         frame.Muted("  (no providers)");
       } else {
         FilteredListState view{.index = p.list_index};
-        view.RenderWindowed(
-            frame, p.entries.size(), rows, [&](std::size_t i, bool sel) {
-              return FormatProviderListRow(p.entries[i], sel, t);
-            });
+        RenderListWindowed(view, frame, p.entries.size(), rows,
+                           [&](std::size_t i, bool sel) {
+                             return FormatProviderListRow(p.entries[i], sel, t);
+                           });
         p.list_index = view.index;
       }
       break;
@@ -1960,11 +1965,11 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
   return frame.Finish();
 }
 
-void SubmitProviderDraft(ProviderOverlay& p, TuiController& controller) {
-  const ProviderAddDraft submit = p.draft;
+OverlayKeyStep SubmitProviderDraft(ProviderOverlay& p) {
+  ProviderAddDraft submit = p.draft;
   WipeSecretString(p.draft.api_key);
   SetProviderBanner(p);
-  controller.ProviderAdd(submit);
+  return IntentStep(ProviderAddIntent{std::move(submit)});
 }
 
 std::size_t ProtoIdx(pike::ai::ProviderProtocol pr) {
@@ -1981,61 +1986,61 @@ std::size_t AuthIdx(pike::ai::ProviderAuthMode am) {
       .value_or(0);
 }
 
-bool HandleProviderAddKey(ProviderOverlay& p, const OverlayKeyCtx& ctx,
-                          bool cancel, bool confirm) {
+std::optional<OverlayKeyStep> HandleProviderAddKey(ProviderOverlay& p,
+                                                   const OverlayKeyCtx& ctx,
+                                                   bool cancel, bool confirm) {
   auto set_err = [&](std::string msg) {
     SetProviderBanner(p, std::move(msg), ThemeToken::kError);
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   };
   auto go = [&](ProviderOverlayMode mode) {
     SetProviderBanner(p);
     p.mode = mode;
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   };
-  auto handle_text = [&](TextInputState& field, auto on_back, auto on_confirm) {
-    if (cancel)
-      on_back();
-    else if (confirm)
-      on_confirm(std::string{pike::TrimAscii(field.value)});
-    else if (field.HandleKey(ctx.event, ctx.key_id, ctx.kb)) {
+  auto handle_text = [&](TextInputState& field, auto on_back,
+                         auto on_confirm) -> OverlayKeyStep {
+    if (cancel) return on_back();
+    if (confirm) return on_confirm(std::string{pike::TrimAscii(field.value)});
+    if (HandleTextInputKey(field, ctx.event, ctx.key_id, ctx.kb)) {
       SetProviderBanner(p);
-      ctx.controller.Render();
+      return HandledStep(/*needs_render=*/true);
     }
+    return HandledStep();
   };
-  auto handle_choices = [&](std::size_t count, auto on_back, auto on_confirm) {
-    if (cancel) {
-      on_back();
-    } else if (FilteredListState tmp{.index = p.sub_index};
-               tmp.HandleNavKey(ctx.key_id, ctx.kb, count)) {
+  auto handle_choices = [&](std::size_t count, auto on_back,
+                            auto on_confirm) -> OverlayKeyStep {
+    if (cancel) return on_back();
+    if (FilteredListState tmp{.index = p.sub_index};
+        HandleListNavKey(tmp, ctx.key_id, ctx.kb, count)) {
       p.sub_index = tmp.index;
       SetProviderBanner(p);
-      ctx.controller.Render();
-    } else if (confirm && p.sub_index < count) {
-      on_confirm(p.sub_index);
+      return HandledStep(/*needs_render=*/true);
     }
+    if (confirm && p.sub_index < count) return on_confirm(p.sub_index);
+    return HandledStep();
   };
   switch (p.mode) {
     case ProviderOverlayMode::kAddName:
-      handle_text(
+      return handle_text(
           p.input,
           [&]() {
             p.input.Clear();
-            go(ProviderOverlayMode::kList);
+            return go(ProviderOverlayMode::kList);
           },
           [&](const std::string& name) {
             if (const auto st = pike::ai::ValidateProviderName(name); !st)
               return set_err(st.error().message);
             p.draft.name = name;
             p.input.value = p.draft.base_url;
-            go(ProviderOverlayMode::kAddUrl);
+            return go(ProviderOverlayMode::kAddUrl);
           });
-      return true;
     case ProviderOverlayMode::kAddUrl:
-      handle_text(
+      return handle_text(
           p.input,
           [&]() {
             p.input.value = p.draft.name;
-            go(ProviderOverlayMode::kAddName);
+            return go(ProviderOverlayMode::kAddName);
           },
           [&](const std::string& raw) {
             if (const auto s = pike::ai::ValidateAndNormalizeUrl(raw, false)) {
@@ -2054,28 +2059,26 @@ bool HandleProviderAddKey(ProviderOverlay& p, const OverlayKeyCtx& ctx,
             p.draft.protocol =
                 pike::ai::InferDefaultProtocol(p.draft.name, p.draft.base_url);
             p.sub_index = ProtoIdx(p.draft.protocol);
-            go(ProviderOverlayMode::kAddProtocol);
+            return go(ProviderOverlayMode::kAddProtocol);
           });
-      return true;
     case ProviderOverlayMode::kAddProtocol:
-      handle_choices(
+      return handle_choices(
           kProtocolChoices.size(),
           [&]() {
             p.input.value = p.draft.base_url;
-            go(ProviderOverlayMode::kAddUrl);
+            return go(ProviderOverlayMode::kAddUrl);
           },
           [&](std::size_t idx) {
             p.draft.protocol = kProtocolChoices[idx].protocol;
             p.sub_index = AuthIdx(p.draft.auth_mode);
-            go(ProviderOverlayMode::kAddAuthMode);
+            return go(ProviderOverlayMode::kAddAuthMode);
           });
-      return true;
     case ProviderOverlayMode::kAddAuthMode:
-      handle_choices(
+      return handle_choices(
           kAuthModeChoices.size(),
           [&]() {
             p.sub_index = ProtoIdx(p.draft.protocol);
-            go(ProviderOverlayMode::kAddProtocol);
+            return go(ProviderOverlayMode::kAddProtocol);
           },
           [&](std::size_t idx) {
             const auto chosen = kAuthModeChoices[idx].mode;
@@ -2088,26 +2091,25 @@ bool HandleProviderAddKey(ProviderOverlay& p, const OverlayKeyCtx& ctx,
             p.draft.auth_mode = chosen;
             if (chosen == pike::ai::ProviderAuthMode::kStoredKey) {
               p.secret.Wipe();
-              go(ProviderOverlayMode::kAddAuthValue);
-            } else if (chosen == pike::ai::ProviderAuthMode::kEnvVar) {
-              p.input.value = p.draft.api_key_env;
-              go(ProviderOverlayMode::kAddAuthValue);
-            } else {
-              p.secret.Wipe();
-              p.draft.api_key_env.clear();
-              SubmitProviderDraft(p, ctx.controller);
+              return go(ProviderOverlayMode::kAddAuthValue);
             }
+            if (chosen == pike::ai::ProviderAuthMode::kEnvVar) {
+              p.input.value = p.draft.api_key_env;
+              return go(ProviderOverlayMode::kAddAuthValue);
+            }
+            p.secret.Wipe();
+            p.draft.api_key_env.clear();
+            return SubmitProviderDraft(p);
           });
-      return true;
     case ProviderOverlayMode::kAddAuthValue: {
       const bool stored =
           p.draft.auth_mode == pike::ai::ProviderAuthMode::kStoredKey;
-      handle_text(
+      return handle_text(
           stored ? p.secret : p.input,
           [&]() {
             p.secret.Wipe();
             p.sub_index = AuthIdx(p.draft.auth_mode);
-            go(ProviderOverlayMode::kAddAuthMode);
+            return go(ProviderOverlayMode::kAddAuthMode);
           },
           [&](const std::string& val) {
             if (stored) {
@@ -2123,137 +2125,183 @@ bool HandleProviderAddKey(ProviderOverlay& p, const OverlayKeyCtx& ctx,
             }
             if (p.draft.needs_http_confirm)
               return go(ProviderOverlayMode::kAddConfirmHttp);
-            SubmitProviderDraft(p, ctx.controller);
+            return SubmitProviderDraft(p);
           });
-      return true;
     }
     case ProviderOverlayMode::kAddConfirmHttp:
       if (cancel || IsPlainText(ctx.event, "n") ||
           IsPlainText(ctx.event, "N")) {
         WipeSecretString(p.draft.api_key);
         p.input.value = p.draft.base_url;
-        go(ProviderOverlayMode::kAddUrl);
-      } else if (confirm || IsPlainText(ctx.event, "y") ||
-                 IsPlainText(ctx.event, "Y")) {
-        p.draft.allow_insecure_http = true;
-        SubmitProviderDraft(p, ctx.controller);
+        return go(ProviderOverlayMode::kAddUrl);
       }
-      return true;
+      if (confirm || IsPlainText(ctx.event, "y") ||
+          IsPlainText(ctx.event, "Y")) {
+        p.draft.allow_insecure_http = true;
+        return SubmitProviderDraft(p);
+      }
+      return HandledStep();
     default:
-      return false;
+      return std::nullopt;
   }
 }
 
-bool HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
+OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
   if (ctx.event.IsCtrl('c')) {
-    ctx.engine.Close();
-    ctx.controller.Render();
-    return true;
+    return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
   const bool cancel = ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel");
   const bool confirm = ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm");
-  if (HandleProviderAddKey(p, ctx, cancel, confirm)) return true;
+  if (auto step = HandleProviderAddKey(p, ctx, cancel, confirm)) {
+    return std::move(*step);
+  }
   auto go = [&](ProviderOverlayMode mode) {
     SetProviderBanner(p);
     p.mode = mode;
-    ctx.controller.Render();
+    return HandledStep(/*needs_render=*/true);
   };
   auto nav = [&](std::size_t& idx, std::size_t count) {
     FilteredListState tmp{.index = idx};
-    if (!tmp.HandleNavKey(ctx.key_id, ctx.kb, count)) return false;
+    if (!HandleListNavKey(tmp, ctx.key_id, ctx.kb, count)) return false;
     idx = tmp.index;
     return true;
   };
   switch (p.mode) {
     case ProviderOverlayMode::kProbing:
-      if (cancel) {
-        ctx.engine.Close();
-        ctx.controller.Render();
-      }
-      return true;
+      return cancel ? HandledStep(/*needs_render=*/true, /*close=*/true)
+                    : HandledStep();
     case ProviderOverlayMode::kList:
       if (cancel) {
-        ctx.engine.Close();
-        ctx.controller.Render();
-      } else if (nav(p.list_index, p.entries.size())) {
-        ctx.controller.Render();
-      } else if (IsPlainText(ctx.event, "r")) {
-        ctx.controller.ProviderReload();
-      } else if (IsPlainText(ctx.event, "t") &&
-                 p.list_index < p.entries.size() &&
-                 !p.entries[p.list_index].is_add_custom) {
-        ctx.controller.ProviderTest(p.entries[p.list_index].status.name);
-      } else if (confirm && p.list_index < p.entries.size()) {
+        return HandledStep(/*needs_render=*/true, /*close=*/true);
+      }
+      if (nav(p.list_index, p.entries.size())) {
+        return HandledStep(/*needs_render=*/true);
+      }
+      if (IsPlainText(ctx.event, "r")) {
+        return IntentStep(
+            ProviderCommandIntent{.op = ProviderCommandIntent::Op::kReload});
+      }
+      if (IsPlainText(ctx.event, "t") && p.list_index < p.entries.size() &&
+          !p.entries[p.list_index].is_add_custom) {
+        return IntentStep(
+            ProviderCommandIntent{.op = ProviderCommandIntent::Op::kTest,
+                                  .name = p.entries[p.list_index].status.name});
+      }
+      if (confirm && p.list_index < p.entries.size()) {
         const auto& e = p.entries[p.list_index];
         if (e.is_add_custom) {
           WipeProviderSecrets(p);
           p.draft = {};
           p.input.Clear();
-          go(ProviderOverlayMode::kAddName);
-        } else {
-          p.target_provider = e.status.name;
-          p.actions = BuildProviderActions(e);
-          p.sub_index = 0;
-          go(ProviderOverlayMode::kActions);
+          return go(ProviderOverlayMode::kAddName);
         }
+        p.target_provider = e.status.name;
+        p.actions = BuildProviderActions(e);
+        p.sub_index = 0;
+        return go(ProviderOverlayMode::kActions);
       }
-      return true;
+      return HandledStep();
     case ProviderOverlayMode::kActions:
       if (cancel) {
-        go(ProviderOverlayMode::kList);
-      } else if (nav(p.sub_index, p.actions.size())) {
+        return go(ProviderOverlayMode::kList);
+      }
+      if (nav(p.sub_index, p.actions.size())) {
         SetProviderBanner(p);
-        ctx.controller.Render();
-      } else if (confirm && p.sub_index < p.actions.size()) {
+        return HandledStep(/*needs_render=*/true);
+      }
+      if (confirm && p.sub_index < p.actions.size()) {
         SetProviderBanner(p);
         const std::string target = p.target_provider;
         switch (p.actions[p.sub_index].kind) {
           case ProviderActionKind::kSetApiKey:
             p.secret.Wipe();
-            go(ProviderOverlayMode::kApiKeyInput);
-            break;
+            return go(ProviderOverlayMode::kApiKeyInput);
           case ProviderActionKind::kTestConnection:
-            ctx.controller.ProviderTest(target);
-            break;
+            return IntentStep(ProviderCommandIntent{
+                .op = ProviderCommandIntent::Op::kTest, .name = target});
           case ProviderActionKind::kLogoutKey:
-            ctx.controller.ProviderLogout(target);
-            break;
+            return IntentStep(ProviderCommandIntent{
+                .op = ProviderCommandIntent::Op::kLogout, .name = target});
           case ProviderActionKind::kRemoveProvider:
-            ctx.controller.ProviderRemove(target);
-            break;
+            return IntentStep(ProviderCommandIntent{
+                .op = ProviderCommandIntent::Op::kRemove, .name = target});
         }
       }
-      return true;
+      return HandledStep();
     case ProviderOverlayMode::kApiKeyInput:
       if (cancel) {
         p.secret.Wipe();
-        go(ProviderOverlayMode::kActions);
-      } else if (confirm) {
-        const std::string key{pike::TrimAscii(p.secret.value)};
+        return go(ProviderOverlayMode::kActions);
+      }
+      if (confirm) {
+        std::string key{pike::TrimAscii(p.secret.value)};
         if (key.empty()) {
           SetProviderBanner(p, "API key must not be empty", ThemeToken::kError);
-          ctx.controller.Render();
-        } else {
-          const std::string target = p.target_provider;
-          p.secret.Wipe();
-          SetProviderBanner(p);
-          ctx.controller.ProviderLogin(target, key);
+          return HandledStep(/*needs_render=*/true);
         }
-      } else if (p.secret.HandleKey(ctx.event, ctx.key_id, ctx.kb)) {
+        std::string target = p.target_provider;
+        p.secret.Wipe();
         SetProviderBanner(p);
-        ctx.controller.Render();
+        return IntentStep(
+            ProviderLoginIntent{std::move(target), std::move(key)});
       }
-      return true;
+      if (HandleTextInputKey(p.secret, ctx.event, ctx.key_id, ctx.kb)) {
+        SetProviderBanner(p);
+        return HandledStep(/*needs_render=*/true);
+      }
+      return HandledStep();
     default:
-      return true;
+      return HandledStep();
   }
 }
 
 }  // namespace
 
-// ---- OverlayEngine Openers, Refreshers & Dispatch -------------------------
+// ---- OverlayEngine Queries, Openers, Refreshers & Dispatch ----------------
 
-void OverlayEngine::OpenSimpleSelector(SimpleSelectorOverlay::Kind kind,
+OverlayKind OverlayEngine::ActiveKind() const noexcept {
+  return std::visit(
+      [](const auto& state) noexcept -> OverlayKind {
+        using T = std::decay_t<decltype(state)>;
+        if constexpr (std::is_same_v<T, std::monostate>)
+          return OverlayKind::kNone;
+        else if constexpr (std::is_same_v<T, CompletionOverlay>)
+          return OverlayKind::kCompletion;
+        else if constexpr (std::is_same_v<T, HotkeysOverlay>)
+          return OverlayKind::kHotkeys;
+        else if constexpr (std::is_same_v<T, SimpleSelectorOverlay>)
+          return OverlayKind::kSimpleSelector;
+        else if constexpr (std::is_same_v<T, SettingsOverlay>)
+          return OverlayKind::kSettings;
+        else if constexpr (std::is_same_v<T, ModelOverlay>)
+          return OverlayKind::kModel;
+        else if constexpr (std::is_same_v<T, ScopedModelsOverlay>)
+          return OverlayKind::kScopedModels;
+        else if constexpr (std::is_same_v<T, ThinkingOverlay>)
+          return OverlayKind::kThinking;
+        else if constexpr (std::is_same_v<T, McpOverlay>)
+          return OverlayKind::kMcp;
+        else if constexpr (std::is_same_v<T, ProviderOverlay>)
+          return OverlayKind::kProvider;
+        else if constexpr (std::is_same_v<T, SessionOverlay>)
+          return OverlayKind::kSession;
+        else if constexpr (std::is_same_v<T, TreeOverlay>)
+          return OverlayKind::kTree;
+      },
+      active_);
+}
+
+bool OverlayEngine::IsProviderListActive() const noexcept {
+  const auto* p = std::get_if<ProviderOverlay>(&active_);
+  return p != nullptr && p->mode == ProviderOverlayMode::kList;
+}
+
+std::optional<bool> OverlayEngine::SessionOverlayAllDirs() const noexcept {
+  const auto* s = std::get_if<SessionOverlay>(&active_);
+  return s != nullptr ? std::optional<bool>{s->all_dirs} : std::nullopt;
+}
+
+void OverlayEngine::OpenSimpleSelector(SimpleSelectorKind kind,
                                        std::vector<SelectorItem> items) {
   auto& s = active_.emplace<SimpleSelectorOverlay>();
   s.kind = kind;
@@ -2268,7 +2316,7 @@ void OverlayEngine::OpenCompletion(CompletionRequest request,
                                    std::vector<CompletionItem> items) {
   std::size_t prev = 0;
   bool same = false;
-  if (auto* cur = ActiveAs<CompletionOverlay>()) {
+  if (auto* cur = std::get_if<CompletionOverlay>(&active_)) {
     same = request.kind == cur->request.kind &&
            request.token == cur->request.token &&
            request.replace_begin == cur->request.replace_begin;
@@ -2280,15 +2328,25 @@ void OverlayEngine::OpenCompletion(CompletionRequest request,
   c.index = (same && prev < c.items.size()) ? prev : 0;
 }
 
-void OverlayEngine::OpenSettings(SettingsOverlay state) {
-  active_.emplace<SettingsOverlay>(std::move(state));
+void OverlayEngine::OpenSettings(SettingsOverlayInit init) {
+  auto& s = active_.emplace<SettingsOverlay>();
+  s.items = std::move(init.items);
+  s.available_themes = std::move(init.available_themes);
+  s.available_models = std::move(init.available_models);
+  s.current_provider = std::move(init.current_provider);
+  s.current_model_id = std::move(init.current_model_id);
+  s.default_provider = std::move(init.default_provider);
+  s.default_model_id = std::move(init.default_model_id);
+  s.global_default_thinking = std::move(init.global_default_thinking);
+  s.model_thinking_levels = std::move(init.model_thinking_levels);
+  s.terminal_appearance = init.terminal_appearance;
 }
 
 void OverlayEngine::RefreshSettings(
     std::vector<SettingsItemSpec> items,
     std::map<std::string, std::string> model_thinking_levels,
     std::string global_default_thinking) {
-  if (auto* s = ActiveAs<SettingsOverlay>()) {
+  if (auto* s = std::get_if<SettingsOverlay>(&active_)) {
     s->items = std::move(items);
     s->model_thinking_levels = std::move(model_thinking_levels);
     s->global_default_thinking = std::move(global_default_thinking);
@@ -2296,8 +2354,14 @@ void OverlayEngine::RefreshSettings(
   }
 }
 
-void OverlayEngine::OpenModel(ModelOverlay state) {
-  auto& m = active_.emplace<ModelOverlay>(std::move(state));
+void OverlayEngine::OpenModel(ModelOverlayInit init) {
+  auto& m = active_.emplace<ModelOverlay>();
+  m.all_models = std::move(init.all_models);
+  m.scoped_models = std::move(init.scoped_models);
+  m.current_provider = std::move(init.current_provider);
+  m.current_model_id = std::move(init.current_model_id);
+  m.default_provider = std::move(init.default_provider);
+  m.default_model_id = std::move(init.default_model_id);
   PrepareModelOverlay(m, /*auto_scope=*/true,
                       std::pair{m.current_provider, m.current_model_id});
 }
@@ -2307,7 +2371,7 @@ void OverlayEngine::RefreshModel(std::vector<pike::ai::ModelInfo> all_models,
                                  std::string refresh_status,
                                  bool refresh_success,
                                  std::string error_message) {
-  auto* m = ActiveAs<ModelOverlay>();
+  auto* m = std::get_if<ModelOverlay>(&active_);
   if (m == nullptr) return;
   std::optional<std::pair<std::string, std::string>> prev;
   if (const auto& list = ActiveModelList(*m);
@@ -2324,14 +2388,17 @@ void OverlayEngine::RefreshModel(std::vector<pike::ai::ModelInfo> all_models,
   PrepareModelOverlay(*m, /*auto_scope=*/false, prev);
 }
 
-void OverlayEngine::OpenScopedModels(ScopedModelsOverlay state) {
-  RebuildScopedItems(active_.emplace<ScopedModelsOverlay>(std::move(state)));
+void OverlayEngine::OpenScopedModels(ScopedModelsOverlayInit init) {
+  auto& s = active_.emplace<ScopedModelsOverlay>();
+  s.all_models = std::move(init.all_models);
+  s.enabled_ids = std::move(init.enabled_ids);
+  RebuildScopedItems(s);
 }
 
 void OverlayEngine::RefreshScopedModels(
     std::vector<pike::ai::ModelInfo> all_models, std::string refresh_status,
     ThemeToken refresh_color) {
-  auto* s = ActiveAs<ScopedModelsOverlay>();
+  auto* s = std::get_if<ScopedModelsOverlay>(&active_);
   if (s == nullptr) return;
   const std::string focused =
       s->list.index < s->items.size() ? s->items[s->list.index].full_id : "";
@@ -2348,8 +2415,11 @@ void OverlayEngine::RefreshScopedModels(
   }
 }
 
-void OverlayEngine::OpenThinking(ThinkingOverlay state) {
-  auto& t = active_.emplace<ThinkingOverlay>(std::move(state));
+void OverlayEngine::OpenThinking(ThinkingOverlayInit init) {
+  auto& t = active_.emplace<ThinkingOverlay>();
+  t.levels = std::move(init.levels);
+  t.current_level = std::move(init.current_level);
+  t.default_level = std::move(init.default_level);
   t.visible_indices.resize(t.levels.size());
   for (std::size_t i = 0; i < t.levels.size(); ++i) {
     t.visible_indices[i] = i;
@@ -2367,7 +2437,7 @@ void OverlayEngine::OpenMcp(
 
 void OverlayEngine::RefreshMcp(
     std::vector<pike::tools::McpServerSnapshot> servers) {
-  if (auto* m = ActiveAs<McpOverlay>()) {
+  if (auto* m = std::get_if<McpOverlay>(&active_)) {
     m->servers = std::move(servers);
     RebuildMcpVisible(*m);
   }
@@ -2397,7 +2467,7 @@ void OverlayEngine::RefreshProvider(std::vector<ProviderOverlayEntry> entries,
                                     std::string status_banner,
                                     ThemeToken status_color,
                                     bool return_to_list) {
-  auto* p = ActiveAs<ProviderOverlay>();
+  auto* p = std::get_if<ProviderOverlay>(&active_);
   if (p == nullptr) return;
   const bool prev_add = p->list_index < p->entries.size() &&
                         p->entries[p->list_index].is_add_custom;
@@ -2434,7 +2504,7 @@ void OverlayEngine::RefreshProvider(std::vector<ProviderOverlayEntry> entries,
 }
 
 void OverlayEngine::SetProviderProbing(std::string message) {
-  if (auto* p = ActiveAs<ProviderOverlay>()) {
+  if (auto* p = std::get_if<ProviderOverlay>(&active_)) {
     p->mode = ProviderOverlayMode::kProbing;
     p->probing_message = std::move(message);
     SetProviderBanner(*p);
@@ -2444,7 +2514,7 @@ void OverlayEngine::SetProviderProbing(std::string message) {
 void OverlayEngine::SetProviderError(
     std::string error_message,
     std::optional<ProviderOverlayMode> fallback_mode) {
-  if (auto* p = ActiveAs<ProviderOverlay>()) {
+  if (auto* p = std::get_if<ProviderOverlay>(&active_)) {
     p->probing_message.clear();
     SetProviderBanner(*p, std::move(error_message), ThemeToken::kError);
     if (fallback_mode) p->mode = *fallback_mode;
@@ -2474,7 +2544,7 @@ std::optional<OverlaySpec> OverlayEngine::BuildModalOverlay(
 void OverlayEngine::AppendCompletionDock(std::vector<std::string>& dock,
                                          const Theme& theme, int width,
                                          int rows, int visible_lines) const {
-  const auto* c = ActiveAs<CompletionOverlay>();
+  const auto* c = std::get_if<CompletionOverlay>(&active_);
   if (c == nullptr || c->items.empty()) return;
   dock.push_back(TruncateToWidth(
       theme.Bold(c->request.kind == CompletionRequest::Kind::kSlashCommand
@@ -2498,21 +2568,25 @@ void OverlayEngine::AppendCompletionDock(std::vector<std::string>& dock,
   }
 }
 
-bool OverlayEngine::HandleKey(const InputEvent& event, std::string_view key_id,
-                              const KeybindingsManager& kb,
-                              const pike::session::ReadModelBase& base,
-                              TuiController& controller) {
-  const OverlayKeyCtx ctx{event, key_id, kb, base, *this, controller};
-  return std::visit(
-      [&](auto& state) -> bool {
+OverlayKeyResult OverlayEngine::HandleKey(
+    const InputEvent& event, std::string_view key_id,
+    const KeybindingsManager& kb, const pike::session::ReadModelBase& base) {
+  const OverlayKeyCtx ctx{event, key_id, kb, base, autocomplete_max_visible_};
+  OverlayKeyStep step = std::visit(
+      [&](auto& state) -> OverlayKeyStep {
         if constexpr (std::is_same_v<std::decay_t<decltype(state)>,
                                      std::monostate>) {
-          return false;
+          return {};
         } else {
           return HandleOverlayKey(state, ctx);
         }
       },
       active_);
+  if (step.close) Close();
+  return {.handled = step.handled,
+          .needs_render = step.needs_render,
+          .transient_status = std::move(step.transient_status),
+          .intent = std::move(step.intent)};
 }
 
 }  // namespace pike::tui::detail

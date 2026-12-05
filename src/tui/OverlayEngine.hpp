@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -27,208 +26,28 @@
 
 namespace pike::tui::detail {
 
-class TuiController;
-class OverlayEngine;
-
-inline constexpr int kDefaultOverlayPageStep = 10;
-
 void WipeSecretString(std::string& secret) noexcept;
-[[nodiscard]] std::size_t StepIndex(std::size_t current, std::size_t count,
-                                    int delta) noexcept;
-[[nodiscard]] std::size_t PageIndex(
-    std::size_t current, std::size_t count, int direction,
-    int step = kDefaultOverlayPageStep) noexcept;
-[[nodiscard]] std::pair<int, int> ComputeWindow(int count, std::size_t selected,
-                                                int visible_rows) noexcept;
 [[nodiscard]] std::string MakeFullModelId(std::string_view provider,
                                           std::string_view id);
-[[nodiscard]] std::string KeyLabel(const KeybindingsManager* kb,
-                                   std::string_view action,
-                                   std::string_view fallback);
-[[nodiscard]] std::string Cursor(bool sel, const Theme& t,
-                                 std::string_view glyph = "→ ");
-[[nodiscard]] std::string Label(bool sel, std::string_view text, const Theme& t,
-                                bool dim = false);
-[[nodiscard]] std::string CheckMark(bool on, const Theme& t);
-[[nodiscard]] inline bool IsPlainText(const InputEvent& ev,
-                                      std::string_view text) noexcept {
-  return ev.key == Key::kText && !ev.ctrl && !ev.alt && ev.text == text;
-}
 
-template <typename Pred>
-[[nodiscard]] std::optional<std::size_t> FindIndexIf(std::size_t count,
-                                                     const Pred& pred) {
-  for (std::size_t i = 0; i < count; ++i) {
-    if (pred(i)) return i;
-  }
-  return std::nullopt;
-}
+// ---- Overlay Seam Types ---------------------------------------------------
 
-template <typename MakeTextFn>
-[[nodiscard]] std::vector<std::size_t> FuzzyFilterIndices(
-    std::size_t count, std::string_view query, const MakeTextFn& make_text) {
-  std::vector<std::size_t> out;
-  if (query.empty()) {
-    out.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) out.push_back(i);
-    return out;
-  }
-  std::vector<std::pair<double, std::size_t>> matches;
-  for (std::size_t i = 0; i < count; ++i) {
-    if (const auto res = FuzzyMatch(query, make_text(i)); res.matches) {
-      matches.emplace_back(res.score, i);
-    }
-  }
-  std::stable_sort(matches.begin(), matches.end(),
-                   [](auto a, auto b) { return a.first < b.first; });
-  out.reserve(matches.size());
-  for (const auto& [_, idx] : matches) out.push_back(idx);
-  return out;
-}
-
-template <typename MakeTextFn>
-[[nodiscard]] std::vector<std::size_t> FilterPreserveOrder(
-    std::size_t count, std::string_view query, const MakeTextFn& make_text) {
-  std::vector<std::size_t> out;
-  out.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    if (query.empty() || FuzzyMatch(query, make_text(i)).matches) {
-      out.push_back(i);
-    }
-  }
-  return out;
-}
-
-class ModalFrame {
- public:
-  ModalFrame(const Theme& theme, int screen_w, int screen_h,
-             std::string_view title);
-
-  [[nodiscard]] const Theme& theme() const noexcept { return theme_; }
-  [[nodiscard]] int inner_w() const noexcept { return inner_w_; }
-  [[nodiscard]] int max_h() const noexcept { return max_h_; }
-  [[nodiscard]] int avail_body() const noexcept {
-    return std::max(1, max_h_ - 4);
-  }
-
-  void ItemRow(bool selected, std::string_view content);
-  void Row(std::string_view content) { ItemRow(false, content); }
-  void Blank() { Row(""); }
-  void Muted(std::string_view text) {
-    Row(theme_.Fg(ThemeToken::kMuted, text));
-  }
-  void Dim(std::string_view text) { Row(theme_.Dim(text)); }
-  void StatusBanner(std::string_view text, ThemeToken color);
-  void InputRow(std::string_view label, std::string_view value,
-                ThemeToken label_color = ThemeToken::kAccent);
-  void WrappedBlock(std::string_view text, int max_lines,
-                    ThemeToken color = ThemeToken::kMuted);
-  void Footer(std::string_view text, bool raw_styled = false,
-              bool wrap = false);
-  [[nodiscard]] OverlaySpec Finish();
-
- private:
-  [[nodiscard]] std::string BorderLine(const char* left,
-                                       const char* right) const;
-
-  const Theme& theme_;
-  int box_w_{24};
-  int inner_w_{20};
-  int max_h_{6};
-  std::vector<std::string> lines_{};
+enum class OverlayKind : std::uint8_t {
+  kNone = 0,
+  kCompletion,
+  kHotkeys,
+  kSimpleSelector,
+  kSettings,
+  kModel,
+  kScopedModels,
+  kThinking,
+  kMcp,
+  kProvider,
+  kSession,
+  kTree,
 };
 
-struct TextInputOptions {
-  bool allow_ctrl_u{false};
-  bool allow_ctrl_w{false};
-  bool allow_paste{false};
-  bool ignore_newlines{true};
-  bool match_backspace_action{false};
-};
-
-struct TextInputState {
-  std::string value{};
-  bool masked{false};
-
-  void Clear() noexcept { value.clear(); }
-  void Wipe() noexcept { WipeSecretString(value); }
-  [[nodiscard]] bool Empty() const noexcept { return value.empty(); }
-  [[nodiscard]] std::string DisplayValue() const;
-  bool HandleKey(const InputEvent& event, std::string_view key_id,
-                 const KeybindingsManager& kb, TextInputOptions opts = {});
-};
-
-enum class ListKeyAction : std::uint8_t {
-  kUnhandled = 0,
-  kRedraw,
-  kClose,
-  kFilterChanged,
-};
-
-struct OverlayRenderCtx {
-  const pike::session::ReadModelBase& base;
-  const Theme& theme;
-  int screen_w{0};
-  int screen_h{0};
-  const KeybindingsManager* kb{nullptr};
-};
-
-struct OverlayKeyCtx {
-  const InputEvent& event;
-  std::string_view key_id;
-  const KeybindingsManager& kb;
-  const pike::session::ReadModelBase& base;
-  OverlayEngine& engine;
-  TuiController& controller;
-};
-
-struct FilteredListState {
-  std::size_t index{0};
-  TextInputState filter{};
-
-  void Clamp(std::size_t count) noexcept {
-    index = count == 0 ? 0 : std::min(index, count - 1);
-  }
-  bool HandleNavKey(std::string_view key_id, const KeybindingsManager& kb,
-                    std::size_t count,
-                    int page_step = kDefaultOverlayPageStep) noexcept;
-  ListKeyAction HandleStandardKeys(const InputEvent& event,
-                                   std::string_view key_id,
-                                   const KeybindingsManager& kb,
-                                   std::size_t count,
-                                   bool esc_clears_filter = false,
-                                   bool handle_ctrl_c = true,
-                                   TextInputOptions input_opts = {});
-  void RenderFilterRow(ModalFrame& frame, std::string_view placeholder,
-                       std::string_view prefix = "search: ") const;
-
-  template <typename RenderRowFn>
-  void RenderWindowed(ModalFrame& frame, std::size_t count, int raw_rows,
-                      const RenderRowFn& render_row) {
-    if (count == 0) return;
-    Clamp(count);
-    const int n = static_cast<int>(count);
-    const int list_rows = n > raw_rows ? std::max(1, raw_rows - 1) : raw_rows;
-    const auto [start, end] = ComputeWindow(n, index, list_rows);
-    for (int i = start; i < end; ++i) {
-      const auto idx = static_cast<std::size_t>(i);
-      frame.ItemRow(idx == index, render_row(idx, idx == index));
-    }
-    if (start > 0 || end < n) {
-      frame.Muted("  (" + std::to_string(index + 1) + "/" + std::to_string(n) +
-                  ")");
-    }
-  }
-};
-
-void DispatchStandardListKeys(FilteredListState& list, const OverlayKeyCtx& ctx,
-                              std::size_t count,
-                              const std::function<void()>& on_filter,
-                              bool esc_clears_filter = false,
-                              bool handle_ctrl_c = true,
-                              TextInputOptions input_opts = {});
-
-// ---- Domain Types & Overlay Variant States --------------------------------
+enum class SimpleSelectorKind : std::uint8_t { kFork = 0, kTrust };
 
 enum class TreeFilterMode : std::uint8_t {
   kDefault = 0,
@@ -241,38 +60,11 @@ enum class TreeFilterMode : std::uint8_t {
 [[nodiscard]] TreeFilterMode ParseTreeFilterMode(
     std::string_view value) noexcept;
 
-enum class TreeNodeKind : std::uint8_t {
-  kRoot = 0,
-  kUser,
-  kAssistant,
-  kToolResult,
-  kBashExecution,
-  kCustomMessage,
-  kCompaction,
-  kBranchSummary,
-  kMetadata,
-  kUsage,
-};
-
-struct TreeNode {
-  std::string id{}, parent_id{};
-  TreeNodeKind kind{TreeNodeKind::kMetadata};
-  std::string role_tag{}, display_text{}, raw_copy_text{}, searchable_text{};
-  std::optional<std::string> label{};
-  std::string label_timestamp{}, timestamp{};
-  std::int64_t timestamp_ms{0};
-  bool is_active_leaf{false}, on_active_branch{false};
-  bool hide_in_default_unless_leaf{false};
-};
-
 struct BranchSwitchRequest {
   std::string record_id{};
   bool generate_summary{false};
   std::string summary_instructions{};
 };
-
-[[nodiscard]] std::vector<TreeNode> BuildTreeNodes(
-    const pike::session::ReadModelBase& base);
 
 struct SelectorItem {
   std::string label{}, value{}, detail{};
@@ -280,22 +72,6 @@ struct SelectorItem {
 
 struct SettingsItemSpec {
   std::string key{}, label{}, value{}, description{};
-};
-
-enum class SettingsSubmenuKind : std::uint8_t {
-  kNone = 0,
-  kThemeSingle,
-  kThemeAutomatic,
-  kThemeAutoLightPick,
-  kThemeAutoDarkPick,
-  kModelThinkingModel,
-  kModelThinkingLevel,
-};
-
-struct ScopedModelRow {
-  std::string full_id{};
-  pike::ai::ModelInfo model{};
-  bool available{true}, enabled{true};
 };
 
 enum class ProviderOverlayMode : std::uint8_t {
@@ -326,6 +102,233 @@ struct ProviderAddDraft {
   std::string api_key{}, api_key_env{};
   bool is_loopback{false}, needs_http_confirm{false};
   bool allow_insecure_http{false};
+};
+
+// ---- Narrow Open-Overlay Inputs -------------------------------------------
+
+struct SettingsOverlayInit {
+  std::vector<SettingsItemSpec> items{};
+  std::vector<std::string> available_themes{};
+  std::vector<pike::ai::ModelInfo> available_models{};
+  std::string current_provider{}, current_model_id{};
+  std::string default_provider{}, default_model_id{};
+  std::string global_default_thinking{"off"};
+  std::map<std::string, std::string> model_thinking_levels{};
+  ThemeAppearance terminal_appearance{ThemeAppearance::kDark};
+};
+
+struct ModelOverlayInit {
+  std::vector<pike::ai::ModelInfo> all_models{}, scoped_models{};
+  std::string current_provider{}, current_model_id{};
+  std::string default_provider{}, default_model_id{};
+};
+
+struct ScopedModelsOverlayInit {
+  std::vector<pike::ai::ModelInfo> all_models{};
+  std::optional<std::vector<std::string>> enabled_ids{};
+};
+
+struct ThinkingOverlayInit {
+  std::vector<pike::ai::ThinkingLevel> levels{};
+  std::string current_level{"off"};
+  std::optional<std::string> default_level{};
+};
+
+// ---- Closed Overlay Intents & Key Handling Result -------------------------
+
+struct AcceptCompletionIntent {
+  CompletionRequest request{};
+  CompletionItem item{};
+  bool submit{false};
+};
+
+struct RefreshCompletionIntent {
+  bool allow_exact{true};
+};
+
+struct ForkSessionIntent {
+  std::string entry_id{};
+};
+
+struct SetProjectTrustIntent {
+  std::string action{};
+};
+
+struct ThemeIntent {
+  std::string selector{};
+  bool commit{false};
+};
+
+struct SetModelThinkingLevelIntent {
+  std::string provider{}, model_id{};
+  std::optional<pike::ai::ThinkingLevel> level{};
+};
+
+struct CycleSettingItemIntent {
+  std::string key{};
+};
+
+struct SelectModelIntent {
+  std::string model{};
+};
+
+struct SelectDefaultModelIntent {
+  std::string provider{}, model_id{};
+};
+
+struct ApplyScopedModelsIntent {
+  std::optional<std::vector<std::string>> enabled_model_ids{};
+  bool persist{false};
+};
+
+struct ThinkingLevelIntent {
+  pike::ai::ThinkingLevel level{pike::ai::ThinkingLevel::kOff};
+  bool save_default{false};
+};
+
+struct McpSubcommandIntent {
+  std::string argument{};
+};
+
+struct ProviderLoginIntent {
+  std::string name{}, api_key{};
+
+  ProviderLoginIntent() = default;
+  ProviderLoginIntent(std::string n, std::string k)
+      : name(std::move(n)), api_key(std::move(k)) {}
+  ~ProviderLoginIntent() { WipeSecretString(api_key); }
+  ProviderLoginIntent(ProviderLoginIntent&&) noexcept = default;
+  ProviderLoginIntent& operator=(ProviderLoginIntent&&) noexcept = default;
+  ProviderLoginIntent(const ProviderLoginIntent&) = delete;
+  ProviderLoginIntent& operator=(const ProviderLoginIntent&) = delete;
+};
+
+struct ProviderCommandIntent {
+  enum class Op : std::uint8_t { kTest = 0, kLogout, kRemove, kReload };
+  Op op{Op::kReload};
+  std::string name{};
+};
+
+struct ProviderAddIntent {
+  ProviderAddDraft draft{};
+
+  ProviderAddIntent() = default;
+  explicit ProviderAddIntent(ProviderAddDraft d) : draft(std::move(d)) {}
+  ~ProviderAddIntent() { WipeSecretString(draft.api_key); }
+  ProviderAddIntent(ProviderAddIntent&&) noexcept = default;
+  ProviderAddIntent& operator=(ProviderAddIntent&&) noexcept = default;
+  ProviderAddIntent(const ProviderAddIntent&) = delete;
+  ProviderAddIntent& operator=(const ProviderAddIntent&) = delete;
+};
+
+struct CopyTreeNodeIntent {
+  std::string text{};
+};
+
+struct SwitchBranchIntent {
+  BranchSwitchRequest request{};
+};
+
+struct SetEntryLabelIntent {
+  std::string target_id{};
+  std::optional<std::string> label{};
+};
+
+struct SelectSessionIntent {
+  std::string value{};
+};
+
+struct ToggleSessionScopeIntent {
+  bool all_dirs{false};
+};
+
+struct RenameSessionIntent {
+  std::string path{}, new_name{};
+  bool all_dirs{false};
+};
+
+struct DeleteSessionIntent {
+  std::string path{};
+  bool all_dirs{false};
+};
+
+using OverlayIntent = std::variant<
+    AcceptCompletionIntent, RefreshCompletionIntent, ForkSessionIntent,
+    SetProjectTrustIntent, ThemeIntent, SetModelThinkingLevelIntent,
+    CycleSettingItemIntent, SelectModelIntent, SelectDefaultModelIntent,
+    ApplyScopedModelsIntent, ThinkingLevelIntent, McpSubcommandIntent,
+    ProviderLoginIntent, ProviderCommandIntent, ProviderAddIntent,
+    CopyTreeNodeIntent, SwitchBranchIntent, SetEntryLabelIntent,
+    SelectSessionIntent, ToggleSessionScopeIntent, RenameSessionIntent,
+    DeleteSessionIntent>;
+
+struct OverlayKeyResult {
+  bool handled{false};
+  bool needs_render{false};
+  std::optional<std::string> transient_status{};
+  std::optional<OverlayIntent> intent{};
+};
+
+// ---- Private Value-Storage Layout (do not reference outside overlay TUs) --
+
+namespace overlay_storage {
+
+struct TextInputState {
+  std::string value{};
+  bool masked{false};
+
+  void Clear() noexcept { value.clear(); }
+  void Wipe() noexcept { WipeSecretString(value); }
+  [[nodiscard]] bool Empty() const noexcept { return value.empty(); }
+};
+
+struct FilteredListState {
+  std::size_t index{0};
+  TextInputState filter{};
+
+  void Clamp(std::size_t count) noexcept {
+    index = count == 0 ? 0 : std::min(index, count - 1);
+  }
+};
+
+enum class TreeNodeKind : std::uint8_t {
+  kRoot = 0,
+  kUser,
+  kAssistant,
+  kToolResult,
+  kBashExecution,
+  kCustomMessage,
+  kCompaction,
+  kBranchSummary,
+  kMetadata,
+  kUsage,
+};
+
+struct TreeNode {
+  std::string id{}, parent_id{};
+  TreeNodeKind kind{TreeNodeKind::kMetadata};
+  std::string role_tag{}, display_text{}, raw_copy_text{}, searchable_text{};
+  std::optional<std::string> label{};
+  std::string label_timestamp{}, timestamp{};
+  std::int64_t timestamp_ms{0};
+  bool is_active_leaf{false}, on_active_branch{false};
+  bool hide_in_default_unless_leaf{false};
+};
+
+enum class SettingsSubmenuKind : std::uint8_t {
+  kNone = 0,
+  kThemeSingle,
+  kThemeAutomatic,
+  kThemeAutoLightPick,
+  kThemeAutoDarkPick,
+  kModelThinkingModel,
+  kModelThinkingLevel,
+};
+
+struct ScopedModelRow {
+  std::string full_id{};
+  pike::ai::ModelInfo model{};
+  bool available{true}, enabled{true};
 };
 
 enum class ProviderActionKind : std::uint8_t {
@@ -362,8 +365,7 @@ struct HotkeysOverlay {
 };
 
 struct SimpleSelectorOverlay {
-  enum class Kind : std::uint8_t { kFork = 0, kTrust };
-  Kind kind{Kind::kFork};
+  SimpleSelectorKind kind{SimpleSelectorKind::kFork};
   std::vector<SelectorItem> items{};
   FilteredListState list{};
 };
@@ -508,29 +510,25 @@ using OverlayVariant =
                  ScopedModelsOverlay, ThinkingOverlay, McpOverlay,
                  ProviderOverlay, SessionOverlay, TreeOverlay>;
 
+}  // namespace overlay_storage
+
+// ---- Deep Overlay Engine Module -------------------------------------------
+
 class OverlayEngine {
  public:
   [[nodiscard]] bool IsOpen() const noexcept {
-    return !std::holds_alternative<std::monostate>(active_);
+    return ActiveKind() != OverlayKind::kNone;
   }
   [[nodiscard]] bool IsCompletionOpen() const noexcept {
-    return std::holds_alternative<CompletionOverlay>(active_);
+    return ActiveKind() == OverlayKind::kCompletion;
   }
   [[nodiscard]] bool IsModalOpen() const noexcept {
-    return IsOpen() && !IsCompletionOpen();
+    const auto kind = ActiveKind();
+    return kind != OverlayKind::kNone && kind != OverlayKind::kCompletion;
   }
-  template <typename T>
-  [[nodiscard]] bool IsActive() const noexcept {
-    return std::holds_alternative<T>(active_);
-  }
-  template <typename T>
-  [[nodiscard]] T* ActiveAs() noexcept {
-    return std::get_if<T>(&active_);
-  }
-  template <typename T>
-  [[nodiscard]] const T* ActiveAs() const noexcept {
-    return std::get_if<T>(&active_);
-  }
+  [[nodiscard]] OverlayKind ActiveKind() const noexcept;
+  [[nodiscard]] bool IsProviderListActive() const noexcept;
+  [[nodiscard]] std::optional<bool> SessionOverlayAllDirs() const noexcept;
 
   void SetAutocompleteMaxVisible(int max_visible) noexcept {
     autocomplete_max_visible_ = std::max(1, max_visible);
@@ -543,25 +541,25 @@ class OverlayEngine {
     if (IsCompletionOpen()) Close();
   }
 
-  void OpenSimpleSelector(SimpleSelectorOverlay::Kind kind,
+  void OpenSimpleSelector(SimpleSelectorKind kind,
                           std::vector<SelectorItem> items);
   void OpenHotkeys(std::vector<std::string> lines);
   void OpenCompletion(CompletionRequest request,
                       std::vector<CompletionItem> items);
-  void OpenSettings(SettingsOverlay state);
+  void OpenSettings(SettingsOverlayInit init);
   void RefreshSettings(std::vector<SettingsItemSpec> items,
                        std::map<std::string, std::string> model_thinking_levels,
                        std::string global_default_thinking);
-  void OpenModel(ModelOverlay state);
+  void OpenModel(ModelOverlayInit init);
   void RefreshModel(std::vector<pike::ai::ModelInfo> all_models,
                     std::vector<pike::ai::ModelInfo> scoped_models,
                     std::string refresh_status, bool refresh_success,
                     std::string error_message);
-  void OpenScopedModels(ScopedModelsOverlay state);
+  void OpenScopedModels(ScopedModelsOverlayInit init);
   void RefreshScopedModels(std::vector<pike::ai::ModelInfo> all_models,
                            std::string refresh_status,
                            ThemeToken refresh_color = ThemeToken::kMuted);
-  void OpenThinking(ThinkingOverlay state);
+  void OpenThinking(ThinkingOverlayInit init);
   void OpenMcp(std::vector<pike::tools::McpServerSnapshot> servers);
   void RefreshMcp(std::vector<pike::tools::McpServerSnapshot> servers);
   void OpenProvider(std::vector<ProviderOverlayEntry> entries,
@@ -574,10 +572,10 @@ class OverlayEngine {
   void SetProviderError(
       std::string error_message,
       std::optional<ProviderOverlayMode> fallback_mode = std::nullopt);
-  void OpenTree(std::vector<TreeNode> nodes, std::string active_leaf_id,
+  void OpenTree(const pike::session::ReadModelBase& base,
                 TreeFilterMode initial_filter_mode = TreeFilterMode::kDefault,
                 std::string_view initial_selected_id = {});
-  void RefreshTree(std::vector<TreeNode> nodes, std::string active_leaf_id,
+  void RefreshTree(const pike::session::ReadModelBase& base,
                    std::string_view focus_id = {});
   void OpenSession(std::vector<pike::session::SessionSummary> sessions,
                    bool all_dirs, std::string_view current_session_path = {},
@@ -591,22 +589,14 @@ class OverlayEngine {
       const KeybindingsManager* keybindings = nullptr);
   void AppendCompletionDock(std::vector<std::string>& dock, const Theme& theme,
                             int width, int rows, int visible_lines) const;
-  bool HandleKey(const InputEvent& event, std::string_view key_id,
-                 const KeybindingsManager& keybindings,
-                 const pike::session::ReadModelBase& base,
-                 TuiController& controller);
+  [[nodiscard]] OverlayKeyResult HandleKey(
+      const InputEvent& event, std::string_view key_id,
+      const KeybindingsManager& keybindings,
+      const pike::session::ReadModelBase& base);
 
  private:
-  OverlayVariant active_{};
+  overlay_storage::OverlayVariant active_{};
   int autocomplete_max_visible_{5};
 };
-
-// Cross-TU data-view overlay hooks (OverlayDataViews.cpp).
-[[nodiscard]] OverlaySpec RenderOverlay(SessionOverlay& state,
-                                        const OverlayRenderCtx& ctx);
-bool HandleOverlayKey(SessionOverlay& state, const OverlayKeyCtx& ctx);
-[[nodiscard]] OverlaySpec RenderOverlay(TreeOverlay& state,
-                                        const OverlayRenderCtx& ctx);
-bool HandleOverlayKey(TreeOverlay& state, const OverlayKeyCtx& ctx);
 
 }  // namespace pike::tui::detail

@@ -43,8 +43,6 @@ namespace pike::tui::detail {
 
 [[nodiscard]] std::string TrimAscii(std::string_view text);
 [[nodiscard]] std::string ShortSessionId(std::string_view id);
-[[nodiscard]] std::string ShortenHomePath(std::string_view path);
-[[nodiscard]] std::string_view PathBasename(std::string_view path) noexcept;
 [[nodiscard]] std::string ResultMessage(const pike::Error& error);
 [[nodiscard]] FullscreenExitOutput ParseExitOutput(std::string_view value);
 [[nodiscard]] ScrollbarMode ParseScrollbarMode(std::string_view value);
@@ -79,47 +77,6 @@ class TuiController final {
 
   [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
   [[nodiscard]] int ExitCode() const noexcept { return exit_code_; }
-
-  // Direct overlay & command callbacks.
-  void SelectModel(const std::string& model);
-  void SelectDefaultModel(const std::string& provider,
-                          const std::string& model_id);
-  void SetThinkingLevel(pike::ai::ThinkingLevel level);
-  void SaveDefaultThinking(pike::ai::ThinkingLevel level);
-  void ApplyScopedModels(
-      const std::optional<std::vector<std::string>>& enabled_model_ids,
-      bool persist);
-  void CycleSettingItem(const std::string& key);
-  void PreviewTheme(const std::string& theme_selector);
-  void ApplyTheme(const std::string& theme_selector);
-  void SetModelThinkingLevel(
-      const std::string& provider, const std::string& model_id,
-      const std::optional<pike::ai::ThinkingLevel>& level);
-  void SwitchBranch(const BranchSwitchRequest& request);
-  void SetEntryLabel(const std::string& target_id,
-                     const std::optional<std::string>& label);
-  void CopyTreeNode(const std::string& text);
-  void ForkSession(const std::string& entry_id);
-  void SetProjectTrust(const std::string& action);
-  void HandleMcpSubcommand(const std::string& argument);
-  void ProviderLogin(const std::string& name, const std::string& api_key);
-  void ProviderLogout(const std::string& name);
-  void ProviderRemove(const std::string& name);
-  void ProviderTest(const std::string& name);
-  void ProviderAdd(const ProviderAddDraft& draft);
-  void ProviderReload();
-  void SelectSession(const std::string& value);
-  void ToggleSessionScope(bool all_dirs);
-  void RenameSession(const std::string& path, const std::string& new_name,
-                     bool all_dirs);
-  void DeleteSession(const std::string& path, bool all_dirs);
-  void AcceptCompletion(const CompletionRequest& request,
-                        const CompletionItem& item, bool submit);
-  void RefreshCompletion(bool allow_exact);
-  void SetTransientStatus(
-      std::string message,
-      pike::EventLoop::Milliseconds ttl = pike::EventLoop::Milliseconds{3000});
-  void Render() { render_scheduler_.FlushNow(); }
 
  private:
   friend struct TuiCommandOps;
@@ -316,6 +273,49 @@ class TuiController final {
                                    ThemeToken status_color,
                                    bool return_to_list = true);
   void OnCatalogUpdated();
+
+  // Overlay intent dispatch & internal action handlers.
+  bool HandleOverlayKeyEvent(const InputEvent& event, std::string_view key_id);
+  void ApplyOverlayIntent(OverlayIntent intent);
+  void SelectModel(const std::string& model);
+  void SelectDefaultModel(const std::string& provider,
+                          const std::string& model_id);
+  void SetThinkingLevel(pike::ai::ThinkingLevel level);
+  void SaveDefaultThinking(pike::ai::ThinkingLevel level);
+  void ApplyScopedModels(
+      const std::optional<std::vector<std::string>>& enabled_model_ids,
+      bool persist);
+  void CycleSettingItem(const std::string& key);
+  void PreviewTheme(const std::string& theme_selector);
+  void ApplyTheme(const std::string& theme_selector);
+  void SetModelThinkingLevel(
+      const std::string& provider, const std::string& model_id,
+      const std::optional<pike::ai::ThinkingLevel>& level);
+  void SwitchBranch(const BranchSwitchRequest& request);
+  void SetEntryLabel(const std::string& target_id,
+                     const std::optional<std::string>& label);
+  void CopyTreeNode(const std::string& text);
+  void ForkSession(const std::string& entry_id);
+  void SetProjectTrust(const std::string& action);
+  void HandleMcpSubcommand(const std::string& argument);
+  void ProviderLogin(const std::string& name, const std::string& api_key);
+  void ProviderLogout(const std::string& name);
+  void ProviderRemove(const std::string& name);
+  void ProviderTest(const std::string& name);
+  void ProviderAdd(const ProviderAddDraft& draft);
+  void ProviderReload();
+  void SelectSession(const std::string& value);
+  void ToggleSessionScope(bool all_dirs);
+  void RenameSession(const std::string& path, const std::string& new_name,
+                     bool all_dirs);
+  void DeleteSession(const std::string& path, bool all_dirs);
+  void AcceptCompletion(const CompletionRequest& request,
+                        const CompletionItem& item, bool submit);
+  void RefreshCompletion(bool allow_exact);
+  void SetTransientStatus(
+      std::string message,
+      pike::EventLoop::Milliseconds ttl = pike::EventLoop::Milliseconds{3000});
+  void Render() { render_scheduler_.FlushNow(); }
 
   pike::frontend::SessionChannel& channel_;
   DifferentialRenderer& renderer_;

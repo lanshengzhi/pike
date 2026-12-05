@@ -3,7 +3,6 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
-#include "TuiController.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Version.hpp"
 
@@ -109,8 +108,7 @@ void AppendNamedPathSection(std::vector<std::string>& out, std::vector<T> items,
                    std::string{prefix} + SanitizeUntrustedOneLine(it.name)) +
               "  " +
               t.Fg(ThemeToken::kDim,
-                   SanitizeUntrustedOneLine(
-                       detail::ShortenHomePath(it.file_path))),
+                   SanitizeUntrustedOneLine(ShortenHomePath(it.file_path))),
           layout);
     }
   }
@@ -478,8 +476,7 @@ void AppendStartupMcpAndDiagnostics(std::vector<std::string>& out,
       if (!d.scope.empty())
         line += "[" + SanitizeUntrustedOneLine(d.scope) + "] ";
       if (!d.path.empty()) {
-        line +=
-            SanitizeUntrustedOneLine(detail::ShortenHomePath(d.path)) + ": ";
+        line += SanitizeUntrustedOneLine(ShortenHomePath(d.path)) + ": ";
       }
       line += SanitizeUntrustedOneLine(d.message);
       AppendWrappedPadded(
@@ -531,8 +528,8 @@ void AppendStartupResources(std::vector<std::string>& out,
     if (!expanded) {
       std::vector<std::string> lbls;
       for (const auto& cf : base.resources.context_files) {
-        const auto sp = detail::ShortenHomePath(cf.path);
-        const auto b = detail::PathBasename(sp);
+        const auto sp = ShortenHomePath(cf.path);
+        const auto b = PathBasename(sp);
         lbls.push_back(
             SanitizeUntrustedOneLine(b.empty() ? std::string_view{sp} : b));
       }
@@ -544,8 +541,7 @@ void AppendStartupResources(std::vector<std::string>& out,
         AppendWrappedPadded(
             out,
             theme.Fg(ThemeToken::kDim,
-                     "  " + SanitizeUntrustedOneLine(
-                                detail::ShortenHomePath(cf.path))),
+                     "  " + SanitizeUntrustedOneLine(ShortenHomePath(cf.path))),
             layout);
       }
     }

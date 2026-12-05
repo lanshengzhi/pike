@@ -2,7 +2,6 @@
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
-#include "TuiController.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -286,9 +285,8 @@ std::optional<T> DecodeWire(std::string_view js,
 
 std::string SafePath(const std::optional<std::string>& p,
                      std::string_view fb = ".") {
-  return (p && !p->empty())
-             ? detail::ShortenHomePath(SanitizeUntrustedOneLine(*p))
-             : std::string{fb};
+  return (p && !p->empty()) ? ShortenHomePath(SanitizeUntrustedOneLine(*p))
+                            : std::string{fb};
 }
 
 std::string ToolPath(const std::optional<std::string>& p, const Theme& t,
@@ -367,7 +365,7 @@ void AppendSpill(std::vector<std::string>& out, bool trunc,
   if (trunc) parts.emplace_back("truncated");
   if (hp) {
     parts.push_back(std::string{lbl} +
-                    detail::ShortenHomePath(SanitizeUntrustedOneLine(*path)));
+                    ShortenHomePath(SanitizeUntrustedOneLine(*path)));
   }
   if (he) parts.push_back("spill error: " + SanitizeUntrustedOneLine(*err));
   out.emplace_back();

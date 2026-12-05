@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -441,6 +442,24 @@ std::string CanonicalPathKey(std::string_view path) {
   std::string out = canon.string();
   while (out.size() > 1 && out.back() == '/') out.pop_back();
   return out;
+}
+
+std::string ShortenHomePath(std::string_view path) {
+  if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    const std::string_view h{home};
+    if (path == h) return "~";
+    if (path.size() > h.size() && path.starts_with(h) &&
+        path[h.size()] == '/') {
+      return "~" + std::string{path.substr(h.size())};
+    }
+  }
+  return std::string{path};
+}
+
+std::string_view PathBasename(std::string_view path) noexcept {
+  while (!path.empty() && path.back() == '/') path.remove_suffix(1);
+  const auto slash = path.rfind('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
 }
 
 }  // namespace pike::tui
