@@ -187,6 +187,12 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(rpc.has_value());
     CHECK(rpc->action == CliAction::kRpc);
     CHECK_FALSE(rpc->runtime.async_mcp_startup);
+    auto agents =
+        Parse({"pike", "--mode", "agents", "--max-concurrency", "3"}, tty);
+    REQUIRE(agents.has_value());
+    CHECK(agents->action == CliAction::kAgents);
+    CHECK(agents->agent_max_concurrency == 3U);
+    CHECK_FALSE(agents->runtime.async_mcp_startup);
 
     auto lm1 =
         Parse({"pike", "--list-models", "sonnet"}, {.env_offline = "TRUE"});
@@ -277,7 +283,11 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
               "openai/x"},
              {"pike", "--mode", "xml"},
              {"pike", "-p", "--mode", "rpc"},
+             {"pike", "-p", "--mode", "agents"},
              {"pike", "--mode", "rpc", "hello"},
+             {"pike", "--mode", "agents", "hello"},
+             {"pike", "--max-concurrency", "2"},
+             {"pike", "--mode", "agents", "--max-concurrency", "0"},
              {"pike", "--refresh"},
              {"pike", "--tui-mode", "mini"},
              {"pike", "--tui-mode="},

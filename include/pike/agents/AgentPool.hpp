@@ -1,0 +1,67 @@
+#pragma once
+
+#include "pike/ai/StreamEvent.hpp"
+#include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/Result.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace pike::agents {
+
+struct AgentTask {
+  std::string id{};
+  std::string prompt{};
+  std::string cwd{};
+  std::string model{};
+};
+
+enum class AgentStatus : std::uint8_t {
+  kCompleted = 0,
+  kError,
+  kAborted,
+};
+
+struct AgentResult {
+  std::string id{};
+  AgentStatus status{AgentStatus::kCompleted};
+  std::uint64_t turns{0};
+  pike::ai::TokenUsage usage{};
+  std::string text{};
+  std::string error{};
+};
+
+struct AgentPoolOptions {
+  pike::frontend::SessionChannel::Options runtime{};
+  std::size_t max_concurrency{4};
+};
+
+// Runs independent Prompt Runs on one reactor, with one SessionChannel per
+// task and no worker threads or subprocesses. Drain() is an outer-boundary
+// blocking wait; all session work remains on the caller's EventLoop thread.
+class AgentPool {
+ public:
+  explicit AgentPool(pike::EventLoop& loop, AgentPoolOptions options = {});
+  ~AgentPool();
+
+  AgentPool(const AgentPool&) = delete;
+  AgentPool& operator=(const AgentPool&) = delete;
+  AgentPool(AgentPool&&) = delete;
+  AgentPool& operator=(AgentPool&&) = delete;
+
+  [[nodiscard]] pike::Status Submit(AgentTask task);
+  // Waits for all queued work and returns results in completion order.
+  [[nodiscard]] pike::Result<std::vector<AgentResult>> Drain();
+  // Interrupts active Prompt Runs and marks queued tasks Aborted.
+  void CancelAll();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace pike::agents

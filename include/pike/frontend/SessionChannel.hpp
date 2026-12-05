@@ -24,8 +24,9 @@ namespace pike::frontend {
 // interactive and headless frontends (`pike_tui`, `-p`, `--mode json`,
 // `--mode rpc`).
 //
-// Owns the single-threaded EventLoop, shared HttpClient, ModelRuntime,
-// OffloadPool, ToolPipeline, SessionMcpAttachment, and SessionCoordinator in
+// Owns (or shares via OpenOnLoop) the single-threaded EventLoop, plus the
+// HttpClient, ModelRuntime, OffloadPool, ToolPipeline, SessionMcpAttachment,
+// and SessionCoordinator in
 // one Pimpl with a fixed, acyclic destruction order:
 //   coordinator -> mcp -> pipeline -> offload_pool -> model_runtime ->
 //   http_client -> loop.
@@ -101,6 +102,13 @@ class SessionChannel {
   // their tools on the ToolPipeline, and opens the initial session.
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
+  // Shares a caller-owned reactor with other channels and executes offload
+  // work inline so the caller's reactor remains the only execution thread.
+  // The caller must keep `loop` alive until every attached channel is
+  // destroyed.
+  [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>> OpenOnLoop(
+      pike::EventLoop& loop, Options options,
+      OAuthPromptCallback on_oauth = {});
 
   ~SessionChannel();
   SessionChannel(SessionChannel&&) noexcept;
@@ -141,6 +149,11 @@ class SessionChannel {
 
  private:
   struct Impl;
+  [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>>
+  OpenInternal(std::unique_ptr<pike::EventLoop> owned_loop,
+               pike::EventLoop* external_loop, Options options,
+               OAuthPromptCallback on_oauth);
+
   struct PassKey {
     explicit PassKey() = default;
   };

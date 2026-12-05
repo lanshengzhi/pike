@@ -236,11 +236,18 @@ target_link_libraries(pike_frontend
 )
 pike_enable_fast_build(pike_frontend STD)
 
+file(GLOB PIKE_AGENTS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/agents/*.cpp")
+add_library(pike_agents STATIC ${PIKE_AGENTS_SOURCES})
+target_link_libraries(pike_agents
+  PUBLIC pike_frontend pike_support pike_compile_options
+)
+pike_enable_fast_build(pike_agents STD)
+
 file(GLOB PIKE_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/*.cpp")
 add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
 target_include_directories(pike_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
 target_link_libraries(pike_cli
-  PUBLIC pike_frontend pike_session pike_support pike_compile_options
+  PUBLIC pike_agents pike_frontend pike_session pike_support pike_compile_options
 )
 pike_enable_fast_build(pike_cli STD)
 
@@ -296,6 +303,7 @@ target_link_libraries(pike_tests
     pike_support
     pike_config
     pike_frontend
+    pike_agents
     pike_cli
     pike_tui
     pike_ai

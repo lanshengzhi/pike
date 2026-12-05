@@ -1,3 +1,4 @@
+#include "pike/cli/AgentsMode.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
@@ -161,6 +162,11 @@ int main(int argc, char** argv) {
     case pike::cli::CliAction::kRpc:
       return pike::cli::RunRpcMode(pike::cli::RpcOptions{
           .runtime = std::move(plan.runtime),
+      });
+    case pike::cli::CliAction::kAgents:
+      return pike::cli::RunAgentsMode(pike::cli::AgentsOptions{
+          .runtime = std::move(plan.runtime),
+          .max_concurrency = plan.agent_max_concurrency,
       });
   }
   return 0;

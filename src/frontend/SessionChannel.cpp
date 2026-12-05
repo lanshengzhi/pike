@@ -112,7 +112,8 @@ std::vector<std::string> SplitCsvTokens(
 }  // namespace
 
 struct SessionChannel::Impl {
-  Impl() = default;
+  Impl(std::unique_ptr<pike::EventLoop> owned, pike::EventLoop& shared_loop)
+      : owned_loop(std::move(owned)), loop(shared_loop) {}
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -121,7 +122,8 @@ struct SessionChannel::Impl {
   // Member declaration order enforces safe RAII teardown:
   //   coordinator -> mcp -> pipeline -> offload_pool -> model_runtime ->
   //   http_client -> loop.
-  pike::EventLoop loop{};
+  std::unique_ptr<pike::EventLoop> owned_loop{};
+  pike::EventLoop& loop;
   std::unique_ptr<pike::HttpClient> http_client{};
   std::unique_ptr<pike::ai::ModelRuntime> model_runtime{};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
@@ -261,7 +263,21 @@ SessionChannel& SessionChannel::operator=(SessionChannel&&) noexcept = default;
 
 pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::Open(
     Options options, OAuthPromptCallback on_oauth) {
-  auto impl = std::make_unique<Impl>();
+  auto owned_loop = std::make_unique<pike::EventLoop>();
+  pike::EventLoop* const loop = owned_loop.get();
+  return OpenInternal(std::move(owned_loop), loop, std::move(options),
+                      std::move(on_oauth));
+}
+
+pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenOnLoop(
+    pike::EventLoop& loop, Options options, OAuthPromptCallback on_oauth) {
+  return OpenInternal(nullptr, &loop, std::move(options), std::move(on_oauth));
+}
+
+pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
+    std::unique_ptr<pike::EventLoop> owned_loop, pike::EventLoop* external_loop,
+    Options options, OAuthPromptCallback on_oauth) {
+  auto impl = std::make_unique<Impl>(std::move(owned_loop), *external_loop);
   impl->on_oauth = std::move(on_oauth);
   impl->no_mcp = options.tools.no_mcp;
 
@@ -372,7 +388,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::Open(
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
-                        (is_mock || offline)
+                        (is_mock || offline || impl->owned_loop == nullptr)
                             ? pike::OffloadPool::CreateInline(impl->loop)
                             : pike::OffloadPool::Create(impl->loop, 2));
 
