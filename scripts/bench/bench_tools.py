@@ -36,9 +36,11 @@ FIXTURES_DIR = None
 SESSIONS_DIR = None
 TMP_ROOT = None
 
-PROVIDER = "magpie"
-MODEL = "opencode-go/deepseek-v4.1-flash"
-THINKING = "high"
+PROVIDER = os.environ.get("PIKE_BENCH_PROVIDER", "magpie")
+MODEL = os.environ.get(
+    "PIKE_BENCH_MODEL", "opencode-go/deepseek-v4.1-flash"
+)
+THINKING = os.environ.get("PIKE_BENCH_THINKING", "high")
 
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 

@@ -223,8 +223,7 @@ Status ValidateOptions(RawCliOptions& o,
     }
     const auto parsed =
         detail::ParseUnsignedInt<std::uint64_t>(*o.max_concurrency_arg);
-    if (!parsed || *parsed == 0 ||
-        *parsed > std::numeric_limits<std::size_t>::max()) {
+    if (!parsed || *parsed == 0) {
       return BadArg("Error: --max-concurrency requires a positive integer");
     }
     o.agent_max_concurrency = static_cast<std::size_t>(*parsed);

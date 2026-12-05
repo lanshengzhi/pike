@@ -268,7 +268,8 @@ RULES = {
     'run_until': RegexRule(
         re.compile(r'\bRunUntil\b'),
         'forbidden EventLoop::RunUntil call in core layer '
-        '(co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)',
+        '(co_await pike::Task<T> instead; RunUntil is confined to outer '
+        'CLI/agents/test boundaries that drive sessions, not to library layers)',
         prefixes=_CORE_PREFIXES, exempt=('src/support/EventLoop.cpp', 'include/pike/support/EventLoop.hpp'),
     ),
     'terminal_escapes': RegexRule(

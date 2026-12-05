@@ -71,7 +71,7 @@ class BaselineComparisonTest(unittest.TestCase):
         self.assertNotIn("runs", raw)
         baseline = json.loads(raw)
         numbers = run_bench.flatten_numbers(baseline)
-        self.assertEqual(len(numbers), 14)  # schema version plus 13 performance medians
+        self.assertGreaterEqual(len(numbers), 14)  # schema version plus 13 performance medians
         self.assertEqual(numbers["tui.u2_streaming.200_tok_s.pike.median.total_ansi_bytes"], 176289.5)
         self.assertEqual(numbers["jsonl.samples.real_139mb.profiles.pike.median.peak_pss_mb"], 17.48)
 

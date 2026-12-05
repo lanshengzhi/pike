@@ -1,15 +1,10 @@
 #pragma once
 
-#include "pike/frontend/SessionChannel.hpp"
-
-#include <cstddef>
+#include "pike/agents/AgentPool.hpp"
 
 namespace pike::cli {
 
-struct AgentsOptions {
-  pike::frontend::SessionChannel::Options runtime{};
-  std::size_t max_concurrency{4};
-};
+using AgentsOptions = pike::agents::AgentPoolOptions;
 
 // Reads independent agent tasks as JSONL from stdin and writes one agent_result
 // JSON object per task to stdout.

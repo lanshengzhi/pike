@@ -53,8 +53,12 @@ class AgentPool {
   AgentPool(AgentPool&&) = delete;
   AgentPool& operator=(AgentPool&&) = delete;
 
+  // Each task gets an in-memory session on the shared reactor; per-task
+  // `session`, `prepare_exec_catalog` and `async_mcp_startup` settings in the
+  // runtime options are intentionally replaced so tasks stay independent.
   [[nodiscard]] pike::Status Submit(AgentTask task);
-  // Waits for all queued work and returns results in completion order.
+  // Waits for all queued work and returns results in submission order, with
+  // tasks aborted before start appended after the completed and failed ones.
   [[nodiscard]] pike::Result<std::vector<AgentResult>> Drain();
   // Interrupts active Prompt Runs and marks queued tasks Aborted.
   void CancelAll();

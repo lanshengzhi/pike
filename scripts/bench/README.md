@@ -42,7 +42,7 @@ python3 scripts/bench/bench_core.py --scenario x1 --help
 python3 scripts/bench/bench_tools.py --only l1 --help
 ```
 
-Core `s1`-`s3` and tools `t1`/`c1` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and expect the relevant opencode source tree via `--work-repo`. Core's default `offline` scenario excludes them.
+Core `s1`-`s3` and tools `t1`/`c1` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and expect the relevant opencode source tree via `--work-repo`. Core's default `offline` scenario excludes them. Override the private provider/model with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL` and `PIKE_BENCH_THINKING` instead of editing the harnesses.
 
 ## Baseline comparison
 

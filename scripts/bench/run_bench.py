@@ -126,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
         baseline = json.loads(Path(args.compare).expanduser().read_text(encoding="utf-8"))
         compared, regressions = compare_metrics(results, baseline, args.threshold_pct, args.threshold_abs)
         print(format_comparison(compared, regressions))
+        uncovered = [suite for suite in suites if suite not in baseline]
+        if uncovered:
+            print(f"NOTE: baseline has no metrics for: {', '.join(uncovered)}",
+                  file=sys.stderr)
         if regressions:
             return 1
         if compared == 0:

@@ -75,6 +75,12 @@ int RunAgentsMode(const AgentsOptions& options) {
       .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
       .invalid_fields = pike::json::InvalidFieldPolicy::kFail,
   };
+  auto fail_task = [&](std::size_t line, std::string_view message) -> int {
+    pool.CancelAll();
+    detail::EmitErr("Error: invalid agent task on line " +
+                    std::to_string(line) + ": " + std::string{message});
+    return 2;
+  };
 
   std::string_view remaining{*input};
   std::size_t line_number = 0;
@@ -92,16 +98,10 @@ int RunAgentsMode(const AgentsOptions& options) {
     if (const auto decoded =
             pike::json::FromJsonString(line, task, kDecodePolicy);
         !decoded) {
-      detail::EmitErr("Error: invalid agent task on line " +
-                      std::to_string(line_number) + ": " +
-                      decoded.error().message);
-      return 2;
+      return fail_task(line_number, decoded.error().message);
     }
     if (const auto submitted = pool.Submit(std::move(task)); !submitted) {
-      detail::EmitErr("Error: invalid agent task on line " +
-                      std::to_string(line_number) + ": " +
-                      submitted.error().message);
-      return 2;
+      return fail_task(line_number, submitted.error().message);
     }
   }
 
