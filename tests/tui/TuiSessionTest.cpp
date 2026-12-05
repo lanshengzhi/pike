@@ -788,6 +788,31 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
 }
 
 TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
+  SUBCASE("fullscreen scroll and suffix updates bound terminal bytes") {
+    std::string history;
+    for (int i = 0; i < 40; ++i) {
+      history += "history-line-" + std::to_string(i) + "\n";
+    }
+    TuiHarness h{{ChatTurn(history), ChatTurn("SCROLL_TAIL")}, {}, 100, 24};
+    h.SubmitAndWait("first", "history-line-39");
+    h.Type("second");
+    h.vt.ClearRawOutput();
+    h.Type("\r");
+    h.WaitQuiescent("SCROLL_TAIL");
+
+    CHECK(h.vt.RawOutput().size() < 1500U);
+    CheckHas(h.vt.RawOutput(), "\x1b]133;A\x07");
+    CHECK(h.vt.Row(15).starts_with(" second"));
+    CHECK(h.vt.Row(18).starts_with(" SCROLL_TAIL"));
+    CHECK(h.vt.Contains("history-line-39"));
+
+    h.Type("suffix-prefix");
+    h.vt.ClearRawOutput();
+    h.Type("x");
+    CHECK(h.vt.RawOutput().size() < 50U);
+    CHECK(h.vt.Contains("suffix-prefixx"));
+  }
+
   SUBCASE(
       "stream coalescing, keystroke bypass, regular freeze, Ctrl+C, Kitty") {
     {
