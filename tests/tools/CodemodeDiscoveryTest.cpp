@@ -97,13 +97,13 @@ TEST_CASE("Codemode discovery: ALL_TOOLS, searchTools, and MCP execution") {
       const fb=new Set(["codemode","tool_search","edit","mcp__crm__banned","mcp__crm__hidden_audit","model_only_helper"]);
       return {invNames:ih.map(h=>h.name), invTop:ih[0]||null, lim:lim.length,
         nc:nc.map(h=>h.name), na:na.map(h=>h.name), nm:nm.length,
-        hh:hh.length, lk:[...hh,...mh].filter(h=>fb.has(h.name)).length};
+        lk:[...hh,...mh].filter(h=>fb.has(h.name)).length};
     )JS");
     CHECK(FirstStr(s, "invNames") == "mcp__crm__lookup_invoice");
     const auto& top = RequireField(s, "invTop");
     CheckStrFields(top, {{"namespace", "crm"}, {"exposure", "deferred"}});
     CHECK(top.GetDouble("score").value_or(0.0) > 0.0);
-    CheckIntFields(s, {{"lim", 1}, {"nm", 0}, {"hh", 0}, {"lk", 0}});
+    CheckIntFields(s, {{"lim", 1}, {"nm", 0}, {"lk", 0}});
     CHECK(FirstStr(s, "nc", 1U) == "mcp__crm__lookup_invoice");
     CHECK(FirstStr(s, "na", 1U) == "acme.widget-inspect");
     CHECK(h.pipeline.ActiveToolNames() == active_before);

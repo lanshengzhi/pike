@@ -248,10 +248,10 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 5> kDefaultActiveToolsForegroundOnly = {
-    "read", "bash", "edit", "write", "codemode"};
-constexpr std::array<std::string_view, 6> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop", "edit", "write", "codemode"};
+constexpr std::array<std::string_view, 7> kDefaultActiveToolsForegroundOnly = {
+    "read", "bash", "edit", "write", "grep", "find", "codemode"};
+constexpr std::array<std::string_view, 8> kDefaultActiveToolsWithBackground = {
+    "read", "bash", "bash_stop", "edit", "write", "grep", "find", "codemode"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -364,7 +364,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .kind = ToolKind::kGrep,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
-          .default_active = false,
+          .default_active = true,
           .prompt_snippet = "Search file contents for patterns",
           .description =
               "Search file contents for a pattern. Returns matching lines with "
@@ -378,7 +378,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .kind = ToolKind::kFind,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
-          .default_active = false,
+          .default_active = true,
           .prompt_snippet = "Find files by glob pattern",
           .description =
               "Search for files by glob pattern. Returns matching file paths "

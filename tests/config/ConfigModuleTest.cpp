@@ -585,6 +585,24 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     CHECK(d[0].name == "addendum");
   }
 
+  SUBCASE("Bash fallback yields when any native search tool is selected") {
+    auto rules = [](std::vector<std::string> selected_tools) {
+      const auto sections = BuildSystemPromptSections(
+          {.selected_tools = std::move(selected_tools)});
+      const auto it =
+          std::ranges::find(sections, "rules", &SystemPromptSection::name);
+      REQUIRE(it != sections.end());
+      return it->text;
+    };
+    // Keep the selected-tool count fixed so only the bash fallback rule varies.
+    const auto bash_only = rules({"bash", "unregistered"});
+    const auto with_grep = rules({"bash", "grep"});
+    CHECK(bash_only != with_grep);
+    CHECK(with_grep == rules({"bash", "find"}));
+    CHECK(with_grep == rules({"bash", "ls"}));
+    CHECK(with_grep == rules({"bash", "grep", "find"}));
+  }
+
   SUBCASE("Skills and Prompt Templates trust gating, expansion, and reload") {
     WriteFileWithParents(cdir + "/skills/u/SKILL.md",
                          "---\nname: u\ndescription: U\n---\nUB");
