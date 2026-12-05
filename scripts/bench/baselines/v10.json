@@ -1,0 +1,78 @@
+{
+  "schema_version": 2,
+  "tui": {
+    "u1_cold_start": {
+      "pike": {
+        "median": {
+          "cold_start_ms": 6.91
+        }
+      }
+    },
+    "u2_streaming": {
+      "200_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 177140.0,
+            "self_cpu_ms": 480.0
+          }
+        }
+      },
+      "400_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 129652.0,
+            "self_cpu_ms": 280.0
+          }
+        }
+      }
+    },
+    "u3_resize_storm": {
+      "pike": {
+        "median": {
+          "pss_swing_mib": 1.2
+        }
+      }
+    },
+    "u4_keystroke_echo": {
+      "pike": {
+        "median": {
+          "avg_bytes_per_key": 47.7
+        }
+      }
+    }
+  },
+  "jsonl": {
+    "samples": {
+      "real_20mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 54.92,
+              "peak_pss_mb": 94.48
+            }
+          }
+        }
+      },
+      "real_46mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 231.87,
+              "peak_pss_mb": 172.58
+            }
+          }
+        }
+      },
+      "real_139mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 115.09,
+              "peak_pss_mb": 17.62
+            }
+          }
+        }
+      }
+    }
+  }
+}

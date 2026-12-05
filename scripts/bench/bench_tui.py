@@ -738,12 +738,19 @@ def build_synthetic_history(path: Path) -> None:
             "Terminal reflow must preserve Markdown, Unicode 宽度, and code formatting. "
             "`LineBufferedDiffKernel` keeps unchanged rows cached. "
         ) * 12
+        message = {"role": role,
+                   "content": [{"type": "text", "text": text}],
+                   "timestamp": 1704067200000 + idx}
+        if role == "assistant":
+            # Pi's footer aggregates usage on every assistant record and
+            # crashes when `input` is absent, so keep the synthetic history
+            # structurally identical to a real Pi session.
+            message["usage"] = {"input": 100, "output": 50, "cacheRead": 0,
+                                 "cacheWrite": 0, "totalTokens": 150,
+                                 "cost": {"input": 0, "output": 0, "total": 0}}
         records.append({
             "type": "message", "id": entry_id, "parentId": parent_id,
-            "timestamp": "2024-01-01T00:00:00.000Z",
-            "message": {"role": role, "content": [{"type": "text", "text": text}],
-                        "timestamp": 1704067200000 + idx},
-        })
+            "timestamp": "2024-01-01T00:00:00.000Z", "message": message})
         parent_id = entry_id
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
 

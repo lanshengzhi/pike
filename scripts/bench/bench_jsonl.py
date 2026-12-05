@@ -482,6 +482,7 @@ def measure_one_run(
         env = os.environ.copy()
         env["PI_OFFLINE"] = "1"
         env["PIKE_OFFLINE"] = "1"
+        env["BENCH_API_KEY"] = "bench-key"
 
         t0 = time.perf_counter()
         proc = subprocess.Popen(
@@ -802,6 +803,25 @@ def main(argv=None) -> None:
         empty_cwd = TMP_ROOT / "empty_cwd"
         (TMP_ROOT / "pike-agent").mkdir(parents=True, exist_ok=True)
         (TMP_ROOT / "pi-agent").mkdir(parents=True, exist_ok=True)
+        # Session load requires at least one configured provider; the harness
+        # never calls the model, so a dummy offline provider is sufficient.
+        with open(TMP_ROOT / "pike-agent" / "config.json", "w",
+                  encoding="utf-8") as f:
+            json.dump({
+                "default_model": "localbench/bench-model",
+                "providers": {
+                    "localbench": {
+                        "protocol": "openai_chat_completions",
+                        "base_url": "http://127.0.0.1:1/v1",
+                        "api_key_env": "BENCH_API_KEY",
+                        "models": [{"id": "bench-model", "name": "Bench Model",
+                                    "context_window": 128000,
+                                    "max_output_tokens": 16384,
+                                    "input_modalities": ["text"],
+                                    "reasoning_levels": ["low", "high"]}],
+                    }
+                },
+            }, f, indent=2)
         staged_dir.mkdir(parents=True, exist_ok=True)
         work_dir.mkdir(parents=True, exist_ok=True)
         empty_cwd.mkdir(parents=True, exist_ok=True)

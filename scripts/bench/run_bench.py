@@ -107,6 +107,17 @@ def suite_command(suite: str, args: argparse.Namespace, output_dir: Path) -> tup
     return command, summary_path
 
 
+def has_invalid_runs(value: Any) -> bool:
+    """True when a harness reported at least one failed profile run."""
+    if isinstance(value, dict):
+        if value.get("all_ok") is False:
+            return True
+        return any(has_invalid_runs(child) for child in value.values())
+    if isinstance(value, list):
+        return any(has_invalid_runs(child) for child in value)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     output_root = Path(args.output_dir).expanduser().resolve()
@@ -121,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
         if completed.returncode != 0:
             return completed.returncode
         results[suite] = json.loads(summary_path.read_text(encoding="utf-8"))
+        if has_invalid_runs(results[suite]):
+            print(f"[bench] {suite}: at least one profile run failed; "
+                  "refusing to compare incomplete results", file=sys.stderr)
+            return 3
 
     if args.compare:
         baseline = json.loads(Path(args.compare).expanduser().read_text(encoding="utf-8"))
