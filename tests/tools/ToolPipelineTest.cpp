@@ -375,9 +375,33 @@ TEST_CASE(
          R"({"path":"code.txt","edits":[{"old_text":"abc","new_text":"x"},{"old_text":"bcd","new_text":"y"}]})",
          R"({"path":"code.txt","edits":[{"old_text":"abcde","new_text":"X"},{"old_text":"nope","new_text":"Y"}]})"}) {
       CAPTURE(args);
-      CheckFail(h.Call("edit", args, "bad"), ErrorCode::kToolExecutionFailed);
+      const auto res = h.Call("edit", args, "bad");
+      CheckFail(res, ErrorCode::kToolExecutionFailed);
+      CheckLacks(res.error.message, "oldText");
       CHECK(h.ReadDisk("code.txt") == "abcde\ndup\ndup\n");
     }
+    h.Write("near.ts",
+            "describe(\"hash\", () => {\n"
+            "  test.each([\"#L10\", \"#L10-L20\"])('accepts %p', (h) => {\n"
+            "    expect(h).toBeTruthy()\n"
+            "  })\n"
+            "})\n");
+    const auto near_miss = h.Call(
+        "edit",
+        R"({"path":"near.ts","edits":[{"old_text":"  test.each([\"#L10\", \"#L10-L20\"] )('accepts %p', (h) => {","new_text":"  test.each([\"#L10\"])(\"ok\", (h) => {"}]})",
+        "near");
+    CheckFail(near_miss, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(near_miss.error.message,
+                     {"old_text", "Closest match",
+                      "2\xE2\x86\x92  test.each([\"#L10\", "
+                      "\"#L10-L20\"])('accepts %p', (h) => {"});
+    const auto far_miss = h.Call(
+        "edit",
+        R"({"path":"near.ts","edits":[{"old_text":"zzzz_completely_unrelated_symbol_9999","new_text":"x"}]})",
+        "far");
+    CheckFail(far_miss, ErrorCode::kToolExecutionFailed);
+    CheckLacks(far_miss.error.message, "Closest match");
+    CheckLacks(far_miss.error.message, "oldText");
     CheckFail(
         h.Call(
             "edit",

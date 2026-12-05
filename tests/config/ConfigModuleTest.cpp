@@ -564,12 +564,18 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     CHECK(files[0].content == "global");
     CHECK(files[1].content == "root");
     CHECK(files[2].content == "sub-override");
+    const auto base_sections = BuildSystemPromptSections(
+        {.append_system_prompt = "v1", .cwd = sub, .context_files = files});
+    const auto with_tools = BuildSystemPromptSections(
+        {.selected_tools = {"read", "edit", "bash"}, .cwd = sub});
+    const auto rules_it = std::ranges::find_if(
+        with_tools, [](const auto& s) { return s.name == "rules"; });
+    REQUIRE(rules_it != with_tools.end());
+    CheckHas(rules_it->text, "Batch independent tool calls in parallel");
     const auto d = DiffSystemPromptSections(
-        BuildSystemPromptSections(
-            {.append_system_prompt = "v1", .cwd = sub, .context_files = files}),
-        BuildSystemPromptSections({.append_system_prompt = "v2",
-                                   .cwd = sub,
-                                   .context_files = files}));
+        base_sections, BuildSystemPromptSections({.append_system_prompt = "v2",
+                                                  .cwd = sub,
+                                                  .context_files = files}));
     REQUIRE(d.size() == 1);
     CHECK(d[0].name == "addendum");
   }

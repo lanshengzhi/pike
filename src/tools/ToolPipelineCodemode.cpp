@@ -39,6 +39,14 @@ constexpr std::string_view kIndent = "  ";
 constexpr std::string_view kNestedBashReturnType =
     "{ output: string; exit_code: number; execution_stop: string; "
     "truncated: boolean; spill_path?: string; wall_time_ms: number; }";
+constexpr std::string_view kNestedReadDescription =
+    "Read a file or directory. Text files return header "
+    "`File: <path> (lines A-B of N[, truncated])`, a blank line, "
+    "1-based numbered lines `N\xE2\x86\x92<content>` (strip "
+    "/^\\d+\xE2\x86\x92/ "
+    "for raw text), and an optional `[... Continue with offset=K.]` footer. "
+    "Directories return `Directory: <path> (entries A-B of N[, truncated])`, "
+    "a blank line, and one entry per line (`name/` for subdirs).";
 
 struct ToolMetadataView {
   std::string_view raw_name{};
@@ -842,10 +850,11 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
                                                 std::string_view raw_name) {
   if (const detail::ToolSpec* spec = impl.FindBuiltin(raw_name)) {
     const bool is_bash = spec->kind == detail::ToolKind::kBash;
+    const bool is_read = spec->kind == detail::ToolKind::kRead;
     return ToolMetadataView{
         .raw_name = spec->name,
         .namespace_name = "builtin",
-        .description = spec->description,
+        .description = is_read ? kNestedReadDescription : spec->description,
         .input_schema_json = is_bash ? detail::BashParametersSchema(false)
                                      : impl.ParametersSchemaFor(*spec),
         .return_type_override =
@@ -1332,6 +1341,7 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       "declare const tools: {\n";
   std::size_t included = 0U;
   std::size_t omitted = 0U;
+  bool has_direct_read = false;
   constexpr std::size_t kPerToolCap = 2'000U;
   for (std::size_t i = 0U; i < direct_tools.size(); ++i) {
     std::string member =
@@ -1344,6 +1354,9 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       omitted = direct_tools.size() - i;
       break;
     }
+    if (direct_tools[i].is_builtin && direct_tools[i].raw_name == "read") {
+      has_direct_read = true;
+    }
     block += member;
     ++included;
   }
@@ -1354,6 +1367,14 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
              "describeTool(name).\n";
   }
   block += "};\n```";
+  if (has_direct_read) {
+    block +=
+        "\n\n`tools.read` format: files return `File: <path> (lines A-B of "
+        "N[, truncated])`, blank line, `N\xE2\x86\x92<line>` rows (strip "
+        "`/^\\d+\xE2\x86\x92/` for raw text), and optional `[... Continue with "
+        "offset=K.]` footer; directories return `Directory: <path> (...)`, "
+        "blank line, and one entry per line (`name/` for subdirs).";
+  }
   return out + block;
 }
 

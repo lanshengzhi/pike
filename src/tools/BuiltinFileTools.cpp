@@ -508,6 +508,131 @@ std::string NormalizeForFuzzyMatch(std::string_view text) {
   return out;
 }
 
+constexpr std::size_t kClosestMatchMaxLines = 10'000U;
+constexpr std::size_t kClosestMatchMaxHintLines = 6U;
+constexpr std::size_t kClosestMatchMaxLineChars = 240U;
+constexpr int kClosestMatchMinScore = 500;
+
+std::string StripAllAsciiSpace(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char ch : text) {
+    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
+int BigramDiceMilli(std::string_view a, std::string_view b) {
+  if (a.size() < 2U || b.size() < 2U) {
+    return a == b ? 999 : 0;
+  }
+  auto collect = [](std::string_view s) {
+    const std::size_t cap = std::min(s.size(), kClosestMatchMaxLineChars);
+    std::vector<std::uint16_t> grams;
+    grams.reserve(cap - 1U);
+    for (std::size_t i = 0U; i + 1U < cap; ++i) {
+      grams.push_back(static_cast<std::uint16_t>(
+          (static_cast<std::uint16_t>(static_cast<unsigned char>(s[i])) << 8U) |
+          static_cast<unsigned char>(s[i + 1U])));
+    }
+    std::sort(grams.begin(), grams.end());
+    return grams;
+  };
+  const auto ga = collect(a);
+  const auto gb = collect(b);
+  std::size_t ia = 0U;
+  std::size_t ib = 0U;
+  std::size_t common = 0U;
+  while (ia < ga.size() && ib < gb.size()) {
+    if (ga[ia] == gb[ib]) {
+      ++common;
+      ++ia;
+      ++ib;
+    } else if (ga[ia] < gb[ib]) {
+      ++ia;
+    } else {
+      ++ib;
+    }
+  }
+  return static_cast<int>((2000U * common) / (ga.size() + gb.size()));
+}
+
+std::string FormatClosestMatchHint(std::string_view content,
+                                   std::string_view needle) {
+  std::string_view anchor;
+  std::size_t needle_lines = 0U;
+  for (std::size_t pos = 0U; pos <= needle.size();) {
+    const std::size_t nl = needle.find('\n', pos);
+    const std::string_view line = nl == std::string_view::npos
+                                      ? needle.substr(pos)
+                                      : needle.substr(pos, nl - pos);
+    ++needle_lines;
+    if (anchor.empty()) {
+      const std::string_view trimmed = pike::TrimAscii(line);
+      if (!trimmed.empty()) {
+        anchor = trimmed;
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1U;
+  }
+  if (anchor.size() < 3U) return {};
+
+  std::vector<std::string_view> lines;
+  for (std::size_t pos = 0U; pos <= content.size();) {
+    if (lines.size() >= kClosestMatchMaxLines) return {};
+    const std::size_t nl = content.find('\n', pos);
+    const std::string_view line = nl == std::string_view::npos
+                                      ? content.substr(pos)
+                                      : content.substr(pos, nl - pos);
+    lines.push_back(line);
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1U;
+  }
+  if (lines.empty()) return {};
+
+  const std::string stripped_anchor = StripAllAsciiSpace(anchor);
+  int best_score = 0;
+  std::size_t best_idx = 0U;
+  for (std::size_t i = 0U; i < lines.size(); ++i) {
+    const std::string_view trimmed = pike::TrimAscii(lines[i]);
+    if (trimmed.empty()) continue;
+    int score = 0;
+    if (!stripped_anchor.empty() &&
+        StripAllAsciiSpace(trimmed) == stripped_anchor) {
+      score = 1000;
+    } else {
+      score = BigramDiceMilli(trimmed, anchor);
+    }
+    if (score > best_score) {
+      best_score = score;
+      best_idx = i;
+      if (best_score == 1000) break;
+    }
+  }
+  if (best_score < kClosestMatchMinScore) return {};
+
+  const std::size_t start = best_idx > 0U ? best_idx - 1U : 0U;
+  const std::size_t span = std::min(
+      kClosestMatchMaxHintLines, std::max<std::size_t>(needle_lines + 2U, 3U));
+  const std::size_t end = std::min(lines.size(), start + span);
+
+  std::string hint = "\nClosest match (lines " + std::to_string(start + 1U) +
+                     "-" + std::to_string(end) + "):";
+  for (std::size_t i = start; i < end; ++i) {
+    hint += "\n" + std::to_string(i + 1U) + "\xE2\x86\x92";
+    if (lines[i].size() > kClosestMatchMaxLineChars) {
+      hint.append(lines[i].substr(0U, kClosestMatchMaxLineChars));
+      hint += "...";
+    } else {
+      hint.append(lines[i]);
+    }
+  }
+  return hint;
+}
+
 pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
                                      std::span<const EditPair> edits,
                                      std::string_view display_path) {
@@ -527,9 +652,9 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
     if (old_texts.back().empty()) {
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                         total == 1
-                            ? ("oldText must not be empty in " + p + ".")
+                            ? ("old_text must not be empty in " + p + ".")
                             : ("edits[" + std::to_string(i) +
-                               "].oldText must not be empty in " + p + "."));
+                               "].old_text must not be empty in " + p + "."));
     }
     fuzzy_old_texts.push_back(NormalizeForFuzzyMatch(old_texts.back()));
   }
@@ -559,15 +684,16 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
       match = {hit, fuzzy_old_texts[i].size()};
     }
     if (!match.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kToolExecutionFailed,
+      std::string msg =
           total == 1
-              ? ("Could not find the exact text in " + p +
-                 ". The old text must match exactly including all whitespace "
+              ? ("Could not find old_text in " + p +
+                 ". The old_text must match exactly including all whitespace "
                  "and newlines.")
               : ("Could not find edits[" + std::to_string(i) + "] in " + p +
-                 ". The oldText must match exactly including all whitespace "
-                 "and newlines."));
+                 ". Each old_text must match exactly including all whitespace "
+                 "and newlines.");
+      msg += FormatClosestMatchHint(content, old_texts[i]);
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed, std::move(msg));
     }
     if (const std::size_t occ =
             CountOccurrences(fuzzy_content, fuzzy_old_texts[i]);
@@ -576,12 +702,12 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
           pike::ErrorCode::kToolExecutionFailed,
           total == 1
               ? ("Found " + std::to_string(occ) +
-                 " occurrences of the text in " + p +
-                 ". The text must be unique. Please provide more context to "
-                 "make it unique.")
+                 " occurrences of old_text in " + p +
+                 ". The old_text must be unique. Please provide more context "
+                 "to make it unique.")
               : ("Found " + std::to_string(occ) + " occurrences of edits[" +
                  std::to_string(i) + "] in " + p +
-                 ". Each oldText must be unique. Please provide more context "
+                 ". Each old_text must be unique. Please provide more context "
                  "to make it unique."));
     }
     replacements.push_back({match->first, match->second, new_texts[i], i});

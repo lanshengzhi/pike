@@ -100,6 +100,8 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
+    CheckContainsAll(sc->description, {"File: <path> (lines ",
+                                       "Directory: <path>", "N\xE2\x86\x92"});
     const auto p = ParseJson(sc->parameters_json);
     CHECK(p.GetString("type") == "object");
     CHECK(p.GetBool("additionalProperties") == false);

@@ -822,6 +822,11 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
         !has_tool("ls")) {
       add_rule("Use bash for file operations like ls, rg, find");
     }
+    if (tools.size() > 1U) {
+      add_rule(
+          "Batch independent tool calls in parallel in one turn, and chain "
+          "related build and test commands in a single bash call");
+    }
     if (options.has_mcp_tools) {
       add_rule(
           "MCP server tools are available under mcp__<server>__<tool> names");
