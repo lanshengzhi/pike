@@ -39,11 +39,11 @@ A domain fact recorded in an ongoing session history, including session genesis,
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
-The Conversation Record written once at the start of a session that freezes its initial system prompt and declared tool schemas so subsequent turns preserve an append-only prefix.
+The Conversation Record written once at the start of a session that freezes its directory-independent initial system prompt and declared tool schemas so subsequent turns preserve an append-only prefix. Per-run working directory context is not frozen here.
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
-A Conversation Record capturing mid-session resource updates or newly activated tools without mutating earlier frozen context.
+A Conversation Record capturing mid-session resource updates or newly activated tools without mutating earlier frozen context. Per-run working directory context is instead appended as an uncached system suffix, outside the frozen Session Genesis prefix.
 _Avoid_: Retroactive system rewrite, in-place history edit
 
 **Context Compiler**:
@@ -63,11 +63,11 @@ The standardized, product-neutral model input consisting of system instructions,
 _Avoid_: Session history, conversation record variant
 
 **Cache Plan**:
-The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime, stable prefix breakpoints across system instructions, tool declarations, and conversation messages, and the resolved Cache Routing Key.
+The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime, stable prefix breakpoints across directory-independent system instructions, tool declarations, and conversation messages, and the resolved Cache Routing Key. Per-run system suffix context follows the cacheable system prefix and is excluded from prefix routing.
 _Avoid_: Implicit provider heuristic, scattered cache flags
 
 **Cache Routing Key**:
-The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions with identical frozen instructions and tool declarations while preventing mid-session replica drift), session-isolated (partitioned per session), or disabled (omitted).
+The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions and equivalent working directories with identical frozen instructions and tool declarations while preventing mid-session replica drift), session-isolated (partitioned per session), or disabled (omitted).
 _Avoid_: Hardcoded endpoint URL checks, adapter-side session-id fallback
 
 **Model Runtime**:

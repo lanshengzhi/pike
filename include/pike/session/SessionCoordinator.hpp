@@ -209,7 +209,8 @@ class SessionCoordinator {
     std::string system_prompt{};
     // Optional structured system prompt sections built from pike_config.
     // PromptRun freezes them in SessionGenesisRecord and appends mid-session
-    // changes as RuntimeContextDeltaRecord entries.
+    // changes as RuntimeContextDeltaRecord entries. Per-run cwd is delivered
+    // separately as an uncached system suffix, outside this cacheable prefix.
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
     std::string model{};
     std::string provider{};
