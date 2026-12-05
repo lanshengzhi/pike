@@ -233,4 +233,7 @@ class ProcDriver {
   LifetimeOwner<ProcDriver> lifetime_{this};
 };
 
+// Preserves MCP stdio stdout/stderr separation by default.
+static_assert(!ProcDriver::SpawnConfig{}.merge_stderr);
+
 }  // namespace pike

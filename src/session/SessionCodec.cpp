@@ -189,6 +189,8 @@ struct JsonValueCodec<pike::ai::TokenUsage> {
 
 template <>
 struct JsonStruct<pike::session::SessionHeader> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::SessionHeader;
     return std::make_tuple(
@@ -200,6 +202,8 @@ struct JsonStruct<pike::session::SessionHeader> {
 
 template <>
 struct JsonStruct<pike::session::ModelChangeRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::ModelChangeRecord;
     return std::make_tuple(Field("provider", &T::provider),
@@ -209,6 +213,8 @@ struct JsonStruct<pike::session::ModelChangeRecord> {
 
 template <>
 struct JsonStruct<pike::session::ThinkingLevelChangeRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     return std::make_tuple(
         Field("thinkingLevel",
@@ -229,6 +235,8 @@ struct JsonStruct<pike::session::UsageRecord> {
 
 template <>
 struct JsonStruct<pike::session::BranchSummaryRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::BranchSummaryRecord;
     return std::make_tuple(Field("fromId", &T::source_record_id),
@@ -239,6 +247,8 @@ struct JsonStruct<pike::session::BranchSummaryRecord> {
 
 template <>
 struct JsonStruct<pike::session::CompactionBoundaryRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::CompactionBoundaryRecord;
     return std::make_tuple(Field("summary", &T::summary),
@@ -250,6 +260,8 @@ struct JsonStruct<pike::session::CompactionBoundaryRecord> {
 
 template <>
 struct JsonStruct<pike::session::LabelRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::LabelRecord;
     return std::make_tuple(Field("targetId", &T::target_id),
@@ -267,6 +279,8 @@ struct JsonStruct<pike::session::SessionInfoRecord> {
 
 template <>
 struct JsonStruct<pike::session::UserBashRecord> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen JSONL camelCase format.
   static constexpr auto Fields() noexcept {
     using T = pike::session::UserBashRecord;
     return std::make_tuple(

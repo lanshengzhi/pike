@@ -68,6 +68,7 @@ struct FieldOptions {
   bool emit_null{false};
   bool omit_empty{false};
   bool non_empty{false};
+  bool allow_non_snake_case{false};
   std::optional<std::int64_t> minimum{};
   std::optional<std::int64_t> maximum{};
   std::optional<double> min_number{};
@@ -274,9 +275,61 @@ void WriteSchemaType(Writer& writer, std::string_view type_name, bool nullable);
     Writer& writer, std::span<const std::string_view> required, bool is_root,
     const SchemaOptions& options);
 
+template <typename T>
+consteval bool StructAllowsNonSnakeCase() noexcept {
+  if constexpr (requires {
+                  {
+                    JsonStruct<T>::kAllowNonSnakeCase
+                  } -> std::convertible_to<bool>;
+                }) {
+    return static_cast<bool>(JsonStruct<T>::kAllowNonSnakeCase);
+  } else if constexpr (requires {
+                         { T::kAllowNonSnakeCase } -> std::convertible_to<bool>;
+                       }) {
+    return static_cast<bool>(T::kAllowNonSnakeCase);
+  } else {
+    return false;
+  }
+}
+
+[[nodiscard]] consteval bool IsSnakeCaseKey(std::string_view key) noexcept {
+  if (key.empty()) {
+    return false;
+  }
+  const unsigned char first = static_cast<unsigned char>(key.front());
+  if (first < 'a' || first > 'z') {
+    return false;
+  }
+  if (key.back() == '_') {
+    return false;
+  }
+  bool prev_underscore = false;
+  for (const char ch : key) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    const bool lower = (c >= 'a' && c <= 'z');
+    const bool digit = (c >= '0' && c <= '9');
+    if (ch == '_') {
+      if (prev_underscore) {
+        return false;
+      }
+      prev_underscore = true;
+    } else if (lower || digit) {
+      prev_underscore = false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 template <typename FieldT>
-consteval bool ValidateSingleField(const FieldT& field) noexcept {
+consteval bool ValidateSingleField(const FieldT& field,
+                                   bool allow_non_snake_case) noexcept {
   if (field.key.empty()) {
+    return false;
+  }
+  if (!allow_non_snake_case && !field.options.allow_non_snake_case &&
+      !IsSnakeCaseKey(field.key)) {
     return false;
   }
   using BaseT = UnwrapOptional<typename FieldT::MemberType>;
@@ -393,10 +446,11 @@ template <JsonWireStruct T>
     std::array<std::string_view, kCount> keys{};
     std::size_t idx = 0;
     bool valid = true;
+    constexpr bool kAllowNonSnakeCase = detail::StructAllowsNonSnakeCase<T>();
     std::apply(
         [&](const auto&... field) {
           (([&] {
-             if (!detail::ValidateSingleField(field)) {
+             if (!detail::ValidateSingleField(field, kAllowNonSnakeCase)) {
                valid = false;
              }
              keys[idx++] = field.key;

@@ -98,4 +98,17 @@ struct JsonStruct<pike::tools::bash_kernel::BashDetailsWire> {
   }
 };
 
+static_assert(IsValidWireStruct<pike::tools::bash_kernel::BudgetUsage>());
+static_assert(IsValidWireStruct<pike::tools::bash_kernel::BashDetailsWire>());
+static_assert([]() consteval {
+  for (const auto key :
+       WireStructKeys<pike::tools::bash_kernel::BashDetailsWire>()) {
+    if (key == "body" || key == "output" || key == "stdout" ||
+        key == "stderr" || key == "content") {
+      return false;
+    }
+  }
+  return true;
+}());
+
 }  // namespace pike::json

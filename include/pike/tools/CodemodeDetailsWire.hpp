@@ -145,4 +145,23 @@ struct JsonStruct<pike::tools::codemode::CodemodeDetailsWire> {
   }
 };
 
+static_assert(IsValidWireStruct<pike::tools::codemode::CodemodeCallWire>());
+static_assert(IsValidWireStruct<pike::tools::codemode::CodemodeProgressWire>());
+static_assert(IsValidWireStruct<pike::tools::codemode::CodemodeDetailsWire>());
+static_assert([]() consteval {
+  auto is_body_free = [](const auto& keys) {
+    for (const auto key : keys) {
+      if (key == "body" || key == "output" || key == "stdout" ||
+          key == "stderr" || key == "content" || key == "return_value") {
+        return false;
+      }
+    }
+    return true;
+  };
+  return is_body_free(
+             WireStructKeys<pike::tools::codemode::CodemodeProgressWire>()) &&
+         is_body_free(
+             WireStructKeys<pike::tools::codemode::CodemodeDetailsWire>());
+}());
+
 }  // namespace pike::json

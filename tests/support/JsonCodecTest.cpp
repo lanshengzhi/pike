@@ -113,6 +113,14 @@ struct Leaf {
   }
 };
 
+struct OptOutStructRec {
+  static constexpr bool kAllowNonSnakeCase = true;
+  std::string parent_id{};
+  static constexpr auto JsonFields() {
+    return std::tuple{Field("parentId", &OptOutStructRec::parent_id)};
+  }
+};
+
 struct Root {
   std::string theme{"dark"};
   Leaf nested{};
@@ -559,5 +567,40 @@ TEST_CASE("JsonCodec: round-trip, containers, policies, constraints, schema") {
     CHECK(ms.GetString("description") == "Execution mode");
     REQUIRE(ms.Find("enum").IsArray());
     CHECK(ms.Find("enum").Size() == 2U);
+  }
+
+  SUBCASE("compile-time snake_case key enforcement and explicit opt-out") {
+    struct BadCamelRec {
+      std::string model_id{};
+      static constexpr auto JsonFields() {
+        return std::tuple{Field("modelId", &BadCamelRec::model_id)};
+      }
+    };
+    struct BadDoubleUnderscoreRec {
+      std::string x{};
+      static constexpr auto JsonFields() {
+        return std::tuple{Field("a__b", &BadDoubleUnderscoreRec::x)};
+      }
+    };
+    struct BadLeadingUnderscoreRec {
+      std::string x{};
+      static constexpr auto JsonFields() {
+        return std::tuple{Field("_x", &BadLeadingUnderscoreRec::x)};
+      }
+    };
+    struct OptOutFieldRec {
+      std::string model_id{};
+      static constexpr auto JsonFields() {
+        return std::tuple{Field("modelId", &OptOutFieldRec::model_id,
+                                {.allow_non_snake_case = true})};
+      }
+    };
+    static_assert(!IsValidWireStruct<BadCamelRec>());
+    static_assert(!IsValidWireStruct<BadDoubleUnderscoreRec>());
+    static_assert(!IsValidWireStruct<BadLeadingUnderscoreRec>());
+    static_assert(IsValidWireStruct<OptOutFieldRec>());
+    static_assert(IsValidWireStruct<OptOutStructRec>());
+    CHECK(ToJsonString(OptOutStructRec{.parent_id = "p1"}) ==
+          R"({"parentId":"p1"})");
   }
 }

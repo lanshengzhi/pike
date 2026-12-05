@@ -58,6 +58,8 @@ namespace pike::json {
 
 template <>
 struct JsonStruct<pike::session::ForkableUserMessage> {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen RPC camelCase wire contract.
   static constexpr auto Fields() noexcept {
     using T = pike::session::ForkableUserMessage;
     return std::make_tuple(Field("entryId", &T::entry_id),
@@ -70,6 +72,8 @@ struct JsonStruct<pike::session::ForkableUserMessage> {
 namespace pike::cli::rpc_wire {
 
 struct ImageWire {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen RPC camelCase wire contract.
   std::string type{"image"}, data{}, mimeType{};
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -80,6 +84,8 @@ struct ImageWire {
 };
 
 struct RequestWire {
+  static constexpr bool kAllowNonSnakeCase =
+      true;  // Frozen RPC camelCase wire contract.
   std::optional<std::string> id{}, streamingBehavior{}, parentSession{},
       provider{}, customInstructions{}, job_id{}, outputPath{}, since{}, name{};
   std::string type{}, message{}, modelId{}, level{}, mode{}, command{},

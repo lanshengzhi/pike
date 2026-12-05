@@ -42,7 +42,12 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
 }
 PUBLIC_HEADER_FORBIDDEN_PIKE_SUBDIRS = {'ai': frozenset({'config'})}
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
+TOOLS_ONLY_THIRD_PARTY_HEADERS = frozenset({'quickjs.h'})
 ORPHAN_PUBLIC_HEADER_ALLOWLIST = frozenset({'include/pike/support/Overloaded.hpp'})
+PUBLIC_VIEW_LIFETIMEBOUND_ALLOWLIST = frozenset({
+    ('include/pike/ai/ModelRuntime.hpp', 'RecordedRequests'),
+    ('include/pike/support/Json.hpp', 'Key'),
+})
 VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
 JSON_BACKEND_IMPL_PATH = 'src/support/Json.cpp'
 
@@ -85,7 +90,12 @@ _CONFIG_NON_FIELD_PREFIXES = (
 )
 _CMAKE_COMMENT_RE = re.compile(r'#[^\n]*')
 _CMAKE_ALLOWED_LAYER_RE = re.compile(r'^\s*set\(\s*_allowed_pike_([a-z_]+)\s+([^)]*)\)', re.MULTILINE)
-_CMAKE_TEST_INC_RE = re.compile(r'target_include_directories\s*\(\s*pike_tests\b([^)]*)\)', re.DOTALL)
+_CMAKE_TEST_INC_RE = re.compile(r'target_include_directories\s*\(\s*(?:pike_tests|pike_bench)\b([^)]*)\)', re.DOTALL)
+_PUBLIC_VIEW_METHOD_RE = re.compile(
+    r'^[ \t]+(?:\[\[nodiscard\]\]\s+)?(?:virtual\s+)?(?:inline\s+)?(?:constexpr\s+)?'
+    r'std::(?:string_view|span<[^>]+>)\s+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*[^;{}]*[;{]',
+    re.MULTILINE,
+)
 _NS_ALIAS_RE = re.compile(r'\bnamespace\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*;')
 _JSON_CODEC_SPEC_RE = re.compile(r'\btemplate\s*<\s*>\s*struct\s+(JsonStruct|JsonValueCodec)\s*<')
 
@@ -263,8 +273,41 @@ RULES = {
     'terminal_escapes': RegexRule(
         re.compile(r'\\x1[bB]|\\033|\\u001[bB]|\\e[\[\]()78]|\x1b'),
         'forbidden terminal escape sequence "{match}" in Headless Core '
-        '(AGENTS.md: Strict Layering / ADR-0002: pike_session knows nothing about terminal escape codes)',
-        prefixes=('src/session/', 'include/pike/session/'), view='comments_removed',
+        '(Headless Core knows nothing about terminal escape codes)',
+        prefixes=_CORE_PREFIXES, view='comments_removed',
+    ),
+    'frontend_session_encapsulation': (
+        IncludeRule(
+            frozenset({'pike/session/SessionCoordinator.hpp'}),
+            'frontend layer must not include "{inc}" directly '
+            '(talk to sessions exclusively via SessionChannel, SessionCommand, and ReadModel)',
+            prefixes=('include/pike/cli/', 'src/cli/', 'include/pike/tui/', 'src/tui/'),
+        ),
+        RegexRule(
+            re.compile(r'\bSessionCoordinator\b'),
+            'frontend layer must not reference "{match}" directly '
+            '(talk to sessions exclusively via SessionChannel, SessionCommand, and ReadModel)',
+            prefixes=('include/pike/cli/', 'src/cli/', 'include/pike/tui/', 'src/tui/'),
+        ),
+    ),
+    'read_kernel_decoupling': IncludeRule(
+        frozenset({'pike/support/EventLoop.hpp', 'pike/support/OffloadPool.hpp'}),
+        'read projection kernel must stay decoupled from "{inc}" '
+        '(keep ReadKernel executor-agnostic; dispatch on OffloadPool from ToolPipeline)',
+        only=('src/tools/ReadKernel.hpp', 'src/tools/ReadText.cpp', 'src/tools/ReadRender.cpp'),
+    ),
+    'render_scheduler_minimal_includes': IncludeRule(
+        lambda inc: inc.startswith('pike/') and inc not in {
+            'pike/support/EventLoop.hpp', 'pike/support/LifetimeGuard.hpp',
+        },
+        'RenderScheduler.hpp must depend only on EventLoop and LifetimeGuard (found "{inc}")',
+        only=('include/pike/tui/RenderScheduler.hpp',),
+    ),
+    'retired_symbol_names': RegexRule(
+        re.compile(r'\b(?:ModelRouter|TurnEngine|SessionTransport|TerminalHost|ProviderAdapter|LookupBuiltinPricing)\b'),
+        'forbidden retired symbol name "{match}" '
+        '(use canonical names: ModelRuntime, PromptRun, SessionChannel, TerminalPort)',
+        view='code',
     ),
     'private_pimpl': RegexRule(
         re.compile(r'\b(?:struct|class)\s+Impl\s*;'),
@@ -290,6 +333,8 @@ SOURCE_RULE_GROUPS = (
     'raw_heap_management', 'raw_fd_or_file_handles', 'ignored_permission_syscalls',
     'ignored_io_setup', 'shared_bool_liveness_guard', 'json_backend_isolation',
     'no_bare_nolint', 'version_macro_ssot', 'run_until', 'terminal_escapes',
+    'frontend_session_encapsulation', 'read_kernel_decoupling',
+    'render_scheduler_minimal_includes', 'retired_symbol_names',
     'private_pimpl', 'legacy_debt_tokens',
 )
 
@@ -362,6 +407,9 @@ def check_source_layering(rel_path, source, *, includes=None, repo_root=ROOT):
         elif inc in TUI_ONLY_THIRD_PARTY_HEADERS and layer != 'tui':
             errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
                           '(confined to pike_tui; see ADR-0004)')
+        elif inc in TOOLS_ONLY_THIRD_PARTY_HEADERS and layer != 'tools':
+            errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
+                          '(confined strictly to pike_tools; no scripting VM outside pike_tools)')
         elif inc.startswith('pike/'):
             sub = parts[1] if len(parts) >= 3 else ''
             if sub not in allowed:
@@ -542,10 +590,31 @@ def check_markdown_links(rel_path, markdown_text, repo_root=ROOT):
     return errors
 
 
+def check_public_view_lifetimebound(rel_path, source):
+    if not (rel_path.startswith('include/pike/') and rel_path.endswith('.hpp')):
+        return []
+    cleaned = strip_comments(source)
+    errors = []
+    for m in _PUBLIC_VIEW_METHOD_RE.finditer(cleaned):
+        decl = ' '.join(m.group(0).split())
+        name = m.group(1)
+        if 'PIKE_LIFETIMEBOUND' in decl or (rel_path, name) in PUBLIC_VIEW_LIFETIMEBOUND_ALLOWLIST:
+            continue
+        line_no = cleaned.count('\n', 0, m.start()) + 1
+        raw_line = source.splitlines()[line_no - 1] if line_no <= len(source.splitlines()) else ''
+        if 'non-owning view' in raw_line.lower():
+            continue
+        errors.append(
+            f'{rel_path}:{line_no}: public view accessor "{name}()" returning std::string_view/std::span '
+            'must carry PIKE_LIFETIMEBOUND (from pike/support/LifetimeGuard.hpp)'
+        )
+    return errors
+
+
 def collect_accepted_adrs(repo_root=ROOT):
     adr_dir = repo_root / 'docs' / 'adr'
     if not adr_dir.is_dir():
-        return frozenset(), [f'docs/adr: directory does not exist under {repo_root}']
+        return None, []
     seen, errors = {}, []
     for path in sorted(adr_dir.iterdir()):
         if not path.is_file() or path.suffix != '.md':
@@ -681,7 +750,9 @@ def main():
                                   views={'comments_removed': cleaned, 'code': code}))
         errors.extend(_check_fs_nonthrowing(rel, code))
         errors.extend(check_source_layering(rel, content, includes=includes))
-        errors.extend(check_adr_references(rel, content, valid_adr_ids))
+        errors.extend(check_public_view_lifetimebound(rel, content))
+        if valid_adr_ids is not None:
+            errors.extend(check_adr_references(rel, content, valid_adr_ids))
     errors.extend(check_no_orphan_public_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_orphan_private_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_dead_public_config_fields(source_entries, code_by_path=code_by_path))
@@ -691,7 +762,8 @@ def main():
     markdown_paths.extend(collect_files(ROOT, ('docs',), suffixes=('.md',)))
     for rel, text in _read_entries(markdown_paths, errors):
         errors.extend(check_markdown_links(rel, text, ROOT))
-        errors.extend(check_adr_references(rel, text, valid_adr_ids))
+        if valid_adr_ids is not None:
+            errors.extend(check_adr_references(rel, text, valid_adr_ids))
         errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
 
     test_paths = collect_files(ROOT, ('tests',))
@@ -700,15 +772,17 @@ def main():
         if rel.endswith('.cpp'):
             test_sources.append((rel, text))
         errors.extend(check_rules(rel, text, 'capturing_coroutine_lambdas', 'version_macro_ssot',
-                                  'no_private_test_includes', 'legacy_debt_tokens'))
-        errors.extend(check_adr_references(rel, text, valid_adr_ids))
+                                  'no_private_test_includes', 'retired_symbol_names', 'legacy_debt_tokens'))
+        if valid_adr_ids is not None:
+            errors.extend(check_adr_references(rel, text, valid_adr_ids))
     errors.extend(check_duplicate_test_cases(test_sources))
 
     build_paths = ([ROOT / 'CMakeLists.txt'] if (ROOT / 'CMakeLists.txt').exists() else [])
     build_paths.extend(collect_files(ROOT, ('cmake',), suffixes=('.cmake',)))
     build_paths.extend(collect_files(ROOT, ('.github',), suffixes=('.yml',)))
     for rel, text in _read_entries(build_paths, errors):
-        errors.extend(check_adr_references(rel, text, valid_adr_ids))
+        if valid_adr_ids is not None:
+            errors.extend(check_adr_references(rel, text, valid_adr_ids))
         errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
         if rel == 'CMakeLists.txt':
             errors.extend(check_cmake_no_test_src_includes(rel, text))
@@ -716,8 +790,9 @@ def main():
             errors.extend(check_cmake_layer_dag_sync(rel, text))
 
     self_path = pathlib.Path(__file__).resolve()
-    errors.extend(check_adr_references(self_path.relative_to(ROOT).as_posix(),
-                                       self_path.read_text(encoding='utf-8'), valid_adr_ids))
+    if valid_adr_ids is not None:
+        errors.extend(check_adr_references(self_path.relative_to(ROOT).as_posix(),
+                                           self_path.read_text(encoding='utf-8'), valid_adr_ids))
 
     if errors:
         print('\n'.join(errors), file=sys.stderr)

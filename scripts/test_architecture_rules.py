@@ -61,6 +61,8 @@ RULE_CASES = (
         ('pike_ai must not include pike_session', 'src/ai/AnthropicProtocolAdapter.cpp', '#include "pike/session/ConversationRecord.hpp"\n', 'pike_ai must not include'),
         ('pike_tools must not include pike_session', 'src/tools/ToolPipeline.cpp', '#include "pike/session/ReadModel.hpp"\n', 'pike_tools must not include'),
         ('pike_session must not include md4c or utf8proc', 'src/session/ReadModel.cpp', '#include <md4c.h>\n', 'pike_session must not include'),
+        ('pike_session must not include quickjs.h', 'src/session/ReadModel.cpp', '#include <quickjs.h>\n', 'confined strictly to pike_tools'),
+        ('pike_tools may include quickjs.h privately', 'src/tools/CodemodeWorker.cpp', '#include <quickjs.h>\n', None),
         ('frontend may include sanctioned session protocol headers', 'src/tui/TuiApp.cpp',
          '#include "pike/session/SessionCoordinator.hpp"\n#include "pike/session/SessionCommand.hpp"\n'
          '#include "pike/session/ReadModel.hpp"\n#include "pike/session/SessionDirectory.hpp"\n'
@@ -106,6 +108,34 @@ RULE_CASES = (
         ('comments in pike_session mentioning escape codes are allowed', 'src/session/ReadModel.cpp', '// Never emit \\x1b[31m in pike_session\nconst char* ok = "plain";\n', None),
         ('pike_session rejects hex escape literal', 'src/session/ReadModel.cpp', 'const char* bad = "\\x1b[31mred\\x1b[0m";\n', 'forbidden terminal escape sequence'),
         ('pike_session rejects octal escape literal', 'include/pike/session/ReadModel.hpp', 'constexpr const char* kBad = "\\033[0m";\n', 'forbidden terminal escape sequence'),
+        ('pike_tools rejects hex escape literal across Headless Core', 'src/tools/BuiltinFileTools.cpp', 'const char* bad = "\\x1b[32mok";\n', 'forbidden terminal escape sequence'),
+    )),
+    ('frontend_session_encapsulation', (
+        ('SessionChannel composition root may include SessionCoordinator', 'src/frontend/SessionChannel.cpp', '#include "pike/session/SessionCoordinator.hpp"\n', None),
+        ('pike_cli must not include SessionCoordinator', 'src/cli/RpcMode.cpp', '#include "pike/session/SessionCoordinator.hpp"\n', 'SessionChannel'),
+        ('pike_tui must not reference SessionCoordinator', 'src/tui/TuiController.cpp', 'void f(SessionCoordinator& s) { (void)s; }\n', 'SessionChannel'),
+    )),
+    ('read_kernel_decoupling', (
+        ('ReadKernel must not include EventLoop or OffloadPool', 'src/tools/ReadText.cpp', '#include "pike/support/EventLoop.hpp"\n', 'decoupled'),
+        ('ToolPipeline may include EventLoop', 'src/tools/ToolPipeline.cpp', '#include "pike/support/EventLoop.hpp"\n', None),
+    )),
+    ('render_scheduler_minimal_includes', (
+        ('RenderScheduler may include EventLoop and LifetimeGuard', 'include/pike/tui/RenderScheduler.hpp',
+         '#include "pike/support/EventLoop.hpp"\n#include "pike/support/LifetimeGuard.hpp"\n', None),
+        ('RenderScheduler rejects extra pike headers', 'include/pike/tui/RenderScheduler.hpp',
+         '#include "pike/session/ReadModel.hpp"\n', 'EventLoop and LifetimeGuard'),
+    )),
+    ('retired_symbol_names', (
+        ('rejects retired glossary symbol names in code', 'src/ai/ModelRuntime.cpp', 'struct ModelRouter {};\n', 'ModelRouter'),
+        ('allows canonical names', 'src/ai/ModelRuntime.cpp', 'struct ModelRuntime {};\n', None),
+    )),
+    ('public_view_lifetimebound', (
+        ('public view accessor with PIKE_LIFETIMEBOUND passes', 'include/pike/frontend/SessionChannel.hpp',
+         'class SessionChannel {\n public:\n  [[nodiscard]] std::string_view SessionDir() const noexcept PIKE_LIFETIMEBOUND;\n};\n', None),
+        ('public view accessor without PIKE_LIFETIMEBOUND fails', 'include/pike/frontend/SessionChannel.hpp',
+         'class SessionChannel {\n public:\n  [[nodiscard]] std::string_view SessionDir() const noexcept;\n};\n', 'PIKE_LIFETIMEBOUND'),
+        ('non-owning view comment opt-out passes', 'include/pike/support/Cursor.hpp',
+         'class Cursor {\n public:\n  [[nodiscard]] std::string_view Key() const noexcept;  // non-owning view\n};\n', None),
     )),
     ('markdown_links', (
         ('valid relative links, external urls, anchors, and code blocks pass', 'AGENTS.md',
@@ -227,6 +257,7 @@ RULE_CASES = (
     ('cmake_no_test_src_includes', (
         ('pike_tests may include tests/support', 'CMakeLists.txt', 'target_include_directories(pike_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)\n', None),
         ('pike_tests must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'ADR-0011'),
+        ('pike_bench must not include src/', 'CMakeLists.txt', 'target_include_directories(pike_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)\n', 'ADR-0011'),
     )),
     ('no_orphan_public_headers', (
         ('public header included by src/ and allowlisted Overloaded.hpp pass', [
@@ -341,6 +372,7 @@ class ArchitectureRulesTest(unittest.TestCase):
     def test_adr_status_and_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
+            self.assertEqual(rules.collect_accepted_adrs(root), (None, []))
             adr = root / 'docs' / 'adr'
             adr.mkdir(parents=True)
             (adr / '0001-reactor.md').write_text('# ADR-0001: Reactor\n\n- Status: accepted\n', encoding='utf-8')

@@ -263,6 +263,16 @@ struct WorkerCompleteWire {
   }
 };
 
+static_assert([]() consteval {
+  for (const auto& [code, name] : kScriptStopNames) {
+    if (!IsKnownCodemodeScriptStop(name) || ParseScriptStopName(name) != code ||
+        ScriptStopName(code) != name) {
+      return false;
+    }
+  }
+  return true;
+}());
+
 static_assert(pike::json::IsValidWireStruct<CallableToolEntryWire>());
 static_assert(pike::json::IsValidWireStruct<HostStartScriptWire>());
 static_assert(pike::json::IsValidWireStruct<WorkerToolCallWire>());
