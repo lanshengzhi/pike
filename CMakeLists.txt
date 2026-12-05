@@ -8,7 +8,10 @@ cmake_minimum_required(VERSION 3.25)
 find_program(PIKE_CCACHE_PROGRAM ccache)
 if(PIKE_CCACHE_PROGRAM)
   # Rewrite absolute paths inside source/build trees to relative paths so
-  # ccache shares PCH and Unity objects across git worktrees and build dirs.
+  # ccache shares Unity objects across git worktrees and build dirs. PCH compiles
+  # are excluded (see pike_pch_std below): a cached PCH records the producing
+  # worktree's absolute anchor-TU path and fails -Winvalid-pch once that worktree
+  # is deleted.
   set(_pike_ccache_base_dir "${CMAKE_SOURCE_DIR}")
   string(FIND "${CMAKE_BINARY_DIR}/" "${CMAKE_SOURCE_DIR}/" _pike_bin_in_src)
   if(NOT _pike_bin_in_src EQUAL 0)
@@ -127,6 +130,31 @@ if(PIKE_USE_PCH)
   add_library(pike_pch_std STATIC "${_pike_pch_stub}")
   target_link_libraries(pike_pch_std PRIVATE pike_compile_options)
   target_precompile_headers(pike_pch_std PRIVATE ${_PIKE_STD_PCH_HEADERS})
+  # Bypass ccache for the PCH target: one anchor TU per build tree, negligible
+  # cost, and it can never serve a cross-worktree poisoned PCH.
+  if(PIKE_CCACHE_PROGRAM)
+    set_target_properties(pike_pch_std PROPERTIES
+      C_COMPILER_LAUNCHER "" CXX_COMPILER_LAUNCHER "")
+  endif()
+
+  # Test PCH anchor (std + doctest) living in its own target for the same reason:
+  # pike_tests reuses it via REUSE_FROM and keeps ccache for its real sources.
+  # It must carry the same compile definitions as pike_tests so the frozen doctest
+  # AST matches consumer command lines.
+  add_library(pike_pch_tests STATIC "${_pike_pch_stub}")
+  target_link_libraries(pike_pch_tests PRIVATE pike_compile_options doctest::doctest)
+  target_compile_definitions(pike_pch_tests PRIVATE
+    DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    DOCTEST_COUNTER=__COUNTER__
+  )
+  target_precompile_headers(pike_pch_tests PRIVATE
+    ${_PIKE_STD_PCH_HEADERS}
+    <doctest/doctest.h>
+  )
+  if(PIKE_CCACHE_PROGRAM)
+    set_target_properties(pike_pch_tests PROPERTIES
+      C_COMPILER_LAUNCHER "" CXX_COMPILER_LAUNCHER "")
+  endif()
 endif()
 
 function(pike_enable_fast_build target pch_kind)
@@ -147,10 +175,9 @@ function(pike_enable_fast_build target pch_kind)
     if("${pch_kind}" STREQUAL "STD")
       target_precompile_headers(${target} REUSE_FROM pike_pch_std)
     elseif("${pch_kind}" STREQUAL "TESTS")
-      target_precompile_headers(${target} PRIVATE
-        ${_PIKE_STD_PCH_HEADERS}
-        <doctest/doctest.h>
-      )
+      # Reuse the dedicated pike_pch_tests anchor (which bypasses ccache, see
+      # above) instead of a per-target PCH ccache could poison across worktrees.
+      target_precompile_headers(${target} REUSE_FROM pike_pch_tests)
     endif()
   endif()
 endfunction()
