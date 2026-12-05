@@ -418,7 +418,7 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
 
     ToolHarness v{
         {.selection = {.cli_tools = std::vector<std::string>{"-edit"},
-                       .exclude_tools = {"write", "mcp__blocked__*"}}}};
+                       .exclude_tools = {"write", "grep", "mcp__blocked__*"}}}};
     v.Register(MakeStaticDynamicTool("custom_model_only", "ok",
                                      ToolExposure::kModelOnly));
     v.Register(

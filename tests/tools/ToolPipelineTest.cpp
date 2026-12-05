@@ -129,7 +129,8 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
                                      ToolExposure::kDeferred));
     h.pipeline.ConfigureToolSelection(
         {.settings_default_tools = S{"+mcp__extra__ping", "-write"}});
-    for (std::string_view on : {"read", "edit", "bash", "mcp__extra__ping"}) {
+    for (std::string_view on :
+         {"read", "edit", "bash", "grep", "find", "mcp__extra__ping"}) {
       CAPTURE(on);
       CHECK(h.HasActive(on));
     }
@@ -148,15 +149,29 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
                     .selection = {.settings_default_tools = S{"-write"}}}};
     CHECK(bg.HasActive("bash_stop"));
     CHECK(bg.HasActive("read"));
+    CHECK(bg.HasActive("grep"));
+    CHECK(bg.HasActive("find"));
     CHECK_FALSE(bg.HasActive("write"));
+
+    ToolHarness modified{
+        {.selection = {.settings_default_tools = S{"-grep", "-find", "+ls"}}}};
+    CHECK(modified.HasActive("read"));
+    CHECK(modified.HasActive("ls"));
+    CHECK_FALSE(modified.HasActive("grep"));
+    CHECK_FALSE(modified.HasActive("find"));
+
+    ToolHarness no_builtins{
+        {.selection = {.no_builtin_tools = true,
+                       .settings_default_tools = S{"+grep", "+find"}}}};
+    CHECK(no_builtins.pipeline.ToolSchemas().empty());
 
     ToolHarness s;
     const auto scs = s.pipeline.ToolSchemas();
-    REQUIRE(scs.size() == 5);
+    REQUIRE(scs.size() == 7);
     std::set<std::string> names;
     for (const auto& x : scs) names.insert(x.name);
-    CHECK(names ==
-          std::set<std::string>{"read", "bash", "edit", "write", "codemode"});
+    CHECK(names == std::set<std::string>{"read", "bash", "edit", "write",
+                                         "grep", "find", "codemode"});
     CHECK(RequireField(ToolParameters(s.pipeline, "read"), "properties")
               .Contains("offset"));
     CHECK_FALSE(RequireField(ToolParameters(s.pipeline, "read"), "properties")

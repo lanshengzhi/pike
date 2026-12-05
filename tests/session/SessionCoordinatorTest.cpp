@@ -224,8 +224,26 @@ TEST_CASE(
 
   const auto requests = models.Inference().RecordedRequests();
   REQUIRE(requests.size() == 2);
-  CHECK(requests[0].system == requests[1].system);
-  CHECK(requests[0].tools == requests[1].tools);
+  auto static_prefix_bytes = [](const InferenceRequest& request) {
+    std::string bytes = request.system;
+    for (const auto& tool : request.tools) {
+      bytes.push_back('\0');
+      bytes += tool.name;
+      bytes.push_back('\0');
+      bytes += tool.description;
+      bytes.push_back('\0');
+      bytes += tool.parameters_json;
+    }
+    return bytes;
+  };
+  CHECK(static_prefix_bytes(requests[0]) == static_prefix_bytes(requests[1]));
+  for (std::string_view name : {"grep", "find"}) {
+    CAPTURE(name);
+    const auto tool =
+        std::ranges::find(requests[0].tools, name, &ToolSchema::name);
+    REQUIRE(tool != requests[0].tools.end());
+    CheckContainsNone(tool->parameters_json, {repo_a, repo_b, cwd_a, cwd_b});
+  }
   CHECK_FALSE(requests[0].cache.routing_key.empty());
   CHECK(requests[0].cache.routing_key == requests[1].cache.routing_key);
   CheckContainsAll(requests[0].system,
