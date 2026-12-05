@@ -114,6 +114,19 @@ struct UserBashRecord {
   bool operator==(const UserBashRecord&) const = default;
 };
 
+// Extension-injected message preserved from Pi session files. It participates
+// in model context as a user message without inventing extension semantics.
+struct CustomMessageRecord {
+  static constexpr std::string_view kKind = "custom_message";
+  std::string custom_type{};
+  std::string text{};
+  std::vector<pike::ai::ContentBlock> content_blocks{};
+  bool display{false};
+  std::string details_json{};
+  std::int64_t timestamp_ms{0};
+  bool operator==(const CustomMessageRecord&) const = default;
+};
+
 struct ModelChangeRecord {
   static constexpr std::string_view kKind = "model_change";
   std::string provider{};
@@ -176,9 +189,9 @@ struct SessionInfoRecord {
 using ConversationRecord =
     std::variant<SessionGenesisRecord, RuntimeContextDeltaRecord,
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
-                 UserBashRecord, ModelChangeRecord, ThinkingLevelChangeRecord,
-                 UsageRecord, BranchSummaryRecord, CompactionBoundaryRecord,
-                 LabelRecord, SessionInfoRecord>;
+                 UserBashRecord, CustomMessageRecord, ModelChangeRecord,
+                 ThinkingLevelChangeRecord, UsageRecord, BranchSummaryRecord,
+                 CompactionBoundaryRecord, LabelRecord, SessionInfoRecord>;
 
 namespace variant_detail {
 

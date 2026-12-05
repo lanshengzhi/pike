@@ -93,6 +93,7 @@ struct RequestWire {
   std::vector<ImageWire> images{};
   std::optional<bool> enabled{};
   bool excludeFromContext{false};
+  bool include_compacted{false};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -109,6 +110,7 @@ struct RequestWire {
         Field("enabled", &RequestWire::enabled),
         Field("command", &RequestWire::command),
         Field("excludeFromContext", &RequestWire::excludeFromContext),
+        Field("include_compacted", &RequestWire::include_compacted),
         Field("job_id", &RequestWire::job_id),
         Field("outputPath", &RequestWire::outputPath),
         Field("sessionPath", &RequestWire::sessionPath),
@@ -284,18 +286,37 @@ std::vector<pike::ai::ImageBlock> ConvertImages(
 
 std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
   std::size_t count = 0;
-  for (const auto* rec : pike::session::ActiveLineageRecords(snap)) {
+  for (const auto* rec : pike::session::ActiveContextRecords(snap)) {
     const auto& r = rec->record;
+    if (const auto* boundary =
+            std::get_if<pike::session::CompactionBoundaryRecord>(&r)) {
+      count += boundary->system_checkpoint.has_value() ? 2U : 1U;
+      continue;
+    }
     if (std::holds_alternative<pike::session::SessionGenesisRecord>(r) ||
         std::holds_alternative<pike::session::RuntimeContextDeltaRecord>(r) ||
         std::holds_alternative<pike::session::UserPromptRecord>(r) ||
         std::holds_alternative<pike::session::AssistantTurnRecord>(r) ||
         std::holds_alternative<pike::session::ToolExecutionRecord>(r) ||
-        std::holds_alternative<pike::session::UserBashRecord>(r)) {
+        std::holds_alternative<pike::session::UserBashRecord>(r) ||
+        std::holds_alternative<pike::session::CustomMessageRecord>(r) ||
+        std::holds_alternative<pike::session::BranchSummaryRecord>(r)) {
       ++count;
     }
   }
   return count;
+}
+
+void WriteContextMessageJson(pike::json::Writer& writer,
+                             const pike::session::ReadRecord& rec) {
+  if (const auto* boundary =
+          std::get_if<pike::session::CompactionBoundaryRecord>(&rec.record);
+      boundary && boundary->system_checkpoint.has_value()) {
+    const pike::session::ConversationRecord checkpoint{
+        *boundary->system_checkpoint};
+    (void)pike::session::WriteSessionMessageJson(writer, checkpoint, 0);
+  }
+  (void)pike::session::WriteSessionMessageJson(writer, rec.record, 0);
 }
 
 std::optional<pike::ai::ModelInfo> ResolveActiveModel(
@@ -947,6 +968,7 @@ void RpcSessionHost::Impl::HandleGetStateCmd(const rpc_wire::RequestWire& r) {
     detail::WriteOptNonEmpty(jw, "sessionName", snap.session_name);
     jw.Field("autoCompactionEnabled", snap.auto_compaction_enabled);
     jw.Field("messageCount", headless_detail::CountActiveMessages(snap));
+    jw.Field("unsupported_record_count", snap.unsupported_record_count);
     jw.Field("pendingMessageCount", snap.queued_prompts.size());
     jw.Field("turn_settled", snap.turn_settled());
     jw.Field("quiescent", snap.quiescent());
@@ -1272,9 +1294,12 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
        [](S& s, R r) {
          s.EmitOkData(r.id, r.type, [&](pike::json::Writer& jw) {
            jw.BeginArray("messages");
-           for (const auto* rec :
-                pike::session::ActiveLineageRecords(s.channel.Snapshot())) {
-             (void)pike::session::WriteSessionMessageJson(jw, rec->record, 0);
+           const auto& snap = s.channel.Snapshot();
+           const auto records = r.include_compacted
+                                    ? pike::session::ActiveLineageRecords(snap)
+                                    : pike::session::ActiveContextRecords(snap);
+           for (const auto* rec : records) {
+             headless_detail::WriteContextMessageJson(jw, *rec);
            }
            jw.EndArray();
          });

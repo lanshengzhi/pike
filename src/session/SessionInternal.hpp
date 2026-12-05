@@ -59,6 +59,7 @@ struct SessionSnapshot {
   SessionHeader header{};
   SessionSummary summary{};
   std::vector<StoredRecord> records{};
+  std::size_t unsupported_record_count{0};
 };
 
 using Lineage = std::vector<RecordId>;
@@ -307,6 +308,9 @@ class ConversationHistory {
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
   }
+  [[nodiscard]] std::size_t unsupported_record_count() const noexcept {
+    return unsupported_record_count_;
+  }
   [[nodiscard]] const HistoryEntry* Find(std::string_view record_id) const;
 
  private:
@@ -324,6 +328,7 @@ class ConversationHistory {
   SessionHeader header_{};
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};
+  std::size_t unsupported_record_count_{0};
   std::unordered_map<std::string, std::size_t, TransparentStringHash,
                      std::equal_to<>>
       index_by_id_{};

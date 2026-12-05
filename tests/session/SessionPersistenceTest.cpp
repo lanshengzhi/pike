@@ -229,13 +229,13 @@ TEST_CASE("SessionPersistence: codemode details and verbatim ASCII controls") {
   }
 }
 
-TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
+TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
   EventLoop loop;
   TempDir ws;
   TempSessionDir sdir;
   ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
 
-  SUBCASE("all 13 ConversationRecord variants and Writer helpers") {
+  SUBCASE("all 14 ConversationRecord variants and Writer helpers") {
     CreateDirectories(sdir.path());
     const std::string jsonl = sdir.path() + "/all-records.jsonl";
     const TokenUsage u{
@@ -249,6 +249,14 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
                            ImageBlock{"AAAA", "image/png"}},
         .timestamp_ms = 1700000003000};
     const ModelChangeRecord mc{"openai", "gpt-5"};
+    const CustomMessageRecord custom{
+        .custom_type = "extension-update",
+        .text = "extension context",
+        .content_blocks = {TextBlock{"extension context"},
+                           ImageBlock{"CCCC", "image/png"}},
+        .display = true,
+        .details_json = R"({"source":"extension"})",
+        .timestamp_ms = 1767225601000};
     const CompactionBoundaryRecord cmp{
         "compacted summary", 4, "r5", 2, 12345, u, R"({"mode":"auto"})", gen};
     const std::vector<std::pair<std::string, ConversationRecord>> entries{
@@ -301,6 +309,7 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
         {"r11", cmp},
         {"r12", LabelRecord{"r3", "checkpoint"}},
         {"r13", SessionInfoRecord{"full-roundtrip"}},
+        {"r14", custom},
     };
     std::string body =
         EncodeSessionHeaderJson("sess-all", "2026-01-01T00:00:00.000Z",
@@ -332,6 +341,16 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
       CAPTURE(i);
       CAPTURE(entries[i].first);
       CHECK(snap.records[i].id == entries[i].first);
+      if (i + 1U == entries.size()) {
+        const auto& actual =
+            std::get<CustomMessageRecord>(snap.records[i].record);
+        CHECK(actual.custom_type == custom.custom_type);
+        CHECK(actual.text == custom.text);
+        CHECK(actual.display == custom.display);
+        CHECK(actual.details_json == custom.details_json);
+        CHECK(actual.timestamp_ms == custom.timestamp_ms);
+        CHECK(actual.content_blocks == custom.content_blocks);
+      }
       CHECK(snap.records[i].record == entries[i].second);
     }
     REQUIRE(snap.labels.size() == 1);
@@ -340,8 +359,9 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
 
     CHECK(EncodeSessionMessageJson(gen, 100).has_value());
     CHECK(EncodeSessionMessageJson(up, 100).has_value());
+    CHECK(EncodeSessionMessageJson(custom, 100).has_value());
+    CHECK(EncodeSessionMessageJson(cmp, 100).has_value());
     CHECK_FALSE(EncodeSessionMessageJson(mc, 100).has_value());
-    CHECK_FALSE(EncodeSessionMessageJson(cmp, 100).has_value());
 
     json::Writer w1, w2, w3, w4, w5, w6, w7;
     WriteTokenUsageJson(w1, TokenUsage{.input = 7}, false);
@@ -360,6 +380,41 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
     CHECK(WriteSessionMessageJson(w6, up, 100));
     CHECK(w6.Finish() == *EncodeSessionMessageJson(up, 100));
     CHECK_FALSE(WriteSessionMessageJson(w7, mc, 100));
+  }
+
+  SUBCASE("Pi custom messages larger than 64 KiB join resumed model context") {
+    CreateDirectories(sdir.path());
+    const std::string jsonl = sdir.path() + "/large-custom-message.jsonl";
+    const std::string custom_text(70U * 1024U, 'x');
+    json::Writer custom;
+    custom.BeginObject();
+    custom.Field("type", "custom_message");
+    custom.Field("id", "custom-large");
+    custom.Field("parentId", "");
+    custom.Field("timestamp", "2026-01-01T00:00:01.000Z");
+    custom.Field("customType", "extension-update");
+    custom.Field("content", custom_text);
+    custom.Field("display", false);
+    custom.EndObject();
+    WriteFile(jsonl,
+              EncodeSessionHeaderJson("large-custom",
+                                      "2026-01-01T00:00:00.000Z", ws.Path()) +
+                  "\n" + custom.Finish() + "\n");
+
+    auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("after custom")}});
+    auto c = OpenDurableSession(loop, rt, pipe,
+                                SessionOpenSpec::Open(jsonl, sdir.path()),
+                                {.model = "mock-model"});
+    REQUIRE(c->Snapshot().records.size() == 1U);
+    CHECK(ConversationRecordKind(c->Snapshot().records[0].record) ==
+          "custom_message");
+    REQUIRE(PromptSync(loop, *c, "continue").has_value());
+    REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
+    const auto& messages = rt.Inference().RecordedRequests()[0].messages;
+    REQUIRE(messages.size() == 2U);
+    CHECK(messages[0].role == MessageRole::kUser);
+    CHECK(messages[0].content == custom_text);
+    CHECK(messages[1].content == "continue");
   }
 
   SUBCASE("v1 header IDs, unknown parent remap, and export/clone") {
@@ -383,6 +438,7 @@ TEST_CASE("JSONL codec: all 13 variants, v1 IDs, parent remap, export/clone") {
                                   {.model = "mock-model"});
       const auto& recs = c->Snapshot().records;
       REQUIRE(recs.size() == 2);
+      CHECK(c->Snapshot().unsupported_record_count == 1U);
       CHECK_FALSE(recs[0].id.empty());
       CHECK(recs[0].parent_id.empty());
       CHECK(recs[1].id == "child-1");

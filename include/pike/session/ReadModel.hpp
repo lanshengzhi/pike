@@ -139,6 +139,9 @@ struct ReadModelBase {
   std::string active_cursor{};
   std::vector<std::string> lineage{};
   std::vector<ReadRecord> records{};
+  // Valid persisted entries whose types are not modelled by this runtime.
+  // They are omitted from history with parent remapping, never silently.
+  std::size_t unsupported_record_count{0};
   std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};
@@ -409,6 +412,7 @@ struct SessionReplaced {
   std::string active_cursor{};
   std::vector<std::string> lineage{};
   std::vector<ReadRecord> records{};
+  std::size_t unsupported_record_count{0};
   std::vector<ReadLabel> labels{};
   std::string forked_editor_text{};
   bool operator==(const SessionReplaced&) const = default;
@@ -493,6 +497,12 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // Returns non-owning pointers to the records along `base.lineage`, in lineage
 // order. Pointers remain valid while `base.records` is not mutated.
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
+    const ReadModelBase& base);
+
+// Returns the active branch's effective model-context entries. With no
+// Compaction Boundary this is the full active lineage. Otherwise it contains
+// only the latest boundary, its retained non-genesis suffix, and later entries.
+[[nodiscard]] std::vector<const ReadRecord*> ActiveContextRecords(
     const ReadModelBase& base);
 
 // Cumulative session statistics aggregated over ALL records in `base.records`

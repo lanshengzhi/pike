@@ -47,6 +47,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
             return r.stop_reason != "aborted" && r.stop_reason != "error";
           },
           [](const UserBashRecord& r) { return !r.exclude_from_context; },
+          [](const CustomMessageRecord&) { return true; },
           [](const BranchSummaryRecord& r) { return !r.summary.empty(); },
           [](const SessionGenesisRecord&) { return false; },
           [](const ModelChangeRecord&) { return false; },
@@ -195,6 +196,11 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = "User ran a shell command:\n" + r.command +
                           "\n\nOutput:\n" + r.output;
+          },
+          [&](const CustomMessageRecord& r) {
+            msg.role = pike::ai::MessageRole::kUser;
+            msg.content = r.text;
+            msg.content_blocks = r.content_blocks;
           },
           [&](const BranchSummaryRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
@@ -543,6 +549,7 @@ bool StartsTurn(const ConversationRecord& record) noexcept {
     return !bash->exclude_from_context;
   }
   return std::holds_alternative<UserPromptRecord>(record) ||
+         std::holds_alternative<CustomMessageRecord>(record) ||
          std::holds_alternative<BranchSummaryRecord>(record) ||
          std::holds_alternative<CompactionBoundaryRecord>(record);
 }
@@ -609,6 +616,16 @@ std::string RenderRecord(const ConversationRecord& record,
           [&](const UserBashRecord& v) {
             if (!v.exclude_from_context) {
               text = "User shell: " + v.command + "\nOutput: " + v.output;
+            }
+          },
+          [&](const CustomMessageRecord& v) {
+            text = v.text;
+            if (text.empty()) {
+              for (const pike::ai::ContentBlock& blk : v.content_blocks) {
+                if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+                  text += tb->text;
+                }
+              }
             }
           },
           [&](const BranchSummaryRecord& v) {

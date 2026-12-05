@@ -1042,6 +1042,13 @@ void PopulateTreeNodeRecord(
                 std::to_string((r.tokens_before + 500) / 1000) + "k tokens";
             n.raw_copy_text = r.summary;
           },
+          [&](const pike::session::CustomMessageRecord& r) {
+            n.kind = TreeNodeKind::kCustomMessage;
+            n.role_tag = SanitizeUntrustedOneLine(r.custom_type);
+            n.display_text = preview(r.text);
+            n.raw_copy_text = r.text;
+            n.timestamp_ms = r.timestamp_ms;
+          },
           [&](const pike::session::BranchSummaryRecord& r) {
             n.kind = TreeNodeKind::kBranchSummary;
             n.role_tag = "branch summary";

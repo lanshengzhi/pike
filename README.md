@@ -72,6 +72,7 @@ Source code, `CMakeLists.txt`, and `scripts/check_*.py` are the single source of
 - [AGENTS.md](AGENTS.md) — build, verification, and agent-skill workflow pointers.
 - [GLOSSARY.md](GLOSSARY.md) — canonical domain vocabulary.
 - [CODING_STANDARDS.md](CODING_STANDARDS.md) — non-mechanical code review judgement calls.
+- [docs/rpc.md](docs/rpc.md) — RPC effective-context and resumed-session invariants.
 
 ## Limitations and Non-Goals
 
