@@ -1,0 +1,51 @@
+# Performance regression harnesses
+
+Linux-only, on-demand benchmarks for Pike and (optionally) Pi. They use real PTYs, `/proc`, RPC, and synthetic or explicitly supplied JSONL fixtures. No benchmark runs as part of the normal test gate.
+
+## Safety and defaults
+
+- Pike defaults to `build/release/pike`; Pi comes from `PI_BIN` or `PATH`. Override either with `--pike-bin` / `--pi-bin` (or `PIKE_BIN` / `PI_BIN`).
+- Results default below `build/bench/`. Every run creates an isolated `/tmp/pike-bench-*` tree, redirects `HOME`, XDG state, and agent directories there, and removes it in `finally`. User `~/.pike` and `~/.pi` state is never used.
+- The TUI resize/typing fixture is synthetic by default. `--history-jsonl PATH` can supply another history without embedding a machine-specific path.
+- Real JSONL inputs are opt-in and read-only. The harness hashes originals before and after, verifies each staged/working copy with SHA-256, and removes all copies.
+
+## Runner
+
+From the repository root:
+
+```sh
+# Existing offline build/microbenchmark suite; this delegates to scripts/bench_offline.py.
+python3 scripts/bench/run_bench.py --suite offline -- --no-build
+
+# PTY: cold start, 200/400 tok/s ANSI+CPU, resize PSS swing, keystroke bytes.
+python3 scripts/bench/run_bench.py --suite tui --compare scripts/bench/baselines/v9.json
+
+# Real JSONL cold-load and peak PSS. IDs real_20mb/real_46mb/real_139mb match v9.json.
+python3 scripts/bench/run_bench.py --suite jsonl --compare scripts/bench/baselines/v9.json -- \
+  --sample real_20mb=/path/to/20mb.jsonl \
+  --sample real_46mb=/path/to/46mb.jsonl \
+  --sample real_139mb=/path/to/139mb.jsonl
+
+# Core offline scenarios: process startup, 10/20-way RPC concurrency, abort cleanup.
+python3 scripts/bench/run_bench.py --suite core
+
+# Synthetic 10/20 MiB JSONL plus tool-boundary stress (T1/C1 need an online provider).
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode
+```
+
+`--suite all` runs `offline,tui,jsonl,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
+
+Each harness also supports direct execution and `--help`, for example:
+
+```sh
+python3 scripts/bench/bench_core.py --scenario x1 --help
+python3 scripts/bench/bench_tools.py --only l1 --help
+```
+
+Core `s1`-`s3` and tools `t1`/`c1` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and expect the relevant opencode source tree via `--work-repo`. Core's default `offline` scenario excludes them.
+
+## Baseline comparison
+
+`--compare` recursively compares shared numeric leaves in the selected suite output. Baseline metrics are lower-is-better. A result more than `--threshold-pct` (default 10%) and `--threshold-abs` above its baseline prints `REGRESSION` and exits 1; no shared metrics exits 2. Harness failures propagate their own nonzero status.
+
+`baselines/v9.json` contains only Pike aggregate medians from the v9 TUI and real-JSONL summaries. It intentionally has no session content, individual runs, sample basenames, or local paths. Timing and PSS measurements remain host/kernel/load sensitive; use a controlled idle host and choose a suitable CI threshold.

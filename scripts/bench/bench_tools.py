@@ -1,0 +1,1353 @@
+#!/usr/bin/env python3
+"""Pike (Release, 4169f24) vs Pi Clean Supplemental Benchmark Harness (v3):
+  - C1: codemode multi-file structured aggregation (3 arms, serial)
+  - T1: read & bash extreme boundary stress tests (50MB log, 5MB single-line, 20MB bash spill)
+  - L1: 10MB & 20MB JSONL cold-load recovery (pure offline, 3 repeats each)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+try:
+    from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+except ImportError:  # Direct execution: python3 scripts/bench/bench_tools.py
+    from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+
+PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
+PI_BIN = shutil.which("pi") or "pi"
+OPENCODE_REPO = str(REPO_ROOT)
+PIKE_REPO = str(REPO_ROOT)
+OUT_DIR = REPO_ROOT / "build" / "bench" / "tools"
+FIXTURES_DIR = None
+SESSIONS_DIR = None
+TMP_ROOT = None
+
+PROVIDER = "magpie"
+MODEL = "opencode-go/deepseek-v4.1-flash"
+THINKING = "high"
+
+CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+
+C1_TARGET_DIRS = ["packages/core/src/tool", "packages/core/src/config"]
+
+
+def common_args(
+    profile: str,
+    mode: str,
+    no_session: bool = True,
+    session_path: str | None = None,
+    offline: bool = False,
+) -> list[str]:
+    base_model = ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING]
+    sess: list[str] = []
+    if session_path is not None:
+        sess = ["--session", session_path]
+    elif no_session:
+        sess = ["--no-session"]
+    off = ["--offline"] if offline else []
+    if profile == "pike":
+        return [
+            PIKE_BIN,
+            "--agent-dir", str(TMP_ROOT / "pike-agent"),
+            "--no-context-files", "--no-approve",
+            "--mode",
+            mode,
+            *sess,
+            *off,
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            *base_model,
+        ]
+    if profile == "pi_clean":
+        return [
+            PI_BIN,
+            "--agent-dir", str(TMP_ROOT / "pi-agent"),
+            "--no-context-files",
+            "--mode",
+            mode,
+            *sess,
+            *off,
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            *base_model,
+        ]
+    raise ValueError(f"Unknown profile: {profile}")
+
+
+def read_proc_status(pid: int) -> dict[str, int]:
+    info: dict[str, int] = {}
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(
+                    (
+                        "VmRSS:",
+                        "VmHWM:",
+                        "VmSize:",
+                        "Threads:",
+                        "voluntary_ctxt_switches:",
+                        "nonvoluntary_ctxt_switches:",
+                    )
+                ):
+                    parts = line.split()
+                    info[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        pass
+    return info
+
+
+def read_proc_state(pid: int) -> str | None:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("State:"):
+                    return line.split()[1]
+    except OSError:
+        pass
+    return None
+
+
+def read_proc_pss_kb(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
+def read_proc_stat(pid: int) -> tuple[float, float, float, float] | None:
+    """Returns (utime_s, stime_s, cutime_s, cstime_s)."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            data = f.read()
+        rparen = data.rfind(")")
+        fields = data[rparen + 2 :].split()
+        utime = int(fields[11]) / CLK_TCK
+        stime = int(fields[12]) / CLK_TCK
+        cutime = int(fields[13]) / CLK_TCK
+        cstime = int(fields[14]) / CLK_TCK
+        return (utime, stime, cutime, cstime)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def count_fds(pid: int) -> int:
+    try:
+        return len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        return 0
+
+
+def find_descendants(root_pid: int) -> list[int]:
+    children_map: dict[int, list[int]] = {}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                    data = f.read()
+                rparen = data.rfind(")")
+                ppid = int(data[rparen + 2 :].split()[1])
+                children_map.setdefault(ppid, []).append(pid)
+            except (OSError, IndexError, ValueError):
+                continue
+    except OSError:
+        return []
+    result: list[int] = []
+    stack = list(children_map.get(root_pid, []))
+    while stack:
+        p = stack.pop()
+        result.append(p)
+        stack.extend(children_map.get(p, []))
+    return result
+
+
+def find_procs_with_env_marker(marker_key: str, marker_val: str) -> list[dict[str, Any]]:
+    needle = f"{marker_key}={marker_val}".encode("utf-8")
+    matches: list[dict[str, Any]] = []
+    my_pid = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env_bytes = f.read()
+            if needle not in env_bytes:
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            state = read_proc_state(pid) or "?"
+            matches.append({"pid": pid, "state": state, "cmdline": cmdline})
+        except OSError:
+            continue
+    return matches
+
+
+class ProcSampler:
+    def __init__(self, pid: int, interval_s: float = 0.015, record_timeline: bool = False):
+        self.pid = pid
+        self.interval_s = interval_s
+        self.record_timeline = record_timeline
+        self.stop_event = threading.Event()
+        self.t0 = time.perf_counter()
+        self.phase = "run"
+
+        self.rss_samples_kb: list[int] = []
+        self.pss_samples_kb: list[int] = []
+        self.tree_rss_samples_kb: list[int] = []
+        self.max_hwm_kb = 0
+        self.max_threads = 0
+        self.max_fds = 0
+        self.max_children = 0
+        self.last_stat: tuple[float, float, float, float] | None = None
+        self.last_status: dict[str, int] = {}
+        self.timeline: list[dict[str, Any]] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._sample_once()
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self._thread.join(timeout=2.0)
+
+    def _sample_once(self) -> None:
+        st = read_proc_status(self.pid)
+        if not st:
+            return
+        self.last_status = st
+        rss = st.get("VmRSS", 0)
+        hwm = st.get("VmHWM", 0)
+        threads = st.get("Threads", 0)
+        fds = count_fds(self.pid)
+        pss = read_proc_pss_kb(self.pid)
+        cpu = read_proc_stat(self.pid)
+        if cpu is not None:
+            self.last_stat = cpu
+
+        desc = find_descendants(self.pid)
+        child_rss = 0
+        for cpid in desc:
+            cst = read_proc_status(cpid)
+            child_rss += cst.get("VmRSS", 0)
+        tree_rss = rss + child_rss
+
+        self.rss_samples_kb.append(rss)
+        if pss is not None:
+            self.pss_samples_kb.append(pss)
+        self.tree_rss_samples_kb.append(tree_rss)
+        self.max_hwm_kb = max(self.max_hwm_kb, hwm, rss)
+        self.max_threads = max(self.max_threads, threads)
+        self.max_fds = max(self.max_fds, fds)
+        self.max_children = max(self.max_children, len(desc))
+
+        if self.record_timeline:
+            self.timeline.append(
+                {
+                    "t_s": round(time.perf_counter() - self.t0, 3),
+                    "phase": self.phase,
+                    "self_rss_mb": round(rss / 1024, 2),
+                    "self_pss_mb": round(pss / 1024, 2) if pss is not None else None,
+                    "tree_rss_mb": round(tree_rss / 1024, 2),
+                    "threads": threads,
+                    "fds": fds,
+                    "children": len(desc),
+                    "self_cpu_s": round((cpu[0] + cpu[1]), 4) if cpu else None,
+                    "child_cpu_s": round((cpu[2] + cpu[3]), 4) if cpu else None,
+                }
+            )
+
+    def _run(self) -> None:
+        while not self.stop_event.is_set():
+            self._sample_once()
+            self.stop_event.wait(self.interval_s)
+
+    def summary(self, wall_s: float) -> dict[str, Any]:
+        utime, stime, cutime, cstime = self.last_stat or (0.0, 0.0, 0.0, 0.0)
+        self_cpu = utime + stime
+        child_cpu = cutime + cstime
+        first_rss = self.rss_samples_kb[0] if self.rss_samples_kb else 0
+        min_rss = min(self.rss_samples_kb) if self.rss_samples_kb else 0
+        peak_pss = max(self.pss_samples_kb) if self.pss_samples_kb else None
+        return {
+            "self_start_rss_mb": round(first_rss / 1024, 2),
+            "self_min_rss_mb": round(min_rss / 1024, 2),
+            "self_peak_rss_mb": round(self.max_hwm_kb / 1024, 2),
+            "self_delta_rss_mb": round((self.max_hwm_kb - min_rss) / 1024, 2) if self.rss_samples_kb else 0.0,
+            "self_mean_rss_mb": round(statistics.mean(self.rss_samples_kb) / 1024, 2) if self.rss_samples_kb else 0.0,
+            "self_end_rss_mb": round(self.rss_samples_kb[-1] / 1024, 2) if self.rss_samples_kb else 0.0,
+            "self_peak_pss_mb": round(peak_pss / 1024, 2) if peak_pss is not None else None,
+            "self_delta_pss_mb": round((peak_pss - min(self.pss_samples_kb)) / 1024, 2) if peak_pss is not None else None,
+            "self_mean_pss_mb": round(statistics.mean(self.pss_samples_kb) / 1024, 2) if self.pss_samples_kb else None,
+            "self_end_pss_mb": round(self.pss_samples_kb[-1] / 1024, 2) if self.pss_samples_kb else None,
+            "tree_peak_rss_mb": round(max(self.tree_rss_samples_kb) / 1024, 2) if self.tree_rss_samples_kb else 0.0,
+            "self_utime_ms": round(utime * 1000, 1),
+            "self_stime_ms": round(stime * 1000, 1),
+            "self_cpu_ms": round(self_cpu * 1000, 1),
+            "self_cpu_pct": round((self_cpu / wall_s) * 100, 2) if wall_s > 0 else 0.0,
+            "child_cpu_ms": round(child_cpu * 1000, 1),
+            "total_cpu_ms": round((self_cpu + child_cpu) * 1000, 1),
+            "max_threads": self.max_threads,
+            "max_fds": self.max_fds,
+            "max_children": self.max_children,
+            "vol_ctx_switches": self.last_status.get("voluntary_ctxt_switches", 0),
+            "nonvol_ctx_switches": self.last_status.get("nonvoluntary_ctxt_switches", 0),
+            "samples": len(self.rss_samples_kb),
+        }
+
+
+def extract_tool_result_text(evt: dict[str, Any]) -> str:
+    res = evt.get("result")
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        content = res.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(item.get("text", ""))
+            return "".join(parts)
+        if isinstance(content, str):
+            return content
+    return ""
+
+
+def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
+    agent_start_s: float | None = None
+    first_token_s: float | None = None
+    first_text_s: float | None = None
+    first_thinking_s: float | None = None
+    turns = 0
+    tool_calls: dict[str, int] = {}
+    tool_errors = 0
+    tool_errors_by_name: dict[str, int] = {}
+    tool_durations_ms: list[float] = []
+    tool_records: list[dict[str, Any]] = []
+    active_tools: dict[str, dict[str, Any]] = {}
+
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    total_cache_write = 0
+    total_reasoning = 0
+    total_tokens = 0
+    total_cost = 0.0
+    per_turn_usage: list[dict[str, Any]] = []
+    stop_reason: str | None = None
+    last_assistant_text = ""
+    thinking_chars = 0
+    text_chars = 0
+
+    for rel_s, evt in events:
+        etype = evt.get("type")
+        if etype == "agent_start" and agent_start_s is None:
+            agent_start_s = rel_s
+        elif etype == "turn_start":
+            turns += 1
+        elif etype == "message_update":
+            ame = evt.get("assistantMessageEvent") or {}
+            atype = ame.get("type")
+            if atype in ("text_delta", "thinking_delta", "toolcall_start", "toolcall_delta"):
+                if first_token_s is None:
+                    first_token_s = rel_s
+            if atype == "text_delta":
+                delta = ame.get("delta", "")
+                if delta and first_text_s is None:
+                    first_text_s = rel_s
+                text_chars += len(delta)
+            elif atype == "thinking_delta":
+                delta = ame.get("delta", "")
+                if delta and first_thinking_s is None:
+                    first_thinking_s = rel_s
+                thinking_chars += len(delta)
+        elif etype == "tool_execution_start":
+            tname = evt.get("toolName") or evt.get("name") or "unknown"
+            tid = evt.get("toolCallId") or f"{tname}-{len(active_tools)}"
+            tool_calls[tname] = tool_calls.get(tname, 0) + 1
+            active_tools[tid] = {
+                "id": tid,
+                "name": tname,
+                "start_s": rel_s,
+                "args": evt.get("args"),
+            }
+        elif etype == "tool_execution_end":
+            tid = evt.get("toolCallId") or ""
+            tname = evt.get("toolName") or evt.get("name") or "unknown"
+            dur_ms = None
+            args_obj = None
+            if tid in active_tools:
+                info = active_tools.pop(tid)
+                tname = info["name"]
+                args_obj = info["args"]
+                dur_ms = round((rel_s - info["start_s"]) * 1000.0, 2)
+                tool_durations_ms.append(dur_ms)
+            is_err = bool(evt.get("isError"))
+            if is_err:
+                tool_errors += 1
+                tool_errors_by_name[tname] = tool_errors_by_name.get(tname, 0) + 1
+            res_text = extract_tool_result_text(evt)
+            res_details = (evt.get("result") or {}).get("details") if isinstance(evt.get("result"), dict) else None
+            tool_records.append(
+                {
+                    "toolCallId": tid,
+                    "name": tname,
+                    "duration_ms": dur_ms,
+                    "is_error": is_err,
+                    "result_bytes": len(res_text.encode("utf-8")),
+                    "result_chars": len(res_text),
+                    "result_lines": len(res_text.splitlines()),
+                    "result_preview_head": res_text[:600],
+                    "result_preview_tail": res_text[-600:] if len(res_text) > 600 else "",
+                    "details": res_details,
+                    "args_preview": json.dumps(args_obj, ensure_ascii=False)[:400] if args_obj is not None else None,
+                }
+            )
+        elif etype == "turn_end":
+            msg = evt.get("message") or {}
+            usage = msg.get("usage") or {}
+            if usage:
+                inp = int(usage.get("input", 0) or 0)
+                outp = int(usage.get("output", 0) or 0)
+                cr = int(usage.get("cacheRead", 0) or 0)
+                cw = int(usage.get("cacheWrite", 0) or 0)
+                reas = int(usage.get("reasoning", 0) or 0)
+                tot = int(usage.get("totalTokens", 0) or (inp + outp + cr + cw))
+                cost_obj = usage.get("cost") or {}
+                cost = float(cost_obj.get("total", 0.0) or 0.0)
+                total_input += inp
+                total_output += outp
+                total_cache_read += cr
+                total_cache_write += cw
+                total_reasoning += reas
+                total_tokens += tot
+                total_cost += cost
+                turn_prompt = inp + cr
+                turn_hit = round((cr / turn_prompt) * 100, 1) if turn_prompt > 0 else 0.0
+                per_turn_usage.append(
+                    {
+                        "input": inp,
+                        "output": outp,
+                        "cacheRead": cr,
+                        "cacheWrite": cw,
+                        "reasoning": reas,
+                        "totalTokens": tot,
+                        "cache_hit_pct": turn_hit,
+                        "cost": cost,
+                    }
+                )
+            if msg.get("stopReason"):
+                stop_reason = msg.get("stopReason")
+            content = msg.get("content")
+            if isinstance(content, list):
+                txt = "".join(
+                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                )
+                if txt.strip():
+                    last_assistant_text = txt
+            elif isinstance(content, str) and content.strip():
+                last_assistant_text = content
+
+    total_prompt_tokens = total_input + total_cache_read
+    cache_hit_pct = round((total_cache_read / total_prompt_tokens) * 100, 1) if total_prompt_tokens > 0 else 0.0
+    steady_turns = per_turn_usage[1:]
+    steady_cr = sum(u["cacheRead"] for u in steady_turns)
+    steady_inp = sum(u["input"] for u in steady_turns)
+    steady_hit_pct = round((steady_cr / (steady_cr + steady_inp)) * 100, 1) if (steady_cr + steady_inp) > 0 else 0.0
+
+    return {
+        "agent_start_ms": round(agent_start_s * 1000, 1) if agent_start_s is not None else None,
+        "ttft_ms": round(first_token_s * 1000, 1) if first_token_s is not None else None,
+        "first_thinking_ms": round(first_thinking_s * 1000, 1) if first_thinking_s is not None else None,
+        "first_text_ms": round(first_text_s * 1000, 1) if first_text_s is not None else None,
+        "turns": turns,
+        "total_tool_calls": sum(tool_calls.values()),
+        "tool_calls_by_name": tool_calls,
+        "tool_errors": tool_errors,
+        "tool_errors_by_name": tool_errors_by_name,
+        "tool_exec_total_ms": round(sum(tool_durations_ms), 2),
+        "tool_records": tool_records,
+        "tokens": {
+            "input": total_input,
+            "output": total_output,
+            "cache_read": total_cache_read,
+            "cache_write": total_cache_write,
+            "reasoning": total_reasoning,
+            "total": total_tokens,
+            "cache_hit_pct": cache_hit_pct,
+            "steady_cache_hit_pct": steady_hit_pct,
+        },
+        "reported_cost_usd": round(total_cost, 6),
+        "per_turn_usage": per_turn_usage,
+        "stop_reason": stop_reason,
+        "thinking_chars": thinking_chars,
+        "text_chars": text_chars,
+        "final_text": last_assistant_text,
+    }
+
+
+def run_print_scenario(
+    scenario_id: str,
+    profile: str,
+    prompt: str,
+    cwd: str,
+    timeout_s: int = 300,
+    env_extra: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    cmd = [*common_args(profile, mode="json", no_session=True), "-p", prompt]
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = OUT_DIR / f"{scenario_id}.jsonl"
+    err_path = OUT_DIR / f"{scenario_id}.err"
+    ans_path = OUT_DIR / f"{scenario_id}.answer.md"
+
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdout and proc.stderr
+    sampler = ProcSampler(proc.pid, interval_s=0.015, record_timeline=True)
+    sampler.start()
+
+    events: list[tuple[float, dict[str, Any]]] = []
+    stderr_chunks: list[bytes] = []
+
+    def read_stderr() -> None:
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    err_thread = threading.Thread(target=read_stderr, daemon=True)
+    err_thread.start()
+
+    timed_out = False
+    raw_lines: list[bytes] = []
+    buf = b""
+    while True:
+        if time.perf_counter() - t0 > timeout_s:
+            timed_out = True
+            proc.kill()
+            break
+        r, _, _ = select.select([proc.stdout], [], [], 0.2)
+        if r:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                raw_lines.append(line)
+                now = time.perf_counter() - t0
+                try:
+                    evt = json.loads(line.decode("utf-8", errors="replace"))
+                    events.append((now, evt))
+                except json.JSONDecodeError:
+                    pass
+        elif proc.poll() is not None:
+            rest = proc.stdout.read()
+            if rest:
+                buf += rest
+                for line in buf.splitlines():
+                    raw_lines.append(line)
+                    now = time.perf_counter() - t0
+                    try:
+                        evt = json.loads(line.decode("utf-8", errors="replace"))
+                        events.append((now, evt))
+                    except json.JSONDecodeError:
+                        pass
+            break
+
+    proc.wait()
+    wall_s = time.perf_counter() - t0
+    sampler.stop()
+    err_thread.join(timeout=2.0)
+
+    log_path.write_bytes(b"\n".join(raw_lines) + b"\n")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    err_path.write_text(stderr_text, encoding="utf-8")
+
+    parsed = parse_jsonl_events(events)
+    ans_path.write_text(parsed["final_text"], encoding="utf-8")
+    proc_stats = sampler.summary(wall_s)
+
+    (OUT_DIR / f"{scenario_id}.timeline.json").write_text(json.dumps(sampler.timeline), encoding="utf-8")
+    return {
+        "scenario": scenario_id,
+        "profile": profile,
+        "rc": proc.returncode,
+        "timed_out": timed_out,
+        "wall_s": round(wall_s, 2),
+        "proc": proc_stats,
+        "agent": {k: v for k, v in parsed.items() if k != "final_text"},
+        "answer_chars": len(parsed["final_text"]),
+        "answer_preview": parsed["final_text"][:1000],
+        "stderr_len": len(stderr_text),
+        "log_path": str(log_path),
+        "answer_path": str(ans_path),
+    }
+
+
+# ==============================================================================
+# Scenario L1: Large History JSONL Cold-Load Recovery (10 MB & 20 MB, offline)
+# ==============================================================================
+def build_synthetic_session_jsonl(path: Path, target_mb: int) -> dict[str, Any]:
+    target_bytes = target_mb * 1024 * 1024
+    session_id = str(uuid.uuid4())
+    base_ts_ms = 1796300000000
+
+    records: list[dict[str, Any]] = [
+        {
+            "type": "session",
+            "version": 3,
+            "id": session_id,
+            "timestamp": "2026-12-04T00:00:00.000Z",
+            "cwd": OPENCODE_REPO,
+        },
+        {
+            "type": "model_change",
+            "id": "e0000001",
+            "parentId": None,
+            "timestamp": "2026-12-04T00:00:00.100Z",
+            "provider": PROVIDER,
+            "modelId": MODEL,
+        },
+        {
+            "type": "thinking_level_change",
+            "id": "e0000002",
+            "parentId": "e0000001",
+            "timestamp": "2026-12-04T00:00:00.101Z",
+            "thinkingLevel": THINKING,
+        },
+    ]
+
+    prev_id = "e0000002"
+    entry_idx = 3
+    message_count = 0
+    turn_idx = 0
+
+    def next_id() -> str:
+        nonlocal entry_idx
+        eid = f"e{entry_idx:07x}"
+        entry_idx += 1
+        return eid
+
+    def fmt_ts(offset_ms: int) -> str:
+        secs = offset_ms // 1000
+        ms = offset_ms % 1000
+        hh = (secs // 3600) % 24
+        mm = (secs // 60) % 60
+        ss = secs % 60
+        return f"2026-12-04T{hh:02d}:{mm:02d}:{ss:02d}.{ms:03d}Z"
+
+    code_lines = [
+        f"  {ln:3d}→ export function processSegment_{ln:02d}(ctx: Context, payload: ReadonlyArray<string>): Result {{"
+        f" const acc = payload.map((x, idx) => `${{ctx.id}}:${{idx}}:${{x.trim()}}`); return {{ ok: true, count: acc.length, data: acc }}; }}"
+        for ln in range(1, 24)
+    ]
+    tool_result_code_block = "\n".join(code_lines)
+
+    buf_lines: list[str] = [json.dumps(r, separators=(",", ":")) for r in records]
+    current_bytes = sum(len(x) + 1 for x in buf_lines)
+
+    while current_bytes < target_bytes:
+        turn_idx += 1
+        t_off = turn_idx * 4000
+
+        uid = next_id()
+        u_rec = {
+            "type": "message",
+            "id": uid,
+            "parentId": prev_id,
+            "timestamp": fmt_ts(t_off),
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Turn {turn_idx}: Inspect packages/core/src/session/segment_{turn_idx}.ts and summarize the handler flow, error propagation, and state transitions.",
+                    }
+                ],
+                "timestamp": base_ts_ms + t_off,
+            },
+        }
+        prev_id = uid
+        message_count += 1
+        s = json.dumps(u_rec, separators=(",", ":"))
+        buf_lines.append(s)
+        current_bytes += len(s) + 1
+
+        aid1 = next_id()
+        call_id = f"call_{turn_idx:06d}"
+        a1_rec = {
+            "type": "message",
+            "id": aid1,
+            "parentId": prev_id,
+            "timestamp": fmt_ts(t_off + 900),
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": f"Analyzing turn {turn_idx}. I need to inspect packages/core/src/session/segment_{turn_idx}.ts to verify exported functions, error handling paths, and state mutations before summarizing.",
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": call_id,
+                        "name": "read",
+                        "arguments": {
+                            "path": f"packages/core/src/session/segment_{turn_idx}.ts",
+                            "offset": 1,
+                            "limit": 200,
+                        },
+                    },
+                ],
+                "provider": PROVIDER,
+                "model": MODEL,
+                "usage": {
+                    "input": 420 + (turn_idx % 80),
+                    "output": 95,
+                    "cacheRead": 12000 + turn_idx * 40,
+                    "cacheWrite": 0,
+                    "totalTokens": 12515 + turn_idx * 40,
+                },
+                "stopReason": "toolUse",
+                "timestamp": base_ts_ms + t_off + 900,
+            },
+        }
+        prev_id = aid1
+        message_count += 1
+        s = json.dumps(a1_rec, separators=(",", ":"))
+        buf_lines.append(s)
+        current_bytes += len(s) + 1
+
+        trid = next_id()
+        tr_rec = {
+            "type": "message",
+            "id": trid,
+            "parentId": prev_id,
+            "timestamp": fmt_ts(t_off + 1100),
+            "message": {
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": "read",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"File: packages/core/src/session/segment_{turn_idx}.ts (lines 1-23 of 240)\n{tool_result_code_block}",
+                    }
+                ],
+                "isError": False,
+                "timestamp": base_ts_ms + t_off + 1100,
+            },
+        }
+        prev_id = trid
+        message_count += 1
+        s = json.dumps(tr_rec, separators=(",", ":"))
+        buf_lines.append(s)
+        current_bytes += len(s) + 1
+
+        aid2 = next_id()
+        a2_rec = {
+            "type": "message",
+            "id": aid2,
+            "parentId": prev_id,
+            "timestamp": fmt_ts(t_off + 2500),
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Summary for segment_{turn_idx}.ts:\n"
+                            f"- Defines 23 deterministic pure handler helpers (`processSegment_01`..`processSegment_23`).\n"
+                            f"- Each helper trims payload strings, prefixes with `ctx.id` and element index, and returns `{{ ok: true, count, data }}`.\n"
+                            f"- No external side effects or mutable shared globals are touched in this segment."
+                        ),
+                    }
+                ],
+                "provider": PROVIDER,
+                "model": MODEL,
+                "usage": {
+                    "input": 980,
+                    "output": 140,
+                    "cacheRead": 12400 + turn_idx * 40,
+                    "cacheWrite": 0,
+                    "totalTokens": 13520 + turn_idx * 40,
+                },
+                "stopReason": "stop",
+                "timestamp": base_ts_ms + t_off + 2500,
+            },
+        }
+        prev_id = aid2
+        message_count += 1
+        s = json.dumps(a2_rec, separators=(",", ":"))
+        buf_lines.append(s)
+        current_bytes += len(s) + 1
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(buf_lines) + "\n", encoding="utf-8")
+    actual_bytes = path.stat().st_size
+    return {
+        "path": str(path),
+        "target_mb": target_mb,
+        "actual_bytes": actual_bytes,
+        "actual_mb": round(actual_bytes / (1024 * 1024), 2),
+        "jsonl_lines": len(buf_lines),
+        "expected_messages": message_count,
+        "turns": turn_idx,
+    }
+
+
+def measure_one_l1_run(profile: str, src_session: Path, expected_messages: int, run_idx: int) -> dict[str, Any]:
+    work_copy = SESSIONS_DIR / f"run_{profile}_{src_session.stem}_{run_idx}.jsonl"
+    shutil.copy2(src_session, work_copy)
+    try:
+        cmd = common_args(profile, mode="rpc", no_session=False, session_path=str(work_copy), offline=True)
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=OPENCODE_REPO,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        sampler = ProcSampler(proc.pid, interval_s=0.005, record_timeline=False)
+        sampler.start()
+
+        proc.stdin.write((json.dumps({"id": "s1", "type": "get_state"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+        buf = b""
+        state_ms: float | None = None
+        state_msg_count: int | None = None
+        messages_ms: float | None = None
+        loaded_messages: int | None = None
+        messages_payload_bytes = 0
+
+        def read_response_id(target_id: str, timeout_s: float = 60.0) -> tuple[float | None, dict[str, Any] | None, int]:
+            nonlocal buf
+            deadline = time.perf_counter() + timeout_s
+            while time.perf_counter() < deadline:
+                r, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if r:
+                    chunk = os.read(proc.stdout.fileno(), 262144)
+                    if not chunk:
+                        return None, None, 0
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        try:
+                            obj = json.loads(line.decode("utf-8", errors="replace"))
+                            if obj.get("type") == "response" and obj.get("id") == target_id:
+                                return (time.perf_counter() - t0) * 1000.0, obj, len(line)
+                        except json.JSONDecodeError:
+                            pass
+                elif proc.poll() is not None:
+                    return None, None, 0
+            return None, None, 0
+
+        state_ms, state_obj, _ = read_response_id("s1", timeout_s=60.0)
+        if state_obj and isinstance(state_obj.get("data"), dict):
+            state_msg_count = state_obj["data"].get("messageCount")
+
+        time.sleep(0.05)
+        st_loaded = read_proc_status(proc.pid)
+        pss_loaded = read_proc_pss_kb(proc.pid)
+        cpu_after_state = read_proc_stat(proc.pid)
+
+        t_msg0 = time.perf_counter()
+        proc.stdin.write((json.dumps({"id": "m1", "type": "get_messages"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        total_after_msg_ms, msg_obj, messages_payload_bytes = read_response_id("m1", timeout_s=60.0)
+        if total_after_msg_ms is not None:
+            messages_ms = (time.perf_counter() - t_msg0) * 1000.0
+        if msg_obj and isinstance(msg_obj.get("data"), dict):
+            msgs = msg_obj["data"].get("messages")
+            if isinstance(msgs, list):
+                loaded_messages = len(msgs)
+
+        cpu_final = read_proc_stat(proc.pid)
+        st_final = read_proc_status(proc.pid)
+        pss_final = read_proc_pss_kb(proc.pid)
+
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            proc.wait()
+        wall_s = time.perf_counter() - t0
+        sampler.stop()
+        stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+        proc_stats = sampler.summary(wall_s)
+
+        return {
+            "run_idx": run_idx,
+            "rc": proc.returncode,
+            "cold_load_ready_ms": round(state_ms, 2) if state_ms is not None else None,
+            "get_messages_ms": round(messages_ms, 2) if messages_ms is not None else None,
+            "state_message_count": state_msg_count,
+            "loaded_messages": loaded_messages,
+            "expected_messages": expected_messages,
+            "verified_full_load": loaded_messages == expected_messages,
+            "messages_wire_mb": round(messages_payload_bytes / (1024 * 1024), 2),
+            "loaded_steady_rss_mb": round(st_loaded.get("VmRSS", 0) / 1024, 2),
+            "loaded_steady_pss_mb": round(pss_loaded / 1024, 2) if pss_loaded is not None else None,
+            "post_get_messages_rss_mb": round(st_final.get("VmRSS", 0) / 1024, 2),
+            "post_get_messages_pss_mb": round(pss_final / 1024, 2) if pss_final is not None else None,
+            "peak_rss_mb": proc_stats["self_peak_rss_mb"],
+            "peak_pss_mb": proc_stats["self_peak_pss_mb"],
+            "load_cpu_ms": round((cpu_after_state[0] + cpu_after_state[1]) * 1000, 1) if cpu_after_state else None,
+            "total_cpu_ms": round((cpu_final[0] + cpu_final[1]) * 1000, 1) if cpu_final else proc_stats["self_cpu_ms"],
+            "stderr_len": len(stderr_txt),
+        }
+    finally:
+        work_copy.unlink(missing_ok=True)
+
+
+def run_l1(repeats: int = 3) -> dict[str, Any]:
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = {"sizes": {}}
+    try:
+        for size_mb in (10, 20):
+            src = SESSIONS_DIR / f"synthetic_{size_mb}mb.jsonl"
+            meta = build_synthetic_session_jsonl(src, size_mb)
+            print(
+                f"[L1] Generated {size_mb}MB fixture: {meta['actual_mb']} MB, "
+                f"{meta['jsonl_lines']} lines, {meta['expected_messages']} messages",
+                flush=True,
+            )
+            size_entry: dict[str, Any] = {"fixture": meta, "profiles": {}}
+            for profile in ("pike", "pi_clean"):
+                runs = []
+                for r in range(1, repeats + 1):
+                    res = measure_one_l1_run(profile, src, meta["expected_messages"], r)
+                    runs.append(res)
+                    print(
+                        f"  [L1 {size_mb}MB {profile} #{r}] ready={res['cold_load_ready_ms']}ms "
+                        f"get_msgs={res['get_messages_ms']}ms msgs={res['loaded_messages']}/{meta['expected_messages']} "
+                        f"steady_rss={res['loaded_steady_rss_mb']}MB peak_rss={res['peak_rss_mb']}MB "
+                        f"peak_pss={res['peak_pss_mb']}MB load_cpu={res['load_cpu_ms']}ms",
+                        flush=True,
+                    )
+                size_entry["profiles"][profile] = {
+                    "runs": runs,
+                    "median": {
+                        "cold_load_ready_ms": round(statistics.median([x["cold_load_ready_ms"] for x in runs if x["cold_load_ready_ms"] is not None]), 2),
+                        "get_messages_ms": round(statistics.median([x["get_messages_ms"] for x in runs if x["get_messages_ms"] is not None]), 2),
+                        "loaded_steady_rss_mb": round(statistics.median([x["loaded_steady_rss_mb"] for x in runs]), 2),
+                        "loaded_steady_pss_mb": round(statistics.median([x["loaded_steady_pss_mb"] for x in runs if x["loaded_steady_pss_mb"] is not None]), 2),
+                        "peak_rss_mb": round(statistics.median([x["peak_rss_mb"] for x in runs]), 2),
+                        "peak_pss_mb": round(statistics.median([x["peak_pss_mb"] for x in runs if x["peak_pss_mb"] is not None]), 2),
+                        "load_cpu_ms": round(statistics.median([x["load_cpu_ms"] for x in runs if x["load_cpu_ms"] is not None]), 1),
+                        "total_cpu_ms": round(statistics.median([x["total_cpu_ms"] for x in runs if x["total_cpu_ms"] is not None]), 1),
+                        "loaded_messages": runs[0]["loaded_messages"],
+                        "all_verified": all(x["verified_full_load"] for x in runs),
+                    },
+                }
+            results["sizes"][f"{size_mb}mb"] = size_entry
+    finally:
+        shutil.rmtree(SESSIONS_DIR, ignore_errors=True)
+    return results
+
+
+# ==============================================================================
+# Scenario T1: read & bash Extreme Boundary Stress Tests
+# ==============================================================================
+def create_t1_fixtures() -> dict[str, Any]:
+    FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
+    big_log = FIXTURES_DIR / "big.log"
+    pad = "x" * 44
+    with open(big_log, "w", encoding="utf-8", buffering=1024 * 1024) as f:
+        for i in range(1, 500_001):
+            if i == 250_000:
+                f.write(f"{i:06d} | 2026-12-04T00:00:00Z | WARN  | worker=01 | marker=NEEDLE_MID_250000 {pad[:21]}\n")
+            else:
+                f.write(f"{i:06d} | 2026-12-04T00:00:00Z | INFO  | worker=01 | payload={pad}\n")
+
+    min_js = FIXTURES_DIR / "minified.js"
+    prefix = "/*minified*/function boot(){var a=1;var b=2;var c=3;var d=4;var e=5;var f=6;var g='start';var m1='"
+    m1 = "NEEDLE_HEAD_100"
+    mid_pad_len = 2_500_000 - len(prefix) - len(m1) - 10
+    m2 = "NEEDLE_MID_2500000"
+    chunk = "a=b+1;"
+    mid_pad = (chunk * (mid_pad_len // len(chunk) + 1))[:mid_pad_len]
+    body_so_far = prefix + m1 + "';/*pad*/" + mid_pad + "var m2='" + m2 + "';"
+    tail_len = 5_000_000 - len(body_so_far) - 1
+    tail_pad = (chunk * (tail_len // len(chunk) + 1))[:tail_len]
+    full_js = body_so_far + tail_pad + "}"
+    assert "\n" not in full_js and len(full_js) == 5_000_000
+    min_js.write_text(full_js, encoding="utf-8")
+
+    return {
+        "big_log": {
+            "path": str(big_log),
+            "bytes": big_log.stat().st_size,
+            "mb": round(big_log.stat().st_size / (1024 * 1024), 2),
+            "lines": 500_000,
+            "needle": "NEEDLE_MID_250000",
+            "needle_line": 250_000,
+        },
+        "minified_js": {
+            "path": str(min_js),
+            "bytes": min_js.stat().st_size,
+            "mb": round(min_js.stat().st_size / (1024 * 1024), 2),
+            "lines": 1,
+            "needle_head": "NEEDLE_HEAD_100",
+            "needle_head_offset": full_js.index(m1),
+            "needle_mid": "NEEDLE_MID_2500000",
+            "needle_mid_offset": full_js.index(m2),
+        },
+    }
+
+
+def run_t1() -> dict[str, Any]:
+    out: dict[str, Any] = {"fixtures": {}, "cases": {}}
+    try:
+        fixtures = create_t1_fixtures()
+        out["fixtures"] = fixtures
+        print(
+            f"[T1] Created fixtures: big.log={fixtures['big_log']['mb']}MB ({fixtures['big_log']['lines']} lines), "
+            f"minified.js={fixtures['minified_js']['mb']}MB (1 line)",
+            flush=True,
+        )
+
+        big_path = fixtures["big_log"]["path"]
+        min_path = fixtures["minified_js"]["path"]
+
+        cases = [
+            (
+                "T1a_biglog_read",
+                (
+                    f"Call the `read` tool ONCE on `{big_path}` with `offset: 249995` and `limit: 2000` "
+                    f"(do NOT use `bash` or `codemode`). Then reply in <=3 short lines stating: "
+                    f"(1) exact marker found on line 250000, (2) whether output was truncated / what continuation offset was indicated."
+                ),
+            ),
+            (
+                "T1b_minified_read",
+                (
+                    f"Call the `read` tool ONCE on `{min_path}` (with no offset/limit, do NOT use `bash` or `codemode`). "
+                    f"Then reply in <=3 short lines stating: (1) which `NEEDLE_*` markers appeared in the tool output, "
+                    f"(2) what truncation or next-step guidance notice the tool returned."
+                ),
+            ),
+            (
+                "T1c_bash_20mb_spill",
+                (
+                    "Call the `bash` tool ONCE to execute this exact command (do NOT modify it, do NOT use `codemode`):\n"
+                    "`python3 -c 'import sys; line=\"A\"*99+\"\\n\"; w=sys.stdout.write; [w(line) for _ in range(209715)]; w(\"SPILL_DONE_OK\\n\")'`\n"
+                    "Then reply in <=3 short lines stating: (1) whether `SPILL_DONE_OK` appeared in the returned output, "
+                    "(2) the spill/temp full-output file path if reported, (3) exit status."
+                ),
+            ),
+        ]
+
+        for case_id, prompt in cases:
+            out["cases"][case_id] = {}
+            for profile in ("pike", "pi_clean"):
+                marker_val = f"{case_id}_{profile}_{uuid.uuid4().hex[:8]}"
+                print(f"[T1] Running {case_id} ({profile})...", flush=True)
+                res = run_print_scenario(
+                    scenario_id=f"{case_id}_{profile}",
+                    profile=profile,
+                    prompt=prompt,
+                    cwd=str(FIXTURES_DIR),
+                    timeout_s=180,
+                    env_extra={"PIKE_BENCH_V3_MARKER": marker_val},
+                )
+                time.sleep(0.3)
+                stray = find_procs_with_env_marker("PIKE_BENCH_V3_MARKER", marker_val)
+                res["stray_processes"] = stray
+                trec = res["agent"]["tool_records"]
+                primary = trec[0] if trec else None
+                res["primary_tool_summary"] = {
+                    "tool_name": primary["name"] if primary else None,
+                    "duration_ms": primary["duration_ms"] if primary else None,
+                    "is_error": primary["is_error"] if primary else None,
+                    "result_bytes": primary["result_bytes"] if primary else 0,
+                    "result_chars": primary["result_chars"] if primary else 0,
+                    "result_lines": primary["result_lines"] if primary else 0,
+                    "details": primary["details"] if primary else None,
+                }
+                out["cases"][case_id][profile] = res
+                print(
+                    f"  -> rc={res['rc']} wall={res['wall_s']}s tool={res['primary_tool_summary']['tool_name']} "
+                    f"tool_ms={res['primary_tool_summary']['duration_ms']}ms res_bytes={res['primary_tool_summary']['result_bytes']} "
+                    f"peak_rss={res['proc']['self_peak_rss_mb']}MB (delta={res['proc']['self_delta_rss_mb']}MB) "
+                    f"peak_pss={res['proc']['self_peak_pss_mb']}MB stray={len(stray)}",
+                    flush=True,
+                )
+    finally:
+        shutil.rmtree(FIXTURES_DIR, ignore_errors=True)
+    return out
+
+
+# ==============================================================================
+# Scenario C1: codemode Multi-File Structured Aggregation (3 Arms, serial)
+# ==============================================================================
+def compute_c1_ground_truth() -> dict[str, Any]:
+    root = Path(OPENCODE_REPO)
+    files: list[Path] = []
+    for d in C1_TARGET_DIRS:
+        files.extend(sorted((root / d).rglob("*.ts")))
+
+    per_file: list[tuple[int, str]] = []
+    export_fn_files: list[str] = []
+    schema_struct_files: list[str] = []
+    effect_import_files: list[str] = []
+
+    for f in files:
+        txt = f.read_text(encoding="utf-8")
+        lines = len(txt.splitlines())
+        rel = str(f.relative_to(root))
+        per_file.append((lines, rel))
+        if re.search(r"(?m)^export\s+function\b", txt):
+            export_fn_files.append(rel)
+        if "Schema.Struct(" in txt:
+            schema_struct_files.append(rel)
+        if re.search(r"""from\s+["']effect["'/]""", txt):
+            effect_import_files.append(rel)
+
+    per_file.sort(key=lambda x: (-x[0], x[1]))
+    export_fn_files.sort()
+    schema_struct_files.sort()
+
+    return {
+        "target_dirs": C1_TARGET_DIRS,
+        "total_ts_files": len(files),
+        "total_lines": sum(x[0] for x in per_file),
+        "top5_by_lines": [{"path": p, "lines": n} for n, p in per_file[:5]],
+        "export_function_count": len(export_fn_files),
+        "export_function_files": export_fn_files,
+        "schema_struct_count": len(schema_struct_files),
+        "effect_import_count": len(effect_import_files),
+    }
+
+
+def score_c1_answer(answer_text: str, gt: dict[str, Any]) -> dict[str, Any]:
+    parsed_json = None
+    m = re.search(r"```json\s*(\{.*?\})\s*```", answer_text, flags=re.S)
+    if m:
+        try:
+            parsed_json = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            parsed_json = None
+    if parsed_json is None:
+        first = answer_text.find("{")
+        last = answer_text.rfind("}")
+        if first != -1 and last > first:
+            try:
+                parsed_json = json.loads(answer_text[first : last + 1])
+            except json.JSONDecodeError:
+                parsed_json = None
+
+    checks: dict[str, Any] = {
+        "parsed_json": parsed_json is not None,
+        "total_ts_files_exact": False,
+        "total_lines_exact": False,
+        "top5_paths_exact": False,
+        "top5_lines_exact": False,
+        "export_function_count_exact": False,
+        "export_function_files_exact": False,
+        "schema_struct_count_exact": False,
+    }
+
+    if isinstance(parsed_json, dict):
+        checks["total_ts_files_exact"] = parsed_json.get("total_ts_files") == gt["total_ts_files"]
+        checks["total_lines_exact"] = parsed_json.get("total_lines") == gt["total_lines"]
+
+        top5 = parsed_json.get("top5_by_lines") or []
+        if isinstance(top5, list) and len(top5) == 5:
+            gt_paths = [x["path"] for x in gt["top5_by_lines"]]
+            gt_lines = [x["lines"] for x in gt["top5_by_lines"]]
+            got_paths = [str(x.get("path", "")).lstrip("./") for x in top5 if isinstance(x, dict)]
+            got_lines = [x.get("lines") for x in top5 if isinstance(x, dict)]
+            checks["top5_paths_exact"] = got_paths == gt_paths
+            checks["top5_lines_exact"] = got_lines == gt_lines
+
+        checks["export_function_count_exact"] = parsed_json.get("export_function_count") == gt["export_function_count"]
+        got_ef = parsed_json.get("export_function_files")
+        if isinstance(got_ef, list):
+            norm_got = sorted(str(x).lstrip("./") for x in got_ef)
+            checks["export_function_files_exact"] = norm_got == sorted(gt["export_function_files"])
+
+        checks["schema_struct_count_exact"] = parsed_json.get("schema_struct_count") == gt["schema_struct_count"]
+
+    score_keys = [
+        "total_ts_files_exact",
+        "total_lines_exact",
+        "top5_paths_exact",
+        "top5_lines_exact",
+        "export_function_count_exact",
+        "export_function_files_exact",
+        "schema_struct_count_exact",
+    ]
+    passed = sum(1 for k in score_keys if checks[k])
+    checks["score"] = f"{passed}/{len(score_keys)}"
+    checks["score_pct"] = round(passed / len(score_keys) * 100.0, 1)
+    checks["extracted"] = parsed_json
+    return checks
+
+
+def run_c1() -> dict[str, Any]:
+    gt = compute_c1_ground_truth()
+    print(
+        f"[C1] Ground truth: {gt['total_ts_files']} files, {gt['total_lines']} lines, "
+        f"export_fn={gt['export_function_count']}, Schema.Struct={gt['schema_struct_count']}",
+        flush=True,
+    )
+
+    base_prompt = (
+        "请对当前仓库下的以下两个子目录（递归包含所有 `.ts` 文件，只读扫描，不要修改任何文件）进行精确结构化统计：\n"
+        "- `packages/core/src/tool`\n"
+        "- `packages/core/src/config`\n\n"
+        "请计算出以下 5 项精确指标：\n"
+        "1. `total_ts_files`: `.ts` 文件总数\n"
+        "2. `total_lines`: 所有这些 `.ts` 文件的总行数（按换行符/行计数，所有文件均以换行结尾）\n"
+        "3. `top5_by_lines`: 行数排名前 5 的 `.ts` 文件，按行数降序排列，每项包含仓库相对路径 `path`（如 `packages/core/src/config/normalize.ts`）和精确行数 `lines`\n"
+        "4. `export_function_count` 与 `export_function_files`: 包含 `export function` 声明（正则 `/^export\\s+function\\b/m`）的文件总数，以及按字典序排列的完整仓库相对路径列表\n"
+        "5. `schema_struct_count`: 文件内容包含字面子串 `Schema.Struct(` 的文件总数\n\n"
+        "最终回答请仅输出一个标准 ```json ... ``` 代码块，包含上述键名：`total_ts_files`、`total_lines`、`top5_by_lines`、`export_function_count`、`export_function_files`、`schema_struct_count`。"
+    )
+
+    guided_suffix = (
+        "\n\n执行方式要求：请优先使用 `codemode` 工具编写一段 JavaScript 脚本，在沙箱内批量调用已挂载的 `tools`（如并发 `tools.read` 遍历目录并读取各文件）一次性完成扫描与聚合计算；"
+        "不要逐个在顶层循环调用 `read`，也不要直接用顶层 `bash` 跑 shell/python 脚本来做统计。"
+    )
+
+    arms = [
+        ("C1_arm1_pike_default", "pike", base_prompt),
+        ("C1_arm2_pike_codemode_guided", "pike", base_prompt + guided_suffix),
+        ("C1_arm3_pi_clean_default", "pi_clean", base_prompt),
+    ]
+
+    arm_results: dict[str, Any] = {}
+    for arm_id, profile, prompt in arms:
+        print(f"[C1] Running {arm_id} ({profile})...", flush=True)
+        res = run_print_scenario(
+            scenario_id=arm_id,
+            profile=profile,
+            prompt=prompt,
+            cwd=OPENCODE_REPO,
+            timeout_s=300,
+        )
+        ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
+        res["accuracy"] = score_c1_answer(ans_text, gt)
+        arm_results[arm_id] = res
+        ag = res["agent"]
+        tok = ag["tokens"]
+        print(
+            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+            f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
+            f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
+            f"acc={res['accuracy']['score']}",
+            flush=True,
+        )
+
+    return {"ground_truth": gt, "arms": arm_results}
+
+
+def get_env_info() -> dict[str, Any]:
+    pike_ver = subprocess.check_output([PIKE_BIN, "--version"], text=True).strip()
+    pike_sha = subprocess.check_output(["git", "-C", PIKE_REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
+    pi_ver = subprocess.check_output([PI_BIN, "--version"], text=True).strip()
+    opencode_sha = subprocess.check_output(["git", "-C", OPENCODE_REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
+    return {
+        "pike_bin": PIKE_BIN,
+        "pike_version": pike_ver,
+        "pike_git_sha": pike_sha,
+        "pi_bin": PI_BIN,
+        "pi_version": pi_ver,
+        "opencode_repo": OPENCODE_REPO,
+        "opencode_git_sha": opencode_sha,
+        "provider": PROVIDER,
+        "model": MODEL,
+        "thinking": THINKING,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_common_args(parser, "tools", work_repo=True)
+    parser.add_argument("--only", choices=["all", "l1", "t1", "c1"], default="all",
+                        help="t1 and c1 require a configured online provider")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    global TMP_ROOT, FIXTURES_DIR, SESSIONS_DIR
+    args = parse_args(argv)
+    apply_common_args(sys.modules[__name__], args, work_repo=True)
+    TMP_ROOT = temporary_root(args.tmp_root, "pike-bench-tools-")
+    FIXTURES_DIR = TMP_ROOT / "fixtures"
+    SESSIONS_DIR = TMP_ROOT / "sessions"
+    for name in ("pike-agent", "pi-agent"):
+        (TMP_ROOT / name).mkdir(parents=True, exist_ok=True)
+    isolate_home(TMP_ROOT)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        summary_path = OUT_DIR / "summary.json"
+        if summary_path.exists():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        else:
+            summary = {}
+        summary["env"] = get_env_info()
+        if args.only in ("all", "l1"):
+            summary["L1"] = run_l1(repeats=3)
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.only in ("all", "t1"):
+            summary["T1"] = run_t1()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.only in ("all", "c1"):
+            summary["C1"] = run_c1()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[DONE] Saved summary to {summary_path}", flush=True)
+    finally:
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
