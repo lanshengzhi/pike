@@ -815,6 +815,83 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
   }
 
   SUBCASE(
+      "streaming middle-diff preserves scrollbar without erase-line churn") {
+    std::string history;
+    for (int i = 0; i < 40; ++i) {
+      history += "sb-history-" + std::to_string(i) + "\n";
+    }
+    TuiHarness h{TuiHarness::LiveTag{}, R"({"providers":{}})", 100, 24};
+    int turn = 0;
+    testing::LoopbackHttpServer srv{
+        h.channel->Loop(),
+        [&](std::string_view req) -> testing::HttpResponseScript {
+          if (req.starts_with("GET /v1/models")) {
+            return JsonResponse(
+                R"({"data":[{"id":"sb-stream-model","context_window":128000}]})");
+          }
+          if (req.starts_with("POST /v1/chat/completions")) {
+            if (turn++ == 0) {
+              return {.status = 200,
+                      .headers = {{"Content-Type", "text/event-stream"}},
+                      .chunks = {ChatTurn(history)}};
+            }
+            return {
+                .status = 200,
+                .headers = {{"Content-Type", "text/event-stream"}},
+                .chunks =
+                    {StreamBuilder{}.ChatDelta("header line\n\nalpha").Build(),
+                     StreamBuilder{}.ChatDelta(" beta").Build(),
+                     StreamBuilder{}.ChatDelta(" gamma").Build(),
+                     StreamBuilder{}.ChatDelta(" delta").Build(),
+                     StreamBuilder{}
+                         .ChatDelta(" epsilon")
+                         .ChatDelta({}, {}, "stop")
+                         .ChatDone()
+                         .Build()},
+                .chunk_delays_ms = {0, 35, 35, 35, 35}};
+          }
+          return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+        }};
+    REQUIRE(srv.ok());
+    h.AddNoAuthProvider("sbstream", srv.BaseUrl() + "/v1");
+    h.RefreshCatalog(false);
+    REQUIRE(h.channel
+                ->Submit(session::SessionCommand{
+                    session::SwitchModel{.model = "sbstream/sb-stream-model"}})
+                .has_value());
+    h.SubmitAndWait("seed scrollback", "sb-history-39");
+
+    h.SubmitLine("stream one line");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("alpha"); }, 3000ms));
+    h.vt.ClearRawOutput();
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("delta"); }, 3000ms));
+
+    // During streaming token appends, middle-diff overwrites only the newly
+    // appended tokens in place without emitting \x1b[K or \x1b[2K on the
+    // streaming row (leaving the right-hand scrollbar intact).
+    CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[K") == 0);
+    CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2K") == 0);
+    h.WaitQuiescent("alpha beta gamma delta epsilon");
+    const auto pos = h.vt.FindCell("alpha beta gamma delta epsilon");
+    REQUIRE(pos.has_value());
+    const std::string row = h.vt.Row(pos->first);
+    CHECK((row.find("┃") != std::string::npos ||
+           row.find("│") != std::string::npos));
+
+    // Footer cache must reflect auto-compaction toggles immediately.
+    REQUIRE(h.channel
+                ->Submit(session::SessionCommand{
+                    session::SetAutoCompaction{.enabled = true}})
+                .has_value());
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("(auto)"); }, 2000ms));
+    REQUIRE(h.channel
+                ->Submit(session::SessionCommand{
+                    session::SetAutoCompaction{.enabled = false}})
+                .has_value());
+    REQUIRE(h.WaitUntil([&] { return !h.vt.Contains("(auto)"); }, 2000ms));
+  }
+
+  SUBCASE(
       "stream coalescing, keystroke bypass, regular freeze, Ctrl+C, Kitty") {
     {
       StreamBuilder b;

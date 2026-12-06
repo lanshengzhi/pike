@@ -112,6 +112,7 @@ class DifferentialRenderer {
   int previous_height_{0};
   bool started_{false};
   bool force_full_redraw_{false};
+  bool prev_had_overlay_or_ui_{false};
   bool kitty_keyboard_pushed_{false};
   bool kitty_keyboard_active_{false};
   bool modify_other_keys_active_{false};

@@ -87,10 +87,11 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
     }
   }
   base.lineage.push_back(record_id);
-  base.records.push_back({.id = std::move(record_id),
-                          .parent_id = std::move(parent_id),
-                          .record = std::move(record),
-                          .timestamp = std::move(timestamp)});
+  base.records.push_back(
+      {.id = std::move(record_id),
+       .parent_id = std::move(parent_id),
+       .record = std::make_shared<const ConversationRecord>(std::move(record)),
+       .timestamp = std::move(timestamp)});
 }
 
 void AccumulateStatsUsage(
@@ -356,6 +357,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.lineage = v.lineage;
             next.records = v.records;
             next.unsupported_record_count = v.unsupported_record_count;
+            next.has_deferred_prefix = v.has_deferred_prefix;
             next.labels = v.labels;
             next.prompt.clear();
             clear_transient();
@@ -366,6 +368,15 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_outcome = RunOutcome::kCompleted;
             clear_error();
             next.forked_editor_text = v.forked_editor_text;
+          },
+          [&](const SessionHistoryHydrated& v) {
+            next.session_name = v.session_name;
+            next.active_cursor = v.active_cursor;
+            next.lineage = v.lineage;
+            next.records = v.records;
+            next.unsupported_record_count = v.unsupported_record_count;
+            next.has_deferred_prefix = false;
+            next.labels = v.labels;
           },
           [&](const SessionExported& v) {
             next.last_export_path = v.output_path;
@@ -454,7 +465,10 @@ std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {
   std::vector<detail::LineageEntry> entries;
   entries.reserve(lineage.size());
   for (const ReadRecord* rec : lineage) {
-    entries.push_back({.record_id = rec->id, .record = &rec->record});
+    if (!rec->record) {
+      continue;
+    }
+    entries.push_back({.record_id = rec->id, .record = rec->record.get()});
   }
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
   if (window.last_boundary == lineage.size()) {
@@ -466,11 +480,12 @@ std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {
   out.push_back(lineage[window.last_boundary]);
   for (std::size_t i = window.span_start; i < lineage.size(); ++i) {
     const ReadRecord* rec = lineage[i];
-    if (std::holds_alternative<CompactionBoundaryRecord>(rec->record)) {
+    if (!rec->record ||
+        std::holds_alternative<CompactionBoundaryRecord>(*rec->record)) {
       continue;
     }
     if (i < window.last_boundary &&
-        std::holds_alternative<SessionGenesisRecord>(rec->record)) {
+        std::holds_alternative<SessionGenesisRecord>(*rec->record)) {
       continue;
     }
     out.push_back(rec);
@@ -486,6 +501,9 @@ SessionStats ComputeSessionStats(
     stats.context_window = active_model->context_window;
   }
   for (const ReadRecord& entry : base.records) {
+    if (!entry.record) {
+      continue;
+    }
     std::visit(
         pike::Overloaded{
             [&](const UserPromptRecord&) {
@@ -542,14 +560,15 @@ SessionStats ComputeSessionStats(
             [](const LabelRecord&) {},
             [](const SessionInfoRecord&) {},
         },
-        entry.record);
+        *entry.record);
   }
   const auto lineage = ActiveLineageRecords(base);
   for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
-    if (std::holds_alternative<CompactionBoundaryRecord>((*it)->record)) {
+    if ((*it)->record &&
+        std::holds_alternative<CompactionBoundaryRecord>(*(*it)->record)) {
       break;
     }
-    const auto* asst = std::get_if<AssistantTurnRecord>(&(*it)->record);
+    const auto* asst = std::get_if<AssistantTurnRecord>((*it)->record.get());
     if (!asst || !asst->usage || asst->stop_reason == "aborted" ||
         asst->stop_reason == "error") {
       continue;
@@ -567,7 +586,7 @@ SessionStats ComputeSessionStats(
 std::optional<std::string> ExtractLastAssistantText(const ReadModelBase& base) {
   const auto records = ActiveLineageRecords(base);
   for (auto it = records.rbegin(); it != records.rend(); ++it) {
-    const auto* asst = std::get_if<AssistantTurnRecord>(&(*it)->record);
+    const auto* asst = std::get_if<AssistantTurnRecord>((*it)->record.get());
     if (!asst) {
       continue;
     }
@@ -585,7 +604,7 @@ std::vector<ForkableUserMessage> ListForkableUserMessages(
     const ReadModelBase& base) {
   std::vector<ForkableUserMessage> out;
   for (const ReadRecord& rec : base.records) {
-    if (const auto* user = std::get_if<UserPromptRecord>(&rec.record);
+    if (const auto* user = std::get_if<UserPromptRecord>(rec.record.get());
         user && !user->text.empty()) {
       out.push_back({.entry_id = rec.id, .text = user->text});
     }

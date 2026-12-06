@@ -369,7 +369,7 @@ TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
       REQUIRE(c->Submit(SwitchBranch{.record_id = "", .summary = "reset"})
                   .has_value());
       CHECK(std::holds_alternative<BranchSummaryRecord>(
-          c->Snapshot().records.back().record));
+          *c->Snapshot().records.back().record));
     }
     SUBCASE("export and import") {
       const std::string exp = ws.Path() + "/export.jsonl";
@@ -413,7 +413,7 @@ TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
     REQUIRE(SubmitUserBashAndWait(loop, *c, RunUserBash{.command = "pwd"})
                 .has_value());
     const auto* ub =
-        std::get_if<UserBashRecord>(&c->Snapshot().records.back().record);
+        std::get_if<UserBashRecord>(c->Snapshot().records.back().record.get());
     REQUIRE(ub != nullptr);
     CHECK(ub->output.find(wa.Path()) != std::string::npos);
 
@@ -653,7 +653,7 @@ TEST_CASE("SessionCoordinator: stop_reason matrix and interrupt precedence") {
       const auto* turn = FindRecord<AssistantTurnRecord>(
           run.coordinator.Snapshot(), [](const auto&) { return true; });
       REQUIRE(turn != nullptr);
-      CHECK(std::get<AssistantTurnRecord>(turn->record).stop_reason == r.stop);
+      CHECK(std::get<AssistantTurnRecord>(*turn->record).stop_reason == r.stop);
     }
   }
 
@@ -684,7 +684,8 @@ TEST_CASE("SessionCoordinator: stop_reason matrix and interrupt precedence") {
     const auto* turn =
         FindRecord<AssistantTurnRecord>(snap, [](const auto&) { return true; });
     REQUIRE(turn != nullptr);
-    CHECK(std::get<AssistantTurnRecord>(turn->record).stop_reason == "aborted");
+    CHECK(std::get<AssistantTurnRecord>(*turn->record).stop_reason ==
+          "aborted");
 
     SessionCoordinator::Config nr{.model = "mock-model"};
     nr.recovery.max_retries = 0;

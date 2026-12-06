@@ -109,8 +109,8 @@ bool HasTrailingTerminalAssistantRecord(
     const pike::session::ReadModelBase& base, std::string_view stop_reason) {
   const auto lineage = pike::session::ActiveLineageRecords(base);
   if (lineage.empty()) return false;
-  const auto* a =
-      std::get_if<pike::session::AssistantTurnRecord>(&lineage.back()->record);
+  const auto* a = std::get_if<pike::session::AssistantTurnRecord>(
+      lineage.back()->record.get());
   return a && a->tool_calls.empty() && a->stop_reason == stop_reason;
 }
 
@@ -400,7 +400,7 @@ std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
   std::optional<double> cache_hit;
   for (const auto& rec : base.records) {
     if (const auto* a =
-            std::get_if<pike::session::AssistantTurnRecord>(&rec.record);
+            std::get_if<pike::session::AssistantTurnRecord>(rec.record.get());
         a && a->usage) {
       const auto pt =
           a->usage->input + a->usage->cache_read + a->usage->cache_write;
@@ -843,6 +843,33 @@ void TuiController::HandleSessionReplaced(
   UpdateProgramStatus();
 }
 
+void TuiController::HandleSessionHistoryHydrated() {
+  footer_left_cache_.valid = false;
+  const std::vector<std::string> prior = history_.entries();
+  history_.Clear();
+  history_.SeedFromRecords(base_);
+  for (const std::string& entry : prior) {
+    history_.Add(entry);
+  }
+  if (!history_cursor_.browsing) {
+    ResetHistoryCursor(history_cursor_, history_);
+  }
+  UpdateWindowTitle();
+}
+
+bool TuiController::EnsureHistoryHydrated() {
+  if (!base_.has_deferred_prefix) return true;
+  const auto weak = lifetime_.Weak();
+  const auto st = channel_.EnsureFullHistoryLoaded();
+  if (!weak.Alive()) return false;
+  if (!st) {
+    SetTransientStatus("failed to load full history: " + st.error().message);
+    Render();
+    return false;
+  }
+  return true;
+}
+
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
@@ -937,11 +964,16 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             HandleSessionReplaced(p);
             return false;
           },
+          [this](const pike::session::SessionHistoryHydrated&) {
+            HandleSessionHistoryHydrated();
+            return false;
+          },
           [this](const pike::session::SessionExported& p) {
             SetTransientStatus("exported " + p.format + ": " + p.output_path);
             return false;
           },
           [this](const pike::session::ResourcesReloaded& p) {
+            footer_left_cache_.valid = false;
             ApplySettingsAndResources(/*is_reload=*/true);
             renderer_.RequestFullRedraw();
             SetTransientStatus(
@@ -1148,6 +1180,9 @@ bool TuiController::HandleHistoryNavigationKey(std::string_view key_id) {
       !prev && keybindings_.MatchesKeyId(key_id, "tui.editor.history_next");
   if (!prev && !next) return false;
   overlays_.CloseCompletion();
+  if (prev && base_.has_deferred_prefix) {
+    if (!EnsureHistoryHydrated()) return true;
+  }
   if (const auto rec =
           prev ? HistoryPrevious(history_, history_cursor_, editor_.text())
                : HistoryNext(history_, history_cursor_, editor_.text())) {
@@ -1293,6 +1328,9 @@ void TuiController::HandleEditorKey(const InputEvent& event,
       up || keybindings_.MatchesKeyId(key_id, "tui.editor.cursor_down")) {
     if (up ? editor_.AtFirstVisualLine(editor_wrap_width_)
            : editor_.AtLastVisualLine(editor_wrap_width_)) {
+      if (up && base_.has_deferred_prefix) {
+        if (!EnsureHistoryHydrated()) return;
+      }
       if (const auto rec =
               up ? HistoryPrevious(history_, history_cursor_, editor_.text())
                  : HistoryNext(history_, history_cursor_, editor_.text())) {
@@ -1401,6 +1439,9 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   };
   if (m.kind == MouseEventKind::kWheel) {
     prompt_jump_cursor_.reset();
+    if (m.wheel_delta < 0 && base_.has_deferred_prefix) {
+      if (!EnsureHistoryHydrated()) return;
+    }
     vp.ScrollBy(m.wheel_delta * vp.wheel_step() * (m.alt ? 5 : 1));
     return Render();
   }
@@ -1430,6 +1471,9 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     if (vp.BeginScrollbarDrag(m.x, m.y)) {
       clear_clicks();
       prompt_jump_cursor_.reset();
+      if (base_.has_deferred_prefix) {
+        if (!EnsureHistoryHydrated()) return;
+      }
       return Render();
     }
     const auto now = pike::EventLoop::Now();
@@ -1499,6 +1543,7 @@ bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
 }
 
 void TuiController::OpenFullscreenSearch() {
+  if (!EnsureHistoryHydrated()) return;
   overlays_.CloseCompletion();
   prompt_jump_cursor_.reset();
   const auto p = FormatActionKeyLabel(
@@ -1630,6 +1675,10 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event,
     return true;
   for (const auto& op : kScrollOps) {
     if (keybindings_.MatchesKeyId(key_id, op.id)) {
+      if (base_.has_deferred_prefix) {
+        if (!EnsureHistoryHydrated()) return true;
+        if (!op.run) Render();
+      }
       if (op.reset_jump) prompt_jump_cursor_.reset();
       if (op.run)
         op.run(renderer_, *this);
@@ -1775,7 +1824,12 @@ void TuiController::CopySelectionOrLastAssistant() {
 }
 
 void TuiController::CopyLastAssistantMessage() {
-  if (const auto last = pike::session::ExtractLastAssistantText(base_); !last) {
+  auto last = pike::session::ExtractLastAssistantText(base_);
+  if (!last && base_.has_deferred_prefix) {
+    if (!EnsureHistoryHydrated()) return;
+    last = pike::session::ExtractLastAssistantText(base_);
+  }
+  if (!last) {
     SetTransientStatus("no assistant message to copy");
   } else {
     ReportActionStatus(CopyToClipboard(*last),
@@ -2123,9 +2177,23 @@ void TuiController::RenderFrameNow() {
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
   frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
                                               &keybindings_);
+  const int approx_transcript_h =
+      std::max(1, rows - static_cast<int>(frame.dock_lines.size()));
+  bool viewport_underfilled = false;
   renderer_.RenderFrame(std::move(frame), [&](int tw) {
-    return transcript_.Render(base_, tw, theme_, t_opts);
+    auto lines = transcript_.Render(base_, tw, theme_, t_opts);
+    if (renderer_.mode() == TuiMode::kFullscreen && base_.has_deferred_prefix &&
+        static_cast<int>(lines.size()) <= approx_transcript_h) {
+      viewport_underfilled = true;
+    }
+    return lines;
   });
+  if (viewport_underfilled && base_.has_deferred_prefix) {
+    const auto weak = lifetime_.Weak();
+    if (channel_.EnsureFullHistoryLoaded().has_value() && weak.Alive()) {
+      RenderFrameNow();
+    }
+  }
 }
 
 void TuiController::BuildDock(std::vector<std::string>& dock,
@@ -2249,7 +2317,36 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
       theme_.Fg(ThemeToken::kDim, TruncateToWidth(OneLine(l1), width, "..."));
 
   const auto info = CurrentModelInfo();
-  const std::string left = FormatFooterLeft(base_, info, theme_, width);
+  const HistoryFingerprint fp = MakeHistoryFingerprint(base_);
+  const std::string_view info_id =
+      info ? std::string_view{info->id} : std::string_view{};
+  const std::int64_t info_ctx = info ? info->context_window : 0;
+  const std::string dim_sgr = theme_.FgSgr(ThemeToken::kDim);
+  const std::string warning_sgr = theme_.FgSgr(ThemeToken::kWarning);
+  const std::string error_sgr = theme_.FgSgr(ThemeToken::kError);
+  if (!footer_left_cache_.valid || footer_left_cache_.history != fp ||
+      footer_left_cache_.auto_compaction_enabled !=
+          base_.auto_compaction_enabled ||
+      footer_left_cache_.has_deferred_prefix != base_.has_deferred_prefix ||
+      footer_left_cache_.model_id != info_id ||
+      footer_left_cache_.context_window != info_ctx ||
+      footer_left_cache_.width != width ||
+      footer_left_cache_.dim_sgr != dim_sgr ||
+      footer_left_cache_.warning_sgr != warning_sgr ||
+      footer_left_cache_.error_sgr != error_sgr) {
+    footer_left_cache_.history = fp;
+    footer_left_cache_.auto_compaction_enabled = base_.auto_compaction_enabled;
+    footer_left_cache_.has_deferred_prefix = base_.has_deferred_prefix;
+    footer_left_cache_.model_id.assign(info_id.data(), info_id.size());
+    footer_left_cache_.context_window = info_ctx;
+    footer_left_cache_.width = width;
+    footer_left_cache_.dim_sgr = dim_sgr;
+    footer_left_cache_.warning_sgr = warning_sgr;
+    footer_left_cache_.error_sgr = error_sgr;
+    footer_left_cache_.rendered = FormatFooterLeft(base_, info, theme_, width);
+    footer_left_cache_.valid = true;
+  }
+  const std::string& left = footer_left_cache_.rendered;
   const auto& active_m =
       !base_.model.empty() ? base_.model : channel_.Snapshot().model;
   std::string right =

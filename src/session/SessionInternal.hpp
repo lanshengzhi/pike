@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -55,11 +56,32 @@ struct StoredRecord {
   ConversationRecord record{};
 };
 
+struct DeferredLineRef {
+  std::uint64_t offset{0};
+  std::uint32_t length{0};
+  std::string id{};
+  std::string parent_id{};
+};
+
+struct DeferredPrefixIndex {
+  std::vector<DeferredLineRef> entries{};
+  std::size_t first_genesis_index{std::numeric_limits<std::size_t>::max()};
+};
+
+struct SessionContextSettings {
+  std::string provider{};
+  std::string model_id{};
+  std::string thinking_level{"off"};
+};
+
 struct SessionSnapshot {
   SessionHeader header{};
   SessionSummary summary{};
   std::vector<StoredRecord> records{};
   std::size_t unsupported_record_count{0};
+  bool has_deferred_prefix{false};
+  DeferredPrefixIndex deferred_index{};
+  std::optional<SessionContextSettings> deferred_context_settings{};
 };
 
 using Lineage = std::vector<RecordId>;
@@ -68,13 +90,7 @@ struct HistoryEntry {
   std::string id{};
   std::string parent_id{};
   std::string timestamp{};
-  ConversationRecord record{};
-};
-
-struct SessionContextSettings {
-  std::string provider{};
-  std::string model_id{};
-  std::string thinking_level{"off"};
+  std::shared_ptr<const ConversationRecord> record{};
 };
 
 class ConversationHistory;
@@ -109,7 +125,13 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
     std::string_view content, std::string_view file_path,
     std::string_view fallback_cwd);
 [[nodiscard]] Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
-    std::string_view input_path, std::string_view fallback_cwd);
+    std::string_view input_path, std::string_view fallback_cwd,
+    bool lazy_pre_compaction = false);
+[[nodiscard]] Result<std::vector<HistoryEntry>>
+HydrateDeferredEntriesFromJsonlFile(
+    std::string_view input_path, std::string_view fallback_cwd,
+    const DeferredPrefixIndex& index, std::int64_t fallback_ts_ms,
+    std::span<const HistoryEntry> existing_entries);
 [[nodiscard]] Result<std::string> ExportSnapshotToJsonlFile(
     const SessionHeader& header, std::span<const StoredRecord> records,
     std::string_view default_cwd, std::string_view output_path,
@@ -198,7 +220,7 @@ class JsonlSessionStore {
   [[nodiscard]] std::optional<std::string> FindFileForSessionId(
       std::string_view session_id) const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
-      std::string_view session_id_or_path);
+      std::string_view session_id_or_path, bool lazy_pre_compaction = false);
   [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions(
       std::string_view workspace_filter = {}) const;
   [[nodiscard]] Result<std::string> ForkSession(
@@ -270,6 +292,11 @@ class ConversationHistory {
   static Result<ConversationHistory> Load(JsonlSessionStore& store,
                                           std::string_view session_id_or_path);
 
+  [[nodiscard]] Status HydrateFullHistory();
+  [[nodiscard]] bool has_deferred_prefix() const noexcept {
+    return has_deferred_prefix_;
+  }
+
   [[nodiscard]] Status EnsurePersistedFile();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record);
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
@@ -323,6 +350,7 @@ class ConversationHistory {
     }
   };
 
+  void PopulateFromSnapshot(SessionSnapshot snapshot);
   void UpdateMetadataForEntry(const HistoryEntry& entry);
 
   std::string session_id_{};
@@ -331,6 +359,9 @@ class ConversationHistory {
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};
   std::size_t unsupported_record_count_{0};
+  bool has_deferred_prefix_{false};
+  DeferredPrefixIndex deferred_index_{};
+  std::optional<SessionContextSettings> deferred_context_settings_{};
   std::unordered_map<std::string, std::size_t, TransparentStringHash,
                      std::equal_to<>>
       index_by_id_{};
@@ -558,6 +589,7 @@ struct SessionCoordinator::Impl {
   Result<std::optional<SessionCoordinator::ModelCycleResult>> CycleModel(
       bool backward);
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
+  Result<void> EnsureFullHistoryLoaded();
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
   ReadModelSubscription Subscribe(

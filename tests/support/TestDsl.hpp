@@ -785,7 +785,7 @@ template <typename Record, typename Predicate>
 const session::ReadRecord* FindRecord(const session::ReadModelBase& snap,
                                       Predicate pred) {
   auto it = std::ranges::find_if(snap.records, [&](const auto& item) {
-    const auto* r = std::get_if<Record>(&item.record);
+    const auto* r = std::get_if<Record>(item.record.get());
     return r && pred(*r);
   });
   return it == snap.records.end() ? nullptr : &*it;
@@ -795,13 +795,14 @@ inline const session::ToolExecutionRecord* FindToolRecord(
     const session::ReadModelBase& snap, std::string_view cid) {
   const auto* e = FindRecord<session::ToolExecutionRecord>(
       snap, [&](const auto& r) { return r.tool_call_id == cid; });
-  return e ? &std::get<session::ToolExecutionRecord>(e->record) : nullptr;
+  return (e && e->record) ? &std::get<session::ToolExecutionRecord>(*e->record)
+                          : nullptr;
 }
 
 inline std::string LastAssistantText(const session::ReadModelBase& snap) {
   for (std::size_t i = snap.records.size(); i > 0; --i)
     if (const auto* a = std::get_if<session::AssistantTurnRecord>(
-            &snap.records[i - 1].record))
+            snap.records[i - 1].record.get()))
       return a->text;
   return {};
 }
@@ -811,7 +812,7 @@ inline std::vector<session::CompactionBoundaryRecord> Boundaries(
   std::vector<session::CompactionBoundaryRecord> out;
   for (const auto& r : snap.records)
     if (const auto* b =
-            std::get_if<session::CompactionBoundaryRecord>(&r.record))
+            std::get_if<session::CompactionBoundaryRecord>(r.record.get()))
       out.push_back(*b);
   return out;
 }

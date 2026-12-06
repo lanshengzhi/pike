@@ -974,6 +974,7 @@ void PopulateTreeNodeRecord(
   auto preview = [](std::string_view text, std::size_t cap = kMaxPreviewChars) {
     return SanitizeUntrustedOneLine(BoundedUtf8(text, cap));
   };
+  if (!rec.record) return;
   std::visit(
       pike::Overloaded{
           [&](const pike::session::UserPromptRecord& r) {
@@ -1093,7 +1094,7 @@ void PopulateTreeNodeRecord(
             n.timestamp_ms = r.timestamp_ms;
           },
       },
-      rec.record);
+      *rec.record);
 }
 
 std::string FormatSessionListRow(const SessionOverlay& s, std::size_t i,

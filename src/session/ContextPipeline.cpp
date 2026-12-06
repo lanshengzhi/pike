@@ -122,7 +122,10 @@ std::vector<LineageEntry> CollectLineageEntries(
   std::vector<LineageEntry> entries;
   entries.reserve(active.size());
   for (const HistoryEntry* entry : active) {
-    entries.push_back({.record_id = entry->id, .record = &entry->record});
+    if (!entry->record) {
+      continue;
+    }
+    entries.push_back({.record_id = entry->id, .record = entry->record.get()});
   }
   return entries;
 }
@@ -985,10 +988,10 @@ std::optional<CompactionPlan> BuildBranchSummaryPlan(
 
   std::vector<std::string> rendered;
   for (std::size_t i = start_idx; i < old_lineage.size(); ++i) {
-    if (old_lineage[i] == nullptr) {
+    if (old_lineage[i] == nullptr || !old_lineage[i]->record) {
       continue;
     }
-    if (std::string line = RenderRecord(old_lineage[i]->record,
+    if (std::string line = RenderRecord(*old_lineage[i]->record,
                                         config.max_record_bytes, false);
         !line.empty()) {
       rendered.push_back(std::move(line));

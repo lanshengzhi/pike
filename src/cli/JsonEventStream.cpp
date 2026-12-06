@@ -125,8 +125,13 @@ void WriteTreeNode(
   const auto& rec = records[idx];
   w.BeginObject();
   w.Key("entry");
-  pike::session::WriteSessionEntryJson(w, rec.id, rec.parent_id, rec.timestamp,
-                                       rec.record);
+  if (rec.record) {
+    pike::session::WriteSessionEntryJson(w, rec.id, rec.parent_id,
+                                         rec.timestamp, *rec.record);
+  } else {
+    w.BeginObject();
+    w.EndObject();
+  }
   w.BeginArray("children");
   for (const std::size_t c : children[idx]) {
     WriteTreeNode(w, c, records, children, labels);
@@ -544,6 +549,7 @@ void JsonEventEmitter::OnEvent(
             std::is_same_v<T, pike::session::InterruptRequested> ||
             std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
             std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+            std::is_same_v<T, pike::session::SessionHistoryHydrated> ||
             std::is_same_v<T, pike::session::SessionExported> ||
             std::is_same_v<T, pike::session::ResourcesReloaded> ||
             std::is_same_v<T, pike::session::McpStateUpdated> ||

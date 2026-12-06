@@ -224,8 +224,8 @@ TEST_CASE("SessionPersistence: codemode details and verbatim ASCII controls") {
         re->Snapshot(), [](const auto&) { return true; });
     REQUIRE(u != nullptr);
     REQUIRE(a != nullptr);
-    CHECK(std::get<UserPromptRecord>(u->record).text == prompt);
-    CHECK(std::get<AssistantTurnRecord>(a->record).text == reply);
+    CHECK(std::get<UserPromptRecord>(*u->record).text == prompt);
+    CHECK(std::get<AssistantTurnRecord>(*a->record).text == reply);
   }
 }
 
@@ -343,7 +343,7 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
       CHECK(snap.records[i].id == entries[i].first);
       if (i + 1U == entries.size()) {
         const auto& actual =
-            std::get<CustomMessageRecord>(snap.records[i].record);
+            std::get<CustomMessageRecord>(*snap.records[i].record);
         CHECK(actual.custom_type == custom.custom_type);
         CHECK(actual.text == custom.text);
         CHECK(actual.display == custom.display);
@@ -351,7 +351,7 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
         CHECK(actual.timestamp_ms == custom.timestamp_ms);
         CHECK(actual.content_blocks == custom.content_blocks);
       }
-      CHECK(snap.records[i].record == entries[i].second);
+      CHECK(*snap.records[i].record == entries[i].second);
     }
     REQUIRE(snap.labels.size() == 1);
     CHECK(snap.labels[0].target_id == "r3");
@@ -419,7 +419,7 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
                                 SessionOpenSpec::Open(jsonl, sdir.path()),
                                 {.model = "mock-model"});
     REQUIRE(c->Snapshot().records.size() == 1U);
-    CHECK(ConversationRecordKind(c->Snapshot().records[0].record) ==
+    CHECK(ConversationRecordKind(*c->Snapshot().records[0].record) ==
           "custom_message");
     REQUIRE(PromptSync(loop, *c, "continue").has_value());
     REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
@@ -525,5 +525,190 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     CHECK(it->message_count == 2U);
     CHECK(it->record_count == 3U);
     CHECK(it->active_record_id == "s1");
+  }
+
+  SUBCASE(
+      "lazy pre-compaction load matches eager context and hydrates "
+      "losslessly") {
+    CreateDirectories(sdir.path());
+    const std::string lazy_file = sdir.path() + "/lazy-pre-compaction.jsonl";
+    std::string body = EncodeSessionHeaderJson(
+                           "sess-lazy", "2026-01-01T00:00:00.000Z", ws.Path()) +
+                       "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec);
+      body.push_back('\n');
+      prev = id;
+    };
+
+    // Off-lineage RuntimeContextDeltaRecord before genesis must not misclassify
+    // the real SessionGenesisRecord; pre-compaction labels and off-lineage
+    // SessionInfoRecord must also survive lazy load intact.
+    body += EncodeSessionEntryJson(
+                "off_delta", "", "2026-01-01T00:00:00.500Z",
+                RuntimeContextDeltaRecord{
+                    "skill", "off-branch delta", {}, 1700000000000}) +
+            "\n";
+    push("g0",
+         SessionGenesisRecord{
+             .frozen_system_prompt = "sys-prompt-v1",
+             .frozen_tools = {{"read", "read a file", R"({"type":"object"})"}},
+             .timestamp_ms = 1700000000001,
+         });
+    push("mc0", ModelChangeRecord{"openai", "gpt-4"});
+    push("tl0", ThinkingLevelChangeRecord{"low"});
+    push("si0", SessionInfoRecord{"initial-title"});
+    push("lbl0", LabelRecord{"g0", "genesis-mark"});
+
+    const std::string payload(16384U, 'x');
+    std::string first_kept_id;
+    std::size_t total_records = 6U;
+    for (int i = 0; i < 72; ++i) {
+      const std::string uid = "u" + std::to_string(i);
+      const std::string aid = "a" + std::to_string(i);
+      const std::string tid = "t" + std::to_string(i);
+      if (i == 70) first_kept_id = uid;
+      push(uid, UserPromptRecord{.text = "prompt " + std::to_string(i),
+                                 .timestamp_ms = 1700000001000 + i * 10});
+      push(aid, AssistantTurnRecord{
+                    .text = "reply " + std::to_string(i),
+                    .text_signature = "tsig-" + std::to_string(i),
+                    .reasoning = "think " + std::to_string(i),
+                    .reasoning_signature = "rsig-" + std::to_string(i),
+                    .tool_calls = {{"call-" + std::to_string(i), "read",
+                                    R"({"path":"a.txt"})"}},
+                    .provider = i < 70 ? "anthropic" : "",
+                    .model = i < 70 ? "claude-sonnet-4" : "",
+                    .thinking_level = i == 69 ? "high" : "",
+                    .stop_reason = "tool_calls",
+                    .timestamp_ms = 1700000001001 + i * 10,
+                });
+      push(tid, ToolExecutionRecord{.tool_call_id = "call-" + std::to_string(i),
+                                    .tool_name = "read",
+                                    .arguments_json = R"({"path":"a.txt"})",
+                                    .content = payload,
+                                    .timestamp_ms = 1700000001002 + i * 10});
+      total_records += 3U;
+    }
+
+    push("cmp1", CompactionBoundaryRecord{
+                     .summary = "compacted summary",
+                     .compacted_record_count = 210,
+                     .first_kept_record_id = first_kept_id,
+                     .kept_record_count = 6,
+                     .tokens_before = 90000,
+                 });
+    push("rcd1", RuntimeContextDeltaRecord{
+                     "skill", "post-compaction delta", {}, 1700000090000});
+    // Off-lineage rename recorded later in file order must still win while
+    // keeping a_after as the active branch leaf.
+    body += EncodeSessionEntryJson("si_off", "off_delta",
+                                   "2026-01-01T00:02:00.000Z",
+                                   SessionInfoRecord{"lazy-title"}) +
+            "\n";
+    ++total_records;
+    push("u_after", UserPromptRecord{.text = "final question",
+                                     .timestamp_ms = 1700000090001});
+    push("a_after", AssistantTurnRecord{
+                        .text = "final answer",
+                        .text_signature = "final-tsig",
+                        .reasoning = "final thought",
+                        .reasoning_signature = "final-rsig",
+                        .stop_reason = "stop",
+                        .timestamp_ms = 1700000090002,
+                    });
+    total_records += 4U;
+
+    WriteFile(lazy_file, body);
+
+    auto rt_lazy =
+        ModelRuntime::CreateMock({.turns = {TextTurn("after resume")}});
+    auto loaded = OpenDurableSession(
+        loop, rt_lazy, pipe, SessionOpenSpec::Open(lazy_file, sdir.path()),
+        {.model = "mock-model"});
+    const auto& lazy_snap = loaded->Snapshot();
+    CHECK(lazy_snap.has_deferred_prefix);
+    CHECK(lazy_snap.records.size() < 24U);
+    CHECK(lazy_snap.session_name == "lazy-title");
+    CHECK(lazy_snap.provider == "anthropic");
+    CHECK(lazy_snap.model == "claude-sonnet-4");
+    CHECK(lazy_snap.thinking_level == "high");
+    CHECK(lazy_snap.active_cursor == "a_after");
+    REQUIRE(lazy_snap.labels.size() == 1U);
+    CHECK(lazy_snap.labels[0].target_id == "g0");
+    CHECK(lazy_snap.labels[0].label == "genesis-mark");
+
+    const auto* gen_rec = FindRecord<SessionGenesisRecord>(
+        lazy_snap, [](const auto&) { return true; });
+    REQUIRE(gen_rec != nullptr);
+    CHECK(gen_rec->id == "g0");
+
+    const auto* last_asst = FindRecord<AssistantTurnRecord>(
+        lazy_snap, [](const auto& a) { return a.text == "final answer"; });
+    REQUIRE(last_asst != nullptr);
+    const auto& asst_val = std::get<AssistantTurnRecord>(*last_asst->record);
+    CHECK(asst_val.text_signature == "final-tsig");
+    CHECK(asst_val.reasoning_signature == "final-rsig");
+
+    const auto rcd_it =
+        std::find_if(lazy_snap.records.begin(), lazy_snap.records.end(),
+                     [](const ReadRecord& r) { return r.id == "rcd1"; });
+    REQUIRE(rcd_it != lazy_snap.records.end());
+    REQUIRE(rcd_it->record != nullptr);
+    CHECK(std::holds_alternative<RuntimeContextDeltaRecord>(*rcd_it->record));
+
+    std::vector<std::string> lazy_ctx_ids;
+    for (const auto* r : ActiveContextRecords(lazy_snap)) {
+      lazy_ctx_ids.push_back(r->id);
+    }
+    const std::size_t lazy_count_before = lazy_snap.records.size();
+
+    // Append a new turn while deferred prefix is still unloaded.
+    REQUIRE(PromptSync(loop, *loaded, "follow up after lazy open").has_value());
+    CHECK(loaded->Snapshot().has_deferred_prefix);
+    const std::size_t appended_count =
+        loaded->Snapshot().records.size() - lazy_count_before;
+    CHECK(appended_count >= 2U);
+    const std::string leaf_after_prompt = loaded->Snapshot().active_cursor;
+
+    // Hydrate losslessly via stored deferred offsets and verify full history +
+    // newly appended turn.
+    REQUIRE(loaded->EnsureFullHistoryLoaded().has_value());
+    const auto& full_snap = loaded->Snapshot();
+    CHECK_FALSE(full_snap.has_deferred_prefix);
+    CHECK(full_snap.records.size() == total_records + appended_count);
+    CHECK(full_snap.active_cursor == leaf_after_prompt);
+    CHECK(full_snap.records.front().id == "off_delta");
+    CHECK(full_snap.session_name == "lazy-title");
+    REQUIRE(full_snap.labels.size() == 1U);
+    CHECK(full_snap.labels[0].label == "genesis-mark");
+
+    // Active context prior to the new prompt must match the prefix of the full
+    // hydrated active context 100% identically.
+    const auto full_ctx = ActiveContextRecords(full_snap);
+    REQUIRE(full_ctx.size() >= lazy_ctx_ids.size() + 2U);
+    for (std::size_t i = 0; i < lazy_ctx_ids.size(); ++i) {
+      CHECK(full_ctx[i]->id == lazy_ctx_ids[i]);
+    }
+
+    // Mid-run hydration must preserve live running/streaming state.
+    ManualStreamRuntime manual;
+    auto live = OpenDurableSession(
+        loop, manual.Runtime(), pipe,
+        SessionOpenSpec::Open(lazy_file, sdir.path()), {.model = "mock-model"});
+    REQUIRE(live->Snapshot().has_deferred_prefix);
+    REQUIRE(live->Submit(SubmitPrompt{"mid-run question"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    manual.EmitEvent(manual.Streams()[0].op, TextDelta{"streaming..."});
+    REQUIRE(live->Snapshot().status == SessionStatus::kRunning);
+    REQUIRE(live->Snapshot().streaming_text == "streaming...");
+    REQUIRE(live->EnsureFullHistoryLoaded().has_value());
+    CHECK_FALSE(live->Snapshot().has_deferred_prefix);
+    CHECK(live->Snapshot().status == SessionStatus::kRunning);
+    CHECK(live->Snapshot().streaming_text == "streaming...");
+    manual.CompleteStream(manual.Streams()[0].op, " done");
+    PumpUntil(loop, [&] { return live->Snapshot().settled(); });
+    CHECK(LastAssistantText(live->Snapshot()) == "streaming... done");
   }
 }

@@ -1096,6 +1096,7 @@ void TuiController::HandleSlash(const std::string& line,
 }
 
 void TuiController::ShowSessionStats() {
+  if (!EnsureHistoryHydrated()) return;
   const auto u = pike::session::ComputeSessionStats(base_, CurrentModelInfo());
   std::string cost = "—";
   if (u.has_known_cost) {
@@ -1473,6 +1474,7 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
 }
 
 void TuiController::OpenTreeSelector(std::string_view initial_selected_id) {
+  if (!EnsureHistoryHydrated()) return;
   overlays_.OpenTree(
       base_, ParseTreeFilterMode(EffectiveSettings().tui.tree_filter_mode),
       initial_selected_id);
@@ -1480,6 +1482,7 @@ void TuiController::OpenTreeSelector(std::string_view initial_selected_id) {
 }
 
 void TuiController::OpenForkSelector() {
+  if (!EnsureHistoryHydrated()) return;
   std::vector<SelectorItem> items;
   for (const auto& msg : pike::session::ListForkableUserMessages(base_)) {
     items.push_back({ShortSessionId(msg.entry_id) + "  " +

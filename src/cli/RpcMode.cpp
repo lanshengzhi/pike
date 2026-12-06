@@ -287,7 +287,8 @@ std::vector<pike::ai::ImageBlock> ConvertImages(
 std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
   std::size_t count = 0;
   for (const auto* rec : pike::session::ActiveContextRecords(snap)) {
-    const auto& r = rec->record;
+    if (!rec->record) continue;
+    const auto& r = *rec->record;
     if (const auto* boundary =
             std::get_if<pike::session::CompactionBoundaryRecord>(&r)) {
       count += boundary->system_checkpoint.has_value() ? 2U : 1U;
@@ -309,14 +310,16 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
 
 void WriteContextMessageJson(pike::json::Writer& writer,
                              const pike::session::ReadRecord& rec) {
+  if (!rec.record) return;
   if (const auto* boundary =
-          std::get_if<pike::session::CompactionBoundaryRecord>(&rec.record);
+          std::get_if<pike::session::CompactionBoundaryRecord>(
+              rec.record.get());
       boundary && boundary->system_checkpoint.has_value()) {
     const pike::session::ConversationRecord checkpoint{
         *boundary->system_checkpoint};
     (void)pike::session::WriteSessionMessageJson(writer, checkpoint, 0);
   }
-  (void)pike::session::WriteSessionMessageJson(writer, rec.record, 0);
+  (void)pike::session::WriteSessionMessageJson(writer, *rec.record, 0);
 }
 
 std::optional<pike::ai::ModelInfo> ResolveActiveModel(
@@ -648,6 +651,16 @@ struct RpcSessionHost::Impl {
 
   void EmitOk(const std::optional<std::string>& id, std::string_view cmd) {
     EmitResponse(id, cmd, true, [](pike::json::Writer&) {});
+  }
+  bool EnsureHydrated(const rpc_wire::RequestWire& r) {
+    const auto weak = lifetime.Weak();
+    const auto st = channel.EnsureFullHistoryLoaded();
+    if (!weak.Alive()) return false;
+    if (!st) {
+      EmitError(r.id, r.type, st.error().message);
+      return false;
+    }
+    return true;
   }
   template <typename Fn>
   void EmitOkValue(const std::optional<std::string>& id, std::string_view cmd,
@@ -1027,6 +1040,7 @@ void RpcSessionHost::Impl::HandleGetAvailableModelsCmd(
 }
 
 void RpcSessionHost::Impl::HandleGetEntriesCmd(const rpc_wire::RequestWire& r) {
+  if (!EnsureHydrated(r)) return;
   const auto& snap = channel.Snapshot();
   std::size_t start = 0;
   if (r.since) {
@@ -1046,8 +1060,9 @@ void RpcSessionHost::Impl::HandleGetEntriesCmd(const rpc_wire::RequestWire& r) {
     jw.BeginArray("entries");
     for (std::size_t i = start; i < snap.records.size(); ++i) {
       const auto& rec = snap.records[i];
+      if (!rec.record) continue;
       pike::session::WriteSessionEntryJson(jw, rec.id, rec.parent_id,
-                                           rec.timestamp, rec.record);
+                                           rec.timestamp, *rec.record);
     }
     jw.EndArray();
     detail::WriteNullableString(jw, "leafId", snap.active_cursor);
@@ -1220,6 +1235,7 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
        }},
       {"get_session_stats",
        [](S& s, R r) {
+         if (!s.EnsureHydrated(r)) return;
          const auto& snap = s.channel.Snapshot();
          const auto stats = pike::session::ComputeSessionStats(
              snap, hd::ResolveActiveModel(snap, s.channel.Models().Catalog()));
@@ -1258,6 +1274,7 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
        }},
       {"get_fork_messages",
        [](S& s, R r) {
+         if (!s.EnsureHydrated(r)) return;
          const auto msgs =
              pike::session::ListForkableUserMessages(s.channel.Snapshot());
          s.EmitOkData(r.id, r.type, [&](pike::json::Writer& jw) {
@@ -1267,6 +1284,7 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
       {"get_entries", [](S& s, R r) { s.HandleGetEntriesCmd(r); }},
       {"get_tree",
        [](S& s, R r) {
+         if (!s.EnsureHydrated(r)) return;
          const auto& snap = s.channel.Snapshot();
          s.EmitOkData(r.id, r.type, [&](pike::json::Writer& jw) {
            jw.Key("tree");
@@ -1276,8 +1294,12 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
        }},
       {"get_last_assistant_text",
        [](S& s, R r) {
-         const auto text =
+         auto text =
              pike::session::ExtractLastAssistantText(s.channel.Snapshot());
+         if (!text && s.channel.Snapshot().has_deferred_prefix) {
+           if (!s.EnsureHydrated(r)) return;
+           text = pike::session::ExtractLastAssistantText(s.channel.Snapshot());
+         }
          s.EmitOkData(r.id, r.type, [&](pike::json::Writer& jw) {
            jw.NullableField("text", text);
          });
@@ -1292,6 +1314,7 @@ void RpcSessionHost::Impl::DispatchCommand(const rpc_wire::RequestWire& req) {
        }},
       {"get_messages",
        [](S& s, R r) {
+         if (r.include_compacted && !s.EnsureHydrated(r)) return;
          s.EmitOkData(r.id, r.type, [&](pike::json::Writer& jw) {
            jw.BeginArray("messages");
            const auto& snap = s.channel.Snapshot();

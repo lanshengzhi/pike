@@ -292,6 +292,10 @@ class SessionCoordinator {
   // Current complete Base snapshot (the same value a new observer receives).
   [[nodiscard]] const ReadModelBase& Snapshot() const noexcept;
 
+  // Materializes any deferred pre-compaction history records from disk into
+  // memory (no-op when already complete).
+  [[nodiscard]] Result<void> EnsureFullHistoryLoaded();
+
   // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
   // CompactionConfig::context_window_tokens stays synchronized automatically
   // on SwitchModel, CycleModel, and live `CatalogUpdated` hot-reloads.

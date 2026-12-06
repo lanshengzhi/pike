@@ -30,7 +30,8 @@ std::size_t TotalMcpTools(const session::ReadModelBase& snap) noexcept {
 std::vector<std::string> GenesisIds(const session::ReadModelBase& snap) {
   std::vector<std::string> ids;
   for (const auto& r : snap.records)
-    if (std::holds_alternative<session::SessionGenesisRecord>(r.record))
+    if (r.record &&
+        std::holds_alternative<session::SessionGenesisRecord>(*r.record))
       ids.push_back(r.id);
   return ids;
 }

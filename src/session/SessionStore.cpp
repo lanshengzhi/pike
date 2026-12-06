@@ -678,8 +678,13 @@ std::unordered_set<std::string>& JsonlSessionStore::UsedIdsFor(
 
 void JsonlSessionStore::SeedUsedIds(const SessionSnapshot& snap) const {
   auto& ids = used_ids_by_session_[snap.header.id];
+  ids.reserve(ids.size() + snap.records.size() +
+              snap.deferred_index.entries.size());
   for (const StoredRecord& rec : snap.records) {
     ids.insert(rec.id);
+  }
+  for (const DeferredLineRef& ref : snap.deferred_index.entries) {
+    ids.insert(ref.id);
   }
 }
 
@@ -900,7 +905,7 @@ Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
 }
 
 Result<SessionSnapshot> JsonlSessionStore::LoadSession(
-    std::string_view session_id_or_path) {
+    std::string_view session_id_or_path, bool lazy_pre_compaction) {
   if (session_id_or_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "session id or path must not be empty");
@@ -926,7 +931,8 @@ Result<SessionSnapshot> JsonlSessionStore::LoadSession(
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
-                        detail::ParseSnapshotFromJsonlFile(*file_path, cwd_));
+                        detail::ParseSnapshotFromJsonlFile(
+                            *file_path, cwd_, lazy_pre_compaction));
   file_by_session_id_[snap.header.id] = *file_path;
   SeedUsedIds(snap);
   return snap;
@@ -1220,6 +1226,9 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       entries_(std::move(other.entries_)),
       unsupported_record_count_(
           std::exchange(other.unsupported_record_count_, 0)),
+      has_deferred_prefix_(std::exchange(other.has_deferred_prefix_, false)),
+      deferred_index_(std::move(other.deferred_index_)),
+      deferred_context_settings_(std::move(other.deferred_context_settings_)),
       index_by_id_(std::move(other.index_by_id_)),
       labels_by_id_(std::move(other.labels_by_id_)),
       store_(std::exchange(other.store_, nullptr)),
@@ -1245,6 +1254,9 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(active_cursor_, tmp.active_cursor_);
     std::swap(entries_, tmp.entries_);
     std::swap(unsupported_record_count_, tmp.unsupported_record_count_);
+    std::swap(has_deferred_prefix_, tmp.has_deferred_prefix_);
+    std::swap(deferred_index_, tmp.deferred_index_);
+    std::swap(deferred_context_settings_, tmp.deferred_context_settings_);
     std::swap(index_by_id_, tmp.index_by_id_);
     std::swap(labels_by_id_, tmp.labels_by_id_);
     std::swap(store_, tmp.store_);
@@ -1289,40 +1301,107 @@ Status ConversationHistory::EnsurePersistedFile() {
   return Ok();
 }
 
+void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
+  header_ = std::move(snapshot.header);
+  unsupported_record_count_ = snapshot.unsupported_record_count;
+  has_deferred_prefix_ = snapshot.has_deferred_prefix;
+  deferred_index_ = std::move(snapshot.deferred_index);
+  deferred_context_settings_ = std::move(snapshot.deferred_context_settings);
+  entries_.clear();
+  index_by_id_.clear();
+  labels_by_id_.clear();
+  entries_.reserve(snapshot.records.size());
+  index_by_id_.reserve(snapshot.records.size());
+  for (StoredRecord& stored : snapshot.records) {
+    index_by_id_.emplace(stored.id, entries_.size());
+    entries_.push_back({.id = std::move(stored.id),
+                        .parent_id = std::move(stored.parent_id),
+                        .timestamp = std::move(stored.timestamp),
+                        .record = std::make_shared<const ConversationRecord>(
+                            std::move(stored.record))});
+    UpdateMetadataForEntry(entries_.back());
+  }
+}
+
 Result<ConversationHistory> ConversationHistory::Load(
     JsonlSessionStore& store, std::string_view session_id_or_path) {
-  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
-                        store.LoadSession(session_id_or_path));
+  PIKE_ASSIGN_OR_RETURN(
+      SessionSnapshot snapshot,
+      store.LoadSession(session_id_or_path, /*lazy_pre_compaction=*/true));
   ConversationHistory history{snapshot.header.id};
   history.store_ = &store;
   history.session_locator_ =
       store.is_persisted() ? snapshot.summary.path : std::string{};
-  history.header_ = std::move(snapshot.header);
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
-  history.unsupported_record_count_ = snapshot.unsupported_record_count;
-  history.entries_.reserve(snapshot.records.size());
-  history.index_by_id_.reserve(snapshot.records.size());
-  for (StoredRecord& stored : snapshot.records) {
-    history.index_by_id_.emplace(stored.id, history.entries_.size());
-    history.entries_.push_back({.id = std::move(stored.id),
-                                .parent_id = std::move(stored.parent_id),
-                                .timestamp = std::move(stored.timestamp),
-                                .record = std::move(stored.record)});
-    history.UpdateMetadataForEntry(history.entries_.back());
-  }
+  history.PopulateFromSnapshot(std::move(snapshot));
   return history;
 }
 
+Status ConversationHistory::HydrateFullHistory() {
+  if (!has_deferred_prefix_) {
+    return Ok();
+  }
+  if (store_ == nullptr || !store_->is_persisted()) {
+    has_deferred_prefix_ = false;
+    deferred_index_ = {};
+    deferred_context_settings_.reset();
+    return Ok();
+  }
+  const std::string preserved_cursor = active_cursor_;
+  if (!deferred_index_.entries.empty() && !session_locator_.empty()) {
+    const std::int64_t fallback_ms =
+        detail::ParseIsoTimestampMs(header_.timestamp)
+            .value_or(detail::NowMs());
+    if (auto hydrated = detail::HydrateDeferredEntriesFromJsonlFile(
+            session_locator_, store_->cwd(), deferred_index_, fallback_ms,
+            entries_);
+        hydrated.has_value()) {
+      has_deferred_prefix_ = false;
+      deferred_index_ = {};
+      deferred_context_settings_.reset();
+      entries_ = std::move(*hydrated);
+      index_by_id_.clear();
+      labels_by_id_.clear();
+      index_by_id_.reserve(entries_.size());
+      for (std::size_t i = 0; i < entries_.size(); ++i) {
+        index_by_id_.emplace(entries_[i].id, i);
+        UpdateMetadataForEntry(entries_[i]);
+      }
+      if (!preserved_cursor.empty() &&
+          index_by_id_.contains(preserved_cursor)) {
+        active_cursor_ = preserved_cursor;
+      } else if (!entries_.empty()) {
+        active_cursor_ = entries_.back().id;
+      }
+      return Ok();
+    }
+  }
+  const std::string target =
+      !session_locator_.empty() ? session_locator_ : session_id_;
+  PIKE_ASSIGN_OR_RETURN(
+      SessionSnapshot snapshot,
+      store_->LoadSession(target, /*lazy_pre_compaction=*/false));
+  const std::string fallback_cursor = snapshot.summary.active_record_id;
+  PopulateFromSnapshot(std::move(snapshot));
+  if (!preserved_cursor.empty() && index_by_id_.contains(preserved_cursor)) {
+    active_cursor_ = preserved_cursor;
+  } else {
+    active_cursor_ = fallback_cursor;
+  }
+  return Ok();
+}
+
 void ConversationHistory::UpdateMetadataForEntry(const HistoryEntry& entry) {
-  if (const auto* lbl = std::get_if<LabelRecord>(&entry.record)) {
+  if (const auto* lbl = std::get_if<LabelRecord>(entry.record.get())) {
     if (lbl->label && !lbl->label->empty()) {
       labels_by_id_.insert_or_assign(
           lbl->target_id, std::make_pair(*lbl->label, entry.timestamp));
     } else {
       labels_by_id_.erase(lbl->target_id);
     }
-  } else if (std::holds_alternative<SessionInfoRecord>(entry.record)) {
+  } else if (entry.record &&
+             std::holds_alternative<SessionInfoRecord>(*entry.record)) {
     pending_name_.clear();
   }
 }
@@ -1407,10 +1486,11 @@ Result<std::vector<std::string>> ConversationHistory::AppendBatch(
   std::string parent = active_cursor_;
   for (std::size_t i = 0; i < effective.size(); ++i) {
     index_by_id_.emplace(ids[i], entries_.size());
-    entries_.push_back({.id = ids[i],
-                        .parent_id = parent,
-                        .timestamp = ts,
-                        .record = effective[i]});
+    entries_.push_back(
+        {.id = ids[i],
+         .parent_id = parent,
+         .timestamp = ts,
+         .record = std::make_shared<const ConversationRecord>(effective[i])});
     UpdateMetadataForEntry(entries_.back());
     parent = ids[i];
   }
@@ -1444,7 +1524,7 @@ Status ConversationHistory::Fork(std::string_view record_id) {
 
 std::string ConversationHistory::SessionName() const {
   for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-    if (const auto* info = std::get_if<SessionInfoRecord>(&it->record)) {
+    if (const auto* info = std::get_if<SessionInfoRecord>(it->record.get())) {
       return detail::SanitizeSessionName(info->name.value_or(""));
     }
   }
@@ -1494,19 +1574,24 @@ std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
   std::vector<ConversationRecord> records;
   records.reserve(active.size());
   for (const HistoryEntry* e : active) {
-    records.push_back(e->record);
+    if (e->record) {
+      records.push_back(*e->record);
+    }
   }
   return records;
 }
 
 SessionContextSettings ConversationHistory::ContextSettings() const {
-  SessionContextSettings settings;
+  SessionContextSettings settings =
+      (has_deferred_prefix_ && deferred_context_settings_)
+          ? *deferred_context_settings_
+          : SessionContextSettings{};
   for (const HistoryEntry* entry : ActiveLineage()) {
     if (const auto* t =
-            std::get_if<ThinkingLevelChangeRecord>(&entry->record)) {
+            std::get_if<ThinkingLevelChangeRecord>(entry->record.get())) {
       settings.thinking_level = t->thinking_level;
     } else if (const auto* mc =
-                   std::get_if<ModelChangeRecord>(&entry->record)) {
+                   std::get_if<ModelChangeRecord>(entry->record.get())) {
       if (!mc->provider.empty()) {
         settings.provider = mc->provider;
       }
@@ -1514,7 +1599,7 @@ SessionContextSettings ConversationHistory::ContextSettings() const {
         settings.model_id = mc->model_id;
       }
     } else if (const auto* a =
-                   std::get_if<AssistantTurnRecord>(&entry->record)) {
+                   std::get_if<AssistantTurnRecord>(entry->record.get())) {
       if (!a->provider.empty()) {
         settings.provider = a->provider;
       }

@@ -462,6 +462,13 @@ pike::Result<void> SessionChannel::Submit(
   return impl_->coordinator->Submit(command);
 }
 
+pike::Result<void> SessionChannel::EnsureFullHistoryLoaded() {
+  if (impl_->coordinator == nullptr) {
+    return pike::Ok();
+  }
+  return impl_->coordinator->EnsureFullHistoryLoaded();
+}
+
 pike::session::ReadModelSubscription SessionChannel::Subscribe(
     EventCallback callback) {
   return impl_->coordinator->Subscribe(std::move(callback));

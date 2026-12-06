@@ -9,6 +9,11 @@ using namespace pike::ai;
 using namespace pike::session;
 using namespace pike::test;
 
+template <typename T>
+std::shared_ptr<const ConversationRecord> SharedRec(T&& value) {
+  return std::make_shared<const ConversationRecord>(std::forward<T>(value));
+}
+
 struct MirroredStream {
   bool has_base{false};
   std::string failure{};
@@ -64,7 +69,7 @@ TEST_CASE("ReadModel: patch algebra, validation, recovery, queues, terminals") {
     CHECK(app->active_tools.empty());
     REQUIRE_FALSE(app->records.empty());
     const auto* tool =
-        std::get_if<ToolExecutionRecord>(&app->records.back().record);
+        std::get_if<ToolExecutionRecord>(app->records.back().record.get());
     REQUIRE(tool != nullptr);
     CHECK(tool->success);
     CHECK(tool->content == "out\n");
@@ -150,7 +155,8 @@ TEST_CASE("ReadModel: patch algebra, validation, recovery, queues, terminals") {
 
     ReadModelBase b2{
         .revision = 13,
-        .records = {{.id = "r1", .record = UserPromptRecord{"hello"}}}};
+        .records = {
+            {.id = "r1", .record = SharedRec(UserPromptRecord{"hello"})}}};
     config::Settings upd;
     upd.tui.hide_thinking_block = true;
     upd.tui.fullscreen_scrollbar = "always";
@@ -187,7 +193,7 @@ TEST_CASE("ReadModel: patch algebra, validation, recovery, queues, terminals") {
               .labels.empty());
 
     ReadModelBase inp{
-        .records = {{.id = "r0", .record = UserPromptRecord{"hi"}}}};
+        .records = {{.id = "r0", .record = SharedRec(UserPromptRecord{"hi"})}}};
     const ReadRecord* ptr = inp.records.data();
     ApplyReadModelPatchInPlace(inp, {1, AssistantTextDelta{"a"}});
     ApplyReadModelPatchInPlace(
@@ -202,6 +208,32 @@ TEST_CASE("ReadModel: patch algebra, validation, recovery, queues, terminals") {
     REQUIRE(inp.active_tools.size() == 1);
     CHECK(inp.active_tools[0].stdout_tail.size() == kToolTailBytes);
     CHECK(inp.active_tools[0].stdout_tail.ends_with("TAIL+END"));
+
+    // Non-destructive history hydration preserves live run/streaming/tool
+    // state.
+    inp.status = SessionStatus::kRunning;
+    inp.has_deferred_prefix = true;
+    inp.queued_prompts.push_back({.text = "queued"});
+    ApplyReadModelPatchInPlace(
+        inp, {5, SessionHistoryHydrated{
+                     .session_name = "hydrated-name",
+                     .active_cursor = "r0",
+                     .lineage = {"r_old", "r0"},
+                     .records = {{.id = "r_old",
+                                  .record = SharedRec(UserPromptRecord{"old"})},
+                                 {.id = "r0",
+                                  .parent_id = "r_old",
+                                  .record = SharedRec(UserPromptRecord{"hi"})}},
+                     .labels = {{.target_id = "r_old", .label = "bookmark"}}}});
+    CHECK_FALSE(inp.has_deferred_prefix);
+    CHECK(inp.status == SessionStatus::kRunning);
+    CHECK(inp.streaming_text == "a");
+    CHECK(inp.active_tools.size() == 1U);
+    CHECK(inp.queued_prompts.size() == 1U);
+    CHECK(inp.session_name == "hydrated-name");
+    CHECK(inp.records.size() == 2U);
+    REQUIRE(inp.labels.size() == 1U);
+    CHECK(inp.labels[0].label == "bookmark");
   }
 
   SUBCASE("invalid revisions, terminal transitions, and randomized replay") {
@@ -327,43 +359,39 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     ReadModelBase base{
         .lineage = {"u1", "a1", "tr1", "c1", "a_ab"},
         .records = {
-            {.id = "u1", .record = UserPromptRecord{"old"}},
+            {.id = "u1", .record = SharedRec(UserPromptRecord{"old"})},
             {.id = "a1",
              .parent_id = "u1",
-             .record =
-                 AssistantTurnRecord{
-                     .text = "old reply",
-                     .tool_calls = {{"tc1", "read", "{}"}},
-                     .model = "gemini-flash",
-                     .usage = TokenUsage{.input = 1'000'000,
-                                         .output = 1'000'000,
-                                         .total_tokens = 2'000'000},
-                     .stop_reason = "stop"}},
+             .record = SharedRec(AssistantTurnRecord{
+                 .text = "old reply",
+                 .tool_calls = {{"tc1", "read", "{}"}},
+                 .model = "gemini-flash",
+                 .usage = TokenUsage{.input = 1'000'000,
+                                     .output = 1'000'000,
+                                     .total_tokens = 2'000'000},
+                 .stop_reason = "stop"})},
             {.id = "tr1",
              .parent_id = "a1",
-             .record = ToolExecutionRecord{.tool_call_id = "tc1",
-                                           .tool_name = "read",
-                                           .content = "ok"}},
+             .record = SharedRec(ToolExecutionRecord{
+                 .tool_call_id = "tc1", .tool_name = "read", .content = "ok"})},
             {.id = "c1",
              .parent_id = "tr1",
-             .record =
-                 CompactionBoundaryRecord{
-                     .summary = "sum",
-                     .usage =
-                         TokenUsage{
-                             .input = 300,
-                             .output = 50,
-                             .total_tokens = 350,
-                             .cost = TokenCost{.total = 0.02,
-                                               .total_from_provider = true}}}},
+             .record = SharedRec(CompactionBoundaryRecord{
+                 .summary = "sum",
+                 .usage = TokenUsage{.input = 300,
+                                     .output = 50,
+                                     .total_tokens = 350,
+                                     .cost = TokenCost{.total = 0.02,
+                                                       .total_from_provider =
+                                                           true}}})},
             {.id = "a_ab",
              .parent_id = "c1",
-             .record = AssistantTurnRecord{
+             .record = SharedRec(AssistantTurnRecord{
                  .model = "claude-opus",
                  .usage = TokenUsage{.input = 100'000,
                                      .output = 10'000,
                                      .total_tokens = 110'000},
-                 .stop_reason = "aborted"}}}};
+                 .stop_reason = "aborted"})}}};
     const auto st = ComputeSessionStats(
         base, ModelInfo{.id = "claude-opus",
                         .context_window = 200'000,
@@ -374,14 +402,14 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(st.cost_source == pike::ai::CostSource::kEstimated);
     CHECK(st.total_cost_usd == doctest::Approx(2.27));
 
+    AssistantTurnRecord local_turn{
+        .text = "hi",
+        .model = "local",
+        .usage = TokenUsage{.input = 100, .total_tokens = 100},
+        .stop_reason = "stop"};
     ReadModelBase loc{
         .lineage = {"a1"},
-        .records = {{.id = "a1",
-                     .record = AssistantTurnRecord{
-                         .text = "hi",
-                         .model = "local",
-                         .usage = TokenUsage{.input = 100, .total_tokens = 100},
-                         .stop_reason = "stop"}}}};
+        .records = {{.id = "a1", .record = SharedRec(local_turn)}}};
     const auto unknown = ComputeSessionStats(loc, ModelInfo{.id = "local"});
     CHECK_FALSE(unknown.has_known_cost);
     CHECK(unknown.cost_source == pike::ai::CostSource::kUnknown);
@@ -389,15 +417,16 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
         loc, ModelInfo{.id = "local", .pricing = ModelPricing{0, 0, 0, 0}});
     CHECK(free.has_known_cost);
     CHECK(free.cost_source == pike::ai::CostSource::kEstimated);
-    std::get<AssistantTurnRecord>(loc.records[0].record).usage->cost =
+    local_turn.usage->cost =
         TokenCost{.total = 0.0, .total_from_provider = true};
+    loc.records[0].record = SharedRec(local_turn);
     const auto provider = ComputeSessionStats(loc, ModelInfo{.id = "local"});
     CHECK(provider.has_known_cost);
     CHECK(provider.cost_source == pike::ai::CostSource::kProvider);
     CHECK_FALSE(provider.list_cost_usd.has_value());
-    std::get<AssistantTurnRecord>(loc.records[0].record).usage->cost =
-        TokenCost{
-            .total = 0.0, .total_from_provider = true, .list_total = 0.004};
+    local_turn.usage->cost = TokenCost{
+        .total = 0.0, .total_from_provider = true, .list_total = 0.004};
+    loc.records[0].record = SharedRec(local_turn);
     const auto plan = ComputeSessionStats(loc, ModelInfo{.id = "local"});
     CHECK(plan.total_cost_usd == doctest::Approx(0.0));
     CHECK(plan.cost_source == pike::ai::CostSource::kProvider);
@@ -409,27 +438,28 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     ReadModelBase base{
         .lineage = {"u_main", "a1", "a_tool", "a_ab"},
         .records = {
-            {.id = "u_off", .record = UserPromptRecord{"off-branch"}},
-            {.id = "u_empty", .record = UserPromptRecord{""}},
-            {.id = "u_main", .record = UserPromptRecord{"main"}},
+            {.id = "u_off",
+             .record = SharedRec(UserPromptRecord{"off-branch"})},
+            {.id = "u_empty", .record = SharedRec(UserPromptRecord{""})},
+            {.id = "u_main", .record = SharedRec(UserPromptRecord{"main"})},
             {.id = "a1",
              .parent_id = "u_main",
-             .record = AssistantTurnRecord{.text = "  trimmed \n",
-                                           .stop_reason = "stop"}},
+             .record = SharedRec(AssistantTurnRecord{.text = "  trimmed \n",
+                                                     .stop_reason = "stop"})},
             {.id = "a_tool",
              .parent_id = "a1",
-             .record = AssistantTurnRecord{.text = "  ",
-                                           .stop_reason = "tool_calls"}},
+             .record = SharedRec(AssistantTurnRecord{
+                 .text = "  ", .stop_reason = "tool_calls"})},
             {.id = "a_ab",
              .parent_id = "a_tool",
-             .record =
-                 AssistantTurnRecord{.text = "", .stop_reason = "aborted"}}}};
+             .record = SharedRec(
+                 AssistantTurnRecord{.text = "", .stop_reason = "aborted"})}}};
     CHECK(ExtractLastAssistantText(base) ==
           std::optional<std::string>{"trimmed"});
-    base.records.push_back(
-        {.id = "a_blank",
-         .parent_id = "a_ab",
-         .record = AssistantTurnRecord{.text = "  ", .stop_reason = "stop"}});
+    base.records.push_back({.id = "a_blank",
+                            .parent_id = "a_ab",
+                            .record = SharedRec(AssistantTurnRecord{
+                                .text = "  ", .stop_reason = "stop"})});
     base.lineage.push_back("a_blank");
     CHECK_FALSE(ExtractLastAssistantText(base).has_value());
     const auto fk = ListForkableUserMessages(base);

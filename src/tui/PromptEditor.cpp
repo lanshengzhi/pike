@@ -211,7 +211,7 @@ void InputHistory::Add(std::string_view entry) {
 void InputHistory::SeedFromRecords(const pike::session::ReadModelBase& base) {
   auto add_rec = [&](const pike::session::ReadRecord& rec) {
     if (const auto* p =
-            std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
+            std::get_if<pike::session::UserPromptRecord>(rec.record.get())) {
       Add(p->text);
     }
   };

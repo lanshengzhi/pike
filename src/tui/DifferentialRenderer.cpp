@@ -62,79 +62,391 @@ DiffToken DiffTokenAt(std::string_view line, std::size_t pos) {
   return {g.end - pos, g.width};
 }
 
-int CommonLinePrefixWidth(std::string_view prev, std::string_view next) {
-  std::size_t pp = 0, np = 0;
-  int width = 0;
-  while (pp < prev.size() && np < next.size()) {
-    const DiffToken pt = DiffTokenAt(prev, pp);
-    const DiffToken nt = DiffTokenAt(next, np);
-    if (pt.size != nt.size ||
-        prev.substr(pp, pt.size) != next.substr(np, nt.size)) {
-      break;
-    }
-    pp += pt.size;
-    np += nt.size;
-    width += pt.width;
+constexpr std::uint16_t kSgrBoldBit = 1U << 0U;
+constexpr std::uint16_t kSgrDimBit = 1U << 1U;
+constexpr std::uint16_t kSgrItalicBit = 1U << 2U;
+constexpr std::uint16_t kSgrUnderlineBit = 1U << 3U;
+constexpr std::uint16_t kSgrInverseBit = 1U << 4U;
+constexpr std::uint16_t kSgrStrikeBit = 1U << 5U;
+constexpr std::uint16_t kSgrFgBit = 1U << 6U;
+constexpr std::uint16_t kSgrBgBit = 1U << 7U;
+constexpr std::uint16_t kSgrUnknownBit = 1U << 8U;
+
+struct SgrState {
+  std::uint16_t bits{0};
+  bool hyperlinked{false};
+  bool has_unknown_escape{false};
+
+  [[nodiscard]] bool IsClean() const noexcept {
+    return bits == 0U && !hyperlinked && !has_unknown_escape;
   }
-  return width;
+};
+
+void ApplySimpleSgrCode(int code, std::uint16_t& bits) noexcept {
+  switch (code) {
+    case 0:
+      bits = 0U;
+      return;
+    case 1:
+      bits |= kSgrBoldBit;
+      return;
+    case 2:
+      bits |= kSgrDimBit;
+      return;
+    case 22:
+      bits &= static_cast<std::uint16_t>(~(kSgrBoldBit | kSgrDimBit));
+      return;
+    case 3:
+      bits |= kSgrItalicBit;
+      return;
+    case 23:
+      bits &= static_cast<std::uint16_t>(~kSgrItalicBit);
+      return;
+    case 4:
+      bits |= kSgrUnderlineBit;
+      return;
+    case 24:
+      bits &= static_cast<std::uint16_t>(~kSgrUnderlineBit);
+      return;
+    case 7:
+      bits |= kSgrInverseBit;
+      return;
+    case 27:
+      bits &= static_cast<std::uint16_t>(~kSgrInverseBit);
+      return;
+    case 9:
+      bits |= kSgrStrikeBit;
+      return;
+    case 29:
+      bits &= static_cast<std::uint16_t>(~kSgrStrikeBit);
+      return;
+    case 39:
+      bits &= static_cast<std::uint16_t>(~kSgrFgBit);
+      return;
+    case 49:
+      bits &= static_cast<std::uint16_t>(~kSgrBgBit);
+      return;
+    default:
+      break;
+  }
+  if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+    bits |= kSgrFgBit;
+  } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+    bits |= kSgrBgBit;
+  } else {
+    bits |= kSgrUnknownBit;
+  }
 }
 
-void ObserveSpaceStyle(std::string_view seq, bool& styled, bool& hyperlinked) {
-  if (seq.size() >= 3 && seq[0] == '\x1b' && seq[1] == '[' &&
-      seq.back() == 'm') {
-    const std::string_view params = seq.substr(2, seq.size() - 3);
-    styled = !(params.empty() || params == "0");
+std::optional<int> ParseUnsignedSgrInt(std::string_view tok) noexcept {
+  if (tok.empty()) return 0;  // ECMA-48: empty SGR parameter defaults to 0.
+  int code = 0;
+  for (const char ch : tok) {
+    if (ch < '0' || ch > '9') return std::nullopt;
+    code = code * 10 + (ch - '0');
+  }
+  return code;
+}
+
+void ApplySgrParams(std::string_view params, std::uint16_t& bits) noexcept {
+  if (params.empty()) {
+    bits = 0U;
+    return;
+  }
+  std::size_t pos = 0U;
+  while (pos <= params.size()) {
+    const std::size_t semi = params.find(';', pos);
+    const std::string_view tok = semi == std::string_view::npos
+                                     ? params.substr(pos)
+                                     : params.substr(pos, semi - pos);
+    const auto code = ParseUnsignedSgrInt(tok);
+    if (!code) {
+      bits |= kSgrUnknownBit;
+    } else if (*code == 38 || *code == 48) {
+      bits |= (*code == 38) ? kSgrFgBit : kSgrBgBit;
+      if (semi == std::string_view::npos) break;
+      pos = semi + 1U;
+      const std::size_t s2 = params.find(';', pos);
+      const std::string_view mode = s2 == std::string_view::npos
+                                        ? params.substr(pos)
+                                        : params.substr(pos, s2 - pos);
+      int skip = (mode == "5") ? 1 : (mode == "2" ? 3 : 0);
+      if (s2 == std::string_view::npos) break;
+      pos = s2 + 1U;
+      while (skip > 0) {
+        const std::size_t sn = params.find(';', pos);
+        if (sn == std::string_view::npos) return;
+        pos = sn + 1U;
+        --skip;
+      }
+      continue;
+    } else {
+      ApplySimpleSgrCode(*code, bits);
+    }
+    if (semi == std::string_view::npos) break;
+    pos = semi + 1U;
+  }
+}
+
+bool IsStandardSgr(std::string_view seq) noexcept {
+  return seq.size() >= 3U && seq[0] == '\x1b' && seq[1] == '[' &&
+         seq.back() == 'm';
+}
+
+bool IsSgrResetOnly(std::string_view seq) noexcept {
+  if (!IsStandardSgr(seq)) return false;
+  const std::string_view params = seq.substr(2U, seq.size() - 3U);
+  return params.empty() || params == "0";
+}
+
+void ObserveEscape(std::string_view seq, SgrState& st) noexcept {
+  if (IsStandardSgr(seq)) {
+    ApplySgrParams(seq.substr(2U, seq.size() - 3U), st.bits);
+    return;
+  }
+  if (seq.starts_with("\x1b]133;")) {
     return;
   }
   if (seq.starts_with("\x1b]8;")) {
-    if (const std::size_t semi = seq.find(';', 4);
+    if (const std::size_t semi = seq.find(';', 4U);
         semi != std::string_view::npos) {
       std::size_t uri_end = seq.size();
-      if (seq.ends_with("\x07"))
-        uri_end -= 1;
-      else if (seq.ends_with("\x1b\\"))
-        uri_end -= 2;
-      hyperlinked = semi + 1 < uri_end;
+      if (seq.ends_with("\x07")) {
+        uri_end -= 1U;
+      } else if (seq.ends_with("\x1b\\")) {
+        uri_end -= 2U;
+      } else {
+        st.has_unknown_escape = true;
+        return;
+      }
+      st.hyperlinked = (semi + 1U < uri_end);
+      return;
     }
   }
+  st.has_unknown_escape = true;
+}
+
+bool HasLongUnstyledBlankRun(std::string_view text) {
+  SgrState st;
+  int run = 0;
+  for (std::size_t pos = 0U; pos < text.size();) {
+    if (text[pos] == '\x1b') {
+      const std::size_t len = MatchAnsiSequence(text, pos);
+      if (len == 0U) break;
+      ObserveEscape(text.substr(pos, len), st);
+      pos += len;
+      continue;
+    }
+    const DiffToken tok = DiffTokenAt(text, pos);
+    if (tok.size == 0U) break;
+    if (text.substr(pos, tok.size) == " " && st.IsClean()) {
+      if (++run >= 12) return true;
+    } else {
+      run = 0;
+    }
+    pos += tok.size;
+  }
+  return false;
 }
 
 void EmitLineText(int row, int start_col, std::string_view text,
-                  std::string& out) {
-  bool styled = false, hyperlinked = false;
-  int col = start_col, blank_start = -1;
+                  bool line_is_cleared, std::string& out) {
+  SgrState st;
+  std::string active_sgr;
+  std::string target_sgr;
+  std::string_view reset_seq = "\x1b[0m";
+  int col = start_col;
+  int blank_start = -1;
+
+  auto flush_sgr = [&]() {
+    if (target_sgr == active_sgr) return;
+    if (target_sgr.empty()) {
+      out += reset_seq;
+    } else if (active_sgr.empty()) {
+      out += target_sgr;
+    } else if (target_sgr.starts_with(active_sgr)) {
+      out.append(target_sgr.data() + active_sgr.size(),
+                 target_sgr.size() - active_sgr.size());
+    } else {
+      out += "\x1b[0m";
+      out += target_sgr;
+    }
+    active_sgr = target_sgr;
+    reset_seq = "\x1b[0m";
+  };
+
   auto flush_blanks = [&](int end_col, bool line_end) {
     if (blank_start < 0) return;
     const int count = end_col - blank_start;
     if (count >= 12) {
       if (!line_end) out += MoveCursor(row, end_col);
     } else {
+      if (!active_sgr.empty()) {
+        out += reset_seq;
+        active_sgr.clear();
+        reset_seq = "\x1b[0m";
+      }
       out.append(static_cast<std::size_t>(count), ' ');
     }
     blank_start = -1;
   };
 
-  for (std::size_t pos = 0; pos < text.size();) {
+  for (std::size_t pos = 0U; pos < text.size();) {
     if (text[pos] == '\x1b') {
       const std::size_t len = MatchAnsiSequence(text, pos);
       const std::string_view seq = text.substr(pos, len);
-      ObserveSpaceStyle(seq, styled, hyperlinked);
-      out += seq;
+      ObserveEscape(seq, st);
+      if (IsStandardSgr(seq)) {
+        if (IsSgrResetOnly(seq)) {
+          if (!target_sgr.empty()) {
+            target_sgr.clear();
+            reset_seq = "\x1b[0m";
+          }
+        } else if (st.bits == 0U && !st.has_unknown_escape) {
+          if (!target_sgr.empty()) {
+            reset_seq = (target_sgr == active_sgr) ? seq : "\x1b[0m";
+            target_sgr.clear();
+          }
+        } else if (seq.starts_with("\x1b[0;") || seq.starts_with("\x1b[;")) {
+          target_sgr.assign(seq);
+        } else {
+          target_sgr.append(seq);
+        }
+      } else {
+        flush_blanks(col, false);
+        flush_sgr();
+        out += seq;
+      }
       pos += len;
       continue;
     }
     const DiffToken token = DiffTokenAt(text, pos);
     const std::string_view cluster = text.substr(pos, token.size);
-    if (cluster == " " && !styled && !hyperlinked) {
+    if (line_is_cleared && cluster == " " && st.IsClean()) {
       if (blank_start < 0) blank_start = col;
     } else {
       flush_blanks(col, false);
+      flush_sgr();
       out += cluster;
     }
     col += token.width;
     pos += token.size;
   }
   flush_blanks(col, true);
+  if (target_sgr != active_sgr) {
+    flush_sgr();
+  }
+}
+
+struct CommonPrefixInfo {
+  std::size_t prev_byte{0};
+  std::size_t next_byte{0};
+  int width{0};
+  bool clean_at_boundary{true};
+};
+
+CommonPrefixInfo ComputeCommonPrefix(std::string_view prev,
+                                     std::string_view next) {
+  CommonPrefixInfo info;
+  SgrState st;
+  while (info.prev_byte < prev.size() && info.next_byte < next.size()) {
+    const DiffToken pt = DiffTokenAt(prev, info.prev_byte);
+    const DiffToken nt = DiffTokenAt(next, info.next_byte);
+    if (pt.size == 0U || pt.size != nt.size ||
+        prev.substr(info.prev_byte, pt.size) !=
+            next.substr(info.next_byte, nt.size)) {
+      break;
+    }
+    if (prev[info.prev_byte] == '\x1b') {
+      ObserveEscape(prev.substr(info.prev_byte, pt.size), st);
+    }
+    info.prev_byte += pt.size;
+    info.next_byte += nt.size;
+    info.width += pt.width;
+  }
+  info.clean_at_boundary = st.IsClean();
+  return info;
+}
+
+// Finds the earliest byte offset in `line` >= `min_byte` that sits on a clean
+// (unstyled, non-hyperlinked) token boundary.
+std::optional<std::size_t> FindCleanSuffixStart(std::string_view line,
+                                                std::size_t min_byte,
+                                                int& out_col_at_start) {
+  SgrState st;
+  int col = 0;
+  std::optional<std::size_t> found;
+  for (std::size_t pos = 0U; pos < line.size();) {
+    if (!found.has_value() && pos >= min_byte && st.IsClean()) {
+      found = pos;
+      out_col_at_start = col;
+    }
+    if (line[pos] == '\x1b') {
+      const std::size_t len = MatchAnsiSequence(line, pos);
+      if (len == 0U) return std::nullopt;
+      ObserveEscape(line.substr(pos, len), st);
+      pos += len;
+      continue;
+    }
+    const DiffToken tok = DiffTokenAt(line, pos);
+    if (tok.size == 0U) break;
+    col += tok.width;
+    pos += tok.size;
+  }
+  return st.has_unknown_escape ? std::nullopt : found;
+}
+
+bool TryEmitMiddleDiff(std::string_view prev, std::string_view next,
+                       const CommonPrefixInfo& pfx, int prev_w, int next_w,
+                       int row, std::size_t full_cost, std::string& out) {
+  if (prev_w != next_w) return false;
+  // Find longest identical trailing byte suffix not overlapping prefix.
+  const std::size_t max_suffix =
+      std::min(prev.size() - pfx.prev_byte, next.size() - pfx.next_byte);
+  std::size_t raw_suffix = 0U;
+  while (raw_suffix < max_suffix && prev[prev.size() - 1U - raw_suffix] ==
+                                        next[next.size() - 1U - raw_suffix]) {
+    ++raw_suffix;
+  }
+  if (raw_suffix == 0U) return false;
+
+  int next_suf_col = 0;
+  const auto next_suf_pos =
+      FindCleanSuffixStart(next, next.size() - raw_suffix, next_suf_col);
+  if (!next_suf_pos.has_value() || *next_suf_pos >= next.size() ||
+      next_suf_col <= pfx.width) {
+    return false;
+  }
+  const std::size_t suffix_len = next.size() - *next_suf_pos;
+  const std::size_t prev_suf_pos = prev.size() - suffix_len;
+
+  // Verify `prev` is also at a clean style state and exact same column at
+  // `prev_suf_pos` so leaving the suffix untouched is 100% pixel-identical.
+  int prev_suf_col = 0;
+  const auto checked_prev =
+      FindCleanSuffixStart(prev, prev_suf_pos, prev_suf_col);
+  if (!checked_prev.has_value() || *checked_prev != prev_suf_pos ||
+      prev_suf_col != next_suf_col) {
+    return false;
+  }
+
+  std::string mid;
+  if (pfx.clean_at_boundary) {
+    mid.assign(next.data() + pfx.next_byte, *next_suf_pos - pfx.next_byte);
+  } else {
+    mid = SliceByColumn(next, pfx.width, next_suf_col).text;
+    if (!mid.empty() && !mid.ends_with("\x1b[0m")) {
+      mid += "\x1b[0m";
+    }
+  }
+  std::string coalesced_mid;
+  coalesced_mid.reserve(mid.size());
+  EmitLineText(row, pfx.width, mid, /*line_is_cleared=*/false, coalesced_mid);
+  const std::string cursor = MoveCursor(row, pfx.width);
+  if (cursor.size() + coalesced_mid.size() >= full_cost) return false;
+  out += cursor;
+  out += coalesced_mid;
+  return true;
 }
 
 void EmitFullscreenLine(const std::string* prev, std::string_view next, int row,
@@ -148,37 +460,47 @@ void EmitFullscreenLine(const std::string* prev, std::string_view next, int row,
   if (prev == nullptr) {
     out += MoveCursor(row, 0);
     out += "\x1b[2K";
-    EmitLineText(row, 0, next, out);
+    EmitLineText(row, 0, next, /*line_is_cleared=*/true, out);
     return;
   }
 
-  const int prefix_w = CommonLinePrefixWidth(*prev, next);
-  const int next_w = VisibleWidth(next);
-  const std::string tail = next_w > prefix_w
-                               ? SliceByColumn(next, prefix_w, next_w).text
-                               : std::string{};
-  const bool erase_tail = VisibleWidth(*prev) > prefix_w;
-  const std::string partial_cursor = MoveCursor(row, prefix_w);
-  const std::size_t partial_cost =
-      partial_cursor.size() + tail.size() + (erase_tail ? 3U : 0U);
-  const std::size_t full_cost = MoveCursor(row, 0).size() + 4U + next.size();
   const bool has_shell_marker =
       prev->find("\x1b]133;") != std::string::npos ||
       next.find("\x1b]133;") != std::string_view::npos;
-  if (!has_shell_marker && partial_cost < full_cost) {
-    out += partial_cursor;
-    if (erase_tail) out += "\x1b[K";
-    EmitLineText(row, prefix_w, tail, out);
-    return;
+  const std::size_t full_cost = MoveCursor(row, 0).size() + 4U + next.size();
+  if (!has_shell_marker) {
+    const CommonPrefixInfo pfx = ComputeCommonPrefix(*prev, next);
+    const int prev_w = VisibleWidth(*prev);
+    const int next_w = VisibleWidth(next);
+    if (TryEmitMiddleDiff(*prev, next, pfx, prev_w, next_w, row, full_cost,
+                          out)) {
+      return;
+    }
+
+    const std::string tail = next_w > pfx.width
+                                 ? SliceByColumn(next, pfx.width, next_w).text
+                                 : std::string{};
+    const bool erase_tail = prev_w > next_w || (prev_w > pfx.width &&
+                                                HasLongUnstyledBlankRun(tail));
+    const std::string partial_cursor = MoveCursor(row, pfx.width);
+    const std::size_t partial_cost =
+        partial_cursor.size() + tail.size() + (erase_tail ? 3U : 0U);
+    if (partial_cost < full_cost) {
+      out += partial_cursor;
+      if (erase_tail) out += "\x1b[K";
+      EmitLineText(row, pfx.width, tail, /*line_is_cleared=*/erase_tail, out);
+      return;
+    }
   }
   out += MoveCursor(row, 0);
   out += "\x1b[2K";
-  EmitLineText(row, 0, next, out);
+  EmitLineText(row, 0, next, /*line_is_cleared=*/true, out);
 }
 
 std::size_t EstimateFullscreenCost(const std::vector<std::string>& prev,
                                    const std::vector<std::string>& next,
-                                   int transcript_h, int scroll) {
+                                   int transcript_h, int scroll,
+                                   std::size_t cutoff) {
   std::size_t cost = scroll > 0 ? 32U : 0U;
   for (int y = 0; y < static_cast<int>(next.size()); ++y) {
     const auto idx = static_cast<std::size_t>(y);
@@ -190,6 +512,7 @@ std::size_t EstimateFullscreenCost(const std::vector<std::string>& prev,
       continue;
     }
     cost += next[idx].size() + 16U;
+    if (cost >= cutoff) return cost;
   }
   return cost;
 }
@@ -198,14 +521,22 @@ int ChooseFullscreenScroll(const std::vector<std::string>& prev,
                            const std::vector<std::string>& next,
                            int transcript_h) {
   if (transcript_h < 2 || prev.size() != next.size()) return 0;
-  for (std::size_t y = 0; y < next.size(); ++y) {
-    if (IsImageLine(prev[y]) || IsImageLine(next[y])) return 0;
+  int changed_transcript_rows = 0;
+  std::size_t best_cost = 0U;
+  for (int y = 0; y < static_cast<int>(next.size()); ++y) {
+    const auto idx = static_cast<std::size_t>(y);
+    if (IsImageLine(prev[idx]) || IsImageLine(next[idx])) return 0;
+    if (prev[idx] != next[idx]) {
+      best_cost += next[idx].size() + 16U;
+      if (y < transcript_h) ++changed_transcript_rows;
+    }
   }
-  std::size_t best_cost = EstimateFullscreenCost(prev, next, transcript_h, 0);
+  if (changed_transcript_rows <= 2) return 0;
+
   int best_scroll = 0;
   for (int scroll = 1; scroll < transcript_h; ++scroll) {
     const std::size_t cost =
-        EstimateFullscreenCost(prev, next, transcript_h, scroll);
+        EstimateFullscreenCost(prev, next, transcript_h, scroll, best_cost);
     if (cost < best_cost) {
       best_cost = cost;
       best_scroll = scroll;
@@ -573,8 +904,10 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
 
   std::vector<std::string> screen;
   screen.reserve(static_cast<std::size_t>(h));
-  const int cw = viewport_.ComposeTranscript(
-      std::move(frame.transcript_lines), w, transcript_h, frame.theme, screen);
+  int dirty_start_y = 0;
+  const int cw = viewport_.ComposeTranscript(std::move(frame.transcript_lines),
+                                             w, transcript_h, frame.theme,
+                                             screen, &dirty_start_y);
   const int dock_start =
       std::max(0, static_cast<int>(frame.dock_lines.size()) - dock_h);
   for (int y = 0; y < dock_h; ++y) {
@@ -585,17 +918,31 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
     }
     screen.push_back(std::move(line));
   }
+  const bool has_overlay_or_ui = frame.overlay.has_value() ||
+                                 viewport_.search_active() ||
+                                 viewport_.has_flash_message();
   if (frame.overlay) CompositeOverlay(screen, *frame.overlay, w, h, 0);
   viewport_.CompositeOverlays(screen, w, h, transcript_h, cw,
                               frame.overlay.has_value());
   screen.resize(static_cast<std::size_t>(h));
   for (auto& l : screen) {
-    if (!IsImageLine(l) && !l.empty()) l += "\x1b[0m";
+    if (!IsImageLine(l) && !l.empty() && !l.ends_with("\x1b[0m")) {
+      l += "\x1b[0m";
+    }
   }
+
+  const bool skip_clean_prefix =
+      !full && !has_overlay_or_ui && !prev_had_overlay_or_ui_ &&
+      dirty_start_y > 0 &&
+      previous_lines_.size() >= static_cast<std::size_t>(h);
+  const int start_y =
+      skip_clean_prefix ? std::min(dirty_start_y, transcript_h) : 0;
 
   auto next_kitty = CollectKittyIds(screen);
   const int scroll =
-      full ? 0 : ChooseFullscreenScroll(previous_lines_, screen, transcript_h);
+      (full || skip_clean_prefix)
+          ? 0
+          : ChooseFullscreenScroll(previous_lines_, screen, transcript_h);
   std::string out;
   out.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 2 +
               256);
@@ -604,7 +951,7 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
   if (full) out += "\x1b[2J\x1b[H";
   if (scroll > 0) EmitFullscreenScroll(transcript_h, scroll, out);
   const std::string blank_line(static_cast<std::size_t>(w), ' ');
-  for (int y = 0; y < h; ++y) {
+  for (int y = start_y; y < h; ++y) {
     const auto idx = static_cast<std::size_t>(y);
     const int prev_y = y < transcript_h ? y + scroll : y;
     const std::string* prev =
@@ -623,6 +970,7 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
     EmitFullscreenLine(scrolled_blank ? &blank_line : prev, screen[idx], y,
                        out);
   }
+  prev_had_overlay_or_ui_ = has_overlay_or_ui;
   if (caps_.hardware_cursor && frame.dock_cursor.visible && !frame.overlay &&
       !viewport_.search_active()) {
     hardware_cursor_row_ =

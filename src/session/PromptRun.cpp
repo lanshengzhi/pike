@@ -280,13 +280,14 @@ ActiveLineageToolState CollectActiveLineageTools(
     if (!entry) {
       continue;
     }
-    if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record)) {
+    if (const auto* g =
+            std::get_if<SessionGenesisRecord>(entry->record.get())) {
       if (!saw_genesis) {
         saw_genesis = true;
         state.AddTools(g->frozen_tools);
       }
-    } else if (const auto* d =
-                   std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
+    } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
+                   entry->record.get())) {
       state.RemoveTools(d->removed_tools);
       state.AddTools(d->added_tools);
     }
@@ -642,15 +643,16 @@ struct SessionCoordinator::Impl::PromptRun
       if (!entry) {
         continue;
       }
-      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record);
+      if (const auto* g =
+              std::get_if<SessionGenesisRecord>(entry->record.get());
           g && !saw_genesis) {
         saw_genesis = true;
         const auto* cached = host.FindPromptSections(entry->id);
         sections = cached ? *cached
                           : prun_detail::ParsePromptSectionsFromRendered(
                                 g->frozen_system_prompt);
-      } else if (const auto* d =
-                     std::get_if<RuntimeContextDeltaRecord>(&entry->record);
+      } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
+                     entry->record.get());
                  d && d->kind == "resources_reload" && !d->content.empty()) {
         if (const auto* cached = host.FindPromptSections(entry->id)) {
           sections = *cached;
@@ -675,12 +677,13 @@ struct SessionCoordinator::Impl::PromptRun
       if (!entry) {
         continue;
       }
-      if (const auto* g = std::get_if<SessionGenesisRecord>(&entry->record);
+      if (const auto* g =
+              std::get_if<SessionGenesisRecord>(entry->record.get());
           g && !genesis) {
         genesis = g;
         latest_system = g->frozen_system_prompt;
-      } else if (const auto* d =
-                     std::get_if<RuntimeContextDeltaRecord>(&entry->record);
+      } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
+                     entry->record.get());
                  d && d->kind == "resources_reload" && !d->content.empty()) {
         latest_system = d->content;
       }

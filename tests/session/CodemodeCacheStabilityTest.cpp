@@ -13,18 +13,20 @@ using namespace pike::tools;
 const SessionGenesisRecord* FindGenesis(const ReadModelBase& s) {
   const auto* e =
       FindRecord<SessionGenesisRecord>(s, [](const auto&) { return true; });
-  return e ? &std::get<SessionGenesisRecord>(e->record) : nullptr;
+  return (e && e->record) ? &std::get<SessionGenesisRecord>(*e->record)
+                          : nullptr;
 }
 std::size_t CountGenesis(const ReadModelBase& s) {
   return static_cast<std::size_t>(
       std::ranges::count_if(s.records, [](const auto& r) {
-        return std::holds_alternative<SessionGenesisRecord>(r.record);
+        return r.record &&
+               std::holds_alternative<SessionGenesisRecord>(*r.record);
       }));
 }
 std::vector<RuntimeContextDeltaRecord> CollectDeltas(const ReadModelBase& s) {
   std::vector<RuntimeContextDeltaRecord> out;
   for (const auto& r : s.records)
-    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(&r.record))
+    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(r.record.get()))
       out.push_back(*d);
   return out;
 }

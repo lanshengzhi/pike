@@ -728,6 +728,9 @@ struct DaemonServer::Impl {
                    req.id, "daemon_list_sessions", [&](pike::json::Writer& w) {
                      w.BeginArray("sessions");
                      for (const auto& [k, s] : sessions) {
+                       if (s->channel->Snapshot().has_deferred_prefix) {
+                         (void)s->channel->EnsureFullHistoryLoaded();
+                       }
                        const auto snap = s->channel->Snapshot();
                        w.BeginObject();
                        w.Field("key", k);

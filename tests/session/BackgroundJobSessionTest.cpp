@@ -193,7 +193,7 @@ TEST_CASE("SessionCoordinator: bg wakeup skips templates and persists clean") {
           [](const auto& d) { return d.kind == "background_job_completed"; });
       REQUIRE(e != nullptr);
       const auto& dj =
-          std::get<RuntimeContextDeltaRecord>(e->record).details_json;
+          std::get<RuntimeContextDeltaRecord>(*e->record).details_json;
       CHECK_FALSE(dj.empty());
       const auto doc = ParseJson(dj);
       REQUIRE(doc.IsObject());

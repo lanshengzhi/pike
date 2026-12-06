@@ -278,6 +278,7 @@ ReadModelBase BuildInitialReadModel(
   base.lineage = ProjectLineage(history.LineageIds());
   base.records = ProjectRecords(history);
   base.unsupported_record_count = history.unsupported_record_count();
+  base.has_deferred_prefix = history.has_deferred_prefix();
   base.labels = ProjectLabels(history);
   if (current_resources) {
     base.resources = ProjectResources(*current_resources, 0);
@@ -320,6 +321,9 @@ std::vector<StoredRecord> HistoryToStoredRecords(
   records.reserve(history.entries().size());
   std::int64_t seq = 1;
   for (const HistoryEntry& e : history.entries()) {
+    if (!e.record) {
+      continue;
+    }
     records.push_back({
         .id = e.id,
         .parent_id = e.parent_id,
@@ -327,7 +331,7 @@ std::vector<StoredRecord> HistoryToStoredRecords(
         .timestamp = e.timestamp,
         .created_at_ms =
             detail::ParseIsoTimestampMs(e.timestamp).value_or(detail::NowMs()),
-        .record = e.record,
+        .record = *e.record,
     });
   }
   return records;
@@ -890,7 +894,7 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
       continue;
     }
     if (const auto* delta =
-            std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
+            std::get_if<RuntimeContextDeltaRecord>(entry->record.get())) {
       for (const std::string& removed : delta->removed_tools) {
         std::erase(to_activate, removed);
       }
@@ -940,16 +944,19 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
   }
   for (std::size_t idx = before; idx < history.entries().size(); ++idx) {
     const HistoryEntry& e = history.entries()[idx];
-    if (const auto* tool = std::get_if<ToolExecutionRecord>(&e.record)) {
+    if (!e.record) {
+      continue;
+    }
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(e.record.get())) {
       Publish(ToolCompleted{.tool_call_id = tool->tool_call_id,
                             .record_id = e.id,
                             .parent_id = e.parent_id,
-                            .record = e.record,
+                            .record = *e.record,
                             .timestamp = e.timestamp});
     } else {
       Publish(RecordAppended{.record_id = e.id,
                              .parent_id = e.parent_id,
-                             .record = e.record,
+                             .record = *e.record,
                              .timestamp = e.timestamp});
     }
   }
@@ -1147,6 +1154,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .lineage = coord_detail::ProjectLineage(history.LineageIds()),
       .records = coord_detail::ProjectRecords(history),
       .unsupported_record_count = history.unsupported_record_count(),
+      .has_deferred_prefix = history.has_deferred_prefix(),
       .labels = coord_detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
   });
@@ -1155,6 +1163,22 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
     SyncRuntimeWorkspace(next_cwd);
   }
   SyncActiveToolsFromHistory();
+}
+
+Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
+  if (!history.has_deferred_prefix()) {
+    return Ok();
+  }
+  PIKE_TRY(history.HydrateFullHistory());
+  Publish(SessionHistoryHydrated{
+      .session_name = history.SessionName(),
+      .active_cursor = std::string{history.active_cursor()},
+      .lineage = coord_detail::ProjectLineage(history.LineageIds()),
+      .records = coord_detail::ProjectRecords(history),
+      .unsupported_record_count = history.unsupported_record_count(),
+      .labels = coord_detail::ProjectLabels(history),
+  });
+  return Ok();
 }
 
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
@@ -1215,6 +1239,10 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
 Result<void> SessionCoordinator::Impl::SubmitForkSession(
     const ForkSession& command) {
   const auto weak = lifetime.Weak();
+  PIKE_TRY(EnsureFullHistoryLoaded());
+  if (!weak.Alive()) {
+    return Ok();
+  }
   std::string target_leaf_id;
   std::string forked_editor_text;
   if (!command.entry_id.empty()) {
@@ -1226,7 +1254,7 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
     if (command.at_entry) {
       target_leaf_id = selected->id;
     } else {
-      const auto* user = std::get_if<UserPromptRecord>(&selected->record);
+      const auto* user = std::get_if<UserPromptRecord>(selected->record.get());
       if (!user) {
         return Fail(ErrorCode::kInvalidArgument,
                     "entry '" + command.entry_id +
@@ -1254,7 +1282,9 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
   } else {
     std::vector<std::pair<std::string, ConversationRecord>> branch_entries;
     for (const HistoryEntry* e : history.BranchLineage(target_leaf_id)) {
-      branch_entries.emplace_back(e->id, e->record);
+      if (e->record) {
+        branch_entries.emplace_back(e->id, *e->record);
+      }
     }
     PIKE_ASSIGN_OR_RETURN(std::string forked_ref,
                           owned->store->CreateBranchedSession(
@@ -1271,6 +1301,10 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
 Result<void> SessionCoordinator::Impl::SubmitCloneSession(
     const CloneSession& /*command*/) {
   const auto weak = lifetime.Weak();
+  PIKE_TRY(EnsureFullHistoryLoaded());
+  if (!weak.Alive()) {
+    return Ok();
+  }
   TerminateBackgroundJobsForLeave("clone_session", true);
   if (!weak.Alive()) {
     return Ok();
@@ -1319,6 +1353,11 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
 
 Result<void> SessionCoordinator::Impl::SubmitExportSession(
     const ExportSession& command) {
+  const auto weak = lifetime.Weak();
+  PIKE_TRY(EnsureFullHistoryLoaded());
+  if (!weak.Alive()) {
+    return Ok();
+  }
   const std::string_view export_cwd =
       !history.cwd().empty() ? history.cwd()
                              : ((owned && owned->store) ? owned->store->cwd()
@@ -1782,6 +1821,11 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
 
 Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     const SwitchBranch& value) {
+  const auto weak = lifetime.Weak();
+  PIKE_TRY(EnsureFullHistoryLoaded());
+  if (!weak.Alive()) {
+    return Ok();
+  }
   if (!value.record_id.empty() && history.Find(value.record_id) == nullptr) {
     return Fail(ErrorCode::kNotFound,
                 "record '" + value.record_id +
@@ -1819,7 +1863,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     return complete_switch(value.summary, std::nullopt);
   }
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
-  const auto weak = lifetime.Weak();
   BranchSummaryRequest req{
       .model = config.model,
       .old_leaf_id = previous_leaf,
@@ -2153,6 +2196,14 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             return Ok();
           },
           [&](const SetEntryLabel& c) -> Result<void> {
+            const auto weak = lifetime.Weak();
+            if (history.Find(c.target_id) == nullptr &&
+                history.has_deferred_prefix()) {
+              PIKE_TRY(EnsureFullHistoryLoaded());
+              if (!weak.Alive()) {
+                return Ok();
+              }
+            }
             if (history.Find(c.target_id) == nullptr) {
               return Fail(ErrorCode::kNotFound,
                           "entry '" + c.target_id + "' not found");
@@ -2276,6 +2327,9 @@ SessionCoordinator::CycleModel(bool backward) {
 Result<std::optional<pike::ai::ThinkingLevel>>
 SessionCoordinator::CycleThinkingLevel() {
   return impl_->CycleThinkingLevel();
+}
+Result<void> SessionCoordinator::EnsureFullHistoryLoaded() {
+  return impl_->EnsureFullHistoryLoaded();
 }
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {

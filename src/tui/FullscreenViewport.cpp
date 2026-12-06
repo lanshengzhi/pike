@@ -725,13 +725,31 @@ std::vector<std::string> FullscreenViewport::RenderTranscriptLines(
                       : std::move(lines);
 }
 
+namespace {
+
+void AppendScrollbarCell(std::string& line, int vis_w, int cw, bool in_thumb,
+                         std::string_view sb_thumb, std::string_view sb_track) {
+  if (vis_w < cw) {
+    if (!line.empty() && !line.ends_with("\x1b[0m")) {
+      line += "\x1b[0m";
+    }
+    line.append(static_cast<std::size_t>(cw - vis_w), ' ');
+  }
+  line += in_thumb ? sb_thumb : sb_track;
+}
+
+}  // namespace
+
 int FullscreenViewport::ComposeTranscript(
     std::vector<std::string> transcript_lines, int width, int transcript_h,
-    const Theme* theme, std::vector<std::string>& screen_out) {
+    const Theme* theme, std::vector<std::string>& screen_out,
+    int* dirty_start_y_out) {
+  std::vector<std::string> prev_transcript = std::move(last_transcript_lines_);
   last_transcript_lines_ = std::move(transcript_lines);
   last_transcript_height_ = transcript_h;
   width_ = width;
   const int total = static_cast<int>(last_transcript_lines_.size());
+  const int prev_total = static_cast<int>(prev_transcript.size());
   const int max_top = std::max(0, total - transcript_h);
   if (follow_end_) {
     scroll_top_ = max_top;
@@ -750,26 +768,100 @@ int FullscreenViewport::ComposeTranscript(
   const auto thumb =
       show_sb ? ComputeScrollbarThumb(transcript_h, total, scroll_top_, max_top)
               : ScrollbarThumb{};
+  const std::string sb_track =
+      show_sb ? FormatScrollbarCell(theme, false) : std::string{};
+  const std::string sb_thumb =
+      show_sb ? FormatScrollbarCell(theme, true) : std::string{};
+
+  const bool can_reuse =
+      composed_cache_.valid && !search_.active && !selection_.active &&
+      !composed_cache_.search_active && !composed_cache_.selection_active &&
+      composed_cache_.width == width &&
+      composed_cache_.transcript_h == transcript_h &&
+      composed_cache_.show_sb == show_sb &&
+      composed_cache_.sb_track == sb_track &&
+      composed_cache_.sb_thumb == sb_thumb &&
+      composed_cache_.lines.size() == static_cast<std::size_t>(transcript_h);
+  const bool same_scroll =
+      can_reuse && composed_cache_.scroll_top == scroll_top_;
+
+  auto try_reuse_row = [&](int doc_row, bool in_thumb) -> const std::string* {
+    if (!can_reuse) return nullptr;
+    const int old_y = doc_row - composed_cache_.scroll_top;
+    if (old_y < 0 || old_y >= transcript_h) return nullptr;
+    const bool old_in_thumb =
+        show_sb && old_y >= composed_cache_.thumb_top &&
+        old_y < composed_cache_.thumb_top + composed_cache_.thumb_height;
+    if (in_thumb != old_in_thumb) return nullptr;
+    const bool doc_matches =
+        (doc_row >= total && doc_row >= prev_total) ||
+        (doc_row < total && doc_row < prev_total &&
+         last_transcript_lines_[static_cast<std::size_t>(doc_row)] ==
+             prev_transcript[static_cast<std::size_t>(doc_row)]);
+    return doc_matches ? &composed_cache_.lines[static_cast<std::size_t>(old_y)]
+                       : nullptr;
+  };
+
+  std::vector<std::string> next_composed;
+  next_composed.reserve(static_cast<std::size_t>(std::max(0, transcript_h)));
+  int clean_prefix_rows = 0;
+  bool prefix_intact = same_scroll;
+
   for (int y = 0; y < transcript_h; ++y) {
     const int doc_row = scroll_top_ + y;
+    const bool in_thumb =
+        show_sb && y >= thumb.top && y < thumb.top + thumb.height;
+    if (const std::string* cached_row = try_reuse_row(doc_row, in_thumb)) {
+      next_composed.push_back(*cached_row);
+      screen_out.push_back(*cached_row);
+      if (prefix_intact) clean_prefix_rows = y + 1;
+      continue;
+    }
+    prefix_intact = false;
+
     std::string line;
+    int vis_w = 0;
+    bool is_image = false;
     if (doc_row < total) {
       line = last_transcript_lines_[static_cast<std::size_t>(doc_row)];
-      if (!IsImageLine(line)) {
+      is_image = IsImageLine(line);
+      if (!is_image) {
         if (search_.active) {
           line = ApplySearchHighlightsForRow(line, doc_row, search_.matches,
                                              search_.selected_index, cw, theme);
         }
-        line = ApplySelectionHighlight(line, doc_row, selection_, cw, theme);
-        if (VisibleWidth(line) > cw) line = SliceByColumn(line, 0, cw).text;
+        if (selection_.active) {
+          line = ApplySelectionHighlight(line, doc_row, selection_, cw, theme);
+        }
+        vis_w = VisibleWidth(line);
+        if (vis_w > cw) {
+          auto sliced = SliceByColumn(line, 0, cw);
+          line = std::move(sliced.text);
+          vis_w = sliced.width;
+        }
       }
     }
-    if (show_sb && !IsImageLine(line)) {
-      line = PadToWidth(line, cw) +
-             FormatScrollbarCell(
-                 theme, y >= thumb.top && y < thumb.top + thumb.height);
+    if (show_sb && !is_image) {
+      AppendScrollbarCell(line, vis_w, cw, in_thumb, sb_thumb, sb_track);
     }
+    next_composed.push_back(line);
     screen_out.push_back(std::move(line));
+  }
+
+  composed_cache_.width = width;
+  composed_cache_.transcript_h = transcript_h;
+  composed_cache_.scroll_top = scroll_top_;
+  composed_cache_.show_sb = show_sb;
+  composed_cache_.thumb_top = thumb.top;
+  composed_cache_.thumb_height = thumb.height;
+  composed_cache_.sb_track = sb_track;
+  composed_cache_.sb_thumb = sb_thumb;
+  composed_cache_.search_active = search_.active;
+  composed_cache_.selection_active = selection_.active;
+  composed_cache_.lines = std::move(next_composed);
+  composed_cache_.valid = true;
+  if (dirty_start_y_out != nullptr) {
+    *dirty_start_y_out = clean_prefix_rows;
   }
   return cw;
 }

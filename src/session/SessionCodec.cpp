@@ -611,6 +611,22 @@ void DecodeContentBlocks(pike::json::View content, std::string& out_text,
   if (!content.IsArray()) {
     return;
   }
+  // Fast path: 1-element plain text array (covers >95% of toolResult entries)
+  // avoids allocating a temporary ContentBlock vector and double-copying text.
+  if (content.Size() == 1U) {
+    auto it = content.ArrayIter();
+    if (it.Next()) {
+      const pike::json::View item = it.Value();
+      if (item.IsObject() && item.GetString("type").value_or("") == "text") {
+        const std::string_view sig =
+            item.GetString("textSignature").value_or("");
+        if (sig.empty()) {
+          out_text = std::string{item.GetString("text").value_or("")};
+          return;
+        }
+      }
+    }
+  }
   std::vector<pike::ai::ContentBlock> parsed;
   parsed.reserve(content.Size());
   std::string combined;
@@ -980,6 +996,50 @@ SessionGenesisRecord DecodeSystemAsGenesis(pike::json::View msg,
   };
 }
 
+std::string ExtractToolCallArgsJson(pike::json::View b) {
+  if (const pike::json::View args = b.Find("arguments");
+      args && !args.IsNull()) {
+    return UnwrapViewStringOrRaw(args);
+  }
+  if (const pike::json::View input = b.Find("input");
+      input && !input.IsNull()) {
+    return UnwrapViewStringOrRaw(input);
+  }
+  return {};
+}
+
+std::vector<pike::ai::AssistantBlock> DecodeAssistantBlocksRaw(
+    pike::json::View content) {
+  std::vector<pike::ai::AssistantBlock> out;
+  out.reserve(content.Size());
+  for (auto it = content.ArrayIter(); it.Next();) {
+    const pike::json::View b = it.Value();
+    if (!b.IsObject()) {
+      continue;
+    }
+    const std::string_view type = b.GetString("type").value_or("");
+    if (type == "text") {
+      out.emplace_back(pike::ai::TextBlock{
+          .text = std::string{b.GetString("text").value_or("")},
+          .signature = std::string{b.GetString("textSignature").value_or("")},
+      });
+    } else if (type == "thinking") {
+      out.emplace_back(pike::ai::ThinkingBlock{
+          .thinking = std::string{b.GetString("thinking").value_or("")},
+          .signature =
+              std::string{b.GetString("thinkingSignature").value_or("")},
+      });
+    } else if (type == "toolCall" || type == "tool_use") {
+      out.emplace_back(pike::ai::ToolUseBlock{
+          .id = std::string{b.GetString("id").value_or("")},
+          .name = std::string{b.GetString("name").value_or("")},
+          .input_json = ExtractToolCallArgsJson(b),
+      });
+    }
+  }
+  return out;
+}
+
 AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
                                            std::int64_t fallback_ts_ms) {
   std::optional<pike::ai::TokenUsage> usage;
@@ -1013,11 +1073,8 @@ AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
   if (!content.IsArray()) {
     return rec;
   }
-  std::vector<pike::ai::AssistantBlock> parsed_blocks;
-  parsed_blocks.reserve(content.Size());
   int stage = 0;  // 0: thinking, 1: text, 2: toolCall
   bool is_canonical = true;
-  bool has_signature = false;
   for (auto it = content.ArrayIter(); it.Next();) {
     const pike::json::View b = it.Value();
     if (!b.IsObject()) {
@@ -1025,65 +1082,47 @@ AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
     }
     const std::string_view type = b.GetString("type").value_or("");
     if (type == "text") {
-      const std::string text{b.GetString("text").value_or("")};
-      const std::string sig{b.GetString("textSignature").value_or("")};
+      const std::string_view text = b.GetString("text").value_or("");
+      const std::string_view sig = b.GetString("textSignature").value_or("");
       if (stage > 1 || (!rec.text.empty() || !rec.text_signature.empty()) ||
-          text.empty() || !sig.empty()) {
+          (text.empty() && sig.empty())) {
         is_canonical = false;
       }
       stage = 1;
-      has_signature |= !sig.empty();
-      rec.text += text;
+      rec.text.append(text);
       if (!sig.empty() && rec.text_signature.empty()) {
-        rec.text_signature = sig;
+        rec.text_signature.assign(sig);
       }
-      parsed_blocks.emplace_back(
-          pike::ai::TextBlock{.text = text, .signature = sig});
     } else if (type == "thinking") {
-      const std::string thinking{b.GetString("thinking").value_or("")};
-      const std::string sig{b.GetString("thinkingSignature").value_or("")};
+      const std::string_view thinking = b.GetString("thinking").value_or("");
+      const std::string_view sig =
+          b.GetString("thinkingSignature").value_or("");
       if (stage > 0 ||
           (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) ||
-          thinking.empty() || !sig.empty()) {
+          (thinking.empty() && sig.empty())) {
         is_canonical = false;
       }
-      has_signature |= !sig.empty();
-      rec.reasoning += thinking;
+      rec.reasoning.append(thinking);
       if (!sig.empty() && rec.reasoning_signature.empty()) {
-        rec.reasoning_signature = sig;
+        rec.reasoning_signature.assign(sig);
       }
-      parsed_blocks.emplace_back(
-          pike::ai::ThinkingBlock{.thinking = thinking, .signature = sig});
     } else if (type == "toolCall" || type == "tool_use") {
       stage = 2;
-      const std::string tc_id{b.GetString("id").value_or("")};
-      const std::string tc_name{b.GetString("name").value_or("")};
-      std::string args_json;
-      if (const pike::json::View args = b.Find("arguments");
-          args && !args.IsNull()) {
-        args_json = UnwrapViewStringOrRaw(args);
-      } else if (const pike::json::View input = b.Find("input");
-                 input && !input.IsNull()) {
-        args_json = UnwrapViewStringOrRaw(input);
-      }
-      const std::string thought_sig{
-          b.GetString("thoughtSignature").value_or("")};
+      std::string thought_sig{b.GetString("thoughtSignature").value_or("")};
       if (!thought_sig.empty()) {
         is_canonical = false;
       }
       rec.tool_calls.push_back({
-          .id = tc_id,
-          .name = tc_name,
-          .arguments = args_json,
-          .thought_signature = thought_sig,
+          .id = std::string{b.GetString("id").value_or("")},
+          .name = std::string{b.GetString("name").value_or("")},
+          .arguments = ExtractToolCallArgsJson(b),
+          .thought_signature = std::move(thought_sig),
           .tool_namespace = std::string{b.GetString("namespace").value_or("")},
       });
-      parsed_blocks.emplace_back(pike::ai::ToolUseBlock{
-          .id = tc_id, .name = tc_name, .input_json = std::move(args_json)});
     }
   }
-  if (!is_canonical || has_signature) {
-    rec.blocks = std::move(parsed_blocks);
+  if (!is_canonical) {
+    rec.blocks = DecodeAssistantBlocksRaw(content);
   }
   return rec;
 }
@@ -1782,8 +1821,789 @@ Result<SessionSnapshot> ParseJsonlContent(std::string_view content,
   return ParseJsonlLines(next_line, file_path, fallback_cwd);
 }
 
+enum class LazyEntryKind : std::uint8_t {
+  kOther = 0,
+  kUnsupported = 1,
+  kCompaction = 2,
+  kModelChange = 3,
+  kThinkingLevelChange = 4,
+  kSessionInfo = 5,
+  kLabel = 6,
+  kSystem = 7,
+  kUser = 8,
+  kToolResult = 9,
+  kAssistant = 10,
+};
+
+struct LazyLineEntry {
+  std::uint64_t offset{0};
+  std::uint32_t length{0};
+  LazyEntryKind kind{LazyEntryKind::kOther};
+  std::string id{};
+  std::string parent_id{};
+};
+
+struct LazyCompactionInfo {
+  std::string first_kept_id{};
+  std::size_t kept_record_count{0};
+};
+
+struct LazyIndexScan {
+  SessionHeader header{};
+  std::int64_t created_ms{0};
+  std::int64_t updated_ms{0};
+  std::vector<LazyLineEntry> entries{};
+  std::unordered_map<std::size_t, LazyCompactionInfo> compactions{};
+  std::unordered_map<std::string, std::string> skipped_parent_remap{};
+  std::size_t unsupported_count{0};
+  std::size_t first_user_entry_idx{std::numeric_limits<std::size_t>::max()};
+  bool saw_header{false};
+};
+
+[[nodiscard]] std::optional<std::string_view> ExtractUnescapedQuotedField(
+    std::string_view prefix, std::string_view key) noexcept {
+  const std::size_t kp = prefix.find(key);
+  if (kp == std::string_view::npos) return std::nullopt;
+  const std::size_t vs = kp + key.size();
+  const std::size_t ve = prefix.find('"', vs);
+  if (ve == std::string_view::npos) return std::nullopt;
+  const std::string_view val = prefix.substr(vs, ve - vs);
+  if (val.find('\\') != std::string_view::npos) return std::nullopt;
+  return val;
+}
+
+[[nodiscard]] std::optional<std::string_view> ExtractFastParentId(
+    std::string_view prefix) noexcept {
+  const std::size_t kp = prefix.find("\"parentId\":");
+  if (kp == std::string_view::npos) return std::nullopt;
+  std::size_t p = kp + 11U;
+  while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t')) ++p;
+  if (p >= prefix.size()) return std::nullopt;
+  if (prefix.substr(p).starts_with("null")) return std::string_view{};
+  if (prefix[p] != '"') return std::nullopt;
+  const std::size_t vs = p + 1U;
+  const std::size_t ve = prefix.find('"', vs);
+  if (ve == std::string_view::npos) return std::nullopt;
+  const std::string_view val = prefix.substr(vs, ve - vs);
+  if (val.find('\\') != std::string_view::npos) return std::nullopt;
+  return val;
+}
+
+[[nodiscard]] LazyEntryKind ClassifyMessageRole(
+    std::string_view role) noexcept {
+  if (role == "system") return LazyEntryKind::kSystem;
+  if (role == "user") return LazyEntryKind::kUser;
+  if (role == "toolResult") return LazyEntryKind::kToolResult;
+  if (role == "assistant") return LazyEntryKind::kAssistant;
+  if (role == "bashExecution") return LazyEntryKind::kOther;
+  return LazyEntryKind::kUnsupported;
+}
+
+[[nodiscard]] LazyEntryKind ClassifyNonMessageType(
+    std::string_view type) noexcept {
+  if (type == "compaction") return LazyEntryKind::kCompaction;
+  if (type == "model_change") return LazyEntryKind::kModelChange;
+  if (type == "thinking_level_change") {
+    return LazyEntryKind::kThinkingLevelChange;
+  }
+  if (type == "session_info") return LazyEntryKind::kSessionInfo;
+  if (type == "label") return LazyEntryKind::kLabel;
+  if (type == "custom_message" || type == "branch_summary" || type == "usage") {
+    return LazyEntryKind::kOther;
+  }
+  return LazyEntryKind::kUnsupported;
+}
+
+bool TryFastIndexLine(std::string_view line, std::uint64_t offset,
+                      std::uint32_t length, LazyIndexScan& scan) {
+  const std::string_view type = PeekLeadingJsonType(line);
+  if (type.empty()) return false;
+  if (!IsSupportedEntryType(type)) {
+    auto skipped = TryFastSkipUnsupportedLine(line);
+    if (!skipped) return false;
+    ResolveSkippedParent(skipped->parent_id, scan.skipped_parent_remap);
+    const std::int64_t ms =
+        ParseIsoTimestampMs(skipped->timestamp).value_or(scan.updated_ms);
+    scan.updated_ms = std::max(scan.updated_ms, ms);
+    ++scan.unsupported_count;
+    scan.skipped_parent_remap.emplace(std::move(skipped->id),
+                                      std::move(skipped->parent_id));
+    return true;
+  }
+  if (type == "compaction") return false;  // Always DOM-parse compaction lines.
+
+  std::string_view prefix =
+      line.substr(0, std::min<std::size_t>(line.size(), 320U));
+  LazyEntryKind kind = LazyEntryKind::kOther;
+  if (type == "message") {
+    const std::size_t msg_pos = line.find("\"message\":{\"role\":\"");
+    if (msg_pos > 320U) return false;
+    const std::size_t rs = msg_pos + 19U;
+    const std::size_t re = line.find('"', rs);
+    if (re == std::string_view::npos || re - rs > 24U) return false;
+    kind = ClassifyMessageRole(line.substr(rs, re - rs));
+    if (kind == LazyEntryKind::kUnsupported) return false;
+    prefix = line.substr(0, msg_pos);
+  } else {
+    kind = ClassifyNonMessageType(type);
+    if (kind == LazyEntryKind::kUnsupported) return false;
+  }
+
+  const auto id = ExtractUnescapedQuotedField(prefix, "\"id\":\"");
+  if (!id || id->empty()) return false;
+  const auto parent = ExtractFastParentId(prefix);
+  if (!parent) return false;
+  if (const auto ts = ExtractUnescapedQuotedField(prefix, "\"timestamp\":\"");
+      ts && !ts->empty()) {
+    const std::int64_t ms = ParseIsoTimestampMs(*ts).value_or(scan.updated_ms);
+    scan.updated_ms = std::max(scan.updated_ms, ms);
+  }
+
+  std::string resolved_parent{*parent};
+  ResolveSkippedParent(resolved_parent, scan.skipped_parent_remap);
+  if (kind == LazyEntryKind::kUser &&
+      scan.first_user_entry_idx == std::numeric_limits<std::size_t>::max()) {
+    scan.first_user_entry_idx = scan.entries.size();
+  }
+  scan.entries.push_back({
+      .offset = offset,
+      .length = length,
+      .kind = kind,
+      .id = std::string{*id},
+      .parent_id = std::move(resolved_parent),
+  });
+  return true;
+}
+
+bool IndexLineDomFallback(std::string_view line, std::uint64_t offset,
+                          std::uint32_t length, std::string_view fallback_cwd,
+                          LazyIndexScan& scan) {
+  auto doc = pike::json::ParseDoc(line);
+  if (!doc || !doc->Root().IsObject()) return true;
+  const pike::json::View e = doc->Root();
+
+  if (!scan.saw_header) {
+    auto hdr = codec_detail::ParseHeader(e, fallback_cwd);
+    if (!hdr || hdr->version < 2) return false;
+    scan.saw_header = true;
+    scan.header = std::move(*hdr);
+    scan.created_ms =
+        ParseIsoTimestampMs(scan.header.timestamp).value_or(NowMs());
+    scan.updated_ms = scan.created_ms;
+    return true;
+  }
+
+  const auto id = e.GetString("id");
+  if (!id || id->empty()) return false;
+  std::string parent_id{e.GetString("parentId").value_or("")};
+  ResolveSkippedParent(parent_id, scan.skipped_parent_remap);
+  const std::int64_t ms =
+      ParseIsoTimestampMs(e.GetString("timestamp").value_or(""))
+          .value_or(scan.updated_ms);
+  scan.updated_ms = std::max(scan.updated_ms, ms);
+
+  const std::string_view type = e.GetString("type").value_or("");
+  LazyEntryKind kind = LazyEntryKind::kUnsupported;
+  if (type == "message") {
+    const pike::json::View msg = e.Find("message");
+    if (msg.IsObject()) {
+      kind = ClassifyMessageRole(msg.GetString("role").value_or(""));
+    }
+  } else {
+    kind = ClassifyNonMessageType(type);
+  }
+  if (kind == LazyEntryKind::kUnsupported) {
+    ++scan.unsupported_count;
+    scan.skipped_parent_remap.emplace(std::string{*id}, std::move(parent_id));
+    return true;
+  }
+  const std::size_t entry_idx = scan.entries.size();
+  if (kind == LazyEntryKind::kCompaction) {
+    LazyCompactionInfo cinfo;
+    cinfo.first_kept_id =
+        std::string{e.GetString("firstKeptEntryId").value_or("")};
+    if (const pike::json::View details = e.Find("details");
+        details.IsObject()) {
+      if (const pike::json::View pike_meta = details.Find("pike");
+          pike_meta.IsObject()) {
+        cinfo.kept_record_count =
+            static_cast<std::size_t>(std::max<std::int64_t>(
+                0,
+                codec_detail::ViewInt64(pike_meta.Find("keptRecordCount"), 0)));
+      }
+    }
+    scan.compactions.emplace(entry_idx, std::move(cinfo));
+  } else if (kind == LazyEntryKind::kUser &&
+             scan.first_user_entry_idx ==
+                 std::numeric_limits<std::size_t>::max()) {
+    scan.first_user_entry_idx = entry_idx;
+  }
+  scan.entries.push_back({
+      .offset = offset,
+      .length = length,
+      .kind = kind,
+      .id = std::string{*id},
+      .parent_id = std::move(parent_id),
+  });
+  return true;
+}
+
+Result<bool> ScanLazyIndexFromFd(int fd, std::string_view resolved,
+                                 std::string_view fallback_cwd,
+                                 std::size_t reserve_hint,
+                                 LazyIndexScan& scan) {
+  if (reserve_hint > 0) {
+    scan.entries.reserve(reserve_hint);
+  }
+  std::vector<char> chunk(kStreamReadChunkBytes);
+  std::string line_buf;
+  std::uint64_t file_pos = 0;
+  std::uint64_t line_start = 0;
+  bool in_line_buf = false;
+
+  auto handle_line = [&](std::string_view raw, std::uint64_t off) -> bool {
+    const std::string_view line = codec_detail::TrimLine(raw);
+    if (line.empty() || !line.starts_with('{')) return true;
+    const auto len = static_cast<std::uint32_t>(raw.size());
+    if (scan.saw_header && TryFastIndexLine(line, off, len, scan)) {
+      return true;
+    }
+    return IndexLineDomFallback(line, off, len, fallback_cwd, scan);
+  };
+
+  while (true) {
+    const ssize_t n = ::read(fd, chunk.data(), chunk.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return Fail(ErrorCode::kIoError, "Failed to read session file '" +
+                                           std::string{resolved} +
+                                           "': " + std::strerror(errno));
+    }
+    if (n == 0) {
+      if (in_line_buf && !line_buf.empty()) {
+        if (!handle_line(line_buf, line_start)) return false;
+      }
+      break;
+    }
+    std::string_view view{chunk.data(), static_cast<std::size_t>(n)};
+    std::size_t cursor = 0;
+    while (cursor < view.size()) {
+      const void* nl_ptr =
+          std::memchr(view.data() + cursor, '\n', view.size() - cursor);
+      if (nl_ptr == nullptr) {
+        if (!in_line_buf) {
+          line_start = file_pos + cursor;
+          in_line_buf = true;
+        }
+        line_buf.append(view.data() + cursor, view.size() - cursor);
+        break;
+      }
+      const auto nl = static_cast<std::size_t>(
+          static_cast<const char*>(nl_ptr) - view.data());
+      if (!in_line_buf) {
+        const std::uint64_t off = file_pos + cursor;
+        if (!handle_line(view.substr(cursor, nl - cursor), off)) return false;
+      } else {
+        line_buf.append(view.data() + cursor, nl - cursor);
+        const bool ok = handle_line(line_buf, line_start);
+        line_buf.clear();
+        in_line_buf = false;
+        if (!ok) return false;
+      }
+      cursor = nl + 1U;
+    }
+    file_pos += static_cast<std::uint64_t>(n);
+  }
+  return scan.saw_header;
+}
+
+constexpr std::size_t kMinLazyPreCompactionBytes =
+    std::size_t{1} * 1024U * 1024U;
+constexpr std::size_t kMinLazySkippedEntries = 64U;
+
+struct LazySelectionPlan {
+  std::vector<std::size_t> selected_indices{};
+  std::vector<std::size_t> pre_window_context_indices{};
+  std::vector<std::uint8_t> is_active_lineage{};
+  std::size_t active_leaf_idx{0};
+  bool is_lazy{false};
+};
+
+std::size_t ResolveLazyCompactionSpanStart(
+    const LazyIndexScan& scan, const std::vector<std::size_t>& lineage,
+    std::size_t last_compaction_pos, std::size_t& out_min_start) {
+  std::size_t kept_start = last_compaction_pos;
+  bool resolved = false;
+  if (const auto cit = scan.compactions.find(lineage[last_compaction_pos]);
+      cit != scan.compactions.end()) {
+    const LazyCompactionInfo& cinfo = cit->second;
+    if (!cinfo.first_kept_id.empty()) {
+      if (cinfo.first_kept_id ==
+          scan.entries[lineage[last_compaction_pos]].id) {
+        resolved = true;
+      } else {
+        for (std::size_t i = 0; i < last_compaction_pos; ++i) {
+          if (scan.entries[lineage[i]].id == cinfo.first_kept_id) {
+            kept_start = i;
+            resolved = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!resolved && cinfo.kept_record_count > 0 &&
+        cinfo.kept_record_count <= last_compaction_pos) {
+      kept_start = last_compaction_pos - cinfo.kept_record_count;
+    }
+  }
+
+  out_min_start = 0;
+  for (std::size_t i = last_compaction_pos; i > 0; --i) {
+    if (scan.entries[lineage[i - 1U]].kind == LazyEntryKind::kCompaction) {
+      out_min_start = i;
+      kept_start = std::max(kept_start, out_min_start);
+      break;
+    }
+  }
+  while (kept_start > out_min_start && kept_start < last_compaction_pos &&
+         scan.entries[lineage[kept_start]].kind == LazyEntryKind::kToolResult) {
+    --kept_start;
+  }
+  return kept_start;
+}
+
+void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
+                                const std::vector<std::size_t>& lineage,
+                                std::size_t kept_start, std::size_t min_start,
+                                LazySelectionPlan& plan) {
+  plan.is_lazy = true;
+  std::size_t last_info = lineage.size();
+  std::vector<std::size_t> pre_window_positions;
+  for (std::size_t i = 0; i < kept_start; ++i) {
+    const LazyEntryKind k = scan.entries[lineage[i]].kind;
+    if (k == LazyEntryKind::kSystem) {
+      pre_window_positions.push_back(i);
+    } else if (k == LazyEntryKind::kModelChange ||
+               k == LazyEntryKind::kThinkingLevelChange ||
+               k == LazyEntryKind::kAssistant) {
+      plan.pre_window_context_indices.push_back(lineage[i]);
+    } else if (k == LazyEntryKind::kSessionInfo) {
+      last_info = i;
+    }
+  }
+  if (last_info < kept_start) pre_window_positions.push_back(last_info);
+  if (min_start > 0 && kept_start == min_start) {
+    // Preserve the clamping prior compaction boundary so ResolveActiveWindow
+    // computes the exact same span_start even when firstKeptEntryId is absent.
+    pre_window_positions.push_back(min_start - 1U);
+  }
+  std::sort(pre_window_positions.begin(), pre_window_positions.end());
+  pre_window_positions.erase(
+      std::unique(pre_window_positions.begin(), pre_window_positions.end()),
+      pre_window_positions.end());
+
+  plan.is_active_lineage.assign(scan.entries.size(), 0U);
+  std::vector<std::uint8_t> selected_mask(scan.entries.size(), 0U);
+  for (const std::size_t pos : pre_window_positions) {
+    const std::size_t idx = lineage[pos];
+    plan.is_active_lineage[idx] = 1U;
+    selected_mask[idx] = 1U;
+  }
+  for (std::size_t pos = kept_start; pos < lineage.size(); ++pos) {
+    const std::size_t idx = lineage[pos];
+    plan.is_active_lineage[idx] = 1U;
+    selected_mask[idx] = 1U;
+  }
+  // Preserve every LabelRecord and the latest SessionInfoRecord across the
+  // whole file (even off-lineage) so labels and session name match a full load.
+  std::size_t last_global_info = scan.entries.size();
+  for (std::size_t i = 0; i < scan.entries.size(); ++i) {
+    const LazyEntryKind k = scan.entries[i].kind;
+    if (k == LazyEntryKind::kLabel) {
+      selected_mask[i] = 1U;
+    } else if (k == LazyEntryKind::kSessionInfo) {
+      last_global_info = i;
+    }
+  }
+  if (last_global_info < scan.entries.size()) {
+    selected_mask[last_global_info] = 1U;
+  }
+  plan.selected_indices.reserve(pre_window_positions.size() +
+                                (lineage.size() - kept_start) + 8U);
+  for (std::size_t i = 0; i < scan.entries.size(); ++i) {
+    if (selected_mask[i] != 0U) {
+      plan.selected_indices.push_back(i);
+    }
+  }
+}
+
+LazySelectionPlan PlanLazySelection(const LazyIndexScan& scan) {
+  LazySelectionPlan plan;
+  if (scan.entries.empty()) return plan;
+
+  std::unordered_map<std::string_view, std::size_t> id_to_idx;
+  id_to_idx.reserve(scan.entries.size());
+  for (std::size_t i = 0; i < scan.entries.size(); ++i) {
+    id_to_idx.emplace(scan.entries[i].id, i);
+  }
+
+  std::vector<std::size_t> lineage;
+  std::vector<std::uint8_t> visited(scan.entries.size(), 0U);
+  std::size_t cur = scan.entries.size() - 1U;
+  while (visited[cur] == 0U) {
+    visited[cur] = 1U;
+    lineage.push_back(cur);
+    const std::string& pid = scan.entries[cur].parent_id;
+    if (pid.empty()) break;
+    const auto it = id_to_idx.find(pid);
+    if (it == id_to_idx.end()) break;
+    cur = it->second;
+  }
+  std::reverse(lineage.begin(), lineage.end());
+  plan.active_leaf_idx = lineage.back();
+
+  std::size_t last_compaction_pos = lineage.size();
+  for (std::size_t i = lineage.size(); i > 0; --i) {
+    if (scan.entries[lineage[i - 1U]].kind == LazyEntryKind::kCompaction) {
+      last_compaction_pos = i - 1U;
+      break;
+    }
+  }
+
+  if (last_compaction_pos < lineage.size()) {
+    std::size_t min_start = 0;
+    const std::size_t kept_start = ResolveLazyCompactionSpanStart(
+        scan, lineage, last_compaction_pos, min_start);
+    if (kept_start >= kMinLazySkippedEntries) {
+      PopulateLazyCompactionPlan(scan, lineage, kept_start, min_start, plan);
+      return plan;
+    }
+  }
+
+  // No qualifying compaction boundary: keep every supported entry in file order
+  // (still avoids re-scanning skipped unsupported entries on Pass 2).
+  plan.selected_indices.reserve(scan.entries.size());
+  for (std::size_t i = 0; i < scan.entries.size(); ++i) {
+    plan.selected_indices.push_back(i);
+  }
+  return plan;
+}
+
+Status PreadExactLine(int fd, std::uint64_t offset, std::uint32_t length,
+                      std::string& out, std::string_view resolved) {
+  out.resize(length);
+  std::size_t got = 0;
+  while (got < length) {
+    const ssize_t n = ::pread(fd, out.data() + got, length - got,
+                              static_cast<off_t>(offset + got));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return Fail(ErrorCode::kIoError, "Failed to read session file '" +
+                                           std::string{resolved} +
+                                           "': " + std::strerror(errno));
+    }
+    if (n == 0) {
+      out.resize(got);
+      break;
+    }
+    got += static_cast<std::size_t>(n);
+  }
+  return Ok();
+}
+
+Result<std::size_t> FindFirstGenesisIndex(int fd, const LazyIndexScan& scan,
+                                          std::string_view resolved,
+                                          std::string& line_buf) {
+  for (std::size_t i = 0; i < scan.entries.size(); ++i) {
+    if (scan.entries[i].kind != LazyEntryKind::kSystem) {
+      continue;
+    }
+    PIKE_TRY(PreadExactLine(fd, scan.entries[i].offset, scan.entries[i].length,
+                            line_buf, resolved));
+    auto doc = pike::json::ParseDoc(codec_detail::TrimLine(line_buf));
+    if (!doc || !doc->Root().IsObject()) {
+      continue;
+    }
+    const pike::json::View msg = doc->Root().Find("message");
+    if (!msg.IsObject() || msg.GetString("role").value_or("") != "system") {
+      continue;
+    }
+    const pike::json::View removed_v = msg.Find("toolsRemoved");
+    const bool has_removed = removed_v.IsArray() && removed_v.Size() > 0;
+    const auto delta_kind = msg.GetString("deltaKind");
+    if (!delta_kind && !has_removed) {
+      return i;
+    }
+  }
+  return std::numeric_limits<std::size_t>::max();
+}
+
+Result<SessionContextSettings> ResolveDeferredContextSettings(
+    int fd, const LazyIndexScan& scan,
+    std::span<const std::size_t> context_indices, std::string_view resolved,
+    std::string& line_buf) {
+  SessionContextSettings settings;
+  bool has_provider = false;
+  bool has_model = false;
+  bool has_thinking = false;
+  for (auto it = context_indices.rbegin(); it != context_indices.rend(); ++it) {
+    if (has_provider && has_model && has_thinking) break;
+    const LazyLineEntry& meta = scan.entries[*it];
+    PIKE_TRY(PreadExactLine(fd, meta.offset, meta.length, line_buf, resolved));
+    auto doc = pike::json::ParseDoc(codec_detail::TrimLine(line_buf));
+    if (!doc || !doc->Root().IsObject()) continue;
+    bool dummy_genesis = true;
+    auto decoded = codec_detail::DecodeEntry(doc->Root(), 0, dummy_genesis);
+    if (!decoded) continue;
+    if (const auto* t = std::get_if<ThinkingLevelChangeRecord>(&*decoded)) {
+      if (!has_thinking) {
+        settings.thinking_level = t->thinking_level;
+        has_thinking = true;
+      }
+    } else if (const auto* mc = std::get_if<ModelChangeRecord>(&*decoded)) {
+      if (!has_provider && !mc->provider.empty()) {
+        settings.provider = mc->provider;
+        has_provider = true;
+      }
+      if (!has_model && !mc->model_id.empty()) {
+        settings.model_id = mc->model_id;
+        has_model = true;
+      }
+    } else if (const auto* a = std::get_if<AssistantTurnRecord>(&*decoded)) {
+      if (!has_provider && !a->provider.empty()) {
+        settings.provider = a->provider;
+        has_provider = true;
+      }
+      if (!has_model && !a->model.empty()) {
+        settings.model_id = a->model;
+        has_model = true;
+      }
+      if (!has_thinking && !a->thinking_level.empty()) {
+        settings.thinking_level = a->thinking_level;
+        has_thinking = true;
+      }
+    }
+  }
+  return settings;
+}
+
+Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
+    int fd, std::string_view resolved, std::string_view fallback_cwd,
+    std::size_t reserve_hint) {
+  LazyIndexScan scan;
+  PIKE_ASSIGN_OR_RETURN(
+      bool index_ok,
+      ScanLazyIndexFromFd(fd, resolved, fallback_cwd, reserve_hint, scan));
+  if (!index_ok) {
+    return std::optional<SessionSnapshot>{std::nullopt};
+  }
+
+  const LazySelectionPlan plan = PlanLazySelection(scan);
+  SessionSnapshot snap;
+  snap.header = std::move(scan.header);
+  snap.summary.session_id = snap.header.id;
+  snap.summary.path = std::string{resolved};
+  snap.summary.cwd = snap.header.cwd;
+  snap.summary.parent_session_path = snap.header.parent_session;
+  snap.summary.created_ms = scan.created_ms;
+  snap.summary.updated_ms = scan.updated_ms;
+  snap.unsupported_record_count = scan.unsupported_count;
+  snap.records.reserve(plan.selected_indices.size());
+
+  std::string line_buf;
+  PIKE_ASSIGN_OR_RETURN(const std::size_t first_genesis_idx,
+                        FindFirstGenesisIndex(fd, scan, resolved, line_buf));
+  std::int64_t next_seq = 1;
+  std::string prev_lineage_id;
+
+  if (plan.is_lazy && scan.first_user_entry_idx < scan.entries.size()) {
+    const LazyLineEntry& fu = scan.entries[scan.first_user_entry_idx];
+    PIKE_TRY(PreadExactLine(fd, fu.offset, fu.length, line_buf, resolved));
+    if (auto doc = pike::json::ParseDoc(codec_detail::TrimLine(line_buf));
+        doc && doc->Root().IsObject()) {
+      bool dummy_genesis = true;
+      if (auto dec = codec_detail::DecodeEntry(doc->Root(), scan.created_ms,
+                                               dummy_genesis)) {
+        if (const auto* u = std::get_if<UserPromptRecord>(&*dec)) {
+          snap.summary.first_message = SanitizeSessionName(u->text);
+        }
+      }
+    }
+  }
+
+  for (const std::size_t idx : plan.selected_indices) {
+    const LazyLineEntry& meta = scan.entries[idx];
+    PIKE_TRY(PreadExactLine(fd, meta.offset, meta.length, line_buf, resolved));
+    const std::string_view line = codec_detail::TrimLine(line_buf);
+    auto doc = pike::json::ParseDoc(line);
+    if (!doc || !doc->Root().IsObject()) {
+      if (!plan.is_lazy) return std::optional<SessionSnapshot>{std::nullopt};
+      continue;
+    }
+    const pike::json::View e = doc->Root();
+    const std::string ts{e.GetString("timestamp").value_or("")};
+    const std::int64_t ms =
+        ParseIsoTimestampMs(ts).value_or(snap.summary.updated_ms);
+    snap.summary.updated_ms = std::max(snap.summary.updated_ms, ms);
+
+    bool saw_genesis = (idx != first_genesis_idx);
+    auto decoded = codec_detail::DecodeEntry(e, ms, saw_genesis);
+    if (!decoded) {
+      if (!plan.is_lazy) return std::optional<SessionSnapshot>{std::nullopt};
+      continue;
+    }
+    if (snap.summary.first_message.empty()) {
+      if (const auto* u = std::get_if<UserPromptRecord>(&*decoded)) {
+        snap.summary.first_message = SanitizeSessionName(u->text);
+      }
+    }
+    if (const auto* info = std::get_if<SessionInfoRecord>(&*decoded)) {
+      snap.summary.name = SanitizeSessionName(info->name.value_or(""));
+    }
+    if (IsCountedMessageRecord(*decoded)) {
+      ++snap.summary.message_count;
+    }
+    std::string parent_id = meta.parent_id;
+    if (plan.is_lazy && idx < plan.is_active_lineage.size() &&
+        plan.is_active_lineage[idx] != 0U) {
+      parent_id = prev_lineage_id;
+      prev_lineage_id = meta.id;
+    }
+    snap.records.push_back({
+        .id = meta.id,
+        .parent_id = std::move(parent_id),
+        .seq = next_seq++,
+        .timestamp = ts,
+        .created_at_ms = ms,
+        .record = std::move(*decoded),
+    });
+  }
+
+  snap.has_deferred_prefix = plan.is_lazy;
+  if (plan.is_lazy) {
+    PIKE_ASSIGN_OR_RETURN(
+        SessionContextSettings deferred_ctx,
+        ResolveDeferredContextSettings(
+            fd, scan, plan.pre_window_context_indices, resolved, line_buf));
+    snap.deferred_context_settings = std::move(deferred_ctx);
+    snap.deferred_index.first_genesis_index = first_genesis_idx;
+    snap.deferred_index.entries.reserve(scan.entries.size());
+    for (LazyLineEntry& entry : scan.entries) {
+      snap.deferred_index.entries.push_back({
+          .offset = entry.offset,
+          .length = entry.length,
+          .id = std::move(entry.id),
+          .parent_id = std::move(entry.parent_id),
+      });
+    }
+  }
+  snap.summary.record_count = snap.records.size();
+  snap.summary.title = !snap.summary.name.empty() ? snap.summary.name
+                                                  : snap.summary.first_message;
+  if (plan.is_lazy &&
+      plan.active_leaf_idx < snap.deferred_index.entries.size()) {
+    snap.summary.active_record_id =
+        snap.deferred_index.entries[plan.active_leaf_idx].id;
+  } else if (!snap.records.empty()) {
+    snap.summary.active_record_id = snap.records.back().id;
+  }
+  return std::optional<SessionSnapshot>{std::move(snap)};
+}
+
+Result<std::vector<HistoryEntry>> HydrateDeferredEntriesFromJsonlFile(
+    std::string_view input_path, std::string_view fallback_cwd,
+    const DeferredPrefixIndex& index, std::int64_t fallback_ts_ms,
+    std::span<const HistoryEntry> existing_entries) {
+  const std::string resolved = NormalizePath(input_path, fallback_cwd);
+  pike::UniqueFd fd{::open(resolved.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
+    const int err = errno;
+    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+                "Failed to open session file '" + resolved +
+                    "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
+  }
+
+  std::unordered_map<std::string_view, const HistoryEntry*> existing_by_id;
+  existing_by_id.reserve(existing_entries.size());
+  for (const HistoryEntry& e : existing_entries) {
+    existing_by_id.emplace(e.id, &e);
+  }
+
+  std::unordered_set<std::string_view> indexed_ids;
+  indexed_ids.reserve(index.entries.size());
+  std::vector<HistoryEntry> out;
+  out.reserve(index.entries.size() + existing_entries.size());
+  std::string line_buf;
+
+  for (std::size_t idx = 0; idx < index.entries.size(); ++idx) {
+    const DeferredLineRef& ref = index.entries[idx];
+    indexed_ids.insert(ref.id);
+    if (const auto it = existing_by_id.find(ref.id);
+        it != existing_by_id.end() && it->second->record) {
+      out.push_back({
+          .id = ref.id,
+          .parent_id = ref.parent_id,
+          .timestamp = it->second->timestamp,
+          .record = it->second->record,
+      });
+      continue;
+    }
+    PIKE_TRY(
+        PreadExactLine(fd.Get(), ref.offset, ref.length, line_buf, resolved));
+    if (line_buf.size() != ref.length) {
+      return Fail(ErrorCode::kIoError,
+                  "Session file truncated before deferred offset");
+    }
+    const std::string_view line = codec_detail::TrimLine(line_buf);
+    auto doc = pike::json::ParseDoc(line);
+    if (!doc || !doc->Root().IsObject()) {
+      return Fail(ErrorCode::kIoError,
+                  "Deferred JSONL line no longer matches stored offset");
+    }
+    const pike::json::View e = doc->Root();
+    if (e.GetString("id").value_or("") != ref.id) {
+      return Fail(ErrorCode::kIoError,
+                  "Deferred JSONL entry id mismatch at stored offset");
+    }
+    const std::string ts{e.GetString("timestamp").value_or("")};
+    const std::int64_t ms = ParseIsoTimestampMs(ts).value_or(fallback_ts_ms);
+    bool saw_genesis = (idx != index.first_genesis_index);
+    auto decoded = codec_detail::DecodeEntry(e, ms, saw_genesis);
+    if (!decoded) {
+      return Fail(ErrorCode::kIoError, "Failed to decode deferred JSONL entry");
+    }
+    out.push_back({
+        .id = ref.id,
+        .parent_id = ref.parent_id,
+        .timestamp = ts,
+        .record =
+            std::make_shared<const ConversationRecord>(std::move(*decoded)),
+    });
+  }
+
+  for (const HistoryEntry& e : existing_entries) {
+    if (!indexed_ids.contains(e.id)) {
+      out.push_back(e);
+    }
+  }
+  return out;
+}
+
+void ApplyStatMtimeFallback(SessionSnapshot& snap, bool have_stat,
+                            const struct stat& st) noexcept {
+  if (snap.summary.created_ms == 0 && have_stat) {
+    const std::int64_t mtime_ms =
+        static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
+        static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
+    snap.summary.created_ms = mtime_ms;
+    snap.summary.updated_ms = std::max(snap.summary.updated_ms, mtime_ms);
+  }
+}
+
 Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
-    std::string_view input_path, std::string_view fallback_cwd) {
+    std::string_view input_path, std::string_view fallback_cwd,
+    bool lazy_pre_compaction) {
   const std::string resolved = NormalizePath(input_path, fallback_cwd);
   pike::UniqueFd fd{::open(resolved.c_str(), O_RDONLY | O_CLOEXEC)};
   if (!fd) {
@@ -1795,11 +2615,28 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
   }
   struct stat st{};
   const bool have_stat = (::fstat(fd.Get(), &st) == 0);
-  const std::size_t reserve_hint =
+  const std::size_t file_size =
       (have_stat && S_ISREG(st.st_mode) && st.st_size > 0)
-          ? std::min<std::size_t>(static_cast<std::size_t>(st.st_size) / 2048U,
-                                  16384U)
+          ? static_cast<std::size_t>(st.st_size)
           : 0U;
+  const std::size_t reserve_hint =
+      file_size > 0 ? std::min<std::size_t>(file_size / 2048U, 16384U) : 0U;
+
+  if (lazy_pre_compaction && have_stat && S_ISREG(st.st_mode) &&
+      file_size >= kMinLazyPreCompactionBytes) {
+    PIKE_ASSIGN_OR_RETURN(std::optional<SessionSnapshot> lazy_snap,
+                          TryParseLazyPreCompactionFromFd(
+                              fd.Get(), resolved, fallback_cwd, reserve_hint));
+    if (lazy_snap.has_value()) {
+      ApplyStatMtimeFallback(*lazy_snap, have_stat, st);
+      return std::move(*lazy_snap);
+    }
+    if (::lseek(fd.Get(), 0, SEEK_SET) < 0) {
+      return Fail(ErrorCode::kIoError, "Failed to rewind session file '" +
+                                           resolved +
+                                           "': " + std::strerror(errno));
+    }
+  }
 
   // Stream via a 256 KiB read buffer (rather than mmap) so large JSONL files
   // never inflate peak PSS with file-backed page mappings, while returning
@@ -1865,13 +2702,7 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
   PIKE_ASSIGN_OR_RETURN(
       SessionSnapshot snap,
       ParseJsonlLines(next_line, resolved, fallback_cwd, reserve_hint));
-  if (snap.summary.created_ms == 0 && have_stat) {
-    const std::int64_t mtime_ms =
-        static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
-        static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
-    snap.summary.created_ms = mtime_ms;
-    snap.summary.updated_ms = std::max(snap.summary.updated_ms, mtime_ms);
-  }
+  ApplyStatMtimeFallback(snap, have_stat, st);
   return snap;
 }
 

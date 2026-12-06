@@ -88,23 +88,53 @@ struct TranscriptRenderOptions {
   int tail_only_min_rows{0};
 };
 
+struct HistoryFingerprint {
+  std::string session_id{};
+  std::size_t record_count{0};
+  std::string last_record_id{};
+  std::string active_cursor{};
+  std::size_t lineage_size{0};
+  bool operator==(const HistoryFingerprint&) const = default;
+};
+
+[[nodiscard]] inline HistoryFingerprint MakeHistoryFingerprint(
+    const pike::session::ReadModelBase& base) {
+  return {
+      .session_id = base.session_id,
+      .record_count = base.records.size(),
+      .last_record_id =
+          base.records.empty() ? std::string{} : base.records.back().id,
+      .active_cursor = base.active_cursor,
+      .lineage_size = base.lineage.size(),
+  };
+}
+
 class TranscriptView {
  public:
-  void ClearNotices() { notices_.clear(); }
+  void ClearNotices() {
+    notices_.clear();
+    ++prefix_state_generation_;
+  }
   void AddNotice(TranscriptNotice notice) {
     notices_.push_back(std::move(notice));
+    ++prefix_state_generation_;
   }
   void SetStartupHeaderLines(std::vector<std::string> lines) {
     startup_header_lines_ = std::move(lines);
+    ++prefix_state_generation_;
   }
   void InvalidateAll() {
     cache_.clear();
     live_reasoning_cache_.Reset();
     live_text_cache_.Reset();
+    prefix_cache_.valid = false;
     ++generation_;
   }
   void ToggleRecordExpanded(const std::string& record_id);
-  void ClearRecordOverrides() { record_overrides_.clear(); }
+  void ClearRecordOverrides() {
+    record_overrides_.clear();
+    ++prefix_state_generation_;
+  }
   void ClearToolOverrides();
   void ClearThinkingOverrides();
 
@@ -148,23 +178,26 @@ class TranscriptView {
     const Theme* theme{nullptr};
     std::uint64_t generation{0};
     bool is_thinking{false};
+    bool has_link_ref_bailout{false};
     std::string committed_source{};
     std::vector<std::string> committed_lines{};
-    std::string last_full_source{};
-    std::vector<std::string> last_full_lines{};
+    std::string last_tail_source{};
+    std::vector<std::string> tail_lines{};
 
     void Reset() {
+      has_link_ref_bailout = false;
       committed_source.clear();
       committed_lines.clear();
-      last_full_source.clear();
-      last_full_lines.clear();
+      last_tail_source.clear();
+      tail_lines.clear();
     }
   };
 
-  const std::vector<std::string>& RenderStreamingMarkdownCached(
-      StreamingMarkdownCache& cache, std::string_view raw_text, int width,
-      const Theme& theme, const TranscriptRenderOptions& opts,
-      bool is_thinking) const;
+  void UpdateStreamingMarkdownCache(StreamingMarkdownCache& cache,
+                                    std::string_view raw_text, int width,
+                                    const Theme& theme,
+                                    const TranscriptRenderOptions& opts,
+                                    bool is_thinking) const;
 
   std::vector<std::string> RenderRecord(
       const std::string& record_id,
@@ -179,9 +212,20 @@ class TranscriptView {
                       const TranscriptRenderOptions& options,
                       std::vector<std::string>& lines) const;
 
+  struct PrefixCache {
+    CacheKey base_key{};
+    HistoryFingerprint history{};
+    std::uint64_t prefix_state_generation{0};
+    int tail_only_min_rows{0};
+    std::vector<std::string> lines{};
+    TranscriptLayoutMeta layout_meta{};
+    bool valid{false};
+  };
+
   std::unordered_map<std::string, CachedEntry> cache_{};
   mutable StreamingMarkdownCache live_reasoning_cache_{};
   mutable StreamingMarkdownCache live_text_cache_{};
+  PrefixCache prefix_cache_{};
   std::unordered_map<std::string, OverrideKind> record_overrides_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::uint32_t next_kitty_image_id_{1};
@@ -189,6 +233,7 @@ class TranscriptView {
   std::vector<std::string> startup_header_lines_{};
   TranscriptLayoutMeta last_layout_meta_{};
   std::uint64_t generation_{1};
+  std::uint64_t prefix_state_generation_{1};
   std::uint64_t cache_misses_{0};
 };
 

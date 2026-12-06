@@ -114,7 +114,7 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
     const auto* e = FindRecord<AssistantTurnRecord>(
         run.coordinator.Snapshot(), [](const auto&) { return true; });
     REQUIRE(e != nullptr);
-    const auto& first = std::get<AssistantTurnRecord>(e->record);
+    const auto& first = std::get<AssistantTurnRecord>(*e->record);
     REQUIRE(first.blocks.size() == 6);
     REQUIRE(first.tool_calls.size() == 2);
     CHECK(first.tool_calls[0].thought_signature == "sig1");

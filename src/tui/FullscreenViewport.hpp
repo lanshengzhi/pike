@@ -83,6 +83,9 @@ class FullscreenViewport {
     flash_message_ = std::move(message);
   }
   void ClearFlashMessage() { flash_message_.clear(); }
+  [[nodiscard]] bool has_flash_message() const noexcept {
+    return !flash_message_.empty();
+  }
 
   void OpenSearch(std::string prev_key_label = "Shift+Enter",
                   std::string next_key_label = "Enter");
@@ -121,7 +124,8 @@ class FullscreenViewport {
   [[nodiscard]] int ComposeTranscript(std::vector<std::string> transcript_lines,
                                       int width, int transcript_h,
                                       const Theme* theme,
-                                      std::vector<std::string>& screen_out);
+                                      std::vector<std::string>& screen_out,
+                                      int* dirty_start_y_out = nullptr);
   void CompositeOverlays(std::vector<std::string>& screen, int width,
                          int height, int transcript_h, int content_width,
                          bool overlay_active);
@@ -167,12 +171,28 @@ class FullscreenViewport {
   void RevealActiveSearchMatch();
   void ScrollScrollbarToPointer(int screen_y);
 
+  struct ComposedCache {
+    int width{0};
+    int transcript_h{0};
+    int scroll_top{0};
+    bool show_sb{false};
+    int thumb_top{0};
+    int thumb_height{0};
+    std::string sb_track{};
+    std::string sb_thumb{};
+    bool search_active{false};
+    bool selection_active{false};
+    std::vector<std::string> lines{};
+    bool valid{false};
+  };
+
   bool enabled_{true};
   int width_{80};
   ScrollbarMode scrollbar_mode_{ScrollbarMode::kAuto};
   int wheel_scroll_lines_{0};
   bool copy_on_select_{true};
   std::vector<std::string> last_transcript_lines_{};
+  ComposedCache composed_cache_{};
   int last_transcript_height_{0};
   int scroll_top_{0};
   bool follow_end_{true};

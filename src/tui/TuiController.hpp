@@ -137,6 +137,8 @@ class TuiController final {
   void HandleTerminalColorReply(std::string_view raw_seq);
   void HandleRunFinished(const pike::session::RunFinished& p);
   void HandleSessionReplaced(const pike::session::SessionReplaced& p);
+  void HandleSessionHistoryHydrated();
+  bool EnsureHistoryHydrated();
   void OnEvent(const pike::session::ReadModelEvent& event);
 
   void HandleMouse(const MouseEvent& m);
@@ -390,6 +392,21 @@ class TuiController final {
   std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
   std::unordered_map<std::string, std::string> provider_probe_notes_{};
 
+  struct FooterLeftCache {
+    HistoryFingerprint history{};
+    bool auto_compaction_enabled{true};
+    bool has_deferred_prefix{false};
+    std::string model_id{};
+    std::int64_t context_window{0};
+    int width{0};
+    std::string dim_sgr{};
+    std::string warning_sgr{};
+    std::string error_sgr{};
+    std::string rendered{};
+    bool valid{false};
+  };
+  mutable FooterLeftCache footer_left_cache_{};
+
   // RAII timers and frame scheduler declared last so reverse destruction
   // cancels all pending callbacks before controller state is torn down.
   pike::ScopedLoopTimer status_timer_{};
@@ -398,6 +415,7 @@ class TuiController final {
   pike::ScopedLoopTimer flash_timer_{};
   pike::ScopedLoopTimer spinner_timer_{};
   pike::ScopedLoopTimer interrupt_retry_timer_{};
+
   std::uint64_t render_generation_{0};
   RenderScheduler render_scheduler_;
 };

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,13 +36,20 @@ enum class SessionStatus : std::uint8_t {
 };
 
 // One durable Conversation Record projected for observers. `id` and
-// `parent_id` are the journal/history identity of the record.
+// `parent_id` are the journal/history identity of the record. `record` is
+// shared immutably with ConversationHistory so projections avoid deep copies.
 struct ReadRecord {
   std::string id{};
   std::string parent_id{};
-  ConversationRecord record{};
+  std::shared_ptr<const ConversationRecord> record{};
   std::string timestamp{};
-  bool operator==(const ReadRecord&) const = default;
+
+  [[nodiscard]] bool operator==(const ReadRecord& other) const {
+    return id == other.id && parent_id == other.parent_id &&
+           timestamp == other.timestamp &&
+           (record == other.record ||
+            (record && other.record && *record == *other.record));
+  }
 };
 
 // Resolved user bookmark label on a record (`label` entries).
@@ -142,6 +150,7 @@ struct ReadModelBase {
   // Valid persisted entries whose types are not modelled by this runtime.
   // They are omitted from history with parent remapping, never silently.
   std::size_t unsupported_record_count{0};
+  bool has_deferred_prefix{false};
   std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};
@@ -413,9 +422,23 @@ struct SessionReplaced {
   std::vector<std::string> lineage{};
   std::vector<ReadRecord> records{};
   std::size_t unsupported_record_count{0};
+  bool has_deferred_prefix{false};
   std::vector<ReadLabel> labels{};
   std::string forked_editor_text{};
   bool operator==(const SessionReplaced&) const = default;
+};
+
+// Published when deferred pre-compaction history is hydrated on demand without
+// disturbing live run, tool, queue, or UI interaction state.
+struct SessionHistoryHydrated {
+  static constexpr std::string_view kKind = "session_history_hydrated";
+  std::string session_name{};
+  std::string active_cursor{};
+  std::vector<std::string> lineage{};
+  std::vector<ReadRecord> records{};
+  std::size_t unsupported_record_count{0};
+  std::vector<ReadLabel> labels{};
+  bool operator==(const SessionHistoryHydrated&) const = default;
 };
 
 // Published when ExportSession writes a session JSONL file.
@@ -458,7 +481,8 @@ using ReadModelPatchPayload = std::variant<
     BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
     RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
     CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
-    SessionExported, ResourcesReloaded, McpStateUpdated, SessionClosed>;
+    SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
+    SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
