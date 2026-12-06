@@ -666,7 +666,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                  call.resolved_path, std::move(finish),
                                  impl->config.offload_pool)
                            : detail::StartFind(
-                                 impl->loop, impl->procs,
+                                 impl->loop,
                                  std::get<detail::FindParams>(call.args),
                                  call.resolved_path, std::move(finish),
                                  impl->config.offload_pool);

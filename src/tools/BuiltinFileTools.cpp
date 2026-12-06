@@ -484,32 +484,53 @@ std::string NormalizeLineEndingsToLf(std::string_view text) {
 }
 
 std::string NormalizeForFuzzyMatch(std::string_view text) {
-  std::string out, line;
+  std::string out;
   out.reserve(text.size());
-  for (std::size_t i = 0; i < text.size();) {
-    const std::size_t start = i;
-    char32_t cp = 0;
-    if (!DecodeNext(text, i, cp)) {
-      i = start + 1;
-      line.push_back(text[start]);
-      continue;
+  std::string line;
+  std::size_t i = 0U;
+  while (i < text.size()) {
+    const std::size_t nl = text.find('\n', i);
+    const std::size_t line_end =
+        nl == std::string_view::npos ? text.size() : nl;
+    const std::string_view raw_line = text.substr(i, line_end - i);
+    bool ascii_only = true;
+    for (const char ch : raw_line) {
+      if (static_cast<unsigned char>(ch) >= 0x80U) {
+        ascii_only = false;
+        break;
+      }
     }
-    if (cp == U'\n') {
+    if (ascii_only) {
+      std::size_t trimmed_len = raw_line.size();
+      while (trimmed_len > 0U &&
+             pike::IsAsciiSpace(raw_line[trimmed_len - 1U])) {
+        --trimmed_len;
+      }
+      out.append(raw_line.substr(0U, trimmed_len));
+    } else {
+      line.clear();
+      for (std::size_t j = 0U; j < raw_line.size();) {
+        const std::size_t start = j;
+        char32_t cp = 0;
+        if (!DecodeNext(raw_line, j, cp)) {
+          j = start + 1U;
+          line.push_back(raw_line[start]);
+          continue;
+        }
+        AppendCodepoint(line, FoldCodePoint(cp));
+      }
       TrimTrailingWhitespace(line);
       out.append(line);
-      line.clear();
-      out.push_back('\n');
-    } else {
-      AppendCodepoint(line, FoldCodePoint(cp));
     }
+    if (nl == std::string_view::npos) break;
+    out.push_back('\n');
+    i = nl + 1U;
   }
-  TrimTrailingWhitespace(line);
-  out.append(line);
   return out;
 }
 
 constexpr std::size_t kClosestMatchMaxLines = 10'000U;
-constexpr std::size_t kClosestMatchMaxHintLines = 6U;
+constexpr std::size_t kClosestMatchMaxHintLines = 8U;
 constexpr std::size_t kClosestMatchMaxLineChars = 240U;
 constexpr int kClosestMatchMinScore = 500;
 
@@ -559,24 +580,73 @@ int BigramDiceMilli(std::string_view a, std::string_view b) {
   return static_cast<int>((2000U * common) / (ga.size() + gb.size()));
 }
 
-std::string FormatClosestMatchHint(std::string_view content,
-                                   std::string_view needle) {
-  std::string_view anchor;
-  std::size_t needle_lines = 0U;
-  for (std::size_t pos = 0U; pos <= needle.size();) {
-    const std::size_t nl = needle.find('\n', pos);
+int ScoreTrimmedLine(std::string_view candidate_trimmed,
+                     std::string_view target_trimmed,
+                     std::string_view target_stripped) {
+  if (candidate_trimmed.empty() || target_trimmed.empty()) return 0;
+  if (!target_stripped.empty() &&
+      StripAllAsciiSpace(candidate_trimmed) == target_stripped) {
+    return 1000;
+  }
+  return BigramDiceMilli(candidate_trimmed, target_trimmed);
+}
+
+std::vector<std::string_view> SplitLinesView(std::string_view text) {
+  std::vector<std::string_view> lines;
+  for (std::size_t pos = 0U; pos <= text.size();) {
+    const std::size_t nl = text.find('\n', pos);
     const std::string_view line = nl == std::string_view::npos
-                                      ? needle.substr(pos)
-                                      : needle.substr(pos, nl - pos);
-    ++needle_lines;
-    if (anchor.empty()) {
-      const std::string_view trimmed = pike::TrimAscii(line);
-      if (!trimmed.empty()) {
-        anchor = trimmed;
-      }
-    }
+                                      ? text.substr(pos)
+                                      : text.substr(pos, nl - pos);
+    lines.push_back(line);
     if (nl == std::string_view::npos) break;
     pos = nl + 1U;
+  }
+  return lines;
+}
+
+struct SampledNeedleLine {
+  std::size_t idx{0};
+  std::string_view trimmed{};
+  std::string stripped{};
+};
+
+std::vector<SampledNeedleLine> SampleNeedleLinesAroundAnchor(
+    std::span<const std::string_view> needle_lines, std::size_t anchor_offset) {
+  constexpr std::size_t kMaxSamples = 6U;
+  std::vector<SampledNeedleLine> samples;
+  auto try_add = [&](std::size_t idx) {
+    if (samples.size() >= kMaxSamples || idx >= needle_lines.size()) return;
+    const std::string_view nt = pike::TrimAscii(needle_lines[idx]);
+    if (nt.empty()) return;
+    samples.push_back(SampledNeedleLine{idx, nt, StripAllAsciiSpace(nt)});
+  };
+  try_add(anchor_offset);
+  for (std::size_t d = 1U;
+       samples.size() < kMaxSamples &&
+       (d <= anchor_offset || anchor_offset + d < needle_lines.size());
+       ++d) {
+    if (anchor_offset >= d) try_add(anchor_offset - d);
+    if (anchor_offset + d < needle_lines.size()) try_add(anchor_offset + d);
+  }
+  return samples;
+}
+
+std::string FormatClosestMatchHint(std::string_view content,
+                                   std::string_view needle) {
+  std::string_view needle_trimmed_nl = needle;
+  if (!needle_trimmed_nl.empty() && needle_trimmed_nl.back() == '\n') {
+    needle_trimmed_nl.remove_suffix(1U);
+  }
+  const auto needle_lines = SplitLinesView(needle_trimmed_nl);
+  std::string_view anchor;
+  std::size_t anchor_offset = 0U;
+  for (std::size_t idx = 0U; idx < needle_lines.size(); ++idx) {
+    const std::string_view trimmed = pike::TrimAscii(needle_lines[idx]);
+    if (trimmed.size() > anchor.size()) {
+      anchor = trimmed;
+      anchor_offset = idx;
+    }
   }
   if (anchor.size() < 3U) return {};
 
@@ -593,30 +663,47 @@ std::string FormatClosestMatchHint(std::string_view content,
   }
   if (lines.empty()) return {};
 
+  const auto samples =
+      SampleNeedleLinesAroundAnchor(needle_lines, anchor_offset);
   const std::string stripped_anchor = StripAllAsciiSpace(anchor);
   int best_score = 0;
-  std::size_t best_idx = 0U;
+  std::size_t best_anchor_line = 0U;
+  std::size_t best_win_start = 0U;
   for (std::size_t i = 0U; i < lines.size(); ++i) {
     const std::string_view trimmed = pike::TrimAscii(lines[i]);
-    if (trimmed.empty()) continue;
-    int score = 0;
-    if (!stripped_anchor.empty() &&
-        StripAllAsciiSpace(trimmed) == stripped_anchor) {
-      score = 1000;
-    } else {
-      score = BigramDiceMilli(trimmed, anchor);
+    const int anchor_score = ScoreTrimmedLine(trimmed, anchor, stripped_anchor);
+    if (anchor_score < 350) continue;
+
+    int score = anchor_score;
+    if (samples.size() > 1U) {
+      int sum = 0;
+      for (const SampledNeedleLine& s : samples) {
+        if (i + s.idx < anchor_offset) continue;
+        const std::size_t fi = i + s.idx - anchor_offset;
+        if (fi >= lines.size()) continue;
+        sum += (s.idx == anchor_offset)
+                   ? anchor_score
+                   : ScoreTrimmedLine(pike::TrimAscii(lines[fi]), s.trimmed,
+                                      s.stripped);
+      }
+      score = sum / static_cast<int>(samples.size());
     }
     if (score > best_score) {
       best_score = score;
-      best_idx = i;
-      if (best_score == 1000) break;
+      best_anchor_line = i;
+      best_win_start = i >= anchor_offset ? (i - anchor_offset) : 0U;
+      if (best_score == 1000 && samples.size() == 1U) break;
     }
   }
   if (best_score < kClosestMatchMinScore) return {};
 
-  const std::size_t start = best_idx > 0U ? best_idx - 1U : 0U;
-  const std::size_t span = std::min(
-      kClosestMatchMaxHintLines, std::max<std::size_t>(needle_lines + 2U, 3U));
+  const std::size_t span =
+      std::min(kClosestMatchMaxHintLines,
+               std::max<std::size_t>(needle_lines.size() + 2U, 3U));
+  std::size_t start = best_win_start > 0U ? best_win_start - 1U : 0U;
+  if (best_anchor_line >= start + span) {
+    start = best_anchor_line > span / 2U ? (best_anchor_line - span / 2U) : 0U;
+  }
   const std::size_t end = std::min(lines.size(), start + span);
 
   std::string hint = "\nClosest match (lines " + std::to_string(start + 1U) +
@@ -631,6 +718,195 @@ std::string FormatClosestMatchHint(std::string_view content,
     }
   }
   return hint;
+}
+
+std::string FormatLineList(std::span<const std::size_t> lines_1based,
+                           std::size_t total_count) {
+  if (lines_1based.empty()) return {};
+  std::string out = " (lines ";
+  for (std::size_t i = 0U; i < lines_1based.size(); ++i) {
+    if (i > 0U) out += ", ";
+    out += std::to_string(lines_1based[i]);
+  }
+  if (total_count > lines_1based.size()) out += ", ...";
+  out += ")";
+  return out;
+}
+
+std::string FormatOccurrenceLines(std::string_view haystack,
+                                  std::string_view needle,
+                                  std::size_t total_count) {
+  if (needle.empty()) return {};
+  constexpr std::size_t kMaxShown = 5U;
+  std::vector<std::size_t> line_nums;
+  std::size_t at = 0U;
+  std::size_t counted_off = 0U;
+  std::size_t cur_line = 1U;
+  while (line_nums.size() < kMaxShown &&
+         (at = haystack.find(needle, at)) != std::string_view::npos) {
+    cur_line += static_cast<std::size_t>(
+        std::count(haystack.begin() + static_cast<std::ptrdiff_t>(counted_off),
+                   haystack.begin() + static_cast<std::ptrdiff_t>(at), '\n'));
+    counted_off = at;
+    line_nums.push_back(cur_line);
+    at += needle.size();
+  }
+  return FormatLineList(line_nums, total_count);
+}
+
+std::string_view LeadingHorizontalWs(std::string_view line) noexcept {
+  std::size_t n = 0U;
+  while (n < line.size() && (line[n] == ' ' || line[n] == '\t')) ++n;
+  return line.substr(0U, n);
+}
+
+std::optional<std::string_view> CommonMinIndent(
+    std::span<const std::string_view> lines) noexcept {
+  std::optional<std::string_view> min_indent;
+  for (const std::string_view line : lines) {
+    const std::string_view ws = LeadingHorizontalWs(line);
+    if (ws.size() == line.size()) continue;
+    if (!min_indent.has_value() || ws.size() < min_indent->size()) {
+      min_indent = ws;
+    }
+  }
+  if (!min_indent.has_value()) return std::nullopt;
+  for (const std::string_view line : lines) {
+    const std::string_view ws = LeadingHorizontalWs(line);
+    if (ws.size() == line.size()) continue;
+    if (!ws.starts_with(*min_indent)) return std::nullopt;
+  }
+  return min_indent;
+}
+
+struct IndentMatchOutcome {
+  enum class Kind : std::uint8_t { kNone = 0, kUnique, kAmbiguous };
+  Kind kind{Kind::kNone};
+  std::size_t index{0};
+  std::size_t length{0};
+  std::string shifted_new_text{};
+  std::size_t count{0};
+  std::vector<std::size_t> sample_lines{};
+};
+
+std::optional<std::string> ReindentReplacement(std::string_view new_text,
+                                               std::string_view old_min,
+                                               std::string_view file_min) {
+  if (old_min == file_min) return std::string{new_text};
+  const bool trailing_nl = !new_text.empty() && new_text.back() == '\n';
+  const std::string_view body =
+      trailing_nl ? new_text.substr(0U, new_text.size() - 1U) : new_text;
+  const auto lines = SplitLinesView(body);
+  std::string out;
+  out.reserve(new_text.size() + lines.size() * file_min.size());
+  for (std::size_t i = 0U; i < lines.size(); ++i) {
+    if (i > 0U) out.push_back('\n');
+    const std::string_view line = lines[i];
+    const std::string_view ws = LeadingHorizontalWs(line);
+    if (ws.size() == line.size()) {
+      out.append(line);
+      continue;
+    }
+    if (!line.starts_with(old_min)) return std::nullopt;
+    out.append(file_min);
+    out.append(line.substr(old_min.size()));
+  }
+  if (trailing_nl) out.push_back('\n');
+  return out;
+}
+
+IndentMatchOutcome TryMatchIndentedBlock(std::string_view fuzzy_content,
+                                         std::string_view fuzzy_old,
+                                         std::string_view new_text) {
+  IndentMatchOutcome res;
+  const bool old_trailing_nl = !fuzzy_old.empty() && fuzzy_old.back() == '\n';
+  const std::string_view old_body =
+      old_trailing_nl ? fuzzy_old.substr(0U, fuzzy_old.size() - 1U) : fuzzy_old;
+  const auto old_lines = SplitLinesView(old_body);
+  if (old_lines.empty()) return res;
+
+  // Require either multi-line block or a single indented line so bare tokens
+  // never trigger indentation fallback.
+  if (old_lines.size() == 1U && LeadingHorizontalWs(old_lines[0]).empty()) {
+    return res;
+  }
+  const auto old_min = CommonMinIndent(old_lines);
+  if (!old_min.has_value()) return res;
+
+  const auto file_spans = LineSpans(fuzzy_content);
+  if (file_spans.size() < old_lines.size()) return res;
+
+  std::vector<std::string_view> file_lines;
+  file_lines.reserve(file_spans.size());
+  for (const LineSpan& sp : file_spans) {
+    std::size_t len = sp.end - sp.start;
+    if (len > 0U && fuzzy_content[sp.start + len - 1U] == '\n') --len;
+    file_lines.push_back(fuzzy_content.substr(sp.start, len));
+  }
+
+  std::size_t unique_start = 0U;
+  std::string_view unique_file_min;
+  const std::size_t n = old_lines.size();
+  for (std::size_t s = 0U; s + n <= file_lines.size(); ++s) {
+    bool text_ok = true;
+    for (std::size_t k = 0U; k < n; ++k) {
+      const std::string_view ow = LeadingHorizontalWs(old_lines[k]);
+      const std::string_view fw = LeadingHorizontalWs(file_lines[s + k]);
+      if (old_lines[k].substr(ow.size()) !=
+          file_lines[s + k].substr(fw.size())) {
+        text_ok = false;
+        break;
+      }
+    }
+    if (!text_ok) continue;
+
+    const auto file_min =
+        CommonMinIndent(std::span<const std::string_view>{&file_lines[s], n});
+    if (!file_min.has_value()) continue;
+    bool rel_ok = true;
+    for (std::size_t k = 0U; k < n; ++k) {
+      const std::string_view ow = LeadingHorizontalWs(old_lines[k]);
+      if (ow.size() == old_lines[k].size()) continue;
+      const std::string_view fw = LeadingHorizontalWs(file_lines[s + k]);
+      if (fw.substr(file_min->size()) != ow.substr(old_min->size())) {
+        rel_ok = false;
+        break;
+      }
+    }
+    if (!rel_ok) continue;
+
+    const LineSpan& last_sp = file_spans[s + n - 1U];
+    const bool last_has_nl =
+        last_sp.end > last_sp.start && fuzzy_content[last_sp.end - 1U] == '\n';
+    if (old_trailing_nl && !last_has_nl) continue;
+
+    ++res.count;
+    if (res.sample_lines.size() < 5U) res.sample_lines.push_back(s + 1U);
+    if (res.count == 1U) {
+      unique_start = s;
+      unique_file_min = *file_min;
+    }
+  }
+
+  if (res.count == 0U) return res;
+  if (res.count > 1U) {
+    res.kind = IndentMatchOutcome::Kind::kAmbiguous;
+    return res;
+  }
+  auto reindented = ReindentReplacement(new_text, *old_min, unique_file_min);
+  if (!reindented.has_value()) return IndentMatchOutcome{};
+
+  const std::size_t start_off = file_spans[unique_start].start;
+  const LineSpan& end_sp = file_spans[unique_start + n - 1U];
+  const bool end_has_nl =
+      end_sp.end > end_sp.start && fuzzy_content[end_sp.end - 1U] == '\n';
+  const std::size_t end_off =
+      (end_has_nl && !old_trailing_nl) ? (end_sp.end - 1U) : end_sp.end;
+  res.kind = IndentMatchOutcome::Kind::kUnique;
+  res.index = start_off;
+  res.length = end_off - start_off;
+  res.shifted_new_text = std::move(*reindented);
+  return res;
 }
 
 pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
@@ -662,9 +938,7 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
   const std::string fuzzy_content = NormalizeForFuzzyMatch(content);
   bool used_fuzzy = false;
   for (std::size_t i = 0; i < total; ++i) {
-    if (content.find(old_texts[i]) == std::string::npos &&
-        !fuzzy_old_texts[i].empty() &&
-        fuzzy_content.find(fuzzy_old_texts[i]) != std::string::npos) {
+    if (content.find(old_texts[i]) == std::string::npos) {
       used_fuzzy = true;
       break;
     }
@@ -672,16 +946,45 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
   const std::string_view base_content =
       used_fuzzy ? std::string_view{fuzzy_content} : std::string_view{content};
 
+  auto make_ambiguous_error = [&](std::size_t edit_idx, std::size_t occ,
+                                  std::string_view line_hint) {
+    std::string msg =
+        total == 1
+            ? ("Found " + std::to_string(occ) + " occurrences of old_text in " +
+               p + std::string{line_hint} +
+               ". The old_text must be unique. Please provide more context "
+               "to make it unique.")
+            : ("Found " + std::to_string(occ) + " occurrences of edits[" +
+               std::to_string(edit_idx) + "] in " + p + std::string{line_hint} +
+               ". Each old_text must be unique. Please provide more context "
+               "to make it unique.");
+    return pike::Fail(pike::ErrorCode::kToolExecutionFailed, std::move(msg));
+  };
+
   std::vector<TextReplacement> replacements;
   replacements.reserve(total);
   for (std::size_t i = 0; i < total; ++i) {
     std::optional<std::pair<std::size_t, std::size_t>> match;
+    std::string effective_new = new_texts[i];
+    bool matched_via_indent = false;
     if (const std::size_t exact = base_content.find(old_texts[i]);
         exact != std::string_view::npos) {
       match = {exact, old_texts[i].size()};
     } else if (const std::size_t hit = fuzzy_content.find(fuzzy_old_texts[i]);
                !fuzzy_old_texts[i].empty() && hit != std::string_view::npos) {
       match = {hit, fuzzy_old_texts[i].size()};
+    } else if (!fuzzy_old_texts[i].empty()) {
+      auto ind = TryMatchIndentedBlock(fuzzy_content, fuzzy_old_texts[i],
+                                       new_texts[i]);
+      if (ind.kind == IndentMatchOutcome::Kind::kAmbiguous) {
+        return make_ambiguous_error(
+            i, ind.count, FormatLineList(ind.sample_lines, ind.count));
+      }
+      if (ind.kind == IndentMatchOutcome::Kind::kUnique) {
+        match = {ind.index, ind.length};
+        effective_new = std::move(ind.shifted_new_text);
+        matched_via_indent = true;
+      }
     }
     if (!match.has_value()) {
       std::string msg =
@@ -695,22 +998,17 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
       msg += FormatClosestMatchHint(content, old_texts[i]);
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed, std::move(msg));
     }
-    if (const std::size_t occ =
-            CountOccurrences(fuzzy_content, fuzzy_old_texts[i]);
-        occ > 1) {
-      return pike::Fail(
-          pike::ErrorCode::kToolExecutionFailed,
-          total == 1
-              ? ("Found " + std::to_string(occ) +
-                 " occurrences of old_text in " + p +
-                 ". The old_text must be unique. Please provide more context "
-                 "to make it unique.")
-              : ("Found " + std::to_string(occ) + " occurrences of edits[" +
-                 std::to_string(i) + "] in " + p +
-                 ". Each old_text must be unique. Please provide more context "
-                 "to make it unique."));
+    if (!matched_via_indent) {
+      if (const std::size_t occ =
+              CountOccurrences(fuzzy_content, fuzzy_old_texts[i]);
+          occ > 1) {
+        return make_ambiguous_error(
+            i, occ,
+            FormatOccurrenceLines(fuzzy_content, fuzzy_old_texts[i], occ));
+      }
     }
-    replacements.push_back({match->first, match->second, new_texts[i], i});
+    replacements.push_back(
+        {match->first, match->second, std::move(effective_new), i});
   }
 
   std::sort(replacements.begin(), replacements.end(),

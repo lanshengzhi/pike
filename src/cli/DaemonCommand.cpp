@@ -7,6 +7,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -432,6 +433,7 @@ struct DaemonServer::Impl {
     }
     clients.clear();
     sessions.clear();
+    shared_http.reset();
     if (socket_bound) {
       (void)::unlink(options.socket_path.c_str());
       socket_bound = false;
@@ -629,6 +631,12 @@ struct DaemonServer::Impl {
     if (!model.empty()) {
       opts.model_pattern = model;
     }
+    if (shared_http == nullptr) {
+      PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
+                            pike::HttpClient::Create(loop));
+      shared_http = std::make_unique<pike::HttpClient>(std::move(created_http));
+    }
+    opts.shared_http_client = shared_http.get();
     PIKE_ASSIGN_OR_RETURN(auto ch, pike::frontend::SessionChannel::OpenOnLoop(
                                        loop, std::move(opts)));
     auto sess = std::make_unique<ResidentSession>();
@@ -879,6 +887,9 @@ struct DaemonServer::Impl {
   std::uint64_t next_ephemeral_id{0};
   std::uint64_t requests_handled{0};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
+  // Declared before sessions so every ResidentSession tears down before the
+  // shared HTTP/2 + TLS connection pool is released.
+  std::unique_ptr<pike::HttpClient> shared_http{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
 };
 

@@ -185,7 +185,7 @@ struct ReadExecutionOptions {
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
     pike::OffloadPool* offload_pool = nullptr);
 [[nodiscard]] pike::AsyncOp StartFind(
-    pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
+    pike::EventLoop& loop, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
     pike::OffloadPool* offload_pool = nullptr);

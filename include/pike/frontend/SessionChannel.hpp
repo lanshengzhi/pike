@@ -18,6 +18,10 @@
 #include <string_view>
 #include <vector>
 
+namespace pike {
+class HttpClient;
+}
+
 namespace pike::frontend {
 
 // Single in-process frontend seam and RAII composition root shared by all
@@ -93,6 +97,11 @@ class SessionChannel {
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
     std::chrono::seconds catalog_cache_ttl{
         pike::ai::ModelRuntime::kDefaultCacheTtl};
+    // Optional non-owning HttpClient on the same EventLoop (only valid with
+    // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
+    // instead of creating a per-session HttpClient. Caller must keep it alive
+    // until the SessionChannel is destroyed.
+    pike::HttpClient* shared_http_client{nullptr};
   };
 
   using ModelCycleResult = pike::session::SessionCoordinator::ModelCycleResult;

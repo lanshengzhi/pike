@@ -27,6 +27,7 @@ struct HttpResponseScript {
   std::vector<int> chunk_delays_ms{};
   bool hang{false};
   bool send_100_continue_first{false};
+  bool keep_alive{false};
 };
 
 // Single-threaded HTTP/1.1 loopback peer driven by EventLoop.
@@ -80,6 +81,7 @@ class LoopbackHttpServer {
     return "http://127.0.0.1:" + std::to_string(port_);
   }
   [[nodiscard]] std::size_t ConnectionCount() const { return conns_.size(); }
+  [[nodiscard]] std::size_t TotalAcceptCount() const { return total_accepts_; }
 
  private:
   struct Connection {
@@ -100,6 +102,7 @@ class LoopbackHttpServer {
       const int fd =
           ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) break;
+      ++total_accepts_;
       conns_.emplace(fd, Connection{.fd = fd});
       (void)loop_.RegisterFd(
           fd, EPOLLIN, [this, fd](std::uint32_t ev) { ConnReady(fd, ev); });
@@ -112,6 +115,18 @@ class LoopbackHttpServer {
     return hend + 4 +
            ParseRecordedRequest(std::string_view{rec}.substr(0, hend))
                .ContentLength();
+  }
+
+  bool TryDispatchRequest(ConnIt it) {
+    auto& c = it->second;
+    const std::size_t end = RequestEnd(c.received);
+    if (end == std::string::npos || c.received.size() < end) return false;
+    c.responded = true;
+    const auto handler = handler_;
+    c.script = handler(std::string_view{c.received}.substr(0, end));
+    c.received.erase(0, end);
+    if (!c.script.hang) BeginResponse(it);
+    return true;
   }
 
   void ConnReady(int fd, std::uint32_t events) {
@@ -139,16 +154,7 @@ class LoopbackHttpServer {
         break;
       }
     }
-    if (!c.responded) {
-      const std::size_t end = RequestEnd(c.received);
-      if (end != std::string::npos && c.received.size() >= end) {
-        c.responded = true;
-        c.script = handler_(std::string_view{c.received}.substr(0, end));
-        c.received.clear();
-        if (!c.script.hang) BeginResponse(it);
-        return;
-      }
-    }
+    if (!c.responded && TryDispatchRequest(it)) return;
     if (peer_eof || recv_err) {
       CloseConn(it);
       return;
@@ -169,7 +175,15 @@ class LoopbackHttpServer {
       head += k + ": " + v + "\r\n";
     }
     if (!has_ct) head += "Content-Type: application/octet-stream\r\n";
-    head += "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    head += "Cache-Control: no-cache\r\n";
+    if (c.script.keep_alive) {
+      std::size_t total_len = 0U;
+      for (const std::string& ch : c.script.chunks) total_len += ch.size();
+      head += "Content-Length: " + std::to_string(total_len) + "\r\n";
+      head += "Connection: keep-alive\r\n\r\n";
+    } else {
+      head += "Connection: close\r\n\r\n";
+    }
     c.pending_write = std::move(head);
     PumpWrite(it);
   }
@@ -208,6 +222,14 @@ class LoopbackHttpServer {
   void ScheduleNextChunk(ConnIt it) {
     auto& c = it->second;
     if (c.next_chunk >= c.script.chunks.size()) {
+      if (c.script.keep_alive) {
+        c.responded = false;
+        c.next_chunk = 0U;
+        c.elapsed_delay_ms = 0;
+        c.script = {};
+        if (!c.received.empty()) (void)TryDispatchRequest(it);
+        return;
+      }
       c.closing = true;
       PumpWrite(it);
       return;
@@ -241,6 +263,7 @@ class LoopbackHttpServer {
   RequestHandler handler_;
   int listen_fd_{-1};
   std::uint16_t port_{0};
+  std::size_t total_accepts_{0};
   std::map<int, Connection> conns_{};
 };
 

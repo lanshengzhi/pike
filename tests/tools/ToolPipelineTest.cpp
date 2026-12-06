@@ -417,6 +417,36 @@ TEST_CASE(
     CheckFail(far_miss, ErrorCode::kToolExecutionFailed);
     CheckLacks(far_miss.error.message, "Closest match");
     CheckLacks(far_miss.error.message, "oldText");
+
+    // Multi-line closest match uses distinctive anchor even past line 6.
+    h.Write("multi_hint.cpp",
+            "void first() {\n"
+            "  return;\n"
+            "}\n"
+            "void target_fn(int order_id) {\n"
+            "  int a = 1;\n"
+            "  int b = 2;\n"
+            "  int c = 3;\n"
+            "  int d = 4;\n"
+            "  int e = 5;\n"
+            "  int f = 6;\n"
+            "  ProcessUniqueOrder(order_id, ctx);\n"
+            "}\n");
+    const auto ml_miss = h.Call(
+        "edit",
+        R"({"path":"multi_hint.cpp","edits":[{"old_text":"{\n  int a = 1;\n  int b = 2;\n  int c = 3;\n  int d = 4;\n  int e = 5;\n  int f = 6;\n  ProcessUniqueOrder(order_id, bad_ctx);\n}","new_text":"{\n  ok();\n}"}]})",
+        "ml");
+    CheckFail(ml_miss, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(ml_miss.error.message,
+                     {"Closest match", "ProcessUniqueOrder(order_id, ctx);"});
+
+    // Ambiguous match reports line numbers.
+    const auto dup_err = h.Call(
+        "edit",
+        R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})",
+        "dup_lines");
+    CheckFail(dup_err, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(dup_err.error.message, {"2 occurrences", "(lines 2, 3)"});
     CheckFail(
         h.Call(
             "edit",
@@ -794,6 +824,160 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     const std::string spilled = ReadFile(*outs[0].spilled_output_path);
     CHECK(spilled.size() == outs[0].raw_byte_size);
     CheckHas(spilled, "MATCH_TOKEN_line_30_");
+  }
+
+  SUBCASE(
+      "native SIMD grep/find: gitignore, binary skip, braces, context, regex") {
+    EventLoop loop;
+    auto pool = OffloadPool::Create(loop, 2);
+    REQUIRE(pool.has_value());
+    TempDir ws;
+    ToolPipeline pipe{
+        loop, {.workspace_root = ws.Path(), .offload_pool = pool->get()}};
+    auto call = [&](std::string id, std::string name, std::string args) {
+      const auto o = ExecuteBatchSync(loop, pipe, Reqs{Req(id, name, args)});
+      REQUIRE(o.size() == 1U);
+      return o[0];
+    };
+
+    std::filesystem::create_directories(ws.Path() + "/.git");
+    std::filesystem::create_directories(ws.Path() + "/ignored_dir");
+    std::filesystem::create_directories(ws.Path() + "/src");
+    std::filesystem::create_directories(ws.Path() + "/sub");
+    std::filesystem::create_directories(ws.Path() + "/vendor");
+    WriteFile(ws.Path() + "/.gitignore",
+              "*.ignored\nignored_dir/\n!keep.ignored\n");
+    WriteFile(ws.Path() + "/.git/HEAD", "ref: refs/heads/main\nMATCH_TOKEN\n");
+    WriteFile(ws.Path() + "/skip.ignored", "MATCH_TOKEN\n");
+    WriteFile(ws.Path() + "/keep.ignored", "MATCH_TOKEN_KEEP\n");
+    WriteFile(ws.Path() + "/ignored_dir/inside.cpp", "MATCH_TOKEN\n");
+    WriteFile(ws.Path() + "/root.rs", "fn root_marker() {}\n");
+    WriteFile(ws.Path() + "/sub/root.rs", "fn nested_marker() {}\n");
+    WriteFile(ws.Path() + "/vendor/lib.cpp", "MATCH_TOKEN_VENDOR\n");
+    WriteFile(ws.Path() + "/src/a.cpp",
+              "line1\n" + std::string(40, 'x') + "MiXeD_SiMd_ToKeN" +
+                  std::string(40, 'y') + "\nline3\nline4\n");
+    WriteFile(ws.Path() + "/src/b.hpp", "MATCH_TOKEN_HPP\n");
+    WriteFile(ws.Path() + "/src/c.txt", "MATCH_TOKEN_TXT\n");
+    WriteFile(ws.Path() + "/src/bin.dat",
+              std::string("abc\0MATCH_TOKEN_BIN\n", 20));
+
+    // gitignore + .git skip + binary skip in native grep.
+    const auto g1 = call("g1", "grep", R"({"pattern":"MATCH_TOKEN"})");
+    REQUIRE(g1.success);
+    CheckContainsAll(g1.content, {"keep.ignored:1:", "src/b.hpp:1:",
+                                  "src/c.txt:1:", "vendor/lib.cpp:1:"});
+    CheckContainsNone(g1.content,
+                      {"skip.ignored", "ignored_dir", ".git", "bin.dat"});
+
+    // Negated & positive directory globs, plus positive glob overriding
+    // .gitignore (matching ripgrep).
+    const auto g_neg_dir =
+        call("gnd", "grep", R"({"pattern":"MATCH_TOKEN","glob":"!vendor/"})");
+    REQUIRE(g_neg_dir.success);
+    CheckHas(g_neg_dir.content, "src/b.hpp:1:");
+    CheckLacks(g_neg_dir.content, "vendor/lib.cpp");
+
+    const auto g_pos_dir =
+        call("gpd", "grep", R"({"pattern":"MATCH_TOKEN","glob":"vendor/"})");
+    REQUIRE(g_pos_dir.success);
+    CheckHas(g_pos_dir.content, "vendor/lib.cpp:1:");
+    CheckLacks(g_pos_dir.content, "src/b.hpp");
+
+    const auto g_override =
+        call("gov", "grep", R"({"pattern":"MATCH_TOKEN","glob":"*.ignored"})");
+    REQUIRE(g_override.success);
+    CheckContainsAll(g_override.content,
+                     {"skip.ignored:1:", "keep.ignored:1:"});
+
+    // Mixed brace glob preserves per-branch anchoring.
+    const auto f_mixed = call("fm", "find", R"({"pattern":"{root.rs,*.hpp}"})");
+    REQUIRE(f_mixed.success);
+    CheckContainsAll(f_mixed.content, {"root.rs", "src/b.hpp"});
+
+    // Anchored glob "/root.rs" matches only root.rs, not sub/root.rs.
+    const auto f_anchored = call("fa", "find", R"({"pattern":"/root.rs"})");
+    REQUIRE(f_anchored.success);
+    CheckHas(f_anchored.content, "root.rs");
+    CheckLacks(f_anchored.content, "sub/root.rs");
+
+    // Brace glob expansion in grep and **/*.rs in find.
+    const auto g_glob =
+        call("gg", "grep", R"({"pattern":"MATCH_TOKEN","glob":"*.{hpp,cpp}"})");
+    REQUIRE(g_glob.success);
+    CheckHas(g_glob.content, "src/b.hpp:1:");
+    CheckLacks(g_glob.content, "src/c.txt");
+
+    const auto f_root_and_nested =
+        call("f1", "find", R"({"pattern":"**/*.rs"})");
+    REQUIRE(f_root_and_nested.success);
+    CheckContainsAll(f_root_and_nested.content, {"root.rs", "sub/root.rs"});
+
+    const auto f_brace = call("f2", "find", R"({"pattern":"*.{cpp,hpp}"})");
+    REQUIRE(f_brace.success);
+    CheckContainsAll(f_brace.content, {"src/a.cpp", "src/b.hpp"});
+    CheckContainsNone(f_brace.content, {"ignored_dir", "skip.ignored"});
+
+    // Case-insensitive SIMD match across 16-byte blocks with context lines.
+    const auto g_ctx = call(
+        "gc", "grep",
+        R"({"pattern":"mixed_simd_token","ignore_case":true,"context":1})");
+    REQUIRE(g_ctx.success);
+    CheckContainsAll(g_ctx.content, {"src/a.cpp-1- line1",
+                                     "src/a.cpp:2: ", "src/a.cpp-3- line3"});
+    CheckLacks(g_ctx.content, "line4");
+
+    // Regex pattern still works (via rg when available) & literal treats regex
+    // metacharacters verbatim.
+    const auto g_lit = call(
+        "gl", "grep", R"json({"pattern":"root_marker()","literal":true})json");
+    REQUIRE(g_lit.success);
+    CheckHas(g_lit.content, "root.rs:1:");
+
+    const auto g_re =
+        call("gr", "grep", R"json({"pattern":"MATCH_TOKEN_(HPP|TXT)"})json");
+    REQUIRE(g_re.success);
+    CheckContainsAll(g_re.content, {"src/b.hpp:1:", "src/c.txt:1:"});
+
+    // Non-git directory .gitignore parity between native grep and regex rg.
+    TempDir nongit;
+    WriteFile(nongit.Path() + "/.gitignore", "*.skip\n");
+    WriteFile(nongit.Path() + "/a.skip", "PARITY_TOK_1\n");
+    WriteFile(nongit.Path() + "/b.txt", "PARITY_TOK_2\n");
+    ToolPipeline ng_pipe{
+        loop, {.workspace_root = nongit.Path(), .offload_pool = pool->get()}};
+    const auto ng_outs = ExecuteBatchSync(
+        loop, ng_pipe,
+        Reqs{Req("ng1", "grep", R"({"pattern":"PARITY_TOK"})"),
+             Req("ng2", "grep", R"json({"pattern":"PARITY_TOK_(1|2)"})json")});
+    REQUIRE(ng_outs.size() == 2U);
+    REQUIRE(ng_outs[0].success);
+    REQUIRE(ng_outs[1].success);
+    CheckHas(ng_outs[0].content, "b.txt:1:");
+    CheckLacks(ng_outs[0].content, "a.skip");
+    CheckHas(ng_outs[1].content, "b.txt:1:");
+    CheckLacks(ng_outs[1].content, "a.skip");
+
+    // Live in-flight cancellation through StartGrep / StartFind offload path.
+    CancelSource live_cancel;
+    std::vector<ToolOutcome> cancel_outs;
+    const OpId done_op = loop.CreateOp();
+    auto cancel_task = [](EventLoop& lp, ToolPipeline& tp,
+                          std::vector<ToolOutcome>& outs_ref, OpId finish_op,
+                          CancelToken tok) -> Task<void> {
+      outs_ref = co_await tp.ExecuteBatch(
+          Reqs{Req("cg", "grep", R"({"pattern":"MATCH_TOKEN"})"),
+               Req("cf", "find", R"({"pattern":"*.cpp"})")},
+          {}, std::move(tok));
+      lp.Complete(finish_op);
+    };
+    auto cancel_op = StartTask(loop, cancel_task(loop, pipe, cancel_outs,
+                                                 done_op, live_cancel.Token()));
+    live_cancel.Cancel();
+    REQUIRE(loop.RunUntil(done_op, EventLoop::Now() + 2s).has_value());
+    REQUIRE(cancel_outs.size() == 2U);
+    CHECK(cancel_outs[0].error.code == ErrorCode::kCancelled);
+    CHECK(cancel_outs[1].error.code == ErrorCode::kCancelled);
   }
 
   SUBCASE("deferred discovery, dynamic registration, validation, unregister") {

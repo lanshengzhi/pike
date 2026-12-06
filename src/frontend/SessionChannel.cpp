@@ -124,7 +124,8 @@ struct SessionChannel::Impl {
   //   http_client -> loop.
   std::unique_ptr<pike::EventLoop> owned_loop{};
   pike::EventLoop& loop;
-  std::unique_ptr<pike::HttpClient> http_client{};
+  std::unique_ptr<pike::HttpClient> owned_http_client{};
+  pike::HttpClient* http_client{nullptr};
   std::unique_ptr<pike::ai::ModelRuntime> model_runtime{};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
@@ -147,7 +148,8 @@ struct SessionChannel::Impl {
     pipeline.reset();
     offload_pool.reset();
     model_runtime.reset();
-    http_client.reset();
+    http_client = nullptr;
+    owned_http_client.reset();
     if (set_all_proxy_env) {
       ::unsetenv("ALL_PROXY");
       set_all_proxy_env = false;
@@ -306,10 +308,19 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
     impl->set_all_proxy_env = true;
   }
 
-  PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
-                        pike::HttpClient::Create(impl->loop));
-  impl->http_client =
-      std::make_unique<pike::HttpClient>(std::move(created_http));
+  if (options.shared_http_client != nullptr) {
+    if (&options.shared_http_client->Loop() != &impl->loop) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "shared_http_client must belong to the same EventLoop");
+    }
+    impl->http_client = options.shared_http_client;
+  } else {
+    PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
+                          pike::HttpClient::Create(impl->loop));
+    impl->owned_http_client =
+        std::make_unique<pike::HttpClient>(std::move(created_http));
+    impl->http_client = impl->owned_http_client.get();
+  }
 
   const std::vector<std::string> split_scopes =
       SplitCsvTokens(options.model_scope_patterns);
@@ -410,7 +421,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   pike::session::SessionMcpOptions mcp_opts{
       .mode = impl->no_mcp ? pike::session::SessionMcpMode::kExplicitOnly
                            : pike::session::SessionMcpMode::kDiscoverConfig,
-      .shared_http = impl->http_client.get(),
+      .shared_http = impl->http_client,
       .on_oauth = impl->on_oauth,
       .default_config_dir = impl->config_dir,
       .on_diagnostic =

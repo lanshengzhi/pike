@@ -267,4 +267,44 @@ TEST_CASE("HttpClient: header lookup, buffering, tracing, and redaction") {
     CHECK(ok_count >= 1);
     CHECK(ok_count + cancel_count == 2);
   }
+
+  SUBCASE("reuses keep-alive connections and shares CURLSH across clients") {
+    EventLoop loop;
+    int req_count = 0;
+    LoopbackHttpServer srv{loop, [&](std::string_view) {
+                             ++req_count;
+                             return HttpResponseScript{
+                                 .chunks = {"ok-" + std::to_string(req_count)},
+                                 .keep_alive = true};
+                           }};
+    REQUIRE(srv.ok());
+
+    auto c1 = HttpClient::CreateUntraced(loop);
+    for (int i = 1; i <= 5; ++i) {
+      const auto resp = RunBufferedHttpSync(
+          loop, c1,
+          {.method = "GET",
+           .url = srv.BaseUrl() + "/turn/" + std::to_string(i)});
+      REQUIRE(resp.has_value());
+      CHECK(resp->http_status == 200);
+      CHECK(resp->body == "ok-" + std::to_string(i));
+    }
+    CHECK(srv.TotalAcceptCount() == 1U);
+
+    // Second independent HttpClient shares process-wide CURLSH and tears down
+    // cleanly without affecting the first client.
+    {
+      auto c2 = HttpClient::CreateUntraced(loop);
+      const auto resp = RunBufferedHttpSync(
+          loop, c2, {.method = "GET", .url = srv.BaseUrl() + "/client2"});
+      REQUIRE(resp.has_value());
+      CHECK(resp->http_status == 200);
+      CHECK(resp->body == "ok-6");
+    }
+    const auto after = RunBufferedHttpSync(
+        loop, c1, {.method = "GET", .url = srv.BaseUrl() + "/after"});
+    REQUIRE(after.has_value());
+    CHECK(after->http_status == 200);
+    CHECK(after->body == "ok-7");
+  }
 }

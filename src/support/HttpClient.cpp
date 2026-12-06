@@ -44,6 +44,8 @@ struct CurlDeleter {
 
 using UniqueCurlEasy = std::unique_ptr<CURL, CurlDeleter<curl_easy_cleanup>>;
 using UniqueCurlMulti = std::unique_ptr<CURLM, CurlDeleter<curl_multi_cleanup>>;
+using UniqueCurlShare =
+    std::unique_ptr<CURLSH, CurlDeleter<curl_share_cleanup>>;
 using UniqueCurlSlist =
     std::unique_ptr<curl_slist, CurlDeleter<curl_slist_free_all>>;
 
@@ -53,6 +55,40 @@ void EnsureCurlGlobalInit() {
     return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
   }();
   (void)initialized;
+}
+
+// Process-wide refcounted libcurl share handle pooling TLS session tickets and
+// DNS cache entries across HttpClient instances (e.g., ModelRuntime, McpHost,
+// OAuth, and concurrent SessionChannels). Unsynchronized by design: all pike
+// I/O runs on the single-threaded reactor. Destroyed cleanly after the last
+// HttpClient tears down its CURLM/CURL handles.
+struct CurlShareHandle {
+  UniqueCurlShare handle{};
+
+  CurlShareHandle() {
+    EnsureCurlGlobalInit();
+    handle.reset(curl_share_init());
+    if (handle == nullptr) return;
+    (void)curl_share_setopt(handle.get(), CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    (void)curl_share_setopt(handle.get(), CURLSHOPT_SHARE,
+                            CURL_LOCK_DATA_SSL_SESSION);
+  }
+
+  CurlShareHandle(const CurlShareHandle&) = delete;
+  CurlShareHandle& operator=(const CurlShareHandle&) = delete;
+  CurlShareHandle(CurlShareHandle&&) = delete;
+  CurlShareHandle& operator=(CurlShareHandle&&) = delete;
+  ~CurlShareHandle() = default;
+};
+
+std::shared_ptr<CurlShareHandle> AcquireCurlShare() {
+  static std::weak_ptr<CurlShareHandle> weak_share;
+  auto sp = weak_share.lock();
+  if (sp == nullptr) {
+    sp = std::make_shared<CurlShareHandle>();
+    weak_share = sp;
+  }
+  return sp;
 }
 
 // Per-socket bookkeeping owned through curl_multi_assign(). `fd` doubles as
@@ -342,6 +378,7 @@ struct HttpClient::Impl {
         trace_path(std::move(path)),
         trace_primary(std::move(primary)) {
     EnsureCurlGlobalInit();
+    curl_share = AcquireCurlShare();
     multi.reset(curl_multi_init());
     timer_fd.Reset(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
     timer_ok = multi != nullptr && timer_fd.Valid();
@@ -352,6 +389,9 @@ struct HttpClient::Impl {
       curl_multi_setopt(multi.get(), CURLMOPT_TIMERFUNCTION,
                         &Impl::OnCurlTimer);
       curl_multi_setopt(multi.get(), CURLMOPT_TIMERDATA, this);
+      curl_multi_setopt(multi.get(), CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+      curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, 32L);
+      curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, 8L);
     }
     if (timer_fd.Valid()) {
       const Status reg =
@@ -698,7 +738,20 @@ struct HttpClient::Impl {
       curl_easy_setopt(easy_raw, CURLOPT_LOW_SPEED_TIME,
                        static_cast<long>(idle_s < 1 ? 1 : idle_s));
     }
+    curl_easy_setopt(easy_raw, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+    if (request.url.size() >= 8U &&
+        EqualsIgnoreCaseAscii(std::string_view{request.url}.substr(0U, 8U),
+                              "https://")) {
+      curl_easy_setopt(easy_raw, CURLOPT_PIPEWAIT, 1L);
+    }
+    curl_easy_setopt(easy_raw, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(easy_raw, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(easy_raw, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(easy_raw, CURLOPT_TCP_KEEPINTVL, 15L);
+    curl_easy_setopt(easy_raw, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
+    if (curl_share != nullptr && curl_share->handle != nullptr) {
+      curl_easy_setopt(easy_raw, CURLOPT_SHARE, curl_share->handle.get());
+    }
     curl_easy_setopt(easy_raw, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy_raw, CURLOPT_PRIVATE, raw);
     curl_easy_setopt(easy_raw, CURLOPT_WRITEFUNCTION, &Impl::OnBody);
@@ -742,6 +795,8 @@ struct HttpClient::Impl {
   std::string trace_path;
   std::shared_ptr<TraceFile> trace_primary;
   std::uint64_t next_trace_index{0};
+  // Declared before requests/multi so CURLSH outlives every CURL* and CURLM*.
+  std::shared_ptr<CurlShareHandle> curl_share{};
   UniqueFd timer_fd{};
   bool timer_ok{false};
   std::map<curl_socket_t, std::unique_ptr<SockCtx>> socks{};
