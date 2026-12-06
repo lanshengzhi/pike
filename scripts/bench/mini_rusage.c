@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,13 +28,27 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: mini_rusage COMMAND [ARG ...]\n");
     return 2;
   }
-  pid_t pid;
-  int spawn_rc = posix_spawn(&pid, argv[1], NULL, NULL, &argv[1], environ);
-  if (spawn_rc != 0) {
-    fprintf(stderr, "posix_spawn: %s\n", strerror(spawn_rc));
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    perror("posix_spawn_file_actions_init");
+    return 2;
+  }
+  if (posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null",
+                                       O_WRONLY, 0) != 0 ||
+      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
+                                       O_WRONLY, 0) != 0) {
+    perror("posix_spawn_file_actions_addopen");
+    posix_spawn_file_actions_destroy(&actions);
     return 2;
   }
   double start = monotonic_ms();
+  pid_t pid;
+  int spawn_rc = posix_spawnp(&pid, argv[1], &actions, NULL, &argv[1], environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (spawn_rc != 0) {
+    fprintf(stderr, "posix_spawnp: %s\n", strerror(spawn_rc));
+    return 2;
+  }
   int status;
   struct rusage usage;
   if (wait4(pid, &status, 0, &usage) < 0) {
