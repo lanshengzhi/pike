@@ -72,6 +72,10 @@ class FullscreenViewport {
   void ScrollToTop();
   void ScrollToBottom();
   [[nodiscard]] int scroll_top() const noexcept { return scroll_top_; }
+  [[nodiscard]] bool follow_end() const noexcept { return follow_end_; }
+  [[nodiscard]] bool has_selection() const noexcept {
+    return selection_.active;
+  }
   [[nodiscard]] int max_scroll_top() const noexcept;
   [[nodiscard]] std::optional<int> DocumentRowAt(int screen_y) const noexcept;
 

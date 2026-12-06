@@ -85,6 +85,7 @@ struct TranscriptRenderOptions {
   std::string code_block_indent{"  "};
   TerminalCapabilities caps{};
   const LiveUserBashState* live_user_bash{nullptr};
+  int tail_only_min_rows{0};
 };
 
 class TranscriptView {
@@ -98,6 +99,8 @@ class TranscriptView {
   }
   void InvalidateAll() {
     cache_.clear();
+    live_reasoning_cache_.Reset();
+    live_text_cache_.Reset();
     ++generation_;
   }
   void ToggleRecordExpanded(const std::string& record_id);
@@ -137,6 +140,31 @@ class TranscriptView {
     std::vector<std::string> lines{};
     int thinking_line_count{0};
   };
+  struct StreamingMarkdownCache {
+    int width{0};
+    int output_pad{1};
+    bool hyperlinks{false};
+    std::string code_block_indent{"  "};
+    const Theme* theme{nullptr};
+    std::uint64_t generation{0};
+    bool is_thinking{false};
+    std::string committed_source{};
+    std::vector<std::string> committed_lines{};
+    std::string last_full_source{};
+    std::vector<std::string> last_full_lines{};
+
+    void Reset() {
+      committed_source.clear();
+      committed_lines.clear();
+      last_full_source.clear();
+      last_full_lines.clear();
+    }
+  };
+
+  const std::vector<std::string>& RenderStreamingMarkdownCached(
+      StreamingMarkdownCache& cache, std::string_view raw_text, int width,
+      const Theme& theme, const TranscriptRenderOptions& opts,
+      bool is_thinking) const;
 
   std::vector<std::string> RenderRecord(
       const std::string& record_id,
@@ -152,6 +180,8 @@ class TranscriptView {
                       std::vector<std::string>& lines) const;
 
   std::unordered_map<std::string, CachedEntry> cache_{};
+  mutable StreamingMarkdownCache live_reasoning_cache_{};
+  mutable StreamingMarkdownCache live_text_cache_{};
   std::unordered_map<std::string, OverrideKind> record_overrides_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::uint32_t next_kitty_image_id_{1};

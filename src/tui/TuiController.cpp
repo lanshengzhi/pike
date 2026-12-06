@@ -1069,7 +1069,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
 
 void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
-  transcript_.InvalidateAll();
   RefreshStartupHeader();
   render_scheduler_.ScheduleResize();
 }
@@ -2105,6 +2104,11 @@ void TuiController::RenderFrameNow() {
         FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false);
   }
   const auto& s = EffectiveSettings();
+  const bool use_tail_only = renderer_.mode() == TuiMode::kFullscreen &&
+                             renderer_.viewport().follow_end() &&
+                             !renderer_.viewport().search_active() &&
+                             !renderer_.viewport().has_selection() &&
+                             base_.lineage.size() > 24U;
   const TranscriptRenderOptions t_opts{
       .expand_tools = expand_tools_,
       .hide_thinking = hide_thinking_,
@@ -2113,7 +2117,8 @@ void TuiController::RenderFrameNow() {
       .output_pad = static_cast<int>(s.tui.output_pad),
       .code_block_indent = s.tui.markdown.code_block_indent,
       .caps = caps_,
-      .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr};
+      .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
+      .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
   frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,

@@ -200,6 +200,160 @@ MarkdownRenderOptions MakeMdOpts(const TranscriptRenderOptions& o) {
           .code_block_indent = o.code_block_indent};
 }
 
+bool IsListOrQuoteStart(std::string_view trimmed) noexcept {
+  if (trimmed.empty()) return false;
+  if (trimmed[0] == '>' || trimmed[0] == '-' || trimmed[0] == '*' ||
+      trimmed[0] == '+') {
+    return trimmed.size() == 1 || trimmed[1] == ' ' || trimmed[1] == '\t' ||
+           trimmed[0] == '>';
+  }
+  std::size_t i = 0;
+  while (i < trimmed.size() && i < 9 && trimmed[i] >= '0' &&
+         trimmed[i] <= '9') {
+    ++i;
+  }
+  return i > 0 && i < trimmed.size() &&
+         (trimmed[i] == '.' || trimmed[i] == ')') &&
+         (i + 1 == trimmed.size() || trimmed[i + 1] == ' ' ||
+          trimmed[i + 1] == '\t');
+}
+
+bool IsFenceLine(std::string_view line, char& ch_out,
+                 std::size_t& len_out) noexcept {
+  std::size_t i = 0;
+  while (i < line.size() && i < 3 && line[i] == ' ') ++i;
+  if (i >= line.size() || (line[i] != '`' && line[i] != '~')) return false;
+  const char fc = line[i];
+  std::size_t count = 0;
+  while (i + count < line.size() && line[i + count] == fc) ++count;
+  if (count < 3) return false;
+  ch_out = fc;
+  len_out = count;
+  return true;
+}
+
+bool IsThematicBreakOrHeading(std::string_view line) noexcept {
+  if (line.empty()) return false;
+  if (line[0] == '#') return true;
+  if (line.size() >= 3 &&
+      (line[0] == '-' || line[0] == '*' || line[0] == '_')) {
+    const char c = line[0];
+    std::size_t count = 0;
+    for (char ch : line) {
+      if (ch == c)
+        ++count;
+      else if (ch != ' ' && ch != '\t' && ch != '\r')
+        return false;
+    }
+    return count >= 3;
+  }
+  return false;
+}
+
+// Finds the byte offset of the last safe top-level CommonMark block boundary
+// where everything before the offset is immutably closed and independent of
+// future streaming tokens.
+std::size_t FindSafeMarkdownCommitPoint(std::string_view text) noexcept {
+  bool in_fence = false;
+  char fence_char = '\0';
+  std::size_t fence_len = 0;
+  bool prev_blank = false;
+  bool in_list_or_quote = false;
+  std::size_t blank_end = 0;
+  std::size_t best_commit = 0;
+
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string_view::npos) break;  // incomplete trailing line
+    std::string_view line = text.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    const std::size_t next_pos = nl + 1;
+
+    // Conservative bailout on link reference definitions `[id]: url`.
+    if (!in_fence && !line.empty() && line[0] == '[' &&
+        line.find("]:") != std::string_view::npos) {
+      return 0;
+    }
+
+    char fc = '\0';
+    std::size_t flen = 0;
+    if (in_fence) {
+      if (IsFenceLine(line, fc, flen) && fc == fence_char &&
+          flen >= fence_len) {
+        // Closing fence must have only optional trailing spaces.
+        const std::size_t first_fc = line.find(fc);
+        bool only_ws = true;
+        for (std::size_t k = first_fc + flen; k < line.size(); ++k) {
+          if (line[k] != ' ' && line[k] != '\t') {
+            only_ws = false;
+            break;
+          }
+        }
+        if (only_ws) in_fence = false;
+      }
+      prev_blank = false;
+      pos = next_pos;
+      continue;
+    }
+
+    const std::string_view trimmed = TrimAscii(line);
+    if (trimmed.empty()) {
+      prev_blank = true;
+      blank_end = next_pos;
+      pos = next_pos;
+      continue;
+    }
+
+    const bool starts_fence = IsFenceLine(line, fc, flen);
+    const bool indented = (line[0] == ' ' || line[0] == '\t');
+    if (prev_blank) {
+      const bool clean_new_block =
+          starts_fence || IsThematicBreakOrHeading(line) ||
+          (!in_list_or_quote && !indented && line[0] != '|' &&
+           !IsListOrQuoteStart(line));
+      if (clean_new_block) {
+        best_commit = blank_end;
+        in_list_or_quote = false;
+      }
+      prev_blank = false;
+    }
+
+    if (starts_fence) {
+      in_fence = true;
+      fence_char = fc;
+      fence_len = flen;
+      in_list_or_quote = false;
+    } else if (IsListOrQuoteStart(trimmed)) {
+      in_list_or_quote = true;
+    } else if (!indented && IsThematicBreakOrHeading(line)) {
+      in_list_or_quote = false;
+    }
+
+    pos = next_pos;
+  }
+  return best_commit;
+}
+
+std::vector<std::string> RenderMarkdownStyledBlock(
+    std::string_view text, const OutputLayout& layout, const Theme& theme,
+    const MarkdownRenderOptions& md_opts, bool is_thinking) {
+  std::vector<std::string> out;
+  const std::string fg =
+      is_thinking ? theme.FgSgr(ThemeToken::kThinkingText) : std::string{};
+  for (const auto& l :
+       RenderMarkdownLines(text, layout.content_w, theme, md_opts)) {
+    if (l.empty()) {
+      out.emplace_back();
+    } else if (is_thinking) {
+      out.push_back(layout.left_pad + ApplyBaseStyle(l, fg, "", true));
+    } else {
+      out.push_back(layout.left_pad + l);
+    }
+  }
+  return out;
+}
+
 void AppendAssistantThinkingAndText(std::string_view reasoning,
                                     std::string_view text, int width,
                                     const Theme& theme,
@@ -667,8 +821,10 @@ std::vector<std::string> TranscriptView::Render(
                           opts.caps.images,
                           opts.caps.hyperlinks};
   last_layout_meta_ = {};
-  std::vector<std::string> lines = startup_header_lines_;
-  for (const auto* rec : pike::session::ActiveLineageRecords(base)) {
+  const auto active_records = pike::session::ActiveLineageRecords(base);
+
+  auto ensure_cached =
+      [&](const pike::session::ReadRecord* rec) -> const CachedEntry& {
     auto rec_opts = opts;
     auto rec_key = base_key;
     const auto ov = record_overrides_.find(rec->id);
@@ -696,26 +852,75 @@ std::vector<std::string> TranscriptView::Render(
                              base.cwd, &e.thinking_line_count);
       it = cache_.insert_or_assign(rec->id, std::move(e)).first;
     }
-    if (!it->second.lines.empty()) {
-      if (!lines.empty()) lines.emplace_back();
-      const int sr = static_cast<int>(lines.size());
-      lines.insert(lines.end(), it->second.lines.begin(),
-                   it->second.lines.end());
-      const int er = static_cast<int>(lines.size());
-      if (std::holds_alternative<pike::session::UserPromptRecord>(
-              rec->record)) {
-        last_layout_meta_.prompt_rows.push_back(sr);
-      } else if (std::holds_alternative<pike::session::ToolExecutionRecord>(
-                     rec->record)) {
-        last_layout_meta_.card_spans.push_back({rec->id, sr, er, true, false});
-      } else if (std::holds_alternative<pike::session::AssistantTurnRecord>(
-                     rec->record) &&
-                 it->second.thinking_line_count > 0) {
-        last_layout_meta_.card_spans.push_back(
-            {rec->id, sr, std::min(er, sr + it->second.thinking_line_count),
-             false, true});
+    return it->second;
+  };
+
+  auto append_record_entry = [&](const pike::session::ReadRecord* rec,
+                                 const CachedEntry& entry,
+                                 std::vector<std::string>& out) {
+    if (entry.lines.empty()) return;
+    if (!out.empty()) out.emplace_back();
+    const int sr = static_cast<int>(out.size());
+    out.insert(out.end(), entry.lines.begin(), entry.lines.end());
+    const int er = static_cast<int>(out.size());
+    if (std::holds_alternative<pike::session::UserPromptRecord>(rec->record)) {
+      last_layout_meta_.prompt_rows.push_back(sr);
+    } else if (std::holds_alternative<pike::session::ToolExecutionRecord>(
+                   rec->record)) {
+      last_layout_meta_.card_spans.push_back({rec->id, sr, er, true, false});
+    } else if (std::holds_alternative<pike::session::AssistantTurnRecord>(
+                   rec->record) &&
+               entry.thinking_line_count > 0) {
+      last_layout_meta_.card_spans.push_back(
+          {rec->id, sr, std::min(er, sr + entry.thinking_line_count), false,
+           true});
+    }
+  };
+
+  // Viewport-first tail rendering: when bottom-pinned on a long history, render
+  // only enough trailing records to fill the visible viewport + buffer,
+  // deferring off-screen history reflow until the user scrolls or searches.
+  if (opts.tail_only_min_rows > 0 && active_records.size() > 24U) {
+    std::vector<std::string> suffix;
+    for (const auto& n : notices_) {
+      AppendBlock(suffix, RenderNotice(n, width, theme, opts));
+    }
+    AppendLiveTail(base, width, theme, opts, suffix);
+
+    std::size_t accum_rows = suffix.size();
+    std::size_t first_idx = active_records.size();
+    const auto target_rows = static_cast<std::size_t>(opts.tail_only_min_rows);
+    while (first_idx > 0U && accum_rows < target_rows) {
+      --first_idx;
+      const CachedEntry& entry = ensure_cached(active_records[first_idx]);
+      if (!entry.lines.empty()) {
+        accum_rows += entry.lines.size() + 1U;
       }
     }
+
+    if (first_idx > 0U) {
+      const std::size_t placeholder_rows = first_idx * 4U;
+      std::vector<std::string> lines;
+      lines.reserve(placeholder_rows + accum_rows + 8U);
+      lines.resize(placeholder_rows);
+      for (std::size_t i = first_idx; i < active_records.size(); ++i) {
+        const auto* rec = active_records[i];
+        append_record_entry(rec, ensure_cached(rec), lines);
+      }
+      AppendBlock(lines, std::move(suffix));
+      return lines;
+    }
+    std::vector<std::string> lines = startup_header_lines_;
+    for (const auto* rec : active_records) {
+      append_record_entry(rec, ensure_cached(rec), lines);
+    }
+    AppendBlock(lines, std::move(suffix));
+    return lines;
+  }
+
+  std::vector<std::string> lines = startup_header_lines_;
+  for (const auto* rec : active_records) {
+    append_record_entry(rec, ensure_cached(rec), lines);
   }
   for (const auto& n : notices_)
     AppendBlock(lines, RenderNotice(n, width, theme, opts));
@@ -905,13 +1110,90 @@ std::vector<std::string> TranscriptView::RenderNotice(
   return out;
 }
 
+const std::vector<std::string>& TranscriptView::RenderStreamingMarkdownCached(
+    StreamingMarkdownCache& cache, std::string_view raw_text, int width,
+    const Theme& theme, const TranscriptRenderOptions& opts,
+    bool is_thinking) const {
+  const std::string_view trimmed = TrimAscii(raw_text);
+  if (trimmed.empty()) {
+    cache.Reset();
+    return cache.last_full_lines;
+  }
+  const bool key_match =
+      cache.width == width && cache.output_pad == opts.output_pad &&
+      cache.hyperlinks == opts.caps.hyperlinks &&
+      cache.code_block_indent == opts.code_block_indent &&
+      cache.theme == &theme && cache.generation == generation_ &&
+      cache.is_thinking == is_thinking;
+  if (!key_match || !trimmed.starts_with(cache.committed_source)) {
+    cache.Reset();
+    cache.width = width;
+    cache.output_pad = opts.output_pad;
+    cache.hyperlinks = opts.caps.hyperlinks;
+    cache.code_block_indent = opts.code_block_indent;
+    cache.theme = &theme;
+    cache.generation = generation_;
+    cache.is_thinking = is_thinking;
+  }
+  if (trimmed == cache.last_full_source) {
+    return cache.last_full_lines;
+  }
+
+  const auto layout = ComputeOutputLayout(opts.output_pad, width);
+  const auto md_opts = MakeMdOpts(opts);
+  const std::size_t safe = FindSafeMarkdownCommitPoint(trimmed);
+  if (safe > cache.committed_source.size()) {
+    const std::string_view newly_closed = TrimAscii(trimmed.substr(
+        cache.committed_source.size(), safe - cache.committed_source.size()));
+    if (!newly_closed.empty()) {
+      auto new_lines = RenderMarkdownStyledBlock(newly_closed, layout, theme,
+                                                 md_opts, is_thinking);
+      if (!new_lines.empty()) {
+        if (!cache.committed_lines.empty()) {
+          cache.committed_lines.emplace_back();
+        }
+        AppendMoved(cache.committed_lines, std::move(new_lines));
+      }
+    }
+    cache.committed_source = std::string{trimmed.substr(0U, safe)};
+  }
+
+  const std::string_view tail =
+      TrimAscii(trimmed.substr(cache.committed_source.size()));
+  std::vector<std::string> combined = cache.committed_lines;
+  if (!tail.empty()) {
+    auto tail_lines =
+        RenderMarkdownStyledBlock(tail, layout, theme, md_opts, is_thinking);
+    if (!tail_lines.empty()) {
+      if (!combined.empty()) combined.emplace_back();
+      AppendMoved(combined, std::move(tail_lines));
+    }
+  }
+  cache.last_full_source.assign(trimmed.data(), trimmed.size());
+  cache.last_full_lines = std::move(combined);
+  return cache.last_full_lines;
+}
+
 void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
                                     int width, const Theme& theme,
                                     const TranscriptRenderOptions& opts,
                                     std::vector<std::string>& lines) const {
   std::vector<std::string> tail;
-  AppendAssistantThinkingAndText(base.streaming_reasoning, base.streaming_text,
-                                 width, theme, opts, false, tail);
+  if (!opts.hide_thinking) {
+    const auto& r_lines = RenderStreamingMarkdownCached(
+        live_reasoning_cache_, base.streaming_reasoning, width, theme, opts,
+        /*is_thinking=*/true);
+    tail.insert(tail.end(), r_lines.begin(), r_lines.end());
+  } else {
+    live_reasoning_cache_.Reset();
+  }
+  const auto& t_lines = RenderStreamingMarkdownCached(
+      live_text_cache_, base.streaming_text, width, theme, opts,
+      /*is_thinking=*/false);
+  if (!t_lines.empty()) {
+    if (!tail.empty()) tail.emplace_back();
+    tail.insert(tail.end(), t_lines.begin(), t_lines.end());
+  }
   if (!tail.empty()) tail.front().insert(0, kOsc133ZoneStart);
   AppendBlock(lines, std::move(tail));
   for (const auto& tool : base.active_tools) {
