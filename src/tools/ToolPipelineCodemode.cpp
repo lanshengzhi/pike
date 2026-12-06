@@ -1337,6 +1337,10 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       "\"deferred\"; read_only: boolean; score: number; }>>;\n"
       "declare function describeTool(name: string): Promise<string>;\n"
       "declare function describeNamespace(name: string): Promise<string>;\n"
+      "declare function batch<T, R>(items: readonly T[], fn: (item: T, index: "
+      "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
+      "declare function parallel<T>(tasks: ReadonlyArray<(() => Promise<T> | "
+      "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
       "```";
 
   std::vector<ToolMetadataView> direct_tools;

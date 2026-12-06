@@ -132,6 +132,7 @@ struct HostStartScriptWire {
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
   std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
+  bool persistent{false};
   std::vector<CallableToolEntryWire> callable_tools{};
 
   static constexpr auto JsonFields() noexcept {
@@ -146,6 +147,7 @@ struct HostStartScriptWire {
         Field("max_output_chars", &T::max_output_chars),
         Field("max_output_items", &T::max_output_items),
         Field("max_tool_calls", &T::max_tool_calls),
+        Field("persistent", &T::persistent),
         Field("callable_tools", &T::callable_tools),
     };
   }

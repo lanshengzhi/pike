@@ -880,59 +880,63 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     CheckStop((*ro)[0], ErrorCode::kTimeout, "timed_out",
               {"before-catastrophic-regex", "regex-started"});
 
-    struct StopCase {
-      std::string_view lbl, tail, stop;
-      ErrorCode err;
-      std::optional<std::uint64_t> to{};
-    };
-    ToolHarness sh{
-        {.bash = {.termination_grace = 100ms, .interrupt_settle_wait = 250ms},
-         .codemode = {.max_tool_calls = 2U, .memory_limit_bytes = 4ULL << 20}}};
-    for (const auto& c : std::vector<StopCase>{
-             {"script_error", "throw new Error('boom-after-write');",
-              "script_error", ErrorCode::kToolExecutionFailed},
-             {"stalled", "await new Promise(()=>{});", "stalled",
-              ErrorCode::kToolExecutionFailed},
-             {"memory_limit", "const b=new Uint8Array(16*1024*1024);",
-              "memory_limit", ErrorCode::kToolExecutionFailed},
-             {"call_limit",
-              "await tools.read({path:'side.txt'});await "
-              "tools.read({path:'side.txt'});",
-              "call_limit_exceeded", ErrorCode::kToolExecutionFailed},
-             {"timed_out", "await tools.bash({command:'sleep 30'});",
-              "timed_out", ErrorCode::kTimeout, std::uint64_t{200}}}) {
-      CAPTURE(c.lbl);
-      const std::string l{c.lbl};
-      const auto r = sh.Code(
-          "await tools.write({path:'side.txt',content:'persisted-" + l +
-              "'});text('partial-text-" + l + "');console.warn('partial-warn-" +
-              l + "');" + std::string{c.tail},
-          "cm_1", c.to);
-      CheckStop(r, c.err, c.stop,
-                {"partial-text-" + l, "partial-warn-" + l,
-                 "side effects are not undone", "write"});
-      CHECK(sh.ReadDisk("side.txt") == "persisted-" + l);
-      const auto det = ToolDetails(r);
-      CHECK(det.GetUint64("nested_calls_total").value_or(0U) >= 1U);
-      CHECK(det.GetUint64("nested_calls_ok").value_or(0U) >= 1U);
-      if (c.stop == "timed_out")
-        CHECK(det.GetUint64("nested_calls_cancelled").value_or(0U) >= 1U);
-    }
+    {
+      struct StopCase {
+        std::string_view lbl, tail, stop;
+        ErrorCode err;
+        std::optional<std::uint64_t> to{};
+      };
+      ToolHarness sh{
+          {.bash = {.termination_grace = 100ms, .interrupt_settle_wait = 250ms},
+           .codemode = {.max_tool_calls = 2U,
+                        .memory_limit_bytes = 4ULL << 20}}};
+      for (const auto& c : std::vector<StopCase>{
+               {"script_error", "throw new Error('boom-after-write');",
+                "script_error", ErrorCode::kToolExecutionFailed},
+               {"stalled", "await new Promise(()=>{});", "stalled",
+                ErrorCode::kToolExecutionFailed},
+               {"memory_limit", "const b=new Uint8Array(16*1024*1024);",
+                "memory_limit", ErrorCode::kToolExecutionFailed},
+               {"call_limit",
+                "await tools.read({path:'side.txt'});await "
+                "tools.read({path:'side.txt'});",
+                "call_limit_exceeded", ErrorCode::kToolExecutionFailed},
+               {"timed_out", "await tools.bash({command:'sleep 30'});",
+                "timed_out", ErrorCode::kTimeout, std::uint64_t{200}}}) {
+        CAPTURE(c.lbl);
+        const std::string l{c.lbl};
+        const auto r =
+            sh.Code("await tools.write({path:'side.txt',content:'persisted-" +
+                        l + "'});text('partial-text-" + l +
+                        "');console.warn('partial-warn-" + l + "');" +
+                        std::string{c.tail},
+                    "cm_1", c.to);
+        CheckStop(r, c.err, c.stop,
+                  {"partial-text-" + l, "partial-warn-" + l,
+                   "side effects are not undone", "write"});
+        CHECK(sh.ReadDisk("side.txt") == "persisted-" + l);
+        const auto det = ToolDetails(r);
+        CHECK(det.GetUint64("nested_calls_total").value_or(0U) >= 1U);
+        CHECK(det.GetUint64("nested_calls_ok").value_or(0U) >= 1U);
+        if (c.stop == "timed_out")
+          CHECK(det.GetUint64("nested_calls_cancelled").value_or(0U) >= 1U);
+      }
 
-    ToolHarness cl{
-        {.codemode = {.default_timeout_ms = 140U, .max_timeout_ms = 180U}}};
-    const auto def = cl.Code("while(true){}");
-    CheckStop(def, ErrorCode::kTimeout, "timed_out");
-    CHECK(ToolDetails(def).GetUint64("effective_timeout_ms") == 140U);
-    CHECK(ToolDetails(def).GetBool("timeout_clamped") == false);
-    const auto cmp =
-        cl.Code("return 'fast-clamped';", "cm_1", std::uint64_t{999'999U});
-    CHECK(cmp.success);
-    CheckContainsAll(cmp.content, {"fast-clamped", "timeout clamped"});
-    const auto cd = ToolDetails(cmp);
-    CHECK(cd.GetBool("timeout_clamped") == true);
-    CheckUintFields(cd, {{"effective_timeout_ms", 180U},
-                         {"requested_timeout_ms", 999'999U}});
+      ToolHarness cl{
+          {.codemode = {.default_timeout_ms = 140U, .max_timeout_ms = 180U}}};
+      const auto def = cl.Code("while(true){}");
+      CheckStop(def, ErrorCode::kTimeout, "timed_out");
+      CHECK(ToolDetails(def).GetUint64("effective_timeout_ms") == 140U);
+      CHECK(ToolDetails(def).GetBool("timeout_clamped") == false);
+      const auto cmp =
+          cl.Code("return 'fast-clamped';", "cm_1", std::uint64_t{999'999U});
+      CHECK(cmp.success);
+      CheckContainsAll(cmp.content, {"fast-clamped", "timeout clamped"});
+      const auto cd = ToolDetails(cmp);
+      CHECK(cd.GetBool("timeout_clamped") == true);
+      CheckUintFields(cd, {{"effective_timeout_ms", 180U},
+                           {"requested_timeout_ms", 999'999U}});
+    }
 
     bool nc = false;
     pid_t kpid = -1;
@@ -1188,5 +1192,50 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     (void)p->StartBatch(pcalls, [](auto) {});
     REQUIRE(loop.RunUntil(dest, EventLoop::Now() + 5s).has_value());
     CHECK(p == nullptr);
+  }
+
+  SUBCASE("Codemode 2.0: batch/parallel helpers and warm worker isolation") {
+    ToolHarness h;
+    for (int i = 0; i < 6; ++i) {
+      h.Write("f" + std::to_string(i) + ".txt", "value-" + std::to_string(i));
+    }
+    // First call spawns worker; verifies batch() preserves order with bounded
+    // concurrency across nested read calls.
+    const auto r1 = h.Code(
+        "const names = ['f0.txt','f1.txt','f2.txt','f3.txt','f4.txt','f5.txt'];"
+        "const out = await batch(names, async (p, i) => {"
+        "  const res = await tools.read({path: p, structured: true});"
+        "  return i + ':' + res.lines[0];"
+        "}, 3);"
+        "return out.join(',');",
+        "cm_batch_1");
+    REQUIRE(r1.success);
+    CheckHas(r1.content,
+             "0:value-0,1:value-1,2:value-2,3:value-3,4:value-4,5:value-5");
+
+    // Second call reuses the warm worker; verifies parallel() and zero state
+    // leak (local variables / globals do not bleed across scripts).
+    const auto r2 = h.Code(
+        "const vals = await parallel(["
+        "  () => tools.read({path: 'f0.txt', structured: true}).then(r => "
+        "r.lines[0]),"
+        "  () => tools.read({path: 'f5.txt', structured: true}).then(r => "
+        "r.lines[0]),"
+        "  'literal'"
+        "], 2);"
+        "return vals.join('|') + '|names=' + typeof names;",
+        "cm_parallel_2");
+    REQUIRE(r2.success);
+    CheckHas(r2.content, "value-0|value-5|literal|names=undefined");
+
+    // Third call after a script error still runs cleanly on the warm worker.
+    const auto r3 =
+        h.Code("throw new Error('expected-script-err');", "cm_err_3");
+    CheckStop(r3, ErrorCode::kToolExecutionFailed, "script_error",
+              {"expected-script-err"});
+    const auto r4 =
+        h.Code("return (await batch([], x => x)).length;", "cm_ok_4");
+    REQUIRE(r4.success);
+    CheckHas(r4.content, "0");
   }
 }

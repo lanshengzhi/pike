@@ -241,6 +241,61 @@ constexpr std::string_view kPreludeSource = R"JS(
     return __discover(action, stringify({ name }));
   });
 
+  const batchFn = freeze(function batch(items, fn, concurrency) {
+    if (!ArrayCtor.isArray(items)) {
+      return PromiseCtor.reject(new TypeErrorCtor("batch: items must be an array"));
+    }
+    if (typeof fn !== "function") {
+      return PromiseCtor.reject(new TypeErrorCtor("batch: fn must be a function"));
+    }
+    let limit = 8;
+    if (concurrency !== undefined) {
+      if (typeof concurrency !== "number" || !NumberCtor.isFinite(concurrency) ||
+          concurrency < 1 || MathObj.floor(concurrency) !== concurrency) {
+        return PromiseCtor.reject(new TypeErrorCtor("batch: concurrency must be a positive integer"));
+      }
+      limit = concurrency;
+    }
+    if (items.length === 0) return PromiseCtor.resolve([]);
+    const results = new ArrayCtor(items.length);
+    let nextIndex = 0;
+    let settled = false;
+    let completed = 0;
+    return new PromiseCtor((resolve, reject) => {
+      const worker = () => {
+        if (settled) return;
+        const idx = nextIndex++;
+        if (idx >= items.length) return;
+        PromiseCtor.resolve().then(() => fn(items[idx], idx)).then(
+          (val) => {
+            if (settled) return;
+            results[idx] = val;
+            if (++completed === items.length) {
+              settled = true;
+              resolve(results);
+            } else {
+              worker();
+            }
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+          }
+        );
+      };
+      const count = MathObj.min(limit, items.length);
+      for (let i = 0; i < count; ++i) worker();
+    });
+  });
+
+  const parallelFn = freeze(function parallel(tasks, concurrency) {
+    if (!ArrayCtor.isArray(tasks)) {
+      return PromiseCtor.reject(new TypeErrorCtor("parallel: tasks must be an array"));
+    }
+    return batchFn(tasks, (task) => (typeof task === "function" ? task() : task), concurrency);
+  });
+
   delete globalThis.eval;
   defineRO(globalThis, "text", freeze(function text(v) { __emitText(formatValue(v, true)); }), false);
   defineRO(globalThis, "exit", freeze(function exit() { __triggerExit(); }), false);
@@ -250,6 +305,8 @@ constexpr std::string_view kPreludeSource = R"JS(
   defineRO(globalThis, "searchTools", searchToolsFn, true);
   defineRO(globalThis, "describeTool", makeNameDiscover("describeTool", "describe_tool"), true);
   defineRO(globalThis, "describeNamespace", makeNameDiscover("describeNamespace", "describe_namespace"), true);
+  defineRO(globalThis, "batch", batchFn, true);
+  defineRO(globalThis, "parallel", parallelFn, true);
 
   // Override-mistake-safe prototype hardening & full global lockdown.
   const overrideProps = [
@@ -1114,9 +1171,10 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
                 "pending tool calls");
 }
 
-WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
-                                 pike::PipeFramer& ipc_framer,
-                                 std::deque<std::string> initial_host_frames) {
+WorkerCompleteWire ExecuteScript(
+    const HostStartScriptWire& start, pike::PipeFramer& ipc_framer,
+    std::deque<std::string>& pending_frames,
+    std::optional<std::vector<std::uint8_t>>& cached_prelude_bc) {
   WorkerCompleteWire reply{};
   WorkerState state{};
   state.ipc_framer = &ipc_framer;
@@ -1129,7 +1187,8 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   state.max_output_items =
       OrDefault(start.max_output_items, kDefaultWorkerMaxOutputItems);
   state.max_tool_calls = OrDefault(start.max_tool_calls, kDefaultMaxToolCalls);
-  state.pending_host_frames = std::move(initial_host_frames);
+  state.pending_host_frames = std::move(pending_frames);
+  pending_frames.clear();
   state.stdin_nonblocking = SetStdinNonBlocking(true);
 
   const std::string callable_tools_json =
@@ -1167,14 +1226,18 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   JS_SetInterruptHandler(rt.get(), JsInterruptHandler, &state);
 
   ExtractedException compile_err{};
-  const auto prelude_bc =
-      CompileToBytecode(rt.get(), kPreludeSource, kPreludeFilename,
-                        state.memory_limit_bytes, compile_err);
-  if (!prelude_bc.has_value()) {
-    SetWorkerOrOomError(
-        reply, "failed to compile codemode prelude: ", std::move(compile_err));
-    return reply;
+  if (!cached_prelude_bc.has_value()) {
+    auto compiled =
+        CompileToBytecode(rt.get(), kPreludeSource, kPreludeFilename,
+                          state.memory_limit_bytes, compile_err);
+    if (!compiled.has_value()) {
+      SetWorkerOrOomError(reply, "failed to compile codemode prelude: ",
+                          std::move(compile_err));
+      return reply;
+    }
+    cached_prelude_bc = std::move(*compiled);
   }
+  const auto& prelude_bc = *cached_prelude_bc;
 
   std::string wrapped_code;
   wrapped_code.reserve(start.code.size() + 40U);
@@ -1215,7 +1278,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
     } const pending_guard{state};
 
     const auto prelude_api =
-        InstallPrelude(exec_ctx.get(), *prelude_bc, callable_tools_json,
+        InstallPrelude(exec_ctx.get(), prelude_bc, callable_tools_json,
                        state.memory_limit_bytes, reply);
     if (!prelude_api.has_value()) {
       return reply;
@@ -1295,6 +1358,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
                         format_return_fn.Get(), std::move(job_err), state,
                         start.timeout_ms, reply);
   }
+  pending_frames = std::move(state.pending_host_frames);
   return reply;
 }
 
@@ -1308,27 +1372,44 @@ int RunCodemodeWorkerProcess() noexcept {
       .skip_empty_lines = true,
   }};
   std::deque<std::string> pending_frames;
-  bool dummy_cancelled = false;
-  if (!ReadStdinFrames(ipc_framer, pending_frames, dummy_cancelled,
-                       /*blocking=*/true, /*check_cancel=*/false) ||
-      pending_frames.empty()) {
-    return 1;
-  }
-  const std::string first_line = std::move(pending_frames.front());
-  pending_frames.pop_front();
+  std::optional<std::vector<std::uint8_t>> cached_prelude_bc;
+  bool handled_any = false;
+  for (;;) {
+    if (pending_frames.empty()) {
+      (void)SetStdinNonBlocking(false);
+      bool dummy_cancelled = false;
+      if (!ReadStdinFrames(ipc_framer, pending_frames, dummy_cancelled,
+                           /*blocking=*/true, /*check_cancel=*/false) ||
+          pending_frames.empty()) {
+        return handled_any ? 0 : 1;
+      }
+    }
+    const std::string first_line = std::move(pending_frames.front());
+    pending_frames.pop_front();
 
-  const auto start =
-      pike::json::FromJsonString<HostStartScriptWire>(first_line);
-  if (!start.has_value() || start->type != "start") {
-    WorkerCompleteWire err{};
-    SetReplyError(err, ScriptStop::kWorkerFailed,
-                  "codemode worker received invalid start frame");
-    (void)EmitWireFrame(ipc_framer, err);
-    return 2;
+    const auto start =
+        pike::json::FromJsonString<HostStartScriptWire>(first_line);
+    if (!start.has_value() || start->type != "start") {
+      WorkerCompleteWire err{};
+      SetReplyError(err, ScriptStop::kWorkerFailed,
+                    "codemode worker received invalid start frame");
+      (void)EmitWireFrame(ipc_framer, err);
+      return 2;
+    }
+    handled_any = true;
+    const WorkerCompleteWire result =
+        ExecuteScript(*start, ipc_framer, pending_frames, cached_prelude_bc);
+    if (!EmitWireFrame(ipc_framer, result)) {
+      return 0;
+    }
+    const ScriptStop stop = ParseScriptStopName(result.script_stop);
+    const bool keep_alive =
+        start->persistent &&
+        (stop == ScriptStop::kCompleted || stop == ScriptStop::kScriptError);
+    if (!keep_alive) {
+      return 0;
+    }
   }
-  (void)EmitWireFrame(
-      ipc_framer, ExecuteScript(*start, ipc_framer, std::move(pending_frames)));
-  return 0;
 }
 
 }  // namespace pike::tools
