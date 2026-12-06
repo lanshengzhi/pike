@@ -5,6 +5,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,9 +36,22 @@ struct AgentResult {
   std::string error{};
 };
 
+struct AgentPoolStats {
+  std::size_t warm_leaders_dispatched{0};
+  std::size_t warm_groups_completed{0};
+  std::size_t warm_timeouts{0};
+};
+
 struct AgentPoolOptions {
   pike::frontend::SessionChannel::Options runtime{};
   std::size_t max_concurrency{4};
+  // When enabled, the first task in each effective model group runs its first
+  // inference turn before sibling tasks in that group fan out, converting N
+  // simultaneous cold prompt-cache writes into 1 write + (N-1) hot cache reads.
+  bool warm_prefix_cache{false};
+  // Upper bound on waiting for a warm leader's first turn before releasing
+  // waiting siblings in the same group. Zero disables the timeout fallback.
+  std::chrono::milliseconds warm_timeout{std::chrono::seconds{30}};
 };
 
 // Runs independent Prompt Runs on one reactor, with one SessionChannel per
@@ -62,6 +76,7 @@ class AgentPool {
   [[nodiscard]] pike::Result<std::vector<AgentResult>> Drain();
   // Interrupts active Prompt Runs and marks queued tasks Aborted.
   void CancelAll();
+  [[nodiscard]] AgentPoolStats Stats() const noexcept;
 
  private:
   struct Impl;

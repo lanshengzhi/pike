@@ -4,12 +4,16 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -35,12 +39,20 @@ void AddUsage(pike::ai::TokenUsage& total, const pike::ai::TokenUsage& turn) {
 }  // namespace
 
 struct AgentPool::Impl {
+  enum class WarmState : std::uint8_t {
+    kCold = 0,
+    kWarming,
+    kWarm,
+  };
+
   struct Active {
-    explicit Active(std::string task_id) : result{.id = std::move(task_id)} {}
+    Active(std::string task_id, std::string group)
+        : result{.id = std::move(task_id)}, warm_group(std::move(group)) {}
 
     std::unique_ptr<pike::frontend::SessionChannel> channel{};
     pike::session::ReadModelSubscription subscription{};
     AgentResult result{};
+    std::string warm_group{};
     bool finished{false};
   };
 
@@ -51,6 +63,7 @@ struct AgentPool::Impl {
 
   ~Impl() {
     lifetime.Invalidate();
+    warm_timers.clear();
     active.clear();
     pending.clear();
   }
@@ -81,10 +94,37 @@ struct AgentPool::Impl {
     return pike::Ok();
   }
 
-  void StartNext() {
-    AgentTask task = std::move(pending.front());
-    pending.pop_front();
+  std::string EffectiveWarmGroup(const AgentTask& task) const {
+    return !task.model.empty() ? task.model : options.runtime.model_pattern;
+  }
 
+  void MarkGroupWarm(const std::string& group, bool timed_out) {
+    const auto it = warm_states.find(group);
+    if (it == warm_states.end() || it->second != WarmState::kWarming) return;
+    it->second = WarmState::kWarm;
+    warm_timers.erase(group);
+    if (timed_out) {
+      ++stats.warm_timeouts;
+    } else {
+      ++stats.warm_groups_completed;
+    }
+    if (drain_op != 0) loop.Complete(drain_op);
+  }
+
+  void StartWarmGate(const std::string& group) {
+    warm_states[group] = WarmState::kWarming;
+    ++stats.warm_leaders_dispatched;
+    if (options.warm_timeout <= std::chrono::milliseconds::zero()) return;
+    const auto weak = lifetime.Weak();
+    auto& timer = warm_timers[group];
+    timer.ScheduleAfter(loop, options.warm_timeout, [weak, group]() {
+      if (Impl* self = weak.Get(); self != nullptr) {
+        self->MarkGroupWarm(group, /*timed_out=*/true);
+      }
+    });
+  }
+
+  void StartTask(AgentTask task, std::string warm_group) {
     auto options_for_task = options.runtime;
     options_for_task.session = pike::session::SessionOpenSpec::InMemory();
     // Shared-loop channels must not synchronously pump catalog or MCP startup:
@@ -104,10 +144,13 @@ struct AgentPool::Impl {
       results.push_back({.id = std::move(task.id),
                          .status = AgentStatus::kError,
                          .error = opened.error().Format()});
+      if (options.warm_prefix_cache) {
+        MarkGroupWarm(warm_group, /*timed_out=*/false);
+      }
       return;
     }
 
-    auto slot = std::make_unique<Active>(std::move(task.id));
+    auto slot = std::make_unique<Active>(std::move(task.id), warm_group);
     slot->channel = std::move(*opened);
     Active* const raw = slot.get();
     const auto weak = lifetime.Weak();
@@ -126,6 +169,9 @@ struct AgentPool::Impl {
               ++raw->result.turns;
               raw->result.text = turn->text;
               if (turn->usage) AddUsage(raw->result.usage, *turn->usage);
+              if (self->options.warm_prefix_cache) {
+                self->MarkGroupWarm(raw->warm_group, /*timed_out=*/false);
+              }
             }
             return;
           }
@@ -140,6 +186,9 @@ struct AgentPool::Impl {
                   ? AgentStatus::kAborted
                   : AgentStatus::kError;
           raw->result.error = finished->error_message;
+          if (self->options.warm_prefix_cache) {
+            self->MarkGroupWarm(raw->warm_group, /*timed_out=*/false);
+          }
           if (self->drain_op != 0) self->loop.Complete(self->drain_op);
         });
 
@@ -150,6 +199,9 @@ struct AgentPool::Impl {
       raw->finished = true;
       raw->result.status = AgentStatus::kError;
       raw->result.error = submitted.error().Format();
+      if (options.warm_prefix_cache) {
+        MarkGroupWarm(warm_group, /*timed_out=*/false);
+      }
     }
     active.push_back(std::move(slot));
   }
@@ -157,7 +209,27 @@ struct AgentPool::Impl {
   void StartAvailable() {
     while (!cancel_requested && !pending.empty() &&
            active.size() < options.max_concurrency) {
-      StartNext();
+      if (!options.warm_prefix_cache) {
+        AgentTask task = std::move(pending.front());
+        pending.pop_front();
+        StartTask(std::move(task), {});
+        continue;
+      }
+      bool started_any = false;
+      for (auto it = pending.begin(); it != pending.end(); ++it) {
+        std::string group = EffectiveWarmGroup(*it);
+        const auto state_it = warm_states.find(group);
+        const WarmState state =
+            state_it == warm_states.end() ? WarmState::kCold : state_it->second;
+        if (state == WarmState::kWarming) continue;
+        AgentTask task = std::move(*it);
+        pending.erase(it);
+        if (state == WarmState::kCold) StartWarmGate(group);
+        StartTask(std::move(task), std::move(group));
+        started_any = true;
+        break;
+      }
+      if (!started_any) break;
     }
   }
 
@@ -197,6 +269,7 @@ struct AgentPool::Impl {
   void CancelAll() {
     if (pending.empty() && active.empty()) return;
     cancel_requested = true;
+    warm_timers.clear();
     for (auto& task : pending) {
       results.push_back({.id = std::move(task.id),
                          .status = AgentStatus::kAborted,
@@ -219,6 +292,9 @@ struct AgentPool::Impl {
   std::vector<std::unique_ptr<Active>> active{};
   std::vector<AgentResult> results{};
   std::unordered_set<std::string> ids{};
+  std::unordered_map<std::string, WarmState> warm_states{};
+  std::unordered_map<std::string, pike::ScopedLoopTimer> warm_timers{};
+  AgentPoolStats stats{};
   pike::OpId drain_op{0};
   bool draining{false};
   bool cancel_requested{false};
@@ -237,5 +313,7 @@ pike::Result<std::vector<AgentResult>> AgentPool::Drain() {
 }
 
 void AgentPool::CancelAll() { impl_->CancelAll(); }
+
+AgentPoolStats AgentPool::Stats() const noexcept { return impl_->stats; }
 
 }  // namespace pike::agents

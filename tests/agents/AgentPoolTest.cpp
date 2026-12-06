@@ -157,3 +157,99 @@ TEST_CASE(
     CHECK(cancelled->status == agents::AgentStatus::kAborted);
   }
 }
+
+TEST_CASE(
+    "AgentPool: warm_prefix_cache gates siblings until leader finishes turn "
+    "1") {
+  TempDir dir;
+  EventLoop loop;
+  std::vector<std::string> request_order;
+  int in_flight = 0;
+  int in_flight_during_first = 0;
+  int max_in_flight_after_first = 0;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        ++in_flight;
+        const bool is_first = request_order.empty();
+        if (is_first) {
+          in_flight_during_first = in_flight;
+        } else {
+          max_in_flight_after_first =
+              std::max(max_in_flight_after_first, in_flight);
+        }
+        request_order.emplace_back(req.find("leader") != std::string_view::npos
+                                       ? "leader"
+                                       : "sibling");
+        (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{25},
+                                      [&] { --in_flight; });
+        auto response = TextResponse("warmed");
+        response.chunk_delays_ms = {30};
+        return response;
+      }};
+  REQUIRE(server.ok());
+  REQUIRE(
+      TryWriteFile(dir.Path() + "/config.json", PoolConfig(server.BaseUrl())));
+  ScopedEnv config_dir{"PIKE_CONFIG_DIR", dir.Path()};
+  ScopedEnv workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
+
+  agents::AgentPool pool{loop,
+                         {.runtime = PoolRuntime(),
+                          .max_concurrency = 3,
+                          .warm_prefix_cache = true,
+                          .warm_timeout = std::chrono::seconds{5}}};
+  REQUIRE(pool.Submit({.id = "t0", .prompt = "leader"}).has_value());
+  REQUIRE(pool.Submit({.id = "t1", .prompt = "sibling-1"}).has_value());
+  REQUIRE(pool.Submit({.id = "t2", .prompt = "sibling-2"}).has_value());
+  REQUIRE(pool.Submit({.id = "t3", .prompt = "sibling-3"}).has_value());
+  auto drained = pool.Drain();
+  REQUIRE(drained.has_value());
+  REQUIRE(drained->size() == 4U);
+  CHECK(request_order.size() == 4U);
+  CHECK(request_order.front() == "leader");
+  CHECK(in_flight_during_first == 1);
+  CHECK(max_in_flight_after_first >= 2);
+  const auto stats = pool.Stats();
+  CHECK(stats.warm_leaders_dispatched == 1U);
+  CHECK(stats.warm_groups_completed == 1U);
+  CHECK(stats.warm_timeouts == 0U);
+}
+
+TEST_CASE("AgentPool: warm_prefix_cache timeout fallback releases siblings") {
+  TempDir dir;
+  EventLoop loop;
+  std::size_t requests = 0;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        ++requests;
+        if (req.find("slow-leader") != std::string_view::npos) {
+          auto response = TextResponse("slow-done");
+          response.chunk_delays_ms = {120};
+          return response;
+        }
+        return TextResponse("sibling-fast");
+      }};
+  REQUIRE(server.ok());
+  REQUIRE(
+      TryWriteFile(dir.Path() + "/config.json", PoolConfig(server.BaseUrl())));
+  ScopedEnv config_dir{"PIKE_CONFIG_DIR", dir.Path()};
+  ScopedEnv workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
+
+  agents::AgentPool pool{loop,
+                         {.runtime = PoolRuntime(),
+                          .max_concurrency = 2,
+                          .warm_prefix_cache = true,
+                          .warm_timeout = std::chrono::milliseconds{30}}};
+  REQUIRE(pool.Submit({.id = "leader", .prompt = "slow-leader"}).has_value());
+  REQUIRE(pool.Submit({.id = "sib", .prompt = "sibling"}).has_value());
+  auto drained = pool.Drain();
+  REQUIRE(drained.has_value());
+  REQUIRE(drained->size() == 2U);
+  CHECK(requests == 2U);
+  const auto stats = pool.Stats();
+  CHECK(stats.warm_leaders_dispatched == 1U);
+  CHECK(stats.warm_timeouts == 1U);
+}
