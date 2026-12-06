@@ -484,5 +484,46 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
               {.model = "mock-model"})
               ->Snapshot()
               .active_cursor == leaf);
+
+    const std::string custom_file = sdir.path() + "/custom-skip-fast.jsonl";
+    const std::string big_payload(4096U, 'z');
+    WriteFile(
+        custom_file,
+        R"({"type":"session","version":3,"id":"custom-fast","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
+            ws.Path() + "\"}\n" +
+            R"({"type":"message","id":"m1","parentId":"","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello fast"}})"
+            "\n" +
+            R"({"type":"custom","customType":"blob","data":{"big":")" +
+            big_payload +
+            R"("},"id":"c1","parentId":"m1","timestamp":"2026-01-01T00:00:02.000Z"})"
+            "\n" +
+            R"({"type":"message","id":"m2","parentId":"c1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"assistant","content":[{"type":"text","text":"world fast"}]}})"
+            "\n" +
+            R"({"type":"session_info","id":"s1","parentId":"m2","timestamp":"2026-01-01T00:00:04.000Z","name":"fast-titled"})"
+            "\n");
+    {
+      auto rt3 = ModelRuntime::CreateMock({});
+      auto loaded = OpenDurableSession(
+          loop, rt3, pipe, SessionOpenSpec::Open(custom_file, sdir.path()),
+          {.model = "mock-model"});
+      const auto& snap = loaded->Snapshot();
+      CHECK(snap.unsupported_record_count == 1U);
+      REQUIRE(snap.records.size() == 3U);
+      CHECK(snap.records[0].id == "m1");
+      CHECK(snap.records[1].id == "m2");
+      CHECK(snap.records[1].parent_id == "m1");
+      CHECK(snap.session_name == "fast-titled");
+    }
+    const auto listed = ListPersistedSessions(sdir.path(), ws.Path());
+    REQUIRE(listed.has_value());
+    const auto it = std::find_if(
+        listed->begin(), listed->end(),
+        [](const SessionSummary& s) { return s.session_id == "custom-fast"; });
+    REQUIRE(it != listed->end());
+    CHECK(it->name == "fast-titled");
+    CHECK(it->first_message == "hello fast");
+    CHECK(it->message_count == 2U);
+    CHECK(it->record_count == 3U);
+    CHECK(it->active_record_id == "s1");
   }
 }

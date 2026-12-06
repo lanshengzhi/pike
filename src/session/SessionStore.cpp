@@ -948,13 +948,13 @@ Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
   const auto files = store_detail::ListJsonlFilesInDir(session_dir_);
   out.reserve(files.size());
   for (const std::string& path : files) {
-    auto snap = detail::ParseSnapshotFromJsonlFile(path, cwd_);
-    if (!snap) {
+    auto summary = detail::ReadSessionSummaryFromJsonlFile(path, cwd_);
+    if (!summary) {
       continue;
     }
-    file_by_session_id_[snap->header.id] = path;
-    if (store_detail::WorkspaceMatches(snap->header.cwd, workspace_filter)) {
-      out.push_back(std::move(snap->summary));
+    file_by_session_id_[summary->session_id] = path;
+    if (store_detail::WorkspaceMatches(summary->cwd, workspace_filter)) {
+      out.push_back(std::move(*summary));
     }
   }
   detail::SortSummaries(out);

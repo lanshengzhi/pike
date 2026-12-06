@@ -514,6 +514,19 @@ MetaWire DecodeDetailsWithPikeMeta(pike::json::View details_view,
     out_details_json = UnwrapViewStringOrRaw(details_view);
     return meta;
   }
+  const pike::json::View pike_probe = details_view.Find(kPikeDetailsKey);
+  if (!pike_probe) {
+    if (details_view.Size() == 1) {
+      if (const pike::json::View raw_v = details_view.Find(kRawDetailsKey)) {
+        out_details_json = UnwrapViewStringOrRaw(raw_v);
+        return meta;
+      }
+    }
+    if (details_view.Size() > 0) {
+      out_details_json = details_view.AsRawJson();
+    }
+    return meta;
+  }
   pike::json::View pike_view{};
   pike::json::View raw_details_view{};
   std::size_t remaining_count = 0;
@@ -1000,7 +1013,11 @@ AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
   if (!content.IsArray()) {
     return rec;
   }
-  rec.blocks.reserve(content.Size());
+  std::vector<pike::ai::AssistantBlock> parsed_blocks;
+  parsed_blocks.reserve(content.Size());
+  int stage = 0;  // 0: thinking, 1: text, 2: toolCall
+  bool is_canonical = true;
+  bool has_signature = false;
   for (auto it = content.ArrayIter(); it.Next();) {
     const pike::json::View b = it.Value();
     if (!b.IsObject()) {
@@ -1010,22 +1027,35 @@ AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
     if (type == "text") {
       const std::string text{b.GetString("text").value_or("")};
       const std::string sig{b.GetString("textSignature").value_or("")};
+      if (stage > 1 || (!rec.text.empty() || !rec.text_signature.empty()) ||
+          text.empty() || !sig.empty()) {
+        is_canonical = false;
+      }
+      stage = 1;
+      has_signature |= !sig.empty();
       rec.text += text;
       if (!sig.empty() && rec.text_signature.empty()) {
         rec.text_signature = sig;
       }
-      rec.blocks.emplace_back(
+      parsed_blocks.emplace_back(
           pike::ai::TextBlock{.text = text, .signature = sig});
     } else if (type == "thinking") {
       const std::string thinking{b.GetString("thinking").value_or("")};
       const std::string sig{b.GetString("thinkingSignature").value_or("")};
+      if (stage > 0 ||
+          (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) ||
+          thinking.empty() || !sig.empty()) {
+        is_canonical = false;
+      }
+      has_signature |= !sig.empty();
       rec.reasoning += thinking;
       if (!sig.empty() && rec.reasoning_signature.empty()) {
         rec.reasoning_signature = sig;
       }
-      rec.blocks.emplace_back(
+      parsed_blocks.emplace_back(
           pike::ai::ThinkingBlock{.thinking = thinking, .signature = sig});
     } else if (type == "toolCall" || type == "tool_use") {
+      stage = 2;
       const std::string tc_id{b.GetString("id").value_or("")};
       const std::string tc_name{b.GetString("name").value_or("")};
       std::string args_json;
@@ -1036,17 +1066,24 @@ AssistantTurnRecord DecodeAssistantMessage(pike::json::View msg,
                  input && !input.IsNull()) {
         args_json = UnwrapViewStringOrRaw(input);
       }
+      const std::string thought_sig{
+          b.GetString("thoughtSignature").value_or("")};
+      if (!thought_sig.empty()) {
+        is_canonical = false;
+      }
       rec.tool_calls.push_back({
           .id = tc_id,
           .name = tc_name,
           .arguments = args_json,
-          .thought_signature =
-              std::string{b.GetString("thoughtSignature").value_or("")},
+          .thought_signature = thought_sig,
           .tool_namespace = std::string{b.GetString("namespace").value_or("")},
       });
-      rec.blocks.emplace_back(pike::ai::ToolUseBlock{
+      parsed_blocks.emplace_back(pike::ai::ToolUseBlock{
           .id = tc_id, .name = tc_name, .input_json = std::move(args_json)});
     }
+  }
+  if (!is_canonical || has_signature) {
+    rec.blocks = std::move(parsed_blocks);
   }
   return rec;
 }
@@ -1340,17 +1377,282 @@ Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
               "No valid session header found in '" + path + "'");
 }
 
+namespace {
+
+constexpr std::size_t kStreamReadChunkBytes = std::size_t{256} * 1024U;
+
+[[nodiscard]] bool IsSupportedEntryType(std::string_view type) noexcept {
+  return type == "session" || type == "message" ||
+         type == CustomMessageRecord::kKind ||
+         type == ModelChangeRecord::kKind ||
+         type == ThinkingLevelChangeRecord::kKind ||
+         type == UsageRecord::kKind ||
+         type == CompactionBoundaryRecord::kKind ||
+         type == BranchSummaryRecord::kKind ||
+         type == SessionInfoRecord::kKind || type == LabelRecord::kKind;
+}
+
+// Extracts the value of the leading top-level `"type":"..."` field without
+// parsing the entire JSON line. Returns empty view if not in canonical leading
+// form or if escaped.
+[[nodiscard]] std::string_view PeekLeadingJsonType(
+    std::string_view line) noexcept {
+  std::size_t i = 0;
+  auto skip_ws = [&]() noexcept {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+  };
+  skip_ws();
+  if (i >= line.size() || line[i] != '{') return {};
+  ++i;
+  skip_ws();
+  if (line.substr(i).starts_with("\"type\"")) {
+    i += 6;
+    skip_ws();
+    if (i >= line.size() || line[i] != ':') return {};
+    ++i;
+    skip_ws();
+    if (i >= line.size() || line[i] != '"') return {};
+    ++i;
+    const std::size_t start = i;
+    while (i < line.size() && line[i] != '"' && line[i] != '\\') ++i;
+    if (i >= line.size() || line[i] != '"') return {};
+    return line.substr(start, i - start);
+  }
+  return {};
+}
+
+// Fast-path skip for large unsupported JSONL records (e.g. Pi `custom`
+// extension payloads that can exceed 1 MB per line). Extracts `id`, `parentId`,
+// and `timestamp` from either the trailing top-level fields or leading fields
+// without running full DOM parse over the skipped payload.
+struct FastUnsupportedMeta {
+  std::string id{};
+  std::string parent_id{};
+  std::string timestamp{};
+};
+
+[[nodiscard]] std::optional<FastUnsupportedMeta> TryFastSkipUnsupportedLine(
+    std::string_view line) {
+  if (line.size() < 256 || !line.ends_with('}')) return std::nullopt;
+  const std::string_view type = PeekLeadingJsonType(line);
+  if (type.empty() || IsSupportedEntryType(type)) return std::nullopt;
+
+  // Guard against a nested object being the final field (`...}}`).
+  std::size_t end_before_brace = line.size() - 1;
+  while (end_before_brace > 0 && (line[end_before_brace - 1] == ' ' ||
+                                  line[end_before_brace - 1] == '\t')) {
+    --end_before_brace;
+  }
+  if (end_before_brace == 0 || line[end_before_brace - 1] == '}') {
+    return std::nullopt;
+  }
+
+  // Search the last 320 bytes for the outer trailing `,"id":"` key.
+  const std::size_t tail_start = line.size() > 320 ? (line.size() - 320) : 0;
+  const std::string_view tail = line.substr(tail_start);
+  const std::size_t rel_id = tail.rfind(",\"id\":\"");
+  if (rel_id == std::string_view::npos) return std::nullopt;
+
+  // Build a tiny synthetic object `{ "id": ... }` from the trailing fields and
+  // validate it with yyjson. Every value in the tail must be a simple scalar
+  // (id/parentId/timestamp) — never nested objects/arrays.
+  std::string synth;
+  synth.reserve(tail.size() - rel_id);
+  synth.push_back('{');
+  synth.append(tail.substr(rel_id + 1));
+  auto doc = pike::json::ParseDoc(synth);
+  if (!doc || !doc->Root().IsObject()) return std::nullopt;
+  const pike::json::View root = doc->Root();
+  FastUnsupportedMeta out;
+  bool saw_id = false;
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string_view k = it.Key();
+    const pike::json::View v = it.Value();
+    if (k == "id") {
+      const auto s = v.AsString();
+      if (!s || s->empty()) return std::nullopt;
+      out.id = std::string{*s};
+      saw_id = true;
+    } else if (k == "parentId") {
+      if (!v.IsNull()) {
+        const auto s = v.AsString();
+        if (!s) return std::nullopt;
+        out.parent_id = std::string{*s};
+      }
+    } else if (k == "timestamp") {
+      const auto s = v.AsString();
+      if (!s) return std::nullopt;
+      out.timestamp = std::string{*s};
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!saw_id) return std::nullopt;
+  return out;
+}
+
+void ResolveSkippedParent(
+    std::string& parent_id,
+    const std::unordered_map<std::string, std::string>& remap) {
+  for (std::size_t hops = 0; !parent_id.empty() && hops < 128; ++hops) {
+    const auto it = remap.find(parent_id);
+    if (it == remap.end()) break;
+    parent_id = it->second;
+  }
+}
+
+bool TryApplyFastSkipUnsupported(
+    std::string_view line, SessionSnapshot& snap,
+    std::uint64_t& raw_entry_index, std::string& prev_v1_id,
+    std::unordered_set<std::string>& used_ids,
+    std::unordered_map<std::string, std::string>& skipped_parent_remap) {
+  auto skipped = TryFastSkipUnsupportedLine(line);
+  if (!skipped) return false;
+  ++raw_entry_index;
+  used_ids.insert(skipped->id);
+  ResolveSkippedParent(skipped->parent_id, skipped_parent_remap);
+  prev_v1_id = skipped->id;
+  const std::int64_t ms =
+      ParseIsoTimestampMs(skipped->timestamp).value_or(snap.summary.updated_ms);
+  snap.summary.updated_ms = std::max(snap.summary.updated_ms, ms);
+  ++snap.unsupported_record_count;
+  skipped_parent_remap.emplace(std::move(skipped->id),
+                               std::move(skipped->parent_id));
+  return true;
+}
+
+struct SummaryScanState {
+  SessionSummary summary{};
+  SessionHeader header{};
+  std::string resolved{};
+  std::string_view fallback_cwd{};
+  bool saw_header{false};
+  bool saw_genesis{false};
+};
+
+[[nodiscard]] std::string_view ExtractQuotedFieldValue(
+    std::string_view prefix, std::string_view key) noexcept {
+  const std::size_t kp = prefix.find(key);
+  if (kp == std::string_view::npos) return {};
+  const std::size_t vs = kp + key.size();
+  const std::size_t ve = prefix.find('"', vs);
+  if (ve == std::string_view::npos) return {};
+  return prefix.substr(vs, ve - vs);
+}
+
+bool TryFastCountSummaryLine(SummaryScanState& st, std::string_view line) {
+  if (!st.saw_header || st.header.version < 2 || line.size() < 64 ||
+      !line.ends_with('}')) {
+    return false;
+  }
+  const std::string_view type = PeekLeadingJsonType(line);
+  if (type.empty()) return false;
+  if (!IsSupportedEntryType(type)) {
+    auto skipped = TryFastSkipUnsupportedLine(line);
+    if (!skipped) return false;
+    const std::int64_t ms =
+        ParseIsoTimestampMs(skipped->timestamp).value_or(st.summary.updated_ms);
+    st.summary.updated_ms = std::max(st.summary.updated_ms, ms);
+    return true;
+  }
+  if (type != "message") return false;
+  const std::size_t msg_pos = line.find("\"message\":{\"role\":\"");
+  if (msg_pos > 256) return false;
+  const std::size_t role_start = msg_pos + 19;
+  const std::size_t role_end = line.find('"', role_start);
+  if (role_end == std::string_view::npos || role_end - role_start > 24) {
+    return false;
+  }
+  const std::string_view role = line.substr(role_start, role_end - role_start);
+  if (role == "user" && st.summary.first_message.empty()) return false;
+  if (role != "user" && role != "assistant" && role != "toolResult" &&
+      role != "bashExecution" && role != "system") {
+    return false;
+  }
+  const std::string_view prefix = line.substr(0, msg_pos);
+  const std::string_view id = ExtractQuotedFieldValue(prefix, "\"id\":\"");
+  if (id.empty()) return false;
+  const std::string_view ts =
+      ExtractQuotedFieldValue(prefix, "\"timestamp\":\"");
+  if (!ts.empty()) {
+    const std::int64_t ms =
+        ParseIsoTimestampMs(ts).value_or(st.summary.updated_ms);
+    st.summary.updated_ms = std::max(st.summary.updated_ms, ms);
+  }
+  if (role == "system") st.saw_genesis = true;
+  ++st.summary.record_count;
+  if (role != "system") ++st.summary.message_count;
+  st.summary.active_record_id = std::string{id};
+  return true;
+}
+
+Status ProcessSummaryLine(SummaryScanState& st, std::string_view raw_line) {
+  const std::string_view line = codec_detail::TrimLine(raw_line);
+  if (line.empty() || !line.starts_with('{')) return Ok();
+  if (TryFastCountSummaryLine(st, line)) return Ok();
+
+  auto doc = pike::json::ParseDoc(line);
+  if (!doc || !doc->Root().IsObject()) return Ok();
+  const pike::json::View e = doc->Root();
+  if (!st.saw_header) {
+    auto hdr = codec_detail::ParseHeader(e, st.fallback_cwd);
+    if (!hdr) {
+      return Fail(ErrorCode::kParseError,
+                  "Invalid session header in '" + st.resolved + "'");
+    }
+    st.saw_header = true;
+    st.header = std::move(*hdr);
+    st.summary.session_id = st.header.id;
+    st.summary.path = st.resolved;
+    st.summary.cwd = st.header.cwd;
+    st.summary.parent_session_path = st.header.parent_session;
+    st.summary.created_ms =
+        ParseIsoTimestampMs(st.header.timestamp).value_or(NowMs());
+    st.summary.updated_ms = st.summary.created_ms;
+    return Ok();
+  }
+  const std::string_view ts = e.GetString("timestamp").value_or("");
+  const std::int64_t ms =
+      ParseIsoTimestampMs(ts).value_or(st.summary.updated_ms);
+  st.summary.updated_ms = std::max(st.summary.updated_ms, ms);
+  auto decoded = codec_detail::DecodeEntry(e, ms, st.saw_genesis);
+  if (!decoded) return Ok();
+  if (st.summary.first_message.empty()) {
+    if (const auto* u = std::get_if<UserPromptRecord>(&*decoded)) {
+      st.summary.first_message = SanitizeSessionName(u->text);
+    }
+  }
+  if (const auto* info = std::get_if<SessionInfoRecord>(&*decoded)) {
+    st.summary.name = SanitizeSessionName(info->name.value_or(""));
+  }
+  if (IsCountedMessageRecord(*decoded)) ++st.summary.message_count;
+  ++st.summary.record_count;
+  if (const auto id = e.GetString("id"); id && !id->empty()) {
+    st.summary.active_record_id = std::string{*id};
+  }
+  return Ok();
+}
+
+}  // namespace
+
 template <typename NextLine>
 Result<SessionSnapshot> ParseJsonlLines(NextLine next_line,
                                         std::string_view file_path,
-                                        std::string_view fallback_cwd) {
+                                        std::string_view fallback_cwd,
+                                        std::size_t reserve_hint = 0) {
   SessionSnapshot snap;
+  if (reserve_hint > 0) {
+    snap.records.reserve(reserve_hint);
+  }
   bool saw_header = false;
   bool saw_genesis = false;
   std::int64_t next_seq = 1;
   std::uint64_t raw_entry_index = 0;
   std::string prev_v1_id;
   std::unordered_set<std::string> used_ids;
+  if (reserve_hint > 0) {
+    used_ids.reserve(reserve_hint);
+  }
   std::unordered_map<std::string, std::string> skipped_parent_remap;
 
   while (true) {
@@ -1365,6 +1667,13 @@ Result<SessionSnapshot> ParseJsonlLines(NextLine next_line,
     if (line.empty() || !line.starts_with('{')) {
       continue;
     }
+
+    if (saw_header && snap.header.version >= 2 &&
+        TryApplyFastSkipUnsupported(line, snap, raw_entry_index, prev_v1_id,
+                                    used_ids, skipped_parent_remap)) {
+      continue;
+    }
+
     auto doc = pike::json::ParseDoc(line);
     if (!doc || !doc->Root().IsObject()) {
       continue;
@@ -1405,13 +1714,7 @@ Result<SessionSnapshot> ParseJsonlLines(NextLine next_line,
       }
       parent_id = std::string{e.GetString("parentId").value_or("")};
     }
-    for (std::size_t hops = 0; !parent_id.empty() && hops < 128; ++hops) {
-      const auto it = skipped_parent_remap.find(parent_id);
-      if (it == skipped_parent_remap.end()) {
-        break;
-      }
-      parent_id = it->second;
-    }
+    ResolveSkippedParent(parent_id, skipped_parent_remap);
     prev_v1_id = id;
 
     const std::string ts{e.GetString("timestamp").value_or("")};
@@ -1490,22 +1793,54 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
                     "': " + std::strerror(err))
         .WithSysOrHttpCode(err);
   }
-  std::array<char, codec_detail::kJsonlReadChunkBytes> chunk{};
+  struct stat st{};
+  const bool have_stat = (::fstat(fd.Get(), &st) == 0);
+  const std::size_t reserve_hint =
+      (have_stat && S_ISREG(st.st_mode) && st.st_size > 0)
+          ? std::min<std::size_t>(static_cast<std::size_t>(st.st_size) / 2048U,
+                                  16384U)
+          : 0U;
+
+  // Stream via a 256 KiB read buffer (rather than mmap) so large JSONL files
+  // never inflate peak PSS with file-backed page mappings, while returning
+  // zero-copy views directly into the chunk whenever a full line fits.
+  std::vector<char> chunk(kStreamReadChunkBytes);
   std::string line_buf;
   std::string_view pending;
   bool eof = false;
   bool final_line_emitted = false;
   auto next_line = [&]() -> Result<std::optional<std::string_view>> {
+    if (!pending.empty()) {
+      if (const void* nl_ptr =
+              std::memchr(pending.data(), '\n', pending.size());
+          nl_ptr != nullptr) {
+        const auto nl = static_cast<std::size_t>(
+            static_cast<const char*>(nl_ptr) - pending.data());
+        const std::string_view line = pending.substr(0, nl);
+        pending.remove_prefix(nl + 1);
+        return std::optional<std::string_view>{line};
+      }
+    }
     line_buf.clear();
     while (true) {
-      if (const std::size_t nl = pending.find('\n');
-          nl != std::string_view::npos) {
-        line_buf.append(pending.substr(0, nl));
-        pending.remove_prefix(nl + 1);
-        return std::optional<std::string_view>{line_buf};
+      if (!pending.empty()) {
+        if (const void* nl_ptr =
+                std::memchr(pending.data(), '\n', pending.size());
+            nl_ptr != nullptr) {
+          const auto nl = static_cast<std::size_t>(
+              static_cast<const char*>(nl_ptr) - pending.data());
+          if (line_buf.empty()) {
+            const std::string_view line = pending.substr(0, nl);
+            pending.remove_prefix(nl + 1);
+            return std::optional<std::string_view>{line};
+          }
+          line_buf.append(pending.substr(0, nl));
+          pending.remove_prefix(nl + 1);
+          return std::optional<std::string_view>{line_buf};
+        }
+        line_buf.append(pending);
+        pending = {};
       }
-      line_buf.append(pending);
-      pending = {};
       if (eof) {
         if (line_buf.empty() || final_line_emitted) {
           return std::optional<std::string_view>{};
@@ -1515,9 +1850,7 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
       }
       const ssize_t n = ::read(fd.Get(), chunk.data(), chunk.size());
       if (n < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
+        if (errno == EINTR) continue;
         return Fail(ErrorCode::kIoError, "Failed to read session file '" +
                                              resolved +
                                              "': " + std::strerror(errno));
@@ -1529,19 +1862,93 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
       pending = std::string_view{chunk.data(), static_cast<std::size_t>(n)};
     }
   };
-  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
-                        ParseJsonlLines(next_line, resolved, fallback_cwd));
-  if (snap.summary.created_ms == 0) {
-    struct stat st{};
-    if (::stat(resolved.c_str(), &st) == 0) {
-      const std::int64_t mtime_ms =
-          static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
-          static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
-      snap.summary.created_ms = mtime_ms;
-      snap.summary.updated_ms = std::max(snap.summary.updated_ms, mtime_ms);
-    }
+  PIKE_ASSIGN_OR_RETURN(
+      SessionSnapshot snap,
+      ParseJsonlLines(next_line, resolved, fallback_cwd, reserve_hint));
+  if (snap.summary.created_ms == 0 && have_stat) {
+    const std::int64_t mtime_ms =
+        static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
+        static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
+    snap.summary.created_ms = mtime_ms;
+    snap.summary.updated_ms = std::max(snap.summary.updated_ms, mtime_ms);
   }
   return snap;
+}
+
+Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
+    std::string_view input_path, std::string_view fallback_cwd) {
+  const std::string resolved = NormalizePath(input_path, fallback_cwd);
+  pike::UniqueFd fd{::open(resolved.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) {
+    const int err = errno;
+    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+                "Failed to open session file '" + resolved +
+                    "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
+  }
+  struct stat st{};
+  const bool have_stat = (::fstat(fd.Get(), &st) == 0);
+
+  SummaryScanState scan{.resolved = resolved, .fallback_cwd = fallback_cwd};
+  std::vector<char> chunk(kStreamReadChunkBytes);
+  std::string line_buf;
+  std::string_view pending;
+  bool eof = false;
+
+  while (true) {
+    if (!pending.empty()) {
+      if (const void* nl_ptr =
+              std::memchr(pending.data(), '\n', pending.size());
+          nl_ptr != nullptr) {
+        const auto nl = static_cast<std::size_t>(
+            static_cast<const char*>(nl_ptr) - pending.data());
+        if (line_buf.empty()) {
+          PIKE_TRY(ProcessSummaryLine(scan, pending.substr(0, nl)));
+        } else {
+          line_buf.append(pending.substr(0, nl));
+          PIKE_TRY(ProcessSummaryLine(scan, line_buf));
+          line_buf.clear();
+        }
+        pending.remove_prefix(nl + 1);
+        continue;
+      }
+      line_buf.append(pending);
+      pending = {};
+    }
+    if (eof) {
+      if (!line_buf.empty()) {
+        PIKE_TRY(ProcessSummaryLine(scan, line_buf));
+      }
+      break;
+    }
+    const ssize_t n = ::read(fd.Get(), chunk.data(), chunk.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return Fail(ErrorCode::kIoError, "Failed to read session file '" +
+                                           resolved +
+                                           "': " + std::strerror(errno));
+    }
+    if (n == 0) {
+      eof = true;
+      continue;
+    }
+    pending = std::string_view{chunk.data(), static_cast<std::size_t>(n)};
+  }
+
+  if (!scan.saw_header) {
+    return Fail(ErrorCode::kParseError,
+                "Session file '" + resolved + "' has no valid session header");
+  }
+  if (scan.summary.created_ms == 0 && have_stat) {
+    const std::int64_t mtime_ms =
+        static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
+        static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
+    scan.summary.created_ms = mtime_ms;
+    scan.summary.updated_ms = std::max(scan.summary.updated_ms, mtime_ms);
+  }
+  scan.summary.title = !scan.summary.name.empty() ? scan.summary.name
+                                                  : scan.summary.first_message;
+  return std::move(scan.summary);
 }
 
 Result<std::string> ExportSnapshotToJsonlFile(

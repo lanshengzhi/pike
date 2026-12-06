@@ -103,6 +103,8 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
     const ConversationRecord& record);
 [[nodiscard]] Result<SessionHeader> ReadSessionHeaderOnly(
     std::string_view file_path);
+[[nodiscard]] Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
+    std::string_view input_path, std::string_view fallback_cwd = {});
 [[nodiscard]] Result<SessionSnapshot> ParseJsonlContent(
     std::string_view content, std::string_view file_path,
     std::string_view fallback_cwd);
