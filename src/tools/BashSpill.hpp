@@ -71,9 +71,9 @@ class OutputShaper {
       kOscEsc,
     };
 
-    std::string Feed(std::string_view raw_chunk,
-                     std::string* live_delta = nullptr);
-    std::string Flush(std::string* live_delta = nullptr);
+    void Feed(std::string_view raw_chunk, std::string& emitted,
+              std::string* live_delta = nullptr);
+    void Flush(std::string& emitted, std::string* live_delta = nullptr);
     void FlushPendingLine(std::string& emitted, std::string* live_delta);
     void ProcessDecodedUtf8(std::string_view utf8, std::string& emitted,
                             std::string* live_delta);
@@ -136,13 +136,18 @@ class OutputShaper {
     void Clear() noexcept;
   };
 
-  void ResetMegaLine() noexcept;
+  void ResetMegaLine() const noexcept;
+  void EnsureSpillMaterialized() const;
   [[nodiscard]] BashOutputSummary MakeBinarySummary() const;
   void ConsumeSanitized(std::string_view sanitized);
-  void AppendToCurrentLine(std::string_view seg);
-  void CommitCurrentLine(bool had_newline);
-  void TriggerOverflow();
-  void PushOverflowLine(ShapedLine line);
+  void ConsumeSanitizedLines(std::string_view sanitized) const;
+  void AppendDeferredTail(std::string_view data);
+  void CompactDeferredTail() const;
+  void FlushDeferredTail() const;
+  void AppendToCurrentLine(std::string_view seg) const;
+  void CommitCurrentLine(bool had_newline) const;
+  void TriggerOverflow() const;
+  void PushOverflowLine(ShapedLine line) const;
   [[nodiscard]] BashOutputSummary BuildSummary(bool include_live_pending) const;
 
   BashBudget budget_{};
@@ -154,29 +159,32 @@ class OutputShaper {
   std::uint64_t head_max_quarters_{0};
   std::uint64_t tail_max_quarters_{0};
   Sanitizer sanitizer_{};
-  RollingSpillSink spill_;
-  std::string in_memory_raw_{};
-  LineWindow head_{};
-  LineWindow tail_{};
-  bool overflowed_{false};
-  bool head_full_{false};
+  std::string sanitize_buf_{};
+  mutable RollingSpillSink spill_;
+  mutable std::string in_memory_raw_{};
+  mutable LineWindow head_{};
+  mutable LineWindow tail_{};
+  mutable std::string deferred_tail_{};
+  mutable bool deferred_tail_in_mega_{false};
+  mutable bool overflowed_{false};
+  mutable bool head_full_{false};
   bool flushed_{false};
   bool finished_{false};
-  std::uint64_t total_lines_{0};
-  bool cur_line_active_{false};
-  std::string cur_line_head_{};
-  std::string recycled_line_buf_{};
-  std::uint64_t cur_line_head_chars_{0};
-  std::uint64_t cur_line_head_quarters_{0};
-  std::uint64_t cur_line_total_chars_{0};
-  std::uint64_t cur_line_total_quarters_{0};
-  bool first_line_was_mega_{false};
-  bool first_line_had_newline_{false};
-  std::string first_line_mega_head_{};
-  std::uint64_t first_line_total_chars_{0};
-  std::string mega_line_tail_{};
-  std::uint64_t mega_line_tail_chars_{0};
-  std::uint64_t mega_line_tail_quarters_{0};
+  mutable std::uint64_t total_lines_{0};
+  mutable bool cur_line_active_{false};
+  mutable std::string cur_line_head_{};
+  mutable std::string recycled_line_buf_{};
+  mutable std::uint64_t cur_line_head_chars_{0};
+  mutable std::uint64_t cur_line_head_quarters_{0};
+  mutable std::uint64_t cur_line_total_chars_{0};
+  mutable std::uint64_t cur_line_total_quarters_{0};
+  mutable bool first_line_was_mega_{false};
+  mutable bool first_line_had_newline_{false};
+  mutable std::string first_line_mega_head_{};
+  mutable std::uint64_t first_line_total_chars_{0};
+  mutable std::string mega_line_tail_{};
+  mutable std::uint64_t mega_line_tail_chars_{0};
+  mutable std::uint64_t mega_line_tail_quarters_{0};
 };
 
 }  // namespace pike::tools::bash_kernel

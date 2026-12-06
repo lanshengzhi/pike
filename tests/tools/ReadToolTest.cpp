@@ -465,4 +465,28 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     REQUIRE(co.size() == 1U);
     CheckReadFail(co[0], ErrorCode::kCancelled);
   }
+
+  SUBCASE("large-offset ASCII skip and mega single-line soft-cap skip") {
+    std::string big_log;
+    big_log.reserve(400U * 1024U);
+    for (int i = 1; i <= 5000; ++i) {
+      big_log +=
+          "line-" + std::to_string(i) + "-" + std::string(64U, 'x') + "\n";
+    }
+    f.Write("big_skip.log", big_log);
+    const auto d = CheckReadOk(
+        f, MakeReadArgs("big_skip.log", 4500, 3), "File: big_skip.log",
+        "line_limit_reached",
+        {"4500\xE2\x86\x92line-4500-", "4502\xE2\x86\x92line-4502-"});
+    CheckStrFields(d, {{"encoding", "utf-8"}, {"line_endings", "lf"}});
+    CHECK(d.GetBool("lossy") == false);
+
+    std::string mega(320U * 1024U, 'm');
+    mega += "\nsecond-line-ok\n";
+    f.Write("mega_line.txt", mega);
+    const auto md = CheckReadOk(
+        f, MakeReadArgs("mega_line.txt", 1, 5), "File: mega_line.txt",
+        "end_of_file", {"1\xE2\x86\x92mmmm", "2\xE2\x86\x92second-line-ok\n"});
+    CHECK(md.GetBool("lossy") == false);
+  }
 }

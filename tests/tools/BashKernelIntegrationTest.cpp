@@ -143,4 +143,19 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
     CHECK(ro.success);
     CheckHas(ro.content, "rel-line-10");
   }
+
+  SUBCASE("deferred tail compaction preserves exact line count and tail") {
+    ToolHarness h;
+    const auto bo = h.Bash(
+        R"({"command":"awk 'BEGIN{for(i=1;i<=7000;i++) printf \"row-%05d %080d\\n\", i, 0}'"})",
+        "deferred_tail_7k");
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+    CheckHas(bo.content, "row-00001");
+    CheckHas(bo.content, "row-07000");
+    CheckHas(bo.content, "of 7000)");
+    const auto ro = h.Read(MakeReadArgs(*bo.spilled_output_path, 7000, 1));
+    CHECK(ro.success);
+    CheckHas(ro.content, "7000\xE2\x86\x92row-07000");
+  }
 }

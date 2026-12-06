@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -31,12 +32,57 @@
 #include <variant>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace pike::tools::read_kernel {
 
 namespace {
 
 constexpr std::int64_t kNanosPerSecond = 1'000'000'000LL;
 constexpr std::size_t kMaxSuggestions = 3U;
+constexpr std::size_t kStreamChunkBytes = std::size_t{256} * 1024U;
+
+[[nodiscard]] std::size_t AsciiPrefixLen(const char* data,
+                                         std::size_t len) noexcept {
+  std::size_t i = 0U;
+#if defined(__SSE2__)
+  while (i + 16U <= len) {
+    __m128i v;
+    std::memcpy(&v, data + i, sizeof(v));
+    const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(v));
+    if (mask != 0U) {
+      return i + static_cast<std::size_t>(std::countr_zero(mask));
+    }
+    i += 16U;
+  }
+#endif
+  while (i < len && static_cast<unsigned char>(data[i]) < 0x80U) ++i;
+  return i;
+}
+
+[[nodiscard]] std::uint64_t CountNewlinesFast(const char* data,
+                                              std::size_t len) noexcept {
+  std::uint64_t count = 0U;
+  std::size_t i = 0U;
+#if defined(__SSE2__)
+  const __m128i lf = _mm_set1_epi8('\n');
+  while (i + 16U <= len) {
+    __m128i v;
+    std::memcpy(&v, data + i, sizeof(v));
+    const unsigned mask =
+        static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)));
+    count += static_cast<std::uint64_t>(std::popcount(mask));
+    i += 16U;
+  }
+#endif
+  while (i < len) {
+    if (data[i] == '\n') ++count;
+    ++i;
+  }
+  return count;
+}
 
 struct TextClass {
   TextEncoding encoding{TextEncoding::kUtf8};
@@ -145,11 +191,11 @@ void DecodeUtf8Chunk(std::span<const std::byte> input, bool is_eof,
     const std::uint8_t b = ByteAt(input, i);
     if (st.utf8_expected == 0U) {
       if (b < 0x80U) {
-        const std::size_t start = i++;
-        while (i < input.size() && ByteAt(input, i) < 0x80U) ++i;
+        const std::size_t run = AsciiPrefixLen(
+            reinterpret_cast<const char*>(input.data() + i), input.size() - i);
         st.started = true;
-        out.append(reinterpret_cast<const char*>(input.data() + start),
-                   i - start);
+        out.append(reinterpret_cast<const char*>(input.data() + i), run);
+        i += run;
         continue;
       }
       ++i;
@@ -244,10 +290,8 @@ CodepointSlice SliceUtf8(std::string_view text, std::uint64_t max_cps,
     if (static_cast<unsigned char>(text[i]) < 0x80U) {
       const auto limit = static_cast<std::size_t>(std::min<std::uint64_t>(
           {text.size() - i, max_cps - count, max_q - quarters}));
-      const std::size_t start = i;
-      const std::size_t end = i + limit;
-      while (i < end && static_cast<unsigned char>(text[i]) < 0x80U) ++i;
-      const std::uint64_t run = i - start;
+      const std::size_t run = AsciiPrefixLen(text.data() + i, limit);
+      i += run;
       count += run;
       quarters += run;
       continue;
@@ -1661,11 +1705,75 @@ struct ProjectionState {
   }
 };
 
+// Returns true when the entire chunk was consumed by the fast-skip path and
+// the caller can move straight to the next read without decoding.
+bool TryFastSkipRawUtf8(ProjectionState& st,
+                        std::span<const std::byte>& raw_span) noexcept {
+  if (st.decode.encoding != TextEncoding::kUtf8 || !st.decode.started ||
+      st.pending_cr || st.decode.utf8_expected != 0U) {
+    return false;
+  }
+  const char* raw_ptr = reinterpret_cast<const char*>(raw_span.data());
+  const std::size_t raw_len = raw_span.size();
+
+  // Fast skip 1: advance past lines before start_line without decoding or
+  // copying clean ASCII LF chunks.
+  if (st.current_line < st.start_line &&
+      AsciiPrefixLen(raw_ptr, raw_len) == raw_len &&
+      std::memchr(raw_ptr, '\r', raw_len) == nullptr) {
+    const std::uint64_t need = st.start_line - st.current_line;
+    const std::uint64_t nls = CountNewlinesFast(raw_ptr, raw_len);
+    if (nls < need) {
+      if (nls > 0U) RecordLineEnding(st.proj.line_endings, LineEndings::kLf);
+      st.completed_lines += nls;
+      st.current_line += nls;
+      st.in_line = (raw_ptr[raw_len - 1U] != '\n');
+      return true;
+    }
+    std::size_t pos = 0U;
+    for (std::uint64_t k = 0U; k < need; ++k) {
+      const void* nl = std::memchr(raw_ptr + pos, '\n', raw_len - pos);
+      pos =
+          static_cast<std::size_t>(static_cast<const char*>(nl) - raw_ptr) + 1U;
+    }
+    RecordLineEnding(st.proj.line_endings, LineEndings::kLf);
+    st.completed_lines += need;
+    st.current_line = st.start_line;
+    st.in_line = false;
+    raw_span = raw_span.subspan(pos);
+    return raw_span.empty();
+  }
+
+  // Fast skip 2: once the current line has hit per_line_soft_cap, skip
+  // remaining ASCII bytes until the next line terminator with zero copy.
+  if (st.line_soft_truncated && st.current_line >= st.start_line &&
+      AsciiPrefixLen(raw_ptr, raw_len) == raw_len) {
+    const void* nl = std::memchr(raw_ptr, '\n', raw_len);
+    const void* cr = std::memchr(raw_ptr, '\r', raw_len);
+    if (nl == nullptr && cr == nullptr) {
+      st.in_line = true;
+      return true;
+    }
+    std::size_t sep = raw_len;
+    if (nl != nullptr) {
+      sep = std::min(sep, static_cast<std::size_t>(
+                              static_cast<const char*>(nl) - raw_ptr));
+    }
+    if (cr != nullptr) {
+      sep = std::min(sep, static_cast<std::size_t>(
+                              static_cast<const char*>(cr) - raw_ptr));
+    }
+    st.in_line = true;
+    raw_span = raw_span.subspan(sep);
+  }
+  return false;
+}
+
 std::expected<std::size_t, ReadError> StreamFromSource(
     const OsByteSource& source, std::uint64_t& file_offset,
     std::uint64_t end_limit, bool track_bytes_scanned, ProjectionState& st,
     std::string& decoded_chunk, const StopCheck& stop) {
-  std::vector<std::byte> buf(kPeekChunkBytes);
+  std::vector<std::byte> buf(kStreamChunkBytes);
   std::size_t stop_pos = 0U;
   while (!st.stop_scanning && file_offset < end_limit) {
     if (st.need_more_check) {
@@ -1681,12 +1789,21 @@ std::expected<std::size_t, ReadError> StreamFromSource(
       break;
     }
     if (IsStopped(stop)) return std::unexpected(Cancelled{});
-    auto n = source.ReadAt(file_offset, buf);
+    const std::size_t want =
+        end_limit == UINT64_MAX
+            ? buf.size()
+            : static_cast<std::size_t>(
+                  std::min<std::uint64_t>(buf.size(), end_limit - file_offset));
+    auto n = source.ReadAt(file_offset, std::span<std::byte>{buf.data(), want});
     if (!n.has_value()) return std::unexpected(std::move(n.error()));
     if (*n == 0U) break;
     file_offset += *n;
     if (track_bytes_scanned) st.proj.bytes_scanned = file_offset;
-    DecodeChunk({buf.data(), *n}, false, st.decode, decoded_chunk);
+
+    std::span<const std::byte> raw_span{buf.data(), *n};
+    if (TryFastSkipRawUtf8(st, raw_span)) continue;
+
+    DecodeChunk(raw_span, false, st.decode, decoded_chunk);
     stop_pos = st.ProcessChunk(decoded_chunk);
   }
   st.FinalizeEof(decoded_chunk, stop_pos);

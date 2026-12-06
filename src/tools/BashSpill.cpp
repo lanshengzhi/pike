@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -24,6 +25,10 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace pike::tools::bash_kernel {
 
@@ -41,7 +46,61 @@ constexpr std::size_t kMaxRecycledLineCapacity = std::size_t{4} * 1024U;
 constexpr std::size_t kMaxSanitizerPendingLineBytes = std::size_t{16} * 1024U;
 constexpr std::size_t kMaxCsiBytes = 256U;
 constexpr std::size_t kMaxOscBytes = 8192U;
+constexpr std::size_t kDeferredTailCompactBytes = std::size_t{512} * 1024U;
 constexpr std::string_view kSpillEmDash = "\xE2\x80\x94";
+
+[[nodiscard]] std::size_t CleanAsciiGroundPrefixLen(const char* data,
+                                                    std::size_t len) noexcept {
+  std::size_t i = 0U;
+#if defined(__SSE2__)
+  const __m128i lo = _mm_set1_epi8(0x1F);
+  const __m128i hi = _mm_set1_epi8(0x7F);
+  const __m128i lf = _mm_set1_epi8('\n');
+  const __m128i tab = _mm_set1_epi8('\t');
+  while (i + 16U <= len) {
+    __m128i v;
+    std::memcpy(&v, data + i, sizeof(v));
+    const __m128i printable =
+        _mm_and_si128(_mm_cmpgt_epi8(v, lo), _mm_cmpgt_epi8(hi, v));
+    const __m128i ws =
+        _mm_or_si128(_mm_cmpeq_epi8(v, lf), _mm_cmpeq_epi8(v, tab));
+    const unsigned mask =
+        static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(printable, ws)));
+    if (mask != 0xFFFFU) {
+      return i + static_cast<std::size_t>(std::countr_zero((~mask) & 0xFFFFU));
+    }
+    i += 16U;
+  }
+#endif
+  while (i < len) {
+    const auto b = static_cast<unsigned char>(data[i]);
+    if (!((b >= 0x20U && b < 0x7FU) || b == '\t' || b == '\n')) break;
+    ++i;
+  }
+  return i;
+}
+
+[[nodiscard]] std::uint64_t CountNewlinesFast(const char* data,
+                                              std::size_t len) noexcept {
+  std::uint64_t count = 0U;
+  std::size_t i = 0U;
+#if defined(__SSE2__)
+  const __m128i lf = _mm_set1_epi8('\n');
+  while (i + 16U <= len) {
+    __m128i v;
+    std::memcpy(&v, data + i, sizeof(v));
+    const unsigned mask =
+        static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)));
+    count += static_cast<std::uint64_t>(std::popcount(mask));
+    i += 16U;
+  }
+#endif
+  while (i < len) {
+    if (data[i] == '\n') ++count;
+    ++i;
+  }
+  return count;
+}
 
 constexpr std::uint64_t CeilingTokens(std::uint64_t token_quarters) noexcept {
   return (token_quarters + 3U) / 4U;
@@ -63,10 +122,6 @@ std::string FormatByteSize(std::uint64_t bytes) {
   if (bytes < kMiB) return FormatScaledSize(bytes, kKiB, 'K');
   if (bytes < kGiB) return FormatScaledSize(bytes, kMiB, 'M');
   return FormatScaledSize(bytes, kGiB, 'G');
-}
-
-constexpr bool IsCleanAsciiGround(unsigned char b) noexcept {
-  return (b >= 0x20U && b < 0x7FU) || b == '\t' || b == '\n';
 }
 
 constexpr bool IsStrippedControl(unsigned char b) noexcept {
@@ -332,21 +387,22 @@ std::string FormatTruncationHint(std::uint64_t kept_lines,
 
 // ---- OutputShaper::Sanitizer -----------------------------------------------
 
-std::string OutputShaper::Sanitizer::Feed(std::string_view raw_chunk,
-                                          std::string* live_delta) {
+void OutputShaper::Sanitizer::Feed(std::string_view raw_chunk,
+                                   std::string& emitted,
+                                   std::string* live_delta) {
+  emitted.clear();
   total_bytes += raw_chunk.size();
   if (raw_chunk.empty() || binary) {
-    return {};
+    return;
   }
-  if (raw_chunk.find('\0') != std::string_view::npos) {
+  if (std::memchr(raw_chunk.data(), '\0', raw_chunk.size()) != nullptr) {
     binary = true;
     current_line.clear();
     live_emitted_len = 0U;
     pending_cr = false;
-    return {};
+    return;
   }
 
-  std::string emitted;
   emitted.reserve(raw_chunk.size());
 
   // Fast path: bulk-emit clean printable ASCII/tab/LF spans without
@@ -354,11 +410,7 @@ std::string OutputShaper::Sanitizer::Feed(std::string_view raw_chunk,
   std::size_t fast_end = 0U;
   if (esc_state == EscapeState::kGround && !pending_cr &&
       decode_state.utf8_expected == 0U) {
-    while (
-        fast_end < raw_chunk.size() &&
-        IsCleanAsciiGround(static_cast<unsigned char>(raw_chunk[fast_end]))) {
-      ++fast_end;
-    }
+    fast_end = CleanAsciiGroundPrefixLen(raw_chunk.data(), raw_chunk.size());
     if (fast_end > 0U) {
       decode_state.started = true;
       const std::string_view clean = raw_chunk.substr(0U, fast_end);
@@ -399,21 +451,20 @@ std::string OutputShaper::Sanitizer::Feed(std::string_view raw_chunk,
                        current_line.size() - live_emitted_len);
     live_emitted_len = current_line.size();
   }
-  return emitted;
 }
 
-std::string OutputShaper::Sanitizer::Flush(std::string* live_delta) {
+void OutputShaper::Sanitizer::Flush(std::string& emitted,
+                                    std::string* live_delta) {
+  emitted.clear();
   if (binary) {
-    return {};
+    return;
   }
   std::string decoded;
   read_kernel::DecodeChunk(std::span<const std::byte>{}, /*is_eof=*/true,
                            decode_state, decoded);
-  std::string emitted;
   ProcessDecodedUtf8(decoded, emitted, live_delta);
   pending_cr = false;
   FlushPendingLine(emitted, live_delta);
-  return emitted;
 }
 
 void OutputShaper::Sanitizer::FlushPendingLine(std::string& emitted,
@@ -743,7 +794,7 @@ OutputShaper::OutputShaper(BashBudget budget, RollingSpillConfig spill_config)
 
 OutputShaper::~OutputShaper() noexcept = default;
 
-void OutputShaper::ResetMegaLine() noexcept {
+void OutputShaper::ResetMegaLine() const noexcept {
   first_line_was_mega_ = false;
   first_line_mega_head_.clear();
   mega_line_tail_.clear();
@@ -767,11 +818,13 @@ std::string OutputShaper::FeedRaw(std::string_view raw_chunk,
                                   bool capture_live) {
   if (finished_) return {};
   std::string live_delta;
-  const std::string sanitized =
-      sanitizer_.Feed(raw_chunk, capture_live ? &live_delta : nullptr);
+  sanitizer_.Feed(raw_chunk, sanitize_buf_,
+                  capture_live ? &live_delta : nullptr);
   if (sanitizer_.binary) {
     spill_.MarkBinary();
     in_memory_raw_.clear();
+    deferred_tail_.clear();
+    deferred_tail_in_mega_ = false;
     head_.Clear();
     tail_.Clear();
     cur_line_head_.clear();
@@ -779,8 +832,8 @@ std::string OutputShaper::FeedRaw(std::string_view raw_chunk,
     ResetMegaLine();
     return {};
   }
-  if (!sanitized.empty()) {
-    ConsumeSanitized(sanitized);
+  if (!sanitize_buf_.empty()) {
+    ConsumeSanitized(sanitize_buf_);
   }
   return live_delta;
 }
@@ -789,24 +842,27 @@ std::string OutputShaper::FlushLive(bool capture_live) {
   if (flushed_) return {};
   flushed_ = true;
   std::string live_delta;
-  const std::string sanitized =
-      sanitizer_.Flush(capture_live ? &live_delta : nullptr);
+  sanitizer_.Flush(sanitize_buf_, capture_live ? &live_delta : nullptr);
   if (sanitizer_.binary) {
     spill_.MarkBinary();
+    deferred_tail_.clear();
+    deferred_tail_in_mega_ = false;
     return {};
   }
-  if (!sanitized.empty()) {
-    ConsumeSanitized(sanitized);
+  if (!sanitize_buf_.empty()) {
+    ConsumeSanitized(sanitize_buf_);
   }
   return live_delta;
 }
 
-void OutputShaper::MaterializeSpill() {
+void OutputShaper::EnsureSpillMaterialized() const {
   if (sanitizer_.binary || spill_.materialized) return;
   (void)spill_.Materialize(in_memory_raw_);
   in_memory_raw_.clear();
   in_memory_raw_.shrink_to_fit();
 }
+
+void OutputShaper::MaterializeSpill() { EnsureSpillMaterialized(); }
 
 void OutputShaper::ConsumeSanitized(std::string_view sanitized) {
   if (spill_.materialized) {
@@ -814,6 +870,32 @@ void OutputShaper::ConsumeSanitized(std::string_view sanitized) {
   } else if (!overflowed_) {
     in_memory_raw_.append(sanitized);
   }
+
+  // Once the head window is full on a multi-line overflow, stage subsequent
+  // sanitized bytes in a bounded tail buffer instead of shaping/evicting every
+  // intermediate line.
+  if (overflowed_ && head_full_ && total_lines_ >= 2U &&
+      !first_line_was_mega_) {
+    if (!cur_line_active_) {
+      AppendDeferredTail(sanitized);
+      return;
+    }
+    const std::size_t nl = sanitized.find('\n');
+    if (nl == std::string_view::npos) {
+      AppendToCurrentLine(sanitized);
+      return;
+    }
+    AppendToCurrentLine(sanitized.substr(0U, nl));
+    CommitCurrentLine(/*had_newline=*/true);
+    const std::string_view rem = sanitized.substr(nl + 1U);
+    if (!rem.empty()) AppendDeferredTail(rem);
+    return;
+  }
+
+  ConsumeSanitizedLines(sanitized);
+}
+
+void OutputShaper::ConsumeSanitizedLines(std::string_view sanitized) const {
   std::size_t pos = 0U;
   while (pos < sanitized.size()) {
     const std::size_t nl = sanitized.find('\n', pos);
@@ -827,7 +909,101 @@ void OutputShaper::ConsumeSanitized(std::string_view sanitized) {
   }
 }
 
-void OutputShaper::AppendToCurrentLine(std::string_view seg) {
+void OutputShaper::AppendDeferredTail(std::string_view data) {
+  const std::size_t safe_line_keep =
+      static_cast<std::size_t>(std::min<std::uint64_t>(
+          budget_.per_line_cap * 4U + 64U, 64ULL * 1024ULL));
+  while (!data.empty()) {
+    if (deferred_tail_in_mega_) {
+      const void* nl = std::memchr(data.data(), '\n', data.size());
+      if (nl == nullptr) return;
+      const auto nl_pos =
+          static_cast<std::size_t>(static_cast<const char*>(nl) - data.data());
+      deferred_tail_.push_back('\n');
+      deferred_tail_in_mega_ = false;
+      data.remove_prefix(nl_pos + 1U);
+      if (deferred_tail_.size() >= kDeferredTailCompactBytes) {
+        CompactDeferredTail();
+      }
+      continue;
+    }
+    deferred_tail_.append(data);
+    data = {};
+    if (deferred_tail_.size() >= kDeferredTailCompactBytes) {
+      CompactDeferredTail();
+    }
+    if (deferred_tail_.size() >= kDeferredTailCompactBytes) {
+      // A single unterminated line exceeds the compaction threshold. Keep only
+      // enough prefix bytes to exceed per_line_cap codepoints and discard until
+      // the next newline.
+      const void* last_nl =
+          ::memrchr(deferred_tail_.data(), '\n', deferred_tail_.size());
+      const std::size_t line_start =
+          last_nl == nullptr
+              ? 0U
+              : (static_cast<std::size_t>(static_cast<const char*>(last_nl) -
+                                          deferred_tail_.data()) +
+                 1U);
+      if (deferred_tail_.size() - line_start > safe_line_keep) {
+        deferred_tail_.resize(line_start + safe_line_keep);
+        deferred_tail_in_mega_ = true;
+      }
+    }
+  }
+}
+
+void OutputShaper::CompactDeferredTail() const {
+  if (deferred_tail_.empty()) return;
+  // Walk backward from the end of deferred_tail_ to find the latest newline
+  // after which the suffix alone provably fills the entire tail budget (either
+  // > tail_max_lines_ lines or > tail_max_chars_ codepoints under worst-case
+  // 4-byte UTF-8). Everything before that newline is guaranteed evicted.
+  std::size_t end = deferred_tail_.size();
+  const char* base = deferred_tail_.data();
+  std::uint64_t kept_lines = 0U;
+  std::uint64_t kept_min_chars = 0U;
+  std::size_t cut_pos = 0U;
+  // Ignore any incomplete trailing line (bytes after the last newline).
+  const void* last_nl = ::memrchr(base, '\n', end);
+  if (last_nl == nullptr) return;
+  end = static_cast<std::size_t>(static_cast<const char*>(last_nl) - base);
+  while (end > 0U) {
+    const void* prev_nl = ::memrchr(base, '\n', end);
+    const std::size_t line_start =
+        prev_nl == nullptr ? 0U
+                           : (static_cast<std::size_t>(
+                                  static_cast<const char*>(prev_nl) - base) +
+                              1U);
+    const std::size_t line_bytes = end - line_start;
+    ++kept_lines;
+    kept_min_chars += std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(line_bytes) / 4U, budget_.per_line_cap);
+    if (kept_lines > tail_max_lines_ || kept_min_chars > tail_max_chars_) {
+      cut_pos = line_start;
+      break;
+    }
+    if (prev_nl == nullptr) break;
+    end = line_start - 1U;
+  }
+  if (cut_pos == 0U) return;
+  const std::uint64_t dropped_lines = CountNewlinesFast(base, cut_pos);
+  tail_.Clear();
+  total_lines_ += dropped_lines;
+  deferred_tail_.erase(0U, cut_pos);
+}
+
+void OutputShaper::FlushDeferredTail() const {
+  if (deferred_tail_.empty() && !deferred_tail_in_mega_) return;
+  CompactDeferredTail();
+  const std::string buffered = std::move(deferred_tail_);
+  deferred_tail_.clear();
+  deferred_tail_in_mega_ = false;
+  if (!buffered.empty()) {
+    ConsumeSanitizedLines(buffered);
+  }
+}
+
+void OutputShaper::AppendToCurrentLine(std::string_view seg) const {
   if (total_lines_ >= 1U && first_line_was_mega_) {
     ResetMegaLine();
   }
@@ -897,7 +1073,7 @@ void OutputShaper::AppendToCurrentLine(std::string_view seg) {
   }
 }
 
-void OutputShaper::CommitCurrentLine(bool had_newline) {
+void OutputShaper::CommitCurrentLine(bool had_newline) const {
   ++total_lines_;
   const bool capped = cur_line_total_chars_ > budget_.per_line_cap;
   if (total_lines_ == 1U &&
@@ -945,10 +1121,10 @@ void OutputShaper::CommitCurrentLine(bool had_newline) {
   }
 }
 
-void OutputShaper::TriggerOverflow() {
+void OutputShaper::TriggerOverflow() const {
   if (overflowed_) return;
   overflowed_ = true;
-  MaterializeSpill();
+  EnsureSpillMaterialized();
   std::deque<ShapedLine> existing = std::move(head_.lines);
   head_.Clear();
   for (ShapedLine& line : existing) {
@@ -956,7 +1132,7 @@ void OutputShaper::TriggerOverflow() {
   }
 }
 
-void OutputShaper::PushOverflowLine(ShapedLine line) {
+void OutputShaper::PushOverflowLine(ShapedLine line) const {
   if (!head_full_) {
     if (head_.lines.size() + 1U <= head_max_lines_ &&
         head_.chars + line.chars <= head_max_chars_ &&
@@ -997,6 +1173,7 @@ void OutputShaper::PushOverflowLine(ShapedLine line) {
 }
 
 BashOutputSummary OutputShaper::Snapshot() const {
+  FlushDeferredTail();
   return BuildSummary(/*include_live_pending=*/true);
 }
 
@@ -1005,8 +1182,11 @@ BashOutputSummary OutputShaper::Finish() {
   finished_ = true;
   if (sanitizer_.binary) {
     spill_.MarkBinary();
+    deferred_tail_.clear();
+    deferred_tail_in_mega_ = false;
     return MakeBinarySummary();
   }
+  FlushDeferredTail();
   if (cur_line_active_) CommitCurrentLine(/*had_newline=*/false);
   spill_.Finish();
   return BuildSummary(/*include_live_pending=*/false);
