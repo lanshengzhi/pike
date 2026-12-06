@@ -20,6 +20,7 @@ enum class CliAction : std::uint8_t {
   kMcp,
   kProvider,
   kSession,
+  kDaemon,
   kModels,
   kTui,
   kPrint,
@@ -56,6 +57,10 @@ struct CliPlan {
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
 
+  // kDaemon: arguments following the leading `daemon` subcommand, forwarded
+  // verbatim to RunDaemonCommand.
+  std::vector<std::string> daemon_args{};
+
   // kModels: optional fuzzy search query and flags (`pike --list-models
   // [SEARCH] [--offline] [--refresh] [--all]`).
   std::optional<std::string> list_models_search{};
@@ -67,6 +72,9 @@ struct CliPlan {
 
   // kAgents: maximum number of independent Prompt Runs in flight.
   std::size_t agent_max_concurrency{4};
+  // kAgents: warm shared model prefix cache with a leader turn before fanning
+  // out sibling tasks in the same model group.
+  bool agent_warm_prefix_cache{false};
 
   // kTui / kPrint: positional prompt tokens (including `@path` arguments).
   std::vector<std::string> prompt_parts{};

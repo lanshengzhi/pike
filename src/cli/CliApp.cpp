@@ -37,7 +37,8 @@ struct RawCliOptions {
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
       list_models_all{false}, offline_flag{false}, verbose_flag{false},
-      continue_session{false}, resume_picker{false}, no_session{false};
+      continue_session{false}, resume_picker{false}, no_session{false},
+      warm_cache_flag{false};
   pike::config::ResourceLoaderOptions resources{};
   pike::frontend::SessionChannel::ToolFlags tool_flags{};
   std::size_t agent_max_concurrency{4};
@@ -94,6 +95,10 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       v("--max-concurrency", "", "N",
         "Maximum simultaneous tasks for --mode agents (default: 4)",
         o ? &o->max_concurrency_arg : nullptr),
+      b("--warm-cache", "",
+        "Warm shared prefix cache with leader turn before fanning out (--mode "
+        "agents)",
+        o ? &o->warm_cache_flag : nullptr),
       b("--print", "-p", "Non-interactive mode: process prompt and exit",
         o ? &o->print_flag : nullptr),
       v("--tui-mode", "", "MODE",
@@ -227,6 +232,9 @@ Status ValidateOptions(RawCliOptions& o,
       return BadArg("Error: --max-concurrency requires a positive integer");
     }
     o.agent_max_concurrency = static_cast<std::size_t>(*parsed);
+  }
+  if (o.warm_cache_flag && o.mode_arg != "agents") {
+    return BadArg("Error: --warm-cache requires --mode agents");
   }
   if (o.provider_arg && !o.model_arg) {
     return BadArg(
@@ -406,6 +414,7 @@ std::string FormatPikeHelp() {
       "  pike --mode <text|json|rpc|agents> [OPTIONS] [prompt...]\n"
       "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
+      "  pike daemon <start|status|stop|sessions|exec> [OPTIONS]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
       "Options:\n"
@@ -432,6 +441,10 @@ std::string FormatPikeHelp() {
   detail::AppendHelpRow(
       out, "session",
       "Manage persisted sessions (list|search|export|import|delete)");
+  detail::AppendHelpRow(
+      out, "daemon",
+      "Run or query resident Unix-socket daemon (start|status|stop|sessions|"
+      "exec)");
   detail::AppendHelpRow(
       out, "provider",
       "Manage LLM providers and credentials (list|add|remove|login|logout|"
@@ -475,18 +488,21 @@ Result<std::optional<CliPlan>> TryParseLeadingSubcommand(
     }
     ++i;
   }
-  if (i >= args.size() ||
-      (args[i] != "mcp" && args[i] != "provider" && args[i] != "session")) {
+  if (i >= args.size() || (args[i] != "mcp" && args[i] != "provider" &&
+                           args[i] != "session" && args[i] != "daemon")) {
     return std::optional<CliPlan>{std::nullopt};
   }
   const std::string_view sub = args[i];
   const auto tail = args.subspan(i + 1);
-  if (sub == "mcp" || sub == "provider") {
-    CliPlan plan{
-        .action = sub == "mcp" ? CliAction::kMcp : CliAction::kProvider,
-        .agent_dir = std::move(leading_agent_dir)};
-    (sub == "mcp" ? plan.mcp_args : plan.provider_args)
-        .assign(tail.begin(), tail.end());
+  if (sub == "mcp" || sub == "provider" || sub == "daemon") {
+    CliPlan plan{.action = sub == "mcp"        ? CliAction::kMcp
+                           : sub == "provider" ? CliAction::kProvider
+                                               : CliAction::kDaemon,
+                 .agent_dir = std::move(leading_agent_dir)};
+    auto& target_args = sub == "mcp"        ? plan.mcp_args
+                        : sub == "provider" ? plan.provider_args
+                                            : plan.daemon_args;
+    target_args.assign(tail.begin(), tail.end());
     return std::optional<CliPlan>{std::move(plan)};
   }
   PIKE_ASSIGN_OR_RETURN(
@@ -588,6 +604,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                             : CliAction::kPrint;
   plan.agent_dir = std::move(o.agent_dir);
   plan.agent_max_concurrency = o.agent_max_concurrency;
+  plan.agent_warm_prefix_cache = o.warm_cache_flag;
   plan.runtime = {
       .session = std::move(spec),
       .resources = std::move(o.resources),

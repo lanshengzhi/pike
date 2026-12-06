@@ -1,5 +1,6 @@
 #include "pike/cli/AgentsMode.hpp"
 #include "pike/cli/CliApp.hpp"
+#include "pike/cli/DaemonCommand.hpp"
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
@@ -143,6 +144,14 @@ int main(int argc, char** argv) {
     }
     case pike::cli::CliAction::kSession:
       return pike::cli::RunSessionCliCommand(plan.session_cli);
+    case pike::cli::CliAction::kDaemon: {
+      std::vector<std::string_view> daemon_views;
+      daemon_views.reserve(plan.daemon_args.size());
+      for (const std::string& arg : plan.daemon_args) {
+        daemon_views.emplace_back(arg);
+      }
+      return pike::cli::RunDaemonCommand(daemon_views);
+    }
     case pike::cli::CliAction::kModels: {
       const std::optional<std::string_view> search =
           plan.list_models_search.has_value()
@@ -167,6 +176,7 @@ int main(int argc, char** argv) {
       return pike::cli::RunAgentsMode(pike::cli::AgentsOptions{
           .runtime = std::move(plan.runtime),
           .max_concurrency = plan.agent_max_concurrency,
+          .warm_prefix_cache = plan.agent_warm_prefix_cache,
       });
   }
   return 0;
