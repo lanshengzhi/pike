@@ -844,18 +844,20 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
            .session_id = "sess-openai-42",
            .cache = {.routing_key = "pike-p-openai-42"}});
       CHECK(d.GetBool("store") == false);
-      CHECK(d.GetString("instructions") ==
-            "System instructions\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
+      CHECK(d.GetString("instructions") == "System instructions");
       CHECK(d.GetString("prompt_cache_key") == "pike-p-openai-42");
       const auto* inc0 = JsonPath(d, "include", 0U).AsString();
       REQUIRE(inc0 != nullptr);
       CHECK(*inc0 == "reasoning.encrypted_content");
-      const auto& in = RequireArray(d, "input", 5U);
-      CHECK(JsonPath(in[0], "content", 1U).GetString("image_url") ==
+      const auto& in = RequireArray(d, "input", 6U);
+      CHECK(in[0].GetString("role") == "developer");
+      CHECK(JsonPath(in[0], "content", 0U).GetString("text") ==
+            "<cwd>\n/tmp/worktree-a\n</cwd>");
+      CHECK(JsonPath(in[1], "content", 1U).GetString("image_url") ==
             "data:image/png;base64,BBBB");
-      CHECK(in[1].GetString("encrypted_content") == "gAAAA_encrypted");
-      CHECK(in[3].GetString("call_id") == "call_1");
-      CHECK(in[4].GetString("output") == "file data");
+      CHECK(in[2].GetString("encrypted_content") == "gAAAA_encrypted");
+      CHECK(in[4].GetString("call_id") == "call_1");
+      CHECK(in[5].GetString("output") == "file data");
 
       InferenceRequest nk = UReq("oai/gpt-5.2-codex");
       nk.session_id = "sess-openai-42";
@@ -890,9 +892,12 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
                              Tool("g_call_1", "int main() {}")},
                 .thinking = TL::kHigh});
       CHECK(JsonPath(d, "systemInstruction", "parts", 0U).GetString("text") ==
-            "Be concise.\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
+            "Be concise.");
       const auto& c = RequireArray(d, "contents", 3U);
-      CHECK(JsonPath(c[0], "parts", 1U, "inlineData").GetString("mimeType") ==
+      CHECK(JsonPath(c[0], "parts", 0U).GetString("text") ==
+            "<cwd>\n/tmp/worktree-a\n</cwd>");
+      CHECK(JsonPath(c[0], "parts", 1U).GetString("text") == "read file");
+      CHECK(JsonPath(c[0], "parts", 2U, "inlineData").GetString("mimeType") ==
             "image/png");
       CHECK(JsonPath(c[1], "parts", 0U).GetString("thoughtSignature") ==
             "thought_sig_1");
@@ -944,7 +949,10 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
         const auto d = send(r);
         CHECK(d.GetString("model") == "anthropic/claude-sonnet-4-5");
         CHECK(JsonPath(d, "messages", 0U).GetString("content") ==
-              "Stable instructions\n\n<cwd>\n/tmp/worktree-a\n</cwd>");
+              "Stable instructions");
+        CHECK(JsonPath(d, "messages", 1U).GetString("role") == "user");
+        CHECK(JsonPath(d, "messages", 1U).GetString("content") ==
+              "<cwd>\n/tmp/worktree-a\n</cwd>\n\nsolve");
         CHECK(d.GetString("prompt_cache_key") == "pike-p-compat-1");
         if (!exp)
           CHECK_FALSE(d.Contains("reasoning_effort"));
@@ -1018,6 +1026,92 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
           replay("data: {\"choices\":[{\"delta\":{\"content\":12345}}]}\n\n",
                  nullptr),
           ErrorCode::kParseError);
+    }
+  }
+
+  SUBCASE("cross-worktree prefix invariance across all 4 protocols") {
+    rich = false;
+    auto send = [&](const InferenceRequest& r) {
+      REQUIRE(StreamSync(loop, rt, r).has_value());
+      return ParseJson(last_body);
+    };
+    const std::vector<ToolSchema> tools{
+        {"read", "Read files", R"({"type":"object"})"},
+        {"grep", "Search files", R"({"type":"object"})"}};
+
+    // OpenAI Responses: instructions + tools stay identical across worktrees.
+    {
+      InferenceRequest a{.model = "oai/gpt-5.2-codex",
+                         .system = "Frozen global prompt.",
+                         .system_suffix = "<cwd>\n/tmp/wt-a\n</cwd>",
+                         .messages = {User("hi")},
+                         .tools = tools,
+                         .cache = {.routing_key = "pike-p-shared"}};
+      InferenceRequest b = a;
+      b.system_suffix = "<cwd>\n/tmp/wt-b\n</cwd>";
+      const auto da = send(a);
+      const auto db = send(b);
+      CHECK(da.GetString("instructions") == "Frozen global prompt.");
+      CHECK(da.GetString("instructions") == db.GetString("instructions"));
+      CHECK(RequireField(da, "tools") == RequireField(db, "tools"));
+      CHECK(JsonPath(da, "input", 0U, "content", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-a\n</cwd>");
+      CHECK(JsonPath(db, "input", 0U, "content", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-b\n</cwd>");
+    }
+
+    // Gemini: systemInstruction + tools stay identical across worktrees;
+    // leading model turn still gets a valid leading user message for suffix.
+    {
+      InferenceRequest a{.model = "gem/gemini-2.5-pro",
+                         .system = "Frozen global prompt.",
+                         .system_suffix = "<cwd>\n/tmp/wt-a\n</cwd>",
+                         .messages = {User("hi")},
+                         .tools = tools};
+      InferenceRequest b = a;
+      b.system_suffix = "<cwd>\n/tmp/wt-b\n</cwd>";
+      const auto da = send(a);
+      const auto db = send(b);
+      CHECK(RequireField(da, "systemInstruction") ==
+            RequireField(db, "systemInstruction"));
+      CHECK(RequireField(da, "tools") == RequireField(db, "tools"));
+      CHECK(JsonPath(da, "contents", 0U, "parts", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-a\n</cwd>");
+      CHECK(JsonPath(db, "contents", 0U, "parts", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-b\n</cwd>");
+
+      InferenceRequest model_first{.model = "gem/gemini-2.5-pro",
+                                   .system = "Frozen global prompt.",
+                                   .system_suffix = "<cwd>\n/tmp/wt-c\n</cwd>",
+                                   .messages = {Asst({TextBlock{"prior"}})}};
+      const auto dc = send(model_first);
+      const auto& cc = RequireArray(dc, "contents", 2U);
+      CHECK(cc[0].GetString("role") == "user");
+      CHECK(JsonPath(cc[0], "parts", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-c\n</cwd>");
+      CHECK(cc[1].GetString("role") == "model");
+    }
+
+    // OpenAI Chat Completions: messages[0] (system) + tools stay identical,
+    // including multimodal user messages with content_blocks.
+    {
+      InferenceRequest a{
+          .model = "openrouter/anthropic/claude-sonnet-4-5",
+          .system = "Frozen global prompt.",
+          .system_suffix = "<cwd>\n/tmp/wt-a\n</cwd>",
+          .messages = {User("check", {TextBlock{"check"}, Img("AAAA")})},
+          .tools = tools,
+          .cache = {.routing_key = "pike-p-shared"}};
+      InferenceRequest b = a;
+      b.system_suffix = "<cwd>\n/tmp/wt-b\n</cwd>";
+      const auto da = send(a);
+      const auto db = send(b);
+      CHECK(JsonPath(da, "messages", 0U) == JsonPath(db, "messages", 0U));
+      CHECK(RequireField(da, "tools") == RequireField(db, "tools"));
+      CHECK(JsonPath(da, "messages", 1U, "content", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-a\n</cwd>");
+      CHECK(JsonPath(db, "messages", 1U, "content", 0U).GetString("text") ==
+            "<cwd>\n/tmp/wt-b\n</cwd>");
     }
   }
 }

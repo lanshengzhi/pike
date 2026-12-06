@@ -63,15 +63,6 @@ namespace proto_detail {
 using pike::ToLowerAscii;
 using pike::TrimAscii;
 
-std::string SystemInstructionsWithSuffix(const InferenceRequest& req) {
-  std::string out = req.system;
-  if (!req.system_suffix.empty()) {
-    if (!out.empty()) out += "\n\n";
-    out += req.system_suffix;
-  }
-  return out;
-}
-
 // ---- Shared JSON view & writer helpers ----
 
 std::optional<std::string> FindStr(pike::json::View obj, std::string_view k) {
@@ -1769,10 +1760,8 @@ struct OpenAiResponsesTraits {
     w.BeginArray("include");
     w.Elem("reasoning.encrypted_content");
     w.EndArray();
-    if (!req.system.empty() || !req.system_suffix.empty()) {
-      w.Field("instructions", req.system_suffix.empty()
-                                  ? req.system
-                                  : SystemInstructionsWithSuffix(req));
+    if (!req.system.empty()) {
+      w.Field("instructions", req.system);
     }
     if (req.cache.retention != CacheRetention::kNone &&
         cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
@@ -1810,6 +1799,10 @@ struct OpenAiResponsesTraits {
       w.EndArray();
     }
     w.BeginArray("input");
+    if (!req.system_suffix.empty()) {
+      WriteResponsesMessage(w, ModelMessage{.role = MessageRole::kSystem,
+                                            .content = req.system_suffix});
+    }
     for (const auto& msg : req.messages) WriteResponsesMessage(w, msg);
     w.EndArray();
     w.EndObject();
@@ -2098,13 +2091,11 @@ struct GeminiTraits {
     }
     pike::json::Writer w;
     w.BeginObject();
-    if (!req.system.empty() || !req.system_suffix.empty()) {
+    if (!req.system.empty()) {
       w.BeginObject("systemInstruction");
       w.BeginArray("parts");
       w.BeginObject();
-      w.Field("text", req.system_suffix.empty()
-                          ? req.system
-                          : SystemInstructionsWithSuffix(req));
+      w.Field("text", req.system);
       w.EndObject();
       w.EndArray();
       w.EndObject();
@@ -2146,6 +2137,19 @@ struct GeminiTraits {
       return r == MessageRole::kAssistant ? "model" : "user";
     };
     w.BeginArray("contents");
+    bool emitted_system_suffix = req.system_suffix.empty();
+    if (!emitted_system_suffix &&
+        (req.messages.empty() || wire_role(req.messages[0].role) != "user")) {
+      w.BeginObject();
+      w.Field("role", "user");
+      w.BeginArray("parts");
+      w.BeginObject();
+      w.Field("text", req.system_suffix);
+      w.EndObject();
+      w.EndArray();
+      w.EndObject();
+      emitted_system_suffix = true;
+    }
     for (std::size_t i = 0; i < req.messages.size();) {
       const auto role = wire_role(req.messages[i].role);
       std::size_t run_end = i + 1;
@@ -2156,6 +2160,12 @@ struct GeminiTraits {
       w.BeginObject();
       w.Field("role", role);
       w.BeginArray("parts");
+      if (!emitted_system_suffix && role == "user") {
+        w.BeginObject();
+        w.Field("text", req.system_suffix);
+        w.EndObject();
+        emitted_system_suffix = true;
+      }
       for (std::size_t j = i; j < run_end; ++j) {
         WriteGeminiMessageParts(w, req.messages[j], names_by_id);
       }
@@ -2293,15 +2303,46 @@ struct OpenAiChatTraits {
               std::string_view{req.cache.routing_key}.substr(0, 64));
     }
     w.BeginArray("messages");
-    if (!req.system.empty() || !req.system_suffix.empty()) {
+    if (!req.system.empty()) {
       w.BeginObject();
       w.Field("role", "system");
-      w.Field("content", req.system_suffix.empty()
-                             ? req.system
-                             : SystemInstructionsWithSuffix(req));
+      w.Field("content", req.system);
       w.EndObject();
     }
-    for (const auto& msg : req.messages) WriteCompatMessage(w, msg);
+    bool emitted_system_suffix = req.system_suffix.empty();
+    if (!emitted_system_suffix &&
+        (req.messages.empty() || req.messages[0].role != MessageRole::kUser)) {
+      w.BeginObject();
+      w.Field("role", "user");
+      w.Field("content", req.system_suffix);
+      w.EndObject();
+      emitted_system_suffix = true;
+    }
+    for (std::size_t i = 0; i < req.messages.size(); ++i) {
+      if (!emitted_system_suffix && i == 0 &&
+          req.messages[i].role == MessageRole::kUser) {
+        emitted_system_suffix = true;
+        const ModelMessage& first = req.messages[i];
+        w.BeginObject();
+        w.Field("role", "user");
+        if (!first.content_blocks.empty()) {
+          w.BeginArray("content");
+          WriteCompatText(w, req.system_suffix);
+          for (const auto& cb : first.content_blocks) WriteCompatPart(w, cb);
+          w.EndArray();
+        } else {
+          std::string combined = req.system_suffix;
+          if (!first.content.empty()) {
+            combined += "\n\n";
+            combined += first.content;
+          }
+          w.Field("content", combined);
+        }
+        w.EndObject();
+        continue;
+      }
+      WriteCompatMessage(w, req.messages[i]);
+    }
     w.EndArray();
     if (!req.tools.empty()) {
       w.BeginArray("tools");

@@ -120,9 +120,12 @@ struct InferenceRequest {
   std::string model{};
   // Directory-independent instructions covered by the system cache breakpoint.
   std::string system{};
-  // Per-run context appended after the cacheable system prefix. Anthropic
-  // projects this as an uncached trailing system block; other adapters append
-  // it to their system instructions without including it in the routing key.
+  // Per-run context placed after the cacheable (system, tools) prefix so all
+  // four wire protocols keep system instructions and tool schemas
+  // byte-identical across working directories and subagents. Anthropic
+  // projects this as an uncached trailing system block, OpenAI Responses emits
+  // a leading developer input item, and Gemini / OpenAI Chat Completions
+  // prepend it to the leading user turn without including it in routing keys.
   std::string system_suffix{};
   std::vector<ModelMessage> messages{};
   SamplingParameters sampling{};
