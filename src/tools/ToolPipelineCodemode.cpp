@@ -30,8 +30,11 @@ namespace pike::tools {
 namespace {
 
 constexpr std::size_t kDefaultInputSchemaMaxChars = 16'000U;
-constexpr std::size_t kDefaultInlineDocsMaxChars = 6'000U;
+constexpr std::size_t kCharsPerToken = 4U;
 constexpr std::size_t kDefaultNamespaceDocsMaxChars = 32'000U;
+constexpr std::size_t kMaxCodemodeHintFieldsChars = 240U;
+constexpr std::size_t kMaxCodemodeHintTypeChars = 160U;
+constexpr std::size_t kMaxHintRefHops = 16U;
 constexpr std::size_t kMaxRefExpansions = 32U;
 constexpr std::size_t kMaxSchemaRecursionDepth = 32U;
 constexpr std::size_t kMaxTagChars = 80U;
@@ -1307,7 +1310,129 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
                           : ("tool '" + outcome.name + "' failed"));
 }
 
+std::optional<std::string> DescribeOutputObjectFields(pike::json::View schema,
+                                                      pike::json::View root,
+                                                      std::size_t depth) {
+  auto follow_ref = [&](pike::json::View cur) -> pike::json::View {
+    std::unordered_set<std::string_view> seen;
+    for (std::size_t hops = 0U; hops < kMaxHintRefHops && cur.IsObject();
+         ++hops) {
+      const auto ref = cur.GetString("$ref");
+      if (!ref || !seen.insert(*ref).second) break;
+      const pike::json::View target = ResolveLocalRef(*ref, root);
+      if (!target) break;
+      cur = target;
+    }
+    return cur;
+  };
+  const pike::json::View resolved = follow_ref(schema);
+  if (!resolved.IsObject()) return std::nullopt;
+  const auto type_str = resolved.GetString("type");
+  const pike::json::View props = resolved.Find("properties");
+  if ((type_str && *type_str != "object") || !props.IsObject()) {
+    return std::nullopt;
+  }
+  std::unordered_set<std::string_view> required;
+  if (const pike::json::View req = resolved.Find("required"); req.IsArray()) {
+    for (auto it = req.ArrayIter(); it.Next();) {
+      if (const auto s = it.Value().AsString()) required.insert(*s);
+    }
+  }
+  std::vector<std::string> fields;
+  for (auto it = props.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const pike::json::View fval = follow_ref(it.Value());
+    std::string entry{key};
+    if (!required.contains(key)) entry.push_back('?');
+    if (const pike::json::View c = fval.Find("const"); c) {
+      entry += ": " + WriteJsonLiteral(c);
+    } else if (depth > 0U) {
+      if (auto nested = DescribeOutputObjectFields(fval, root, depth - 1U)) {
+        entry += ": " + *nested;
+      }
+    }
+    fields.push_back(std::move(entry));
+  }
+  return fields.empty() ? std::string{"{}"}
+                        : ("{ " + JoinStrings(fields, ", ") + " }");
+}
+
+std::optional<std::string> DescribeOutputUnionFields(pike::json::View schema,
+                                                     pike::json::View root) {
+  if (!schema.IsObject()) return std::nullopt;
+  pike::json::View variants = schema.Find("anyOf");
+  if (!variants.IsArray()) variants = schema.Find("oneOf");
+  if (!variants.IsArray() || variants.Size() == 0U) return std::nullopt;
+  std::vector<std::string> parts;
+  for (auto it = variants.ArrayIter(); it.Next();) {
+    auto fields = DescribeOutputObjectFields(it.Value(), root, 0U);
+    if (!fields) return std::nullopt;
+    parts.push_back(std::move(*fields));
+  }
+  return JoinStrings(parts, " | ");
+}
+
+std::string FormatCodemodeReturnHint(const ToolMetadataView& tool) {
+  if (tool.is_builtin) {
+    if (tool.raw_name == "read") {
+      return "a string (default) or `{ path, kind, lines?, entries?, "
+             "total_lines?, total_entries?, next_offset?, truncated }` with "
+             "`structured: true`";
+    }
+    if (tool.raw_name == "bash") {
+      return "`{ output, exit_code, execution_stop, truncated, spill_path?, "
+             "wall_time_ms }`";
+    }
+    return "a string";
+  }
+  if (!tool.output_schema_json.has_value() ||
+      pike::TrimAscii(*tool.output_schema_json).empty()) {
+    return "a string";
+  }
+  const auto doc = pike::json::ParseDoc(*tool.output_schema_json);
+  if (doc.has_value()) {
+    const pike::json::View root = doc->Root();
+    if (auto obj = DescribeOutputObjectFields(root, root, 1U);
+        obj && obj->size() <= kMaxCodemodeHintFieldsChars) {
+      return "`" + *obj + "`";
+    }
+    if (auto uni = DescribeOutputUnionFields(root, root);
+        uni && uni->size() <= kMaxCodemodeHintFieldsChars) {
+      return "`" + *uni + "`";
+    }
+  }
+  const std::string rendered = RenderJsonSchemaAsTypeScript(
+      *tool.output_schema_json, kMaxCodemodeHintTypeChars);
+  if (rendered == "string") return "a string";
+  if (rendered.find('\n') == std::string::npos &&
+      rendered.size() <= kMaxCodemodeHintTypeChars) {
+    return "`" + rendered + "`";
+  }
+  std::string quoted = pike::json::QuoteString(tool.raw_name);
+  if (quoted.empty()) quoted = "\"" + std::string{tool.raw_name} + "\"";
+  return "a value; `await describeTool(" + quoted + ")` shows its type";
+}
+
 }  // namespace
+
+std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
+    std::string_view raw_name, std::string_view base_description) const {
+  if (!IsCodemodeActive() || config.codemode.mode != CodemodeMode::kOn) {
+    return std::string{base_description};
+  }
+  const auto view = ResolveToolView(*this, raw_name);
+  if (!view.has_value() || view->exposure == ToolExposure::kModelOnly ||
+      view->exposure == ToolExposure::kHidden) {
+    return std::string{base_description};
+  }
+  const std::string js_name =
+      codemode::NormalizeCodemodeIdentifier(view->raw_name);
+  std::string hint = "Codemode: `tools." + js_name + "(args)` resolves to " +
+                     FormatCodemodeReturnHint(*view) + ".";
+  const std::string_view trimmed = pike::TrimAscii(base_description);
+  if (trimmed.empty()) return hint;
+  return std::string{trimmed} + "\n\n" + hint;
+}
 
 std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   std::string out =
@@ -1345,6 +1470,10 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
       "```";
 
+  if (config.codemode.mode != CodemodeMode::kOnly) {
+    return out;
+  }
+
   std::vector<ToolMetadataView> direct_tools;
   for (const std::string& name : active_tools) {
     if (!CheckNestedVisibility(*this, name).has_value()) {
@@ -1358,22 +1487,36 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   if (direct_tools.empty()) {
     return out;
   }
+  if (config.codemode.inline_budget == 0U) {
+    out +=
+        "\n\nInline tool declarations are omitted (`inline_budget = 0`); "
+        "use ALL_TOOLS, searchTools(), describeTool(name), or "
+        "describeNamespace(name) to inspect callable tools.";
+    return out;
+  }
 
   std::string block =
       "\n\nDirect tools available on `tools`:\n```ts\n"
       "declare const tools: {\n";
-  std::size_t included = 0U;
+  std::size_t used_tokens = 0U;
   std::size_t omitted = 0U;
   bool has_direct_read = false;
   constexpr std::size_t kPerToolCap = 2'000U;
   for (std::size_t i = 0U; i < direct_tools.size(); ++i) {
-    std::string member =
-        std::string{kIndent} +
-        IndentMultiline(RenderToolSignature(direct_tools[i], kPerToolCap),
-                        kIndent) +
-        "\n";
-    if (included > 0U &&
-        block.size() + member.size() + 120U > kDefaultInlineDocsMaxChars) {
+    std::string member;
+    if (const std::string summary =
+            detail::FirstLine(direct_tools[i].description);
+        !summary.empty()) {
+      member.append(kIndent);
+      member += "// " + SanitizeSingleLineComment(summary) + "\n";
+    }
+    member.append(kIndent);
+    member += IndentMultiline(RenderToolSignature(direct_tools[i], kPerToolCap),
+                              kIndent);
+    member.push_back('\n');
+    const std::size_t member_tokens =
+        (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
+    if (used_tokens + member_tokens > config.codemode.inline_budget) {
       omitted = direct_tools.size() - i;
       break;
     }
@@ -1381,7 +1524,7 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       has_direct_read = true;
     }
     block += member;
-    ++included;
+    used_tokens += member_tokens;
   }
   if (omitted > 0U) {
     block.append(kIndent);

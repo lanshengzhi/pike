@@ -150,6 +150,7 @@ struct DaemonRequestWire {
   std::optional<bool> background_tasks{};
   std::vector<std::string> tools{};
   std::vector<std::string> exclude_tools{};
+  std::optional<std::string> codemode_mode{};
   std::optional<bool> no_builtin_tools{};
   std::optional<bool> no_tools{};
   std::optional<bool> no_mcp{};
@@ -187,6 +188,7 @@ struct DaemonRequestWire {
         Field("background_tasks", &T::background_tasks),
         Field("tools", &T::tools),
         Field("exclude_tools", &T::exclude_tools),
+        Field("codemode_mode", &T::codemode_mode),
         Field("no_builtin_tools", &T::no_builtin_tools),
         Field("no_tools", &T::no_tools),
         Field("no_mcp", &T::no_mcp),
@@ -702,6 +704,9 @@ void WriteDaemonSessionRuntimeFields(
   }
   if (!runtime.tools.exclude_tools.empty()) {
     w.StrArrayField("exclude_tools", runtime.tools.exclude_tools);
+  }
+  if (runtime.tools.codemode_mode.has_value()) {
+    w.Field("codemode_mode", *runtime.tools.codemode_mode);
   }
   w.Field("no_builtin_tools", runtime.tools.no_builtin_tools);
   w.Field("no_tools", runtime.tools.no_tools);
@@ -1580,6 +1585,7 @@ struct DaemonServer::Impl {
     if (req.has_runtime_flags) {
       opts.tools.tools = req.tools;
       opts.tools.exclude_tools = req.exclude_tools;
+      opts.tools.codemode_mode = req.codemode_mode;
       opts.tools.no_builtin_tools = req.no_builtin_tools.value_or(false);
       opts.tools.no_tools = req.no_tools.value_or(false);
       opts.tools.no_mcp = req.no_mcp.value_or(false);
@@ -1663,6 +1669,11 @@ struct DaemonServer::Impl {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "keyed session '" + sess.key +
                             "' tool configuration mismatch (--exclude-tools)");
+    }
+    if (req.codemode_mode != c.tools.codemode_mode) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "keyed session '" + sess.key +
+                            "' tool configuration mismatch (--codemode-mode)");
     }
     if (req.no_builtin_tools.value_or(false) != c.tools.no_builtin_tools) {
       return pike::Fail(

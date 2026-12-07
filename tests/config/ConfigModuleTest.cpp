@@ -256,6 +256,49 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     }
   }
 
+  SUBCASE("codemode settings defaults, merge, zero budget, and validation") {
+    const auto def = ld(false);
+    CHECK(def.diagnostics.empty());
+    CHECK(def.merged.codemode.mode == "on");
+    CHECK(def.merged.codemode.inline_budget == 3000U);
+
+    wu(R"({"codemode":{"mode":"only","inline_budget":1500}})");
+    wp(R"({"codemode":{"inline_budget":0}})");
+    const auto untrusted = ld(false);
+    CHECK(untrusted.diagnostics.empty());
+    CHECK(untrusted.merged.codemode.mode == "only");
+    CHECK(untrusted.merged.codemode.inline_budget == 1500U);
+
+    const auto trusted = ld(true);
+    CHECK(trusted.diagnostics.empty());
+    CHECK(trusted.merged.codemode.mode == "only");
+    CHECK(trusted.merged.codemode.inline_budget == 0U);
+
+    wp(R"({"codemode":{"mode":"on"}})");
+    const auto mode_override = ld(true);
+    CHECK(mode_override.diagnostics.empty());
+    CHECK(mode_override.merged.codemode.mode == "on");
+    CHECK(mode_override.merged.codemode.inline_budget == 1500U);
+
+    wu(R"({"codemode":{"mode":"bogus","inline_budget":-5,"extra":true}})");
+    const auto bad = ld(false);
+    CHECK(bad.merged.codemode.mode == "on");
+    CHECK(bad.merged.codemode.inline_budget == 3000U);
+    for (std::string_view k :
+         {"codemode.mode", "codemode.inline_budget", "codemode.extra"}) {
+      CAPTURE(k);
+      CHECK(HasDiag(bad.diagnostics, Sev::kWarning, k));
+    }
+
+    wu(R"({"codemode":{"mode":123,"inline_budget":12.5}})");
+    const auto bad_types = ld(false);
+    CHECK(bad_types.merged.codemode.mode == "on");
+    CHECK(bad_types.merged.codemode.inline_budget == 3000U);
+    CHECK(HasDiag(bad_types.diagnostics, Sev::kWarning, "codemode.mode"));
+    CHECK(HasDiag(bad_types.diagnostics, Sev::kWarning,
+                  "codemode.inline_budget"));
+  }
+
   SUBCASE("deep-merges providers, headers, thinking levels, tools, TUI") {
     wu(R"({"default_tools":["read","edit","write"],"http_proxy":"","providers":{"gw":{"protocol":"","base_url":"http://127.0.0.1:4000/v1","api_key_env":"GW_KEY","extra_headers":{"X-User":"1","X-Shared":"user"},"prompt_cache_scope":"SESSION","models":[{"id":"m1","context_window":-100,"max_output_tokens":-5,"pricing":{"input_per_million":-2.0,"output_per_million":5.0,"cache_write_1h_per_million":-1.0}}]}},"tui":{"model_thinking_levels":{"a/m1":"high","shared/m":"low"},"quiet_startup":true,"fullscreen_wheel_scroll_lines":"auto","branch_summary":{"reserve_tokens":10000,"skip_prompt":true},"terminal":{"show_images":false,"image_width_cells":80,"images":"kitty"},"images":{"auto_resize":false,"block_images":true},"markdown":{"code_block_indent":"    ","mermaid":"final"}}})");
     wp(R"({"default_tools":["+grep","-write"],"providers":{"gw":{"extra_headers":{"X-Project":"2","X-Shared":"proj"}}},"tui":{"model_thinking_levels":{"b/m2":"medium","shared/m":"xhigh"},"branch_summary":{"reserve_tokens":20000},"terminal":{"image_width_cells":50},"markdown":{"mermaid":"off"}}})");

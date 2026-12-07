@@ -51,6 +51,8 @@ class SessionChannel {
     std::vector<std::string> tools{};
     // `--exclude-tools` / `-xt` values (comma-separated exclusions).
     std::vector<std::string> exclude_tools{};
+    // `--codemode-mode <on|only>` explicit CLI override.
+    std::optional<std::string> codemode_mode{};
     // `--no-builtin-tools` / `-nbt`.
     bool no_builtin_tools{false};
     // `--no-tools` / `-nt`.

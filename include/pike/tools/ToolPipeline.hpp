@@ -90,7 +90,20 @@ struct BashConfig {
   std::uint64_t spill_tail_bytes{std::uint64_t{13} * 1024U * 1024U};
 };
 
+enum class CodemodeMode : std::uint8_t {
+  kOn = 0,
+  kOnly,
+};
+
 struct CodemodeConfig {
+  // Exposure mode when `codemode` is active (`kOn`: direct tools stay declared
+  // with `Codemode:` hints; `kOnly`: callable direct tools are hidden from
+  // top-level declarations and listed inside `codemode`'s description up to
+  // `inline_budget`, while `model-only` tools remain declared directly).
+  CodemodeMode mode{CodemodeMode::kOn};
+  // Estimated token budget (~4 chars/token) for inline tool declarations in
+  // `codemode`'s description when `mode == kOnly`. Zero omits inline docs.
+  std::size_t inline_budget{3'000U};
   // Maximum concurrent in-flight nested tool calls per Script Execution
   // (`read_only` calls run concurrently up to this cap; non-`read_only` calls
   // serialize on the host). Zero falls back to the default (8).
@@ -135,6 +148,10 @@ struct ToolSelectionOptions {
   std::optional<std::vector<std::string>> cli_tools{};
   std::vector<std::string> exclude_tools{};
   std::optional<std::vector<std::string>> settings_default_tools{};
+  // Implicitly activates `codemode` (for example from `--codemode-mode only`)
+  // unless disabled by `no_tools`, `no_builtin_tools`, `exclude_tools`, or an
+  // explicit `-codemode` CLI modifier.
+  bool implicit_activate_codemode{false};
 };
 
 // Returns the concise system-prompt one-line summary for a built-in tool name
