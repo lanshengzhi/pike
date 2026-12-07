@@ -166,13 +166,18 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
 template <typename ImplT>
 pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
                                         const detail::ToolSpec& spec) {
-  return pike::ai::ToolSchema{
+  pike::ai::ToolSchema schema{
       .name = std::string{spec.name},
       .description = spec.kind == detail::ToolKind::kCodemode
                          ? impl.BuildCodemodeToolDescription()
                          : std::string{spec.description},
       .parameters_json = std::string{impl.ParametersSchemaFor(spec)},
   };
+  if (spec.kind == detail::ToolKind::kCodemode) {
+    schema.openai_lark_grammar =
+        std::string{detail::CodemodeFreeformLarkGrammar()};
+  }
+  return schema;
 }
 
 template <typename ImplT>

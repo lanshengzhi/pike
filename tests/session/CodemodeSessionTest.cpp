@@ -215,3 +215,154 @@ TEST_CASE("SessionCoordinator: live Script Execution progress, zero orphans") {
   CHECK(det.calls[1].name == "bash");
   CHECK(det.calls[2].name == "write");
 }
+
+TEST_CASE(
+    "SessionCoordinator: codemode Freeform grammar persists across JSONL "
+    "resume and hashes into prefix routing key") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  TempDir ws;
+  TempSessionDir sess_dir;
+  std::vector<std::string> recorded_bodies;
+  std::size_t turn_idx = 0U;
+
+  testing::LoopbackHttpServer srv(
+      loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+        auto p = testing::ParseRecordedRequest(raw);
+        recorded_bodies.push_back(p.body);
+        const std::size_t idx = turn_idx++;
+        if (idx == 0U) {
+          return sse::StreamBuilder{}
+              .Data(
+                  R"({"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_e2e","call_id":"call_e2e_1","name":"codemode","input":""}})")
+              .Data(
+                  R"({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_e2e","delta":"// @options: {\"timeout_ms\": 5000}\nreturn 21 * 2;"})")
+              .Data(
+                  R"({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_e2e","call_id":"call_e2e_1","name":"codemode","input":"// @options: {\"timeout_ms\": 5000}\nreturn 21 * 2;"}})")
+              .ResponsesCompleted()
+              .Response();
+        }
+        return sse::StreamBuilder{}
+            .ResponsesTextDelta(idx == 1U ? "done-turn-1" : "done-turn-2")
+            .ResponsesCompleted()
+            .Response();
+      });
+  REQUIRE(srv.ok());
+
+  RuntimeConfig rt_cfg;
+  rt_cfg.providers["oai"] = {
+      .protocol = ProviderProtocol::kOpenAiResponses,
+      .base_url = srv.BaseUrl(),
+      .api_key = "sk-oai",
+  };
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(rt_cfg));
+
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = ws.Path(),
+       .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
+  const auto cm_schema = FindToolSchema(pipeline, "codemode");
+  REQUIRE(cm_schema.has_value());
+  REQUIRE(cm_schema->openai_lark_grammar.has_value());
+
+  // Turn 1 in a durable JSONL session.
+  std::string turn1_cache_key;
+  {
+    auto coord =
+        OpenDurableSession(loop, rt, pipeline,
+                           SessionOpenSpec::New("cm-freeform", sess_dir.path()),
+                           {.model = "oai/gpt-5.2-codex", .provider = "oai"});
+    REQUIRE(PromptSync(loop, *coord, "compute 21*2").has_value());
+    CHECK(LastAssistantText(coord->Snapshot()) == "done-turn-1");
+    const auto* tr = FindToolRecord(coord->Snapshot(), "call_e2e_1");
+    REQUIRE(tr != nullptr);
+    CHECK(tr->success);
+    CheckHas(tr->content, "42");
+  }
+  REQUIRE(recorded_bodies.size() == 2U);
+  const auto req0 = ParseJson(recorded_bodies[0]);
+  const auto req1 = ParseJson(recorded_bodies[1]);
+  turn1_cache_key =
+      std::string{req0.GetString("prompt_cache_key").value_or("")};
+  CHECK_FALSE(turn1_cache_key.empty());
+  CHECK(req1.GetString("prompt_cache_key") == turn1_cache_key);
+
+  // Resume session from JSONL and verify frozen ToolSchema grammar survives
+  // reload and turn 2 still serializes codemode as custom tool + replays
+  // custom_tool_call(_output).
+  {
+    auto resumed = OpenDurableSession(
+        loop, rt, pipeline, SessionOpenSpec::Continue(sess_dir.path()),
+        {.model = "oai/gpt-5.2-codex", .provider = "oai"});
+    const auto* gen_entry = FindRecord<SessionGenesisRecord>(
+        resumed->Snapshot(), [](const auto&) { return true; });
+    REQUIRE(gen_entry != nullptr);
+    REQUIRE(gen_entry->record != nullptr);
+    const auto& gen = std::get<SessionGenesisRecord>(*gen_entry->record);
+    const auto it =
+        std::ranges::find(gen.frozen_tools, "codemode", &ToolSchema::name);
+    REQUIRE(it != gen.frozen_tools.end());
+    REQUIRE(it->openai_lark_grammar.has_value());
+    CHECK(*it->openai_lark_grammar == *cm_schema->openai_lark_grammar);
+
+    REQUIRE(PromptSync(loop, *resumed, "follow up").has_value());
+    CHECK(LastAssistantText(resumed->Snapshot()) == "done-turn-2");
+  }
+  REQUIRE(recorded_bodies.size() == 3U);
+  const auto req2 = ParseJson(recorded_bodies[2]);
+  CHECK(req2.GetString("prompt_cache_key") == turn1_cache_key);
+  const auto* tools_arr = req2.GetArray("tools");
+  REQUIRE(tools_arr != nullptr);
+  bool found_custom_codemode = false;
+  for (const auto& t : *tools_arr) {
+    if (t.GetString("name") == "codemode") {
+      found_custom_codemode = true;
+      CHECK(t.GetString("type") == "custom");
+      CHECK(JsonPath(t, "format").GetString("syntax") == "lark");
+    }
+  }
+  CHECK(found_custom_codemode);
+  const auto* in_arr = req2.GetArray("input");
+  REQUIRE(in_arr != nullptr);
+  bool saw_custom_call = false;
+  bool saw_custom_out = false;
+  for (const auto& item : *in_arr) {
+    if (item.GetString("type") == "custom_tool_call" &&
+        item.GetString("call_id") == "call_e2e_1") {
+      saw_custom_call = true;
+      CHECK(item.GetString("input") ==
+            "// @options: {\"timeout_ms\": 5000}\nreturn 21 * 2;");
+    }
+    if (item.GetString("type") == "custom_tool_call_output" &&
+        item.GetString("call_id") == "call_e2e_1") {
+      saw_custom_out = true;
+      CheckHas(item.GetString("output").value_or(""), "42");
+    }
+  }
+  CHECK(saw_custom_call);
+  CHECK(saw_custom_out);
+
+  // Prefix routing key changes when a ToolSchema carries openai_lark_grammar
+  // vs omitting it.
+  ToolPipeline pipe_no_gram{loop, {.workspace_root = ws.Path()}};
+  ToolPipeline pipe_with_gram{loop, {.workspace_root = ws.Path()}};
+  DynamicTool base_tool = MakeStaticDynamicTool("custom_dsl", "ok");
+  DynamicTool gram_tool = base_tool;
+  gram_tool.schema.openai_lark_grammar = "start: /[a-z]+/\n";
+  REQUIRE(pipe_no_gram.RegisterTool(base_tool).has_value());
+  REQUIRE(pipe_with_gram.RegisterTool(gram_tool).has_value());
+
+  auto mock =
+      ModelRuntime::CreateMock({.turns = {TextTurn("ok-a"), TextTurn("ok-b")}});
+  auto sa = OpenInMemorySession(loop, mock, pipe_no_gram, "rk-no-gram",
+                                {.model = "mock-model"});
+  auto sb = OpenInMemorySession(loop, mock, pipe_with_gram, "rk-with-gram",
+                                {.model = "mock-model"});
+  REQUIRE(PromptSync(loop, *sa, "hi").has_value());
+  REQUIRE(PromptSync(loop, *sb, "hi").has_value());
+  const auto mreqs = mock.Inference().RecordedRequests();
+  REQUIRE(mreqs.size() == 2U);
+  CHECK_FALSE(mreqs[0].cache.routing_key.empty());
+  CHECK_FALSE(mreqs[1].cache.routing_key.empty());
+  CHECK(mreqs[0].cache.routing_key != mreqs[1].cache.routing_key);
+}

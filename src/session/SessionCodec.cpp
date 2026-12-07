@@ -568,6 +568,9 @@ void WriteToolSchemasField(pike::json::Writer& writer, std::string_view key,
     writer.Field("name", t.name);
     writer.Field("description", t.description);
     WriteRawJsonOrEmptyObjectField(writer, "parameters", t.parameters_json);
+    if (t.openai_lark_grammar.has_value() && !t.openai_lark_grammar->empty()) {
+      writer.Field("openaiLarkGrammar", *t.openai_lark_grammar);
+    }
     writer.EndObject();
   }
   writer.EndArray();
@@ -590,10 +593,15 @@ std::vector<pike::ai::ToolSchema> DecodeToolSchemas(pike::json::View view) {
     if (const pike::json::View p = item.Find("parameters"); p && !p.IsNull()) {
       params_json = p.AsRawJson();
     }
+    std::optional<std::string> openai_lark_grammar;
+    if (const auto g = item.GetString("openaiLarkGrammar"); g && !g->empty()) {
+      openai_lark_grammar = std::string{*g};
+    }
     out.push_back({
         .name = std::string{name},
         .description = std::string{item.GetString("description").value_or("")},
         .parameters_json = std::move(params_json),
+        .openai_lark_grammar = std::move(openai_lark_grammar),
     });
   }
   return out;

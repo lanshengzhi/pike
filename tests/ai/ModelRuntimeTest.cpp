@@ -1116,6 +1116,265 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
   }
 }
 
+TEST_CASE(
+    "ModelRuntime::FromConfig: OpenAI Responses custom tool grammar & "
+    "cross-adapter parity") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::string last_body;
+  std::size_t request_count = 0U;
+  std::function<HttpResponseScript(std::string_view)> responder;
+  LoopbackHttpServer srv(loop, [&](std::string_view raw) -> HttpResponseScript {
+    ++request_count;
+    auto p = ParseRecordedRequest(raw);
+    last_body = p.body;
+    if (responder) return responder(p.target);
+    return {.status = 404, .chunks = {"not found"}};
+  });
+  REQUIRE(srv.ok());
+
+  RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl());
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  const std::string kGrammar =
+      "start: options_source | plain_source\n"
+      "options_source: OPTIONS_LINE NEWLINE SOURCE\n"
+      "plain_source: SOURCE\n"
+      "\n"
+      "OPTIONS_LINE: /[ \\t]*\\/\\/ @options:[^\\r\\n]*/\n"
+      "NEWLINE: /\\r?\\n/\n"
+      "SOURCE: /[\\s\\S]+/\n";
+  const ToolSchema read_tool{
+      .name = "read",
+      .description = "Read a file",
+      .parameters_json =
+          R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})",
+  };
+  const ToolSchema codemode_tool{
+      .name = "codemode",
+      .description = "Run JavaScript",
+      .parameters_json =
+          R"({"type":"object","properties":{"code":{"type":"string"},"timeout_ms":{"type":"integer"},"max_output_tokens":{"type":"integer"}},"required":["code"]})",
+      .openai_lark_grammar = kGrammar,
+  };
+  const std::vector<ToolSchema> tools{read_tool, codemode_tool};
+  const std::string raw_js = "// @options: {\"timeout_ms\": 5000}\nreturn 42;";
+
+  SUBCASE(
+      "OpenAI Responses serializes custom tool, decodes custom_tool_call, and "
+      "replays custom_tool_call_output") {
+    responder = [&](std::string_view target) -> HttpResponseScript {
+      REQUIRE(target == "/v1/responses");
+      return sse::StreamBuilder{}
+          .Data(
+              R"({"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_cm_1","name":"codemode","input":""}})")
+          .Data(
+              R"({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_1","delta":"// @options: {\"timeout_ms\": 5000}\n"})")
+          .Data(
+              R"({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_1","delta":"return 42;"})")
+          .Data(
+              R"({"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"ctc_1","input":"// @options: {\"timeout_ms\": 5000}\nreturn 42;"})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_cm_1","name":"codemode","input":"// @options: {\"timeout_ms\": 5000}\nreturn 42;"}})")
+          .ResponsesCompleted()
+          .Response();
+    };
+
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt,
+                       {.model = "oai/gpt-5.2-codex",
+                        .system = "sys",
+                        .messages = {User("run script")},
+                        .tools = tools},
+                       &col)
+                .has_value());
+
+    // Wire serialization of tools[]: function vs custom grammar tool.
+    const auto req1 = ParseJson(last_body);
+    const auto& wire_tools = RequireArray(req1, "tools", 2U);
+    CHECK(wire_tools[0].GetString("type") == "function");
+    CHECK(wire_tools[0].GetString("name") == "read");
+    CHECK(wire_tools[0].Contains("parameters"));
+    CHECK_FALSE(wire_tools[0].Contains("format"));
+
+    CHECK(wire_tools[1].GetString("type") == "custom");
+    CHECK(wire_tools[1].GetString("name") == "codemode");
+    CHECK(wire_tools[1].GetString("description") == "Run JavaScript");
+    CHECK_FALSE(wire_tools[1].Contains("parameters"));
+    const auto& fmt = RequireField(wire_tools[1], "format");
+    CHECK(fmt.GetString("type") == "grammar");
+    CHECK(fmt.GetString("syntax") == "lark");
+    CHECK(fmt.GetString("definition") == kGrammar);
+
+    // Decoded ToolCall wraps raw JS in {"code":"..."} for lossless storage.
+    CHECK(col.finish == FinishReason::kToolCalls);
+    CHECK(col.tool_call_arg_deltas >= 2U);
+    REQUIRE(col.calls.size() == 1U);
+    CHECK(col.calls[0].id == "call_cm_1");
+    CHECK(col.calls[0].name == "codemode");
+    const auto decoded_args = ParseJson(col.calls[0].arguments);
+    CHECK(decoded_args.GetString("code") == raw_js);
+
+    // Multi-turn replay unwraps code into custom_tool_call + emits
+    // custom_tool_call_output, while keeping read as function_call(_output).
+    responder = [&](std::string_view) {
+      return sse::StreamBuilder{}.ResponsesCompleted().Response();
+    };
+    REQUIRE(StreamSync(
+                loop, rt,
+                {.model = "oai/gpt-5.2-codex",
+                 .system = "sys",
+                 .messages =
+                     {User("run script"),
+                      Asst({ToolUse("call_cm_1", "codemode",
+                                    col.calls[0].arguments),
+                            ToolUse("call_rd_1", "read", R"({"path":"a.txt"})"),
+                            ToolUse("call_cm_raw", "codemode", "return 7;")}),
+                      Tool("call_cm_1", "[codemode completed] 42"),
+                      Tool("call_rd_1", "file body"),
+                      Tool("call_cm_raw", "[codemode completed] 7")},
+                 .tools = tools})
+                .has_value());
+
+    const auto req2 = ParseJson(last_body);
+    const auto& in = RequireArray(req2, "input", 7U);
+    CHECK(in[1].GetString("type") == "custom_tool_call");
+    CHECK(in[1].GetString("call_id") == "call_cm_1");
+    CHECK(in[1].GetString("name") == "codemode");
+    CHECK(in[1].GetString("input") == raw_js);
+    CHECK_FALSE(in[1].Contains("arguments"));
+
+    CHECK(in[2].GetString("type") == "function_call");
+    CHECK(in[2].GetString("call_id") == "call_rd_1");
+    CHECK(in[2].GetString("arguments") == R"({"path":"a.txt"})");
+
+    CHECK(in[3].GetString("type") == "custom_tool_call");
+    CHECK(in[3].GetString("call_id") == "call_cm_raw");
+    CHECK(in[3].GetString("input") == "return 7;");
+
+    CHECK(in[4].GetString("type") == "custom_tool_call_output");
+    CHECK(in[4].GetString("call_id") == "call_cm_1");
+    CHECK(in[4].GetString("output") == "[codemode completed] 42");
+
+    CHECK(in[5].GetString("type") == "function_call_output");
+    CHECK(in[5].GetString("call_id") == "call_rd_1");
+    CHECK(in[5].GetString("output") == "file body");
+
+    CHECK(in[6].GetString("type") == "custom_tool_call_output");
+    CHECK(in[6].GetString("call_id") == "call_cm_raw");
+    CHECK(in[6].GetString("output") == "[codemode completed] 7");
+
+    // Deltas-only custom_tool_call without input on output_item.done still
+    // reconstructs the complete raw JS source.
+    responder = [&](std::string_view) {
+      return sse::StreamBuilder{}
+          .Data(
+              R"({"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","call_id":"call_cm_2","name":"codemode"}})")
+          .Data(
+              R"({"type":"response.custom_tool_call_input.delta","output_index":0,"delta":"return 'delta-only';"})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"call_cm_2","name":"codemode"}})")
+          .ResponsesCompleted()
+          .Response();
+    };
+    StreamEventCollector col2;
+    REQUIRE(StreamSync(loop, rt,
+                       {.model = "oai/gpt-5.2-codex",
+                        .messages = {User("go")},
+                        .tools = tools},
+                       &col2)
+                .has_value());
+    REQUIRE(col2.calls.size() == 1U);
+    CHECK(col2.calls[0].id == "call_cm_2");
+    CHECK(ParseJson(col2.calls[0].arguments).GetString("code") ==
+          "return 'delta-only';");
+  }
+
+  SUBCASE(
+      "Anthropic, Gemini, and OpenAI Chat ignore grammar and keep JSON Tool "
+      "Schema") {
+    responder = [&](std::string_view target) -> HttpResponseScript {
+      if (target == "/v1/messages")
+        return sse::StreamBuilder{}.AnthropicMessageStop().Response();
+      if (target.find(":streamGenerateContent") != std::string_view::npos)
+        return sse::StreamBuilder{}.GeminiStop().Response();
+      if (target == "/v1/chat/completions")
+        return sse::StreamBuilder{}.ChatDone().Response();
+      return {.status = 404, .chunks = {"not found"}};
+    };
+    const std::string wrapped_args =
+        R"({"code":"// @options: {\"timeout_ms\": 5000}\nreturn 42;"})";
+    const std::vector<ModelMessage> history = {
+        User("run"), Asst({ToolUse("cm_1", "codemode", wrapped_args)}),
+        Tool("cm_1", "42")};
+
+    // Anthropic
+    {
+      REQUIRE(StreamSync(loop, rt,
+                         {.model = "ant/claude-sonnet-4",
+                          .messages = history,
+                          .tools = tools})
+                  .has_value());
+      const auto d = ParseJson(last_body);
+      const auto& t = RequireArray(d, "tools", 2U)[1];
+      CHECK(t.GetString("name") == "codemode");
+      CHECK(t.Contains("input_schema"));
+      CHECK_FALSE(t.Contains("format"));
+      CHECK_FALSE(t.Contains("type"));
+      CHECK(JsonPath(d, "messages", 1U, "content", 0U, "input")
+                .GetString("code") == raw_js);
+    }
+    // Gemini
+    {
+      REQUIRE(StreamSync(loop, rt,
+                         {.model = "gem/gemini-2.5-pro",
+                          .messages = history,
+                          .tools = tools})
+                  .has_value());
+      const auto d = ParseJson(last_body);
+      const auto& fn = JsonPath(d, "tools", 0U, "functionDeclarations", 1U);
+      CHECK(fn.GetString("name") == "codemode");
+      CHECK(fn.Contains("parameters"));
+      CHECK_FALSE(fn.Contains("format"));
+      CHECK(JsonPath(d, "contents", 1U, "parts", 0U, "functionCall", "args")
+                .GetString("code") == raw_js);
+    }
+    // OpenAI Chat Completions
+    {
+      REQUIRE(
+          StreamSync(
+              loop, rt,
+              {.model = "gw/local-chat", .messages = history, .tools = tools})
+              .has_value());
+      const auto d = ParseJson(last_body);
+      const auto& t = RequireArray(d, "tools", 2U)[1];
+      CHECK(t.GetString("type") == "function");
+      CHECK_FALSE(t.Contains("format"));
+      CHECK(JsonPath(t, "function").GetString("name") == "codemode");
+      CHECK(JsonPath(t, "function").Contains("parameters"));
+      CHECK(JsonPath(d, "messages", 1U, "tool_calls", 0U, "function")
+                .GetString("arguments") == wrapped_args);
+    }
+  }
+
+  SUBCASE(
+      "OpenAI Responses upstream rejection of custom tool performs no implicit "
+      "downgrade retry") {
+    request_count = 0U;
+    responder = [&](std::string_view) {
+      return sse::JsonResponse(
+          R"({"error":{"type":"invalid_request_error","message":"custom tools are not supported by this endpoint"}})",
+          400, {}, "Bad Request");
+    };
+    const Status st = StreamSync(loop, rt,
+                                 {.model = "oai/gpt-5.2-codex",
+                                  .messages = {User("run")},
+                                  .tools = tools});
+    CHECK_FALSE(st.has_value());
+    CHECK(request_count == 1U);
+  }
+}
+
 TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
