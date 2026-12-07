@@ -16,11 +16,15 @@ Read this before interpreting a result. The numbers at the bottom are a sanity c
 | R20/R46/R139 | Cold load and `get_messages` on real 20.3 / 45.8 / 138.9 MB JSONL sessions | `scripts/bench/bench_jsonl.py` (`--suite jsonl`) |
 | D1 | Cold (`--no-daemon`) vs `--daemon=on` warm-start readiness latency and PSS (`-p`, `--mode json`, `--mode rpc`) | `scripts/bench/bench_daemon.py` (`--suite daemon`) |
 | N1 | Native `grep`/`find` tool latency across 7 workloads on a deterministic 600-file + 180-ignored-file fixture | `scripts/bench/bench_search.py` (`--suite search`) |
+| CM1–CM4 | Offline `codemode` multi-tool aggregation (`find`+`grep`+`read` join, 24-file concurrent `read` fan-out, `grep`+`read`+`edit`+`bash` verify pipeline, mixed missing-file/non-zero-exit error recovery) | `scripts/bench/bench_codemode.py` (`--suite codemode`) |
+| CM5 | Offline 1-turn `codemode` (`find`+`grep`+8×`read`) vs 10-turn direct serial RPC tool calls (turn count, `tool_exec_ms`, `turn_e2e_ms`) | `scripts/bench/bench_codemode.py` (`--suite codemode`) |
 | S1 | Cross-session T01 prompt-cache reuse in the same cwd | live `-p --mode json` / RPC driver, target repo worktree |
 | S3 | Three-turn RPC continuous development, including a fresh worktree (and `--daemon-key` warm reuse) | live RPC driver, target repo worktree |
 | S4 | Representative codebase search + targeted edit + verification (native `grep`/`find` vs shell search) | live `-p --mode json` / RPC driver, target repo worktree |
 | T1 | Tool output spill boundaries (50 MB / 5 MB / 20 MB) | live RPC driver, isolated config |
-| C1 | ~54-file structured aggregation, guided (`--tools +codemode`) vs plain prompt | live RPC driver, target repo |
+| C1 | ~54-file structured aggregation: 4 arms (`pike` default, `pike +codemode` unguided, `pike +codemode` guided, `pi` clean) | `scripts/bench/bench_tools.py --only c1` |
+| C2 | Multi-tool read-only cross-reference (`find`+`grep`+`read`) on a deterministic 24-package fixture: 4 arms (default, `+codemode` unguided, `+codemode` guided, `pi` clean) | `scripts/bench/bench_tools.py --only c2` |
+| C3 | Multi-tool search → batch `edit` → `bash` verify on disposable per-arm fixtures (checks JSON + disk mutations): 4 arms | `scripts/bench/bench_tools.py --only c3` |
 | F1–F5 | Daily C++ development on FTXUI: source location, feature + hidden GTest, bug fix, 3-turn RPC dev, 42-file aggregation | live RPC driver, FTXUI worktree |
 | AP20 | 20 agent tasks through `--mode agents` vs 20 `--mode rpc` processes | loopback SSE harness, `pike::agents::AgentPool` |
 
@@ -32,7 +36,7 @@ For live scenarios, pin `pi/magpie/opencode-go/deepseek-v4.1-flash` with thinkin
 - **Total resize bytes can lie**: an arm that drops frames writes less. Compare bytes per rendered frame alongside frames rendered.
 - **Peak vs steady PSS** answer different questions. A transient spike matters for OOM; steady PSS matters for long sessions. Report both.
 - **Daemon arm accounting**: report client PSS/CPU and resident daemon PSS/CPU separately, and check `pike daemon status --json` `requests_handled` before/after each run so silent `auto` fallback cannot masquerade as warm routing.
-- **Default tool exposure**: Pike defaults to 6 built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`; plus `bash_stop` in RPC) with `codemode` opt-in (`default_active = false`). Keep `codemode` off for default comparisons and pass `--tools +codemode` only when benchmarking scripted aggregation (`C1`).
+- **Default tool exposure & codemode arms**: Pike defaults to 6 built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`; plus `bash_stop` in RPC) with `codemode` opt-in (`default_active = false`). Keep `codemode` off for default non-codemode comparisons, and evaluate multi-tool aggregation via `--suite codemode` (`CM1`–`CM5`) and `C1`–`C3` (`--only codemode`) with **both** unguided (`--tools +codemode`, plain prompt) and guided (`--tools +codemode` + prompt guidance) arms so natural adoption rate, turn reduction, and accuracy are reported separately.
 - **Self CPU excludes child work.** Compilation and test subprocess CPU belong to the tool, not the harness; subtract or report separately. Linux `/proc/<pid>/stat` ticks at `10 ms` (`HZ=100`), so `0.0 ms` means `< 10 ms`.
 - **Three repeats, median.** TUI byte counts occasionally shift one frame with host load; a single run is not evidence.
 - **Cache hit needs two numbers.** Fresh-cwd and same-cwd hits differ; report both, note whether a warmup primed the static prefix before S1, and note that the provider may cap or route prefix reuse independently of byte-identical prefixes.

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Pike (Release, 4169f24) vs Pi Clean Supplemental Benchmark Harness (v3):
-  - C1: codemode multi-file structured aggregation (3 arms, serial)
+"""Pike vs Pi Clean Supplemental Benchmark Harness:
+  - C1: codemode multi-file structured aggregation (4 arms: default, unguided, guided, pi)
+  - C2: codemode multi-tool read-only cross-reference (find + grep + read + bash, 4 arms)
+  - C3: codemode multi-tool search -> batch edit -> verify pipeline (4 arms, disposable fixtures)
   - T1: read & bash extreme boundary stress tests (50MB log, 5MB single-line, 20MB bash spill)
   - L1: 10MB & 20MB JSONL cold-load recovery (pure offline, 3 repeats each)
 """
@@ -23,8 +25,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from .bench_search import generate_fixture_repo
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
 except ImportError:  # Direct execution: python3 scripts/bench/bench_tools.py
+    from bench_search import generate_fixture_repo
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
@@ -65,6 +69,7 @@ def common_args(
         return [
             PIKE_BIN,
             "--agent-dir", str(TMP_ROOT / "pike-agent"),
+            "--no-daemon",
             "--no-context-files", "--no-approve",
             "--mode",
             mode,
@@ -1266,8 +1271,9 @@ def run_c1() -> dict[str, Any]:
 
     arms = [
         ("C1_arm1_pike_default", "pike", base_prompt, []),
-        ("C1_arm2_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
-        ("C1_arm3_pi_clean_default", "pi_clean", base_prompt, []),
+        ("C1_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
+        ("C1_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
+        ("C1_arm4_pi_clean_default", "pi_clean", base_prompt, []),
     ]
 
     arm_results: dict[str, Any] = {}
@@ -1298,6 +1304,279 @@ def run_c1() -> dict[str, Any]:
     return {"ground_truth": gt, "arms": arm_results}
 
 
+# ==============================================================================
+# Helper: Extract JSON block from agent final answer
+# ==============================================================================
+def _extract_answer_json(answer_text: str) -> dict[str, Any] | None:
+    parsed_json = None
+    m = re.search(r"```json\s*(\{.*?\})\s*```", answer_text, flags=re.S)
+    if m:
+        try:
+            parsed_json = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            parsed_json = None
+    if parsed_json is None:
+        first = answer_text.find("{")
+        last = answer_text.rfind("}")
+        if first != -1 and last > first:
+            try:
+                parsed_json = json.loads(answer_text[first : last + 1])
+            except json.JSONDecodeError:
+                parsed_json = None
+    return parsed_json if isinstance(parsed_json, dict) else None
+
+
+# ==============================================================================
+# Scenario C2: codemode Multi-Tool Read-Only Cross-Reference (4 Arms, serial)
+#   Combines find + grep + concurrent read across a deterministic multi-package
+#   fixture repo (independent of --work-repo layout).
+# ==============================================================================
+def compute_c2_ground_truth(fixture_root: Path) -> dict[str, Any]:
+    hpp_files = sorted(
+        p for p in fixture_root.rglob("*.hpp")
+        if "build" not in p.parts and "node_modules" not in p.parts
+    )
+    cpp_files = sorted(
+        p for p in fixture_root.rglob("*.cpp")
+        if "build" not in p.parts and "node_modules" not in p.parts
+    )
+    sentinel_pkgs: set[str] = set()
+    for f in hpp_files:
+        txt = f.read_text(encoding="utf-8")
+        if "kHeaderSentinelToken" in txt:
+            sentinel_pkgs.add(f.relative_to(fixture_root).parts[1])
+
+    needle_cpp_count = 0
+    alpha_pkgs: set[str] = set()
+    for f in cpp_files:
+        txt = f.read_text(encoding="utf-8")
+        if "PIKE_SEARCH_NEEDLE_LITERAL" in txt:
+            needle_cpp_count += 1
+        if re.search(r"dispatch_handler_[0-9]{2}_alpha\b", txt):
+            alpha_pkgs.add(f.relative_to(fixture_root).parts[1])
+
+    pkg00_lines = 0
+    for ext in ("*.hpp", "*.cpp"):
+        for f in sorted((fixture_root / "packages" / "pkg_00").rglob(ext)):
+            pkg00_lines += len(f.read_text(encoding="utf-8").splitlines())
+
+    return {
+        "total_hpp_files": len(hpp_files),
+        "sentinel_packages": sorted(sentinel_pkgs),
+        "needle_cpp_count": needle_cpp_count,
+        "alpha_handler_packages": sorted(alpha_pkgs),
+        "pkg_00_total_lines": pkg00_lines,
+    }
+
+
+def score_c2_answer(answer_text: str, gt: dict[str, Any]) -> dict[str, Any]:
+    parsed = _extract_answer_json(answer_text)
+    checks: dict[str, Any] = {
+        "parsed_json": parsed is not None,
+        "total_hpp_files_exact": False,
+        "sentinel_packages_exact": False,
+        "needle_cpp_count_exact": False,
+        "alpha_handler_packages_exact": False,
+        "pkg_00_total_lines_exact": False,
+    }
+    if parsed is not None:
+        checks["total_hpp_files_exact"] = parsed.get("total_hpp_files") == gt["total_hpp_files"]
+        sp = parsed.get("sentinel_packages")
+        if isinstance(sp, list):
+            checks["sentinel_packages_exact"] = sorted(str(x) for x in sp) == gt["sentinel_packages"]
+        checks["needle_cpp_count_exact"] = parsed.get("needle_cpp_count") == gt["needle_cpp_count"]
+        ap = parsed.get("alpha_handler_packages")
+        if isinstance(ap, list):
+            checks["alpha_handler_packages_exact"] = sorted(str(x) for x in ap) == gt["alpha_handler_packages"]
+        checks["pkg_00_total_lines_exact"] = parsed.get("pkg_00_total_lines") == gt["pkg_00_total_lines"]
+
+    score_keys = [
+        "total_hpp_files_exact",
+        "sentinel_packages_exact",
+        "needle_cpp_count_exact",
+        "alpha_handler_packages_exact",
+        "pkg_00_total_lines_exact",
+    ]
+    passed = sum(1 for k in score_keys if checks[k])
+    checks["score"] = f"{passed}/{len(score_keys)}"
+    checks["score_pct"] = round(passed / len(score_keys) * 100.0, 1)
+    checks["extracted"] = parsed
+    return checks
+
+
+def run_c2() -> dict[str, Any]:
+    fixture_root = FIXTURES_DIR / "c2_repo"
+    if fixture_root.exists():
+        shutil.rmtree(fixture_root)
+    generate_fixture_repo(fixture_root)
+    gt = compute_c2_ground_truth(fixture_root)
+    print(
+        f"[C2] Ground truth: hpp={gt['total_hpp_files']}, sentinel_pkgs={len(gt['sentinel_packages'])}, "
+        f"needle_cpp={gt['needle_cpp_count']}, alpha_pkgs={len(gt['alpha_handler_packages'])}, "
+        f"pkg_00_lines={gt['pkg_00_total_lines']}",
+        flush=True,
+    )
+
+    base_prompt = (
+        "请对当前仓库（遵循 `.gitignore`，排除 `build/` 和 `node_modules/`，只读不要修改任何文件）进行跨文件多维度交叉分析，"
+        "精确计算以下 5 项指标：\n"
+        "1. `total_hpp_files`: 仓库中所有被跟踪 `.hpp` 文件总数\n"
+        "2. `sentinel_packages`: 头文件（`.hpp`）中包含 `kHeaderSentinelToken` 的包名列表（如 `pkg_00`，去重并按字典序排序）\n"
+        "3. `needle_cpp_count`: 包含字面量 `PIKE_SEARCH_NEEDLE_LITERAL` 的 `.cpp` 文件总数\n"
+        "4. `alpha_handler_packages`: `.cpp` 文件中包含 `dispatch_handler_XX_alpha`（两位数字）的包名列表（去重并按字典序排序）\n"
+        "5. `pkg_00_total_lines`: `packages/pkg_00` 下所有 `.hpp` 与 `.cpp` 文件的总行数之和\n\n"
+        "最终回答请仅输出一个标准 ```json ... ``` 代码块，包含键名："
+        "`total_hpp_files`、`sentinel_packages`、`needle_cpp_count`、`alpha_handler_packages`、`pkg_00_total_lines`。"
+    )
+    guided_suffix = (
+        "\n\n执行方式要求：请优先使用 `codemode` 工具编写一段 JavaScript 脚本，"
+        "在沙箱内组合调用 `tools.find`、`tools.grep` 与并发 `tools.read({ path, structured: true })` 一次性完成多维度查询与聚合，"
+        "不要拆成多轮顶层工具调用。"
+    )
+
+    arms = [
+        ("C2_arm1_pike_default", "pike", base_prompt, []),
+        ("C2_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
+        ("C2_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
+        ("C2_arm4_pi_clean_default", "pi_clean", base_prompt, []),
+    ]
+
+    arm_results: dict[str, Any] = {}
+    for arm_id, profile, prompt, extra_args in arms:
+        print(f"[C2] Running {arm_id} ({profile})...", flush=True)
+        res = run_print_scenario(
+            scenario_id=arm_id,
+            profile=profile,
+            prompt=prompt,
+            cwd=str(fixture_root),
+            timeout_s=300,
+            extra_args=extra_args,
+        )
+        ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
+        res["accuracy"] = score_c2_answer(ans_text, gt)
+        arm_results[arm_id] = res
+        ag = res["agent"]
+        tok = ag["tokens"]
+        print(
+            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+            f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
+            f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
+            f"acc={res['accuracy']['score']}",
+            flush=True,
+        )
+
+    return {"ground_truth": gt, "arms": arm_results}
+
+
+# ==============================================================================
+# Scenario C3: codemode Multi-Tool Search -> Batch Edit -> Verify (4 Arms)
+#   Each arm runs in its own fresh disposable fixture copy.
+# ==============================================================================
+C3_TARGET_PACKAGES = [f"pkg_{i:02d}" for i in range(4)]
+
+
+def score_c3_answer(answer_text: str, repo_root: Path) -> dict[str, Any]:
+    parsed = _extract_answer_json(answer_text)
+    expected_files = [f"packages/{pkg}/README.md" for pkg in C3_TARGET_PACKAGES]
+
+    disk_targets_ok = True
+    for pkg in C3_TARGET_PACKAGES:
+        readme = repo_root / "packages" / pkg / "README.md"
+        txt = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+        if f"VERIFIED_TAG: {pkg}" not in txt:
+            disk_targets_ok = False
+            break
+
+    disk_others_untouched = True
+    for p in range(4, 24):
+        readme = repo_root / "packages" / f"pkg_{p:02d}" / "README.md"
+        txt = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+        if "VERIFIED_TAG:" in txt:
+            disk_others_untouched = False
+            break
+
+    checks: dict[str, Any] = {
+        "parsed_json": parsed is not None,
+        "edited_files_exact": False,
+        "verified_count_exact": False,
+        "disk_targets_ok": disk_targets_ok,
+        "disk_others_untouched": disk_others_untouched,
+    }
+    if parsed is not None:
+        ef = parsed.get("edited_files")
+        if isinstance(ef, list):
+            norm = sorted(str(x).lstrip("./") for x in ef)
+            checks["edited_files_exact"] = norm == expected_files
+        checks["verified_count_exact"] = parsed.get("verified_count") == len(C3_TARGET_PACKAGES)
+
+    score_keys = [
+        "edited_files_exact",
+        "verified_count_exact",
+        "disk_targets_ok",
+        "disk_others_untouched",
+    ]
+    passed = sum(1 for k in score_keys if checks[k])
+    checks["score"] = f"{passed}/{len(score_keys)}"
+    checks["score_pct"] = round(passed / len(score_keys) * 100.0, 1)
+    checks["extracted"] = parsed
+    return checks
+
+
+def run_c3() -> dict[str, Any]:
+    base_prompt = (
+        "请在当前仓库完成一次跨文件搜索、批量修改并验证的任务：\n"
+        "1. 定位 `packages/pkg_00` 到 `packages/pkg_03` 这 4 个包下的 `README.md` 文件（其他包的 `README.md` 不要修改）。\n"
+        "2. 在这 4 个 `README.md` 文件末尾各追加一行 `VERIFIED_TAG: <pkg_name>`（例如 `packages/pkg_00/README.md` 追加 `VERIFIED_TAG: pkg_00`）。\n"
+        "3. 修改完成后通过搜索或 shell 命令验证：恰好这 4 个文件包含各自对应的 `VERIFIED_TAG: <pkg_name>`，且其他包的 `README.md` 未被修改。\n\n"
+        "最终回答请仅输出一个标准 ```json ... ``` 代码块，包含键名：\n"
+        "- `edited_files`: 按字典序排列的已修改仓库相对路径列表\n"
+        "- `verified_count`: 验证通过的文件数量（整数）"
+    )
+    guided_suffix = (
+        "\n\n执行方式要求：请优先使用 `codemode` 工具编写一段 JavaScript 脚本，"
+        "在沙箱内串联调用 `tools.grep`/`tools.find`、`tools.read`、`tools.edit` 与 `tools.bash` 一次性完成定位、批量编辑与校验。"
+    )
+
+    arms = [
+        ("C3_arm1_pike_default", "pike", base_prompt, []),
+        ("C3_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
+        ("C3_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
+        ("C3_arm4_pi_clean_default", "pi_clean", base_prompt, []),
+    ]
+
+    arm_results: dict[str, Any] = {}
+    for arm_id, profile, prompt, extra_args in arms:
+        arm_repo = FIXTURES_DIR / f"c3_{arm_id}"
+        if arm_repo.exists():
+            shutil.rmtree(arm_repo)
+        generate_fixture_repo(arm_repo)
+        print(f"[C3] Running {arm_id} ({profile})...", flush=True)
+        res = run_print_scenario(
+            scenario_id=arm_id,
+            profile=profile,
+            prompt=prompt,
+            cwd=str(arm_repo),
+            timeout_s=300,
+            extra_args=extra_args,
+        )
+        ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
+        res["accuracy"] = score_c3_answer(ans_text, arm_repo)
+        arm_results[arm_id] = res
+        ag = res["agent"]
+        tok = ag["tokens"]
+        print(
+            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+            f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
+            f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
+            f"acc={res['accuracy']['score']}",
+            flush=True,
+        )
+
+    return {"target_packages": C3_TARGET_PACKAGES, "arms": arm_results}
+
+
 def get_env_info() -> dict[str, Any]:
     pike_ver = subprocess.check_output([PIKE_BIN, "--version"], text=True).strip()
     pike_sha = subprocess.check_output(["git", "-C", PIKE_REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
@@ -1321,20 +1600,46 @@ def get_env_info() -> dict[str, Any]:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser, "tools", work_repo=True)
-    parser.add_argument("--only", choices=["all", "l1", "t1", "c1"], default="all",
-                        help="t1 and c1 require a configured online provider")
+    parser.add_argument(
+        "--only",
+        choices=["all", "l1", "t1", "c1", "c2", "c3", "codemode"],
+        default="all",
+        help="t1/c1/c2/c3/codemode require a configured online provider",
+    )
     return parser.parse_args(argv)
+
+
+def seed_isolated_provider_configs(orig_home: Path, tmp_root: Path) -> None:
+    """Copy read-only provider/model configs into the isolated tmp_root without touching user home."""
+    pike_agent = tmp_root / "pike-agent"
+    pi_agent = tmp_root / "pi-agent"
+    xdg_pike = tmp_root / "home" / ".config" / "pike"
+    for d in (pike_agent, pi_agent, xdg_pike):
+        d.mkdir(parents=True, exist_ok=True)
+
+    for src, dst in (
+        (orig_home / ".config" / "pike" / "config.json", pike_agent / "config.json"),
+        (orig_home / ".config" / "pike" / "config.json", xdg_pike / "config.json"),
+        (orig_home / ".pi" / "agent" / "models.json", pike_agent / "models.json"),
+        (orig_home / ".pi" / "agent" / "models.json", pi_agent / "models.json"),
+        (orig_home / ".pi" / "agent" / "auth.json", pi_agent / "auth.json"),
+    ):
+        if src.is_file():
+            shutil.copy2(src, dst)
 
 
 def main(argv=None) -> None:
     global TMP_ROOT, FIXTURES_DIR, SESSIONS_DIR
     args = parse_args(argv)
     apply_common_args(sys.modules[__name__], args, work_repo=True)
+    orig_home = Path.home()
     TMP_ROOT = temporary_root(args.tmp_root, "pike-bench-tools-")
     FIXTURES_DIR = TMP_ROOT / "fixtures"
     SESSIONS_DIR = TMP_ROOT / "sessions"
     for name in ("pike-agent", "pi-agent"):
         (TMP_ROOT / name).mkdir(parents=True, exist_ok=True)
+    if args.only != "l1":
+        seed_isolated_provider_configs(orig_home, TMP_ROOT)
     isolate_home(TMP_ROOT)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -1350,8 +1655,14 @@ def main(argv=None) -> None:
         if args.only in ("all", "t1"):
             summary["T1"] = run_t1()
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-        if args.only in ("all", "c1"):
+        if args.only in ("all", "c1", "codemode"):
             summary["C1"] = run_c1()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.only in ("all", "c2", "codemode"):
+            summary["C2"] = run_c2()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.only in ("all", "c3", "codemode"):
+            summary["C3"] = run_c3()
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[DONE] Saved summary to {summary_path}", flush=True)
     finally:

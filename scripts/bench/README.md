@@ -32,14 +32,19 @@ python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baseli
 # Offline native grep/find tool execution latency on a deterministic generated fixture.
 python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v12.json
 
+# Offline codemode multi-tool aggregation (CM1-CM4) and 1-turn codemode vs 10-turn serial comparison (CM5).
+python3 scripts/bench/run_bench.py --suite codemode
+
 # Core offline scenarios: process startup, 10/20-way RPC concurrency, abort cleanup.
 python3 scripts/bench/run_bench.py --suite core
 
-# Synthetic 10/20 MiB JSONL plus tool-boundary stress (T1/C1 need an online provider).
+# Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (T1/C1-C3 need an online provider).
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode
+# Run only the live codemode scenarios (C1 bulk read, C2 multi-tool cross-reference, C3 search->batch edit->verify):
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only codemode
 ```
 
-`--suite all` runs `offline,tui,jsonl,daemon,search,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
+`--suite all` runs `offline,tui,jsonl,daemon,search,codemode,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
 
 Each harness also supports direct execution and `--help`, for example:
 
@@ -48,7 +53,7 @@ python3 scripts/bench/bench_core.py --scenario x1 --help
 python3 scripts/bench/bench_tools.py --only l1 --help
 ```
 
-Core `s1`-`s3` and tools `t1`/`c1` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and expect the relevant opencode source tree via `--work-repo`. Core's default `offline` scenario excludes them. Override the private provider/model with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL` and `PIKE_BENCH_THINKING` instead of editing the harnesses.
+Core `s1`-`s3` and tools `t1`/`c1`-`c3` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and `c1` expects the relevant opencode source tree via `--work-repo` (`c2` and `c3` use self-contained generated fixtures). Core's default `offline` scenario excludes them. Override the private provider/model with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL` and `PIKE_BENCH_THINKING` instead of editing the harnesses.
 
 ## Baseline comparison
 

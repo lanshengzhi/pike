@@ -34,8 +34,12 @@ class ParseArgsTest(unittest.TestCase):
         args = run_bench.parse_args(["--suite", "offline"])
         self.assertEqual(Path(args.pike_bin), run_bench.REPO_ROOT / "build" / "release" / "pike")
 
-    def test_daemon_and_search_suites_dispatch_to_scripts(self):
-        for suite, script_name in (("daemon", "bench_daemon.py"), ("search", "bench_search.py")):
+    def test_daemon_search_and_codemode_suites_dispatch_to_scripts(self):
+        for suite, script_name in (
+            ("daemon", "bench_daemon.py"),
+            ("search", "bench_search.py"),
+            ("codemode", "bench_codemode.py"),
+        ):
             args = run_bench.parse_args(["--suite", suite, "--", "--repeats", "3"])
             self.assertEqual(args.suite, suite)
             cmd, summary_path = run_bench.suite_command(suite, args, Path("/tmp/out"))
@@ -223,6 +227,84 @@ class SearchBenchUnitTest(unittest.TestCase):
         self.assertFalse(bench_search.verify_tool_output(case, "", is_error=False))
         leaked = good_output + "\nbuild/decoy_00.cpp:1: PIKE_SEARCH_NEEDLE_LITERAL"
         self.assertFalse(bench_search.verify_tool_output(case, leaked, is_error=False))
+
+
+class CodemodeBenchUnitTest(unittest.TestCase):
+    def test_codemode_verifiers_and_direct_serial_steps(self):
+        try:
+            from bench import bench_codemode
+        except ImportError:
+            from scripts.bench import bench_codemode
+
+        cm1_ok = json.dumps({
+            "total_headers": 24 * 8,
+            "sentinel_headers": 16,
+            "total_lines": 160,
+            "first_path": "packages/pkg_00/include/mod_00.hpp",
+            "last_path": "packages/pkg_15/include/mod_00.hpp",
+        })
+        self.assertTrue(bench_codemode.verify_codemode_output("cm1_find_grep_read_join", cm1_ok, is_error=False))
+        self.assertFalse(bench_codemode.verify_codemode_output("cm1_find_grep_read_join", cm1_ok, is_error=True))
+        self.assertFalse(
+            bench_codemode.verify_codemode_output(
+                "cm1_find_grep_read_join", cm1_ok + "\nbuild/leak.hpp", is_error=False
+            )
+        )
+
+        cm3_ok = json.dumps({
+            "matched_before": 4,
+            "edited": 4,
+            "bash_exit": 0,
+            "bash_count": 4,
+            "verified_after": 4,
+        })
+        self.assertTrue(bench_codemode.verify_codemode_output("cm3_search_edit_verify", cm3_ok, is_error=False))
+
+        cm4_ok = json.dumps({
+            "found_ts": 4,
+            "missing_caught": True,
+            "valid_lines": 4,
+            "bash_exit": 7,
+            "bash_has_warn": True,
+        })
+        self.assertTrue(bench_codemode.verify_codemode_output("cm4_mixed_error_recovery", cm4_ok, is_error=False))
+
+        steps = bench_codemode.build_direct_serial_steps()
+        self.assertEqual(len(steps), 10)
+        self.assertEqual([s[0] for s in steps[:3]], ["find", "grep", "read"])
+
+    def test_tools_c2_and_c3_scoring_on_generated_fixture(self):
+        try:
+            from bench import bench_search, bench_tools
+        except ImportError:
+            from scripts.bench import bench_search, bench_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            bench_search.generate_fixture_repo(repo)
+
+            gt = bench_tools.compute_c2_ground_truth(repo)
+            self.assertEqual(gt["total_hpp_files"], 192)
+            self.assertEqual(len(gt["sentinel_packages"]), 16)
+            self.assertEqual(gt["needle_cpp_count"], 12)
+            self.assertEqual(len(gt["alpha_handler_packages"]), 9)
+            self.assertGreater(gt["pkg_00_total_lines"], 1000)
+
+            ans_c2 = f"```json\n{json.dumps(gt)}\n```"
+            sc2 = bench_tools.score_c2_answer(ans_c2, gt)
+            self.assertEqual(sc2["score"], "5/5")
+            self.assertEqual(sc2["score_pct"], 100.0)
+
+            for pkg in bench_tools.C3_TARGET_PACKAGES:
+                readme = repo / "packages" / pkg / "README.md"
+                readme.write_text(readme.read_text(encoding="utf-8") + f"VERIFIED_TAG: {pkg}\n", encoding="utf-8")
+            ans_c3 = json.dumps({
+                "edited_files": [f"packages/{p}/README.md" for p in bench_tools.C3_TARGET_PACKAGES],
+                "verified_count": 4,
+            })
+            sc3 = bench_tools.score_c3_answer(f"```json\n{ans_c3}\n```", repo)
+            self.assertEqual(sc3["score"], "4/4")
+            self.assertEqual(sc3["score_pct"], 100.0)
 
 
 if __name__ == "__main__":

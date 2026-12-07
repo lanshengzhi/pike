@@ -17,7 +17,7 @@ Record, into the result header:
 - `git -C <pike-repo> rev-parse --short HEAD`
 - `build/release/pike --version`
 - `pi --version`
-- exact provider, model id, thinking level, aligned wire protocol, and active tool set (`codemode` is off by default; opt in via `--tools +codemode` only for scripted-aggregation scenarios)
+- exact provider, model id, thinking level, aligned wire protocol, and active tool set (`codemode` is off by default for standard arms; opt in via `--tools +codemode` for the dedicated multi-tool aggregation suite and `C1`–`C3` arms)
 
 Completion: the header contains every pinned value and both `--version` commands returned 0.
 
@@ -38,8 +38,11 @@ python3 scripts/bench/run_bench.py --suite jsonl  --compare scripts/bench/baseli
   --sample real_139mb=/path/to/139mb.jsonl
 python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v12.json
 python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v12.json
+python3 scripts/bench/run_bench.py --suite codemode
 python3 scripts/bench/run_bench.py --suite core
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo
+# Or run only the live multi-tool codemode scenarios (C1-C3):
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode
 ```
 
 Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
@@ -48,9 +51,9 @@ Completion: every selected suite wrote `build/bench/<suite>/summary.json`, the r
 
 ## 4. Run the target-repo scenarios
 
-Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), and Pi clean — through `--mode rpc` (or `-p --mode json` for single-shot S1/search-edit runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
+Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), Pike `--tools +codemode` (both unguided and guided arms for multi-tool aggregation `C1`–`C3`), and Pi clean — through `--mode rpc` (or `-p --mode json` for single-shot S1/search-edit/`C1`–`C3` runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
 
-- LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` when explicitly opted in), and tool errors
+- LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` call count and natural vs guided trigger rate on `C1`–`C3`), and tool errors
 - Self CPU, peak/steady PSS (for `--daemon`, report client and resident daemon PSS/CPU separately and verify `requests_handled` increments via `pike daemon status --json`), wall time, and TTFT
 - first-turn input/cache-read tokens and overall cache-hit % for cache scenarios
 - correctness gate (hidden tests, compile result, or exact answer count)
