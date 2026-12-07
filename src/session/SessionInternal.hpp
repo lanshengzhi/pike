@@ -532,6 +532,7 @@ struct SessionCoordinator::Impl {
 
   [[nodiscard]] CompactionConfig EffectiveCompactionConfig() const;
   [[nodiscard]] pike::ai::PromptCacheScope EffectivePromptCacheScope() const;
+  [[nodiscard]] std::string EffectiveWorkspaceSystemSuffix();
   [[nodiscard]] bool IsInterruptRequested() const noexcept {
     return broker.State().interrupt_requested;
   }
@@ -649,6 +650,8 @@ struct SessionCoordinator::Impl {
   std::uint64_t next_queued_prompt_id{1};
   std::uint64_t next_bg_stop_id{1};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
+  std::string cached_suffix_cwd{};
+  std::string cached_system_suffix{};
 };
 
 }  // namespace pike::session

@@ -766,10 +766,7 @@ struct SessionCoordinator::Impl::PromptRun
     const ContextCompiler::Options opts{
         .fallback_tools = host.pipeline.ToolSchemas(),
         .session_id = std::string{host.history.session_id()},
-        .system_suffix =
-            host.history.cwd().empty()
-                ? std::string{}
-                : "<cwd>\n" + std::string{host.history.cwd()} + "\n</cwd>",
+        .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
         .cache_retention = pike::ai::CacheRetention::kShort,
         .cache_scope = host.EffectivePromptCacheScope(),
     };

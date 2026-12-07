@@ -13,6 +13,9 @@
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -1134,6 +1137,8 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
   const std::string previous_cwd = broker.State().cwd;
   prompt_sections_by_record_id.clear();
+  cached_suffix_cwd.clear();
+  cached_system_suffix.clear();
   const SessionContextSettings ctx = history.ContextSettings();
   Publish(SessionReplaced{
       .reason = std::move(reason),
@@ -1560,6 +1565,78 @@ CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
 pike::ai::PromptCacheScope SessionCoordinator::Impl::EffectivePromptCacheScope()
     const {
   return models.Catalog().PromptCacheScopeFor(config.model, config.provider);
+}
+
+namespace {
+
+bool DetectGitRepoAncestor(std::string cur) {
+  for (int depth = 0; depth < 32 && !cur.empty(); ++depth) {
+    struct stat st{};
+    const std::string git_path = cur == "/" ? "/.git" : (cur + "/.git");
+    if (::stat(git_path.c_str(), &st) == 0) {
+      return true;
+    }
+    if (cur == "/") break;
+    const std::size_t slash = cur.rfind('/');
+    if (slash == std::string::npos) break;
+    cur = slash == 0U ? std::string{"/"} : cur.substr(0, slash);
+  }
+  return false;
+}
+
+std::string FormatWorkspaceSystemSuffix(const std::string& cwd) {
+  if (cwd.empty()) return {};
+  DIR* dir = ::opendir(cwd.c_str());
+  if (dir == nullptr) {
+    return "<cwd>\n" + cwd + "\n</cwd>";
+  }
+  constexpr std::size_t kMaxEntries = 24U;
+  std::vector<std::string> entries;
+  while (struct dirent* ent = ::readdir(dir)) {
+    const std::string_view name{ent->d_name};
+    if (name == "." || name == "..") continue;
+    bool is_dir = (ent->d_type == DT_DIR);
+    if (ent->d_type == DT_UNKNOWN) {
+      struct stat st{};
+      const std::string full = cwd == "/" ? ("/" + std::string{name})
+                                          : (cwd + "/" + std::string{name});
+      if (::stat(full.c_str(), &st) == 0) {
+        is_dir = S_ISDIR(st.st_mode);
+      }
+    }
+    entries.push_back(is_dir ? (std::string{name} + "/") : std::string{name});
+  }
+  ::closedir(dir);
+  std::sort(entries.begin(), entries.end());
+  const bool truncated = entries.size() > kMaxEntries;
+  if (truncated) {
+    entries.resize(kMaxEntries);
+  }
+  std::string out = "<cwd>\n" + cwd + "\ngit_repo: " +
+                    (DetectGitRepoAncestor(cwd) ? "true" : "false");
+  if (!entries.empty()) {
+    out += "\nentries: ";
+    for (std::size_t i = 0U; i < entries.size(); ++i) {
+      if (i > 0U) out += ", ";
+      out += entries[i];
+    }
+    if (truncated) out += ", ...";
+  }
+  out += "\n</cwd>";
+  return out;
+}
+
+}  // namespace
+
+std::string SessionCoordinator::Impl::EffectiveWorkspaceSystemSuffix() {
+  const std::string_view cwd = history.cwd();
+  if (cwd.empty()) return {};
+  if (cached_suffix_cwd == cwd && !cached_system_suffix.empty()) {
+    return cached_system_suffix;
+  }
+  cached_suffix_cwd.assign(cwd);
+  cached_system_suffix = FormatWorkspaceSystemSuffix(cached_suffix_cwd);
+  return cached_system_suffix;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitCompact(

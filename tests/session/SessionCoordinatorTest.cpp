@@ -196,6 +196,7 @@ TEST_CASE(
   ScopedEnv home{"HOME", root.Path() + "/home"};
   for (const std::string* repo : {&repo_a, &repo_b}) {
     CreateDirectories(*repo + "/.git");
+    CreateDirectories(*repo + "/packages/app");
     WriteFileWithParents(*repo + "/AGENTS.md", "SHARED_PROJECT_RULES\n");
     WriteFileWithParents(
         *repo + "/.agents/skills/shared/SKILL.md",
@@ -249,15 +250,40 @@ TEST_CASE(
   CheckContainsAll(requests[0].system,
                    {"SHARED_PROJECT_RULES", "Shared project skill"});
   CheckContainsNone(requests[0].system,
-                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>"});
+                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>", "git_repo:"});
   CheckContainsNone(requests[1].system,
-                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>"});
-  CHECK(requests[0].system_suffix.find(cwd_a) != std::string::npos);
-  CHECK(requests[1].system_suffix.find(cwd_b) != std::string::npos);
+                    {repo_a, repo_b, cwd_a, cwd_b, "<cwd>", "git_repo:"});
+  CheckContainsAll(requests[0].system_suffix, {cwd_a, "git_repo: true"});
+  CheckContainsAll(requests[1].system_suffix, {cwd_b, "git_repo: true"});
   REQUIRE(requests[0].messages.size() == 1);
   REQUIRE(requests[1].messages.size() == 1);
   CHECK(requests[0].messages[0].content == "hello");
   CHECK(requests[1].messages[0].content == "hello");
+
+  // Non-git workspace reports git_repo: false and top-level entries, frozen
+  // across turns within the same session even if new top-level files appear.
+  TempDir nongit;
+  WriteFileWithParents(nongit.Path() + "/seed.txt", "seed");
+  ToolPipeline pipe_ng{loop, {.workspace_root = nongit.Path()}};
+  auto ng_models =
+      ModelRuntime::CreateMock({.turns = {TextTurn("t1"), TextTurn("t2")}});
+  auto ng_session = OpenInMemorySession(
+      loop, ng_models, pipe_ng, "cwd-suffix-freeze",
+      {.model = "mock-model",
+       .resources = config::ResourceLoaderOptions{.cwd = nongit.Path(),
+                                                  .config_dir = config_dir,
+                                                  .no_prompt_templates = true,
+                                                  .no_themes = true}});
+  REQUIRE(PromptSync(loop, *ng_session, "turn 1").has_value());
+  WriteFileWithParents(nongit.Path() + "/added_mid_session.txt", "late");
+  REQUIRE(PromptSync(loop, *ng_session, "turn 2").has_value());
+  const auto ng_reqs = ng_models.Inference().RecordedRequests();
+  REQUIRE(ng_reqs.size() == 2);
+  CheckContainsAll(ng_reqs[0].system_suffix,
+                   {nongit.Path(), "git_repo: false", "entries: seed.txt"});
+  CHECK(ng_reqs[0].system_suffix == ng_reqs[1].system_suffix);
+  CHECK(ng_reqs[1].system_suffix.find("added_mid_session.txt") ==
+        std::string::npos);
 }
 
 TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
