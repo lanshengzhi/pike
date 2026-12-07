@@ -496,7 +496,8 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
                                        "Promise.resolve(21);return n*2;"),
                           ChatTurn("Script complete.")});
     const auto r = RunPike(
-        {"--no-session", "--mode", "json", "run codemode"},
+        {"--no-session", "--tools", "+codemode", "--mode", "json",
+         "run codemode"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
         fx.workspace.Path());
     CHECK(r.exit_code == 0);
@@ -515,19 +516,49 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
       }
     CHECK(saw);
 
-    const auto excl =
-        RunPike({"--no-session", "--exclude-tools", "codemode", "-p", "hi"},
+    auto has_tool = [](const pike::json::Value& req, std::string_view name) {
+      return std::ranges::any_of(RequireArray(req, "tools"),
+                                 [&](const auto& t) {
+                                   const auto* s = t.AsString();
+                                   return s && *s == name;
+                                 });
+    };
+
+    const auto def =
+        RunPike({"--no-session", "-p", "hi"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
                  "PIKE_MOCK_CAPTURE_DIR=" + fx.captures.Path()},
                 fx.workspace.Path());
+    CHECK(def.exit_code == 0);
+    const auto def_req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
+    REQUIRE(def_req.has_value());
+    CHECK_FALSE(has_tool(*def_req, "codemode"));
+    CHECK(has_tool(*def_req, "read"));
+    CHECK(has_tool(*def_req, "grep"));
+    CHECK(has_tool(*def_req, "find"));
+
+    TempDir opt_in_cap;
+    const auto opt_in =
+        RunPike({"--no-session", "--tools", "+codemode", "-p", "hi"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                 "PIKE_MOCK_CAPTURE_DIR=" + opt_in_cap.Path()},
+                fx.workspace.Path());
+    CHECK(opt_in.exit_code == 0);
+    const auto opt_req = ReadJsonFile(opt_in_cap.Path() + "/request-0.json");
+    REQUIRE(opt_req.has_value());
+    CHECK(has_tool(*opt_req, "codemode"));
+
+    TempDir excl_cap;
+    const auto excl =
+        RunPike({"--no-session", "--tools", "+codemode", "--exclude-tools",
+                 "codemode", "-p", "hi"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                 "PIKE_MOCK_CAPTURE_DIR=" + excl_cap.Path()},
+                fx.workspace.Path());
     CHECK(excl.exit_code == 0);
-    const auto req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
+    const auto req = ReadJsonFile(excl_cap.Path() + "/request-0.json");
     REQUIRE(req.has_value());
-    CHECK_FALSE(
-        std::ranges::any_of(RequireArray(*req, "tools"), [](const auto& t) {
-          const auto* s = t.AsString();
-          return s && *s == "codemode";
-        }));
+    CHECK_FALSE(has_tool(*req, "codemode"));
 
     WriteFile(fx.workspace.Path() + "/secret.txt",
               "SECRET_JSON_STREAM_DISK_BODY");
@@ -541,7 +572,8 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
                 "return 'FINAL_SCRIPT_VALUE:'+a.trim()+':'+b.output.trim();"),
             ChatTurn("All done.")});
     const auto prog = RunPike(
-        {"--no-session", "--mode", "json", "run nested codemode"},
+        {"--no-session", "--tools", "+codemode", "--mode", "json",
+         "run nested codemode"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + fx.scripts.Path()},
         fx.workspace.Path());
     CHECK(prog.exit_code == 0);

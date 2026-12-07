@@ -145,6 +145,15 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     h.pipeline.ConfigureToolSelection({.settings_default_tools = S{}});
     CHECK(h.pipeline.ActiveToolNames().empty());
 
+    ToolHarness bg_default{{.bash = {.background_tasks_enabled = true}}};
+    const auto bg_scs = bg_default.pipeline.ToolSchemas();
+    REQUIRE(bg_scs.size() == 7);
+    std::set<std::string> bg_names;
+    for (const auto& x : bg_scs) bg_names.insert(x.name);
+    CHECK(bg_names == std::set<std::string>{"read", "bash", "bash_stop", "edit",
+                                            "write", "grep", "find"});
+    CHECK_FALSE(bg_default.HasActive("codemode"));
+
     ToolHarness bg{{.bash = {.background_tasks_enabled = true},
                     .selection = {.settings_default_tools = S{"-write"}}}};
     CHECK(bg.HasActive("bash_stop"));
@@ -152,6 +161,7 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     CHECK(bg.HasActive("grep"));
     CHECK(bg.HasActive("find"));
     CHECK_FALSE(bg.HasActive("write"));
+    CHECK_FALSE(bg.HasActive("codemode"));
 
     ToolHarness modified{
         {.selection = {.settings_default_tools = S{"-grep", "-find", "+ls"}}}};
@@ -159,6 +169,26 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     CHECK(modified.HasActive("ls"));
     CHECK_FALSE(modified.HasActive("grep"));
     CHECK_FALSE(modified.HasActive("find"));
+    CHECK_FALSE(modified.HasActive("codemode"));
+
+    ToolHarness cli_cm{{.selection = {.cli_tools = S{"+codemode"}}}};
+    CHECK(cli_cm.HasActive("codemode"));
+    CHECK(cli_cm.HasActive("read"));
+    CHECK(cli_cm.HasActive("find"));
+    CHECK(FindToolSchema(cli_cm.pipeline, "codemode").has_value());
+
+    ToolHarness cfg_cm{
+        {.selection = {.settings_default_tools = S{"+codemode"}}}};
+    CHECK(cfg_cm.HasActive("codemode"));
+    CHECK(cfg_cm.HasActive("read"));
+    CHECK(cfg_cm.HasActive("find"));
+    CHECK(FindToolSchema(cfg_cm.pipeline, "codemode").has_value());
+
+    ToolHarness cfg_cm_explicit{
+        {.selection = {.settings_default_tools =
+                           S{"read", "bash", "codemode"}}}};
+    CHECK(cfg_cm_explicit.pipeline.ActiveToolNames() ==
+          S{"read", "bash", "codemode"});
 
     ToolHarness no_builtins{
         {.selection = {.no_builtin_tools = true,
@@ -167,11 +197,13 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
     ToolHarness s;
     const auto scs = s.pipeline.ToolSchemas();
-    REQUIRE(scs.size() == 7);
+    REQUIRE(scs.size() == 6);
     std::set<std::string> names;
     for (const auto& x : scs) names.insert(x.name);
     CHECK(names == std::set<std::string>{"read", "bash", "edit", "write",
-                                         "grep", "find", "codemode"});
+                                         "grep", "find"});
+    CHECK_FALSE(s.HasActive("codemode"));
+    CHECK(s.pipeline.HasTool("codemode"));
     CHECK(RequireField(ToolParameters(s.pipeline, "read"), "properties")
               .Contains("offset"));
     CHECK_FALSE(RequireField(ToolParameters(s.pipeline, "read"), "properties")

@@ -179,7 +179,7 @@ def _build_agent_cmd(binary: str, extra: list[str], args, prompt: str) -> list[s
 
 
 def build_pike_cmd(args, prompt: str) -> list[str]:
-    return _build_agent_cmd(args.pike, [], args, prompt)
+    return _build_agent_cmd(args.pike, ['--tools', '+codemode'], args, prompt)
 
 
 def build_pi_cmd(args, prompt: str) -> list[str]:

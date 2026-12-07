@@ -694,10 +694,11 @@ TEST_CASE(
                 "const b=await tools.bash({command:'cat rpc_secret.txt'});"
                 "return 'RPC_FINAL_BODY:'+a.trim()+':'+b.output.trim();"),
             ChatTurn("RPC codemode complete.")});
-    RpcClient proc({"--mode", "rpc", "--no-session", "--no-mcp"},
-                   {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + sse_dir.Path(),
-                    "PIKE_STATE_DIR=" + state_dir.Path()},
-                   work.Path());
+    RpcClient proc(
+        {"--mode", "rpc", "--no-session", "--no-mcp", "--tools", "+codemode"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + sse_dir.Path(),
+         "PIKE_STATE_DIR=" + state_dir.Path()},
+        work.Path());
     proc.SendLine(R"({"id":"p_cm","type":"prompt","message":"run codemode"})");
     VerifyCodemodeEventStream(proc.ReadUntilType("agent_settled"), "tc_rpc_cm",
                               {"SECRET_RPC_DISK_BODY", "RPC_FINAL_BODY"});

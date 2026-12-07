@@ -120,3 +120,31 @@ TEST_CASE("Built-in tool names and argument schemas use snake_case") {
     AssertJsonSnakeCase("tool_schema:" + s.name, s.parameters_json, true);
   }
 }
+
+TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
+  using S = std::vector<std::string>;
+
+  ToolHarness fg;
+  CHECK(fg.pipeline.ActiveToolNames() ==
+        S{"read", "bash", "edit", "write", "grep", "find"});
+  CHECK_FALSE(fg.HasActive("codemode"));
+  CHECK_FALSE(FindToolSchema(fg.pipeline, "codemode").has_value());
+  CHECK(fg.pipeline.HasTool("codemode"));
+
+  ToolHarness bg{{.bash = {.background_tasks_enabled = true}}};
+  CHECK(bg.pipeline.ActiveToolNames() ==
+        S{"read", "bash", "bash_stop", "edit", "write", "grep", "find"});
+  CHECK_FALSE(bg.HasActive("codemode"));
+
+  ToolHarness via_cli{{.selection = {.cli_tools = S{"+codemode"}}}};
+  CHECK(via_cli.HasActive("codemode"));
+  const auto cli_schema = FindToolSchema(via_cli.pipeline, "codemode");
+  REQUIRE(cli_schema.has_value());
+  AssertJsonSnakeCase("tool_schema:codemode", cli_schema->parameters_json,
+                      true);
+
+  ToolHarness via_config{
+      {.selection = {.settings_default_tools = S{"+codemode"}}}};
+  CHECK(via_config.HasActive("codemode"));
+  CHECK(FindToolSchema(via_config.pipeline, "codemode").has_value());
+}

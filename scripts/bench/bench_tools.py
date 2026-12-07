@@ -523,8 +523,14 @@ def run_print_scenario(
     cwd: str,
     timeout_s: int = 300,
     env_extra: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
-    cmd = [*common_args(profile, mode="json", no_session=True), "-p", prompt]
+    cmd = [
+        *common_args(profile, mode="json", no_session=True),
+        *(extra_args or []),
+        "-p",
+        prompt,
+    ]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     log_path = OUT_DIR / f"{scenario_id}.jsonl"
     err_path = OUT_DIR / f"{scenario_id}.err"
@@ -1259,13 +1265,13 @@ def run_c1() -> dict[str, Any]:
     )
 
     arms = [
-        ("C1_arm1_pike_default", "pike", base_prompt),
-        ("C1_arm2_pike_codemode_guided", "pike", base_prompt + guided_suffix),
-        ("C1_arm3_pi_clean_default", "pi_clean", base_prompt),
+        ("C1_arm1_pike_default", "pike", base_prompt, []),
+        ("C1_arm2_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
+        ("C1_arm3_pi_clean_default", "pi_clean", base_prompt, []),
     ]
 
     arm_results: dict[str, Any] = {}
-    for arm_id, profile, prompt in arms:
+    for arm_id, profile, prompt, extra_args in arms:
         print(f"[C1] Running {arm_id} ({profile})...", flush=True)
         res = run_print_scenario(
             scenario_id=arm_id,
@@ -1273,6 +1279,7 @@ def run_c1() -> dict[str, Any]:
             prompt=prompt,
             cwd=OPENCODE_REPO,
             timeout_s=300,
+            extra_args=extra_args,
         )
         ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
         res["accuracy"] = score_c1_answer(ans_text, gt)

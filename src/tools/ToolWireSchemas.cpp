@@ -248,10 +248,10 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 7> kDefaultActiveToolsForegroundOnly = {
-    "read", "bash", "edit", "write", "grep", "find", "codemode"};
-constexpr std::array<std::string_view, 8> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop", "edit", "write", "grep", "find", "codemode"};
+constexpr std::array<std::string_view, 6> kDefaultActiveToolsForegroundOnly = {
+    "read", "bash", "edit", "write", "grep", "find"};
+constexpr std::array<std::string_view, 7> kDefaultActiveToolsWithBackground = {
+    "read", "bash", "bash_stop", "edit", "write", "grep", "find"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -421,7 +421,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .kind = ToolKind::kCodemode,
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
-          .default_active = true,
+          .default_active = false,
           .prompt_snippet =
               "Run JavaScript in a sandboxed process for multi-step "
               "computation and tool orchestration",

@@ -260,7 +260,8 @@ TEST_CASE(
   }
 
   SUBCASE("codemode Tool Schema stays bounded and omits deferred tools") {
-    ToolHarness h;
+    ToolHarness h{
+        {.selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
     auto desc = [&] {
       const auto s = FindToolSchema(h.pipeline, "codemode");
       return s ? s->description : std::string{};

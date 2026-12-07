@@ -55,8 +55,11 @@ struct McpCodemodeHarness {
 
   McpCodemodeHarness(std::string id, MockScript script, SessionMcpMode mode,
                      std::vector<McpServerDefinition> servers, bool trust)
-      : pipeline(loop,
-                 {.workspace_root = ws.Path(), .offload_pool = pool.get()}),
+      : pipeline(
+            loop,
+            {.workspace_root = ws.Path(),
+             .selection = {.cli_tools = std::vector<std::string>{"+codemode"}},
+             .offload_pool = pool.get()}),
         adapter(ModelRuntime::CreateMock(std::move(script))),
         mcp(loop,
             {.mode = mode,

@@ -61,6 +61,12 @@ class BenchLiveTest(unittest.TestCase):
         self.assertGreaterEqual(tree_kb, root_kb)
         self.assertGreaterEqual(nprocs, 1)
 
+    def test_build_pike_cmd_enables_codemode(self):
+        args = bench.parse_args(['--model', 'demo/model', '--prompt', 'hello'])
+        cmd = bench.build_pike_cmd(args, 'hello')
+        idx = cmd.index('--tools')
+        self.assertEqual(cmd[idx + 1], '+codemode')
+
 
 if __name__ == '__main__':
     unittest.main()
